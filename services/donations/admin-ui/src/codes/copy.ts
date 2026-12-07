@@ -1,4 +1,4 @@
-import type { Locale } from '../preferences'
+import type { Locale } from '../locales'
 
 const english = {
   title: 'SuperShare codes',
@@ -44,6 +44,8 @@ const english = {
   active: 'Active',
   exhausted: 'Fully redeemed',
   savedCodes: 'Generated codes',
+  preservedUnsaved: 'Session expired · Unsaved',
+  preservedSaved: 'Saved',
 }
 const chinese: typeof english = {
   title: 'SuperShare 兑换码',
@@ -89,6 +91,8 @@ const chinese: typeof english = {
   active: '可兑换',
   exhausted: '已兑完',
   savedCodes: '本次生成的兑换码',
+  preservedUnsaved: '会话已过期 · 未保存',
+  preservedSaved: '已保存',
 }
 export type CodeCopy = typeof english
 export const codeCopy = (locale: Locale): CodeCopy => (locale === 'en' ? english : chinese)

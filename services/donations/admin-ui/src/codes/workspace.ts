@@ -5,9 +5,10 @@ import { h } from '../dom'
 import { getCopy, type Locale } from '../locales'
 import type { CodeApi } from './api'
 import { codeCopy } from './copy'
+import type { DeliveredCodes } from './delivered-codes'
 import { generationForm } from './form'
 import { openRevokeDialog, type RevokeRequest } from './revoke-dialog'
-import { batchList, generatedCodes, type BatchDetails, type BatchLoadState, type GeneratedCodesView } from './view'
+import { batchList, type BatchDetails, type BatchLoadState, type GeneratedCodesView } from './view'
 
 const HTTP_SERVER_ERROR_MIN = 500
 const QUIET_REFRESH_TIMEOUT_MS = 4000
@@ -17,9 +18,9 @@ interface WorkspaceError {
   readonly checkBatches: boolean
 }
 
-interface ActiveGeneratedPanel {
-  readonly view: GeneratedCodesView
-  saved: boolean
+export interface CodesWorkspaceCallbacks {
+  readonly onChromeChange: () => void
+  readonly onGenerateSettled: () => void
 }
 
 function isUncertainMutationFailure(failure: ApiFailure): boolean {
@@ -30,7 +31,8 @@ export class CodesWorkspace {
   readonly element = h('div', { className: 'view' })
   private readonly session = new AbortController()
   private readonly api: CodeApi
-  private readonly notify: () => void
+  private readonly delivered: DeliveredCodes<GeneratedCodesView>
+  private readonly callbacks: CodesWorkspaceCallbacks
   private readonly heading: HTMLElement
   private readonly formHeading: HTMLElement
   private readonly topSlot = h('div', { className: 'code-slot' })
@@ -41,32 +43,32 @@ export class CodesWorkspace {
   private locale: Locale
   private batches: CodePage<CodeBatch> = { items: [], nextCursor: null }
   private details: BatchDetails | null = null
-  private generatedPanel: ActiveGeneratedPanel | null = null
   private loadState: BatchLoadState = 'idle'
   private loadError: ApiFailure | null = null
   private actionError: WorkspaceError | null = null
   private activeDialog: HTMLDialogElement | null = null
-  private beforeUnloadAttached = false
   private lastChromeBusy = false
   private lastChromeRefreshing = false
   busy = false
   refreshing = false
+  generating = false
 
-  private readonly handleBeforeUnload = (event: BeforeUnloadEvent): void => {
-    if (!this.hasUnsavedCodes()) return
-    event.preventDefault()
-  }
-
-  constructor(api: CodeApi, locale: Locale, notify: () => void) {
+  constructor(
+    api: CodeApi,
+    locale: Locale,
+    delivered: DeliveredCodes<GeneratedCodesView>,
+    callbacks: CodesWorkspaceCallbacks,
+  ) {
     this.api = api
     this.locale = locale
-    this.notify = notify
+    this.delivered = delivered
+    this.callbacks = callbacks
     const initialCopy = codeCopy(locale)
     this.heading = h('h1', null, initialCopy.title)
     this.formHeading = h('h2', null, initialCopy.newBatch)
     this.form = generationForm(initialCopy, input => this.generate(input))
     this.formPanel = h('section', { className: 'code-panel' }, this.formHeading, this.form.form)
-    this.topSlot.replaceChildren(this.formPanel)
+    this.syncTopSlot()
     this.noticeSlot.hidden = true
     this.element.replaceChildren(
       h('div', { className: 'page-title' }, this.heading),
@@ -82,30 +84,30 @@ export class CodesWorkspace {
     this.heading.textContent = nextCopy.title
     this.formHeading.textContent = nextCopy.newBatch
     this.form.localize(nextCopy)
-    this.generatedPanel?.view.localize(nextCopy)
     this.locale = locale
     this.render()
   }
 
   onEnter(): void {
-    if (this.loadState === 'idle') {
+    if (this.loadState === 'idle' || this.loadState === 'failed') {
       this.refresh()
-      return
     }
-    // Retry a previously failed initial load on tab re-entry, unless unsaved one-time plaintext
-    // codes are currently displayed where an automatic GET /batches could race with a 401 expiry.
-    if (this.loadState === 'failed' && !this.hasUnsavedCodes()) {
-      this.refresh()
+  }
+
+  syncTopSlot(): void {
+    const panel = this.delivered.workspaceView()?.element ?? null
+    const target = panel ?? this.formPanel
+    if (this.topSlot.firstElementChild !== target) {
+      this.topSlot.replaceChildren(target)
     }
   }
 
   dispose(): void {
     this.session.abort()
     this.closeActiveDialog()
-    this.generatedPanel = null
     this.busy = false
     this.refreshing = false
-    this.syncBeforeUnload()
+    this.generating = false
     this.element.replaceChildren()
   }
 
@@ -113,50 +115,6 @@ export class CodesWorkspace {
     this.activeDialog?.close()
     this.activeDialog?.remove()
     this.activeDialog = null
-  }
-
-  hasUnsavedCodes(): boolean {
-    return this.generatedPanel !== null && !this.generatedPanel.saved
-  }
-
-  // Only block tab close/refresh while one-time plaintext codes have not been saved yet,
-  // so operators who copied or downloaded can close the tab without a spurious prompt.
-  private syncBeforeUnload(): void {
-    const shouldAttach = this.hasUnsavedCodes()
-    if (shouldAttach === this.beforeUnloadAttached) return
-    if (shouldAttach) {
-      window.addEventListener('beforeunload', this.handleBeforeUnload)
-    } else {
-      window.removeEventListener('beforeunload', this.handleBeforeUnload)
-    }
-    this.beforeUnloadAttached = shouldAttach
-  }
-
-  private showGenerated(result: CreatedCodes): void {
-    const panel: ActiveGeneratedPanel = {
-      view: generatedCodes(result, codeCopy(this.locale), {
-        onSaved: () => {
-          if (this.generatedPanel !== panel || panel.saved) return
-          panel.saved = true
-          this.syncBeforeUnload()
-        },
-        onDone: () => this.dismissGenerated(),
-      }),
-      saved: false,
-    }
-    this.generatedPanel = panel
-    this.topSlot.replaceChildren(panel.view.element)
-    this.syncBeforeUnload()
-  }
-
-  private dismissGenerated(): void {
-    if (this.generatedPanel === null) return
-    if (!this.generatedPanel.saved && !window.confirm(codeCopy(this.locale).confirmDiscard)) {
-      return
-    }
-    this.generatedPanel = null
-    this.syncBeforeUnload()
-    this.topSlot.replaceChildren(this.formPanel)
   }
 
   // A response arriving after logout must never repopulate a future session's plaintext panel.
@@ -240,23 +198,32 @@ export class CodesWorkspace {
     })
   }
 
-  private generate(input: BatchInput): void {
-    if (this.generatedPanel !== null) return
-    void this.run(async () => {
+  private async requestGenerate(input: BatchInput): Promise<ApiResult<CreatedCodes> | null> {
+    this.generating = true
+    try {
       const res = await this.api.generate(input, this.session.signal)
-      if (this.session.signal.aborted || !res) return
-      if (res.ok) {
+      if (!this.session.signal.aborted && res?.ok) {
         this.form.resetBatchMetadata()
-        this.showGenerated(res.data)
+        this.delivered.present(res.data)
         // Prepend the committed batch from the 201 response directly instead of issuing a
-        // follow-up GET /batches, avoiding both a 401 session-expiry race that would tear
-        // down the one-time plaintext panel and unnecessary resets of expanded/paged state.
+        // follow-up GET /batches, avoiding unnecessary round-trips and resets of expanded/paged state.
         this.batches = {
           items: [res.data.batch, ...this.batches.items],
           nextCursor: this.batches.nextCursor,
         }
-        return
       }
+      return res
+    } finally {
+      this.generating = false
+      this.callbacks.onGenerateSettled()
+    }
+  }
+
+  private generate(input: BatchInput): void {
+    if (this.delivered.hasActive()) return
+    void this.run(async () => {
+      const res = await this.requestGenerate(input)
+      if (this.session.signal.aborted || !res || res.ok) return
       const uncertain = isUncertainMutationFailure(res)
       this.actionError = { failure: res, checkBatches: uncertain }
       if (uncertain) {
@@ -341,7 +308,7 @@ export class CodesWorkspace {
     if (this.busy === this.lastChromeBusy && this.refreshing === this.lastChromeRefreshing) return
     this.lastChromeBusy = this.busy
     this.lastChromeRefreshing = this.refreshing
-    this.notify()
+    this.callbacks.onChromeChange()
   }
 
   private render(): void {

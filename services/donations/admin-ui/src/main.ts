@@ -1,5 +1,4 @@
 import {
-  emptyVisibilityCounts,
   type AdminConfigPatch,
   type AdminVisibilityCommand,
   type DonationConfig,
@@ -22,6 +21,8 @@ import {
   type ProviderFilter,
   type VisibilityFilter,
 } from './donations-view'
+import type { DeliveredCodes } from './codes/delivered-codes'
+import { createBrowserDeliveredCodes, type GeneratedCodesView } from './codes/view'
 import { CodesWorkspace } from './codes/workspace'
 import { h } from './dom'
 import { openHideDialog } from './hide-dialog'
@@ -33,6 +34,7 @@ import {
   saveAppearance,
   saveLocale,
 } from './preferences'
+import { SessionExpiryCoordinator } from './session-expiry'
 import {
   buildConfigPatch,
   configToDraft,
@@ -43,6 +45,7 @@ import {
 } from './settings-view'
 import {
   buildFilterPayload,
+  clearSignedOutState,
   createInitialState,
   parseTabFromHash,
   type ActiveTab,
@@ -51,13 +54,20 @@ import {
 } from './state'
 
 const SEARCH_DEBOUNCE_MS = 260
-const MAX_SESSION_TIMER_MS = 2_147_483_647
+
+type SignOutReason = 'expired' | 'manual' | 'initial'
 
 class DonationsAdminApp {
   private readonly state: AppState = createInitialState()
   private readonly api: AdminApiClient
+  private readonly deliveredCodes: DeliveredCodes<GeneratedCodesView>
+  private readonly sessionExpiry: SessionExpiryCoordinator
   private readonly mastheadSlot = h('div')
   private readonly mainEl = h('main', { id: 'main-content', attrs: { tabindex: '-1' } })
+  private readonly preservedCodesSlot = h('div', {
+    className: 'preserved-codes-slot',
+    attrs: { hidden: true },
+  })
   private readonly workspaceBarSlot = h('div')
   private readonly workspaceViewSlot = h('div')
   private readonly skipLink: HTMLAnchorElement
@@ -67,7 +77,6 @@ class DonationsAdminApp {
   private workspaceBar: WorkspaceBarHandle | null = null
   private donationsView: DonationsViewHandle | null = null
   private codes: CodesWorkspace | null = null
-  private expiryTimer: number | undefined
   private settingsView: SettingsViewHandle | null = null
   private activeDialog: HTMLDialogElement | null = null
   private mountedPhase: AuthPhase | null = null
@@ -75,8 +84,18 @@ class DonationsAdminApp {
 
   constructor(mount: HTMLElement) {
     applyAppearance(this.state.appearance)
+    this.deliveredCodes = createBrowserDeliveredCodes(this.state.locale, () => {
+      this.syncDeliveredCodesMount()
+    })
+    this.sessionExpiry = new SessionExpiryCoordinator({
+      isActiveSession: () => this.state.phase === 'signed_in' && !this.state.signingOut,
+      isGeneratingCodes: () => this.codes?.generating === true,
+      clearCredentials: () => this.api.clearCsrf(),
+      expireSession: () =>
+        this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired }, 'expired'),
+    })
     this.api = new AdminApiClient(() => {
-      this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
+      this.sessionExpiry.notifyExpired()
     })
 
     this.skipLink = h('a', {
@@ -103,25 +122,41 @@ class DonationsAdminApp {
     void this.probeSession()
   }
 
-  private transitionToSignedOut(feedback: FeedbackNotice | null): void {
-    window.clearTimeout(this.expiryTimer)
+  private syncPreservedCodesSlot(): void {
+    const panel = this.deliveredCodes.preservedView()?.element ?? null
+    if (panel === null) {
+      this.preservedCodesSlot.replaceChildren()
+      this.preservedCodesSlot.hidden = true
+    } else {
+      if (this.preservedCodesSlot.firstElementChild !== panel) {
+        this.preservedCodesSlot.replaceChildren(panel)
+      }
+      this.preservedCodesSlot.hidden = false
+    }
+    this.preservedCodesSlot.parentElement?.classList.toggle('has-preserved-codes', panel !== null)
+  }
+
+  private syncDeliveredCodesMount(): void {
+    this.syncPreservedCodesSlot()
+    this.codes?.syncTopSlot()
+  }
+
+  private transitionToSignedOut(feedback: FeedbackNotice | null, reason: SignOutReason): void {
+    this.sessionExpiry.cancel()
     this.api.clearCsrf()
     this.codes?.dispose()
     this.codes = null
+    if (reason === 'expired') {
+      this.deliveredCodes.onSessionExpired()
+    } else {
+      this.deliveredCodes.discard()
+    }
     this.listAbort?.abort()
     this.listAbort = null
     this.activeDialog?.close()
     this.activeDialog?.remove()
     this.activeDialog = null
-    this.state.phase = 'signed_out'
-    this.state.items = []
-    this.state.nextCursor = null
-    this.state.counts = emptyVisibilityCounts()
-    this.state.busyIds.clear()
-    this.state.loginBusy = false
-    this.state.signingOut = false
-    this.state.settingsRefreshing = false
-    this.state.loginFeedback = feedback
+    clearSignedOutState(this.state, feedback)
     this.render()
   }
 
@@ -206,6 +241,7 @@ class DonationsAdminApp {
         onSelectLocale: next => {
           this.state.locale = next
           saveLocale(next)
+          this.deliveredCodes.setLocale(next)
           this.render()
         },
         onSelectAppearance: next => {
@@ -241,8 +277,11 @@ class DonationsAdminApp {
     }
 
     if (this.state.activeTab === 'codes') {
-      this.codes ??= new CodesWorkspace(this.api.codes, this.state.locale, () => {
-        if (this.state.activeTab === 'codes') this.syncWorkspaceBar()
+      this.codes ??= new CodesWorkspace(this.api.codes, this.state.locale, this.deliveredCodes, {
+        onChromeChange: () => {
+          if (this.state.activeTab === 'codes') this.syncWorkspaceBar()
+        },
+        onGenerateSettled: () => this.sessionExpiry.onGenerationSettled(),
       })
       this.codes.setLocale(this.state.locale)
       if (this.mountedTab !== 'codes') {
@@ -285,11 +324,13 @@ class DonationsAdminApp {
     if (this.state.phase === 'signed_out') {
       this.mountedPhase = 'signed_out'
       this.mountedTab = null
+      this.syncPreservedCodesSlot()
       this.mainEl.replaceChildren(
         renderLoginView({
           t,
           busy: this.state.loginBusy,
           feedback: this.state.loginFeedback,
+          preservedCodesSlot: this.preservedCodesSlot,
           onSubmit: password => void this.handleLogin(password),
         }),
       )
@@ -465,21 +506,7 @@ class DonationsAdminApp {
 
   private trackSession(csrf: string, expiresInSeconds: number): void {
     this.api.setCsrf(csrf)
-    // Schedule from server-relative TTL rather than comparing server expiresAt against client Date.now().
-    this.scheduleSessionExpiry(Math.max(0, Math.round(expiresInSeconds * 1000)))
-  }
-
-  private scheduleSessionExpiry(remainingMs: number): void {
-    window.clearTimeout(this.expiryTimer)
-    const delayMs = Math.min(MAX_SESSION_TIMER_MS, remainingMs)
-    const nextRemainingMs = remainingMs - delayMs
-    this.expiryTimer = window.setTimeout(() => {
-      if (nextRemainingMs > 0) {
-        this.scheduleSessionExpiry(nextRemainingMs)
-        return
-      }
-      this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
-    }, delayMs)
+    this.sessionExpiry.track(expiresInSeconds)
   }
 
   private async refreshActiveTab(): Promise<void> {
@@ -502,7 +529,7 @@ class DonationsAdminApp {
       this.state.afdianSyncConfigured = res.data.afdianSyncConfigured
       this.applyServerConfig(res.data.config)
     } else if (res.status === 401) {
-      this.transitionToSignedOut({ kind: 'warning', format: t => t.sessionExpired })
+      this.sessionExpiry.notifyExpired()
       return
     } else {
       this.state.settingsFeedback = { kind: 'error', format: t => formatApiError(res, t) }
@@ -530,6 +557,11 @@ class DonationsAdminApp {
 
     this.trackSession(res.data.csrfToken, res.data.expiresInSeconds)
     this.state.afdianSyncConfigured = res.data.afdianSyncConfigured
+    this.deliveredCodes.onSignedIn()
+    if (this.deliveredCodes.hasUnsaved() && this.state.activeTab !== 'codes') {
+      this.state.activeTab = 'codes'
+      window.location.hash = '#codes'
+    }
     this.state.phase = 'signed_in'
     this.state.loginFeedback = null
     this.state.donationsNotice = null
@@ -541,16 +573,17 @@ class DonationsAdminApp {
   private async handleSignOut(): Promise<void> {
     if (this.state.signingOut) return
     if (
-      this.codes?.hasUnsavedCodes()
+      this.deliveredCodes.hasUnsaved()
       && !window.confirm(getCopy(this.state.locale).confirmSignOutUnsavedCodes)
     ) {
       return
     }
+    this.sessionExpiry.cancel()
     this.state.signingOut = true
     this.render()
     await this.api.logout()
     this.api.clearCsrf()
-    this.transitionToSignedOut({ kind: 'success', format: t => t.signedOut })
+    this.transitionToSignedOut({ kind: 'success', format: t => t.signedOut }, 'manual')
   }
 
   private async probeSession(): Promise<void> {
@@ -570,11 +603,11 @@ class DonationsAdminApp {
       return
     }
     if (res.status === 401) {
-      this.transitionToSignedOut(null)
+      this.transitionToSignedOut(null, 'initial')
       return
     }
     if (res.error === 'admin_not_configured') {
-      this.transitionToSignedOut({ kind: 'error', format: t => formatApiError(res, t) })
+      this.transitionToSignedOut({ kind: 'error', format: t => formatApiError(res, t) }, 'initial')
       return
     }
     this.state.sessionError = t => formatApiError(res, t)

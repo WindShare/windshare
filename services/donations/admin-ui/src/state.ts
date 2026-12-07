@@ -85,6 +85,18 @@ export function createInitialState(): AppState {
   }
 }
 
+export function clearSignedOutState(state: AppState, feedback: FeedbackNotice | null): void {
+  state.phase = 'signed_out'
+  state.items = []
+  state.nextCursor = null
+  state.counts = emptyVisibilityCounts()
+  state.busyIds.clear()
+  state.loginBusy = false
+  state.signingOut = false
+  state.settingsRefreshing = false
+  state.loginFeedback = feedback
+}
+
 export function buildFilterPayload(state: AppState): AdminDonationsFilter | undefined {
   const visibility = state.visibilityFilter === 'all' ? undefined : state.visibilityFilter
   const provider = state.providerFilter === 'all' ? undefined : state.providerFilter

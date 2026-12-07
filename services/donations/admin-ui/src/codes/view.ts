@@ -5,6 +5,11 @@ import { formatCount, formatDateTime } from '../format'
 import { getCopy } from '../locales'
 import type { Locale } from '../preferences'
 import { codeCopy, type CodeCopy } from './copy'
+import {
+  DeliveredCodes,
+  type DeliveredCodesCallbacks,
+  type PreservedCodesStatus,
+} from './delivered-codes'
 import type { RevokeRequest } from './revoke-dialog'
 
 export type BatchLoadState = 'idle' | 'loading' | 'loaded' | 'failed'
@@ -184,14 +189,10 @@ const BLOB_REVOKE_DELAY_MS = 1000
 
 type CopyFeedbackState = 'none' | 'copied' | 'failed'
 
-export interface GeneratedCodesCallbacks {
-  readonly onSaved: () => void
-  readonly onDone: () => void
-}
-
 export interface GeneratedCodesView {
   readonly element: HTMLElement
   localize(next: CodeCopy): void
+  setPreservedStatus(status: PreservedCodesStatus): void
 }
 
 function feedbackText(state: CopyFeedbackState, t: CodeCopy): string {
@@ -209,14 +210,28 @@ function feedbackClass(state: CopyFeedbackState): string {
 export function generatedCodes(
   result: CreatedCodes,
   initialCopy: CodeCopy,
-  callbacks: GeneratedCodesCallbacks,
+  callbacks: DeliveredCodesCallbacks,
 ): GeneratedCodesView {
   let copy = initialCopy
   let feedbackState: CopyFeedbackState = 'none'
+  let preservedStatus: PreservedCodesStatus = 'none'
   const text = result.codes.join('\n')
   const heading = h('h2', null, copy.savedCodes)
+  const statusBadge = h('span', { className: 'badge warning', attrs: { hidden: true } })
   const hint = h('p', null, copy.once)
   const feedback = h('span', { className: 'code-feedback', role: 'status' })
+
+  const syncPreservedBadge = (): void => {
+    if (preservedStatus === 'none') {
+      statusBadge.hidden = true
+      statusBadge.textContent = ''
+      return
+    }
+    statusBadge.hidden = false
+    statusBadge.className = preservedStatus === 'unsaved' ? 'badge warning' : 'badge good'
+    statusBadge.textContent =
+      preservedStatus === 'unsaved' ? copy.preservedUnsaved : copy.preservedSaved
+  }
 
   const setFeedback = (state: CopyFeedbackState): void => {
     feedbackState = state
@@ -281,7 +296,7 @@ export function generatedCodes(
   const element = h(
     'section',
     { className: 'code-panel' },
-    heading,
+    h('div', { className: 'code-panel-head' }, heading, statusBadge),
     hint,
     plaintext,
     h('div', { className: 'code-actions' }, copyBtn, downloadBtn, feedback, doneBtn),
@@ -295,7 +310,29 @@ export function generatedCodes(
     downloadBtn.textContent = copy.download
     doneBtn.textContent = copy.saved
     feedback.textContent = feedbackText(feedbackState, copy)
+    syncPreservedBadge()
   }
 
-  return { element, localize }
+  const setPreservedStatus = (status: PreservedCodesStatus): void => {
+    preservedStatus = status
+    syncPreservedBadge()
+  }
+
+  return { element, localize, setPreservedStatus }
+}
+
+export function createBrowserDeliveredCodes(
+  locale: Locale,
+  onChange: () => void,
+): DeliveredCodes<GeneratedCodesView> {
+  return new DeliveredCodes({
+    locale,
+    onChange,
+    host: {
+      confirm: message => window.confirm(message),
+      addBeforeUnload: listener => window.addEventListener('beforeunload', listener),
+      removeBeforeUnload: listener => window.removeEventListener('beforeunload', listener),
+    },
+    createView: generatedCodes,
+  })
 }

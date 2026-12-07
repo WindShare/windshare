@@ -7,11 +7,12 @@ export interface LoginViewOptions {
   readonly t: CopyCatalog
   readonly busy: boolean
   readonly feedback: FeedbackNotice | null
+  readonly preservedCodesSlot?: HTMLElement
   readonly onSubmit: (password: string) => void
 }
 
 export function renderLoginView(options: LoginViewOptions): HTMLElement {
-  const { t, busy, feedback, onSubmit } = options
+  const { t, busy, feedback, preservedCodesSlot, onSubmit } = options
   let visible = false
 
   const input = h('input', {
@@ -92,9 +93,12 @@ export function renderLoginView(options: LoginViewOptions): HTMLElement {
     h('bdi', null, window.location.host),
   )
 
+  const hasPreservedCodes = preservedCodesSlot !== undefined && !preservedCodesSlot.hidden
+
   return h(
     'div',
-    { className: 'focus-page' },
+    { className: hasPreservedCodes ? 'focus-page has-preserved-codes' : 'focus-page' },
+    preservedCodesSlot ?? null,
     h(
       'section',
       { className: 'entry-card' },
