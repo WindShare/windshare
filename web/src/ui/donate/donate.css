@@ -79,8 +79,7 @@
 }
 
 .donate-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: flex;
   gap: 4px;
   padding: 5px;
   border: 1px solid var(--portal-border);
@@ -89,6 +88,7 @@
 }
 
 .donate-tab-btn {
+  flex: 1 1 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -139,18 +139,18 @@
   height: 100%;
 }
 
-.donate-alipay-card {
+.donate-direct-qr-card {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 16px;
-  padding: 32px 24px 28px;
+  padding: 28px 24px 26px;
   border: 1px solid var(--portal-border-soft);
   border-radius: 14px;
   background: var(--portal-inset);
 }
 
-.donate-alipay-qr-frame {
+.donate-direct-qr-frame {
   box-sizing: border-box;
   width: min(212px, 100%);
   aspect-ratio: 1;
@@ -162,7 +162,7 @@
   overflow: hidden;
 }
 
-.donate-alipay-caption {
+.donate-direct-qr-caption {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -212,6 +212,88 @@
 
 .donate-alipay-mobile-btn:hover svg {
   transform: translateX(2px);
+}
+
+/* Afdian wall-note card (side-by-side QR + CTA on desktop, CTA-first stack on narrow viewports). */
+.donate-afdian-card {
+  display: grid;
+  grid-template-columns: 162px minmax(0, 1fr);
+  grid-template-areas:
+    'qr head'
+    'qr summary'
+    'qr action';
+  grid-template-rows: auto 1fr auto;
+  align-items: start;
+  column-gap: 20px;
+  row-gap: 10px;
+  padding: 20px;
+  border: 1px solid var(--portal-border-soft);
+  border-radius: 14px;
+  background: var(--portal-inset);
+}
+
+.donate-afdian-head {
+  grid-area: head;
+  padding-top: 2px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.donate-afdian-title {
+  font-size: 15.5px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  color: var(--portal-text);
+  line-height: 1.25;
+}
+
+.donate-afdian-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--portal-border-strong);
+  border-radius: 999px;
+  background: var(--portal-wash);
+  color: var(--portal-accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.donate-afdian-qr-col {
+  grid-area: qr;
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+}
+
+.donate-afdian-qr-frame {
+  border-color: var(--portal-border);
+  box-shadow: 0 3px 12px var(--portal-shadow);
+}
+
+.donate-afdian-summary {
+  grid-area: summary;
+  align-self: start;
+  margin: 0;
+  color: var(--portal-muted);
+  font-size: 13px;
+  line-height: 1.62;
+  text-wrap: pretty;
+}
+
+.donate-afdian-cta {
+  grid-area: action;
+  align-self: end;
+  width: 100%;
+  min-height: 44px;
+  margin-bottom: 2px;
 }
 
 .donate-note {
@@ -375,15 +457,15 @@
   transform: translateX(2px);
 }
 
-/* Official-origin Crypto sub-mode switcher (hairline underline to avoid nested pills). */
-.donate-crypto-modes {
+/* Channel sub-mode switcher (hairline underline to avoid nested pills). */
+.donate-submodes {
   display: flex;
   align-items: center;
   gap: 20px;
   border-bottom: 1px solid var(--portal-border-soft);
 }
 
-.donate-crypto-mode-btn {
+.donate-submode-btn {
   position: relative;
   padding: 2px 0 11px;
   border: 0;
@@ -396,16 +478,16 @@
   transition: color 160ms;
 }
 
-.donate-crypto-mode-btn:hover {
+.donate-submode-btn:hover {
   color: var(--portal-text);
 }
 
-.donate-crypto-mode-btn[aria-pressed="true"] {
+.donate-submode-btn[aria-pressed="true"] {
   color: var(--portal-text);
   font-weight: 600;
 }
 
-.donate-crypto-mode-btn[aria-pressed="true"]::after {
+.donate-submode-btn[aria-pressed="true"]::after {
   content: '';
   position: absolute;
   left: 0;
@@ -1117,7 +1199,7 @@
     padding-inline: 14px;
   }
 
-  .donate-crypto-mode-btn {
+  .donate-submode-btn {
     min-height: 40px;
     padding-block: 8px 11px;
   }
@@ -1130,7 +1212,7 @@
 
   .donate-tab-btn {
     font-size: 12px;
-    padding-inline: 6px;
+    padding-inline: 5px;
   }
 
   .donate-amount-grid {
@@ -1148,19 +1230,19 @@
   }
 }
 
-/* Switch from equal-width segments to content-proportional tabs and stack the
-   direct wallet QR card vertically whenever the actions card gets narrow. */
+/* Switch from equal-width segments to content-proportional tabs and stack split
+   QR cards vertically whenever the actions card gets narrow. */
 @container donate-actions (max-width: 420px) {
-  .donate-alipay-card {
-    padding: 24px 18px 22px;
+  .donate-direct-qr-card {
+    padding: 22px 18px 20px;
   }
 
   .donate-tabs {
-    display: flex;
+    gap: 3px;
+    padding: 4px;
   }
 
   .donate-tab-btn {
-    flex: 1 1 auto;
     white-space: normal;
     text-align: center;
     line-height: 1.25;
@@ -1170,6 +1252,22 @@
     gap: 6px;
     padding: 8px 6px;
     font-size: 12.5px;
+  }
+
+  .donate-afdian-card {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-template-areas:
+      'head'
+      'summary'
+      'action'
+      'qr';
+    row-gap: 14px;
+    padding: 18px 16px;
+  }
+
+  .donate-afdian-qr-col {
+    padding-top: 4px;
   }
 
   .donate-wallet-card {

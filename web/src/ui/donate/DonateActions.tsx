@@ -4,6 +4,7 @@ import { PORTAL_LINKS, SUPPORT_EMAIL } from '../portal/navigation'
 import { usePreferences } from '../preferences/use-preferences'
 import { AlipayPanel } from './AlipayPanel'
 import { DirectCryptoPanel } from './DirectCryptoPanel'
+import { WeChatPanel } from './WeChatPanel'
 import {
   classifyCryptoIntentError,
   createCryptoIntent,
@@ -26,10 +27,10 @@ import {
 } from './format'
 import { useDonateCopy } from './locales/use-donate-copy'
 
-type DonateChannel = 'alipay' | 'kofi' | 'crypto'
+type DonateChannel = 'alipay' | 'wechat' | 'kofi' | 'crypto'
 type CryptoSubMode = 'direct' | 'checkout'
 
-const CHANNELS: readonly DonateChannel[] = ['alipay', 'kofi', 'crypto']
+const CHANNELS: readonly DonateChannel[] = ['alipay', 'wechat', 'kofi', 'crypto']
 
 interface DonateActionsProps {
   readonly submittedFromCheckout: boolean
@@ -303,6 +304,7 @@ export function DonateActions({
 
   const tabLabels: Readonly<Record<DonateChannel, string>> = {
     alipay: t.tabAlipay,
+    wechat: t.tabWeChat,
     kofi: t.tabKofi,
     crypto: t.tabCrypto,
   }
@@ -359,6 +361,17 @@ export function DonateActions({
           </div>
         )}
 
+        {activeChannel === 'wechat' && (
+          <div
+            id="donate-panel-wechat"
+            role="tabpanel"
+            aria-labelledby="donate-tab-wechat"
+            className="donate-panel-stack"
+          >
+            <WeChatPanel />
+          </div>
+        )}
+
         {activeChannel === 'kofi' && (
           <div
             id="donate-panel-kofi"
@@ -389,25 +402,25 @@ export function DonateActions({
             {hostedCryptoAllowed ? (
               <>
                 <div
-                  className="donate-crypto-modes"
+                  className="donate-submodes"
                   role="group"
                   aria-label={t.cryptoModeLabel}
                 >
                   <button
                     type="button"
-                    className="donate-crypto-mode-btn"
+                    className="donate-submode-btn"
                     aria-pressed={cryptoMode === 'direct'}
                     onClick={() => setCryptoMode('direct')}
                   >
-                    {t.cryptoModeDirect}
+                    {t.subModeDirect}
                   </button>
                   <button
                     type="button"
-                    className="donate-crypto-mode-btn"
+                    className="donate-submode-btn"
                     aria-pressed={cryptoMode === 'checkout'}
                     onClick={() => setCryptoMode('checkout')}
                   >
-                    {t.cryptoModeCheckout}
+                    {t.subModeWall}
                   </button>
                 </div>
                 {cryptoMode === 'direct' ? (

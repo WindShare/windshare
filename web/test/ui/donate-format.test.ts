@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  AFDIAN_ORDER_URL,
   ALIPAY_QR_URL,
   DEFAULT_DIRECT_WALLET_ID,
   DIRECT_CRYPTO_WALLETS,
@@ -277,14 +278,16 @@ describe('donate pure formatting and validation helpers', () => {
     expect(countCodePoints('风😀')).toBe(2)
   })
 
-  it('encodes ALIPAY_QR_URL and V1-V6 boundary payloads into valid ISO/IEC 18004 QR matrices', () => {
-    for (const level of ['L', 'M'] as const) {
-      const matrix = encodeQrMatrix(ALIPAY_QR_URL, level)
-      expect(matrix.size).toBe(17 + matrix.version * 4)
-      expect(qrMatrixToSvgPath(matrix).startsWith('M4 4h7v1h-7z')).toBe(true)
-      const decoded = decodeAndVerifyQr(matrix)
-      expect(decoded.level).toBe(level)
-      expect(decoded.text).toBe(ALIPAY_QR_URL)
+  it('encodes ALIPAY_QR_URL, AFDIAN_ORDER_URL, and V1-V6 boundary payloads into valid ISO/IEC 18004 QR matrices', () => {
+    for (const url of [ALIPAY_QR_URL, AFDIAN_ORDER_URL]) {
+      for (const level of ['L', 'M'] as const) {
+        const matrix = encodeQrMatrix(url, level)
+        expect(matrix.size).toBe(17 + matrix.version * 4)
+        expect(qrMatrixToSvgPath(matrix).startsWith('M4 4h7v1h-7z')).toBe(true)
+        const decoded = decodeAndVerifyQr(matrix)
+        expect(decoded.level).toBe(level)
+        expect(decoded.text).toBe(url)
+      }
     }
 
     // Exercise Versions 1 through 6 across single-block and multi-block RS layouts.

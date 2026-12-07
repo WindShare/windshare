@@ -8,12 +8,22 @@ export const zh: typeof en = {
   wallRegion: '最新致谢墙',
   channelsLabel: '赞助方式',
   tabAlipay: '支付宝',
+  tabWeChat: '微信',
   tabKofi: 'Card / PayPal',
   tabCrypto: 'Crypto',
+
+  subModeDirect: '扫码直付',
+  subModeWall: '留言上墙',
 
   alipayQrLabel: 'WindShare 支付宝赞助二维码',
   alipayScanHint: '打开支付宝扫一扫',
   alipayOpenApp: '在支付宝中打开',
+
+  afdianBadge: '满 ¥10 上墙',
+  afdianSummary: '支持微信付款，昵称与订单留言将自动同步至致谢墙，请勿留手机号或邮箱。',
+  afdianCta: '前往爱发电赞助',
+  afdianQrLabel: 'WindShare 爱发电一次性自选金额赞助二维码',
+  afdianScanHint: '手机扫码直达',
 
   kofiCta: '前往 Ko-fi',
   kofiNotice: '满 $5 的公开打赏与留言将自动同步至致谢墙。',
@@ -38,8 +48,6 @@ export const zh: typeof en = {
   cryptoErrFailed: '暂时无法创建加密支付页，请稍后重试。',
 
   cryptoModeLabel: '加密货币捐赠方式',
-  cryptoModeCheckout: '留言上墙',
-  cryptoModeDirect: '扫码直付',
   cryptoSwitchToDirect: '改用扫码直付',
   cryptoCoinSelectorLabel: '选择加密货币',
   cryptoDirectScanHint: '手机钱包扫码转账',
@@ -60,7 +68,7 @@ export const zh: typeof en = {
   wallRefresh: '刷新',
   wallRefreshing: '刷新中',
   wallEmptyTitle: '等待第一位支持者',
-  wallEmptyNote: '来自 Ko-fi 与 Crypto 的公开赞助留言将自动汇聚于此。',
+  wallEmptyNote: '来自爱发电、Ko-fi 与 Crypto 的公开赞助留言将自动汇聚于此。',
   wallDegradedTitle: '致谢墙暂无法加载',
   wallDegradedNote: '不影响正常通过赞助渠道完成赞助。',
   wallRetry: '重试',
