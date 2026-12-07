@@ -482,6 +482,161 @@ func TestPassiveTCPMuxRejectsInvalidInitialStreams(t *testing.T) {
 	}
 }
 
+func TestExtractSTUNBindingRequestUfrag(t *testing.T) {
+	buildSTUN := func(msgType stun.MessageType, attrs ...stun.Setter) []byte {
+		setters := append([]stun.Setter{stun.TransactionID, msgType}, attrs...)
+		return stun.MustBuild(setters...).Raw
+	}
+
+	cases := []struct {
+		name      string
+		raw       []byte
+		wantUfrag string
+		wantOK    bool
+	}{
+		{
+			name:      "valid_binding_request",
+			raw:       buildSTUN(stun.BindingRequest, stun.NewUsername("local:remote")),
+			wantUfrag: "local",
+			wantOK:    true,
+		},
+		{
+			name: "non_stun_bytes",
+			raw:  []byte("not-a-stun-packet"),
+		},
+		{
+			name: "non_binding_request",
+			raw:  buildSTUN(stun.NewType(stun.MethodAllocate, stun.ClassRequest), stun.NewUsername("local:remote")),
+		},
+		{
+			name: "binding_success_response",
+			raw:  buildSTUN(stun.BindingSuccess, stun.NewUsername("local:remote")),
+		},
+		{
+			name: "binding_error_response",
+			raw:  buildSTUN(stun.BindingError, stun.NewUsername("local:remote")),
+		},
+		{
+			name: "binding_indication",
+			raw:  buildSTUN(stun.NewType(stun.MethodBinding, stun.ClassIndication), stun.NewUsername("local:remote")),
+		},
+		{
+			name: "missing_username",
+			raw:  buildSTUN(stun.BindingRequest),
+		},
+		{
+			name: "empty_username",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("")),
+		},
+		{
+			name: "colonless_username",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("local")),
+		},
+		{
+			name: "empty_local_ufrag",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername(":remote")),
+		},
+		{
+			name: "empty_remote_ufrag",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("local:")),
+		},
+		{
+			name: "extra_colon_in_username",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("local:remote:extra")),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := extractSTUNBindingRequestUfrag(tc.raw)
+			if ok != tc.wantOK || got != tc.wantUfrag {
+				t.Fatalf("extractSTUNBindingRequestUfrag(%s) = (%q, %v), want (%q, %v)", tc.name, got, ok, tc.wantUfrag, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPassiveTCPMuxRejectsInvalidInitialSTUNForRegisteredUfrag(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := newPassiveTCPMux(passiveTCPMuxConfig{listener: ln})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mux.Close() }()
+
+	pktConn, err := mux.GetConnByUfrag("reg", false, net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pktConn.Close() }()
+
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "binding_success",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingSuccess, stun.NewUsername("reg:remote")).Raw,
+		},
+		{
+			name: "binding_error",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingError, stun.NewUsername("reg:remote")).Raw,
+		},
+		{
+			name: "binding_indication",
+			raw:  stun.MustBuild(stun.TransactionID, stun.NewType(stun.MethodBinding, stun.ClassIndication), stun.NewUsername("reg:remote")).Raw,
+		},
+		{
+			name: "colonless_username",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("reg")).Raw,
+		},
+		{
+			name: "empty_remote_ufrag",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("reg:")).Raw,
+		},
+		{
+			name: "extra_colon_username",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("reg:remote:extra")).Raw,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			peer, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			writeRawFrame(t, peer, tc.raw)
+			assertPeerClosed(t, peer)
+		})
+	}
+
+	waitUntilPendingZero(t, mux)
+	waitUntilActiveSockets(t, mux, 0)
+
+	// A legitimate Binding Request afterwards must still attach cleanly and be
+	// the first packet observed on pktConn (proving no rejected frame leaked).
+	validPeer, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer validPeer.Close()
+	want := writeSTUNBindingFrame(t, validPeer, "reg:remote")
+	_ = pktConn.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
+	buf := make([]byte, 512)
+	n, rAddr, err := pktConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("valid peer ReadFrom: %v", err)
+	}
+	if rAddr.String() != validPeer.LocalAddr().String() || !bytes.Equal(buf[:n], want) {
+		t.Fatalf("valid peer packet = (%d bytes, %v), want (%d bytes, %s)", n, rAddr, len(want), validPeer.LocalAddr())
+	}
+}
+
 func TestPassiveTCPMuxReadShortBufferAndWriteLimits(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

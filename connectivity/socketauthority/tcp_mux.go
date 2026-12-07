@@ -288,9 +288,9 @@ func (m *passiveTCPMux) handleConn(conn net.Conn) {
 		return
 	}
 
-	ufrag, ok := extractSTUNBindingUfrag(initialBuf[:n])
+	ufrag, ok := extractSTUNBindingRequestUfrag(initialBuf[:n])
 	if !ok {
-		m.logger.Debugf("passive ICE-TCP rejected non-STUN initial frame on %s", m.localAddr)
+		m.logger.Debugf("passive ICE-TCP rejected invalid initial STUN binding request on %s from %v", m.localAddr, conn.RemoteAddr())
 		m.dropPending(conn)
 		return
 	}
@@ -532,23 +532,27 @@ func isPermanentAcceptError(err error) bool {
 		errors.Is(err, syscall.EINVAL)
 }
 
-func extractSTUNBindingUfrag(raw []byte) (string, bool) {
+// extractSTUNBindingRequestUfrag validates the initial RFC 6544 passive ICE-TCP
+// frame as a STUN Binding Request carrying a non-empty local:remote USERNAME
+// (RFC 8445 §7.2.2) so non-request Binding traffic or malformed usernames fail
+// closed before attaching a socket to a registered ufrag.
+func extractSTUNBindingRequestUfrag(raw []byte) (string, bool) {
 	msg := &stun.Message{Raw: raw}
 	if err := msg.Decode(); err != nil {
 		return "", false
 	}
-	if msg.Type.Method != stun.MethodBinding {
+	if msg.Type != stun.BindingRequest {
 		return "", false
 	}
 	username, err := msg.Get(stun.AttrUsername)
 	if err != nil {
 		return "", false
 	}
-	ufrag, _, _ := strings.Cut(string(username), ":")
-	if ufrag == "" {
+	local, remote, ok := strings.Cut(string(username), ":")
+	if !ok || local == "" || remote == "" || strings.Contains(remote, ":") {
 		return "", false
 	}
-	return ufrag, true
+	return local, true
 }
 
 // readStreamingPacket reads one RFC 4571 §2 length-prefixed packet from conn.
