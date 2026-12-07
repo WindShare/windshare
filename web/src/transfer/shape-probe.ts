@@ -239,13 +239,13 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
   }
 }
 
-// Retain verified pages of small selected flat roots (up to
-// SHAPE_EXACT_FLAT_PAGE_LIMIT pages) in the evictable browse cache so
-// immediately following downloads, pagination, and offer refreshes stay 0 RTT,
-// while unselected ancestor/fallback searches remain strictly non-polluting.
+// Opt selected flat roots into small-directory browse-cache retention so
+// immediately following downloads, pagination, and offer refreshes stay 0 RTT
+// for small roots, while wide roots and unselected ancestor/fallback searches
+// remain strictly non-polluting.
 function probeScanOptions(dir: ProbeFrame, signal: AbortSignal): CatalogScanOptions {
   if (dir.selected && dir.ancestry.length === 1) {
-    return { signal, retainBrowseCacheMaxPages: SHAPE_EXACT_FLAT_PAGE_LIMIT }
+    return { signal, cacheSmallDirectory: true }
   }
   return { signal }
 }

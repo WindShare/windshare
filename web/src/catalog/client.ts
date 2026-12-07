@@ -158,7 +158,7 @@ export class CatalogClient {
    * already-verified cached pages (including sparse browse LRU pages) first in
    * 0 RTT before fetching missing pages over the network without duplicate
    * `pageIndex` callbacks. Non-polluting by default unless
-   * `options.retainBrowseCacheMaxPages` opts small directories into bounded
+   * `options.cacheSmallDirectory` opts small directories into bounded
    * browse-cache retention.
    */
   async scanDirectoryUnordered(

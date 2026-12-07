@@ -633,7 +633,7 @@ describe('bounded browse-cache retention during flat-root shape probing', () => 
     }
   })
 
-  it('keeps >4-page roots and unselected small ancestors strictly non-polluting and validates retainBrowseCacheMaxPages', async () => {
+  it('keeps >4-page roots and unselected small ancestors strictly non-polluting under cacheSmallDirectory', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
     const rootIdText = fixture.descriptor.syntheticRootId
@@ -676,14 +676,9 @@ describe('bounded browse-cache retention during flat-root shape probing', () => 
       // Only page 0 (from browsePage) stays cached; wide root scan never cached pages 1..4.
       expect(cachedPageIndicesViaSession(wideClient, rootId, 5)).toEqual([0])
 
-      // Invalid retainBrowseCacheMaxPages values fail fast even on committed directories.
-      await wideClient.loadDirectory(rootId)
-      await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: 0 }))
-        .rejects.toThrow(RangeError)
-      await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: -2 }))
-        .rejects.toThrow(RangeError)
-      await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: 2.5 }))
-        .rejects.toThrow(RangeError)
+      // Direct cacheSmallDirectory scans still keep >4-page directories strictly non-polluting.
+      await wideClient.scanDirectoryUnordered(rootId, () => 'continue', { cacheSmallDirectory: true })
+      expect(cachedPageIndicesViaSession(wideClient, rootId, 5)).toEqual([0])
     } finally {
       wideSession.cancel()
       wideClient.close()

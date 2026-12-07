@@ -28,6 +28,11 @@ export interface CatalogBrowseSession {
     pageIndex: number,
     options?: CatalogRequestOptions,
   ): Promise<CatalogPage>
+  /**
+   * Synchronous, non-mutating cache probe across committed storage and the
+   * browse LRU. Validates `directoryId` and `pageIndex` before returning
+   * `undefined` when uncached, out of range, or closed.
+   */
   peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined
   cancel(reason?: unknown): void
 }
@@ -381,7 +386,6 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
   }
 
   peekCachedPage(directoryId: Uint8Array, pageIndex: number): CatalogPage | undefined {
-    if (this.#fetcher.state.closed) return undefined
     const directoryIdText = identityText(directoryId, 'directory ID')
     requireNonNegativePageIndex(pageIndex)
     return this.#fetcher.state.peekPage(directoryIdText, pageIndex)

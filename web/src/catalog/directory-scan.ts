@@ -18,13 +18,13 @@ export type InternalScanVisitor = (
 
 export interface CatalogScanOptions extends CatalogRequestOptions {
   /**
-   * When set to a positive safe integer, freshly verified pages belonging to
-   * directories with `pageCount <= retainBrowseCacheMaxPages` are published
-   * into the evictable browse cache instead of discarded. Directories wider
-   * than this ceiling remain strictly non-polluting so exploratory scans never
-   * thrash hot browse LRU entries.
+   * When true, freshly verified pages belonging to small directories (at most
+   * `SMALL_DIRECTORY_BROWSE_CACHE_MAX_PAGES` pages) are published into the
+   * evictable browse cache instead of discarded. Wider directories remain
+   * strictly non-polluting so exploratory scans never thrash hot browse LRU
+   * entries.
    */
-  readonly retainBrowseCacheMaxPages?: number
+  readonly cacheSmallDirectory?: boolean
 }
 
 export interface InternalScanOptions extends CatalogScanOptions {
@@ -37,7 +37,7 @@ interface ScanState {
   readonly onPage: InternalScanVisitor
   readonly unordered: boolean
   readonly explicitRetry: boolean
-  readonly retainBrowseCacheMaxPages: number | undefined
+  readonly cacheSmallDirectory: boolean
   startEpoch: number
   readonly validator: DirectoryPageChainValidator
   readonly signal: AbortSignal
@@ -47,15 +47,18 @@ interface ScanState {
   nextPageIndex: number
 }
 
+// Directories fitting within page 0 plus one pipelined continuation wave
+// (4 pages / 1,024 entries) are small enough to warm the 16 MiB browse LRU
+// without risking cache thrashing during exploratory scans.
+const SMALL_DIRECTORY_BROWSE_CACHE_MAX_PAGES = 4
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 /**
  * Streams authenticated directory pages without ordering guarantees, delivering
  * already-verified cached pages (including sparse pages retained in the browse
  * LRU) first in 0 RTT before fetching any remaining uncached pages. Non-polluting
- * by default unless `options.retainBrowseCacheMaxPages` explicitly opts small
- * directories into bounded browse-cache retention. Each page index is delivered
- * at most once.
+ * by default unless `options.cacheSmallDirectory` opts small directories into
+ * bounded browse-cache retention. Each page index is delivered at most once.
  */
 export async function streamDirectoryPagesUnordered(
   fetcher: CatalogPageFetcher,
@@ -79,7 +82,7 @@ export async function runDirectoryScan(
 ): Promise<void> {
   const signal = options.signal ?? NEVER_ABORTED_SIGNAL
   const explicitRetry = options.explicitRetry ?? false
-  const retainBrowseCacheMaxPages = validateRetainBrowseCacheMaxPages(options.retainBrowseCacheMaxPages)
+  const cacheSmallDirectory = options.cacheSmallDirectory ?? false
   if (scanCommitted(fetcher, directoryIdText, 0, onPage, signal)) return
   fetcher.state.checkCachedFailure(directoryIdText, explicitRetry)
 
@@ -89,7 +92,7 @@ export async function runDirectoryScan(
     onPage,
     unordered: options.unordered,
     explicitRetry,
-    retainBrowseCacheMaxPages,
+    cacheSmallDirectory,
     startEpoch: fetcher.state.directoryEpoch(directoryIdText),
     validator: new DirectoryPageChainValidator({
       syntheticRootId: fetcher.state.descriptor.syntheticRootId,
@@ -265,8 +268,8 @@ function deliverScanPage(
   // so an early stop or post-eviction refetch still leaves the browse cache warm.
   if (
     freshValidator !== undefined &&
-    scan.retainBrowseCacheMaxPages !== undefined &&
-    page.pageCount <= scan.retainBrowseCacheMaxPages
+    scan.cacheSmallDirectory &&
+    page.pageCount <= SMALL_DIRECTORY_BROWSE_CACHE_MAX_PAGES
   ) {
     fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, page, {
       validator: freshValidator,
@@ -279,12 +282,4 @@ function deliverScanPage(
   }
   scan.deliveredPages.add(page.pageIndex)
   return scan.onPage(page, freshValidator) === 'stop'
-}
-
-function validateRetainBrowseCacheMaxPages(limit: number | undefined): number | undefined {
-  if (limit === undefined) return undefined
-  if (!Number.isSafeInteger(limit) || limit <= 0) {
-    throw new RangeError('Catalog scan browse-cache page limit must be a positive safe integer')
-  }
-  return limit
 }

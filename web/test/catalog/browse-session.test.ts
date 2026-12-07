@@ -701,3 +701,40 @@ describe('CatalogBrowseCoordinator multi-page pipeline replay', () => {
     }
   })
 })
+
+describe('CatalogBrowseSession.peekCachedPage boundary semantics', () => {
+  it('validates arguments consistently before and after close while returning undefined on valid misses', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirId = signedCatalogIdentity(0xaa)
+    const pages = await sealDirectoryPages(fixture, dirId, signedCatalogIdentity(0x4e), 2, 0xe0)
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: {
+        fetchPage: async (request) => pages[request.pageIndex]!.object,
+      },
+    })
+    const session = client.createBrowseSession()
+    try {
+      await session.browsePage(dirId, 0)
+      expect(session.peekCachedPage(dirId, 0)?.pageIndex).toBe(0)
+      expect(session.peekCachedPage(dirId, 99)).toBeUndefined()
+      expect(() => session.peekCachedPage(new Uint8Array(16), 0)).toThrow(TypeError)
+      expect(() => session.peekCachedPage(new Uint8Array(3), 0)).toThrow(TypeError)
+      expect(() => session.peekCachedPage(dirId, -1)).toThrow(RangeError)
+      expect(() => session.peekCachedPage(dirId, 1.5)).toThrow(RangeError)
+      expect(() => session.peekCachedPage(dirId, Number.NaN)).toThrow(RangeError)
+
+      client.close()
+      expect(session.peekCachedPage(dirId, 0)).toBeUndefined()
+      expect(() => session.peekCachedPage(new Uint8Array(16), 0)).toThrow(TypeError)
+      expect(() => session.peekCachedPage(new Uint8Array(3), 0)).toThrow(TypeError)
+      expect(() => session.peekCachedPage(dirId, -1)).toThrow(RangeError)
+      expect(() => session.peekCachedPage(dirId, 1.5)).toThrow(RangeError)
+      expect(() => session.peekCachedPage(dirId, Number.NaN)).toThrow(RangeError)
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+})
