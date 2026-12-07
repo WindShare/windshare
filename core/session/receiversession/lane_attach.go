@@ -35,9 +35,6 @@ func (runtime *Runtime) RequestLane(
 		if err != nil {
 			return protocolsession.LaneGrant{}, err
 		}
-		if message.Kind() == protocolsession.MessageOperationError {
-			return protocolsession.LaneGrant{}, remoteOperationError(message)
-		}
 		if message.Kind() != protocolsession.MessageLaneAttach {
 			return protocolsession.LaneGrant{}, session.ErrOperationMissing
 		}

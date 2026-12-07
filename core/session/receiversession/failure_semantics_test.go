@@ -40,7 +40,7 @@ func TestRemoteOperationErrorRejectsAuthenticatedMalformedSemantics(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := remoteOperationError(message); !errors.Is(err, protocolsession.ErrInvalidOperationFailure) {
+			if _, err := decodeRemoteOperationFailure(message); !errors.Is(err, protocolsession.ErrInvalidOperationFailure) {
 				t.Fatalf("authenticated malformed operation error = %v", err)
 			}
 		})

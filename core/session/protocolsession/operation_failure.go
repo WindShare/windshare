@@ -3,6 +3,8 @@ package protocolsession
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -168,6 +170,43 @@ func operationFailureCodeInScope(scope uint8, code uint16) bool {
 	}
 }
 
+// OperationErrorScopeAllowed reports whether an authenticated OPERATION_ERROR
+// carrying scope is admissible for an operation initiated by requestKind.
+// Keeping this matrix at the protocol-session boundary mirrors Web's
+// operationErrorScopeAllowed and ensures lane_attach admits no error scope.
+func OperationErrorScopeAllowed(requestKind MessageKind, scope uint8) bool {
+	switch requestKind {
+	case MessageListChildren:
+		return scope == OperationScopeDirectory
+	case MessageOpenRevisions, MessageRenewLease, MessageReleaseLease:
+		return scope == OperationScopeRevision
+	case MessageRequestBlocks:
+		return scope == OperationScopeBlock || scope == OperationScopeRevision
+	case MessagePeerOffer:
+		return scope == OperationScopePeer
+	default:
+		return false
+	}
+}
+
+// ValidateOperationErrorForRequest decodes an OPERATION_ERROR body and verifies
+// that its scope is admissible for requestKind. When the body is canonical but
+// violates the request-kind scope contract, it returns the decoded failure
+// alongside ErrInvalidOperationFailure so observers retain exact provenance.
+func ValidateOperationErrorForRequest(requestKind MessageKind, body []byte) (OperationFailure, error) {
+	failure, err := DecodeOperationFailure(body)
+	if err != nil {
+		return OperationFailure{}, err
+	}
+	if !OperationErrorScopeAllowed(requestKind, failure.Scope) {
+		return failure, fmt.Errorf(
+			"%w: scope %d is not allowed for request %d",
+			ErrInvalidOperationFailure, failure.Scope, requestKind,
+		)
+	}
+	return failure, nil
+}
+
 var (
 	ErrAuthenticatedOperationViolation        = errors.New("protocolsession: authenticated operation invariant violated")
 	ErrInvalidAuthenticatedOperationViolation = errors.New("protocolsession: authenticated operation violation is invalid")
@@ -184,23 +223,41 @@ const (
 	AuthenticatedOperationViolationConflictingPeerAnswer
 	AuthenticatedOperationViolationConflictingFinal
 	AuthenticatedOperationViolationContinuationContract
+	AuthenticatedOperationViolationFailureScope
 )
 
+// OperationFailureSnapshot is an immutable, comparable summary of a decoded
+// OPERATION_ERROR attached to an authenticated scope violation.
+type OperationFailureSnapshot struct {
+	Scope      uint8
+	Code       uint16
+	Retryable  bool
+	RetryAfter time.Duration
+	Message    string
+}
+
 type AuthenticatedOperationViolation struct {
-	code AuthenticatedOperationViolationCode
+	code       AuthenticatedOperationViolationCode
+	failure    OperationFailureSnapshot
+	hasFailure bool
 }
 
 func (violation AuthenticatedOperationViolation) Code() AuthenticatedOperationViolationCode {
 	return violation.code
 }
 
+func (violation AuthenticatedOperationViolation) Failure() (OperationFailureSnapshot, bool) {
+	return violation.failure, violation.hasFailure
+}
+
 func (violation AuthenticatedOperationViolation) Valid() bool {
 	return violation.code >= AuthenticatedOperationViolationMalformedFailure &&
-		violation.code <= AuthenticatedOperationViolationContinuationContract
+		violation.code <= AuthenticatedOperationViolationFailureScope
 }
 
 func (violation AuthenticatedOperationViolation) MatchesAuthenticatedMessage(message Message) bool {
-	return (violation.code == AuthenticatedOperationViolationMalformedFailure &&
+	return ((violation.code == AuthenticatedOperationViolationMalformedFailure ||
+		violation.code == AuthenticatedOperationViolationFailureScope) &&
 		message.kind == MessageOperationError) ||
 		(violation.code == AuthenticatedOperationViolationMalformedPeerControl &&
 			(message.kind == MessagePeerAnswer || message.kind == MessagePeerCandidate))
@@ -212,6 +269,25 @@ func NewAuthenticatedOperationViolation(code AuthenticatedOperationViolationCode
 		return AuthenticatedOperationViolation{}, ErrInvalidAuthenticatedOperationViolation
 	}
 	return violation, nil
+}
+
+func NewAuthenticatedFailureScopeViolation(
+	failure OperationFailure,
+) (AuthenticatedOperationViolation, error) {
+	if _, err := EncodeOperationFailure(failure); err != nil {
+		return AuthenticatedOperationViolation{}, ErrInvalidAuthenticatedOperationViolation
+	}
+	return AuthenticatedOperationViolation{
+		code: AuthenticatedOperationViolationFailureScope,
+		failure: OperationFailureSnapshot{
+			Scope:      failure.Scope,
+			Code:       failure.Code,
+			Retryable:  failure.Retryable,
+			RetryAfter: failure.RetryAfter,
+			Message:    strings.Clone(failure.Message),
+		},
+		hasFailure: true,
+	}, nil
 }
 
 // InboundValidationResult is a sealed result of validating one authenticated message.

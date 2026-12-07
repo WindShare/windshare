@@ -160,12 +160,21 @@ func (notification operationViolationNotification) deliver() {
 	}
 }
 
-func (record *operationRecord) recordViolationLocked(code protocolsession.AuthenticatedOperationViolationCode) {
-	violation, err := protocolsession.NewAuthenticatedOperationViolation(code)
-	if record == nil || err != nil || record.authenticatedViolation.Valid() {
+func (record *operationRecord) recordAuthenticatedViolationLocked(
+	violation protocolsession.AuthenticatedOperationViolation,
+) {
+	if record == nil || !violation.Valid() || record.authenticatedViolation.Valid() {
 		return
 	}
 	record.authenticatedViolation = violation
+}
+
+func (record *operationRecord) recordViolationLocked(code protocolsession.AuthenticatedOperationViolationCode) {
+	violation, err := protocolsession.NewAuthenticatedOperationViolation(code)
+	if err != nil {
+		return
+	}
+	record.recordAuthenticatedViolationLocked(violation)
 }
 
 func (record *operationRecord) recordSenderViolationLocked(
@@ -705,6 +714,9 @@ func (table *operationTable) advanceOperationLocked(
 		return protocolsession.OperationDrop, fmt.Errorf(
 			"%w: %d cannot answer %d", protocolsession.ErrUnexpectedOperation, message.Kind(), active.requestKind,
 		)
+	}
+	if err := validateOperationErrorScopeLocked(active, direction, message, true); err != nil {
+		return protocolsession.OperationDrop, err
 	}
 	if message.Kind().IsFinal() ||
 		(active.requestKind == protocolsession.MessageLaneAttach && message.Kind() == protocolsession.MessageLaneAttach) {

@@ -33,6 +33,23 @@ func TestInboundRetiredPeerCandidateUsesOperationAuthorityWithoutResponseRoute(t
 				direction = protocolsession.DirectionReceiverToSender
 			}
 			body := []byte{0xf6}
+			if terminal == protocolsession.MessageOperationError {
+				var err error
+				body, err = protocolsession.EncodeOperationFailure(protocolsession.OperationFailure{
+					Scope: protocolsession.OperationScopePeer,
+					Code:  protocolsession.PeerOperationCodeNegotiation,
+					PeerAttempt: &protocolsession.PeerAttemptBinding{
+						PeerSlot:        1,
+						PeerPathID:      [16]byte{1},
+						AttemptID:       [16]byte{2},
+						AttemptSequence: 1,
+					},
+					Message: "peer rejected",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			final := operationMessageForTest(t, terminal, id, body)
 			if admission, err := runtime.operations.ObserveInbound(direction, runtime.initial, final); err != nil || admission.disposition != protocolsession.OperationDeliver {
 				t.Fatalf("operation retirement = %d, %v", admission.disposition, err)

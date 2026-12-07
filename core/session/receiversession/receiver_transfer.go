@@ -398,7 +398,17 @@ func receiverTerminalBoundaryError(runtime *Runtime, err error) error {
 		boundary.Fault().Domain() == transferfault.DomainSession && boundary.Fault().Scope() == transferfault.ScopeSessionTerminal {
 		return transferfault.Wrap(boundary.Fault(), errors.Join(err, cause))
 	}
+	if isRuntimeProtocolFailure(cause) {
+		return sessionProtocolBoundaryError(errors.Join(err, cause))
+	}
 	return sessionTransportBoundaryError(errors.Join(err, cause))
+}
+
+func isRuntimeProtocolFailure(cause error) bool {
+	return errors.Is(cause, protocolsession.ErrEnvelopeRejected) ||
+		errors.Is(cause, protocolsession.ErrInboundSemantic) ||
+		errors.Is(cause, protocolsession.ErrInboundRejected) ||
+		errors.Is(cause, protocolsession.ErrAuthenticatedOperationViolation)
 }
 
 type CatalogScanProgress struct {

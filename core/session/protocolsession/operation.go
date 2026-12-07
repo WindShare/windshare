@@ -326,8 +326,13 @@ func (terminal *PeerSessionTerminalError) Terminal() (SessionTerminal, error) {
 }
 
 func MessageAllowedForOperation(requestKind, messageKind MessageKind) bool {
-	if messageKind == MessageOperationError || messageKind == MessageOperationRetry {
-		return true
+	if messageKind == MessageOperationRetry {
+		return requestKind.IsRequest() || requestKind == MessageLaneAttach
+	}
+	if messageKind == MessageOperationError {
+		// MessageLaneAttach has no wire OPERATION_ERROR scope; remote admission
+		// rejections travel as signed LANE_REJECT responses during LaneHello.
+		return requestKind.IsRequest()
 	}
 	switch requestKind {
 	case MessageListChildren:
