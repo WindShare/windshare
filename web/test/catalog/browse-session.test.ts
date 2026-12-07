@@ -30,6 +30,21 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 
+function waitGateOrAbort(gate: Promise<void>, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason)
+      return
+    }
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    void gate.then(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    })
+  })
+}
+
 async function sealDirectoryPages(
   fixture: SignedCatalogFixture,
   directoryId: Uint8Array<ArrayBuffer>,
@@ -361,6 +376,113 @@ describe('CatalogBrowseSession explicit prefetch handoff and isolation', () => {
       const pageA2 = await jumpA2
       expect(pageA2.pageIndex).toBe(2)
       expect(a1Calls).toBe(2)
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+})
+
+describe('CatalogBrowseSession unified WireFlightPool prefetch handoff', () => {
+  it('joins in-flight prefetch via WireFlightPool with 0 extra RPCs, immediate cancel abort, and concurrent jump-ahead pipelining', async () => {
+    const fixture = createSignedCatalogFixture()
+    const dirSame = signedCatalogIdentity(0xa8)
+    const dirJump = signedCatalogIdentity(0xa9)
+    const samePages = await sealDirectoryPages(fixture, dirSame, signedCatalogIdentity(0x4c), 4, 0xc0)
+    const jumpPages = await sealDirectoryPages(fixture, dirJump, signedCatalogIdentity(0x4d), 6, 0xd0)
+
+    const sameStarted = Array.from({ length: 4 }, () => deferred<void>())
+    const sameGates = Array.from({ length: 4 }, () => deferred<void>())
+    const sameFetched: number[] = []
+    const sameAborted: number[] = []
+
+    const jumpStarted = Array.from({ length: 6 }, () => deferred<void>())
+    const jumpGates = Array.from({ length: 6 }, () => deferred<void>())
+    const jumpFetched: number[] = []
+    const jumpAborted: number[] = []
+    let jumpActive = 0
+    let jumpMaxConcurrent = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      operations: {
+        fetchPage: async (request, signal) => {
+          const idx = request.pageIndex
+          if (request.directoryId[0] === dirSame[0]) {
+            sameFetched.push(idx)
+            signal.addEventListener('abort', () => sameAborted.push(idx), { once: true })
+            if (idx > 0) {
+              sameStarted[idx]!.resolve()
+              await waitGateOrAbort(sameGates[idx]!.promise, signal)
+            }
+            signal.throwIfAborted()
+            return samePages[idx]!.object
+          }
+          jumpFetched.push(idx)
+          signal.addEventListener('abort', () => jumpAborted.push(idx), { once: true })
+          if (idx > 0) {
+            jumpActive += 1
+            jumpMaxConcurrent = Math.max(jumpMaxConcurrent, jumpActive)
+            jumpStarted[idx]!.resolve()
+            try {
+              await waitGateOrAbort(jumpGates[idx]!.promise, signal)
+            } finally {
+              jumpActive -= 1
+            }
+          }
+          signal.throwIfAborted()
+          return jumpPages[idx]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      // 1. Same-page handoff joins the active prefetch flight with 0 extra RPCs and 0 aborts.
+      await session.browsePage(dirSame, 0)
+      await sameStarted[1]!.promise
+      expect(sameFetched).toEqual([0, 1])
+
+      const takePage1 = session.browsePage(dirSame, 1)
+      expect(sameFetched).toEqual([0, 1])
+      expect(sameAborted).toEqual([])
+      sameGates[1]!.resolve()
+      expect((await takePage1).pageIndex).toBe(1)
+
+      // 2. Cancelling a foreground request that took over a prefetch immediately aborts the underlying RPC.
+      await sameStarted[2]!.promise
+      expect(sameFetched).toEqual([0, 1, 2])
+      const cancelPage2 = new AbortController()
+      const takePage2 = session.browsePage(dirSame, 2, { signal: cancelPage2.signal })
+      expect(sameFetched).toEqual([0, 1, 2])
+      expect(sameAborted).toEqual([])
+
+      cancelPage2.abort(new DOMException('Cancelled foreground', 'AbortError'))
+      expect(sameAborted).toEqual([2])
+      await expect(takePage2).rejects.toMatchObject({ name: 'AbortError' })
+
+      // 3. Jumping to page 4 while page 1 is prefetching joins page 1 and pipelines pages 2-3 concurrently.
+      await session.browsePage(dirJump, 0)
+      await jumpStarted[1]!.promise
+      expect(jumpFetched).toEqual([0, 1])
+
+      const jumpTo4 = session.browsePage(dirJump, 4)
+      await Promise.all([jumpStarted[2]!.promise, jumpStarted[3]!.promise])
+      expect(jumpMaxConcurrent).toBe(3)
+      expect(jumpAborted).toEqual([])
+      expect(jumpFetched).toEqual([0, 1, 2, 3])
+
+      jumpGates[1]!.resolve()
+      jumpGates[2]!.resolve()
+      jumpGates[3]!.resolve()
+      await jumpStarted[4]!.promise
+      jumpGates[4]!.resolve()
+
+      expect((await jumpTo4).pageIndex).toBe(4)
+      expect(jumpFetched.filter((idx) => idx <= 4)).toEqual([0, 1, 2, 3, 4])
+      expect(jumpAborted).toEqual([])
     } finally {
       session.cancel()
       client.close()

@@ -1,5 +1,4 @@
 import {
-  awaitWithAbort,
   CatalogClientError,
   DirectoryFailureError,
   type CatalogRequestOptions,
@@ -18,11 +17,11 @@ import type {
 
 export interface CatalogBrowseSession {
   /**
-   * Loads `pageIndex` for interactive navigation, adopting this session's
+   * Loads `pageIndex` for interactive navigation, reusing this session's
    * in-flight prefetch when it covers `(directoryId, pageIndex)` or an earlier
-   * page on the same directory's forward chain, cancelling superseded session
-   * work immediately, and scheduling `pageIndex + 1` in the background once
-   * the page resolves.
+   * page on the same directory's forward chain via `WireFlightPool`, cancelling
+   * superseded session work immediately, and scheduling `pageIndex + 1` in the
+   * background once the page resolves.
    */
   browsePage(
     directoryId: Uint8Array,
@@ -48,7 +47,6 @@ interface SessionPrefetchSlot {
   readonly directoryIdText: string
   readonly pageIndex: number
   readonly controller: AbortController
-  readonly promise: Promise<CatalogPage | undefined>
 }
 
 /**
@@ -66,6 +64,12 @@ export class CatalogBrowseCoordinator {
     return new InteractiveCatalogBrowseSession(this.#fetcher, this)
   }
 
+  /**
+   * Loads `pageIndex` interactively. Must remain synchronous up to
+   * `WireFlightPool.joinActive` (direct or pipeline head) so
+   * `InteractiveCatalogBrowseSession` can join an in-flight prefetch before
+   * aborting the superseded prefetch waiter in the same turn.
+   */
   async browsePage(
     directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
@@ -407,7 +411,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
     }
   }
 
-  async #loadInteractivePage(
+  #loadInteractivePage(
     directoryCopy: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
     pageIndex: number,
@@ -415,14 +419,15 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
     signal: AbortSignal,
     cancelReason: unknown,
   ): Promise<CatalogPage> {
+    const requestOptions: CatalogRequestOptions = {
+      signal,
+      ...(explicitRetry ? { explicitRetry: true } : {}),
+    }
     if (this.#fetcher.state.peekPage(directoryIdText, pageIndex) !== undefined) {
       if (!this.#prefetchMatches(directoryIdText, pageIndex + 1)) {
         this.#takePrefetch()?.controller.abort(cancelReason)
       }
-      return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
-        signal,
-        ...(explicitRetry ? { explicitRetry: true } : {}),
-      })
+      return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, requestOptions)
     }
     const prefetch = this.#takePrefetch()
     if (
@@ -430,49 +435,21 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
       prefetch.directoryIdText === directoryIdText &&
       pageIndex >= prefetch.pageIndex
     ) {
-      return this.#adoptPrefetchAndContinue(
-        prefetch,
+      // Start interactive browse before aborting the prefetch: browsePage
+      // registers synchronously with WireFlightPool.joinActive (waiters 1 -> 2)
+      // and launches any jump-ahead pipeline pages in the same turn, so
+      // aborting the prefetch drops waiters 2 -> 1 without interrupting the RPC.
+      const pending = this.#coordinator.browsePage(
         directoryCopy,
         directoryIdText,
         pageIndex,
-        explicitRetry,
-        signal,
+        requestOptions,
       )
+      prefetch.controller.abort(cancelReason)
+      return pending
     }
     prefetch?.controller.abort(cancelReason)
-    return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
-      signal,
-      ...(explicitRetry ? { explicitRetry: true } : {}),
-    })
-  }
-
-  async #adoptPrefetchAndContinue(
-    prefetch: SessionPrefetchSlot,
-    directoryCopy: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    pageIndex: number,
-    explicitRetry: boolean,
-    signal: AbortSignal,
-  ): Promise<CatalogPage> {
-    // Transfer cancellation ownership of the detached prefetch slot to this
-    // foreground call so cancelling the navigation stops the adopted RPC too.
-    const unlinkPrefetch = forwardAbort(signal, prefetch.controller)
-    let prefetched: CatalogPage | undefined
-    try {
-      prefetched = await awaitWithAbort(prefetch.promise, signal)
-    } finally {
-      unlinkPrefetch()
-    }
-    signal.throwIfAborted()
-    if (prefetched !== undefined && prefetched.pageIndex === pageIndex) {
-      return prefetched
-    }
-    // Continue through primary interactive browse when an adopted prefetch
-    // yielded, invalidated, or only covered an earlier prefix page on the chain.
-    return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, {
-      signal,
-      ...(explicitRetry ? { explicitRetry: true } : {}),
-    })
+    return this.#coordinator.browsePage(directoryCopy, directoryIdText, pageIndex, requestOptions)
   }
 
   #prefetchMatches(directoryIdText: string, pageIndex: number): boolean {
@@ -512,18 +489,18 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
       directoryIdText,
       pageIndex,
       controller,
-      promise: Promise.resolve(undefined),
     }
-    const promise = this.#coordinator.prefetchPage(directoryId, directoryIdText, pageIndex, controller.signal)
+    this.#prefetch = slot
+    // Speculative background prefetches never surface transient rejections to the
+    // UI directly; foreground callers share active wire flights through
+    // WireFlightPool, and protocol violations already invoke failProtocol first.
+    void this.#coordinator.prefetchPage(directoryId, directoryIdText, pageIndex, controller.signal)
       .finally(() => {
         if (this.#prefetch === slot) {
           this.#prefetch = undefined
         }
       })
-    // Speculative background prefetches never surface transient rejections to the
-    // UI unless adopted; protocol violations already invoke failProtocol first.
-    promise.catch(() => undefined)
-    this.#prefetch = Object.assign(slot, { promise })
+      .catch(() => undefined)
   }
 }
 
