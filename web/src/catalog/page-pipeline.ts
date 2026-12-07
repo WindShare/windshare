@@ -265,7 +265,7 @@ export class WireFlightPool<T> {
     generationText: string | undefined,
     releaseWireSlot: () => void,
     signal: AbortSignal | undefined,
-    execute: (flightSignal: AbortSignal, releaseSlot: () => void) => Promise<T>,
+    execute: (flightSignal: AbortSignal, detachAndReleaseSlot: () => void) => Promise<T>,
   ): Promise<T> {
     if (this.#closed || signal?.aborted) {
       releaseWireSlot()
@@ -281,20 +281,25 @@ export class WireFlightPool<T> {
       waiters: 0,
       settled: false,
     }
-    const releaseWaiter = this.#reserveFlightWaiter(flight, signal)
-    this.#pendingFlights.add(flight)
-    const promise = execute(controller.signal, releaseWireSlot).finally(() => {
-      flight.settled = true
+    let detached = false
+    const detachAndReleaseSlot = () => {
+      detached = true
       if (this.#flights.get(key) === flight) {
         this.#flights.delete(key)
       }
-      this.#pendingFlights.delete(flight)
       flight.releaseWireSlot()
+    }
+    const releaseWaiter = this.#reserveFlightWaiter(flight, signal)
+    this.#pendingFlights.add(flight)
+    const promise = execute(controller.signal, detachAndReleaseSlot).finally(() => {
+      flight.settled = true
+      this.#pendingFlights.delete(flight)
+      detachAndReleaseSlot()
     })
     // Prevent unhandled rejections if the sole waiter aborts before rejection settles.
     promise.catch(() => undefined)
     const activeFlight = Object.assign(flight, { promise })
-    if (!this.#closed && !controller.signal.aborted) {
+    if (!this.#closed && !controller.signal.aborted && !detached) {
       this.#flights.set(key, activeFlight)
     }
     return this.#awaitReserved(activeFlight, signal, releaseWaiter)

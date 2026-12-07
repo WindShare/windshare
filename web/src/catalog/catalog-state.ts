@@ -292,6 +292,7 @@ export class CatalogState {
     // re-populate duplicate entries into the uncommitted browse LRU.
     if (this.#store.loadDirectory(directoryIdText) !== undefined) return true
     if (options.skipIfCached && this.#browseCache.peekPage(directoryIdText, page.pageIndex) !== undefined) {
+      this.#browseCache.clearCursorIfComplete(directoryIdText, options.validator)
       return true
     }
     // Clear any superseded failure BEFORE mutating browseCache so a store

@@ -284,6 +284,40 @@ describe('CatalogBrowseCache', () => {
     expect(activeCursor?.nextPageIndex).toBe(2)
   })
 
+  it('clears redundant parked cursors on terminal or complete directories without perturbing page LRU recency', () => {
+    const dirA = makeChain('dir-a', 3, { encodedBytes: 256 })
+    const dirB = makeChain('dir-b', 2, { encodedBytes: 256 })
+    const [other] = makeChain('other', 1, { encodedBytes: 256 })
+    const [evictor] = makeChain('evictor', 1, { encodedBytes: 256 })
+    const pageBytes = catalogBrowsePageCharge(dirA[0]!.page)
+
+    // Budget holds 3 pages: dir-a#2 (oldest), dir-a#1, other#0 (newest).
+    const cache = new CatalogBrowseCache({ maxBytes: pageBytes * 3 })
+    cache.recordPage(dirA[2]!.page)
+    cache.recordPage(dirA[1]!.page, dirA[1]!.validator)
+    cache.recordPage(other!.page, other!.validator)
+    expect(cache.cursorCount).toBe(1)
+
+    // Reaching terminal page 2 clears dir-a's parked cursor without promoting dir-a#2 in page LRU.
+    cache.clearCursorIfComplete('dir-a', dirA[2]!.validator)
+    expect(cache.cursorCount).toBe(0)
+    expect(cache.getCursorFor('dir-a', 2)).toBeUndefined()
+
+    cache.recordPage(evictor!.page, evictor!.validator)
+    expect(cache.peekPage('dir-a', 2)).toBeUndefined()
+    expect(cache.peekPage('dir-a', 1)?.pageIndex).toBe(1)
+    expect(cache.peekPage('other', 0)?.pageIndex).toBe(0)
+
+    // Incomplete directories keep their parked cursor; complete contiguous directories clear it.
+    const completeCache = new CatalogBrowseCache()
+    completeCache.recordPage(dirB[0]!.page, dirB[0]!.validator)
+    completeCache.clearCursorIfComplete('dir-b', dirB[0]!.validator)
+    expect(completeCache.cursorCount).toBe(1)
+
+    completeCache.recordPage(dirB[1]!.page)
+    expect(completeCache.cursorCount).toBe(0)
+  })
+
   it('rejects non-positive or non-integer limits', () => {
     expect(() => new CatalogBrowseCache({ maxBytes: 0 })).toThrow(RangeError)
     expect(() => new CatalogBrowseCache({ maxBytes: -1 })).toThrow(RangeError)

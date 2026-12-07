@@ -439,6 +439,209 @@ describe('unified catalog page fetch, cache reuse, and cross-mode deduplication'
   })
 })
 
+describe('atomic browse publish and wire-slot release boundaries', () => {
+  it('publishes interactive pages before wire-slot release so dual queued waiters under 4-slot saturation trigger strictly 1 RPC', async () => {
+    const fixture = createSignedCatalogFixture()
+    const holdDirs = [0x41, 0x42, 0x43, 0x44].map(seed => signedCatalogIdentity(seed))
+    const targetDir = signedCatalogIdentity(0x45)
+    const holdPages = await Promise.all(
+      holdDirs.map((dir, index) => buildPages(fixture, dir, signedCatalogIdentity(0x51 + index), 1, 0x10 + index)),
+    )
+    const targetPages = await buildPages(fixture, targetDir, signedCatalogIdentity(0x59), 2, 0x60)
+
+    const holdStarted = holdDirs.map(() => deferred<void>())
+    const releaseHold = holdDirs.map(() => deferred<void>())
+    const targetRequests: number[] = []
+    let releaseTargetPage0: ReturnType<typeof deferred<void>> | undefined
+    const targetPage0Started = deferred<void>()
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 4,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          const holdIndex = holdDirs.findIndex(dir => dir[0] === request.directoryId[0])
+          if (holdIndex >= 0) {
+            holdStarted[holdIndex]!.resolve()
+            await releaseHold[holdIndex]!.promise
+            return holdPages[holdIndex]![0]!.object
+          }
+          targetRequests.push(request.pageIndex)
+          if (request.pageIndex === 0 && releaseTargetPage0 !== undefined) {
+            targetPage0Started.resolve()
+            await releaseTargetPage0.promise
+          }
+          return targetPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
+    try {
+      // Saturate all 4 wire slots so both interactive callers enqueue behind them.
+      const holds = holdDirs.map(dir => client.loadDirectory(dir))
+      await Promise.all(holdStarted.map(gate => gate.promise))
+
+      releaseTargetPage0 = deferred<void>()
+      const queuedA = sessionA.browsePage(targetDir, 0)
+      const queuedB = sessionB.browsePage(targetDir, 0)
+
+      // Free only slot 0 so waiter A launches targetDir#0 while waiter B stays queued on slots 1..3.
+      releaseHold[0]!.resolve()
+      await holds[0]
+      await targetPage0Started.promise
+
+      // Settling waiter A must publish targetDir#0 before slot 0 wakes waiter B.
+      releaseTargetPage0.resolve()
+      const [pageA, pageB] = await Promise.all([queuedA, queuedB])
+      expect(pageA.pageIndex).toBe(0)
+      expect(pageB.pageIndex).toBe(0)
+      expect(targetRequests.filter(index => index === 0)).toEqual([0])
+
+      for (let index = 1; index < releaseHold.length; index += 1) {
+        releaseHold[index]!.resolve()
+      }
+      await Promise.all(holds.slice(1))
+    } finally {
+      sessionA.cancel()
+      sessionB.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('detaches a transiently failing wire flight before slot release so a queued waiter retries cleanly', async () => {
+    const fixture = createSignedCatalogFixture()
+    const holdDir = signedCatalogIdentity(0x4a)
+    const targetDir = signedCatalogIdentity(0x4b)
+    const holdPages = await buildPages(fixture, holdDir, signedCatalogIdentity(0x5a), 1, 0x70)
+    const targetPages = await buildPages(fixture, targetDir, signedCatalogIdentity(0x5b), 1, 0x80)
+    const holdStarted = deferred<void>()
+    const releaseHold = deferred<void>()
+    let targetAttempts = 0
+
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 1,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === holdDir[0]) {
+            holdStarted.resolve()
+            await releaseHold.promise
+            return holdPages[0]!.object
+          }
+          targetAttempts += 1
+          if (targetAttempts === 1) {
+            throw new Error('transient wire glitch')
+          }
+          return targetPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
+    try {
+      const holdLoad = client.loadDirectory(holdDir)
+      await holdStarted.promise
+
+      const queuedA = sessionA.browsePage(targetDir, 0)
+      const queuedB = sessionB.browsePage(targetDir, 0)
+      const rejectionA = expect(queuedA).rejects.toThrow('transient wire glitch')
+
+      releaseHold.resolve()
+      await holdLoad
+      await rejectionA
+
+      const pageB = await queuedB
+      expect(pageB.pageIndex).toBe(0)
+      expect(targetAttempts).toBe(2)
+    } finally {
+      sessionA.cancel()
+      sessionB.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('publishes speculative prefetch before releasing its wire slot so a synchronously woken pipeline reuses browseCache', async () => {
+    const fixture = createSignedCatalogFixture()
+    const targetDir = signedCatalogIdentity(0x4c)
+    const evictDir = signedCatalogIdentity(0x4d)
+    const targetPages = await buildPages(fixture, targetDir, signedCatalogIdentity(0x5c), 3, 0x90)
+    const evictPages = await buildPages(fixture, evictDir, signedCatalogIdentity(0x5d), 1, 0xa0)
+    const prefetchPage2Started = deferred<void>()
+    const releasePrefetchPage2 = deferred<void>()
+    const reloadPage1Started = deferred<void>()
+    const releaseReloadPage1 = deferred<void>()
+    let targetPage1Calls = 0
+    let targetPage2Calls = 0
+
+    // Budget holds 2 single-entry pages (~3.4 KiB); maximumConcurrentLoads=3 gives speculativeLimit=2.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      maximumConcurrentLoads: 3,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 4_000, maxCursors: 4 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === evictDir[0]) return evictPages[0]!.object
+          if (request.pageIndex === 1) {
+            targetPage1Calls += 1
+            if (targetPage1Calls === 2) {
+              reloadPage1Started.resolve()
+              await releaseReloadPage1.promise
+            }
+          } else if (request.pageIndex === 2) {
+            targetPage2Calls += 1
+            if (targetPage2Calls === 1) {
+              prefetchPage2Started.resolve()
+              await releasePrefetchPage2.promise
+            }
+          }
+          return targetPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const sessionA = client.createBrowseSession()
+    const sessionB = client.createBrowseSession()
+    try {
+      // Browse 0 -> 1 on sessionA so page 2 starts prefetching on wire slot 1.
+      await sessionA.browsePage(targetDir, 0)
+      await sessionA.browsePage(targetDir, 1)
+      await prefetchPage2Started.promise
+
+      // Promote page 0 and evict page 1 via sessionB without cancelling sessionA's page-2 prefetch.
+      await sessionB.browsePage(targetDir, 0)
+      await sessionB.browsePage(evictDir, 0)
+
+      // loadDirectory reads cached page 0 and stalls on page 1 (wire slot 2), reaching speculativeLimit=2
+      // so page 2 waits for subscribeSpeculativeWake.
+      const loadTask = client.loadDirectory(targetDir)
+      await reloadPage1Started.promise
+
+      // Settling prefetch page 2 synchronously wakes BoundedPagePipeline.#pump on slot release;
+      // browseCache must already contain page 2 so the pipeline does not issue a duplicate RPC.
+      releasePrefetchPage2.resolve()
+      for (let turn = 0; turn < 6; turn += 1) await Promise.resolve()
+
+      releaseReloadPage1.resolve()
+      const committed = await loadTask
+      expect(committed.pageCount).toBe(3)
+      expect(targetPage2Calls).toBe(1)
+    } finally {
+      sessionA.cancel()
+      sessionB.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+})
+
 describe('unified explicitRetry failure-cache gate semantics', () => {
   it('treats explicitRetry strictly as a failure-cache gate, reusing cached pages and active flights across all read APIs', async () => {
     const fixture = createSignedCatalogFixture()

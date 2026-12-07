@@ -170,6 +170,22 @@ export class CatalogBrowseCache {
     this.#pruneDir(dir)
   }
 
+  /**
+   * Drops a redundant parked cursor when the directory has reached its terminal
+   * page or already holds all pages contiguously, without perturbing page LRU recency.
+   */
+  clearCursorIfComplete(
+    directoryIdText: string,
+    validator?: DirectoryPageChainValidator,
+  ): void {
+    const dir = this.#dirs.get(directoryIdText)
+    if (dir === undefined) return
+    if (validator?.terminal || this.#hasContiguousPrefix(dir, dir.pageCount)) {
+      this.#clearDirCursor(directoryIdText)
+      this.#pruneDir(dir)
+    }
+  }
+
   delete(directoryIdText: string): void {
     const dir = this.#dirs.get(directoryIdText)
     if (dir === undefined) return

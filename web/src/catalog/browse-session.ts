@@ -268,28 +268,31 @@ export class CatalogBrowseCoordinator {
     startEpoch: number,
     options: AdvanceStepOptions,
   ): Promise<AdvanceStepResult> {
-    let opened: CatalogObject
-    if (options.speculative) {
-      const result = await this.#fetcher.fetchSpeculativePage(directoryIdText, request, options.signal)
-      if (result.kind === 'skipped') return { outcome: 'skip', cursor: validator }
-      opened = result.object
-    } else {
-      const result = await this.#fetcher.fetchInteractivePage(directoryIdText, request, {
-        signal: options.signal,
-        explicitRetry: options.explicitRetry,
-        startEpoch,
-      })
-      if (result.kind === 'invalidated') return { outcome: 'invalidated', cursor: undefined }
-      if (result.kind === 'cached') {
-        return this.#acceptStepPage(directoryIdText, result.page, validator, startEpoch)
-      }
-      opened = result.object
-    }
+    const result = options.speculative
+      ? await this.#fetcher.fetchSpeculativePage(directoryIdText, request, {
+          signal: options.signal,
+          startEpoch,
+          validator,
+        })
+      : await this.#fetcher.fetchInteractivePage(directoryIdText, request, {
+          signal: options.signal,
+          explicitRetry: options.explicitRetry,
+          startEpoch,
+          validator,
+        })
+    if (result.kind === 'skipped') return { outcome: 'skip', cursor: validator }
+    if (result.kind === 'invalidated') return { outcome: 'invalidated', cursor: undefined }
     options.signal?.throwIfAborted()
-    if (opened.kind === 'failure') {
-      return this.#handleStepFailure(directoryIdText, opened.failure, options.signal)
+    if (result.kind === 'published') {
+      return { outcome: 'page', page: result.page, cursor: result.validator }
     }
-    return this.#acceptStepPage(directoryIdText, opened.page, validator, startEpoch)
+    if (result.kind === 'cached') {
+      return this.#acceptStepPage(directoryIdText, result.page, validator, startEpoch)
+    }
+    if (result.object.kind === 'failure') {
+      return this.#handleStepFailure(directoryIdText, result.object.failure, options.signal)
+    }
+    return this.#acceptStepPage(directoryIdText, result.object.page, validator, startEpoch)
   }
 
   #acceptStepPage(

@@ -764,4 +764,68 @@ describe('bounded browse-cache retention during flat-root shape probing', () => 
       fixture.close()
     }
   })
+
+  it('drops the redundant parked cursor when a cacheSmallDirectory scan finishes on an already-cached terminal page', async () => {
+    const fixture = createSignedCatalogFixture()
+    const smallDir = signedCatalogIdentity(0xe1)
+    const evictA = signedCatalogIdentity(0xe2)
+    const evictB = signedCatalogIdentity(0xe3)
+    const smallPages = await sealFileSeries(fixture, smallDir, signedCatalogIdentity(0xf1), 3, {
+      prefix: 'small',
+      seedBase: 0xb00,
+    })
+    const evictAPage = await sealFileSeries(fixture, evictA, signedCatalogIdentity(0xf2), 1, {
+      prefix: 'evict-a',
+      seedBase: 0xb20,
+    })
+    const evictBPage = await sealFileSeries(fixture, evictB, signedCatalogIdentity(0xf3), 1, {
+      prefix: 'evict-b',
+      seedBase: 0xb30,
+    })
+    const smallFetched: number[] = []
+
+    // Fits 2 single-entry pages (~3.4 KiB): reproduces prefix eviction while terminal page 2 stays cached.
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 4_000, maxCursors: 4 },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.directoryId[0] === evictA[0]) return evictAPage[0]!.object
+          if (request.directoryId[0] === evictB[0]) return evictBPage[0]!.object
+          smallFetched.push(request.pageIndex)
+          return smallPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      // Seed LRU as [page 0 (older), page 2 (newer)] with cursor@1.
+      await session.browsePage(smallDir, 2)
+      await session.browsePage(smallDir, 0)
+      await session.browsePage(smallDir, 2)
+      expect(cachedPageIndicesViaSession(client, smallDir, 3)).toEqual([0, 2])
+
+      // cacheSmallDirectory scan fetches page 1 (evicting page 0 and parking cursor@2),
+      // then hits skipIfCached on terminal page 2 and must clear cursor@2.
+      await client.scanDirectoryUnordered(smallDir, () => 'continue', { cacheSmallDirectory: true })
+      expect(cachedPageIndicesViaSession(client, smallDir, 3)).toEqual([1, 2])
+
+      // Evict both remaining pages of smallDir with single-page dirs; without a leaked
+      // cursor@2, browsing page 2 must rewind cleanly from page 0 instead of jumping directly to page 2.
+      await session.browsePage(evictA, 0)
+      await session.browsePage(evictB, 0)
+      expect(cachedPageIndicesViaSession(client, smallDir, 3)).toEqual([])
+
+      smallFetched.length = 0
+      const page2 = await session.browsePage(smallDir, 2)
+      expect(page2.pageIndex).toBe(2)
+      expect([...smallFetched].sort((a, b) => a - b)).toEqual([0, 1, 2])
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
 })
