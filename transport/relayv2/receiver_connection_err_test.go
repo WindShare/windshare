@@ -67,6 +67,88 @@ func TestReceiverConnectionErrReportsSessionRetirementBeforeLinkClose(t *testing
 	}
 }
 
+func TestReceiverConnectionErrPreservesSessionRetirementAcrossSocketClose(t *testing.T) {
+	dialTestReceiver := func(t *testing.T, shareByte, sessionByte byte) (*scriptedSocket, *ReceiverConnection, v2.RelaySessionID) {
+		t.Helper()
+		socket := newScriptedSocket()
+		var shareID v2.ShareID
+		shareID[0] = shareByte
+		sessionID := relaySessionID(sessionByte)
+		delivery, err := (v2.DescriptorDelivery{RelaySessionID: sessionID, Object: []byte("descriptor")}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket.respond(delivery)
+		receiver, err := DialReceiver(context.Background(), ReceiverConfig{
+			RelayBaseURL: "https://relay.example",
+			ShareID:      shareID,
+			Dial:         DialOptions{SocketDialer: socket.dial},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertWriteMagic(t, socket, "WS2J")
+		return socket, receiver, sessionID
+	}
+
+	t.Run("normal post-settlement websocket close keeps ErrSessionRetired", func(t *testing.T) {
+		socket, receiver, sessionID := dialTestReceiver(t, 9, 13)
+		defer func() { _ = receiver.Close() }()
+
+		notice, err := (v2.SettlementNotice{RelaySessionID: sessionID}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket.respond(notice)
+		for range receiver.Channel().Recv() {
+		}
+		assertWriteMagic(t, socket, v2.SettlementAckMagic)
+
+		// Mirror the relay's collect_session path: closing the WebSocket after
+		// SettlementAck produces a routine SocketError on the link, which must
+		// not erase ErrSessionRetired from ReceiverConnection.Err().
+		_ = socket.Close(websocket.StatusNormalClosure, "")
+		<-receiver.Done()
+		if _, isSocketErr := errors.AsType[*SocketError](receiver.link.Err()); !isSocketErr {
+			t.Fatalf("receiver.link.Err() = %v, want *SocketError", receiver.link.Err())
+		}
+		if err := receiver.Err(); !errors.Is(err, ErrSessionRetired) {
+			t.Fatalf("receiver.Err() after normal socket close = %v, want %v", err, ErrSessionRetired)
+		}
+	})
+
+	t.Run("local close after SettlementNotice keeps ErrSessionRetired", func(t *testing.T) {
+		socket, receiver, sessionID := dialTestReceiver(t, 10, 14)
+
+		notice, err := (v2.SettlementNotice{RelaySessionID: sessionID}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket.respond(notice)
+		for range receiver.Channel().Recv() {
+		}
+		if err := receiver.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-receiver.Done()
+		if err := receiver.Err(); !errors.Is(err, ErrSessionRetired) {
+			t.Fatalf("receiver.Err() after local close post-SettlementNotice = %v, want %v", err, ErrSessionRetired)
+		}
+	})
+
+	t.Run("socket close without SettlementNotice reports ErrClosed not ErrSessionRetired", func(t *testing.T) {
+		socket, receiver, _ := dialTestReceiver(t, 11, 15)
+		defer func() { _ = receiver.Close() }()
+
+		_ = socket.Close(websocket.StatusNormalClosure, "")
+		<-receiver.Done()
+		err := receiver.Err()
+		if !errors.Is(err, ErrClosed) || errors.Is(err, ErrSessionRetired) {
+			t.Fatalf("receiver.Err() without SettlementNotice = %v, want ErrClosed without ErrSessionRetired", err)
+		}
+	})
+}
+
 func TestReceiverConnectionErrRemainsNilOnLocalClose(t *testing.T) {
 	var nilConn *ReceiverConnection
 	if err := nilConn.Err(); err != nil {

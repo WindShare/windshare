@@ -326,24 +326,32 @@ func (connection *ReceiverConnection) Channel() *Channel          { return conne
 func (connection *ReceiverConnection) Endpoint() v2.RelayEndpoint { return connection.endpoint }
 func (connection *ReceiverConnection) Done() <-chan struct{}      { return connection.link.done }
 
-// Err reports the authoritative failure of this fixed receiver route.
-// Link-level failures win when present; before socket teardown completes
-// (for example when SettlementNotice retires the session while SettlementAck
-// drains), the fixed channel's retirement cause is already authoritative.
-// A local Channel.Close() retires with nil cause and keeps Err nil.
+// Err reports the failure of this fixed receiver route. It may become non-nil
+// before Done closes once SettlementNotice retires the fixed session while
+// SettlementAck is still draining. Routine post-retirement socket teardown
+// (*SocketError) does not erase ErrSessionRetired, while non-socket link
+// failures (such as ErrProtocol) still take precedence. A local Channel.Close()
+// retires with nil cause and keeps Err nil unless the link later fails.
 func (connection *ReceiverConnection) Err() error {
 	if connection == nil {
 		return nil
 	}
+	var linkErr, channelErr error
 	if connection.link != nil {
-		if err := connection.link.Err(); err != nil {
-			return err
-		}
+		linkErr = connection.link.Err()
 	}
 	if connection.channel != nil {
-		return connection.channel.Err()
+		channelErr = connection.channel.Err()
 	}
-	return nil
+	if linkErr == nil {
+		return channelErr
+	}
+	if errors.Is(channelErr, ErrSessionRetired) {
+		if _, socketClosed := errors.AsType[*SocketError](linkErr); socketClosed {
+			return channelErr
+		}
+	}
+	return linkErr
 }
 
 // LifecycleTrace is nil when lifecycle observations were not enabled at dial.

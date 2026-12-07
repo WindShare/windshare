@@ -41,4 +41,12 @@ func TestTranslateReceiverRecoveryTerminalNeverReportsBandwidthWait(t *testing.T
 	if !ok || waiting.Terminal || waiting.State != RelayRecoveryWaiting || waiting.WaitReason != RelayWaitBandwidth {
 		t.Fatalf("translateReceiverRecovery(waiting) = (%+v, %v), want non-terminal waiting bandwidth", waiting, ok)
 	}
+
+	connected, ok := translateReceiverRecovery(relayset.ReceiverRecoveryObservation{
+		Endpoint: endpoint, Attempt: 2, Phase: relayset.ReceiverRecoveryConnected,
+		ConnectionGeneration: 2, Recovered: true, Err: wrappedProtocol,
+	})
+	if !ok || connected.State != RelayRecoverySucceeded || connected.WaitReason != RelayWaitConnection {
+		t.Fatalf("translateReceiverRecovery(connected) = (%+v, %v), want succeeded without bandwidth wait", connected, ok)
+	}
 }

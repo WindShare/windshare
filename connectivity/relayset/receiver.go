@@ -373,12 +373,12 @@ func (receiver *Receiver) tryEndpoint(url string, lane *admittedLane) (uint32, R
 	return attempt, connection, err
 }
 
-// retiredLaneError names why a served lane ended. Transport and relay-session
-// failures reported by connection.Err() (including link protocol violations and
-// relayv2.ErrSessionRetired from SettlementNotice) return directly without
-// WithCapacityWait, preserving its progress/deadline boundary contract. Only a
-// causeless closed channel (such as local teardown during capacity pressure)
-// carries optional BandwidthWaitError evidence.
+// retiredLaneError names why a served lane ended. Explicit transport and
+// relay-session causes from connection.Err() (including link protocol
+// violations and relayv2.ErrSessionRetired from SettlementNotice) return
+// directly so they are never misclassified as BandwidthWaitError. Only a
+// causeless local close (such as egress-overflow teardown during relay
+// congestion) consults optional capacity-pressure evidence.
 func retiredLaneError(connection ReceiverConnection) error {
 	if err := connection.Err(); err != nil {
 		return err

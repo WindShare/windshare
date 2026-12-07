@@ -257,11 +257,28 @@ func TestNativeReceiverConnectionRetiredLaneError(t *testing.T) {
 	for range conn.Channel().Recv() {
 	}
 
+	pressure, ok := conn.Channel().(framechannel.CapacityPressure)
+	if !ok || pressure.CapacityWait() <= 0 {
+		t.Fatalf("expected active CapacityWait pressure on native channel before retiredLaneError, ok=%v wait=%v", ok, pressure.CapacityWait())
+	}
+
 	got := retiredLaneError(conn)
 	if !errors.Is(got, relayv2.ErrSessionRetired) {
 		t.Fatalf("retiredLaneError(native) = %v, want %v", got, relayv2.ErrSessionRetired)
 	}
 	if _, isWait := errors.AsType[*framechannel.BandwidthWaitError](got); isWait {
 		t.Fatalf("retiredLaneError(native) wrapped SettlementNotice in BandwidthWaitError: %v", got)
+	}
+
+	// Subsequent normal WebSocket close after settlement must keep returning
+	// ErrSessionRetired rather than flipping to ErrClosed.
+	_ = socket.Close(websocket.StatusNormalClosure, "")
+	<-conn.Done()
+	afterClose := retiredLaneError(conn)
+	if !errors.Is(afterClose, relayv2.ErrSessionRetired) {
+		t.Fatalf("retiredLaneError(native after normal socket close) = %v, want %v", afterClose, relayv2.ErrSessionRetired)
+	}
+	if _, isWait := errors.AsType[*framechannel.BandwidthWaitError](afterClose); isWait {
+		t.Fatalf("retiredLaneError(native after normal socket close) wrapped in BandwidthWaitError: %v", afterClose)
 	}
 }
