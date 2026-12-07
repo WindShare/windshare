@@ -165,6 +165,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		view.ItemFailures, view.OmittedItemFailures = projectBlockedItemViews(ret.blockedItems)
 	}
 
+	discarding := a.isRetainedDiscardingLocked(ret.opID)
 	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
 	singleFileSourceChanged := !shareStopped && a.isSingleFileSourceChangedInstanceLocked(ret.shareInstance)
 	view.Continuation = ReceiveContinuationReady
@@ -180,11 +181,11 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		} else if singleFileSourceChanged {
 			view.Continuation = ReceiveContinuationSourceChanged
 		}
-		view.CanDiscard = !ret.discarding
+		view.CanDiscard = !discarding
 		view.RestartReusableBytes = 0
 	default:
 		view.State = ReceiveTransferPaused
-		view.CanDiscard = !ret.discarding
+		view.CanDiscard = !discarding
 		if shareStopped {
 			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
 			view.Continuation = ReceiveContinuationShareStopped
@@ -198,7 +199,7 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
 			if matching := a.findAttachableSessionByInstanceLocked(ret.shareInstance); matching != nil {
 				view.SessionID = matching.id
-				view.CanResume = !ret.discarding
+				view.CanResume = !discarding
 			} else {
 				view.Continuation = ReceiveContinuationReopenNeeded
 			}

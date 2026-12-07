@@ -790,11 +790,7 @@ func TestDeduplicateInterceptsRetainedAttentionRunningAndDiscarding(t *testing.T
 	waitSnapshotCondition(t, app, func(s Snapshot) bool { return len(s.Receives) == 3 })
 
 	app.mu.Lock()
-	for _, ret := range app.retainedOps {
-		if ret.opID == opDiscarding {
-			ret.discarding = true
-		}
-	}
+	app.retainedDiscards[opDiscarding] = struct{}{}
 	app.mu.Unlock()
 
 	if res := app.execute(Request{ID: "2", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {

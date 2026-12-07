@@ -356,7 +356,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			ret.selection == nil || !ret.selection.Equal(rules) {
 			continue
 		}
-		if ret.discarding {
+		if a.isRetainedDiscardingLocked(ret.opID) {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
 			})
