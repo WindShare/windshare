@@ -47,13 +47,15 @@ export interface ResumedBrowseCursor {
 /**
  * Narrow collaborator view of `CatalogState` exposed by `CatalogPageFetcher`.
  * Omits fetcher-owned lifecycle and wire-settlement mutators (`markClosed`,
- * `closeStorage`, `invalidateAllBrowse`, `recordDirectoryFailure`,
- * `clearSupersededFailure`, `checkSingleGeneration`) so sibling catalog
- * workflows cannot bypass `CatalogPageFetcher` teardown or wire-slot boundaries.
+ * `markProtocolFailed`, `closeStorage`, `invalidateAllBrowse`,
+ * `recordDirectoryFailure`, `clearSupersededFailure`, `checkSingleGeneration`,
+ * `recordObservedGeneration`) so sibling catalog workflows cannot bypass
+ * `CatalogPageFetcher` teardown or wire-slot boundaries.
  */
 export interface CatalogSharedState {
   readonly descriptor: ShareDescriptor
   readonly closed: boolean
+  readonly protocolFailed: boolean
   directoryEpoch(directoryIdText: string): number
   isDirectoryFresh(directoryIdText: string, expectedEpoch: number): boolean
   requireOpen(): void
@@ -107,6 +109,8 @@ export class CatalogState implements CatalogSharedState {
   readonly #directoryEpochs = new Map<string, number>()
   readonly #observedGenerations = new Map<string, string>()
   #closed = false
+  #protocolFailed = false
+  #protocolFailureReason: unknown
 
   constructor(options: CatalogStateOptions) {
     const maxObservedGenerations =
@@ -125,16 +129,25 @@ export class CatalogState implements CatalogSharedState {
     return this.#closed
   }
 
+  get protocolFailed(): boolean {
+    return this.#protocolFailed
+  }
+
   directoryEpoch(directoryIdText: string): number {
     return this.#browseInvalidationEpoch + (this.#directoryEpochs.get(directoryIdText) ?? 0)
   }
 
   isDirectoryFresh(directoryIdText: string, expectedEpoch: number): boolean {
-    return !this.#closed && this.directoryEpoch(directoryIdText) === expectedEpoch
+    return !this.#closed && !this.#protocolFailed && this.directoryEpoch(directoryIdText) === expectedEpoch
   }
 
   requireOpen(): void {
     if (this.#closed) throw new CatalogClientError('Catalog client is closed')
+    if (this.#protocolFailed) {
+      throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
+        cause: this.#protocolFailureReason,
+      })
+    }
   }
 
   markClosed(): boolean {
@@ -143,13 +156,26 @@ export class CatalogState implements CatalogSharedState {
     return true
   }
 
+  /**
+   * Transitions this share's catalog state into a terminal protocol-failed
+   * state and drops all uncommitted browse cache state so late flight
+   * settlements and subsequent reads fail closed instead of repopulating cache.
+   */
+  markProtocolFailed(reason: unknown): void {
+    if (!this.#protocolFailed) {
+      this.#protocolFailed = true
+      this.#protocolFailureReason = reason
+    }
+    this.invalidateAllBrowse()
+  }
+
   committedDirectory(directoryIdText: string): CommittedDirectory | undefined {
-    if (this.#closed) return undefined
+    if (this.#closed || this.#protocolFailed) return undefined
     return this.#store.loadDirectory(directoryIdText)
   }
 
   nodeOwner(nodeIdText: string): string | undefined {
-    if (this.#closed) return undefined
+    if (this.#closed || this.#protocolFailed) return undefined
     return this.#store.nodeOwner(nodeIdText)
   }
 
@@ -160,11 +186,11 @@ export class CatalogState implements CatalogSharedState {
 
   /**
    * Silent read-only probe across committed transfer storage and the evictable
-   * browse LRU. Never mutates LRU recency and returns `undefined` when closed
-   * or out of range.
+   * browse LRU. Never mutates LRU recency and returns `undefined` when closed,
+   * protocol-failed, or out of range.
    */
   peekPage(directoryIdText: string, pageIndex: number): CatalogPage | undefined {
-    if (this.#closed) return undefined
+    if (this.#closed || this.#protocolFailed) return undefined
     const committed = this.#store.loadDirectory(directoryIdText)
     if (committed !== undefined) {
       if (pageIndex >= committed.pageCount) return undefined
@@ -218,13 +244,13 @@ export class CatalogState implements CatalogSharedState {
 
   /** Returns sparse ascending uncommitted pages in the browse LRU without touching recency. */
   cachedBrowsePages(directoryIdText: string): readonly CatalogPage[] {
-    if (this.#closed) return Object.freeze([])
+    if (this.#closed || this.#protocolFailed) return Object.freeze([])
     return this.#browseCache.cachedPages(directoryIdText)
   }
 
   /** Refreshes browse LRU recency for an already-cached uncommitted page. */
   touchBrowsePage(directoryIdText: string, pageIndex: number): void {
-    if (this.#closed) return
+    if (this.#closed || this.#protocolFailed) return
     const cached = this.#browseCache.getPage(directoryIdText, pageIndex)
     if (cached !== undefined) {
       this.#touchObservedGeneration(directoryIdText, cached.generationText)
@@ -273,7 +299,7 @@ export class CatalogState implements CatalogSharedState {
   }
 
   hasCachedFailure(directoryIdText: string): boolean {
-    if (this.#closed) return false
+    if (this.#closed || this.#protocolFailed) return false
     return this.#store.loadFailure(directoryIdText) !== undefined
   }
 
@@ -283,7 +309,7 @@ export class CatalogState implements CatalogSharedState {
   }
 
   clearSupersededFailure(directoryIdText: string, expectedEpoch?: number): void {
-    if (this.#closed) return
+    if (this.#closed || this.#protocolFailed) return
     if (expectedEpoch !== undefined && this.directoryEpoch(directoryIdText) !== expectedEpoch) return
     if (
       this.#store.loadDirectory(directoryIdText) === undefined &&
@@ -299,7 +325,19 @@ export class CatalogState implements CatalogSharedState {
    */
   acceptValidatedPage(validator: DirectoryPageChainValidator, page: CatalogPage): void {
     validator.accept(page)
-    this.#recordObservedGeneration(page)
+    this.recordObservedGeneration(page)
+  }
+
+  /**
+   * Enforces single-generation consistency and records the directory's
+   * authenticated generation in the bounded post-eviction ledger when still
+   * open and not yet committed.
+   */
+  recordObservedGeneration(page: CatalogPage): void {
+    if (this.#closed) return
+    this.checkSingleGeneration(page)
+    if (this.#protocolFailed || this.#store.loadDirectory(page.directoryIdText) !== undefined) return
+    this.#touchObservedGeneration(page.directoryIdText, page.generationText)
   }
 
   /**
@@ -335,7 +373,7 @@ export class CatalogState implements CatalogSharedState {
     page: CatalogPage,
     options: PublishBrowsePageOptions = {},
   ): boolean {
-    if (this.#closed) return false
+    if (this.#closed || this.#protocolFailed) return false
     if (options.expectedEpoch !== undefined && this.directoryEpoch(directoryIdText) !== options.expectedEpoch) {
       return false
     }
@@ -356,6 +394,7 @@ export class CatalogState implements CatalogSharedState {
   }
 
   commitDirectory(staging: CatalogDirectoryStaging, committed: CommittedDirectory): void {
+    this.requireOpen()
     staging.commit(committed)
     // Committed storage now owns every page for this generation; drop duplicate
     // uncommitted browse copies and invalidate in-flight browse writes.
@@ -370,7 +409,7 @@ export class CatalogState implements CatalogSharedState {
     failure: DirectoryFailure,
     expectedEpoch?: number,
   ): void {
-    if (this.#closed) return
+    if (this.#closed || this.#protocolFailed) return
     if (expectedEpoch !== undefined && this.directoryEpoch(directoryIdText) !== expectedEpoch) return
     if (this.#store.loadDirectory(directoryIdText) !== undefined) return
     const retryAtMilliseconds = failure.retryable
@@ -401,6 +440,7 @@ export class CatalogState implements CatalogSharedState {
     page: CatalogPage,
     signal: AbortSignal,
   ): void {
+    this.requireOpen()
     staging.stage(page)
     signal.throwIfAborted()
   }
@@ -437,13 +477,6 @@ export class CatalogState implements CatalogSharedState {
     if (expected !== undefined && expected !== actual) {
       throw new CatalogProtocolError(SWITCHED_GENERATION_MESSAGE)
     }
-  }
-
-  #recordObservedGeneration(page: CatalogPage): void {
-    if (this.#closed) return
-    this.checkSingleGeneration(page)
-    if (this.#store.loadDirectory(page.directoryIdText) !== undefined) return
-    this.#touchObservedGeneration(page.directoryIdText, page.generationText)
   }
 
   /**

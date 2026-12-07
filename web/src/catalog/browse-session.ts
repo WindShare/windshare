@@ -111,7 +111,9 @@ export class CatalogBrowseCoordinator {
     pageIndex: number,
     signal: AbortSignal | undefined,
   ): Promise<CatalogPage | undefined> {
-    if (this.#fetcher.state.closed || signal?.aborted) return undefined
+    if (this.#fetcher.state.closed || this.#fetcher.state.protocolFailed || signal?.aborted) {
+      return undefined
+    }
     const fastHit = this.#fetcher.state.readBrowsePage(directoryIdText, pageIndex)
     if (fastHit !== undefined) return fastHit
     if (this.#fetcher.state.hasCachedFailure(directoryIdText)) return undefined
@@ -309,6 +311,7 @@ export class CatalogBrowseCoordinator {
   ): AdvanceStepResult {
     if (
       !this.#fetcher.state.closed &&
+      !this.#fetcher.state.protocolFailed &&
       !signal?.aborted &&
       this.#fetcher.state.committedDirectory(directoryIdText) !== undefined
     ) {
@@ -363,6 +366,7 @@ class InteractiveCatalogBrowseSession implements CatalogBrowseSession {
       if (
         generation === this.#generation &&
         !this.#fetcher.state.closed &&
+        !this.#fetcher.state.protocolFailed &&
         !callCancel.signal.aborted &&
         page.pageIndex + 1 < page.pageCount
       ) {

@@ -1048,11 +1048,18 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
         ]),
       ],
     ])
+    const sharedStore = new MemoryCatalogPageStore()
     const protocolFailures: unknown[] = []
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
       operations: makeWireOperations(sealedByDir, [], protocolFailures),
-      store: new MemoryCatalogPageStore(),
+      store: sharedStore,
+    })
+    const committedFailures: unknown[] = []
+    const committedClient = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: makeWireOperations(sealedByDir, [], committedFailures),
+      store: sharedStore,
     })
 
     try {
@@ -1087,26 +1094,29 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       expect(browse.peekCachedPage(rootId, 0)).toBeUndefined()
       expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
 
-      // 2. Now that selectedId is already committed in store (owning SharedSub), scanning unselectedId
-      //    catches the cross-boundary alias immediately via store.nodeOwner without waiting to scan selectedId.
-      await browse.browsePage(unselectedId, 0)
-      browse.cancel()
-      expect(browse.peekCachedPage(unselectedId, 0)).toBeDefined()
+      // 2. Now that selectedId is already committed in sharedStore (owning SharedSub), scanning
+      //    unselectedId on a fresh client catches the cross-boundary alias immediately via
+      //    store.nodeOwner without waiting to scan selectedId.
+      const committedBrowse = committedClient.createBrowseSession()
+      await committedBrowse.browsePage(unselectedId, 0)
+      committedBrowse.cancel()
+      expect(committedBrowse.peekCachedPage(unselectedId, 0)).toBeDefined()
       const committedScanPolicy = new SelectionPolicy(false)
       committedScanPolicy.set(keepEntry, [rootIdText, unselectedIdText], true)
       const missingTarget = makeFileEntry(82, 99, 'missing.bin')
       committedScanPolicy.set(missingTarget, [rootIdText, selectedIdText], true)
       const committedFailedDirs: string[] = []
       await expect(
-        collectDiscovery(fixture.descriptor, client, committedScanPolicy.snapshot(), [], new AbortController().signal, {
+        collectDiscovery(fixture.descriptor, committedClient, committedScanPolicy.snapshot(), [], new AbortController().signal, {
           onDirectoryFailed: id => committedFailedDirs.push(id),
         }),
       ).rejects.toSatisfy(
         error => error instanceof CatalogClientError && error.cause instanceof CatalogProtocolError,
       )
-      expect(protocolFailures).toHaveLength(2)
+      expect(committedFailures).toHaveLength(1)
+      expect(committedFailures[0]).toBeInstanceOf(CatalogProtocolError)
       expect(committedFailedDirs).toEqual([unselectedIdText])
-      expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
+      expect(committedBrowse.peekCachedPage(unselectedId, 0)).toBeUndefined()
 
       // 3. When a directory commits concurrently after an unselected sibling already claimed the
       //    aliased node in the same discovery session, scanning the committed directory via
@@ -1152,8 +1162,9 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       await expect(
         closedSession.loadDirectory(selectedId),
       ).rejects.toBeInstanceOf(CatalogClientError)
-      expect(protocolFailures).toHaveLength(2)
+      expect(protocolFailures).toHaveLength(1)
     } finally {
+      committedClient.close()
       client.close()
       fixture.close()
     }

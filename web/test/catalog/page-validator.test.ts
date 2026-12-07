@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 
 import { CatalogProtocolError } from '../../src/catalog/errors'
-import { DirectoryPageChainValidator } from '../../src/catalog/page-validator'
+import {
+  DirectoryPageChainValidator,
+  validateCatalogPageIntrinsic,
+} from '../../src/catalog/page-validator'
 import type { CatalogEntry, CatalogPage } from '../../src/catalog/records'
 
 const SYNTHETIC_ROOT_ID = 'root-synthetic-a'
@@ -209,5 +212,66 @@ describe('DirectoryPageChainValidator memoization invariants', () => {
     second.accept(emptyPage)
     expect(second.terminal).toBe(true)
     expect(second.entryCount).toBe(0)
+  })
+
+  it('shares memoization between validateCatalogPageIntrinsic and DirectoryPageChainValidator while rejecting intrinsic violations', () => {
+    const zero = new Uint8Array(32)
+    const rootReuse = makeFrozenPage({
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: zero,
+      commitmentByte: 0x70,
+      entries: [makeFrozenEntry(1, 'a.txt', SYNTHETIC_ROOT_ID)],
+    })
+    expect(() => validateCatalogPageIntrinsic(rootReuse, SYNTHETIC_ROOT_ID, true)).toThrow('synthetic-root identity')
+
+    const unsorted = makeFrozenPage({
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: zero,
+      commitmentByte: 0x71,
+      entries: [makeFrozenEntry(1, 'z.txt'), makeFrozenEntry(2, 'a.txt')],
+    })
+    expect(() => validateCatalogPageIntrinsic(unsorted, SYNTHETIC_ROOT_ID, true)).toThrow('strict canonical-name order')
+
+    const duplicateNode = makeFrozenPage({
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: zero,
+      commitmentByte: 0x72,
+      entries: [makeFrozenEntry(1, 'a.txt', 'dup-node'), makeFrozenEntry(2, 'b.txt', 'dup-node')],
+    })
+    expect(() => validateCatalogPageIntrinsic(duplicateNode, SYNTHETIC_ROOT_ID, true)).toThrow('repeats a node identity')
+
+    const collidingName = makeFrozenPage({
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: zero,
+      commitmentByte: 0x73,
+      entries: [makeFrozenEntry(1, 'README.txt'), makeFrozenEntry(2, 'readme.txt')],
+    })
+    validateCatalogPageIntrinsic(collidingName, SYNTHETIC_ROOT_ID, false)
+    expect(() => validateCatalogPageIntrinsic(collidingName, SYNTHETIC_ROOT_ID, true)).toThrow('portable sibling name')
+
+    // Warming memoization via validateCatalogPageIntrinsic still enforces cross-page order in the chain validator.
+    const page0 = makeFrozenPage({
+      pageIndex: 0,
+      pageCount: 2,
+      previousCommitment: zero,
+      commitmentByte: 0x74,
+      entries: [makeFrozenEntry(1, 'z.txt')],
+    })
+    const page1 = makeFrozenPage({
+      pageIndex: 1,
+      pageCount: 2,
+      previousCommitment: page0.objectCommitment,
+      commitmentByte: 0x75,
+      entries: [makeFrozenEntry(2, 'a.txt')],
+    })
+    validateCatalogPageIntrinsic(page0, SYNTHETIC_ROOT_ID, true)
+    validateCatalogPageIntrinsic(page1, SYNTHETIC_ROOT_ID, true)
+    const chain = new DirectoryPageChainValidator({ syntheticRootId: SYNTHETIC_ROOT_ID, checkPageUniqueness: true })
+    chain.accept(page0)
+    expect(() => chain.accept(page1)).toThrow('strict canonical-name order')
   })
 })

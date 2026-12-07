@@ -45,6 +45,68 @@ export function validateCatalogPageOrder(
   return validateCatalogPageOrderBounds(entries, previous).last ?? previous
 }
 
+/**
+ * Validates single-page intrinsic protocol invariants (synthetic-root non-reuse,
+ * strict intra-page UTF-8 canonical order, and optional intra-page node and
+ * portable sibling-name uniqueness), reusing `VERIFIED_PAGE_SUMMARIES`
+ * memoization for frozen pages so downstream chain validators run in O(1).
+ */
+export function validateCatalogPageIntrinsic(
+  page: CatalogPage,
+  syntheticRootId: string,
+  checkPageUniqueness = true,
+): void {
+  ensureVerifiedPageSummary(page, syntheticRootId, checkPageUniqueness)
+}
+
+function ensureVerifiedPageSummary(
+  page: CatalogPage,
+  syntheticRootId: string,
+  checkPageUniqueness: boolean,
+): VerifiedPageSummary {
+  const cached = VERIFIED_PAGE_SUMMARIES.get(page)
+  if (
+    cached !== undefined &&
+    cached.syntheticRootId === syntheticRootId &&
+    (!checkPageUniqueness || cached.uniquenessChecked)
+  ) {
+    return cached
+  }
+  const { entries } = page
+  const immutable = checkSyntheticRootAndImmutability(page, entries, syntheticRootId)
+  const bounds = validateCatalogPageOrderBounds(entries)
+  if (checkPageUniqueness) {
+    checkPageEntriesUniqueness(entries)
+  }
+  const summary: VerifiedPageSummary = {
+    syntheticRootId,
+    uniquenessChecked: checkPageUniqueness,
+    firstEntryName: bounds.first,
+    lastEntryName: bounds.last,
+  }
+  if (immutable) {
+    VERIFIED_PAGE_SUMMARIES.set(page, summary)
+  }
+  return summary
+}
+
+function checkSyntheticRootAndImmutability(
+  page: CatalogPage,
+  entries: readonly CatalogEntry[],
+  syntheticRootId: string,
+): boolean {
+  let immutable = Object.isFrozen(page) && Object.isFrozen(entries)
+  for (const entry of entries) {
+    if (immutable && !Object.isFrozen(entry)) immutable = false
+    if (entry.idText === syntheticRootId) {
+      // Every ordinary node is claimed by one parent entry; accepting the
+      // synthetic root as a child would create an unarbitratable root cycle.
+      throw new CatalogProtocolError('Catalog entry reuses the synthetic-root identity')
+    }
+  }
+  return immutable
+}
+
 function validateCatalogPageOrderBounds(
   entries: readonly CatalogEntry[],
   previous?: Uint8Array<ArrayBuffer>,
@@ -192,29 +254,12 @@ export class DirectoryPageChainValidator {
   }
 
   #validateEntries(page: CatalogPage): Uint8Array<ArrayBuffer> | undefined {
-    const cached = VERIFIED_PAGE_SUMMARIES.get(page)
-    if (
-      cached !== undefined &&
-      cached.syntheticRootId === this.#syntheticRootId &&
-      (!this.#checkPageUniqueness || cached.uniquenessChecked)
-    ) {
-      return this.#validateCachedBounds(cached)
-    }
-    const { entries } = page
-    const immutable = this.#checkSyntheticRootAndImmutability(page, entries)
-    const bounds = validateCatalogPageOrderBounds(entries, this.#lastEntryName)
-    if (this.#checkPageUniqueness) {
-      checkPageEntriesUniqueness(entries)
-    }
-    if (immutable) {
-      VERIFIED_PAGE_SUMMARIES.set(page, {
-        syntheticRootId: this.#syntheticRootId,
-        uniquenessChecked: this.#checkPageUniqueness,
-        firstEntryName: bounds.first,
-        lastEntryName: bounds.last,
-      })
-    }
-    return bounds.last ?? this.#lastEntryName
+    const summary = ensureVerifiedPageSummary(
+      page,
+      this.#syntheticRootId,
+      this.#checkPageUniqueness,
+    )
+    return this.#validateCachedBounds(summary)
   }
 
   #validateCachedBounds(cached: VerifiedPageSummary): Uint8Array<ArrayBuffer> | undefined {
@@ -228,22 +273,6 @@ export class DirectoryPageChainValidator {
       throw new CatalogProtocolError('Catalog entries are not in strict canonical-name order')
     }
     return cached.lastEntryName
-  }
-
-  #checkSyntheticRootAndImmutability(
-    page: CatalogPage,
-    entries: readonly CatalogEntry[],
-  ): boolean {
-    let immutable = Object.isFrozen(page) && Object.isFrozen(entries)
-    for (const entry of entries) {
-      if (immutable && !Object.isFrozen(entry)) immutable = false
-      if (entry.idText === this.#syntheticRootId) {
-        // Every ordinary node is claimed by one parent entry; accepting the
-        // synthetic root as a child would create an unarbitratable root cycle.
-        throw new CatalogProtocolError('Catalog entry reuses the synthetic-root identity')
-      }
-    }
-    return immutable
   }
 
   #commitAccepted(

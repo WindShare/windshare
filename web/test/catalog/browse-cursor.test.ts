@@ -541,35 +541,48 @@ describe('browse cursor handoff, protocol invariants, and failure lifecycle', ()
     })
 
     const protocolFailureRecorded = deferred<void>()
-    const protocolFailures: unknown[] = []
-    const client = new CatalogClient({
+    const omittedFailures: unknown[] = []
+    const omittedClient = new CatalogClient({
       descriptor: fixture.descriptor,
       store: new MemoryCatalogPageStore(),
       operations: {
-        fetchPage: async (request) => {
-          if (request.directoryId[0] === dirCollision[0]) return collisionPage.object
-          return request.pageIndex === 0 ? page0.object : page1.object
-        },
+        fetchPage: async (request) => (request.pageIndex === 0 ? page0.object : page1.object),
         failProtocol: async (reason) => {
-          protocolFailures.push(reason)
+          omittedFailures.push(reason)
           protocolFailureRecorded.resolve()
         },
       },
     })
 
-    const session = client.createBrowseSession()
+    const collisionFailures: unknown[] = []
+    const collisionClient = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async () => collisionPage.object,
+        failProtocol: async (reason) => {
+          collisionFailures.push(reason)
+        },
+      },
+    })
+
+    const omittedSession = omittedClient.createBrowseSession()
+    const collisionSession = collisionClient.createBrowseSession()
     try {
-      await session.browsePage(dirOmitted, 0)
+      await omittedSession.browsePage(dirOmitted, 0)
       // Background session prefetch swallows the rejection for the UI, but failProtocol must still fire.
       await protocolFailureRecorded.promise
-      expect(protocolFailures).toHaveLength(1)
-      expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
+      expect(omittedFailures).toHaveLength(1)
+      expect(omittedFailures[0]).toBeInstanceOf(CatalogProtocolError)
 
-      await expect(session.browsePage(dirCollision, 0)).rejects.toBeInstanceOf(CatalogClientError)
-      expect(protocolFailures).toHaveLength(2)
+      await expect(collisionSession.browsePage(dirCollision, 0)).rejects.toBeInstanceOf(CatalogClientError)
+      expect(collisionFailures).toHaveLength(1)
+      expect(collisionFailures[0]).toBeInstanceOf(CatalogProtocolError)
     } finally {
-      session.cancel()
-      client.close()
+      omittedSession.cancel()
+      collisionSession.cancel()
+      omittedClient.close()
+      collisionClient.close()
       fixture.close()
     }
   })

@@ -56,23 +56,33 @@ export async function runSignedCatalogOwnershipProbe(
   )
 
   const protocolFailures: unknown[] = []
-  const client = new CatalogClient({
-    descriptor: fixture.descriptor,
-    operations: {
-      fetchPage: async (request) => {
-        const object = objects.get(requestKey(request))
-        if (object === undefined) throw new Error('Signed collision fixture received an unknown page request')
-        return object
+  const clients: CatalogClient[] = []
+  const createClient = (): CatalogClient => {
+    const created = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: {
+        fetchPage: async (request) => {
+          const object = objects.get(requestKey(request))
+          if (object === undefined) throw new Error('Signed collision fixture received an unknown page request')
+          return object
+        },
+        failProtocol: async (reason) => { protocolFailures.push(reason) },
       },
-      failProtocol: async (reason) => { protocolFailures.push(reason) },
-    },
-    store,
-  })
+      store,
+    })
+    clients.push(created)
+    return created
+  }
   try {
-    const crossPageNameRejected = await rejectsProtocol(client.loadDirectory(nameDirectory))
-    const crossPageNodeRejected = await rejectsProtocol(client.loadDirectory(nodeDirectory))
-    await client.loadDirectory(firstOwnerDirectory)
-    const crossDirectoryNodeRejected = await rejectsProtocol(client.loadDirectory(secondOwnerDirectory))
+    // Each protocol violation terminates its own CatalogClient instance; reuse the
+    // injected store across fresh instances to verify committed-ownership survival.
+    const crossPageNameRejected = await rejectsProtocol(createClient().loadDirectory(nameDirectory))
+    const crossPageNodeRejected = await rejectsProtocol(createClient().loadDirectory(nodeDirectory))
+    const crossDirectoryClient = createClient()
+    await crossDirectoryClient.loadDirectory(firstOwnerDirectory)
+    const crossDirectoryNodeRejected = await rejectsProtocol(
+      crossDirectoryClient.loadDirectory(secondOwnerDirectory),
+    )
     return Object.freeze({
       crossPageNameRejected,
       crossPageNodeRejected,
@@ -83,7 +93,7 @@ export async function runSignedCatalogOwnershipProbe(
       ) !== undefined,
     })
   } finally {
-    client.close()
+    for (const client of clients) client.close()
     fixture.close()
   }
 }

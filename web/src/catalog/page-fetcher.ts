@@ -18,7 +18,10 @@ import {
   type WireSlotPriority,
 } from './page-pipeline'
 import { CatalogPageStoreError, type CatalogPageStore } from './page-store'
-import { DirectoryPageChainValidator } from './page-validator'
+import {
+  validateCatalogPageIntrinsic,
+  type DirectoryPageChainValidator,
+} from './page-validator'
 import {
   decodeCatalogPayload,
   MAX_CATALOG_PAYLOAD_BYTES,
@@ -107,6 +110,7 @@ export class CatalogPageFetcher {
   readonly #wireFlights: WireFlightPool<CatalogObject>
   readonly #operations: CatalogOperationClient
   readonly #progressListeners = new Set<CatalogScanProgressListener>()
+  #protocolFailurePromise: Promise<void> | undefined
 
   constructor(options: CatalogPageFetcherOptions) {
     const maximum = options.maximumConcurrentLoads ?? MAXIMUM_CONCURRENT_DIRECTORY_LOADS
@@ -299,7 +303,9 @@ export class CatalogPageFetcher {
     request: CatalogPageRequest,
     options: SpeculativePageFetchOptions,
   ): Promise<SpeculativeFetchResult> {
-    if (this.#state.closed || options.signal?.aborted) return { kind: 'skipped' }
+    if (this.#state.closed || this.#state.protocolFailed || options.signal?.aborted) {
+      return { kind: 'skipped' }
+    }
     if (!this.#state.isDirectoryFresh(directoryIdText, options.startEpoch)) {
       return { kind: 'invalidated' }
     }
@@ -351,8 +357,14 @@ export class CatalogPageFetcher {
     headPriority: WireSlotPriority,
     onFlightJoined?: (pageIndex: number) => void,
   ): Promise<CatalogObject> | undefined {
-    if (this.#state.closed || signal.aborted) {
-      return mode === 'speculative' ? undefined : rejectedPrecondition(signal)
+    if (this.#state.closed || this.#state.protocolFailed || signal.aborted) {
+      if (mode === 'speculative') return undefined
+      if (signal.aborted) return rejectedPrecondition(signal)
+      try {
+        this.#state.requireOpen()
+      } catch (error) {
+        return Promise.reject(error)
+      }
     }
     const cached = this.#state.peekPage(directoryIdText, pageIndex)
     if (cached !== undefined) {
@@ -575,6 +587,11 @@ export class CatalogPageFetcher {
         return opened
       }
       this.#state.checkSingleGeneration(opened.page)
+      validateCatalogPageIntrinsic(
+        opened.page,
+        this.#state.descriptor.syntheticRootId,
+        true,
+      )
       if (publishPlan !== undefined) {
         // Validate and publish interactive/prefetch pages before wire-slot release
         // so woken waiters and speculative pipeline listeners hit browseCache
@@ -589,14 +606,10 @@ export class CatalogPageFetcher {
           },
         )
       } else if (request.pageIndex === 0) {
-        // Validate page-0 protocol invariants before clearing a superseded
-        // failure so corrupt responses never erase backoff and queued waiters
-        // observe the cleared failure state immediately upon wire-slot wakeup.
-        const validator = new DirectoryPageChainValidator({
-          syntheticRootId: this.#state.descriptor.syntheticRootId,
-          checkPageUniqueness: true,
-        })
-        this.#state.acceptValidatedPage(validator, opened.page)
+        // Record generation and clear a superseded failure only after intrinsic
+        // and single-generation checks pass so corrupt responses never erase
+        // backoff and queued waiters observe cleared state upon wire-slot wakeup.
+        this.#state.recordObservedGeneration(opened.page)
         this.#state.clearSupersededFailure(directoryIdText, flightEpoch)
       }
       return opened
@@ -612,15 +625,36 @@ export class CatalogPageFetcher {
   }
 
   /**
-   * Invalidates all uncommitted browse state for the share, notifies the
-   * session to fail terminally, and rejects with `CatalogClientError`.
+   * Transitions the client into a terminal protocol-failed state, invalidates
+   * all uncommitted browse state for the share, notifies the session to fail
+   * terminally at most once per instance, and rejects with `CatalogClientError`.
    */
   async failProtocol(reason: unknown, beforeAsyncTeardown?: () => void): Promise<never> {
-    this.#state.invalidateAllBrowse()
-    // Release any wire-flight table entry and slot only after invalidation has
-    // run, so woken waiters never observe stale browse state or join a failing flight.
+    this.#state.markProtocolFailed(reason)
+    // Release any wire-flight table entry and slot only after terminal failure
+    // and invalidation have run, so woken waiters fail closed instead of
+    // observing stale browse state or joining a failing flight.
     beforeAsyncTeardown?.()
-    await this.#operations.failProtocol?.(reason)
+    let pending = this.#protocolFailurePromise
+    if (pending === undefined) {
+      let resolvePending!: () => void
+      let rejectPending!: (error: unknown) => void
+      pending = new Promise<void>((resolve, reject) => {
+        resolvePending = resolve
+        rejectPending = reject
+      })
+      // Prevent unhandled rejections if teardown fails while a caller aborts;
+      // every caller still awaits the shared promise below.
+      pending.catch(() => undefined)
+      this.#protocolFailurePromise = pending
+      try {
+        Promise.resolve(this.#operations.failProtocol?.(reason))
+          .then(resolvePending, rejectPending)
+      } catch (error) {
+        rejectPending(error)
+      }
+    }
+    await pending
     throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
       cause: reason,
     })
