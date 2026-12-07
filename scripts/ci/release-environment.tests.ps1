@@ -24,7 +24,7 @@ $state = $null
 $seededNames = @(
     'GOMODCACHE', 'GOCACHE', 'GOPATH', 'GOENV', 'GOFLAGS', 'GOTOOLCHAIN', 'GOWORK',
     'GOPROXY', 'GOSUMDB', 'GOPRIVATE', 'GONOSUMDB', 'GONOPROXY', 'GOINSECURE', 'GOTELEMETRY',
-    'GOOS', 'GOARCH', 'GOAMD64', 'GOARM64', 'CGO_ENABLED', 'GOEXPERIMENT'
+    'GOOS', 'GOARCH', 'GOAMD64', 'GOARM64', 'CGO_ENABLED', 'GOEXPERIMENT', 'GOFIPS140'
 )
 $callerValues = [ordered]@{}
 foreach ($name in $seededNames) {
@@ -86,7 +86,7 @@ try {
             throw "$($entry.Key) = $actual, want $($entry.Value)"
         }
     }
-    foreach ($name in @('GOOS', 'GOARCH', 'GOAMD64', 'GOARM64', 'CGO_ENABLED', 'GOEXPERIMENT')) {
+    foreach ($name in @('GOOS', 'GOARCH', 'GOAMD64', 'GOARM64', 'CGO_ENABLED', 'GOEXPERIMENT', 'GOFIPS140')) {
         $actual = [Environment]::GetEnvironmentVariable(
             $name,
             [EnvironmentVariableTarget]::Process

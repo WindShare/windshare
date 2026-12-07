@@ -20,7 +20,8 @@ $script:ReleaseClearedEnvironment = @(
     'GOAMD64',
     'GOARM64',
     'CGO_ENABLED',
-    'GOEXPERIMENT'
+    'GOEXPERIMENT',
+    'GOFIPS140'
 )
 
 function Set-ReleaseProcessEnvironmentValue {

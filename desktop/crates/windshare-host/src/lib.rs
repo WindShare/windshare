@@ -25,6 +25,12 @@ pub use setup::{
 pub use supershare::{RedemptionStatus, SuperSharePlan, SuperShareRedemption, SuperShareRequest};
 
 #[cfg(test)]
+#[path = "../build_go_target.rs"]
+mod build_go_target;
+#[cfg(test)]
+#[path = "../build_go_target_tests.rs"]
+mod build_go_target_tests;
+#[cfg(test)]
 #[path = "../build_overlay.rs"]
 mod build_overlay;
 #[cfg(test)]
