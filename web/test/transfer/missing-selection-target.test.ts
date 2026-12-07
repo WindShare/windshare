@@ -68,6 +68,14 @@ function makeMultiDirCatalog(options: Readonly<{
       return dirs.get(key)!.committed
     },
     page: async (committed: CommittedDirectory) => dirs.get(committed.directoryIdText)!.page,
+    scanDirectoryUnordered: async (
+      directoryId: Uint8Array,
+      onPage: (page: CatalogPage) => 'continue' | 'stop',
+    ) => {
+      const key = encodeBase64Url(directoryId)
+      if (options.failingDirs?.has(key)) throw new Error(`load failed for ${key}`)
+      onPage(dirs.get(key)!.page)
+    },
   }) as unknown as CatalogClient
 
   return { descriptor, catalog }

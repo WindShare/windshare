@@ -9,6 +9,7 @@ import {
   SelectionDiscoveryTracker,
   isSegmentPrefix,
   shouldTraverseDirectory,
+  type DeferredDirectoryScan,
   type TraversableFrame,
 } from './discovery-traversal'
 
@@ -46,11 +47,6 @@ const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
 export const SHAPE_EXACT_FLAT_PAGE_LIMIT = 4
 
 export type ShapeProbeCatalog = Pick<CatalogClient, 'scanDirectoryUnordered'>
-
-interface DeferredDirectoryScan {
-  readonly scannedPages: Set<number>
-  readonly pageCount: number
-}
 
 interface ProbeFrame extends TraversableFrame {
   readonly resume?: DeferredDirectoryScan

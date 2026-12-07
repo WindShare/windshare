@@ -124,6 +124,9 @@ function makeOmittedTreeShare() {
   const catalog = Object.freeze({
     loadDirectory: async (dirId: Uint8Array) => committedById.get(encodeBase64Url(dirId))!.committed,
     page: async (committed: CommittedDirectory) => committedById.get(committed.directoryIdText)!.page,
+    scanDirectoryUnordered: async (dirId: Uint8Array, onPage: (page: CatalogPage) => 'continue' | 'stop') => {
+      onPage(committedById.get(encodeBase64Url(dirId))!.page)
+    },
   }) as unknown as CatalogClient
 
   const payloads = new Map<string, Uint8Array<ArrayBuffer>>([

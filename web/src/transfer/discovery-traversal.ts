@@ -17,6 +17,11 @@ export interface TraversableFrame {
   readonly selected: boolean
 }
 
+export interface DeferredDirectoryScan {
+  readonly scannedPages: Set<number>
+  readonly pageCount: number
+}
+
 interface PositiveTarget {
   readonly kind: 'directory' | 'file'
   readonly parentAncestry: readonly string[] | undefined
@@ -32,6 +37,7 @@ interface PositiveTarget {
  */
 export class SelectionDiscoveryTracker {
   readonly #remaining = new Map<string, PositiveTarget>()
+  readonly #positiveFileIds = new Set<string>()
 
   constructor(selection: FrozenSelectionPolicy, syntheticRootId: string) {
     const hints = buildParentAncestryHints(selection, syntheticRootId)
@@ -40,6 +46,7 @@ export class SelectionDiscoveryTracker {
       const idText = encodeBase64Url(rule.id)
       // Discovery always begins at the synthetic root itself.
       if (rule.kind === 'directory' && idText === syntheticRootId) continue
+      if (rule.kind === 'file') this.#positiveFileIds.add(idText)
       this.#remaining.set(idText, {
         kind: rule.kind,
         parentAncestry: hints.get(ruleHintKey(rule.kind, idText)),
@@ -49,6 +56,10 @@ export class SelectionDiscoveryTracker {
 
   get hasRemainingTargets(): boolean {
     return this.#remaining.size > 0
+  }
+
+  isPositiveFileTarget(idText: string): boolean {
+    return this.#positiveFileIds.has(idText)
   }
 
   remainingTargets(): readonly MissingSelectionTarget[] {
