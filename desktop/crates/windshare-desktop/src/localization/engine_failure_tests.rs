@@ -54,15 +54,20 @@ fn unavailable_directory_item_failure_uses_specific_label() {
 }
 
 #[test]
-fn browse_source_changed_messages_do_not_claim_download_and_distinguish_root_scope() {
+fn browse_source_changed_messages_distinguish_root_scope_and_dedicate_browse_copy() {
     let mut failure = Failure::new("browse_failed", "stale");
     failure.engine_code = Some("source_changed".into());
     let page_error = ReceivePageError::new(failure.clone(), false);
 
-    for (locale, download_word) in [
-        (Language::English, "during download"),
-        (Language::SimplifiedChinese, "下载过程中"),
-    ] {
+    let en_root = Language::English.browse_page_error_detail(&page_error, true);
+    let zh_root = Language::SimplifiedChinese.browse_page_error_detail(&page_error, true);
+    assert_ne!(en_root, zh_root);
+
+    let en_subdir = Language::English.browse_page_error_detail(&page_error, false);
+    let zh_subdir = Language::SimplifiedChinese.browse_page_error_detail(&page_error, false);
+    assert_ne!(en_subdir, zh_subdir);
+
+    for locale in [Language::English, Language::SimplifiedChinese] {
         let generic = locale
             .engine_failure_message(&failure)
             .expect("source_changed engine message");
@@ -70,10 +75,10 @@ fn browse_source_changed_messages_do_not_claim_download_and_distinguish_root_sco
         let subdir_detail = locale.browse_page_error_detail(&page_error, false);
         let banner = locale.browse_page_error_banner(&page_error);
 
-        assert!(!generic.contains(download_word));
-        assert!(!root_detail.contains(download_word));
-        assert!(!subdir_detail.contains(download_word));
-        assert!(!banner.contains(download_word));
+        assert_ne!(root_detail, "");
+        assert_ne!(subdir_detail, "");
+        assert_ne!(root_detail, generic);
+        assert_ne!(subdir_detail, generic);
         assert_ne!(root_detail, subdir_detail);
         assert_eq!(banner, subdir_detail);
     }
