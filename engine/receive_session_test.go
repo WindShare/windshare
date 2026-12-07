@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 type pipeFrameChannel struct {
@@ -578,4 +581,68 @@ func TestPipeFrameChannelConcurrentSendClose(t *testing.T) {
 		}
 		_ = b.Close()
 	})
+}
+
+func TestReceiveSessionConcurrentBrowseReceivesShareStoppedNotCanceled(t *testing.T) {
+	ctx := t.Context()
+	capLink, err := link.NewSenderAuthenticated(
+		bytes.Repeat([]byte{1}, link.ReadSecretBytes),
+		ed25519.PublicKey(bytes.Repeat([]byte{2}, ed25519.PublicKeySize)),
+		[]string{"ws://memory.relay.example:8080"},
+	)
+	if err != nil {
+		t.Fatalf("new capability: %v", err)
+	}
+
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	var startOnce sync.Once
+	receiverEngine := newTestEngine(t, Config{
+		Receive: ReceiveDependencies{
+			ReceiverDial: func(dialCtx context.Context, _ ReceiveDialRequest) (ReceiveConnection, error) {
+				startOnce.Do(func() { close(dialStarted) })
+				select {
+				case <-releaseDial:
+				case <-dialCtx.Done():
+					return nil, dialCtx.Err()
+				}
+				return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
+			},
+		},
+	})
+
+	session, err := receiverEngine.OpenReceiveSession(ctx, ReceiveSessionRequest{
+		Capability:   capLink,
+		Connectivity: ConnectivityRelayOnly,
+	})
+	if err != nil {
+		t.Fatalf("OpenReceiveSession: %v", err)
+	}
+	<-dialStarted
+
+	const callers = 4
+	errCh := make(chan error, callers)
+	for range callers {
+		go func() {
+			_, callErr := session.ListDirectoryPage(ctx, catalog.DirectoryID{}, 0, false)
+			errCh <- callErr
+		}()
+	}
+
+	close(releaseDial)
+	for i := range callers {
+		callErr := <-errCh
+		described, ok := DescribeFailure(callErr)
+		if !ok || described.Code != FailureShareStopped {
+			t.Fatalf("caller %d ListDirectoryPage err = %v (described=%+v), want FailureShareStopped", i, callErr, described)
+		}
+		if BrowseErrorRetryable(callErr) {
+			t.Fatalf("caller %d ShareStopped browse error must not be retryable: %v", i, callErr)
+		}
+	}
+
+	<-session.Done()
+	if snap := session.Snapshot(); snap.State != ReceiveSessionStopped || !snap.ShareStopped {
+		t.Fatalf("final session snapshot = %+v, want ReceiveSessionStopped", snap)
+	}
 }

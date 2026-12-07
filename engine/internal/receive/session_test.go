@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -140,6 +141,9 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	}
 	if out, cls := s.classifySessionOutcome(nil, nil, true, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("stopped classification = (%v, %v)", out, cls)
+	}
+	if out, cls := s.classifySessionOutcome(context.Canceled, relayset.ErrReceiverShareStopped, true, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
+		t.Fatalf("stopped-with-late-cancel classification = (%v, %v)", out, cls)
 	}
 	if out, cls := s.classifySessionOutcome(nil, errors.New("boom"), false, nil); out != task.OutcomeFailed || cls != task.FailureNetwork {
 		t.Fatalf("error classification = (%v, %v)", out, cls)
@@ -773,6 +777,144 @@ func TestSessionReplaceGuardsClosingAndNilActiveSession(t *testing.T) {
 		}
 		if _, err := s.replace(context.Background(), nil); !errors.Is(err, ErrSessionClosed) {
 			t.Fatalf("replace after teardown err = %v, want ErrSessionClosed", err)
+		}
+	})
+}
+
+func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testing.T) {
+	capLink := validSessionCapability(t)
+
+	t.Run("share stopped is latched before waking ready/lifetime waiters and while attached.Wait blocks", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var notifyCount atomic.Int32
+			s.mu.Lock()
+			s.notify = func() { notifyCount.Add(1) }
+			s.mu.Unlock()
+
+			// Pin teardown inside s.attached.Wait() so we can inspect concurrent
+			// callers waking during the teardown window.
+			s.attached.Add(1)
+
+			const waiters = 4
+			waiterErrs := make(chan error, waiters)
+			for range waiters {
+				go func() {
+					_, _, callErr := s.beginOperation(context.Background())
+					waiterErrs <- callErr
+				}()
+			}
+			synctest.Wait()
+
+			teardownDone := make(chan error, 1)
+			go func() {
+				teardownDone <- s.teardownWithState(nil, relayset.ErrReceiverShareStopped, true)
+			}()
+			synctest.Wait()
+
+			select {
+			case err := <-teardownDone:
+				t.Fatalf("teardown finished while attached op still held: %v", err)
+			default:
+			}
+			if notifyCount.Load() != 1 {
+				t.Fatalf("notify count while draining teardown = %d, want 1", notifyCount.Load())
+			}
+			if snap := s.Snapshot(); snap.State != SessionStopped || !snap.ShareStopped || !errors.Is(snap.Err, relayset.ErrReceiverShareStopped) {
+				t.Fatalf("snapshot during teardown = %+v, want SessionStopped/ShareStopped", snap)
+			}
+
+			// Waiters that were blocked on s.ready/s.lifetime must all receive ShareStopped, never ErrSessionClosed.
+			for i := range waiters {
+				if got := <-waiterErrs; !errors.Is(got, relayset.ErrReceiverShareStopped) || errors.Is(got, ErrSessionClosed) {
+					t.Fatalf("waiter %d err = %v, want ErrReceiverShareStopped", i, got)
+				}
+			}
+
+			// New callers entering beginOperation while teardown is still draining must also see ShareStopped.
+			if _, _, got := s.beginOperation(context.Background()); !errors.Is(got, relayset.ErrReceiverShareStopped) || errors.Is(got, ErrSessionClosed) {
+				t.Fatalf("mid-teardown beginOperation err = %v, want ErrReceiverShareStopped", got)
+			}
+
+			s.attached.Done()
+			if closeErr := <-teardownDone; closeErr != nil {
+				t.Fatalf("teardownWithState err = %v", closeErr)
+			}
+		})
+	})
+
+	t.Run("failPreparation latches real failure before teardown and preserves cleanup error precedence", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			metrics := downloadmetrics.Prepare(time.Now)
+			obs := newObservation(task.Control{}, false, metrics)
+			s.mu.Lock()
+			s.observation = obs
+			s.metrics = metrics
+			s.mu.Unlock()
+
+			step := obs.failCode(stepInvalidRequest, FailureCapabilityInvalid, relayset.ErrReceiverDescriptorAuthentication)
+			s.attached.Add(1)
+
+			waiterErr := make(chan error, 1)
+			go func() {
+				_, _, callErr := s.beginOperation(context.Background())
+				waiterErr <- callErr
+			}()
+			synctest.Wait()
+
+			completedCh := make(chan task.Completion[SessionResult], 1)
+			go func() {
+				completedCh <- s.failPreparation(nil, step, obs, metrics)
+			}()
+			synctest.Wait()
+
+			if got := <-waiterErr; !errors.Is(got, relayset.ErrReceiverDescriptorAuthentication) || errors.Is(got, ErrSessionClosed) {
+				t.Fatalf("failPreparation waiter err = %v, want ErrReceiverDescriptorAuthentication", got)
+			}
+			if snap := s.Snapshot(); snap.State != SessionFailed || !errors.Is(snap.Err, relayset.ErrReceiverDescriptorAuthentication) {
+				t.Fatalf("snapshot during failPreparation teardown = %+v", snap)
+			}
+
+			cleanupErr := errors.New("native close failed")
+			obs.recordCleanup(cleanupErr)
+			s.attached.Done()
+
+			completed := <-completedCh
+			if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal || !errors.Is(completed.CleanupError, cleanupErr) {
+				t.Fatalf("failPreparation completion = %+v, want cleanup local failure", completed)
+			}
+			if snap := s.Snapshot(); snap.State != SessionFailed || !errors.Is(snap.Err, cleanupErr) {
+				t.Fatalf("final snapshot after cleanup failure = %+v, want cleanupErr", snap)
+			}
+		})
+	})
+
+	t.Run("concurrent caller cancel before teardown returns ErrSessionClosed", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		s.mu.Lock()
+		s.state = SessionConnected
+		s.signalReadyLocked()
+		s.mu.Unlock()
+
+		// Simulate context.AfterFunc(ctx, s.cancel) firing before teardownWithState locks s.mu.
+		s.cancel()
+		for range 16 {
+			if _, _, got := s.beginOperation(context.Background()); !errors.Is(got, ErrSessionClosed) {
+				t.Fatalf("beginOperation after lifetime cancel = %v, want ErrSessionClosed", got)
+			}
 		}
 	})
 }

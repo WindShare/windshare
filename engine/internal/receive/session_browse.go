@@ -384,7 +384,7 @@ func (s *Session) beginOperation(ctx context.Context) (*receivercontinuation.Ses
 		return nil, catalog.DirectoryID{}, s.unavailableError()
 	}
 	s.mu.Lock()
-	if s.closing || s.continuation == nil || s.state == SessionClosed || s.state == SessionStopped || s.state == SessionFailed {
+	if s.closing || s.continuation == nil || s.state == SessionClosed || s.state == SessionStopped || s.state == SessionFailed || s.lifetime.Err() != nil {
 		err := s.unavailableErrorLocked()
 		s.mu.Unlock()
 		return nil, catalog.DirectoryID{}, err
@@ -409,7 +409,7 @@ func (s *Session) unavailableErrorLocked() error {
 	if s.shareStopped {
 		return relayset.ErrReceiverShareStopped
 	}
-	if s.closing || s.state == SessionClosed {
+	if s.closing || s.state == SessionClosed || s.lifetime.Err() != nil {
 		return ErrSessionClosed
 	}
 	return ErrSessionUnavailable

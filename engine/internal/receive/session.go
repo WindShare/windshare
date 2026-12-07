@@ -188,10 +188,13 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 	}
 
 	terminalErr, stopped := s.monitorGenerations(s.lifetime)
-	closeErr := s.teardown()
-	s.finishState(ctx.Err(), terminalErr, stopped)
-	outcome, class := s.classifySessionOutcome(ctx.Err(), terminalErr, stopped, closeErr)
-	return s.sessionCompletion(ctx.Err(), outcome, class, terminalErr, closeErr, metrics.Snapshot(true))
+	ctxErr := ctx.Err()
+	closeErr := s.teardownWithState(ctxErr, terminalErr, stopped)
+	if closeErr != nil && terminalErr == nil {
+		s.finishState(ctxErr, closeErr, stopped)
+	}
+	outcome, class := s.classifySessionOutcome(ctxErr, terminalErr, stopped, closeErr)
+	return s.sessionCompletion(ctxErr, outcome, class, terminalErr, closeErr, metrics.Snapshot(true))
 }
 
 func (s *Session) initRuntime(control task.Control) (*runner, *downloadmetrics.Metrics, getObservation, *receiverContentPaths) {
@@ -219,8 +222,13 @@ func (s *Session) initRuntime(control task.Control) (*runner, *downloadmetrics.M
 
 func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation, metrics *downloadmetrics.Metrics) task.Completion[SessionResult] {
 	failure := observation.failureSnapshot()
-	completed := settlePreparationFailure(step, failure, ctxErr, s.teardown())
-	s.finishState(ctxErr, completed.Err, completed.Value.Recovery.ShareStopped())
+	pre := settlePreparationFailure(step, failure, ctxErr, nil)
+	closeErr := s.teardownWithState(ctxErr, pre.Err, pre.Value.Recovery.ShareStopped())
+	completed := pre
+	if closeErr != nil {
+		completed = settlePreparationFailure(step, failure, ctxErr, closeErr)
+		s.finishState(ctxErr, completed.Err, completed.Value.Recovery.ShareStopped())
+	}
 	return s.sessionCompletion(ctxErr, completed.Outcome, completed.FailureClass, completed.Err, completed.CleanupError, metrics.Snapshot(true))
 }
 
@@ -243,8 +251,9 @@ func (s *Session) activateInitialSession(
 	native, err := s.deps.Connectivity.NewNative(nativeConfig)
 	if err != nil {
 		initial.Close()
-		s.finishState(ctx.Err(), err, false)
-		return s.sessionCompletion(ctx.Err(), task.OutcomeFailed, task.FailureLocal, err, s.teardown(), metrics.Snapshot(true)), true
+		ctxErr := ctx.Err()
+		closeErr := s.teardownWithState(ctxErr, err, false)
+		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr, metrics.Snapshot(true)), true
 	}
 	options := receiverPeerOptions{budget: peerset.NewBudget(startedAt), native: native}
 	observation.registerNative(native)
@@ -264,8 +273,9 @@ func (s *Session) activateInitialSession(
 	continuation, err := receivercontinuation.New(s.lifetime, initial.runtime, s.replace)
 	if err != nil {
 		execution.Close()
-		s.finishState(ctx.Err(), err, false)
-		return s.sessionCompletion(ctx.Err(), task.OutcomeFailed, task.FailureLocal, err, s.teardown(), metrics.Snapshot(true)), true
+		ctxErr := ctx.Err()
+		closeErr := s.teardownWithState(ctxErr, err, false)
+		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr, metrics.Snapshot(true)), true
 	}
 	continuation.BindDownloadMetrics(metrics)
 	if rootPage, ok := initial.runtime.PreloadedRootPage(); ok {
@@ -446,17 +456,29 @@ func (s *Session) closeReplacedSession(oldSession *getReceiverSession, native *n
 }
 
 func (s *Session) teardown() error {
+	return s.teardownWithState(nil, nil, false)
+}
+
+func (s *Session) teardownWithState(ctxErr, terminalErr error, stopped bool) error {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
 		return nil
 	}
 	s.closing = true
+	// Latch terminal state under s.mu before closing s.ready and canceling
+	// s.lifetime so concurrent beginOperation callers observe ShareStopped or
+	// the real failure instead of a transient ErrSessionClosed.
+	s.latchTerminalLocked(ctxErr, terminalErr, stopped)
 	s.signalReadyLocked()
 	cont := s.continuation
+	notify := s.notify
 	s.mu.Unlock()
 
 	s.cancel()
+	if notify != nil {
+		notify()
+	}
 	if cont != nil {
 		cont.Close()
 	}
@@ -562,9 +584,18 @@ func (s *Session) setContentPath(path ContentPath) {
 
 func (s *Session) finishState(ctxErr, err error, stopped bool) {
 	s.mu.Lock()
+	s.latchTerminalLocked(ctxErr, err, stopped)
+	s.signalReadyLocked()
+	notify := s.notify
+	s.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
+func (s *Session) latchTerminalLocked(ctxErr, err error, stopped bool) {
 	clear(s.activeBrowses)
 	s.scanProgress = nil
-	s.signalReadyLocked()
 	switch {
 	case stopped:
 		s.state = SessionStopped
@@ -572,16 +603,13 @@ func (s *Session) finishState(ctxErr, err error, stopped bool) {
 		s.err = err
 	case ctxErr != nil:
 		s.state = SessionClosed
+		s.err = nil
 	case err != nil:
 		s.state = SessionFailed
 		s.err = err
 	default:
 		s.state = SessionClosed
-	}
-	notify := s.notify
-	s.mu.Unlock()
-	if notify != nil {
-		notify()
+		s.err = nil
 	}
 }
 
@@ -620,11 +648,11 @@ func (s *Session) classifySessionOutcome(ctxErr, err error, stopped bool, closeE
 	if closeErr != nil {
 		return task.OutcomeFailed, task.FailureLocal
 	}
-	if ctxErr != nil {
-		return task.OutcomeCancelled, task.FailureNone
-	}
 	if stopped {
 		return task.OutcomeFailed, task.FailureNetwork
+	}
+	if ctxErr != nil {
+		return task.OutcomeCancelled, task.FailureNone
 	}
 	if err != nil {
 		return task.OutcomeFailed, task.FailureNetwork
