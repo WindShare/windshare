@@ -238,7 +238,10 @@ export class CatalogBrowseCache {
   }
 
   #updateCursor(dir: BrowseDirectoryEntry, validator: DirectoryPageChainValidator): void {
-    if (validator.terminal) {
+    // Once every page of the directory is cached (or the chain reaches its
+    // terminal page), no forward continuation cursor is needed; clearing eagerly
+    // keeps idle cursor slots free even if an earlier concurrent write settles late.
+    if (validator.terminal || this.#hasContiguousPrefix(dir, dir.pageCount)) {
       this.#clearDirCursor(dir.directoryIdText)
       return
     }
@@ -270,7 +273,7 @@ export class CatalogBrowseCache {
   }
 
   #hasContiguousPrefix(dir: BrowseDirectoryEntry, pageCount: number): boolean {
-    if (dir.pages.size === 0 || pageCount <= 0) return false
+    if (pageCount <= 0 || dir.pages.size < pageCount) return false
     for (let index = 0; index < pageCount; index += 1) {
       const cached = dir.pages.get(index)
       if (cached === undefined || cached.page.generationText !== dir.generationText) return false

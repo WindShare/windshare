@@ -1,4 +1,4 @@
-import { CatalogClientError, type CatalogClient } from '../catalog/client'
+import { CatalogClientError, type CatalogClient, type CatalogScanOptions } from '../catalog/client'
 import { CATALOG_PATH_DEPTH, snapshotCatalogPath } from '../catalog/path-policy'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
@@ -236,11 +236,22 @@ async function probeDirectoryPages(ctx: ProbeContext, dir: ProbeFrame, guided: b
         )
         return stop ? 'stop' : 'continue'
       },
-      { signal: ctx.signal },
+      probeScanOptions(dir, ctx.signal),
     )
   } catch (error) {
     recordProbeDirectoryError(ctx, dir, scannedPages.size > 0, error)
   }
+}
+
+// Retain verified pages of small selected flat roots (up to
+// SHAPE_EXACT_FLAT_PAGE_LIMIT pages) in the evictable browse cache so
+// immediately following downloads, pagination, and offer refreshes stay 0 RTT,
+// while unselected ancestor/fallback searches remain strictly non-polluting.
+function probeScanOptions(dir: ProbeFrame, signal: AbortSignal): CatalogScanOptions {
+  if (dir.selected && dir.ancestry.length === 1) {
+    return { signal, retainBrowseCacheMaxPages: SHAPE_EXACT_FLAT_PAGE_LIMIT }
+  }
+  return { signal }
 }
 
 function shouldStopAfterScan(

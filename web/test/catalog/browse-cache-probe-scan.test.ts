@@ -569,3 +569,214 @@ describe('non-polluting pipelined selection shape scanning', () => {
     }
   })
 })
+
+describe('bounded browse-cache retention during flat-root shape probing', () => {
+  it('retains probed pages of 2-4 page flat roots in browseCache so pagination, offer refresh, and loadDirectory take 0 RTT', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const rootIdText = fixture.descriptor.syntheticRootId
+    const rootPages = await sealFileSeries(fixture, rootId, signedCatalogIdentity(0xa1), 4, {
+      prefix: 'photo',
+      seedBase: 0x800,
+    })
+
+    const store = new MemoryCatalogPageStore()
+    const fetched: number[] = []
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store,
+      operations: {
+        fetchPage: async (request) => {
+          fetched.push(request.pageIndex)
+          return rootPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    const session = client.createBrowseSession()
+    try {
+      // Simulate real share open: page 0 renders first (1 RTT) and kicks off page-1 prefetch.
+      const page0 = await session.browsePage(rootId, 0)
+      expect(page0.pageIndex).toBe(0)
+
+      const wholeShare = new SelectionPolicy(true).snapshot()
+      const shape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        wholeShare,
+        new AbortController().signal,
+      )
+      expect(shape).toEqual({
+        kind: 'tree',
+        suggestedName: 'windshare-download',
+        rootPath: [],
+        knownFileCount: 4,
+        knownBytes: 100n,
+        complete: true,
+      })
+
+      // Pages remain in the evictable browse cache, not pinned in committed transfer storage.
+      expect(store.loadDirectory(rootIdText)).toBeUndefined()
+      expect(cachedPageIndicesViaSession(client, rootId, 4)).toEqual([0, 1, 2, 3])
+      // Each of the 4 pages was fetched over the wire exactly once.
+      expect([...fetched].sort((a, b) => a - b)).toEqual([0, 1, 2, 3])
+
+      // Subsequent pagination, offer refresh (e.g. reconnect / selection toggle), and Download All take 0 RPCs.
+      fetched.length = 0
+      expect((await session.browsePage(rootId, 2)).pageIndex).toBe(2)
+      expect((await session.browsePage(rootId, 3)).pageIndex).toBe(3)
+      const refreshedShape = await inspectSelectionShape(
+        fixture.descriptor,
+        client,
+        wholeShare,
+        new AbortController().signal,
+      )
+      expect(refreshedShape).toEqual(shape)
+      const committed = await client.loadDirectory(rootId)
+      expect(committed.pageCount).toBe(4)
+      expect(committed.entryCount).toBe(4)
+      expect(fetched).toEqual([])
+    } finally {
+      session.cancel()
+      client.close()
+      fixture.close()
+    }
+  })
+
+  it('keeps >4-page roots and unselected small ancestors strictly non-polluting and validates retainBrowseCacheMaxPages', async () => {
+    const fixture = createSignedCatalogFixture()
+    const rootId = fixture.descriptor.syntheticRoot
+    const rootIdText = fixture.descriptor.syntheticRootId
+
+    // 1. A 5-page selected root whose early pages are excluded scans all 5 pages without populating browseCache.
+    const widePages = await sealFileSeries(fixture, rootId, signedCatalogIdentity(0xb1), 5, {
+      prefix: 'wide',
+      seedBase: 0x900,
+    })
+    const wideClient = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      operations: {
+        fetchPage: async (request) => widePages[request.pageIndex]!.object,
+      },
+    })
+    const wideSession = wideClient.createBrowseSession()
+    try {
+      const firstPage = await wideSession.browsePage(rootId, 0)
+      // Stop page-1 prefetch so we observe only what inspectSelectionShape itself caches.
+      wideSession.cancel()
+      const policy = new SelectionPolicy(true)
+      // Exclude pages 0..3 entries so probe must read past page 0 all the way to page 4.
+      const exclusions: CatalogEntry[] = []
+      await wideClient.scanDirectory(rootId, page => {
+        if (page.pageIndex < 4) exclusions.push(...page.entries)
+        return 'continue'
+      })
+      for (const entry of exclusions) {
+        policy.set(entry, [rootIdText], false)
+      }
+      expect(firstPage.pageIndex).toBe(0)
+      const shape = await inspectSelectionShape(
+        fixture.descriptor,
+        wideClient,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(shape.kind).toBe('single-file')
+      // Only page 0 (from browsePage) stays cached; wide root scan never cached pages 1..4.
+      expect(cachedPageIndicesViaSession(wideClient, rootId, 5)).toEqual([0])
+
+      // Invalid retainBrowseCacheMaxPages values fail fast even on committed directories.
+      await wideClient.loadDirectory(rootId)
+      await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: 0 }))
+        .rejects.toThrow(RangeError)
+      await expect(wideClient.scanDirectory(rootId, () => 'stop', { retainBrowseCacheMaxPages: -2 }))
+        .rejects.toThrow(RangeError)
+      await expect(wideClient.scanDirectoryUnordered(rootId, () => 'stop', { retainBrowseCacheMaxPages: 2.5 }))
+        .rejects.toThrow(RangeError)
+    } finally {
+      wideSession.cancel()
+      wideClient.close()
+    }
+
+    // 2. Even a 3-page (<= 4) unselected ancestor stays strictly non-polluting so hot subfolders are never evicted.
+    const smallFixture = createSignedCatalogFixture()
+    const sRootId = smallFixture.descriptor.syntheticRoot
+    const sRootIdText = smallFixture.descriptor.syntheticRootId
+    const parentId = signedCatalogIdentity(0xc1)
+    const parentIdText = encodeBase64Url(parentId)
+    const subId = signedCatalogIdentity(0xc2)
+    const subIdText = encodeBase64Url(subId)
+    const photoId = signedCatalogIdentity(0xc3)
+
+    const sRootPage = await smallFixture.sealPage({
+      directoryId: sRootId,
+      generation: signedCatalogIdentity(0xd1),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [{ kind: 'directory', id: parentId, name: 'Parent' }],
+    })
+    const parentPages = await sealFileSeries(smallFixture, parentId, signedCatalogIdentity(0xd2), 3, {
+      prefix: 'p',
+      seedBase: 0xa00,
+      injectOnPage: { pageIndex: 2, entry: { kind: 'directory', id: subId, name: 'p-002_Sub' } },
+    })
+    const subPage = await smallFixture.sealPage({
+      directoryId: subId,
+      generation: signedCatalogIdentity(0xd3),
+      pageIndex: 0,
+      pageCount: 1,
+      previousCommitment: new Uint8Array(32),
+      entries: [{ kind: 'file', id: photoId, name: 'pic.jpg', expectedSize: 64n }],
+    })
+
+    // Cache fits ~2 single-entry pages: sRoot + subPage, so caching parent's 3 pages would evict subPage.
+    const ancestorClient = new CatalogClient({
+      descriptor: smallFixture.descriptor,
+      store: new MemoryCatalogPageStore(),
+      browseCacheLimits: { maxBytes: 4_000, maxCursors: 2 },
+      operations: {
+        fetchPage: async (request) => {
+          const dirText = encodeBase64Url(request.directoryId)
+          if (dirText === sRootIdText) return sRootPage.object
+          if (dirText === parentIdText) return parentPages[request.pageIndex]!.object
+          return subPage.object
+        },
+      },
+    })
+    const ancestorSession = ancestorClient.createBrowseSession()
+    try {
+      await ancestorSession.browsePage(parentId, 0)
+      await ancestorSession.browsePage(parentId, 1)
+      await ancestorSession.browsePage(parentId, 2)
+      await ancestorSession.browsePage(sRootId, 0)
+      const loadedSub = await ancestorSession.browsePage(subId, 0)
+      expect(cachedPageIndicesViaSession(ancestorClient, parentId, 3)).toEqual([])
+      expect(cachedPageIndicesViaSession(ancestorClient, subId, 1)).toEqual([0])
+
+      const policy = new SelectionPolicy(false)
+      policy.set(loadedSub.entries[0]!, [sRootIdText, parentIdText, subIdText], true)
+      const shape = await inspectSelectionShape(
+        smallFixture.descriptor,
+        ancestorClient,
+        policy.snapshot(),
+        new AbortController().signal,
+      )
+      expect(shape).toEqual({
+        kind: 'single-file',
+        file: loadedSub.entries[0]!,
+        sourcePath: ['Parent', 'p-002_Sub', 'pic.jpg'],
+        exactBytes: 64n,
+      })
+      // Subfolder stayed cached and unselected 3-page ancestor wrote 0 pages into browseCache.
+      expect(cachedPageIndicesViaSession(ancestorClient, subId, 1)).toEqual([0])
+      expect(cachedPageIndicesViaSession(ancestorClient, parentId, 3)).toEqual([])
+    } finally {
+      ancestorSession.cancel()
+      ancestorClient.close()
+      smallFixture.close()
+      fixture.close()
+    }
+  })
+})

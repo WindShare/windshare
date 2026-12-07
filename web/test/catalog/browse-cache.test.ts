@@ -147,6 +147,17 @@ describe('CatalogBrowseCache', () => {
     cache.recordPage(dirA[2]!.page, dirA[2]!.validator)
     expect(cache.cursorCount).toBe(1)
     expect(cache.getCursorFor('dir-a', 2)).toBeUndefined()
+
+    // A late non-terminal write for an already-complete directory must not resurrect a cursor.
+    cache.recordPage(dirA[1]!.page, dirA[1]!.validator)
+    expect(cache.cursorCount).toBe(1)
+    expect(cache.getCursorFor('dir-a', 2)).toBeUndefined()
+
+    // Filling the final uncached gap of a directory clears its parked cursor immediately.
+    cache.recordPage(dirC[2]!.page, dirC[2]!.validator)
+    cache.recordPage(dirC[1]!.page, dirC[1]!.validator)
+    expect(cache.cursorCount).toBe(0)
+    expect(cache.getCursorFor('dir-c', 2)).toBeUndefined()
   })
 
   it('ignores oversized pages without evicting hot pages and deletes cleanly', () => {

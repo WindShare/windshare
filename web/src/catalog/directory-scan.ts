@@ -17,7 +17,18 @@ export type InternalScanVisitor = (
   freshValidator: DirectoryPageChainValidator | undefined,
 ) => CatalogScanAction
 
-export interface InternalScanOptions extends CatalogRequestOptions {
+export interface CatalogScanOptions extends CatalogRequestOptions {
+  /**
+   * When set to a positive safe integer, freshly verified pages belonging to
+   * directories with `pageCount <= retainBrowseCacheMaxPages` are published
+   * into the evictable browse cache instead of discarded. Directories wider
+   * than this ceiling remain strictly non-polluting so exploratory scans never
+   * thrash hot browse LRU entries.
+   */
+  readonly retainBrowseCacheMaxPages?: number
+}
+
+export interface InternalScanOptions extends CatalogScanOptions {
   readonly unordered: boolean
 }
 
@@ -27,6 +38,7 @@ interface ScanState {
   readonly onPage: InternalScanVisitor
   readonly unordered: boolean
   readonly explicitRetry: boolean
+  readonly retainBrowseCacheMaxPages: number | undefined
   startEpoch: number
   readonly validator: DirectoryPageChainValidator
   readonly signal: AbortSignal
@@ -41,15 +53,16 @@ const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 /**
  * Streams authenticated directory pages in strictly ascending `pageIndex` order
- * (`0 .. pageCount - 1`) over the unified `CatalogPageFetcher` without
- * populating the browse LRU.
+ * (`0 .. pageCount - 1`) over the unified `CatalogPageFetcher`. Non-polluting
+ * by default unless `options.retainBrowseCacheMaxPages` explicitly opts small
+ * directories into bounded browse-cache retention.
  */
 export async function streamDirectoryPages(
   fetcher: CatalogPageFetcher,
   directoryId: Uint8Array<ArrayBuffer>,
   directoryIdText: string,
   onPage: CatalogScanPageVisitor,
-  options: CatalogRequestOptions = {},
+  options: CatalogScanOptions = {},
 ): Promise<void> {
   await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), {
     ...options,
@@ -60,15 +73,17 @@ export async function streamDirectoryPages(
 /**
  * Streams authenticated directory pages without ordering guarantees, delivering
  * already-verified cached pages (including sparse pages retained in the browse
- * LRU) first in 0 RTT before fetching any remaining uncached pages without
- * populating the browse LRU. Each page index is delivered at most once.
+ * LRU) first in 0 RTT before fetching any remaining uncached pages. Non-polluting
+ * by default unless `options.retainBrowseCacheMaxPages` explicitly opts small
+ * directories into bounded browse-cache retention. Each page index is delivered
+ * at most once.
  */
 export async function streamDirectoryPagesUnordered(
   fetcher: CatalogPageFetcher,
   directoryId: Uint8Array<ArrayBuffer>,
   directoryIdText: string,
   onPage: CatalogScanPageVisitor,
-  options: CatalogRequestOptions = {},
+  options: CatalogScanOptions = {},
 ): Promise<void> {
   await runDirectoryScan(fetcher, directoryId, directoryIdText, (page) => onPage(page), {
     ...options,
@@ -85,6 +100,7 @@ export async function runDirectoryScan(
 ): Promise<void> {
   const signal = options.signal ?? NEVER_ABORTED_SIGNAL
   const explicitRetry = options.explicitRetry ?? false
+  const retainBrowseCacheMaxPages = validateRetainBrowseCacheMaxPages(options.retainBrowseCacheMaxPages)
   if (scanCommitted(fetcher, directoryIdText, 0, onPage, signal)) return
   fetcher.state.checkCachedFailure(directoryIdText, explicitRetry)
 
@@ -94,6 +110,7 @@ export async function runDirectoryScan(
     onPage,
     unordered: options.unordered,
     explicitRetry,
+    retainBrowseCacheMaxPages,
     startEpoch: fetcher.state.directoryEpoch(directoryIdText),
     validator: new DirectoryPageChainValidator({
       syntheticRootId: fetcher.state.descriptor.syntheticRootId,
@@ -313,11 +330,30 @@ function deliverScanPage(
     )
   }
   fetcher.state.acceptValidatedPage(scan.validator, page)
+  const freshValidator = isScanFresh(fetcher, scan) ? scan.validator : undefined
+  // Publish freshly verified small-directory pages before checking deliveredPages
+  // so an early stop or post-eviction refetch still leaves the browse cache warm.
+  if (
+    freshValidator !== undefined &&
+    scan.retainBrowseCacheMaxPages !== undefined &&
+    page.pageCount <= scan.retainBrowseCacheMaxPages &&
+    fetcher.state.peekUncommittedPage(scan.directoryIdText, page.pageIndex) === undefined
+  ) {
+    fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, page, freshValidator)
+  }
   if (scan.deliveredPages.has(page.pageIndex)) {
     return false
   }
   scan.deliveredPages.add(page.pageIndex)
-  return scan.onPage(page, isScanFresh(fetcher, scan) ? scan.validator : undefined) === 'stop'
+  return scan.onPage(page, freshValidator) === 'stop'
+}
+
+function validateRetainBrowseCacheMaxPages(limit: number | undefined): number | undefined {
+  if (limit === undefined) return undefined
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    throw new RangeError('Catalog scan browse-cache page limit must be a positive safe integer')
+  }
+  return limit
 }
 
 function isScanFresh(fetcher: CatalogPageFetcher, scan: ScanState): boolean {

@@ -6,6 +6,7 @@ import {
 import {
   streamDirectoryPages,
   streamDirectoryPagesUnordered,
+  type CatalogScanOptions,
   type CatalogScanPageVisitor,
 } from './directory-scan'
 import {
@@ -42,6 +43,7 @@ import type {
 export { type CatalogBrowseSession } from './browse-session'
 export type {
   CatalogScanAction,
+  CatalogScanOptions,
   CatalogScanPageVisitor,
 } from './directory-scan'
 export type { CatalogEntryMatch } from './entry-lookup'
@@ -91,10 +93,11 @@ interface DirectoryLoadCall {
  *   all cached uncommitted pages (including non-contiguous pages) and in-flight RPCs.
  * - `createBrowseSession`: isolated interactive forward-cursor browsing backed
  *   by the bounded 16 MiB browse LRU and session-scoped next-page prefetch.
- * - `scanDirectory` / `scanDirectoryUnordered` / `findEntry`: non-polluting
- *   pipelined streaming reads — strictly ascending for ordered consumers and
- *   sorted single-entry lookup, or unordered cached-first for order-independent
- *   selection shape probing.
+ * - `scanDirectory` / `scanDirectoryUnordered` / `findEntry`: pipelined
+ *   streaming reads (non-polluting by default, with optional bounded
+ *   browse-cache retention for small directories) — strictly ascending for
+ *   ordered consumers and sorted single-entry lookup, or unordered
+ *   cached-first for order-independent selection shape probing.
  */
 export class CatalogClient {
   readonly #fetcher: CatalogPageFetcher
@@ -156,12 +159,14 @@ export class CatalogClient {
   /**
    * Streams authenticated pages for a directory in strictly ascending
    * `pageIndex` order (`0 .. pageCount - 1`) using bounded pipelining and
-   * shared in-flight deduplication without polluting the browse LRU.
+   * shared in-flight deduplication. Non-polluting by default unless
+   * `options.retainBrowseCacheMaxPages` opts small directories into bounded
+   * browse-cache retention.
    */
   async scanDirectory(
     directoryId: Uint8Array,
     onPage: CatalogScanPageVisitor,
-    options: CatalogRequestOptions = {},
+    options: CatalogScanOptions = {},
   ): Promise<void> {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
@@ -174,11 +179,13 @@ export class CatalogClient {
    * selection shape probing), delivering already-verified cached pages
    * (including sparse browse LRU pages) first in 0 RTT before fetching missing
    * pages over the network without duplicate `pageIndex` callbacks.
+   * Non-polluting by default unless `options.retainBrowseCacheMaxPages` opts
+   * small directories into bounded browse-cache retention.
    */
   async scanDirectoryUnordered(
     directoryId: Uint8Array,
     onPage: CatalogScanPageVisitor,
-    options: CatalogRequestOptions = {},
+    options: CatalogScanOptions = {},
   ): Promise<void> {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
