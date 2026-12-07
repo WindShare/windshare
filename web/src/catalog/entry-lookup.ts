@@ -156,7 +156,7 @@ export async function findDirectoryEntry(
   options: CatalogRequestOptions = {},
 ): Promise<CatalogEntryMatch | undefined> {
   const signal = options.signal ?? NEVER_ABORTED_SIGNAL
-  const committed = fetcher.state.store.loadDirectory(directoryIdText)
+  const committed = fetcher.state.committedDirectory(directoryIdText)
   if (committed !== undefined) {
     return findCommittedEntry(committed, name, (pageIndex) =>
       fetcher.state.loadCommittedPage(committed, pageIndex, signal),
@@ -164,17 +164,17 @@ export async function findDirectoryEntry(
   }
 
   const cachedLookup = lookupCachedEntry(
-    fetcher.state.browseCache.cachedPages(directoryIdText),
+    fetcher.state.cachedBrowsePages(directoryIdText),
     name,
   )
   if (cachedLookup.kind === 'found') {
     const matchedIndex = cachedLookup.match.page.pageIndex
     if (matchedIndex > 0) {
-      fetcher.state.browseCache.getPage(directoryIdText, matchedIndex - 1)
+      fetcher.state.touchBrowsePage(directoryIdText, matchedIndex - 1)
     }
     // Refresh LRU recency so immediate UI navigation to this page hits 0 RTT
     // while keeping matched page k fresher than its predecessor k - 1.
-    fetcher.state.browseCache.getPage(directoryIdText, matchedIndex)
+    fetcher.state.touchBrowsePage(directoryIdText, matchedIndex)
     return cachedLookup.match
   }
   if (cachedLookup.kind === 'absent') {
@@ -197,7 +197,7 @@ export async function findDirectoryEntry(
             // LRU (and survives under 1-page budgets) while leaving cursor parking to k.
             fetcher.state.publishVerifiedBrowsePage(directoryIdText, previousPage)
           }
-          fetcher.state.publishVerifiedBrowsePage(directoryIdText, page, freshValidator)
+          fetcher.state.publishVerifiedBrowsePage(directoryIdText, page, { validator: freshValidator })
         }
         return 'stop'
       }

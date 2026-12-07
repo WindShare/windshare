@@ -164,9 +164,7 @@ export function createBrowseCoordinatorHarness(options: CatalogPageFetcherOption
       return indices
     },
     close(): void {
-      const reason = new DOMException('Catalog test harness closed', 'AbortError')
-      if (!fetcher.beginClose(reason)) return
-      fetcher.finishClose(fetcher.abortAndCollectPending(reason))
+      fetcher.close(new DOMException('Catalog test harness closed', 'AbortError'))
     },
   }
 }

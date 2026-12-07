@@ -1,4 +1,13 @@
+import { awaitWithAbort, CatalogClientError } from './errors'
+
 export type WireSlotPriority = 'interactive' | 'primary'
+export type PipelineFetchMode = 'head' | 'speculative'
+export type PipelineConsumeAction = 'continue' | 'stop' | void
+
+const NEVER_ABORTED_SIGNAL = new AbortController().signal
+const STOP_PIPELINE_REASON = new DOMException('Catalog page pipeline stopped', 'AbortError')
+const ABORT_PIPELINE_REASON = new DOMException('Catalog page pipeline aborted', 'AbortError')
+const FINISHED_PIPELINE_REASON = new DOMException('Catalog page pipeline finished', 'AbortError')
 
 interface WireSlotWaiter {
   readonly priority: WireSlotPriority
@@ -23,7 +32,7 @@ interface WireSlotWaiter {
  *   non-blocking, capped at `speculativeLimit = limit - 1` when `limit > 2`,
  *   and yields immediately whenever any primary or interactive waiter is queued.
  */
-export class WirePageSlotPool {
+class WirePageSlotPool {
   readonly #limit: number
   readonly #speculativeLimit: number
   readonly #interactiveWaiters: WireSlotWaiter[] = []
@@ -161,7 +170,206 @@ export class WirePageSlotPool {
   }
 }
 
-export type PipelineFetchMode = 'head' | 'speculative'
+interface WireFlight<T> {
+  readonly key: string
+  readonly generationText: string | undefined
+  readonly controller: AbortController
+  readonly promise: Promise<T>
+  readonly releaseWireSlot: () => void
+  waiters: number
+  settled: boolean
+}
+
+/**
+ * Deduplicated per-key wire-flight table coupled to `WirePageSlotPool`.
+ *
+ * Invariants:
+ * - Every active `WireFlight` owns exactly one wire slot for the duration of
+ *   its underlying wire RPC and releases it internally on settlement; callers
+ *   never manage wire-slot lifetimes, and joining an active flight consumes 0
+ *   extra slots.
+ * - `#flights` tracks only already-admitted, non-aborted wire-active flights
+ *   (never queued waiters), so joining an active flight can never deadlock.
+ */
+export class WireFlightPool<T> {
+  readonly #slots: WirePageSlotPool
+  /** Joinable, non-aborted wire-active fetches keyed by `${directoryIdText}#${pageIndex}`. */
+  readonly #flights = new Map<string, WireFlight<T>>()
+  /** All unsettled wire fetches, including detached aborted flights pending close cleanup. */
+  readonly #pendingFlights = new Set<WireFlight<T>>()
+  #closed = false
+
+  constructor(maximumConcurrentWireFetches: number) {
+    this.#slots = new WirePageSlotPool(maximumConcurrentWireFetches)
+  }
+
+  get speculativeLimit(): number {
+    return this.#slots.speculativeLimit
+  }
+
+  subscribeSpeculativeWake(listener: () => void): () => void {
+    return this.#slots.subscribeSpeculativeWake(listener)
+  }
+
+  tryAcquirePrimary(): (() => void) | undefined {
+    return this.#slots.tryAcquirePrimary()
+  }
+
+  tryAcquireSpeculative(): (() => void) | undefined {
+    return this.#slots.tryAcquireSpeculative()
+  }
+
+  async acquire(priority: WireSlotPriority, signal: AbortSignal): Promise<() => void> {
+    const release = await this.#slots.acquire(priority, signal)
+    if (this.#closed || signal.aborted) {
+      release()
+      signal.throwIfAborted()
+      throw new CatalogClientError('Catalog client is closed')
+    }
+    return release
+  }
+
+  joinActive(
+    key: string,
+    generationText: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Promise<T> | undefined {
+    const flight = this.#flights.get(key)
+    if (flight === undefined || this.#closed || flight.controller.signal.aborted) {
+      return undefined
+    }
+    if (!generationsCompatible(generationText, flight.generationText)) {
+      return undefined
+    }
+    if (signal?.aborted) {
+      if (flight.waiters === 0 && !flight.settled) {
+        this.#detachAndAbortFlight(flight)
+      }
+      return Promise.reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
+    }
+    const releaseWaiter = this.#reserveFlightWaiter(flight, signal)
+    return this.#awaitReserved(flight, signal, releaseWaiter)
+  }
+
+  launchAndAwait(
+    key: string,
+    generationText: string | undefined,
+    releaseWireSlot: () => void,
+    signal: AbortSignal | undefined,
+    execute: (flightSignal: AbortSignal, releaseSlot: () => void) => Promise<T>,
+  ): Promise<T> {
+    if (this.#closed || signal?.aborted) {
+      releaseWireSlot()
+      return rejectedPrecondition(signal ?? NEVER_ABORTED_SIGNAL)
+    }
+    const controller = new AbortController()
+    const flight: WireFlight<T> = {
+      key,
+      generationText,
+      controller,
+      promise: Promise.resolve() as unknown as Promise<T>,
+      releaseWireSlot,
+      waiters: 0,
+      settled: false,
+    }
+    const releaseWaiter = this.#reserveFlightWaiter(flight, signal)
+    this.#pendingFlights.add(flight)
+    const promise = execute(controller.signal, releaseWireSlot).finally(() => {
+      flight.settled = true
+      if (this.#flights.get(key) === flight) {
+        this.#flights.delete(key)
+      }
+      this.#pendingFlights.delete(flight)
+      flight.releaseWireSlot()
+    })
+    // Prevent unhandled rejections if the sole waiter aborts before rejection settles.
+    promise.catch(() => undefined)
+    const activeFlight = Object.assign(flight, { promise })
+    if (!this.#closed && !controller.signal.aborted) {
+      this.#flights.set(key, activeFlight)
+    }
+    return this.#awaitReserved(activeFlight, signal, releaseWaiter)
+  }
+
+  beginClose(reason: unknown): void {
+    this.#closed = true
+    this.#slots.close(reason)
+  }
+
+  abortAndCollectPending(reason: unknown): readonly Promise<unknown>[] {
+    this.#flights.clear()
+    const pending: Promise<unknown>[] = []
+    for (const flight of this.#pendingFlights) {
+      if (!flight.controller.signal.aborted) {
+        flight.controller.abort(reason)
+      }
+      pending.push(flight.promise)
+    }
+    return pending
+  }
+
+  async #awaitReserved(
+    flight: WireFlight<T>,
+    signal: AbortSignal | undefined,
+    releaseWaiter: () => void,
+  ): Promise<T> {
+    try {
+      return await awaitWithAbort(flight.promise, signal)
+    } finally {
+      releaseWaiter()
+    }
+  }
+
+  #releaseFlightWaiter(flight: WireFlight<T>): void {
+    flight.waiters -= 1
+    if (flight.waiters === 0 && !flight.settled) {
+      this.#detachAndAbortFlight(flight)
+    }
+  }
+
+  #reserveFlightWaiter(
+    flight: WireFlight<T>,
+    signal: AbortSignal | undefined,
+  ): () => void {
+    flight.waiters += 1
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      signal?.removeEventListener('abort', release)
+      this.#releaseFlightWaiter(flight)
+    }
+    // Detach synchronously on abort so cancelling a superseded waiter drops its
+    // reference count immediately before a follow-up inspects #flights.
+    signal?.addEventListener('abort', release, { once: true })
+    return release
+  }
+
+  #detachAndAbortFlight(flight: WireFlight<T>): void {
+    // Detach immediately before aborting so a rapid follow-up request on the
+    // same (directory, page) starts a clean RPC instead of inheriting AbortError.
+    if (this.#flights.get(flight.key) === flight) {
+      this.#flights.delete(flight.key)
+    }
+    if (!flight.settled && !flight.controller.signal.aborted) {
+      flight.controller.abort(new DOMException('Last catalog waiter left', 'AbortError'))
+    }
+  }
+}
+
+export function rejectedPrecondition(signal: AbortSignal): Promise<never> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Operation aborted', 'AbortError'))
+  }
+  return Promise.reject(new CatalogClientError('Catalog client is closed'))
+}
+
+function generationsCompatible(
+  requested: string | undefined,
+  flight: string | undefined,
+): boolean {
+  return requested === undefined || flight === undefined || requested === flight
+}
 
 type WorkerOutcome<T> =
   | { readonly ok: true; readonly value: T }
@@ -173,6 +381,8 @@ export interface BoundedPagePipelineOptions<T> {
   readonly windowSize: number
   readonly subscribeWake: (listener: () => void) => () => void
   readonly signal: AbortSignal
+  /** Optional predicate checked before starting each page; returning false stops cleanly. */
+  readonly shouldContinue?: () => boolean
   /**
    * Starts fetching `pageIndex`. In `'head'` mode (the awaited next page with
    * zero in-flight workers), returns a Promise honoring `signal`; in
@@ -184,7 +394,8 @@ export interface BoundedPagePipelineOptions<T> {
     mode: PipelineFetchMode,
     signal: AbortSignal,
   ) => Promise<T> | undefined
-  readonly consumePage: (pageIndex: number, value: T) => void
+  /** Consumes each page strictly in ascending order; returning `'stop'` halts cleanly. */
+  readonly consumePage: (pageIndex: number, value: T) => PipelineConsumeAction
 }
 
 /**
@@ -197,131 +408,176 @@ export interface BoundedPagePipelineOptions<T> {
 export async function runBoundedPagePipeline<T>(
   options: BoundedPagePipelineOptions<T>,
 ): Promise<void> {
-  const { pageCount, windowSize, subscribeWake, signal, startPage, consumePage } = options
   const startPageIndex = options.startPageIndex ?? 1
-  if (startPageIndex >= pageCount) return
-  signal.throwIfAborted()
+  if (startPageIndex >= options.pageCount) return
+  options.signal.throwIfAborted()
+  const runner = new BoundedPagePipeline(options, startPageIndex)
+  await runner.run()
+}
 
-  const maxWindow = Math.min(windowSize, pageCount - startPageIndex)
-  const pipelineAbort = new AbortController()
-  const onParentAbort = () => {
-    pipelineAbort.abort(signal.reason ?? new DOMException('Catalog load aborted', 'AbortError'))
+class BoundedPagePipeline<T> {
+  readonly #options: BoundedPagePipelineOptions<T>
+  readonly #maxWindow: number
+  readonly #pipelineAbort = new AbortController()
+  readonly #inFlight = new Map<number, Promise<void>>()
+  readonly #ready = new Map<number, WorkerOutcome<T>>()
+  #nextDeliver: number
+  #nextDispatch: number
+  #dirInFlight = 0
+  #firstFailurePage: number | undefined
+  #stopped = false
+  #wakeResolve: (() => void) | undefined
+
+  constructor(options: BoundedPagePipelineOptions<T>, startPageIndex: number) {
+    this.#options = options
+    this.#maxWindow = Math.min(options.windowSize, options.pageCount - startPageIndex)
+    this.#nextDeliver = startPageIndex
+    this.#nextDispatch = startPageIndex
   }
-  signal.addEventListener('abort', onParentAbort, { once: true })
-  if (signal.aborted) onParentAbort()
 
-  let nextDeliver = startPageIndex
-  let nextDispatch = startPageIndex
-  let dirInFlight = 0
-  let firstFailurePage: number | undefined
-  const inFlight = new Map<number, Promise<void>>()
-  const ready = new Map<number, WorkerOutcome<T>>()
-  let wakeResolve: (() => void) | undefined
+  async run(): Promise<void> {
+    const { signal, subscribeWake, pageCount } = this.#options
+    const onParentAbort = () => {
+      this.#pipelineAbort.abort(signal.reason ?? new DOMException('Catalog load aborted', 'AbortError'))
+    }
+    signal.addEventListener('abort', onParentAbort, { once: true })
+    if (signal.aborted) onParentAbort()
+    const unsubscribeWake = subscribeWake(() => this.#pump(false))
+    try {
+      while (!this.#stopped && this.#nextDeliver < pageCount) {
+        this.#pipelineAbort.signal.throwIfAborted()
+        await this.#awaitHeadReady()
+        this.#deliverReady()
+        this.#pump(false)
+      }
+    } catch (error) {
+      if (!(this.#stopped && !signal.aborted)) {
+        throw error
+      }
+    } finally {
+      unsubscribeWake()
+      signal.removeEventListener('abort', onParentAbort)
+      if (!this.#pipelineAbort.signal.aborted) {
+        this.#pipelineAbort.abort(FINISHED_PIPELINE_REASON)
+      }
+      this.#ready.clear()
+      if (this.#inFlight.size > 0) {
+        await Promise.allSettled([...this.#inFlight.values()])
+      }
+    }
+    if (this.#stopped) {
+      signal.throwIfAborted()
+    }
+  }
 
-  const wake = (): void => {
-    const resolve = wakeResolve
-    wakeResolve = undefined
+  async #awaitHeadReady(): Promise<void> {
+    if (this.#ready.has(this.#nextDeliver)) return
+    this.#pump(true)
+    while (!this.#stopped && !this.#ready.has(this.#nextDeliver)) {
+      await this.#waitForNext()
+    }
+  }
+
+  #wake(): void {
+    const resolve = this.#wakeResolve
+    this.#wakeResolve = undefined
     resolve?.()
   }
 
-  const deliverReady = (): void => {
-    while (nextDeliver < pageCount && ready.has(nextDeliver)) {
-      pipelineAbort.signal.throwIfAborted()
-      const pageIndex = nextDeliver
-      const outcome = ready.get(pageIndex)!
-      ready.delete(pageIndex)
-      nextDeliver += 1
+  #stopEarly(): void {
+    this.#stopped = true
+    if (!this.#pipelineAbort.signal.aborted) {
+      this.#pipelineAbort.abort(STOP_PIPELINE_REASON)
+    }
+    this.#wake()
+  }
+
+  #deliverReady(): void {
+    const { pageCount, consumePage } = this.#options
+    while (!this.#stopped && this.#nextDeliver < pageCount && this.#ready.has(this.#nextDeliver)) {
+      this.#pipelineAbort.signal.throwIfAborted()
+      const pageIndex = this.#nextDeliver
+      const outcome = this.#ready.get(pageIndex)!
+      this.#ready.delete(pageIndex)
+      this.#nextDeliver += 1
       if (!outcome.ok) {
         throw outcome.error
       }
       try {
-        consumePage(pageIndex, outcome.value)
+        if (consumePage(pageIndex, outcome.value) === 'stop') {
+          this.#stopEarly()
+          return
+        }
       } catch (error) {
-        if (!pipelineAbort.signal.aborted) {
-          pipelineAbort.abort(new DOMException('Catalog page pipeline aborted', 'AbortError'))
+        if (!this.#pipelineAbort.signal.aborted) {
+          this.#pipelineAbort.abort(ABORT_PIPELINE_REASON)
         }
         throw error
       }
     }
   }
 
-  const pump = (demandHead: boolean): void => {
-    if (pipelineAbort.signal.aborted) return
-    while (nextDispatch < pageCount && (nextDispatch - nextDeliver) < maxWindow) {
-      const pageIndex = nextDispatch
+  #pump(demandHead: boolean): void {
+    if (this.#stopped || this.#pipelineAbort.signal.aborted) return
+    const { pageCount, shouldContinue, startPage } = this.#options
+    while (this.#nextDispatch < pageCount && (this.#nextDispatch - this.#nextDeliver) < this.#maxWindow) {
+      const pageIndex = this.#nextDispatch
       // Once an earlier page has failed, never dispatch later pages that will
       // be discarded as soon as sequential consumption reaches the failure.
-      if (firstFailurePage !== undefined && pageIndex > firstFailurePage) return
-      const isHead = demandHead && pageIndex === nextDeliver && dirInFlight === 0
-      const pending = startPage(pageIndex, isHead ? 'head' : 'speculative', pipelineAbort.signal)
+      if (this.#firstFailurePage !== undefined && pageIndex > this.#firstFailurePage) return
+      if (shouldContinue !== undefined && !shouldContinue()) {
+        this.#stopEarly()
+        return
+      }
+      const isHead = demandHead && pageIndex === this.#nextDeliver && this.#dirInFlight === 0
+      const pending = startPage(pageIndex, isHead ? 'head' : 'speculative', this.#pipelineAbort.signal)
       if (pending === undefined) return
-      nextDispatch += 1
-      dirInFlight += 1
-      const worker = pending.then(
-        (value) => {
-          dirInFlight -= 1
-          inFlight.delete(pageIndex)
-          if (!pipelineAbort.signal.aborted) {
-            ready.set(pageIndex, { ok: true, value })
-          }
-          wake()
-          pump(false)
-        },
-        (error: unknown) => {
-          dirInFlight -= 1
-          inFlight.delete(pageIndex)
-          if (!pipelineAbort.signal.aborted) {
-            ready.set(pageIndex, { ok: false, error })
-            if (firstFailurePage === undefined || pageIndex < firstFailurePage) {
-              firstFailurePage = pageIndex
-            }
-          }
-          wake()
-          pump(false)
-        },
-      )
-      inFlight.set(pageIndex, worker)
+      this.#nextDispatch += 1
+      this.#dirInFlight += 1
+      this.#trackWorker(pageIndex, pending)
     }
   }
 
-  const waitForNext = (): Promise<void> => {
-    pipelineAbort.signal.throwIfAborted()
+  #trackWorker(pageIndex: number, pending: Promise<T>): void {
+    const worker = pending.then(
+      (value) => {
+        this.#dirInFlight -= 1
+        this.#inFlight.delete(pageIndex)
+        if (!this.#pipelineAbort.signal.aborted) {
+          this.#ready.set(pageIndex, { ok: true, value })
+        }
+        this.#wake()
+        this.#pump(false)
+      },
+      (error: unknown) => {
+        this.#dirInFlight -= 1
+        this.#inFlight.delete(pageIndex)
+        if (!this.#pipelineAbort.signal.aborted) {
+          this.#ready.set(pageIndex, { ok: false, error })
+          if (this.#firstFailurePage === undefined || pageIndex < this.#firstFailurePage) {
+            this.#firstFailurePage = pageIndex
+          }
+        }
+        this.#wake()
+        this.#pump(false)
+      },
+    )
+    this.#inFlight.set(pageIndex, worker)
+  }
+
+  #waitForNext(): Promise<void> {
+    this.#pipelineAbort.signal.throwIfAborted()
     return new Promise<void>((resolve, reject) => {
       const onAbort = () => {
-        if (wakeResolve === onWake) wakeResolve = undefined
-        reject(pipelineAbort.signal.reason ?? new DOMException('Catalog load aborted', 'AbortError'))
+        if (this.#wakeResolve === onWake) this.#wakeResolve = undefined
+        reject(this.#pipelineAbort.signal.reason ?? new DOMException('Catalog load aborted', 'AbortError'))
       }
       const onWake = () => {
-        pipelineAbort.signal.removeEventListener('abort', onAbort)
+        this.#pipelineAbort.signal.removeEventListener('abort', onAbort)
         resolve()
       }
-      wakeResolve = onWake
-      pipelineAbort.signal.addEventListener('abort', onAbort, { once: true })
+      this.#wakeResolve = onWake
+      this.#pipelineAbort.signal.addEventListener('abort', onAbort, { once: true })
     })
-  }
-
-  const unsubscribeWake = subscribeWake(() => pump(false))
-  try {
-    while (nextDeliver < pageCount) {
-      pipelineAbort.signal.throwIfAborted()
-      if (!ready.has(nextDeliver)) {
-        pump(true)
-        while (!ready.has(nextDeliver)) {
-          await waitForNext()
-        }
-      }
-      deliverReady()
-      pump(false)
-    }
-  } finally {
-    unsubscribeWake()
-    signal.removeEventListener('abort', onParentAbort)
-    if (!pipelineAbort.signal.aborted) {
-      pipelineAbort.abort(new DOMException('Catalog page pipeline finished', 'AbortError'))
-    }
-    ready.clear()
-    if (inFlight.size > 0) {
-      await Promise.allSettled([...inFlight.values()])
-    }
   }
 }

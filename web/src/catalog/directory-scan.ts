@@ -5,7 +5,6 @@ import {
   type CatalogRequestOptions,
 } from './errors'
 import type { CatalogPageFetcher } from './page-fetcher'
-import { runBoundedPagePipeline } from './page-pipeline'
 import { DirectoryPageChainValidator } from './page-validator'
 import type { CatalogPage } from './records'
 
@@ -48,7 +47,6 @@ interface ScanState {
   nextPageIndex: number
 }
 
-const STOP_SCAN_REASON = new DOMException('Catalog directory scan stopped', 'AbortError')
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 /**
@@ -103,12 +101,10 @@ export async function runDirectoryScan(
     firstPage: undefined,
     nextPageIndex: 0,
   }
-  const initialDone = await runScanGuarded(fetcher, scan, async () =>
-    deliverLocalScanPrefix(fetcher, scan),
-  )
-  if (initialDone) return
-
-  await runScanGuarded(fetcher, scan, () => scanRemoteRemainder(fetcher, scan))
+  await fetcher.runProtocolGuarded(directoryIdText, async () => {
+    if (deliverLocalScanPrefix(fetcher, scan)) return
+    await scanRemoteRemainder(fetcher, scan)
+  })
 }
 
 function scanCommitted(
@@ -119,7 +115,7 @@ function scanCommitted(
   signal: AbortSignal,
   deliveredPages?: ReadonlySet<number>,
 ): boolean {
-  const committed = fetcher.state.store.loadDirectory(directoryIdText)
+  const committed = fetcher.state.committedDirectory(directoryIdText)
   if (committed === undefined) return false
   for (let pageIndex = startPageIndex; pageIndex < committed.pageCount; pageIndex += 1) {
     signal.throwIfAborted()
@@ -137,7 +133,7 @@ function deliverLocalScanPrefix(
   if (scan.unordered && deliverCachedPagesFirst(fetcher, scan)) {
     return true
   }
-  const localFirst = fetcher.state.peekUncommittedPage(scan.directoryIdText, 0)
+  const localFirst = fetcher.state.peekPage(scan.directoryIdText, 0)
   if (localFirst === undefined) return false
   scan.firstPage = localFirst
   if (deliverScanPage(fetcher, scan, localFirst)) return true
@@ -150,7 +146,7 @@ function deliverCachedPagesFirst(
   fetcher: CatalogPageFetcher,
   scan: ScanState,
 ): boolean {
-  const cached = fetcher.state.browseCache.cachedPages(scan.directoryIdText)
+  const cached = fetcher.state.cachedBrowsePages(scan.directoryIdText)
   if (cached.length === 0) return false
   for (const page of cached) {
     scan.signal.throwIfAborted()
@@ -164,7 +160,7 @@ function deliverCachedPagesFirst(
 function replayCachedScanTail(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
   const first = scan.firstPage!
   while (scan.nextPageIndex < first.pageCount) {
-    const cached = fetcher.state.peekUncommittedPage(scan.directoryIdText, scan.nextPageIndex)
+    const cached = fetcher.state.peekPage(scan.directoryIdText, scan.nextPageIndex)
     if (cached === undefined) return false
     if (deliverScanPage(fetcher, scan, cached)) return true
     scan.nextPageIndex += 1
@@ -194,7 +190,6 @@ async function fetchAndDeliverScanFirstPage(
     scan.directoryIdText,
     {
       signal: scan.signal,
-      allowCommittedCache: true,
       beforeDispatch: () => {
         // Refresh epoch at wire-slot admission so a failure or invalidation
         // that settled while queued does not suppress failure clearing.
@@ -216,7 +211,7 @@ async function fetchAndDeliverScanFirstPage(
 }
 
 function deliverScanIfCommitted(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
-  const committed = fetcher.state.store.loadDirectory(scan.directoryIdText)
+  const committed = fetcher.state.committedDirectory(scan.directoryIdText)
   if (committed === undefined) return false
   const expectedGeneration = scan.firstPage?.generationText ?? scan.cachedGeneration
   if (expectedGeneration !== undefined && committed.generationText !== expectedGeneration) {
@@ -240,52 +235,15 @@ async function pipelineRemainingScanPages(
   scan: ScanState,
 ): Promise<void> {
   const firstPage = scan.firstPage!
-  const generation = firstPage.generation.slice()
-  const pipelineAbort = new AbortController()
-  const onAbort = () => {
-    if (!pipelineAbort.signal.aborted) {
-      pipelineAbort.abort(scan.signal.reason ?? STOP_SCAN_REASON)
-    }
-  }
-  scan.signal.addEventListener('abort', onAbort, { once: true })
-  if (scan.signal.aborted) onAbort()
-  let stopped = false
-  try {
-    await runBoundedPagePipeline({
-      pageCount: firstPage.pageCount,
-      startPageIndex: scan.nextPageIndex,
-      windowSize: fetcher.pipelineWindowSize,
-      subscribeWake: (listener) => fetcher.subscribePipelineWake(listener),
-      signal: pipelineAbort.signal,
-      startPage: (pageIndex, mode, workerSignal) =>
-        fetcher.startPipelinePage(
-          scan.directoryId,
-          scan.directoryIdText,
-          generation,
-          pageIndex,
-          mode,
-          workerSignal,
-        ),
-      consumePage: (_pageIndex, opened) => {
-        if (stopped) return
-        scan.signal.throwIfAborted()
-        if (opened.kind !== 'page') {
-          throw new CatalogProtocolViolation(
-            new CatalogProtocolError('Unexpected directory failure on continuation page'),
-          )
-        }
-        if (deliverScanPage(fetcher, scan, opened.page)) {
-          stopped = true
-          if (!pipelineAbort.signal.aborted) pipelineAbort.abort(STOP_SCAN_REASON)
-        }
-      },
-    })
-  } catch (error) {
-    if (stopped && !scan.signal.aborted) return
-    throw error
-  } finally {
-    scan.signal.removeEventListener('abort', onAbort)
-  }
+  await fetcher.pipelineContinuationPages({
+    directoryId: scan.directoryId,
+    directoryIdText: scan.directoryIdText,
+    generation: firstPage.generation.slice(),
+    startPageIndex: scan.nextPageIndex,
+    pageCount: firstPage.pageCount,
+    signal: scan.signal,
+    onPage: (page) => (deliverScanPage(fetcher, scan, page) ? 'stop' : 'continue'),
+  })
 }
 
 function deliverScanPage(
@@ -300,16 +258,21 @@ function deliverScanPage(
     )
   }
   fetcher.state.acceptValidatedPage(scan.validator, page)
-  const freshValidator = isScanFresh(fetcher, scan) ? scan.validator : undefined
+  const freshValidator = fetcher.state.isDirectoryFresh(scan.directoryIdText, scan.startEpoch)
+    ? scan.validator
+    : undefined
   // Publish freshly verified small-directory pages before checking deliveredPages
   // so an early stop or post-eviction refetch still leaves the browse cache warm.
   if (
     freshValidator !== undefined &&
     scan.retainBrowseCacheMaxPages !== undefined &&
-    page.pageCount <= scan.retainBrowseCacheMaxPages &&
-    fetcher.state.peekUncommittedPage(scan.directoryIdText, page.pageIndex) === undefined
+    page.pageCount <= scan.retainBrowseCacheMaxPages
   ) {
-    fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, page, freshValidator)
+    fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, page, {
+      validator: freshValidator,
+      expectedEpoch: scan.startEpoch,
+      skipIfCached: true,
+    })
   }
   if (scan.deliveredPages.has(page.pageIndex)) {
     return false
@@ -324,24 +287,4 @@ function validateRetainBrowseCacheMaxPages(limit: number | undefined): number | 
     throw new RangeError('Catalog scan browse-cache page limit must be a positive safe integer')
   }
   return limit
-}
-
-function isScanFresh(fetcher: CatalogPageFetcher, scan: ScanState): boolean {
-  return !fetcher.state.closed && fetcher.state.directoryEpoch(scan.directoryIdText) === scan.startEpoch
-}
-
-async function runScanGuarded<T>(
-  fetcher: CatalogPageFetcher,
-  scan: ScanState,
-  operation: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await operation()
-  } catch (error) {
-    if (error instanceof CatalogProtocolViolation) {
-      fetcher.state.invalidateDirectory(scan.directoryIdText)
-      return await fetcher.failProtocol(error.reason)
-    }
-    throw error
-  }
 }

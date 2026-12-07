@@ -11,6 +11,10 @@ import {
   type CatalogScanProgressListener,
 } from './errors'
 import {
+  rejectedPrecondition,
+  runBoundedPagePipeline,
+  WireFlightPool,
+  type PipelineConsumeAction,
   type PipelineFetchMode,
   type WireSlotPriority,
 } from './page-pipeline'
@@ -24,11 +28,6 @@ import {
   type CatalogPageRequest,
   type ShareDescriptor,
 } from './records'
-import {
-  rejectedPrecondition,
-  WireFlightPool,
-  type WireFlight,
-} from './wire-flights'
 
 export { identityText, requireNonNegativePageIndex } from './catalog-state'
 
@@ -53,8 +52,19 @@ export interface InteractivePageFetchOptions {
 
 export interface PrimaryFirstPageOptions {
   readonly signal: AbortSignal | undefined
-  readonly allowCommittedCache?: boolean
   readonly beforeDispatch?: () => void
+}
+
+export interface ContinuationPipelineOptions {
+  readonly directoryId: Uint8Array<ArrayBuffer>
+  readonly directoryIdText: string
+  readonly generation: Uint8Array<ArrayBuffer>
+  readonly startPageIndex: number
+  readonly pageCount: number
+  readonly priority?: WireSlotPriority
+  readonly signal: AbortSignal | undefined
+  readonly shouldContinue?: () => boolean
+  readonly onPage: (page: CatalogPage) => PipelineConsumeAction
 }
 
 export type InteractiveFetchResult =
@@ -66,16 +76,16 @@ export type SpeculativeFetchResult =
   | { readonly kind: 'object'; readonly object: CatalogObject }
   | { readonly kind: 'skipped' }
 
+type SlotDispatchDecision<T> =
+  | { readonly kind: 'done'; readonly value: T }
+  | { readonly kind: 'join'; readonly promise: Promise<CatalogObject> }
+  | { readonly kind: 'launch'; readonly launch: (releaseSlot: () => void) => Promise<CatalogObject> }
+
 /**
- * Unified async page-fetch, per-(dir, page) in-flight deduplication, and
- * wire-slot concurrency engine shared by `loadDirectory`, `BrowseSession`,
- * `scanDirectoryUnordered`, and `findEntry`.
- *
- * Invariants:
- * - Wire concurrency and active-flight deduplication live exclusively inside
- *   `#wireFlights`: every active wire flight owns one slot for the duration of
- *   its wire RPC and releases it internally on settlement, while cache hits and
- *   active flight joins consume 0 extra slots.
+ * Unified async page-fetch, per-(dir, page) in-flight deduplication, wire-slot
+ * concurrency, continuation pipelining, and protocol-violation teardown engine
+ * shared by `loadDirectory`, `BrowseSession`, `scanDirectoryUnordered`, and
+ * `findEntry`.
  */
 export class CatalogPageFetcher {
   readonly state: CatalogState
@@ -100,25 +110,28 @@ export class CatalogPageFetcher {
     this.#operations = options.operations
   }
 
-  get pipelineWindowSize(): number {
-    return this.#wireFlights.speculativeLimit
-  }
-
-  subscribePipelineWake(listener: () => void): () => void {
-    return this.#wireFlights.subscribeSpeculativeWake(listener)
-  }
-
   subscribeScanProgress(listener: CatalogScanProgressListener): () => void {
     this.state.requireOpen()
     this.#progressListeners.add(listener)
     return () => this.#progressListeners.delete(listener)
   }
 
-  async failProtocol(reason: unknown): Promise<never> {
-    await this.#operations.failProtocol?.(reason)
-    throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
-      cause: reason,
-    })
+  /**
+   * Executes an operation and funnels any `CatalogProtocolViolation` through
+   * directory invalidation and `failProtocol` in one shared place.
+   */
+  async runProtocolGuarded<T>(
+    directoryIdText: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await operation()
+    } catch (error) {
+      if (error instanceof CatalogProtocolViolation) {
+        return await this.#failProtocolViolation(directoryIdText, error.reason)
+      }
+      throw error
+    }
   }
 
   /**
@@ -133,12 +146,7 @@ export class CatalogPageFetcher {
   ): Promise<CatalogObject> {
     this.state.requireOpen()
     options.signal?.throwIfAborted()
-    const readCached = (): CatalogPage | undefined => (
-      options.allowCommittedCache
-        ? this.state.peekPage(directoryIdText, 0)
-        : this.state.peekUncommittedPage(directoryIdText, 0)
-    )
-    const cached = readCached()
+    const cached = this.state.peekPage(directoryIdText, 0)
     if (cached !== undefined) {
       return { kind: 'page', page: cached }
     }
@@ -147,70 +155,65 @@ export class CatalogPageFetcher {
     const key = flightKey(directoryIdText, 0)
     const joined = this.#wireFlights.joinActive(key, undefined, options.signal)
     if (joined !== undefined) {
-      options.beforeDispatch?.()
+      try {
+        options.beforeDispatch?.()
+      } catch (error) {
+        joined.catch(() => undefined)
+        throw error
+      }
       return await joined
     }
 
     const releaseSlot = this.#wireFlights.tryAcquirePrimary()
       ?? await this.#wireFlights.acquire('primary', options.signal ?? NEVER_ABORTED_SIGNAL)
-    return this.#dispatchPrimaryFirstPage(
-      directoryIdText,
-      key,
-      request,
-      releaseSlot,
-      readCached,
-      options,
-    )
+    const outcome = await this.#dispatchWithSlot<CatalogObject>(releaseSlot, () => {
+      this.state.requireOpen()
+      options.signal?.throwIfAborted()
+      const cachedAfterWait = this.state.peekPage(directoryIdText, 0)
+      if (cachedAfterWait !== undefined) {
+        return { kind: 'done', value: { kind: 'page', page: cachedAfterWait } }
+      }
+      options.beforeDispatch?.()
+      return this.#prepareWireDispatch(directoryIdText, key, request, undefined, options.signal)
+    })
+    return outcome.kind === 'done' ? outcome.value : outcome.object
   }
 
   /**
-   * Starts a continuation page for `runBoundedPagePipeline`.
-   * Cache hits and active wire-flight joins proceed with 0 extra slots.
-   * New wire RPCs own their slot inside `WireFlightPool`: `'speculative'`
-   * returns `undefined` when busy, while `'head'` acquires immediately when
-   * free or waits fairly on `#wireFlights`.
+   * Streams continuation pages `startPageIndex..pageCount-1` through the
+   * bounded sliding-window pipeline, enforcing that continuation responses are
+   * pages (never `DirectoryFailure`) and delivering strictly ascending pages.
    */
-  startPipelinePage(
-    directoryId: Uint8Array<ArrayBuffer>,
-    directoryIdText: string,
-    generation: Uint8Array<ArrayBuffer>,
-    pageIndex: number,
-    mode: PipelineFetchMode,
-    signal: AbortSignal,
-    headPriority: WireSlotPriority = 'primary',
-  ): Promise<CatalogObject> | undefined {
-    if (this.state.closed || signal.aborted) {
-      if (mode === 'speculative') return undefined
-      return rejectedPrecondition(signal)
-    }
-    const cached = this.state.peekUncommittedPage(directoryIdText, pageIndex)
-    if (cached !== undefined) {
-      return Promise.resolve({ kind: 'page', page: cached })
-    }
-    const request: CatalogPageRequest = { directoryId, generation, pageIndex }
-    const requestGenText = generationTextOf(request)
-    const key = flightKey(directoryIdText, pageIndex)
-    const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
-    if (joined !== undefined) {
-      return joined
-    }
-    if (mode === 'speculative') {
-      const releaseSlot = this.#wireFlights.tryAcquireSpeculative()
-      if (releaseSlot === undefined) return undefined
-      return this.#launchWireFlight(directoryIdText, key, request, requestGenText, releaseSlot, signal)
-    }
-    const immediateSlot = this.#wireFlights.tryAcquirePrimary()
-    if (immediateSlot !== undefined) {
-      return this.#launchWireFlight(directoryIdText, key, request, requestGenText, immediateSlot, signal)
-    }
-    return this.#fetchPrimaryPipelinePage(
-      directoryIdText,
-      key,
-      request,
-      requestGenText,
-      headPriority,
+  async pipelineContinuationPages(options: ContinuationPipelineOptions): Promise<void> {
+    const signal = options.signal ?? NEVER_ABORTED_SIGNAL
+    const headPriority = options.priority ?? 'primary'
+    await runBoundedPagePipeline({
+      pageCount: options.pageCount,
+      startPageIndex: options.startPageIndex,
+      windowSize: this.#wireFlights.speculativeLimit,
+      subscribeWake: (listener) => this.#wireFlights.subscribeSpeculativeWake(listener),
       signal,
-    )
+      ...(options.shouldContinue === undefined ? {} : { shouldContinue: options.shouldContinue }),
+      startPage: (pageIndex, mode, workerSignal) =>
+        this.#startPipelinePage(
+          options.directoryId,
+          options.directoryIdText,
+          options.generation,
+          pageIndex,
+          mode,
+          workerSignal,
+          headPriority,
+        ),
+      consumePage: (_pageIndex, opened) => {
+        signal.throwIfAborted()
+        if (opened.kind !== 'page') {
+          throw new CatalogProtocolViolation(
+            new CatalogProtocolError('Unexpected directory failure on continuation page'),
+          )
+        }
+        return options.onPage(opened.page)
+      },
+    })
   }
 
   /**
@@ -234,14 +237,20 @@ export class CatalogPageFetcher {
 
     const releaseSlot = this.#wireFlights.tryAcquirePrimary()
       ?? await this.#wireFlights.acquire('interactive', options.signal ?? NEVER_ABORTED_SIGNAL)
-    return this.#dispatchInteractiveAfterAdmission(
-      directoryIdText,
-      key,
-      request,
-      requestGenText,
-      releaseSlot,
-      options,
-    )
+    const outcome = await this.#dispatchWithSlot<InteractiveFetchResult>(releaseSlot, () => {
+      this.state.requireOpen()
+      options.signal?.throwIfAborted()
+      if (!this.state.isDirectoryFresh(directoryIdText, options.startEpoch)) {
+        return { kind: 'done', value: { kind: 'invalidated' } }
+      }
+      this.state.checkCachedFailure(directoryIdText, options.explicitRetry)
+      const cached = this.state.peekPage(directoryIdText, request.pageIndex)
+      if (cached !== undefined) {
+        return { kind: 'done', value: { kind: 'cached', page: cached } }
+      }
+      return this.#prepareWireDispatch(directoryIdText, key, request, requestGenText, options.signal)
+    })
+    return outcome.kind === 'done' ? outcome.value : outcome
   }
 
   /**
@@ -275,71 +284,64 @@ export class CatalogPageFetcher {
     return { kind: 'object', object }
   }
 
-  beginClose(reason: unknown): boolean {
-    if (!this.state.markClosed()) return false
+  close(
+    reason: unknown,
+    abortExtra?: (closeReason: unknown) => readonly Promise<unknown>[],
+  ): void {
+    if (!this.state.markClosed()) return
     this.#progressListeners.clear()
     this.#wireFlights.beginClose(reason)
-    return true
+    const extraPending = abortExtra?.(reason) ?? []
+    const pending: Promise<unknown>[] = [
+      ...extraPending,
+      ...this.#wireFlights.abortAndCollectPending(reason),
+    ]
+    this.state.closeStorage(pending)
   }
 
-  abortAndCollectPending(reason: unknown): readonly Promise<unknown>[] {
-    return this.#wireFlights.abortAndCollectPending(reason)
-  }
-
-  finishClose(pending: readonly Promise<unknown>[]): void {
-    this.state.clearVolatileState()
-    if (pending.length === 0) {
-      this.state.store.close()
-      return
-    }
-    // An operation is allowed to ignore AbortSignal at the transport boundary.
-    // Keep storage alive until its eventual completion observes cancellation and
-    // removes staged authority; closing the store first would make cleanup fail.
-    Promise.allSettled(pending)
-      .then(() => this.state.store.close())
-      .catch(() => undefined)
-  }
-
-  async #dispatchPrimaryFirstPage(
+  #startPipelinePage(
+    directoryId: Uint8Array<ArrayBuffer>,
     directoryIdText: string,
-    key: string,
-    request: CatalogPageRequest,
-    releaseSlot: () => void,
-    readCached: () => CatalogPage | undefined,
-    options: PrimaryFirstPageOptions,
-  ): Promise<CatalogObject> {
-    let slotOwnedByFlight = false
-    try {
-      this.state.requireOpen()
-      options.signal?.throwIfAborted()
-      const cached = readCached()
-      if (cached !== undefined) {
-        return { kind: 'page', page: cached }
-      }
-      options.beforeDispatch?.()
-      const joined = this.#wireFlights.joinActive(key, undefined, options.signal)
-      if (joined !== undefined) {
-        releaseSlot()
-        slotOwnedByFlight = true
-        return await joined
-      }
-      slotOwnedByFlight = true
-      return await this.#launchWireFlight(
-        directoryIdText,
-        key,
-        request,
-        undefined,
-        releaseSlot,
-        options.signal,
-      )
-    } finally {
-      if (!slotOwnedByFlight) {
-        releaseSlot()
-      }
+    generation: Uint8Array<ArrayBuffer>,
+    pageIndex: number,
+    mode: PipelineFetchMode,
+    signal: AbortSignal,
+    headPriority: WireSlotPriority,
+  ): Promise<CatalogObject> | undefined {
+    if (this.state.closed || signal.aborted) {
+      return mode === 'speculative' ? undefined : rejectedPrecondition(signal)
     }
+    const cached = this.state.peekPage(directoryIdText, pageIndex)
+    if (cached !== undefined) {
+      return Promise.resolve({ kind: 'page', page: cached })
+    }
+    const request: CatalogPageRequest = { directoryId, generation, pageIndex }
+    const requestGenText = generationTextOf(request)
+    const key = flightKey(directoryIdText, pageIndex)
+    const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
+    if (joined !== undefined) {
+      return joined
+    }
+    if (mode === 'speculative') {
+      const releaseSlot = this.#wireFlights.tryAcquireSpeculative()
+      if (releaseSlot === undefined) return undefined
+      return this.#launchWireFlight(directoryIdText, key, request, requestGenText, releaseSlot, signal)
+    }
+    const immediateSlot = this.#wireFlights.tryAcquirePrimary()
+    if (immediateSlot !== undefined) {
+      return this.#launchWireFlight(directoryIdText, key, request, requestGenText, immediateSlot, signal)
+    }
+    return this.#fetchQueuedPipelinePage(
+      directoryIdText,
+      key,
+      request,
+      requestGenText,
+      headPriority,
+      signal,
+    )
   }
 
-  async #fetchPrimaryPipelinePage(
+  async #fetchQueuedPipelinePage(
     directoryIdText: string,
     key: string,
     request: CatalogPageRequest,
@@ -348,103 +350,67 @@ export class CatalogPageFetcher {
     signal: AbortSignal,
   ): Promise<CatalogObject> {
     const releaseSlot = await this.#wireFlights.acquire(headPriority, signal)
-    let slotOwnedByFlight = false
-    try {
+    const outcome = await this.#dispatchWithSlot<CatalogObject>(releaseSlot, () => {
       this.state.requireOpen()
       signal.throwIfAborted()
-      const cached = this.state.peekUncommittedPage(directoryIdText, request.pageIndex)
+      const cached = this.state.peekPage(directoryIdText, request.pageIndex)
       if (cached !== undefined) {
-        return { kind: 'page', page: cached }
+        return { kind: 'done', value: { kind: 'page', page: cached } }
       }
-      const joined = this.#wireFlights.joinActive(key, requestGenText, signal)
-      if (joined !== undefined) {
-        releaseSlot()
-        slotOwnedByFlight = true
-        return await joined
-      }
-      slotOwnedByFlight = true
-      return await this.#launchWireFlight(
-        directoryIdText,
-        key,
-        request,
-        requestGenText,
-        releaseSlot,
-        signal,
-      )
-    } finally {
-      if (!slotOwnedByFlight) {
-        releaseSlot()
-      }
-    }
+      return this.#prepareWireDispatch(directoryIdText, key, request, requestGenText, signal)
+    })
+    return outcome.kind === 'done' ? outcome.value : outcome.object
   }
 
-  async #dispatchInteractiveAfterAdmission(
+  #prepareWireDispatch(
     directoryIdText: string,
     key: string,
     request: CatalogPageRequest,
-    requestGenText: string | undefined,
-    releaseSlot: () => void,
-    options: InteractivePageFetchOptions,
-  ): Promise<InteractiveFetchResult> {
-    let slotOwnedByFlight = false
-    try {
-      const preDispatch = this.#checkPostWakeupState(
-        directoryIdText,
-        key,
-        request.pageIndex,
-        requestGenText,
-        options,
-      )
-      if (preDispatch.kind === 'invalidated' || preDispatch.kind === 'cached') {
-        return preDispatch
-      }
-      if (preDispatch.kind === 'join') {
-        releaseSlot()
-        slotOwnedByFlight = true
-        const object = await this.#wireFlights.awaitFlight(preDispatch.flight, options.signal)
-        return { kind: 'object', object }
-      }
-      slotOwnedByFlight = true
-      const object = await this.#launchWireFlight(
+    generationText: string | undefined,
+    signal: AbortSignal | undefined,
+  ): Exclude<SlotDispatchDecision<never>, { readonly kind: 'done' }> {
+    const existing = this.#wireFlights.joinActive(key, generationText, signal)
+    if (existing !== undefined) {
+      return { kind: 'join', promise: existing }
+    }
+    return {
+      kind: 'launch',
+      launch: (slot) => this.#launchWireFlight(
         directoryIdText,
         key,
         request,
-        requestGenText,
-        releaseSlot,
-        options.signal,
-      )
-      return { kind: 'object', object }
-    } finally {
-      if (!slotOwnedByFlight) {
-        releaseSlot()
-      }
+        generationText,
+        slot,
+        signal,
+      ),
     }
   }
 
-  #checkPostWakeupState(
-    directoryIdText: string,
-    key: string,
-    pageIndex: number,
-    requestGenText: string | undefined,
-    options: InteractivePageFetchOptions,
-  ):
-    | { readonly kind: 'dispatch' }
-    | { readonly kind: 'invalidated' }
-    | { readonly kind: 'cached'; readonly page: CatalogPage }
-    | { readonly kind: 'join'; readonly flight: WireFlight<CatalogObject> } {
-    if (this.state.directoryEpoch(directoryIdText) !== options.startEpoch) {
-      return { kind: 'invalidated' }
+  async #dispatchWithSlot<T>(
+    releaseSlot: () => void,
+    prepare: () => SlotDispatchDecision<T>,
+  ): Promise<
+    | { readonly kind: 'done'; readonly value: T }
+    | { readonly kind: 'object'; readonly object: CatalogObject }
+  > {
+    let slotTransferred = false
+    try {
+      const decision = prepare()
+      if (decision.kind === 'done') {
+        return decision
+      }
+      if (decision.kind === 'join') {
+        releaseSlot()
+        slotTransferred = true
+        return { kind: 'object', object: await decision.promise }
+      }
+      slotTransferred = true
+      return { kind: 'object', object: await decision.launch(releaseSlot) }
+    } finally {
+      if (!slotTransferred) {
+        releaseSlot()
+      }
     }
-    this.state.checkCachedFailure(directoryIdText, options.explicitRetry)
-    const cached = this.state.peekPage(directoryIdText, pageIndex)
-    if (cached !== undefined) {
-      return { kind: 'cached', page: cached }
-    }
-    const existing = this.#wireFlights.activeFlight(key, requestGenText)
-    if (existing !== undefined) {
-      return { kind: 'join', flight: existing }
-    }
-    return { kind: 'dispatch' }
   }
 
   #launchWireFlight(
@@ -484,9 +450,7 @@ export class CatalogPageFetcher {
         }
         // Persist a fresh page-0 directory failure before releasing the wire slot
         // so queued waiters observe failure-cache backoff without duplicating RPCs.
-        if (this.state.directoryEpoch(directoryIdText) === flightEpoch) {
-          this.state.recordDirectoryFailure(directoryIdText, opened.failure)
-        }
+        this.state.recordDirectoryFailure(directoryIdText, opened.failure, flightEpoch)
         return opened
       }
       this.state.checkSingleGeneration(opened.page)
@@ -499,20 +463,25 @@ export class CatalogPageFetcher {
           checkPageUniqueness: true,
         })
         this.state.acceptValidatedPage(validator, opened.page)
-        if (this.state.directoryEpoch(directoryIdText) === flightEpoch) {
-          this.state.clearSupersededFailure(directoryIdText)
-        }
+        this.state.clearSupersededFailure(directoryIdText, flightEpoch)
       }
       return opened
     } catch (error) {
       // Release the wire slot before any async protocol-failure teardown.
       releaseWireSlot()
       if (error instanceof CatalogProtocolViolation) {
-        this.state.invalidateDirectory(directoryIdText)
-        return await this.failProtocol(error.reason)
+        return await this.#failProtocolViolation(directoryIdText, error.reason)
       }
       throw error
     }
+  }
+
+  async #failProtocolViolation(directoryIdText: string, reason: unknown): Promise<never> {
+    this.state.invalidateDirectory(directoryIdText)
+    await this.#operations.failProtocol?.(reason)
+    throw new CatalogClientError('Authenticated catalog traffic violated its protocol', {
+      cause: reason,
+    })
   }
 
   async #fetchAndDecodePage(

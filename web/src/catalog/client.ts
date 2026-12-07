@@ -25,7 +25,6 @@ import {
   CatalogPageFetcher,
   identityText,
 } from './page-fetcher'
-import { runBoundedPagePipeline } from './page-pipeline'
 import {
   MemoryCatalogPageStore,
   type CatalogDirectoryStaging,
@@ -82,18 +81,19 @@ interface DirectoryLoadCall {
 }
 
 /**
- * Coordinates three orthogonal catalog views over one unified
+ * Coordinates four orthogonal catalog workflows over one unified
  * `CatalogPageFetcher` (shared per-(dir, page) in-flight deduplication and
- * two-tier page cache):
+ * encapsulated two-tier page cache):
  * - `loadDirectory` / `page` / `pages` / `entries`: full-directory verification
  *   and atomic commit into pinned transfer storage (`CatalogPageStore`), reusing
  *   all cached uncommitted pages (including non-contiguous pages) and in-flight RPCs.
  * - `createBrowseSession`: isolated interactive forward-cursor browsing backed
  *   by the bounded 16 MiB browse LRU and session-scoped next-page prefetch.
- * - `scanDirectoryUnordered` / `findEntry`: pipelined streaming reads
- *   (non-polluting by default, with optional bounded browse-cache retention for
- *   small directories) — unordered cached-first for selection shape probing or
- *   sorted single-entry lookup.
+ * - `scanDirectoryUnordered`: cached-first unordered streaming for selection
+ *   shape probing and unselected-directory traversal (non-polluting by default,
+ *   with optional bounded browse-cache retention for small directories).
+ * - `findEntry`: canonical UTF-8 single-entry lookup with 0-RTT sparse-cache
+ *   inference, ordered short-circuiting, and `(k - 1, k)` retention.
  */
 export class CatalogClient {
   readonly #fetcher: CatalogPageFetcher
@@ -122,7 +122,7 @@ export class CatalogClient {
     this.#fetcher.state.requireOpen()
     options.signal?.throwIfAborted()
     const directoryIdText = identityText(directoryId, 'directory ID')
-    const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
+    const committed = this.#fetcher.state.committedDirectory(directoryIdText)
     if (committed !== undefined) return committed
     const explicitRetry = options.explicitRetry ?? false
     this.#fetcher.state.checkCachedFailure(directoryIdText, explicitRetry)
@@ -154,11 +154,12 @@ export class CatalogClient {
 
   /**
    * Streams authenticated pages for order-independent consumers (such as
-   * selection shape probing), delivering already-verified cached pages
-   * (including sparse browse LRU pages) first in 0 RTT before fetching missing
-   * pages over the network without duplicate `pageIndex` callbacks.
-   * Non-polluting by default unless `options.retainBrowseCacheMaxPages` opts
-   * small directories into bounded browse-cache retention.
+   * selection shape probing and unselected-directory traversal), delivering
+   * already-verified cached pages (including sparse browse LRU pages) first in
+   * 0 RTT before fetching missing pages over the network without duplicate
+   * `pageIndex` callbacks. Non-polluting by default unless
+   * `options.retainBrowseCacheMaxPages` opts small directories into bounded
+   * browse-cache retention.
    */
   async scanDirectoryUnordered(
     directoryId: Uint8Array,
@@ -224,19 +225,16 @@ export class CatalogClient {
 
   close(): void {
     const reason = new DOMException('Catalog client closed', 'AbortError')
-    if (!this.#fetcher.beginClose(reason)) return
-    const loadCalls = [...this.#inflightLoads.values()]
-    this.#inflightLoads.clear()
-    for (const call of loadCalls) {
-      if (!call.controller.signal.aborted) {
-        call.controller.abort(reason)
+    this.#fetcher.close(reason, (closeReason) => {
+      const loadCalls = [...this.#inflightLoads.values()]
+      this.#inflightLoads.clear()
+      for (const call of loadCalls) {
+        if (!call.controller.signal.aborted) {
+          call.controller.abort(closeReason)
+        }
       }
-    }
-    const pending: Promise<unknown>[] = [
-      ...this.#pendingLoadCleanup,
-      ...this.#fetcher.abortAndCollectPending(reason),
-    ]
-    this.#fetcher.finishClose(pending)
+      return [...this.#pendingLoadCleanup]
+    })
   }
 
   #startDirectoryLoad(
@@ -294,29 +292,23 @@ export class CatalogClient {
   ): Promise<CommittedDirectory> {
     let staging: CatalogDirectoryStaging | undefined
     const ensureStaging = (): CatalogDirectoryStaging => {
-      staging ??= this.#fetcher.state.store.begin(directoryIdText)
+      staging ??= this.#fetcher.state.beginStaging(directoryIdText)
       return staging
     }
     this.#fetcher.state.requireOpen()
     signal.throwIfAborted()
-    const committed = this.#fetcher.state.store.loadDirectory(directoryIdText)
+    const committed = this.#fetcher.state.committedDirectory(directoryIdText)
     if (committed !== undefined) return committed
     try {
-      try {
-        return await this.#stageAndCommitDirectory(
+      return await this.#fetcher.runProtocolGuarded(directoryIdText, () =>
+        this.#stageAndCommitDirectory(
           directoryId,
           directoryIdText,
           call,
           ensureStaging,
           signal,
-        )
-      } catch (error) {
-        if (error instanceof CatalogProtocolViolation) {
-          this.#fetcher.state.invalidateDirectory(directoryIdText)
-          return await this.#fetcher.failProtocol(error.reason)
-        }
-        throw error
-      }
+        ),
+      )
     } catch (error) {
       this.#cleanupFailedLoad(staging)
       throw error
@@ -377,6 +369,10 @@ export class CatalogClient {
     if (first.kind === 'failure') {
       throw new DirectoryFailureError(first.failure)
     }
+    const committedDuringFetch = this.#fetcher.state.committedDirectory(directoryIdText)
+    if (committedDuringFetch !== undefined) {
+      return committedDuringFetch
+    }
     const firstPage = first.page
     acceptPage(firstPage)
     if (firstPage.pageCount === 1) {
@@ -386,36 +382,21 @@ export class CatalogClient {
     const expectedPageCount = firstPage.pageCount
     let nextPageIndex = 1
     while (nextPageIndex < expectedPageCount) {
-      const cached = this.#fetcher.state.peekUncommittedPage(directoryIdText, nextPageIndex)
+      const cached = this.#fetcher.state.peekPage(directoryIdText, nextPageIndex)
       if (cached === undefined) break
       acceptPage(cached)
       nextPageIndex += 1
     }
     if (nextPageIndex < expectedPageCount) {
-      const generation = firstPage.generation.slice()
-      await runBoundedPagePipeline({
-        pageCount: expectedPageCount,
+      await this.#fetcher.pipelineContinuationPages({
+        directoryId,
+        directoryIdText,
+        generation: firstPage.generation.slice(),
         startPageIndex: nextPageIndex,
-        windowSize: this.#fetcher.pipelineWindowSize,
-        subscribeWake: (listener) => this.#fetcher.subscribePipelineWake(listener),
+        pageCount: expectedPageCount,
         signal,
-        startPage: (pageIndex, mode, workerSignal) =>
-          this.#fetcher.startPipelinePage(
-            directoryId,
-            directoryIdText,
-            generation,
-            pageIndex,
-            mode,
-            workerSignal,
-          ),
-        consumePage: (_pageIndex, opened) => {
-          signal.throwIfAborted()
-          if (opened.kind !== 'page') {
-            throw new CatalogProtocolViolation(
-              new CatalogProtocolError('Unexpected directory failure on continuation page'),
-            )
-          }
-          acceptPage(opened.page)
+        onPage: (page) => {
+          acceptPage(page)
         },
       })
     }
