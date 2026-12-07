@@ -120,7 +120,9 @@ func TestObserveReceiveDrainsProgressAndFinishesLineBeforePausePromptAndResumesO
 			},
 			Transfer: transfer.JobResult{
 				Progress: transfer.ReceiveProgressSnapshot{
+					Discovery:            transfer.DiscoveryComplete,
 					RestartReusableBytes: 5,
+					CountersExact:        true,
 				},
 			},
 		}
@@ -150,6 +152,9 @@ func TestObserveReceiveDrainsProgressAndFinishesLineBeforePausePromptAndResumesO
 		idxPaused := strings.Index(waitingOutput, "\r\x1b[2K\nDownload paused: a destination collision")
 		if idx40 < 0 || idx50 <= idx40 || idxPaused <= idx50 {
 			t.Fatalf("buffered progress did not drain and finish before pause prompt:\n%q", waitingOutput)
+		}
+		if !strings.Contains(waitingOutput, "Saved partials: 5 B.") {
+			t.Fatalf("pause prompt omitted saved partials:\n%q", waitingOutput)
 		}
 		if !strings.HasSuffix(waitingOutput, promptLine) {
 			t.Fatalf("pause prompt left ANSI progress armed on input line:\n%q", waitingOutput)

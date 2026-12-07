@@ -155,7 +155,9 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	switch recovery.Retention {
 	case engine.ReceiveRetentionCheckpoints:
 		if !recovery.NeedsNewLink() {
-			a.writeCompleteLine("Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", result.Transfer.Progress.RestartReusableBytes, result.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, result.Transfer.Progress.PreviouslyPublishedBytes)
+			if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
+				a.writeCompleteLine("%s", line)
+			}
 		}
 	case engine.ReceiveRetentionDiscarded:
 		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
@@ -426,7 +428,11 @@ func (a *App) promptReceiveRecovery(ctx context.Context, reader *bufio.Reader, p
 	if err := ctx.Err(); err != nil {
 		return engine.ReceiveRecoveryExit, err
 	}
-	a.writeCompleteLine("Download paused: %s. Saved partials: %d bytes. Previously delivered: %d files (%d bytes).", receivePauseReason(pause), pause.Transfer.Progress.RestartReusableBytes, pause.Transfer.Progress.FileOutcomes.PreviouslyPublishedFiles, pause.Transfer.Progress.PreviouslyPublishedBytes)
+	if retained, ok := humanoutput.FormatRetainedProgress(pause.Transfer.Progress); ok {
+		a.writeCompleteLine("Download paused: %s. %s", receivePauseReason(pause), retained)
+	} else {
+		a.writeCompleteLine("Download paused: %s.", receivePauseReason(pause))
+	}
 	a.reportBlockedReceiveItems(pause.ItemFailures)
 	if pause.Allows(engine.ReceiveRecoveryRetry) && pause.Recovery.HasSourceDrift() {
 		a.writeCompleteLine("%s Retry can finish the rest.", partialSourceChangeNote)

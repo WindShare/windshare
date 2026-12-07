@@ -34,3 +34,17 @@ func TestDiagnosticCapacityWaitKeepsJobAndProtocolOwnership(t *testing.T) {
 		t.Fatal("diagnostic borrowed mutable progress")
 	}
 }
+
+func TestDiscoveryStatusValid(t *testing.T) {
+	t.Parallel()
+	for _, status := range []DiscoveryStatus{DiscoveryOpen, DiscoveryComplete, DiscoveryFailed} {
+		if !status.Valid() {
+			t.Fatalf("DiscoveryStatus(%d).Valid() = false, want true", status)
+		}
+	}
+	for _, status := range []DiscoveryStatus{0, DiscoveryFailed + 1, DiscoveryStatus(99)} {
+		if status.Valid() {
+			t.Fatalf("DiscoveryStatus(%d).Valid() = true, want false", status)
+		}
+	}
+}

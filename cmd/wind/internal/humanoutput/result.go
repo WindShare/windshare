@@ -138,11 +138,7 @@ func formatOutcomeSummary(result TransferResult, separator string) string {
 	if result.OmittedDiagnostics != 0 {
 		parts = append(parts, countedResultNoun(result, result.OmittedDiagnostics, "diagnostic omitted", "diagnostics omitted"))
 	}
-	bytePrefix := ""
-	if !result.CountersExact {
-		bytePrefix = ">="
-	}
-	parts = append(parts, bytePrefix+FormatBytes(result.PublishedBytes))
+	parts = append(parts, formatCounterBytes(result.PublishedBytes, result.CountersExact))
 	return strings.Join(parts, separator)
 }
 
@@ -160,28 +156,35 @@ func residualItemBlockedFiles(outcomes transfer.FileOutcomeSummary) uint64 {
 	return outcomes.ItemBlockedFiles - classified
 }
 
-func resultCount(result TransferResult, count uint64) string {
-	prefix := ""
-	if !result.CountersExact {
-		prefix = ">="
+func counterPrefix(exact bool) string {
+	if !exact {
+		return ">="
 	}
-	return prefix + formatCount(count)
+	return ""
+}
+
+func formatCounterBytes(value uint64, exact bool) string {
+	return counterPrefix(exact) + FormatBytes(value)
+}
+
+func countedNoun(count uint64, exact bool, singular, plural string) string {
+	label := plural
+	if count == 1 {
+		label = singular
+	}
+	return counterPrefix(exact) + formatCount(count) + " " + label
+}
+
+func resultCount(result TransferResult, count uint64) string {
+	return counterPrefix(result.CountersExact) + formatCount(count)
 }
 
 func countedResultNoun(result TransferResult, count uint64, singular, plural string) string {
-	label := plural
-	if count == 1 {
-		label = singular
-	}
-	return resultCount(result, count) + " " + label
+	return countedNoun(count, result.CountersExact, singular, plural)
 }
 
 func exactCountedNoun(count uint64, singular, plural string) string {
-	label := plural
-	if count == 1 {
-		label = singular
-	}
-	return formatCount(count) + " " + label
+	return countedNoun(count, true, singular, plural)
 }
 
 func formatNameAdjustments(summary engine.NameAdjustmentSummary) []terminalcanvas.Line {
@@ -229,4 +232,29 @@ func formatShareResult(result ShareResult, symbols Symbols) terminalcanvas.Line 
 		failure = *result.Failure
 	}
 	return statusLine(symbols.Failure, "Sharing failed: "+failureMessage(failure), terminalcanvas.StyleError)
+}
+
+// FormatRetainedProgress formats a transfer job's persisted partial bytes
+// (RestartReusableBytes) and earlier-run deliveries (PreviouslyPublished*) with
+// the same byte units, digit grouping, noun agreement, and inexact-counter
+// prefix as the outcome summary.
+//
+// It returns ("", false) when progress has no recorded discovery state (for
+// example, a retry attempt that failed during connection or preparation before
+// a TransferJob started), so callers never misreport an uninitialized snapshot
+// as ">=0 B".
+func FormatRetainedProgress(progress transfer.ReceiveProgressSnapshot) (string, bool) {
+	if !progress.Discovery.Valid() {
+		return "", false
+	}
+	line := "Saved partials: " + formatCounterBytes(progress.RestartReusableBytes, progress.CountersExact) + "."
+	// PreviouslyPublished* counters are monotonically incremented only for
+	// earlier-run deliveries, so omitting the clause when both are zero avoids
+	// contradicting current-run downloads on a first pause or printing ">=0".
+	if progress.FileOutcomes.PreviouslyPublishedFiles != 0 || progress.PreviouslyPublishedBytes != 0 {
+		line += " Previously delivered: " +
+			countedNoun(progress.FileOutcomes.PreviouslyPublishedFiles, progress.CountersExact, "file", "files") +
+			" (" + formatCounterBytes(progress.PreviouslyPublishedBytes, progress.CountersExact) + ")."
+	}
+	return line, true
 }

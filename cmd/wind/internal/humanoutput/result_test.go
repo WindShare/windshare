@@ -220,3 +220,93 @@ func TestTransferResultFormatsNameAdjustmentsOnlyWhenPresent(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		progress transfer.ReceiveProgressSnapshot
+		want     string
+		wantOK   bool
+	}{
+		{
+			name:     "uninitialized zero snapshot is omitted instead of printing >=0",
+			progress: transfer.ReceiveProgressSnapshot{},
+			want:     "",
+			wantOK:   false,
+		},
+		{
+			name:     "invalid discovery status is omitted",
+			progress: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryStatus(99), CountersExact: true},
+			want:     "",
+			wantOK:   false,
+		},
+		{
+			name:     "first pause with nothing saved omits previously delivered clause",
+			progress: transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryOpen, CountersExact: true},
+			want:     "Saved partials: 0 B.",
+			wantOK:   true,
+		},
+		{
+			name: "first pause with saved partials omits previously delivered clause",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 679_477_248, CountersExact: true,
+			},
+			want:   "Saved partials: 679.5 MB.",
+			wantOK: true,
+		},
+		{
+			name: "one previously delivered file is singular",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 679_477_248, PreviouslyPublishedBytes: 2,
+				FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 1}, CountersExact: true,
+			},
+			want:   "Saved partials: 679.5 MB. Previously delivered: 1 file (2 B).",
+			wantOK: true,
+		},
+		{
+			name: "previously delivered empty file is still reported",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryComplete, FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 1},
+				CountersExact: true,
+			},
+			want:   "Saved partials: 0 B. Previously delivered: 1 file (0 B).",
+			wantOK: true,
+		},
+		{
+			name: "large counts use digit grouping",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 999, PreviouslyPublishedBytes: 8_900,
+				FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 2_002}, CountersExact: true,
+			},
+			want:   "Saved partials: 999 B. Previously delivered: 2,002 files (8.9 KB).",
+			wantOK: true,
+		},
+		{
+			name: "saturated counters with earlier deliveries use lower-bound prefix",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 1_500_000_000, PreviouslyPublishedBytes: 3_000,
+				FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 3},
+			},
+			want:   "Saved partials: >=1.5 GB. Previously delivered: >=3 files (>=3.0 KB).",
+			wantOK: true,
+		},
+		{
+			name: "saturated counters without earlier deliveries omit zero previously delivered clause",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryFailed, RestartReusableBytes: 1_500_000_000,
+			},
+			want:   "Saved partials: >=1.5 GB.",
+			wantOK: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := FormatRetainedProgress(test.progress)
+			if ok != test.wantOK || got != test.want {
+				t.Fatalf("FormatRetainedProgress() = (%q, %t), want (%q, %t)", got, ok, test.want, test.wantOK)
+			}
+		})
+	}
+}

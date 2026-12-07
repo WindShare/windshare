@@ -666,6 +666,12 @@ func TestReceiveItemFailureLabels(t *testing.T) {
 }
 
 func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
+	startedJob := transfer.JobResult{
+		Progress: transfer.ReceiveProgressSnapshot{
+			Discovery:     transfer.DiscoveryComplete,
+			CountersExact: true,
+		},
+	}
 	tests := []struct {
 		name         string
 		pause        engine.ReceivePause
@@ -681,9 +687,10 @@ func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
 				ItemFailures: engine.ReceiveItemFailures{
 					Files: []engine.ReceiveFileFailure{{Path: "payload.bin", Kind: engine.ReceiveFileFailureTimedOut}},
 				},
+				Transfer: startedJob,
 			},
-			wantPresent:  []string{"Download paused: The operation timed out. Saved partials:", `"payload.bin": timed out`},
-			wantExcluded: []string{"transfer or output failure", outputFailureFileReason, ".."},
+			wantPresent:  []string{"Download paused: The operation timed out. Saved partials: 0 B.", `"payload.bin": timed out`},
+			wantExcluded: []string{"transfer or output failure", outputFailureFileReason, "..", ">="},
 		},
 		{
 			name: "relay access denied aligns headline and transfer file line",
@@ -694,9 +701,10 @@ func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
 				ItemFailures: engine.ReceiveItemFailures{
 					Files: []engine.ReceiveFileFailure{{Path: "payload.bin", Kind: engine.ReceiveFileFailureTransfer}},
 				},
+				Transfer: startedJob,
 			},
-			wantPresent:  []string{"Download paused: Relay access was denied. Saved partials:", `"payload.bin": transfer failure`},
-			wantExcluded: []string{"transfer or output failure", outputFailureFileReason, ".."},
+			wantPresent:  []string{"Download paused: Relay access was denied. Saved partials: 0 B.", `"payload.bin": transfer failure`},
+			wantExcluded: []string{"transfer or output failure", outputFailureFileReason, "..", ">="},
 		},
 		{
 			name: "local output failure aligns headline with file and directory output lines",
@@ -708,18 +716,20 @@ func TestReceivePausePromptAlignsHeadlineAndItemLabels(t *testing.T) {
 					Files:       []engine.ReceiveFileFailure{{Path: "payload.bin", Kind: engine.ReceiveFileFailureOutput}},
 					Directories: []engine.ReceiveDirectoryFailure{{Path: "sub", Kind: engine.ReceiveDirectoryFailureOutput}},
 				},
+				Transfer: startedJob,
 			},
-			wantPresent:  []string{"Download paused: The destination could not be updated safely. Saved partials:", `"payload.bin": output failure`, `"sub": output failure`},
-			wantExcluded: []string{"transfer or output failure", directoryUnavailableReason, ".."},
+			wantPresent:  []string{"Download paused: The destination could not be updated safely. Saved partials: 0 B.", `"payload.bin": output failure`, `"sub": output failure`},
+			wantExcluded: []string{"transfer or output failure", directoryUnavailableReason, "..", ">="},
 		},
 		{
 			name: "zero failure uses neutral pause headline",
 			pause: engine.ReceivePause{
 				Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
 				Actions:  []engine.ReceiveRecoveryAction{engine.ReceiveRecoveryExit},
+				Transfer: startedJob,
 			},
-			wantPresent:  []string{"Download paused: the transfer could not finish. Saved partials:"},
-			wantExcluded: []string{"transfer or output failure", ".."},
+			wantPresent:  []string{"Download paused: the transfer could not finish. Saved partials: 0 B."},
+			wantExcluded: []string{"transfer or output failure", "..", ">="},
 		},
 	}
 
