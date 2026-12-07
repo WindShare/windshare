@@ -664,3 +664,57 @@ func TestHostDesktopSingleFilePreviewRevisionChangedLocksSessionAndKeepsMultiFil
 		return multiStartCalls.Load() == 1
 	})
 }
+
+func TestClassifyPreviewHTTPErrorPrioritizesRevisionChangedOverAutoDeferred(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantStatus  int
+		wantCode    string
+		wantChanged bool
+	}{
+		{
+			name:        "revision changed wins even if also wrapped with auto deferred",
+			err:         fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewRevisionChanged),
+			wantStatus:  http.StatusConflict,
+			wantCode:    "preview_revision_changed",
+			wantChanged: true,
+		},
+		{
+			name:       "auto deferred wrapping corrupt stays preview_deferred",
+			err:        fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewCorrupt),
+			wantStatus: http.StatusConflict,
+			wantCode:   "preview_deferred",
+		},
+		{
+			name:       "auto deferred wrapping too large stays preview_deferred",
+			err:        fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewTooLarge),
+			wantStatus: http.StatusConflict,
+			wantCode:   "preview_deferred",
+		},
+		{
+			name:       "auto deferred wrapping unsupported stays preview_deferred",
+			err:        fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewUnsupported),
+			wantStatus: http.StatusConflict,
+			wantCode:   "preview_deferred",
+		},
+		{
+			name:       "closed session maps to 503 preview_session_unavailable",
+			err:        engine.ErrClosed,
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "preview_session_unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, payload := classifyPreviewHTTPError(tc.err)
+			if status != tc.wantStatus || payload == nil || payload.Code != tc.wantCode {
+				t.Fatalf("classifyPreviewHTTPError(%v) = (%d, %+v), want (%d, %q)", tc.err, status, payload, tc.wantStatus, tc.wantCode)
+			}
+			if got := isPreviewSourceChanged(tc.err, payload); got != tc.wantChanged {
+				t.Fatalf("isPreviewSourceChanged(%v) = %v, want %v", tc.err, got, tc.wantChanged)
+			}
+		})
+	}
+}

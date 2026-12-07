@@ -54,6 +54,15 @@ var (
 	ErrCorrupt           = errors.New("preview file header is malformed")
 )
 
+// IsContentRejection reports whether err is a format, size, or header-corruption
+// rejection produced by preview validation rather than an underlying read,
+// cancellation, session, or revision-drift failure.
+func IsContentRejection(err error) bool {
+	return errors.Is(err, ErrUnsupportedFormat) ||
+		errors.Is(err, ErrTooLarge) ||
+		errors.Is(err, ErrCorrupt)
+}
+
 var (
 	pngSignature = []byte{137, 80, 78, 71, 13, 10, 26, 10}
 	jpegStart    = []byte{0xff, 0xd8}

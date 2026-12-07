@@ -2,8 +2,10 @@ package preview
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -515,5 +517,31 @@ func TestValidateTextHandlesTruncatedMultibyteUTF8AndRejectsBinary(t *testing.T)
 	// Binary NUL byte must be rejected.
 	if _, err := ValidateText([]byte("hello\x00world"), 11); !errors.Is(err, ErrUnsupportedFormat) {
 		t.Fatalf("expected NUL binary payload to fail, got %v", err)
+	}
+}
+
+func TestIsContentRejectionDistinguishesPolicyFromRuntimeErrors(t *testing.T) {
+	for _, err := range []error{
+		ErrUnsupportedFormat,
+		ErrTooLarge,
+		ErrCorrupt,
+		fmt.Errorf("wrapped: %w", ErrCorrupt),
+	} {
+		if !IsContentRejection(err) {
+			t.Fatalf("IsContentRejection(%v) = false, want true", err)
+		}
+	}
+
+	for _, err := range []error{
+		nil,
+		ErrRevisionChanged,
+		ErrAutoDeferred,
+		context.Canceled,
+		context.DeadlineExceeded,
+		errors.New("transport reset"),
+	} {
+		if IsContentRejection(err) {
+			t.Fatalf("IsContentRejection(%v) = true, want false", err)
+		}
 	}
 }

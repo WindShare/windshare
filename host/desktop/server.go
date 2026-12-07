@@ -286,10 +286,12 @@ func isPreviewSourceChanged(err error, payload *Failure) bool {
 
 func classifyPreviewHTTPError(err error) (int, *Failure) {
 	switch {
-	case errors.Is(err, engine.ErrPreviewAutoDeferred):
-		return http.StatusConflict, failure("preview_deferred", err)
+	// Source drift takes precedence over speculative auto-deferral so HTTP
+	// classification never disagrees with isPreviewSourceChanged / host locking.
 	case errors.Is(err, engine.ErrPreviewRevisionChanged):
 		return http.StatusConflict, failure("preview_revision_changed", err)
+	case errors.Is(err, engine.ErrPreviewAutoDeferred):
+		return http.StatusConflict, failure("preview_deferred", err)
 	case errors.Is(err, engine.ErrPreviewTooLarge):
 		return http.StatusRequestEntityTooLarge, failure("preview_too_large", err)
 	case errors.Is(err, engine.ErrPreviewUnsupported):
