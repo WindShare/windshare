@@ -57,10 +57,9 @@ export type InternalScanVisitor = (
 export interface CatalogScanOptions extends CatalogRequestOptions {
   /**
    * When true, freshly verified pages belonging to small directories (at most
-   * `SMALL_DIRECTORY_BROWSE_CACHE_MAX_PAGES` pages) are published into the
-   * evictable browse cache instead of discarded. Wider directories remain
-   * strictly non-polluting so exploratory scans never thrash hot browse LRU
-   * entries.
+   * `SMALL_DIRECTORY_MAX_PAGES` pages) are published into the evictable browse
+   * cache instead of discarded. Wider directories remain strictly non-polluting
+   * so exploratory scans never thrash hot browse LRU entries.
    */
   readonly cacheSmallDirectory?: boolean
 }
@@ -86,9 +85,10 @@ interface ScanState {
 }
 
 // Directories fitting within page 0 plus one pipelined continuation wave
-// (4 pages / 1,024 entries) are small enough to warm the 16 MiB browse LRU
-// without risking cache thrashing during exploratory scans.
-const SMALL_DIRECTORY_BROWSE_CACHE_MAX_PAGES = 4
+// (4 pages / 1,024 entries) are small enough to finish in ~1 extra RTT and
+// warm the 16 MiB browse LRU without risking cache thrashing during
+// exploratory scans.
+export const SMALL_DIRECTORY_MAX_PAGES = 4
 const NEVER_ABORTED_SIGNAL = new AbortController().signal
 
 /**
@@ -307,7 +307,7 @@ function deliverScanPage(
   if (
     freshValidator !== undefined &&
     scan.cacheSmallDirectory &&
-    page.pageCount <= SMALL_DIRECTORY_BROWSE_CACHE_MAX_PAGES
+    page.pageCount <= SMALL_DIRECTORY_MAX_PAGES
   ) {
     fetcher.state.publishVerifiedBrowsePage(scan.directoryIdText, page, {
       validator: freshValidator,

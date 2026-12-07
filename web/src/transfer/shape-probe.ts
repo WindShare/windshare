@@ -1,4 +1,9 @@
-import { CatalogClientError, type CatalogClient, type CatalogScanOptions } from '../catalog/client'
+import {
+  CatalogClientError,
+  SMALL_DIRECTORY_MAX_PAGES,
+  type CatalogClient,
+  type CatalogScanOptions,
+} from '../catalog/client'
 import { CATALOG_PATH_DEPTH, snapshotCatalogPath } from '../catalog/path-policy'
 import type { CatalogEntry, CatalogPage, ShareDescriptor } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
@@ -41,10 +46,11 @@ const SHAPE_FALLBACK_DIRECTORY_LIMIT = 4
 // Bound guided ancestor verification to the maximum legal catalog depth plus root
 // so deep explicitly selected targets still resolve without allowing unbounded walks.
 const SHAPE_GUIDED_DIRECTORY_LIMIT = CATALOG_PATH_DEPTH + 1
-// Small flat directories (up to 4 pages / 1,024 entries, ~1 pipelined round-trip
-// past page 0) finish probing so Quick ZIP and upfront size/quota warnings stay
-// accurate; wider directories settle on page 0 so offer planning stays 1-RTT.
-export const SHAPE_EXACT_FLAT_PAGE_LIMIT = 4
+// Small flat directories (up to SMALL_DIRECTORY_MAX_PAGES / 1,024 entries,
+// ~1 pipelined round-trip past page 0) finish probing so Quick ZIP and upfront
+// size/quota warnings stay accurate and cacheSmallDirectory warms the browse
+// cache in lockstep; wider directories settle on page 0 so offer planning stays 1-RTT.
+export const SHAPE_EXACT_FLAT_PAGE_LIMIT = SMALL_DIRECTORY_MAX_PAGES
 
 export type ShapeProbeCatalog = Pick<CatalogClient, 'scanDirectoryUnordered'>
 

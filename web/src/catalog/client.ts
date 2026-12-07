@@ -40,14 +40,15 @@ import type {
 } from './records'
 
 export { type CatalogBrowseSession } from './browse-session'
-export type {
-  CatalogDiscoveryClaimOptions,
-  CatalogDiscoveryPageOwnership,
-  CatalogDiscoveryScanVisitor,
-  CatalogDiscoverySession,
-  CatalogScanAction,
-  CatalogScanOptions,
-  CatalogScanPageVisitor,
+export {
+  SMALL_DIRECTORY_MAX_PAGES,
+  type CatalogDiscoveryClaimOptions,
+  type CatalogDiscoveryPageOwnership,
+  type CatalogDiscoveryScanVisitor,
+  type CatalogDiscoverySession,
+  type CatalogScanAction,
+  type CatalogScanOptions,
+  type CatalogScanPageVisitor,
 } from './directory-scan'
 export type { CatalogEntryMatch } from './entry-lookup'
 export {

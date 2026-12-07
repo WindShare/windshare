@@ -43,15 +43,19 @@ vi.mock('../../src/catalog/records', async (importOriginal) => {
   }
 })
 
-vi.mock('../../src/catalog/client', () => ({
-  CatalogClient: class {
-    constructor(options: Record<string, unknown>) {
-      captured.catalogOptions.push(options)
-    }
+vi.mock('../../src/catalog/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/catalog/client')>()
+  return {
+    ...actual,
+    CatalogClient: class {
+      constructor(options: Record<string, unknown>) {
+        captured.catalogOptions.push(options)
+      }
 
-    close(): void {}
-  },
-}))
+      close(): void {}
+    },
+  }
+})
 
 vi.mock('../../src/transport/relay/receiver', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/transport/relay/receiver')>()

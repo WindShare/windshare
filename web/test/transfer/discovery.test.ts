@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   DirectoryFailureError,
+  SMALL_DIRECTORY_MAX_PAGES,
   type CatalogRequestOptions,
   type CatalogScanPageVisitor,
 } from '../../src/catalog/client'
@@ -704,6 +705,7 @@ describe('folder offer probing and directory failure tolerance', () => {
   })
 
   it('completes 2-4 page flat roots for exact Quick ZIP and size probing, while settling wider roots on page 0', async () => {
+    expect(SHAPE_EXACT_FLAT_PAGE_LIMIT).toBe(SMALL_DIRECTORY_MAX_PAGES)
     expect(SHAPE_EXACT_FLAT_PAGE_LIMIT).toBe(4)
 
     const twoPageFlat = makeCatalogTree([
