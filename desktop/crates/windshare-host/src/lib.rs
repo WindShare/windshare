@@ -60,7 +60,7 @@ pub use preview::{
     ReceivePreviewMode, ReceivePreviewRequest,
 };
 
-use request::Command;
+use request::{Command, CommandValidationError};
 use std::{
     sync::{
         Arc, Mutex,
@@ -213,7 +213,7 @@ fn stop_plan(model: &Model, operation_id: &str) -> Option<(StopKind, Option<Stri
 
 pub(crate) enum EnqueueError {
     Closing,
-    Invalid(String),
+    Invalid(CommandValidationError),
     QueueFull,
     ChannelClosed,
 }
@@ -228,12 +228,12 @@ impl EnqueueError {
         }
     }
 
-    fn into_message(self) -> String {
+    pub(crate) fn into_failure(self) -> Failure {
         match self {
-            Self::Closing => "WindShare is closing".into(),
-            Self::Invalid(message) => message,
-            Self::QueueFull => "sending on a full channel".into(),
-            Self::ChannelClosed => "sending on a closed channel".into(),
+            Self::Closing => Failure::from("WindShare is closing".to_owned()),
+            Self::Invalid(error) => error.into_failure(),
+            Self::QueueFull => Failure::from("sending on a full channel".to_owned()),
+            Self::ChannelClosed => Failure::from("sending on a closed channel".to_owned()),
         }
     }
 }
@@ -306,13 +306,11 @@ impl Controller {
             })
     }
 
-    fn enqueue(&self, command: Command) -> Result<(), String> {
-        self.enqueue_command(command)
-            .map_err(EnqueueError::into_message)
-    }
-
     fn command(&self, command: Command) -> bool {
-        let error = self.enqueue(command).err().map(Failure::from);
+        let error = self
+            .enqueue_command(command)
+            .err()
+            .map(EnqueueError::into_failure);
         let queued = error.is_none();
         self.shared.update(|draft| draft.set_command_error(error));
         let _ = self.shared.wake.notify();
@@ -359,7 +357,7 @@ impl Controller {
         self.shared.update(|draft| {
             // Keep the model lock while recording the pending request so a fast
             // host reply cannot arrive before the UI observes the in-flight state.
-            let next = match self.enqueue(Command::Account {
+            let next = match self.enqueue_command(Command::Account {
                 operation_id: id.clone(),
                 account,
             }) {
@@ -370,9 +368,9 @@ impl Controller {
                         action,
                     }
                 }
-                Err(message) => AccountRequest::Failed {
+                Err(error) => AccountRequest::Failed {
                     id: id.clone(),
-                    error: Failure::from(message),
+                    error: error.into_failure(),
                 },
             };
             draft.write().account_request = next;
@@ -430,7 +428,7 @@ impl Controller {
                         ?kind,
                         reason,
                     );
-                    draft.set_command_error(Some(Failure::from(error.into_message())));
+                    draft.set_command_error(Some(error.into_failure()));
                     outcome = StopOutcome::Failed;
                 }
             }
@@ -457,13 +455,14 @@ impl Controller {
             }
             // Keep the model lock until the pending state is installed so an
             // acknowledgement cannot arrive first and leave the control stuck.
-            let next = match self.enqueue(Command::SetSenderTrace {
+            let next = match self.enqueue_command(Command::SetSenderTrace {
                 sender_trace: enabled,
             }) {
                 Ok(()) => SenderTraceChange::Applying,
                 Err(error) => {
+                    let failure = error.into_failure();
                     tracing::warn!(event = "desktop.sender_trace_queue_failed",
-                        session_id = ?model.session_id, enabled, %error);
+                        session_id = ?model.session_id, enabled, error = %failure.message);
                     SenderTraceChange::Failed
                 }
             };
@@ -506,7 +505,7 @@ impl Controller {
         let id = self.operation_id("setup");
         let mut queued = false;
         self.shared.update(|draft| {
-            let next = match self.enqueue(Command::Configure {
+            let next = match self.enqueue_command(Command::Configure {
                 operation_id: operation_id.into(),
                 setup: request::SetupInput {
                     id: id.clone(),
@@ -521,9 +520,9 @@ impl Controller {
                         kind: SetupRequestKind::Configure,
                     }
                 }
-                Err(message) => SetupRequest::Rejected {
+                Err(error) => SetupRequest::Rejected {
                     id: id.clone(),
-                    error: Failure::from(message),
+                    error: error.into_failure(),
                 },
             };
             draft.write().setup_request = next;
@@ -556,7 +555,7 @@ impl Controller {
                 .context()
                 .filter(|ctx| ctx.id == id)
                 .map_or_default(|ctx| ctx.operation_id.clone());
-            let next = match self.enqueue(Command::GuestSetup {
+            let next = match self.enqueue_command(Command::GuestSetup {
                 setup_id: id.clone(),
             }) {
                 Ok(()) => {
@@ -567,9 +566,9 @@ impl Controller {
                         kind: SetupRequestKind::Guest,
                     }
                 }
-                Err(message) => SetupRequest::Rejected {
+                Err(error) => SetupRequest::Rejected {
                     id,
-                    error: Failure::from(message),
+                    error: error.into_failure(),
                 },
             };
             draft.write().setup_request = next;
@@ -611,7 +610,7 @@ impl Controller {
                     _ => None,
                 })
                 .unwrap_or_default();
-            let next = match self.enqueue(Command::CancelSetup {
+            let next = match self.enqueue_command(Command::CancelSetup {
                 setup_id: id.clone(),
             }) {
                 Ok(()) => {
@@ -624,9 +623,9 @@ impl Controller {
                         },
                     }
                 }
-                Err(message) => SetupRequest::Rejected {
+                Err(error) => SetupRequest::Rejected {
                     id,
-                    error: Failure::from(message),
+                    error: error.into_failure(),
                 },
             };
             draft.write().setup_request = next;

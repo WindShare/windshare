@@ -336,3 +336,44 @@ fn receive_open_request_lifecycle_and_connection_transitions() {
         ReceiveOpenRequest::Idle
     );
 }
+
+#[test]
+fn oversized_receive_commands_fail_locally_with_semantic_failure_codes() {
+    let (controller, receiver) = test_controller();
+    controller.shared.update(|draft| {
+        draft.write().receive_session = Some(connected_session("rs:1", "inst-a"));
+    });
+
+    let oversized_paths: Vec<String> = (0..1024)
+        .map(|index| format!("{index}/{}file.bin", "deep/".repeat(60)))
+        .collect();
+    assert!(
+        controller
+            .receive_download(download_input(
+                "rs:1",
+                ReceiveSelection::Paths(oversized_paths),
+            ))
+            .is_none()
+    );
+    assert!(receiver.try_recv().is_err());
+    let model = controller.model();
+    assert!(model.pending_receive_starts.is_empty());
+    let error = model
+        .command_error
+        .as_ref()
+        .expect("oversized download error");
+    assert_eq!(error.code, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE);
+    assert!(error.message.contains("download"));
+    assert!(!error.message.contains("share"));
+
+    assert!(!controller.receive_open(open_input(&"a".repeat(300 * 1024))));
+    assert!(receiver.try_recv().is_err());
+    let open_error = controller
+        .model()
+        .receive_open_request
+        .error()
+        .expect("oversized open error")
+        .clone();
+    assert_eq!(open_error.code, Failure::CODE_REQUEST_TOO_LARGE);
+    assert!(!open_error.message.contains("share"));
+}

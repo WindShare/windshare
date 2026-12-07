@@ -331,6 +331,35 @@ impl Command {
 
 const MAXIMUM_REQUEST_BYTES: usize = 256 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandValidationError {
+    ShareSelectionTooLarge,
+    ReceiveSelectionTooLarge,
+    RequestTooLarge,
+    Serialize(String),
+}
+
+impl CommandValidationError {
+    #[must_use]
+    pub fn into_failure(self) -> crate::Failure {
+        match self {
+            Self::ShareSelectionTooLarge => crate::Failure::new(
+                crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE,
+                "Too many selected paths; share their containing folder instead",
+            ),
+            Self::ReceiveSelectionTooLarge => crate::Failure::new(
+                crate::Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
+                "Too many selected items; download their containing folder instead",
+            ),
+            Self::RequestTooLarge => crate::Failure::new(
+                crate::Failure::CODE_REQUEST_TOO_LARGE,
+                "Request is too large",
+            ),
+            Self::Serialize(message) => crate::Failure::from(message),
+        }
+    }
+}
+
 impl Command {
     pub(crate) const fn pending_receive_id(&self) -> Option<u64> {
         match self {
@@ -341,18 +370,27 @@ impl Command {
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CommandValidationError> {
         // Reserve the longest possible request ID before the worker assigns one.
-        // An oversized selection must fail locally, not reconnect forever after
+        // An oversized request must fail locally, not reconnect forever after
         // the host rejects the WebSocket frame.
         let request = Request {
             id: u64::MAX.to_string(),
             command: self,
         };
-        let bytes = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec(&request)
+            .map_err(|error| CommandValidationError::Serialize(error.to_string()))?;
         if bytes.len() > MAXIMUM_REQUEST_BYTES {
-            return Err("Too many selected paths; share their containing folder instead".into());
+            return Err(self.oversized_error());
         }
         Ok(())
+    }
+
+    const fn oversized_error(&self) -> CommandValidationError {
+        match self {
+            Self::Create { .. } => CommandValidationError::ShareSelectionTooLarge,
+            Self::ReceiveDownload { .. } => CommandValidationError::ReceiveSelectionTooLarge,
+            _ => CommandValidationError::RequestTooLarge,
+        }
     }
 }

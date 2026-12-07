@@ -322,3 +322,63 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
     assert_eq!(dismiss_wire["command"], "receive_dismiss_page_error");
     assert_eq!(dismiss_wire["receive"]["session_id"], "rs:9");
 }
+
+#[test]
+fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
+    let oversized_segment = "long-path-segment/".repeat(20);
+    let oversized_paths: Vec<String> = (0..1024)
+        .map(|index| format!("{index}/{oversized_segment}file.bin"))
+        .collect();
+
+    let create = Command::Create {
+        operation_id: "share:1".into(),
+        paths: oversized_paths.clone(),
+    };
+    let create_error = create
+        .validate()
+        .expect_err("oversized create must fail")
+        .into_failure();
+    assert_eq!(
+        create_error.code,
+        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
+    );
+    assert!(create_error.message.contains("share"));
+    assert!(!create_error.message.contains("download"));
+
+    let receive_download = Command::ReceiveDownload {
+        operation_id: "receive:1".into(),
+        receive: crate::model::ReceiveWireInput {
+            session_id: "rs:1".into(),
+            destination: "/tmp/downloads".into(),
+            selection_mode: "paths".into(),
+            paths: oversized_paths,
+            ..Default::default()
+        },
+        pending_id: None,
+    };
+    let download_error = receive_download
+        .validate()
+        .expect_err("oversized receive_download must fail")
+        .into_failure();
+    assert_eq!(
+        download_error.code,
+        crate::Failure::CODE_RECEIVE_SELECTION_TOO_LARGE
+    );
+    assert!(download_error.message.contains("download"));
+    assert!(!download_error.message.contains("share"));
+
+    let receive_open = Command::ReceiveOpen {
+        receive: crate::model::ReceiveWireInput {
+            url: "a".repeat(300 * 1024),
+            ..Default::default()
+        },
+        pending_id: 1,
+    };
+    let open_error = receive_open
+        .validate()
+        .expect_err("oversized receive_open must fail")
+        .into_failure();
+    assert_eq!(open_error.code, crate::Failure::CODE_REQUEST_TOO_LARGE);
+    assert!(!open_error.message.contains("share"));
+    assert!(!open_error.message.contains("containing folder"));
+}

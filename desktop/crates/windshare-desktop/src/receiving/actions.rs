@@ -345,16 +345,20 @@ impl Desktop {
                 None => (ReceiveSelection::All, scope_name, None),
             },
         };
-        self.receive_ui.clear_selection();
-        let _ = self.start_native_receive_download(
-            session_id,
-            selection,
-            display_name,
-            display_kind,
-            false,
-            window,
-            cx,
-        );
+        if self
+            .start_native_receive_download(
+                session_id,
+                selection,
+                display_name,
+                display_kind,
+                false,
+                window,
+                cx,
+            )
+            .is_some()
+        {
+            self.receive_ui.clear_selection();
+        }
     }
 
     pub(super) fn start_entry_quick_download(

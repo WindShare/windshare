@@ -298,6 +298,13 @@ fn invalid_name_and_filesystem_root_failures_require_new_selection_and_reveal_of
             first_path: r"C:\a\report.pdf".into(),
             second_path: r"D:\b\Report.pdf".into(),
         },
+        ShareError::from_failure(
+            &windshare_host::Failure::new(
+                windshare_host::Failure::CODE_SHARE_SELECTION_TOO_LARGE,
+                "raw fallback",
+            ),
+            false,
+        ),
         ShareError::SourceUnsupported {
             path: Some("/tmp/loop-link".into()),
         },

@@ -86,6 +86,10 @@ fn oversized_selection_is_retained_as_failure_without_queueing() {
         .unwrap();
     let model = controller.model();
     assert_eq!(model.operations[0].id, id);
+    assert_eq!(
+        model.operations[0].failure().unwrap().code,
+        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
+    );
     assert!(
         model.operations[0]
             .error()
