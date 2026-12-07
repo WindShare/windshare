@@ -41,7 +41,9 @@ trap 'rm -rf -- ${stage:+"$stage"}' EXIT
 # are never web-reachable while os.rename/os.replace stay atomic.
 stage=$(mktemp -d "$root/.downloads-stage.XXXXXXXX")
 
-python3 - "$mode" "$root/downloads" "$stage" "$retain_versions" "$@" <<'PY'
+# Isolate Python from the sudo-inherited cwd, PYTHON* env vars, and user site-packages
+# while keeping cwd intact so operators can still pass a relative <stage_dir>.
+python3 -I - "$mode" "$root/downloads" "$stage" "$retain_versions" "$@" <<'PY'
 import contextlib
 import dataclasses
 import errno

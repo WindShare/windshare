@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Leave the sudo-inherited cwd immediately; all script paths are absolute and the archive comes from stdin.
+cd /
 
 if (( $# != 2 )); then
     echo 'windshare-install-web: expected <40-char revision> <64-char sha256>, with the archive on stdin' >&2
@@ -51,7 +53,8 @@ candidate=$(mktemp -d "$root/releases/.stage.XXXXXXXX")
 # Stream the caller-opened archive from stdin (preserved on FD 3 across the heredoc)
 # into a root-owned unlinked temp file while computing SHA-256 so root never opens caller paths.
 exec 3<&0
-python3 - 3 "$expected" "$candidate" <<'PY'
+# Run Python in isolated mode (-I) so cwd, PYTHON* env vars, and user site-packages cannot hijack stdlib imports.
+python3 -I - 3 "$expected" "$candidate" <<'PY'
 import gzip
 import hashlib
 import os
@@ -258,7 +261,7 @@ ln -s -- "$destination" "$link"
 mv -Tf -- "$link" "$root/current"
 exec 8<&-
 
-pruned=$(python3 - "$root/releases" "$destination" "$retain_releases" <<'PY'
+pruned=$(python3 -I - "$root/releases" "$destination" "$retain_releases" <<'PY'
 import pathlib, re, shutil, sys
 
 RELEASE_DIR_PATTERN = re.compile(r"^[0-9a-f]{40}-[0-9a-f]{64}$")

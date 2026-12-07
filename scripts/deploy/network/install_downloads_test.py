@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 
@@ -462,6 +463,77 @@ class InstallDownloadsTests(unittest.TestCase):
             )
             self.assertEqual(sym_dir_res.returncode, 1)
             self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
+
+    def test_shell_wrapper_isolates_python_while_preserving_relative_stage_dir(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper isolation tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, env = self._prepare_shell_installer(work, root)
+
+            sentinel = work / "hijacked"
+            decoy_code = (
+                f"with open({str(sentinel)!r}, 'w', encoding='utf-8') as handle:\n"
+                f"    handle.write('pwned')\n"
+                f"raise SystemExit('decoy module imported')\n"
+            )
+            decoy_cwd = work / "decoy-cwd"
+            decoy_pypath = work / "decoy-pypath"
+            decoy_cwd.mkdir()
+            decoy_pypath.mkdir()
+            for directory_path in (decoy_cwd, decoy_pypath):
+                for module_name in ("contextlib.py", "pathlib.py"):
+                    (directory_path / module_name).write_text(decoy_code, encoding="utf-8")
+
+            userbase = work / "userbase"
+            user_site = Path(
+                sysconfig.get_path(
+                    "purelib",
+                    scheme=sysconfig.get_preferred_scheme("user"),
+                    vars={"userbase": str(userbase)},
+                )
+            )
+            user_site.mkdir(parents=True)
+            (user_site / "usercustomize.py").write_text(decoy_code, encoding="utf-8")
+
+            env["PYTHONPATH"] = str(decoy_pypath)
+            env["PYTHONUSERBASE"] = str(userbase)
+
+            rel_stage = decoy_cwd / "incoming-rel"
+            sums_sha = build_stage_bundle(
+                rel_stage,
+                "v0.1.8",
+                {"windshare-v0.1.8-linux-amd64.tar.gz": b"bin-isolated"},
+            )
+
+            res_install = subprocess.run(
+                ["bash", str(script_copy), "install", "v0.1.8", "./incoming-rel", sums_sha],
+                cwd=decoy_cwd,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_install.returncode, 0, res_install.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertIn("event=downloads_installed version=v0.1.8", res_install.stdout)
+            self.assertEqual((root / "downloads/latest").read_text(encoding="utf-8"), "v0.1.8\n")
+
+            res_activate = subprocess.run(
+                ["bash", str(script_copy), "activate", "v0.1.8"],
+                cwd=decoy_cwd,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_activate.returncode, 0, res_activate.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertIn("event=downloads_activated version=v0.1.8", res_activate.stdout)
 
     def test_resolves_invoking_credentials_for_sudo_setuid_and_direct_root(self):
         ns = load_module_namespace()

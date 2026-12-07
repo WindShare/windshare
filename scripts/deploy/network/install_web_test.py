@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import unittest
@@ -576,6 +577,7 @@ class InstallWebTests(unittest.TestCase):
         runuser_stub.write_text(
             "#!/usr/bin/env bash\n"
             "set -eu\n"
+            "[[ $(pwd) == / ]]\n"
             "[[ ! -e /proc/$$/fd/3 && ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
             "[[ $1 == -u && $2 == windshare-network && $3 == -- ]]\n"
             f'printf "%s\\n" "$*" >> {shlex.quote(str(runuser_log))}\n',
@@ -681,6 +683,69 @@ class InstallWebTests(unittest.TestCase):
             sym_dir_res = run_shell_install(archive3, rev3, digest3)
             self.assertEqual(sym_dir_res.returncode, 1)
             self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
+
+    def test_shell_wrapper_isolates_python_from_cwd_and_environment(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper isolation tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, env, runuser_log = self._prepare_shell_installer(work, root)
+
+            directory = root / "directory"
+            directory.mkdir(parents=True)
+            os.chmod(root, 0o755)
+            os.chmod(directory, 0o755)
+
+            sentinel = work / "hijacked"
+            decoy_code = (
+                f"with open({str(sentinel)!r}, 'w', encoding='utf-8') as handle:\n"
+                f"    handle.write('pwned')\n"
+                f"raise SystemExit('decoy module imported')\n"
+            )
+            decoy_cwd = work / "decoy-cwd"
+            decoy_pypath = work / "decoy-pypath"
+            decoy_cwd.mkdir()
+            decoy_pypath.mkdir()
+            for directory_path in (decoy_cwd, decoy_pypath):
+                for module_name in ("gzip.py", "pathlib.py"):
+                    (directory_path / module_name).write_text(decoy_code, encoding="utf-8")
+
+            userbase = work / "userbase"
+            user_site = Path(
+                sysconfig.get_path(
+                    "purelib",
+                    scheme=sysconfig.get_preferred_scheme("user"),
+                    vars={"userbase": str(userbase)},
+                )
+            )
+            user_site.mkdir(parents=True)
+            (user_site / "usercustomize.py").write_text(decoy_code, encoding="utf-8")
+
+            env["PYTHONPATH"] = str(decoy_pypath)
+            env["PYTHONUSERBASE"] = str(userbase)
+
+            archive = work / "web-isolated.tar.gz"
+            digest = make_archive(archive, {"web/index.html": b"<html>isolated</html>"})
+            rev = f"{9:040x}"
+            with archive.open("rb") as archive_stdin:
+                res = subprocess.run(
+                    ["bash", str(script_copy), rev, digest],
+                    stdin=archive_stdin,
+                    cwd=decoy_cwd,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertIn(f"event=web_release_installed revision={rev} sha256={digest}", res.stdout)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>isolated</html>")
+            self.assertTrue(runuser_log.is_file())
 
 
 if __name__ == "__main__":
