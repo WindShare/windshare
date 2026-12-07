@@ -21,14 +21,14 @@ func TestCatalogCodecRejectsHostileWirePages(t *testing.T) {
 		t.Fatal(err)
 	}
 	pageMutations := map[string]func(*wireCatalogPage){
-		"schema":                func(value *wireCatalogPage) { value.Schema++ },
-		"identity":              func(value *wireCatalogPage) { value.Share = nil },
-		"zero-page-count":       func(value *wireCatalogPage) { value.PageCount = 0 },
-		"overflow-page-count":   func(value *wireCatalogPage) { value.PageCount = MaxDirectoryEntries + 1 },
-		"overflow-omitted":      func(value *wireCatalogPage) { value.Omitted = MaxDirectoryEntries + 1 },
-		"entries-plus-omitted":  func(value *wireCatalogPage) { value.Omitted = MaxDirectoryEntries },
-		"index-out-of-range":    func(value *wireCatalogPage) { value.Index = 1 },
-		"entry":                 func(value *wireCatalogPage) { value.Entries[0].Name = "." },
+		"schema":               func(value *wireCatalogPage) { value.Schema++ },
+		"identity":             func(value *wireCatalogPage) { value.Share = nil },
+		"zero-page-count":      func(value *wireCatalogPage) { value.PageCount = 0 },
+		"overflow-page-count":  func(value *wireCatalogPage) { value.PageCount = MaxDirectoryEntries + 1 },
+		"overflow-omitted":     func(value *wireCatalogPage) { value.Omitted = MaxDirectoryEntries + 1 },
+		"entries-plus-omitted": func(value *wireCatalogPage) { value.Omitted = MaxDirectoryEntries },
+		"index-out-of-range":   func(value *wireCatalogPage) { value.Index = 1 },
+		"entry":                func(value *wireCatalogPage) { value.Entries[0].Name = "." },
 		"order": func(value *wireCatalogPage) {
 			second := value.Entries[0]
 			second.Node = idValue[FileID](114).Bytes()
