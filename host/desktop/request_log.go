@@ -4,6 +4,7 @@ import (
 	"net/url"
 
 	"github.com/windshare/windshare/core/urlhost"
+	"github.com/windshare/windshare/engine"
 )
 
 type requestResultLog struct {
@@ -133,6 +134,36 @@ func (a *Application) logReceiveState(view ReceiveView) {
 		}
 	}
 	a.deps.log("host.receive_state", fields)
+}
+
+func (a *Application) logReceivePauseOverriddenLocked(
+	tr *receiveTransferRecord,
+	result *engine.TaskResult[engine.ReceiveResult],
+) {
+	if a.deps.log == nil {
+		return
+	}
+	rec := result.Value.Recovery
+	fields := map[string]any{
+		"operation_id":      tr.id,
+		"state":             tr.state,
+		"continuation":      tr.continuation,
+		"needs_inspection":  tr.needsInspection,
+		"cleanup_pending":   rec.CleanupPending(),
+		"has_cleanup_error": result.CleanupError != nil,
+		"retryable":         rec.Retryable(),
+		"can_retry":         tr.canRetry,
+	}
+	if !tr.receiveOpID.IsZero() {
+		fields["receive_operation_id"] = encodeIdentity(tr.receiveOpID[:])
+	}
+	if tr.err != nil {
+		fields["error_code"] = tr.err.Code
+		if tr.err.EngineCode != "" {
+			fields["engine_error_code"] = tr.err.EngineCode
+		}
+	}
+	a.deps.log("host.receive_pause_overridden", fields)
 }
 
 func (a *Application) logShareState(share Share) {

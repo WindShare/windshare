@@ -544,7 +544,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	tr.hasSourceDrift = rec.HasSourceDrift()
-	tr.needsInspection = rec.Reason == engine.ReceiveRecoveryNeedsInspection || rec.CleanupPending()
+	tr.needsInspection = rec.Reason == engine.ReceiveRecoveryNeedsInspection || rec.CleanupPending() || result.CleanupError != nil
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention.HasRetainedOutput()
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
@@ -590,6 +590,7 @@ func (a *Application) applyReceiveOutcomeLocked(
 	terminalErr *Failure,
 ) {
 	rec := result.Value.Recovery
+	cleanPause := isCleanPauseOrCancelSettlement(tr, result)
 	switch {
 	case result.Outcome == engine.OutcomeSuccess:
 		tr.state = ReceiveTransferCompleted
@@ -610,10 +611,10 @@ func (a *Application) applyReceiveOutcomeLocked(
 		if tr.err == nil {
 			tr.err = discardReportFailure(recovery.DiscardReport{Status: recovery.DiscardCleanupPending})
 		}
-	case tr.pauseRequested, result.Outcome == engine.OutcomeCancelled:
+	case cleanPause:
 		tr.state = ReceiveTransferCancelled
 		if tr.pauseRequested {
-			tr.state = pausedOrStoppedState(tr, tr.needsInspection || tr.attention != "")
+			tr.state = pausedOrStoppedState(tr, tr.attention != "")
 		}
 		tr.err = nil
 		tr.itemFailures = nil
@@ -626,14 +627,14 @@ func (a *Application) applyReceiveOutcomeLocked(
 			tr.state = pausedOrStoppedState(tr, terminalErr != nil || tr.needsInspection || tr.attention != "")
 		}
 		tr.err = terminalErr
-		tr.canRetry = !tr.continuation.cannotContinueOnLink() && rec.Retryable()
+		tr.canRetry = !tr.continuation.cannotContinueOnLink() && !tr.needsInspection && rec.Retryable()
 	default:
 		tr.state = ReceiveTransferFailed
 		if isPureShareStopFailure(tr, result, terminalErr) && tr.publishedFiles > 0 {
 			tr.state = ReceiveTransferPartial
 		}
 		tr.err = terminalErr
-		tr.canRetry = !tr.continuation.cannotContinueOnLink() && (rec.Retryable() || (!tr.hasRetainedCheckpoint && !tr.needsInspection))
+		tr.canRetry = !tr.continuation.cannotContinueOnLink() && !tr.needsInspection && rec.Retryable()
 		if tr.receiveOpID.IsZero() && !result.Value.BlockingOperation.IsZero() {
 			// Keep the rejected attempt honestly settled as Failed so the UI
 			// always surfaces the exact failure cause in place while the
@@ -646,6 +647,25 @@ func (a *Application) applyReceiveOutcomeLocked(
 			})
 		}
 	}
+	if tr.pauseRequested && result.Outcome != engine.OutcomeSuccess && !cleanPause {
+		a.logReceivePauseOverriddenLocked(tr, result)
+	}
+}
+
+// isCleanPauseOrCancelSettlement reports whether a user pause request or engine
+// cancellation can project as a clean Paused/Cancelled state without masking
+// inspection, cleanup, or non-retryable terminal failures.
+func isCleanPauseOrCancelSettlement(
+	tr *receiveTransferRecord,
+	result *engine.TaskResult[engine.ReceiveResult],
+) bool {
+	if tr.needsInspection || result.CleanupError != nil {
+		return false
+	}
+	if result.Outcome == engine.OutcomeCancelled {
+		return true
+	}
+	return tr.pauseRequested && result.Value.Recovery.Retryable()
 }
 
 func pausedOrStoppedState(tr *receiveTransferRecord, hasLocalFault bool) ReceiveTransferState {
