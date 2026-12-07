@@ -511,8 +511,6 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				code: "share_stopped",
 				err:  errors.New("share has ended"),
 			}
-		case existing.continuation == ReceiveContinuationSourceChanged:
-			return true, receiveNeedsNewLinkError()
 		case existing.attention != "":
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "needs_attention", "existing_operation_id": existing.id,
@@ -550,6 +548,15 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				code: "receive_requires_attention",
 				err:  errors.New("unfinished download requires redownload or discard before starting again"),
 			}
+		}
+	}
+	if a.isShareInstanceStoppedLocked(shareInstance) {
+		a.deps.log("host.receive_download_deduplicated", map[string]any{
+			"reason": "share_stopped", "requested_operation_id": requestOpID,
+		})
+		return true, requestError{
+			code: "share_stopped",
+			err:  errors.New("share has ended"),
 		}
 	}
 	return a.deduplicateRetainedDownloadLocked(requestOpID, sessionRec, shareInstance, connectivity, absDest, rules)
@@ -608,6 +615,24 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 	return false, nil
 }
 
+// ownsOutputLifecycle reports whether a transfer record still owns an active,
+// retryable, or disk-backed operation that download deduplication must protect.
+// Settled history with no retained checkpoint or cleanup attention (Completed,
+// or auto-retired SourceChanged) owns no live output state, so dismissing it
+// remains a pure UI history action and never alters fresh-download eligibility.
+func (tr *receiveTransferRecord) ownsOutputLifecycle() bool {
+	if tr.running() || tr.discarding {
+		return true
+	}
+	if tr.state == ReceiveTransferCompleted {
+		return false
+	}
+	if tr.hasRetainedCheckpoint || tr.attention != "" {
+		return true
+	}
+	return tr.continuation != ReceiveContinuationSourceChanged
+}
+
 func (a *Application) findMatchingReceiveLocked(
 	shareInstance catalog.ShareInstance,
 	absDest string,
@@ -615,7 +640,7 @@ func (a *Application) findMatchingReceiveLocked(
 ) *receiveTransferRecord {
 	var idleMatch *receiveTransferRecord
 	for _, tr := range a.receives {
-		if tr.state == ReceiveTransferCompleted || tr.shareInstance != shareInstance ||
+		if !tr.ownsOutputLifecycle() || tr.shareInstance != shareInstance ||
 			!sameDestinationRoot(tr.destinationRoot, absDest) || !tr.selectionRules.Equal(rules) {
 			continue
 		}

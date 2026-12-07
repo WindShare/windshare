@@ -392,22 +392,22 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 			t.Fatalf("command %s error = %+v, want receive_needs_new_link", req.Command, res.Error)
 		}
 	}
+	// Auto-retired SourceChanged history holds no checkpoint or cleanup attention,
+	// so deduplication must not block an explicit fresh download before Dismiss.
 	app.mu.Lock()
+	linkCap := app.receives["dl-drift"].capability
 	rules, _ := transfer.NewSelectionRules(true, nil)
 	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
-		"dl-drift-2", "", nil, shareInstance, app.receives["dl-drift"].capability,
+		"dl-drift-2", "", nil, shareInstance, linkCap,
 		engine.ConnectivityAuto, destRoot, rules,
 	)
 	app.mu.Unlock()
-	if !deduped || dedupErr == nil {
-		t.Fatalf("deduplicate exhausted source-drift transfer = (%t, %v), want rejection", deduped, dedupErr)
-	}
-	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "receive_needs_new_link" {
-		t.Fatalf("deduplicate error = %#v, want requestError{code: receive_needs_new_link}", dedupErr)
+	if deduped || dedupErr != nil {
+		t.Fatalf("deduplicate auto-retired source-drift history = (%t, %v), want (false, nil)", deduped, dedupErr)
 	}
 
 	// Stopping the share afterwards must transition Continuation to ShareStopped without
-	// leaving a stale error field.
+	// leaving a stale error field, and block deduplication both before and after Dismiss.
 	app.mu.Lock()
 	app.markShareInstanceStoppedLocked(shareInstance)
 	stoppedSnap := app.snapshotLocked()
@@ -417,6 +417,21 @@ func TestReceiveSourceChangedDisablesResumeAndSameLinkRedownload(t *testing.T) {
 		!stopped.HasSourceDrift || stopped.Error != nil || stopped.RestartReusableBytes != 0 ||
 		stopped.CanResume || stopped.CanRedownload || stopped.CanDiscard || !stopped.CanDismiss {
 		t.Fatalf("drift then share-stopped view = %+v", stopped)
+	}
+	if res := app.execute(Request{ID: "4", Command: "receive_dismiss", OperationID: "dl-drift"}); res.Error != nil {
+		t.Fatalf("dismiss stopped drift transfer: %+v", res.Error)
+	}
+	app.mu.Lock()
+	stoppedDeduped, stoppedDedupErr := app.deduplicateReceiveDownloadLocked(
+		"dl-drift-3", "", nil, shareInstance, linkCap,
+		engine.ConnectivityAuto, destRoot, rules,
+	)
+	app.mu.Unlock()
+	if !stoppedDeduped || stoppedDedupErr == nil {
+		t.Fatalf("deduplicate stopped share after dismiss = (%t, %v), want share_stopped rejection", stoppedDeduped, stoppedDedupErr)
+	}
+	if reqErr, ok := stoppedDedupErr.(requestError); !ok || reqErr.code != "share_stopped" {
+		t.Fatalf("deduplicate stopped share error = %#v, want share_stopped", stoppedDedupErr)
 	}
 	logMu.Lock()
 	sawStoppedLog := len(loggedContinuations) > 0 && loggedContinuations[len(loggedContinuations)-1] == ReceiveContinuationShareStopped
