@@ -620,6 +620,84 @@ describe('unselected visitor errors and mid-scan failures', () => {
     ).rejects.toBeInstanceOf(CatalogClientError)
     expect(protocolDiscovered).toEqual([])
   })
+
+  it('skips claiming and materializing non-traversable subdirectories after matching the final target or when excluded', async () => {
+    const shareInstance = makeNodeId(90, 1)
+    const rootId = makeNodeId(90, 2)
+    const rootIdText = encodeBase64Url(rootId)
+    const descriptor = Object.freeze({
+      shareInstance,
+      shareInstanceId: encodeBase64Url(shareInstance),
+      syntheticRoot: rootId,
+      syntheticRootId: rootIdText,
+    }) as unknown as ShareDescriptor
+
+    // 1. Unselected directory: subdirectories before the final target stay eligible for fallback
+    //    and are claimed, while trailing bystander subdirectories on the same page are skipped.
+    const beforeDir = makeDirEntry(90, 10, 'a-before-dir')
+    const targetFile = makeFileEntry(90, 11, 'b-target.txt', 128n)
+    const trailingDir = makeDirEntry(90, 12, 'z'.repeat(4097))
+    const unselectedPage = makeMockPage(shareInstance, rootId, makeNodeId(91, 1), 0, 1, [
+      beforeDir,
+      targetFile,
+      trailingDir,
+    ])
+    const claimed: string[] = []
+    const unselectedCatalog: DiscoveryCatalog = {
+      createDiscoverySession: () => ({
+        loadDirectory: async () => { throw new Error('unexpected loadDirectory') },
+        page: async () => { throw new Error('unexpected page') },
+        scanDirectoryUnordered: async (_dirId, onPage) => {
+          onPage(unselectedPage, {
+            claimEntry: (entry, options) => {
+              claimed.push(`${entry.kind}:${entry.idText}:${options?.checkSiblingName === true}`)
+            },
+          })
+        },
+      }),
+    }
+    const targetPolicy = frozenSelectionPolicy(false, [
+      { kind: 'file', id: targetFile.id.slice(), selected: true },
+    ])
+    const unselectedItems = await collectDiscovery(descriptor, unselectedCatalog, targetPolicy)
+    expect(unselectedItems.map(item => `${item.kind}:${item.relativePath.join('/')}`)).toEqual([
+      'file:b-target.txt',
+    ])
+    expect(claimed).toEqual([
+      `directory:${beforeDir.idText}:false`,
+      `file:${targetFile.idText}:true`,
+    ])
+
+    // 2. Selected directory: explicitly excluded subdirectories with no remaining positive targets
+    //    return before visitedDirectories registration or path materialization.
+    const keepFile = makeFileEntry(90, 20, 'keep.txt', 64n)
+    const excludedDir = makeDirEntry(90, 21, 'x'.repeat(4097))
+    const selectedPage = makeMockPage(shareInstance, rootId, makeNodeId(91, 2), 0, 1, [
+      keepFile,
+      excludedDir,
+    ])
+    const committedRoot = Object.freeze({
+      directoryId: rootId,
+      directoryIdText: rootIdText,
+      generation: selectedPage.generation,
+      generationText: selectedPage.generationText,
+      pageCount: 1,
+      entryCount: 2,
+      omittedCount: 0n,
+      terminalCommitment: new Uint8Array(32),
+    })
+    const selectedCatalog = mockDiscoveryCatalog({
+      loadDirectory: async () => committedRoot,
+      page: async () => selectedPage,
+    })
+    const excludePolicy = frozenSelectionPolicy(true, [
+      { kind: 'directory', id: excludedDir.id.slice(), selected: false },
+    ])
+    const selectedItems = await collectDiscovery(descriptor, selectedCatalog, excludePolicy)
+    expect(selectedItems.map(item => `${item.kind}:${item.relativePath.join('/')}`)).toEqual([
+      'file:keep.txt',
+    ])
+  })
 })
 
 describe('failProtocol closure and browse-cache invalidation with real CatalogClient', () => {

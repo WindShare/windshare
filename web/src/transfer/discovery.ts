@@ -236,6 +236,12 @@ function collectUnselectedPageEntries(
       // CatalogClient's scan guard rather than being captured as visitorError.
       ownership.claimEntry(entry, { checkSiblingName: true })
     } else {
+      // Skip unselected subdirectories once no further traversal is needed
+      // (e.g. trailing entries on the same page after the final target matches)
+      // so bounded discovery ownership only indexes active targets and folders.
+      if (!shouldTraverseDirectory(state.selection, state.tracker, entry.idText, current.ancestry, selected)) {
+        continue
+      }
       ownership.claimEntry(entry, { checkSiblingName: selected })
     }
     try {
@@ -321,21 +327,22 @@ function materializeDiscoveryEntry(
     const relativePath = stripped.length > 0 ? stripped : Object.freeze([entry.name])
     return Object.freeze({ kind: 'file', entry, sourcePath, relativePath })
   }
+  if (!shouldTraverseDirectory(state.selection, state.tracker, entry.idText, current.ancestry, selected)) {
+    return undefined
+  }
   if (state.visitedDirectories.has(entry.idText)) return undefined
   state.visitedDirectories.add(entry.idText)
   const sourcePath = snapshotCatalogPath([...current.path, entry.name])
-  if (shouldTraverseDirectory(state.selection, state.tracker, entry.idText, current.ancestry, selected)) {
-    const childAncestry = [...current.ancestry, entry.idText]
-    const hinted = state.tracker.isHintedDirectory(childAncestry)
-    if (hinted) queuedGuidedChildren?.add(entry.idText)
-    state.queues.enqueue({
-      id: entry.id,
-      idText: entry.idText,
-      path: sourcePath,
-      ancestry: childAncestry,
-      selected,
-    }, hinted)
-  }
+  const childAncestry = [...current.ancestry, entry.idText]
+  const hinted = state.tracker.isHintedDirectory(childAncestry)
+  if (hinted) queuedGuidedChildren?.add(entry.idText)
+  state.queues.enqueue({
+    id: entry.id,
+    idText: entry.idText,
+    path: sourcePath,
+    ancestry: childAncestry,
+    selected,
+  }, hinted)
   return selected
     ? Object.freeze({
         kind: 'directory',
