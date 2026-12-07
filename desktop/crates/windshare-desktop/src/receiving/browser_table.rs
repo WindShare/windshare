@@ -6,6 +6,8 @@ use crate::{
 use gpui::{
     App, ClickEvent, Div, ElementId, SharedString, Stateful, Toggled, Window, div, prelude::*, px,
 };
+use std::sync::Arc;
+use windshare_host::Model;
 use windshare_ui::{Icon, StatefulHover, Theme, Tone, icon, row};
 
 pub(super) const GUTTER: f32 = 22.;
@@ -108,7 +110,6 @@ pub(super) fn selection_control(
 
 impl Desktop {
     pub(super) fn explorer_list_header(
-        &self,
         theme: Theme,
         scope: &ExplorerScope<'_>,
         window: &Window,
@@ -116,9 +117,7 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let session = scope.session;
-        let page_state = self
-            .receive_ui
-            .page_selection_state(&session.entries, scope.ancestry);
+        let page_state = scope.page_selection.page_state();
         let check = selection_control(
             theme,
             "rx-select-page",
@@ -126,11 +125,9 @@ impl Desktop {
             page_state,
             window,
             session.can_download().then(|| {
-                let entries = session.entries.clone();
-                let ancestry = scope.ancestry.to_vec();
+                let snapshot = Arc::clone(scope.model);
                 cx.listener(move |this, _, _, cx| {
-                    this.receive_ui.toggle_page(&entries, &ancestry);
-                    cx.notify();
+                    this.toggle_native_receive_page(&snapshot, cx);
                 })
             }),
         );
@@ -174,5 +171,18 @@ impl Desktop {
         .bg(theme.inset().opacity(0.45))
         .border_b_1()
         .border_color(theme.border())
+    }
+
+    fn toggle_native_receive_page(&mut self, snapshot: &Model, cx: &mut Context<Self>) {
+        let Some((rendered, caps)) = self.resolve_live_rendered_page(snapshot, "toggle_page", cx)
+        else {
+            return;
+        };
+        if !caps.can_download {
+            return;
+        }
+        let ancestry = rendered.ancestry_ids();
+        self.receive_ui.toggle_page(&rendered.entries, &ancestry);
+        cx.notify();
     }
 }

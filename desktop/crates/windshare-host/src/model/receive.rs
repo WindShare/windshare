@@ -212,19 +212,19 @@ impl ReceiveSession {
         (!parts.is_empty()).then(|| parts.join("/"))
     }
 
-    pub fn ancestry_ids(&self) -> Vec<String> {
+    pub fn ancestry_ids(&self) -> Vec<&str> {
         if !self.breadcrumbs.is_empty() {
             return self
                 .breadcrumbs
                 .iter()
-                .map(|crumb| crumb.directory_id.clone())
+                .map(|crumb| crumb.directory_id.as_str())
                 .collect();
         }
         if !self.current_directory.is_empty() {
-            return vec![self.current_directory.clone()];
+            return vec![self.current_directory.as_str()];
         }
         if !self.synthetic_root.is_empty() {
-            return vec![self.synthetic_root.clone()];
+            return vec![self.synthetic_root.as_str()];
         }
         Vec::new()
     }

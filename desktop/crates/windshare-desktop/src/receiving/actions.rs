@@ -10,7 +10,7 @@ use crate::{
     preferences::{DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
 use gpui::{Context, Focusable, PromptButton, PromptLevel, Window};
-use std::{path::Path, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 use windshare_host::{
     Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceivePreviewMode,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransferKind,
@@ -608,18 +608,13 @@ impl Desktop {
         if self.page != Page::Receive || !self.overlays.is_empty() {
             return false;
         }
-        let Some((_, session)) = self.active_native_explorer_session(cx) else {
+        let Some((model, _)) = self.active_native_explorer_session(cx) else {
             return false;
         };
-        let session_id = session.session_id.clone();
-        let state = session.state;
-        let can_browse = session.can_browse();
-        let can_select = session.can_download();
-        let loading = session.is_loading_page();
-        let breadcrumbs_len = session.breadcrumbs.len();
-        let page_index = session.page_index;
-        let entries = session.entries.clone();
-        let ancestry = session.ancestry_ids();
+        let model = Arc::clone(model);
+        let Some(session) = model.receive_session.as_ref() else {
+            return false;
+        };
         let no_mods = !key.modifiers.control
             && !key.modifiers.alt
             && !key.modifiers.platform
@@ -635,22 +630,34 @@ impl Desktop {
                 && !key.modifiers.shift
                 && key.key == "left")
         {
-            if can_browse && breadcrumbs_len > 1 && !loading {
-                self.browse_native_breadcrumb(session_id, breadcrumbs_len - 2, window, cx);
+            if session.can_browse() && session.breadcrumbs.len() > 1 && !session.is_loading_page() {
+                self.browse_native_breadcrumb(
+                    session.session_id.clone(),
+                    session.breadcrumbs.len() - 2,
+                    window,
+                    cx,
+                );
                 return true;
             }
             return false;
         }
         if (no_mods && key.key == "f5") || (command && key.key == "r") {
-            if state == ReceiveSessionState::Connected && !loading {
-                self.browse_native_page(session_id, page_index, true, window, cx);
+            if session.state == ReceiveSessionState::Connected && !session.is_loading_page() {
+                self.browse_native_page(
+                    session.session_id.clone(),
+                    session.page_index,
+                    true,
+                    window,
+                    cx,
+                );
                 return true;
             }
             return false;
         }
         if command && key.key == "a" {
-            if can_select && !entries.is_empty() {
-                self.receive_ui.select_page(&entries, &ancestry);
+            if session.can_download() && !session.entries.is_empty() {
+                let ancestry = session.ancestry_ids();
+                self.receive_ui.select_page(&session.entries, &ancestry);
                 cx.notify();
                 return true;
             }
