@@ -148,10 +148,13 @@ func TestTerminationArbiterPreservesFirstCause(t *testing.T) {
 		func(event Termination) { roots <- event },
 	)
 
-	graceful := runtime.claimTermination(TerminationGracefulStop)
+	graceful, _ := runtime.claimTermination(TerminationGracefulStop, nil)
 	graceful.Publish()
 
 	runtime.terminate(TerminationFailed)
+	if runtime.ctx.Err() != nil || runtime.Err() != nil {
+		t.Fatalf("losing failure disturbed graceful stop: ctx=%v err=%v", runtime.ctx.Err(), runtime.Err())
+	}
 	runtime.terminate(TerminationForcedClose)
 
 	event := awaitTermination(t, roots)
@@ -163,7 +166,10 @@ func TestTerminationArbiterPreservesFirstCause(t *testing.T) {
 	)
 	assertNoTermination(t, roots)
 	if runtime.ctx.Err() == nil {
-		t.Fatal("later failure did not cancel the already-claimed graceful session")
+		t.Fatal("explicit forced close did not cancel the already-claimed graceful session")
+	}
+	if runtime.Err() != nil {
+		t.Fatalf("explicit forced close polluted graceful error: %v", runtime.Err())
 	}
 }
 
@@ -322,13 +328,87 @@ func TestTerminationLosingFailureCannotAddEvidenceToGracefulRoot(t *testing.T) {
 	runtime, _ := newUnstartedRuntime(t, protocolsession.RoleSender)
 	observed := make(chan Termination, 1)
 	runtime.terminationObserver = TerminationObserverFunc(func(event Termination) { observed <- event })
-	claim := runtime.claimTermination(TerminationGracefulStop)
+	claim, _ := runtime.claimTermination(TerminationGracefulStop, nil)
 	calls := &atomic.Uint32{}
 	beforeCancellation := &atomic.Bool{}
 	runtime.terminateRuntimeFailed(terminalInspectionError{calls: calls, canceled: runtime.ctx.Done(), beforeCancellation: beforeCancellation})
+	_ = runtime.terminateOperationsWithFailure(TerminationFailed, errors.New("late inbound fault"), runtimeFailureSourceLanePump)
+	if runtime.ctx.Err() != nil || runtime.Err() != nil || runtime.operations.Terminated() {
+		t.Fatalf("losing failures disturbed graceful stop: ctx=%v err=%v terminated=%v",
+			runtime.ctx.Err(), runtime.Err(), runtime.operations.Terminated())
+	}
+	if err := runtime.lanes.acceptTerminal(); err != nil {
+		t.Fatalf("losing failure prevented terminal admission during graceful stop: %v", err)
+	}
 	claim.Publish()
 	event := awaitTermination(t, observed)
 	if event.Failure.Present() || calls.Load() != 0 || event.Cause != TerminationGracefulStop {
 		t.Fatal("losing failure contaminated the graceful root")
+	}
+}
+
+func TestTerminationConcurrentRacesKeepObserverErrAndLifetimeConsistent(t *testing.T) {
+	const iterations = 64
+	protocolFault := errors.New("concurrent protocol fault")
+	componentFault := errors.New("concurrent component fault")
+	for range iterations {
+		runtime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+		observed := make(chan Termination, 4)
+		runtime.terminationObserver = TerminationObserverFunc(func(event Termination) { observed <- event })
+		lane := runtime.lanes.active[runtime.initial.ID]
+		terminalFrame := sealTestInboundFrame(t, runtime, lane, newTestSessionStoppedMessage(t))
+
+		wokenErr := make(chan error, 1)
+		go func() {
+			<-runtime.Lifetime().Done()
+			wokenErr <- runtime.Err()
+		}()
+
+		start := make(chan struct{})
+		var racers sync.WaitGroup
+		racers.Go(func() {
+			<-start
+			_ = runtime.lanes.acceptFrame(lane, terminalFrame)
+		})
+		racers.Go(func() {
+			<-start
+			runtime.BeginClose()
+		})
+		racers.Go(func() {
+			<-start
+			runtime.FailProtocol(protocolFault)
+		})
+		racers.Go(func() {
+			<-start
+			runtime.Fail(componentFault)
+		})
+		close(start)
+		racers.Wait()
+
+		gotAtWake := <-wokenErr
+		event := awaitTermination(t, observed)
+		assertNoTermination(t, observed)
+		gotFinal := runtime.Err()
+		if gotAtWake != gotFinal {
+			t.Fatalf("runtime.Err() changed after Lifetime cancellation: atWake=%v final=%v cause=%v",
+				gotAtWake, gotFinal, event.Cause)
+		}
+		switch event.Cause {
+		case TerminationPeerTerminal:
+			if !session.PeerStopped(gotAtWake) {
+				t.Fatalf("observer=PeerTerminal but runtime.Err()=%v", gotAtWake)
+			}
+		case TerminationForcedClose:
+			if gotAtWake != nil {
+				t.Fatalf("observer=ForcedClose but runtime.Err()=%v", gotAtWake)
+			}
+		case TerminationFailed:
+			if !errors.Is(gotAtWake, protocolFault) && !errors.Is(gotAtWake, componentFault) {
+				t.Fatalf("observer=Failed but runtime.Err()=%v", gotAtWake)
+			}
+		default:
+			t.Fatalf("unexpected winning termination cause: %v", event.Cause)
+		}
+		runtime.AbortBeforeStart()
 	}
 }

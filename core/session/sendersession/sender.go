@@ -366,7 +366,6 @@ func (factory *Factory) acceptClient(
 	if err := wire.AddFinalizer(func() {
 		if closeErr := contentService.Close(); closeErr != nil {
 			sender.recordCleanupError(closeErr)
-			wire.RecordError(closeErr)
 		}
 	}); err != nil {
 		return nil, err

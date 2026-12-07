@@ -333,8 +333,7 @@ func TestReceiverPeerRuntimeLifecycleOwnsBeforeDonePublication(t *testing.T) {
 		) bool {
 			return receiving
 		})
-		fixture.runtime.RecordError(errors.New("runtime failed before finalizers completed"))
-		fixture.runtime.Fail(context.Canceled)
+		fixture.runtime.Fail(errors.New("runtime failed before finalizers completed"))
 		finished := make(chan struct{})
 		go func() {
 			fixture.runtime.Close()
@@ -390,8 +389,7 @@ func TestReceiverPeerRuntimeLifecycleOwnsBeforeDonePublication(t *testing.T) {
 		) bool {
 			return receiving
 		})
-		fixture.runtime.RecordError(errors.New("runtime failed while caller canceled"))
-		fixture.runtime.Fail(context.Canceled)
+		fixture.runtime.Fail(errors.New("runtime failed while caller canceled"))
 		finished := make(chan struct{})
 		go func() {
 			fixture.runtime.Close()
@@ -432,8 +430,7 @@ func TestReceiverPeerRuntimeLifecycleOwnsBeforeDonePublication(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		fixture.runtime.RecordError(errors.New("runtime failed before terminate"))
-		fixture.runtime.Fail(context.Canceled)
+		fixture.runtime.Fail(errors.New("runtime failed before terminate"))
 		finished := make(chan struct{})
 		go func() {
 			fixture.runtime.Close()

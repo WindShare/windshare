@@ -433,7 +433,7 @@ func (lanes *runtimeLanes) finishLane(lane *RuntimeLane) {
 	lastActive := !lanes.stopping && !lanes.hasActiveLocked()
 	var claim TerminationClaim
 	if lastActive {
-		claim = lanes.runtime.claimTermination(TerminationPathsExhausted)
+		claim, _ = lanes.runtime.claimTermination(TerminationPathsExhausted, nil)
 	}
 	lanes.mu.Unlock()
 	if hook != nil {

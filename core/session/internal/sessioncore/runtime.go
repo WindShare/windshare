@@ -50,8 +50,6 @@ type Runtime struct {
 	done            chan struct{}
 	work            sync.WaitGroup
 
-	errMu      sync.Mutex
-	err        error
 	finishOnce sync.Once
 	finalizeMu sync.Mutex
 	finalizers []func()
@@ -197,6 +195,7 @@ func (runtime *Runtime) AbortBeforeStart() {
 		return
 	}
 	runtime.terminate(TerminationFailed)
+	runtime.cancelContext()
 	runtime.closeExternalAdmissions()
 	runtime.lanes.abort()
 	runtime.finish()
@@ -287,14 +286,6 @@ func (runtime *Runtime) dispatch(ctx context.Context) error {
 	}
 }
 
-func (runtime *Runtime) RecordError(err error) {
-	runtime.errMu.Lock()
-	if runtime.err == nil {
-		runtime.err = err
-	}
-	runtime.errMu.Unlock()
-}
-
 func (runtime *Runtime) Fail(err error) {
 	runtime.terminateRuntimeFailed(err)
 }
@@ -329,7 +320,8 @@ func (runtime *Runtime) WaitClosed() {
 }
 
 func (runtime *Runtime) ClaimTermination(cause TerminationCause) TerminationClaim {
-	return runtime.claimTermination(cause)
+	claim, _ := runtime.claimTermination(cause, nil)
+	return claim
 }
 
 func (runtime *Runtime) CancelLifetime() { runtime.cancelContext() }
@@ -344,9 +336,9 @@ func (runtime *Runtime) Err() error {
 	if runtime == nil {
 		return session.ErrRuntimeClosed
 	}
-	runtime.errMu.Lock()
-	defer runtime.errMu.Unlock()
-	return runtime.err
+	runtime.termination.mu.Lock()
+	defer runtime.termination.mu.Unlock()
+	return runtime.termination.err
 }
 
 func (runtime *Runtime) Done() <-chan struct{} { return runtime.done }

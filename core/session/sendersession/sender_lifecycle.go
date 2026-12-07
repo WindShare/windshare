@@ -189,9 +189,9 @@ func (runtime *Runtime) WaitStopped(ctx context.Context) error {
 		case <-runtime.Done():
 		}
 		if err := runtime.waitComposite(ctx); err != nil {
-			return errors.Join(runtime.Err(), err)
+			return errors.Join(runtime.Err(), runtime.cleanupError(), err)
 		}
-		return runtime.Err()
+		return errors.Join(runtime.Err(), runtime.cleanupError())
 	}
 	select {
 	case <-ctx.Done():
@@ -199,9 +199,9 @@ func (runtime *Runtime) WaitStopped(ctx context.Context) error {
 	case <-stopDone:
 	}
 	if err := runtime.waitComposite(ctx); err != nil {
-		return errors.Join(runtime.stopError(), runtime.Err(), err)
+		return errors.Join(runtime.stopError(), runtime.Err(), runtime.cleanupError(), err)
 	}
-	return errors.Join(runtime.stopError(), runtime.Err())
+	return errors.Join(runtime.stopError(), runtime.Err(), runtime.cleanupError())
 }
 
 func (runtime *Runtime) waitComposite(ctx context.Context) error {
