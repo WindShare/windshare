@@ -528,16 +528,17 @@ func (table *operationTable) observeLocked(
 	if message.Kind().IsSessionControl() {
 		return protocolsession.OperationDeliver, nil, nil, nil
 	}
-	if message.Kind() == protocolsession.MessageSessionTerminal {
-		table.terminal.Store(true)
-		clear(table.active)
-		table.clearTombstonesLocked()
-		table.notifyCapacityLocked()
-		return protocolsession.OperationSessionTerminal, nil, nil, nil
-	}
 
 	id, ok := message.OperationID()
 	if !ok {
+		if message.Kind() == protocolsession.MessageSessionTerminal {
+			// Session termination must commit Runtime termination authority and cancel
+			// lifecycle before sealing operationTable via TerminateLocal.
+			return protocolsession.OperationDrop, nil, nil, fmt.Errorf(
+				"%w: session terminal is owned by session lifecycle",
+				protocolsession.ErrUnexpectedOperation,
+			)
+		}
 		return protocolsession.OperationDrop, nil, nil, protocolsession.ErrInvalidOperationID
 	}
 	current := table.currentRecordLocked(id)

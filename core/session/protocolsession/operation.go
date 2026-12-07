@@ -239,13 +239,12 @@ var DefaultRouterLimits = RouterLimits{
 }
 
 // OperationDisposition reports whether an authenticated message is delivered,
-// idempotently dropped, terminates the session, or fell behind the replay window.
+// idempotently dropped, or fell behind the replay window.
 type OperationDisposition uint8
 
 const (
 	OperationDeliver OperationDisposition = iota
 	OperationDrop
-	OperationSessionTerminal
 	OperationBelowReplayWindow
 )
 
