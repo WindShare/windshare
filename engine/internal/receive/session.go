@@ -337,14 +337,10 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 	s.mu.Lock()
 	if s.closing || s.activeSession == nil {
 		s.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrSessionClosed
+		return nil, replacementStopError(ctx)
 	}
 	oldSession := s.activeSession
 	oldExecution := s.activeExecution
-	hasContent := s.contentLeases > 0
 	options := s.options
 	s.mu.Unlock()
 
@@ -369,11 +365,16 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 	next.runtime.BindDownloadMetrics(s.metrics)
 
 	s.mu.Lock()
-	if hasContent {
+	if s.closing || ctx.Err() != nil {
+		s.mu.Unlock()
+		next.Close()
+		return nil, replacementStopError(ctx)
+	}
+	if s.contentLeases > 0 {
 		s.openContentGateLocked()
 	} else if s.contentReadyOpen {
-		// No download is attached on the fresh generation: re-arm the gate so
-		// relay content stays suspended until another download activates.
+		// No download or preview is attached on the fresh generation: re-arm the
+		// gate so relay content stays suspended until another lease activates.
 		s.contentReady = make(chan struct{})
 		s.contentReadyOpen = false
 	}
@@ -397,23 +398,21 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 		return nil, errors.Join(errors.New("replacement content admission failed"), cause)
 	}
 	nextExecution.paths.resetGeneration()
-	if hasContent && nextExecution.peer != nil {
-		nextExecution.peer.SetDemand(peerset.ContentDemand)
-	}
 
 	s.mu.Lock()
 	if s.closing || ctx.Err() != nil {
 		s.mu.Unlock()
 		nextExecution.Close()
 		next.Close()
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrSessionClosed
+		return nil, replacementStopError(ctx)
 	}
 	s.activeSession = next
 	s.activeExecution = nextExecution
 	s.state = SessionConnected
+	// Reconcile the content gate and peer demand against live leases under s.mu
+	// so AcquireContent/Release calls that raced prepareGetConnectivity on the
+	// closed old execution cannot leave the fresh generation stranded.
+	s.syncContentDemandLocked()
 	notify := s.notify
 	s.mu.Unlock()
 	if notify != nil {
@@ -519,11 +518,11 @@ func (s *Session) Snapshot() SessionSnapshot {
 	}
 }
 
-func (s *Session) openContentGateLocked() {
-	if !s.contentReadyOpen {
-		close(s.contentReady)
-		s.contentReadyOpen = true
+func replacementStopError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	return ErrSessionClosed
 }
 
 func (s *Session) signalReadyLocked() {

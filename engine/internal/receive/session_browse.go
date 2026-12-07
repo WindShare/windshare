@@ -242,13 +242,30 @@ func (s *Session) AcquireContent(ctx context.Context, tracker *Tracker) (*Conten
 		s.attachedTrackers[lease] = tracker
 	}
 	if s.contentLeases == 1 {
+		s.syncContentDemandLocked()
+	}
+	s.mu.Unlock()
+	return lease, nil
+}
+
+func (s *Session) openContentGateLocked() {
+	if !s.contentReadyOpen {
+		close(s.contentReady)
+		s.contentReadyOpen = true
+	}
+}
+
+func (s *Session) syncContentDemandLocked() {
+	if s.contentLeases > 0 {
 		s.openContentGateLocked()
 		if s.activeExecution != nil && s.activeExecution.peer != nil {
 			s.activeExecution.peer.SetDemand(peerset.ContentDemand)
 		}
+		return
 	}
-	s.mu.Unlock()
-	return lease, nil
+	if s.activeExecution != nil && s.activeExecution.peer != nil {
+		s.activeExecution.peer.SetDemand(peerset.BrowseDemand)
+	}
 }
 
 func (s *Session) MetricsSnapshot(final bool) downloadmetrics.Snapshot {
@@ -350,8 +367,8 @@ func (l *ContentLease) Release() {
 		if s.contentLeases > 0 {
 			s.contentLeases--
 		}
-		if s.contentLeases == 0 && s.activeExecution != nil && s.activeExecution.peer != nil {
-			s.activeExecution.peer.SetDemand(peerset.BrowseDemand)
+		if s.contentLeases == 0 {
+			s.syncContentDemandLocked()
 		}
 		s.mu.Unlock()
 		s.attached.Done()
