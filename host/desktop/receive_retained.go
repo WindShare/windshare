@@ -391,14 +391,17 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		if a.closing || a.receives[tr.id] != tr {
 			return
 		}
-		switch {
-		case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
+		switch classifyReceiveDiscard(report, err) {
+		case receiveDiscardIncomplete:
 			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
-		case err != nil:
+		case receiveDiscardFailed:
 			if tr.err == nil {
 				tr.err = engineFailure("discard_failed", err)
 			}
-		case report.Status == recovery.Discarded:
+		case receiveDiscardRetired:
+			if err != nil {
+				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
+			}
 			tr.hasRetainedCheckpoint = false
 			tr.attention = ""
 			tr.completedBytes = tr.publishedBytes
@@ -409,8 +412,6 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 				"retained_origin":      tr.retainedOrigin,
 				"published_files":      tr.publishedFiles,
 			})
-		default:
-			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
@@ -518,34 +519,36 @@ func (a *Application) settleRetainedDiscardLocked(
 	if live != nil && !sameDestinationRoot(live.root, root) {
 		live = nil
 	}
-	switch {
-	case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
+	outcome := classifyReceiveDiscard(report, discardErr)
+	switch outcome {
+	case receiveDiscardIncomplete:
 		if live != nil {
 			live.err = discardReportFailure(report)
-			if report.Status == recovery.DiscardCleanupPending {
+			switch report.Status {
+			case recovery.DiscardCleanupPending:
 				live.state = recovery.OperationCleanupPending
-			} else {
+				live.attention = report.Attention
+			case recovery.DiscardNeedsAttention:
 				live.state = recovery.OperationNeedsAttention
+				live.attention = report.Attention
 			}
-			live.attention = report.Attention
 			if len(report.BlockedItems) > 0 {
 				live.blockedItems = slices.Clone(report.BlockedItems)
 			}
 		}
-	case discardErr != nil:
+	case receiveDiscardFailed:
 		if live != nil {
 			live.err = engineFailure("discard_failed", discardErr)
 		}
-	case report.Status == recovery.Discarded:
+	case receiveDiscardRetired:
+		if discardErr != nil {
+			a.logDiscardSettledWithError(retainedViewID(opID), opID, report.Status, discardErr)
+		}
 		if live != nil {
 			a.removeRetainedByOpIDLocked(opID)
 		}
-	default:
-		if live != nil {
-			live.err = discardReportFailure(report)
-		}
 	}
-	if !sameRoot || (live == nil && report.Status != recovery.Discarded) {
+	if !sameRoot || (live == nil && outcome != receiveDiscardRetired) {
 		fields := map[string]any{
 			"receive_operation_id": encodeIdentity(opID[:]),
 			"status":               string(report.Status),
@@ -594,18 +597,17 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		if a.closing || a.receives[tr.id] != tr {
 			return
 		}
-		// Evaluate structured cleanup/attention reports before generic errors:
-		// native discard returns both DiscardCleanupPending and the OS removal error.
-		switch {
-		case report.Status == recovery.DiscardCleanupPending, report.Status == recovery.DiscardNeedsAttention:
+		switch classifyReceiveDiscard(report, err) {
+		case receiveDiscardIncomplete:
 			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
-		case err != nil:
+		case receiveDiscardFailed:
 			tr.err = engineFailure("discard_failed", err)
-		case report.Status == recovery.Discarded:
+		case receiveDiscardRetired:
+			if err != nil {
+				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
+			}
 			a.removeRetainedByOpIDLocked(opID)
 			delete(a.receives, tr.id)
-		default:
-			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
@@ -668,6 +670,68 @@ func (a *Application) syncOwnedReceiveAttentionLocked() {
 		}
 		a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
 	}
+}
+
+type receiveDiscardOutcome uint8
+
+const (
+	// receiveDiscardRetired means the scratch directory is confirmed gone from
+	// disk (deleted by this discard or already absent before discard ran).
+	receiveDiscardRetired receiveDiscardOutcome = iota
+	// receiveDiscardIncomplete means discard stopped with a structured
+	// cleanup_pending or needs_attention report that requires user attention.
+	receiveDiscardIncomplete
+	// receiveDiscardFailed means discard could not confirm removal (for example
+	// busy, access denied, or I/O error) and scratch files may remain on disk.
+	receiveDiscardFailed
+)
+
+func classifyReceiveDiscard(report recovery.DiscardReport, err error) receiveDiscardOutcome {
+	// Evaluate structured reports before generic errors: native discard returns
+	// DiscardCleanupPending alongside the OS removal error, and returns
+	// Discarded alongside a trailing FailureClose after removal already succeeded.
+	switch report.Status {
+	case recovery.DiscardCleanupPending, recovery.DiscardNeedsAttention:
+		return receiveDiscardIncomplete
+	case recovery.Discarded:
+		return receiveDiscardRetired
+	case "":
+		if isRetainedOperationAbsentError(err) {
+			return receiveDiscardRetired
+		}
+		if err != nil {
+			return receiveDiscardFailed
+		}
+		return receiveDiscardIncomplete
+	default:
+		return receiveDiscardIncomplete
+	}
+}
+
+func isRetainedOperationAbsentError(err error) bool {
+	if err == nil || errors.Is(err, recovery.ErrBusy) {
+		return false
+	}
+	return isMissingRetainedRootError(err)
+}
+
+func (a *Application) logDiscardSettledWithError(
+	operationID string,
+	receiveOpID receivecontract.OperationID,
+	status recovery.DiscardStatus,
+	err error,
+) {
+	if a.deps.log == nil || err == nil {
+		return
+	}
+	f := engineFailure("discard_failed", err)
+	a.deps.log("host.receive_discard_settled_with_error", map[string]any{
+		"operation_id":         operationID,
+		"receive_operation_id": encodeIdentity(receiveOpID[:]),
+		"report_status":        string(status),
+		"error_code":           f.Code,
+		"engine_error_code":    f.EngineCode,
+	})
 }
 
 func isMissingRetainedRootError(err error) bool {
