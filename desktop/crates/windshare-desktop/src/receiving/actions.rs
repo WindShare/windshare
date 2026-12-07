@@ -642,7 +642,7 @@ impl Desktop {
             return false;
         }
         if (no_mods && key.key == "f5") || (command && key.key == "r") {
-            if session.state == ReceiveSessionState::Connected && !session.is_loading_page() {
+            if session.can_refresh_page() {
                 self.browse_native_page(
                     session.session_id.clone(),
                     session.page_index,
