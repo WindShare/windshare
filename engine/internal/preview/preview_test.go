@@ -190,6 +190,88 @@ func TestSniffJPEGMultiWindowEXIFAndWebP(t *testing.T) {
 	}
 }
 
+func TestSniffJPEGRejectsMalformedMarkersAndPreservesFillBytes(t *testing.T) {
+	realBombSOFAndSOS := []byte{
+		0xff, 0xc0, 0x00, 0x11, 0x08, 0xff, 0xff, 0xff, 0xff,
+		0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+		0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+	}
+	fake1x1SOF := []byte{0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00}
+
+	// 1. Missing 0xFF prefix directly after SOI (47-byte crafted 1x1-vs-65535x65535 bomb).
+	missingPrefix := append(append([]byte{0xff, 0xd8}, fake1x1SOF[1:]...), realBombSOFAndSOS...)
+	if len(missingPrefix) != 47 {
+		t.Fatalf("expected 47-byte missing-prefix JPEG bomb fixture, got %d", len(missingPrefix))
+	}
+	if _, matched, err := SniffImageHeader(missingPrefix, uint64(len(missingPrefix)), nil); !matched || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected missing 0xFF prefix JPEG ErrCorrupt, got matched=%v err=%v", matched, err)
+	}
+
+	// 2. Missing 0xFF prefix after a valid APP1 segment.
+	afterApp1 := append([]byte{0xff, 0xd8, 0xff, 0xe1, 0x00, 0x04, 'O', 'K'}, fake1x1SOF[1:]...)
+	if _, _, err := SniffImageHeader(afterApp1, uint64(len(afterApp1)), nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected missing 0xFF prefix after APP1 ErrCorrupt, got %v", err)
+	}
+
+	// 3. 0xFF 0x00 byte-stuffing masquerading as a length-prefixed segment hiding the real SOF+SOS.
+	stuffed := make([]byte, 0, 2+2+2+len(realBombSOFAndSOS)+len(fake1x1SOF))
+	stuffed = append(stuffed, 0xff, 0xd8, 0xff, 0x00)
+	var stuffedLen [2]byte
+	binary.BigEndian.PutUint16(stuffedLen[:], uint16(2+len(realBombSOFAndSOS)))
+	stuffed = append(stuffed, stuffedLen[:]...)
+	stuffed = append(stuffed, realBombSOFAndSOS...)
+	stuffed = append(stuffed, fake1x1SOF...)
+	if _, _, err := SniffImageHeader(stuffed, uint64(len(stuffed)), nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected 0xFF 0x00 byte-stuffing marker ErrCorrupt, got %v", err)
+	}
+
+	// 4. Duplicate SOI (0xFF 0xD8), TEM (0xFF 0x01), and RST0..RST7 (0xFF 0xD0..0xD7) before SOF.
+	for _, marker := range []byte{0xd8, 0x01, 0xd0, 0xd4, 0xd7} {
+		var bad []byte
+		if marker == 0xd8 {
+			// Give duplicate SOI a valid-looking 2-byte length so the old scanner would have skipped it.
+			bad = append([]byte{0xff, 0xd8, 0xff, 0xd8, 0x00, 0x02}, fake1x1SOF...)
+		} else {
+			bad = append([]byte{0xff, 0xd8, 0xff, marker}, fake1x1SOF...)
+		}
+		if _, _, err := SniffImageHeader(bad, uint64(len(bad)), nil); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("expected marker 0xFF%02X before SOF ErrCorrupt, got %v", marker, err)
+		}
+	}
+
+	// 5. Truncated 2-byte SOI-only JPEG still fails cleanly as ErrCorrupt.
+	if _, _, err := SniffImageHeader([]byte{0xff, 0xd8}, 2, nil); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected 2-byte SOI-only JPEG ErrCorrupt, got %v", err)
+	}
+
+	// 6. Valid multi-0xFF fill bytes straddling the 64 KiB window boundary and exact window-end segment stay accepted.
+	for _, fillLen := range []int{0, 1, 8, 16} {
+		var buf bytes.Buffer
+		buf.Write(jpegStart)
+		// End APP1 right at or just before HeaderWindowBytes so the fill bytes / SOF cross the boundary.
+		// Offset before APP1 payload is 2 (SOI) + 2 (FF E1) + 2 (len) = 6; APP1 segLen = payload + 2.
+		payloadLen := int(HeaderWindowBytes) - 6 - min(fillLen, 4)
+		buf.Write([]byte{0xff, 0xe1})
+		var appLen [2]byte
+		binary.BigEndian.PutUint16(appLen[:], uint16(payloadLen+2))
+		buf.Write(appLen[:])
+		buf.Write(make([]byte, payloadLen))
+		buf.Write(bytes.Repeat([]byte{0xff}, fillLen))
+		buf.Write([]byte{0xff, 0xc0, 0x00, 0x0b, 0x08})
+		var dims [4]byte
+		binary.BigEndian.PutUint16(dims[0:2], 480)
+		binary.BigEndian.PutUint16(dims[2:4], 640)
+		buf.Write(dims[:])
+		buf.Write([]byte{1, 1, 0x11, 0, 0xff, 0xd9})
+		raw := buf.Bytes()
+
+		header, matched, err := SniffImageHeader(raw[:HeaderWindowBytes], uint64(len(raw)), sliceReader(raw))
+		if err != nil || !matched || header.Width != 640 || header.Height != 480 {
+			t.Fatalf("fillLen=%d: expected valid JPEG across window boundary, got (%+v, matched=%v, err=%v)", fillLen, header, matched, err)
+		}
+	}
+}
+
 type webpTestChunk struct {
 	fourCC string
 	body   []byte

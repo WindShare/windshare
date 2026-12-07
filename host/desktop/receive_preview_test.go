@@ -89,6 +89,17 @@ func makeCraftedVP8XBombWebPBytes() []byte {
 	return buf.Bytes()
 }
 
+func makeCraftedMissingPrefixBombJPEGBytes() []byte {
+	// 47-byte crafted SOI + bare C0(1x1) + real FF C0(65535x65535) + FF DA.
+	return []byte{
+		0xff, 0xd8,
+		0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+		0xff, 0xc0, 0x00, 0x11, 0x08, 0xff, 0xff, 0xff, 0xff,
+		0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+		0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+	}
+}
+
 func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -105,6 +116,7 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	binaryBytes := []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02, 0x03}
 	bombGifBytes := makeFrameBombGIFBytes(2000, 2000, 12)
 	bombWebPBytes := makeCraftedVP8XBombWebPBytes()
+	bombJPEGBytes := makeCraftedMissingPrefixBombJPEGBytes()
 
 	files := map[string][]byte{
 		"photo.png":   photoBytes,
@@ -112,6 +124,7 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 		"app.bin":     binaryBytes,
 		"bomb.gif":    bombGifBytes,
 		"bomb.webp":   bombWebPBytes,
+		"bomb.jpg":    bombJPEGBytes,
 		"drifted.txt": []byte("before modification"),
 	}
 	for name, data := range files {
@@ -371,6 +384,23 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusUnprocessableEntity || manualWebPErr.Code != "preview_corrupt" {
 		t.Fatalf("expected 422 preview_corrupt for crafted WebP in manual mode, got %d %+v", resp.StatusCode, manualWebPErr)
+	}
+
+	// 6c. Crafted 47-byte missing-0xFF-prefix JPEG bomb is rejected in both auto and manual modes.
+	bombJPEG := entries["bomb.jpg"]
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=auto&allow_text=0", sid, bombJPEG.NodeID, *bombJPEG.Size), "preview-secret", "")
+	var autoJPEGErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&autoJPEGErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || autoJPEGErr.Code != "preview_deferred" {
+		t.Fatalf("expected 409 preview_deferred for crafted JPEG in auto mode, got %d %+v", resp.StatusCode, autoJPEGErr)
+	}
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=manual&allow_text=0", sid, bombJPEG.NodeID, *bombJPEG.Size), "preview-secret", "")
+	var manualJPEGErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&manualJPEGErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity || manualJPEGErr.Code != "preview_corrupt" {
+		t.Fatalf("expected 422 preview_corrupt for crafted JPEG in manual mode, got %d %+v", resp.StatusCode, manualJPEGErr)
 	}
 
 	// 7. Modifying a shared file on disk after catalog commit returns 409 preview_revision_changed.

@@ -195,6 +195,37 @@ describe('bounded image header policy', () => {
       .toThrow('JPEG ended before its frame header')
   })
 
+  it('rejects malformed JPEG markers lacking 0xFF prefix or invalid before SOF', () => {
+    const fake1x1 = [0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00]
+    const realBomb = [
+      0xff, 0xc0, 0x00, 0x11, 0x08, 0xff, 0xff, 0xff, 0xff,
+      0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+      0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+    ]
+
+    // Missing 0xFF prefix ahead of a crafted 1x1 SOF0 masking a 65535x65535 frame.
+    const missingPrefix = Uint8Array.from([0xff, 0xd8, ...fake1x1.slice(1), ...realBomb])
+    expect(() => sniffWindows(missingPrefix)).toThrow(ImagePreviewError)
+
+    // 0xFF 0x00 byte-stuffing masquerading as a segment hiding the real SOF0+SOS.
+    const stuffedLen = 2 + realBomb.length
+    const stuffed = Uint8Array.from([
+      0xff, 0xd8, 0xff, 0x00, (stuffedLen >> 8) & 0xff, stuffedLen & 0xff, ...realBomb, ...fake1x1,
+    ])
+    expect(() => sniffWindows(stuffed)).toThrow(ImagePreviewError)
+
+    // Duplicate SOI (0xD8), TEM (0x01), and RST0..7 (0xD0..0xD7) before SOF.
+    for (const marker of [0xd8, 0x01, 0xd0, 0xd7]) {
+      const crafted = marker === 0xd8
+        ? Uint8Array.from([0xff, 0xd8, 0xff, 0xd8, 0x00, 0x02, ...fake1x1])
+        : Uint8Array.from([0xff, 0xd8, 0xff, marker, ...fake1x1])
+      expect(() => sniffWindows(crafted)).toThrow(ImagePreviewError)
+    }
+
+    // Truncated SOI-only payload still fails cleanly.
+    expect(() => sniffWindows(Uint8Array.of(0xff, 0xd8))).toThrow(ImagePreviewError)
+  })
+
   it('caps the windows a JPEG header walk may read', () => {
     // Each maximum-size segment ends past its window, so it costs one read.
     const atLimit = jpegFile(Array<number>(IMAGE_HEADER_WINDOWS - 1).fill(JPEG_MAXIMUM_SEGMENT))

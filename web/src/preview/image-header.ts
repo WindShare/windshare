@@ -10,6 +10,14 @@ export const IMAGE_HEADER_WINDOWS = 64
 
 const PNG_SIGNATURE = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)
 const JPEG_START = Uint8Array.of(0xff, 0xd8)
+const JPEG_MARKER_PREFIX = 0xff
+const JPEG_BYTE_STUFFING = 0x00
+const JPEG_MARKER_TEM = 0x01
+const JPEG_MARKER_RST0 = 0xd0
+const JPEG_MARKER_RST7 = 0xd7
+const JPEG_MARKER_SOI = 0xd8
+const JPEG_MARKER_EOI = 0xd9
+const JPEG_MARKER_SOS = 0xda
 const PNG_IHDR_END = 33
 const PNG_CHUNK_HEADER_BYTES = 8
 // Length, type and CRC frame every PNG chunk payload.
@@ -168,7 +176,7 @@ function jpegFrameHeader(window: Uint8Array, segment: JpegSegment, exactSize: bi
 // Windows short of the file end are full, so either choice makes progress.
 function resumableOffset(window: Uint8Array, offset: number): number {
   let marker = offset
-  while (marker < window.byteLength && window[marker] === 0xff) marker += 1
+  while (marker < window.byteLength && window[marker] === JPEG_MARKER_PREFIX) marker += 1
   return Math.max(offset, marker - 1)
 }
 
@@ -187,13 +195,26 @@ function nextJpegSegment(
   fileEnd: number,
 ): JpegSegment | 'window-end' | undefined {
   let offset = start
-  while (bytes[offset] === 0xff) offset += 1
-  const marker = bytes[offset]
+  while (offset < bytes.byteLength && bytes[offset] === JPEG_MARKER_PREFIX) offset += 1
+  if (offset >= bytes.byteLength) return 'window-end'
+  // ITU-T T.81 requires every marker to begin with one or more 0xFF bytes.
+  // Accepting bare bytes diverges from libjpeg's extraneous-byte skipping and
+  // allows a crafted unprefixed SOF to mask a huge real frame header.
+  if (offset === start) return undefined
+  const marker = bytes[offset]!
   offset += 1
-  if (marker === undefined) return 'window-end'
-  if (marker === 0xd9 || marker === 0xda) return undefined
-  if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-    return { marker, header: offset, length: 0, next: offset }
+  // Reject EOI/SOS before SOF as well as byte-stuffing (0xFF 0x00), duplicate
+  // SOI (0xFFD8), RST0..7 (0xFFD0..0xFFD7), and TEM (0xFF01), none of which
+  // are valid length-prefixed segments ahead of the frame header.
+  if (
+    marker === JPEG_BYTE_STUFFING ||
+    marker === JPEG_MARKER_TEM ||
+    (marker >= JPEG_MARKER_RST0 && marker <= JPEG_MARKER_RST7) ||
+    marker === JPEG_MARKER_SOI ||
+    marker === JPEG_MARKER_EOI ||
+    marker === JPEG_MARKER_SOS
+  ) {
+    return undefined
   }
   if (offset + 2 > bytes.byteLength) return 'window-end'
   const length = uint16(bytes, offset)

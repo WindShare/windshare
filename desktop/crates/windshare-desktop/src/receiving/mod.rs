@@ -6,6 +6,7 @@ mod preview;
 mod preview_controller;
 mod preview_lightbox;
 mod preview_model;
+mod preview_payload_guard;
 mod preview_view;
 mod progress_motion;
 mod single_file;

@@ -33,6 +33,17 @@ const (
 	pngChunkFraming  = 12
 	gifHeaderBytes   = 13
 	gifImageDescSize = 10
+
+	jpegMarkerPrefix  byte   = 0xff
+	jpegByteStuffing  byte   = 0x00
+	jpegMarkerTEM     byte   = 0x01
+	jpegMarkerRST0    byte   = 0xd0
+	jpegMarkerRST7    byte   = 0xd7
+	jpegMarkerSOI     byte   = 0xd8
+	jpegMarkerEOI     byte   = 0xd9
+	jpegMarkerSOS     byte   = 0xda
+	jpegMinSegmentLen uint64 = 2
+	jpegMinFrameLen   uint64 = 8
 )
 
 var (
@@ -300,26 +311,36 @@ func (s *jpegScanner) resumeFillOffset(markerPos uint64) uint64 {
 func (s *jpegScanner) step() (ImageHeader, bool, error) {
 	winLen := uint64(len(s.window))
 	markerPos := s.offset
-	for markerPos < winLen && s.window[markerPos] == 0xff {
+	for markerPos < winLen && s.window[markerPos] == jpegMarkerPrefix {
 		markerPos++
 	}
 	if markerPos >= winLen {
 		return ImageHeader{}, false, s.advanceTo(s.resumeFillOffset(markerPos))
 	}
+	// ITU-T T.81 requires every marker to begin with one or more 0xFF bytes.
+	// Accepting bare bytes diverges from lenient decoders (which skip extraneous
+	// bytes) and allows a crafted unprefixed SOF to mask a huge real frame header.
+	if markerPos == s.offset {
+		return ImageHeader{}, false, fmt.Errorf("%w: JPEG segment missing 0xFF marker prefix", ErrCorrupt)
+	}
 	marker := s.window[markerPos]
 	bodyPos := markerPos + 1
-	if marker == 0xd9 || marker == 0xda {
+	if marker == jpegMarkerEOI || marker == jpegMarkerSOS {
 		return ImageHeader{}, false, fmt.Errorf("%w: JPEG ended before frame header", ErrCorrupt)
 	}
-	if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
-		s.offset = bodyPos
-		return ImageHeader{}, false, nil
+	// Byte-stuffing (0xFF 0x00), duplicate SOI (0xFFD8), RST0..7 (0xFFD0..0xFFD7),
+	// and TEM (0xFF01) carry no length-prefixed header payload and are invalid
+	// before SOF; treating them as segments or skipping them causes parser
+	// differentials against downstream decoders.
+	if marker == jpegByteStuffing || marker == jpegMarkerSOI ||
+		marker == jpegMarkerTEM || (marker >= jpegMarkerRST0 && marker <= jpegMarkerRST7) {
+		return ImageHeader{}, false, fmt.Errorf("%w: unexpected JPEG marker 0xFF%02X before frame header", ErrCorrupt, marker)
 	}
-	if bodyPos+2 > winLen {
+	if bodyPos+jpegMinSegmentLen > winLen {
 		return ImageHeader{}, false, s.advanceTo(s.resumeFillOffset(markerPos))
 	}
 	segLen := uint64(binary.BigEndian.Uint16(s.window[bodyPos : bodyPos+2]))
-	if segLen < 2 || s.windowStart+bodyPos+segLen > s.exactSize {
+	if segLen < jpegMinSegmentLen || s.windowStart+bodyPos+segLen > s.exactSize {
 		return ImageHeader{}, false, fmt.Errorf("%w: invalid JPEG segment length", ErrCorrupt)
 	}
 	if isJPEGFrameMarker(marker) {
@@ -334,10 +355,10 @@ func (s *jpegScanner) step() (ImageHeader, bool, error) {
 }
 
 func (s *jpegScanner) decodeFrameHeader(markerPos, bodyPos, segLen uint64) (ImageHeader, bool, error) {
-	if segLen < 8 {
+	if segLen < jpegMinFrameLen {
 		return ImageHeader{}, false, fmt.Errorf("%w: truncated JPEG frame header", ErrCorrupt)
 	}
-	if bodyPos+8 > uint64(len(s.window)) {
+	if bodyPos+jpegMinFrameLen > uint64(len(s.window)) {
 		return ImageHeader{}, false, s.advanceTo(s.resumeFillOffset(markerPos))
 	}
 	header, err := validateStillImage(ImageHeader{

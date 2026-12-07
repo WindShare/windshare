@@ -3,8 +3,8 @@ use super::preview_model::{
     PreviewOrigin, adjacent_preview_entry, can_expand_inline_preview, download_preview_action,
     file_preview_capability, oriented_dimensions_match, preview_overlay_dismiss_action,
     sanitize_copy_text, sanitize_preview_text, should_clear_inline_preview_on_source_drift,
-    validate_webp_payload_dimensions,
 };
+use super::preview_payload_guard::validate_image_payload_before_decode;
 use crate::{
     desktop::Desktop,
     flow_state::{CopyFeedback, CopyTarget},
@@ -282,11 +282,10 @@ fn decode_image_payload(
     bytes: Vec<u8>,
     svg_renderer: SvgRenderer,
 ) -> FetchOutcome {
-    if format == ReceivePreviewImageFormat::Webp
-        && let Err(reason) = validate_webp_payload_dimensions(&bytes, header_w, header_h)
-    {
+    if let Err(reason) = validate_image_payload_before_decode(format, &bytes, header_w, header_h) {
         tracing::warn!(
-            event = "desktop.preview_webp_precheck_rejected",
+            event = "desktop.preview_payload_precheck_rejected",
+            ?format,
             reason,
             header_w,
             header_h,
