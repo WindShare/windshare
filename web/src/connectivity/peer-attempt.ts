@@ -25,6 +25,7 @@ import type { PeerChannel } from './peer-channel'
 import type { OfferChannelFactory } from './peer-offer'
 import {
   isLaneRejection,
+  type PeerAttemptCancellationOwner,
   type PeerAttemptFailure,
   type PeerAttemptPhase,
   type PeerAttemptResult,
@@ -157,15 +158,23 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     const binding = createPeerBindingForPath(this.#peerPathIdentity, context, this.#randomBytes)
     const attemptId = createPeerAttemptIdentity(binding.attemptId)
     const controller = new AbortController()
-    let cancellationOwner: Parameters<PeerAttemptHandle['cancel']>[0] | undefined
+    let cancellationOwner: PeerAttemptCancellationOwner | undefined
     const result = this.#run(context, binding, controller.signal, () => cancellationOwner)
     return Object.freeze({
       attemptId,
       result,
-      cancel: (owner: Parameters<PeerAttemptHandle['cancel']>[0]) => {
-        if (controller.signal.aborted) return
-        cancellationOwner = owner
-        controller.abort(owner)
+      cancel: (owner: PeerAttemptCancellationOwner) => {
+        if (!controller.signal.aborted) {
+          cancellationOwner = owner
+          controller.abort(owner)
+        } else if (
+          !isLifecycleTerminationOwner(cancellationOwner) &&
+          isLifecycleTerminationOwner(owner)
+        ) {
+          // A demand or lifecycle teardown arriving after a soft recovery-budget
+          // abort must still prevent late publication of the lane.
+          cancellationOwner = owner
+        }
       },
     })
   }
@@ -174,7 +183,7 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     context: PeerAttemptContext,
     binding: PeerBinding,
     signal: AbortSignal,
-    cancellationOwner: () => Parameters<PeerAttemptHandle['cancel']>[0] | undefined,
+    cancellationOwner: () => PeerAttemptCancellationOwner | undefined,
   ): Promise<PeerAttemptResult> {
     const resources: AttemptResources = { peerOwner: { kind: 'attempt' } }
     let terminalError: unknown
@@ -227,6 +236,8 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
           route,
           peer,
           phaseSignal,
+          signal,
+          cancellationOwner,
         ),
       )
       const lane = requirePhaseCompletion(admission)
@@ -263,6 +274,8 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     route: SessionSignalingRoute,
     peer: PeerChannel,
     signal: AbortSignal,
+    ownerSignal: AbortSignal,
+    cancellationOwner: () => PeerAttemptCancellationOwner | undefined,
   ): Promise<PhaseWorkSettlement<{ readonly laneId: number; readonly laneEpoch: number }>> {
     route.throwIfAttemptFailed()
     let grant: LaneGrant
@@ -307,6 +320,12 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     if (settlement.type === 'failed') return settlement
     resources.peerOwner = { kind: 'runtime', ...laneIdentity }
     route.throwIfAttemptFailed()
+    const cancelOwner = cancellationOwner()
+    if (ownerSignal.aborted && isLifecycleTerminationOwner(cancelOwner)) {
+      // Do not publish or emit CancelReasonAdmitted once demand/lifecycle ended;
+      // finally retires the installed lane and closes signaling as superseded.
+      return failedPhase(cancelOwner, 'local')
+    }
     let published: boolean
     try {
       published = this.#publish({
@@ -458,6 +477,20 @@ export class BrowserPeerAttemptExecutor implements PeerRecoveryAttemptFactory {
     }
   }
 
+}
+
+function isLifecycleTerminationOwner(
+  owner: PeerAttemptCancellationOwner | undefined,
+): owner is Exclude<PeerAttemptCancellationOwner, 'recovery-budget'> {
+  switch (owner) {
+    case 'last-activation':
+    case 'runtime-stop':
+    case 'generation-replaced':
+      return true
+    case 'recovery-budget':
+    case undefined:
+      return false
+  }
 }
 
 function linkedController(...sources: readonly AbortSignal[]): {

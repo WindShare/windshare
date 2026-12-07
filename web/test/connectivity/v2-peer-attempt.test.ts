@@ -681,6 +681,90 @@ describe('admitted peer signaling retirement', () => {
     expect(session.cancelReasons).toEqual([OPERATION_CANCEL_REASON.admitted])
     expect(peer.closes).toBe(0)
   })
+
+  it.each(['last-activation', 'runtime-stop', 'generation-replaced'] as const)(
+    'rolls back a late installed lane without publishing or emitting CancelReasonAdmitted after %s cancel',
+    async (owner) => {
+      const cleanupTasks: Promise<void>[] = []
+      const { diagnostics, executor, offers, publish, session } = fixture(
+        undefined,
+        (task) => cleanupTasks.push(task),
+      )
+      const installation = deferred<void>()
+      session.installationGate = installation.promise
+      session.adoptionIgnoresSignal = true
+      const retire = vi.spyOn(session, 'retireLane')
+      const peer = new CountingPeer()
+      const close = vi.spyOn(peer, 'close')
+      const attempt = executor.createAttempt(attemptContext())
+      offers.opened.resolve(peer)
+      await turns()
+
+      attempt.cancel(owner)
+      await turns()
+      installation.resolve()
+
+      await expect(attempt.result).resolves.toEqual({ type: 'lifecycle-cancelled', owner })
+      expect(publish).not.toHaveBeenCalled()
+      expect(cleanupTasks).toHaveLength(0)
+      expect(session.cancelReasons).toEqual([OPERATION_CANCEL_REASON.superseded])
+      expect(diagnostics.some((event) => event.stage === 'admitted' || event.stage === 'failed')).toBe(false)
+      expect(retire).toHaveBeenCalledExactlyOnceWith(session.grant.laneId, session.grant.laneEpoch)
+      expect(retire.mock.invocationCallOrder[0]).toBeLessThan(close.mock.invocationCallOrder[0]!)
+      expect(session.availableLaneIds()).toEqual([1])
+      expect(peer.closes).toBe(1)
+    },
+  )
+
+  it('retains a verified late installation after recovery-budget cancellation', async () => {
+    const { diagnostics, executor, offers, publications, session } = fixture()
+    const installation = deferred<void>()
+    session.installationGate = installation.promise
+    session.adoptionIgnoresSignal = true
+    const peer = new CountingPeer()
+    const attempt = executor.createAttempt(attemptContext())
+    offers.opened.resolve(peer)
+    await turns()
+
+    attempt.cancel('recovery-budget')
+    await turns()
+    installation.resolve()
+
+    await expect(attempt.result).resolves.toEqual({
+      type: 'admitted',
+      lane: { laneId: 2, laneEpoch: 1 },
+    })
+    expect(publications).toHaveLength(1)
+    expect(session.cancelReasons).toEqual([OPERATION_CANCEL_REASON.admitted])
+    expect(diagnostics.some((event) => event.stage === 'admitted')).toBe(true)
+    expect(peer.closes).toBe(0)
+  })
+
+  it('escalates a recovery-budget cancel when an explicit lifecycle cancel arrives before publication', async () => {
+    const { diagnostics, executor, offers, publish, session } = fixture()
+    const installation = deferred<void>()
+    session.installationGate = installation.promise
+    session.adoptionIgnoresSignal = true
+    const peer = new CountingPeer()
+    const attempt = executor.createAttempt(attemptContext())
+    offers.opened.resolve(peer)
+    await turns()
+
+    attempt.cancel('recovery-budget')
+    attempt.cancel('last-activation')
+    await turns()
+    installation.resolve()
+
+    await expect(attempt.result).resolves.toEqual({
+      type: 'lifecycle-cancelled',
+      owner: 'last-activation',
+    })
+    expect(publish).not.toHaveBeenCalled()
+    expect(session.cancelReasons).toEqual([OPERATION_CANCEL_REASON.superseded])
+    expect(diagnostics.some((event) => event.stage === 'admitted' || event.stage === 'failed')).toBe(false)
+    expect(session.availableLaneIds()).toEqual([1])
+    expect(peer.closes).toBe(1)
+  })
 })
 
 async function optionalGate(gate: Promise<void> | undefined, signal?: AbortSignal): Promise<void> {
