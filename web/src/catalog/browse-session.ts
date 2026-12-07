@@ -148,7 +148,7 @@ export class CatalogBrowseCoordinator {
         const completion = this.#completeAdvanceStep(step, targetPageIndex)
         if (completion.done) return completion.page
       }
-    })
+    }, options.signal)
   }
 
   #recheckBeforeStep(

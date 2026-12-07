@@ -3,6 +3,7 @@ import { encodeBase64Url } from '../crypto/bytes'
 import { ProtocolViolationError } from '../protocol/error'
 import { CatalogState, type CatalogSharedState } from './catalog-state'
 import {
+  awaitWithAbort,
   CatalogClientError,
   CatalogProtocolError,
   type CatalogOperationClient,
@@ -145,12 +146,23 @@ export class CatalogPageFetcher {
    */
   async runProtocolGuarded<T>(
     operation: () => Promise<T>,
+    signal?: AbortSignal,
   ): Promise<T> {
     try {
       return await operation()
     } catch (error) {
       if (isCatalogProtocolViolation(error)) {
         return await this.failProtocol(error)
+      }
+      if (
+        error instanceof CatalogClientError &&
+        this.#state.protocolFailed &&
+        !this.#state.closed &&
+        this.#protocolFailurePromise !== undefined
+      ) {
+        // Callers failing closed via requireOpen() must still observe the single
+        // async failProtocol teardown before rejecting unless explicitly aborted.
+        await awaitWithAbort(this.#protocolFailurePromise, signal)
       }
       throw error
     }

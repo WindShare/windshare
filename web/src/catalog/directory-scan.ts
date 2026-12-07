@@ -122,6 +122,7 @@ export async function runDirectoryScan(
   const explicitRetry = options.explicitRetry ?? false
   const cacheSmallDirectory = options.cacheSmallDirectory ?? false
   await fetcher.runProtocolGuarded(async () => {
+    fetcher.state.requireOpen()
     if (scanCommitted(fetcher, directoryIdText, 0, onPage, signal)) return
     fetcher.state.checkCachedFailure(directoryIdText, explicitRetry)
 
@@ -145,7 +146,7 @@ export async function runDirectoryScan(
     }
     if (deliverLocalScanPrefix(fetcher, scan)) return
     await scanRemoteRemainder(fetcher, scan)
-  })
+  }, options.signal)
 }
 
 function scanCommitted(
@@ -191,6 +192,7 @@ function deliverCachedPagesFirst(
   if (cached.length === 0) return false
   for (const page of cached) {
     scan.signal.throwIfAborted()
+    fetcher.state.requireOpen()
     scan.cachedGeneration ??= page.generationText
     scan.deliveredPages.add(page.pageIndex)
     if (scan.onPage(page, undefined) === 'stop') return true
@@ -240,6 +242,7 @@ async function fetchAndDeliverScanFirstPage(
     },
   )
   scan.signal.throwIfAborted()
+  fetcher.state.requireOpen()
   if (first.kind === 'failure') {
     throw new DirectoryFailureError(first.failure)
   }
@@ -293,6 +296,10 @@ function deliverScanPage(
   page: CatalogPage,
 ): boolean {
   scan.signal.throwIfAborted()
+  // Fail closed before chain/generation validation and visitor delivery so
+  // closed or protocol-failed sessions never emit pages, trigger failProtocol
+  // after close, or early-stop past a failed speculative page.
+  fetcher.state.requireOpen()
   if (scan.cachedGeneration !== undefined && page.generationText !== scan.cachedGeneration) {
     throw new CatalogProtocolError(
       'Catalog directory switched generation within the same share instance',
@@ -368,7 +375,7 @@ class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
     if (this.#claimedNodes.size === 0) return committed
     await this.#fetcher.runProtocolGuarded(async () => {
       this.#verifyCommittedAgainstClaimed(committed, options.signal)
-    })
+    }, options.signal)
     return committed
   }
 

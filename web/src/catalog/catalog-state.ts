@@ -175,7 +175,7 @@ export class CatalogState implements CatalogSharedState {
   }
 
   nodeOwner(nodeIdText: string): string | undefined {
-    if (this.#closed || this.#protocolFailed) return undefined
+    this.requireOpen()
     return this.#store.nodeOwner(nodeIdText)
   }
 

@@ -317,14 +317,16 @@ export class CatalogClient {
     const committed = this.#fetcher.state.committedDirectory(directoryIdText)
     if (committed !== undefined) return committed
     try {
-      return await this.#fetcher.runProtocolGuarded(() =>
-        this.#stageAndCommitDirectory(
-          directoryId,
-          directoryIdText,
-          call,
-          ensureStaging,
-          signal,
-        ),
+      return await this.#fetcher.runProtocolGuarded(
+        () =>
+          this.#stageAndCommitDirectory(
+            directoryId,
+            directoryIdText,
+            call,
+            ensureStaging,
+            signal,
+          ),
+        signal,
       )
     } catch (error) {
       this.#cleanupFailedLoad(staging)
