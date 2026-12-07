@@ -21,12 +21,12 @@ export function AlipayPanel() {
   const t = useDonateCopy()
 
   return (
-    <div className="donate-alipay-card">
-      <div className="donate-alipay-qr-frame">
+    <div className="donate-direct-qr-card">
+      <div className="donate-direct-qr-frame">
         <QrCodeSvg value={ALIPAY_QR_URL} label={t.alipayQrLabel} />
       </div>
 
-      <div className="donate-alipay-caption">
+      <div className="donate-direct-qr-caption">
         <AlipayMark size={20} />
         <span>{t.alipayScanHint}</span>
       </div>

@@ -1,0 +1,697 @@
+package desktop
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
+	"github.com/windshare/windshare/engine/relayconfig"
+)
+
+func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var opID receivecontract.OperationID
+	opID[0] = 0xd1
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xd2
+
+	var (
+		mu               sync.Mutex
+		discardCalls     int
+		loggedAttentions []string
+	)
+	task := newFakeReceiveTask(engine.TaskID("rx-clean"), filepath.Join(destRoot, "archive.bin"))
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log: func(event string, data any) {
+			if event != "host.receive_state" {
+				return
+			}
+			fields, ok := data.(map[string]any)
+			if !ok {
+				return
+			}
+			if attn, ok := fields["attention"].(string); ok && attn != "" {
+				mu.Lock()
+				loggedAttentions = append(loggedAttentions, attn)
+				mu.Unlock()
+			}
+		},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return task, nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			mu.Lock()
+			discardCalls++
+			call := discardCalls
+			mu.Unlock()
+			if call == 1 {
+				// Mirror real osfs native Discard: returns DiscardCleanupPending alongside the OS removal error.
+				return recovery.DiscardReport{
+					ID:        id,
+					Status:    recovery.DiscardCleanupPending,
+					Attention: recovery.AttentionCleanup,
+				}, errors.New("sharing violation")
+			}
+			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{
+		ID:          "1",
+		Command:     "receive_download",
+		OperationID: "dl-clean",
+		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+	}); res.Error != nil {
+		t.Fatalf("download: %+v", res.Error)
+	}
+	app.mu.Lock()
+	app.receives["dl-clean"].shareInstance = shareInstance
+	app.mu.Unlock()
+
+	task.updateProgress(10_000, 4_000, 4_000, 0, engine.ContentPathRelay)
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePaused,
+		Value: engine.ReceiveResult{
+			Operation:   opID,
+			Destination: filepath.Join(destRoot, "archive.bin"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused && s.Receives[0].CanDiscard
+	})
+
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: "dl-clean"}); res.Error != nil {
+		t.Fatalf("first discard: %+v", res.Error)
+	}
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending
+	})
+	rx := snap.Receives[0]
+	if rx.State != ReceiveTransferFailed || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss ||
+		rx.RestartReusableBytes != 0 || rx.Error == nil || rx.Error.Code != "discard_cleanup_pending" {
+		t.Fatalf("in-memory cleanup_pending view = %+v", rx)
+	}
+
+	for _, req := range []Request{
+		{ID: "3", Command: "receive_resume", OperationID: "dl-clean"},
+		{ID: "4", Command: "receive_redownload", OperationID: "dl-clean"},
+	} {
+		res := app.execute(req)
+		if res.Error == nil || res.Error.Code != "output_needs_attention" {
+			t.Fatalf("command %s error = %+v, want output_needs_attention", req.Command, res.Error)
+		}
+	}
+
+	app.mu.Lock()
+	rules, _ := transfer.NewSelectionRules(true, nil)
+	deduped, dedupErr := app.deduplicateReceiveDownloadLocked(
+		"dl-clean-2", "", nil, shareInstance, app.receives["dl-clean"].capability,
+		engine.ConnectivityAuto, destRoot, rules,
+	)
+	app.mu.Unlock()
+	if !deduped || dedupErr == nil {
+		t.Fatalf("deduplicate cleanup_pending transfer = (%t, %v), want rejection", deduped, dedupErr)
+	}
+	if reqErr, ok := dedupErr.(requestError); !ok || reqErr.code != "output_needs_attention" {
+		t.Fatalf("deduplicate error = %#v, want output_needs_attention", dedupErr)
+	}
+
+	mu.Lock()
+	sawAttentionLog := len(loggedAttentions) > 0 && loggedAttentions[len(loggedAttentions)-1] == receiveAttentionCleanupPending
+	mu.Unlock()
+	if !sawAttentionLog {
+		t.Fatalf("expected host.receive_state log with attention=%q, got %v", receiveAttentionCleanupPending, loggedAttentions)
+	}
+
+	if res := app.execute(Request{ID: "5", Command: "receive_discard", OperationID: "dl-clean"}); res.Error != nil {
+		t.Fatalf("retry discard: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 0
+	})
+}
+
+func TestShareStopAutoRetireCleanupPendingSetsAttentionAndPreservesLocalError(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xd3
+	var pausedOpID, failedOpID receivecontract.OperationID
+	pausedOpID[0] = 0xd4
+	failedOpID[0] = 0xd5
+
+	tasks := map[string]*fakeReceiveTask{
+		"paused.bin": newFakeReceiveTask(engine.TaskID("rx-p"), filepath.Join(destRoot, "paused.bin")),
+		"failed.bin": newFakeReceiveTask(engine.TaskID("rx-f"), filepath.Join(destRoot, "failed.bin")),
+	}
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return tasks[req.Only[0]], nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			return recovery.DiscardReport{
+				ID:        id,
+				Status:    recovery.DiscardCleanupPending,
+				Attention: recovery.AttentionCleanup,
+			}, errors.New("file in use")
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	for i, tc := range []struct {
+		opID string
+		path string
+	}{
+		{"dl-paused", "paused.bin"},
+		{"dl-failed", "failed.bin"},
+	} {
+		if res := app.execute(Request{
+			ID:          string(rune('1' + i)),
+			Command:     "receive_download",
+			OperationID: tc.opID,
+			Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "paths", Paths: []string{tc.path}},
+		}); res.Error != nil {
+			t.Fatalf("download %s: %+v", tc.opID, res.Error)
+		}
+		app.mu.Lock()
+		app.receives[tc.opID].shareInstance = shareInstance
+		app.mu.Unlock()
+	}
+
+	tasks["paused.bin"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePaused,
+		Value: engine.ReceiveResult{
+			Operation:   pausedOpID,
+			Destination: filepath.Join(destRoot, "paused.bin"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+	tasks["failed.bin"].finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomeFailed,
+		Err:     errors.New("disk full"),
+		Value: engine.ReceiveResult{
+			Operation:   failedOpID,
+			Destination: filepath.Join(destRoot, "failed.bin"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 2 && s.Receives[0].CanDiscard && s.Receives[1].CanDiscard
+	})
+
+	app.mu.Lock()
+	app.markShareInstanceStoppedLocked(shareInstance)
+	app.mu.Unlock()
+
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		if len(s.Receives) != 2 {
+			return false
+		}
+		for _, r := range s.Receives {
+			if r.Attention != receiveAttentionCleanupPending || !r.CanDiscard {
+				return false
+			}
+		}
+		return true
+	})
+	byID := make(map[string]ReceiveView, len(snap.Receives))
+	for _, r := range snap.Receives {
+		byID[r.OperationID] = r
+	}
+	paused := byID["dl-paused"]
+	if paused.Continuation != ReceiveContinuationShareStopped || paused.State != ReceiveTransferFailed ||
+		paused.Error == nil || paused.Error.Code != "discard_cleanup_pending" || paused.RestartReusableBytes != 0 {
+		t.Fatalf("paused after failed stop auto-retire = %+v", paused)
+	}
+	failed := byID["dl-failed"]
+	if failed.Continuation != ReceiveContinuationShareStopped || failed.State != ReceiveTransferFailed ||
+		failed.Error == nil || failed.Error.Message != "disk full" || failed.RestartReusableBytes != 0 {
+		t.Fatalf("failed after failed stop auto-retire must preserve local error = %+v", failed)
+	}
+}
+
+func TestRedownloadPreDiscardCleanupPendingStopsInsteadOfLaunchingFreshDownload(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var opID receivecontract.OperationID
+	opID[0] = 0xd6
+
+	var (
+		mu         sync.Mutex
+		startCalls int
+	)
+	task := newFakeReceiveTask(engine.TaskID("rx-rd"), filepath.Join(destRoot, "data.bin"))
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			mu.Lock()
+			startCalls++
+			mu.Unlock()
+			return task, nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			return recovery.DiscardReport{
+				ID:        id,
+				Status:    recovery.DiscardCleanupPending,
+				Attention: recovery.AttentionCleanup,
+			}, errors.New("locked")
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{
+		ID:          "1",
+		Command:     "receive_download",
+		OperationID: "dl-rd",
+		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+	}); res.Error != nil {
+		t.Fatalf("download: %+v", res.Error)
+	}
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomePaused,
+		Value: engine.ReceiveResult{
+			Operation:   opID,
+			Destination: filepath.Join(destRoot, "data.bin"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].CanRedownload
+	})
+
+	if res := app.execute(Request{ID: "2", Command: "receive_redownload", OperationID: "dl-rd"}); res.Error != nil {
+		t.Fatalf("redownload: %+v", res.Error)
+	}
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending
+	})
+	rx := snap.Receives[0]
+	if rx.State != ReceiveTransferFailed || rx.CanResume || rx.CanRedownload || !rx.CanDiscard ||
+		rx.Error == nil || rx.Error.Code != "discard_cleanup_pending" {
+		t.Fatalf("redownload cleanup_pending view = %+v", rx)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if startCalls != 1 {
+		t.Fatalf("startReceive calls = %d, want 1 (must not launch fresh redownload over cleanup_pending)", startCalls)
+	}
+}
+
+func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDiscardHandlesErrorWithReport(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var ownedOpID, retainedOpID receivecontract.OperationID
+	ownedOpID[0] = 0xd7
+	retainedOpID[0] = 0xd8
+
+	var (
+		mu          sync.Mutex
+		retainedOps []recovery.Operation
+	)
+	task := newFakeReceiveTask(engine.TaskID("rx-owned"), filepath.Join(destRoot, "dir"))
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return task, nil
+		},
+		listRetainedReceives: func(_ context.Context, _ string) (recovery.Snapshot, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]recovery.Operation, len(retainedOps))
+			copy(out, retainedOps)
+			return recovery.Snapshot{Operations: out}, nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			mu.Lock()
+			for i := range retainedOps {
+				if retainedOps[i].ID == id {
+					retainedOps[i].State = recovery.OperationCleanupPending
+					retainedOps[i].Attention = recovery.AttentionCleanup
+				}
+			}
+			mu.Unlock()
+			return recovery.DiscardReport{
+				ID:        id,
+				Status:    recovery.DiscardCleanupPending,
+				Attention: recovery.AttentionCleanup,
+			}, errors.New("handle busy")
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	mu.Lock()
+	retainedOps = []recovery.Operation{
+		{
+			ID:    retainedOpID,
+			State: recovery.OperationResumable,
+			Retained: &recovery.RetainedMetadata{
+				DestinationName: "old.bin",
+				EntryKind:       recovery.OperationKindFile,
+				StagedBytes:     2_048,
+			},
+		},
+	}
+	mu.Unlock()
+	if res := app.execute(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+	})
+
+	// 1. Cross-restart retained discard returning BOTH DiscardCleanupPending and OS err must classify as cleanup_pending.
+	if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: retainedViewID(retainedOpID)}); res.Error != nil {
+		t.Fatalf("discard retained: %+v", res.Error)
+	}
+	retSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending
+	})
+	retView := retSnap.Receives[0]
+	if retView.State != ReceiveTransferFailed || retView.CanResume || !retView.CanDiscard ||
+		retView.RestartReusableBytes != 0 || retView.Error == nil || retView.Error.Code != "discard_cleanup_pending" {
+		t.Fatalf("retained cleanup_pending view = %+v", retView)
+	}
+
+	// 2. External on-disk cleanup_pending (e.g., CLI discard failure while paused in memory) mirrors onto owned transfer.
+	if res := app.execute(Request{
+		ID:          "3",
+		Command:     "receive_download",
+		OperationID: "dl-owned",
+		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+	}); res.Error != nil {
+		t.Fatalf("download: %+v", res.Error)
+	}
+	mu.Lock()
+	retainedOps = append(retainedOps, recovery.Operation{
+		ID:        ownedOpID,
+		State:     recovery.OperationCleanupPending,
+		Attention: recovery.AttentionCleanup,
+		Retained: &recovery.RetainedMetadata{
+			DestinationName: "dir",
+			EntryKind:       recovery.OperationKindDirectory,
+		},
+	})
+	mu.Unlock()
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomeFailed,
+		Err:     errors.New("cleanup failed"),
+		Value: engine.ReceiveResult{
+			Operation:   ownedOpID,
+			Destination: filepath.Join(destRoot, "dir"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+			},
+		},
+	})
+	ownedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		for _, r := range s.Receives {
+			if r.OperationID == "dl-owned" && r.Attention == receiveAttentionCleanupPending {
+				return true
+			}
+		}
+		return false
+	})
+	for _, r := range ownedSnap.Receives {
+		if r.OperationID == "dl-owned" {
+			if r.State != ReceiveTransferFailed || r.CanResume || r.CanRedownload || !r.CanDiscard || r.RestartReusableBytes != 0 {
+				t.Fatalf("owned transfer after retained scan sync = %+v", r)
+			}
+			return
+		}
+	}
+	t.Fatalf("dl-owned missing from snapshot")
+}
+
+func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing.T) {
+	destRoot := t.TempDir()
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xe1
+	var retainedOpID receivecontract.OperationID
+	retainedOpID[0] = 0xe2
+	selection, err := transfer.NewPathSelectionRules([]string{"archive"})
+	if err != nil {
+		t.Fatalf("NewPathSelectionRules: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		discardCalls   int
+		allowDiscardOK bool
+		sentinelOpID   receivecontract.OperationID
+		retainedOps    = []recovery.Operation{{
+			ID:    retainedOpID,
+			State: recovery.OperationResumable,
+			Retained: &recovery.RetainedMetadata{
+				ShareInstance:   shareInstance,
+				DestinationName: "archive",
+				PhysicalName:    "archive",
+				EntryKind:       recovery.OperationKindDirectory,
+				Selection:       &selection,
+				PublishedFiles:  7,
+				PublishedBytes:  14_000,
+				StagedBytes:     2_048,
+			},
+		}}
+	)
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		listRetainedReceives: func(_ context.Context, _ string) (recovery.Snapshot, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]recovery.Operation, len(retainedOps))
+			copy(out, retainedOps)
+			return recovery.Snapshot{Operations: out}, nil
+		},
+		discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			discardCalls++
+			if !allowDiscardOK {
+				retainedOps[0].State = recovery.OperationCleanupPending
+				retainedOps[0].Attention = recovery.AttentionCleanup
+				return recovery.DiscardReport{
+					ID:        id,
+					Status:    recovery.DiscardCleanupPending,
+					Attention: recovery.AttentionCleanup,
+				}, errors.New("file locked")
+			}
+			retainedOps = nil
+			return recovery.DiscardReport{ID: id, Status: recovery.Discarded}, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].OperationID == retainedViewID(retainedOpID)
+	})
+
+	app.mu.Lock()
+	app.markShareInstanceStoppedLocked(shareInstance)
+	app.mu.Unlock()
+
+	pendingSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].Attention == receiveAttentionCleanupPending && s.Receives[0].CanDiscard
+	})
+	view := pendingSnap.Receives[0]
+	if view.OperationID != retainedViewID(retainedOpID) || !view.Retained ||
+		view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
+		view.CanDismiss || view.PublishedFiles != 7 || view.Destination != filepath.Join(destRoot, "archive") ||
+		view.Error == nil || view.Error.Code != "discard_cleanup_pending" {
+		t.Fatalf("cross-restart cleanup_pending view = %+v", view)
+	}
+
+	// A follow-up retained scan must NOT loop auto-discard against the owned cleanup_pending row.
+	sentinelOpID[0] = 0xe3
+	mu.Lock()
+	retainedOps = append(retainedOps, recovery.Operation{
+		ID:    sentinelOpID,
+		State: recovery.OperationResumable,
+		Retained: &recovery.RetainedMetadata{
+			DestinationName: "unrelated",
+			EntryKind:       recovery.OperationKindFile,
+		},
+	})
+	mu.Unlock()
+	if res := app.execute(Request{ID: "2", Command: "receive_refresh_retained", Receive: &ReceiveInput{Destination: destRoot}}); res.Error != nil {
+		t.Fatalf("refresh retained: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		for _, r := range s.Receives {
+			if r.OperationID == retainedViewID(sentinelOpID) {
+				return true
+			}
+		}
+		return false
+	})
+	mu.Lock()
+	callsBeforeManual := discardCalls
+	allowDiscardOK = true
+	mu.Unlock()
+	if callsBeforeManual != 1 {
+		t.Fatalf("auto-retire discard calls = %d, want 1", callsBeforeManual)
+	}
+
+	if res := app.execute(Request{ID: "3", Command: "receive_discard", OperationID: view.OperationID}); res.Error != nil {
+		t.Fatalf("manual retry discard: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		for _, r := range s.Receives {
+			if r.OperationID == view.OperationID {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+
+	for _, tc := range []struct {
+		name             string
+		outcome          engine.Outcome
+		recovery         engine.ReceiveRecoveryOutcome
+		wantContinuation ReceiveContinuation
+		wantSourceDrift  bool
+		wantCommandCode  string
+	}{
+		{
+			name:    "source changed auto-discard failure",
+			outcome: engine.OutcomeFailed,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionCleanupPending,
+				Reason:      engine.ReceiveRecoveryNeedsInspection,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
+			},
+			wantContinuation: ReceiveContinuationSourceChanged,
+			wantSourceDrift:  true,
+			wantCommandCode:  "receive_needs_new_link",
+		},
+		{
+			name:    "share stopped auto-discard failure",
+			outcome: engine.OutcomeFailed,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				ShareStop: engine.ReceiveShareStopSender,
+			},
+			wantContinuation: ReceiveContinuationShareStopped,
+			wantSourceDrift:  false,
+			wantCommandCode:  "share_stopped",
+		},
+		{
+			name:    "finalize success cleanup failure settled as paused",
+			outcome: engine.OutcomePaused,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+			},
+			wantContinuation: ReceiveContinuationReady,
+			wantSourceDrift:  false,
+			wantCommandCode:  "output_needs_attention",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opID receivecontract.OperationID
+			opID[0] = 0xe1
+			task := newFakeReceiveTask(engine.TaskID("rx-direct"), filepath.Join(destRoot, "payload.bin"))
+			// Intentionally omit listRetainedReceives so settlement cannot rely on
+			// an async retained scan to backfill attention or clear CanRedownload.
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-direct",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			task.updateProgress(8_192, 4_096, 4_096, 0, engine.ContentPathRelay)
+			task.finish(engine.TaskResult[engine.ReceiveResult]{
+				Outcome:      tc.outcome,
+				FailureClass: engine.FailureLocal,
+				Err:          errors.New("sharing violation"),
+				CleanupError: errors.New("sharing violation"),
+				Value: engine.ReceiveResult{
+					Operation:   opID,
+					Destination: filepath.Join(destRoot, "payload.bin"),
+					Transfer: transfer.JobResult{
+						Progress: transfer.ReceiveProgressSnapshot{
+							RestartReusableBytes: 4_096,
+						},
+					},
+					Recovery: tc.recovery,
+				},
+			})
+
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
+			})
+			rx := snap.Receives[0]
+			if rx.Continuation != tc.wantContinuation || rx.Attention != receiveAttentionCleanupPending ||
+				rx.HasSourceDrift != tc.wantSourceDrift || rx.CanResume || rx.CanRedownload ||
+				!rx.CanDiscard || rx.CanDismiss || rx.RestartReusableBytes != 0 || rx.Error == nil {
+				t.Fatalf("direct settlement view = %+v", rx)
+			}
+			for _, cmd := range []string{"receive_resume", "receive_redownload"} {
+				res := app.execute(Request{ID: cmd, Command: cmd, OperationID: "dl-direct"})
+				if res.Error == nil || res.Error.Code != tc.wantCommandCode {
+					t.Fatalf("%s error = %+v, want code %q", cmd, res.Error, tc.wantCommandCode)
+				}
+			}
+		})
+	}
+}

@@ -9,7 +9,6 @@ var (
 	ErrOutOfRange             = output.ErrOutOfRange
 	ErrPathEscape             = output.ErrPathEscape
 	ErrPathTooLong            = pathfailure.ErrTooLong
-	ErrOutputShareStopped     = output.ErrShareStopped
 	ErrOutputBusy             = output.ErrBusy
 	ErrOutputAlreadyRunning   = output.ErrAlreadyRunning
 	ErrOutputAmbiguous        = output.ErrAmbiguous
@@ -18,6 +17,7 @@ var (
 )
 
 type OutputAttentionError = output.AttentionError
+type OutputAlreadyRunningError = output.AlreadyRunningError
 
 type OutputFailureStage = output.FailureStage
 

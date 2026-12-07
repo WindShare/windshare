@@ -1,6 +1,8 @@
 use super::{ETA_MIN_DOWNLOAD_DURATION, TransferPresentationState};
 use std::time::{Duration, Instant};
-use windshare_host::{ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState};
+use windshare_host::{
+    ReceiveContinuation, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+};
 use windshare_ui::ProgressMotion;
 
 fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer {
@@ -10,7 +12,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         session_id: "sess-1".into(),
         share_instance: "inst-a".into(),
         retained: false,
-        needs_link: false,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: "project".into(),
@@ -32,7 +34,6 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         discovery_complete: false,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
         can_pause: state.is_active(),
         can_resume: false,
@@ -146,4 +147,27 @@ fn sequential_determinate_updates_chain_from_current_interpolated_position() {
     };
     assert!(from > 0.1 && from < 0.21, "unexpected midpoint from={from}");
     assert!((to - 0.6).abs() < 1e-4);
+}
+
+#[test]
+fn share_stopped_retirement_clears_progress_motion_without_animating_backwards() {
+    let mut tracker = TransferPresentationState::default();
+    let t0 = Instant::now();
+    let mut tr = sample_transfer("op-stop", ReceiveTransferState::Paused);
+    tr.discovery_complete = true;
+    tr.discovered_bytes = 10_000;
+    tr.completed_bytes = 4_000;
+    tracker.sync(std::slice::from_ref(&tr), t0);
+    assert_eq!(
+        tracker.progress_motion(&tr),
+        Some(ProgressMotion::Static(0.4))
+    );
+
+    // Once the share stops and scratch is retired (completed_bytes -> 0), motion clears
+    // immediately instead of sweeping backward from 40% to 0%.
+    tr.state = ReceiveTransferState::Failed;
+    tr.continuation = ReceiveContinuation::ShareStopped;
+    tr.completed_bytes = 0;
+    tracker.sync(std::slice::from_ref(&tr), t0 + Duration::from_millis(200));
+    assert_eq!(tracker.progress_motion(&tr), None);
 }

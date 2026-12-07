@@ -88,9 +88,13 @@ type Result struct {
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
-	ItemFailures        ItemFailures
-	Transfer            transfer.JobResult
-	Operation           receivecontract.OperationID
+	ItemFailures ItemFailures
+	Transfer     transfer.JobResult
+	Operation    receivecontract.OperationID
+	// BlockingOperation identifies an existing unowned persisted operation at the
+	// destination that rejected preparation (already running or needing
+	// attention). Unlike Operation, this attempt never claimed or modified it.
+	BlockingOperation   receivecontract.OperationID
 	Job                 transfer.TransferJobID
 	Destination         string
 	DestinationAdjusted bool
@@ -136,14 +140,22 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		failure = Failure{Cause: cleanupErr}
 		class = task.FailureLocal
 	}
-	value := Result{Recovery: RecoveryOutcome{Reason: recoveryReason(class, failure, transfer.JobResult{}, cleanupErr), ShareStop: stop}}
+	value := Result{Recovery: RecoveryOutcome{
+		Reason:    recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
+		ShareStop: stop,
+	}}
 	if cleanupErr == nil && failure.Local == LocalSelectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
 			value.MissingSelectionPaths = unmatched.MissingPaths()
 		}
 	}
-	if attention, ok := errors.AsType[*output.AttentionError](cause); ok {
+	if attention, ok := errors.AsType[*output.AttentionError](cause); ok && attention != nil {
 		value.OutputAttention = attention.Reason
+		if cleanupErr == nil {
+			value.BlockingOperation = attention.Operation
+		}
+	} else if running, ok := errors.AsType[*output.AlreadyRunningError](cause); ok && running != nil && cleanupErr == nil {
+		value.BlockingOperation = running.Operation
 	}
 	return task.Completion[Result]{Value: value,
 		Outcome: task.OutcomeFailed, FailureClass: class,
@@ -222,13 +234,25 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			}
 		}
 		result.Value.Recovery = RecoveryOutcome{
-			Reason:         recoveryReason(class, failure, r, input.CleanupError),
-			ShareStop:      stop,
-			HasSourceDrift: r.SourceDriftFault.Valid(),
+			Reason:      recoveryReason(class, failure, r, input.CleanupError),
+			ShareStop:   stop,
+			SourceDrift: settledSourceDrift(r),
 		}
 		result.Err = errors.Join(failure, input.diagnosticCauses())
 	}
 	return result, nil
+}
+
+func settledSourceDrift(r transfer.JobResult) SourceDriftState {
+	if !r.SourceDriftFault.Valid() {
+		return SourceDriftNone
+	}
+	// Only a change that leaves no other unfinished work exhausts this link;
+	// mixed outcomes stay partial so retry can still finish unchanged files.
+	if r.OnlySourceChangedItems() {
+		return SourceDriftExhausted
+	}
+	return SourceDriftPartial
 }
 
 func (input SettlementInput) diagnosticCauses() error {
@@ -292,8 +316,6 @@ func shareStopSource(causes ...error) ShareStopSource {
 		}
 		if errors.Is(cause, relayset.ErrReceiverShareStopped) {
 			source = ShareStopRelays
-		} else if source == ShareStopUnconfirmed && errors.Is(cause, output.ErrShareStopped) {
-			source = ShareStopRecorded
 		}
 	}
 	return source

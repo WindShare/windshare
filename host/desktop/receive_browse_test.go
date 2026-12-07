@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -72,6 +75,9 @@ func TestReceiveBrowseAtomicCommitAndFailedTargetRetry(t *testing.T) {
 	}
 	if len(errSnap.ReceiveSession.Entries) != 2 {
 		t.Fatalf("failed browse cleared parent entries: %+v", errSnap.ReceiveSession.Entries)
+	}
+	if !errSnap.ReceiveSession.PageError.Retryable {
+		t.Fatalf("transient browse failure must be marked retryable: %+v", errSnap.ReceiveSession.PageError)
 	}
 
 	// Clear error and send retry=true: must retry the failed "docs" target, NOT reload parent!
@@ -345,5 +351,188 @@ func TestReceiveBrowseLoadingScopesScanProgressToActiveTarget(t *testing.T) {
 	})
 	if doneSnap.ReceiveSession.BrowseLoading != nil {
 		t.Fatalf("expected BrowseLoading cleared after commit, got %+v", doneSnap.ReceiveSession.BrowseLoading)
+	}
+}
+
+func TestReceiveBrowseStaleAndPermanentDirectoryErrorsAreNotRetryable(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var shareID catalog.ShareInstance
+	var rootID, docsID, restrictedID catalog.DirectoryID
+	var attemptID catalog.ScanAttemptID
+	var rootFileID catalog.FileID
+	shareID[0], attemptID[0] = 1, 2
+	rootID[0], docsID[0], restrictedID[0] = 0x80, 0x81, 0x82
+	rootFileID[0] = 0x90
+
+	docsEntry, _ := catalog.NewDirectoryEntry(docsID, "docs", catalog.ModifiedTime{})
+	restrictedEntry, _ := catalog.NewDirectoryEntry(restrictedID, "private", catalog.ModifiedTime{})
+	fileEntry, _ := catalog.NewFileEntry(rootFileID, "notes.txt", 64, catalog.ModifiedTime{})
+
+	fakeSession := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID: {DirectoryID: rootID, Entries: []catalog.Entry{docsEntry, restrictedEntry, fileEntry}},
+	})
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { fakeSession.Close(); return nil },
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			fakeSession.markConnected(rootID)
+			return fakeSession, nil
+		},
+		log: func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("receive_open failed: %+v", res.Error)
+	}
+	rootSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && len(s.ReceiveSession.Entries) == 3
+	})
+
+	staleFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogDirectoryStale)
+	staleWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: docsID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeStale, Retryable: false,
+	})
+	fakeSession.mu.Lock()
+	fakeSession.pageErr = transferfault.Wrap(staleFault, staleWire)
+	fakeSession.mu.Unlock()
+
+	if res := app.execute(Request{
+		ID:      "2",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:   rootSnap.ReceiveSession.SessionID,
+			DirectoryID: encodeIdentity(docsID[:]),
+			Name:        "docs",
+		},
+	}); res.Error != nil {
+		t.Fatalf("receive_browse failed: %+v", res.Error)
+	}
+	staleSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError != nil
+	})
+	if staleSnap.ReceiveSession.PageError.Retryable {
+		t.Fatalf("stale directory browse must not be retryable: %+v", staleSnap.ReceiveSession.PageError)
+	}
+	if staleSnap.ReceiveSession.PageError.Failure.EngineCode != "source_changed" {
+		t.Fatalf("stale directory engine_code = %q, want source_changed", staleSnap.ReceiveSession.PageError.Failure.EngineCode)
+	}
+	if len(staleSnap.ReceiveSession.Entries) != 3 {
+		t.Fatalf("parent entries must remain intact on subfolder stale error: %+v", staleSnap.ReceiveSession.Entries)
+	}
+
+	// Retry command against a non-retryable browse failure must be rejected without issuing another fetch.
+	fakeSession.mu.Lock()
+	fetchesBeforeRetry := len(fakeSession.forceRefreshes)
+	fakeSession.mu.Unlock()
+	retryRes := app.execute(Request{
+		ID:      "3",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID: rootSnap.ReceiveSession.SessionID,
+			Retry:     true,
+		},
+	})
+	if retryRes.Error == nil || retryRes.Error.Code != "browse_not_retryable" {
+		t.Fatalf("expected browse_not_retryable rejection, got %+v", retryRes.Error)
+	}
+	fakeSession.mu.Lock()
+	fetchesAfterRetry := len(fakeSession.forceRefreshes)
+	fakeSession.mu.Unlock()
+	if fetchesAfterRetry != fetchesBeforeRetry {
+		t.Fatalf("rejected non-retryable browse issued %d extra fetches", fetchesAfterRetry-fetchesBeforeRetry)
+	}
+
+	// Dismissing the inline banner clears page_error while preserving the parent directory view.
+	dismissRes := app.execute(Request{
+		ID:      "4",
+		Command: "receive_dismiss_page_error",
+		Receive: &ReceiveInput{SessionID: rootSnap.ReceiveSession.SessionID},
+	})
+	if dismissRes.Error != nil || dismissRes.Snapshot == nil || dismissRes.Snapshot.ReceiveSession == nil {
+		t.Fatalf("receive_dismiss_page_error failed: %+v", dismissRes)
+	}
+	if dismissRes.Snapshot.ReceiveSession.PageError != nil {
+		t.Fatalf("expected page_error cleared on dismiss, got %+v", dismissRes.Snapshot.ReceiveSession.PageError)
+	}
+	if len(dismissRes.Snapshot.ReceiveSession.Entries) != 3 {
+		t.Fatalf("dismissing page_error altered parent entries: %+v", dismissRes.Snapshot.ReceiveSession.Entries)
+	}
+
+	// Retryable TransientIO preserves Retryable=true and RetryAfterMs.
+	unavailFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogUnavailable)
+	transientWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: restrictedID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeTransientIO, Retryable: true, RetryAfter: 1500 * time.Millisecond,
+	})
+	fakeSession.mu.Lock()
+	fakeSession.pageErr = transferfault.Wrap(unavailFault, transientWire)
+	fakeSession.mu.Unlock()
+	if res := app.execute(Request{
+		ID:      "5",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:   rootSnap.ReceiveSession.SessionID,
+			DirectoryID: encodeIdentity(restrictedID[:]),
+			Name:        "private",
+		},
+	}); res.Error != nil {
+		t.Fatalf("receive_browse transient failed: %+v", res.Error)
+	}
+	transientSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError != nil
+	})
+	if !transientSnap.ReceiveSession.PageError.Retryable || transientSnap.ReceiveSession.PageError.Failure.RetryAfterMs != 1500 {
+		t.Fatalf("expected retryable page error with 1500ms retry_after, got %+v", transientSnap.ReceiveSession.PageError)
+	}
+}
+
+func TestReceiveSingleFolderAutoEnterStaleRootIsNotRetryable(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var shareID catalog.ShareInstance
+	var rootID, photosID catalog.DirectoryID
+	var attemptID catalog.ScanAttemptID
+	shareID[0], attemptID[0] = 3, 4
+	rootID[0], photosID[0] = 0xa0, 0xa1
+
+	photosEntry, _ := catalog.NewDirectoryEntry(photosID, "Photos", catalog.ModifiedTime{})
+	staleFault, _ := transferfault.NewCatalog(transferfault.ScopeDirectoryLocal, transferfault.CatalogDirectoryStale)
+	staleWire, _ := catalogflow.NewDirectoryFailure(catalogflow.DirectoryFailure{
+		ShareInstance: shareID, DirectoryID: photosID, AttemptID: attemptID,
+		Code: catalogflow.DirectoryCodeStale, Retryable: false,
+	})
+
+	fakeSession := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID: {DirectoryID: rootID, Entries: []catalog.Entry{photosEntry}},
+	})
+	fakeSession.pageErrByDir = map[catalog.DirectoryID]error{
+		photosID: transferfault.Wrap(staleFault, staleWire),
+	}
+
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { fakeSession.Close(); return nil },
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			fakeSession.markConnected(rootID)
+			return fakeSession, nil
+		},
+		log: func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("receive_open failed: %+v", res.Error)
+	}
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && s.ReceiveSession.PageError != nil
+	})
+	if len(snap.ReceiveSession.Entries) != 0 || len(snap.ReceiveSession.Breadcrumbs) != 1 || snap.ReceiveSession.Breadcrumbs[0].Name != "Photos" {
+		t.Fatalf("unexpected auto-entered stale root state: %+v", snap.ReceiveSession)
+	}
+	if snap.ReceiveSession.PageError.Retryable || snap.ReceiveSession.PageError.Failure.EngineCode != "source_changed" {
+		t.Fatalf("expected non-retryable source_changed root page_error, got %+v", snap.ReceiveSession.PageError)
 	}
 }

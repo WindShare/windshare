@@ -45,9 +45,10 @@ pub fn check_host() -> anyhow::Result<()> {
 
 pub use model::{
     BlockingReason, BrowseLoading, Completion, Connection, CreationBlock, Failure, Model,
-    Operation, OperationState, Outcome, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity,
-    ReceiveContentPath, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
-    ReceiveOpenInput, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession, ReceiveSessionState,
+    Operation, OperationState, Outcome, PendingReceiveTarget, ReceiveBreadcrumb,
+    ReceiveBrowseInput, ReceiveConnectivity, ReceiveContentPath, ReceiveContinuation,
+    ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure, ReceiveOpenInput,
+    ReceivePageError, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession, ReceiveSessionState,
     ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability,
     RelayStatus, SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange,
     Share, ShareState, Snapshot, SourceInvalidName, SourceOmission, SourceOmissions, StopReason,
@@ -97,10 +98,12 @@ impl ModelDraft<'_> {
 
     fn set_connection(&mut self, connection: Connection) {
         if self.read().connection != connection {
+            let model = self.write();
             if matches!(connection, Connection::Closed(_)) {
-                self.write().supershare_request.close();
+                model.supershare_request.close();
+                model.pending_receive_starts.clear();
             }
-            self.write().connection = connection;
+            model.connection = connection;
         }
     }
 
@@ -312,8 +315,12 @@ impl Controller {
         self.shared.update(|draft| draft.set_command_error(None));
     }
 
+    fn next_sequence(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn operation_id(&self, kind: &str) -> String {
-        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        let sequence = self.next_sequence();
         format!("{kind}:{sequence}")
     }
 

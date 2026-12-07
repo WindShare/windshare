@@ -309,15 +309,16 @@ func TestSettleCreateRecheckLookupLockedTranslatesClaimAndReopenOutcomes(t *test
 		defer ctrlDir.Close()
 
 		claimed, early, err := auth.claimOpUnderDirLock(ctx, ctrlDir, opID, false)
-		if err != nil || claimed.taskLock != nil || early.kind != LookupNeedsAttention || early.attention != AttentionCleanup {
-			t.Fatalf("claimOpUnderDirLock(empty) = (claimed=%+v early=%+v err=%v), want LookupNeedsAttention(%q)",
-				claimed, early, err, AttentionCleanup)
+		if err != nil || claimed.taskLock != nil || early.kind != LookupNeedsAttention ||
+			early.attention != AttentionCleanup || early.BlockingOperation() != opID {
+			t.Fatalf("claimOpUnderDirLock(empty) = (claimed=%+v early=%+v err=%v), want LookupNeedsAttention(%q, %x)",
+				claimed, early, err, AttentionCleanup, opID.Bytes())
 		}
 
 		settledErr := auth.settleCreateRecheckLookupLocked(early)
 		attn, ok := errors.AsType[*AttentionError](settledErr)
-		if !ok || attn == nil || attn.Reason != AttentionCleanup {
-			t.Fatalf("settleCreateRecheckLookupLocked = %v, want *AttentionError(%q)", settledErr, AttentionCleanup)
+		if !ok || attn == nil || attn.Reason != AttentionCleanup || attn.Operation != opID {
+			t.Fatalf("settleCreateRecheckLookupLocked = %v, want *AttentionError(%q, %x)", settledErr, AttentionCleanup, opID.Bytes())
 		}
 		if !isAdmissionOutcomeError(settledErr) {
 			t.Fatalf("AttentionError must bypass FailureCreate diagnostic wrapping")
@@ -333,6 +334,8 @@ func TestSettleCreateRecheckLookupLockedTranslatesClaimAndReopenOutcomes(t *test
 		}
 	})
 
+	var blockedOp receivecontract.OperationID
+	blockedOp[0] = 0x5c
 	cases := []struct {
 		name         string
 		lookup       ActiveLookup
@@ -341,24 +344,28 @@ func TestSettleCreateRecheckLookupLockedTranslatesClaimAndReopenOutcomes(t *test
 	}{
 		{
 			name:         "needs attention with invalid reason falls back to operation",
-			lookup:       ActiveLookup{kind: LookupNeedsAttention, attention: AttentionNone},
+			lookup:       ActiveLookup{kind: LookupNeedsAttention, operationID: blockedOp, attention: AttentionNone},
 			wantDecision: "needs_attention",
 			checkErr: func(t *testing.T, err error) {
 				t.Helper()
 				attn, ok := errors.AsType[*AttentionError](err)
-				if !ok || attn == nil || attn.Reason != AttentionOperation {
-					t.Fatalf("err = %v, want *AttentionError(%q)", err, AttentionOperation)
+				if !ok || attn == nil || attn.Reason != AttentionOperation || attn.Operation != blockedOp {
+					t.Fatalf("err = %v, want *AttentionError(%q, %x)", err, AttentionOperation, blockedOp.Bytes())
 				}
 			},
 		},
 		{
-			name:         "already running",
-			lookup:       ActiveLookup{kind: LookupAlreadyRunning},
+			name:         "already running preserves blocking operation ID",
+			lookup:       ActiveLookup{kind: LookupAlreadyRunning, operationID: blockedOp},
 			wantDecision: "already_running",
 			checkErr: func(t *testing.T, err error) {
 				t.Helper()
 				if !errors.Is(err, ErrAlreadyRunning) {
 					t.Fatalf("err = %v, want ErrAlreadyRunning", err)
+				}
+				running, ok := errors.AsType[*AlreadyRunningError](err)
+				if !ok || running == nil || running.Operation != blockedOp {
+					t.Fatalf("err = %v, want *AlreadyRunningError(%x)", err, blockedOp.Bytes())
 				}
 			},
 		},

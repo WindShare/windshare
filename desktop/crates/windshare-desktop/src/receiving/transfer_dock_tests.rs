@@ -1,10 +1,11 @@
 use super::{
-    CompletedScopeMatch, completed_scope_match, matching_resumable_transfers,
-    select_share_transfer_dock,
+    CompletedScopeMatch, compact_transfer_subtitle, completed_scope_match,
+    matching_resumable_transfers, select_share_transfer_dock,
 };
+use crate::localization::{Language, Text};
 use windshare_host::{
-    Failure, Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    Failure, Model, ReceiveContinuation, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 
 fn session(share_instance: &str) -> ReceiveSession {
@@ -25,6 +26,7 @@ fn session(share_instance: &str) -> ReceiveSession {
         omitted_count: 0,
         entries: Vec::new(),
         single_file: None,
+        single_file_source_changed: false,
         page_error: None,
         error: None,
     }
@@ -42,7 +44,7 @@ fn transfer(
         session_id: "sess-1".into(),
         share_instance: share_instance.into(),
         retained,
-        needs_link: false,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: format!("{op_id}.bin"),
@@ -64,7 +66,6 @@ fn transfer(
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
         can_pause: state.is_active(),
         can_resume: matches!(
@@ -266,4 +267,101 @@ fn completed_scope_match_distinguishes_whole_share_subfolder_and_selection() {
         completed_scope_match(&active, None),
         CompletedScopeMatch::None
     );
+}
+
+#[test]
+fn compact_transfer_subtitle_surfaces_continuation_badges() {
+    let mut drift = transfer("drift-1", "inst-a", ReceiveTransferState::Partial, false);
+    drift.continuation = ReceiveContinuation::SourceChanged;
+    let (drift_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
+    assert!(
+        drift_subtitle.contains(Language::English.text(Text::NewLinkNeeded)),
+        "expected NewLinkNeeded in subtitle: {drift_subtitle}"
+    );
+
+    drift.continuation = ReceiveContinuation::SourceChanged;
+    drift.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    let (cleanup_drift_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
+    assert!(
+        cleanup_drift_subtitle.contains(Language::English.text(Text::NeedsCleanup)),
+        "expected NeedsCleanup in subtitle: {cleanup_drift_subtitle}"
+    );
+    assert!(
+        cleanup_drift_subtitle.contains(Language::English.text(Text::NewLinkNeeded)),
+        "expected NewLinkNeeded alongside NeedsCleanup in subtitle: {cleanup_drift_subtitle}"
+    );
+
+    drift.attention.clear();
+    drift.continuation = ReceiveContinuation::ShareStopped;
+    let (ended_subtitle, _) = compact_transfer_subtitle(&drift, Language::English);
+    assert!(
+        ended_subtitle.contains(Language::English.text(Text::ShareEnded)),
+        "expected ShareEnded in subtitle: {ended_subtitle}"
+    );
+}
+
+#[test]
+fn dock_keeps_real_faults_ahead_of_quiet_share_stopped_and_omits_zero_bytes() {
+    let mut real_fault = transfer("err-older", "inst-a", ReceiveTransferState::Failed, false);
+    real_fault.continuation = ReceiveContinuation::ShareStopped;
+    real_fault.error = Some(Failure::new("receive_failed", "disk full"));
+
+    let mut quiet_stopped = transfer(
+        "paused-newer",
+        "inst-a",
+        ReceiveTransferState::Failed,
+        false,
+    );
+    quiet_stopped.continuation = ReceiveContinuation::ShareStopped;
+    quiet_stopped.completed_bytes = 0;
+    quiet_stopped.discovered_bytes = 10_000;
+    quiet_stopped.discovery_complete = true;
+    quiet_stopped.can_resume = false;
+    quiet_stopped.can_discard = false;
+
+    let done = transfer("done-1", "inst-a", ReceiveTransferState::Completed, false);
+
+    // Even when the quiet ShareStopped item appears earlier (newer), the real fault wins the dock.
+    let model = Model {
+        receives: vec![quiet_stopped.clone(), real_fault, done.clone()],
+        ..Model::default()
+    };
+    let dock = select_share_transfer_dock(&model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(dock.primary.operation_id, "err-older");
+    assert_eq!(
+        dock.represented_ops,
+        vec!["err-older", "paused-newer", "done-1"]
+    );
+
+    // Without a real fault, the quiet ShareStopped transfer still ranks ahead of Completed history.
+    let calm_model = Model {
+        receives: vec![done, quiet_stopped.clone()],
+        ..Model::default()
+    };
+    let calm_dock = select_share_transfer_dock(&calm_model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(calm_dock.primary.operation_id, "paused-newer");
+
+    let (subtitle, _) = compact_transfer_subtitle(&quiet_stopped, Language::English);
+    assert_eq!(
+        subtitle,
+        format!(
+            "{} · {}",
+            Language::English.text(Text::TransferFailed),
+            Language::English.text(Text::ShareEnded)
+        )
+    );
+}
+
+#[test]
+fn matching_resumable_transfers_returns_empty_when_single_file_session_drifted() {
+    let mut drifted_session = session("inst-a");
+    drifted_session.single_file_source_changed = true;
+    let mut resumable = transfer("ret-1", "inst-a", ReceiveTransferState::Paused, true);
+    resumable.can_resume = true;
+    let model = Model {
+        receives: vec![resumable],
+        ..Model::default()
+    };
+    let matched = matching_resumable_transfers(&model, &drifted_session, None, |_| false);
+    assert_eq!(matched.len(), 0);
 }

@@ -577,7 +577,7 @@ func TestTransferJobFailureDiagnosticsAreIndependentlyBounded(t *testing.T) {
 	for index := 0; index <= MaximumRetainedJobFailures; index++ {
 		run.recordDirectoryFailure(DirectoryJobFailure{Path: "x"})
 	}
-	directories, files, omittedDirectories, omittedFiles, _ := run.failureSnapshot()
+	directories, files, omittedDirectories, omittedFiles, _, _ := run.failureSnapshot()
 	if len(directories) != MaximumRetainedJobFailures || len(files) != 0 ||
 		omittedDirectories != 1 || omittedFiles != 0 {
 		t.Fatalf("count-bounded diagnostics=(%d,%d,%d,%d)", len(directories), len(files), omittedDirectories, omittedFiles)
@@ -586,7 +586,7 @@ func TestTransferJobFailureDiagnosticsAreIndependentlyBounded(t *testing.T) {
 	run = &jobRun{}
 	run.recordFileFailure(FileJobFailure{Path: strings.Repeat("x", int(MaximumRetainedFailurePathBytes))})
 	run.recordFileFailure(FileJobFailure{Path: "overflow"})
-	directories, files, omittedDirectories, omittedFiles, _ = run.failureSnapshot()
+	directories, files, omittedDirectories, omittedFiles, _, _ = run.failureSnapshot()
 	if len(directories) != 0 || len(files) != 1 || omittedDirectories != 0 || omittedFiles != 1 {
 		t.Fatalf("byte-bounded diagnostics=(%d,%d,%d,%d)", len(directories), len(files), omittedDirectories, omittedFiles)
 	}

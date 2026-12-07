@@ -16,6 +16,8 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 )
 
 type fixedGetShapeResolver struct {
@@ -295,25 +297,58 @@ func TestResolveGetOutputOperationRejectsMissingAuthorityOrSelection(t *testing.
 
 func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.T) {
 	selection := getReopenSelection(t, true, nil)
+	var blocking receivecontract.OperationID
+	blocking[0] = 0x62
 	tests := []struct {
-		name string
-		kind getOutputLookupKind
-		want error
+		name       string
+		lookup     getOutputLookup
+		want       error
+		wantReason RecoveryReason
+		wantOp     receivecontract.OperationID
+		wantAttn   output.AttentionReason
 	}{
-		{name: "lease already running", kind: getOutputLookupAlreadyRunning, want: errGetOutputOperationAlreadyRunning},
-		{name: "operation needs attention", kind: getOutputLookupNeedsAttention, want: errGetOutputOperationNeedsAttention},
-		{name: "multiple matches are ambiguous", kind: getOutputLookupAmbiguous, want: errGetOutputOperationAmbiguous},
+		{
+			name:       "lease already running",
+			lookup:     getOutputLookup{Kind: getOutputLookupAlreadyRunning, BlockingOperation: blocking},
+			want:       errGetOutputOperationAlreadyRunning,
+			wantReason: RecoveryTransferFailure,
+			wantOp:     blocking,
+		},
+		{
+			name:       "operation needs attention",
+			lookup:     getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
+			want:       errGetOutputOperationNeedsAttention,
+			wantReason: RecoveryNeedsInspection,
+			wantOp:     blocking,
+			wantAttn:   output.AttentionCleanup,
+		},
+		{
+			name:       "multiple matches are ambiguous",
+			lookup:     getOutputLookup{Kind: getOutputLookupAmbiguous},
+			want:       errGetOutputOperationAmbiguous,
+			wantReason: RecoveryTransferFailure,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			resolver := &fixedGetShapeResolver{err: errors.New("lookup state must stop shape resolution")}
 			_, err := resolveGetOutputOperation(
 				context.Background(),
-				fixedLookupGetOutputAuthority{lookup: getOutputLookup{Kind: test.kind}},
+				fixedLookupGetOutputAuthority{lookup: test.lookup},
 				resolver,
 				selection, OutputCreateOrResume, receivecontract.OperationID{})
 			if !errors.Is(err, test.want) || resolver.calls != 0 {
 				t.Fatalf("error=%v shape_calls=%d", err, resolver.calls)
+			}
+			observation := newObservation(task.Control{}, false, nil)
+			step := reportGetOutputAdmissionFailure(observation, err)
+			settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, nil)
+			if settled.Outcome != task.OutcomeFailed || !settled.Value.Operation.IsZero() ||
+				settled.Value.Recovery.Retention != RetentionNone ||
+				settled.Value.Recovery.Reason != test.wantReason ||
+				settled.Value.BlockingOperation != test.wantOp ||
+				settled.Value.OutputAttention != test.wantAttn {
+				t.Fatalf("settled preparation failure = %+v", settled)
 			}
 		})
 	}

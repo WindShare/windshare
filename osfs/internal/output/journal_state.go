@@ -26,7 +26,6 @@ const (
 	journalMaxLineBytes            = 4 << 20
 	stageFingerprintBytes          = sha256.Size
 	journalLifecycleActive         = "active"
-	journalLifecycleStopped        = "share_stopped"
 	journalLifecycleCleanupPending = "cleanup_pending"
 	journalLifecycleAttn           = "attention"
 )

@@ -279,13 +279,6 @@ impl Desktop {
         )
     }
 
-    pub(super) fn native_host_revision(&self, cx: &Context<Self>) -> u64 {
-        match &self.runtime {
-            Runtime::Native(session) => session.model(cx).revision,
-            Runtime::Preview(_) => 0,
-        }
-    }
-
     pub(super) fn is_native_entry_downloading(
         &self,
         canonical_path: &str,
@@ -298,8 +291,14 @@ impl Desktop {
                     .receive_session
                     .as_ref()
                     .is_some_and(|receive_session| {
-                        self.receive_ui
-                            .is_entry_downloading(model, receive_session, canonical_path)
+                        matches!(
+                            state::host_entry_transfer_badge(
+                                model,
+                                receive_session,
+                                canonical_path
+                            ),
+                            Some(state::EntryTransferBadge::Downloading)
+                        )
                     })
             }
             Runtime::Preview(_) => false,
@@ -332,7 +331,7 @@ impl Desktop {
             model
                 .receives
                 .iter()
-                .filter(|transfer| transfer.needs_link && !transfer.is_active())
+                .filter(|transfer| transfer.continuation.needs_reopen() && !transfer.is_active())
                 .count()
         };
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice;

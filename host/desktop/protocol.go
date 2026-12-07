@@ -4,9 +4,7 @@ package desktop
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 
-	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -84,25 +82,33 @@ type BrowseLoadingView struct {
 	DiscoveredEntries *uint64 `json:"discovered_entries,omitempty"`
 }
 
+// ReceivePageError pairs a directory browse failure with whether retrying the
+// same directory target on this share link can plausibly succeed.
+type ReceivePageError struct {
+	Failure   Failure `json:"failure"`
+	Retryable bool    `json:"retryable"`
+}
+
 type ReceiveSessionView struct {
-	SessionID        string              `json:"session_id"`
-	State            ReceiveSessionState `json:"state"`
-	ShareID          string              `json:"share_id,omitempty"`
-	Connectivity     string              `json:"connectivity,omitempty"`
-	ShareInstance    string              `json:"share_instance,omitempty"`
-	SyntheticRoot    string              `json:"synthetic_root,omitempty"`
-	ContentPath      string              `json:"content_path,omitempty"`
-	Breadcrumbs      []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
-	CurrentDirectory string              `json:"current_directory,omitempty"`
-	PageIndex        uint32              `json:"page_index"`
-	PageCount        uint32              `json:"page_count"`
-	RootLoaded       bool                `json:"root_loaded,omitempty"`
-	BrowseLoading    *BrowseLoadingView  `json:"browse_loading,omitempty"`
-	OmittedCount     uint64              `json:"omitted_count,omitempty"`
-	Entries          []ReceiveEntryView  `json:"entries,omitempty"`
-	SingleFile       *ReceiveEntryView   `json:"single_file,omitempty"`
-	PageError        *Failure            `json:"page_error,omitempty"`
-	Error            *Failure            `json:"error,omitempty"`
+	SessionID               string              `json:"session_id"`
+	State                   ReceiveSessionState `json:"state"`
+	ShareID                 string              `json:"share_id,omitempty"`
+	Connectivity            string              `json:"connectivity,omitempty"`
+	ShareInstance           string              `json:"share_instance,omitempty"`
+	SyntheticRoot           string              `json:"synthetic_root,omitempty"`
+	ContentPath             string              `json:"content_path,omitempty"`
+	Breadcrumbs             []ReceiveBreadcrumb `json:"breadcrumbs,omitempty"`
+	CurrentDirectory        string              `json:"current_directory,omitempty"`
+	PageIndex               uint32              `json:"page_index"`
+	PageCount               uint32              `json:"page_count"`
+	RootLoaded              bool                `json:"root_loaded,omitempty"`
+	BrowseLoading           *BrowseLoadingView  `json:"browse_loading,omitempty"`
+	OmittedCount            uint64              `json:"omitted_count,omitempty"`
+	Entries                 []ReceiveEntryView  `json:"entries,omitempty"`
+	SingleFile              *ReceiveEntryView   `json:"single_file,omitempty"`
+	SingleFileSourceChanged bool                `json:"single_file_source_changed,omitempty"`
+	PageError               *ReceivePageError   `json:"page_error,omitempty"`
+	Error                   *Failure            `json:"error,omitempty"`
 }
 
 func (v *ReceiveSessionView) busy() bool {
@@ -140,13 +146,42 @@ type ReceiveItemFailureView struct {
 	Kind string `json:"kind"`
 }
 
+// ReceiveContinuation models whether this specific transfer can continue or
+// restart using its share link. ShareStopped is share-wide, ReopenNeeded is
+// process-session attachment, and SourceChanged disables transfer-row recovery
+// when every remaining unfinished item changed on the sender (whole-share
+// single-file exhaustion is additionally projected via
+// ReceiveSessionView.SingleFileSourceChanged while multi-file sibling items
+// remain usable on the same link).
+type ReceiveContinuation string
+
+const (
+	ReceiveContinuationReady         ReceiveContinuation = "ready"
+	ReceiveContinuationReopenNeeded  ReceiveContinuation = "reopen_needed"
+	ReceiveContinuationShareStopped  ReceiveContinuation = "share_stopped"
+	ReceiveContinuationSourceChanged ReceiveContinuation = "source_changed"
+)
+
+func (c ReceiveContinuation) normalized() ReceiveContinuation {
+	if c == "" {
+		return ReceiveContinuationReady
+	}
+	return c
+}
+
+// cannotContinueOnLink reports when this transfer can no longer resume or
+// redownload through the same share link.
+func (c ReceiveContinuation) cannotContinueOnLink() bool {
+	return c == ReceiveContinuationShareStopped || c == ReceiveContinuationSourceChanged
+}
+
 type ReceiveView struct {
 	OperationID          string                   `json:"operation_id"`
 	ReceiveOperationID   string                   `json:"receive_operation_id,omitempty"`
 	SessionID            string                   `json:"session_id,omitempty"`
 	ShareInstance        string                   `json:"share_instance,omitempty"`
 	Retained             bool                     `json:"retained,omitempty"`
-	NeedsLink            bool                     `json:"needs_link,omitempty"`
+	Continuation         ReceiveContinuation      `json:"continuation,omitempty"`
 	ExternalRunning      bool                     `json:"external_running,omitempty"`
 	Attention            string                   `json:"attention,omitempty"`
 	Name                 string                   `json:"name"`
@@ -168,7 +203,6 @@ type ReceiveView struct {
 	DiscoveryComplete    bool                     `json:"discovery_complete"`
 	CountersExact        bool                     `json:"counters_exact"`
 	SourceOmittedEntries uint64                   `json:"source_omitted_entries,omitempty"`
-	ShareStopped         bool                     `json:"share_stopped,omitempty"`
 	HasSourceDrift       bool                     `json:"has_source_drift,omitempty"`
 	CanPause             bool                     `json:"can_pause"`
 	CanResume            bool                     `json:"can_resume"`
@@ -413,77 +447,3 @@ func engineFailure(code string, err error) *Failure {
 	return result
 }
 func (m Message) bytes() ([]byte, error) { return json.Marshal(m) }
-
-const (
-	receiveSelectionAll   = "all"
-	receiveSelectionPaths = "paths"
-	receiveSelectionNodes = "nodes"
-)
-
-func buildReceiveSelection(input *ReceiveInput) ([]string, *transfer.SelectionRules, error) {
-	mode := strings.TrimSpace(input.SelectionMode)
-	switch mode {
-	case "", receiveSelectionAll:
-		return nil, nil, nil
-	case receiveSelectionPaths:
-		if len(input.Paths) == 0 {
-			return nil, nil, errors.New("paths selection requires at least one path")
-		}
-		if _, err := transfer.NewPathSelectionRules(input.Paths); err != nil {
-			return nil, nil, err
-		}
-		return append([]string(nil), input.Paths...), nil, nil
-	case receiveSelectionNodes:
-		overrides, err := decodeNodeSelectionOverrides(input)
-		if err != nil {
-			return nil, nil, err
-		}
-		rules, err := transfer.NewSelectionRules(input.DefaultSelected, overrides)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !rules.HasSelection() {
-			return nil, nil, errors.New("nodes selection must select at least one item")
-		}
-		return nil, &rules, nil
-	default:
-		return nil, nil, errors.New("unsupported selection_mode")
-	}
-}
-
-func decodeNodeSelectionOverrides(input *ReceiveInput) ([]transfer.SelectionOverride, error) {
-	total := len(input.IncludeDirectoryIDs) + len(input.IncludeFileIDs) +
-		len(input.ExcludeDirectoryIDs) + len(input.ExcludeFileIDs)
-	overrides := make([]transfer.SelectionOverride, 0, total)
-	for _, group := range []struct {
-		ids      []string
-		selected bool
-	}{
-		{input.IncludeDirectoryIDs, true},
-		{input.ExcludeDirectoryIDs, false},
-	} {
-		for _, raw := range group.ids {
-			id, err := decodeDirectoryID(raw)
-			if err != nil {
-				return nil, err
-			}
-			overrides = append(overrides, transfer.SelectionOverride{DirectoryID: id, Selected: group.selected})
-		}
-	}
-	for _, group := range []struct {
-		ids      []string
-		selected bool
-	}{
-		{input.IncludeFileIDs, true},
-		{input.ExcludeFileIDs, false},
-	} {
-		for _, raw := range group.ids {
-			id, err := decodeFileID(raw)
-			if err != nil {
-				return nil, err
-			}
-			overrides = append(overrides, transfer.SelectionOverride{FileID: id, Selected: group.selected})
-		}
-	}
-	return overrides, nil
-}

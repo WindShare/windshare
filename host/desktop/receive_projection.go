@@ -1,0 +1,402 @@
+package desktop
+
+import (
+	"cmp"
+	"slices"
+
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/recovery"
+)
+
+const (
+	maxReceiveItemFailureViews     = 8
+	receiveAttentionCleanupPending = "cleanup_pending"
+	receiveAttentionNeedsAttention = "needs_attention"
+)
+
+func (a *Application) projectReceivesLocked() []ReceiveView {
+	// Refresh running tasks first so receiveOpID ownership reclamation removes
+	// any superseded record before views are projected.
+	for _, tr := range a.receives {
+		if tr.task != nil {
+			a.applyReceiveTaskSnapshotLocked(tr, tr.task, tr.task.Snapshot())
+		}
+	}
+	views := make([]ReceiveView, 0, len(a.receives)+len(a.retainedOps))
+	ownedOps := make(map[receivecontract.OperationID]struct{}, len(a.receives))
+	for _, tr := range a.receives {
+		if !tr.receiveOpID.IsZero() {
+			ownedOps[tr.receiveOpID] = struct{}{}
+		}
+		views = append(views, projectReceiveView(tr))
+	}
+	for _, ret := range a.retainedOps {
+		if _, owned := ownedOps[ret.opID]; owned {
+			continue
+		}
+		views = append(views, a.projectRetainedViewLocked(ret))
+	}
+	slices.SortFunc(views, func(left, right ReceiveView) int {
+		if c := cmp.Compare(receiveViewOrderTier(left), receiveViewOrderTier(right)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(right.CreatedAt, left.CreatedAt); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(right.CompletedBytes, left.CompletedBytes); c != 0 {
+			return c
+		}
+		return cmp.Compare(left.OperationID, right.OperationID)
+	})
+	return views
+}
+
+// Order active transfers first, actionable/retained items second, and completed
+// history last so cross-restart records (CreatedAt == 0) never sink below history.
+func receiveViewOrderTier(view ReceiveView) int {
+	if view.State.active() && !view.ExternalRunning {
+		return 0
+	}
+	if view.State == ReceiveTransferCompleted {
+		return 2
+	}
+	return 1
+}
+
+func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
+	continuation := tr.continuation.normalized()
+	reusableBytes := tr.restartReusableBytes
+	if continuation.cannotContinueOnLink() || tr.attention != "" {
+		reusableBytes = 0
+	}
+	var createdAt int64
+	if !tr.createdAt.IsZero() {
+		createdAt = tr.createdAt.UnixMilli()
+	}
+	view := ReceiveView{
+		OperationID:          tr.id,
+		SessionID:            tr.sessionID,
+		Retained:             tr.retainedOrigin,
+		Continuation:         continuation,
+		Attention:            tr.attention,
+		Name:                 tr.displayName,
+		Kind:                 tr.displayKind,
+		Destination:          tr.destination,
+		DestinationRoot:      tr.destinationRoot,
+		DestinationAdjusted:  tr.destinationAdjusted,
+		CreatedAt:            createdAt,
+		State:                tr.state,
+		DiscoveredFiles:      tr.discoveredFiles,
+		DiscoveredBytes:      tr.discoveredBytes,
+		PublishedFiles:       tr.publishedFiles,
+		PublishedBytes:       tr.publishedBytes,
+		CompletedBytes:       tr.completedBytes,
+		RestartReusableBytes: reusableBytes,
+		BytesPerSecond:       tr.bytesPerSecond,
+		DiscoveryComplete:    tr.discoveryComplete,
+		CountersExact:        tr.countersExact,
+		SourceOmittedEntries: tr.sourceOmittedEntries,
+		HasSourceDrift:       tr.hasSourceDrift,
+		Error:                cloneFailure(tr.err),
+		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
+		OmittedItemFailures:  tr.omittedItemFailures,
+		NameAdjustmentsCount: tr.nameAdjustmentsCount,
+	}
+	if !tr.receiveOpID.IsZero() {
+		view.ReceiveOperationID = encodeIdentity(tr.receiveOpID[:])
+	}
+	if !tr.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(tr.shareInstance[:])
+	}
+	if target, ok := tr.selectionRules.SinglePathTarget(); ok {
+		view.TargetPath = target
+	}
+	if tr.contentPath != "" {
+		view.ContentPath = string(tr.contentPath)
+	}
+	switch tr.state {
+	case ReceiveTransferPreparing, ReceiveTransferDownloading, ReceiveTransferReconnecting:
+		view.CanPause = !tr.discarding
+	case ReceiveTransferPausing:
+	case ReceiveTransferCompleted:
+		view.CanDismiss = true
+	default:
+		// Paused (including non-retryable OutcomePaused), partial, failed, and
+		// cancelled transfers share the same retryability and retention rules.
+		hasAttention := tr.attention != ""
+		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
+		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding
+		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding
+		view.CanDismiss = !tr.discarding && !tr.hasRetainedCheckpoint
+	}
+	return view
+}
+
+func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) ReceiveView {
+	saved := ret.savedBytes()
+	knownTotal := ret.knownTotalBytes()
+	view := ReceiveView{
+		OperationID:          ret.viewID(),
+		ReceiveOperationID:   encodeIdentity(ret.opID[:]),
+		Retained:             true,
+		Name:                 ret.destinationName,
+		Kind:                 ret.displayKind(),
+		Destination:          ret.destinationPath(),
+		DestinationRoot:      ret.root,
+		PublishedFiles:       ret.publishedFiles,
+		PublishedBytes:       ret.publishedBytes,
+		CompletedBytes:       saved,
+		RestartReusableBytes: saved,
+		DiscoveredBytes:      knownTotal,
+		DiscoveryComplete:    ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
+		Error:                cloneFailure(ret.err),
+	}
+	if !ret.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(ret.shareInstance[:])
+	}
+	if ret.selection != nil {
+		if target, ok := ret.selection.SinglePathTarget(); ok {
+			view.TargetPath = target
+		}
+	}
+	if len(ret.blockedItems) > 0 {
+		view.ItemFailures, view.OmittedItemFailures = projectBlockedItemViews(ret.blockedItems)
+	}
+
+	shareStopped := a.isShareInstanceStoppedLocked(ret.shareInstance)
+	singleFileSourceChanged := !shareStopped && a.isSingleFileSourceChangedInstanceLocked(ret.shareInstance)
+	view.Continuation = ReceiveContinuationReady
+	switch {
+	case ret.running:
+		view.State = ReceiveTransferDownloading
+		view.ExternalRunning = true
+	case ret.state == recovery.OperationCleanupPending, ret.state == recovery.OperationNeedsAttention:
+		view.State = ReceiveTransferFailed
+		view.Attention = retainedAttentionCode(ret.state, ret.attention)
+		if shareStopped {
+			view.Continuation = ReceiveContinuationShareStopped
+		} else if singleFileSourceChanged {
+			view.Continuation = ReceiveContinuationSourceChanged
+		}
+		view.CanDiscard = !ret.discarding
+		view.RestartReusableBytes = 0
+	default:
+		view.State = ReceiveTransferPaused
+		view.CanDiscard = !ret.discarding
+		if shareStopped {
+			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
+			view.Continuation = ReceiveContinuationShareStopped
+			break
+		}
+		if singleFileSourceChanged {
+			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
+			view.Continuation = ReceiveContinuationSourceChanged
+			break
+		}
+		if ret.selection != nil && ret.selection.HasSelection() && !ret.shareInstance.IsZero() {
+			if matching := a.findAttachableSessionByInstanceLocked(ret.shareInstance); matching != nil {
+				view.SessionID = matching.id
+				view.CanResume = !ret.discarding
+			} else {
+				view.Continuation = ReceiveContinuationReopenNeeded
+			}
+		}
+	}
+	// Stopped shares cannot be resumed, so no retained bytes remain
+	// restart-reusable even if CompletedBytes > 0.
+	if view.Continuation.cannotContinueOnLink() {
+		view.RestartReusableBytes = 0
+	}
+	return view
+}
+
+func retainedAttentionCode(state recovery.OperationState, reason recovery.AttentionReason) string {
+	if state == recovery.OperationCleanupPending {
+		return receiveAttentionCleanupPending
+	}
+	if reason != "" {
+		return string(reason)
+	}
+	return receiveAttentionNeedsAttention
+}
+
+func receiveDiscardAttention(report recovery.DiscardReport) string {
+	switch report.Status {
+	case recovery.DiscardCleanupPending:
+		return receiveAttentionCleanupPending
+	case recovery.DiscardNeedsAttention:
+		if report.Attention != "" {
+			return string(report.Attention)
+		}
+		return receiveAttentionNeedsAttention
+	default:
+		return ""
+	}
+}
+
+func projectBlockedItemViews(blockedItems []recovery.BlockedItem) ([]ReceiveItemFailureView, uint64) {
+	if len(blockedItems) == 0 {
+		return nil, 0
+	}
+	limit := min(len(blockedItems), maxReceiveItemFailureViews)
+	items := make([]ReceiveItemFailureView, 0, limit)
+	for _, blocked := range blockedItems[:limit] {
+		items = append(items, ReceiveItemFailureView{
+			Path: blocked.ArtifactPath,
+			Kind: blocked.Reason.String(),
+		})
+	}
+	var omitted uint64
+	if len(blockedItems) > limit {
+		omitted = uint64(len(blockedItems) - limit)
+	}
+	return items, omitted
+}
+
+func discardReportFailure(report recovery.DiscardReport) *Failure {
+	switch report.Status {
+	case recovery.DiscardCleanupPending:
+		return &Failure{
+			Code:       "discard_cleanup_pending",
+			EngineCode: string(engine.FailureOutputNeedsAttention),
+			Message:    "partial data cleanup did not finish",
+		}
+	default:
+		return &Failure{
+			Code:       "discard_needs_attention",
+			EngineCode: string(engine.FailureOutputNeedsAttention),
+			Message:    "retained data needs attention before it can be discarded",
+		}
+	}
+}
+
+func receiveTerminalFailure(result *engine.TaskResult[engine.ReceiveResult]) *Failure {
+	if result == nil {
+		return nil
+	}
+	if result.Err != nil {
+		return engineFailure("receive_failed", result.Err)
+	}
+	if result.CleanupError != nil {
+		return engineFailure("receive_failed", result.CleanupError)
+	}
+	return nil
+}
+
+func projectReceiveItemFailures(failures engine.ReceiveItemFailures) ([]ReceiveItemFailureView, uint64) {
+	total := len(failures.Files) + len(failures.Directories)
+	if total == 0 {
+		return nil, failures.Omitted
+	}
+	limit := min(total, maxReceiveItemFailureViews)
+	projected := make([]ReceiveItemFailureView, 0, limit)
+	omitted := failures.Omitted
+	for _, f := range failures.Files {
+		if len(projected) < limit {
+			projected = append(projected, ReceiveItemFailureView{Path: f.Path, Kind: string(f.Kind)})
+		} else {
+			omitted++
+		}
+	}
+	for _, d := range failures.Directories {
+		if len(projected) < limit {
+			projected = append(projected, ReceiveItemFailureView{Path: d.Path, Kind: string(d.Kind)})
+		} else {
+			omitted++
+		}
+	}
+	return projected, omitted
+}
+
+func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
+	rec := a.receiveStage
+	if rec == nil || !rec.stageActive {
+		return nil
+	}
+	view := &ReceiveSessionView{
+		SessionID:               rec.id,
+		State:                   rec.state,
+		Connectivity:            rec.connectivity.String(),
+		PageIndex:               rec.pageIndex,
+		PageCount:               rec.pageCount,
+		RootLoaded:              rec.rootLoaded,
+		OmittedCount:            rec.omittedCount,
+		PageError:               clonePageError(rec.pageError),
+		Error:                   cloneFailure(rec.err),
+		Breadcrumbs:             append([]ReceiveBreadcrumb(nil), rec.breadcrumbs...),
+		Entries:                 cloneReceiveEntries(rec.entries),
+		SingleFile:              cloneReceiveEntry(rec.singleFile),
+		SingleFileSourceChanged: a.isSessionSingleFileSourceChangedLocked(rec),
+	}
+	if rec.activeBrowse != nil {
+		loading := &BrowseLoadingView{
+			DirectoryName: rec.activeBrowse.target.directoryName(),
+		}
+		if rec.activeBrowse.discoveredEntries != nil {
+			count := *rec.activeBrowse.discoveredEntries
+			loading.DiscoveredEntries = &count
+		}
+		view.BrowseLoading = loading
+	}
+	if rec.hasCapability {
+		view.ShareID = rec.capability.ShareID
+	}
+	if !rec.shareInstance.IsZero() {
+		view.ShareInstance = encodeIdentity(rec.shareInstance[:])
+	}
+	if !rec.syntheticRoot.IsZero() {
+		view.SyntheticRoot = encodeIdentity(rec.syntheticRoot[:])
+	}
+	if !rec.currentDirectory.IsZero() {
+		view.CurrentDirectory = encodeIdentity(rec.currentDirectory[:])
+	}
+	if rec.contentPath != "" {
+		view.ContentPath = string(rec.contentPath)
+	}
+	return view
+}
+
+func cloneFailure(value *Failure) *Failure {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func clonePageError(value *ReceivePageError) *ReceivePageError {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+func cloneReceiveEntry(value *ReceiveEntryView) *ReceiveEntryView {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	if value.Size != nil {
+		size := *value.Size
+		copied.Size = &size
+	}
+	if value.ModifiedAtMs != nil {
+		ms := *value.ModifiedAtMs
+		copied.ModifiedAtMs = &ms
+	}
+	return &copied
+}
+
+func cloneReceiveEntries(entries []ReceiveEntryView) []ReceiveEntryView {
+	if len(entries) == 0 {
+		return nil
+	}
+	result := make([]ReceiveEntryView, len(entries))
+	for i := range entries {
+		result[i] = *cloneReceiveEntry(&entries[i])
+	}
+	return result
+}

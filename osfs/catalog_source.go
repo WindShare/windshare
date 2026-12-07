@@ -63,6 +63,7 @@ type SelectedCatalogSource struct {
 	used                 map[catalog.NodeID]struct{}
 	closed               bool
 	inspectChildHandleFn func(string, *os.File) (openedSourceHandle, error)
+	catalogBaselineFn    func(*os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error)
 }
 
 func NewSelectedCatalogSource(config SelectedCatalogSourceConfig) (*SelectedCatalogSource, error) {
@@ -302,7 +303,7 @@ func (source *SelectedCatalogSource) openSelectedRootBaseline(
 	if !sameObject || opened.kind != kind {
 		return openedSourceHandle{}, catalog.SourceIdentity{}, catalog.VersionCandidate{}, errors.Join(catalog.ErrDirectoryStale, handle.Close())
 	}
-	identity, candidate, baselineErr := platformCatalogBaseline(handle)
+	identity, candidate, baselineErr := source.catalogBaseline(handle)
 	closeErr := handle.Close()
 	if err := errors.Join(baselineErr, closeErr); err != nil {
 		// Delayed dehydration invalidates the pre-baseline hydrated audit; avoid
@@ -390,17 +391,20 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	directory, err := selected.authority.OpenRoot(path)
 	if err != nil {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		return catalog.ScanResult{}, classifyDirectoryOpenError(selected.authority, path, err)
 	}
 	defer directory.Close()
 	handle, err := openRootObjectNoRecall(directory, ".")
 	if err != nil {
-		return catalog.ScanResult{}, catalog.NewTransientScanError(err, 0)
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	defer handle.Close()
-	beforeIdentity, beforeCandidate, err := platformCatalogBaseline(handle)
-	if err != nil || !bytes.Equal(beforeIdentity.Bytes(), request.Directory.SourceIdentity().Bytes()) {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	beforeIdentity, beforeCandidate, err := source.catalogBaseline(handle)
+	if err != nil {
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
+	}
+	if !bytes.Equal(beforeIdentity.Bytes(), request.Directory.SourceIdentity().Bytes()) {
+		return catalog.ScanResult{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
 	result, beforeEntries, err := source.enumerateCatalogChildren(
 		ctx, directory, handle, locator, request, catalog.MaxDirectoryEntries,
@@ -410,16 +414,18 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	}
 	afterHandle, err := openRootObjectNoRecall(directory, ".")
 	if err != nil {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
-	afterIdentity, afterCandidate, baselineErr := platformCatalogBaseline(afterHandle)
+	afterIdentity, afterCandidate, baselineErr := source.catalogBaseline(afterHandle)
 	afterEntries, snapshotErr := catalogDirectoryFingerprint(ctx, afterHandle)
 	closeErr := afterHandle.Close()
-	if err := errors.Join(baselineErr, snapshotErr, closeErr); err != nil ||
-		!bytes.Equal(beforeIdentity.Bytes(), afterIdentity.Bytes()) ||
+	if err := errors.Join(baselineErr, snapshotErr, closeErr); err != nil {
+		return catalog.ScanResult{}, classifyDirectoryScanError(err)
+	}
+	if !bytes.Equal(beforeIdentity.Bytes(), afterIdentity.Bytes()) ||
 		!bytes.Equal(beforeCandidate.Bytes(), afterCandidate.Bytes()) ||
 		!bytes.Equal(beforeEntries[:], afterEntries[:]) {
-		return catalog.ScanResult{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		return catalog.ScanResult{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
 	return catalog.ScanResult{
 		OmittedCount: result.count,
@@ -471,7 +477,7 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 			return result, fingerprint.sum(), nil
 		}
 		if readErr != nil {
-			return catalogOmissions{}, [sha256.Size]byte{}, catalog.NewTransientScanError(readErr, 0)
+			return catalogOmissions{}, [sha256.Size]byte{}, classifyDirectoryScanError(readErr)
 		}
 	}
 }
@@ -530,6 +536,13 @@ func (source *SelectedCatalogSource) inspectChildHandle(name string, handle *os.
 	return inspectOpenedSourceHandle(handle)
 }
 
+func (source *SelectedCatalogSource) catalogBaseline(handle *os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error) {
+	if source.catalogBaselineFn != nil {
+		return source.catalogBaselineFn(handle)
+	}
+	return platformCatalogBaseline(handle)
+}
+
 func (source *SelectedCatalogSource) scanChild(
 	ctx context.Context,
 	directory *os.Root,
@@ -583,7 +596,7 @@ func (source *SelectedCatalogSource) scanChild(
 		_ = handle.Close()
 		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
-	identity, candidate, baselineErr := platformCatalogBaseline(handle)
+	identity, candidate, baselineErr := source.catalogBaseline(handle)
 	closeErr := handle.Close()
 	if sameObject && errors.Is(baselineErr, errSourceCloudPlaceholder) {
 		if closeErr != nil {

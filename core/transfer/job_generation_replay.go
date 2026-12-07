@@ -500,7 +500,7 @@ func (discovery *incrementalDirectoryDiscovery) enqueueReplayFile(
 		if nodeErr == nil {
 			projection := discovery.run.job.projector.Project(node)
 			if projection.Kind() == ordinaryoutput.ArtifactReject {
-				return discovery.run.recordSelectedProjectionRejection(projection)
+				return discovery.run.recordSelectedProjectionRejection(projection, false, 1)
 			}
 		}
 		return fault.DependencyContract(projectionErr)

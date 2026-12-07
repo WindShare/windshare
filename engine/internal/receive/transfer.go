@@ -474,36 +474,19 @@ func resolveGetOutputOperation(
 		if policy == OutputResumeExisting {
 			return getOutputAdmission{}, ErrRetainedOutputMissing
 		}
-		decision, resolveErr := resolver.ResolveOrdinaryOutputShape(
-			ctx, selection, ordinaryoutput.DefaultShapeProbeBudgetV1,
-		)
-		if resolveErr != nil {
-			return getOutputAdmission{}, resolveErr
-		}
-		artifact, materializeErr := transfer.MaterializeOrdinaryOutputShape(decision)
-		if materializeErr != nil {
-			return getOutputAdmission{}, materializeErr
-		}
-		operation, err = lookup.Reservation.Create(ctx, artifact)
+		operation, err = createGetOutputOperation(ctx, lookup.Reservation, resolver, selection)
 		if err != nil {
-			switch {
-			case errors.Is(err, output.ErrOperationAlreadyRunning):
-				return getOutputAdmission{}, errGetOutputOperationAlreadyRunning
-			case errors.Is(err, output.ErrOperationAmbiguous):
-				return getOutputAdmission{}, errGetOutputOperationAmbiguous
-			default:
-				if attention, ok := errors.AsType[*output.AttentionError](err); ok && attention != nil {
-					return getOutputAdmission{}, errors.Join(errGetOutputOperationNeedsAttention, attention)
-				}
-				return getOutputAdmission{}, err
-			}
+			return getOutputAdmission{}, err
 		}
 	case getOutputLookupReopened:
 		operation = lookup.Operation
 	case getOutputLookupAlreadyRunning:
-		return getOutputAdmission{}, errGetOutputOperationAlreadyRunning
+		return getOutputAdmission{}, joinAlreadyRunningBlockingOp(lookup.BlockingOperation)
 	case getOutputLookupNeedsAttention:
-		return getOutputAdmission{}, errors.Join(errGetOutputOperationNeedsAttention, &output.AttentionError{Reason: lookup.Attention})
+		return getOutputAdmission{}, errors.Join(
+			errGetOutputOperationNeedsAttention,
+			&output.AttentionError{Reason: lookup.Attention, Operation: lookup.BlockingOperation},
+		)
 	case getOutputLookupAmbiguous:
 		return getOutputAdmission{}, errGetOutputOperationAmbiguous
 	default:
@@ -519,6 +502,53 @@ func resolveGetOutputOperation(
 	return getOutputAdmission{
 		operation: operation, lookup: lookup.Kind,
 	}, nil
+}
+
+func createGetOutputOperation(
+	ctx context.Context,
+	reservation output.Reservation,
+	resolver getShapeResolver,
+	selection transfer.SelectionSpec,
+) (getOutputOperation, error) {
+	decision, err := resolver.ResolveOrdinaryOutputShape(
+		ctx, selection, ordinaryoutput.DefaultShapeProbeBudgetV1,
+	)
+	if err != nil {
+		return getOutputOperation{}, err
+	}
+	artifact, err := transfer.MaterializeOrdinaryOutputShape(decision)
+	if err != nil {
+		return getOutputOperation{}, err
+	}
+	operation, err := reservation.Create(ctx, artifact)
+	if err == nil {
+		return operation, nil
+	}
+	switch {
+	case errors.Is(err, output.ErrOperationAlreadyRunning):
+		var blocking receivecontract.OperationID
+		if running, ok := errors.AsType[*output.AlreadyRunningError](err); ok && running != nil {
+			blocking = running.Operation
+		}
+		return getOutputOperation{}, joinAlreadyRunningBlockingOp(blocking)
+	case errors.Is(err, output.ErrOperationAmbiguous):
+		return getOutputOperation{}, errGetOutputOperationAmbiguous
+	default:
+		if attention, ok := errors.AsType[*output.AttentionError](err); ok && attention != nil {
+			return getOutputOperation{}, errors.Join(errGetOutputOperationNeedsAttention, attention)
+		}
+		return getOutputOperation{}, err
+	}
+}
+
+func joinAlreadyRunningBlockingOp(blocking receivecontract.OperationID) error {
+	if !blocking.IsZero() {
+		return errors.Join(
+			errGetOutputOperationAlreadyRunning,
+			&output.AlreadyRunningError{Operation: blocking},
+		)
+	}
+	return errGetOutputOperationAlreadyRunning
 }
 
 func currentProtocolSessionID(

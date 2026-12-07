@@ -593,7 +593,6 @@ func TestOpenTaskJournalToleratesCompactionFailureWhenFileStaysOpen(t *testing.T
 }
 
 func TestJournalCompactionUnlinksTempFileOnCloseFailure(t *testing.T) {
-	ctx := context.Background()
 	root := t.TempDir()
 	auth, op, intent := openActiveSingleFileOp(t, root, 0xe0)
 	defer auth.Close()
@@ -622,7 +621,7 @@ func TestJournalCompactionUnlinksTempFileOnCloseFailure(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(opPath, "state.log.compact")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("state.log.compact survived close failure: %v", err)
 	}
-	if err := op.RecordShareStopped(ctx); !errors.Is(err, fs.ErrClosed) {
+	if err := op.journal.recordLifecycle(journalLifecycleAttn, AttentionOperation); !errors.Is(err, fs.ErrClosed) {
 		t.Fatalf("append after failed close = %v, want fs.ErrClosed", err)
 	}
 	if err := auth.Close(); err != nil {

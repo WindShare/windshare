@@ -16,6 +16,7 @@ import (
 type ReceiveRecoveryAction = receive.RecoveryAction
 type ReceiveRecoveryReason = receive.RecoveryReason
 type ReceiveShareStopSource = receive.ShareStopSource
+type ReceiveSourceDriftState = receive.SourceDriftState
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention
 type ReceiveFileFailureKind = receive.FileFailureKind
@@ -52,13 +53,15 @@ const (
 	ReceiveRecoverySourceOmitted              = receive.RecoverySourceOmitted
 	ReceiveRecoveryInvalidRequest             = receive.RecoveryInvalidRequest
 	ReceiveRecoveryNeedsInspection            = receive.RecoveryNeedsInspection
-	ReceiveRecoverySourceChanged              = receive.RecoverySourceChanged
 	ReceiveShareStopUnconfirmed               = receive.ShareStopUnconfirmed
 	ReceiveShareStopSender                    = receive.ShareStopSender
 	ReceiveShareStopRelays                    = receive.ShareStopRelays
-	ReceiveShareStopRecorded                  = receive.ShareStopRecorded
+	ReceiveSourceDriftNone                    = receive.SourceDriftNone
+	ReceiveSourceDriftPartial                 = receive.SourceDriftPartial
+	ReceiveSourceDriftExhausted               = receive.SourceDriftExhausted
 	ReceiveRetentionNone                      = receive.RetentionNone
 	ReceiveRetentionCheckpoints               = receive.RetentionCheckpoints
+	ReceiveRetentionCleanupPending            = receive.RetentionCleanupPending
 	ReceiveRetentionDiscarded                 = receive.RetentionDiscarded
 
 	ReceiveFileFailureUnknown           = receive.FileFailureUnknown

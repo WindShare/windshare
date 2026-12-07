@@ -7,12 +7,22 @@ export const en = {
   wallRegion: 'Recent supporters',
   channelsLabel: 'Payment methods',
   tabAlipay: 'Alipay',
+  tabWeChat: 'WeChat',
   tabKofi: 'Card / PayPal',
   tabCrypto: 'Crypto',
+
+  subModeDirect: 'Direct transfer',
+  subModeWall: 'With wall note',
 
   alipayQrLabel: 'WindShare Alipay donation QR code',
   alipayScanHint: 'Scan with Alipay',
   alipayOpenApp: 'Open in Alipay',
+
+  afdianBadge: '¥10+ wall',
+  afdianSummary: 'Pay via WeChat on Afdian. Your name and note sync automatically — avoid phone or email.',
+  afdianCta: 'Support on Afdian',
+  afdianQrLabel: 'QR code for WindShare Afdian one-time donation page',
+  afdianScanHint: 'Scan on phone',
 
   kofiCta: 'Open Ko-fi',
   kofiNotice: 'Public tips of $5+ sync to the supporter wall automatically.',
@@ -37,8 +47,6 @@ export const en = {
   cryptoErrFailed: 'Could not start crypto checkout right now. Please try again.',
 
   cryptoModeLabel: 'Crypto donation mode',
-  cryptoModeCheckout: 'With wall note',
-  cryptoModeDirect: 'Direct transfer',
   cryptoSwitchToDirect: 'Switch to direct transfer',
   cryptoCoinSelectorLabel: 'Select cryptocurrency',
   cryptoDirectScanHint: 'Scan with mobile wallet',
@@ -59,7 +67,7 @@ export const en = {
   wallRefresh: 'Refresh',
   wallRefreshing: 'Refreshing',
   wallEmptyTitle: 'Be the first supporter on the wall',
-  wallEmptyNote: 'Public notes from Ko-fi and Crypto appear here automatically.',
+  wallEmptyNote: 'Public notes from Afdian, Ko-fi, and Crypto appear here automatically.',
   wallDegradedTitle: 'Supporter wall is temporarily unreachable',
   wallDegradedNote: 'You can still donate normally using the payment channels.',
   wallRetry: 'Retry',

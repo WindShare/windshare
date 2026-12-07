@@ -1,9 +1,15 @@
 package osfs
 
 import (
+	"context"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/content"
 )
 
 var errSourceCloudPlaceholder = errors.New("osfs: source item is not fully available on this device")
@@ -75,4 +81,152 @@ type selectedLinkResolution struct {
 	identity    sourceObjectIdentity
 	kind        sourceEntryKind
 	audit       sourceEntryAudit
+}
+
+// classifyDirectoryScanError classifies directory-level scan failures using
+// positive evidence: only proven missing, type-change, stale-handle, or
+// mid-share cloud placeholder dehydration errors become catalog.ErrDirectoryStale;
+// only fs.ErrPermission becomes permanent permission denial; and only explicit
+// unsupported-stability or structural OS errors become permanent
+// FailureKindPermanentIO. Unclassified OS/driver errors default to retryable
+// FailureKindTransientIO because CatalogStore replays non-retryable failures to
+// all receivers for the share lifetime, so an unlisted FUSE, removable-drive, or
+// network-mount glitch must not permanently poison a directory.
+func classifyDirectoryScanError(err error) error {
+	if classified, known := classifyKnownDirectoryScanError(err); known {
+		return classified
+	}
+	return catalog.NewTransientScanError(err, 0)
+}
+
+// classifyDirectoryOpenError classifies selected.authority.OpenRoot(path)
+// failures. Go's os.Root.OpenRoot reports some genuine replacements with
+// unexported errors (such as "not a directory" when a directory becomes a
+// regular file, or errPathEscapes when replaced by a link pointing outside the
+// root), so unclassified failures probe path segments without following links
+// or recalling cloud placeholders before falling back to TransientIO.
+func classifyDirectoryOpenError(authority *os.Root, path string, err error) error {
+	return classifyDirectoryOpenErrorWith(authority, path, err, inspectRootSegmentKind)
+}
+
+func classifyDirectoryOpenErrorWith(
+	authority *os.Root,
+	path string,
+	err error,
+	inspectSegment func(*os.Root, string) (sourceEntryKind, error),
+) error {
+	if classified, known := classifyKnownDirectoryScanError(err); known {
+		return classified
+	}
+	if probeDirectoryOpenFailureWith(authority, path, inspectSegment) == directoryOpenProbeDrifted {
+		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	}
+	return catalog.NewTransientScanError(err, 0)
+}
+
+func classifyKnownDirectoryScanError(err error) (error, bool) {
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return err, true
+	case errors.Is(err, fs.ErrPermission):
+		return catalog.NewPermanentScanError(err), true
+	case isStaleDirectoryScanError(err):
+		if errors.Is(err, errSourceCloudPlaceholder) {
+			// Directories reaching ScanDirectory were already hydrated at
+			// publication; mid-share dehydration is source drift, matching
+			// file-level ErrRevisionStale. Replace rather than join so
+			// SelectedFileSource.classifySourceError also reports SourceFailureStale.
+			return catalog.NewPermanentScanError(catalog.ErrDirectoryStale), true
+		}
+		if errors.Is(err, catalog.ErrDirectoryStale) {
+			return catalog.NewPermanentScanError(err), true
+		}
+		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err)), true
+	case isPermanentDirectoryScanError(err):
+		return catalog.NewPermanentScanError(err), true
+	default:
+		return nil, false
+	}
+}
+
+func isStaleDirectoryScanError(err error) bool {
+	if errors.Is(err, catalog.ErrDirectoryStale) || errors.Is(err, errSourceCloudPlaceholder) {
+		return true
+	}
+	return isPlatformStaleDirectoryScanError(err)
+}
+
+func isPermanentDirectoryScanError(err error) bool {
+	if errors.Is(err, content.ErrUnsupportedStability) ||
+		errors.Is(err, fs.ErrClosed) ||
+		errors.Is(err, fs.ErrInvalid) {
+		return true
+	}
+	return isPlatformPermanentDirectoryScanError(err)
+}
+
+func matchesAnyError(err error, targets []error) bool {
+	for _, target := range targets {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+type directoryOpenProbeResult uint8
+
+const (
+	directoryOpenProbeInconclusive directoryOpenProbeResult = iota
+	directoryOpenProbeDrifted
+)
+
+func probeDirectoryOpenFailureWith(
+	authority *os.Root,
+	path string,
+	inspectSegment func(*os.Root, string) (sourceEntryKind, error),
+) directoryOpenProbeResult {
+	if authority == nil || path == "" || path == "." || !filepath.IsLocal(path) || inspectSegment == nil {
+		return directoryOpenProbeInconclusive
+	}
+	segments := strings.Split(filepath.ToSlash(path), "/")
+	current := authority
+	defer func() {
+		if current != authority && current != nil {
+			_ = current.Close()
+		}
+	}()
+	for index, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." {
+			return directoryOpenProbeInconclusive
+		}
+		kind, err := inspectSegment(current, segment)
+		if err != nil {
+			if isStaleDirectoryScanError(err) {
+				return directoryOpenProbeDrifted
+			}
+			return directoryOpenProbeInconclusive
+		}
+		if kind != sourceEntryDirectory {
+			// Any published path segment that is no longer a local or hydrated
+			// directory (including files, symlinks, reparse points, and
+			// mid-share dehydrated cloud placeholders) has drifted from the catalog.
+			return directoryOpenProbeDrifted
+		}
+		if index == len(segments)-1 {
+			return directoryOpenProbeInconclusive
+		}
+		next, openErr := current.OpenRoot(segment)
+		if openErr != nil {
+			if isStaleDirectoryScanError(openErr) {
+				return directoryOpenProbeDrifted
+			}
+			return directoryOpenProbeInconclusive
+		}
+		if current != authority {
+			_ = current.Close()
+		}
+		current = next
+	}
+	return directoryOpenProbeInconclusive
 }

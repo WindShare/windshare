@@ -1,3 +1,4 @@
+use super::state::discard_action_tooltip;
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -35,8 +36,7 @@ impl Desktop {
         let completed = transfer.state == ReceiveTransferState::Completed;
         let fraction = (!completed).then(|| transfer.progress_fraction()).flatten();
         let percent = fraction.map(|ratio| format!("{:.0}%", (ratio * 100.0).trunc()));
-        let show_bar =
-            !completed && (transfer.is_active() || transfer.state == ReceiveTransferState::Paused);
+        let show_bar = transfer.shows_row_progress_bar();
         let motion = show_bar
             .then(|| self.receive_ui.transfer_motion.progress_motion(transfer))
             .flatten();
@@ -185,12 +185,8 @@ impl Desktop {
 
         if transfer.can_discard {
             let discard_id = op_id.clone();
-            let has_saved = transfer.has_saved_partial_data();
-            let tip = if transfer.attention == "cleanup_pending" {
-                Text::RetryCleanup
-            } else {
-                Text::DiscardPartial
-            };
+            let confirm = transfer.has_reusable_progress();
+            let tip = discard_action_tooltip(transfer);
             actions = actions.child(
                 Button::new(("rx-discard", index), "")
                     .icon(Icon::Trash)
@@ -198,7 +194,7 @@ impl Desktop {
                     .compact()
                     .tooltip(locale.text(tip))
                     .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&discard_id, has_saved, window, cx);
+                        this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
                     })),
             );
         }

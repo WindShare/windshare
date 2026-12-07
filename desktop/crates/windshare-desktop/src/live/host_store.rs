@@ -225,6 +225,16 @@ impl HostStore {
         queued
     }
 
+    pub fn receive_dismiss_page_error(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queued = self.controller.receive_dismiss_page_error(session_id);
+        self.refresh(cx);
+        queued
+    }
+
     pub fn receive_close_session(&mut self, cx: &mut Context<Self>) -> bool {
         let queued = self.controller.receive_close_session();
         self.refresh(cx);

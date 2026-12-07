@@ -212,6 +212,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
             paths: vec![SECRET_FILE.into()],
             ..Default::default()
         },
+        pending_id: Some(41),
     };
     let dl_fields = download.log_fields();
     assert_eq!(dl_fields.command, "receive_download");
@@ -221,6 +222,8 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     let dl_log = format!("{dl_fields:?}");
     assert!(!dl_log.contains(SECRET_DEST));
     assert!(!dl_log.contains(SECRET_FILE));
+    let dl_wire = serde_json::to_value(&download).unwrap();
+    assert!(dl_wire.get("pending_id").is_none());
 
     let nodes_download = Command::ReceiveDownload {
         operation_id: "receive:8".into(),
@@ -233,6 +236,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
             display_name: SECRET_FILE.into(),
             ..Default::default()
         },
+        pending_id: None,
     };
     let nodes_fields = nodes_download.log_fields();
     assert_eq!(nodes_fields.command, "receive_download");
@@ -280,12 +284,14 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
             connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
             ..Default::default()
         }),
+        pending_id: Some(42),
     };
     let resume_fields = resume.log_fields();
     assert_eq!(resume_fields.command, "receive_resume");
     assert_eq!(resume_fields.action, Some("relay-only"));
     let resume_wire = serde_json::to_value(&resume).unwrap();
     assert_eq!(resume_wire["receive"]["connectivity"], "relay-only");
+    assert!(resume_wire.get("pending_id").is_none());
 
     let redownload = Command::ReceiveRedownload {
         operation_id: "receive:7".into(),
@@ -293,10 +299,24 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
             connectivity: Some(crate::ReceiveConnectivity::P2pOnly),
             ..Default::default()
         }),
+        pending_id: Some(43),
     };
     let redownload_fields = redownload.log_fields();
     assert_eq!(redownload_fields.command, "receive_redownload");
     assert_eq!(redownload_fields.action, Some("p2p-only"));
     let redownload_wire = serde_json::to_value(&redownload).unwrap();
     assert_eq!(redownload_wire["receive"]["connectivity"], "p2p-only");
+    assert!(redownload_wire.get("pending_id").is_none());
+
+    let dismiss_error = Command::ReceiveDismissPageError {
+        receive: crate::model::ReceiveWireInput {
+            session_id: "rs:9".into(),
+            ..Default::default()
+        },
+    };
+    let dismiss_fields = dismiss_error.log_fields();
+    assert_eq!(dismiss_fields.command, "receive_dismiss_page_error");
+    let dismiss_wire = serde_json::to_value(&dismiss_error).unwrap();
+    assert_eq!(dismiss_wire["command"], "receive_dismiss_page_error");
+    assert_eq!(dismiss_wire["receive"]["session_id"], "rs:9");
 }

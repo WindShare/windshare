@@ -1,10 +1,14 @@
 use super::{
-    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, partition_receives,
-    summarize_active_receives, transfer_status_presentation,
+    ActiveReceiveSummary, TransferCounts, TransferFilter, TransferSection, discard_action_tooltip,
+    partition_receives, summarize_active_receives, transfer_status_presentation,
 };
-use crate::localization::Text;
+use crate::{
+    desktop::Desktop,
+    localization::{Language, Text},
+};
 use windshare_host::{
-    ReceiveContentPath, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    Failure, ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 use windshare_ui::Tone;
 
@@ -15,7 +19,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         session_id: String::new(),
         share_instance: String::new(),
         retained: false,
-        needs_link: false,
+        continuation: ReceiveContinuation::Ready,
         external_running: false,
         attention: String::new(),
         name: format!("{op_id}.bin"),
@@ -37,7 +41,6 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         discovery_complete: true,
         counters_exact: true,
         source_omitted_entries: 0,
-        share_stopped: false,
         has_source_drift: false,
         can_pause: state.is_active(),
         can_resume: false,
@@ -133,6 +136,172 @@ fn status_presentation_eliminates_duplicate_attention_labels() {
     assert!(matches!(p_active.caption, Some(Text::Transferring)));
     assert_eq!(p_active.route, Some(ReceiveContentPath::Direct));
     assert!(p_active.status_badge.is_none());
+    assert!(p_active.continuation_badge.is_none());
+
+    let mut drift_stopped = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drift_stopped.has_source_drift = true;
+    drift_stopped.continuation = ReceiveContinuation::SourceChanged;
+    let p_drift = transfer_status_presentation(&drift_stopped);
+    assert!(matches!(p_drift.caption, Some(Text::PartialTransfer)));
+    assert!(matches!(
+        p_drift.continuation_badge,
+        Some((Text::NewLinkNeeded, Tone::Peach))
+    ));
+
+    // When the share itself ended, surface ShareEnded instead of NewLinkNeeded.
+    drift_stopped.continuation = ReceiveContinuation::ShareStopped;
+    let p_ended = transfer_status_presentation(&drift_stopped);
+    assert!(matches!(
+        p_ended.continuation_badge,
+        Some((Text::ShareEnded, Tone::Neutral))
+    ));
+}
+
+#[test]
+fn status_presentation_keeps_new_link_badge_neutral_under_attention() {
+    let mut drift_cleanup = sample_transfer("dl-drift-clean", ReceiveTransferState::Failed);
+    drift_cleanup.has_source_drift = true;
+    drift_cleanup.continuation = ReceiveContinuation::SourceChanged;
+    drift_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    let p_cleanup = transfer_status_presentation(&drift_cleanup);
+    assert!(p_cleanup.caption.is_none());
+    assert!(matches!(
+        p_cleanup.status_badge,
+        Some((Text::NeedsCleanup, Tone::Peach))
+    ));
+    assert!(matches!(
+        p_cleanup.continuation_badge,
+        Some((Text::NewLinkNeeded, Tone::Neutral))
+    ));
+
+    let mut drift_attention = drift_cleanup;
+    drift_attention.attention = "destination-ownership-unknown".into();
+    let p_attention = transfer_status_presentation(&drift_attention);
+    assert!(p_attention.caption.is_none());
+    assert!(matches!(
+        p_attention.status_badge,
+        Some((Text::NeedsAttention, Tone::Rose))
+    ));
+    assert!(matches!(
+        p_attention.continuation_badge,
+        Some((Text::NewLinkNeeded, Tone::Neutral))
+    ));
+}
+
+#[test]
+fn discard_action_tooltip_distinguishes_cleanup_pending_from_discardable_data() {
+    let paused = sample_transfer("dl-paused", ReceiveTransferState::Paused);
+    assert!(matches!(
+        discard_action_tooltip(&paused),
+        Text::DiscardPartial
+    ));
+
+    // Any uncontinuable record that still exposes can_discard still owns unretired
+    // disk scratch data, so the Trash button must describe cleanup rather than Dismiss.
+    let mut source_changed = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    source_changed.continuation = ReceiveContinuation::SourceChanged;
+    assert!(matches!(
+        discard_action_tooltip(&source_changed),
+        Text::DiscardPartial
+    ));
+
+    let mut share_stopped = sample_transfer("dl-stopped", ReceiveTransferState::Failed);
+    share_stopped.continuation = ReceiveContinuation::ShareStopped;
+    assert!(matches!(
+        discard_action_tooltip(&share_stopped),
+        Text::DiscardPartial
+    ));
+
+    // Pending cleanup always presents Retry cleanup across both resumable and stopped transfers.
+    let mut active_cleanup = sample_transfer("dl-clean", ReceiveTransferState::Failed);
+    active_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(matches!(
+        discard_action_tooltip(&active_cleanup),
+        Text::RetryCleanup
+    ));
+
+    share_stopped.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert!(matches!(
+        discard_action_tooltip(&share_stopped),
+        Text::RetryCleanup
+    ));
+}
+
+#[test]
+fn primary_notice_prefers_explicit_action_error_over_source_changed_fallback() {
+    let mut drift = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drift.has_source_drift = true;
+    drift.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(
+        Desktop::transfer_primary_notice(&drift, Language::English),
+        Some((
+            Language::English
+                .text(Text::SourceChangedNeedsNewLink)
+                .to_owned(),
+            Tone::Rose,
+        ))
+    );
+
+    let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
+    let expected_error = Language::English.failure_message(&cleanup_error);
+    assert_ne!(
+        expected_error,
+        Language::English.text(Text::SourceChangedNeedsNewLink)
+    );
+    drift.error = Some(cleanup_error);
+    assert_eq!(
+        Desktop::transfer_primary_notice(&drift, Language::English),
+        Some((expected_error, Tone::Rose))
+    );
+}
+
+#[test]
+fn details_notices_preserve_source_changed_alongside_cleanup_without_duplication() {
+    let new_link = Language::English
+        .text(Text::SourceChangedNeedsNewLink)
+        .to_owned();
+
+    let mut drift = sample_transfer("dl-drift", ReceiveTransferState::Partial);
+    drift.has_source_drift = true;
+    drift.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(
+        Desktop::transfer_details_notices(&drift, Language::English),
+        vec![(new_link.clone(), Tone::Rose)]
+    );
+
+    let mut attention_only = drift.clone();
+    attention_only.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert_eq!(
+        Desktop::transfer_details_notices(&attention_only, Language::English),
+        vec![
+            (
+                Language::English
+                    .retained_attention_detail(ReceiveTransfer::ATTENTION_CLEANUP_PENDING)
+                    .to_owned(),
+                Tone::Rose,
+            ),
+            (new_link.clone(), Tone::Peach),
+        ]
+    );
+
+    let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
+    let expected_error = Language::English.failure_message(&cleanup_error);
+    let mut cleanup_with_error = attention_only;
+    cleanup_with_error.error = Some(cleanup_error);
+    assert_eq!(
+        Desktop::transfer_details_notices(&cleanup_with_error, Language::English),
+        vec![
+            (expected_error, Tone::Rose),
+            (new_link.clone(), Tone::Peach)
+        ]
+    );
+
+    let mut same_message_error = drift;
+    same_message_error.error = Some(Failure::new("receive_needs_new_link", "source changed"));
+    assert_eq!(
+        Desktop::transfer_details_notices(&same_message_error, Language::English),
+        vec![(new_link, Tone::Rose)]
+    );
 }
 
 #[test]
@@ -157,4 +326,53 @@ fn active_summary_aggregates_speed_and_skips_external_running() {
         summarize_active_receives(&[sample_transfer("done", ReceiveTransferState::Completed)]),
         None
     );
+}
+
+#[test]
+fn share_stopped_presentation_and_facts_never_show_paused_or_zero_denominator() {
+    let mut stopped_zero = sample_transfer("dl-zero", ReceiveTransferState::Failed);
+    stopped_zero.continuation = ReceiveContinuation::ShareStopped;
+    stopped_zero.completed_bytes = 0;
+    stopped_zero.discovered_bytes = 10_000;
+    stopped_zero.discovery_complete = true;
+    let p_zero = transfer_status_presentation(&stopped_zero);
+    assert!(matches!(p_zero.caption, Some(Text::TransferFailed)));
+    assert!(matches!(
+        p_zero.continuation_badge,
+        Some((Text::ShareEnded, Tone::Neutral))
+    ));
+    assert_eq!(
+        Desktop::transfer_progress_facts(&stopped_zero, Language::English),
+        ""
+    );
+
+    let mut stopped_partial = sample_transfer("dl-partial", ReceiveTransferState::Partial);
+    stopped_partial.continuation = ReceiveContinuation::ShareStopped;
+    stopped_partial.retained = true;
+    stopped_partial.published_files = 12;
+    stopped_partial.published_bytes = 48_000;
+    stopped_partial.completed_bytes = 48_000;
+    stopped_partial.discovery_complete = false;
+    let p_partial = transfer_status_presentation(&stopped_partial);
+    assert!(matches!(p_partial.caption, Some(Text::PartialTransfer)));
+    assert!(matches!(
+        p_partial.continuation_badge,
+        Some((Text::ShareEnded, Tone::Neutral))
+    ));
+    let facts = Desktop::transfer_progress_facts(&stopped_partial, Language::English);
+    assert!(facts.contains("12 files"), "unexpected facts: {facts}");
+
+    // Defensive check: a legacy Paused + ShareStopped snapshot still never prints "Paused".
+    let mut legacy_paused_zero = sample_transfer("dl-legacy-0", ReceiveTransferState::Paused);
+    legacy_paused_zero.continuation = ReceiveContinuation::ShareStopped;
+    assert!(matches!(
+        transfer_status_presentation(&legacy_paused_zero).caption,
+        Some(Text::TransferFailed)
+    ));
+    let mut legacy_paused_partial = legacy_paused_zero;
+    legacy_paused_partial.published_files = 3;
+    assert!(matches!(
+        transfer_status_presentation(&legacy_paused_partial).caption,
+        Some(Text::PartialTransfer)
+    ));
 }

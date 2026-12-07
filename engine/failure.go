@@ -270,8 +270,19 @@ func classifyDomainError(cause error) (Failure, bool) {
 			},
 		}, true
 	}
+	return classifyBoundaryError(cause)
+}
+
+func classifyBoundaryError(cause error) (Failure, bool) {
 	if boundary, ok := errors.AsType[*transferfault.BoundaryError](cause); ok && boundary != nil {
-		return FailureFromFault(boundary.Fault())
+		f, known := FailureFromFault(boundary.Fault())
+		if known && f.RetryAfter == 0 {
+			f.RetryAfter = receive.BrowseErrorRetryAfter(cause)
+		}
+		return f, known
+	}
+	if errors.Is(cause, catalog.ErrDirectoryStale) {
+		return Failure{Code: FailureSourceChanged}, true
 	}
 	return Failure{}, false
 }
@@ -352,8 +363,6 @@ func classifySentinelError(cause error) (Failure, bool) {
 		return Failure{Code: FailureSessionFailed}, true
 	case errors.Is(cause, output.ErrBusy):
 		return Failure{Code: FailureOutputBusy}, true
-	case errors.Is(cause, output.ErrShareStopped):
-		return Failure{Code: FailureShareStopped}, true
 	default:
 		return Failure{}, false
 	}
