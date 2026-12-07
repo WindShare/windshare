@@ -713,3 +713,66 @@ func TestDirectoryPageHasMore(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionReplaceGuardsClosingAndNilActiveSession(t *testing.T) {
+	capLink := validSessionCapability(t)
+
+	t.Run("nil activeSession returns ErrSessionClosed without panic", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		if _, err := s.replace(context.Background(), nil); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("replace with nil activeSession err = %v, want ErrSessionClosed", err)
+		}
+	})
+
+	t.Run("closing session rejects replace without flipping attached tracker phase", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tracker := NewTracker("")
+		tracker.SetPhase(PhaseRunning)
+		lease := &ContentLease{session: s}
+
+		s.mu.Lock()
+		s.activeSession = &getReceiverSession{}
+		s.attachedTrackers[lease] = tracker
+		s.closing = true
+		s.mu.Unlock()
+
+		s.setAttachedPhase(PhaseReconnecting)
+		if got := tracker.Snapshot().Phase; got != PhaseRunning {
+			t.Fatalf("setAttachedPhase mutated tracker while closing: got %v, want PhaseRunning", got)
+		}
+
+		if _, err := s.replace(context.Background(), nil); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("replace while closing err = %v, want ErrSessionClosed", err)
+		}
+		if got := tracker.Snapshot().Phase; got != PhaseRunning {
+			t.Fatalf("attached tracker phase changed during closing replace: got %v, want PhaseRunning", got)
+		}
+
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := s.replace(canceled, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("replace while closing with canceled ctx err = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("replace after teardown returns cleanly without panic", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.teardown(); err != nil {
+			t.Fatalf("teardown: %v", err)
+		}
+		if _, err := s.replace(context.Background(), nil); !errors.Is(err, ErrSessionClosed) {
+			t.Fatalf("replace after teardown err = %v, want ErrSessionClosed", err)
+		}
+	})
+}

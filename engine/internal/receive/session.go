@@ -334,18 +334,27 @@ func (s *Session) monitorGenerations(ctx context.Context) (error, bool) {
 }
 
 func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*receiversession.Runtime, error) {
-	s.setState(SessionReconnecting)
-	s.setAttachedPhase(PhaseReconnecting)
 	s.mu.Lock()
+	if s.closing || s.activeSession == nil {
+		s.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrSessionClosed
+	}
 	oldSession := s.activeSession
 	oldExecution := s.activeExecution
 	hasContent := s.contentLeases > 0
+	options := s.options
 	s.mu.Unlock()
+
+	s.setState(SessionReconnecting)
+	s.setAttachedPhase(PhaseReconnecting)
 
 	if oldExecution != nil {
 		oldExecution.CloseWithReason(ReceiverLocalStopRuntimeSessionFailure)
 	}
-	if err := s.closeReplacedSession(oldSession); err != nil {
+	if err := s.closeReplacedSession(oldSession, options.native); err != nil {
 		return nil, err
 	}
 	s.observation.completeGeneration()
@@ -378,7 +387,7 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 		waitTimeout:  s.request.WaitTimeout,
 	}
 	outputPrep := getOutputPreparation{contentReady: contentGate, paths: paths}
-	nextExecution, step := s.runner.prepareGetConnectivity(ctx, prepared, outputPrep, next.runtime, s.observation, s.options)
+	nextExecution, step := s.runner.prepareGetConnectivity(ctx, prepared, outputPrep, next.runtime, s.observation, options)
 	if step != stepReady {
 		next.Close()
 		cause := replacementAdmissionCause(s.observation.failureSnapshot())
@@ -393,6 +402,15 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 	}
 
 	s.mu.Lock()
+	if s.closing || ctx.Err() != nil {
+		s.mu.Unlock()
+		nextExecution.Close()
+		next.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrSessionClosed
+	}
 	s.activeSession = next
 	s.activeExecution = nextExecution
 	s.state = SessionConnected
@@ -410,7 +428,7 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 	return next.runtime, nil
 }
 
-func (s *Session) closeReplacedSession(oldSession *getReceiverSession) error {
+func (s *Session) closeReplacedSession(oldSession *getReceiverSession, native *nativepeer.NativePeerConnectivity) error {
 	if oldSession == nil {
 		return nil
 	}
@@ -422,8 +440,8 @@ func (s *Session) closeReplacedSession(oldSession *getReceiverSession) error {
 		s.observation.recordCleanup(err)
 		return err
 	}
-	if s.options.native != nil {
-		s.options.native.CloseSession([16]byte(oldSession.runtime.ProtocolSessionID()))
+	if native != nil {
+		native.CloseSession([16]byte(oldSession.runtime.ProtocolSessionID()))
 	}
 	return nil
 }

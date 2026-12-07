@@ -263,6 +263,10 @@ func (s *Session) MetricsSnapshot(final bool) downloadmetrics.Snapshot {
 
 func (s *Session) setAttachedPhase(phase Phase) {
 	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
 	trackers := make([]*Tracker, 0, len(s.attachedTrackers))
 	for _, tracker := range s.attachedTrackers {
 		trackers = append(trackers, tracker)

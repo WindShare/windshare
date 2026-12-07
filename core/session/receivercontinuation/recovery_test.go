@@ -502,3 +502,170 @@ func TestFenceRecoveryCancellationJoinsReplacementOwner(t *testing.T) {
 		t.Fatal("replacement did not join")
 	}
 }
+
+func TestCloseBlocksPostCloseRecoveryAndCallerCancelPreservesLiveSession(t *testing.T) {
+	t.Run("post_close_rejects_recovery_and_cursor_unwind", func(t *testing.T) {
+		f := newFixture(t)
+		runtime, wire := f.connect()
+		var replacements atomic.Int32
+		s, err := New(t.Context(), runtime, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+			replacements.Add(1)
+			next, _ := f.connect()
+			return next, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor, err := s.OpenDirectoryPages(t.Context(), runtime.Descriptor().SyntheticRoot(), catalog.PageReadOnDemand)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := cursor.(*directoryCursor)
+		_ = c.cursor.Close()
+		c.cursor = failedCursor{}
+
+		_ = wire.Close()
+		<-runtime.Done()
+		if !runtime.PathsExhausted() {
+			t.Fatal("expected retired runtime paths to be exhausted")
+		}
+
+		// Close with flight == nil must permanently fence subsequent recovery calls.
+		s.Close()
+
+		if err := s.recover(context.Background(), runtime); !errors.Is(err, context.Canceled) {
+			t.Fatalf("post-close recover(Background) err = %v, want context.Canceled", err)
+		}
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := s.recover(canceled, runtime); !errors.Is(err, context.Canceled) {
+			t.Fatalf("post-close recover(canceled) err = %v, want context.Canceled", err)
+		}
+		if _, _, err := cursor.Next(canceled); !errors.Is(err, context.Canceled) {
+			t.Fatalf("post-close unwinding cursor.Next(canceled) err = %v, want context.Canceled", err)
+		}
+		if replacements.Load() != 0 {
+			t.Fatalf("post-close recovery spawned %d replacements, want 0", replacements.Load())
+		}
+	})
+
+	t.Run("parent_context_cancel_prevents_recovery", func(t *testing.T) {
+		f := newFixture(t)
+		runtime, wire := f.connect()
+		parentCtx, parentCancel := context.WithCancel(t.Context())
+		var replacements atomic.Int32
+		s, err := New(parentCtx, runtime, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+			replacements.Add(1)
+			next, _ := f.connect()
+			return next, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		_ = wire.Close()
+		<-runtime.Done()
+		parentCancel()
+
+		if err := s.recover(context.Background(), runtime); !errors.Is(err, context.Canceled) {
+			t.Fatalf("parent-canceled recover err = %v, want context.Canceled", err)
+		}
+		if replacements.Load() != 0 {
+			t.Fatalf("parent-canceled recovery spawned %d replacements, want 0", replacements.Load())
+		}
+	})
+
+	t.Run("canceled_caller_does_not_spawn_or_poison_live_session", func(t *testing.T) {
+		f := newFixture(t)
+		runtime, wire := f.connect()
+		var replacements atomic.Int32
+		s, err := New(t.Context(), runtime, func(context.Context, *receiversession.Runtime) (*receiversession.Runtime, error) {
+			replacements.Add(1)
+			next, _ := f.connect()
+			return next, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		_ = wire.Close()
+		<-runtime.Done()
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := s.recover(canceled, runtime); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled caller recover err = %v, want context.Canceled", err)
+		}
+		if replacements.Load() != 0 {
+			t.Fatalf("canceled caller spawned %d replacements, want 0", replacements.Load())
+		}
+
+		// Live session callers must still recover cleanly afterward.
+		if err := s.recover(t.Context(), runtime); err != nil {
+			t.Fatalf("live caller recover after canceled caller failed: %v", err)
+		}
+		if replacements.Load() != 1 {
+			t.Fatalf("live caller replacements = %d, want 1", replacements.Load())
+		}
+	})
+
+	t.Run("concurrent_close_and_recover_never_runs_replace_after_close_returns", func(t *testing.T) {
+		f := newFixture(t)
+		for range 16 {
+			runtime, wire := f.connect()
+			_ = wire.Close()
+			<-runtime.Done()
+
+			var closeReturned atomic.Bool
+			var postCloseViolation atomic.Bool
+			var replaceActive atomic.Int32
+			s, err := New(t.Context(), runtime, func(ctx context.Context, _ *receiversession.Runtime) (*receiversession.Runtime, error) {
+				replaceActive.Add(1)
+				defer replaceActive.Add(-1)
+				if closeReturned.Load() {
+					postCloseViolation.Store(true)
+				}
+				<-ctx.Done()
+				if closeReturned.Load() {
+					postCloseViolation.Store(true)
+				}
+				return nil, ctx.Err()
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range 6 {
+				wg.Add(1)
+				callerCtx := context.Background()
+				if i%2 == 1 {
+					callerCtx = canceled
+				}
+				go func(ctx context.Context) {
+					defer wg.Done()
+					<-start
+					_ = s.recover(ctx, runtime)
+				}(callerCtx)
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				s.Close()
+				closeReturned.Store(true)
+			}()
+			close(start)
+			wg.Wait()
+
+			if postCloseViolation.Load() || replaceActive.Load() != 0 {
+				t.Fatalf("replace ran after Close returned: violation=%v active=%d", postCloseViolation.Load(), replaceActive.Load())
+			}
+		}
+	})
+}
