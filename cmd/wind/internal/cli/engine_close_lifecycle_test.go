@@ -338,7 +338,7 @@ func TestEngineCloseFailureDoesNotOverridePrimaryFailure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		code := reportShareResult(runtime, engine.TaskResult[engine.ShareResult]{}, errShareCapabilityEncoding, closeErr, "")
+		code := app.reportShareResult(runtime, engine.TaskResult[engine.ShareResult]{}, errShareCapabilityEncoding, closeErr, "")
 		runtime.Close()
 		if code != ExitUsage {
 			t.Fatalf("exit=%d want=%d", code, ExitUsage)

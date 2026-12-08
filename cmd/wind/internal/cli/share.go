@@ -97,7 +97,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	// Close the engine before staging the final command result so shutdown
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
-	return reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
+	return a.reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
 }
 
 func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorization, failure engine.Failure) string {
@@ -228,7 +228,7 @@ func (a *App) publishEngineShare(ready engine.ShareReady, presentation shareLink
 	return nil
 }
 
-func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.ShareResult], publicationErr, closeErr error, startupDetail string) int {
+func (a *App) reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.ShareResult], publicationErr, closeErr error, startupDetail string) int {
 	if publicationErr != nil {
 		// The engine settles service shutdown separately. Its stop outcome and
 		// cleanup failures cannot turn an output error into success or usage error.
@@ -248,6 +248,11 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	if code == ExitOK && closeErr != nil {
 		code = ExitFailure
 		cause = closeErr
+	}
+	if code != ExitOK {
+		if secondary, ok := secondaryCleanupFailure(result.Err, result.CleanupError); ok {
+			a.writeCompleteLine("Cleanup also failed: %s", humanoutput.FailureReason(secondary))
+		}
 	}
 	if !result.Value.Ready && cause != nil {
 		if code != ExitOK {

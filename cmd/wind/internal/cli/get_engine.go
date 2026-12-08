@@ -46,10 +46,13 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 
 func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
 	code := exitCodeForClass(result.FailureClass)
-	cause := result.Err
-	if cause == nil {
-		cause = result.CleanupError
+	// Inspection-gated and cleanup-failed outcomes forbid blind script retries
+	// or ignoring retained local state, so fail closed as ExitFailure while
+	// keeping the primary business failure in human output.
+	if result.Value.Recovery.NeedsInspection() || result.CleanupError != nil {
+		code = ExitFailure
 	}
+	cause := result.PrimaryOrCleanupError()
 	if code == ExitOK && closeErr != nil {
 		code = ExitFailure
 		cause = closeErr
@@ -62,7 +65,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 		a.writeCompleteLine("Searched output directory: %q. Check -o, --only, and --operation, or use wind get to start a download.", result.Value.Destination)
 	}
 	a.reportReceiveRecovery(result.Value, report)
-	if secondary, ok := secondaryCleanupFailure(result, failure, hasFailure); ok {
+	if secondary, ok := secondaryCleanupFailure(result.Err, result.CleanupError); ok {
 		a.writeCompleteLine("Cleanup also failed: %s", humanoutput.FailureReason(secondary))
 	}
 	if result.Value.Job.IsZero() {
@@ -92,39 +95,14 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	return code
 }
 
-func secondaryCleanupFailure(
-	result engine.TaskCompletion[engine.ReceiveResult],
-	primary engine.Failure,
-	hasPrimary bool,
-) (engine.Failure, bool) {
-	if result.Err == nil || result.CleanupError == nil {
+// secondaryCleanupFailure returns the independent teardown failure when a
+// primary error already owns the main Reason line; cleanup-only failures are
+// rendered as the primary cause via PrimaryOrCleanupError instead.
+func secondaryCleanupFailure(primaryErr, cleanupErr error) (engine.Failure, bool) {
+	if primaryErr == nil || cleanupErr == nil {
 		return engine.Failure{}, false
 	}
-	cleanup, ok := engine.DescribeFailure(result.CleanupError)
-	if !ok {
-		return engine.Failure{}, false
-	}
-	if hasPrimary && sameEngineFailure(primary, cleanup) {
-		return engine.Failure{}, false
-	}
-	return cleanup, true
-}
-
-func sameEngineFailure(left, right engine.Failure) bool {
-	if left.Code != right.Code ||
-		left.SourcePath != right.SourcePath ||
-		left.DestinationPath != right.DestinationPath ||
-		left.DestinationBinding != right.DestinationBinding ||
-		left.SourceInvalidName != right.SourceInvalidName ||
-		left.RelayBaseHint != right.RelayBaseHint ||
-		left.Fault != right.Fault ||
-		left.RetryAfter != right.RetryAfter {
-		return false
-	}
-	if left.SelectionCollision == nil || right.SelectionCollision == nil {
-		return left.SelectionCollision == right.SelectionCollision
-	}
-	return *left.SelectionCollision == *right.SelectionCollision
+	return engine.DescribeFailure(cleanupErr)
 }
 
 func buildTransferResult(

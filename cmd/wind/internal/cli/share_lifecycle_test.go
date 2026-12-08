@@ -311,3 +311,97 @@ type preparedShareAdapter struct {
 func (prepared preparedShareAdapter) NewRuntimeFactory(config liveshare.RuntimeFactoryConfig) (engine.ShareSessionFactory, error) {
 	return prepared.PreparedSender.NewRuntimeFactory(config)
 }
+
+func TestShareResultReportsOrthogonalCleanupFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ready    bool
+		class    engine.FailureClass
+		err      error
+		cleanup  error
+		cleanCls engine.FailureClass
+		wantExit int
+		present  []string
+		absent   []string
+	}{
+		{
+			name:     "published cleanup-only failure reports cleanup once",
+			ready:    true,
+			class:    engine.FailureNetwork,
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureNetwork,
+			wantExit: ExitNetwork,
+			present:  []string{"Sharing failed: The operation timed out."},
+			absent:   []string{"Cleanup also failed:"},
+		},
+		{
+			name:     "unpublished cleanup-only failure reports cleanup once",
+			ready:    false,
+			class:    engine.FailureLocal,
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureLocal,
+			wantExit: ExitFailure,
+			present:  []string{"The operation timed out."},
+			absent:   []string{"Cleanup also failed:"},
+		},
+		{
+			name:     "published primary and same-type cleanup failures both render",
+			ready:    true,
+			class:    engine.FailureNetwork,
+			err:      context.DeadlineExceeded,
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureLocal,
+			wantExit: ExitNetwork,
+			present: []string{
+				"Cleanup also failed: The operation timed out.",
+				"Sharing failed: The operation timed out.",
+			},
+		},
+		{
+			name:     "unpublished primary and cleanup failures keep primary exit and surface cleanup",
+			ready:    false,
+			class:    engine.FailureUsage,
+			err:      errors.New("invalid source"),
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureLocal,
+			wantExit: ExitUsage,
+			present: []string{
+				"Cleanup also failed: The operation timed out.",
+				"An unexpected error occurred.",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stderr := newSourceDriftReportingApp(t)
+			runtime, err := app.newCommandRuntime(commandShare, observationOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := engine.TaskResult[engine.ShareResult]{
+				Completion: engine.TaskCompletion[engine.ShareResult]{
+					Settlement: engine.TaskSettlement{
+						Outcome:      engine.OutcomeFailed,
+						FailureClass: tc.class,
+						Err:          tc.err,
+						CleanupError: tc.cleanup,
+						CleanupClass: tc.cleanCls,
+					},
+					Value: engine.ShareResult{Ready: tc.ready},
+				},
+			}
+			code := app.reportShareResult(runtime, result, nil, nil, "")
+			runtime.Close()
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr.String())
+			}
+			assertContainsAndExcludes(t, stderr.String(), tc.present, tc.absent)
+			if tc.err != nil && tc.cleanup != nil {
+				cleanupIdx := strings.Index(stderr.String(), "Cleanup also failed:")
+				summaryIdx := strings.LastIndex(stderr.String(), tc.present[len(tc.present)-1])
+				if cleanupIdx < 0 || summaryIdx < 0 || cleanupIdx >= summaryIdx {
+					t.Fatalf("secondary cleanup must precede final summary: %q", stderr.String())
+				}
+			}
+		})
+	}
+}

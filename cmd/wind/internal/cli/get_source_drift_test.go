@@ -168,16 +168,20 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		job := sourceDriftJob(t)
 		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureLocal,
-			Err:          errors.New("remove scratch failed"),
-			CleanupError: errors.New("remove scratch failed"),
+			Settlement: engine.TaskSettlement{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: engine.FailureSourceDrift,
+				Err:          engine.ReceiveFailure{Fault: job.SourceDriftFault},
+				CleanupError: errors.New("remove scratch failed"),
+				CleanupClass: engine.FailureLocal,
+			},
 			Value: engine.ReceiveResult{
 				Operation:   operation,
 				Job:         jobID,
 				Destination: t.TempDir(),
-				Transfer:    sourceDriftJob(t),
+				Transfer:    job,
 				Recovery: engine.ReceiveRecoveryOutcome{
 					Retention:   engine.ReceiveRetentionCleanupPending,
 					Reason:      engine.ReceiveRecoveryTransferFailure,
@@ -193,11 +197,13 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		assertContainsAndExcludes(t, stderr.String(), []string{
 			changedSourceGuidance,
 			"Inspect the reported failure before removing saved progress.",
+			"Cleanup also failed: An unexpected error occurred.",
 			fmt.Sprintf("%x", operation.Bytes()),
 			"wind resume list",
 			"wind resume discard",
 			"Download stopped",
 			"because the source changed",
+			"changed during transfer",
 		}, []string{"Saved partials", "before retrying", "wind resume retry"})
 	})
 
@@ -209,9 +215,12 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			t.Fatal(err)
 		}
 		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureLocal,
-			Err:          errors.New("retire control dir failed"),
+			Settlement: engine.TaskSettlement{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: engine.FailureLocal,
+				CleanupError: errors.New("retire control dir failed"),
+				CleanupClass: engine.FailureLocal,
+			},
 			Value: engine.ReceiveResult{
 				Operation:   operation,
 				Job:         jobID,
@@ -238,7 +247,7 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			fmt.Sprintf("%x", operation.Bytes()),
 			"wind resume list",
 			"wind resume discard",
-		}, []string{"Saved partials", "before retrying", "wind resume retry"})
+		}, []string{"Saved partials", "before retrying", "wind resume retry", "Cleanup also failed:"})
 	})
 
 	t.Run("mixed drift with unfinished sibling keeps same-link retry", func(t *testing.T) {

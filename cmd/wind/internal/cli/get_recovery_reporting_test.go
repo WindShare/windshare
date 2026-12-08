@@ -184,7 +184,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			name:           "teardown cleanup error retains checkpoints and cleanup commands without retry",
 			input:          engine.ReceiveSettlementInput{Result: finishedJob, CleanupError: errors.New("teardown cleanup failed")},
 			retention:      &retentionCheckpoints,
-			wantExit:       ExitUsage,
+			wantExit:       ExitFailure,
 			expectRetained: true,
 			present: []string{
 				"Not found in this share:", `--only "src/nope"`, "Inspect", "scratch directory",
@@ -231,24 +231,33 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			retention:      engine.ReceiveRetentionCleanupPending,
 			missing:        []string{"src/nope"},
 			expectRetained: true,
-			present:        []string{"Not found in this share:", `--only "src/nope"`, "Scratch directory cleanup did not finish", "Inspect", "scratch directory"},
-			absent:         []string{"Saved partials", "before retrying", "Unfinished output", "unfinished output", "removing saved progress"},
+			present: []string{
+				"Not found in this share:", `--only "src/nope"`, "Scratch directory cleanup did not finish", "Inspect", "scratch directory",
+				"Cleanup also failed: An unexpected error occurred.", "The selected content was not found.",
+			},
+			absent: []string{"Saved partials", "before retrying", "Unfinished output", "unfinished output", "removing saved progress"},
 		},
 		{
 			name:      "post-retire close failure on path selection omits discard and retry claims",
 			retention: engine.ReceiveRetentionNone,
 			inspect:   true,
 			missing:   []string{"src/nope"},
-			present:   []string{"Not found in this share:", `--only "src/nope"`, "Inspect"},
-			absent:    []string{"output was discarded", "Saved partials", "before retrying", "removing saved progress"},
+			present: []string{
+				"Not found in this share:", `--only "src/nope"`, "Inspect",
+				"Cleanup also failed: An unexpected error occurred.", "The selected content was not found.",
+			},
+			absent: []string{"output was discarded", "Saved partials", "before retrying", "removing saved progress"},
 		},
 		{
 			name:      "post-retire close failure on opaque node-ID selection omits missing paths and retry claims",
 			retention: engine.ReceiveRetentionNone,
 			inspect:   true,
 			missing:   nil,
-			present:   []string{"Inspect"},
-			absent:    []string{"Not found in this share:", "output was discarded", "Saved partials", "before retrying", "removing saved progress"},
+			present: []string{
+				"Inspect",
+				"Cleanup also failed: An unexpected error occurred.", "The selected content was not found.",
+			},
+			absent: []string{"Not found in this share:", "output was discarded", "Saved partials", "before retrying", "removing saved progress"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,10 +272,13 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 				rec = rec.WithInspectionRequired()
 			}
 			code, stderr := reportReceiveCompletion(t, engine.TaskCompletion[engine.ReceiveResult]{
-				Outcome:      engine.OutcomeFailed,
-				FailureClass: engine.FailureLocal,
-				Err:          closeErr,
-				CleanupError: closeErr,
+				Settlement: engine.TaskSettlement{
+					Outcome:      engine.OutcomeFailed,
+					FailureClass: engine.FailureUsage,
+					Err:          engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+					CleanupError: closeErr,
+					CleanupClass: engine.FailureLocal,
+				},
 				Value: engine.ReceiveResult{
 					Operation:             operation,
 					Job:                   jobID,
@@ -288,6 +300,7 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 	finishedJob := finishedMissingSelectionJob(t)
 	selection := missingSelectionFixture()
 	closeErr := errors.New("authority close failed")
+	sourceDriftErr := engine.ReceiveFailure{Fault: mustCLIFault(transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged))}
 
 	// Engine policy tests cover RetryableAfterInspection across every RecoveryReason;
 	// this matrix focuses on each distinct CLI reporting branch and safety invariant.
@@ -308,23 +321,33 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 	}{
 		{
 			name:           "retryable inspection with owned checkpoints bridges saved partials and cleanup commands",
-			err:            closeErr,
 			cleanupErr:     closeErr,
 			job:            pausedPartialJob(512),
 			recovery:       engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure}.WithInspectionRequired(),
 			wantExit:       ExitFailure,
 			expectRetained: true,
-			present:        []string{"Saved partials: 512 B.", "Inspect", "before retrying", "removing saved progress"},
+			present:        []string{"Saved partials: 512 B.", "Inspect", "before retrying", "removing saved progress", "An unexpected error occurred."},
+			absent:         []string{"Cleanup also failed:"},
 		},
 		{
 			name:       "retryable inspection without owned operation keeps retry-only lead-in",
-			err:        closeErr,
 			cleanupErr: closeErr,
 			unowned:    true,
 			recovery:   engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure}.WithInspectionRequired(),
 			wantExit:   ExitFailure,
-			present:    []string{"Inspect", "before retrying"},
-			absent:     []string{"removing saved progress"},
+			present:    []string{"Inspect", "before retrying", "An unexpected error occurred."},
+			absent:     []string{"removing saved progress", "Cleanup also failed:"},
+		},
+		{
+			name:           "non-idle network failure requiring inspection without cleanup error fails closed",
+			class:          engine.FailureNetwork,
+			err:            &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			job:            pausedPartialJob(512),
+			recovery:       engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure}.WithInspectionRequired(),
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present:        []string{"Saved partials: 512 B.", "Inspect", "before retrying", "removing saved progress", "Relay access was denied."},
+			absent:         []string{"Cleanup also failed:"},
 		},
 		{
 			name:           "non-retryable contract failure with retained checkpoints avoids saved partials and retry",
@@ -334,17 +357,16 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			wantExit:       ExitFailure,
 			expectRetained: true,
 			present:        []string{"Inspect"},
-			absent:         []string{"Saved partials", "before retrying"},
+			absent:         []string{"Saved partials", "before retrying", "Cleanup also failed:"},
 		},
 		{
 			name:       "non-retryable terminal close failure without retained output avoids retry and discard claims",
-			err:        closeErr,
 			cleanupErr: closeErr,
 			job:        finishedJob,
 			recovery:   engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoveryTransferCompleted}.WithInspectionRequired(),
 			wantExit:   ExitFailure,
-			present:    []string{"Inspect"},
-			absent:     []string{"before retrying", "removing saved progress", "output was discarded", "Saved partials"},
+			present:    []string{"Inspect", "An unexpected error occurred."},
+			absent:     []string{"before retrying", "removing saved progress", "output was discarded", "Saved partials", "Cleanup also failed:"},
 		},
 		{
 			name:           "invalid request with retained checkpoints reports cleanup commands without saved partials",
@@ -359,7 +381,8 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 		},
 		{
 			name:       "discarded share stop with post-retire close failure omits saved-progress removal",
-			err:        closeErr,
+			class:      engine.FailureUsage,
+			err:        engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
 			cleanupErr: closeErr,
 			job:        finishedJob,
 			missing:    []string{"src/nope"},
@@ -370,12 +393,16 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 				ShareStop: engine.ReceiveShareStopSender,
 			}.WithInspectionRequired(),
 			wantExit: ExitFailure,
-			present:  []string{"output was discarded", "Not found in this share:", `--only "src/nope"`, "share has stopped", "Inspect"},
-			absent:   []string{"removing saved progress", "before retrying", "Saved partials"},
+			present: []string{
+				"output was discarded", "Not found in this share:", `--only "src/nope"`, "share has stopped", "Inspect",
+				"Cleanup also failed: An unexpected error occurred.", "The selected content was not found.",
+			},
+			absent: []string{"removing saved progress", "before retrying", "Saved partials"},
 		},
 		{
 			name:       "discarded source exhausted with post-retire close failure omits saved-progress removal",
-			err:        closeErr,
+			class:      engine.FailureSourceDrift,
+			err:        sourceDriftErr,
 			cleanupErr: closeErr,
 			job:        finishedJob,
 			recovery: engine.ReceiveRecoveryOutcome{
@@ -384,12 +411,14 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 				SourceDrift: engine.ReceiveSourceDriftExhausted,
 			}.WithInspectionRequired(),
 			wantExit: ExitFailure,
-			present:  []string{"output was discarded", changedSourceGuidance, "Inspect"},
-			absent:   []string{"removing saved progress", "before retrying", "Saved partials"},
+			present: []string{
+				"output was discarded", changedSourceGuidance, "Inspect",
+				"Cleanup also failed: An unexpected error occurred.", "changed during transfer",
+			},
+			absent: []string{"removing saved progress", "before retrying", "Saved partials"},
 		},
 		{
 			name:       "discarded interactive discard with post-retire close failure omits saved-progress removal",
-			err:        closeErr,
 			cleanupErr: closeErr,
 			job:        finishedJob,
 			recovery: engine.ReceiveRecoveryOutcome{
@@ -397,12 +426,13 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 				Reason:    engine.ReceiveRecoveryTransferFailure,
 			}.WithInspectionRequired(),
 			wantExit: ExitFailure,
-			present:  []string{"output was discarded", "Inspect"},
-			absent:   []string{"removing saved progress", "before retrying", "Saved partials"},
+			present:  []string{"output was discarded", "Inspect", "An unexpected error occurred."},
+			absent:   []string{"removing saved progress", "before retrying", "Saved partials", "Cleanup also failed:"},
 		},
 		{
 			name:       "partial source drift with retryable inspection keeps new-link note",
-			err:        closeErr,
+			class:      engine.FailureSourceDrift,
+			err:        sourceDriftErr,
 			cleanupErr: closeErr,
 			job:        pausedPartialJob(512),
 			recovery: engine.ReceiveRecoveryOutcome{
@@ -412,7 +442,10 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			}.WithInspectionRequired(),
 			wantExit:       ExitFailure,
 			expectRetained: true,
-			present:        []string{"Saved partials: 512 B.", partialSourceChangeNote, "Inspect", "before retrying", "removing saved progress", "unfinished output"},
+			present: []string{
+				"Saved partials: 512 B.", partialSourceChangeNote, "Inspect", "before retrying", "removing saved progress", "unfinished output",
+				"Cleanup also failed: An unexpected error occurred.", "changed during transfer",
+			},
 		},
 		{
 			name: "partial source drift with contract failure inspection keeps new-link note without retry",
@@ -430,7 +463,8 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 		},
 		{
 			name:       "partial source drift with cleanup pending keeps new-link note and unfinished cleanup wording",
-			err:        closeErr,
+			class:      engine.FailureSourceDrift,
+			err:        sourceDriftErr,
 			cleanupErr: closeErr,
 			job:        pausedPartialJob(512),
 			recovery: engine.ReceiveRecoveryOutcome{
@@ -440,8 +474,11 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			},
 			wantExit:       ExitFailure,
 			expectRetained: true,
-			present:        []string{partialSourceChangeNote, "Unfinished output cleanup did not finish", "removing saved progress", "unfinished output"},
-			absent:         []string{"Saved partials", "before retrying"},
+			present: []string{
+				partialSourceChangeNote, "Unfinished output cleanup did not finish", "removing saved progress", "unfinished output",
+				"Cleanup also failed: An unexpected error occurred.", "changed during transfer",
+			},
+			absent: []string{"Saved partials", "before retrying"},
 		},
 		{
 			name:      "partial source drift with missing selection reports both missing paths and new-link note",
@@ -470,11 +507,18 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			if class == 0 {
 				class = engine.FailureLocal
 			}
+			var cleanupClass engine.FailureClass
+			if tc.cleanupErr != nil {
+				cleanupClass = engine.FailureLocal
+			}
 			code, stderr := reportReceiveCompletion(t, engine.TaskCompletion[engine.ReceiveResult]{
-				Outcome:      engine.OutcomeFailed,
-				FailureClass: class,
-				Err:          tc.err,
-				CleanupError: tc.cleanupErr,
+				Settlement: engine.TaskSettlement{
+					Outcome:      engine.OutcomeFailed,
+					FailureClass: class,
+					Err:          tc.err,
+					CleanupError: tc.cleanupErr,
+					CleanupClass: cleanupClass,
+				},
 				Value: engine.ReceiveResult{
 					Operation:             operation,
 					Job:                   jobID,
@@ -565,6 +609,30 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 	}
 	retentionCheckpoints := engine.ReceiveRetentionCheckpoints
 	retentionNone := engine.ReceiveRetentionNone
+	retentionDiscarded := engine.ReceiveRetentionDiscarded
+	completedJob := func(sourceOmitted uint64) transfer.JobResult {
+		settlement, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return transfer.JobResult{
+			Outcome:        transfer.DirectTreeOutcomeSuccess,
+			Settlement:     settlement,
+			SucceededFiles: 1,
+			Progress: transfer.ReceiveProgressSnapshot{
+				Discovery:            transfer.DiscoveryComplete,
+				CountersExact:        true,
+				DiscoveredFiles:      1,
+				DiscoveredBytes:      128,
+				PublishedFiles:       1,
+				PublishedBytes:       128,
+				VerifiedBytes:        128,
+				NewlyVerifiedBytes:   128,
+				SourceOmittedEntries: sourceOmitted,
+				FileOutcomes:         transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			},
+		}
+	}
 
 	for _, tc := range []struct {
 		name           string
@@ -576,7 +644,30 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 		absent         []string
 	}{
 		{
-			name: "relay access denied with teardown timeout keeps network exit and surfaces both failures",
+			name: "relay access denied without cleanup failure keeps ExitNetwork and retry guidance",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
+					},
+				},
+				ReplacementError: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			},
+			retention: &retentionCheckpoints,
+			wantExit:  ExitNetwork,
+			present: []string{
+				"Saved partials: 512 B.",
+				"wind resume retry",
+				"Relay access was denied.",
+			},
+			absent: []string{"Cleanup also failed:", "Inspect"},
+		},
+		{
+			name: "relay access denied with teardown timeout fails closed with ExitFailure and surfaces both failures",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
@@ -591,7 +682,7 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 				CleanupError:     context.DeadlineExceeded,
 			},
 			retention:      &retentionCheckpoints,
-			wantExit:       ExitNetwork,
+			wantExit:       ExitFailure,
 			expectRetained: true,
 			present: []string{
 				"Saved partials: 512 B.",
@@ -627,35 +718,96 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 			absent: []string{"wind resume retry"},
 		},
 		{
-			name: "nominal success revoked by cleanup timeout reports timeout once without duplicate secondary line",
+			name: "same-type primary deadline and cleanup timeout still surface secondary cleanup failure",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
-					Outcome: transfer.DirectTreeOutcomeSuccess,
-					Settlement: func() transfer.DirectTreeSettlement {
-						s, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)
-						if err != nil {
-							t.Fatal(err)
-						}
-						return s
-					}(),
-					SucceededFiles: 1,
+					Outcome:                 transfer.DirectTreeOutcomePaused,
+					TerminationInterruption: transfer.TransferInterruptionDeadline,
+					TerminationCause:        context.DeadlineExceeded,
 					Progress: transfer.ReceiveProgressSnapshot{
-						Discovery:          transfer.DiscoveryComplete,
-						CountersExact:      true,
-						DiscoveredFiles:    1,
-						DiscoveredBytes:    128,
-						PublishedFiles:     1,
-						PublishedBytes:     128,
-						VerifiedBytes:      128,
-						NewlyVerifiedBytes: 128,
-						FileOutcomes:       transfer.FileOutcomeSummary{DownloadedFiles: 1},
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
 					},
 				},
 				CleanupError: context.DeadlineExceeded,
 			},
+			retention:      &retentionCheckpoints,
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present: []string{
+				"Saved partials: 512 B.",
+				"Inspect",
+				"Cleanup also failed: The operation timed out.",
+				"Reason: The operation timed out.",
+			},
+			absent: []string{"wind resume retry"},
+		},
+		{
+			name: "pure source drift with teardown timeout fails closed while keeping source drift guidance",
+			input: engine.ReceiveSettlementInput{
+				Result:       sourceDriftJob(t),
+				CleanupError: context.DeadlineExceeded,
+			},
+			retention: &retentionDiscarded,
+			wantExit:  ExitFailure,
+			present: []string{
+				changedSourceGuidance,
+				"Inspect",
+				"Cleanup also failed: The operation timed out.",
+				"Download stopped",
+				"because the source changed",
+				"changed during transfer",
+			},
+			absent: []string{"wind resume retry", "Saved partials"},
+		},
+		{
+			name: "source omissions with teardown timeout fails closed and surfaces both failures",
+			input: engine.ReceiveSettlementInput{
+				Result:       completedJob(2),
+				CleanupError: context.DeadlineExceeded,
+			},
 			retention: &retentionNone,
 			wantExit:  ExitFailure,
-			present:   []string{"Inspect", "The operation timed out."},
+			present: []string{
+				"Inspect",
+				"Cleanup also failed: The operation timed out.",
+				"source items not included",
+				"not included",
+			},
+			absent: []string{"Saved partials", "before retrying"},
+		},
+		{
+			name: "voluntary caller cancellation revoked by cleanup timeout reports timeout once without secondary line",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:                 transfer.DirectTreeOutcomePaused,
+					TerminationInterruption: transfer.TransferInterruptionCanceled,
+					TerminationCause:        context.Canceled,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
+					},
+				},
+				ContextError: context.Canceled,
+				CleanupError: context.DeadlineExceeded,
+			},
+			retention:      &retentionCheckpoints,
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present:        []string{"Saved partials: 512 B.", "Inspect", "Reason: The operation timed out."},
+			absent:         []string{"Cleanup also failed:", "wind resume retry"},
+		},
+		{
+			name: "nominal success revoked by cleanup timeout reports timeout once without duplicate secondary line",
+			input: engine.ReceiveSettlementInput{
+				Result:       completedJob(0),
+				CleanupError: context.DeadlineExceeded,
+			},
+			retention: &retentionNone,
+			wantExit:  ExitFailure,
+			present:   []string{"Inspect", "Reason: The operation timed out."},
 			absent:    []string{"Cleanup also failed:", "Saved partials", "before retrying"},
 		},
 	} {
@@ -665,7 +817,9 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr)
 			}
 			assertContainsAndExcludes(t, stderr, tc.present, tc.absent)
-			assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
+			if tc.wantExit == ExitFailure {
+				assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
+			}
 		})
 	}
 }
