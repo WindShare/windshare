@@ -46,10 +46,11 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 
 func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
 	code := exitCodeForClass(result.FailureClass)
-	// Inspection-gated and cleanup-failed outcomes forbid blind script retries
-	// or ignoring retained local state, so fail closed as ExitFailure while
-	// keeping the primary business failure in human output.
-	if result.Value.Recovery.NeedsInspection() || result.CleanupError != nil {
+	// Inspection-gated and local cleanup-failed outcomes forbid blind script
+	// retries or ignoring retained local state, so fail closed as ExitFailure
+	// while keeping pure network teardown failures on the primary exit code
+	// and preserving the primary business failure in human output.
+	if result.Value.Recovery.NeedsInspection() || result.LocalCleanupError() != nil {
 		code = ExitFailure
 	}
 	cause := result.PrimaryOrCleanupError()
@@ -58,6 +59,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 		cause = closeErr
 	}
 	failure, hasFailure := engine.DescribeFailure(cause)
+	cleanupFailure := secondaryCleanupFailure(result.Err, result.CleanupError)
 	if result.Outcome != engine.OutcomeSuccess {
 		a.reportBlockedReceiveItems(result.Value.ItemFailures)
 	}
@@ -65,17 +67,14 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 		a.writeCompleteLine("Searched output directory: %q. Check -o, --only, and --operation, or use wind get to start a download.", result.Value.Destination)
 	}
 	a.reportReceiveRecovery(result.Value, report)
-	if secondary, ok := secondaryCleanupFailure(result.Err, result.CleanupError); ok {
-		a.writeCompleteLine("Cleanup also failed: %s", humanoutput.FailureReason(secondary))
-	}
 	if result.Value.Job.IsZero() {
 		if !hasFailure {
 			failure = engine.Failure{Code: engine.FailureUnexpected}
 		}
-		runtime.StageCommandFailure(code, failure)
+		runtime.stageCommandFailure(code, failure, "", cleanupFailure)
 		return code
 	}
-	transferResult := buildTransferResult(result, failure, hasFailure)
+	transferResult := buildTransferResult(result, failure, hasFailure, cleanupFailure)
 	if code != ExitOK && transferResult.Status == humanoutput.ResultSuccess {
 		// Preserve published destination, file counts, and connectivity metrics
 		// while refusing to report a green completion when engine close failed.
@@ -98,17 +97,22 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 // secondaryCleanupFailure returns the independent teardown failure when a
 // primary error already owns the main Reason line; cleanup-only failures are
 // rendered as the primary cause via PrimaryOrCleanupError instead.
-func secondaryCleanupFailure(primaryErr, cleanupErr error) (engine.Failure, bool) {
+func secondaryCleanupFailure(primaryErr, cleanupErr error) *engine.Failure {
 	if primaryErr == nil || cleanupErr == nil {
-		return engine.Failure{}, false
+		return nil
 	}
-	return engine.DescribeFailure(cleanupErr)
+	failure, ok := engine.DescribeFailure(cleanupErr)
+	if !ok {
+		return nil
+	}
+	return &failure
 }
 
 func buildTransferResult(
 	input engine.TaskCompletion[engine.ReceiveResult],
 	failure engine.Failure,
 	hasFailure bool,
+	cleanupFailure *engine.Failure,
 ) humanoutput.TransferResult {
 	status := humanoutput.ResultFailed
 	switch input.Outcome {
@@ -142,6 +146,7 @@ func buildTransferResult(
 			failure = engine.Failure{Code: engine.FailureUnexpected}
 		}
 		res.Failure = &failure
+		res.CleanupFailure = cleanupFailure
 	}
 	return res
 }

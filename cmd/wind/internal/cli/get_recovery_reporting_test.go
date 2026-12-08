@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -12,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/internal/diaglog"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -818,8 +821,167 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr)
 			}
 			assertContainsAndExcludes(t, stderr, tc.present, tc.absent)
+			if cleanupIdx := strings.Index(stderr, "Cleanup also failed:"); cleanupIdx >= 0 {
+				reasonIdx := strings.Index(stderr, "Reason:")
+				if reasonIdx < 0 || reasonIdx >= cleanupIdx {
+					t.Fatalf("secondary cleanup must follow primary Reason: %q", stderr)
+				}
+			}
 			if tc.wantExit == ExitFailure {
 				assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
+			}
+		})
+	}
+}
+
+func TestReceiveCleanupClassExitCodeAndTerminalTrace(t *testing.T) {
+	operation, jobID := newGetReportingIDs(t)
+	sourceDriftErr := engine.ReceiveFailure{Fault: mustCLIFault(transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged))}
+
+	for _, tc := range []struct {
+		name             string
+		withJob          bool
+		class            engine.FailureClass
+		err              error
+		cleanupErr       error
+		cleanupClass     engine.FailureClass
+		recovery         engine.ReceiveRecoveryOutcome
+		wantExit         int
+		wantEvent        string
+		wantPrimaryLead  string
+		wantCleanupCode  string
+	}{
+		{
+			name:            "pure network teardown keeps ExitNetwork and records transfer_settled cleanup_failure",
+			withJob:         true,
+			class:           engine.FailureNetwork,
+			err:             &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			cleanupErr:      context.DeadlineExceeded,
+			cleanupClass:    engine.FailureNetwork,
+			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
+			wantExit:        ExitNetwork,
+			wantEvent:       "transfer_settled",
+			wantPrimaryLead: "Reason:",
+			wantCleanupCode: "deadline",
+		},
+		{
+			name:            "pure network teardown on source drift keeps ExitDrift",
+			withJob:         true,
+			class:           engine.FailureSourceDrift,
+			err:             sourceDriftErr,
+			cleanupErr:      context.DeadlineExceeded,
+			cleanupClass:    engine.FailureNetwork,
+			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionDiscarded, Reason: engine.ReceiveRecoveryTransferFailure, SourceDrift: engine.ReceiveSourceDriftExhausted},
+			wantExit:        ExitDrift,
+			wantEvent:       "transfer_settled",
+			wantPrimaryLead: "Reason:",
+			wantCleanupCode: "deadline",
+		},
+		{
+			name:            "local teardown failure fails closed with ExitFailure and records transfer_settled cleanup_failure",
+			withJob:         true,
+			class:           engine.FailureNetwork,
+			err:             &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			cleanupErr:      context.DeadlineExceeded,
+			cleanupClass:    engine.FailureLocal,
+			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure}.WithInspectionRequired(),
+			wantExit:        ExitFailure,
+			wantEvent:       "transfer_settled",
+			wantPrimaryLead: "Reason:",
+			wantCleanupCode: "deadline",
+		},
+		{
+			name:            "zero-job preparation failure with network teardown keeps ExitUsage and records command_failed cleanup_failure",
+			withJob:         false,
+			class:           engine.FailureUsage,
+			err:             engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+			cleanupErr:      context.DeadlineExceeded,
+			cleanupClass:    engine.FailureNetwork,
+			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoverySelectionMissing},
+			wantExit:        ExitUsage,
+			wantEvent:       "command_failed",
+			wantPrimaryLead: "Error:",
+			wantCleanupCode: "deadline",
+		},
+		{
+			name:            "zero-job preparation failure with local teardown fails closed and orders cleanup after Error",
+			withJob:         false,
+			class:           engine.FailureUsage,
+			err:             engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+			cleanupErr:      errors.New("authority close failed"),
+			cleanupClass:    engine.FailureLocal,
+			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoverySelectionMissing}.WithInspectionRequired(),
+			wantExit:        ExitFailure,
+			wantEvent:       "command_failed",
+			wantPrimaryLead: "Error:",
+			wantCleanupCode: "unexpected",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stderr := newSourceDriftReportingApp(t)
+			trace := newFakeUserTrace(diaglog.RunStatus{})
+			app.openUserTrace = func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+				return trace, nil
+			}
+			runtime, err := app.newCommandRuntime(commandGet, testExactTraceOptions(filepath.Join(t.TempDir(), "get.ndjson")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			outDir := t.TempDir()
+			val := engine.ReceiveResult{
+				Operation:   operation,
+				Destination: outDir,
+				Recovery:    tc.recovery,
+			}
+			if tc.withJob {
+				val.Job = jobID
+				val.Transfer = pausedPartialJob(512)
+			}
+			completion := engine.TaskCompletion[engine.ReceiveResult]{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: tc.class,
+				Err:          tc.err,
+				CleanupError: tc.cleanupErr,
+				CleanupClass: tc.cleanupClass,
+				Value:        val,
+			}
+			if !completion.Settlement.Valid() {
+				t.Fatalf("invalid receive completion settlement: %+v", completion.Settlement)
+			}
+			code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: outDir}, runtime, nil)
+			runtime.Close()
+			output := stderr.String()
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, output)
+			}
+			primaryIdx := strings.Index(output, tc.wantPrimaryLead)
+			cleanupIdx := strings.Index(output, "Cleanup also failed:")
+			if primaryIdx < 0 || cleanupIdx < 0 || primaryIdx >= cleanupIdx {
+				t.Fatalf("secondary cleanup must follow %q: %q", tc.wantPrimaryLead, output)
+			}
+			foundTerminal := false
+			for _, rec := range trace.recorded() {
+				if rec.Event != tc.wantEvent {
+					continue
+				}
+				foundTerminal = true
+				var payload struct {
+					ExitCode int `json:"exit_code"`
+					Failure  *struct {
+						Code string `json:"code"`
+					} `json:"failure"`
+					CleanupFailure *struct {
+						Code string `json:"code"`
+					} `json:"cleanup_failure"`
+				}
+				decodeRecordPayload(t, rec.Payload, &payload)
+				if payload.ExitCode != tc.wantExit || payload.Failure == nil ||
+					payload.CleanupFailure == nil || payload.CleanupFailure.Code != tc.wantCleanupCode {
+					t.Fatalf("%s payload = %+v", tc.wantEvent, payload)
+				}
+			}
+			if !foundTerminal {
+				t.Fatalf("missing terminal %s trace record: %+v", tc.wantEvent, trace.recorded())
 			}
 		})
 	}

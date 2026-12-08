@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
@@ -100,7 +101,11 @@ func TestTransferResultVocabularyAndOutcomeAuthority(t *testing.T) {
 func TestShareResultNeverInfersTrafficTotals(t *testing.T) {
 	t.Parallel()
 	clean := ShareResult{Published: true, StoppedCleanly: true, Elapsed: time.Hour}
-	text := lineText(formatShareResult(clean, SelectSymbols(true)))
+	lines := formatShareResult(clean, SelectSymbols(true))
+	if len(lines) != 1 {
+		t.Fatalf("clean share lines = %d, want 1", len(lines))
+	}
+	text := lineText(lines[0])
 	if text != "✔ Sharing stopped" || strings.ContainsAny(text, "0123456789") {
 		t.Fatalf("clean share result = %q", text)
 	}
@@ -109,8 +114,59 @@ func TestShareResultNeverInfersTrafficTotals(t *testing.T) {
 		Published: true,
 		Failure:   &engine.Failure{Code: engine.FailureRelayUnavailable},
 	}
-	if text := lineText(formatShareResult(failed, SelectSymbols(false))); !strings.Contains(text, "Sharing failed") {
-		t.Fatalf("failed share result = %q", text)
+	failedLines := formatShareResult(failed, SelectSymbols(false))
+	if len(failedLines) != 1 || !strings.Contains(lineText(failedLines[0]), "Sharing failed") {
+		t.Fatalf("failed share result = %v", failedLines)
+	}
+}
+
+func TestSecondaryCleanupFailureFollowsPrimaryFailure(t *testing.T) {
+	t.Parallel()
+	renderLines := func(lines []terminalcanvas.Line) string {
+		var out strings.Builder
+		for _, line := range lines {
+			out.WriteString(lineText(line))
+			out.WriteByte('\n')
+		}
+		return out.String()
+	}
+
+	cleanup := &engine.Failure{Code: engine.FailureDeadline}
+	primary := &engine.Failure{Code: engine.FailureRelayAccessDenied}
+
+	transferOut := renderLines(formatTransferResult(TransferResult{
+		Status: ResultFailed, Elapsed: time.Second, Destination: "out",
+		CountersExact: true, Failure: primary, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	reasonIdx := strings.Index(transferOut, "Reason:")
+	cleanupIdx := strings.Index(transferOut, "Cleanup also failed: The operation timed out.")
+	if reasonIdx < 0 || cleanupIdx < 0 || reasonIdx >= cleanupIdx {
+		t.Fatalf("transfer cleanup must follow Reason: %q", transferOut)
+	}
+
+	shareOut := renderLines(formatShareResult(ShareResult{
+		Published: true, Failure: primary, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	sharePrimaryIdx := strings.Index(shareOut, "Sharing failed:")
+	shareCleanupIdx := strings.Index(shareOut, "Cleanup also failed: The operation timed out.")
+	if sharePrimaryIdx < 0 || shareCleanupIdx < 0 || sharePrimaryIdx >= shareCleanupIdx {
+		t.Fatalf("share cleanup must follow Sharing failed: %q", shareOut)
+	}
+
+	cleanShareOut := renderLines(formatShareResult(ShareResult{
+		Published: true, StoppedCleanly: true, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	if strings.Contains(cleanShareOut, "Cleanup also failed:") {
+		t.Fatalf("clean share rendered secondary cleanup: %q", cleanShareOut)
+	}
+
+	cmdOut := renderLines(formatCommandFailure(CommandFailure{
+		Command: CommandGet, Failure: *primary, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	cmdPrimaryIdx := strings.Index(cmdOut, "Error:")
+	cmdCleanupIdx := strings.Index(cmdOut, "Cleanup also failed: The operation timed out.")
+	if cmdPrimaryIdx < 0 || cmdCleanupIdx < 0 || cmdPrimaryIdx >= cmdCleanupIdx {
+		t.Fatalf("command cleanup must follow Error: %q", cmdOut)
 	}
 }
 

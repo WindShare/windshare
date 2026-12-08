@@ -97,7 +97,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 	// Close the engine before staging the final command result so shutdown
 	// failures align across exit code, trace, and human summary while
 	// diagnostics remain open.
-	return a.reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
+	return reportShareResult(runtime, result, publicationErr, closeEngine(), startupDetail)
 }
 
 func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorization, failure engine.Failure) string {
@@ -228,20 +228,23 @@ func (a *App) publishEngineShare(ready engine.ShareReady, presentation shareLink
 	return nil
 }
 
-func (a *App) reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.ShareResult], publicationErr, closeErr error, startupDetail string) int {
+func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.ShareResult], publicationErr, closeErr error, startupDetail string) int {
 	if publicationErr != nil {
 		// The engine settles service shutdown separately. Its stop outcome and
 		// cleanup failures cannot turn an output error into success or usage error.
+		exit := ExitFailure
+		var primary engine.Failure
 		switch {
 		case errors.Is(publicationErr, errShareCapabilityEncoding):
-			runtime.StageCommandFailure(ExitUsage, engine.Failure{Code: engine.FailureCapabilityInvalid})
-			return ExitUsage
+			exit = ExitUsage
+			primary = engine.Failure{Code: engine.FailureCapabilityInvalid}
 		case errors.Is(publicationErr, errShareCapabilityOutput):
-			runtime.StageCommandFailure(ExitFailure, engine.Failure{Code: engine.FailurePublication})
-			return ExitFailure
+			primary = engine.Failure{Code: engine.FailurePublication}
+		default:
+			primary = classifyFailure(publicationErr)
 		}
-		runtime.StageCommandFailure(ExitFailure, classifyFailure(publicationErr))
-		return ExitFailure
+		runtime.stageCommandFailure(exit, primary, "", secondaryCleanupFailure(publicationErr, result.CleanupError))
+		return exit
 	}
 	code := exitCodeForClass(result.FailureClass)
 	cause := result.PrimaryOrCleanupError()
@@ -249,14 +252,10 @@ func (a *App) reportShareResult(runtime *commandRuntime, result engine.TaskResul
 		code = ExitFailure
 		cause = closeErr
 	}
-	if code != ExitOK {
-		if secondary, ok := secondaryCleanupFailure(result.Err, result.CleanupError); ok {
-			a.writeCompleteLine("Cleanup also failed: %s", humanoutput.FailureReason(secondary))
-		}
-	}
+	cleanupFailure := secondaryCleanupFailure(result.Err, result.CleanupError)
 	if !result.Value.Ready && cause != nil {
 		if code != ExitOK {
-			runtime.StageCommandFailureWithOverride(code, classifyFailure(cause), startupDetail)
+			runtime.stageCommandFailure(code, classifyFailure(cause), startupDetail, cleanupFailure)
 		}
 		return code
 	}
@@ -265,12 +264,15 @@ func (a *App) reportShareResult(runtime *commandRuntime, result engine.TaskResul
 	if !stoppedCleanly {
 		f := classifyFailure(cause)
 		failure = &f
+	} else {
+		cleanupFailure = nil
 	}
 	runtime.StageShareResult(code, humanoutput.ShareResult{
 		Published:      result.Value.Ready,
 		StoppedCleanly: stoppedCleanly,
 		Elapsed:        result.Value.Elapsed,
 		Failure:        failure,
+		CleanupFailure: cleanupFailure,
 	})
 	return code
 }

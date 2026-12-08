@@ -316,26 +316,47 @@ func (runtime *commandRuntime) failToStart(cause error) int {
 }
 
 func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Failure) {
-	runtime.StageCommandFailureWithOverride(exit, failure, "")
+	runtime.stageCommandFailure(exit, failure, "", nil)
 }
 
 func (runtime *commandRuntime) StageCommandFailureWithOverride(exit int, failure engine.Failure, overrideMessage string) {
+	runtime.stageCommandFailure(exit, failure, overrideMessage, nil)
+}
+
+func (runtime *commandRuntime) stageCommandFailure(
+	exit int,
+	failure engine.Failure,
+	overrideMessage string,
+	cleanupFailure *engine.Failure,
+) {
 	if runtime == nil {
 		return
 	}
 	if !failure.Valid() {
 		failure = engine.Failure{Code: engine.FailureUnexpected}
 	}
-	commandKind := runtime.commandKind
+	payload := commandFailedTracePayload{
+		ExitCode: exit,
+		Failure:  failure.DiagnosticValue(),
+	}
+	var secondary *engine.Failure
+	if cleanupFailure != nil && cleanupFailure.Valid() {
+		cloned := *cleanupFailure
+		secondary = &cloned
+		payload.CleanupFailure = diagnosticFailureValue(secondary)
+	}
+	result := humanoutput.CommandFailure{
+		Command:         runtime.commandKind,
+		Failure:         failure,
+		OverrideMessage: overrideMessage,
+		CleanupFailure:  secondary,
+	}
 	runtime.stageTerminal(nil, terminalOutcome{
-		event: "command_failed",
-		level: "error",
-		payload: commandFailedTracePayload{
-			ExitCode: exit,
-			Failure:  failure.DiagnosticValue(),
-		},
+		event:   "command_failed",
+		level:   "error",
+		payload: payload,
 		renderHuman: func(h *humanoutput.Renderer) {
-			h.RenderCommandFailedWithOverride(commandKind, failure, overrideMessage)
+			h.RenderCommandFailure(result)
 		},
 	})
 }
@@ -358,9 +379,9 @@ func (runtime *commandRuntime) StageShareResult(exit int, result humanoutput.Sha
 		ResultElapsedMS: strconv.FormatInt(max(result.Elapsed.Milliseconds(), 0), 10),
 		StoppedCleanly:  result.StoppedCleanly,
 	}
-	if result.Failure != nil && result.Failure.Valid() {
-		val := result.Failure.DiagnosticValue()
-		payload.Failure = &val
+	payload.Failure = diagnosticFailureValue(result.Failure)
+	if !result.StoppedCleanly {
+		payload.CleanupFailure = diagnosticFailureValue(result.CleanupFailure)
 	}
 	runtime.stageTerminal(nil, terminalOutcome{
 		event:   "sharing_stopped",
@@ -411,10 +432,8 @@ func (runtime *commandRuntime) StageTransferResult(
 	if connectivity.DownloadID != "" {
 		payload.DownloadConnectivity = buildDownloadConnectivityPayload(connectivity)
 	}
-	if result.Failure != nil && result.Failure.Valid() {
-		val := result.Failure.DiagnosticValue()
-		payload.Failure = &val
-	}
+	payload.Failure = diagnosticFailureValue(result.Failure)
+	payload.CleanupFailure = diagnosticFailureValue(result.CleanupFailure)
 	progressCopy := finalProgress
 	runtime.stageTerminal(&progressCopy, terminalOutcome{
 		event:   "transfer_settled",
@@ -550,6 +569,14 @@ func classifyFailure(cause error) engine.Failure {
 	return engine.Failure{Code: engine.FailureUnexpected}
 }
 
+func diagnosticFailureValue(failure *engine.Failure) *diagnostics.Value {
+	if failure == nil || !failure.Valid() {
+		return nil
+	}
+	val := failure.DiagnosticValue()
+	return &val
+}
+
 func exitCodeForClass(class engine.FailureClass) int {
 	switch class {
 	case engine.FailureNone:
@@ -601,8 +628,9 @@ type networkSetupTracePayload struct {
 }
 
 type commandFailedTracePayload struct {
-	ExitCode int               `json:"exit_code"`
-	Failure  diagnostics.Value `json:"failure"`
+	ExitCode       int                `json:"exit_code"`
+	Failure        diagnostics.Value  `json:"failure"`
+	CleanupFailure *diagnostics.Value `json:"cleanup_failure,omitempty"`
 }
 
 type sharingStoppedTracePayload struct {
@@ -611,6 +639,7 @@ type sharingStoppedTracePayload struct {
 	ResultElapsedMS string             `json:"result_elapsed_ms"`
 	StoppedCleanly  bool               `json:"stopped_cleanly"`
 	Failure         *diagnostics.Value `json:"failure,omitempty"`
+	CleanupFailure  *diagnostics.Value `json:"cleanup_failure,omitempty"`
 }
 
 type downloadConnectivityTracePayload struct {
@@ -659,6 +688,7 @@ type transferSettledTracePayload struct {
 	PublishedBytes       string                            `json:"published_bytes"`
 	CountersExact        bool                              `json:"counters_exact"`
 	Failure              *diagnostics.Value                `json:"failure,omitempty"`
+	CleanupFailure       *diagnostics.Value                `json:"cleanup_failure,omitempty"`
 }
 
 func fileOutcomesTracePayload(f transfer.FileOutcomeSummary) map[string]string {

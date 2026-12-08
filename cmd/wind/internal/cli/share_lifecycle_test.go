@@ -117,10 +117,13 @@ func TestSharePublicationFailureStopsAndJoinsService(t *testing.T) {
 						Failure struct {
 							Code string `json:"code"`
 						} `json:"failure"`
+						CleanupFailure *struct {
+							Code string `json:"code"`
+						} `json:"cleanup_failure"`
 					}
 					decodeRecordPayload(t, rec.Payload, &p)
-					if p.Failure.Code != string(test.failure) {
-						t.Fatalf("publication failure lost: %+v", p)
+					if p.Failure.Code != string(test.failure) || (p.CleanupFailure != nil) != (test.cleanupError != nil) {
+						t.Fatalf("publication failure lost or cleanup mismatch: %+v", p)
 					}
 				case "engine_task_observed":
 					var p struct {
@@ -373,7 +376,11 @@ func TestShareResultReportsOrthogonalCleanupFailures(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, stderr := newSourceDriftReportingApp(t)
-			runtime, err := app.newCommandRuntime(commandShare, observationOptions{})
+			trace := newFakeUserTrace(diaglog.RunStatus{})
+			app.openUserTrace = func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+				return trace, nil
+			}
+			runtime, err := app.newCommandRuntime(commandShare, testExactTraceOptions(filepath.Join(t.TempDir(), "share.ndjson")))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -385,18 +392,45 @@ func TestShareResultReportsOrthogonalCleanupFailures(t *testing.T) {
 				CleanupClass: tc.cleanCls,
 				Value:        engine.ShareResult{Ready: tc.ready},
 			}
-			code := app.reportShareResult(runtime, result, nil, nil, "")
+			code := reportShareResult(runtime, result, nil, nil, "")
 			runtime.Close()
 			if code != tc.wantExit {
 				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr.String())
 			}
 			assertContainsAndExcludes(t, stderr.String(), tc.present, tc.absent)
-			if tc.err != nil && tc.cleanup != nil {
+			wantSecondary := tc.err != nil && tc.cleanup != nil
+			if wantSecondary {
+				summaryIdx := strings.Index(stderr.String(), tc.present[len(tc.present)-1])
 				cleanupIdx := strings.Index(stderr.String(), "Cleanup also failed:")
-				summaryIdx := strings.LastIndex(stderr.String(), tc.present[len(tc.present)-1])
-				if cleanupIdx < 0 || summaryIdx < 0 || cleanupIdx >= summaryIdx {
-					t.Fatalf("secondary cleanup must precede final summary: %q", stderr.String())
+				if cleanupIdx < 0 || summaryIdx < 0 || summaryIdx >= cleanupIdx {
+					t.Fatalf("secondary cleanup must follow primary summary: %q", stderr.String())
 				}
+			}
+			wantEvent := "sharing_stopped"
+			if !tc.ready {
+				wantEvent = "command_failed"
+			}
+			foundTerminal := false
+			for _, rec := range trace.recorded() {
+				if rec.Event != wantEvent {
+					continue
+				}
+				foundTerminal = true
+				var payload struct {
+					Failure *struct {
+						Code string `json:"code"`
+					} `json:"failure"`
+					CleanupFailure *struct {
+						Code string `json:"code"`
+					} `json:"cleanup_failure"`
+				}
+				decodeRecordPayload(t, rec.Payload, &payload)
+				if payload.Failure == nil || (payload.CleanupFailure != nil) != wantSecondary {
+					t.Fatalf("%s trace payload = %+v, wantSecondary=%t", wantEvent, payload, wantSecondary)
+				}
+			}
+			if !foundTerminal {
+				t.Fatalf("missing terminal %s trace record: %+v", wantEvent, trace.recorded())
 			}
 		})
 	}
