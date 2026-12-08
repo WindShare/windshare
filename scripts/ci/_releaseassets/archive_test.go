@@ -163,12 +163,14 @@ func TestAssetInputAndBuildEnvironment(t *testing.T) {
 	t.Setenv("GOAMD64", "v3")
 	t.Setenv("GOARM64", "v8.2")
 	t.Setenv("GOEXPERIMENT", "alien")
+	t.Setenv("GOFIPS140", "v1.0.0")
 	var gotGoflags, gotGOENV, gotGOOS, gotGOARCH string
 	for _, item := range buildEnvironment("darwin", "arm64") {
 		if strings.Contains(item, "outside.json") || strings.Contains(item, "alien") ||
 			strings.HasPrefix(strings.ToUpper(item), "GOAMD64=") ||
 			strings.HasPrefix(strings.ToUpper(item), "GOARM64=") ||
-			strings.HasPrefix(strings.ToUpper(item), "GOEXPERIMENT=") {
+			strings.HasPrefix(strings.ToUpper(item), "GOEXPERIMENT=") ||
+			strings.HasPrefix(strings.ToUpper(item), "GOFIPS140=") {
 			t.Fatal(item)
 		}
 		if value, ok := strings.CutPrefix(item, "GOFLAGS="); ok {

@@ -1,8 +1,8 @@
 use super::{
     browser_table as table,
     state::{
-        EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, SelectionSummary, content_path_text,
-        display_width_columns, host_entry_transfer_badges,
+        EntryTransferBadge, LONG_TITLE_TOOLTIP_COLUMNS, PageSelectionView, SelectionSummary,
+        content_path_text, display_width_columns, host_entry_transfer_badges,
     },
     transfer_dock::{
         CompletedScopeMatch, EXPLORER_FOOTER_HEIGHT, ShareTransferDock, completed_scope_match,
@@ -16,21 +16,67 @@ use crate::{
     preferences::DownloadDirectorySettings,
 };
 use gpui::{Div, Window, div, prelude::*, px};
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 use windshare_host::{
-    BrowseLoading, Model, ReceiveConnectivity, ReceivePageError, ReceiveSession,
+    BrowseLoading, Model, ReceiveConnectivity, ReceiveEntry, ReceivePageError, ReceiveSession,
     ReceiveSessionState,
 };
 use windshare_ui::{
     Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row, text_tooltip,
 };
 
+#[cfg(test)]
+#[path = "browser_tests.rs"]
+mod tests;
+
 pub(super) struct ExplorerScope<'a> {
+    pub model: &'a Arc<Model>,
     pub session: &'a ReceiveSession,
-    pub ancestry: &'a [String],
     pub selection_summary: SelectionSummary,
+    pub page_selection: PageSelectionView,
     pub host_badges: HashMap<&'a str, EntryTransferBadge>,
     pub inline_loading: Option<&'a BrowseLoading>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExplorerLiveCapabilities {
+    pub can_browse: bool,
+    pub can_download: bool,
+    pub is_loading_page: bool,
+}
+
+impl ExplorerLiveCapabilities {
+    const fn from_session(session: &ReceiveSession) -> Self {
+        Self {
+            can_browse: session.can_browse(),
+            can_download: session.can_download(),
+            is_loading_page: session.is_loading_page(),
+        }
+    }
+}
+
+/// Validates that a click captured against `rendered` still targets the same
+/// active session, directory, and page so in-flight navigation cannot misdirect
+/// row-index actions to entries on a newly arrived page.
+pub(super) fn resolve_rendered_page<'a>(
+    rendered: &'a ReceiveSession,
+    current: &ReceiveSession,
+) -> Option<&'a ReceiveSession> {
+    (current.session_id == rendered.session_id
+        && current.current_directory == rendered.current_directory
+        && current.page_index == rendered.page_index)
+        .then_some(rendered)
+}
+
+/// Resolves the visually clicked entry from the immutable `rendered` snapshot
+/// rather than re-indexing `current.entries`, so a same-page refresh that
+/// reorders rows still targets the exact entry the user clicked.
+pub(super) fn resolve_rendered_entry<'a>(
+    rendered: &'a ReceiveSession,
+    current: &ReceiveSession,
+    index: usize,
+) -> Option<&'a ReceiveEntry> {
+    resolve_rendered_page(rendered, current)?.entries.get(index)
 }
 
 pub(super) struct FooterScope {
@@ -48,10 +94,66 @@ enum ExplorerFooterMode<'a> {
 }
 
 impl Desktop {
+    fn log_stale_explorer_click(
+        action: &'static str,
+        rendered: &ReceiveSession,
+        current: &ReceiveSession,
+    ) {
+        tracing::debug!(
+            event = "desktop.receive_explorer_stale_click_ignored",
+            action,
+            session_id = %rendered.session_id,
+            rendered_dir = %rendered.current_directory,
+            rendered_page = rendered.page_index,
+            current_session_id = %current.session_id,
+            current_dir = %current.current_directory,
+            current_page = current.page_index,
+        );
+    }
+
+    pub(super) fn resolve_live_rendered_page<'a>(
+        &self,
+        snapshot: &'a Model,
+        action: &'static str,
+        cx: &Context<Self>,
+    ) -> Option<(&'a ReceiveSession, ExplorerLiveCapabilities)> {
+        let rendered = snapshot.receive_session.as_ref()?;
+        let (_, current) = self.active_native_explorer_session(cx)?;
+        if let Some(page) = resolve_rendered_page(rendered, current) {
+            return Some((page, ExplorerLiveCapabilities::from_session(current)));
+        }
+        Self::log_stale_explorer_click(action, rendered, current);
+        None
+    }
+
+    pub(super) fn resolve_live_rendered_entry<'a>(
+        &self,
+        snapshot: &'a Model,
+        index: usize,
+        action: &'static str,
+        cx: &Context<Self>,
+    ) -> Option<(
+        &'a ReceiveSession,
+        &'a ReceiveEntry,
+        ExplorerLiveCapabilities,
+    )> {
+        let rendered = snapshot.receive_session.as_ref()?;
+        let (_, current) = self.active_native_explorer_session(cx)?;
+        if let Some(entry) = resolve_rendered_entry(rendered, current, index) {
+            return Some((
+                rendered,
+                entry,
+                ExplorerLiveCapabilities::from_session(current),
+            ));
+        }
+        Self::log_stale_explorer_click(action, rendered, current);
+        None
+    }
+
     pub(super) fn native_explorer_view(
         &self,
         theme: Theme,
-        model: &Model,
+        model: &Arc<Model>,
         session: &ReceiveSession,
         window: &Window,
         cx: &Context<Self>,
@@ -80,16 +182,17 @@ impl Desktop {
         let guided_match = preferred_op
             .is_some_and(|op| retained.first().is_some_and(|item| item.operation_id == op));
         let mismatch = self.pending_resume_mismatch(session);
-        let ancestry = session.ancestry_ids();
         let inline_loading = session
             .browse_loading
             .as_ref()
             .filter(|_| self.receive_ui.browse_loading_visible() && !session.entries.is_empty());
         let summary = self.receive_ui.selection_summary();
+        let page_selection = self.receive_ui.resolve_session_page_selection(session);
         let scope = ExplorerScope {
+            model,
             session,
-            ancestry: &ancestry,
             selection_summary: summary,
+            page_selection,
             host_badges: host_entry_transfer_badges(model, session),
             inline_loading,
         };
@@ -179,9 +282,9 @@ impl Desktop {
                     }),
             )
             .when(!session.entries.is_empty(), |col| {
-                col.child(self.explorer_list_header(theme, &scope, window, cx))
+                col.child(Self::explorer_list_header(theme, &scope, window, cx))
             })
-            .child(self.explorer_entry_list(theme, &scope, window, cx))
+            .child(Self::explorer_entry_list(theme, &scope, window, cx))
             .when_some(
                 match footer_mode {
                     ExplorerFooterMode::Transfer(active_dock) => {
@@ -544,11 +647,12 @@ impl Desktop {
                             .max_width(gpui::relative(1.))
                             .disabled(!can_download)
                             .focus_handle(&self.primary_focus)
-                            .on_press(cx.listener(move |this, (), _, cx| {
+                            .on_press(cx.listener(move |this, (), window, cx| {
                                 this.download_explorer_selection(
                                     session_id.clone(),
                                     scope_path.clone(),
                                     scope_name.clone(),
+                                    window,
                                     cx,
                                 );
                             })),

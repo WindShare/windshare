@@ -586,9 +586,9 @@ describe('initial browser handshake root preload', () => {
     try {
       expect(joined.relayBase).not.toBe('https://hostile.example')
       expect(joined.preloadedRoot).toBeDefined()
-      const committed = await seedPreloadedRootPage(store, joined.descriptor, joined.preloadedRoot!)
+      const committed = seedPreloadedRootPage(store, joined.descriptor, joined.preloadedRoot!)
       expect(committed.entryCount).toBe(2)
-      const page0 = await store.loadPage(committed, 0)
+      const page0 = store.loadPage(committed, 0)
       expect(page0?.entries.map(entry => entry.name)).toEqual(['photos', 'readme.txt'])
     } finally {
       store.close()

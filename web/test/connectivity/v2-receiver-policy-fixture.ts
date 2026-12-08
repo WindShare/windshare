@@ -61,6 +61,7 @@ export class FakeSession {
   readonly #ids = new Set([this.initialLaneId])
   readonly #listeners = new Set<(change: LaneChange) => void>()
   attachGate: Promise<void> | undefined
+  attachIgnoresSignal = false
   attachCalls = 0
   grantGate: Promise<void> | undefined
   grantCalls = 0
@@ -117,8 +118,12 @@ export class FakeSession {
       laneId: grant.laneId,
       laneEpoch: grant.laneEpoch,
     }
-    await awaitOptionalGate(this.attachGate, options.signal)
-    options.signal?.throwIfAborted()
+    if (this.attachIgnoresSignal) {
+      await this.attachGate
+    } else {
+      await awaitOptionalGate(this.attachGate, options.signal)
+      options.signal?.throwIfAborted()
+    }
     this.#ids.add(grant.laneId)
     const change: LaneChange = {
       type: 'attached',

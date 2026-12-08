@@ -1,4 +1,5 @@
-.code-slot {
+.code-slot,
+.preserved-codes-slot {
   min-width: 0;
 }
 
@@ -10,6 +11,14 @@
   background: var(--paper);
   border: 1px solid var(--line);
   border-radius: var(--radius);
+}
+
+.code-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.6rem;
 }
 
 .code-form {

@@ -49,6 +49,7 @@ func TestDirectorySnapshotValidatesPageChainAndOwnsEntries(t *testing.T) {
 		PageIndex:     0,
 		PageCount:     2,
 		Entries:       testEntries(t, 0, 2),
+		OmittedCount:  4,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +78,7 @@ func TestDirectorySnapshotValidatesPageChainAndOwnsEntries(t *testing.T) {
 		t.Fatalf("snapshot geometry = entries %d pages %d", snapshot.EntryCount(), snapshot.PageCount())
 	}
 	if first.ShareInstance() != instance || first.DirectoryID() != directory || first.Generation() != generation ||
-		first.PageIndex() != 0 || first.PageCount() != 2 || !first.Previous().IsZero() || first.Terminal() || first.OmittedCount() != 0 {
+		first.PageIndex() != 0 || first.PageCount() != 2 || !first.Previous().IsZero() || first.Terminal() || first.OmittedCount() != 4 {
 		t.Fatalf("page accessors = %+v", first)
 	}
 	wantMemory := uint64(CatalogPageMemoryOverhead + 2*(CatalogEntryMemoryOverhead+CatalogNameMemoryOverhead+1))

@@ -62,6 +62,37 @@ func TestDuplicateAuthenticatedLeaseIDFailClosesWithoutCompensatingSibling(t *te
 	if !errors.Is(receiver.Err(), ErrRemoteLeaseCollision) {
 		t.Fatalf("duplicate lease terminal error=%v", receiver.Err())
 	}
+
+	t.Run("late collision after BeginClose does not pollute Runtime.Err", func(t *testing.T) {
+		closedFixture := newVerticalFixture(t)
+		sCh, rCh := newMemoryChannelPair()
+		done := make(chan *sendersession.Runtime, 1)
+		go func() {
+			rt, _ := closedFixture.senderFactory.Accept(context.Background(), sCh)
+			done <- rt
+		}()
+		closedReceiver, connectErr := closedFixture.receiverFactory.Connect(context.Background(), rCh, transferlanes.RouteRelay)
+		if connectErr != nil {
+			t.Fatal(connectErr)
+		}
+		if s := <-done; s != nil {
+			defer s.Close()
+		}
+		_, endAdmission, admitErr := closedReceiver.core.BeginExternalAdmission(context.Background())
+		if admitErr != nil {
+			t.Fatal(admitErr)
+		}
+		closedReceiver.BeginClose()
+		if collisionErr := closedReceiver.revisions.failRemoteLeaseCollision(); !errors.Is(collisionErr, ErrRemoteLeaseCollision) {
+			endAdmission()
+			t.Fatalf("failRemoteLeaseCollision() = %v", collisionErr)
+		}
+		endAdmission()
+		closedReceiver.WaitClosed()
+		if closedReceiver.Err() != nil {
+			t.Fatalf("Runtime.Err() after BeginClose + late lease collision = %v, want nil", closedReceiver.Err())
+		}
+	})
 }
 
 func TestStoppingLeaseCancelsInflightRenewBeforeRemoteHandlerReturns(t *testing.T) {

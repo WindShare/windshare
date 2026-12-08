@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
+import { DirectoryFailureError } from '../../src/catalog/client'
+import type { CommittedDirectory } from '../../src/catalog/page-store'
+import { DIRECTORY_FAILURE_CODE_STALE, type CatalogEntry, type CatalogPage } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import { REVISION_CODE_BUSY } from '../../src/content/flow'
+import { RemoteOperationError } from '../../src/content/session-operations'
 import { RemoteRevisionError } from '../../src/content/session-services'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { createReceivedProtocolError } from '../../src/session/diagnostics'
 import { createProtocolOperationIdentity, createProtocolSessionIdentity } from '../../src/session/identities'
 import { TransferJob } from '../../src/transfer/job'
-import { id, makeShareFixture, outputFile } from './share-fixture'
+import { id, makeShareFixture, mockDiscoveryCatalog, outputFile } from './share-fixture'
 
 const REVISION_CODE_STALE = 0x3001
 const REVISION_CODE_UNREADABLE = 0x3003
@@ -241,5 +245,169 @@ describe('TransferJob source revision failure summary', () => {
       { path: ['budget.xlsx'], reason: 'source-busy' },
       { path: ['locked.txt'], reason: 'source-unavailable' },
     ])
+  })
+
+  it('classifies pure non-retryable stale directories as source-changed without fabricating file replacement entries', async () => {
+    const shareInstance = id(1)
+    const rootId = id(2)
+    const rootIdText = encodeBase64Url(rootId)
+    const staleDirId = id(70)
+    const staleDirIdText = encodeBase64Url(staleDirId)
+    const otherDirId = id(71)
+    const otherDirIdText = encodeBase64Url(otherDirId)
+    const healthyFile = { seed: 72, name: 'ok.txt', bytes: FILE_PAYLOAD }
+    const healthyFixture = makeShareFixture([healthyFile])
+
+    const makeDirFixture = (entries: readonly CatalogEntry[]) => {
+      const committed: CommittedDirectory = Object.freeze({
+        directoryId: rootId,
+        directoryIdText: rootIdText,
+        generation: id(3),
+        generationText: encodeBase64Url(id(3)),
+        pageCount: 1,
+        entryCount: entries.length,
+        omittedCount: 0n,
+        terminalCommitment: new Uint8Array(32),
+      })
+      const page: CatalogPage = Object.freeze({
+        shareInstance,
+        directoryId: rootId,
+        directoryIdText: rootIdText,
+        generation: committed.generation,
+        generationText: committed.generationText,
+        pageIndex: 0,
+        pageCount: 1,
+        terminal: true,
+        previousCommitment: new Uint8Array(32),
+        entries: Object.freeze(entries),
+        omittedCount: 0n,
+        objectCommitment: new Uint8Array(32),
+        encodedBytes: 64,
+      })
+      return { committed, page }
+    }
+
+    const staleDirEntry: CatalogEntry = Object.freeze({
+      kind: 'directory' as const,
+      id: staleDirId,
+      idText: staleDirIdText,
+      name: 'stale-folder',
+    })
+    const otherDirEntry: CatalogEntry = Object.freeze({
+      kind: 'directory' as const,
+      id: otherDirId,
+      idText: otherDirIdText,
+      name: 'other-folder',
+    })
+    const healthyFileEntry: CatalogEntry = Object.freeze({
+      kind: 'file' as const,
+      id: id(healthyFile.seed),
+      idText: encodeBase64Url(id(healthyFile.seed)),
+      name: healthyFile.name,
+      expectedSize: BigInt(healthyFile.bytes.byteLength),
+    })
+
+    const staleFailure = new DirectoryFailureError(Object.freeze({
+      shareInstance,
+      directoryId: staleDirId,
+      directoryIdText: staleDirIdText,
+      attemptId: id(73),
+      attemptIdText: encodeBase64Url(id(73)),
+      code: DIRECTORY_FAILURE_CODE_STALE,
+      kind: 'stale',
+      retryable: false,
+    }))
+    const staleRemoteOp = new RemoteOperationError(createReceivedProtocolError({
+      requestKind: 'list_children',
+      correlation: Object.freeze({
+        protocolSessionId: createProtocolSessionIdentity(id(74)),
+        protocolOperationId: createProtocolOperationIdentity(75n),
+      }),
+      content: { scope: 'directory', code: DIRECTORY_FAILURE_CODE_STALE, retryable: false },
+    }))
+    const permissionFailure = new DirectoryFailureError(Object.freeze({
+      shareInstance,
+      directoryId: otherDirId,
+      directoryIdText: otherDirIdText,
+      attemptId: id(76),
+      attemptIdText: encodeBase64Url(id(76)),
+      code: 0x2002,
+      kind: 'permission',
+      retryable: false,
+    }))
+
+    // 1. Pure stale directory settles as source-changed with no phantom sourceRevisionFailures.
+    const singleDir = makeDirFixture([staleDirEntry])
+    for (const error of [staleFailure, staleRemoteOp]) {
+      const result = await new TransferJob({
+        ...healthyFixture,
+        catalog: mockDiscoveryCatalog({
+          loadDirectory: async directoryId => {
+            if (encodeBase64Url(directoryId) === rootIdText) return singleDir.committed
+            throw error
+          },
+          page: async () => singleDir.page,
+        }),
+        selection,
+        output: {
+          sessionId: 'sess-stale-dir-only',
+          capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+          openFile: async () => outputFile({}),
+        },
+      }).run()
+
+      expect(result.status).toBe('source-changed')
+      expect(result.failedDirectories).toBe(1n)
+      expect(result.sourceRevisionFailures).toBeUndefined()
+    }
+
+    // 2. Partial download with a stale subdirectory stays partial and keeps sourceRevisionFailures undefined.
+    const partialDir = makeDirFixture([healthyFileEntry, staleDirEntry])
+    const partialResult = await new TransferJob({
+      ...healthyFixture,
+      catalog: mockDiscoveryCatalog({
+        loadDirectory: async directoryId => {
+          if (encodeBase64Url(directoryId) === rootIdText) return partialDir.committed
+          throw staleFailure
+        },
+        page: async () => partialDir.page,
+      }),
+      selection,
+      output: {
+        sessionId: 'sess-stale-dir-partial',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({}),
+      },
+    }).run()
+
+    expect(partialResult.status).toBe('partial')
+    expect(partialResult.completedFiles).toBe(1n)
+    expect(partialResult.failedDirectories).toBe(1n)
+    expect(partialResult.sourceRevisionFailures).toBeUndefined()
+
+    // 3. Mixed stale + non-stale directory failure stays failed so non-stale errors are not hidden.
+    const mixedDir = makeDirFixture([staleDirEntry, otherDirEntry])
+    const mixedResult = await new TransferJob({
+      ...healthyFixture,
+      catalog: mockDiscoveryCatalog({
+        loadDirectory: async directoryId => {
+          const key = encodeBase64Url(directoryId)
+          if (key === rootIdText) return mixedDir.committed
+          if (key === staleDirIdText) throw staleFailure
+          throw permissionFailure
+        },
+        page: async () => mixedDir.page,
+      }),
+      selection,
+      output: {
+        sessionId: 'sess-stale-dir-mixed',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({}),
+      },
+    }).run()
+
+    expect(mixedResult.status).toBe('failed')
+    expect(mixedResult.failedDirectories).toBe(2n)
+    expect(mixedResult.sourceRevisionFailures).toBeUndefined()
   })
 })

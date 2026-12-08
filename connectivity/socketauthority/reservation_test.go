@@ -298,3 +298,165 @@ func TestReservationAbandonmentAndFailedActivationReturnCapacity(t *testing.T) {
 		t.Fatal("impossible request should not queue", err)
 	}
 }
+
+func TestActiveLeaseReplacementAllocatesIsolatedSocketsAndPreservesUnclaimedReuse(t *testing.T) {
+	a := New(Config{UDPCapacity: 2, TCPCapacity: 2})
+	defer a.Close()
+	r := socketRequest(t, a, 1)
+
+	res1, err := r.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease1, err := res1.Activate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lease1.PrepareTCP(); err != nil {
+		t.Fatal(err)
+	}
+	_, release1, err := lease1.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While lease1 holds exclusive ICE ownership, a replacement on the same
+	// (session, generation, path) must allocate isolated sockets rather than
+	// colliding on lease1's mux.
+	res2, err := r.Reserve()
+	if err != nil {
+		t.Fatalf("reserve replacement while active: %v", err)
+	}
+	lease2, err := res2.Activate()
+	if err != nil {
+		t.Fatalf("activate replacement while active: %v", err)
+	}
+	if lease1.SameAllocation(lease2) {
+		t.Fatal("replacement reused active allocation")
+	}
+	if lease1.Endpoints()[0] == lease2.Endpoints()[0] {
+		t.Fatal("replacement shared physical UDP endpoint with active owner")
+	}
+	// Original allocation still enforces exclusive ICE ownership.
+	if _, _, err := lease1.Claim(); !errors.Is(err, ErrActive) {
+		t.Fatalf("superseded active lease lost Claim guard: %v", err)
+	}
+	if err := lease2.PrepareTCP(); err != nil {
+		t.Fatalf("replacement PrepareTCP: %v", err)
+	}
+	_, release2, err := lease2.Claim()
+	if err != nil {
+		t.Fatalf("replacement Claim: %v", err)
+	}
+
+	// Closing the superseded allocation must release only its own ledger share
+	// without evicting lease2 from the path's reusable slot.
+	release1()
+	if err := lease1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if a.udpCount != 1 || a.tcpCount != 1 || len(a.entries) != 1 || a.paths[r.key] != lease2.entry {
+		t.Fatalf("closing superseded lease corrupted state: udp=%d tcp=%d entries=%d current=%v",
+			a.udpCount, a.tcpCount, len(a.entries), a.paths[r.key] == lease2.entry)
+	}
+
+	// Once lease2 releases its ICE claim, serialized retries must reuse lease2's
+	// warm local endpoints (preserving UPnP/PCP/NAT-PMP port mappings).
+	release2()
+	res3, err := r.Reserve()
+	if err != nil {
+		t.Fatalf("reserve serialized retry: %v", err)
+	}
+	lease3, err := res3.Activate()
+	if err != nil {
+		t.Fatalf("activate serialized retry: %v", err)
+	}
+	if !lease2.SameAllocation(lease3) || lease2.Endpoints()[0] != lease3.Endpoints()[0] {
+		t.Fatal("serialized retry failed to reuse unclaimed allocation")
+	}
+	if err := lease3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := lease2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if a.udpCount != 0 || a.tcpCount != 0 || len(a.entries) != 0 || len(a.paths) != 0 {
+		t.Fatalf("leaked socket accounting: udp=%d tcp=%d entries=%d paths=%d",
+			a.udpCount, a.tcpCount, len(a.entries), len(a.paths))
+	}
+}
+
+func TestClaimReleaseNotifiesTightCapacityWaiterAndAuthorityCloseCleansSuperseded(t *testing.T) {
+	t.Run("claim release wakes tight capacity reuse", func(t *testing.T) {
+		a := New(Config{UDPCapacity: 1})
+		defer a.Close()
+		r := socketRequest(t, a, 1)
+		res1, err := r.Reserve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease1, err := res1.Activate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease1.Close()
+		_, release1, err := lease1.Claim()
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := r.Changes()
+		if _, err := r.Reserve(); !errors.Is(err, ErrCapacity) {
+			t.Fatalf("tight capacity replacement err = %v, want ErrCapacity", err)
+		}
+		// Releasing ICE ownership without closing lease1 must wake waiters so
+		// the queued retry can immediately reuse the now-unclaimed allocation.
+		release1()
+		select {
+		case <-changed:
+		default:
+			t.Fatal("Claim release did not notify capacity waiters")
+		}
+		res2, err := r.Reserve()
+		if err != nil {
+			t.Fatalf("reserve after Claim release: %v", err)
+		}
+		lease2, err := res2.Activate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !lease1.SameAllocation(lease2) {
+			t.Fatal("retry after Claim release did not reuse warm allocation")
+		}
+		_ = lease2.Close()
+	})
+
+	t.Run("authority close closes both superseded and current allocations", func(t *testing.T) {
+		a := New(Config{UDPCapacity: 2})
+		r := socketRequest(t, a, 1)
+		lease1, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.addresses)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, release1, err := lease1.Claim()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release1()
+		lease2, err := a.Acquire([16]byte{1}, 1, [16]byte{1}, r.addresses)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lease1.SameAllocation(lease2) {
+			t.Fatal("Acquire did not allocate replacement while active")
+		}
+		if err := a.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if a.udpCount != 0 || len(a.entries) != 0 || len(a.paths) != 0 {
+			t.Fatalf("Authority.Close left open resources: udp=%d entries=%d paths=%d",
+				a.udpCount, len(a.entries), len(a.paths))
+		}
+		_ = lease1.Close()
+		_ = lease2.Close()
+	})
+}

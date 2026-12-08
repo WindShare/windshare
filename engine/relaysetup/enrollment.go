@@ -133,15 +133,13 @@ func (run *workflow) requestEnrollment(ctx context.Context, saved Snapshot) (Sna
 		map[string]string{"device_name": pending.DeviceName, "claim_digest": encode(digest[:])}, &response); err != nil {
 		return Snapshot{}, err
 	}
-	parsed, parseErr := url.Parse(response.VerificationURL)
+	approval := enrollment(response)
 	console, _ := url.Parse(pending.ConsoleURL)
-	if parseErr != nil || parsed.User != nil || parsed.Scheme != console.Scheme || parsed.Host != console.Host ||
-		response.ID == "" || response.UserCode == "" || response.IntervalMS < minimumPollIntervalMS || response.IntervalMS > maximumPollIntervalMS ||
-		response.ExpiresAt <= run.dependencies.Now().UnixMilli() {
+	if !validEnrollment(approval, console) || approval.ExpiresAt <= run.dependencies.Now().UnixMilli() {
 		return Snapshot{}, errors.New("invalid enrollment response")
 	}
 	return run.checkpoint(ctx, pending, func(*PendingSetup) setupPhase {
-		return awaiting{Enrollment: enrollment(response)}
+		return awaiting{Enrollment: approval}
 	})
 }
 

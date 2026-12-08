@@ -1,6 +1,5 @@
 use crate::{
     Authority, Challenge, Environment, Fault, Mailbox, Rate, RegistrationMode, Settings, Store,
-    admission::throttle_key,
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
 };
@@ -241,6 +240,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         &mut self,
         attempt: RegistrationAttempt,
         source_id: &[u8; 32],
+        source_bucket: &str,
         settings: &Settings,
     ) -> Result<Challenge> {
         let kind = ProofKind::Work;
@@ -254,7 +254,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
             return Ok(proof.into_challenge());
         }
         // Retrieving the same challenge spends capacity only when it needs replacement.
-        self.charge_work_issuance(source_id, settings, now)?;
+        self.charge_work_issuance(source_id, source_bucket, settings, now)?;
         let proof = self.new_proof(ProofMethod::Work { bits })?;
         self.store.prune_registration_proofs(kind, now)?;
         save(&mut self.store, &storage_key, &proof)?;
@@ -273,31 +273,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
         owner: EmailOwner,
         address: &Mailbox,
     ) -> Result<EmailDelivery> {
-        let source_limit = (
-            "email-source",
-            throttle_key("email-source", source.as_bytes()),
-            EMAIL_SOURCE_RATE,
-        );
+        let source_limit = ("email-source", source.as_bytes(), EMAIL_SOURCE_RATE);
         let recipient_limit = (
             "email-recipient",
-            throttle_key("email-recipient", address.canonical().as_bytes()),
+            address.canonical().as_bytes(),
             EMAIL_RECIPIENT_RATE,
         );
-        let global_limit = (
-            "email-global",
-            throttle_key("email-global", b"global"),
-            EMAIL_GLOBAL_RATE,
-        );
+        let global_limit = ("email-global", b"global".as_slice(), EMAIL_GLOBAL_RATE);
         match &owner {
             EmailOwner::Registration(_) => {
                 self.throttle_all([source_limit, recipient_limit, global_limit])?;
             }
             EmailOwner::Account(id) => {
-                let account_limit = (
-                    "email-account",
-                    throttle_key("email-account", id),
-                    EMAIL_ACCOUNT_RATE,
-                );
+                let account_limit = ("email-account", id.as_slice(), EMAIL_ACCOUNT_RATE);
                 self.throttle_all([source_limit, recipient_limit, account_limit, global_limit])?;
             }
         }

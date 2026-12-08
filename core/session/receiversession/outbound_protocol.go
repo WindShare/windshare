@@ -105,12 +105,13 @@ func decodeRemoteOperationFailure(
 	}, nil
 }
 
-func remoteOperationError(message protocolsession.Message) error {
-	failure, err := decodeRemoteOperationFailure(message)
-	if err != nil {
-		return err
+func remoteOperationFailureSnapshotFromProtocol(
+	failure protocolsession.OperationFailureSnapshot,
+) RemoteOperationFailureSnapshot {
+	return RemoteOperationFailureSnapshot{
+		scope: failure.Scope, code: failure.Code, retryable: failure.Retryable,
+		retryAfter: failure.RetryAfter, message: strings.Clone(failure.Message),
 	}
-	return RemoteOperationError{failure: failure}
 }
 
 func remoteRevisionOperationError(message protocolsession.Message) error {

@@ -101,6 +101,48 @@ type Channel interface {
 	Close() error
 }
 
+// ControlSender is an optional transport capability for non-terminal control
+// frames that may borrow reserved transport send capacity without changing
+// wire ordering or SendDisposition semantics.
+type ControlSender interface {
+	SendControl(context.Context, Frame) error
+}
+
+// Unwrapper exposes the wrapped channel for optional capability lookup.
+// Only pure ownership or receive-handoff wrappers that do not intercept Send
+// or SendControl may implement it; callers must never invoke core Channel
+// methods (Send, SendTerminal, Recv, Close) on an unwrapped inner channel.
+type Unwrapper interface {
+	Unwrap() Channel
+}
+
+const maxCapabilityUnwrapDepth = 16
+
+// Resolve walks optional channel ownership wrappers from outermost to innermost
+// and returns the first channel implementing capability T.
+func Resolve[T any](channel any) (T, bool) {
+	var zero T
+	current := channel
+	for range maxCapabilityUnwrapDepth {
+		if current == nil {
+			return zero, false
+		}
+		if capability, ok := current.(T); ok {
+			return capability, true
+		}
+		unwrapper, ok := current.(Unwrapper)
+		if !ok {
+			return zero, false
+		}
+		next := unwrapper.Unwrap()
+		if next == nil {
+			return zero, false
+		}
+		current = next
+	}
+	return zero, false
+}
+
 // DiagnosticName belongs to the source vocabulary; recorders accept new values.
 func (value SendDisposition) DiagnosticName() string {
 	switch value {

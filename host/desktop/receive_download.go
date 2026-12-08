@@ -28,11 +28,26 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if !validOperation(request.OperationID) {
 		return errors.New("operation_id must contain 1–128 bytes")
 	}
-	if _, exists := a.receives[request.OperationID]; exists {
-		return errors.New("receive operation_id already exists")
-	}
 	if request.Receive == nil {
 		return errors.New("receive payload is required")
+	}
+	digest, err := receiveDownloadDigest(request.Receive)
+	if err != nil {
+		return errors.New("invalid receive payload")
+	}
+	if existing, exists := a.receives[request.OperationID]; exists {
+		if existing.hasRequestDigest && existing.requestDigest == digest {
+			a.logReceiveCommandIdempotent("receive_download", request.OperationID, "already_registered", existing.state)
+			return nil
+		}
+		return errors.New("receive operation_id already belongs to another download")
+	}
+	if previous, seen := a.receiveDownloadReceipts.lookup(request.OperationID); seen {
+		if previous == digest {
+			a.logReceiveCommandIdempotent("receive_download", request.OperationID, "already_accepted", "")
+			return nil
+		}
+		return errors.New("receive operation_id already belongs to another download")
 	}
 	if a.deps.startReceive == nil {
 		return errors.New("receive is unavailable in this host")
@@ -66,6 +81,9 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if handled, dedupErr := a.deduplicateReceiveDownloadLocked(
 		request.OperationID, input.SessionID, sessionRec, shareInstance, capability, connectivity, absDest, rules,
 	); handled {
+		if dedupErr == nil {
+			a.receiveDownloadReceipts.record(request.OperationID, digest)
+		}
 		return dedupErr
 	}
 	if len(a.receives) >= maximumOperations {
@@ -74,22 +92,25 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 
 	name, kind := resolveReceiveDisplayMeta(input, sessionRec, only)
 	tr := &receiveTransferRecord{
-		id:              request.OperationID,
-		sessionID:       input.SessionID,
-		shareInstance:   shareInstance,
-		singleFileShare: sessionRec != nil && sessionRec.singleFile != nil,
-		capability:      capability,
-		connectivity:    connectivity,
-		only:            only,
-		selection:       selection,
-		selectionRules:  rules,
-		displayName:     name,
-		displayKind:     kind,
-		destinationRoot: absDest,
-		createdAt:       time.Now(),
-		state:           ReceiveTransferPreparing,
+		id:               request.OperationID,
+		hasRequestDigest: true,
+		requestDigest:    digest,
+		sessionID:        input.SessionID,
+		shareInstance:    shareInstance,
+		singleFileShare:  sessionRec != nil && sessionRec.singleFile != nil,
+		capability:       capability,
+		connectivity:     connectivity,
+		only:             only,
+		selection:        selection,
+		selectionRules:   rules,
+		displayName:      name,
+		displayKind:      kind,
+		destinationRoot:  absDest,
+		createdAt:        time.Now(),
+		state:            ReceiveTransferPreparing,
 	}
 	a.receives[tr.id] = tr
+	a.receiveDownloadReceipts.record(tr.id, digest)
 	a.launchReceiveTransferLocked(tr, engine.ReceiveCreateOrResume, sessionRec)
 	return nil
 }
@@ -115,6 +136,9 @@ func (a *Application) resolveDownloadSourceLocked(input *ReceiveInput) (*receive
 	}
 	if rec.state == ReceiveSessionStopped || a.isShareInstanceStoppedLocked(rec.shareInstance) {
 		return nil, link.Link{}, 0, requestError{code: "share_stopped", err: errors.New("share has ended")}
+	}
+	if rec.state == ReceiveSessionFailed {
+		return nil, link.Link{}, 0, errors.New("receive session is no longer active")
 	}
 	if a.isSessionSingleFileSourceChangedLocked(rec) {
 		return nil, link.Link{}, 0, receiveNeedsNewLinkError()
@@ -273,7 +297,7 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"reason": "queued_after_pause", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, nil
-		case existing.discarding:
+		case existing.discarding():
 			return true, errors.New("receive transfer is busy")
 		case existing.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(shareInstance):
 			return true, requestError{
@@ -356,7 +380,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 			ret.selection == nil || !ret.selection.Equal(rules) {
 			continue
 		}
-		if ret.discarding {
+		if a.isRetainedDiscardingLocked(ret.opID) {
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "retained_discarding", "existing_operation_id": ret.viewID(), "requested_operation_id": requestOpID,
 			})
@@ -403,7 +427,7 @@ func (a *Application) deduplicateRetainedDownloadLocked(
 // eligibility (whole-share single-file drift is enforced separately via
 // sourceChangedSingleFiles so Dismiss never resurrects doomed downloads either).
 func (tr *receiveTransferRecord) ownsOutputLifecycle() bool {
-	if tr.running() || tr.discarding {
+	if tr.running() || tr.discarding() {
 		return true
 	}
 	if tr.state == ReceiveTransferCompleted {
@@ -426,7 +450,7 @@ func (a *Application) findMatchingReceiveLocked(
 			!sameDestinationRoot(tr.destinationRoot, absDest) || !tr.selectionRules.Equal(rules) {
 			continue
 		}
-		if tr.running() || tr.discarding {
+		if tr.running() || tr.discarding() {
 			return tr
 		}
 		if idleMatch == nil || tr.createdAt.After(idleMatch.createdAt) {
@@ -462,7 +486,7 @@ func (a *Application) restartReceiveTransferLocked(
 
 func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecord) {
 	for id, other := range a.receives {
-		if other == owner || other.running() || other.discarding || other.state == ReceiveTransferCompleted {
+		if other == owner || other.running() || other.discarding() || other.state == ReceiveTransferCompleted {
 			continue
 		}
 		if !other.receiveOpID.IsZero() && other.receiveOpID == owner.receiveOpID &&

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/session/contentflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"testing"
 )
 
@@ -84,6 +86,135 @@ func TestMalformedAuthenticatedFinalTerminatesBeforeOperationTransition(t *testi
 	}
 	if op.IsCurrent() {
 		t.Fatal("malformed final left operation authority live after session termination")
+	}
+}
+
+func TestAuthenticatedOperationErrorOnLaneAttachFailsSessionClosed(t *testing.T) {
+	coreRuntime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+	startReceiverPeerWriter(t, coreRuntime)
+	rpc := newTestRequests(coreRuntime)
+	if err := rpc.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rpc.Close)
+	receiver := &Runtime{lifecycle: coreRuntime, core: coreRuntime, rpc: rpc}
+
+	grantCh := make(chan error, 1)
+	go func() {
+		_, err := receiver.RequestLane(context.Background(), 0)
+		grantCh <- err
+	}()
+	lane := runtimeIdentity(coreRuntime)
+	opener, err := protocolsession.NewEnvelopeOpener(
+		testCore(coreRuntime).keys.ReceiverToSender(),
+		protocolsession.EnvelopeBinding{
+			ShareInstance:     coreRuntime.ShareInstance(),
+			ProtocolSessionID: coreRuntime.ProtocolSessionID(),
+			LaneID:            lane.ID,
+			LaneEpoch:         lane.Epoch,
+			Direction:         protocolsession.DirectionReceiverToSender,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opener.Destroy()
+	opened, err := opener.Open(<-testCore(coreRuntime).peer.Recv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent, err := protocolsession.DecodeMessage(opened.Plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operationID, ok := sent.OperationID()
+	if !ok || sent.Kind() != protocolsession.MessageLaneAttach {
+		t.Fatalf("outbound lane_attach message = kind %d ok %t", sent.Kind(), ok)
+	}
+
+	validator, err := newReceiverSenderControlValidator(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator := protocolsession.SenderMessageValidator(validator)
+	failureBody, err := protocolsession.EncodeOperationFailure(protocolsession.OperationFailure{
+		Scope:   protocolsession.OperationScopeBlock,
+		Code:    contentflow.BlockCodeInvalidRef,
+		Message: "illegal lane_attach failure",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := protocolsession.NewMessage(protocolsession.MessageOperationError, &operationID, failureBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendAuthenticatedTestMessage(t, coreRuntime, message, authenticator)
+
+	<-coreRuntime.Done()
+	if !errors.Is(coreRuntime.Err(), protocolsession.ErrInboundRejected) ||
+		!errors.Is(coreRuntime.Err(), protocolsession.ErrUnexpectedOperation) {
+		t.Fatalf("lane_attach operation_error runtime cause = %v", coreRuntime.Err())
+	}
+	err = <-grantCh
+	if err == nil {
+		t.Fatal("RequestLane succeeded after illegal MessageOperationError")
+	}
+	if _, isRemote := errors.AsType[RemoteOperationError](err); isRemote {
+		t.Fatalf("RequestLane returned unscoped RemoteOperationError: %v", err)
+	}
+}
+
+func TestCrossScopeOperationErrorTerminatesSessionAsSessionProtocol(t *testing.T) {
+	coreRuntime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+	startReceiverPeerWriter(t, coreRuntime)
+	rpc := newTestRequests(coreRuntime)
+	if err := rpc.Register(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rpc.Close)
+	receiver := &Runtime{lifecycle: coreRuntime, core: coreRuntime, rpc: rpc}
+
+	requestBody, _ := protocolsession.EncodeBody([]any{})
+	call, err := rpc.Begin(context.Background(), protocolsession.MessageListChildren, requestBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validator, err := newReceiverSenderControlValidator(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authenticator := protocolsession.SenderMessageValidator(validator)
+	failureBody, err := protocolsession.EncodeOperationFailure(protocolsession.OperationFailure{
+		Scope:   protocolsession.OperationScopeBlock,
+		Code:    contentflow.BlockCodeInvalidRef,
+		Message: "block failure on directory listing",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	operationID := call.ID()
+	message, err := protocolsession.NewMessage(protocolsession.MessageOperationError, &operationID, failureBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendAuthenticatedTestMessage(t, coreRuntime, message, authenticator)
+
+	<-coreRuntime.Done()
+	if !errors.Is(coreRuntime.Err(), protocolsession.ErrInboundRejected) ||
+		!errors.Is(coreRuntime.Err(), protocolsession.ErrInvalidOperationFailure) {
+		t.Fatalf("cross-scope runtime cause = %v", coreRuntime.Err())
+	}
+	_, awaitErr := rpc.Await(context.Background(), call)
+	classified := (receiverTransferDependencies{runtime: receiver}).classifyCatalog(context.Background(), awaitErr)
+	var boundary *transferfault.BoundaryError
+	if !errors.As(classified, &boundary) {
+		t.Fatalf("classified cross-scope error = %v, want BoundaryError", classified)
+	}
+	if code, ok := boundary.Fault().SessionCode(); !ok ||
+		boundary.Fault().Scope() != transferfault.ScopeSessionTerminal ||
+		code != transferfault.SessionProtocol {
+		t.Fatalf("classified cross-scope fault = %v, want ScopeSessionTerminal/SessionProtocol", boundary.Fault())
 	}
 }
 

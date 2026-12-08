@@ -32,6 +32,7 @@ pub(super) struct State {
     pub id: crate::IntentId,
     pub window: Option<isize>,
     pub cancelled: bool,
+    pub completed: bool,
 }
 pub struct Picker {
     state: Arc<Mutex<State>>,
@@ -56,7 +57,11 @@ impl Picker {
             .spawn(move || {
                 let result =
                     choose(owner, mode, &title, &dialog_state).map_err(|error| error.to_string());
-                dialog_state.lock().expect("picker state").window = None;
+                {
+                    let mut state = dialog_state.lock().expect("picker state");
+                    state.window = None;
+                    state.completed = true;
+                }
                 let _ = sender.send_blocking(result);
             })?;
         Ok((Self { state }, receiver))
@@ -66,6 +71,9 @@ impl Picker {
 impl Drop for Picker {
     fn drop(&mut self) {
         let mut state = self.state.lock().expect("picker state");
+        if state.completed {
+            return;
+        }
         state.cancelled = true;
         tracing::info!(event = "activation.picker_cancel_requested", picker_id = %state.id, window = ?state.window);
         if let Some(window) = state.window {

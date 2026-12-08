@@ -214,6 +214,11 @@ func TestTCPPathCloseDoesNotWaitForPostReadLateBinding(t *testing.T) {
 				t.Fatal(err)
 			}
 			mux := lease.TCP().endpoints[0].mux
+			pktConn, err := lease.TCP().GetConnByUfrag("raceufrag", false, net.IPv4(127, 0, 0, 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = pktConn.Close() }()
 
 			peer, err := net.Dial("tcp", lease.TCPEndpoints()[0].String())
 			if err != nil {
@@ -257,9 +262,10 @@ func TestTCPPathCloseDoesNotWaitForPostReadLateBinding(t *testing.T) {
 			mux.mu.Lock()
 			pendingCount := len(mux.pending)
 			connCount := len(mux.conns)
+			activeSockets := mux.activeSockets
 			mux.mu.Unlock()
-			if pendingCount != 0 || connCount != 0 {
-				t.Fatalf("mux retained state after Close: pending=%d conns=%d", pendingCount, connCount)
+			if pendingCount != 0 || connCount != 0 || activeSockets != 0 {
+				t.Fatalf("mux retained state after Close: pending=%d conns=%d active=%d", pendingCount, connCount, activeSockets)
 			}
 			authority.mu.Lock()
 			remaining := authority.tcpCount
@@ -347,6 +353,11 @@ func TestPassiveTCPMuxConcurrentCloseIsIdempotentAndJoins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pktConn, err := mux.GetConnByUfrag("concurrent", false, net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pktConn.Close() }()
 	peer, err := net.Dial("tcp", rawLn.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -407,6 +418,11 @@ func TestPassiveTCPMuxCloseDuringFirstPacketBackpressure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pktConn, err := mux.GetConnByUfrag("fullq", false, net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pktConn.Close() }()
 	peer, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
@@ -419,11 +435,11 @@ func TestPassiveTCPMuxCloseDuringFirstPacketBackpressure(t *testing.T) {
 	writeRawFrame(t, peer, []byte("packet-2"))
 	writeRawFrame(t, peer, []byte("packet-3"))
 
-	// Wait until the unclaimed packetConn is registered before closing.
+	// Wait until the peer socket is attached before closing.
 	deadline := time.Now().Add(tcpCloseTestTimeout)
 	for time.Now().Before(deadline) {
 		mux.mu.Lock()
-		n := len(mux.conns)
+		n := mux.activeSockets
 		mux.mu.Unlock()
 		if n == 1 {
 			break

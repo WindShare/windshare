@@ -55,6 +55,8 @@ type TerminationClaim struct {
 	failure diagnosticerror.Snapshot
 }
 
+func (claim TerminationClaim) won() bool { return claim.runtime != nil }
+
 func (claim TerminationClaim) Publish() {
 	runtime := claim.runtime
 	if runtime == nil || !runtime.termination.published.CompareAndSwap(false, true) ||
@@ -74,22 +76,27 @@ type runtimeTerminationArbiter struct {
 	mu        sync.Mutex
 	claimed   bool
 	cause     TerminationCause
+	err       error
 	published atomic.Bool
 }
 
-func (runtime *Runtime) claimTermination(cause TerminationCause) TerminationClaim {
+// claimTermination atomically binds the winning termination cause and error
+// under arbiter.mu so losing callers can never overwrite Err(), and any caller
+// woken by lifecycle cancellation observes the committed error.
+func (runtime *Runtime) claimTermination(cause TerminationCause, err error) (TerminationClaim, TerminationCause) {
 	if runtime == nil || !cause.valid() {
-		return TerminationClaim{}
+		return TerminationClaim{}, 0
 	}
 	arbiter := &runtime.termination
 	arbiter.mu.Lock()
 	defer arbiter.mu.Unlock()
 	if arbiter.claimed {
-		return TerminationClaim{}
+		return TerminationClaim{}, arbiter.cause
 	}
 	arbiter.claimed = true
 	arbiter.cause = cause
-	return TerminationClaim{runtime: runtime, cause: cause}
+	arbiter.err = err
+	return TerminationClaim{runtime: runtime, cause: cause}, cause
 }
 
 func (runtime *Runtime) cancelContext() {
@@ -103,11 +110,13 @@ func (runtime *Runtime) terminate(cause TerminationCause) {
 		return
 	}
 	if cause == TerminationFailed {
-		runtime.terminateWithFailure(cause, runtime.Err(), runtimeFailureSourceRuntime)
+		runtime.terminateWithFailure(cause, nil, runtimeFailureSourceRuntime)
 		return
 	}
-	claim := runtime.claimTermination(cause)
-	runtime.cancelContext()
+	claim, winner := runtime.claimTermination(cause, nil)
+	if claim.won() || winner != TerminationGracefulStop || cause == TerminationForcedClose {
+		runtime.cancelContext()
+	}
 	claim.Publish()
 }
 
@@ -119,22 +128,25 @@ func (runtime *Runtime) terminateWithFailure(cause TerminationCause, err error, 
 	if runtime == nil {
 		return
 	}
-	claim := runtime.claimTermination(cause)
-	if err != nil {
-		runtime.RecordError(err)
+	claim, winner := runtime.claimTermination(cause, err)
+	if !claim.won() && winner == TerminationGracefulStop {
+		// Graceful stop retains runtime.ctx while fanning out MessageSessionTerminal;
+		// only explicit ForcedClose or full path exhaustion may cancel it early.
+		return
 	}
 	// Error inspection and diagnostic consumers must never delay cancellation.
 	runtime.cancelContext()
-	if claim.runtime != nil && runtime.terminationObserver != nil {
+	if claim.won() && runtime.terminationObserver != nil {
 		claim.failure = diagnosticerror.Capture(err, string(source))
 	}
 	claim.Publish()
 }
 
-// terminateOperationsWithFailure commits termination authority, error, and
-// lifecycle cancellation before sealing operationTable so concurrent callers
-// cannot observe Stopping() or ErrSessionTerminated while Err() or Lifetime()
-// is still unset.
+// terminateOperationsWithFailure atomically commits termination authority and
+// error, then cancels lifecycle before sealing operationTable so concurrent
+// callers cannot observe Stopping() or ErrSessionTerminated while Err() or
+// Lifetime() is still unset. When TerminationGracefulStop already won, losing
+// failure paths leave Lifetime() and operationTable to the graceful fanout.
 func (runtime *Runtime) terminateOperationsWithFailure(
 	cause TerminationCause,
 	err error,
@@ -143,34 +155,17 @@ func (runtime *Runtime) terminateOperationsWithFailure(
 	if runtime == nil {
 		return nil
 	}
-	claim := runtime.claimTermination(cause)
-	if err != nil {
-		runtime.RecordError(err)
+	claim, winner := runtime.claimTermination(cause, err)
+	if !claim.won() && winner == TerminationGracefulStop {
+		return nil
 	}
 	runtime.cancelContext()
 	termErr := runtime.operations.TerminateLocal()
-	if claim.runtime != nil && runtime.terminationObserver != nil {
+	if claim.won() && runtime.terminationObserver != nil {
 		claim.failure = diagnosticerror.Capture(err, string(source))
 	}
 	claim.Publish()
 	return termErr
-}
-
-// terminateOperationsIfLive commits a pump-originated terminal cause only while
-// runtime lifetime is still open, avoiding teardown noise after Close() while
-// still sealing operationTable.
-func (runtime *Runtime) terminateOperationsIfLive(
-	cause TerminationCause,
-	err error,
-	source FailureSource,
-) error {
-	if runtime == nil {
-		return nil
-	}
-	if runtime.ctx != nil && runtime.ctx.Err() == nil {
-		return runtime.terminateOperationsWithFailure(cause, err, source)
-	}
-	return runtime.operations.TerminateLocal()
 }
 
 func (lanes *runtimeLanes) acceptSessionTerminal(message protocolsession.Message) error {
@@ -185,14 +180,14 @@ func (lanes *runtimeLanes) acceptSessionTerminal(message protocolsession.Message
 		return lanes.rejectInboundLocally(fmt.Errorf("%w: %w", protocolsession.ErrInboundRejected, err))
 	}
 	peerErr := protocolsession.NewPeerSessionTerminalError(message)
-	_ = lanes.runtime.terminateOperationsIfLive(
+	_ = lanes.runtime.terminateOperationsWithFailure(
 		TerminationPeerTerminal, formatPumpError(peerErr), runtimeFailureSourceLanePump,
 	)
 	return peerErr
 }
 
 func (lanes *runtimeLanes) rejectInboundLocally(cause error) error {
-	termErr := lanes.runtime.terminateOperationsIfLive(
+	termErr := lanes.runtime.terminateOperationsWithFailure(
 		TerminationFailed, formatPumpError(cause), runtimeFailureSourceLanePump,
 	)
 	if termErr != nil && !errors.Is(termErr, protocolsession.ErrSessionTerminated) {

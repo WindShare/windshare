@@ -242,13 +242,30 @@ func (s *Session) AcquireContent(ctx context.Context, tracker *Tracker) (*Conten
 		s.attachedTrackers[lease] = tracker
 	}
 	if s.contentLeases == 1 {
+		s.syncContentDemandLocked()
+	}
+	s.mu.Unlock()
+	return lease, nil
+}
+
+func (s *Session) openContentGateLocked() {
+	if !s.contentReadyOpen {
+		close(s.contentReady)
+		s.contentReadyOpen = true
+	}
+}
+
+func (s *Session) syncContentDemandLocked() {
+	if s.contentLeases > 0 {
 		s.openContentGateLocked()
 		if s.activeExecution != nil && s.activeExecution.peer != nil {
 			s.activeExecution.peer.SetDemand(peerset.ContentDemand)
 		}
+		return
 	}
-	s.mu.Unlock()
-	return lease, nil
+	if s.activeExecution != nil && s.activeExecution.peer != nil {
+		s.activeExecution.peer.SetDemand(peerset.BrowseDemand)
+	}
 }
 
 func (s *Session) MetricsSnapshot(final bool) downloadmetrics.Snapshot {
@@ -263,6 +280,10 @@ func (s *Session) MetricsSnapshot(final bool) downloadmetrics.Snapshot {
 
 func (s *Session) setAttachedPhase(phase Phase) {
 	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		return
+	}
 	trackers := make([]*Tracker, 0, len(s.attachedTrackers))
 	for _, tracker := range s.attachedTrackers {
 		trackers = append(trackers, tracker)
@@ -315,6 +336,15 @@ func (l *ContentLease) ObserveContent(ctx context.Context) ContentPath {
 	return path
 }
 
+func (s *Session) replacementFailure() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.replacementErr
+}
+
 func (l *ContentLease) SettlementErrors() (admissionErr, runtimeErr, connectionErr, replacementErr, peerStop, relayStop error) {
 	s := l.session
 	s.mu.Lock()
@@ -346,8 +376,8 @@ func (l *ContentLease) Release() {
 		if s.contentLeases > 0 {
 			s.contentLeases--
 		}
-		if s.contentLeases == 0 && s.activeExecution != nil && s.activeExecution.peer != nil {
-			s.activeExecution.peer.SetDemand(peerset.BrowseDemand)
+		if s.contentLeases == 0 {
+			s.syncContentDemandLocked()
 		}
 		s.mu.Unlock()
 		s.attached.Done()
@@ -363,7 +393,7 @@ func (s *Session) beginOperation(ctx context.Context) (*receivercontinuation.Ses
 		return nil, catalog.DirectoryID{}, s.unavailableError()
 	}
 	s.mu.Lock()
-	if s.closing || s.continuation == nil || s.state == SessionClosed || s.state == SessionStopped || s.state == SessionFailed {
+	if s.closing || s.continuation == nil || s.state == SessionClosed || s.state == SessionStopped || s.state == SessionFailed || s.lifetime.Err() != nil {
 		err := s.unavailableErrorLocked()
 		s.mu.Unlock()
 		return nil, catalog.DirectoryID{}, err
@@ -388,7 +418,7 @@ func (s *Session) unavailableErrorLocked() error {
 	if s.shareStopped {
 		return relayset.ErrReceiverShareStopped
 	}
-	if s.closing || s.state == SessionClosed {
+	if s.closing || s.state == SessionClosed || s.lifetime.Err() != nil {
 		return ErrSessionClosed
 	}
 	return ErrSessionUnavailable

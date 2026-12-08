@@ -225,9 +225,7 @@ func (client *receiverRevisionClient) failRemoteLeaseCollision() error {
 	// A duplicate authenticated identifier aliases an existing remote capability.
 	// Releasing it as compensation would revoke the sibling lease, so fail-closing
 	// is the only transition that preserves ownership until composite teardown.
-	runtime := client.rpc.Runtime()
-	runtime.RecordError(ErrRemoteLeaseCollision)
-	runtime.FailProtocol(runtime.Err())
+	client.rpc.Runtime().FailProtocol(ErrRemoteLeaseCollision)
 	return ErrRemoteLeaseCollision
 }
 

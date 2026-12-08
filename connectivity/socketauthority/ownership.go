@@ -43,6 +43,9 @@ func (l *Lease) Claim() (*Mux, func(), error) {
 		once.Do(func() {
 			a.mu.Lock()
 			l.entry.owner = iceUnclaimed
+			// Releasing exclusive ICE ownership makes this path's allocation
+			// reusable without additional sockets; wake capacity-queued retries.
+			a.notifyLocked()
 			a.mu.Unlock()
 		})
 	}, nil

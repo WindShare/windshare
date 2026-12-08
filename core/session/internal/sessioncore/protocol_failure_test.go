@@ -364,3 +364,72 @@ func TestAcceptFrameCommitsTerminationBeforeSealingOperations(t *testing.T) {
 		}
 	})
 }
+
+func TestOperationTableAndInboundQueueRejectSessionTerminal(t *testing.T) {
+	runtime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
+	t.Cleanup(runtime.AbortBeforeStart)
+
+	activeID := protocolsession.OperationID(1)
+	activeReq, err := protocolsession.NewMessage(protocolsession.MessageListChildren, &activeID, []byte{0xa0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, release, admitErr := runtime.operations.AdmitOutboundRequest(activeReq, nil); admitErr != nil {
+		t.Fatal(admitErr)
+	} else {
+		release(true)
+	}
+
+	retiredID := protocolsession.OperationID(2)
+	retiredReq, err := protocolsession.NewMessage(protocolsession.MessageListChildren, &retiredID, []byte{0xa0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, release, admitErr := runtime.operations.AdmitOutboundRequest(retiredReq, nil); admitErr != nil {
+		t.Fatal(admitErr)
+	} else {
+		release(true)
+	}
+	if _, cancelErr := runtime.operations.CancelOperation(retiredID); cancelErr != nil {
+		t.Fatal(cancelErr)
+	}
+
+	terminal := newTestSessionStoppedMessage(t)
+
+	adm, err := runtime.operations.ObserveInbound(protocolsession.DirectionSenderToReceiver, runtime.initial, terminal)
+	if !errors.Is(err, protocolsession.ErrUnexpectedOperation) || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("ObserveInbound(SessionTerminal) = (disp=%d, err=%v), want (OperationDrop, ErrUnexpectedOperation)", adm.disposition, err)
+	}
+	if runtime.operations.Terminated() || runtime.Stopping() || runtime.Lifetime().Err() != nil {
+		t.Fatalf("ObserveInbound(SessionTerminal) mutated lifecycle: terminated=%v stopping=%v lifetime=%v",
+			runtime.operations.Terminated(), runtime.Stopping(), runtime.Lifetime().Err())
+	}
+	if runtime.operations.ActiveCount() != 1 || runtime.operations.TombstoneCount() != 1 {
+		t.Fatalf("ObserveInbound(SessionTerminal) cleared operation state: active=%d tombstones=%d",
+			runtime.operations.ActiveCount(), runtime.operations.TombstoneCount())
+	}
+
+	disposition, err := runtime.inbound.RouteInbound(runtime.initial, terminal)
+	if !errors.Is(err, protocolsession.ErrUnexpectedOperation) || disposition != protocolsession.OperationDrop {
+		t.Fatalf("RouteInbound(SessionTerminal) = (disp=%d, err=%v), want (OperationDrop, ErrUnexpectedOperation)", disposition, err)
+	}
+	if runtime.operations.Terminated() || runtime.operations.ActiveCount() != 1 ||
+		len(runtime.inbound.control) != 0 || len(runtime.inbound.data) != 0 {
+		t.Fatalf("RouteInbound(SessionTerminal) altered state: terminated=%v active=%d control=%d data=%d",
+			runtime.operations.Terminated(), runtime.operations.ActiveCount(),
+			len(runtime.inbound.control), len(runtime.inbound.data))
+	}
+
+	adm, err = runtime.operations.ObserveInbound(protocolsession.DirectionReceiverToSender, runtime.initial, terminal)
+	if !errors.Is(err, protocolsession.ErrInvalidDirection) || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("ObserveInbound(reverse SessionTerminal) = (disp=%d, err=%v), want (OperationDrop, ErrInvalidDirection)", adm.disposition, err)
+	}
+
+	if err := runtime.operations.TerminateLocal(); err != nil {
+		t.Fatal(err)
+	}
+	adm, err = runtime.operations.ObserveInbound(protocolsession.DirectionSenderToReceiver, runtime.initial, terminal)
+	if err != nil || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("post-terminal ObserveInbound(SessionTerminal) = (disp=%d, err=%v), want (OperationDrop, nil)", adm.disposition, err)
+	}
+}

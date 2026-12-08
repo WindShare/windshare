@@ -405,7 +405,11 @@ func (client *Requests) deliverContinuation(
 }
 
 func (client *Requests) canRetryContinuation(ctx context.Context, attempt int, sendErr error) bool {
-	return attempt == 0 && ctx.Err() == nil && !client.runtime.Stopping() && retryableLaneFailure(sendErr)
+	// Only migrate a continuation onto a replacement lane after actual lane
+	// loss. Queue backpressure leaves the original lane healthy (so it must
+	// never be marked closing) and keeps PeerCandidate ordered behind an
+	// already-sent PeerOffer on that lane.
+	return attempt == 0 && ctx.Err() == nil && !client.runtime.Stopping() && laneLossFailure(sendErr)
 }
 
 func (client *Requests) continuationLane(call *Call) (selectedLane, error) {
@@ -619,22 +623,40 @@ func (client *Requests) enqueueBestEffortCancel(call *Call, message protocolsess
 // per-lane queue backpressure, lane unavailability, or transport delivery loss
 // rather than a local protocol or configuration contract violation.
 func IsTransientLaneSendError(err error) bool {
-	if err == nil ||
-		errors.Is(err, protocolsession.ErrWriterTerminal) ||
-		errors.Is(err, protocolsession.ErrSessionTerminated) {
+	if err == nil || isLaneSessionTerminal(err) {
 		return false
 	}
 	return errors.Is(err, ErrLaneUnavailable) || retryableLaneFailure(err)
 }
 
-func retryableLaneFailure(err error) bool {
-	if errors.Is(err, protocolsession.ErrWriterTerminal) ||
-		errors.Is(err, protocolsession.ErrSessionTerminated) {
+func isLaneSessionTerminal(err error) bool {
+	return errors.Is(err, protocolsession.ErrWriterTerminal) ||
+		errors.Is(err, protocolsession.ErrSessionTerminated)
+}
+
+// laneLossFailure reports that a send failed because its lane writer stopped or
+// hit a fatal seal/transport delivery fault (meaning lanes.run is exiting and
+// callers may eagerly mark the lane closing and migrate traffic).
+func laneLossFailure(err error) bool {
+	if isLaneSessionTerminal(err) {
 		return false
 	}
 	var deliveryErr *lanewriter.DeliveryError
 	return errors.Is(err, protocolsession.ErrWriterStopped) ||
-		errors.Is(err, protocolsession.ErrControlQueueFull) ||
-		errors.Is(err, protocolsession.ErrDataQueueFull) ||
 		errors.As(err, &deliveryErr)
+}
+
+// laneQueueBackpressure reports that a healthy lane rejected an outbound frame
+// solely because its bounded queue is full. Callers must never mark such a lane
+// closing.
+func laneQueueBackpressure(err error) bool {
+	if isLaneSessionTerminal(err) {
+		return false
+	}
+	return errors.Is(err, protocolsession.ErrControlQueueFull) ||
+		errors.Is(err, protocolsession.ErrDataQueueFull)
+}
+
+func retryableLaneFailure(err error) bool {
+	return laneLossFailure(err) || laneQueueBackpressure(err)
 }

@@ -130,7 +130,7 @@ export type PublicWallReadResult =
   | { readonly notModified: false; readonly etag: string; readonly json: string }
 
 export interface CreateCryptoIntentInput {
-  readonly clientIp: string
+  readonly source: string
   readonly displayName: string | null
   readonly message: string | null
   readonly requestedUsdMinor: number

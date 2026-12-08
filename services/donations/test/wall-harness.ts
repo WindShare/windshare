@@ -159,9 +159,9 @@ export function createWallNamespaceFromStore(
       track()
       return store.createManualDonation(input, nowSec)
     },
-    consumeAdminLoginRateLimit: async (clientIp: string, nowSec: number) => {
+    consumeAdminLoginRateLimit: async (source: string, nowSec: number) => {
       track()
-      return store.consumeRateLimit('admin_login', clientIp, nowSec)
+      return store.consumeRateLimit('admin_login', source, nowSec)
     },
     createAdminSession: async (input: CreateAdminSessionInput) => {
       track()

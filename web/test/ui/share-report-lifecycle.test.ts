@@ -3,6 +3,7 @@ import {
   BrowserReceiverGateway,
   type BrowseDirectory,
   type BrowserJoinOptions,
+  type BrowseSession,
   type JoinedBrowserShare,
 } from '../../src/application/browser-share/gateway'
 import type { ShareReport } from '../../src/application/network/report'
@@ -82,8 +83,16 @@ function makeJoinedShare(seed: number, report?: ShareReport, onClose?: () => voi
     replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
     rootDirectory: () => root,
     page: async (directory: BrowseDirectory) => ({
-      directory, pageIndex: 0, pageCount: 1, entryCount: 1, omittedCount: 0n, entries: [entry],
+      directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [entry],
     }),
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
+    },
     inspectSelection: async () => ({
       kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 1, knownBytes: 16n, complete: true,
     }),

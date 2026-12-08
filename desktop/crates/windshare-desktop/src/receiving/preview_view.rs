@@ -1,4 +1,7 @@
-use super::preview_controller::{ActiveReceivePreview, PreviewContent, PreviewFailureReason};
+use super::{
+    preview_controller::{ActiveReceivePreview, PreviewContent, PreviewFailureReason},
+    preview_model::PreviewOrigin,
+};
 use crate::{
     desktop::Desktop,
     layout::FlowLayout,
@@ -137,9 +140,15 @@ impl Desktop {
                     locale,
                     cx,
                 )),
-            PreviewContent::Failed { reason } => {
-                Self::preview_error_card(theme, session, entry, reason, true, locale, cx)
-            }
+            PreviewContent::Failed { reason } => Self::preview_error_card(
+                theme,
+                session,
+                entry,
+                reason,
+                PreviewOrigin::InlineSingleFile,
+                locale,
+                cx,
+            ),
         }
     }
 
@@ -314,7 +323,7 @@ impl Desktop {
         session: &ReceiveSession,
         entry: &ReceiveEntry,
         reason: &PreviewFailureReason,
-        inline: bool,
+        origin: PreviewOrigin,
         locale: Language,
         cx: &Context<Self>,
     ) -> Div {
@@ -322,7 +331,7 @@ impl Desktop {
         let retry_entry = entry.clone();
         let show_download_hint = reason.allows_original_download();
         let show_retry = reason.allows_retry();
-        let show_hide = inline && reason.allows_inline_dismiss();
+        let show_hide = origin.is_inline() && reason.allows_inline_dismiss();
         column()
             .w_full()
             .max_w(px(560.))
@@ -364,7 +373,7 @@ impl Desktop {
                                             session_id.clone(),
                                             &retry_entry,
                                             ReceivePreviewMode::Manual,
-                                            inline,
+                                            origin,
                                             window,
                                             cx,
                                         );

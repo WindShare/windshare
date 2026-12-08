@@ -176,7 +176,7 @@ async function handleCreateCryptoIntent(
     return jsonResponse({ error: source.error }, source.status, cors)
   }
   const created = await getDonationWallStub(env).createCryptoIntent({
-    clientIp: source.key,
+    source: source.key,
     displayName,
     message,
     requestedUsdMinor,

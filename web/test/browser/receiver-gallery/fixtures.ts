@@ -174,7 +174,6 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
     ? ROOT_ROWS.map(row => row.id === 'notes' ? { ...row, name: LONG_NAME } : row)
     : ROOT_ROWS
   const directoryRows = scenario === 'full-directory' ? FULL_DIRECTORY_ROWS : regularRows
-  const directoryEntryCount = scenario === 'full-directory' ? CATALOG_PAGE_ENTRY_LIMIT : 18
 
   const retainedTasks: RetainedTaskSnapshot[] = [0, 1].map(index => ({
     taskId: 'saved-gallery-' + index,
@@ -226,7 +225,6 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
     breadcrumbs: [{ id: 'root', name: 'Summer photos' }],
     pageIndex: 0,
     pageCount: single || scenario === 'full-directory' ? 1 : 2,
-    entryCount: single ? 1 : directoryEntryCount,
     omittedCount: 0n,
     selectedVisibleFiles: 1,
     selectedVisibleBytes: 16_384n,

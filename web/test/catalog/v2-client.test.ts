@@ -1,14 +1,15 @@
+import { encodeBase64Url } from '../../src/crypto/bytes'
 import { createEd25519Verifier } from '../../src/crypto/ed25519'
 import { describe, expect, it, vi } from 'vitest'
 
 import {
   CatalogClient,
   CatalogClientError,
-  withCatalogLoadLock,
 } from '../../src/catalog/client'
 import {
   MemoryCatalogPageStore,
   CatalogPageStoreError,
+  type CatalogDirectoryStaging,
   type CatalogPageStore,
   type CommittedDirectory,
 } from '../../src/catalog/page-store'
@@ -28,7 +29,11 @@ import { ProtocolViolationError } from '../../src/protocol/error'
 import { contentPayload } from '../protocol/delivery-vectors'
 import { b64ToBytes, loadVectorFile, type VectorCase } from '../vectors'
 import { createSignedRootCollisionFixture } from './signed-root-collision-fixture'
-import { createSignedCatalogFixture, signedCatalogIdentity } from './signed-catalog-fixture'
+import {
+  createSignedCatalogFixture,
+  peekCachedPageViaSession,
+  signedCatalogIdentity,
+} from './signed-catalog-fixture'
 import { runSignedCatalogOwnershipProbe } from './signed-catalog-ownership-probe'
 
 interface IdentityVector extends VectorCase {
@@ -72,8 +77,8 @@ describe('v2 catalog multi-receiver ownership', () => {
       expect(protocolFailures[0]).toMatchObject({
         message: 'Catalog entry reuses the synthetic-root identity',
       })
-      await expect(store.loadDirectory(fixture.descriptor.syntheticRootId))
-        .resolves.toBeUndefined()
+      expect(store.loadDirectory(fixture.descriptor.syntheticRootId))
+        .toBeUndefined()
     } finally {
       client.close()
       fixture.close()
@@ -140,78 +145,80 @@ describe('v2 catalog multi-receiver ownership', () => {
     fixture.close()
   })
 
-  it('aborts staged authority when cancellation arrives while stage persistence is pending', async () => {
-    const fixture = catalogVectorFixture()
-    const stageGate = deferred<void>()
-    const store = new ObservedCatalogStore(stageGate.promise)
+  it('aborts staged pages when cancellation arrives after page 0 is staged during a multi-page load', async () => {
+    const fixture = createSignedCatalogFixture()
+    const directoryId = signedCatalogIdentity(0x5a)
+    const generation = signedCatalogIdentity(0x6a)
+    const sealedPages = await buildSealedPages(fixture, directoryId, generation, 3)
+    const page1Started = deferred<void>()
+    const page1Release = deferred<Uint8Array<ArrayBuffer>>()
+    const store = new ObservedCatalogStore()
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
-      operations: { fetchPage: async () => fixture.catalogPayload },
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 0) return sealedPages[0]!.object
+          page1Started.resolve()
+          return page1Release.promise
+        },
+      },
       store,
     })
     const cancellation = new AbortController()
-    const load = client.loadDirectory(fixture.directoryId, { signal: cancellation.signal })
-    await store.staged.promise
-    cancellation.abort(new DOMException('receiver left during stage', 'AbortError'))
+    const load = client.loadDirectory(directoryId, { signal: cancellation.signal })
+    await page1Started.promise
+    cancellation.abort(new DOMException('receiver left during load', 'AbortError'))
     await expect(load).rejects.toMatchObject({ name: 'AbortError' })
 
-    stageGate.resolve()
+    page1Release.resolve(sealedPages[1]!.object)
     await store.aborted.promise
     expect(store.stages).toBe(1)
     expect(store.commits).toBe(0)
+    expect(store.loadDirectory(encodeBase64Url(directoryId))).toBeUndefined()
     client.close()
+    fixture.close()
   })
 
   it('keeps a committed directory published when its last waiter cancels at the commit boundary', async () => {
     const fixture = catalogVectorFixture()
     const cancellation = new AbortController()
-    let observerLoad: Promise<CommittedDirectory> | undefined
-    const store = new ObservedCatalogStore(undefined, undefined, () => {
-      observerLoad = observer.loadDirectory(fixture.directoryId)
+    let fetches = 0
+    const store = new ObservedCatalogStore(undefined, () => {
       cancellation.abort(new DOMException('receiver left after publication', 'AbortError'))
     })
-    const publisher = new CatalogClient({
+    const client = new CatalogClient({
       descriptor: fixture.descriptor,
-      operations: { fetchPage: async () => fixture.catalogPayload },
-      store,
-    })
-    const observer = new CatalogClient({
-      descriptor: fixture.descriptor,
-      operations: { fetchPage: async () => { throw new Error('committed directory was refetched') } },
+      operations: {
+        fetchPage: async () => {
+          fetches += 1
+          return fixture.catalogPayload
+        },
+      },
       store,
     })
 
-    const publishing = publisher.loadDirectory(fixture.directoryId, { signal: cancellation.signal })
+    const publishing = client.loadDirectory(fixture.directoryId, { signal: cancellation.signal })
     await expect(publishing).rejects.toMatchObject({ name: 'AbortError' })
-    const pendingObserver = observerLoad
-    if (pendingObserver === undefined) throw new Error('commit boundary did not start the observer')
-    const committed = await pendingObserver
-    // Drain the publisher's exclusive load lock before closing the store so any
-    // late post-commit abort would have run while the committed page is verified.
-    await withCatalogLoadLock(
-      JSON.stringify(['windshare:v2:catalog', fixture.descriptor.shareInstanceId, committed.directoryIdText]),
-      new AbortController().signal,
-      async () => undefined,
-    )
 
+    const committed = await client.loadDirectory(fixture.directoryId)
+    expect(fetches).toBe(1)
     expect(store.commits).toBe(1)
     expect(store.aborts).toBe(0)
-    await expect(observer.page(committed, 0)).resolves.toBeDefined()
-    await expect(store.loadPage(committed, 0)).resolves.toBeDefined()
+    await expect(client.page(committed, 0)).resolves.toBeDefined()
+    expect(store.loadPage(committed, 0)).toBeDefined()
 
-    publisher.close()
+    client.close()
     await store.closed.promise
     expect(store.aborts).toBe(0)
-    observer.close()
   })
 
   it('keeps a local page-store failure out of authenticated protocol failure handling', async () => {
     const fixture = catalogVectorFixture()
     const localFailure = new CatalogPageStoreError(
       'local-storage',
-      'IndexedDB quota unavailable',
+      'Catalog staging failure',
     )
-    const store = new ObservedCatalogStore(undefined, localFailure)
+    const store = new ObservedCatalogStore(localFailure)
     const protocolFailures: unknown[] = []
     const client = new CatalogClient({
       descriptor: fixture.descriptor,
@@ -227,98 +234,83 @@ describe('v2 catalog multi-receiver ownership', () => {
     client.close()
   })
 
-  it('serializes the first load and reuses the committed directory', async () => {
-    const identity = loadVectorFile(
-      new URL('../../../core/testvectors/v2-identity.json', import.meta.url),
-    ).cases[0] as IdentityVector
-    const catalogPayload = contentPayload('catalog-page')
-    const directoryId = Uint8Array.from({ length: 16 }, (_, index) => 0x50 + index)
-    const descriptor: ShareDescriptor = Object.freeze({
-      wireVersion: 2,
-      suite: 2,
-      shareInstance: bytes(identity.shareInstanceB64),
-      shareInstanceId: 'vector-share',
-      syntheticRoot: directoryId,
-      syntheticRootId: 'vector-root',
-      chunkSize: 1 << 20,
-      capabilities: 0n,
-      sender: createEd25519Verifier(bytes(identity.senderPublicKeyB64)),
-      createdAtSeconds: 1n,
-      pathPolicy: PATH_POLICY,
-    })
+  it('deduplicates concurrent loads for the same directory and reuses the committed result', async () => {
+    const fixture = catalogVectorFixture()
     const store = new MemoryCatalogPageStore()
     let fetches = 0
-    const operations = {
-      fetchPage: async () => {
-        fetches += 1
-        await Promise.resolve()
-        return catalogPayload
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      operations: {
+        fetchPage: async () => {
+          fetches += 1
+          await Promise.resolve()
+          return fixture.catalogPayload
+        },
       },
-    }
-    const options = {
-      descriptor,
-
-      operations,
       store,
-      storageIdentity: 'capability-authority',
-    }
-    const first = new CatalogClient(options)
-    const second = new CatalogClient(options)
+    })
 
     const [left, right] = await Promise.all([
-      first.loadDirectory(directoryId),
-      second.loadDirectory(directoryId),
+      client.loadDirectory(fixture.directoryId),
+      client.loadDirectory(fixture.directoryId),
     ])
 
     expect(fetches).toBe(1)
     expect(right).toEqual(left)
-    first.close()
-    second.close()
+    expect(await client.loadDirectory(fixture.directoryId)).toEqual(left)
+    expect(fetches).toBe(1)
+    client.close()
   })
 
-  it('keeps the process-local lock published when a queued receiver cancels', async () => {
-    let releaseFirst!: () => void
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve
-    })
-    const entries: string[] = []
-    const first = withCatalogLoadLock(
-      'cancel-safe-lock',
-      new AbortController().signal,
-      async () => {
-        entries.push('first')
-        await firstGate
-        return 'first'
-      },
-    )
-    await Promise.resolve()
-    const cancelledController = new AbortController()
-    const cancelled = withCatalogLoadLock(
-      'cancel-safe-lock',
-      cancelledController.signal,
-      async () => {
-        entries.push('cancelled')
-        return 'cancelled'
-      },
-    )
-    const cancelledRejection = expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
-    const third = withCatalogLoadLock(
-      'cancel-safe-lock',
-      new AbortController().signal,
-      async () => {
-        entries.push('third')
-        return 'third'
-      },
-    )
-    cancelledController.abort(new DOMException('receiver left', 'AbortError'))
-    await cancelledRejection
-    await Promise.resolve()
+  it('prevents a draining aborted loadDirectory from clobbering a replacement load for the same directory', async () => {
+    const fixture = createSignedCatalogFixture()
+    const directoryId = signedCatalogIdentity(0x5b)
+    const sealedPages = await buildSealedPages(fixture, directoryId, signedCatalogIdentity(0x6b), 2)
+    const firstPage1Started = deferred<void>()
+    const releaseFirstPage1 = deferred<Uint8Array<ArrayBuffer>>()
+    let page1Calls = 0
+    const store = new MemoryCatalogPageStore()
 
-    expect(entries).toEqual(['first'])
-    releaseFirst()
-    await expect(first).resolves.toBe('first')
-    await expect(third).resolves.toBe('third')
-    expect(entries).toEqual(['first', 'third'])
+    const client = new CatalogClient({
+      descriptor: fixture.descriptor,
+      store,
+      operations: {
+        fetchPage: async (request) => {
+          if (request.pageIndex === 1) {
+            page1Calls += 1
+            if (page1Calls === 1) {
+              firstPage1Started.resolve()
+              return releaseFirstPage1.promise
+            }
+          }
+          return sealedPages[request.pageIndex]!.object
+        },
+      },
+    })
+
+    try {
+      const abortFirst = new AbortController()
+      const firstLoad = client.loadDirectory(directoryId, { signal: abortFirst.signal })
+      await firstPage1Started.promise
+      abortFirst.abort(new DOMException('cancelled first load', 'AbortError'))
+      await expect(firstLoad).rejects.toMatchObject({ name: 'AbortError' })
+
+      // Replacement load commits immediately without waiting on the stalled first fetch.
+      const committed = await client.loadDirectory(directoryId)
+      expect(committed.pageCount).toBe(2)
+
+      // Late settlement of the aborted first load must not revoke the committed directory.
+      releaseFirstPage1.resolve(sealedPages[1]!.object)
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(store.loadDirectory(committed.directoryIdText)).toEqual(committed)
+      expect(peekCachedPageViaSession(client, directoryId, 0)?.pageIndex).toBe(0)
+      expect(peekCachedPageViaSession(client, directoryId, 1)?.pageIndex).toBe(1)
+    } finally {
+      client.close()
+      fixture.close()
+    }
   })
 
   it('isolates hostile scan-progress listeners from the catalog operation and each other', async () => {
@@ -422,14 +414,12 @@ describe('v2 catalog preloaded root admission', () => {
     const fixture = catalogVectorFixture()
     const store = new ObservedCatalogStore()
     const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
-    const committed = await seedPreloadedRootPage(store, fixture.descriptor, page)
+    const committed = seedPreloadedRootPage(store, fixture.descriptor, page)
     expect(store.stages).toBe(1)
     expect(store.commits).toBe(1)
     expect(store.aborts).toBe(0)
 
-    await expect(
-      seedPreloadedRootPage(store, fixture.descriptor, page),
-    ).resolves.toEqual(committed)
+    expect(seedPreloadedRootPage(store, fixture.descriptor, page)).toEqual(committed)
     expect(store.stages).toBe(1)
     expect(store.commits).toBe(1)
     expect(store.aborts).toBe(0)
@@ -441,14 +431,18 @@ describe('v2 catalog preloaded root admission', () => {
       descriptor: fixture.descriptor,
       operations: { fetchPage },
       store,
-      storageIdentity: 'preload-single-pass',
     })
+    const session = client.createBrowseSession()
     try {
+      expect(session.peekCachedPage(fixture.directoryId, 0)?.entries).toEqual(page.entries)
+      const browsed = await session.browsePage(fixture.directoryId, 0)
+      expect(browsed.entries).toEqual(page.entries)
       const loaded = await client.loadDirectory(fixture.directoryId)
       expect(loaded).toEqual(committed)
       expect(fetchPage).not.toHaveBeenCalled()
       await expect(client.page(loaded, 0)).resolves.toBeDefined()
     } finally {
+      session.cancel()
       client.close()
     }
   })
@@ -459,29 +453,29 @@ describe('v2 catalog preloaded root admission', () => {
 
     const committedStore = new ObservedCatalogStore()
     try {
-      const committed = await seedPreloadedRootPage(committedStore, fixture.descriptor, page)
+      const committed = seedPreloadedRootPage(committedStore, fixture.descriptor, page)
       const conflictingGeneration = page.generation.slice()
       conflictingGeneration[0] = (conflictingGeneration[0] ?? 0) ^ 0xff
-      await expect(
+      expect(() =>
         seedPreloadedRootPage(committedStore, fixture.descriptor, {
           ...page,
           generation: conflictingGeneration,
         }),
-      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+      ).toThrowError(expect.objectContaining({ name: 'CatalogPageStoreError', kind: 'local-storage' }))
 
       const conflictingCommitment = page.objectCommitment.slice()
       conflictingCommitment[0] = (conflictingCommitment[0] ?? 0) ^ 0xff
-      await expect(
+      expect(() =>
         seedPreloadedRootPage(committedStore, fixture.descriptor, {
           ...page,
           objectCommitment: conflictingCommitment,
         }),
-      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+      ).toThrowError(expect.objectContaining({ name: 'CatalogPageStoreError', kind: 'local-storage' }))
 
       expect(committedStore.stages).toBe(1)
       expect(committedStore.commits).toBe(1)
       expect(committedStore.aborts).toBe(0)
-      await expect(committedStore.loadDirectory(page.directoryIdText)).resolves.toEqual(committed)
+      expect(committedStore.loadDirectory(page.directoryIdText)).toEqual(committed)
     } finally {
       committedStore.close()
     }
@@ -489,7 +483,7 @@ describe('v2 catalog preloaded root admission', () => {
     const failedStore = new ObservedCatalogStore()
     try {
       const attemptId = Uint8Array.from({ length: 16 }, (_, index) => 0x90 + index)
-      await failedStore.storeFailure({
+      failedStore.storeFailure({
         failure: {
           shareInstance: fixture.descriptor.shareInstance.slice(),
           directoryId: page.directoryId.slice(),
@@ -502,12 +496,12 @@ describe('v2 catalog preloaded root admission', () => {
         },
         retryAtMilliseconds: null,
       })
-      await expect(
+      expect(() =>
         seedPreloadedRootPage(failedStore, fixture.descriptor, page),
-      ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+      ).toThrowError(expect.objectContaining({ name: 'CatalogPageStoreError', kind: 'local-storage' }))
       expect(failedStore.stages).toBe(0)
       expect(failedStore.aborts).toBe(0)
-      await expect(failedStore.loadFailure(page.directoryIdText)).resolves.toBeDefined()
+      expect(failedStore.loadFailure(page.directoryIdText)).toBeDefined()
     } finally {
       failedStore.close()
     }
@@ -516,68 +510,70 @@ describe('v2 catalog preloaded root admission', () => {
   it('aborts staged state when AbortSignal cancels during preloaded root seeding', async () => {
     const fixture = catalogVectorFixture()
     const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
-    const stageGate = deferred<void>()
-    const store = new ObservedCatalogStore(stageGate.promise)
     const cancellation = new AbortController()
+    const store = new ObservedCatalogStore(undefined, undefined, {
+      onStage: () => {
+        cancellation.abort(new DOMException('receiver left during preload', 'AbortError'))
+      },
+    })
 
-    const seeding = seedPreloadedRootPage(
-      store,
-      fixture.descriptor,
-      page,
-      cancellation.signal,
-    )
-    await store.staged.promise
-    cancellation.abort(new DOMException('receiver left during preload', 'AbortError'))
-    stageGate.resolve()
-
-    await expect(seeding).rejects.toMatchObject({ name: 'AbortError' })
+    expect(() =>
+      seedPreloadedRootPage(
+        store,
+        fixture.descriptor,
+        page,
+        cancellation.signal,
+      ),
+    ).toThrowError(expect.objectContaining({ name: 'AbortError' }))
     expect(store.stages).toBe(1)
     expect(store.commits).toBe(0)
     expect(store.aborts).toBe(1)
-    expect(await store.loadDirectory(fixture.descriptor.syntheticRootId)).toBeUndefined()
+    expect(store.loadDirectory(fixture.descriptor.syntheticRootId)).toBeUndefined()
     store.close()
   })
 
-  it('preserves primary storage and AbortError failures when rollback store.abort also rejects', async () => {
+  it('preserves primary storage and AbortError failures when rollback staging.abort also throws', async () => {
     const fixture = catalogVectorFixture()
     const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
 
     const budgetViolation = new CatalogPageStoreError('resource-limit', 'budget exhausted')
-    const failingBudgetStore = new ObservedCatalogStore(undefined, budgetViolation)
     const abortError = new CatalogPageStoreError('local-storage', 'abort failed')
-    vi.spyOn(failingBudgetStore, 'abort').mockRejectedValueOnce(abortError)
+    const failingBudgetStore = new ObservedCatalogStore(budgetViolation, undefined, {
+      abortFailure: abortError,
+    })
 
-    const budgetCaught = await seedPreloadedRootPage(
-      failingBudgetStore,
-      fixture.descriptor,
-      page,
-    ).then(
-      () => undefined,
-      (cause: unknown) => cause,
-    )
+    let budgetCaught: unknown
+    try {
+      seedPreloadedRootPage(failingBudgetStore, fixture.descriptor, page)
+    } catch (cause) {
+      budgetCaught = cause
+    }
     expect(budgetCaught).toBe(budgetViolation)
+    expect(failingBudgetStore.aborts).toBe(1)
     failingBudgetStore.close()
 
-    const stageGate = deferred<void>()
-    const cancellingStore = new ObservedCatalogStore(stageGate.promise)
-    const cancelAbortSpy = vi
-      .spyOn(cancellingStore, 'abort')
-      .mockRejectedValueOnce(new CatalogPageStoreError('local-storage', 'store closed'))
     const cancellation = new AbortController()
     const abortReason = new DOMException('receiver left during preload', 'AbortError')
+    const cancellingStore = new ObservedCatalogStore(undefined, undefined, {
+      onStage: () => {
+        cancellation.abort(abortReason)
+      },
+      abortFailure: new CatalogPageStoreError('local-storage', 'store closed'),
+    })
 
-    const cancelledSeeding = seedPreloadedRootPage(
-      cancellingStore,
-      fixture.descriptor,
-      page,
-      cancellation.signal,
-    )
-    await cancellingStore.staged.promise
-    cancellation.abort(abortReason)
-    stageGate.resolve()
-
-    await expect(cancelledSeeding).rejects.toBe(abortReason)
-    expect(cancelAbortSpy).toHaveBeenCalledTimes(1)
+    let cancelCaught: unknown
+    try {
+      seedPreloadedRootPage(
+        cancellingStore,
+        fixture.descriptor,
+        page,
+        cancellation.signal,
+      )
+    } catch (cause) {
+      cancelCaught = cause
+    }
+    expect(cancelCaught).toBe(abortReason)
+    expect(cancellingStore.aborts).toBe(1)
     cancellingStore.close()
   })
 
@@ -586,12 +582,12 @@ describe('v2 catalog preloaded root admission', () => {
     const page = await decodePreloadedRootPage(fixture.descriptor, fixture.catalogPayload)
     const store = new ObservedCatalogStore()
     try {
-      await expect(
+      expect(() =>
         seedPreloadedRootPage(store, fixture.descriptor, {
           ...page,
           pageIndex: 1,
         }),
-      ).rejects.toBeInstanceOf(TypeError)
+      ).toThrow(TypeError)
       expect(store.stages).toBe(0)
     } finally {
       store.close()
@@ -949,10 +945,10 @@ function catalogVectorFixture(): {
 
 class ObservedCatalogStore implements CatalogPageStore {
   readonly #inner = new MemoryCatalogPageStore()
-  readonly #stageGate: Promise<void> | undefined
   readonly #stageFailure: unknown
   readonly #afterCommit: (() => void) | undefined
-  readonly staged = deferred<void>()
+  readonly #onStage: (() => void) | undefined
+  readonly #abortFailure: unknown
   readonly aborted = deferred<void>()
   readonly closed = deferred<void>()
   stages = 0
@@ -960,13 +956,18 @@ class ObservedCatalogStore implements CatalogPageStore {
   aborts = 0
   closes = 0
 
-  constructor(stageGate?: Promise<void>, stageFailure?: unknown, afterCommit?: () => void) {
-    this.#stageGate = stageGate
+  constructor(
+    stageFailure?: unknown,
+    afterCommit?: () => void,
+    hooks?: { readonly onStage?: () => void; readonly abortFailure?: unknown },
+  ) {
     this.#stageFailure = stageFailure
     this.#afterCommit = afterCommit
+    this.#onStage = hooks?.onStage
+    this.#abortFailure = hooks?.abortFailure
   }
 
-  loadDirectory(directoryIdText: string): Promise<CommittedDirectory | undefined> {
+  loadDirectory(directoryIdText: string): CommittedDirectory | undefined {
     return this.#inner.loadDirectory(directoryIdText)
   }
 
@@ -974,36 +975,46 @@ class ObservedCatalogStore implements CatalogPageStore {
     return this.#inner.loadFailure(directoryIdText)
   }
 
-  loadPage(directory: CommittedDirectory, pageIndex: number): Promise<CatalogPage | undefined> {
+  loadPage(directory: CommittedDirectory, pageIndex: number): CatalogPage | undefined {
     return this.#inner.loadPage(directory, pageIndex)
   }
 
-  begin(directoryIdText: string): Promise<void> {
-    return this.#inner.begin(directoryIdText)
+  nodeOwner(nodeIdText: string): string | undefined {
+    return this.#inner.nodeOwner(nodeIdText)
   }
 
-  async stage(page: CatalogPage): Promise<void> {
-    this.stages += 1
-    if (this.#stageFailure !== undefined) throw this.#stageFailure
-    await this.#inner.stage(page)
-    this.staged.resolve()
-    await this.#stageGate
+  begin(directoryIdText: string): CatalogDirectoryStaging {
+    const inner = this.#inner.begin(directoryIdText)
+    return {
+      stage: (page: CatalogPage): void => {
+        this.stages += 1
+        this.#onStage?.()
+        if (this.#stageFailure !== undefined) throw this.#stageFailure
+        inner.stage(page)
+      },
+      commit: (directory: CommittedDirectory): void => {
+        this.commits += 1
+        inner.commit(directory)
+        this.#afterCommit?.()
+      },
+      abort: (): void => {
+        this.aborts += 1
+        if (this.#abortFailure !== undefined) {
+          this.aborted.resolve()
+          throw this.#abortFailure
+        }
+        inner.abort()
+        this.aborted.resolve()
+      },
+    }
   }
 
-  async commit(directory: CommittedDirectory): Promise<void> {
-    this.commits += 1
-    await this.#inner.commit(directory)
-    this.#afterCommit?.()
+  storeFailure(cached: Parameters<CatalogPageStore['storeFailure']>[0]): void {
+    this.#inner.storeFailure(cached)
   }
 
-  storeFailure(cached: Parameters<CatalogPageStore['storeFailure']>[0]): Promise<void> {
-    return this.#inner.storeFailure(cached)
-  }
-
-  async abort(directoryIdText: string): Promise<void> {
-    this.aborts += 1
-    await this.#inner.abort(directoryIdText)
-    this.aborted.resolve()
+  clearFailure(directoryIdText: string): void {
+    this.#inner.clearFailure(directoryIdText)
   }
 
   close(): void {

@@ -5,6 +5,12 @@
   padding-block: clamp(2.25rem, 11vh, 6.5rem) 4rem;
 }
 
+.focus-page.has-preserved-codes {
+  display: grid;
+  gap: 1.5rem;
+  padding-block: clamp(1.5rem, 5vh, 3rem) 4rem;
+}
+
 .focus-card {
   max-width: 28rem;
   margin-inline: auto;
@@ -774,10 +780,12 @@
 }
 
 @media (max-width: 44rem) {
-  .focus-page {
+  .focus-page,
+  .focus-page.has-preserved-codes {
     max-width: 30rem;
     padding-block: clamp(1rem, 3.5vh, 2rem) 2rem;
   }
+  .focus-page.has-preserved-codes { gap: 1.15rem; }
   .entry-card { grid-template-columns: 1fr; }
   .entry-map { min-height: 0; height: clamp(5.5rem, 15vh, 8rem); }
   .map-host { inset-inline-start: 0.75rem; bottom: 0.55rem; max-width: calc(100% - 1.5rem); }

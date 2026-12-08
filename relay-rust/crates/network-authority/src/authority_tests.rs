@@ -96,6 +96,17 @@ impl Store for Memory {
         }
         Ok(())
     }
+    fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
+        for prefix in ["throttle/", "creation-source/", "work-issuance-source/"] {
+            for (key, value) in self.scan(prefix, None)? {
+                let record: serde_json::Value = serde_json::from_str(&value)?;
+                if record["expires_at"].as_u64().unwrap_or(0) <= now {
+                    self.delete(&key)?;
+                }
+            }
+        }
+        Ok(())
+    }
     fn scan_after(
         &self,
         prefix: &str,

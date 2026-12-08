@@ -541,3 +541,99 @@ func TestLaneWriterStopOmitsBareLaneCancellationFromDrainedEntries(t *testing.T)
 		}
 	})
 }
+
+type recordingControlChannel struct {
+	*memoryChannel
+	controlSends atomic.Int32
+	dataSends    atomic.Int32
+}
+
+func (c *recordingControlChannel) Send(ctx context.Context, frame framechannel.Frame) error {
+	c.dataSends.Add(1)
+	return c.memoryChannel.Send(ctx, frame)
+}
+
+func (c *recordingControlChannel) SendControl(ctx context.Context, frame framechannel.Frame) error {
+	c.controlSends.Add(1)
+	return c.memoryChannel.Send(ctx, frame)
+}
+
+type ownershipUnwrapChannel struct {
+	protocolsession.FrameChannel
+}
+
+func (w *ownershipUnwrapChannel) Unwrap() framechannel.Channel { return w.FrameChannel }
+
+type sendInterceptingChannel struct {
+	protocolsession.FrameChannel
+	intercepted atomic.Int32
+}
+
+func (w *sendInterceptingChannel) Send(ctx context.Context, frame framechannel.Frame) error {
+	w.intercepted.Add(1)
+	return w.FrameChannel.Send(ctx, frame)
+}
+
+func TestWriterResolvesControlSenderThroughOwnershipWrappers(t *testing.T) {
+	t.Run("unwrapping wrappers preserve SendControl while data stays on Send", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		t.Cleanup(func() {
+			_ = base.Close()
+			_ = peer.Close()
+		})
+		controlBase := &recordingControlChannel{memoryChannel: base}
+		wrapped := &ownershipUnwrapChannel{FrameChannel: &ownershipUnwrapChannel{FrameChannel: controlBase}}
+
+		writer, err := New(wrapped, &passThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- writer.Run(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		if err := writer.SendControl(context.Background(), newTestMessage(t, protocolsession.MessageListChildren, 1, []byte{0xa0}), nil); err != nil {
+			t.Fatalf("SendControl: %v", err)
+		}
+		if err := writer.SendData(context.Background(), newTestMessage(t, protocolsession.MessageBlockFragment, 2, []byte("payload")), nil); err != nil {
+			t.Fatalf("SendData: %v", err)
+		}
+		if controlBase.controlSends.Load() != 1 || controlBase.dataSends.Load() != 1 {
+			t.Fatalf("control=%d data=%d, want 1 and 1", controlBase.controlSends.Load(), controlBase.dataSends.Load())
+		}
+	})
+
+	t.Run("non-unwrapping Send interceptor is never bypassed", func(t *testing.T) {
+		base, peer := newMemoryChannelPair()
+		t.Cleanup(func() {
+			_ = base.Close()
+			_ = peer.Close()
+		})
+		controlBase := &recordingControlChannel{memoryChannel: base}
+		interceptor := &sendInterceptingChannel{FrameChannel: controlBase}
+		wrapped := &ownershipUnwrapChannel{FrameChannel: interceptor}
+
+		writer, err := New(wrapped, &passThroughSealer{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- writer.Run(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			<-done
+		})
+
+		if err := writer.SendControl(context.Background(), newTestMessage(t, protocolsession.MessageListChildren, 1, []byte{0xa0}), nil); err != nil {
+			t.Fatalf("SendControl: %v", err)
+		}
+		if interceptor.intercepted.Load() != 1 || controlBase.controlSends.Load() != 0 {
+			t.Fatalf("intercepted=%d controlSends=%d, want 1 and 0", interceptor.intercepted.Load(), controlBase.controlSends.Load())
+		}
+	})
+}

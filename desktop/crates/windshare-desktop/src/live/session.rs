@@ -61,9 +61,6 @@ pub enum QuitState {
 
 pub struct Session {
     pub host: Entity<HostStore>,
-    pub picking: bool,
-    #[cfg(windows)]
-    pub picker: Option<windshare_activation::windows::picker::Picker>,
     pub interaction_epoch: u64,
     pub application: super::application::Application,
     pub presentations: std::collections::HashMap<String, ShareRun>,
@@ -147,9 +144,6 @@ impl Runtime {
         let host = cx.new(|cx| HostStore::new(controller, window, cx));
         Self::Native(Box::new(Session {
             host,
-            picking: false,
-            #[cfg(windows)]
-            picker: None,
             interaction_epoch: 0,
             application,
             presentations: std::collections::HashMap::new(),
@@ -206,7 +200,7 @@ impl Runtime {
             Connection::Starting => Text::StartingHost,
             Connection::Connected => Text::ReadyToShare,
             Connection::Reconnecting(_) => Text::ControlsReconnecting,
-            Connection::Closing => Text::ClosingShares,
+            Connection::Closing => Text::ClosingHost,
             Connection::Closed(_) => Text::HostClosed,
         }
     }

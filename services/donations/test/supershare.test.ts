@@ -4,7 +4,7 @@ import type { DonationsEnv } from '../src/env'
 import { MAX_CODES, MAX_NOTE_LENGTH, MAX_USES, type CodeBatch, type CodePage, type CodePreview, type CreatedCodes } from '../src/model'
 import { handleWorkerFetch } from '../src/router'
 import { requestSource } from '../src/source'
-import { canonicalCode, displayCode, generateCode, hashCode, hashSource } from '../src/supershare/code'
+import { canonicalCode, displayCode, generateCode, hashCode } from '../src/supershare/code'
 import {
   createInMemorySuperShareStoreWithDb,
   createInMemoryWallStoreWithDb,
@@ -76,22 +76,22 @@ describe('SuperShare code and transaction semantics', () => {
     const { codes } = s.createCodes({ ...input, expires_at: now + 86401 }, now)
     const codeHash = hashCode(canonicalCode(codes[0])!)
     const key = 'a'.repeat(32)
-    const attempt = { now, codeHash, sourceBucket: hashSource('a'), idempotencyKey: key }
+    const attempt = { now, codeHash, source: 'a', idempotencyKey: key }
     const success = { status: 'redeemed', plan: 'month' }
     expect(s.redeemCode(attempt)).toEqual(success)
-    expect(s.redeemCode({ ...attempt, now: now + 86399, sourceBucket: hashSource('b') })).toEqual(success)
+    expect(s.redeemCode({ ...attempt, now: now + 86399, source: 'b' })).toEqual(success)
     expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(1)
     // After 24h, the same key consumes the second use and opens a fresh replay window across expiry.
     expect(s.redeemCode({ ...attempt, now: now + 86400 })).toEqual(success)
     expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(2)
-    expect(s.redeemCode({ ...attempt, now: now + 86402, sourceBucket: hashSource('b') })).toEqual(success)
+    expect(s.redeemCode({ ...attempt, now: now + 86402, source: 'b' })).toEqual(success)
     // Once the second replay window also expires, the expired code rejects and stale rows/buckets evict.
-    expect(s.redeemCode({ ...attempt, now: now + 172800, sourceBucket: hashSource('b') }).status).toBe(
+    expect(s.redeemCode({ ...attempt, now: now + 172800, source: 'b' }).status).toBe(
       'invalid',
     )
     expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(0)
     expect(
-      db.prepare('SELECT * FROM rate_limits WHERE bucket_key LIKE ?').all('%' + hashSource('a')),
+      db.prepare('SELECT bucket_key FROM rate_limits WHERE updated_at <= ?').all(now + 172800 - 3600),
     ).toHaveLength(0)
     db.close()
   })
@@ -107,11 +107,11 @@ describe('SuperShare code and transaction semantics', () => {
       const secondHash = hashCode(canonicalCode(codes[1])!)
       const keyA = 'a'.repeat(32)
       const keyB = 'b'.repeat(32)
-      expect(s.redeemCode({ now, codeHash: firstHash, sourceBucket: hashSource('a'), idempotencyKey: keyA })).toEqual({
+      expect(s.redeemCode({ now, codeHash: firstHash, source: 'a', idempotencyKey: keyA })).toEqual({
         status: 'redeemed',
         plan: 'month',
       })
-      expect(s.redeemCode({ now, codeHash: secondHash, sourceBucket: hashSource('a'), idempotencyKey: keyB })).toEqual({
+      expect(s.redeemCode({ now, codeHash: secondHash, source: 'a', idempotencyKey: keyB })).toEqual({
         status: 'redeemed',
         plan: 'month',
       })
@@ -121,17 +121,17 @@ describe('SuperShare code and transaction semantics', () => {
       expect(s.revokeCodes({ code_id: first!.id })).toBe('revoked')
       expect(db.prepare('SELECT code_id FROM supershare_redemptions').all()).toEqual([{ code_id: second!.id }])
       expect(
-        s.redeemCode({ now: now + 1, codeHash: firstHash, sourceBucket: hashSource('a'), idempotencyKey: keyA }),
+        s.redeemCode({ now: now + 1, codeHash: firstHash, source: 'a', idempotencyKey: keyA }),
       ).toEqual({ status: 'invalid' })
       expect(
-        s.redeemCode({ now: now + 1, codeHash: secondHash, sourceBucket: hashSource('b'), idempotencyKey: keyB }),
+        s.redeemCode({ now: now + 1, codeHash: secondHash, source: 'b', idempotencyKey: keyB }),
       ).toEqual({ status: 'redeemed', plan: 'month' })
 
       // Revoking the batch purges remaining replay rows and immediately rejects retries with batch_revoked.
       expect(s.revokeCodes({ batch_id: batch.id })).toBe('revoked')
       expect(db.prepare('SELECT * FROM supershare_redemptions').all()).toHaveLength(0)
       expect(
-        s.redeemCode({ now: now + 2, codeHash: secondHash, sourceBucket: hashSource('b'), idempotencyKey: keyB }),
+        s.redeemCode({ now: now + 2, codeHash: secondHash, source: 'b', idempotencyKey: keyB }),
       ).toEqual({ status: 'invalid' })
 
       const reasons = warn.mock.calls.map(([line]) => (JSON.parse(String(line)) as { reason?: string }).reason)
@@ -165,7 +165,7 @@ describe('SuperShare code and transaction semantics', () => {
       s.redeemCode({
         codeHash: hashCode(canonicalCode(codes[0])!),
         idempotencyKey: null,
-        sourceBucket: 'test',
+        source: 'test',
         now: now + 1,
       }).status,
     ).toBe('invalid')
@@ -192,7 +192,7 @@ describe('SuperShare code and transaction semantics', () => {
       const code = batches[0]!.codes[0]!
       s.redeemCode({
         codeHash: hashCode(canonicalCode(code)!),
-        sourceBucket: hashSource(proxy),
+        source: proxy,
         now,
         idempotencyKey: 'private-key',
       })
@@ -222,8 +222,10 @@ describe('SuperShare code and transaction semantics', () => {
       expect(wallCalls).not.toHaveBeenCalled()
       expect(codeCalls).not.toHaveBeenCalled()
       const warnLog = JSON.stringify(warn.mock.calls)
-      const warnReasons = warn.mock.calls.map(([line]) => (JSON.parse(String(line)) as { reason?: string }).reason)
+      const warnPayloads = warn.mock.calls.map(([line]) => JSON.parse(String(line)) as Record<string, unknown>)
+      const warnReasons = warnPayloads.map(entry => entry.reason)
       expect(warnReasons).toContain('invalid_idempotency_key')
+      expect(warnPayloads.every(entry => !('source_bucket' in entry))).toBe(true)
       expect(warnLog).not.toContain('g'.repeat(32))
 
       // Omitted Idempotency-Key stays allowed (no replay stored); 32-hex keys normalize to lowercase.
@@ -263,6 +265,7 @@ describe('SuperShare code and transaction semantics', () => {
             overloaded: true,
           }),
         )
+        expect(parsedErrors.every(entry => !('source_bucket' in entry))).toBe(true)
         expect(JSON.stringify(errorLog.mock.calls)).not.toContain(code)
       } finally {
         errorLog.mockRestore()
@@ -284,11 +287,11 @@ describe('SuperShare code and transaction semantics', () => {
     try {
       const { batch } = s.createCodes({ ...input, max_uses: 1 }, now)
       const codeId = s.listBatchCodes(batch.id, null)!.items[0]!.id
-      const hotBucket = hashSource('198.51.100.7')
+      const hotSource = '198.51.100.7'
       const randomHash = hashCode(generateCode())
 
       for (let i = 0; i < 12; i += 1) {
-        expect(s.redeemCode({ now, codeHash: randomHash, sourceBucket: hotBucket, idempotencyKey: null }).status).toBe('invalid')
+        expect(s.redeemCode({ now, codeHash: randomHash, source: hotSource, idempotencyKey: null }).status).toBe('invalid')
       }
       // Seed stale rows right before the 429 call so any premature cleanup would mutate SQLite.
       db.prepare('INSERT INTO rate_limits (bucket_key, tokens, updated_at) VALUES (?, ?, ?)').run(
@@ -301,7 +304,7 @@ describe('SuperShare code and transaction semantics', () => {
       ).run(codeId, 'a'.repeat(32), 'month', now - 86401)
 
       executedSql.length = 0
-      const limited = s.redeemCode({ now, codeHash: randomHash, sourceBucket: hotBucket, idempotencyKey: null })
+      const limited = s.redeemCode({ now, codeHash: randomHash, source: hotSource, idempotencyKey: null })
       expect(limited).toEqual({ status: 'rate_limited', retryAfterSeconds: 5 })
       expect(executedSql.length).toBeGreaterThan(0)
       expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
@@ -311,7 +314,7 @@ describe('SuperShare code and transaction semantics', () => {
       expect(db.prepare('SELECT code_id FROM supershare_redemptions').all()).toHaveLength(1)
 
       // Next admitted request from an independent IP performs both deferred cleanups.
-      expect(s.redeemCode({ now, codeHash: randomHash, sourceBucket: hashSource('198.51.100.8'), idempotencyKey: null }).status).toBe('invalid')
+      expect(s.redeemCode({ now, codeHash: randomHash, source: '198.51.100.8', idempotencyKey: null }).status).toBe('invalid')
       expect(
         db.prepare("SELECT bucket_key FROM rate_limits WHERE bucket_key = 'supershare:ip:stale-429-check'").all(),
       ).toHaveLength(0)
@@ -437,6 +440,47 @@ describe('SuperShare code and transaction semantics', () => {
   })
 })
 
+describe('SuperShare source bucket privacy and daily rotation', () => {
+  it('logs domain-separated daily-keyed source_bucket tags that rotate across UTC days without leaking raw IPs or bucket keys', () => {
+    const { store: s, db } = createInMemorySuperShareStoreWithDb()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const hotSource = '198.51.100.7'
+      const randomHash = hashCode(generateCode())
+      for (let i = 0; i < 12; i += 1) {
+        expect(s.redeemCode({ now, codeHash: randomHash, source: hotSource, idempotencyKey: null }).status).toBe('invalid')
+      }
+      expect(s.redeemCode({ now, codeHash: randomHash, source: hotSource, idempotencyKey: null }).status).toBe('rate_limited')
+
+      const unkeyedDigest = createHash('sha256')
+        .update('windshare/supershare-source/v1\0')
+        .update(hotSource)
+        .digest('hex')
+      const dayOneEvents = warn.mock.calls.map(([line]) => JSON.parse(String(line)) as { reason?: string; source_bucket?: string })
+      const hotUnknownTag = dayOneEvents[0]?.source_bucket
+      const hotRateLimitedTag = dayOneEvents.find(entry => entry.reason === 'rate_limited')?.source_bucket
+      expect(hotUnknownTag).toMatch(/^[0-9a-f]{32}$/)
+      expect(hotRateLimitedTag).toBe(hotUnknownTag)
+      expect(hotUnknownTag).not.toBe(unkeyedDigest.slice(0, 32))
+
+      const storedBucketKeys = (
+        db.prepare('SELECT bucket_key FROM rate_limits').all() as Array<{ bucket_key: string }>
+      ).map(row => row.bucket_key)
+      expect(JSON.stringify(storedBucketKeys)).not.toContain(hotSource)
+      expect(JSON.stringify(storedBucketKeys)).not.toContain(hotUnknownTag!)
+
+      warn.mockClear()
+      expect(s.redeemCode({ now: now + 86_400, codeHash: randomHash, source: hotSource, idempotencyKey: null }).status).toBe('invalid')
+      const nextDayTag = (JSON.parse(String(warn.mock.calls[0]?.[0])) as { source_bucket?: string }).source_bucket
+      expect(nextDayTag).toMatch(/^[0-9a-f]{32}$/)
+      expect(nextDayTag).not.toBe(hotUnknownTag)
+    } finally {
+      warn.mockRestore()
+      db.close()
+    }
+  })
+})
+
 describe('SuperShare replay conflict recovery', () => {
   it('updates an existing expired replay row via ON CONFLICT DO UPDATE when bounded cleanup leaves it behind', () => {
     const { db, store: s } = createInMemorySuperShareStoreWithDb()
@@ -461,7 +505,7 @@ describe('SuperShare replay conflict recovery', () => {
       seed.run(codeId, targetKey, 'long_term', targetExpiredAt)
       expect(db.prepare('SELECT COUNT(*) AS count FROM supershare_redemptions').get()).toEqual({ count: 33 })
 
-      const attempt = { now, codeHash, sourceBucket: hashSource('a'), idempotencyKey: targetKey }
+      const attempt = { now, codeHash, source: 'a', idempotencyKey: targetKey }
       expect(s.redeemCode(attempt)).toEqual({ status: 'redeemed', plan: 'month' })
       expect(s.listCodeBatches(null).items[0]?.total_used_count).toBe(1)
 
@@ -471,7 +515,7 @@ describe('SuperShare replay conflict recovery', () => {
         db.prepare('SELECT code_id, idempotency_key, plan, created_at FROM supershare_redemptions').all(),
       ).toEqual([{ code_id: codeId, idempotency_key: targetKey, plan: 'month', created_at: now }])
 
-      expect(s.redeemCode({ ...attempt, now: now + 86_399, sourceBucket: hashSource('b') })).toEqual({
+      expect(s.redeemCode({ ...attempt, now: now + 86_399, source: 'b' })).toEqual({
         status: 'redeemed',
         plan: 'month',
       })

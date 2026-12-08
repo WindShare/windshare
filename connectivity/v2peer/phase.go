@@ -8,6 +8,7 @@ import (
 
 	pion "github.com/pion/webrtc/v4"
 	"github.com/windshare/windshare/connectivity/icepolicy"
+	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
@@ -603,6 +604,13 @@ type ownedPeerDataChannel struct {
 
 func newOwnedPeerDataChannel(peer peerCloseOwner, channel PeerDataChannel) *ownedPeerDataChannel {
 	return &ownedPeerDataChannel{PeerDataChannel: channel, peer: peer}
+}
+
+func (owner *ownedPeerDataChannel) Unwrap() framechannel.Channel {
+	if owner == nil {
+		return nil
+	}
+	return owner.PeerDataChannel
 }
 
 // setOnClosed registers a one-shot callback invoked after physical transport

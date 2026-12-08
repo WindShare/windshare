@@ -173,7 +173,10 @@ func streamFilePreviewOnce(
 
 	header, isImage, err := preview.SniffImageHeader(initial, exactSize, readSpan)
 	if err != nil {
-		if mode == FilePreviewAutoPhoto {
+		// Only downgrade content/policy rejections during speculative auto-preview;
+		// multi-window readSpan errors (revision drift, cancellation, closed/transport)
+		// must keep their runtime semantics just like window 0 and body reads.
+		if mode == FilePreviewAutoPhoto && preview.IsContentRejection(err) {
 			return fmt.Errorf("%w: %w", ErrPreviewAutoDeferred, err)
 		}
 		return err

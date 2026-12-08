@@ -10,7 +10,7 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
-import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isRecoverableTransferInterruption, storagePauseReason, transferFailureReason } from './fault'
+import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isDirectoryStaleError, isRecoverableTransferInterruption, storagePauseReason, transferFailureReason } from './fault'
 import { transferSingleFile, type FileTransferContext, type SingleFileTransferOutcome, type TransferExit, type TransferPause } from './file-transfer'
 import type { TransferOutputSession } from './output-port'
 import { TransferProgressTracker, type TransferProgress } from './progress'
@@ -99,6 +99,7 @@ export class TransferJob {
   #firstError: unknown
   #discoveryComplete = false
   #discoveryFailed = false
+  #discoveryError = false
   #sourceChangedCount = 0n
   #sourceUnavailableCount = 0n
   #sourceBusyCount = 0n
@@ -110,6 +111,7 @@ export class TransferJob {
   #discoveredBytes = 0n
   #failedFiles = 0n
   #failedDirectories = 0n
+  #staleDirectories = 0n
   #missingSelectionTargets = 0n
   #unmatchedTargets: readonly MissingSelectionTarget[] = []
   #sourceOmittedEntries = 0n
@@ -322,6 +324,9 @@ export class TransferJob {
     if (this.#discoveryInterrupted(error)) return
     this.#discoveryFailed = true
     this.#failedDirectories += 1n
+    // Track stale directories separately from `#sourceChangedCount` so they never
+    // fabricate file-only replacement entries in `sourceRevisionFailures`.
+    if (isDirectoryStaleError(error)) this.#staleDirectories += 1n
     this.#recordFailure(error)
     this.#tracker.observeDirectoryFailed()
     this.#abortAllOrNothing()
@@ -346,6 +351,7 @@ export class TransferJob {
   #handleDiscoveryError(error: unknown): void {
     if (this.#discoveryInterrupted(error)) return
     this.#discoveryFailed = true
+    this.#discoveryError = true
     this.#recordFailure(error)
     this.#tracker.observeDiscoverySettled('failed')
     this.#abortAllOrNothing()
@@ -571,12 +577,29 @@ export class TransferJob {
       return 'completed'
     }
     if (this.#canProducePartial()) return 'partial'
-    if (this.#sourceChangedCount > 0n || this.#missingSelectionTargets > 0n) return 'source-changed'
+    if (
+      this.#sourceChangedCount > 0n ||
+      this.#missingSelectionTargets > 0n ||
+      this.#allDirectoryFailuresStale()
+    ) {
+      return 'source-changed'
+    }
     return this.#allFailuresSourceBusy() ? 'source-busy' : 'failed'
   }
 
   #canProducePartial(): boolean {
     return this.#options.output.capabilities.partialOutput && this.#completedFiles > 0n
+  }
+
+  #allDirectoryFailuresStale(): boolean {
+    // Only promote stale directory failures to job-level source-changed when no
+    // non-stale directory, file, or fatal discovery failure occurred alongside them.
+    return (
+      this.#staleDirectories > 0n &&
+      this.#staleDirectories === this.#failedDirectories &&
+      this.#failedFiles === 0n &&
+      !this.#discoveryError
+    )
   }
 
   #allFailuresSourceBusy(): boolean {

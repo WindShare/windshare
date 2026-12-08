@@ -341,7 +341,9 @@ func TestSessionBrowseCommitBoundaryRegressions(t *testing.T) {
 			t.Fatal("seed browse cache returned false")
 		}
 
-		refreshed := makeTestCatalogPage(t, root, 0, "photos-refreshed", true)
+		var refreshedGen catalog.DirectoryGeneration
+		refreshedGen[0] = 0x02
+		refreshed := makeMultiPageCatalogFixtureWithGeneration(t, root, refreshedGen, 1)[0]
 		opener := &fakeBrowseOpener{pagesByDir: map[catalog.DirectoryID][]catalog.CatalogPage{root: {refreshed}}}
 
 		got, err := s.listDirectoryPage(ctx, opener, nil, root, 0, false)
@@ -353,11 +355,92 @@ func TestSessionBrowseCommitBoundaryRegressions(t *testing.T) {
 		}
 
 		gotLive, err := s.listDirectoryPage(ctx, opener, nil, root, 0, true)
-		if err != nil || len(gotLive.Entries) != 1 || gotLive.Entries[0].Name() != "photos-refreshed" {
+		if err != nil || gotLive.Generation != refreshedGen || len(gotLive.Entries) != 1 || gotLive.Entries[0].Name() != "item-000.bin" {
 			t.Fatalf("forceRefresh root page = (%+v, %v)", gotLive, err)
 		}
 		if opener.opens.Load() != 1 {
 			t.Fatalf("forceRefresh opened live cursor %d times, want 1", opener.opens.Load())
+		}
+	})
+
+	t.Run("same-generation equivocation across LRU eviction returns ErrPageSequence without poisoning cache or prefetch", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x85
+		var gen catalog.DirectoryGeneration
+		gen[0] = 0x61
+		forkA := makeMultiPageCatalogFixtureWithGeneration(t, dir, gen, 3)
+
+		// Build a conflicting fork B under the exact same DirectoryGeneration.
+		var inst catalog.ShareInstance
+		inst[0] = 0x55
+		var fid catalog.FileID
+		fid[0], fid[1], fid[2] = 0x99, dir[0], gen[0]
+		entryB, err := catalog.NewFileEntry(fid, "equivocated-000.bin", 2048, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		page0B, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: inst,
+			DirectoryID:   dir,
+			Generation:    gen,
+			PageIndex:     0,
+			PageCount:     3,
+			Entries:       []catalog.Entry{entryB},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1-page cache window so stepping 0 -> 1 evicts page 0 while retaining page 1 and cursor@2.
+		s.browse.SetMaxBytes(forkA[0].EstimatedMemoryBytes())
+		var mu sync.Mutex
+		currentPages := forkA
+		opener := &dynamicBrowseOpener{
+			pagesFor: func(d catalog.DirectoryID) ([]catalog.CatalogPage, bool) {
+				if d != dir {
+					return nil, false
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				return currentPages, true
+			},
+		}
+		prefetch := newFakeBrowsePrefetchSink()
+
+		if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 0, false); err != nil {
+			t.Fatalf("forkA page 0: %v", err)
+		}
+		if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 1, false); err != nil {
+			t.Fatalf("forkA page 1: %v", err)
+		}
+
+		// Equivocating sender serves page0B under the same generation G when rewinding to page 0.
+		mu.Lock()
+		currentPages = []catalog.CatalogPage{page0B}
+		mu.Unlock()
+		if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 0, false); !errors.Is(err, catalog.ErrPageSequence) {
+			t.Fatalf("equivocated page 0 err = %v, want catalog.ErrPageSequence", err)
+		}
+		if _, exists := prefetch.dirs[dir]; exists {
+			t.Fatal("equivocated browse poisoned prefetch")
+		}
+		// Existing fork A page 1 and parked cursor@2 remain usable.
+		if got1, ok := s.browse.Get(dir, 1); !ok || got1.Commitment() != forkA[1].Commitment() {
+			t.Fatalf("forkA page 1 disturbed after equivocation rejection: ok=%v", ok)
+		}
+		got2, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 2, false)
+		if err != nil || got2.PageIndex != 2 || got2.Generation != gen {
+			t.Fatalf("forkA page 2 via surviving cursor@2 = (%+v, %v)", got2, err)
+		}
+		_ = s.teardown()
+		if opener.opens.Load() != opener.closeCalls.Load() {
+			t.Fatalf("cursor leak: opens=%d closes=%d", opener.opens.Load(), opener.closeCalls.Load())
 		}
 	})
 }

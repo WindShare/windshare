@@ -201,6 +201,45 @@ pub struct ActiveReceiveSummary {
     pub bytes_per_second: u64,
 }
 
+/// Tracks which transfer row currently has its details drawer open.
+///
+/// The drawer has no collapse toggle once `ReceiveTransfer::has_details` turns
+/// `false`, so visibility, toggle admission, and host-update pruning all enforce
+/// that only an existing transfer with details can stay expanded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransferDetailsExpansion {
+    operation_id: Option<String>,
+}
+
+impl TransferDetailsExpansion {
+    pub fn is_expanded(&self, transfer: &ReceiveTransfer) -> bool {
+        transfer.has_details()
+            && self.operation_id.as_deref() == Some(transfer.operation_id.as_str())
+    }
+
+    pub fn toggle(&mut self, operation_id: &str, receives: &[ReceiveTransfer]) {
+        if self.operation_id.as_deref() == Some(operation_id) {
+            self.operation_id = None;
+        } else if receives
+            .iter()
+            .any(|transfer| transfer.operation_id == operation_id && transfer.has_details())
+        {
+            self.operation_id = Some(operation_id.to_owned());
+        }
+    }
+
+    pub fn prune(&mut self, receives: &[ReceiveTransfer]) -> Option<String> {
+        let id = self.operation_id.as_deref()?;
+        if receives
+            .iter()
+            .any(|transfer| transfer.operation_id == id && transfer.has_details())
+        {
+            return None;
+        }
+        self.operation_id.take()
+    }
+}
+
 pub fn summarize_active_receives(receives: &[ReceiveTransfer]) -> Option<ActiveReceiveSummary> {
     let mut count = 0usize;
     let mut bytes_per_second = 0u64;

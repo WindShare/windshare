@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -22,6 +24,7 @@ const (
 	maximumPollIntervalMS   = 30_000
 	maximumCheckpointBytes  = 16 * 1024
 	maximumOperationIDBytes = 128
+	maximumUserCodeBytes    = 128
 )
 
 type setupIntent struct {
@@ -151,13 +154,34 @@ func (pending *PendingSetup) validate() error {
 	if _, err := pending.serviceLogin(approval.AccountInvitation); err != nil {
 		return invalid
 	}
-	verification, err := url.Parse(approval.VerificationURL)
-	if err != nil || verification.User != nil || verification.Scheme != console.Scheme || verification.Host != console.Host ||
-		approval.ID == "" || approval.UserCode == "" || approval.ExpiresAt <= 0 ||
-		approval.IntervalMS < minimumPollIntervalMS || approval.IntervalMS > maximumPollIntervalMS {
+	if !validEnrollment(approval, console) || approval.ExpiresAt <= 0 {
 		return invalid
 	}
 	return nil
+}
+
+// validUserCode ensures a relay-supplied device code is a bounded single-line
+// display token without terminal, bidi, or line-separator control characters.
+func validUserCode(code string) bool {
+	if code == "" || len(code) > maximumUserCodeBytes || !utf8.ValidString(code) || strings.TrimSpace(code) != code {
+		return false
+	}
+	return !strings.ContainsFunc(code, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
+	})
+}
+
+// validEnrollment checks the console origin binding, user code safety, and
+// polling bounds shared by live enrollment responses and persisted checkpoints.
+func validEnrollment(approval enrollment, console *url.URL) bool {
+	if console == nil {
+		return false
+	}
+	verification, err := url.Parse(approval.VerificationURL)
+	return err == nil && verification.User == nil &&
+		verification.Scheme == console.Scheme && verification.Host == console.Host &&
+		approval.ID != "" && validUserCode(approval.UserCode) &&
+		approval.IntervalMS >= minimumPollIntervalMS && approval.IntervalMS <= maximumPollIntervalMS
 }
 
 type checkpointDocument struct {

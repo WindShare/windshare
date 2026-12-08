@@ -402,7 +402,7 @@ func buildEnvironment(goos, goarch string) []string {
 	for _, item := range os.Environ() {
 		key, value, _ := strings.Cut(item, "=")
 		switch strings.ToUpper(key) {
-		case "GOWORK", "GOENV", "CGO_ENABLED", "GOOS", "GOARCH", "GOAMD64", "GOARM64", "GOEXPERIMENT":
+		case "GOWORK", "GOENV", "CGO_ENABLED", "GOOS", "GOARCH", "GOAMD64", "GOARM64", "GOEXPERIMENT", "GOFIPS140":
 			continue
 		case "GOFLAGS":
 			// Release scripts pass -modcacherw so disposable module caches stay removable

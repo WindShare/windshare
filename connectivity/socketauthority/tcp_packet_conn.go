@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"github.com/pion/logging"
 )
 
 type framedPacket struct {
@@ -18,9 +20,21 @@ type framedTCPConn struct {
 	conn       net.Conn
 	remoteAddr net.Addr
 	remoteKey  string
-	writeMu    sync.Mutex
-	closeOnce  sync.Once
-	closeErr   error
+
+	// writeMu serializes RFC 4571 frames onto conn and may be held across
+	// blocking socket writes. Control operations (Close, SetWriteDeadline)
+	// must never acquire writeMu so they can interrupt a blocked Write.
+	writeMu     sync.Mutex
+	writeClosed bool
+
+	// deadlineMu serializes SetWriteDeadline independently of writeMu so
+	// stale deadlines from racing attachConn/setWriteDeadline calls cannot
+	// overwrite newer ones without ever blocking behind an in-flight Write.
+	deadlineMu  sync.Mutex
+	deadlineSeq uint64
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (f *framedTCPConn) close() error {
@@ -30,12 +44,22 @@ func (f *framedTCPConn) close() error {
 	return f.closeErr
 }
 
+func (f *framedTCPConn) applyWriteDeadline(t time.Time, seq uint64) error {
+	f.deadlineMu.Lock()
+	defer f.deadlineMu.Unlock()
+	if seq <= f.deadlineSeq {
+		return nil
+	}
+	f.deadlineSeq = seq
+	return f.conn.SetWriteDeadline(t)
+}
+
 type tcpPacketConnConfig struct {
 	localAddr     *net.TCPAddr
 	queueCapacity int
-	claimed       bool
-	initialRefs   int
+	maxConns      int
 	now           func() time.Time
+	logger        logging.LeveledLogger
 	onClose       func(*tcpPacketConn)
 }
 
@@ -44,19 +68,20 @@ type tcpPacketConnConfig struct {
 type tcpPacketConn struct {
 	localAddr *net.TCPAddr
 	recvCh    chan framedPacket
+	maxConns  int
 	now       func() time.Time
+	logger    logging.LeveledLogger
 	onClose   func(*tcpPacketConn)
 
 	closedCh chan struct{}
 	doneCh   chan struct{}
 
-	mu                 sync.Mutex
-	closed             bool
-	claimed            bool
-	refs               int
-	writeDeadline      time.Time
-	unclaimedTimerStop timerStopper
-	conns              map[string]*framedTCPConn
+	mu               sync.Mutex
+	closed           bool
+	refs             int
+	writeDeadline    time.Time
+	writeDeadlineSeq uint64
+	conns            map[string]*framedTCPConn
 
 	wg sync.WaitGroup
 }
@@ -70,62 +95,35 @@ func newTCPPacketConn(cfg tcpPacketConnConfig) *tcpPacketConn {
 	if queueCap <= 0 {
 		queueCap = tcpMuxReadQueueCapacity
 	}
+	maxConns := cfg.maxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxTCPSocketsPerUfrag
+	}
 	return &tcpPacketConn{
 		localAddr: cloneTCPAddr(cfg.localAddr),
 		recvCh:    make(chan framedPacket, queueCap),
+		maxConns:  maxConns,
 		now:       now,
+		logger:    cfg.logger,
 		onClose:   cfg.onClose,
 		closedCh:  make(chan struct{}),
 		doneCh:    make(chan struct{}),
-		claimed:   cfg.claimed,
-		refs:      cfg.initialRefs,
+		refs:      1,
 		conns:     make(map[string]*framedTCPConn),
 	}
 }
 
-func (c *tcpPacketConn) startUnclaimedTimer(ttl time.Duration, afterFunc func(time.Duration, func()) timerStopper) {
-	if ttl <= 0 || afterFunc == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.closed || c.claimed {
-		c.mu.Unlock()
-		return
-	}
-	c.unclaimedTimerStop = afterFunc(ttl, c.closeIfUnclaimed)
-	c.mu.Unlock()
-}
-
-// claim marks a packet connection owned by a GetConnByUfrag caller, cancels any
-// unclaimed STUN TTL timer, and increments its handle reference count.
-func (c *tcpPacketConn) claim() bool {
+// retainHandle increments the shared handle reference count while the packet
+// connection is still open.
+func (c *tcpPacketConn) retainHandle() bool {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
 		return false
 	}
-	c.claimed = true
-	stopTimer := c.unclaimedTimerStop
-	c.unclaimedTimerStop = nil
 	c.refs++
 	c.mu.Unlock()
-	if stopTimer != nil {
-		stopTimer()
-	}
 	return true
-}
-
-func (c *tcpPacketConn) closeIfUnclaimed() {
-	c.mu.Lock()
-	if c.closed || c.claimed {
-		c.mu.Unlock()
-		return
-	}
-	conns, stopTimer, started := c.beginCloseLocked()
-	c.mu.Unlock()
-	if started {
-		c.finishClose(conns, stopTimer)
-	}
 }
 
 func (c *tcpPacketConn) attachConn(conn net.Conn, remoteAddr net.Addr) (*framedTCPConn, error) {
@@ -140,18 +138,29 @@ func (c *tcpPacketConn) attachConn(conn net.Conn, remoteAddr net.Addr) (*framedT
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w: %s", errDuplicateTCPConn, remoteKey)
 	}
+	if len(c.conns) >= c.maxConns {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: %d", errTCPConnLimitReached, c.maxConns)
+	}
+	writeDeadline := c.writeDeadline
+	writeDeadlineSeq := c.writeDeadlineSeq
 	entry := &framedTCPConn{
 		conn:       conn,
 		remoteAddr: remoteAddr,
 		remoteKey:  remoteKey,
 	}
+	if writeDeadline.IsZero() {
+		// Newly accepted sockets already have a zero write deadline, so recording
+		// the current sequence skips a redundant SetWriteDeadline call while
+		// still rejecting any older concurrent update.
+		entry.deadlineSeq = writeDeadlineSeq
+	}
 	c.conns[remoteKey] = entry
-	writeDeadline := c.writeDeadline
 	c.wg.Add(1)
 	c.mu.Unlock()
 
 	if !writeDeadline.IsZero() {
-		_ = conn.SetWriteDeadline(writeDeadline)
+		_ = entry.applyWriteDeadline(writeDeadline, writeDeadlineSeq)
 	}
 	return entry, nil
 }
@@ -246,8 +255,29 @@ func (c *tcpPacketConn) writeTo(payload []byte, remoteAddr net.Addr) (int, error
 		return 0, io.ErrClosedPipe
 	}
 	entry.writeMu.Lock()
-	defer entry.writeMu.Unlock()
-	return writeStreamingPacket(entry.conn, payload)
+	if entry.writeClosed {
+		entry.writeMu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	written, desynced, err := writeStreamingPacket(entry.conn, payload)
+	if desynced {
+		// Close before unlocking writeMu so any queued writer on this socket
+		// cannot push another frame onto the desynchronized RFC 4571 stream.
+		entry.writeClosed = true
+		_ = entry.close()
+	}
+	entry.writeMu.Unlock()
+
+	if desynced {
+		if c.logger != nil {
+			c.logger.Warnf(
+				"passive ICE-TCP closing desynchronized stream on %s to %s after partial write (%d-byte payload): %v",
+				c.localAddr, entry.remoteAddr, len(payload), err,
+			)
+		}
+		c.detachAndCloseConn(entry)
+	}
+	return written, err
 }
 
 func (c *tcpPacketConn) setWriteDeadline(t time.Time) error {
@@ -256,6 +286,8 @@ func (c *tcpPacketConn) setWriteDeadline(t time.Time) error {
 		c.mu.Unlock()
 		return io.ErrClosedPipe
 	}
+	c.writeDeadlineSeq++
+	seq := c.writeDeadlineSeq
 	c.writeDeadline = t
 	conns := make([]*framedTCPConn, 0, len(c.conns))
 	for _, entry := range c.conns {
@@ -265,7 +297,7 @@ func (c *tcpPacketConn) setWriteDeadline(t time.Time) error {
 
 	var firstErr error
 	for _, entry := range conns {
-		if err := entry.conn.SetWriteDeadline(t); firstErr == nil && err != nil {
+		if err := entry.applyWriteDeadline(t, seq); firstErr == nil && err != nil {
 			firstErr = err
 		}
 	}
@@ -279,10 +311,10 @@ func (c *tcpPacketConn) releaseHandle() error {
 		c.mu.Unlock()
 		return nil
 	}
-	conns, stopTimer, started := c.beginCloseLocked()
+	conns, started := c.beginCloseLocked()
 	c.mu.Unlock()
 	if started {
-		c.finishClose(conns, stopTimer)
+		c.finishClose(conns)
 	}
 	<-c.doneCh
 	return nil
@@ -290,35 +322,30 @@ func (c *tcpPacketConn) releaseHandle() error {
 
 func (c *tcpPacketConn) Close() error {
 	c.mu.Lock()
-	conns, stopTimer, started := c.beginCloseLocked()
+	conns, started := c.beginCloseLocked()
 	c.mu.Unlock()
 	if started {
-		c.finishClose(conns, stopTimer)
+		c.finishClose(conns)
 	}
 	<-c.doneCh
 	return nil
 }
 
-func (c *tcpPacketConn) beginCloseLocked() ([]*framedTCPConn, timerStopper, bool) {
+func (c *tcpPacketConn) beginCloseLocked() ([]*framedTCPConn, bool) {
 	if c.closed {
-		return nil, nil, false
+		return nil, false
 	}
 	c.closed = true
 	close(c.closedCh)
-	stopTimer := c.unclaimedTimerStop
-	c.unclaimedTimerStop = nil
 	conns := make([]*framedTCPConn, 0, len(c.conns))
 	for _, entry := range c.conns {
 		conns = append(conns, entry)
 	}
 	clear(c.conns)
-	return conns, stopTimer, true
+	return conns, true
 }
 
-func (c *tcpPacketConn) finishClose(conns []*framedTCPConn, stopTimer timerStopper) {
-	if stopTimer != nil {
-		stopTimer()
-	}
+func (c *tcpPacketConn) finishClose(conns []*framedTCPConn) {
 	for _, entry := range conns {
 		_ = entry.close()
 	}

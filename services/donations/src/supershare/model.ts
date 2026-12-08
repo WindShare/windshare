@@ -48,7 +48,7 @@ export interface CreatedCodes {
 
 export interface RedeemInput {
   codeHash: string
-  sourceBucket: string
+  source: string
   idempotencyKey: string | null
   now: number
 }

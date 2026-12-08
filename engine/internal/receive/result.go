@@ -1,14 +1,15 @@
 package receive
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"github.com/windshare/windshare/engine/output"
-	"github.com/windshare/windshare/engine/recovery"
+	"io/fs"
 	"slices"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/relayset"
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
@@ -16,6 +17,8 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
+	"github.com/windshare/windshare/engine/recovery"
 )
 
 var ErrInvalidResult = errors.New("receive result violates its settlement contract")
@@ -88,9 +91,10 @@ type Result struct {
 	// ItemFailures is the bounded consumer-facing projection of unfinished files
 	// and directories computed once at settlement time from transfer evidence
 	// and authoritative task verdicts.
-	ItemFailures ItemFailures
-	Transfer     transfer.JobResult
-	Operation    receivecontract.OperationID
+	ItemFailures  ItemFailures
+	Transfer      transfer.JobResult
+	ShareInstance catalog.ShareInstance
+	Operation     receivecontract.OperationID
 	// BlockingOperation identifies an existing unowned persisted operation at the
 	// destination that rejected preparation (already running or needing
 	// attention). Unlike Operation, this attempt never claimed or modified it.
@@ -109,9 +113,89 @@ type SettlementInput struct {
 	Destination                                                                                 string
 	DestinationAdjusted                                                                         bool
 	NameAdjustments                                                                             output.NameAdjustmentSummary
+	ShareInstance                                                                               catalog.ShareInstance
 	Operation                                                                                   receivecontract.OperationID
 	Job                                                                                         transfer.TransferJobID
 	Connectivity                                                                                downloadmetrics.Snapshot
+}
+
+type preparationFailureEvidence struct {
+	admissionErr   error
+	replacementErr error
+	peerStop       error
+	relayStop      error
+	contextErr     error
+}
+
+// enrichPreparationFailure merges session-owned replacement, share-stop, and
+// p2p-only admission evidence into a preparation failure so standalone and
+// attached attempts settle network causes identically without masking local
+// output, usage, or caller-cancellation outcomes.
+func enrichPreparationFailure(
+	step stepOutcome,
+	failure Failure,
+	evidence preparationFailureEvidence,
+) (stepOutcome, Failure) {
+	primaryCause := failure.Cause
+	failure.Cause = errors.Join(
+		failure.Cause,
+		evidence.admissionErr,
+		evidence.replacementErr,
+		evidence.peerStop,
+		evidence.relayStop,
+	)
+	if step == stepInvalidRequest || step == stepSourceDrift || failure.Fault.SourceChanged() ||
+		failure.Code != 0 || failure.Local != LocalFailureNone || failure.Destination != "" {
+		return step, failure
+	}
+	if evidence.replacementErr != nil {
+		if boundary, ok := errors.AsType[*transferfault.BoundaryError](primaryCause); ok &&
+			boundary != nil && IsTerminalSessionTransportFault(boundary.Fault()) {
+			failure.Fault = boundary.Fault()
+			failure.ReplacementCause = evidence.replacementErr
+			return stepNetworkFailure, failure
+		}
+		// In attached mode, Session teardown cancels attemptCtx when replacement
+		// fails. Project ReplacementCause under a terminal SessionTransport fault
+		// so engine.DescribeFailure applies classifyReplacementCause's allowlist
+		// instead of misreporting caller cancellation.
+		if evidence.contextErr == nil && errors.Is(primaryCause, context.Canceled) {
+			if sessionTransport, err := transferfault.NewSession(
+				transferfault.ScopeSessionTerminal,
+				transferfault.SessionTransport,
+			); err == nil {
+				failure.Fault = sessionTransport
+				failure.ReplacementCause = evidence.replacementErr
+				return stepNetworkFailure, failure
+			}
+		}
+	}
+	if evidence.contextErr == nil &&
+		errors.Is(evidence.admissionErr, errReceiverP2PPathUnavailable) &&
+		!isLocalOutputCause(primaryCause) {
+		step = stepNetworkFailure
+		if shareStopSource(failure.Cause, failure.ReplacementCause) == ShareStopUnconfirmed {
+			failure.Code = FailurePeerStopped
+		}
+	}
+	return step, failure
+}
+
+func isLocalOutputCause(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	if _, ok := output.FindDiagnostic(cause); ok {
+		return true
+	}
+	if boundary, ok := errors.AsType[*transferfault.BoundaryError](cause); ok &&
+		boundary != nil && isLocalStorageFault(boundary.Fault()) {
+		return true
+	}
+	if _, ok := errors.AsType[*fs.PathError](cause); ok {
+		return true
+	}
+	return false
 }
 
 func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cleanupErr error) task.Completion[Result] {
@@ -121,6 +205,11 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		class = task.FailureUsage
 	case stepNetworkFailure:
 		class = task.FailureNetwork
+	case stepSourceDrift:
+		class = task.FailureSourceDrift
+	}
+	if failure.Fault.SourceChanged() && class != task.FailureUsage {
+		class = task.FailureSourceDrift
 	}
 	if failure.Cause == nil && contextErr != nil {
 		failure.Cause = contextErr
@@ -128,12 +217,18 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 	cause := failure.Cause
 	selectionMissing := failure.Local == LocalSelectionMissing
 	stop := shareStopSource(cause, failure.ReplacementCause)
+	sourceDrift := SourceDriftNone
+	if class == task.FailureSourceDrift {
+		// Preparation aborts before any TransferJob creates partial output, so a
+		// stale catalog ancestor leaves zero retryable work for this request.
+		sourceDrift = SourceDriftExhausted
+	}
 	if selectionMissing && cleanupErr == nil {
 		// A proven unmatched selection owns no retained operation; keep teardown
 		// share stops from masking the missing-path guidance.
 		stop = ShareStopUnconfirmed
 	}
-	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage {
+	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift {
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
 	}
@@ -142,8 +237,9 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		class = task.FailureLocal
 	}
 	value := Result{Recovery: RecoveryOutcome{
-		Reason:    recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
-		ShareStop: stop,
+		Reason:      recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
+		ShareStop:   stop,
+		SourceDrift: sourceDrift,
 	}}
 	if selectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
@@ -216,7 +312,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	result := task.Completion[Result]{
 		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError,
-		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome != task.OutcomeSuccess {
 		// The typed reason keeps application precedence while the error tree retains

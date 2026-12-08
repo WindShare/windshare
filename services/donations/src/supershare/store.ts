@@ -72,8 +72,8 @@ function consumptionRejection(row: Row, now: number): string | null {
 }
 
 type Decision =
-  | { status: 'invalid'; reason: string }
-  | { status: 'rate_limited'; retryAfterSeconds: number }
+  | { status: 'invalid'; reason: string; sourceBucket: string | null }
+  | { status: 'rate_limited'; retryAfterSeconds: number; sourceBucket: string | null }
   | {
       status: 'redeemed'
       plan: SuperSharePlan
@@ -201,14 +201,22 @@ export class SuperShareStore implements SuperShareRpc {
       return { status, plan: decision.plan }
     }
     const reason = decision.status === 'invalid' ? decision.reason : decision.status
-    emit('warn', 'supershare_code_rejected', { reason, source_bucket: input.sourceBucket })
-    return decision.status === 'invalid' ? { status: 'invalid' } : decision
+    const fields: Record<string, unknown> = { reason }
+    if (decision.sourceBucket !== null) fields.source_bucket = decision.sourceBucket
+    emit('warn', 'supershare_code_rejected', fields)
+    return decision.status === 'invalid'
+      ? { status: 'invalid' }
+      : { status: 'rate_limited', retryAfterSeconds: decision.retryAfterSeconds }
   }
 
   private decide(input: RedeemInput): Decision {
-    const limit = consumeRateLimitInTx(this.sql, 'supershare', input.sourceBucket, input.now)
+    const limit = consumeRateLimitInTx(this.sql, 'supershare', input.source, input.now)
     if (!limit.allowed) {
-      return { status: 'rate_limited', retryAfterSeconds: limit.retryAfterSeconds }
+      return {
+        status: 'rate_limited',
+        retryAfterSeconds: limit.retryAfterSeconds,
+        sourceBucket: limit.sourceBucket,
+      }
     }
     const cutoff = input.now - REPLAY_WINDOW_SECONDS
     this.sql.exec(
@@ -225,10 +233,10 @@ export class SuperShareStore implements SuperShareRpc {
         input.codeHash,
       ),
     )
-    if (!row) return { status: 'invalid', reason: 'unknown' }
+    if (!row) return { status: 'invalid', reason: 'unknown', sourceBucket: limit.sourceBucket }
     // Check revocation before idempotent replay so revoking a code or batch takes effect immediately.
     const revoked = revocationReason(row)
-    if (revoked !== null) return { status: 'invalid', reason: revoked }
+    if (revoked !== null) return { status: 'invalid', reason: revoked, sourceBucket: limit.sourceBucket }
     const replay =
       input.idempotencyKey === null
         ? null
@@ -242,7 +250,7 @@ export class SuperShareStore implements SuperShareRpc {
           )
     if (replay === null) {
       const reason = consumptionRejection(row, input.now)
-      if (reason !== null) return { status: 'invalid', reason }
+      if (reason !== null) return { status: 'invalid', reason, sourceBucket: limit.sourceBucket }
       this.consume(row, input)
     }
     const plan = (replay?.plan ?? row.plan) as SuperSharePlan

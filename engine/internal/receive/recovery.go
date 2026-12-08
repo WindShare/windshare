@@ -281,6 +281,9 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 func settleRetainedOutput(completed *task.Completion[Result], retained *getOutputPreparation, taskControl task.Control) output.OperationControl {
 	result := &completed.Value
 	result.Operation = retained.operation.Intent.OperationID()
+	if result.ShareInstance.IsZero() {
+		result.ShareInstance = retained.operation.Intent.ShareInstance()
+	}
 	result.Recovery.Retention = RetentionCheckpoints
 	control := retained.operation.Control
 	if control == nil {

@@ -2,8 +2,8 @@ use crate::{Fault, registration::digest};
 use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt, sync::Arc};
+use windshare_relay_access::source::hmac_sha256 as keyed_hmac_sha256;
 
 pub const PASSWORD_SALT_BYTES: usize = 16;
 pub const PASSWORD_VERIFIER_BYTES: usize = 32;
@@ -13,7 +13,6 @@ const PASSWORD_SALT_ENCODED_LEN: usize = 22;
 const PASSWORD_VERIFIER_ENCODED_LEN: usize = 43;
 const PASSWORD_PEPPER_ENCODED_LEN: usize = 43;
 const MAX_PEPPER_ID_LEN: usize = 16;
-const HMAC_BLOCK_BYTES: usize = 64;
 const STORED_PASSWORD_MAC_DOMAIN: &[u8] = b"windshare/authority-password-mac/v1\0";
 
 pub fn invalid_credentials() -> Fault {
@@ -40,22 +39,7 @@ fn decode_fixed<const N: usize>(encoded: &str, expected_len: usize) -> Option<[u
 }
 
 pub fn hmac_sha256(key: &[u8; PASSWORD_PEPPER_BYTES], parts: &[&[u8]]) -> [u8; 32] {
-    let mut ipad = [0x36_u8; HMAC_BLOCK_BYTES];
-    let mut opad = [0x5c_u8; HMAC_BLOCK_BYTES];
-    for (index, &byte) in key.iter().enumerate() {
-        ipad[index] ^= byte;
-        opad[index] ^= byte;
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    for part in parts {
-        inner.update(part);
-    }
-    let inner_hash = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    keyed_hmac_sha256(key, parts)
 }
 
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
@@ -134,6 +118,10 @@ impl PepperRing {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(crate) fn active_key(&self) -> &[u8; PASSWORD_PEPPER_BYTES] {
+        &self.active().key
     }
 
     fn active(&self) -> &PasswordPepper {

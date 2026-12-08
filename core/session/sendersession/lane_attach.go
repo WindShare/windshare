@@ -120,6 +120,9 @@ func (handler *laneGrantHandler) process(
 	}
 	grant, err := handler.registry.IssueGrant(request.RequestedLaneID, operationID, nonce)
 	if err != nil {
+		if errors.Is(err, protocolsession.ErrLaneStopping) {
+			return nil
+		}
 		return err
 	}
 	retainGrant := false

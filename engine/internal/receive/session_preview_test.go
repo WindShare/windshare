@@ -3,6 +3,7 @@ package receive
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/engine/internal/preview"
 )
 
 type fakePreviewReader struct {
@@ -345,4 +347,234 @@ func TestStreamFilePreviewHandlesSourceDriftAndReusableReopen(t *testing.T) {
 			t.Fatalf("expected single open attempt, got %d", reader.opens)
 		}
 	})
+}
+
+func buildMultiWindowJPEG(tail []byte) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0xff, 0xd8}) // SOI
+	// Two APP1 segments push the next marker past preview.HeaderWindowBytes (64 KiB).
+	for _, segLen := range []uint16{0xff00, 0x0200} {
+		buf.Write([]byte{0xff, 0xe1})
+		var lenBytes [2]byte
+		binary.BigEndian.PutUint16(lenBytes[:], segLen)
+		buf.Write(lenBytes[:])
+		buf.Write(make([]byte, int(segLen)-2))
+	}
+	buf.Write(tail)
+	return buf.Bytes()
+}
+
+func jpegSOF0Tail(width, height uint16) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0xff, 0xc0, 0x00, 0x0b, 0x08})
+	var dims [4]byte
+	binary.BigEndian.PutUint16(dims[0:2], height)
+	binary.BigEndian.PutUint16(dims[2:4], width)
+	buf.Write(dims[:])
+	buf.Write([]byte{0x01, 0x01, 0x11, 0x00, 0xff, 0xd9})
+	return buf.Bytes()
+}
+
+func buildMultiWindowAPNG() []byte {
+	writeChunk := func(buf *bytes.Buffer, kind string, body []byte) {
+		var lenBytes [4]byte
+		binary.BigEndian.PutUint32(lenBytes[:], uint32(len(body)))
+		buf.Write(lenBytes[:])
+		buf.WriteString(kind)
+		buf.Write(body)
+		buf.Write([]byte{0, 0, 0, 0})
+	}
+	var buf bytes.Buffer
+	buf.Write([]byte{137, 80, 78, 71, 13, 10, 26, 10})
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], 64)
+	binary.BigEndian.PutUint32(ihdr[4:8], 64)
+	ihdr[8], ihdr[9] = 8, 6
+	writeChunk(&buf, "IHDR", ihdr[:])
+	writeChunk(&buf, "tEXt", make([]byte, int(preview.HeaderWindowBytes)+1024))
+	writeChunk(&buf, "acTL", make([]byte, 8))
+	writeChunk(&buf, "IDAT", []byte{0x08, 0xd7, 0x63, 0x00, 0x00})
+	writeChunk(&buf, "IEND", nil)
+	return buf.Bytes()
+}
+
+func TestStreamFilePreviewAutoPhotoPreservesMultiWindowRuntimeErrors(t *testing.T) {
+	validMultiWindow := buildMultiWindowJPEG(jpegSOF0Tail(64, 64))
+	size := uint64(len(validMultiWindow))
+	if size <= preview.HeaderWindowBytes {
+		t.Fatalf("test JPEG must exceed HeaderWindowBytes: %d <= %d", size, preview.HeaderWindowBytes)
+	}
+	prevDesc := previewDescriptor(t, 2, 3, 10, size, 100, 0xaa)
+	sameDesc := previewDescriptor(t, 2, 3, 11, size, 100, 0xaa)
+	transportErr := errors.New("peer stream reset")
+
+	runtimeCases := []struct {
+		name        string
+		window2Err  error
+		wantTarget  error
+		wantChanged bool
+	}{
+		{
+			name:        "multi-window source drift stays ErrPreviewRevisionChanged",
+			window2Err:  transfer.ErrBlockInvalidated,
+			wantTarget:  ErrPreviewRevisionChanged,
+			wantChanged: true,
+		},
+		{
+			name:       "multi-window context cancellation is not deferred",
+			window2Err: context.Canceled,
+			wantTarget: context.Canceled,
+		},
+		{
+			name:       "multi-window transport error is not deferred",
+			window2Err: transportErr,
+			wantTarget: transportErr,
+		},
+	}
+
+	for _, tc := range runtimeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &fakePreviewReader{
+				openFn: func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+					return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: prevDesc}, nil
+				},
+				readFn: func(ctx context.Context, attempt int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, req content.Range, sink transfer.RangeSink) error {
+					if attempt == 2 {
+						return tc.window2Err
+					}
+					return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
+				},
+			}
+			err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+				FileID:       prevDesc.FileID(),
+				ExpectedSize: &size,
+				Mode:         FilePreviewAutoPhoto,
+			}, func(FilePreviewMeta) (io.Writer, error) {
+				t.Fatal("onReady must not be called when second header window fails")
+				return nil, nil
+			})
+			if !errors.Is(err, tc.wantTarget) {
+				t.Fatalf("expected error matching %v, got %v", tc.wantTarget, err)
+			}
+			if errors.Is(err, ErrPreviewAutoDeferred) {
+				t.Fatalf("runtime error must not be wrapped in ErrPreviewAutoDeferred: %v", err)
+			}
+			if errors.Is(err, ErrPreviewRevisionChanged) != tc.wantChanged {
+				t.Fatalf("errors.Is(err, ErrPreviewRevisionChanged) = %v, want %v (err=%v)", errors.Is(err, ErrPreviewRevisionChanged), tc.wantChanged, err)
+			}
+			if reader.reads != 2 {
+				t.Fatalf("expected 2 reads (window 0 + window 1), got %d", reader.reads)
+			}
+		})
+	}
+
+	t.Run("multi-window metadata-agreement reopen retries transparently then stays retryable", func(t *testing.T) {
+		// 1. Transient reopen on window 1 succeeds on retry.
+		reader := &fakePreviewReader{
+			openFn: func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+				desc := prevDesc
+				if attempt == 2 {
+					desc = sameDesc
+				}
+				return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: desc}, nil
+			},
+			readFn: func(ctx context.Context, attempt int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, req content.Range, sink transfer.RangeSink) error {
+				if attempt == 2 {
+					return content.NewRevisionReopenedError(prevDesc, sameDesc)
+				}
+				return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
+			},
+		}
+		var out bytes.Buffer
+		if err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+			FileID:       prevDesc.FileID(),
+			ExpectedSize: &size,
+			Mode:         FilePreviewAutoPhoto,
+		}, func(FilePreviewMeta) (io.Writer, error) {
+			return &out, nil
+		}); err != nil {
+			t.Fatalf("expected transparent reopen retry to succeed, got %v", err)
+		}
+		if !bytes.Equal(out.Bytes(), validMultiWindow) || reader.opens != 2 {
+			t.Fatalf("unexpected retry result: bytesMatch=%v opens=%d", bytes.Equal(out.Bytes(), validMultiWindow), reader.opens)
+		}
+
+		// 2. Repeated reopen stays ErrRevisionReopened without ErrPreviewAutoDeferred or ErrPreviewRevisionChanged.
+		exhausted := &fakePreviewReader{
+			openFn: func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+				return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: prevDesc}, nil
+			},
+			readFn: func(ctx context.Context, _ int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, req content.Range, sink transfer.RangeSink) error {
+				if req.Offset > 0 {
+					return content.NewRevisionReopenedError(prevDesc, sameDesc)
+				}
+				return sink.WriteRange(ctx, req.Offset, validMultiWindow[req.Offset:req.End])
+			},
+		}
+		err := streamFilePreview(context.Background(), context.Background(), exhausted, nil, FilePreviewRequest{
+			FileID:       prevDesc.FileID(),
+			ExpectedSize: &size,
+			Mode:         FilePreviewAutoPhoto,
+		}, func(FilePreviewMeta) (io.Writer, error) {
+			t.Fatal("onReady must not be called on exhausted reopen")
+			return nil, nil
+		})
+		if !errors.Is(err, content.ErrRevisionReopened) || errors.Is(err, ErrPreviewAutoDeferred) || errors.Is(err, ErrPreviewRevisionChanged) {
+			t.Fatalf("expected unwrapped ErrRevisionReopened, got %v", err)
+		}
+		if exhausted.opens != 2 {
+			t.Fatalf("expected bounded 2 opens, got %d", exhausted.opens)
+		}
+	})
+
+	contentCases := []struct {
+		name           string
+		payload        []byte
+		wantUnderlying error
+	}{
+		{
+			name:           "multi-window corrupt JPEG still defers in auto mode",
+			payload:        buildMultiWindowJPEG([]byte{0xff, 0xd9}),
+			wantUnderlying: ErrPreviewCorrupt,
+		},
+		{
+			name:           "multi-window oversized JPEG still defers in auto mode",
+			payload:        buildMultiWindowJPEG(jpegSOF0Tail(16384, 16384)),
+			wantUnderlying: ErrPreviewTooLarge,
+		},
+		{
+			name:           "multi-window APNG still defers in auto mode",
+			payload:        buildMultiWindowAPNG(),
+			wantUnderlying: ErrPreviewUnsupported,
+		},
+	}
+
+	for _, tc := range contentCases {
+		t.Run(tc.name, func(t *testing.T) {
+			payloadSize := uint64(len(tc.payload))
+			desc := previewDescriptor(t, 2, 4, 20, payloadSize, 100, 0xbb)
+			reader := &fakePreviewReader{
+				openFn: func(_ context.Context, attempt int, _ catalog.FileID) (transfer.OpenedRevision, error) {
+					return transfer.OpenedRevision{Handle: previewHandle(attempt), Descriptor: desc}, nil
+				},
+				readFn: func(ctx context.Context, _ int, _ transfer.RevisionHandle, _ content.FileRevisionDescriptor, req content.Range, sink transfer.RangeSink) error {
+					return sink.WriteRange(ctx, req.Offset, tc.payload[req.Offset:req.End])
+				},
+			}
+			err := streamFilePreview(context.Background(), context.Background(), reader, nil, FilePreviewRequest{
+				FileID:       desc.FileID(),
+				ExpectedSize: &payloadSize,
+				Mode:         FilePreviewAutoPhoto,
+			}, func(FilePreviewMeta) (io.Writer, error) {
+				t.Fatal("onReady must not be called on rejected header")
+				return nil, nil
+			})
+			if !errors.Is(err, ErrPreviewAutoDeferred) || !errors.Is(err, tc.wantUnderlying) {
+				t.Fatalf("expected ErrPreviewAutoDeferred wrapping %v, got %v", tc.wantUnderlying, err)
+			}
+			if reader.reads != 2 {
+				t.Fatalf("expected multi-window content rejection on window 1 (2 reads), got %d", reader.reads)
+			}
+		})
+	}
 }

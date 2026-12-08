@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pion/logging"
@@ -20,9 +21,25 @@ const (
 	// stay idle before delivering its initial RFC 4571 STUN Binding Request.
 	defaultFirstStunBindTimeout = 30 * time.Second
 
-	// defaultUnclaimedStunConnTTL bounds how long a packet connection created
-	// from an early STUN Binding Request lives if no ICE agent claims its ufrag.
-	defaultUnclaimedStunConnTTL = 30 * time.Second
+	// defaultMaxPendingTCPHandshakes caps concurrent accepted sockets awaiting
+	// their initial STUN Binding Request per passive listener so unauthenticated
+	// slowloris peers cannot exhaust goroutines or descriptors.
+	defaultMaxPendingTCPHandshakes = 32
+
+	// defaultMaxTCPSocketsPerUfrag caps concurrent accepted TCP streams attached
+	// to one registered (ufrag, local IP) packet connection, leaving headroom for
+	// multi-homed ICE-TCP checks while preventing per-ufrag descriptor floods.
+	defaultMaxTCPSocketsPerUfrag = 32
+
+	// defaultMaxTotalTCPSockets caps combined pending and attached TCP streams
+	// owned by one passive listener across all ufrags.
+	defaultMaxTotalTCPSockets = 64
+
+	// defaultAcceptBackoffInitial and defaultAcceptBackoffMax bound retry delays
+	// after transient Accept errors (such as EMFILE/ENFILE) so passive ICE-TCP
+	// recovers automatically without busy-spinning or permanently dying.
+	defaultAcceptBackoffInitial = 5 * time.Millisecond
+	defaultAcceptBackoffMax     = 1 * time.Second
 
 	// tcpMuxInitialSTUNMaxBytes caps the initial STUN Binding Request read
 	// before a TCP connection is routed to an ICE ufrag.
@@ -46,22 +63,26 @@ const (
 var (
 	errTCPPacketTooLarge     = errors.New("TCP framed packet exceeds RFC 4571 length limit")
 	errDuplicateTCPConn      = errors.New("TCP remote address already registered for ufrag")
+	errUnknownTCPUfrag       = errors.New("TCP STUN ufrag not registered on passive listener")
+	errTCPConnLimitReached   = errors.New("TCP connection limit reached for ufrag")
 	errUnexpectedTCPAddrType = errors.New("TCP listener address is not a TCP address")
 )
 
-type timerStopper func() bool
-
 type passiveTCPMuxConfig struct {
-	listener          net.Listener
-	localAddr         *net.TCPAddr
-	firstStunTimeout  time.Duration
-	unclaimedConnTTL  time.Duration
-	readQueueCapacity int
-	now               func() time.Time
-	// afterFunc must invoke fn asynchronously (matching time.AfterFunc) so
-	// timer callbacks never re-enter mux/packetConn locks synchronously.
-	afterFunc func(time.Duration, func()) timerStopper
-	logger    logging.LeveledLogger
+	listener             net.Listener
+	localAddr            *net.TCPAddr
+	firstStunTimeout     time.Duration
+	readQueueCapacity    int
+	maxPendingHandshakes int
+	maxSocketsPerUfrag   int
+	maxTotalSockets      int
+	acceptBackoffInitial time.Duration
+	acceptBackoffMax     time.Duration
+	now                  func() time.Time
+	// waitBackoff blocks for up to d or until closed closes, returning false
+	// when closed interrupts the wait. Injectable for deterministic tests.
+	waitBackoff func(d time.Duration, closed <-chan struct{}) bool
+	logger      logging.LeveledLogger
 }
 
 type tcpConnKey struct {
@@ -70,30 +91,40 @@ type tcpConnKey struct {
 }
 
 // passiveTCPMux multiplexes inbound RFC 6544 passive ICE-TCP connections on one
-// bound listener into per-ufrag net.PacketConns.
+// bound listener into already-registered per-ufrag net.PacketConns.
+//
+// Connections carrying an unregistered ufrag are rejected immediately: in
+// WindShare's trickle ICE flow, pion/ice registers the local ufrag via
+// GetConnByUfrag before advertising any passive or mapped TCP candidate, so
+// rejecting unknown ufrags eliminates unauthenticated state and buffer growth
+// by construction.
 //
 // Lock order: mu -> tcpPacketConn.mu. Neither lock is ever held across blocking
 // socket I/O, packetConn teardown, or WaitGroup joins, and handleConn checks
-// closed under mu before registering or creating any packet connection so Close
-// always drains deterministically without waiting for STUN or alive timers.
+// closed under mu before attaching to any packet connection so Close always
+// drains deterministically without waiting for STUN timeouts or accept backoff.
 type passiveTCPMux struct {
-	listener          net.Listener
-	localAddr         *net.TCPAddr
-	firstStunTimeout  time.Duration
-	unclaimedConnTTL  time.Duration
-	readQueueCapacity int
-	now               func() time.Time
-	// afterFunc must invoke fn asynchronously (matching time.AfterFunc) so
-	// timer callbacks never re-enter mux/packetConn locks synchronously.
-	afterFunc func(time.Duration, func()) timerStopper
-	logger    logging.LeveledLogger
+	listener             net.Listener
+	localAddr            *net.TCPAddr
+	firstStunTimeout     time.Duration
+	readQueueCapacity    int
+	maxPendingHandshakes int
+	maxSocketsPerUfrag   int
+	maxTotalSockets      int
+	acceptBackoffInitial time.Duration
+	acceptBackoffMax     time.Duration
+	now                  func() time.Time
+	waitBackoff          func(d time.Duration, closed <-chan struct{}) bool
+	logger               logging.LeveledLogger
 
-	mu        sync.Mutex
-	closed    bool
-	pending   map[net.Conn]struct{}
-	conns     map[tcpConnKey]*tcpPacketConn
-	closeDone chan struct{}
-	closeErr  error
+	mu            sync.Mutex
+	closed        bool
+	closedCh      chan struct{}
+	pending       map[net.Conn]struct{}
+	activeSockets int
+	conns         map[tcpConnKey]*tcpPacketConn
+	closeDone     chan struct{}
+	closeErr      error
 
 	wg sync.WaitGroup
 }
@@ -114,37 +145,54 @@ func newPassiveTCPMux(cfg passiveTCPMuxConfig) (*passiveTCPMux, error) {
 	if cfg.firstStunTimeout == 0 {
 		cfg.firstStunTimeout = defaultFirstStunBindTimeout
 	}
-	if cfg.unclaimedConnTTL == 0 {
-		cfg.unclaimedConnTTL = defaultUnclaimedStunConnTTL
-	}
 	if cfg.readQueueCapacity <= 0 {
 		cfg.readQueueCapacity = tcpMuxReadQueueCapacity
+	}
+	if cfg.maxPendingHandshakes <= 0 {
+		cfg.maxPendingHandshakes = defaultMaxPendingTCPHandshakes
+	}
+	if cfg.maxSocketsPerUfrag <= 0 {
+		cfg.maxSocketsPerUfrag = defaultMaxTCPSocketsPerUfrag
+	}
+	if cfg.maxTotalSockets <= 0 {
+		cfg.maxTotalSockets = defaultMaxTotalTCPSockets
+	}
+	if cfg.acceptBackoffInitial <= 0 {
+		cfg.acceptBackoffInitial = defaultAcceptBackoffInitial
+	}
+	if cfg.acceptBackoffMax <= 0 {
+		cfg.acceptBackoffMax = defaultAcceptBackoffMax
+	}
+	if cfg.acceptBackoffMax < cfg.acceptBackoffInitial {
+		cfg.acceptBackoffMax = cfg.acceptBackoffInitial
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
-	if cfg.afterFunc == nil {
-		cfg.afterFunc = func(d time.Duration, fn func()) timerStopper {
-			timer := time.AfterFunc(d, fn)
-			return timer.Stop
-		}
+	if cfg.waitBackoff == nil {
+		cfg.waitBackoff = waitTimerOrClosed
 	}
 	if cfg.logger == nil {
 		cfg.logger = logging.NewDefaultLoggerFactory().NewLogger("ice")
 	}
 
 	m := &passiveTCPMux{
-		listener:          cfg.listener,
-		localAddr:         frozenAddr,
-		firstStunTimeout:  cfg.firstStunTimeout,
-		unclaimedConnTTL:  cfg.unclaimedConnTTL,
-		readQueueCapacity: cfg.readQueueCapacity,
-		now:               cfg.now,
-		afterFunc:         cfg.afterFunc,
-		logger:            cfg.logger,
-		pending:           make(map[net.Conn]struct{}),
-		conns:             make(map[tcpConnKey]*tcpPacketConn),
-		closeDone:         make(chan struct{}),
+		listener:             cfg.listener,
+		localAddr:            frozenAddr,
+		firstStunTimeout:     cfg.firstStunTimeout,
+		readQueueCapacity:    cfg.readQueueCapacity,
+		maxPendingHandshakes: cfg.maxPendingHandshakes,
+		maxSocketsPerUfrag:   cfg.maxSocketsPerUfrag,
+		maxTotalSockets:      cfg.maxTotalSockets,
+		acceptBackoffInitial: cfg.acceptBackoffInitial,
+		acceptBackoffMax:     cfg.acceptBackoffMax,
+		now:                  cfg.now,
+		waitBackoff:          cfg.waitBackoff,
+		logger:               cfg.logger,
+		closedCh:             make(chan struct{}),
+		pending:              make(map[net.Conn]struct{}),
+		conns:                make(map[tcpConnKey]*tcpPacketConn),
+		closeDone:            make(chan struct{}),
 	}
 	m.wg.Add(1)
 	go m.acceptLoop()
@@ -157,11 +205,30 @@ func (m *passiveTCPMux) LocalAddr() net.Addr {
 
 func (m *passiveTCPMux) acceptLoop() {
 	defer m.wg.Done()
+	var backoff time.Duration
 	for {
 		conn, err := m.listener.Accept()
 		if err != nil {
-			m.logger.Debugf("passive ICE-TCP accept stopped on %s: %v", m.localAddr, err)
-			return
+			if m.isClosed() || isPermanentAcceptError(err) {
+				m.logger.Debugf("passive ICE-TCP accept stopped on %s: %v", m.localAddr, err)
+				return
+			}
+			if backoff == 0 {
+				backoff = m.acceptBackoffInitial
+				m.logger.Warnf("passive ICE-TCP accept transient error on %s (retrying in %v): %v", m.localAddr, backoff, err)
+			} else {
+				backoff = min(backoff*2, m.acceptBackoffMax)
+				m.logger.Debugf("passive ICE-TCP accept transient error on %s (retrying in %v): %v", m.localAddr, backoff, err)
+			}
+			if !m.waitBackoff(backoff, m.closedCh) {
+				m.logger.Debugf("passive ICE-TCP accept canceled during backoff on %s", m.localAddr)
+				return
+			}
+			continue
+		}
+		if backoff > 0 {
+			m.logger.Infof("passive ICE-TCP accept recovered on %s after transient error", m.localAddr)
+			backoff = 0
 		}
 		m.mu.Lock()
 		if m.closed {
@@ -169,11 +236,31 @@ func (m *passiveTCPMux) acceptLoop() {
 			_ = conn.Close()
 			return
 		}
+		if len(m.pending) >= m.maxPendingHandshakes || len(m.pending)+m.activeSockets >= m.maxTotalSockets {
+			pendingCount := len(m.pending)
+			activeCount := m.activeSockets
+			m.mu.Unlock()
+			m.logger.Debugf(
+				"passive ICE-TCP admission rejected on %s from %v (pending=%d/%d total=%d/%d)",
+				m.localAddr, conn.RemoteAddr(), pendingCount, m.maxPendingHandshakes, pendingCount+activeCount, m.maxTotalSockets,
+			)
+			_ = conn.Close()
+			continue
+		}
 		m.pending[conn] = struct{}{}
 		m.wg.Add(1)
 		m.mu.Unlock()
 
 		go m.handleConn(conn)
+	}
+}
+
+func (m *passiveTCPMux) isClosed() bool {
+	select {
+	case <-m.closedCh:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -201,10 +288,9 @@ func (m *passiveTCPMux) handleConn(conn net.Conn) {
 		return
 	}
 
-	firstPacket := append([]byte(nil), initialBuf[:n]...)
-	ufrag, ok := extractSTUNBindingUfrag(firstPacket)
+	ufrag, ok := extractSTUNBindingRequestUfrag(initialBuf[:n])
 	if !ok {
-		m.logger.Debugf("passive ICE-TCP rejected non-STUN initial frame on %s", m.localAddr)
+		m.logger.Debugf("passive ICE-TCP rejected invalid initial STUN binding request on %s from %v", m.localAddr, conn.RemoteAddr())
 		m.dropPending(conn)
 		return
 	}
@@ -221,8 +307,9 @@ func (m *passiveTCPMux) handleConn(conn net.Conn) {
 		return
 	}
 
-	// Atomically move conn from pending into an open packet connection while
-	// checking closed under mu, eliminating the post-Close zombie window.
+	// Atomically move conn from pending into an already-registered packet
+	// connection while checking closed under mu, eliminating both the
+	// post-Close zombie window and unauthenticated pre-registration state.
 	m.mu.Lock()
 	delete(m.pending, conn)
 	if m.closed {
@@ -231,7 +318,10 @@ func (m *passiveTCPMux) handleConn(conn net.Conn) {
 		return
 	}
 	key := tcpConnKey{ufrag: ufrag, local: localKey}
-	pc, attached, attachErr := m.attachAcceptedLocked(key, localIP, conn, remoteAddr)
+	pc, attached, attachErr := m.attachAcceptedLocked(key, conn, remoteAddr)
+	if attachErr == nil {
+		m.activeSockets++
+	}
 	m.mu.Unlock()
 
 	if attachErr != nil {
@@ -239,35 +329,34 @@ func (m *passiveTCPMux) handleConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	defer func() {
+		m.mu.Lock()
+		m.activeSockets--
+		m.mu.Unlock()
+	}()
+	firstPacket := append([]byte(nil), initialBuf[:n]...)
 	pc.serveConn(attached, firstPacket)
 }
 
 func (m *passiveTCPMux) attachAcceptedLocked(
 	key tcpConnKey,
-	localIP net.IP,
 	conn net.Conn,
 	remoteAddr net.Addr,
 ) (*tcpPacketConn, *framedTCPConn, error) {
-	if existing := m.conns[key]; existing != nil {
-		attached, err := existing.attachConn(conn, remoteAddr)
-		if err == nil {
-			return existing, attached, nil
-		}
-		if !errors.Is(err, io.ErrClosedPipe) {
-			return nil, nil, err
-		}
+	existing := m.conns[key]
+	if existing == nil {
+		return nil, nil, errUnknownTCPUfrag
+	}
+	attached, err := existing.attachConn(conn, remoteAddr)
+	if err == nil {
+		return existing, attached, nil
+	}
+	if errors.Is(err, io.ErrClosedPipe) {
 		// Existing entry closed concurrently before its onClose detached it.
 		delete(m.conns, key)
+		return nil, nil, errUnknownTCPUfrag
 	}
-
-	pc := m.newPacketConnLocked(key, localIP, true)
-	attached, err := pc.attachConn(conn, remoteAddr)
-	if err != nil {
-		return nil, nil, err
-	}
-	m.conns[key] = pc
-	pc.startUnclaimedTimer(m.unclaimedConnTTL, m.afterFunc)
-	return pc, attached, nil
+	return nil, nil, err
 }
 
 func (m *passiveTCPMux) dropPending(conn net.Conn) {
@@ -297,13 +386,13 @@ func (m *passiveTCPMux) GetConnByUfrag(ufrag string, isIPv6 bool, local net.IP) 
 	}
 	key := tcpConnKey{ufrag: ufrag, local: localKey}
 	pc := m.conns[key]
-	if pc != nil && !pc.claim() {
+	if pc != nil && !pc.retainHandle() {
 		// Entry closed concurrently before onClose detached it; replace with a fresh one.
 		delete(m.conns, key)
 		pc = nil
 	}
 	if pc == nil {
-		pc = m.newPacketConnLocked(key, localIP, false)
+		pc = m.newPacketConnLocked(key, localIP)
 		m.conns[key] = pc
 	}
 	m.mu.Unlock()
@@ -338,6 +427,7 @@ func (m *passiveTCPMux) Close() error {
 		return m.closeErr
 	}
 	m.closed = true
+	close(m.closedCh)
 	pending := make([]net.Conn, 0, len(m.pending))
 	for conn := range m.pending {
 		pending = append(pending, conn)
@@ -364,13 +454,13 @@ func (m *passiveTCPMux) Close() error {
 	return err
 }
 
-func (m *passiveTCPMux) newPacketConnLocked(key tcpConnKey, localIP net.IP, fromStun bool) *tcpPacketConn {
+func (m *passiveTCPMux) newPacketConnLocked(key tcpConnKey, localIP net.IP) *tcpPacketConn {
 	return newTCPPacketConn(tcpPacketConnConfig{
 		localAddr:     m.packetLocalAddr(localIP),
 		queueCapacity: m.readQueueCapacity,
-		claimed:       !fromStun,
-		initialRefs:   boolToInt(!fromStun),
+		maxConns:      m.maxSocketsPerUfrag,
 		now:           m.now,
+		logger:        m.logger,
 		onClose: func(closed *tcpPacketConn) {
 			m.mu.Lock()
 			if m.conns[key] == closed {
@@ -424,30 +514,45 @@ func cloneTCPAddr(src *net.TCPAddr) *net.TCPAddr {
 	return &cloned
 }
 
-func boolToInt(v bool) int {
-	if v {
-		return 1
+func waitTimerOrClosed(d time.Duration, closed <-chan struct{}) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-closed:
+		return false
+	case <-timer.C:
+		return true
 	}
-	return 0
 }
 
-func extractSTUNBindingUfrag(raw []byte) (string, bool) {
+func isPermanentAcceptError(err error) bool {
+	return errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, syscall.EINVAL)
+}
+
+// extractSTUNBindingRequestUfrag validates the initial RFC 6544 passive ICE-TCP
+// frame as a STUN Binding Request carrying a non-empty local:remote USERNAME
+// (RFC 8445 §7.2.2) so non-request Binding traffic or malformed usernames fail
+// closed before attaching a socket to a registered ufrag.
+func extractSTUNBindingRequestUfrag(raw []byte) (string, bool) {
 	msg := &stun.Message{Raw: raw}
 	if err := msg.Decode(); err != nil {
 		return "", false
 	}
-	if msg.Type.Method != stun.MethodBinding {
+	if msg.Type != stun.BindingRequest {
 		return "", false
 	}
 	username, err := msg.Get(stun.AttrUsername)
 	if err != nil {
 		return "", false
 	}
-	ufrag, _, _ := strings.Cut(string(username), ":")
-	if ufrag == "" {
+	local, remote, ok := strings.Cut(string(username), ":")
+	if !ok || local == "" || remote == "" || strings.Contains(remote, ":") {
 		return "", false
 	}
-	return ufrag, true
+	return local, true
 }
 
 // readStreamingPacket reads one RFC 4571 §2 length-prefixed packet from conn.
@@ -471,9 +576,12 @@ func readStreamingPacket(conn net.Conn, buf []byte) (int, error) {
 
 // writeStreamingPacket writes one RFC 4571 §2 length-prefixed packet in a
 // single Write call so header and payload are not split across TCP segments.
-func writeStreamingPacket(conn net.Conn, payload []byte) (int, error) {
+// It reports desynced=true whenever a partial frame entered the byte stream
+// (n > 0 && n != total), because RFC 4571 has no resync marker and any further
+// write on that TCP stream would corrupt framing permanently.
+func writeStreamingPacket(conn net.Conn, payload []byte) (written int, desynced bool, err error) {
 	if len(payload) > math.MaxUint16 {
-		return 0, errTCPPacketTooLarge
+		return 0, false, errTCPPacketTooLarge
 	}
 	total := rfc4571HeaderBytes + len(payload)
 	var stack [tcpWriteStackBufferBytes]byte
@@ -486,11 +594,17 @@ func writeStreamingPacket(conn net.Conn, payload []byte) (int, error) {
 	binary.BigEndian.PutUint16(frame[:rfc4571HeaderBytes], uint16(len(payload)))
 	copy(frame[rfc4571HeaderBytes:], payload)
 	n, err := conn.Write(frame)
+	if n > 0 && n != total {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return 0, true, err
+	}
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if n != total {
-		return 0, io.ErrShortWrite
+		return 0, false, io.ErrShortWrite
 	}
-	return len(payload), nil
+	return len(payload), false, nil
 }

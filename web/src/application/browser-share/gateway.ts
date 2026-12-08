@@ -8,7 +8,7 @@ import {
   MemoryCatalogPageStore,
   type CatalogPageStore,
 } from '../../catalog/page-store'
-import { type CatalogEntry, type ShareDescriptor } from '../../catalog/records'
+import { type CatalogEntry, type CatalogPage, type ShareDescriptor } from '../../catalog/records'
 import { decodePreloadedRootPage, seedPreloadedRootPage } from '../../catalog/root-preload'
 import {
   SelectionPolicy,
@@ -58,9 +58,29 @@ export interface BrowsePage {
   readonly directory: BrowseDirectory
   readonly pageIndex: number
   readonly pageCount: number
-  readonly entryCount: number
   readonly omittedCount: bigint
   readonly entries: readonly CatalogEntry[]
+}
+
+export interface BrowseEntryMatch {
+  readonly entry: CatalogEntry
+  readonly page: BrowsePage
+}
+
+export interface BrowseSession {
+  page(
+    directory: BrowseDirectory,
+    pageIndex: number,
+    options?: {
+      readonly signal?: AbortSignal
+      readonly explicitRetry?: boolean
+    },
+  ): Promise<BrowsePage>
+  peekCachedPage(
+    directory: BrowseDirectory,
+    pageIndex: number,
+  ): BrowsePage | undefined
+  cancel(reason?: unknown): void
 }
 
 export class BrowseNavigationError extends Error {
@@ -152,21 +172,37 @@ export class JoinedBrowserShare {
     return this.#catalog.subscribeScanProgress(listener)
   }
 
-  async page(
+  async findEntry(
     directory: BrowseDirectory,
-    pageIndex: number,
-    options: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean } = {},
-  ): Promise<BrowsePage> {
-    const committed = await this.#catalog.loadDirectory(directory.id, options)
-    const page = await this.#catalog.page(committed, pageIndex, options.signal)
+    name: string,
+    options: {
+      readonly signal?: AbortSignal
+      readonly explicitRetry?: boolean
+    } = {},
+  ): Promise<BrowseEntryMatch | undefined> {
+    const match = await this.#catalog.findEntry(directory.id, name, options)
+    if (match === undefined) return undefined
     return Object.freeze({
-      directory,
-      pageIndex,
-      pageCount: committed.pageCount,
-      entryCount: committed.entryCount,
-      omittedCount: committed.omittedCount,
-      entries: page.entries,
+      entry: match.entry,
+      page: freezeBrowsePage(directory, match.page),
     })
+  }
+
+  createBrowseSession(): BrowseSession {
+    const session = this.#catalog.createBrowseSession()
+    return {
+      page: async (directory, pageIndex, options = {}) => {
+        const page = await session.browsePage(directory.id, pageIndex, options)
+        return freezeBrowsePage(directory, page)
+      },
+      peekCachedPage: (directory, pageIndex) => {
+        const page = session.peekCachedPage(directory.id, pageIndex)
+        return page === undefined ? undefined : freezeBrowsePage(directory, page)
+      },
+      cancel: (reason) => {
+        session.cancel(reason)
+      },
+    }
   }
 
   beginPreviewConnectivity(): ConnectivityActivation {
@@ -331,8 +367,8 @@ export class BrowserReceiverGateway {
     let reportAdopted = false
     let relay: RelayReceiverConnection | undefined
     let session: ReceiverSessionRuntime | undefined
-    let store: CatalogPageStore | undefined
     let catalog: CatalogClient | undefined
+    let store: CatalogPageStore | undefined
     let supervisor: ReceiverReconnectSupervisor | undefined
     let sessionFactory: BrowserSessionFactory | undefined
     try {
@@ -359,7 +395,7 @@ export class BrowserReceiverGateway {
       // masquerade as remote catalog_invalid protocol rejections.
       store = this.#createCatalogStore()
       if (initial.preloadedRoot !== undefined) {
-        await seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
+        seedPreloadedRootPage(store, descriptor, initial.preloadedRoot, signal)
       }
       signal?.throwIfAborted()
       const recoveryIdentity = [
@@ -396,7 +432,6 @@ export class BrowserReceiverGateway {
         descriptor,
         operations: supervisor.catalogOperations,
         store,
-        storageIdentity: recoveryIdentity,
       })
       signal?.throwIfAborted()
       return new JoinedBrowserShare({
@@ -437,6 +472,16 @@ export class BrowserReceiverGateway {
     const reportAdopted = resolved.report !== undefined && onReport?.(resolved.report) === true
     return { relayBases: resolved.candidates, report: resolved.report, reportAdopted }
   }
+}
+
+function freezeBrowsePage(directory: BrowseDirectory, page: CatalogPage): BrowsePage {
+  return Object.freeze({
+    directory,
+    pageIndex: page.pageIndex,
+    pageCount: page.pageCount,
+    omittedCount: page.omittedCount,
+    entries: page.entries,
+  })
 }
 
 async function cleanupFailedJoin(resources: {

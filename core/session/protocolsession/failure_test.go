@@ -212,3 +212,82 @@ func TestSendEvidenceAndUncertainErrorClosure(t *testing.T) {
 		t.Fatalf("MarkSendUncertain(ErrNotSent) = %v, IsNotSent=%v", bare, IsNotSent(bare))
 	}
 }
+
+func TestOperationErrorScopeAdmissibilityMatrix(t *testing.T) {
+	allScopes := []uint8{
+		0, 1, OperationScopeDirectory, OperationScopeRevision,
+		OperationScopeBlock, OperationScopePeer, 6,
+	}
+	allowed := map[MessageKind]map[uint8]bool{
+		MessageListChildren:  {OperationScopeDirectory: true},
+		MessageOpenRevisions: {OperationScopeRevision: true},
+		MessageRenewLease:    {OperationScopeRevision: true},
+		MessageReleaseLease:  {OperationScopeRevision: true},
+		MessageRequestBlocks: {OperationScopeBlock: true, OperationScopeRevision: true},
+		MessagePeerOffer:     {OperationScopePeer: true},
+		MessageLaneAttach:    {},
+		MessageKind(0):       {},
+		MessageBlockFragment: {},
+	}
+	for requestKind, scopes := range allowed {
+		wantAllowsError := len(scopes) > 0
+		if got := MessageAllowedForOperation(requestKind, MessageOperationError); got != wantAllowsError {
+			t.Fatalf("MessageAllowedForOperation(%d, MessageOperationError) = %t, want %t", requestKind, got, wantAllowsError)
+		}
+		wantAllowsRetry := requestKind.IsRequest() || requestKind == MessageLaneAttach
+		if got := MessageAllowedForOperation(requestKind, MessageOperationRetry); got != wantAllowsRetry {
+			t.Fatalf("MessageAllowedForOperation(%d, MessageOperationRetry) = %t, want %t", requestKind, got, wantAllowsRetry)
+		}
+		for _, scope := range allScopes {
+			want := scopes[scope]
+			if got := OperationErrorScopeAllowed(requestKind, scope); got != want {
+				t.Fatalf("OperationErrorScopeAllowed(%d, %d) = %t, want %t", requestKind, scope, got, want)
+			}
+		}
+	}
+}
+
+func TestValidateOperationErrorForRequestAndFailureScopeViolation(t *testing.T) {
+	blockFailure := OperationFailure{
+		Scope:   OperationScopeBlock,
+		Code:    blockOperationCodeFirst,
+		Message: "block rejected",
+	}
+	body, err := EncodeOperationFailure(blockFailure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded, err := ValidateOperationErrorForRequest(MessageRequestBlocks, body); err != nil || decoded != blockFailure {
+		t.Fatalf("valid request_blocks failure = (%+v, %v)", decoded, err)
+	}
+	for _, disallowed := range []MessageKind{MessageLaneAttach, MessagePeerOffer, MessageListChildren, MessageOpenRevisions} {
+		decoded, err := ValidateOperationErrorForRequest(disallowed, body)
+		if !errors.Is(err, ErrInvalidOperationFailure) || decoded != blockFailure {
+			t.Fatalf("disallowed request %d = (%+v, %v), want decoded failure + ErrInvalidOperationFailure", disallowed, decoded, err)
+		}
+	}
+	if decoded, err := ValidateOperationErrorForRequest(MessageRequestBlocks, []byte{0xf6}); !errors.Is(err, ErrInvalidOperationFailure) || decoded != (OperationFailure{}) {
+		t.Fatalf("malformed body = (%+v, %v)", decoded, err)
+	}
+
+	violation, err := NewAuthenticatedFailureScopeViolation(blockFailure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !violation.Valid() || violation.Code() != AuthenticatedOperationViolationFailureScope {
+		t.Fatalf("scope violation = %+v", violation)
+	}
+	snapshot, ok := violation.Failure()
+	if !ok || snapshot.Scope != blockFailure.Scope || snapshot.Code != blockFailure.Code || snapshot.Message != blockFailure.Message {
+		t.Fatalf("scope violation snapshot = (%+v, %t)", snapshot, ok)
+	}
+	id := OperationID(7)
+	errMsg, _ := NewMessage(MessageOperationError, &id, body)
+	ansMsg, _ := NewMessage(MessagePeerAnswer, &id, []byte{0xa0})
+	if !violation.MatchesAuthenticatedMessage(errMsg) || violation.MatchesAuthenticatedMessage(ansMsg) {
+		t.Fatal("MatchesAuthenticatedMessage mismatch for scope violation")
+	}
+	if _, err := NewAuthenticatedFailureScopeViolation(OperationFailure{Scope: OperationScopeBlock, Code: revisionOperationCodeFirst}); !errors.Is(err, ErrInvalidAuthenticatedOperationViolation) {
+		t.Fatalf("invalid failure violation = %v", err)
+	}
+}

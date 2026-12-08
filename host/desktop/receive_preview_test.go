@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -67,6 +69,39 @@ func makeFrameBombGIFBytes(width, height uint16, frames int) []byte {
 	return buf.Bytes()
 }
 
+func makeCraftedVP8XBombWebPBytes() []byte {
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	var riffLen [4]byte
+	binary.LittleEndian.PutUint32(riffLen[:], 40)
+	buf.Write(riffLen[:])
+	buf.WriteString("WEBP")
+	buf.WriteString("VP8X")
+	var chunkLen [4]byte
+	binary.LittleEndian.PutUint32(chunkLen[:], 10)
+	buf.Write(chunkLen[:])
+	buf.Write(make([]byte, 10)) // 1x1 canvas, flags = 0
+	buf.WriteString("VP8 ")
+	buf.Write(chunkLen[:])
+	buf.Write([]byte{0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a})
+	var dims [4]byte
+	binary.LittleEndian.PutUint16(dims[0:2], 16383)
+	binary.LittleEndian.PutUint16(dims[2:4], 16383)
+	buf.Write(dims[:])
+	return buf.Bytes()
+}
+
+func makeCraftedMissingPrefixBombJPEGBytes() []byte {
+	// 47-byte crafted SOI + bare C0(1x1) + real FF C0(65535x65535) + FF DA.
+	return []byte{
+		0xff, 0xd8,
+		0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+		0xff, 0xc0, 0x00, 0x11, 0x08, 0xff, 0xff, 0xff, 0xff,
+		0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+		0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x3f, 0x00,
+	}
+}
+
 func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -82,14 +117,19 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	longLogBytes := []byte(strings.Repeat("中文日志记录 WindShare 预览测试\n", 10_000))
 	binaryBytes := []byte{0x7f, 'E', 'L', 'F', 0x00, 0x01, 0x02, 0x03}
 	bombGifBytes := makeFrameBombGIFBytes(2000, 2000, 12)
+	bombWebPBytes := makeCraftedVP8XBombWebPBytes()
+	bombJPEGBytes := makeCraftedMissingPrefixBombJPEGBytes()
 
-	for name, data := range map[string][]byte{
+	files := map[string][]byte{
 		"photo.png":   photoBytes,
 		"long.log":    longLogBytes,
 		"app.bin":     binaryBytes,
 		"bomb.gif":    bombGifBytes,
+		"bomb.webp":   bombWebPBytes,
+		"bomb.jpg":    bombJPEGBytes,
 		"drifted.txt": []byte("before modification"),
-	} {
+	}
+	for name, data := range files {
 		if err := os.WriteFile(filepath.Join(sharedDir, name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -222,10 +262,10 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := readUntil(func(s Snapshot) bool {
-		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 5
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == len(files)
 	})
 
-	entries := make(map[string]ReceiveEntryView, 5)
+	entries := make(map[string]ReceiveEntryView, len(files))
 	for _, e := range snap.ReceiveSession.Entries {
 		entries[e.Name] = e
 	}
@@ -329,6 +369,40 @@ func TestHostDesktopReceivePreviewEndToEndAndSecurity(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusRequestEntityTooLarge || bombErr.Code != "preview_too_large" {
 		t.Fatalf("expected 413 preview_too_large, got %d %+v", resp.StatusCode, bombErr)
+	}
+
+	// 6b. Crafted 48-byte VP8X(1x1) + VP8 (16383x16383) WebP is rejected in both auto and manual modes.
+	bombWebP := entries["bomb.webp"]
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=auto&allow_text=0", sid, bombWebP.NodeID, *bombWebP.Size), "preview-secret", "")
+	var autoWebPErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&autoWebPErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || autoWebPErr.Code != "preview_deferred" {
+		t.Fatalf("expected 409 preview_deferred for crafted WebP in auto mode, got %d %+v", resp.StatusCode, autoWebPErr)
+	}
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=manual&allow_text=0", sid, bombWebP.NodeID, *bombWebP.Size), "preview-secret", "")
+	var manualWebPErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&manualWebPErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity || manualWebPErr.Code != "preview_corrupt" {
+		t.Fatalf("expected 422 preview_corrupt for crafted WebP in manual mode, got %d %+v", resp.StatusCode, manualWebPErr)
+	}
+
+	// 6c. Crafted 47-byte missing-0xFF-prefix JPEG bomb is rejected in both auto and manual modes.
+	bombJPEG := entries["bomb.jpg"]
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=auto&allow_text=0", sid, bombJPEG.NodeID, *bombJPEG.Size), "preview-secret", "")
+	var autoJPEGErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&autoJPEGErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || autoJPEGErr.Code != "preview_deferred" {
+		t.Fatalf("expected 409 preview_deferred for crafted JPEG in auto mode, got %d %+v", resp.StatusCode, autoJPEGErr)
+	}
+	resp = doPreview(fmt.Sprintf("session_id=%s&file_id=%s&expected_size=%d&mode=manual&allow_text=0", sid, bombJPEG.NodeID, *bombJPEG.Size), "preview-secret", "")
+	var manualJPEGErr Failure
+	_ = json.NewDecoder(resp.Body).Decode(&manualJPEGErr)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity || manualJPEGErr.Code != "preview_corrupt" {
+		t.Fatalf("expected 422 preview_corrupt for crafted JPEG in manual mode, got %d %+v", resp.StatusCode, manualJPEGErr)
 	}
 
 	// 7. Modifying a shared file on disk after catalog commit returns 409 preview_revision_changed.
@@ -591,4 +665,275 @@ func TestHostDesktopSingleFilePreviewRevisionChangedLocksSessionAndKeepsMultiFil
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return multiStartCalls.Load() == 1
 	})
+}
+
+func TestClassifyPreviewHTTPErrorPrioritizesRevisionChangedOverAutoDeferred(t *testing.T) {
+	cases := []struct {
+		name        string
+		err         error
+		wantStatus  int
+		wantCode    string
+		wantChanged bool
+	}{
+		{
+			name:        "revision changed wins even if also wrapped with auto deferred",
+			err:         fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewRevisionChanged),
+			wantStatus:  http.StatusConflict,
+			wantCode:    "preview_revision_changed",
+			wantChanged: true,
+		},
+		{
+			name:       "auto deferred wrapping corrupt stays preview_deferred",
+			err:        fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewCorrupt),
+			wantStatus: http.StatusConflict,
+			wantCode:   "preview_deferred",
+		},
+		{
+			name:       "auto deferred wrapping too large stays preview_deferred",
+			err:        fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewTooLarge),
+			wantStatus: http.StatusConflict,
+			wantCode:   "preview_deferred",
+		},
+		{
+			name:       "auto deferred wrapping unsupported stays preview_deferred",
+			err:        fmt.Errorf("%w: %w", engine.ErrPreviewAutoDeferred, engine.ErrPreviewUnsupported),
+			wantStatus: http.StatusConflict,
+			wantCode:   "preview_deferred",
+		},
+		{
+			name:       "closed session maps to 503 preview_session_unavailable",
+			err:        engine.ErrClosed,
+			wantStatus: http.StatusServiceUnavailable,
+			wantCode:   "preview_session_unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status, payload := classifyPreviewHTTPError(tc.err)
+			if status != tc.wantStatus || payload == nil || payload.Code != tc.wantCode {
+				t.Fatalf("classifyPreviewHTTPError(%v) = (%d, %+v), want (%d, %q)", tc.err, status, payload, tc.wantStatus, tc.wantCode)
+			}
+			if got := isPreviewSourceChanged(tc.err, payload); got != tc.wantChanged {
+				t.Fatalf("isPreviewSourceChanged(%v) = %v, want %v", tc.err, got, tc.wantChanged)
+			}
+		})
+	}
+}
+
+type midStreamPreviewSession struct {
+	*fakeReceiveSession
+	meta    engine.FilePreviewMeta
+	partial []byte
+	err     error
+}
+
+func (m *midStreamPreviewSession) StreamFilePreview(
+	_ context.Context,
+	_ engine.FilePreviewRequest,
+	onReady func(engine.FilePreviewMeta) (io.Writer, error),
+) error {
+	w, err := onReady(m.meta)
+	if err != nil {
+		return err
+	}
+	if len(m.partial) > 0 {
+		if _, err := w.Write(m.partial); err != nil {
+			return err
+		}
+	}
+	return m.err
+}
+
+func decodePreviewTrailerFailure(t *testing.T, raw string) Failure {
+	t.Helper()
+	if raw == "" {
+		t.Fatal("expected non-empty preview error trailer")
+	}
+	decoded, err := hex.DecodeString(raw)
+	if err != nil {
+		t.Fatalf("decode trailer hex %q: %v", raw, err)
+	}
+	var payload Failure
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		t.Fatalf("unmarshal trailer json %q: %v", string(decoded), err)
+	}
+	return payload
+}
+
+func TestHostDesktopReceivePreviewMidStreamTrailerErrors(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var multiRoot, singleRoot catalog.DirectoryID
+	var fileA, fileB, singleFile catalog.FileID
+	multiRoot[0], fileA[0], fileB[0] = 0x91, 0x92, 0x93
+	singleRoot[0], singleFile[0] = 0x94, 0x95
+	entryA, _ := catalog.NewFileEntry(fileA, "a.png", 1024, catalog.ModifiedTime{})
+	entryB, _ := catalog.NewFileEntry(fileB, "b.txt", 0, catalog.ModifiedTime{})
+	singleEntry, _ := catalog.NewFileEntry(singleFile, "solo.png", 1024, catalog.ModifiedTime{})
+
+	multiSession := &midStreamPreviewSession{
+		fakeReceiveSession: newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+			multiRoot: {DirectoryID: multiRoot, Entries: []catalog.Entry{entryA, entryB}},
+		}),
+	}
+	singleSession := &midStreamPreviewSession{
+		fakeReceiveSession: newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+			singleRoot: {DirectoryID: singleRoot, Entries: []catalog.Entry{singleEntry}},
+		}),
+	}
+
+	openStep := 0
+	app := newApplication("preview-trailer-session", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close: func(context.Context) error {
+			multiSession.Close()
+			singleSession.Close()
+			return nil
+		},
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			openStep++
+			if openStep == 1 {
+				multiSession.markConnected(multiRoot)
+				return multiSession, nil
+			}
+			singleSession.markConnected(singleRoot)
+			return singleSession, nil
+		},
+		log: func(string, any) {},
+	})
+	srv, err := listen(app, "trailer-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		srv.close()
+		_ = app.close()
+	}()
+
+	fetch := func(sid string, fid catalog.FileID, expectedSize uint64) (*http.Response, []byte) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf(
+			"http://%s/receive/preview?session_id=%s&file_id=%s&expected_size=%d&mode=manual&allow_text=1",
+			srv.address, sid, encodeIdentity(fid[:]), expectedSize,
+		), nil)
+		req.Header.Set("Authorization", "Bearer trailer-secret")
+		resp, reqErr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if reqErr != nil {
+			t.Fatalf("preview request: %v", reqErr)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read chunked preview body: %v", readErr)
+		}
+		return resp, body
+	}
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("open multi-file: %+v", res.Error)
+	}
+	multiSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && len(s.ReceiveSession.Entries) == 2
+	})
+	multiSID := multiSnap.ReceiveSession.SessionID
+
+	// 1. Multi-file mid-stream RevisionChanged propagates via trailer without aborting HTTP or locking session.
+	multiSession.meta = engine.FilePreviewMeta{
+		Kind: engine.FilePreviewImage, MIMEType: "image/png", FileSize: 1024, PayloadSize: 1024, Width: 32, Height: 32,
+	}
+	multiSession.partial = []byte("partial-png-bytes")
+	multiSession.err = engine.ErrPreviewRevisionChanged
+	resp, body := fetch(multiSID, fileA, 1024)
+	if resp.StatusCode != http.StatusOK || string(body) != "partial-png-bytes" {
+		t.Fatalf("multi mid-stream status=%d body=%q", resp.StatusCode, string(body))
+	}
+	if resp.Header.Get(previewPayloadSizeHeader) != "1024" {
+		t.Fatalf("expected payload size header 1024, got %q", resp.Header.Get(previewPayloadSizeHeader))
+	}
+	trailerErr := decodePreviewTrailerFailure(t, resp.Trailer.Get(previewErrorTrailerHeader))
+	if trailerErr.Code != "preview_revision_changed" {
+		t.Fatalf("expected preview_revision_changed trailer, got %+v", trailerErr)
+	}
+	if app.snapshot().ReceiveSession.SingleFileSourceChanged {
+		t.Fatal("multi-file mid-stream drift must not latch SingleFileSourceChanged")
+	}
+
+	// 2. Mid-stream engine failure preserves structured engine_code in trailer,
+	// including over raw HTTP/1.1 requests with Connection: close (matching windshare-host).
+	multiSession.err = context.DeadlineExceeded
+	resp, _ = fetch(multiSID, fileA, 1024)
+	deadlineTrailer := decodePreviewTrailerFailure(t, resp.Trailer.Get(previewErrorTrailerHeader))
+	if deadlineTrailer.Code != "preview_failed" || deadlineTrailer.EngineCode != string(engine.FailureDeadline) {
+		t.Fatalf("expected preview_failed/deadline trailer, got %+v", deadlineTrailer)
+	}
+	rawConn, dialErr := net.DialTimeout("tcp", srv.address, 2*time.Second)
+	if dialErr != nil {
+		t.Fatalf("dial loopback preview server: %v", dialErr)
+	}
+	rawReq := fmt.Sprintf(
+		"GET /receive/preview?session_id=%s&file_id=%s&expected_size=1024&mode=manual&allow_text=0 HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer trailer-secret\r\nConnection: close\r\n\r\n",
+		multiSID, encodeIdentity(fileA[:]), srv.address,
+	)
+	if _, writeErr := io.WriteString(rawConn, rawReq); writeErr != nil {
+		_ = rawConn.Close()
+		t.Fatalf("write raw preview request: %v", writeErr)
+	}
+	rawResp, readRawErr := io.ReadAll(rawConn)
+	_ = rawConn.Close()
+	if readRawErr != nil {
+		t.Fatalf("read raw preview response: %v", readRawErr)
+	}
+	wire := string(rawResp)
+	if !strings.Contains(wire, "Transfer-Encoding: chunked\r\n") ||
+		!strings.Contains(wire, "X-Windshare-Preview-Payload-Size: 1024\r\n") ||
+		!strings.Contains(wire, "\r\n0\r\nX-Windshare-Preview-Error: ") {
+		t.Fatalf("unexpected raw HTTP/1.1 Connection: close chunked trailer wire format:\n%s", wire)
+	}
+
+	// 3. Empty 0-byte text preview completes cleanly over chunked encoding with empty trailer.
+	multiSession.meta = engine.FilePreviewMeta{
+		Kind: engine.FilePreviewText, MIMEType: "text/plain; charset=utf-8", FileSize: 0, PayloadSize: 0,
+	}
+	multiSession.partial = nil
+	multiSession.err = nil
+	resp, body = fetch(multiSID, fileB, 0)
+	if resp.StatusCode != http.StatusOK || len(body) != 0 || resp.Trailer.Get(previewErrorTrailerHeader) != "" {
+		t.Fatalf("empty text preview status=%d len=%d trailer=%q", resp.StatusCode, len(body), resp.Trailer.Get(previewErrorTrailerHeader))
+	}
+
+	// 4. Single-file mid-stream RevisionChanged both latches host authority and delivers trailer error.
+	if res := app.execute(Request{ID: "2", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("open single-file: %+v", res.Error)
+	}
+	singleSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.SessionID != multiSID && s.ReceiveSession.SingleFile != nil
+	})
+	singleSession.meta = engine.FilePreviewMeta{
+		Kind: engine.FilePreviewImage, MIMEType: "image/png", FileSize: 1024, PayloadSize: 1024, Width: 32, Height: 32,
+	}
+	singleSession.partial = []byte("first-chunk")
+	singleSession.err = engine.ErrPreviewRevisionChanged
+	resp, _ = fetch(singleSnap.ReceiveSession.SessionID, singleFile, 1024)
+	singleTrailer := decodePreviewTrailerFailure(t, resp.Trailer.Get(previewErrorTrailerHeader))
+	if singleTrailer.Code != "preview_revision_changed" {
+		t.Fatalf("expected single-file preview_revision_changed trailer, got %+v", singleTrailer)
+	}
+	if !app.snapshot().ReceiveSession.SingleFileSourceChanged {
+		t.Fatal("expected single-file mid-stream drift to latch SingleFileSourceChanged")
+	}
+
+	// 5. Oversized failure message trims to slim Failure so trailer stays within header bounds.
+	oversized, encErr := encodePreviewErrorTrailer(&Failure{
+		Code:       "preview_failed",
+		EngineCode: string(engine.FailureSessionFailed),
+		Message:    strings.Repeat("x", maxPreviewTrailerHexBytes),
+	})
+	if encErr != nil || len(oversized) > maxPreviewTrailerHexBytes {
+		t.Fatalf("encodePreviewErrorTrailer oversized len=%d err=%v", len(oversized), encErr)
+	}
+	slim := decodePreviewTrailerFailure(t, oversized)
+	if slim.Code != "preview_failed" || slim.EngineCode != string(engine.FailureSessionFailed) {
+		t.Fatalf("unexpected slim trailer payload: %+v", slim)
+	}
 }

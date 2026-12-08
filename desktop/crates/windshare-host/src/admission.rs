@@ -88,14 +88,18 @@ impl Controller {
         if slot.operations.len() >= MAXIMUM_OPERATIONS {
             return Err("Share limit reached; restart after stopping shares".into());
         }
-        let state = match make_command(id.clone(), &paths).and_then(|command| {
-            command.validate()?;
-            self.commands
-                .try_send(command)
-                .map_err(|error| format!("Share queue unavailable: {error}"))
-        }) {
-            Ok(()) => OperationState::Submitting,
+        let state = match make_command(id.clone(), &paths) {
             Err(message) => OperationState::Rejected(Failure::new("submission_failed", message)),
+            Ok(command) => match command.validate() {
+                Err(error) => OperationState::Rejected(error.into_failure()),
+                Ok(()) => match self.commands.try_send(command) {
+                    Ok(()) => OperationState::Submitting,
+                    Err(error) => OperationState::Rejected(Failure::new(
+                        "submission_failed",
+                        format!("Share queue unavailable: {error}"),
+                    )),
+                },
+            },
         };
         let submitted = matches!(state, OperationState::Submitting);
         if let OperationState::Rejected(failure) = &state {

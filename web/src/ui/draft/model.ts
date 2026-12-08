@@ -46,7 +46,9 @@ function filePresentationKind(name: string, expectedSize?: bigint): 'photo' | 'v
 }
 
 export function shareIdentityFromRoot(page: BrowsePage, shareInstance: string): ShareIdentity {
-  const sole = page.entryCount === 1 && page.omittedCount === 0n && page.entries.length === 1
+  // Multi-page directories always contain at least two entries by protocol, so
+  // only a single-page terminal root with zero omissions can be a sole target.
+  const sole = page.pageCount === 1 && page.pageIndex === 0 && page.omittedCount === 0n && page.entries.length === 1
     ? page.entries[0] : undefined
   if (sole?.kind === 'file') {
     const kind = filePresentationKind(sole.name, sole.expectedSize)

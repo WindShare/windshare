@@ -3,7 +3,7 @@ import { getSuperShareCodesStub, hasMediaType, jsonResponse, parseJsonObject, re
 import { IDEMPOTENCY_KEY_HEADER } from '../idempotency'
 import { emit, logRequestSourceRejected, summarizeStorageError } from '../log'
 import { requestSource } from '../source'
-import { canonicalCode, hashCode, hashSource } from './code'
+import { canonicalCode, hashCode } from './code'
 
 const MAX_REDEEM_BYTES = 1024
 const NO_STORE = { 'Cache-Control': 'no-store' }
@@ -39,20 +39,19 @@ export async function handleRedeem(
   const body = await readBoundedText(request, MAX_REDEEM_BYTES)
   if (!body.ok) return jsonResponse({ error: 'body_too_large' }, 413, NO_STORE)
   const data = parseJsonObject(body.text)
-  const sourceBucket = hashSource(source.key)
   const code = canonicalCode(data?.code)
   if (!data || !code || Object.keys(data).length !== 1) {
-    emit('warn', 'supershare_code_rejected', { reason: 'format', source_bucket: sourceBucket })
+    emit('warn', 'supershare_code_rejected', { reason: 'format' })
     return jsonResponse({ error: 'supershare_code_invalid' }, 400, NO_STORE)
   }
   const key = parseOptionalRedeemIdempotencyKey(request.headers.get(IDEMPOTENCY_KEY_HEADER))
   if (!key.ok) {
-    emit('warn', 'supershare_code_rejected', { reason: 'invalid_idempotency_key', source_bucket: sourceBucket })
+    emit('warn', 'supershare_code_rejected', { reason: 'invalid_idempotency_key' })
     return jsonResponse({ error: 'invalid_idempotency_key' }, 400, NO_STORE)
   }
   try {
     const result = await getSuperShareCodesStub(env).redeemCode({
-      sourceBucket,
+      source: source.key,
       codeHash: hashCode(code),
       idempotencyKey: key.value,
       now: nowSec(),
@@ -70,7 +69,6 @@ export async function handleRedeem(
     }
   } catch (error) {
     emit('error', 'supershare_storage_unavailable', {
-      source_bucket: sourceBucket,
       ...summarizeStorageError(error),
     })
     return jsonResponse({ error: 'service_unavailable' }, 503, NO_STORE)

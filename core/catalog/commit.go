@@ -397,10 +397,6 @@ func (s *CatalogStore) buildDirectoryPages(
 		for offset := range entries {
 			entries[offset] = commit.children[start+offset].Entry()
 		}
-		omitted := uint64(0)
-		if pageIndex == len(pageEnds)-1 {
-			omitted = commit.omittedCount
-		}
 		payload, commitment, retainedBytes, err := encodeAndAcceptPage(
 			CatalogPageSpec{
 				ShareInstance: s.shareInstance,
@@ -410,7 +406,7 @@ func (s *CatalogStore) buildDirectoryPages(
 				PageCount:     pageCount,
 				Previous:      previous,
 				Entries:       entries,
-				OmittedCount:  omitted,
+				OmittedCount:  commit.omittedCount,
 			},
 			&validator,
 			meter,

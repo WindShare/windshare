@@ -25,7 +25,10 @@ func (a *Authority) startCloseLocked(entry *pathSockets) *socketClosure {
 	go func() {
 		err := entry.close()
 		a.mu.Lock()
-		delete(a.paths, entry.key)
+		if a.paths[entry.key] == entry {
+			delete(a.paths, entry.key)
+		}
+		delete(a.entries, entry)
 		a.udpCount -= len(entry.addresses)
 		a.tcpCount -= entry.tcpCount()
 		a.notifyLocked()
@@ -46,8 +49,8 @@ func (a *Authority) Close() error {
 	closing := &socketClosure{done: make(chan struct{})}
 	a.closing = closing
 	a.notifyLocked()
-	paths := make([]*socketClosure, 0, len(a.paths))
-	for _, entry := range a.paths {
+	paths := make([]*socketClosure, 0, len(a.entries))
+	for entry := range a.entries {
 		paths = append(paths, a.startCloseLocked(entry))
 	}
 	a.mu.Unlock()

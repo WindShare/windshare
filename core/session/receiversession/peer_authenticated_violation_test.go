@@ -134,6 +134,11 @@ func TestReceiverPeerAuthenticatedViolationEvidenceCodes(t *testing.T) {
 			PeerProvenanceRemoteContinuationViolation,
 			PeerDiagnosticRemoteContinuationViolation,
 		},
+		{
+			protocolsession.AuthenticatedOperationViolationFailureScope,
+			PeerProvenanceRemoteFailureScopeViolation,
+			PeerDiagnosticRemoteFailureScopeViolation,
+		},
 	}
 	for _, test := range tests {
 		violation, err := protocolsession.NewAuthenticatedOperationViolation(test.code)
@@ -144,6 +149,29 @@ func TestReceiverPeerAuthenticatedViolationEvidenceCodes(t *testing.T) {
 		if !ok || evidence.transition.provenance != test.want || !receiverPeerDiagnosticsContain(evidence.diagnostics, test.diag) {
 			t.Fatalf("code %v evidence = %+v, ok = %v", test.code, evidence, ok)
 		}
+	}
+	scopeViolation, err := protocolsession.NewAuthenticatedFailureScopeViolation(protocolsession.OperationFailure{
+		Scope:   protocolsession.OperationScopeBlock,
+		Code:    0x4001,
+		Message: "wrong scope",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopeEvidence, ok := receiverPeerAuthenticatedViolationEvidence(scopeViolation)
+	if !ok || scopeEvidence.transition.provenance != PeerProvenanceRemoteFailureScopeViolation {
+		t.Fatalf("scope violation evidence = %+v, ok = %v", scopeEvidence, ok)
+	}
+	var retainedFailure RemoteOperationFailureSnapshot
+	var foundFailure bool
+	for _, component := range scopeEvidence.diagnostics.Components() {
+		if component.Code() == PeerDiagnosticRemoteFailureScopeViolation {
+			retainedFailure, foundFailure = component.RemoteFailure()
+		}
+	}
+	if !foundFailure || retainedFailure.Scope() != protocolsession.OperationScopeBlock ||
+		retainedFailure.Code() != 0x4001 || retainedFailure.Message() != "wrong scope" {
+		t.Fatalf("scope violation remote failure = (%+v, %t)", retainedFailure, foundFailure)
 	}
 	invalidViolation := protocolsession.AuthenticatedOperationViolation{}
 	if _, ok := receiverPeerAuthenticatedViolationEvidence(invalidViolation); ok {

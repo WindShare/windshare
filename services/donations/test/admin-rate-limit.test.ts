@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import {
   MIN_ADMIN_PASSWORD_LENGTH,
@@ -217,5 +217,118 @@ describe('admin login per-IP isolation and high-entropy secret enforcement', () 
       { nowSec: () => NOW_SEC },
     )
     expect(okRes.status).toBe(200)
+  })
+
+  it('stores daily-keyed HMAC buckets instead of raw IPs and rotates keys in place while keeping rollover 429s read-only', () => {
+    const executedSql: string[] = []
+    const { store, db } = createInMemoryWallStoreWithDb({
+      onSqlExec: (query) => {
+        executedSql.push(query.trimStart().toUpperCase())
+      },
+    })
+    try {
+      const ipv4 = '203.0.113.77'
+      // eslint-disable-next-line sonarjs/no-hardcoded-ip
+      const ipv6Bucket = '2001:0db8:000a:000b::/64'
+      const unkeyedIpv4 = createHash('sha256').update(ipv4).digest('hex')
+
+      expect(store.consumeRateLimit('admin_login', ipv4, NOW_SEC).allowed).toBe(true)
+      expect(store.createCryptoIntent({
+        source: ipv6Bucket,
+        displayName: 'Donor',
+        message: null,
+        requestedUsdMinor: 500,
+        returnOrigin: 'https://windshare.cc',
+        nowSec: NOW_SEC,
+      }).ok).toBe(true)
+
+      const dayOneRows = db.prepare('SELECT bucket_key FROM rate_limits').all() as Array<{ bucket_key: string }>
+      const serializedKeys = JSON.stringify(dayOneRows)
+      expect(serializedKeys).not.toContain(ipv4)
+      expect(serializedKeys).not.toContain(ipv6Bucket)
+      expect(serializedKeys).not.toContain(unkeyedIpv4)
+      expect(dayOneRows.some(row => /^admin_login:ip:[0-9a-f]{64}$/.test(row.bucket_key))).toBe(true)
+      expect(dayOneRows.some(row => /^crypto:ip:[0-9a-f]{64}$/.test(row.bucket_key))).toBe(true)
+
+      const dayOneKey = db.prepare('SELECT day_epoch, secret_hex FROM rate_limit_key').all() as Array<{
+        day_epoch: number
+        secret_hex: string
+      }>
+      expect(dayOneKey).toHaveLength(1)
+      expect(dayOneKey[0]?.secret_hex).toMatch(/^[0-9a-f]{64}$/)
+
+      // Exhaust crypto global bucket right before UTC midnight, then probe right after rollover:
+      // the global 429 must stay read-only and must not overwrite the previous day's key yet.
+      const midnight = (Math.floor(NOW_SEC / 86_400) + 1) * 86_400
+      for (let i = 0; i < 30; i += 1) {
+        store.consumeRateLimit('crypto', `rollover-fill-${i}`, midnight - 1)
+      }
+      const keyBeforeRollover429 = db.prepare('SELECT day_epoch, secret_hex FROM rate_limit_key').get() as {
+        day_epoch: number
+        secret_hex: string
+      }
+      executedSql.length = 0
+      expect(store.consumeRateLimit('crypto', ipv4, midnight).allowed).toBe(false)
+      expect(executedSql.length).toBeGreaterThan(0)
+      expect(executedSql.every(q => q.startsWith('SELECT'))).toBe(true)
+      expect(db.prepare('SELECT day_epoch, secret_hex FROM rate_limit_key').get()).toEqual(keyBeforeRollover429)
+
+      // The first admitted request on the next UTC day rotates the key in place, destroying yesterday's secret.
+      const nextDay = midnight + 120
+      expect(store.consumeRateLimit('admin_login', ipv4, nextDay).allowed).toBe(true)
+      const dayTwoKeys = db.prepare('SELECT day_epoch, secret_hex FROM rate_limit_key').all() as Array<{
+        day_epoch: number
+        secret_hex: string
+      }>
+      expect(dayTwoKeys).toHaveLength(1)
+      expect(dayTwoKeys[0]?.day_epoch).toBe(Math.floor(nextDay / 86_400))
+      expect(dayTwoKeys[0]?.secret_hex).not.toBe(dayOneKey[0]?.secret_hex)
+
+      const adminBuckets = (
+        db.prepare("SELECT bucket_key FROM rate_limits WHERE bucket_key LIKE 'admin_login:ip:%'").all() as Array<{
+          bucket_key: string
+        }>
+      ).map(row => row.bucket_key)
+      expect(new Set(adminBuckets).size).toBe(adminBuckets.length)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('indexes rate_limits(updated_at) for stale bucket eviction without full table scans', () => {
+    const { store, db } = createInMemoryWallStoreWithDb()
+    try {
+      const plan = db.prepare(
+        `EXPLAIN QUERY PLAN
+         DELETE FROM rate_limits WHERE bucket_key IN (
+           SELECT bucket_key FROM rate_limits WHERE updated_at <= ? LIMIT ?
+         )`,
+      ).all(NOW_SEC - 3600, 32) as Array<{ detail: string }>
+      const planDetails = plan.map(row => row.detail)
+      expect(planDetails.some(detail => detail.includes('idx_rate_limits_updated_at'))).toBe(true)
+      expect(planDetails.some(detail => detail.includes('SCAN rate_limits'))).toBe(false)
+
+      expect(store.consumeRateLimit('crypto', 'stale-ip', NOW_SEC).allowed).toBe(true)
+      const staleBucketKey = (db.prepare(
+        "SELECT bucket_key FROM rate_limits WHERE bucket_key LIKE 'crypto:ip:%'",
+      ).get() as { bucket_key: string } | undefined)?.bucket_key
+      expect(staleBucketKey).toMatch(/^crypto:ip:[0-9a-f]{64}$/)
+
+      expect(store.consumeRateLimit('crypto', 'fresh-ip', NOW_SEC + 1800).allowed).toBe(true)
+      expect(store.consumeRateLimit('crypto', 'trigger-ip', NOW_SEC + 3600).allowed).toBe(true)
+
+      const remainingKeys = (db.prepare(
+        'SELECT bucket_key FROM rate_limits ORDER BY bucket_key',
+      ).all() as Array<{ bucket_key: string }>).map(row => row.bucket_key)
+      expect(remainingKeys).toHaveLength(3)
+      expect(remainingKeys).toContain('crypto:global')
+      expect(remainingKeys).not.toContain(staleBucketKey)
+      expect(remainingKeys.filter(key => /^crypto:ip:[0-9a-f]{64}$/.test(key))).toHaveLength(2)
+      expect(JSON.stringify(remainingKeys)).not.toContain('stale-ip')
+      expect(JSON.stringify(remainingKeys)).not.toContain('fresh-ip')
+      expect(JSON.stringify(remainingKeys)).not.toContain('trigger-ip')
+    } finally {
+      db.close()
+    }
   })
 })

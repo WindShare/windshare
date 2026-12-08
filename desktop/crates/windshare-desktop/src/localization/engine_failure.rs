@@ -87,6 +87,13 @@ impl Language {
         }
     }
 
+    pub(super) const fn share_selection_too_large_text(self) -> &'static str {
+        match self {
+            Self::English => "Too many selected paths; share their containing folder instead.",
+            Self::SimplifiedChinese => "选择的路径过多，请改为分享它们的父文件夹。",
+        }
+    }
+
     fn host_failure_text(self, code: &str) -> Option<&'static str> {
         match (self, code) {
             (Self::English, "receive_session_required") => {
@@ -131,6 +138,17 @@ impl Language {
             (Self::SimplifiedChinese, "invalid_selection") => Some("当前选择的文件项无效。"),
             (Self::English, "invalid_connectivity") => Some("Invalid connection preference."),
             (Self::SimplifiedChinese, "invalid_connectivity") => Some("无效的连接策略设置。"),
+            (_, Failure::CODE_SHARE_SELECTION_TOO_LARGE) => {
+                Some(self.share_selection_too_large_text())
+            }
+            (Self::English, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
+                Some("Too many selected items; download their containing folder instead.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
+                Some("选择的项目过多，请改为下载它们的父文件夹。")
+            }
+            (Self::English, Failure::CODE_REQUEST_TOO_LARGE) => Some("The request is too large."),
+            (Self::SimplifiedChinese, Failure::CODE_REQUEST_TOO_LARGE) => Some("请求内容过大。"),
             _ => None,
         }
     }

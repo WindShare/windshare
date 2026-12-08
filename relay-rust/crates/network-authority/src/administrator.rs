@@ -1,7 +1,6 @@
 use crate::{
     Authority, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier, Rate, Store,
     StoredPassword,
-    admission::throttle_key,
     password::invalid_credentials,
     registration::{digest, username},
     store::{key, load, save},
@@ -105,16 +104,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
             return Err(invalid_credentials().into());
         }
         self.throttle_all([
-            (
-                "admin-login",
-                throttle_key("admin-login", source.as_bytes()),
-                ADMIN_LOGIN_SOURCE_RATE,
-            ),
-            (
-                "admin-login-global",
-                throttle_key("admin-login-global", b"global"),
-                ADMIN_LOGIN_GLOBAL_RATE,
-            ),
+            ("admin-login", source.as_bytes(), ADMIN_LOGIN_SOURCE_RATE),
+            ("admin-login-global", b"global", ADMIN_LOGIN_GLOBAL_RATE),
         ])?;
         if !administrator
             .password
@@ -168,12 +159,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.throttle_all([
             (
                 "admin-password",
-                throttle_key("admin-password", source.as_bytes()),
+                source.as_bytes(),
                 ADMIN_PASSWORD_CHANGE_SOURCE_RATE,
             ),
             (
                 "admin-password-global",
-                throttle_key("admin-password-global", b"global"),
+                b"global",
                 ADMIN_PASSWORD_CHANGE_GLOBAL_RATE,
             ),
         ])?;

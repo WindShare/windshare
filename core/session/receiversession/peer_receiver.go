@@ -89,6 +89,17 @@ func receiverPeerAuthenticatedViolationEvidence(
 	case protocolsession.AuthenticatedOperationViolationContinuationContract:
 		provenance = PeerProvenanceRemoteContinuationViolation
 		diagnostic = PeerDiagnosticRemoteContinuationViolation
+	case protocolsession.AuthenticatedOperationViolationFailureScope:
+		provenance = PeerProvenanceRemoteFailureScopeViolation
+		diagnostic = PeerDiagnosticRemoteFailureScopeViolation
+		if failure, ok := violation.Failure(); ok {
+			return newReceiverPeerTerminalEvidence(
+				PeerTerminalAuthorityRemote,
+				provenance,
+				severity,
+				receiverPeerRemoteDiagnostic(diagnostic, remoteOperationFailureSnapshotFromProtocol(failure)),
+			), true
+		}
 	default:
 		return receiverPeerTerminalEvidence{}, false
 	}

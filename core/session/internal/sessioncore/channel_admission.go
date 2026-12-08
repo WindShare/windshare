@@ -2,7 +2,6 @@ package sessioncore
 
 import (
 	"context"
-	"time"
 
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
@@ -16,7 +15,7 @@ type channelAdmissionConfirmer interface {
 }
 
 func ConfirmChannelAdmission(ctx context.Context, channel protocolsession.FrameChannel) error {
-	if admission, ok := channel.(channelAdmissionConfirmer); ok {
+	if admission, ok := framechannel.Resolve[channelAdmissionConfirmer](channel); ok {
 		return admission.ConfirmAdmission(ctx)
 	}
 	return nil
@@ -32,25 +31,12 @@ func HandOff(channel protocolsession.FrameChannel, receive <-chan framechannel.F
 }
 
 func (channel *HandedOffChannel) Recv() <-chan framechannel.Frame { return channel.receive }
-func (channel *HandedOffChannel) CapacityWait() time.Duration {
-	if pressure, ok := channel.FrameChannel.(framechannel.CapacityPressure); ok {
-		return pressure.CapacityWait()
-	}
-	return 0
-}
 
-func (channel *HandedOffChannel) CapacityCleared() bool {
-	if pressure, ok := channel.FrameChannel.(framechannel.CapacityPressure); ok {
-		return pressure.CapacityCleared()
+func (channel *HandedOffChannel) Unwrap() framechannel.Channel {
+	if channel == nil {
+		return nil
 	}
-	return false
-}
-
-func (channel *HandedOffChannel) CapacityClearance() <-chan struct{} {
-	if pressure, ok := channel.FrameChannel.(framechannel.CapacityPressure); ok {
-		return pressure.CapacityClearance()
-	}
-	return nil
+	return channel.FrameChannel
 }
 
 // ClassifyLaneWait is restricted to progress deadlines; ordinary failures retain

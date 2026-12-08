@@ -138,3 +138,67 @@ func TestNetworkReplacementReleasesOldPathDemandBeforeReservingNewSockets(t *tes
 	}
 	_ = second.Close()
 }
+
+func TestSamePathRecoveryWhilePriorConnectionActiveAllocatesFreshLeaseAndPreservesSerializedReuse(t *testing.T) {
+	_, _, makeNative := newAdmissionFixture(t, 0)
+	n := makeNative()
+	n.config.Sockets = testSocketAuthority(t, 2)
+
+	req1 := attemptFor(1)
+	conn1, err := n.NewPeerConnection(t.Context(), req1)
+	if err != nil {
+		t.Fatalf("first connection: %v", err)
+	}
+	defer conn1.Close()
+	n.SetAdmitted(req1.ProtocolSessionID, req1.Binding.PeerPathID, true)
+
+	key := pathKey{req1.ProtocolSessionID, req1.Binding.PeerPathID}
+	n.mu.Lock()
+	lease1 := n.paths[key].lease
+	n.mu.Unlock()
+	if lease1 == nil {
+		t.Fatal("first connection installed no path lease")
+	}
+
+	// While conn1 still holds its socket lease as iceActive on the same network
+	// generation, a recovery attempt on the same PeerPathID must allocate an
+	// isolated replacement lease and clear direct admission for mapping demand.
+	req2 := req1
+	req2.Binding.AttemptID[0]++
+	req2.Binding.AttemptSequence++
+	conn2, err := n.NewPeerConnection(t.Context(), req2)
+	if err != nil {
+		t.Fatalf("recovery connection while prior active: %v", err)
+	}
+	n.mu.Lock()
+	path := n.paths[key]
+	lease2 := path.lease
+	directAfterReplacement := path.direct
+	n.mu.Unlock()
+	if lease2 == nil || lease1.SameAllocation(lease2) {
+		t.Fatal("recovery did not install an isolated replacement lease")
+	}
+	if directAfterReplacement {
+		t.Fatal("replacement lease kept stale direct=true demand state")
+	}
+
+	// Once conn2 closes without overlapping another owner, a serialized retry
+	// must reuse lease2's warm local endpoints even while conn1 is still open.
+	if err := conn2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req3 := req2
+	req3.Binding.AttemptID[0]++
+	req3.Binding.AttemptSequence++
+	conn3, err := n.NewPeerConnection(t.Context(), req3)
+	if err != nil {
+		t.Fatalf("serialized retry after replacement closed: %v", err)
+	}
+	defer conn3.Close()
+	n.mu.Lock()
+	lease3 := n.paths[key].lease
+	n.mu.Unlock()
+	if !lease2.SameAllocation(lease3) {
+		t.Fatal("serialized retry failed to reuse unclaimed replacement lease")
+	}
+}

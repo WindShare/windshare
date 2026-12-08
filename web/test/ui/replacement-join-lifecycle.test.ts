@@ -3,6 +3,7 @@ import type {
   BrowseDirectory,
   BrowsePage,
   BrowserReceiverGateway,
+  BrowseSession,
   JoinedBrowserShare,
 } from '../../src/application/browser-share/gateway'
 import type { ReceiveWindowPort } from '../../src/application/receive/coordinator'
@@ -100,7 +101,6 @@ function makeMultiPageShare(seed: number) {
           directory,
           pageIndex,
           pageCount: 2,
-          entryCount: 2,
           omittedCount: 1n,
           entries: Object.freeze([folderEntry, firstFile]),
         })
@@ -109,10 +109,17 @@ function makeMultiPageShare(seed: number) {
         directory,
         pageIndex,
         pageCount: 2,
-        entryCount: 3,
         omittedCount: 2n,
         entries: Object.freeze([nestedFile]),
       })
+    },
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
     },
     inspectSelection: async () => {
       inspectCalls += 1
@@ -170,10 +177,17 @@ function makeSinglePhotoShare(seed: number) {
       directory,
       pageIndex: 0,
       pageCount: 1,
-      entryCount: 1,
       omittedCount: 0n,
       entries: Object.freeze([photoEntry]),
     }),
+    createBrowseSession(this: Pick<BrowseSession, 'page'>) {
+      return {
+        page: (directory: BrowseDirectory, pageIndex: number, options?: { readonly signal?: AbortSignal; readonly explicitRetry?: boolean }) =>
+          this.page(directory, pageIndex, options),
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }
+    },
     inspectSelection: async () => Object.freeze({
       kind: 'single-file' as const,
       file: photoEntry,
@@ -241,7 +255,6 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(joining.rows).toEqual([])
     expect(joining.pageIndex).toBe(0)
     expect(joining.pageCount).toBe(0)
-    expect(joining.entryCount).toBe(0)
     expect(joining.omittedCount).toBe(0n)
     expect(joining.selectedVisibleFiles).toBe(0)
     expect(joining.selectedVisibleBytes).toBe(0n)
@@ -378,6 +391,11 @@ describe('ReceiverController replacement join lifecycle', () => {
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => root,
       page: () => rootGate.promise,
+      createBrowseSession: () => ({
+        page: () => rootGate.promise,
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
       subscribeConnection: (listener: (value: { kind: 'connected' }) => void) => {

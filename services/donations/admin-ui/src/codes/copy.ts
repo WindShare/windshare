@@ -1,4 +1,4 @@
-import type { Locale } from '../preferences'
+import type { Locale } from '../locales'
 
 const english = {
   title: 'SuperShare codes',
@@ -33,6 +33,7 @@ const english = {
   expired: 'Expired',
   confirmBatch: 'Revoke every remaining use in this batch?',
   confirmCode: 'Revoke the remaining uses of this code?',
+  busy: 'Another operation is in progress. Try again in a moment.',
   confirmDiscard: 'These codes have not been copied or downloaded yet. Hide them permanently?',
   checkBatchesBeforeRetry: 'Check the batch list below before retrying.',
   expand: 'View codes',
@@ -44,6 +45,8 @@ const english = {
   active: 'Active',
   exhausted: 'Fully redeemed',
   savedCodes: 'Generated codes',
+  preservedUnsaved: 'Session expired · Unsaved',
+  preservedSaved: 'Saved',
 }
 const chinese: typeof english = {
   title: 'SuperShare 兑换码',
@@ -78,6 +81,7 @@ const chinese: typeof english = {
   expired: '已到期',
   confirmBatch: '撤销本批次所有剩余兑换次数？',
   confirmCode: '撤销该兑换码的剩余次数？',
+  busy: '当前有其他操作正在进行，请稍后重试。',
   confirmDiscard: '这批兑换码尚未复制或导出，关闭后将无法再次查看，确定关闭？',
   checkBatchesBeforeRetry: '重试前请先核对下方批次列表。',
   expand: '查看兑换码',
@@ -89,6 +93,8 @@ const chinese: typeof english = {
   active: '可兑换',
   exhausted: '已兑完',
   savedCodes: '本次生成的兑换码',
+  preservedUnsaved: '会话已过期 · 未保存',
+  preservedSaved: '已保存',
 }
 export type CodeCopy = typeof english
 export const codeCopy = (locale: Locale): CodeCopy => (locale === 'en' ? english : chinese)

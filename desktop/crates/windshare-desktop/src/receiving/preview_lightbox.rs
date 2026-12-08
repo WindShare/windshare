@@ -1,6 +1,6 @@
 use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent},
-    preview_model::preview_position,
+    preview_model::{PreviewOrigin, preview_position},
     preview_view::{fitted_preview_size, image_can_zoom_actual, preview_meta_caption},
     state::{EntryTransferBadge, host_entry_transfer_badge, transfer_to_entry_badge},
 };
@@ -29,14 +29,14 @@ impl Desktop {
     }
 
     pub fn receive_preview_overlay_title(&self, cx: &App) -> String {
-        self.receive_ui.active_preview.as_ref().map_or_else(
+        self.receive_ui.active_preview().map_or_else(
             || language(cx).text(Text::Preview).to_owned(),
             |preview| Language::safe_display_name(&preview.name),
         )
     }
 
     pub fn receive_preview_overlay_subtitle(&self) -> Option<String> {
-        let meta = preview_meta_caption(self.receive_ui.active_preview.as_ref()?);
+        let meta = preview_meta_caption(self.receive_ui.active_preview()?);
         (!meta.is_empty()).then_some(meta)
     }
 
@@ -47,7 +47,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let Some(preview) = self.receive_ui.active_preview.as_ref() else {
+        let Some(preview) = self.receive_ui.active_preview() else {
             return column()
                 .items_center()
                 .py(px(40.))
@@ -194,7 +194,15 @@ impl Desktop {
                         size: preview.expected_size,
                         modified_at_ms: None,
                     };
-                    Self::preview_error_card(theme, session, &entry, reason, false, locale, cx)
+                    Self::preview_error_card(
+                        theme,
+                        session,
+                        &entry,
+                        reason,
+                        PreviewOrigin::ExplorerModal,
+                        locale,
+                        cx,
+                    )
                 },
             ),
         }
@@ -213,7 +221,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let nav = session
-            .filter(|s| s.session_id == preview.session_id && !preview.inline)
+            .filter(|s| s.session_id == preview.session_id && !preview.is_inline())
             .and_then(|s| preview_position(&s.entries, &preview.file_id))
             .filter(|pos| pos.total > 1);
         let badge = self.lightbox_transfer_badge(model, session, preview);
@@ -292,7 +300,8 @@ impl Desktop {
                         session,
                         preview,
                         badge,
-                        preview.inline && session.is_some_and(|s| s.single_file_source_changed),
+                        preview.is_inline()
+                            && session.is_some_and(|s| s.single_file_source_changed),
                         locale,
                         cx,
                     )),
@@ -306,7 +315,7 @@ impl Desktop {
         preview: &ActiveReceivePreview,
     ) -> Option<EntryTransferBadge> {
         let session = session?;
-        if preview.inline {
+        if preview.is_inline() {
             let transfer = self.find_inline_single_file_transfer(model, session)?;
             return transfer_to_entry_badge(transfer);
         }
@@ -345,7 +354,7 @@ impl Desktop {
         }
         if let Some(EntryTransferBadge::Paused { operation_id }) = badge {
             let can_resume = session.is_some_and(ReceiveSession::can_download);
-            let inline_origin = preview.inline;
+            let inline_origin = preview.is_inline();
             return Button::new("preview-resume", locale.text(Text::Resume))
                 .icon(Icon::Play)
                 .style(ButtonStyle::Primary)
@@ -362,7 +371,7 @@ impl Desktop {
         }
         if let Some(EntryTransferBadge::NeedsRedownload { operation_id }) = badge {
             let can_redownload = session.is_some_and(ReceiveSession::can_download);
-            let inline_origin = preview.inline;
+            let inline_origin = preview.is_inline();
             return Button::new("preview-redownload", locale.text(Text::Redownload))
                 .icon(Icon::Refresh)
                 .style(ButtonStyle::Primary)
@@ -383,7 +392,7 @@ impl Desktop {
         let session_id = preview.session_id.clone();
         let canonical_path = preview.canonical_path.clone();
         let name = preview.name.clone();
-        let inline_origin = preview.inline;
+        let inline_origin = preview.is_inline();
         let dl_label = if downloading {
             locale.text(Text::DownloadingBadge)
         } else {
@@ -403,6 +412,7 @@ impl Desktop {
                         Some(name.clone()),
                         Some(ReceiveTransferKind::File),
                         true,
+                        window,
                         cx,
                     );
                     this.close_receive_preview_overlay_if_open(window, cx);
@@ -412,6 +422,7 @@ impl Desktop {
                         canonical_path.clone(),
                         name.clone(),
                         ReceiveTransferKind::File,
+                        window,
                         cx,
                     );
                 }

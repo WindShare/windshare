@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 
@@ -462,6 +463,210 @@ class InstallDownloadsTests(unittest.TestCase):
             )
             self.assertEqual(sym_dir_res.returncode, 1)
             self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
+
+    def test_shell_wrapper_isolates_python_while_preserving_relative_stage_dir(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper isolation tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, env = self._prepare_shell_installer(work, root)
+
+            sentinel = work / "hijacked"
+            decoy_code = (
+                f"with open({str(sentinel)!r}, 'w', encoding='utf-8') as handle:\n"
+                f"    handle.write('pwned')\n"
+                f"raise SystemExit('decoy module imported')\n"
+            )
+            decoy_cwd = work / "decoy-cwd"
+            decoy_pypath = work / "decoy-pypath"
+            decoy_cwd.mkdir()
+            decoy_pypath.mkdir()
+            for directory_path in (decoy_cwd, decoy_pypath):
+                for module_name in ("contextlib.py", "pathlib.py"):
+                    (directory_path / module_name).write_text(decoy_code, encoding="utf-8")
+
+            userbase = work / "userbase"
+            user_site = Path(
+                sysconfig.get_path(
+                    "purelib",
+                    scheme=sysconfig.get_preferred_scheme("user"),
+                    vars={"userbase": str(userbase)},
+                )
+            )
+            user_site.mkdir(parents=True)
+            (user_site / "usercustomize.py").write_text(decoy_code, encoding="utf-8")
+
+            env["PYTHONPATH"] = str(decoy_pypath)
+            env["PYTHONUSERBASE"] = str(userbase)
+
+            rel_stage = decoy_cwd / "incoming-rel"
+            sums_sha = build_stage_bundle(
+                rel_stage,
+                "v0.1.8",
+                {"windshare-v0.1.8-linux-amd64.tar.gz": b"bin-isolated"},
+            )
+
+            res_install = subprocess.run(
+                ["bash", str(script_copy), "install", "v0.1.8", "./incoming-rel", sums_sha],
+                cwd=decoy_cwd,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_install.returncode, 0, res_install.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertIn("event=downloads_installed version=v0.1.8", res_install.stdout)
+            self.assertEqual((root / "downloads/latest").read_text(encoding="utf-8"), "v0.1.8\n")
+
+            res_activate = subprocess.run(
+                ["bash", str(script_copy), "activate", "v0.1.8"],
+                cwd=decoy_cwd,
+                env=env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_activate.returncode, 0, res_activate.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertIn("event=downloads_activated version=v0.1.8", res_activate.stdout)
+
+    def test_shell_wrapper_validates_cli_before_lock_and_filesystem_side_effects(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper validation tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv-untouched"
+            script_copy, env = self._prepare_shell_installer(work, root, lock_wait_secs=60)
+            valid_sha = "a" * 64
+
+            invalid_cases = [
+                ([], "usage: windshare-install-downloads"),
+                (["--help"], "Unknown command: --help"),
+                (["rollback", "v0.1.8"], "Unknown command: rollback"),
+                (["install"], "install requires <vX.Y.Z> <stage_dir> <sums_sha256>"),
+                (["install", "v0.1.8", "/tmp/stage"], "install requires <vX.Y.Z> <stage_dir> <sums_sha256>"),
+                (["install", "0.1.8", "/tmp/stage", valid_sha], "Invalid release version: 0.1.8"),
+                (["install", "v01.0.0", "/tmp/stage", valid_sha], "Invalid release version: v01.0.0"),
+                (["install", "v0.1.8\n", "/tmp/stage", valid_sha], "Invalid release version"),
+                (["install", "v0.1.8", "", valid_sha], "Staging directory must not be empty"),
+                (["install", "v0.1.8", "/tmp/stage", "A" * 64], "Invalid SHA256SUMS digest"),
+                (["install", "v0.1.8", "/tmp/stage", "deadbeef"], "Invalid SHA256SUMS digest"),
+                (["install", "v0.1.8", "/tmp/stage", f"{valid_sha}\n"], "Invalid SHA256SUMS digest"),
+                (["activate"], "activate requires <vX.Y.Z>"),
+                (["activate", "v0.1.8", "extra"], "activate requires <vX.Y.Z>"),
+                (["activate", "0.1.8"], "Invalid release version: 0.1.8"),
+                (["activate", "v0.1.8\n"], "Invalid release version"),
+            ]
+
+            for cli_args, expected_err in invalid_cases:
+                res = subprocess.run(
+                    ["bash", str(script_copy), *cli_args],
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(res.returncode, 2, (cli_args, res.stderr))
+                self.assertIn(expected_err, res.stderr, cli_args)
+                self.assertFalse(root.exists(), f"CLI error mutated root for {cli_args!r}")
+
+            # Even when the 60s exclusive lock is held, invalid CLI calls must fail fast without waiting.
+            lock_dir = root / ".locks"
+            lock_dir.mkdir(parents=True, mode=0o700)
+            lock_file = lock_dir / "downloads.lock"
+            lock_fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for cli_args, expected_err in [
+                    ([], "usage: windshare-install-downloads"),
+                    (["--help"], "Unknown command: --help"),
+                    (["install", "0.1.8", "/tmp/stage", valid_sha], "Invalid release version: 0.1.8"),
+                    (["activate", "v0.1.8", "extra"], "activate requires <vX.Y.Z>"),
+                ]:
+                    res = subprocess.run(
+                        ["bash", str(script_copy), *cli_args],
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(res.returncode, 2, (cli_args, res.stderr))
+                    self.assertIn(expected_err, res.stderr, cli_args)
+                    self.assertNotIn("event=downloads_lock_busy", res.stderr)
+                    self.assertEqual(list(root.glob(".downloads-stage.*")), [])
+            finally:
+                os.close(lock_fd)
+
+            # Non-root callers still get usage errors for bad syntax and a root error for valid syntax without mutating root.
+            nonroot_work = work / "nonroot-work"
+            nonroot_work.mkdir()
+            nonroot_root = work / "srv-nonroot"
+            nonroot_script, nonroot_env = self._prepare_shell_installer(nonroot_work, nonroot_root, lock_wait_secs=60)
+            nonroot_bin = nonroot_work / "nonroot-bin"
+            nonroot_bin.mkdir()
+            id_stub = nonroot_bin / "id"
+            id_stub.write_text("#!/usr/bin/env bash\n[[ $1 == -u ]] && echo 1000\n", encoding="utf-8")
+            id_stub.chmod(0o755)
+            nonroot_env["PATH"] = f"{nonroot_bin}:{os.environ.get('PATH', '')}"
+
+            bad_nonroot = subprocess.run(
+                ["bash", str(nonroot_script), "--help"],
+                env=nonroot_env,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(bad_nonroot.returncode, 2, bad_nonroot.stderr)
+            self.assertIn("Unknown command: --help", bad_nonroot.stderr)
+            self.assertFalse(nonroot_root.exists())
+
+            for valid_args in [
+                ["activate", "v0.1.8"],
+                ["install", "v0.1.8", "/tmp/stage", valid_sha],
+            ]:
+                good_nonroot = subprocess.run(
+                    ["bash", str(nonroot_script), *valid_args],
+                    env=nonroot_env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(good_nonroot.returncode, 2, (valid_args, good_nonroot.stderr))
+                self.assertIn("root privileges required", good_nonroot.stderr)
+                self.assertFalse(nonroot_root.exists())
+
+    def test_engine_rejects_empty_stage_dir_and_trailing_newline_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "downloads"
+            downloads.mkdir()
+            incoming = root / "incoming"
+            incoming.mkdir()
+            stage = root / "stage"
+            stage.mkdir()
+            valid_sha = "a" * 64
+
+            cases = [
+                (("install", "v0.1.8", "", valid_sha), "Staging directory must not be empty"),
+                (("install", "v0.1.8\n", str(incoming), valid_sha), "Invalid release version"),
+                (("install", "v0.1.8", str(incoming), f"{valid_sha}\n"), "Invalid SHA256SUMS digest"),
+                (("activate", "v0.1.8\n"), "Invalid release version"),
+            ]
+            for args, expected_err in cases:
+                mode, *extra = args
+                res = run_engine(mode, downloads, stage, 3, *extra)
+                self.assertEqual(res.returncode, 2, (args, res.stderr))
+                self.assertIn(expected_err, res.stderr, args)
 
     def test_resolves_invoking_credentials_for_sudo_setuid_and_direct_root(self):
         ns = load_module_namespace()

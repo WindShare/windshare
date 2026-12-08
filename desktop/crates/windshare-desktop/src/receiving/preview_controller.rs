@@ -1,12 +1,15 @@
+pub use super::preview_model::PreviewFailureReason;
 use super::preview_model::{
-    AUTO_PREVIEW_TIMEOUT_MS, adjacent_preview_entry, file_preview_capability,
-    oriented_dimensions_match, sanitize_copy_text, sanitize_preview_text,
+    AUTO_PREVIEW_TIMEOUT_MS, DownloadPreviewAction, OverlayDismissAction, PreviewLoadState,
+    PreviewOrigin, adjacent_preview_entry, can_expand_inline_preview, download_preview_action,
+    file_preview_capability, oriented_dimensions_match, preview_overlay_dismiss_action,
+    sanitize_copy_text, sanitize_preview_text, should_clear_inline_preview_on_source_drift,
 };
+use super::preview_payload_guard::validate_image_payload_before_decode;
 use crate::{
     desktop::Desktop,
     flow_state::{CopyFeedback, CopyTarget},
     live::Runtime,
-    localization::{Language, Text},
     model::Overlay,
 };
 use gpui::{
@@ -14,7 +17,7 @@ use gpui::{
 };
 use std::{sync::Arc, time::Duration};
 use windshare_host::{
-    Failure, PreviewCancelToken, ReceiveEntry, ReceivePreviewData, ReceivePreviewError,
+    PreviewCancelToken, ReceiveEntry, ReceivePreviewData, ReceivePreviewError,
     ReceivePreviewImageFormat, ReceivePreviewMode, ReceivePreviewRequest,
 };
 
@@ -27,75 +30,6 @@ pub struct CancelOnDrop(PreviewCancelToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum PreviewFailureReason {
-    Unsupported,
-    TooLarge,
-    RevisionChanged,
-    Corrupt,
-    SessionUnavailable,
-    Host(Failure),
-}
-
-impl PreviewFailureReason {
-    pub fn message(&self, locale: Language) -> String {
-        match self {
-            Self::Unsupported => locale.text(Text::PreviewUnsupportedError).to_owned(),
-            Self::TooLarge => locale.text(Text::PreviewTooLargeError).to_owned(),
-            Self::RevisionChanged => locale.text(Text::PreviewRevisionChangedError).to_owned(),
-            Self::Corrupt => locale.text(Text::PreviewCorruptError).to_owned(),
-            Self::SessionUnavailable => {
-                locale.text(Text::PreviewSessionUnavailableError).to_owned()
-            }
-            Self::Host(failure) => locale.failure_message(failure),
-        }
-    }
-
-    pub const fn is_source_changed(&self) -> bool {
-        matches!(self, Self::RevisionChanged)
-    }
-
-    /// Whether an inline preview error card should offer "Hide preview" to return
-    /// to the single-file download stage.
-    ///
-    /// `RevisionChanged` proves the sole file on this link can no longer be read,
-    /// so hiding the card must not resurrect doomed download or preview actions.
-    pub const fn allows_inline_dismiss(&self) -> bool {
-        !self.is_source_changed()
-    }
-
-    /// Whether an opportunistic `AutoPhoto` failure should clear silently instead
-    /// of surfacing an error card.
-    ///
-    /// Format, decode, timeout, and transient errors stay silent so automatic preview
-    /// never interrupts direct downloads; confirmed `RevisionChanged` surfaces because
-    /// the link itself cannot deliver the file.
-    pub const fn suppresses_auto_preview_error(&self) -> bool {
-        !self.is_source_changed()
-    }
-
-    /// Whether downloading the original file on the current link remains viable.
-    pub fn allows_original_download(&self) -> bool {
-        !self.is_link_or_session_terminal()
-    }
-
-    /// Whether retrying preview on this same link can plausibly succeed.
-    pub fn allows_retry(&self) -> bool {
-        !self.is_link_or_session_terminal()
-    }
-
-    fn is_link_or_session_terminal(&self) -> bool {
-        match self {
-            Self::RevisionChanged | Self::SessionUnavailable => true,
-            Self::Host(failure) => matches!(
-                failure.engine_code.as_deref(),
-                Some("share_stopped" | "relay_access_denied")
-            ),
-            Self::Unsupported | Self::TooLarge | Self::Corrupt => false,
-        }
     }
 }
 
@@ -126,7 +60,7 @@ pub struct ActiveReceivePreview {
     pub canonical_path: String,
     pub name: String,
     pub expected_size: Option<u64>,
-    pub inline: bool,
+    pub origin: PreviewOrigin,
     pub actual_size: bool,
     pub generation: u64,
     pub content: PreviewContent,
@@ -139,8 +73,20 @@ impl ActiveReceivePreview {
         self.session_id == session_id && self.file_id == file_id
     }
 
-    pub const fn is_loading(&self) -> bool {
-        matches!(self.content, PreviewContent::Loading { .. })
+    pub const fn is_inline(&self) -> bool {
+        self.origin.is_inline()
+    }
+
+    pub(super) const fn load_state(&self) -> PreviewLoadState {
+        match &self.content {
+            PreviewContent::Loading { automatic } => PreviewLoadState::Loading {
+                automatic: *automatic,
+            },
+            PreviewContent::Image { .. } | PreviewContent::Text { .. } => PreviewLoadState::Ready,
+            PreviewContent::Failed { reason } => PreviewLoadState::Failed {
+                source_changed: reason.is_source_changed(),
+            },
+        }
     }
 
     pub const fn is_source_changed(&self) -> bool {
@@ -267,6 +213,17 @@ fn decode_image_payload(
     bytes: Vec<u8>,
     svg_renderer: SvgRenderer,
 ) -> FetchOutcome {
+    if let Err(reason) = validate_image_payload_before_decode(format, &bytes, header_w, header_h) {
+        tracing::warn!(
+            event = "desktop.preview_payload_precheck_rejected",
+            ?format,
+            reason,
+            header_w,
+            header_h,
+            bytes = bytes.len(),
+        );
+        return FetchOutcome::Failed(PreviewFailureReason::Corrupt);
+    }
     let decoded =
         match Image::from_bytes(to_gpui_image_format(format), bytes).to_image_data(svg_renderer) {
             Ok(image) => image,
@@ -301,50 +258,46 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let already_open = matches!(
-            self.overlays.last().map(|frame| &frame.content),
-            Some(Overlay::ReceivePreview)
-        );
-        self.start_receive_preview(
+        if !self.start_receive_preview(
             session_id,
             entry,
             ReceivePreviewMode::Manual,
-            false,
+            PreviewOrigin::ExplorerModal,
             window,
             cx,
-        );
-        if !already_open {
+        ) {
+            return;
+        }
+        if !self.has_receive_preview_overlay() {
             self.open_overlay(Overlay::ReceivePreview, window, cx);
         }
         cx.notify();
     }
 
     pub fn expand_inline_receive_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.receive_ui.active_preview.as_mut() else {
+        let Some(active) = self.receive_ui.active_preview_mut() else {
             return;
         };
+        if !can_expand_inline_preview(active.origin, active.load_state()) {
+            return;
+        }
         active.actual_size = false;
-        if !matches!(
-            self.overlays.last().map(|frame| &frame.content),
-            Some(Overlay::ReceivePreview)
-        ) {
+        if !self.has_receive_preview_overlay() {
             self.open_overlay(Overlay::ReceivePreview, window, cx);
             cx.notify();
         }
     }
 
     pub fn copy_active_preview_text(&mut self, cx: &mut Context<Self>) {
-        let Some((generation, copy_text)) =
-            self.receive_ui.active_preview.as_ref().and_then(|active| {
-                if let PreviewContent::Text { copy_text, .. } = &active.content
-                    && !copy_text.is_empty()
-                {
-                    Some((active.generation, copy_text.to_string()))
-                } else {
-                    None
-                }
-            })
-        else {
+        let Some((generation, copy_text)) = self.receive_ui.active_preview().and_then(|active| {
+            if let PreviewContent::Text { copy_text, .. } = &active.content
+                && !copy_text.is_empty()
+            {
+                Some((active.generation, copy_text.to_string()))
+            } else {
+                None
+            }
+        }) else {
             return;
         };
         let bytes = copy_text.len();
@@ -365,7 +318,7 @@ impl Desktop {
     }
 
     pub fn toggle_receive_preview_zoom(&mut self, cx: &mut Context<Self>) {
-        let Some(active) = self.receive_ui.active_preview.as_mut() else {
+        let Some(active) = self.receive_ui.active_preview_mut() else {
             return;
         };
         if matches!(active.content, PreviewContent::Image { .. }) {
@@ -382,18 +335,74 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_receive_preview(session_id, entry, mode, true, window, cx);
+        if self.start_receive_preview(
+            session_id,
+            entry,
+            mode,
+            PreviewOrigin::InlineSingleFile,
+            window,
+            cx,
+        ) {
+            cx.notify();
+        }
+    }
+
+    /// Single teardown entry point for clearing `active_preview` so
+    /// `Overlay::ReceivePreview` can never remain open without a backing preview.
+    pub(super) fn clear_receive_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.receive_ui.take_preview(Some(window), cx);
+        let _ = self.dismiss_receive_preview_overlay(window, cx);
+    }
+
+    pub(super) fn yield_loading_receive_preview_for_download(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = self.receive_ui.active_preview() else {
+            return;
+        };
+        let load_state = preview.load_state();
+        if download_preview_action(load_state) != DownloadPreviewAction::ClearAndCloseOverlay {
+            return;
+        }
+        let origin = preview.origin;
+        let generation = preview.generation;
+        let closed_overlay = self.has_receive_preview_overlay();
+        self.clear_receive_preview(window, cx);
         cx.notify();
+        tracing::info!(
+            event = "desktop.receive_preview_yielded_to_download",
+            session = std::process::id(),
+            generation,
+            origin = ?origin,
+            load_state = ?load_state,
+            closed_overlay,
+        );
+    }
+
+    /// Drops stale inline non-drift preview failure cards (and optionally an in-flight
+    /// loading preview) once the host confirms single-file source drift, while preserving
+    /// already-decoded media previews and canonical revision-changed failure cards.
+    pub(super) fn clear_non_ready_inline_receive_preview(
+        &mut self,
+        clear_loading: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.receive_ui.active_preview().is_some_and(|preview| {
+            should_clear_inline_preview_on_source_drift(
+                preview.origin,
+                preview.load_state(),
+                clear_loading,
+            )
+        }) {
+            self.clear_receive_preview(window, cx);
+        }
     }
 
     pub fn hide_receive_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        if matches!(
-            self.overlays.last().map(|frame| &frame.content),
-            Some(Overlay::ReceivePreview)
-        ) {
-            self.close_overlay(window, cx);
-        }
+        self.clear_receive_preview(window, cx);
         cx.notify();
     }
 
@@ -402,12 +411,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(
-            self.overlays.last().map(|frame| &frame.content),
-            Some(Overlay::ReceivePreview)
-        ) {
-            self.close_overlay(window, cx);
-        }
+        let _ = self.dismiss_receive_preview_overlay(window, cx);
     }
 
     pub fn navigate_receive_preview(
@@ -419,19 +423,20 @@ impl Desktop {
         let Some((session_id, next_entry)) = self.adjacent_lightbox_entry(delta, cx) else {
             return;
         };
-        self.start_receive_preview(
+        if self.start_receive_preview(
             session_id,
             &next_entry,
             ReceivePreviewMode::Manual,
-            false,
+            PreviewOrigin::ExplorerModal,
             window,
             cx,
-        );
-        cx.notify();
+        ) {
+            cx.notify();
+        }
     }
 
     fn adjacent_lightbox_entry(&self, delta: isize, cx: &App) -> Option<(String, ReceiveEntry)> {
-        let active = self.receive_ui.active_preview.as_ref()?;
+        let active = self.receive_ui.active_preview()?;
         let Runtime::Native(session_runtime) = &self.runtime else {
             return None;
         };
@@ -448,12 +453,12 @@ impl Desktop {
         session_id: String,
         entry: &ReceiveEntry,
         mode: ReceivePreviewMode,
-        inline: bool,
+        origin: PreviewOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Runtime::Native(session_runtime) = &self.runtime else {
-            return;
+            return false;
         };
         let controller = session_runtime.controller(cx).clone();
         let capability = file_preview_capability(&entry.name, entry.size);
@@ -464,7 +469,6 @@ impl Desktop {
             mode,
             allow_text: mode == ReceivePreviewMode::Manual && capability.allows_text(),
         };
-        self.receive_ui.clear_preview(Some(window), cx);
         let generation = self.receive_ui.next_preview_generation();
         let cancel = PreviewCancelToken::new();
         let worker_cancel = cancel.clone();
@@ -477,7 +481,7 @@ impl Desktop {
             session = std::process::id(),
             receive_session = %session_id,
             mode = ?mode,
-            inline,
+            origin = ?origin,
             generation,
         );
 
@@ -504,19 +508,37 @@ impl Desktop {
             });
         });
 
-        self.receive_ui.active_preview = Some(ActiveReceivePreview {
-            session_id,
-            file_id: entry.node_id.clone(),
-            canonical_path: entry.canonical_path.clone(),
-            name: entry.name.clone(),
-            expected_size: entry.size,
-            inline,
-            actual_size: false,
-            generation,
-            content: PreviewContent::Loading { automatic },
-            _cancel: CancelOnDrop(cancel),
-            task: Some(task),
-        });
+        self.receive_ui.replace_preview(
+            ActiveReceivePreview {
+                session_id,
+                file_id: entry.node_id.clone(),
+                canonical_path: entry.canonical_path.clone(),
+                name: entry.name.clone(),
+                expected_size: entry.size,
+                origin,
+                actual_size: false,
+                generation,
+                content: PreviewContent::Loading { automatic },
+                _cancel: CancelOnDrop(cancel),
+                task: Some(task),
+            },
+            Some(window),
+            cx,
+        );
+        true
+    }
+
+    fn is_single_file_source_changed_for_session(&self, session_id: &str, cx: &App) -> bool {
+        let Runtime::Native(session_runtime) = &self.runtime else {
+            return false;
+        };
+        session_runtime
+            .model(cx)
+            .receive_session
+            .as_ref()
+            .is_some_and(|session| {
+                session.session_id == session_id && session.single_file_source_changed
+            })
     }
 
     fn finish_receive_preview(
@@ -527,17 +549,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches = self
+        let Some((origin, session_id)) = self
             .receive_ui
-            .active_preview
-            .as_ref()
-            .is_some_and(|active| active.generation == generation);
-        if !matches {
+            .active_preview()
+            .filter(|active| active.generation == generation)
+            .map(|active| (active.origin, active.session_id.clone()))
+        else {
             if let FetchOutcome::Ready(DecodedPreview::Image { image, .. }) = outcome {
                 cx.drop_image(image, Some(window));
             }
             return;
-        }
+        };
 
         match outcome {
             FetchOutcome::Ready(DecodedPreview::Image {
@@ -546,7 +568,7 @@ impl Desktop {
                 height,
                 file_size,
             }) => {
-                if let Some(active) = self.receive_ui.active_preview.as_mut() {
+                if let Some(active) = self.receive_ui.active_preview_mut() {
                     active.content = PreviewContent::Image {
                         image,
                         width,
@@ -562,7 +584,7 @@ impl Desktop {
                 file_size,
                 truncated,
             }) => {
-                if let Some(active) = self.receive_ui.active_preview.as_mut() {
+                if let Some(active) = self.receive_ui.active_preview_mut() {
                     active.content = PreviewContent::Text {
                         text,
                         copy_text,
@@ -573,28 +595,70 @@ impl Desktop {
                 }
             }
             FetchOutcome::Cancelled | FetchOutcome::Deferred => {
-                self.receive_ui.clear_preview(Some(window), cx);
+                let closed_overlay = self.has_receive_preview_overlay();
+                self.clear_receive_preview(window, cx);
+                if closed_overlay {
+                    tracing::info!(
+                        event = "desktop.receive_preview_overlay_closed_on_settlement",
+                        session = std::process::id(),
+                        generation,
+                        automatic,
+                    );
+                }
             }
             FetchOutcome::Failed(reason) if automatic && reason.suppresses_auto_preview_error() => {
                 tracing::debug!(event = "desktop.auto_preview_deferred", generation, ?reason);
-                self.receive_ui.clear_preview(Some(window), cx);
+                self.clear_receive_preview(window, cx);
             }
             FetchOutcome::Failed(reason) => {
                 let source_changed = reason.is_source_changed();
-                tracing::warn!(
-                    event = "desktop.receive_preview_failed",
-                    generation,
-                    automatic,
-                    source_changed,
-                    ?reason,
-                );
-                if let Some(active) = self.receive_ui.active_preview.as_mut() {
-                    active.content = PreviewContent::Failed { reason };
-                    active.task = None;
+                let session_source_changed =
+                    self.is_single_file_source_changed_for_session(&session_id, cx);
+                // Reconcile the WS-before-HTTP race with the same drift policy used on snapshot
+                // arrival so a stale non-drift error card never coexists with the needs-new-link banner.
+                if session_source_changed
+                    && should_clear_inline_preview_on_source_drift(
+                        origin,
+                        PreviewLoadState::Failed { source_changed },
+                        false,
+                    )
+                {
+                    tracing::info!(
+                        event = "desktop.receive_preview_cleared_on_settled_source_drift",
+                        session = std::process::id(),
+                        generation,
+                        automatic,
+                        ?reason,
+                    );
+                    self.clear_receive_preview(window, cx);
+                } else {
+                    tracing::warn!(
+                        event = "desktop.receive_preview_failed",
+                        generation,
+                        automatic,
+                        source_changed,
+                        ?reason,
+                    );
+                    if let Some(active) = self.receive_ui.active_preview_mut() {
+                        active.content = PreviewContent::Failed { reason };
+                        active.task = None;
+                    }
                 }
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn on_receive_preview_overlay_closed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.receive_ui.active_preview().is_some_and(|preview| {
+            preview_overlay_dismiss_action(preview.origin) == OverlayDismissAction::ClearPreview
+        }) {
+            let _ = self.receive_ui.take_preview(Some(window), cx);
+        }
     }
 
     pub(crate) fn clear_modal_receive_preview_on_navigate(
@@ -602,18 +666,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let has_modal = self
-            .overlays
-            .iter()
-            .any(|frame| matches!(frame.content, Overlay::ReceivePreview));
-        let is_modal_preview = self
-            .receive_ui
-            .active_preview
-            .as_ref()
-            .is_some_and(|preview| !preview.inline);
-        if has_modal && is_modal_preview {
-            self.receive_ui.clear_preview(Some(window), cx);
-        }
+        self.on_receive_preview_overlay_closed(window, cx);
     }
 
     pub(crate) fn handle_receive_preview_key(
@@ -633,7 +686,7 @@ impl Desktop {
             && !key.modifiers.alt
             && !key.modifiers.shift;
         if command && key.key == "c" {
-            let has_text = self.receive_ui.active_preview.as_ref().is_some_and(|p| {
+            let has_text = self.receive_ui.active_preview().is_some_and(|p| {
                 matches!(&p.content, PreviewContent::Text { copy_text, .. } if !copy_text.is_empty())
             });
             if has_text {

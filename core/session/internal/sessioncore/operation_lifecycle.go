@@ -65,6 +65,9 @@ func (table *operationTable) observeCancelledTombstoneLocked(
 	if !protocolsession.MessageAllowedForOperation(tombstone.record.requestKind, message.Kind()) {
 		return protocolsession.OperationDrop, protocolsession.ErrOperationIDReused
 	}
+	if err := validateOperationErrorScopeLocked(tombstone.record, direction, message, true); err != nil {
+		return protocolsession.OperationDrop, err
+	}
 	if message.Kind().IsFinal() ||
 		(tombstone.record.requestKind == protocolsession.MessageLaneAttach && message.Kind() == protocolsession.MessageLaneAttach) {
 		fingerprint := message.OperationFingerprint(direction)
@@ -215,6 +218,9 @@ func (table *operationTable) AdmitOutboundContinuation(
 	if !protocolsession.MessageAllowedForOperation(active.requestKind, message.Kind()) {
 		return protocolsession.OperationDrop, nil, protocolsession.ErrUnexpectedOperation
 	}
+	if err := validateOperationErrorScopeLocked(active, protocolsession.DirectionReceiverToSender, message, false); err != nil {
+		return protocolsession.OperationDrop, nil, err
+	}
 	if err := table.validatePeerAttemptLocked(active, protocolsession.DirectionReceiverToSender, message); err != nil {
 		return protocolsession.OperationDrop, nil, err
 	}
@@ -296,6 +302,11 @@ func (table *operationTable) BeginOutboundResponse(
 		table.mu.Unlock()
 		rec.sendMu.Unlock()
 		return nil, protocolsession.MarkNotSent(protocolsession.ErrUnexpectedOperation)
+	}
+	if err := validateOperationErrorScopeLocked(rec, protocolsession.DirectionSenderToReceiver, message, false); err != nil {
+		table.mu.Unlock()
+		rec.sendMu.Unlock()
+		return nil, protocolsession.MarkNotSent(err)
 	}
 	if err := table.validatePeerAttemptLocked(rec, protocolsession.DirectionSenderToReceiver, message); err != nil {
 		table.mu.Unlock()
@@ -497,4 +508,29 @@ func (table *operationTable) RecordAuthenticatedOperationViolation(
 	table.mu.Unlock()
 	notification.deliver()
 	return true, nil
+}
+
+// validateOperationErrorScopeLocked enforces the request-kind-to-scope contract
+// at the operation-table boundary for both inbound replies and outbound responses.
+func validateOperationErrorScopeLocked(
+	record *operationRecord,
+	direction protocolsession.Direction,
+	message protocolsession.Message,
+	recordViolation bool,
+) error {
+	if record == nil || message.Kind() != protocolsession.MessageOperationError {
+		return nil
+	}
+	failure, err := protocolsession.ValidateOperationErrorForRequest(record.requestKind, message.Body())
+	if err == nil {
+		return nil
+	}
+	if recordViolation && direction == protocolsession.DirectionSenderToReceiver {
+		if violation, vErr := protocolsession.NewAuthenticatedFailureScopeViolation(failure); vErr == nil {
+			record.recordAuthenticatedViolationLocked(violation)
+		} else {
+			record.recordViolationLocked(protocolsession.AuthenticatedOperationViolationMalformedFailure)
+		}
+	}
+	return err
 }

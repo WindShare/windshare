@@ -190,8 +190,8 @@ impl Desktop {
             .pending_resume
             .as_ref()
             .map(|target| target.operation_id.as_str());
-        let active_preview = self.receive_ui.active_preview.as_ref().filter(|preview| {
-            preview.inline && preview.matches_file(&session.session_id, &entry.node_id)
+        let active_preview = self.receive_ui.active_preview().filter(|preview| {
+            preview.is_inline() && preview.matches_file(&session.session_id, &entry.node_id)
         });
         let showing_media_stage = active_preview.is_some_and(|preview| {
             matches!(
@@ -399,13 +399,14 @@ impl Desktop {
                             .large()
                             .disabled(!enabled)
                             .focus_handle(&self.primary_focus)
-                            .on_press(cx.listener(move |this, (), _, cx| {
+                            .on_press(cx.listener(move |this, (), window, cx| {
                                 this.start_native_receive_download(
                                     session_id.clone(),
                                     ReceiveSelection::Paths(vec![canonical.clone()]),
                                     Some(display_name.clone()),
                                     Some(ReceiveTransferKind::File),
                                     true,
+                                    window,
                                     cx,
                                 );
                             })),

@@ -139,8 +139,9 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 	})
 
 	// Even while the retained refresh scan is still in flight, the rejected attempt
-	// must settle honestly to Failed (never pretending to be Preparing/running) and
-	// reject both Pause and Redownload.
+	// must settle honestly to Failed (never pretending to be Preparing/running),
+	// treat late/replayed Pause as an idempotent no-op without mutating Failed state,
+	// and reject Redownload.
 	<-scanStarted
 	mid := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 		return len(s.Receives) == 1 && s.Receives[0].OperationID == "dl-race" && s.Receives[0].State == ReceiveTransferFailed
@@ -149,8 +150,11 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 	if rx.CanPause || rx.CanResume || rx.CanRedownload || rx.CanDiscard || !rx.CanDismiss || rx.Error == nil {
 		t.Fatalf("blocked preparation mid-scan view = %+v, want Failed with explicit error and CanDismiss only", rx)
 	}
-	if res := app.execute(Request{ID: "4", Command: "receive_pause", OperationID: "dl-race"}); res.Error == nil {
-		t.Fatal("receive_pause must reject an already-failed blocked attempt")
+	if res := app.execute(Request{ID: "4", Command: "receive_pause", OperationID: "dl-race"}); res.Error != nil ||
+		res.Snapshot == nil || res.Snapshot.Revision != mid.Revision ||
+		len(res.Snapshot.Receives) != 1 || res.Snapshot.Receives[0].State != ReceiveTransferFailed ||
+		res.Snapshot.Receives[0].Error == nil || res.Snapshot.Receives[0].CanPause || !res.Snapshot.Receives[0].CanDismiss {
+		t.Fatalf("receive_pause on already-failed blocked attempt must be an unchanged-revision no-op, got %+v", res)
 	}
 	if res := app.execute(Request{ID: "5", Command: "receive_redownload", OperationID: "dl-race"}); res.Error == nil {
 		t.Fatal("receive_redownload must reject an unowned needs-inspection failure")

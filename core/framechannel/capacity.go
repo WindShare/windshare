@@ -33,7 +33,7 @@ func WithCapacityWait(channel any, cause error) error {
 	if _, existing := errors.AsType[*BandwidthWaitError](cause); existing {
 		return cause
 	}
-	if pressure, ok := channel.(CapacityPressure); ok {
+	if pressure, ok := Resolve[CapacityPressure](channel); ok {
 		if delay := pressure.CapacityWait(); delay > 0 {
 			return &BandwidthWaitError{Cause: cause, RetryAfter: delay, Pressure: pressure}
 		}

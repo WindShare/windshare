@@ -33,11 +33,11 @@ const relayUsage = "Usage:\n" +
 
 func (app *App) runRelay(ctx context.Context, args []string) (code int) {
 	if len(args) == 0 {
-		app.writeCompleteLine("%s", relayUsage)
+		app.stderrLines().WriteLines(relayUsage)
 		return ExitUsage
 	}
 	if command.IsHelpToken(args[0]) {
-		app.writeCompleteLine("%s", relayUsage)
+		app.stderrLines().WriteLines(relayUsage)
 		return ExitOK
 	}
 	switch args[0] {
@@ -68,7 +68,7 @@ func (app *App) runRelay(ctx context.Context, args []string) (code int) {
 		return ExitOK
 	default:
 		app.writeCompleteLine("relay: unknown action %q", command.RedactToken(args[0]))
-		app.writeCompleteLine("%s", relayUsage)
+		app.stderrLines().WriteLines(relayUsage)
 		return ExitUsage
 	}
 }
@@ -182,13 +182,13 @@ func (app *App) presentRelayApproval(ctx context.Context, event engine.RelaySetu
 		// Match Desktop: when both service-account sign-in and owner approval
 		// are available, display the discovered login host and let the user
 		// choose instead of auto-opening one destination.
-		app.writeCompleteLine(
-			"Sign in with %s: %s\nOr pair as node owner: %s\nDevice code: %s",
-			event.ServiceLogin.Host, event.ServiceLogin.URL, event.VerificationURL, event.UserCode,
-		)
+		app.writeCompleteLine("Sign in with %s: %s", event.ServiceLogin.Host, event.ServiceLogin.URL)
+		app.writeCompleteLine("Or pair as node owner: %s", event.VerificationURL)
+		app.writeCompleteLine("Device code: %s", event.UserCode)
 		return
 	}
-	app.writeCompleteLine("Approve this device: %s\nDevice code: %s", event.VerificationURL, event.UserCode)
+	app.writeCompleteLine("Approve this device: %s", event.VerificationURL)
+	app.writeCompleteLine("Device code: %s", event.UserCode)
 	if !noBrowser && app.openBrowser != nil {
 		if err := app.openBrowser(ctx, event.VerificationURL); err != nil && ctx.Err() == nil {
 			app.writeCompleteLine("Open the approval URL on another device and confirm the code.")

@@ -15,78 +15,62 @@ import (
 	"github.com/pion/stun/v4"
 )
 
-func TestPassiveTCPMuxSTUNBeforeAndAfterGetConn(t *testing.T) {
-	for _, order := range []string{"get_before_stun", "stun_before_get"} {
-		t.Run(order, func(t *testing.T) {
-			ln, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			mux, err := newPassiveTCPMux(passiveTCPMuxConfig{listener: ln})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = mux.Close() }()
+func TestPassiveTCPMuxRoutesRegisteredUfrag(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := newPassiveTCPMux(passiveTCPMuxConfig{listener: ln})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mux.Close() }()
 
-			localIP := ln.Addr().(*net.TCPAddr).IP
-			var pktConn net.PacketConn
-			if order == "get_before_stun" {
-				pktConn, err = mux.GetConnByUfrag("ufrag1", false, localIP)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = pktConn.Close() }()
-			}
+	localIP := ln.Addr().(*net.TCPAddr).IP
+	pktConn, err := mux.GetConnByUfrag("ufrag1", false, localIP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pktConn.Close() }()
 
-			peer, err := net.Dial("tcp", ln.Addr().String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer peer.Close()
+	peer, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
 
-			rawSTUN := writeSTUNBindingFrame(t, peer, "ufrag1:remote")
+	rawSTUN := writeSTUNBindingFrame(t, peer, "ufrag1:remote")
 
-			if order == "stun_before_get" {
-				waitUntilMuxConnCount(t, mux, 1)
-				pktConn, err = mux.GetConnByUfrag("ufrag1", false, localIP)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer func() { _ = pktConn.Close() }()
-			}
+	if pktConn.LocalAddr().String() != ln.Addr().String() {
+		t.Fatalf("LocalAddr = %s, want %s", pktConn.LocalAddr(), ln.Addr())
+	}
 
-			if pktConn.LocalAddr().String() != ln.Addr().String() {
-				t.Fatalf("LocalAddr = %s, want %s", pktConn.LocalAddr(), ln.Addr())
-			}
+	buf := make([]byte, 512)
+	_ = pktConn.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
+	n, rAddr, err := pktConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if rAddr.String() != peer.LocalAddr().String() {
+		t.Fatalf("remote addr = %s, want %s", rAddr, peer.LocalAddr())
+	}
+	if !bytes.Equal(buf[:n], rawSTUN) {
+		t.Fatalf("first packet mismatch: got %d bytes, want %d", n, len(rawSTUN))
+	}
 
-			buf := make([]byte, 512)
-			_ = pktConn.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
-			n, rAddr, err := pktConn.ReadFrom(buf)
-			if err != nil {
-				t.Fatalf("ReadFrom: %v", err)
-			}
-			if rAddr.String() != peer.LocalAddr().String() {
-				t.Fatalf("remote addr = %s, want %s", rAddr, peer.LocalAddr())
-			}
-			if !bytes.Equal(buf[:n], rawSTUN) {
-				t.Fatalf("first packet mismatch: got %d bytes, want %d", n, len(rawSTUN))
-			}
-
-			reply := []byte("echo-response-payload")
-			written, err := pktConn.WriteTo(reply, rAddr)
-			if err != nil || written != len(reply) {
-				t.Fatalf("WriteTo = (%d, %v), want (%d, nil)", written, err, len(reply))
-			}
-			_ = peer.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
-			echoBuf := make([]byte, 128)
-			echoN, err := readStreamingPacket(peer, echoBuf)
-			if err != nil {
-				t.Fatalf("peer read echo: %v", err)
-			}
-			if !bytes.Equal(echoBuf[:echoN], reply) {
-				t.Fatalf("echo = %q, want %q", echoBuf[:echoN], reply)
-			}
-		})
+	reply := []byte("echo-response-payload")
+	written, err := pktConn.WriteTo(reply, rAddr)
+	if err != nil || written != len(reply) {
+		t.Fatalf("WriteTo = (%d, %v), want (%d, nil)", written, err, len(reply))
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
+	echoBuf := make([]byte, 128)
+	echoN, err := readStreamingPacket(peer, echoBuf)
+	if err != nil {
+		t.Fatalf("peer read echo: %v", err)
+	}
+	if !bytes.Equal(echoBuf[:echoN], reply) {
+		t.Fatalf("echo = %q, want %q", echoBuf[:echoN], reply)
 	}
 }
 
@@ -498,6 +482,161 @@ func TestPassiveTCPMuxRejectsInvalidInitialStreams(t *testing.T) {
 	}
 }
 
+func TestExtractSTUNBindingRequestUfrag(t *testing.T) {
+	buildSTUN := func(msgType stun.MessageType, attrs ...stun.Setter) []byte {
+		setters := append([]stun.Setter{stun.TransactionID, msgType}, attrs...)
+		return stun.MustBuild(setters...).Raw
+	}
+
+	cases := []struct {
+		name      string
+		raw       []byte
+		wantUfrag string
+		wantOK    bool
+	}{
+		{
+			name:      "valid_binding_request",
+			raw:       buildSTUN(stun.BindingRequest, stun.NewUsername("local:remote")),
+			wantUfrag: "local",
+			wantOK:    true,
+		},
+		{
+			name: "non_stun_bytes",
+			raw:  []byte("not-a-stun-packet"),
+		},
+		{
+			name: "non_binding_request",
+			raw:  buildSTUN(stun.NewType(stun.MethodAllocate, stun.ClassRequest), stun.NewUsername("local:remote")),
+		},
+		{
+			name: "binding_success_response",
+			raw:  buildSTUN(stun.BindingSuccess, stun.NewUsername("local:remote")),
+		},
+		{
+			name: "binding_error_response",
+			raw:  buildSTUN(stun.BindingError, stun.NewUsername("local:remote")),
+		},
+		{
+			name: "binding_indication",
+			raw:  buildSTUN(stun.NewType(stun.MethodBinding, stun.ClassIndication), stun.NewUsername("local:remote")),
+		},
+		{
+			name: "missing_username",
+			raw:  buildSTUN(stun.BindingRequest),
+		},
+		{
+			name: "empty_username",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("")),
+		},
+		{
+			name: "colonless_username",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("local")),
+		},
+		{
+			name: "empty_local_ufrag",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername(":remote")),
+		},
+		{
+			name: "empty_remote_ufrag",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("local:")),
+		},
+		{
+			name: "extra_colon_in_username",
+			raw:  buildSTUN(stun.BindingRequest, stun.NewUsername("local:remote:extra")),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := extractSTUNBindingRequestUfrag(tc.raw)
+			if ok != tc.wantOK || got != tc.wantUfrag {
+				t.Fatalf("extractSTUNBindingRequestUfrag(%s) = (%q, %v), want (%q, %v)", tc.name, got, ok, tc.wantUfrag, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestPassiveTCPMuxRejectsInvalidInitialSTUNForRegisteredUfrag(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := newPassiveTCPMux(passiveTCPMuxConfig{listener: ln})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mux.Close() }()
+
+	pktConn, err := mux.GetConnByUfrag("reg", false, net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pktConn.Close() }()
+
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{
+			name: "binding_success",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingSuccess, stun.NewUsername("reg:remote")).Raw,
+		},
+		{
+			name: "binding_error",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingError, stun.NewUsername("reg:remote")).Raw,
+		},
+		{
+			name: "binding_indication",
+			raw:  stun.MustBuild(stun.TransactionID, stun.NewType(stun.MethodBinding, stun.ClassIndication), stun.NewUsername("reg:remote")).Raw,
+		},
+		{
+			name: "colonless_username",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("reg")).Raw,
+		},
+		{
+			name: "empty_remote_ufrag",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("reg:")).Raw,
+		},
+		{
+			name: "extra_colon_username",
+			raw:  stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername("reg:remote:extra")).Raw,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			peer, err := net.Dial("tcp", ln.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			writeRawFrame(t, peer, tc.raw)
+			assertPeerClosed(t, peer)
+		})
+	}
+
+	waitUntilPendingZero(t, mux)
+	waitUntilActiveSockets(t, mux, 0)
+
+	// A legitimate Binding Request afterwards must still attach cleanly and be
+	// the first packet observed on pktConn (proving no rejected frame leaked).
+	validPeer, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer validPeer.Close()
+	want := writeSTUNBindingFrame(t, validPeer, "reg:remote")
+	_ = pktConn.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
+	buf := make([]byte, 512)
+	n, rAddr, err := pktConn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("valid peer ReadFrom: %v", err)
+	}
+	if rAddr.String() != validPeer.LocalAddr().String() || !bytes.Equal(buf[:n], want) {
+		t.Fatalf("valid peer packet = (%d bytes, %v), want (%d bytes, %s)", n, rAddr, len(want), validPeer.LocalAddr())
+	}
+}
+
 func TestPassiveTCPMuxReadShortBufferAndWriteLimits(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -647,139 +786,6 @@ func TestPassiveTCPMuxFirstStunTimeoutClosesIdleConn(t *testing.T) {
 
 	assertPeerClosed(t, peer)
 	waitUntilPendingZero(t, mux)
-}
-
-type fakeTimerScheduler struct {
-	mu      sync.Mutex
-	entries []*fakeTimerEntry
-	added   chan struct{}
-}
-
-type fakeTimerEntry struct {
-	fn      func()
-	stopped bool
-}
-
-func newFakeTimerScheduler() *fakeTimerScheduler {
-	return &fakeTimerScheduler{added: make(chan struct{}, 8)}
-}
-
-func (s *fakeTimerScheduler) afterFunc(_ time.Duration, fn func()) timerStopper {
-	entry := &fakeTimerEntry{fn: fn}
-	s.mu.Lock()
-	s.entries = append(s.entries, entry)
-	s.mu.Unlock()
-	select {
-	case s.added <- struct{}{}:
-	default:
-	}
-	return func() bool {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if entry.stopped {
-			return false
-		}
-		entry.stopped = true
-		return true
-	}
-}
-
-func (s *fakeTimerScheduler) fireLast(forceEvenIfStopped bool) {
-	s.mu.Lock()
-	entry := s.entries[len(s.entries)-1]
-	shouldRun := forceEvenIfStopped || !entry.stopped
-	entry.stopped = true
-	s.mu.Unlock()
-	if shouldRun {
-		entry.fn()
-	}
-}
-
-func TestPassiveTCPMuxUnclaimedStunConnExpiryAndClaimRace(t *testing.T) {
-	t.Run("expires_unclaimed_conn", func(t *testing.T) {
-		sched := newFakeTimerScheduler()
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		mux, err := newPassiveTCPMux(passiveTCPMuxConfig{
-			listener:         ln,
-			unclaimedConnTTL: 10 * time.Second,
-			afterFunc:        sched.afterFunc,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = mux.Close() }()
-
-		peer, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer peer.Close()
-		writeSTUNBindingFrame(t, peer, "stale:remote")
-
-		select {
-		case <-sched.added:
-		case <-time.After(tcpCloseTestTimeout):
-			t.Fatal("unclaimed timer was not armed")
-		}
-		sched.fireLast(false)
-
-		assertPeerClosed(t, peer)
-		waitUntilMuxConnCount(t, mux, 0)
-	})
-
-	t.Run("claim_defeats_racing_expiry_callback", func(t *testing.T) {
-		sched := newFakeTimerScheduler()
-		ln, err := net.Listen("tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		mux, err := newPassiveTCPMux(passiveTCPMuxConfig{
-			listener:         ln,
-			unclaimedConnTTL: 10 * time.Second,
-			afterFunc:        sched.afterFunc,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = mux.Close() }()
-
-		peer, err := net.Dial("tcp", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer peer.Close()
-		want := writeSTUNBindingFrame(t, peer, "claimed:remote")
-
-		select {
-		case <-sched.added:
-		case <-time.After(tcpCloseTestTimeout):
-			t.Fatal("unclaimed timer was not armed")
-		}
-
-		pktConn, err := mux.GetConnByUfrag("claimed", false, net.IPv4(127, 0, 0, 1))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = pktConn.Close() }()
-
-		// Simulate the timer goroutine firing concurrently after timer.Stop()
-		// returned false: closeIfUnclaimed must see claimed=true and keep pktConn open.
-		sched.fireLast(true)
-
-		_ = pktConn.SetReadDeadline(time.Now().Add(tcpCloseTestTimeout))
-		buf := make([]byte, 512)
-		n, rAddr, err := pktConn.ReadFrom(buf)
-		if err != nil || !bytes.Equal(buf[:n], want) {
-			t.Fatalf("ReadFrom after racing timer = (%d, %v)", n, err)
-		}
-		if _, err := pktConn.WriteTo([]byte("alive"), rAddr); err != nil {
-			t.Fatal(err)
-		}
-		assertReadFrame(t, peer, []byte("alive"))
-	})
 }
 
 func TestPassiveTCPMuxConcurrentWritesAndLargeFrames(t *testing.T) {

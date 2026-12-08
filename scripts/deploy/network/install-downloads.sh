@@ -1,9 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-[[ $(id -u) == 0 ]] || { echo 'Root privileges required' >&2; exit 2; }
-mode=${1:?usage: windshare-install-downloads <install <vX.Y.Z> <stage_dir> <sums_sha256> | activate <vX.Y.Z>>}
+readonly usage='usage: windshare-install-downloads <install <vX.Y.Z> <stage_dir> <sums_sha256> | activate <vX.Y.Z>>'
+readonly version_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+readonly sha256_re='^[0-9a-f]{64}$'
+
+die_usage() {
+    printf 'windshare-install-downloads: %s\n' "$1" >&2
+    exit 2
+}
+
+# Validate CLI syntax before privilege checks, directory creation, flock, or staging.
+# Do not stat <stage_dir> here: untrusted paths must only be opened after dropping privileges.
+if (( $# < 1 )); then
+    die_usage "$usage"
+fi
+mode=$1
 shift
+case "$mode" in
+    install)
+        if (( $# != 3 )); then
+            die_usage 'install requires <vX.Y.Z> <stage_dir> <sums_sha256>'
+        fi
+        [[ $1 =~ $version_re ]] || die_usage "Invalid release version: $1"
+        [[ -n $2 ]] || die_usage 'Staging directory must not be empty'
+        [[ $3 =~ $sha256_re ]] || die_usage 'Invalid SHA256SUMS digest'
+        ;;
+    activate)
+        if (( $# != 1 )); then
+            die_usage 'activate requires <vX.Y.Z>'
+        fi
+        [[ $1 =~ $version_re ]] || die_usage "Invalid release version: $1"
+        ;;
+    *)
+        die_usage "Unknown command: $mode ($usage)"
+        ;;
+esac
+
+[[ $(id -u) == 0 ]] || die_usage 'root privileges required'
 
 readonly root=/srv/windshare
 readonly retain_versions=3
@@ -41,7 +75,9 @@ trap 'rm -rf -- ${stage:+"$stage"}' EXIT
 # are never web-reachable while os.rename/os.replace stay atomic.
 stage=$(mktemp -d "$root/.downloads-stage.XXXXXXXX")
 
-python3 - "$mode" "$root/downloads" "$stage" "$retain_versions" "$@" <<'PY'
+# Isolate Python from the sudo-inherited cwd, PYTHON* env vars, and user site-packages
+# while keeping cwd intact so operators can still pass a relative <stage_dir>.
+python3 -I - "$mode" "$root/downloads" "$stage" "$retain_versions" "$@" <<'PY'
 import contextlib
 import dataclasses
 import errno
@@ -389,7 +425,7 @@ def prune_versions(downloads_dir: pathlib.Path, active_version: str, retain: int
         for entry in downloads_dir.iterdir()
         if not entry.is_symlink()
         and entry.is_dir()
-        and VERSION_RE.match(entry.name)
+        and VERSION_RE.fullmatch(entry.name)
         and entry.name != active_version
     ]
     older.sort(key=lambda entry: entry.stat().st_mtime_ns, reverse=True)
@@ -413,9 +449,11 @@ def run_install(
     if len(args) != 3:
         fail("install requires <vX.Y.Z> <stage_dir> <sums_sha256>", code=2)
     version, stage_dir_arg, expected_sums_sha = args
-    if not VERSION_RE.match(version):
+    if not VERSION_RE.fullmatch(version):
         fail(f"Invalid release version: {version}", code=2)
-    if not SHA256_RE.match(expected_sums_sha):
+    if not stage_dir_arg:
+        fail("Staging directory must not be empty", code=2)
+    if not SHA256_RE.fullmatch(expected_sums_sha):
         fail("Invalid SHA256SUMS digest", code=2)
 
     with as_invoking_user(invoking_creds):
@@ -478,7 +516,7 @@ def run_activate(downloads_dir: pathlib.Path, stage_root: pathlib.Path, args: li
     if len(args) != 1:
         fail("activate requires <vX.Y.Z>", code=2)
     version = args[0]
-    if not VERSION_RE.match(version):
+    if not VERSION_RE.fullmatch(version):
         fail(f"Invalid release version: {version}", code=2)
     target_dir = downloads_dir / version
     target_dir_fd = open_directory_no_follow(target_dir, f"Retained version {version}", error_code=1)

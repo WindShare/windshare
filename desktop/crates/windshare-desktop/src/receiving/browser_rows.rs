@@ -11,29 +11,28 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
 };
-use gpui::{Div, FontWeight, Role, Stateful, Window, div, prelude::*, px};
-use windshare_host::{ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
+use gpui::{Div, FontWeight, Role, SharedString, Stateful, Window, div, prelude::*, px};
+use std::sync::Arc;
+use windshare_host::{Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
 use windshare_ui::{
     Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, tabular_figures,
     text_tooltip,
 };
 
-enum OpenEntry {
-    Directory { id: String, name: String },
-    Preview(ReceiveEntry),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenEntryAction {
+    Directory,
+    Preview,
 }
 
-impl OpenEntry {
+impl OpenEntryAction {
     fn for_entry(entry: &ReceiveEntry, session: &ReceiveSession) -> Option<Self> {
         match entry.kind {
             ReceiveEntryKind::Directory if session.can_browse() && !session.is_loading_page() => {
-                Some(Self::Directory {
-                    id: entry.node_id.clone(),
-                    name: entry.name.clone(),
-                })
+                Some(Self::Directory)
             }
             ReceiveEntryKind::File if session.can_download() && can_preview_entry(entry) => {
-                Some(Self::Preview(entry.clone()))
+                Some(Self::Preview)
             }
             _ => None,
         }
@@ -42,7 +41,6 @@ impl OpenEntry {
 
 impl Desktop {
     pub(super) fn explorer_entry_list(
-        &self,
         theme: Theme,
         scope: &ExplorerScope<'_>,
         window: &Window,
@@ -148,7 +146,7 @@ impl Desktop {
                 .gap(px(table::ROW_GAP))
                 .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
                 .children(session.entries.iter().enumerate().map(|(index, entry)| {
-                    self.explorer_entry_row(theme, scope, index, entry, window, cx)
+                    Self::explorer_entry_row(theme, scope, index, entry, window, cx)
                 }))
                 .when(session.omitted_count > 0, |col| {
                     col.child(
@@ -161,7 +159,6 @@ impl Desktop {
     }
 
     fn explorer_entry_row(
-        &self,
         theme: Theme,
         scope: &ExplorerScope<'_>,
         index: usize,
@@ -170,8 +167,8 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let session = scope.session;
-        let state = self.receive_ui.entry_selection_state(entry, scope.ancestry);
-        let display_name = Language::safe_display_name(&entry.name);
+        let state = scope.page_selection.entry_state(index);
+        let display_name = SharedString::from(Language::safe_display_name(&entry.name));
         let check = table::selection_control(
             theme,
             ("rx-check", index),
@@ -179,17 +176,14 @@ impl Desktop {
             state,
             window,
             session.can_download().then(|| {
-                let entry = entry.clone();
-                let ancestry = scope.ancestry.to_vec();
+                let snapshot = Arc::clone(scope.model);
                 cx.listener(move |this, _, _, cx| {
-                    this.receive_ui.toggle_entry(&entry, &ancestry);
-                    cx.notify();
+                    this.toggle_native_receive_entry(&snapshot, index, cx);
                 })
             }),
         );
         let badge = scope.host_badges.get(entry.canonical_path.as_str());
-        let name =
-            Self::explorer_entry_name(theme, session, index, entry, display_name, window, cx);
+        let name = Self::explorer_entry_name(theme, scope, index, entry, display_name, window, cx);
         let name_cell = row()
             .h_full()
             .gap(px(table::NAME_GAP))
@@ -220,7 +214,7 @@ impl Desktop {
             check,
             name_cell,
             size,
-            Self::explorer_entry_trailing_action(session, index, entry, badge, cx)
+            Self::explorer_entry_trailing_action(scope, index, entry, badge, cx)
                 .style(ButtonStyle::Ghost)
                 .compact(),
         )
@@ -239,24 +233,24 @@ impl Desktop {
 
     fn explorer_entry_name(
         theme: Theme,
-        session: &ReceiveSession,
+        scope: &ExplorerScope<'_>,
         index: usize,
         entry: &ReceiveEntry,
-        display_name: String,
+        display_name: SharedString,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
-        let action = OpenEntry::for_entry(entry, session);
+        let action = OpenEntryAction::for_entry(entry, scope.session);
         let (symbol, tone) = if is_dir {
             (Icon::Folder, Tone::Peach)
         } else {
             file_icon_for_name(&entry.name)
         };
         let long = display_width_columns(&display_name) > LONG_NAME_TOOLTIP_COLUMNS;
-        let previewable = matches!(action, Some(OpenEntry::Preview(_)));
-        let label = if previewable {
-            format!("{} · {display_name}", language(cx).text(Text::Preview))
+        let previewable = action == Some(OpenEntryAction::Preview);
+        let label: SharedString = if previewable {
+            format!("{} · {display_name}", language(cx).text(Text::Preview)).into()
         } else {
             display_name.clone()
         };
@@ -283,7 +277,7 @@ impl Desktop {
             })
             .when_some(tooltip, |el, hint| el.tooltip(text_tooltip(hint)))
             .when_some(action, |el, action| {
-                let session_id = session.session_id.clone();
+                let snapshot = Arc::clone(scope.model);
                 el.role(Role::Link)
                     .aria_label(label)
                     .focusable()
@@ -293,33 +287,20 @@ impl Desktop {
                         style.underline().text_color(theme.accent_text())
                     })
                     .focus_visible(|style| style.underline().bg(theme.inset()))
-                    .on_click(cx.listener(move |this, _, window, cx| match &action {
-                        OpenEntry::Directory { id, name } => this.browse_native_directory(
-                            session_id.clone(),
-                            id.clone(),
-                            name.clone(),
-                            window,
-                            cx,
-                        ),
-                        OpenEntry::Preview(file) => {
-                            this.open_receive_preview_lightbox(
-                                session_id.clone(),
-                                file,
-                                window,
-                                cx,
-                            );
-                        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_native_receive_entry(&snapshot, index, action, window, cx);
                     }))
             })
     }
 
     fn explorer_entry_trailing_action(
-        session: &ReceiveSession,
+        scope: &ExplorerScope<'_>,
         index: usize,
         entry: &ReceiveEntry,
         transfer_badge: Option<&EntryTransferBadge>,
         cx: &Context<Self>,
     ) -> Button {
+        let session = scope.session;
         let locale = language(cx);
         if let Some(EntryTransferBadge::Downloaded { reveal_target }) = transfer_badge {
             let target = reveal_target.clone();
@@ -367,14 +348,6 @@ impl Desktop {
         }
         let entry_downloading = matches!(transfer_badge, Some(EntryTransferBadge::Downloading));
         let is_dir = entry.kind == ReceiveEntryKind::Directory;
-        let session_id = session.session_id.clone();
-        let quick_path = entry.canonical_path.clone();
-        let quick_name = entry.name.clone();
-        let quick_kind = if is_dir {
-            ReceiveTransferKind::Directory
-        } else {
-            ReceiveTransferKind::File
-        };
         let quick_tip = if entry_downloading {
             Text::DownloadingBadge
         } else if is_dir {
@@ -383,19 +356,106 @@ impl Desktop {
             Text::DownloadFile
         };
         let can_download = session.can_download() && !entry_downloading;
+        let snapshot = Arc::clone(scope.model);
 
         Button::new(("rx-quick-dl", index), "")
             .icon(Icon::Download)
             .disabled(!can_download)
             .tooltip(locale.text(quick_tip))
-            .on_press(cx.listener(move |this, (), _, cx| {
-                this.start_entry_quick_download(
-                    session_id.clone(),
-                    quick_path.clone(),
-                    quick_name.clone(),
-                    quick_kind,
-                    cx,
-                );
+            .on_press(cx.listener(move |this, (), window, cx| {
+                this.start_native_receive_entry_quick_download(&snapshot, index, window, cx);
             }))
+    }
+
+    fn toggle_native_receive_entry(
+        &mut self,
+        snapshot: &Model,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((rendered, entry, caps)) =
+            self.resolve_live_rendered_entry(snapshot, index, "toggle_entry", cx)
+        else {
+            return;
+        };
+        if !caps.can_download {
+            return;
+        }
+        let ancestry = rendered.ancestry_ids();
+        self.receive_ui.toggle_entry(entry, &ancestry);
+        cx.notify();
+    }
+
+    fn open_native_receive_entry(
+        &mut self,
+        snapshot: &Model,
+        index: usize,
+        action: OpenEntryAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((rendered, entry, caps)) =
+            self.resolve_live_rendered_entry(snapshot, index, "open_entry", cx)
+        else {
+            return;
+        };
+        match action {
+            OpenEntryAction::Directory => {
+                if caps.can_browse
+                    && !caps.is_loading_page
+                    && entry.kind == ReceiveEntryKind::Directory
+                {
+                    self.browse_native_directory(
+                        rendered.session_id.clone(),
+                        entry.node_id.clone(),
+                        entry.name.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            OpenEntryAction::Preview => {
+                if caps.can_download
+                    && entry.kind == ReceiveEntryKind::File
+                    && can_preview_entry(entry)
+                {
+                    self.open_receive_preview_lightbox(
+                        rendered.session_id.clone(),
+                        entry,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_native_receive_entry_quick_download(
+        &mut self,
+        snapshot: &Model,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((rendered, entry, caps)) =
+            self.resolve_live_rendered_entry(snapshot, index, "quick_download", cx)
+        else {
+            return;
+        };
+        if !caps.can_download {
+            return;
+        }
+        let kind = match entry.kind {
+            ReceiveEntryKind::Directory => ReceiveTransferKind::Directory,
+            ReceiveEntryKind::File => ReceiveTransferKind::File,
+        };
+        self.start_entry_quick_download(
+            rendered.session_id.clone(),
+            entry.canonical_path.clone(),
+            entry.name.clone(),
+            kind,
+            window,
+            cx,
+        );
     }
 }

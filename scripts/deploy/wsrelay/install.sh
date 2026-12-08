@@ -8,7 +8,9 @@ fi
 bundle=$(CDPATH='' cd -- "$(dirname -- "$0")/../../../deploy/wsrelay" && pwd)
 instance="$bundle/instance"
 mkdir -p "$instance"
-python3 - "$1" "$bundle/node.example.json" "$instance" <<'PY'
+# Isolate Python from cwd, PYTHON* env vars, and user site-packages while preserving
+# the initial cwd needed above to resolve relative script invocations ($0).
+python3 -I - "$1" "$bundle/node.example.json" "$instance" <<'PY'
 import ipaddress
 import json
 import os
@@ -120,7 +122,7 @@ if command -v git >/dev/null 2>&1; then
                     build_dirty="true"
                 else
                     build_dirty="false"
-                    build_release=$(run_repo_git tag --points-at HEAD 2>/dev/null | python3 -c '
+                    build_release=$(run_repo_git tag --points-at HEAD 2>/dev/null | python3 -I -c '
 import re, sys
 tags = [
     tag for tag in (line.strip() for line in sys.stdin)
@@ -156,7 +158,7 @@ compose() { docker compose --env-file "$instance/.env" -f "$bundle/compose.yaml"
     export WINDSHARE_BUILD_DIRTY="$build_dirty"
     compose up --build -d
 )
-python3 - "$instance/node.json" "$instance/.env" "$bundle/compose.yaml" <<'PY'
+python3 -I - "$instance/node.json" "$instance/.env" "$bundle/compose.yaml" <<'PY'
 import http.client
 import json
 from pathlib import Path

@@ -111,3 +111,105 @@ fn navigates_only_previewable_entries_on_current_page() {
     assert!(adjacent_preview_entry(&entries, "f1", -1).is_none());
     assert!(adjacent_preview_entry(&entries, "f3", 1).is_none());
 }
+
+#[test]
+fn download_yields_loading_previews_and_preserves_ready_or_failed_ones() {
+    assert_eq!(
+        download_preview_action(PreviewLoadState::Loading { automatic: true }),
+        DownloadPreviewAction::ClearAndCloseOverlay
+    );
+    assert_eq!(
+        download_preview_action(PreviewLoadState::Loading { automatic: false }),
+        DownloadPreviewAction::ClearAndCloseOverlay
+    );
+    assert_eq!(
+        download_preview_action(PreviewLoadState::Ready),
+        DownloadPreviewAction::Keep
+    );
+    assert_eq!(
+        download_preview_action(PreviewLoadState::Failed {
+            source_changed: false
+        }),
+        DownloadPreviewAction::Keep
+    );
+    assert_eq!(
+        download_preview_action(PreviewLoadState::Failed {
+            source_changed: true
+        }),
+        DownloadPreviewAction::Keep
+    );
+}
+
+#[test]
+fn overlay_dismiss_and_expand_policies_preserve_inline_single_file_previews() {
+    assert_eq!(
+        preview_overlay_dismiss_action(PreviewOrigin::InlineSingleFile),
+        OverlayDismissAction::KeepPreview
+    );
+    assert_eq!(
+        preview_overlay_dismiss_action(PreviewOrigin::ExplorerModal),
+        OverlayDismissAction::ClearPreview
+    );
+
+    assert!(can_expand_inline_preview(
+        PreviewOrigin::InlineSingleFile,
+        PreviewLoadState::Ready
+    ));
+    for (origin, state) in [
+        (
+            PreviewOrigin::InlineSingleFile,
+            PreviewLoadState::Loading { automatic: true },
+        ),
+        (
+            PreviewOrigin::InlineSingleFile,
+            PreviewLoadState::Loading { automatic: false },
+        ),
+        (
+            PreviewOrigin::InlineSingleFile,
+            PreviewLoadState::Failed {
+                source_changed: false,
+            },
+        ),
+        (PreviewOrigin::ExplorerModal, PreviewLoadState::Ready),
+    ] {
+        assert!(!can_expand_inline_preview(origin, state));
+    }
+}
+
+#[test]
+fn source_drift_clears_only_stale_inline_non_ready_previews() {
+    assert!(should_clear_inline_preview_on_source_drift(
+        PreviewOrigin::InlineSingleFile,
+        PreviewLoadState::Loading { automatic: true },
+        true
+    ));
+    assert!(!should_clear_inline_preview_on_source_drift(
+        PreviewOrigin::InlineSingleFile,
+        PreviewLoadState::Loading { automatic: true },
+        false
+    ));
+    assert!(should_clear_inline_preview_on_source_drift(
+        PreviewOrigin::InlineSingleFile,
+        PreviewLoadState::Failed {
+            source_changed: false
+        },
+        false
+    ));
+    assert!(!should_clear_inline_preview_on_source_drift(
+        PreviewOrigin::InlineSingleFile,
+        PreviewLoadState::Failed {
+            source_changed: true
+        },
+        true
+    ));
+    assert!(!should_clear_inline_preview_on_source_drift(
+        PreviewOrigin::InlineSingleFile,
+        PreviewLoadState::Ready,
+        true
+    ));
+    assert!(!should_clear_inline_preview_on_source_drift(
+        PreviewOrigin::ExplorerModal,
+        PreviewLoadState::Loading { automatic: false },
+        true
+    ));
+}

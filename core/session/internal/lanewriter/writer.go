@@ -87,11 +87,12 @@ func (t *TerminalSend) Await(ctx context.Context) TerminalSendResult {
 // cancellation can withdraw queued frames cleanly without ever aborting an
 // already-sealed AEAD sequence number.
 type Writer struct {
-	channel protocolsession.FrameChannel
-	sealer  EnvelopeSealer
-	wake    chan struct{}
-	done    chan struct{}
-	started atomic.Bool
+	channel        protocolsession.FrameChannel
+	controlChannel framechannel.ControlSender
+	sealer         EnvelopeSealer
+	wake           chan struct{}
+	done           chan struct{}
+	started        atomic.Bool
 
 	mu     sync.Mutex
 	state  writerState
@@ -107,11 +108,13 @@ func New(
 	if channel == nil || sealer == nil {
 		return nil, protocolsession.ErrNilRuntimeDependency
 	}
+	controlChannel, _ := framechannel.Resolve[framechannel.ControlSender](channel)
 	return &Writer{
-		channel: channel,
-		sealer:  sealer,
-		wake:    make(chan struct{}, 1),
-		done:    make(chan struct{}),
+		channel:        channel,
+		controlChannel: controlChannel,
+		sealer:         sealer,
+		wake:           make(chan struct{}, 1),
+		done:           make(chan struct{}),
 	}, nil
 }
 
@@ -409,12 +412,8 @@ func (w *Writer) sendFrame(
 	if class == writeClassTerminal {
 		return w.channel.SendTerminal(ctx, frame)
 	}
-	if class == writeClassControl {
-		if controlChannel, ok := w.channel.(interface {
-			SendControl(context.Context, framechannel.Frame) error
-		}); ok {
-			return controlChannel.SendControl(ctx, frame)
-		}
+	if class == writeClassControl && w.controlChannel != nil {
+		return w.controlChannel.SendControl(ctx, frame)
 	}
 	return w.channel.Send(ctx, frame)
 }

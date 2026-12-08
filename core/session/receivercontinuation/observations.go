@@ -11,7 +11,7 @@ type remainingObservation struct {
 func (s *Session) ObserveRemainingWork(snapshot func() transferlanes.RemainingWork) func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctx.Err() != nil {
+	if s.closed || s.ctx.Err() != nil {
 		return func() {}
 	}
 	observer := &remainingObservation{snapshot: snapshot}
@@ -32,7 +32,7 @@ func (s *Session) ObserveRemainingWork(snapshot func() transferlanes.RemainingWo
 func (s *Session) RecordOutput(bytes uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ctx.Err() == nil {
+	if !s.closed && s.ctx.Err() == nil {
 		// Output pressure belongs to the continuing job, including a range that
 		// retained authenticated bytes while its network generation changed.
 		s.current.LaneSet().RecordOutput(bytes)

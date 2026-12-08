@@ -152,6 +152,13 @@ function composeSegment(segment: number[]): number[] {
   return result
 }
 
+function isAscii(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    if (value.charCodeAt(index) >= 0x80) return false
+  }
+  return true
+}
+
 /**
  * Applies NFC with WindShare's Unicode 15.0.0 tables.
  *
@@ -159,6 +166,11 @@ function composeSegment(segment: number[]): number[] {
  * peers assign different canonical identities to post-policy characters.
  */
 export function normalizeNFC15(value: string): string {
+  // Every 7-bit ASCII scalar is already NFC in Unicode 15.0.0 (no canonical
+  // decomposition, combining class 0, and no ASCII-ASCII canonical composition).
+  if (isAscii(value)) {
+    return value
+  }
   const output: string[] = []
   let bufferedOutput = ''
   let segment: number[] = []

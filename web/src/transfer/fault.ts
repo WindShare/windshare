@@ -1,6 +1,6 @@
 import { DirectoryFailureError } from '../catalog/client'
 import { CatalogPageStoreError } from '../catalog/page-store'
-import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT } from '../catalog/records'
+import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT, DIRECTORY_FAILURE_CODE_STALE } from '../catalog/records'
 import { BlockLaneAttemptsError } from '../content/broker'
 import { RemoteOperationError } from '../content/session-operations'
 import { RevisionCapacityBusyError, requiresRevisionLeaseReplacement } from '../content/session-services'
@@ -206,7 +206,24 @@ export function storagePauseReason(error: unknown): 'storage-full' | 'permission
   return undefined
 }
 
+export function isDirectoryStaleError(error: unknown): boolean {
+  if (
+    error instanceof DirectoryFailureError &&
+    error.failure.kind === 'stale' &&
+    !error.failure.retryable
+  ) {
+    return true
+  }
+  return (
+    error instanceof RemoteOperationError &&
+    error.scope === 'directory' &&
+    error.code === DIRECTORY_FAILURE_CODE_STALE &&
+    !error.retryable
+  )
+}
+
 export function isSourceInvalidatedError(error: unknown): boolean {
+  if (isDirectoryStaleError(error)) return true
   return error instanceof TransferFaultError && (
     error.fault.code === SourceFaultCode.RevisionChanged ||
     error.fault.code === SourceFaultCode.RevisionInvalidated

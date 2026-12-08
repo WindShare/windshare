@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -209,5 +210,43 @@ func TestTrackerThrottlesSmallFileBurstsAndKeepsRollingSpeedWindow(t *testing.T)
 	}
 	if got := tracker.Snapshot().BytesPerSecond; got != 0 {
 		t.Fatalf("stalled speed = %d B/s, want 0", got)
+	}
+}
+
+func TestTrackerProjectsAndPreservesShareInstance(t *testing.T) {
+	tracker := NewTracker("/tmp/out")
+	notifications := 0
+	tracker.BindNotify(func() { notifications++ })
+
+	// Zero ShareInstance is ignored without waking observers.
+	tracker.SetShareInstance(catalog.ShareInstance{})
+	if notifications != 0 || !tracker.Snapshot().ShareInstance.IsZero() {
+		t.Fatalf("zero share instance updated snapshot = %+v notifications=%d", tracker.Snapshot(), notifications)
+	}
+
+	var shareInst catalog.ShareInstance
+	shareInst[0] = 0x5A
+	tracker.SetShareInstance(shareInst)
+	if notifications != 1 || tracker.Snapshot().ShareInstance != shareInst {
+		t.Fatalf("share instance snapshot = %+v notifications=%d", tracker.Snapshot(), notifications)
+	}
+
+	// Repeating the same ShareInstance is idempotent.
+	tracker.SetShareInstance(shareInst)
+	if notifications != 1 {
+		t.Fatalf("duplicate share instance woke observers: %d", notifications)
+	}
+
+	// Finish without Result.ShareInstance preserves the latched value.
+	tracker.Finish(Result{Destination: "/tmp/out/file.bin"})
+	if tracker.Snapshot().ShareInstance != shareInst {
+		t.Fatalf("terminal snapshot lost share instance: %+v", tracker.Snapshot())
+	}
+
+	// Finish with Result.ShareInstance populates it when SetShareInstance was never called.
+	tracker2 := NewTracker("/tmp/out")
+	tracker2.Finish(Result{ShareInstance: shareInst, Destination: "/tmp/out/file.bin"})
+	if tracker2.Snapshot().ShareInstance != shareInst {
+		t.Fatalf("terminal snapshot missing result share instance: %+v", tracker2.Snapshot())
 	}
 }

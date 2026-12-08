@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 type pipeFrameChannel struct {
@@ -238,6 +241,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	}
 	defer session.Close()
 
+	var sessionShareInstance catalog.ShareInstance
 	for {
 		changes := session.Changes()
 		snap := session.Snapshot()
@@ -245,6 +249,7 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 			if snap.ShareInstance.IsZero() || snap.SyntheticRoot.IsZero() {
 				t.Fatalf("connected snapshot missing identities: %+v", snap)
 			}
+			sessionShareInstance = snap.ShareInstance
 			break
 		}
 		if snap.State == ReceiveSessionFailed || snap.State == ReceiveSessionStopped || snap.State == ReceiveSessionClosed {
@@ -311,6 +316,10 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	if snapSingle.Phase != ReceiveFinished || snapSingle.Result == nil || snapSingle.Progress.PublishedFiles != 1 {
 		t.Fatalf("terminal single snapshot = %+v", snapSingle)
 	}
+	if snapSingle.ShareInstance != sessionShareInstance || singleRes.Value.ShareInstance != sessionShareInstance {
+		t.Fatalf("attached receive missing share instance: snap=%x result=%x want=%x",
+			snapSingle.ShareInstance, singleRes.Value.ShareInstance, sessionShareInstance)
+	}
 
 	// Download whole share with exclusion of beta.txt using SelectionByNodeID (zero opaque search!).
 	betaID, _ := albumPage.Entries[1].FileID()
@@ -349,6 +358,28 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	dialMu.Unlock()
 	if totalDials != 1 {
 		t.Fatalf("expected 1 shared relay dial across browse + 2 downloads, got %d", totalDials)
+	}
+
+	// Standalone StartReceive (without Session) must also project ShareInstance into snapshot & result.
+	destStandalone := t.TempDir()
+	standaloneTask, err := receiverEngine.StartReceive(ctx, ReceiveRequest{
+		Capability:   capability,
+		Only:         []string{"album/alpha.txt"},
+		Connectivity: ConnectivityRelayOnly,
+		Output:       filesystem.FilesystemOutput{RootPath: destStandalone, CreateRoot: true},
+		Destination:  destStandalone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	standaloneRes, err := standaloneTask.Wait(ctx)
+	if err != nil || standaloneRes.Outcome != OutcomeSuccess {
+		t.Fatalf("standalone download = %+v, %v", standaloneRes, err)
+	}
+	snapStandalone := standaloneTask.Snapshot()
+	if snapStandalone.ShareInstance != sessionShareInstance || standaloneRes.Value.ShareInstance != sessionShareInstance {
+		t.Fatalf("standalone receive missing share instance: snap=%x result=%x want=%x",
+			snapStandalone.ShareInstance, standaloneRes.Value.ShareInstance, sessionShareInstance)
 	}
 
 	// Verify share stop cleanly transitions session to ReceiveSessionStopped.
@@ -578,4 +609,68 @@ func TestPipeFrameChannelConcurrentSendClose(t *testing.T) {
 		}
 		_ = b.Close()
 	})
+}
+
+func TestReceiveSessionConcurrentBrowseReceivesShareStoppedNotCanceled(t *testing.T) {
+	ctx := t.Context()
+	capLink, err := link.NewSenderAuthenticated(
+		bytes.Repeat([]byte{1}, link.ReadSecretBytes),
+		ed25519.PublicKey(bytes.Repeat([]byte{2}, ed25519.PublicKeySize)),
+		[]string{"ws://memory.relay.example:8080"},
+	)
+	if err != nil {
+		t.Fatalf("new capability: %v", err)
+	}
+
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	var startOnce sync.Once
+	receiverEngine := newTestEngine(t, Config{
+		Receive: ReceiveDependencies{
+			ReceiverDial: func(dialCtx context.Context, _ ReceiveDialRequest) (ReceiveConnection, error) {
+				startOnce.Do(func() { close(dialStarted) })
+				select {
+				case <-releaseDial:
+				case <-dialCtx.Done():
+					return nil, dialCtx.Err()
+				}
+				return nil, &relayv2.RelayError{Code: v2.ErrorStopped}
+			},
+		},
+	})
+
+	session, err := receiverEngine.OpenReceiveSession(ctx, ReceiveSessionRequest{
+		Capability:   capLink,
+		Connectivity: ConnectivityRelayOnly,
+	})
+	if err != nil {
+		t.Fatalf("OpenReceiveSession: %v", err)
+	}
+	<-dialStarted
+
+	const callers = 4
+	errCh := make(chan error, callers)
+	for range callers {
+		go func() {
+			_, callErr := session.ListDirectoryPage(ctx, catalog.DirectoryID{}, 0, false)
+			errCh <- callErr
+		}()
+	}
+
+	close(releaseDial)
+	for i := range callers {
+		callErr := <-errCh
+		described, ok := DescribeFailure(callErr)
+		if !ok || described.Code != FailureShareStopped {
+			t.Fatalf("caller %d ListDirectoryPage err = %v (described=%+v), want FailureShareStopped", i, callErr, described)
+		}
+		if BrowseErrorRetryable(callErr) {
+			t.Fatalf("caller %d ShareStopped browse error must not be retryable: %v", i, callErr)
+		}
+	}
+
+	<-session.Done()
+	if snap := session.Snapshot(); snap.State != ReceiveSessionStopped || !snap.ShareStopped {
+		t.Fatalf("final session snapshot = %+v, want ReceiveSessionStopped", snap)
+	}
 }

@@ -1,6 +1,7 @@
 package urlhost_test
 
 import (
+	"errors"
 	"net/url"
 	"testing"
 
@@ -34,7 +35,13 @@ func TestNormalizePreservesURLComponentsAndIsIdempotent(t *testing.T) {
 }
 
 func TestNormalizeRejectsErasedDomainsAndInvalidALabels(t *testing.T) {
-	for _, host := range []string{"", "\u00ad", "\u200b:8443", "xn--.com", "b\u00fccher.xn--.example", "b\u00fccher.xn--abc-.example", "xn--test.example", "a.xn--a.com", "ü.com：8080", "a\u200db.com"} {
+	for _, host := range []string{
+		"", "\u00ad", "\u200b:8443", "xn--.com", "b\u00fccher.xn--.example", "b\u00fccher.xn--abc-.example",
+		"xn--test.example", "a.xn--a.com", "ü.com：8080", "a\u200db.com",
+		"[xn--bcher-kva.example]", "[XN--BCHER-KVA.example]:443", "[a.xn--bcher-kva.example]",
+		"[bücher.example]", "[bücher.example]:443", "[\uff11\uff12\uff17.\uff10.\uff10.\uff11]",
+		"[\uff25\uff38\uff21\uff2d\uff30\uff2c\uff25.com]", "\uff3bbücher.example\uff3d",
+	} {
 		t.Run(host, func(t *testing.T) {
 			parsed := &url.URL{Scheme: "https", Host: host, RawQuery: "token=a%2fb"}
 			before := *parsed
@@ -45,6 +52,17 @@ func TestNormalizeRejectsErasedDomainsAndInvalidALabels(t *testing.T) {
 				t.Fatal("failed normalization mutated URL")
 			}
 		})
+	}
+	for _, host := range []string{"[xn--bcher-kva.example]", "[bücher.example]:443", "[\uff11\uff12\uff17.\uff10.\uff10.\uff11]"} {
+		parsed := &url.URL{Scheme: "https", Host: host}
+		if err := urlhost.Normalize(parsed); !errors.Is(err, urlhost.ErrInvalidHost) {
+			t.Fatalf("Normalize(%q) err = %v, want ErrInvalidHost", host, err)
+		}
+	}
+	// Bracketed ASCII hosts stay bracketed so downstream IPv6 checks still see them.
+	parsed := &url.URL{Scheme: "https", Host: "[ws.example]:443"}
+	if err := urlhost.Normalize(parsed); err != nil || parsed.Host != "[ws.example]:443" {
+		t.Fatalf("Normalize([ws.example]:443) = (%q, %v), want unchanged host", parsed.Host, err)
 	}
 }
 

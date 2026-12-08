@@ -37,7 +37,3 @@ export function displayCode(code: string): string {
 export function hashCode(code: string): string {
   return createHash('sha256').update('windshare/supershare-code/v1\0').update(code).digest('hex')
 }
-
-export function hashSource(source: string): string {
-  return createHash('sha256').update('windshare/supershare-source/v1\0').update(source).digest('hex')
-}

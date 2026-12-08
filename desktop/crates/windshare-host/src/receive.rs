@@ -7,6 +7,77 @@ use crate::{
 #[path = "receive_tests.rs"]
 mod tests;
 
+/// Local lifecycle of the latest `ReceiveOpen` submission.
+///
+/// The monotonically assigned local `id` correlates host replies so a stale
+/// open acknowledgement or error cannot clobber a newer submission or resurrect
+/// an error after `receive_close_session` resets the form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReceiveOpenRequest {
+    #[default]
+    Idle,
+    Pending {
+        id: u64,
+    },
+    Failed(Failure),
+}
+
+impl ReceiveOpenRequest {
+    pub const fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+
+    pub const fn error(&self) -> Option<&Failure> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::Idle | Self::Pending { .. } => None,
+        }
+    }
+
+    pub(crate) const fn pending_id(&self) -> Option<u64> {
+        match self {
+            Self::Pending { id } => Some(*id),
+            Self::Idle | Self::Failed(_) => None,
+        }
+    }
+
+    pub(crate) const fn matches_pending(&self, id: u64) -> bool {
+        matches!(self, Self::Pending { id: current } if *current == id)
+    }
+
+    pub(crate) fn settle_success(&mut self, id: u64) {
+        if self.matches_pending(id) {
+            *self = Self::Idle;
+        }
+    }
+
+    pub(crate) fn settle_failure(&mut self, id: u64, error: Failure) {
+        if self.matches_pending(id) {
+            *self = Self::Failed(error);
+        }
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        if matches!(self, Self::Failed(_)) {
+            *self = Self::Idle;
+        }
+    }
+
+    /// Clears an in-flight pending state when the host closes permanently.
+    ///
+    /// Transient `Connection::Reconnecting` states deliberately do not call
+    /// this because `connection::pump` replays unacknowledged commands once the
+    /// loopback control socket reconnects. Any already-surfaced `Failed` error
+    /// is preserved.
+    pub(crate) fn close(&mut self) -> bool {
+        if matches!(self, Self::Pending { .. }) {
+            *self = Self::Idle;
+            return true;
+        }
+        false
+    }
+}
+
 impl Controller {
     pub fn receive_open(&self, input: ReceiveOpenInput) -> bool {
         let wire = ReceiveWireInput {
@@ -17,18 +88,21 @@ impl Controller {
         };
         let mut queued = false;
         self.shared.update(|draft| {
-            let result = self.enqueue(Command::ReceiveOpen { receive: wire });
-            let model = draft.write();
-            match result {
+            let pending_id = self.next_sequence();
+            // Hold the model lock across enqueue and state installation so a fast
+            // loopback reply cannot settle before `ReceiveOpenRequest::Pending` is recorded.
+            let next = match self.enqueue_command(Command::ReceiveOpen {
+                receive: wire,
+                pending_id,
+            }) {
                 Ok(()) => {
                     queued = true;
-                    model.receive_open_pending = true;
-                    model.receive_open_error = None;
+                    ReceiveOpenRequest::Pending { id: pending_id }
                 }
-                Err(message) => {
-                    model.receive_open_pending = false;
-                    model.receive_open_error = Some(Failure::from(message));
-                }
+                Err(error) => ReceiveOpenRequest::Failed(error.into_failure()),
+            };
+            if draft.read().receive_open_request != next {
+                draft.write().receive_open_request = next;
             }
         });
         if queued {
@@ -39,8 +113,8 @@ impl Controller {
 
     pub fn clear_receive_open_error(&self) {
         self.shared.update(|draft| {
-            if draft.read().receive_open_error.is_some() {
-                draft.write().receive_open_error = None;
+            if draft.read().receive_open_request.error().is_some() {
+                draft.write().receive_open_request.clear_error();
             }
         });
     }
@@ -69,9 +143,9 @@ impl Controller {
 
     pub fn receive_close_session(&self) -> bool {
         self.shared.update(|draft| {
-            let model = draft.write();
-            model.receive_open_pending = false;
-            model.receive_open_error = None;
+            if draft.read().receive_open_request != ReceiveOpenRequest::Idle {
+                draft.write().receive_open_request = ReceiveOpenRequest::Idle;
+            }
         });
         self.command(Command::ReceiveCloseSession)
     }
@@ -149,7 +223,7 @@ impl Controller {
             let pending_id = target.as_ref().map(|_| self.next_sequence());
             // Hold the model lock across enqueue and fence installation so a fast
             // loopback reply (accepted snapshot or rejection) can never outrun it.
-            match self.enqueue(Command::ReceiveDownload {
+            match self.enqueue_command(Command::ReceiveDownload {
                 operation_id: operation_id.clone(),
                 receive: wire,
                 pending_id,
@@ -161,7 +235,18 @@ impl Controller {
                         draft.write().pending_receive_starts.insert(id, target);
                     }
                 }
-                Err(message) => draft.set_command_error(Some(Failure::from(message))),
+                Err(error) => {
+                    let reason = error.reason();
+                    let failure = error.into_failure();
+                    tracing::warn!(
+                        event = "desktop.receive_download_enqueue_failed",
+                        session_id = ?draft.read().session_id,
+                        operation_id = %operation_id,
+                        reason,
+                        error_code = %failure.code,
+                    );
+                    draft.set_command_error(Some(failure));
+                }
             }
         });
         if queued {
@@ -230,7 +315,7 @@ impl Controller {
                     target_path: transfer.target_path.clone(),
                 });
             let pending_id = target.as_ref().map(|_| self.next_sequence());
-            match self.enqueue(make_command(operation_id.into(), receive, pending_id)) {
+            match self.enqueue_command(make_command(operation_id.into(), receive, pending_id)) {
                 Ok(()) => {
                     queued = true;
                     draft.set_command_error(None);
@@ -238,7 +323,7 @@ impl Controller {
                         draft.write().pending_receive_starts.insert(id, target);
                     }
                 }
-                Err(message) => draft.set_command_error(Some(Failure::from(message))),
+                Err(error) => draft.set_command_error(Some(error.into_failure())),
             }
         });
         if queued {

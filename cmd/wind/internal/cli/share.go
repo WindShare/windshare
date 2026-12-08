@@ -8,7 +8,6 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/accountcommand"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/cmd/wind/internal/networkcommand"
-	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
 )
@@ -82,7 +81,7 @@ func (a *App) runShare(ctx context.Context, args []string) int {
 				detail = accountcommand.Describe(snapshot)
 			case account.StorageError:
 				if snapshot.Reason != "" {
-					a.writeCompleteLine("Account: %s", terminalcanvas.EscapeText(snapshot.Reason))
+					a.writeCompleteLine("Account: %s", snapshot.Reason)
 				}
 				runtime.StageCommandFailure(ExitFailure, engine.Failure{Code: engine.FailureAccountStorageError})
 				return ExitFailure

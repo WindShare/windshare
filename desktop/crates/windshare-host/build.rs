@@ -1,4 +1,7 @@
+mod build_go_target;
 mod build_overlay;
+
+use build_go_target::{HostGoTarget, NO_GO_FLAGS};
 
 use std::{
     env,
@@ -8,7 +11,7 @@ use std::{
 
 const SUPERSHARE_ORIGIN_ENV: &str = "WINDSHARE_SUPERSHARE_ORIGIN";
 
-fn resolve_supershare_origin(root: &Path) -> Option<String> {
+fn resolve_supershare_origin(root: &Path, host_target: HostGoTarget) -> Option<String> {
     let raw = env::var_os(SUPERSHARE_ORIGIN_ENV)?;
     let origin = raw
         .into_string()
@@ -20,21 +23,24 @@ fn resolve_supershare_origin(root: &Path) -> Option<String> {
         !origin.contains('\0'),
         "Invalid {SUPERSHARE_ORIGIN_ENV}: must not contain NUL bytes"
     );
-    Some(validate_supershare_origin(root, &origin))
+    Some(validate_supershare_origin(root, &origin, host_target))
 }
 
-fn validate_supershare_origin(root: &Path, raw: &str) -> String {
+fn validate_supershare_origin(root: &Path, raw: &str, host_target: HostGoTarget) -> String {
     // Delegate validation to Go's engine/supershare parser so build-time checks
     // stay strictly aligned with runtime origin rules (including IDNA and IPv6)
     // without adding Rust build-dependencies or duplicating URL logic.
-    let output = Command::new("go")
+    let mut command = Command::new("go");
+    command
         .current_dir(root)
         .env("GOWORK", "off")
         .env("GOTOOLCHAIN", "local")
         .env("CGO_ENABLED", "0")
-        .env_remove("GOFLAGS")
+        .env("GOFLAGS", NO_GO_FLAGS)
         .args(["run", "./cmd/windshare-host/internal/origincheck"])
-        .arg(raw)
+        .arg(raw);
+    host_target.apply(&mut command);
+    let output = command
         .output()
         .expect("Install Go to validate WINDSHARE_SUPERSHARE_ORIGIN");
     if !output.status.success() {
@@ -67,12 +73,11 @@ fn main() {
         target,
         "Build the Go host on the native desktop target"
     );
-    let name = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("windows") => "windshare_host.dll",
-        Ok("macos") => "libwindshare_host.dylib",
-        Ok("linux") => "libwindshare_host.so",
-        other => panic!("Unsupported desktop host: {other:?}"),
-    };
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("target os");
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("target arch");
+    let target_endian = env::var("CARGO_CFG_TARGET_ENDIAN").ok();
+    let host_target = HostGoTarget::from_cargo(&target_os, &target_arch, target_endian.as_deref())
+        .unwrap_or_else(|| panic!("Unsupported desktop host: {target_os:?}"));
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed=GOFLAGS");
     for path in [
@@ -95,15 +100,19 @@ fn main() {
         println!("cargo:rerun-if-changed={}", root.join(path).display());
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").expect("build output"));
-    let library = output.join(name);
+    let library = output.join(host_target.library_name);
     println!("cargo:rerun-if-env-changed={SUPERSHARE_ORIGIN_ENV}");
+    // Intentionally keep caller GOENV active so developer `go env -w` settings
+    // (GOPROXY, module/build caches, CC, GOFLAGS) keep working in local builds;
+    // outer release harnesses enforce GOENV=off via inherited environment.
     let mut go = Command::new("go");
     go.current_dir(root)
         .env("GOWORK", "off")
         .env("GOTOOLCHAIN", "local")
         .env("CGO_ENABLED", "1")
         .args(["build", "-trimpath", "-buildmode=c-shared"]);
-    if let Some(origin) = resolve_supershare_origin(root) {
+    host_target.apply(&mut go);
+    if let Some(origin) = resolve_supershare_origin(root, host_target) {
         if let Some(goflags) = env::var_os("GOFLAGS")
             && goflags
                 .to_str()

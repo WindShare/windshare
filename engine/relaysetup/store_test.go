@@ -3,6 +3,7 @@ package relaysetup
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -183,5 +184,96 @@ func TestSetupStorePreservesEnvOriginOpAndWrapsTransactionFailures(t *testing.T)
 	t.Setenv(relayconfig.ConfigFileEnvironment, "")
 	if _, err := (FileStore{}).Load(); !errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
 		t.Fatalf("setup Load(empty env) = %v, want ErrEmptyConfigFileEnv", err)
+	}
+}
+
+func TestEnrollmentAndCheckpointRejectUnsafeUserCodes(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	base := expiredPending(now)
+
+	for _, valid := range []string{"ABCD-EFGH", "PAIR", "1234 5678"} {
+		approval := base.enrollment()
+		approval.UserCode = valid
+		encoded, err := json.Marshal(base.withPhase(awaiting{Enrollment: approval}))
+		if err != nil {
+			t.Fatalf("valid user_code %q rejected on marshal: %v", valid, err)
+		}
+		var restored PendingSetup
+		if err := json.Unmarshal(encoded, &restored); err != nil || restored.enrollment().UserCode != valid {
+			t.Fatalf("valid user_code %q rejected on unmarshal: %v", valid, err)
+		}
+	}
+
+	if _, err := json.Marshal(base.withPhase(awaiting{Enrollment: func() enrollment {
+		approval := base.enrollment()
+		approval.UserCode = string([]byte{0xff, 'A'})
+		return approval
+	}()})); err == nil {
+		t.Fatal("checkpoint marshal accepted invalid UTF-8 user_code")
+	}
+
+	rawCheckpoint, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc checkpointDocument
+	if err := json.Unmarshal(rawCheckpoint, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	invalidCodes := []string{
+		"",
+		"   ",
+		" ABCD",
+		"ABCD ",
+		"ABCD\nFAKE",
+		"ABCD\rFAKE",
+		"ABCD\tEFGH",
+		"ABCD\x1b[31m",
+		"ABCD\u009b31m",
+		"ABCD\u202eEFGH",
+		"ABCD\u2028EFGH",
+		"ABCD\u2029EFGH",
+		strings.Repeat("A", maximumUserCodeBytes+1),
+	}
+
+	for _, bad := range invalidCodes {
+		approval := base.enrollment()
+		approval.UserCode = bad
+		phaseBytes, _ := json.Marshal(awaiting{Enrollment: approval})
+		doc.Data = phaseBytes
+		payload, _ := json.Marshal(doc)
+		var restored PendingSetup
+		if err := json.Unmarshal(payload, &restored); err == nil {
+			t.Fatalf("checkpoint accepted invalid user_code %q", bad)
+		}
+
+		store := &memoryStore{saved: prior()}
+		service := New(Dependencies{
+			Store: store,
+			Now:   func() time.Time { return now },
+			HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/.well-known/windshare":
+					return response(http.StatusOK, map[string]any{
+						"version": 1, "access": "restricted",
+						"relay_url": "https://private.example", "console_url": "https://console.example",
+					})
+				case "/api/enrollments":
+					return response(http.StatusOK, map[string]any{
+						"enrollment_id": "enrollment", "user_code": bad,
+						"verification_uri_complete": "https://console.example/?code=ok",
+						"expires_at":                now.Add(time.Minute).UnixMilli(),
+						"interval_ms":               5000,
+					})
+				default:
+					t.Fatalf("unexpected request %s", req.URL)
+					return nil, nil
+				}
+			}),
+		})
+		if _, err := service.Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile, DeviceName: "CLI"}, nil); err == nil || !strings.Contains(err.Error(), "invalid enrollment response") {
+			t.Fatalf("enrollment accepted invalid user_code %q: err=%v", bad, err)
+		}
 	}
 }

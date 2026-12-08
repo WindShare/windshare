@@ -8,13 +8,16 @@ import (
 	"net/http"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
@@ -335,4 +338,146 @@ func TestReceiverTerminationErrorsPreserveSessionRetirementAcrossTeardown(t *tes
 	_ = socket.Close(websocket.StatusNormalClosure, "")
 	<-conn.Done()
 	assertRetiredSettlement("after normal socket close")
+}
+
+func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
+	capLink := validSessionCapability(t)
+	sessionTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTestRunner := func() *runner {
+		return &runner{clock: systemClock{now: time.Now}}
+	}
+	newAttachedLease := func(t *testing.T, s *Session) *ContentLease {
+		t.Helper()
+		s.attached.Add(1)
+		s.mu.Lock()
+		s.contentLeases++
+		s.mu.Unlock()
+		return &ContentLease{session: s}
+	}
+
+	t.Run("teardown cancel with replacement share stop settles as ShareStopRelays", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		s.recordReplacementError(relayset.ErrReceiverShareStopped)
+		lease := newAttachedLease(t, s)
+
+		obs := newObservation(task.Control{}, false, nil)
+		step := obs.fail(stepLocalFailure, context.Canceled)
+		completed := finishAttachedAttempt(
+			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), lease, true, obs, nil, step,
+		)
+		failure, ok := errors.AsType[Failure](completed.Err)
+		if !ok || failure.Code != FailureShareStopped || completed.FailureClass != task.FailureNetwork ||
+			completed.Value.Recovery.ShareStop != ShareStopRelays || completed.Value.Recovery.Retryable() {
+			t.Fatalf("completed = %+v (failure=%+v)", completed, failure)
+		}
+		s.mu.Lock()
+		leases := s.contentLeases
+		s.mu.Unlock()
+		if leases != 0 {
+			t.Fatalf("contentLeases = %d, want 0 after finishAttachedAttempt", leases)
+		}
+	})
+
+	t.Run("boundary replacement failure preserves ReplacementCause", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		waitExpired := errors.Join(relayset.ErrReceiverWaitExpired, &relayv2.RelayError{Code: v2.ErrorNotFound})
+		s.recordReplacementError(waitExpired)
+		lease := newAttachedLease(t, s)
+
+		obs := newObservation(task.Control{}, false, nil)
+		step := obs.fail(stepNetworkFailure, transferfault.Wrap(sessionTransport, waitExpired))
+		completed := finishAttachedAttempt(
+			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), lease, true, obs, nil, step,
+		)
+		failure, ok := errors.AsType[Failure](completed.Err)
+		if !ok || failure.Fault != sessionTransport || failure.ReplacementCause != waitExpired ||
+			completed.FailureClass != task.FailureNetwork {
+			t.Fatalf("completed = %+v (failure=%+v)", completed, failure)
+		}
+	})
+
+	t.Run("p2p-only admission failure settles as FailurePeerStopped network error", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityP2POnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		plan, err := ConnectivityP2POnly.receiverPlan()
+		if err != nil {
+			t.Fatal(err)
+		}
+		admission, err := newReceiverContentAdmission(plan, nil, receiverAdmissionHooks{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := admission.ObservePeer(receiverPeerFailed); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		s.activeExecution = &getTransferExecution{admission: admission}
+		s.mu.Unlock()
+		lease := newAttachedLease(t, s)
+
+		obs := newObservation(task.Control{}, false, nil)
+		step := obs.fail(stepLocalFailure, session.ErrRuntimeClosed)
+		completed := finishAttachedAttempt(
+			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), lease, true, obs, nil, step,
+		)
+		failure, ok := errors.AsType[Failure](completed.Err)
+		if !ok || failure.Code != FailurePeerStopped || completed.FailureClass != task.FailureNetwork ||
+			!errors.Is(completed.Err, errReceiverP2PPathUnavailable) {
+			t.Fatalf("completed = %+v (failure=%+v)", completed, failure)
+		}
+	})
+
+	t.Run("failed AcquireContent inherits session replacement failure without leaking into output binding", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		accessDenied := &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+		s.recordReplacementError(accessDenied)
+
+		// AcquireContent failed after Session replacement failure: ReplacementCause preserved.
+		acquireObs := newObservation(task.Control{}, false, nil)
+		acquireStep := acquireObs.fail(stepNetworkFailure, transferfault.Wrap(sessionTransport, accessDenied))
+		acquired := finishAttachedAttempt(
+			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), nil, true, acquireObs, nil, acquireStep,
+		)
+		acquireFailure, ok := errors.AsType[Failure](acquired.Err)
+		if !ok || acquireFailure.Fault != sessionTransport || acquireFailure.ReplacementCause != accessDenied ||
+			acquired.FailureClass != task.FailureNetwork {
+			t.Fatalf("acquire failure = %+v (failure=%+v)", acquired, acquireFailure)
+		}
+
+		// prepareGetOutput failed before AcquireContent: session replacement error must not leak.
+		outputErr := errors.New("destination read-only")
+		outputObs := newObservation(task.Control{}, false, nil)
+		outputStep := outputObs.failDestination(stepLocalFailure, "C:/out", outputErr)
+		outputFailed := finishAttachedAttempt(
+			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), nil, false, outputObs, nil, outputStep,
+		)
+		outputFailure, ok := errors.AsType[Failure](outputFailed.Err)
+		if !ok || outputFailed.FailureClass != task.FailureLocal || outputFailure.ReplacementCause != nil ||
+			errors.Is(outputFailed.Err, accessDenied) || !errors.Is(outputFailed.Err, outputErr) {
+			t.Fatalf("output binding failure = %+v (failure=%+v)", outputFailed, outputFailure)
+		}
+	})
 }

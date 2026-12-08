@@ -7,6 +7,7 @@ import type {
 import type { PeerChannel } from '../../src/connectivity/peer-channel'
 import { CandidateLimitExceededError, PeerNegotiationError } from '../../src/connectivity/errors'
 import { PeerSlotPool } from '../../src/session/peer-slots/slots'
+import { OPERATION_CANCEL_REASON } from '../../src/session/runtime-types'
 import { PEER_PATH_CONTROL_KIND } from '../../src/protocol/peer-path-control'
 import type {
   ContentLaneAdmissionObservation,
@@ -806,4 +807,87 @@ it('route retirement racing publication must not leave the path admitted without
   activation.close()
   await connectivity.close()
   expect(observed).toEqual({ calls: 2, eligible: 0 })
+})
+
+it('does not briefly publish or emit CancelReasonAdmitted when last activation closes during late adoption', async () => {
+  const admitted: ContentLaneAdmissionObservation[] = []
+  const detached: ContentLaneDetachmentObservation[] = []
+  const attempts: PeerAttemptTraceEvent[] = []
+  const { connectivity, lanes, session } = fixture(
+    new SuccessfulOffers(),
+    (observation) => admitted.push(observation),
+    {
+      policy: 'p2p-only',
+      onContentLaneDetached: (observation) => detached.push(observation),
+      attemptTraceObserver: (event) => attempts.push(event),
+    },
+  )
+  const attach = deferred<void>()
+  session.attachGate = attach.promise
+  session.attachIgnoresSignal = true
+  const cancelSpy = vi.spyOn(session, 'cancelOperation')
+  const retireSpy = vi.spyOn(session, 'retireLane')
+  const adoptSpy = vi.spyOn(session, 'adoptGrantedLane')
+
+  const activation = connectivity.begin('download')
+  await waitForMicrotaskCondition('adoption started', () => session.attachCalls === 1)
+
+  activation.close()
+  await turn()
+  expect(adoptSpy.mock.calls[0]?.[2]?.signal?.aborted).toBe(true)
+  expect(adoptSpy.mock.calls[0]?.[2]?.signal?.reason).toBe('last-activation')
+  attach.resolve()
+  await waitForMicrotaskCondition('installed lane retired', () => retireSpy.mock.calls.length === 1)
+  await turn()
+
+  expect(admitted).toEqual([])
+  expect(detached).toEqual([])
+  expect(lanes.laneIds()).toEqual([])
+  expect(session.availableLaneIds()).toEqual([1])
+  expect(cancelSpy.mock.calls.map(([, cancellation]) => cancellation.protocolReason))
+    .toEqual([OPERATION_CANCEL_REASON.superseded])
+  expect(attempts.some((event) => event.stage === 'admitted' || event.stage === 'failed')).toBe(false)
+  await connectivity.close()
+})
+
+it('preserves a late installed direct lane when the wave recovery budget expires during adoption', async () => {
+  const clock = new ManualRecoveryClock()
+  const admitted: ContentLaneAdmissionObservation[] = []
+  const { connectivity, lanes, session } = fixture(
+    new SuccessfulOffers(),
+    (observation) => admitted.push(observation),
+    {
+      policy: 'p2p-only',
+      peerRecovery: {
+        clock,
+        policy: createPeerRecoveryPolicy({
+          negotiationBudgetMilliseconds: 100,
+          admissionBudgetMilliseconds: 100,
+          waveElapsedBudgetMilliseconds: 50,
+          sessionActiveElapsedBudgetMilliseconds: 1_000,
+        }),
+      },
+    },
+  )
+  const attach = deferred<void>()
+  session.attachGate = attach.promise
+  session.attachIgnoresSignal = true
+  const cancelSpy = vi.spyOn(session, 'cancelOperation')
+  const adoptSpy = vi.spyOn(session, 'adoptGrantedLane')
+
+  const activation = connectivity.begin('download')
+  await waitForMicrotaskCondition('adoption started', () => session.attachCalls === 1)
+
+  await clock.advance(50)
+  expect(adoptSpy.mock.calls[0]?.[2]?.signal?.aborted).toBe(true)
+  expect(adoptSpy.mock.calls[0]?.[2]?.signal?.reason).toBe('recovery-budget')
+  attach.resolve()
+  await waitForMicrotaskCondition('direct lane admitted', () => lanes.eligibleSize(activation.routes) === 1)
+
+  expect(activation.routes.active).toBe(true)
+  expect(admitted).toEqual([{ laneId: 2, laneEpoch: 1, route: 'direct' }])
+  expect(cancelSpy.mock.calls.map(([, cancellation]) => cancellation.protocolReason))
+    .toEqual([OPERATION_CANCEL_REASON.admitted])
+  activation.close()
+  await connectivity.close()
 })

@@ -45,7 +45,7 @@ impl Desktop {
             .transfer_motion
             .should_show_eta(transfer, Instant::now());
         let metrics = Self::transfer_metrics_summary(transfer, locale, show_eta);
-        let expanded = self.expanded_transfer_id.as_deref() == Some(transfer.operation_id.as_str());
+        let expanded = self.expanded_transfer.is_expanded(transfer);
         let stack_actions = compact && should_stack_transfer_actions(transfer);
 
         row()
@@ -225,12 +225,11 @@ impl Desktop {
                     .compact()
                     .tooltip(locale.text(tip))
                     .on_press(cx.listener(move |this, (), _, cx| {
-                        if this.expanded_transfer_id.as_deref() == Some(toggle_id.as_str()) {
-                            this.expanded_transfer_id = None;
-                        } else {
-                            this.expanded_transfer_id = Some(toggle_id.clone());
+                        if let crate::live::Runtime::Native(session) = &this.runtime {
+                            this.expanded_transfer
+                                .toggle(&toggle_id, &session.model(cx).receives);
+                            cx.notify();
                         }
-                        cx.notify();
                     })),
             );
         }

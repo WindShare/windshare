@@ -332,6 +332,7 @@ func TestReceiverRuntimeCrossScopeOperationErrorIsRemoteSessionUnsafe(t *testing
 	}
 	receiveTest(t, receiverPeer.closed)
 	receiveTest(t, receiverDataChannel.Done())
+	receiveTest(t, receiverRuntime.Done())
 
 	if closeErr := receiverAttempt.Close(); closeErr != outcome.RetainedCause() {
 		t.Fatalf("first Close result=%v, exact retained cause=%v", closeErr, outcome.RetainedCause())

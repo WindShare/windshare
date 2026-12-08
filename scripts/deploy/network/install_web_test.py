@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import unittest
@@ -576,9 +577,20 @@ class InstallWebTests(unittest.TestCase):
         runuser_stub.write_text(
             "#!/usr/bin/env bash\n"
             "set -eu\n"
+            "[[ $(pwd) == / ]]\n"
             "[[ ! -e /proc/$$/fd/3 && ! -e /proc/$$/fd/8 && ! -e /proc/$$/fd/9 ]]\n"
             "[[ $1 == -u && $2 == windshare-network && $3 == -- ]]\n"
-            f'printf "%s\\n" "$*" >> {shlex.quote(str(runuser_log))}\n',
+            "if [[ -n ${MOCK_RUNUSER_FORBID_PATH:-} && -e ${MOCK_RUNUSER_FORBID_PATH} ]]; then\n"
+            '    echo "unexpected premature release dir: $MOCK_RUNUSER_FORBID_PATH" >&2\n'
+            "    exit 99\n"
+            "fi\n"
+            "if [[ -n ${MOCK_RUNUSER_ASSERT_BUNDLE_PERMS:-} ]]; then\n"
+            '    bundle="$8"\n'
+            '    stage_dir="${bundle%/web/.well-known/windshare-network}"\n'
+            '    [[ $(stat -c %a "$stage_dir") == 755 && $(stat -c %a "$bundle") == 644 ]]\n'
+            "fi\n"
+            f'printf "%s\\n" "$*" >> {shlex.quote(str(runuser_log))}\n'
+            'exit "${MOCK_RUNUSER_EXIT:-0}"\n',
             encoding="utf-8",
         )
         runuser_stub.chmod(0o755)
@@ -654,7 +666,8 @@ class InstallWebTests(unittest.TestCase):
             self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
             self.assertEqual(list((root / "releases").glob(".stage.*")), [])
 
-            # Contended directory mirror lock returns EX_TEMPFAIL (75) without switching current.
+            # Contended directory mirror lock returns EX_TEMPFAIL (75) without switching current
+            # or leaving an unactivated release/staging directory behind.
             dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             try:
                 fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -664,6 +677,8 @@ class InstallWebTests(unittest.TestCase):
             self.assertEqual(dir_busy.returncode, 75, dir_busy.stderr)
             self.assertIn("event=web_directory_lock_busy", dir_busy.stderr)
             self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
+            self.assertFalse((root / "releases" / f"{rev3}-{digest3}").exists())
+            self.assertEqual(list((root / "releases").glob(".stage.*")), [])
 
             # Symlinks at the lock file or lock directory fail closed.
             target_file = work / "target-lock"
@@ -681,6 +696,212 @@ class InstallWebTests(unittest.TestCase):
             sym_dir_res = run_shell_install(archive3, rev3, digest3)
             self.assertEqual(sym_dir_res.returncode, 1)
             self.assertIn("lock directory must not be a symlink", sym_dir_res.stderr)
+
+    def test_shell_wrapper_isolates_python_from_cwd_and_environment(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper isolation tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, env, runuser_log = self._prepare_shell_installer(work, root)
+
+            directory = root / "directory"
+            directory.mkdir(parents=True)
+            os.chmod(root, 0o755)
+            os.chmod(directory, 0o755)
+
+            sentinel = work / "hijacked"
+            decoy_code = (
+                f"with open({str(sentinel)!r}, 'w', encoding='utf-8') as handle:\n"
+                f"    handle.write('pwned')\n"
+                f"raise SystemExit('decoy module imported')\n"
+            )
+            decoy_cwd = work / "decoy-cwd"
+            decoy_pypath = work / "decoy-pypath"
+            decoy_cwd.mkdir()
+            decoy_pypath.mkdir()
+            for directory_path in (decoy_cwd, decoy_pypath):
+                for module_name in ("gzip.py", "pathlib.py"):
+                    (directory_path / module_name).write_text(decoy_code, encoding="utf-8")
+
+            userbase = work / "userbase"
+            user_site = Path(
+                sysconfig.get_path(
+                    "purelib",
+                    scheme=sysconfig.get_preferred_scheme("user"),
+                    vars={"userbase": str(userbase)},
+                )
+            )
+            user_site.mkdir(parents=True)
+            (user_site / "usercustomize.py").write_text(decoy_code, encoding="utf-8")
+
+            env["PYTHONPATH"] = str(decoy_pypath)
+            env["PYTHONUSERBASE"] = str(userbase)
+
+            archive = work / "web-isolated.tar.gz"
+            digest = make_archive(archive, {"web/index.html": b"<html>isolated</html>"})
+            rev = f"{9:040x}"
+            with archive.open("rb") as archive_stdin:
+                res = subprocess.run(
+                    ["bash", str(script_copy), rev, digest],
+                    stdin=archive_stdin,
+                    cwd=decoy_cwd,
+                    env=env,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertIn(f"event=web_release_installed revision={rev} sha256={digest}", res.stdout)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>isolated</html>")
+            self.assertTrue(runuser_log.is_file())
+
+    def test_shell_wrapper_verifies_mirror_in_stage_without_polluting_rollback_pool(self):
+        if sys.platform != "linux" and (shutil.which("bash") is None or shutil.which("flock") is None):
+            self.skipTest("bash and flock are required for shell wrapper staging tests")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "srv"
+            script_copy, base_env, runuser_log = self._prepare_shell_installer(work, root)
+            directory = root / "directory"
+            directory.mkdir(parents=True)
+            os.chmod(root, 0o755)
+            os.chmod(directory, 0o755)
+
+            def build_release(tag: int) -> tuple[Path, str, str, Path]:
+                archive = work / f"web-{tag}.tar.gz"
+                digest = make_archive(
+                    archive,
+                    {
+                        "web/index.html": f"<html>v{tag}</html>".encode(),
+                        "web/.well-known/windshare-network": f'{{"tag":{tag}}}\n'.encode(),
+                    },
+                )
+                rev = f"{tag:040x}"
+                return archive, rev, digest, root / "releases" / f"{rev}-{digest}"
+
+            def run_install(
+                archive: Path,
+                rev: str,
+                digest: str,
+                *,
+                extra_env: dict[str, str] | None = None,
+            ) -> subprocess.CompletedProcess[str]:
+                env = base_env.copy()
+                if extra_env:
+                    env.update(extra_env)
+                with archive.open("rb") as archive_stdin:
+                    return subprocess.run(
+                        ["bash", str(script_copy), rev, digest],
+                        stdin=archive_stdin,
+                        env=env,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+
+            a1, rev1, dig1, r1 = build_release(1)
+            a2, rev2, dig2, r2 = build_release(2)
+            a3, rev3, dig3, r3 = build_release(3)
+            a4a, rev4a, dig4a, r4a = build_release(41)
+            a4b, rev4b, dig4b, r4b = build_release(42)
+            a5, rev5, dig5, r5 = build_release(5)
+
+            # Mirror reconciliation runs against the world-readable staged candidate before
+            # destination is created in releases/.
+            res1 = run_install(
+                a1,
+                rev1,
+                dig1,
+                extra_env={
+                    "MOCK_RUNUSER_FORBID_PATH": str(r1),
+                    "MOCK_RUNUSER_ASSERT_BUNDLE_PERMS": "1",
+                },
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertIn(f"--bundle {root / 'releases'}/.stage.", runuser_log.read_text(encoding="utf-8"))
+            self.assertEqual(run_install(a2, rev2, dig2).returncode, 0)
+            self.assertEqual(run_install(a3, rev3, dig3).returncode, 0)
+
+            os.utime(r1, ns=(1_000_000_000, 1_000_000_000))
+            os.utime(r2, ns=(2_000_000_000, 2_000_000_000))
+            os.utime(r3, ns=(3_000_000_000, 3_000_000_000))
+
+            # Two failed mirror reconciliations must neither create release dirs nor leave .stage.* dirs.
+            for archive, rev, dig, dest in [(a4a, rev4a, dig4a, r4a), (a4b, rev4b, dig4b, r4b)]:
+                failed = run_install(archive, rev, dig, extra_env={"MOCK_RUNUSER_EXIT": "1"})
+                self.assertEqual(failed.returncode, 1)
+                self.assertFalse(dest.exists())
+                self.assertEqual(list((root / "releases").glob(".stage.*")), [])
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v3</html>")
+
+            # A failed re-activation of an existing release must not bump its mtime.
+            failed_redeploy = run_install(a1, rev1, dig1, extra_env={"MOCK_RUNUSER_EXIT": "1"})
+            self.assertEqual(failed_redeploy.returncode, 1)
+            self.assertEqual(r1.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v3</html>")
+            self.assertEqual(list((root / "releases").glob(".stage.*")), [])
+
+            # Directory symlink rejection must fail before promoting into releases/.
+            real_dir_target = work / "dir-symlink-target"
+            real_dir_target.mkdir()
+            directory.rmdir()
+            os.symlink(real_dir_target, directory)
+            try:
+                sym_dir_fail = run_install(a4a, rev4a, dig4a)
+                self.assertEqual(sym_dir_fail.returncode, 1)
+                self.assertIn("Directory mirror path must not be a symlink", sym_dir_fail.stderr)
+                self.assertFalse(r4a.exists())
+                self.assertEqual(list((root / "releases").glob(".stage.*")), [])
+            finally:
+                directory.unlink()
+                directory.mkdir()
+                os.chmod(directory, 0o755)
+
+            # A symlink at destination must fail closed before running mirror reconciliation.
+            log_before_sym_dest = runuser_log.read_text(encoding="utf-8")
+            os.symlink(r3, r4a)
+            try:
+                sym_dest_fail = run_install(a4a, rev4a, dig4a)
+                self.assertEqual(sym_dest_fail.returncode, 1)
+                self.assertIn("release path must be a non-symlink directory", sym_dest_fail.stderr)
+                self.assertEqual(runuser_log.read_text(encoding="utf-8"), log_before_sym_dest)
+                self.assertEqual(list((root / "releases").glob(".stage.*")), [])
+            finally:
+                r4a.unlink()
+
+            # Next successful deploy prunes only oldest healthy r1 and keeps healthy rollback targets r2 & r3.
+            res5 = run_install(a5, rev5, dig5)
+            self.assertEqual(res5.returncode, 0, res5.stderr)
+            self.assertIn("pruned=1", res5.stdout)
+            self.assertFalse(r1.exists())
+            self.assertFalse(r4a.exists())
+            self.assertFalse(r4b.exists())
+            self.assertTrue(r2.is_dir() and r3.is_dir() and r5.is_dir())
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v5</html>")
+
+            # Idempotent redeploy/rollback to an already-retained release updates mtime and switches current.
+            rollback = run_install(a2, rev2, dig2)
+            self.assertEqual(rollback.returncode, 0, rollback.stderr)
+            self.assertIn("pruned=0", rollback.stdout)
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v2</html>")
+            self.assertGreater(r2.stat().st_mtime_ns, 3_000_000_000)
+            self.assertEqual(list((root / "releases").glob(".stage.*")), [])
+
+            # Unprovisioned host (no directory/) still promotes and switches without invoking runuser.
+            directory.rmdir()
+            runuser_log.unlink()
+            unprov = run_install(a4a, rev4a, dig4a)
+            self.assertEqual(unprov.returncode, 0, unprov.stderr)
+            self.assertFalse(runuser_log.exists())
+            self.assertEqual((root / "current/web/index.html").read_bytes(), b"<html>v41</html>")
+            self.assertTrue(r4a.is_dir())
 
 
 if __name__ == "__main__":

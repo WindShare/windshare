@@ -29,6 +29,7 @@ type Session struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	mu              sync.Mutex
+	closed          bool
 	current         *receiversession.Runtime
 	replace         Replace
 	flight          chan struct{}
@@ -68,6 +69,9 @@ func (s *Session) Runtime() *receiversession.Runtime {
 func (s *Session) Close() {
 	s.cancel()
 	s.mu.Lock()
+	// Mark closed under s.mu before snapshotting s.flight so no concurrent
+	// recover() can spawn a new replaceGeneration after Close observes nil.
+	s.closed = true
 	flight := s.flight
 	s.mu.Unlock()
 	if flight != nil {
@@ -83,6 +87,16 @@ func (s *Session) Close() {
 
 func (s *Session) recover(ctx context.Context, previous *receiversession.Runtime) error {
 	s.mu.Lock()
+	if s.closed || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		return session.ErrRuntimeClosed
+	}
 	if s.current != previous {
 		s.mu.Unlock()
 		return nil
@@ -95,6 +109,10 @@ func (s *Session) recover(ctx context.Context, previous *receiversession.Runtime
 	if !previous.PathsExhausted() {
 		s.mu.Unlock()
 		return session.ErrRuntimeClosed
+	}
+	if ctx != nil && ctx.Err() != nil {
+		s.mu.Unlock()
+		return ctx.Err()
 	}
 	if s.flight == nil {
 		s.flight = make(chan struct{})

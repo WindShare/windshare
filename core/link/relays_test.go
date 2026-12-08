@@ -159,6 +159,7 @@ func TestParseRejectsUnicodeHostsBrowsersRefuse(t *testing.T) {
 		// browser refuses instead of reinterpreting as port/path/userinfo.
 		"ü.com\uff1a8080", "ü.com\uff0fevil", "ü.com\uff20evil", "ü.com\uff1fx",
 		"ü.com\uff03x", "ü.com\uff05x", "ü.com\uff3c", "ü\u3000.com",
+		"[xn--bcher-kva.example]", "[bücher.example]:443", "[\uff11\uff12\uff17.\uff10.\uff10.\uff11]",
 	} {
 		full := "https://" + host + "/" + testShareID + "#" + testKey
 		if _, err := link.Parse(full); !errors.Is(err, link.ErrMalformedLink) {

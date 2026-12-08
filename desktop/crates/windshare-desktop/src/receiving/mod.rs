@@ -6,8 +6,10 @@ mod preview;
 mod preview_controller;
 mod preview_lightbox;
 mod preview_model;
+mod preview_payload_guard;
 mod preview_view;
 mod progress_motion;
+mod selection;
 mod single_file;
 mod state;
 mod transfer_binding;
@@ -32,7 +34,7 @@ use crate::{
     preferences::{ReceiveConnectivityPreference, ReceiveConnectivitySettings},
 };
 use gpui::{Animation, AnimationExt, Context, Div, Window, div, ease_out_quint, prelude::*, px};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use windshare_host::{Model, ReceiveSession, ReceiveSessionState, ReceiveTransfer};
 use windshare_ui::{Button, ButtonStyle, COMPACT_WIDTH, Icon, Theme, Tone, column, icon, row};
 
@@ -167,14 +169,14 @@ impl Desktop {
     pub(super) fn active_native_explorer_session<'a>(
         &'a self,
         cx: &'a Context<Self>,
-    ) -> Option<(&'a Model, &'a ReceiveSession)> {
+    ) -> Option<(&'a Arc<Model>, &'a ReceiveSession)> {
         let Runtime::Native(session_runtime) = &self.runtime else {
             return None;
         };
         let model = session_runtime.model(cx);
         let session = model.receive_session.as_ref()?;
         (classify_native_receive_stage(Some(session)) == NativeReceiveStage::Explorer)
-            .then_some((model.as_ref(), session))
+            .then_some((model, session))
     }
 
     pub(super) fn receive_link_action_row(
@@ -315,12 +317,12 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let error_text = model
-            .receive_open_error
-            .as_ref()
+            .receive_open_request
+            .error()
             .map(|failure| locale.receive_open_error(failure));
         let link_empty = self.link_input.read(cx).value().trim().is_empty();
         let key_empty = needs_key && self.receive_ui.key_input.read(cx).value().trim().is_empty();
-        let disabled = model.receive_open_pending
+        let disabled = model.receive_open_request.is_pending()
             || self.runtime.selection_disabled(cx)
             || link_empty
             || key_empty;

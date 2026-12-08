@@ -433,11 +433,12 @@ impl Desktop {
                     .style(ButtonStyle::Secondary)
             };
             actions = actions.child(redownload.disabled(!can_download).on_press(cx.listener(
-                move |this, (), _, cx| {
+                move |this, (), window, cx| {
                     this.download_explorer_selection(
                         session_id.clone(),
                         scope_path.clone(),
                         scope_name.clone(),
+                        window,
                         cx,
                     );
                 },
@@ -491,11 +492,12 @@ impl Desktop {
             scope_btn = scope_btn.compact();
         }
         actions.child(scope_btn.disabled(!can_download).on_press(cx.listener(
-            move |this, (), _, cx| {
+            move |this, (), window, cx| {
                 this.download_explorer_selection(
                     session_id.clone(),
                     scope_path.clone(),
                     scope_name.clone(),
+                    window,
                     cx,
                 );
             },

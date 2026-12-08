@@ -1,7 +1,6 @@
 package sessioncore
 
 import (
-	"context"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
@@ -52,8 +51,11 @@ func NewCandidateWithReceive(
 
 func (owner *Candidate) Recv() <-chan framechannel.Frame { return owner.receive() }
 
-func (owner *Candidate) ConfirmAdmission(ctx context.Context) error {
-	return ConfirmChannelAdmission(ctx, owner.FrameChannel)
+func (owner *Candidate) Unwrap() framechannel.Channel {
+	if owner == nil {
+		return nil
+	}
+	return owner.FrameChannel
 }
 
 func (owner *Candidate) Close() error {

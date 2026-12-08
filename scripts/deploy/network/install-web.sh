@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Leave the sudo-inherited cwd immediately; all script paths are absolute and the archive comes from stdin.
+cd /
 
 if (( $# != 2 )); then
     echo 'windshare-install-web: expected <40-char revision> <64-char sha256>, with the archive on stdin' >&2
@@ -51,7 +53,8 @@ candidate=$(mktemp -d "$root/releases/.stage.XXXXXXXX")
 # Stream the caller-opened archive from stdin (preserved on FD 3 across the heredoc)
 # into a root-owned unlinked temp file while computing SHA-256 so root never opens caller paths.
 exec 3<&0
-python3 - 3 "$expected" "$candidate" <<'PY'
+# Run Python in isolated mode (-I) so cwd, PYTHON* env vars, and user site-packages cannot hijack stdlib imports.
+python3 -I - 3 "$expected" "$candidate" <<'PY'
 import gzip
 import hashlib
 import os
@@ -234,10 +237,15 @@ exec 3<&-
 [[ -f $candidate/web/index.html ]] || exit 1
 chmod -R a+rX "$candidate"
 destination="$root/releases/$revision-$expected"
-if [[ ! -d $destination ]]; then mv -- "$candidate" "$destination"; fi
-touch -- "$destination"
+if [[ -L $destination || ( -e $destination && ! -d $destination ) ]]; then
+    echo "windshare-install-web: release path must be a non-symlink directory: $destination" >&2
+    exit 1
+fi
 
-# Serialize the release switch with the timer, which may still be reading the old current.
+# Validate and reconcile the mirror against $candidate before promoting into releases/
+# so lock contention or mirror rejection cannot leave an unactivated release directory
+# with the newest mtime to displace healthy rollback targets during pruning.
+# Hold FD 8 across promotion and the current switch to serialize with the directory timer.
 if [[ -L "$root/directory" ]]; then
     echo 'Directory mirror path must not be a symlink' >&2
     exit 1
@@ -250,15 +258,17 @@ if [[ -d "$root/directory" ]]; then
     fi
     # Drop root privileges and close both host lock FDs before touching service-owned mirror state.
     runuser -u "$account" -- /opt/windshare-network/network-sign mirror --local-only \
-        --bundle "$destination/web/.well-known/windshare-network" \
+        --bundle "$candidate/web/.well-known/windshare-network" \
         --out "$root/directory/windshare-network.json" 8<&- 9>&-
 fi
+if [[ ! -d $destination ]]; then mv -T -- "$candidate" "$destination"; fi
+touch -- "$destination"
 link="$root/.current.$$"
 ln -s -- "$destination" "$link"
 mv -Tf -- "$link" "$root/current"
 exec 8<&-
 
-pruned=$(python3 - "$root/releases" "$destination" "$retain_releases" <<'PY'
+pruned=$(python3 -I - "$root/releases" "$destination" "$retain_releases" <<'PY'
 import pathlib, re, shutil, sys
 
 RELEASE_DIR_PATTERN = re.compile(r"^[0-9a-f]{40}-[0-9a-f]{64}$")

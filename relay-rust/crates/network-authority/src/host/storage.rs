@@ -5,7 +5,12 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use worker::{SqlStorage, SqlStorageValue, State};
 
 const EXPIRED_PROOF_BATCH_SIZE: i64 = 64;
+const EXPIRED_RATE_LIMIT_BATCH_SIZE: i64 = 64;
 const PROOF_EXPIRY_EXPR: &str = "json_extract(value, '$.expires_at')";
+const RATE_LIMIT_EXPIRY_EXPR: &str = "COALESCE(json_extract(value, '$.expires_at'), 0)";
+const RATE_LIMIT_KEY_PREDICATE: &str =
+    "key GLOB 'throttle/*' OR key GLOB 'creation-source/*' OR key GLOB 'work-issuance-source/*'";
+const RATE_LIMIT_EXPIRY_INDEX: &str = "authority_rate_limit_expiry";
 const REPORT_CREATED_AT_EXPR: &str = "json_extract(value, '$.created_at')";
 const REPORTS_NEWEST_INDEX: &str = "authority_reports_newest";
 
@@ -45,6 +50,14 @@ impl Database {
                 None,
             ))?;
         }
+        api(self.0.exec(
+            &format!(
+                "CREATE INDEX IF NOT EXISTS {RATE_LIMIT_EXPIRY_INDEX} \
+                 ON authority_records ({RATE_LIMIT_EXPIRY_EXPR}) \
+                 WHERE {RATE_LIMIT_KEY_PREDICATE}"
+            ),
+            None,
+        ))?;
         api(self.0.exec(
             &format!(
                 "CREATE INDEX IF NOT EXISTS {REPORTS_NEWEST_INDEX} \
@@ -102,6 +115,24 @@ impl Store for Database {
             Some(vec![
                 i64::try_from(now)?.into(),
                 EXPIRED_PROOF_BATCH_SIZE.into(),
+            ]),
+        ))?;
+        Ok(())
+    }
+    fn prune_rate_limits(&mut self, now: u64) -> Result<()> {
+        // Reclaim fully refilled rate-limit rows in bounded batches as writes arrive so
+        // historical per-source entries never accumulate indefinitely.
+        api(self.0.exec(
+            &format!(
+                "DELETE FROM authority_records WHERE key IN (
+                    SELECT key FROM authority_records INDEXED BY {RATE_LIMIT_EXPIRY_INDEX}
+                    WHERE ({RATE_LIMIT_KEY_PREDICATE}) AND {RATE_LIMIT_EXPIRY_EXPR} <= ?
+                    ORDER BY {RATE_LIMIT_EXPIRY_EXPR} LIMIT ?
+                )"
+            ),
+            Some(vec![
+                i64::try_from(now)?.into(),
+                EXPIRED_RATE_LIMIT_BATCH_SIZE.into(),
             ]),
         ))?;
         Ok(())

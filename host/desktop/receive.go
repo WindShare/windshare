@@ -2,7 +2,9 @@ package desktop
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -232,8 +234,109 @@ func (a *Application) dispatchReceiveCommandLocked(request Request) (bool, error
 	}
 }
 
+// receiveDiscardKind distinguishes in-flight discard reasons so manual discard
+// replays and redownload pre-discard replays never conflate incompatible intents.
+type receiveDiscardKind uint8
+
+const (
+	receiveDiscardNone receiveDiscardKind = iota
+	receiveDiscardManual
+	receiveDiscardAutoRetire
+	receiveDiscardForRedownload
+)
+
+// receiveDownloadReceipts retains a bounded FIFO ring of accepted receive_download
+// request digests so WebSocket reconnect replays stay idempotent even when the
+// original command was deduplicated onto another transfer or later dismissed,
+// without ever blocking capacity reclamation in Application.receives.
+type receiveDownloadReceipts struct {
+	limit   int
+	order   []string
+	head    int
+	digests map[string][32]byte
+}
+
+func newReceiveDownloadReceipts(limit int) receiveDownloadReceipts {
+	return receiveDownloadReceipts{
+		limit:   limit,
+		digests: make(map[string][32]byte),
+	}
+}
+
+func (r *receiveDownloadReceipts) lookup(operationID string) ([32]byte, bool) {
+	digest, ok := r.digests[operationID]
+	return digest, ok
+}
+
+func (r *receiveDownloadReceipts) record(operationID string, digest [32]byte) {
+	if r.limit <= 0 {
+		return
+	}
+	if r.digests == nil {
+		r.digests = make(map[string][32]byte)
+	}
+	if _, exists := r.digests[operationID]; exists {
+		r.digests[operationID] = digest
+		return
+	}
+	if len(r.order) < r.limit {
+		r.order = append(r.order, operationID)
+		r.digests[operationID] = digest
+		return
+	}
+	evicted := r.order[r.head]
+	delete(r.digests, evicted)
+	r.order[r.head] = operationID
+	r.head = (r.head + 1) % r.limit
+	r.digests[operationID] = digest
+}
+
+func receiveDownloadDigest(input *ReceiveInput) ([32]byte, error) {
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	digest := sha256.Sum256(encoded)
+	clear(encoded)
+	return digest, nil
+}
+
 func (a *Application) receiveCloseSessionLocked() error {
 	a.detachReceiveStageLocked()
+	return nil
+}
+
+func (a *Application) receiveDismissLocked(request Request) error {
+	if a.closing {
+		return engine.ErrClosed
+	}
+	if !validOperation(request.OperationID) {
+		return errors.New("operation_id must contain 1–128 bytes")
+	}
+	tr, ok := a.receives[request.OperationID]
+	if !ok {
+		if a.findRetainedByViewIDLocked(request.OperationID) != nil {
+			return errors.New("transfer with retained partial data must be discarded instead of dismissed")
+		}
+		a.logReceiveCommandIdempotent("receive_dismiss", request.OperationID, "already_absent", "")
+		return nil
+	}
+	if tr.running() || tr.discarding() {
+		return errors.New("active receive transfer cannot be dismissed")
+	}
+	if tr.hasRetainedCheckpoint {
+		return errors.New("transfer with retained partial data must be discarded instead of dismissed")
+	}
+	delete(a.receives, tr.id)
+	return nil
+}
+
+func (a *Application) receiveClearCompletedLocked() error {
+	for id, tr := range a.receives {
+		if tr.state == ReceiveTransferCompleted && !tr.running() && !tr.discarding() && !tr.hasRetainedCheckpoint {
+			delete(a.receives, id)
+		}
+	}
 	return nil
 }
 
@@ -339,6 +442,7 @@ func (a *Application) applyReceiveSessionSnapshotLocked(rec *receiveSessionRecor
 	}
 	if !snap.ShareInstance.IsZero() {
 		rec.shareInstance = snap.ShareInstance
+		a.backfillSessionTransferShareInstanceLocked(rec.id, snap.ShareInstance)
 	}
 	if !snap.SyntheticRoot.IsZero() {
 		rec.syntheticRoot = snap.SyntheticRoot
@@ -431,6 +535,38 @@ func (a *Application) receiveDiagnosticsSink() diagnostics.Sink {
 		return a.deps.senderTrace.captureSink()
 	}
 	return diagnostics.Sink{}
+}
+
+func (a *Application) backfillSessionTransferShareInstanceLocked(
+	sessionID string,
+	instance catalog.ShareInstance,
+) {
+	if sessionID == "" || instance.IsZero() {
+		return
+	}
+	for _, tr := range a.receives {
+		if tr.sessionID == sessionID {
+			a.backfillTransferShareInstanceLocked(tr, instance, "session_snapshot")
+		}
+	}
+}
+
+func (a *Application) backfillTransferShareInstanceLocked(
+	tr *receiveTransferRecord,
+	instance catalog.ShareInstance,
+	source string,
+) {
+	if tr == nil || !tr.shareInstance.IsZero() || instance.IsZero() {
+		return
+	}
+	tr.shareInstance = instance
+	if a.deps.log != nil {
+		a.deps.log("host.receive_share_instance_backfilled", map[string]any{
+			"operation_id":   tr.id,
+			"share_instance": encodeIdentity(instance[:]),
+			"source":         source,
+		})
+	}
 }
 
 func (a *Application) findAttachableSessionByInstanceLocked(instance catalog.ShareInstance) *receiveSessionRecord {

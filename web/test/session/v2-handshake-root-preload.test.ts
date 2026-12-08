@@ -255,7 +255,18 @@ describe('handshake synthetic-root preload', () => {
     const rootPreloadCbor = b64(preloadVector.rootPreloadPlaintextB64)
     const sessionAuthKey = b64(preloadVector.sessionAuthKeyB64)
     const store = new MemoryCatalogPageStore()
-    const stageSpy = vi.spyOn(store, 'stage')
+    let stageCalls = 0
+    const originalBegin = store.begin.bind(store)
+    vi.spyOn(store, 'begin').mockImplementation((directoryIdText) => {
+      const staging = originalBegin(directoryIdText)
+      return {
+        ...staging,
+        stage: (page) => {
+          stageCalls += 1
+          staging.stage(page)
+        },
+      }
+    })
     let observedPayload: Uint8Array | undefined
 
     const channel = new OneShotHandshakeChannel((clientHello) => {
@@ -285,11 +296,11 @@ describe('handshake synthetic-root preload', () => {
       // while local catalog storage remains untouched until post-handshake seeding.
       expect(observedPayload).toBeDefined()
       expect(observedPayload!.every((byte) => byte === 0)).toBe(true)
-      expect(stageSpy).not.toHaveBeenCalled()
+      expect(stageCalls).toBe(0)
       expect(decodedPage).toBeDefined()
 
-      const seeded = await seedPreloadedRootPage(store, descriptor, decodedPage!)
-      expect(stageSpy).toHaveBeenCalledTimes(1)
+      const seeded = seedPreloadedRootPage(store, descriptor, decodedPage!)
+      expect(stageCalls).toBe(1)
 
       const fetchPage = vi.fn(async () => {
         throw new Error('synthetic root should be served without LIST_CHILDREN')
@@ -299,25 +310,27 @@ describe('handshake synthetic-root preload', () => {
         operations: { fetchPage },
         store,
       })
+      const browseSession = catalog.createBrowseSession()
       try {
         // Re-seeding the exact committed root is idempotent; conflicting state still fails as local-storage.
-        await expect(
-          seedPreloadedRootPage(store, descriptor, decodedPage!),
-        ).resolves.toEqual(seeded)
-        expect(stageSpy).toHaveBeenCalledTimes(1)
+        expect(seedPreloadedRootPage(store, descriptor, decodedPage!)).toEqual(seeded)
+        expect(stageCalls).toBe(1)
         const conflictingCommitment = decodedPage!.objectCommitment.slice()
         conflictingCommitment[0] = (conflictingCommitment[0] ?? 0) ^ 0xff
-        await expect(
+        expect(() =>
           seedPreloadedRootPage(store, descriptor, {
             ...decodedPage!,
             objectCommitment: conflictingCommitment,
           }),
-        ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'local-storage' })
+        ).toThrowError(expect.objectContaining({ name: 'CatalogPageStoreError', kind: 'local-storage' }))
+        expect(browseSession.peekCachedPage(descriptor.syntheticRoot, 0)?.entries.map((entry) => entry.name))
+          .toEqual(['photos', 'readme.txt'])
         const committed = await catalog.loadDirectory(descriptor.syntheticRoot)
         const page0 = await catalog.page(committed, 0)
         expect(page0.entries.map((entry) => entry.name)).toEqual(['photos', 'readme.txt'])
         expect(fetchPage).not.toHaveBeenCalled()
       } finally {
+        browseSession.cancel()
         catalog.close()
       }
     } finally {
@@ -716,10 +729,10 @@ describe('handshake synthetic-root preload admission failures', () => {
           outcome: 'admitted',
           ciphertext_bytes: String(rootPreloadCbor.byteLength + 16),
         })
-        await expect(
+        expect(() =>
           seedPreloadedRootPage(tinyStore, descriptor, decodedPage!),
-        ).rejects.toMatchObject({ name: 'CatalogPageStoreError', kind: 'resource-limit' })
-        expect(await tinyStore.loadDirectory(descriptor.syntheticRootId)).toBeUndefined()
+        ).toThrowError(expect.objectContaining({ name: 'CatalogPageStoreError', kind: 'resource-limit' }))
+        expect(tinyStore.loadDirectory(descriptor.syntheticRootId)).toBeUndefined()
         expect(
           events.filter((event) => event.eventName === 'handshake_root_preload'),
         ).toHaveLength(1)

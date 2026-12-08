@@ -13,6 +13,10 @@ use gpui::{
 use std::time::Duration;
 use windshare_ui::{ButtonStyle, Icon, MOTION_MS, Theme, Tone, column, row, text_tooltip};
 
+#[cfg(test)]
+#[path = "overlays_tests.rs"]
+mod tests;
+
 pub const OVERLAY_MARGIN: f32 = 40.;
 pub const OVERLAY_PADDING: f32 = 30.;
 const DEFAULT_OVERLAY_WIDTH: f32 = 540.;
@@ -101,14 +105,8 @@ impl Desktop {
         let Some(frame) = self.overlays.pop() else {
             return;
         };
-        if matches!(frame.content, Overlay::ReceivePreview)
-            && self
-                .receive_ui
-                .active_preview
-                .as_ref()
-                .is_some_and(|preview| !preview.inline)
-        {
-            self.receive_ui.clear_preview(Some(window), cx);
+        if matches!(frame.content, Overlay::ReceivePreview) {
+            self.on_receive_preview_overlay_closed(window, cx);
         }
         if matches!(frame.content, Overlay::SharingSetup(..)) && self.overlays.is_empty() {
             self.observe_active_network_setup(cx);
@@ -126,6 +124,47 @@ impl Desktop {
             restored_focus = frame.return_focus.is_some(),
             remaining = self.overlays.len(),
         );
+    }
+
+    pub(crate) fn has_receive_preview_overlay(&self) -> bool {
+        self.overlays
+            .iter()
+            .any(|frame| matches!(frame.content, Overlay::ReceivePreview))
+    }
+
+    /// Removes every `Overlay::ReceivePreview` frame from the overlay stack,
+    /// closing top-of-stack frames normally and splicing buried frames while
+    /// preserving focus restoration for the dialogs above them.
+    pub(crate) fn dismiss_receive_preview_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let removed_buried = remove_non_top_matching(
+            &mut self.overlays,
+            |frame| matches!(frame.content, Overlay::ReceivePreview),
+            |removed, upper| {
+                upper.return_focus = removed.return_focus;
+            },
+        );
+        if removed_buried > 0 {
+            tracing::info!(
+                event = "desktop.overlay_removed",
+                session = std::process::id(),
+                overlay = ?Overlay::ReceivePreview,
+                removed = removed_buried,
+                remaining = self.overlays.len(),
+            );
+        }
+        let mut closed_top = false;
+        while matches!(
+            self.overlays.last().map(|frame| &frame.content),
+            Some(Overlay::ReceivePreview)
+        ) {
+            self.close_overlay(window, cx);
+            closed_top = true;
+        }
+        removed_buried > 0 || closed_top
     }
 
     pub fn overlay_view(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
@@ -324,4 +363,27 @@ impl Desktop {
                 cx,
             ))
     }
+}
+
+fn remove_non_top_matching<T, P, F>(
+    frames: &mut Vec<T>,
+    mut matches_target: P,
+    mut forward_return_focus: F,
+) -> usize
+where
+    P: FnMut(&T) -> bool,
+    F: FnMut(T, &mut T),
+{
+    let mut removed = 0;
+    let mut index = 0;
+    while index + 1 < frames.len() {
+        if matches_target(&frames[index]) {
+            let frame = frames.remove(index);
+            forward_return_focus(frame, &mut frames[index]);
+            removed += 1;
+        } else {
+            index += 1;
+        }
+    }
+    removed
 }

@@ -221,8 +221,7 @@ func (outbound *Responses) tryResponseLanes(
 		// Sender responses (fragments, finals, PeerAnswer, PeerCandidate) are
 		// idempotent under receiver deduplication, so a failed or ambiguous lane
 		// triggers re-sealing and failover to any surviving lane.
-		if !errors.Is(sendErr, protocolsession.ErrControlQueueFull) &&
-			!errors.Is(sendErr, protocolsession.ErrDataQueueFull) {
+		if !laneQueueBackpressure(sendErr) {
 			runtime.lanes.markSelectedClosing(lane)
 		}
 		excluded[lane.identity] = struct{}{}

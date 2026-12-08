@@ -160,12 +160,21 @@ func (notification operationViolationNotification) deliver() {
 	}
 }
 
-func (record *operationRecord) recordViolationLocked(code protocolsession.AuthenticatedOperationViolationCode) {
-	violation, err := protocolsession.NewAuthenticatedOperationViolation(code)
-	if record == nil || err != nil || record.authenticatedViolation.Valid() {
+func (record *operationRecord) recordAuthenticatedViolationLocked(
+	violation protocolsession.AuthenticatedOperationViolation,
+) {
+	if record == nil || !violation.Valid() || record.authenticatedViolation.Valid() {
 		return
 	}
 	record.authenticatedViolation = violation
+}
+
+func (record *operationRecord) recordViolationLocked(code protocolsession.AuthenticatedOperationViolationCode) {
+	violation, err := protocolsession.NewAuthenticatedOperationViolation(code)
+	if err != nil {
+		return
+	}
+	record.recordAuthenticatedViolationLocked(violation)
 }
 
 func (record *operationRecord) recordSenderViolationLocked(
@@ -519,16 +528,17 @@ func (table *operationTable) observeLocked(
 	if message.Kind().IsSessionControl() {
 		return protocolsession.OperationDeliver, nil, nil, nil
 	}
-	if message.Kind() == protocolsession.MessageSessionTerminal {
-		table.terminal.Store(true)
-		clear(table.active)
-		table.clearTombstonesLocked()
-		table.notifyCapacityLocked()
-		return protocolsession.OperationSessionTerminal, nil, nil, nil
-	}
 
 	id, ok := message.OperationID()
 	if !ok {
+		if message.Kind() == protocolsession.MessageSessionTerminal {
+			// Session termination must commit Runtime termination authority and cancel
+			// lifecycle before sealing operationTable via TerminateLocal.
+			return protocolsession.OperationDrop, nil, nil, fmt.Errorf(
+				"%w: session terminal is owned by session lifecycle",
+				protocolsession.ErrUnexpectedOperation,
+			)
+		}
 		return protocolsession.OperationDrop, nil, nil, protocolsession.ErrInvalidOperationID
 	}
 	current := table.currentRecordLocked(id)
@@ -705,6 +715,9 @@ func (table *operationTable) advanceOperationLocked(
 		return protocolsession.OperationDrop, fmt.Errorf(
 			"%w: %d cannot answer %d", protocolsession.ErrUnexpectedOperation, message.Kind(), active.requestKind,
 		)
+	}
+	if err := validateOperationErrorScopeLocked(active, direction, message, true); err != nil {
+		return protocolsession.OperationDrop, err
 	}
 	if message.Kind().IsFinal() ||
 		(active.requestKind == protocolsession.MessageLaneAttach && message.Kind() == protocolsession.MessageLaneAttach) {

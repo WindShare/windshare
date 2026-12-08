@@ -43,14 +43,16 @@ func TestSenderStopDuringResponseRetirement(t *testing.T) {
 					t.Fatalf("admit request: %v", err)
 				}
 				stop := func() {
-					_ = sender.operations.TerminateLocal()
-					sender.terminate(TerminationGracefulStop)
+					if test.failure != nil {
+						sender.terminateRuntimeFailed(test.failure)
+						_ = sender.operations.TerminateLocal()
+					} else {
+						_ = sender.operations.TerminateLocal()
+						sender.terminate(TerminationGracefulStop)
+					}
 					<-sender.Lifetime().Done()
 					if !sender.operations.Terminated() {
 						t.Fatal("stop did not revoke operation authority")
-					}
-					if test.failure != nil {
-						sender.terminateRuntimeFailed(test.failure)
 					}
 				}
 				stop()

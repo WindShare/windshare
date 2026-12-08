@@ -15,6 +15,7 @@ import { createMemoryOPFSEnv, createMockDownloadWindow, MemoryReceiveStore } fro
 import {
   deferred,
   entry,
+  fakeBrowseSession,
   FakeJoined,
   identity,
   identityText,
@@ -187,7 +188,8 @@ describe('v2 preview click controller boundary', () => {
       const browse = controller.getSnapshot().browse
       return browse.kind === 'loading' && browse.discoveredEntries === 257n
     })
-    expect(controller.getSnapshot().entryCount).toBe(0)
+    expect(controller.getSnapshot().pageCount).toBe(0)
+    expect(controller.getSnapshot().rows).toHaveLength(0)
     releasePage()
     await turn()
     expect(controller.getSnapshot().phase).toBe('browsing')
@@ -249,11 +251,11 @@ describe('v2 preview click controller boundary', () => {
           directory,
           pageIndex: 0,
           pageCount: 2,
-          entryCount: 2,
           omittedCount: 0n,
           entries: [entry],
         }
       },
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: () => new Promise<never>(() => undefined),
       subscribeCatalogScanProgress: () => () => undefined,
       subscribePathActivity: () => () => undefined,
@@ -351,9 +353,10 @@ describe('preview target download, single-photo blob reuse, and workspace task d
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => rootDirectory,
       page: async (directory: BrowseDirectory) => ({
-        directory, pageIndex: 0, pageCount: 1, entryCount: 4, omittedCount: 0n,
+        directory, pageIndex: 0, pageCount: 1, omittedCount: 0n,
         entries: [photoEntry, brokenEntry, videoEntry, bigEntry],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 4, knownBytes: 400n, complete: true,
       }),
@@ -512,8 +515,9 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => rootDirectory,
       page: async (directory: BrowseDirectory) => ({
-        directory, pageIndex: 0, pageCount: 1, entryCount: 1, omittedCount: 0n, entries: [entry],
+        directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [entry],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'single-file' as const, file: entry, sourcePath: [entry.name], exactBytes: entry.expectedSize,
       }),
@@ -679,8 +683,9 @@ describe('single-photo blob reuse, preview picker isolation, and workspace task 
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => rootDirectory,
       page: async (directory: BrowseDirectory) => ({
-        directory, pageIndex: 0, pageCount: 1, entryCount: 2, omittedCount: 0n, entries: [fsaEntry, otherEntry],
+        directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [fsaEntry, otherEntry],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: 80n * mib, complete: true,
       }),
@@ -861,8 +866,9 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => rootDirectory,
       page: async (directory: BrowseDirectory) => ({
-        directory, pageIndex: 0, pageCount: 1, entryCount: 2, omittedCount: 0n, entries: [fileA, fileB],
+        directory, pageIndex: 0, pageCount: 1, omittedCount: 0n, entries: [fileA, fileB],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: fileA.expectedSize + fileB.expectedSize, complete: true,
       }),
@@ -1045,9 +1051,10 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
       replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
       rootDirectory: () => rootDirectory,
       page: async (directory: BrowseDirectory) => ({
-        directory, pageIndex: 0, pageCount: 1, entryCount: 2, omittedCount: 0n,
+        directory, pageIndex: 0, pageCount: 1, omittedCount: 0n,
         entries: [fileCloseOnLoad, fileResolveToImage],
       }),
+      createBrowseSession: fakeBrowseSession,
       inspectSelection: async () => ({
         kind: 'tree' as const, suggestedName: 'Album', rootPath: [], knownFileCount: 2, knownBytes: 16n, complete: true,
       }),

@@ -7,6 +7,9 @@ fn host_failure_codes_localize_in_english_and_chinese() {
         "receive_requires_attention",
         "receive_needs_new_link",
         "share_stopped",
+        Failure::CODE_SHARE_SELECTION_TOO_LARGE,
+        Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
+        Failure::CODE_REQUEST_TOO_LARGE,
     ] {
         let failure = Failure::new(code, "raw english fallback");
         let en = Language::English

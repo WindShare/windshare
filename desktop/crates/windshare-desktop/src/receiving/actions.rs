@@ -10,7 +10,7 @@ use crate::{
     preferences::{DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
 use gpui::{Context, Focusable, PromptButton, PromptLevel, Window};
-use std::{path::Path, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 use windshare_host::{
     Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceivePreviewMode,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransferKind,
@@ -102,8 +102,7 @@ impl Desktop {
                 store.receive_close_session(cx);
             });
         }
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         let _ = self.receive_ui.sync_session(None);
         self.link_input
             .update(cx, |input, cx| input.set_value("", cx));
@@ -116,7 +115,7 @@ impl Desktop {
 
     pub fn clear_native_receive_open_error(&self, cx: &mut Context<Self>) {
         if let Runtime::Native(session) = &self.runtime
-            && session.model(cx).receive_open_error.is_some()
+            && session.model(cx).receive_open_request.error().is_some()
         {
             let host = session.host.clone();
             host.update(cx, crate::live::HostStore::clear_receive_open_error);
@@ -140,6 +139,12 @@ impl Desktop {
         self.receive_ui
             .transfer_motion
             .sync(&current.receives, Instant::now());
+        if let Some(operation_id) = self.expanded_transfer.prune(&current.receives) {
+            tracing::debug!(
+                event = "desktop.transfer_details_pruned",
+                operation_id = %operation_id,
+            );
+        }
         self.sync_statusbar_receive_indicator(current, cx);
         self.receive_ui.undismiss_active_dock_transfers(current);
         self.receive_ui
@@ -150,8 +155,7 @@ impl Desktop {
             let has_inline_transfer = self
                 .find_inline_single_file_transfer(current, session)
                 .is_some();
-            self.receive_ui
-                .clear_non_ready_inline_preview(has_inline_transfer, Some(window), cx);
+            self.clear_non_ready_inline_receive_preview(has_inline_transfer, window, cx);
         }
         let location_changed = prev_session.map(|s| (&s.current_directory, s.page_index))
             != curr_session.map(|s| (&s.current_directory, s.page_index));
@@ -165,8 +169,7 @@ impl Desktop {
             self.receive_ui.clear_selection();
         }
         if session_changed || location_changed || session_unavailable {
-            self.receive_ui.clear_preview(Some(window), cx);
-            self.close_receive_preview_overlay_if_open(window, cx);
+            self.clear_receive_preview(window, cx);
         }
 
         // Speculatively preview small still single-photo shares (<= 4 MiB) once on load,
@@ -175,7 +178,7 @@ impl Desktop {
             && session.state == ReceiveSessionState::Connected
             && let Some(single) = session.single_file.as_ref()
             && !session.single_file_source_changed
-            && self.receive_ui.active_preview.is_none()
+            && self.receive_ui.active_preview().is_none()
             && self
                 .find_inline_single_file_transfer(current, session)
                 .is_none()
@@ -233,8 +236,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -258,8 +260,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -283,8 +284,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.receive_ui.clear_preview(Some(window), cx);
-        self.close_receive_preview_overlay_if_open(window, cx);
+        self.clear_receive_preview(window, cx);
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, |store, cx| {
@@ -331,6 +331,7 @@ impl Desktop {
         session_id: String,
         scope_path: Option<String>,
         scope_name: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (selection, display_name, display_kind) = match self.receive_ui.build_selection() {
@@ -344,15 +345,20 @@ impl Desktop {
                 None => (ReceiveSelection::All, scope_name, None),
             },
         };
-        self.receive_ui.clear_selection();
-        let _ = self.start_native_receive_download(
-            session_id,
-            selection,
-            display_name,
-            display_kind,
-            false,
-            cx,
-        );
+        if self
+            .start_native_receive_download(
+                session_id,
+                selection,
+                display_name,
+                display_kind,
+                false,
+                window,
+                cx,
+            )
+            .is_some()
+        {
+            self.receive_ui.clear_selection();
+        }
     }
 
     pub(super) fn start_entry_quick_download(
@@ -361,6 +367,7 @@ impl Desktop {
         canonical_path: String,
         display_name: String,
         kind: ReceiveTransferKind,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.is_native_entry_downloading(&canonical_path, cx) {
@@ -372,6 +379,7 @@ impl Desktop {
             Some(display_name),
             Some(kind),
             false,
+            window,
             cx,
         );
     }
@@ -404,6 +412,7 @@ impl Desktop {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_native_receive_download(
         &mut self,
         session_id: String,
@@ -411,17 +420,19 @@ impl Desktop {
         display_name: Option<String>,
         display_kind: Option<ReceiveTransferKind>,
         inline: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        // Yield any in-flight speculative preview so the user's explicit download
-        // immediately gets full P2P and relay priority; already-decoded images stay visible.
-        self.receive_ui.cancel_loading_preview(None, cx);
         let destination = cx.global::<DownloadDirectorySettings>().display_path();
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
             return None;
         };
         let host = session.host.clone();
+        // Yield any in-flight loading preview so the user's explicit download gets
+        // full P2P/relay priority without fetching the file twice; already-decoded
+        // previews stay visible and any loading lightbox closes cleanly.
+        self.yield_loading_receive_preview_for_download(window, cx);
         let op_id = host.update(cx, |store, cx| {
             store.receive_download(
                 ReceiveDownloadInput {
@@ -601,18 +612,13 @@ impl Desktop {
         if self.page != Page::Receive || !self.overlays.is_empty() {
             return false;
         }
-        let Some((_, session)) = self.active_native_explorer_session(cx) else {
+        let Some((model, _)) = self.active_native_explorer_session(cx) else {
             return false;
         };
-        let session_id = session.session_id.clone();
-        let state = session.state;
-        let can_browse = session.can_browse();
-        let can_select = session.can_download();
-        let loading = session.is_loading_page();
-        let breadcrumbs_len = session.breadcrumbs.len();
-        let page_index = session.page_index;
-        let entries = session.entries.clone();
-        let ancestry = session.ancestry_ids();
+        let model = Arc::clone(model);
+        let Some(session) = model.receive_session.as_ref() else {
+            return false;
+        };
         let no_mods = !key.modifiers.control
             && !key.modifiers.alt
             && !key.modifiers.platform
@@ -628,22 +634,34 @@ impl Desktop {
                 && !key.modifiers.shift
                 && key.key == "left")
         {
-            if can_browse && breadcrumbs_len > 1 && !loading {
-                self.browse_native_breadcrumb(session_id, breadcrumbs_len - 2, window, cx);
+            if session.can_browse() && session.breadcrumbs.len() > 1 && !session.is_loading_page() {
+                self.browse_native_breadcrumb(
+                    session.session_id.clone(),
+                    session.breadcrumbs.len() - 2,
+                    window,
+                    cx,
+                );
                 return true;
             }
             return false;
         }
         if (no_mods && key.key == "f5") || (command && key.key == "r") {
-            if state == ReceiveSessionState::Connected && !loading {
-                self.browse_native_page(session_id, page_index, true, window, cx);
+            if session.can_refresh_page() {
+                self.browse_native_page(
+                    session.session_id.clone(),
+                    session.page_index,
+                    true,
+                    window,
+                    cx,
+                );
                 return true;
             }
             return false;
         }
         if command && key.key == "a" {
-            if can_select && !entries.is_empty() {
-                self.receive_ui.select_page(&entries, &ancestry);
+            if session.can_download() && !session.entries.is_empty() {
+                let ancestry = session.ancestry_ids();
+                self.receive_ui.select_page(&session.entries, &ancestry);
                 cx.notify();
                 return true;
             }
