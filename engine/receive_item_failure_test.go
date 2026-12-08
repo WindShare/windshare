@@ -135,14 +135,14 @@ func TestSettleReceiveAgreesBetweenTaskFailureAndProjectedItemFailures(t *testin
 			wantFileKind:    ReceiveFileFailureOutput,
 		},
 		{
-			name:      "cleanup deadline keeps relay access denied file as transfer",
+			name:      "cleanup deadline owns task failure while keeping relay access denied file as transfer",
 			fileFault: terminalTransport,
 			mutate: func(input *ReceiveSettlementInput) {
 				input.Result.TerminationFault = terminalTransport
 				input.ReplacementError = &relayv2.RelayError{Code: v2.ErrorAccessDenied}
 				input.CleanupError = context.DeadlineExceeded
 			},
-			wantFailureCode: FailureRelayAccessDenied,
+			wantFailureCode: FailureDeadline,
 			wantFileKind:    ReceiveFileFailureTransfer,
 		},
 	}

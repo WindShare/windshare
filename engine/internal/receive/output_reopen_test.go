@@ -344,15 +344,25 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			}
 			observation := newObservation(task.Control{}, false, nil)
 			step := reportGetOutputAdmissionFailure(observation, err)
-			settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, nil)
-			if settled.Outcome != task.OutcomeFailed || !settled.Value.Operation.IsZero() ||
-				settled.Value.Recovery.Retention != RetentionNone ||
-				settled.Value.Recovery.Reason != test.wantReason ||
-				settled.Value.Recovery.NeedsInspection() != test.wantInspection ||
-				!settled.Value.Recovery.RetryableAfterInspection() ||
-				settled.Value.BlockingOperation != test.wantOp ||
-				settled.Value.OutputAttention != test.wantAttn {
-				t.Fatalf("settled preparation failure = %+v", settled)
+			for _, cleanupErr := range []error{nil, errors.New("teardown cleanup failed")} {
+				settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErr)
+				wantInspection := test.wantInspection || cleanupErr != nil
+				if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+					!settled.Value.Operation.IsZero() ||
+					settled.Value.Recovery.Retention != RetentionNone ||
+					settled.Value.Recovery.Reason != test.wantReason ||
+					settled.Value.Recovery.NeedsInspection() != wantInspection ||
+					!settled.Value.Recovery.RetryableAfterInspection() ||
+					settled.Value.BlockingOperation != test.wantOp ||
+					settled.Value.OutputAttention != test.wantAttn {
+					t.Fatalf("cleanupErr=%v settled preparation failure = %+v", cleanupErr, settled)
+				}
+				if cleanupErr != nil {
+					failure, hasFailure := errors.AsType[Failure](settled.Err)
+					if !hasFailure || !errors.Is(failure, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) {
+						t.Fatalf("cleanupErr lost primary failure: settled=%+v failure=%+v", settled, failure)
+					}
+				}
 			}
 		})
 	}

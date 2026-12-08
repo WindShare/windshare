@@ -253,10 +253,8 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 	}
 	if attention, ok := errors.AsType[*output.AttentionError](cause); ok && attention != nil {
 		value.OutputAttention = attention.Reason
-		if cleanupErr == nil {
-			value.BlockingOperation = attention.Operation
-		}
-	} else if running, ok := errors.AsType[*output.AlreadyRunningError](cause); ok && running != nil && cleanupErr == nil {
+		value.BlockingOperation = attention.Operation
+	} else if running, ok := errors.AsType[*output.AlreadyRunningError](cause); ok && running != nil {
 		value.BlockingOperation = running.Operation
 	}
 	return task.Completion[Result]{Value: value,
@@ -304,25 +302,30 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	if input.CleanupError != nil {
 		outcome = task.OutcomeFailed
 	}
-	class := task.FailureLocal
+	primaryClass := task.FailureLocal
 	switch {
 	case r.SourceDriftFault.Valid():
-		class = task.FailureSourceDrift
+		primaryClass = task.FailureSourceDrift
 	case outcome == task.OutcomeSuccess:
-		class = task.FailureNone
-	case r.ProvesMissingSelection() && input.CleanupError == nil:
-		class = task.FailureUsage
+		primaryClass = task.FailureNone
+	case r.ProvesMissingSelection():
+		primaryClass = task.FailureUsage
 	case resultHasTerminalNetworkFault(r):
-		class = task.FailureNetwork
+		primaryClass = task.FailureNetwork
 	case resultHasLocalStorageFault(r):
-		class = task.FailureLocal
-	case input.CleanupError != nil:
-		class = task.FailureLocal
+		primaryClass = task.FailureLocal
 	case r.TerminationInterruption.Valid() || r.SettlementInterruption.Valid():
-		class = task.FailureLocal
+		primaryClass = task.FailureLocal
 	case (r.Outcome == transfer.DirectTreeOutcomePaused || r.Outcome == transfer.DirectTreeOutcomeFailed) &&
 		(input.AdmissionError != nil || input.RuntimeError != nil || input.ConnectionError != nil || input.ReplacementError != nil):
-		class = task.FailureNetwork
+		primaryClass = task.FailureNetwork
+	}
+	// A teardown cleanup failure always owns OutcomeFailed and FailureLocal
+	// (matching settlePreparationFailure and requireOutputInspection), while
+	// primaryClass and primaryFailure still drive orthogonal Recovery fields.
+	class := primaryClass
+	if input.CleanupError != nil {
+		class = task.FailureLocal
 	}
 	result := task.Completion[Result]{
 		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError,
@@ -334,22 +337,28 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	// The typed reason keeps application precedence while the error tree retains
 	// diagnostic causes that may not have decided the user-visible outcome.
-	failure := resultFailure(input, class)
-	stop := settledShareStop(input, failure)
+	primaryFailure := resultFailure(input, primaryClass)
+	stop := settledShareStop(input, primaryFailure)
 	result.Value.ItemFailures = settledItemFailures(input, stop)
 	if stop != ShareStopUnconfirmed {
-		failure, class = stoppedShareFailure(input, failure, class)
-		result.FailureClass = class
+		primaryFailure, primaryClass = stoppedShareFailure(input, primaryFailure, primaryClass)
+		if input.CleanupError == nil {
+			result.FailureClass = primaryClass
+		}
 		if outcome == task.OutcomePaused {
 			result.Outcome = task.OutcomeFailed
 		}
 	}
+	failure := primaryFailure
+	if input.CleanupError != nil {
+		failure = Failure{Cause: input.CleanupError}
+	}
 	rec := RecoveryOutcome{
-		Reason:      recoveryReason(class, failure, r),
+		Reason:      recoveryReason(primaryClass, primaryFailure, r),
 		ShareStop:   stop,
 		SourceDrift: settledSourceDrift(r),
 	}
-	if failureRequiresInspection(failure, input.CleanupError) {
+	if failureRequiresInspection(primaryFailure, input.CleanupError) {
 		rec = rec.WithInspectionRequired()
 	}
 	result.Value.Recovery = rec
@@ -447,7 +456,7 @@ func shareStopSource(causes ...error) ShareStopSource {
 // faults still tell the user why this particular attempt could not finish.
 func stoppedShareFailure(input SettlementInput, primary Failure, class task.FailureClass) (Failure, task.FailureClass) {
 	r := input.Result
-	if class == task.FailureUsage || r.SourceDriftFault.Valid() || input.CleanupError != nil {
+	if class == task.FailureUsage || r.SourceDriftFault.Valid() {
 		return primary, class
 	}
 	if isLocalStorageFault(r.TerminationFault) {
@@ -479,10 +488,6 @@ func resultFailure(input SettlementInput, class task.FailureClass) Failure {
 	}
 	if r.SettlementFault.Valid() {
 		return Failure{Fault: r.SettlementFault}
-	}
-	// A real cleanup error remains authoritative when interruption happened too.
-	if input.CleanupError != nil {
-		return Failure{Cause: input.CleanupError}
 	}
 	for _, v := range []transfer.TransferInterruption{r.TerminationInterruption, r.SettlementInterruption} {
 		if v.Valid() {

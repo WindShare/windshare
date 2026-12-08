@@ -182,18 +182,36 @@ func TestReceiveSettlementRetainsSelectedReasonAndDiagnosticCauses(t *testing.T)
 	admission, runtime, connection := errors.New("admission"), errors.New("runtime"), errors.New("connection")
 	cleanup, termination, settlement := errors.New("cleanup"), errors.New("termination"), errors.New("settlement")
 	selection, source := errors.New("selection"), errors.New("source")
-	result, err := Settle(SettlementInput{
+
+	base := SettlementInput{
 		Result: transfer.JobResult{Outcome: transfer.DirectTreeOutcomePaused, SourceDriftFault: fault,
 			TerminationCause: termination, SettlementFailure: settlement, SelectionResolutionFailure: selection, SourceDriftFailure: source},
-		AdmissionError: admission, RuntimeError: runtime, ConnectionError: connection, ContextError: context.Canceled, CleanupError: cleanup,
-	})
+		AdmissionError: admission, RuntimeError: runtime, ConnectionError: connection, ContextError: context.Canceled,
+	}
+	result, err := Settle(base)
 	failure, classified := errors.AsType[Failure](result.Err)
-	if err != nil || !classified || failure.Fault != fault || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureSourceDrift || result.CleanupError != cleanup {
+	if err != nil || !classified || failure.Fault != fault || result.Outcome != task.OutcomePaused || result.FailureClass != task.FailureSourceDrift || result.CleanupError != nil {
 		t.Fatalf("settlement changed selected failure: %+v, %v", result, err)
 	}
-	for _, cause := range []error{admission, runtime, connection, context.Canceled, cleanup, termination, settlement, selection, source} {
+	for _, cause := range []error{admission, runtime, connection, context.Canceled, termination, settlement, selection, source} {
 		if !errors.Is(result.Err, cause) {
 			t.Fatalf("settlement lost diagnostic %v: %v", cause, result.Err)
+		}
+	}
+
+	withCleanupInput := base
+	withCleanupInput.CleanupError = cleanup
+	withCleanup, err := Settle(withCleanupInput)
+	cleanupFailure, hasCleanupFailure := errors.AsType[Failure](withCleanup.Err)
+	if err != nil || !hasCleanupFailure || !errors.Is(cleanupFailure, cleanup) || cleanupFailure.Fault.Valid() ||
+		withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureLocal ||
+		withCleanup.CleanupError != cleanup || !withCleanup.Value.Recovery.NeedsInspection() ||
+		withCleanup.Value.Recovery.SourceDrift != SourceDriftPartial {
+		t.Fatalf("cleanup settlement lost precedence or orthogonal drift: %+v failure=%+v err=%v", withCleanup, cleanupFailure, err)
+	}
+	for _, cause := range []error{admission, runtime, connection, context.Canceled, cleanup, termination, settlement, selection, source} {
+		if !errors.Is(withCleanup.Err, cause) {
+			t.Fatalf("cleanup settlement lost diagnostic %v: %v", cause, withCleanup.Err)
 		}
 	}
 }

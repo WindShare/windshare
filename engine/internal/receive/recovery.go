@@ -360,7 +360,9 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	}
 	if !control.Idle() {
 		// A retained operation that did not return to idle cannot be resumed
-		// via retry; require inspection instead of advising retry.
+		// via retry; require inspection instead of advising retry, while
+		// leaving already non-retryable outcomes without a local failure
+		// untouched so their primary guidance and post-close cleanup stay intact.
 		if result.Recovery.Retryable() {
 			result.Recovery = result.Recovery.WithInspectionRequired()
 		}

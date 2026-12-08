@@ -99,6 +99,128 @@ func TestReceiveCleanupFailureRevokesNominalSuccessAndCancellation(t *testing.T)
 	}
 }
 
+func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery(t *testing.T) {
+	sessionTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputContract, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputContract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	cleanupErr := errors.New("teardown cleanup failed")
+
+	for _, tc := range []struct {
+		name               string
+		input              func() SettlementInput
+		wantReason         RecoveryReason
+		wantShareStop      ShareStopSource
+		wantSourceDrift    SourceDriftState
+		wantRetryAfterInsp bool
+	}{
+		{
+			name:               "exhausted source drift",
+			input:              func() SettlementInput { return pureSourceDrift(t) },
+			wantReason:         RecoveryTransferFailure,
+			wantSourceDrift:    SourceDriftExhausted,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "terminal session transport",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: sessionTransport,
+				}}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "termination output contract stays non-retryable",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePartial,
+					TerminationFault: outputContract,
+				}}
+			},
+			wantReason:         RecoveryContractFailure,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "settlement output contract stays non-retryable",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:         transfer.DirectTreeOutcomePaused,
+					SettlementFault: outputContract,
+				}}
+			},
+			wantReason:         RecoveryContractFailure,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "dependency contract explained by sender stop matches no-cleanup reason",
+			input: func() SettlementInput {
+				return SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:          transfer.DirectTreeOutcomePaused,
+						TerminationFault: transferfault.DependencyContractFault(),
+					},
+					RuntimeError: peerStop,
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantShareStop:      ShareStopSender,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "local storage fault stays retryable after inspection",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: outputIO,
+				}}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "source omitted completion preserves reason",
+			input: func() SettlementInput {
+				job := successfulJobResult(t)
+				job.Progress.SourceOmittedEntries = 1
+				return SettlementInput{Result: job}
+			},
+			wantReason:         RecoverySourceOmitted,
+			wantRetryAfterInsp: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.input()
+			in.CleanupError = cleanupErr
+			settled, settleErr := Settle(in)
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			failure, ok := errors.AsType[Failure](settled.Err)
+			rec := settled.Value.Recovery
+			if !ok || !errors.Is(failure, cleanupErr) || failure.Fault.Valid() || failure.Code != 0 || failure.Local != LocalFailureNone ||
+				settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+				!errors.Is(settled.CleanupError, cleanupErr) ||
+				rec.Reason != tc.wantReason || rec.ShareStop != tc.wantShareStop ||
+				rec.SourceDrift != tc.wantSourceDrift || !rec.NeedsInspection() ||
+				rec.Retryable() || rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
+				t.Fatalf("settled=(outcome=%d class=%d failure=%+v rec=%+v)", settled.Outcome, settled.FailureClass, failure, rec)
+			}
+		})
+	}
+}
+
 func testDiagnosticSink(t *testing.T) diagnostics.Sink {
 	t.Helper()
 	stream, err := diagnostics.NewStream(256, nil)
