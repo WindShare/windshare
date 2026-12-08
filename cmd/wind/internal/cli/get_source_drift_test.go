@@ -62,7 +62,7 @@ func reportSourceDriftAt(t *testing.T, job transfer.JobResult, contextErr error,
 	if err != nil {
 		t.Fatal(err)
 	}
-	settled.Value.Recovery.Retention = retention
+	settled.Value.Recovery = settled.Value.Recovery.WithRetention(retention)
 	code := app.reportEngineReceive(settled, receiveReportContext{outputDirectory: outputDirectory}, runtime, nil)
 	runtime.Close()
 	return code, stderr.String(), operation
@@ -170,13 +170,11 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		}
 		job := sourceDriftJob(t)
 		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Settlement: engine.TaskSettlement{
-				Outcome:      engine.OutcomeFailed,
-				FailureClass: engine.FailureSourceDrift,
-				Err:          engine.ReceiveFailure{Fault: job.SourceDriftFault},
-				CleanupError: errors.New("remove scratch failed"),
-				CleanupClass: engine.FailureLocal,
-			},
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureSourceDrift,
+			Err:          engine.ReceiveFailure{Fault: job.SourceDriftFault},
+			CleanupError: errors.New("remove scratch failed"),
+			CleanupClass: engine.FailureLocal,
 			Value: engine.ReceiveResult{
 				Operation:   operation,
 				Job:         jobID,
@@ -215,12 +213,10 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			t.Fatal(err)
 		}
 		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Settlement: engine.TaskSettlement{
-				Outcome:      engine.OutcomeFailed,
-				FailureClass: engine.FailureLocal,
-				CleanupError: errors.New("retire control dir failed"),
-				CleanupClass: engine.FailureLocal,
-			},
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureLocal,
+			CleanupError: errors.New("retire control dir failed"),
+			CleanupClass: engine.FailureLocal,
 			Value: engine.ReceiveResult{
 				Operation:   operation,
 				Job:         jobID,

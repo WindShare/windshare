@@ -47,12 +47,10 @@ func TestApplicationCloseJoinsTasksWithIndependentCleanup(t *testing.T) {
 			defer cancel()
 			if cleanup.Err() != nil {
 				return task.Completion[int]{
-					Settlement: task.Settlement{
-						Outcome:      task.OutcomeFailed,
-						FailureClass: task.FailureLocal,
-						CleanupError: cleanup.Err(),
-						CleanupClass: task.FailureLocal,
-					},
+					Outcome:      task.OutcomeFailed,
+					FailureClass: task.FailureLocal,
+					CleanupError: cleanup.Err(),
+					CleanupClass: task.FailureLocal,
 				}
 			}
 			cleaning <- struct{}{}
@@ -121,13 +119,11 @@ func TestFinalCleanupFailureSurvivesTaskAndApplicationShutdown(t *testing.T) {
 	}
 	current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
 		return task.Completion[int]{
-			Value: 9,
-			Settlement: task.Settlement{
-				Outcome:      task.OutcomeFailed,
-				FailureClass: task.FailureLocal,
-				CleanupError: cleanupErr,
-				CleanupClass: task.FailureLocal,
-			},
+			Value:        9,
+			Outcome:      task.OutcomeFailed,
+			FailureClass: task.FailureLocal,
+			CleanupError: cleanupErr,
+			CleanupClass: task.FailureLocal,
 		}
 	})
 	if err != nil {
@@ -153,12 +149,10 @@ func TestRemoteNetworkCleanupFailureDoesNotPoisonApplicationClose(t *testing.T) 
 	}
 	current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
 		return task.Completion[int]{
-			Settlement: task.Settlement{
-				Outcome:      task.OutcomeFailed,
-				FailureClass: task.FailureNetwork,
-				CleanupError: cleanupErr,
-				CleanupClass: task.FailureNetwork,
-			},
+			Outcome:      task.OutcomeFailed,
+			FailureClass: task.FailureNetwork,
+			CleanupError: cleanupErr,
+			CleanupClass: task.FailureNetwork,
 		}
 	})
 	if err != nil {

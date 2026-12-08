@@ -707,12 +707,10 @@ func TestReceiveSessionTerminalSnapshotSurfacesCleanupOnlyFailure(t *testing.T) 
 	current, err := startWorkflow(application, t.Context(), "receive_session", diagnostics.Sink{},
 		func(_ context.Context, _ task.Control) task.Completion[receive.SessionResult] {
 			return task.Completion[receive.SessionResult]{
-				Settlement: task.Settlement{
-					Outcome:      task.OutcomeFailed,
-					FailureClass: task.FailureLocal,
-					CleanupError: cleanupErr,
-					CleanupClass: task.FailureLocal,
-				},
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				CleanupError: cleanupErr,
+				CleanupClass: task.FailureLocal,
 			}
 		})
 	if err != nil {

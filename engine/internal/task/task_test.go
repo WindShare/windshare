@@ -75,13 +75,11 @@ func TestStopCausesAndCleanupAreIndependent(t *testing.T) {
 				cleaning <- cleanup.Err() == nil && deadline
 				<-release
 				return Completion[int]{
-					Settlement: Settlement{
-						Outcome:      OutcomeFailed,
-						FailureClass: FailureLocal,
-						Err:          context.Cause(ctx),
-						CleanupError: cleanupErr,
-						CleanupClass: FailureLocal,
-					},
+					Outcome:      OutcomeFailed,
+					FailureClass: FailureLocal,
+					Err:          context.Cause(ctx),
+					CleanupError: cleanupErr,
+					CleanupClass: FailureLocal,
 				}
 			}))
 			if err != nil {

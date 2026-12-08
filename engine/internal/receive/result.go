@@ -296,14 +296,12 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		value.BlockingOperation = running.Operation
 	}
 	return task.Completion[Result]{
-		Value: value,
-		Settlement: task.Settlement{
-			Outcome:      task.OutcomeFailed,
-			FailureClass: class,
-			Err:          primaryErr,
-			CleanupError: cleanupErr,
-			CleanupClass: localCleanupClass(cleanupErr),
-		},
+		Value:        value,
+		Outcome:      task.OutcomeFailed,
+		FailureClass: class,
+		Err:          primaryErr,
+		CleanupError: cleanupErr,
+		CleanupClass: localCleanupClass(cleanupErr),
 	}
 }
 
@@ -381,13 +379,11 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	// CleanupError/CleanupClass/NeedsInspection, while primary business failures
 	// retain Err and FailureClass (matching share.Run and task.Settlement).
 	result := task.Completion[Result]{
-		Settlement: task.Settlement{
-			Outcome:      outcome,
-			FailureClass: class,
-			CleanupError: input.CleanupError,
-			CleanupClass: localCleanupClass(input.CleanupError),
-		},
-		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
+		Outcome:      outcome,
+		FailureClass: class,
+		CleanupError: input.CleanupError,
+		CleanupClass: localCleanupClass(input.CleanupError),
+		Value:        Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome == task.OutcomeSuccess {
 		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}

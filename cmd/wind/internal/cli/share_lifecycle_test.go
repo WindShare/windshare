@@ -378,16 +378,12 @@ func TestShareResultReportsOrthogonalCleanupFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			result := engine.TaskResult[engine.ShareResult]{
-				Completion: engine.TaskCompletion[engine.ShareResult]{
-					Settlement: engine.TaskSettlement{
-						Outcome:      engine.OutcomeFailed,
-						FailureClass: tc.class,
-						Err:          tc.err,
-						CleanupError: tc.cleanup,
-						CleanupClass: tc.cleanCls,
-					},
-					Value: engine.ShareResult{Ready: tc.ready},
-				},
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: tc.class,
+				Err:          tc.err,
+				CleanupError: tc.cleanup,
+				CleanupClass: tc.cleanCls,
+				Value:        engine.ShareResult{Ready: tc.ready},
 			}
 			code := app.reportShareResult(runtime, result, nil, nil, "")
 			runtime.Close()

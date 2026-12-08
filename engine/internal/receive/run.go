@@ -175,14 +175,12 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 		completed, err := Settle(*settlement)
 		if err != nil {
 			return task.Completion[Result]{
-				Settlement: task.Settlement{
-					Outcome:      task.OutcomeFailed,
-					FailureClass: task.FailureLocal,
-					Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
-					CleanupError: cleanupErr,
-					CleanupClass: localCleanupClass(cleanupErr),
-				},
-				Value: Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+				CleanupError: cleanupErr,
+				CleanupClass: localCleanupClass(cleanupErr),
+				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
 			}
 		}
 		return completed
@@ -392,14 +390,12 @@ func finishAttachedAttempt(
 		settled, err := Settle(*settlement)
 		if err != nil {
 			return task.Completion[Result]{
-				Settlement: task.Settlement{
-					Outcome:      task.OutcomeFailed,
-					FailureClass: task.FailureLocal,
-					Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
-					CleanupError: settlement.CleanupError,
-					CleanupClass: localCleanupClass(settlement.CleanupError),
-				},
-				Value: Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+				CleanupError: settlement.CleanupError,
+				CleanupClass: localCleanupClass(settlement.CleanupError),
+				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
 			}
 		}
 		return settled

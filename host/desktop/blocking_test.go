@@ -291,15 +291,11 @@ func TestRetainFailedSelectionIgnoresCleanupOnlyNetworkFailure(t *testing.T) {
 					Startup:      engine.ShareStartupFailed,
 					StartupError: context.Canceled,
 					Result: &engine.TaskResult[engine.ShareResult]{
-						Completion: engine.TaskCompletion[engine.ShareResult]{
-							Settlement: engine.TaskSettlement{
-								Outcome:      engine.OutcomeFailed,
-								FailureClass: engine.FailureNetwork,
-								CleanupError: cleanupErr,
-								CleanupClass: engine.FailureNetwork,
-							},
-						},
-						StopReason: engine.Cancelled,
+						Outcome:      engine.OutcomeFailed,
+						FailureClass: engine.FailureNetwork,
+						CleanupError: cleanupErr,
+						CleanupClass: engine.FailureNetwork,
+						StopReason:   engine.Cancelled,
 					},
 				},
 			},

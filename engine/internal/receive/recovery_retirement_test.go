@@ -437,3 +437,123 @@ func TestRunOperationContractFailurePreservesReasonAcrossRetirementStates(t *tes
 		})
 	}
 }
+
+func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *testing.T) {
+	unfinishedMissingSelection := func(t *testing.T) task.Completion[Result] {
+		t.Helper()
+		job := publishedMissingSelectionResult(t)
+		job.Progress.DiscoveredFiles = 2
+		job.Progress.DiscoveredBytes = 8
+		job.Progress.RestartReusableBytes = 2
+		job.Progress.FileOutcomes.PausedFiles = 1
+		settled, err := Settle(SettlementInput{Result: job})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settled
+	}
+
+	for _, tc := range []struct {
+		name        string
+		attempt     func(*testing.T) task.Completion[Result]
+		wantOutcome task.Outcome
+		wantClass   task.FailureClass
+		wantReason  RecoveryReason
+	}{
+		{
+			name: "invalid request",
+			attempt: func(*testing.T) task.Completion[Result] {
+				return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureInvalidInput}, nil, nil)
+			},
+			wantOutcome: task.OutcomeFailed,
+			wantClass:   task.FailureUsage,
+			wantReason:  RecoveryInvalidRequest,
+		},
+		{
+			name:        "unfinished missing selection",
+			attempt:     unfinishedMissingSelection,
+			wantOutcome: task.OutcomePartial,
+			wantClass:   task.FailureUsage,
+			wantReason:  RecoverySelectionMissing,
+		},
+		{
+			name: "unclassified zero reason",
+			attempt: func(*testing.T) task.Completion[Result] {
+				return task.Completion[Result]{
+					Outcome:      task.OutcomeFailed,
+					FailureClass: task.FailureLocal,
+					Err:          ErrInvalidResult,
+				}
+			},
+			wantOutcome: task.OutcomeFailed,
+			wantClass:   task.FailureLocal,
+			wantReason:  0,
+		},
+		{
+			name: "confirmed relay share stop",
+			attempt: func(*testing.T) task.Completion[Result] {
+				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: relayset.ErrReceiverShareStopped}, nil, nil)
+			},
+			wantOutcome: task.OutcomeFailed,
+			wantClass:   task.FailureNetwork,
+			wantReason:  RecoveryTransferFailure,
+		},
+		{
+			name: "exhausted source drift",
+			attempt: func(t *testing.T) task.Completion[Result] {
+				settled, err := Settle(pureSourceDrift(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return settled
+			},
+			wantOutcome: task.OutcomePartial,
+			wantClass:   task.FailureSourceDrift,
+			wantReason:  RecoveryTransferFailure,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, authority := recoveryTestPreparation(t)
+			authority.busy = true
+			stream, err := diagnostics.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prompts := 0
+			completed := runOperation(t.Context(), Request{
+				Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+				Connectivity: ConnectivityRelayOnly,
+				Diagnostics:  stream.Sink(),
+				OnPause: func(context.Context, Pause) (RecoveryAction, error) {
+					prompts++
+					return RecoveryExit, nil
+				},
+			}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+				*retained = prepared
+				return tc.attempt(t)
+			})
+			stream.Close()
+			var records []diagnostics.Record
+			for rec := range stream.Records() {
+				records = append(records, rec)
+			}
+			rec := completed.Value.Recovery
+			if prompts != 0 || authority.discards != 0 || authority.closes != 1 ||
+				!completed.Settlement.Valid() ||
+				completed.Outcome != tc.wantOutcome || completed.FailureClass != tc.wantClass ||
+				rec.Retention != RetentionCheckpoints || rec.Reason != tc.wantReason ||
+				!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() {
+				t.Fatalf("non-idle %s = (outcome=%v class=%v rec=%+v prompts=%d discards=%d closes=%d)",
+					tc.name, completed.Outcome, completed.FailureClass, rec, prompts, authority.discards, authority.closes)
+			}
+			eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
+			if !found ||
+				eval.Payload().Get("retention").Text() != RetentionCheckpoints.String() ||
+				!eval.Payload().Get("inspection_required").Bool() ||
+				eval.Payload().Get("output_idle").Bool() ||
+				eval.Payload().Get("retry_allowed").Bool() {
+				t.Fatalf("receive.output_recovery_evaluated = (%+v, %t)", eval, found)
+			}
+		})
+	}
+}

@@ -71,12 +71,38 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 		wantBlockedLog    bool
 	}{
 		{
-			name: "cleanup error without cleanup_pending",
+			name: "cleanup-only failure with retained checkpoints",
 			result: engine.TaskResult[engine.ReceiveResult]{
 				Outcome:      engine.OutcomeFailed,
 				FailureClass: engine.FailureLocal,
-				Err:          errors.New("authority close failed"),
 				CleanupError: errors.New("authority close failed"),
+				CleanupClass: engine.FailureLocal,
+				Value: engine.ReceiveResult{
+					Operation:   opID,
+					Destination: filepath.Join(destRoot, "archive.bin"),
+					Recovery: engine.ReceiveRecoveryOutcome{
+						Retention: engine.ReceiveRetentionCheckpoints,
+						Reason:    engine.ReceiveRecoveryTransferFailure,
+					}.WithInspectionRequired(),
+				},
+			},
+			wantState:         ReceiveTransferFailed,
+			wantContinuation:  ReceiveContinuationReady,
+			wantErr:           false,
+			wantCleanupErr:    true,
+			wantCanResume:     false,
+			wantCanRedownload: true,
+			wantCanDiscard:    true,
+			wantCanDismiss:    false,
+		},
+		{
+			name: "primary failure with orthogonal cleanup error",
+			result: engine.TaskResult[engine.ReceiveResult]{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: engine.FailureLocal,
+				Err:          transferfault.Wrap(outputIO, errors.New("write failed")),
+				CleanupError: errors.New("authority close failed"),
+				CleanupClass: engine.FailureLocal,
 				Value: engine.ReceiveResult{
 					Operation:   opID,
 					Destination: filepath.Join(destRoot, "archive.bin"),
@@ -101,6 +127,7 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 				Outcome:      engine.OutcomeFailed,
 				FailureClass: engine.FailureLocal,
 				CleanupError: errors.New("native close failed"),
+				CleanupClass: engine.FailureLocal,
 				Value: engine.ReceiveResult{
 					Destination: destRoot,
 					Recovery: engine.ReceiveRecoveryOutcome{
@@ -286,6 +313,9 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if !tc.result.Settlement.Valid() {
+				t.Fatalf("test fixture violates orthogonal Settlement contract: %+v", tc.result.Settlement)
+			}
 			task := newFakeReceiveTask(engine.TaskID("rx-pause-fault"), filepath.Join(destRoot, "archive.bin"))
 			var (
 				mu             sync.Mutex

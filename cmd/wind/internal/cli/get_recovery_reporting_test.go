@@ -67,6 +67,11 @@ func reportReceiveCompletion(
 	selection receiveSelection,
 ) (int, string) {
 	t.Helper()
+	// Guard against hand-crafted CLI test fixtures drifting from the orthogonal
+	// task.Settlement contract enforced by the engine.
+	if !completion.Settlement.Valid() {
+		t.Fatalf("invalid receive completion settlement: %+v", completion.Settlement)
+	}
 	outDir := completion.Value.Destination
 	if outDir == "" {
 		outDir = t.TempDir()
@@ -272,13 +277,11 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 				rec = rec.WithInspectionRequired()
 			}
 			code, stderr := reportReceiveCompletion(t, engine.TaskCompletion[engine.ReceiveResult]{
-				Settlement: engine.TaskSettlement{
-					Outcome:      engine.OutcomeFailed,
-					FailureClass: engine.FailureUsage,
-					Err:          engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
-					CleanupError: closeErr,
-					CleanupClass: engine.FailureLocal,
-				},
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: engine.FailureUsage,
+				Err:          engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+				CleanupError: closeErr,
+				CleanupClass: engine.FailureLocal,
 				Value: engine.ReceiveResult{
 					Operation:             operation,
 					Job:                   jobID,
@@ -512,13 +515,11 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 				cleanupClass = engine.FailureLocal
 			}
 			code, stderr := reportReceiveCompletion(t, engine.TaskCompletion[engine.ReceiveResult]{
-				Settlement: engine.TaskSettlement{
-					Outcome:      engine.OutcomeFailed,
-					FailureClass: class,
-					Err:          tc.err,
-					CleanupError: tc.cleanupErr,
-					CleanupClass: cleanupClass,
-				},
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: class,
+				Err:          tc.err,
+				CleanupError: tc.cleanupErr,
+				CleanupClass: cleanupClass,
 				Value: engine.ReceiveResult{
 					Operation:             operation,
 					Job:                   jobID,

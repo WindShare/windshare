@@ -499,8 +499,10 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 	})
 	mu.Unlock()
 	task.finish(engine.TaskResult[engine.ReceiveResult]{
-		Outcome: engine.OutcomeFailed,
-		Err:     errors.New("cleanup failed"),
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		CleanupError: errors.New("cleanup failed"),
+		CleanupClass: engine.FailureLocal,
 		Value: engine.ReceiveResult{
 			Operation:   ownedOpID,
 			Destination: filepath.Join(destRoot, "dir"),
@@ -671,6 +673,7 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 
 	for _, tc := range []struct {
 		name             string
+		defensive        bool
 		outcome          engine.Outcome
 		failureClass     engine.FailureClass
 		primaryErr       error
@@ -731,7 +734,26 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 			wantCommandCode:  "output_needs_attention",
 		},
 		{
-			name:         "finalize success cleanup failure settled as paused",
+			name:         "post-completion cleanup pending without CleanupError synthesizes discard_cleanup_pending",
+			outcome:      engine.OutcomeFailed,
+			failureClass: engine.FailureLocal,
+			primaryErr:   engine.ReceiveFailure{Code: engine.ReceiveFailureOutputNeedsAttention},
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryTransferCompleted,
+			},
+			wantContinuation: ReceiveContinuationReady,
+			wantSourceDrift:  false,
+			wantErrCode:      string(engine.FailureOutputNeedsAttention),
+			wantCleanupCode:  "discard_cleanup_pending",
+			wantCommandCode:  "output_needs_attention",
+		},
+		{
+			// Host-side fail-closed guard: task.Settlement.Valid() rejects
+			// OutcomePaused with CleanupError, but even a non-conforming
+			// snapshot with RetentionCleanupPending must settle as Failed.
+			name:         "defensive: non-failed outcome with cleanup pending still fails closed",
+			defensive:    true,
 			outcome:      engine.OutcomePaused,
 			failureClass: engine.FailureLocal,
 			cleanupErr:   errors.New("sharing violation"),
@@ -742,19 +764,6 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 			wantContinuation: ReceiveContinuationReady,
 			wantSourceDrift:  false,
 			wantCleanupCode:  "receive_cleanup_failed",
-			wantCommandCode:  "output_needs_attention",
-		},
-		{
-			name:         "cleanup pending without explicit cleanup error synthesizes cleanup_pending failure",
-			outcome:      engine.OutcomeFailed,
-			failureClass: engine.FailureLocal,
-			recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCleanupPending,
-				Reason:    engine.ReceiveRecoveryTransferCompleted,
-			},
-			wantContinuation: ReceiveContinuationReady,
-			wantSourceDrift:  false,
-			wantCleanupCode:  "discard_cleanup_pending",
 			wantCommandCode:  "output_needs_attention",
 		},
 	} {
@@ -784,11 +793,16 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 				t.Fatalf("download: %+v", res.Error)
 			}
 			task.updateProgress(8_192, 4_096, 4_096, 0, engine.ContentPathRelay)
-			task.finish(engine.TaskResult[engine.ReceiveResult]{
+			var cleanupClass engine.FailureClass
+			if tc.cleanupErr != nil {
+				cleanupClass = engine.FailureLocal
+			}
+			result := engine.TaskResult[engine.ReceiveResult]{
 				Outcome:      tc.outcome,
 				FailureClass: tc.failureClass,
 				Err:          tc.primaryErr,
 				CleanupError: tc.cleanupErr,
+				CleanupClass: cleanupClass,
 				Value: engine.ReceiveResult{
 					Operation:   opID,
 					Destination: filepath.Join(destRoot, "payload.bin"),
@@ -799,7 +813,11 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 					},
 					Recovery: tc.recovery,
 				},
-			})
+			}
+			if !tc.defensive && !result.Settlement.Valid() {
+				t.Fatalf("test fixture violates orthogonal Settlement contract: %+v", result.Settlement)
+			}
+			task.finish(result)
 
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
@@ -819,6 +837,124 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 				if res.Error == nil || res.Error.Code != tc.wantCommandCode {
 					t.Fatalf("%s error = %+v, want code %q", cmd, res.Error, tc.wantCommandCode)
 				}
+			}
+		})
+	}
+}
+
+func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscard(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	sourceChanged, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name             string
+		input            engine.ReceiveSettlementInput
+		wantState        ReceiveTransferState
+		wantContinuation ReceiveContinuation
+		wantErrCode      string
+	}{
+		{
+			name: "share stopped non-idle skips host auto-retire and keeps CanDiscard",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+				},
+				ConnectionError: relayset.ErrReceiverShareStopped,
+			},
+			wantState:        ReceiveTransferFailed,
+			wantContinuation: ReceiveContinuationShareStopped,
+			wantErrCode:      string(engine.FailureShareStopped),
+		},
+		{
+			name: "source exhausted non-idle deduplicates error and keeps CanDiscard",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePartial,
+					SourceDriftFault: sourceChanged,
+					Files:            []transfer.FileJobFailure{{Path: "photo.jpg", Stage: transfer.FailureRevisionOpen, Fault: sourceChanged}},
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery: transfer.DiscoveryComplete, CountersExact: true,
+						DiscoveredFiles: 2, PublishedFiles: 1,
+						FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
+					},
+				},
+			},
+			wantState:        ReceiveTransferPartial,
+			wantContinuation: ReceiveContinuationSourceChanged,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opID receivecontract.OperationID
+			opID[0] = 0xeb
+			tc.input.Operation = opID
+			tc.input.Destination = filepath.Join(destRoot, "photo.jpg")
+			settled, settleErr := engine.SettleReceive(tc.input)
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			// Mirror settleRetainedOutput when !control.Idle() blocks auto-retire.
+			settled.Value.Recovery = settled.Value.Recovery.
+				WithRetention(engine.ReceiveRetentionCheckpoints).
+				WithInspectionRequired()
+			if !settled.Settlement.Valid() {
+				t.Fatalf("settled violates orthogonal Settlement contract: %+v", settled.Settlement)
+			}
+
+			var (
+				mu           sync.Mutex
+				discardCalls int
+			)
+			task := newFakeReceiveTask(engine.TaskID("rx-non-idle"), filepath.Join(destRoot, "photo.jpg"))
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+				discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+					mu.Lock()
+					discardCalls++
+					mu.Unlock()
+					return recovery.DiscardReport{Status: recovery.Discarded}, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-non-idle",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == tc.wantState
+			})
+			rx := snap.Receives[0]
+			wantErr := tc.wantErrCode != ""
+			if rx.Continuation != tc.wantContinuation || rx.Attention != "" ||
+				(rx.Error != nil) != wantErr || (wantErr && rx.Error.EngineCode != tc.wantErrCode) ||
+				rx.CleanupError != nil || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
+				t.Fatalf("non-idle view = %+v, want continuation=%v errCode=%q CanDiscard=true", rx, tc.wantContinuation, tc.wantErrCode)
+			}
+			mu.Lock()
+			gotDiscards := discardCalls
+			mu.Unlock()
+			if gotDiscards != 0 {
+				t.Fatalf("discardReceive calls = %d, want 0 when needsInspection is true", gotDiscards)
 			}
 		})
 	}

@@ -692,13 +692,11 @@ func (s *Session) sessionCompletion(
 		err = ErrSessionUnavailable
 	}
 	return task.Completion[SessionResult]{
-		Settlement: task.Settlement{
-			Outcome:      outcome,
-			FailureClass: class,
-			Err:          err,
-			CleanupError: cleanupErr,
-			CleanupClass: cleanupClass,
-		},
+		Outcome:      outcome,
+		FailureClass: class,
+		Err:          err,
+		CleanupError: cleanupErr,
+		CleanupClass: cleanupClass,
 		Value: SessionResult{
 			ShareStopped: s.Snapshot().ShareStopped,
 			Connectivity: connectivity,
