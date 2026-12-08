@@ -155,7 +155,7 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 	failure, ok := errors.AsType[Failure](withCleanup.Err)
 	if cleanupAuthority.discards != 0 || withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureLocal ||
 		!ok || !errors.Is(failure, cleanupErr) ||
-		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		withCleanup.Value.Recovery.RetryableAfterInspection() ||
 		!slices.Equal(withCleanup.Value.MissingSelectionPaths, []string{"src/nope"}) {
 		t.Fatalf("discards=%d completion=%+v failure=%+v", cleanupAuthority.discards, withCleanup, failure)
@@ -332,7 +332,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 			rec.CleanupPending() || rec.RetryableAfterInspection() ||
 			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
 			!errors.Is(completed.CleanupError, closeErr) {
@@ -358,7 +358,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+			rec != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 			rec.CleanupPending() || rec.RetryableAfterInspection() ||
 			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
 			!errors.Is(completed.CleanupError, context.DeadlineExceeded) {
@@ -418,7 +418,7 @@ func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissi
 			)
 			rec := completed.Value.Recovery
 			if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 				!slices.Equal(completed.Value.MissingSelectionPaths, tc.missingPath) ||
 				!errors.Is(completed.CleanupError, closeErr) {
@@ -439,7 +439,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryNone, InspectionRequired: true}) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryCompleted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
@@ -455,7 +455,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryNone, InspectionRequired: true}) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryCompleted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, cleanupErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
@@ -472,7 +472,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted, InspectionRequired: true}) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
@@ -488,7 +488,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		})
 		rec := completed.Value.Recovery
 		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryInvalidRequest, InspectionRequired: true}) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryInvalidRequest}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) {
 			t.Fatalf("completion=%+v", completed)

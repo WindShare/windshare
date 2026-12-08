@@ -434,10 +434,9 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 			Operation:   ownedOpID,
 			Destination: filepath.Join(destRoot, "dir"),
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCheckpoints,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
-				InspectionRequired: true,
-			},
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			}.WithInspectionRequired(),
 		},
 	})
 	ownedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -603,10 +602,9 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 			name:    "source changed auto-discard failure",
 			outcome: engine.OutcomeFailed,
 			recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCleanupPending,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
-				SourceDrift:        engine.ReceiveSourceDriftExhausted,
-				InspectionRequired: true,
+				Retention:   engine.ReceiveRetentionCleanupPending,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
 			},
 			wantContinuation: ReceiveContinuationSourceChanged,
 			wantSourceDrift:  true,
@@ -616,10 +614,9 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 			name:    "share stopped auto-discard failure",
 			outcome: engine.OutcomeFailed,
 			recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCleanupPending,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
-				ShareStop:          engine.ReceiveShareStopSender,
-				InspectionRequired: true,
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+				ShareStop: engine.ReceiveShareStopSender,
 			},
 			wantContinuation: ReceiveContinuationShareStopped,
 			wantSourceDrift:  false,
@@ -629,9 +626,8 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 			name:    "finalize success cleanup failure settled as paused",
 			outcome: engine.OutcomePaused,
 			recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCleanupPending,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
-				InspectionRequired: true,
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
 			},
 			wantContinuation: ReceiveContinuationReady,
 			wantSourceDrift:  false,

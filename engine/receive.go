@@ -45,7 +45,7 @@ const (
 	ReceiveRecoveryExit                       = receive.RecoveryExit
 	ReceiveRecoveryRetry                      = receive.RecoveryRetry
 	ReceiveRecoveryDiscard                    = receive.RecoveryDiscard
-	ReceiveRecoveryNone                       = receive.RecoveryNone
+	ReceiveRecoveryCompleted                  = receive.RecoveryCompleted
 	ReceiveRecoveryTransferFailure            = receive.RecoveryTransferFailure
 	ReceiveRecoveryCollision                  = receive.RecoveryCollision
 	ReceiveRecoveryOwnershipUnknown           = receive.RecoveryOwnershipUnknown

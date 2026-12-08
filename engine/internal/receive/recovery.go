@@ -24,12 +24,12 @@ const (
 type RecoveryReason uint8
 
 const (
-	// RecoveryNone indicates no domain failure reason applies (for example, a
-	// clean completion or an unset zero value; completion itself is established
-	// by OutcomeSuccess or completedDirectTreeResult, not by the zero value
-	// alone). InspectionRequired may still be true if post-completion cleanup or
-	// authority close failed.
-	RecoveryNone RecoveryReason = iota
+	// Zero value is reserved for an unset or unclassified RecoveryOutcome so
+	// uninitialized failures fail closed (not completed and not retryable).
+	// RecoveryCompleted indicates the transfer completed cleanly with no domain
+	// failure reason; NeedsInspection() may still be true if post-completion
+	// cleanup or authority close failed.
+	RecoveryCompleted RecoveryReason = iota + 1
 	RecoveryTransferFailure
 	RecoveryCollision
 	RecoveryOwnershipUnknown
@@ -126,21 +126,22 @@ func (state SourceDriftState) String() string {
 	}
 }
 
-// Retention, ShareStop, SourceDrift, InspectionRequired, and Reason are
-// orthogonal dimensions:
+// Retention, ShareStop, SourceDrift, Reason, and orthogonal inspection state
+// are independent dimensions:
 //   - Retention tracks the on-disk scratch lifecycle owned by this operation.
 //   - ShareStop and SourceDrift capture link exhaustion independently of local
 //     cleanup/inspection failures so requireOutputInspection never erases them.
-//   - InspectionRequired captures local cleanup, close, contract, or attention
-//     failures independently of Reason so consumers can tell whether the
-//     underlying request still has retryable work once the failure is resolved.
 //   - Reason classifies the primary transfer or request outcome.
+//   - inspectionRequired (unexported; projected through NeedsInspection)
+//     captures orthogonal cleanup, handle-close, or non-idle output failures
+//     without duplicating intrinsic inspection states (RetentionCleanupPending,
+//     RecoveryOutputAttention, RecoveryContractFailure).
 type RecoveryOutcome struct {
 	Retention          ProgressRetention
 	Reason             RecoveryReason
 	ShareStop          ShareStopSource
 	SourceDrift        SourceDriftState
-	InspectionRequired bool
+	inspectionRequired bool
 }
 
 func (outcome RecoveryOutcome) ShareStopped() bool { return outcome.ShareStop != ShareStopUnconfirmed }
@@ -155,10 +156,32 @@ func (outcome RecoveryOutcome) CleanupPending() bool {
 	return outcome.Retention == RetentionCleanupPending
 }
 
+func (outcome RecoveryOutcome) intrinsicInspection() bool {
+	return outcome.CleanupPending() ||
+		outcome.Reason == RecoveryOutputAttention ||
+		outcome.Reason == RecoveryContractFailure
+}
+
+// WithInspectionRequired returns a copy that requires local inspection before
+// acting on this operation (for example, after a cleanup, handle-close, or
+// non-idle output failure orthogonal to Reason). Intrinsic inspection states
+// already satisfy NeedsInspection and remain normalized.
+func (outcome RecoveryOutcome) WithInspectionRequired() RecoveryOutcome {
+	if !outcome.intrinsicInspection() {
+		outcome.inspectionRequired = true
+	}
+	return outcome
+}
+
+func (outcome *RecoveryOutcome) markCleanupPending() {
+	outcome.Retention = RetentionCleanupPending
+	outcome.inspectionRequired = false
+}
+
 // NeedsInspection reports whether a local cleanup, close, contract, or
 // attention failure requires inspection before acting on this operation.
 func (outcome RecoveryOutcome) NeedsInspection() bool {
-	return outcome.InspectionRequired || outcome.CleanupPending()
+	return outcome.inspectionRequired || outcome.intrinsicInspection()
 }
 
 // NeedsNewLink reports when this link cannot finish any remaining unfinished
@@ -245,8 +268,8 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		completed = attempt(ctx, input, deps, &retained)
 		if completed.Outcome == task.OutcomeSuccess ||
+			completed.Value.Recovery.Reason == RecoveryCompleted ||
 			completed.Value.Recovery.Reason == RecoverySourceOmitted ||
-			(completed.Value.Recovery.Reason == RecoveryNone && completedDirectTreeResult(completed.Value.Transfer)) ||
 			retained.operation == nil || !retained.operation.Valid() {
 			return
 		}
@@ -319,8 +342,7 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		// Retiring the operation's scratch directory failed (for example,
 		// FinalizeTree(Success) hit a locked handle on Windows); project
 		// CleanupPending directly so callers do not rely on async rescans.
-		result.Recovery.Retention = RetentionCleanupPending
-		result.Recovery.InspectionRequired = true
+		result.Recovery.markCleanupPending()
 		return nil
 	case output.OperationRetired:
 		// FinalizeTree(Success) already removed the scratch control directory
@@ -331,16 +353,16 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		if result.Transfer.Progress.SourceOmittedEntries != 0 {
 			result.Recovery.Reason = RecoverySourceOmitted
 		} else {
-			result.Recovery.Reason = RecoveryNone
+			result.Recovery.Reason = RecoveryCompleted
 		}
-		result.Recovery.InspectionRequired = true
+		result.Recovery = result.Recovery.WithInspectionRequired()
 		return nil
 	}
 	if !control.Idle() {
 		// A retained operation that did not return to idle cannot be resumed
 		// via retry; require inspection instead of advising retry.
 		if result.Recovery.Retryable() {
-			result.Recovery.InspectionRequired = true
+			result.Recovery = result.Recovery.WithInspectionRequired()
 		}
 		return nil
 	}
@@ -390,7 +412,7 @@ func discardRetainedOperation(
 	case output.OperationRetired:
 		completed.Value.Recovery.Retention = retiredRetention
 	case output.OperationCleanupPending:
-		completed.Value.Recovery.Retention = RetentionCleanupPending
+		completed.Value.Recovery.markCleanupPending()
 	default:
 		if err == nil {
 			completed.Value.Recovery.Retention = retiredRetention
@@ -403,10 +425,13 @@ func discardRetainedOperation(
 }
 
 func requireOutputInspection(completed *task.Completion[Result], err error) {
+	if completed.Outcome == task.OutcomeSuccess && completed.Value.Recovery.Reason == 0 {
+		completed.Value.Recovery.Reason = RecoveryCompleted
+	}
 	completed.Err = errors.Join(Failure{Cause: err}, completed.Err)
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
 	completed.Outcome, completed.FailureClass = task.OutcomeFailed, task.FailureLocal
-	completed.Value.Recovery.InspectionRequired = true
+	completed.Value.Recovery = completed.Value.Recovery.WithInspectionRequired()
 }
 
 func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {
@@ -447,7 +472,7 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 		if result.Progress.SourceOmittedEntries != 0 {
 			return RecoverySourceOmitted
 		}
-		return RecoveryNone
+		return RecoveryCompleted
 	}
 	// Missing selections require a new request even when a simultaneous source
 	// fault or cleanup error took precedence in the terminal error.

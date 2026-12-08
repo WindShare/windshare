@@ -97,9 +97,8 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 				Transfer:              finishedJob,
 				MissingSelectionPaths: []string{"src/nope"},
 				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention:          engine.ReceiveRetentionCleanupPending,
-					Reason:             engine.ReceiveRecoverySelectionMissing,
-					InspectionRequired: true,
+					Retention: engine.ReceiveRetentionCleanupPending,
+					Reason:    engine.ReceiveRecoverySelectionMissing,
 				},
 			},
 		}
@@ -229,10 +228,9 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 						Transfer:              job,
 						MissingSelectionPaths: tc.missing,
 						Recovery: engine.ReceiveRecoveryOutcome{
-							Retention:          engine.ReceiveRetentionNone,
-							Reason:             engine.ReceiveRecoverySelectionMissing,
-							InspectionRequired: true,
-						},
+							Retention: engine.ReceiveRetentionNone,
+							Reason:    engine.ReceiveRecoverySelectionMissing,
+						}.WithInspectionRequired(),
 					},
 				}
 				code := app.reportEngineReceive(completion, receiveReportContext{
@@ -254,7 +252,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			name   string
 			reason engine.ReceiveRecoveryReason
 		}{
-			{name: "completed transfer", reason: engine.ReceiveRecoveryNone},
+			{name: "completed transfer", reason: engine.ReceiveRecoveryCompleted},
 			{name: "source omitted", reason: engine.ReceiveRecoverySourceOmitted},
 			{name: "invalid request", reason: engine.ReceiveRecoveryInvalidRequest},
 			{name: "contract failure", reason: engine.ReceiveRecoveryContractFailure},
@@ -278,10 +276,9 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 						Destination: outDir,
 						Transfer:    finishedJob,
 						Recovery: engine.ReceiveRecoveryOutcome{
-							Retention:          engine.ReceiveRetentionNone,
-							Reason:             tc.reason,
-							InspectionRequired: true,
-						},
+							Retention: engine.ReceiveRetentionNone,
+							Reason:    tc.reason,
+						}.WithInspectionRequired(),
 					},
 				}
 				code := app.reportEngineReceive(completion, receiveReportContext{
@@ -315,11 +312,10 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{
 				name: "share stopped",
 				rec: engine.ReceiveRecoveryOutcome{
-					Retention:          engine.ReceiveRetentionDiscarded,
-					Reason:             engine.ReceiveRecoverySelectionMissing,
-					ShareStop:          engine.ReceiveShareStopSender,
-					InspectionRequired: true,
-				},
+					Retention: engine.ReceiveRetentionDiscarded,
+					Reason:    engine.ReceiveRecoverySelectionMissing,
+					ShareStop: engine.ReceiveShareStopSender,
+				}.WithInspectionRequired(),
 				missing: []string{"src/nope"},
 				present: []string{
 					"Unfinished owned output was discarded; completed files were kept.",
@@ -331,11 +327,10 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{
 				name: "source exhausted",
 				rec: engine.ReceiveRecoveryOutcome{
-					Retention:          engine.ReceiveRetentionDiscarded,
-					Reason:             engine.ReceiveRecoveryTransferFailure,
-					SourceDrift:        engine.ReceiveSourceDriftExhausted,
-					InspectionRequired: true,
-				},
+					Retention:   engine.ReceiveRetentionDiscarded,
+					Reason:      engine.ReceiveRecoveryTransferFailure,
+					SourceDrift: engine.ReceiveSourceDriftExhausted,
+				}.WithInspectionRequired(),
 				present: []string{
 					"Unfinished owned output was discarded; completed files were kept.",
 					changedSourceGuidance,
@@ -345,10 +340,9 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{
 				name: "interactive discard",
 				rec: engine.ReceiveRecoveryOutcome{
-					Retention:          engine.ReceiveRetentionDiscarded,
-					Reason:             engine.ReceiveRecoveryTransferFailure,
-					InspectionRequired: true,
-				},
+					Retention: engine.ReceiveRetentionDiscarded,
+					Reason:    engine.ReceiveRecoveryTransferFailure,
+				}.WithInspectionRequired(),
 				present: []string{
 					"Unfinished owned output was discarded; completed files were kept.",
 					"Inspect the reported failure.",
@@ -556,10 +550,9 @@ func TestNeedsInspectionWithRetainedCheckpointsReportsCleanupCommands(t *testing
 				},
 			},
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCheckpoints,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
-				InspectionRequired: true,
-			},
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			}.WithInspectionRequired(),
 		},
 	}
 	code := app.reportEngineReceive(completion, receiveReportContext{
@@ -597,10 +590,9 @@ func TestNeedsInspectionWithoutOwnedOperationKeepsRetryOnlyLeadIn(t *testing.T) 
 			Job:         jobID,
 			Destination: outDir,
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCheckpoints,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
-				InspectionRequired: true,
-			},
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			}.WithInspectionRequired(),
 		},
 	}
 	code := app.reportEngineReceive(completion, receiveReportContext{
@@ -643,9 +635,8 @@ func TestContractFailureWithRetainedCheckpointsAvoidsRetryAdvice(t *testing.T) {
 				},
 			},
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention:          engine.ReceiveRetentionCheckpoints,
-				Reason:             engine.ReceiveRecoveryContractFailure,
-				InspectionRequired: true,
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryContractFailure,
 			},
 		},
 	}

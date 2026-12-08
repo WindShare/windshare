@@ -261,7 +261,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 			name:          "finalize retired with trailing close error projects completed inspection",
 			retirement:    output.OperationRetired,
 			wantRetention: RetentionNone,
-			wantReason:    RecoveryNone,
+			wantReason:    RecoveryCompleted,
 		},
 		{
 			name:          "finalize retired with source omissions and trailing close error preserves source omitted",
@@ -739,6 +739,96 @@ func TestRetryAfterAuthenticatedOperationKeepsDescriptorAuthRetryable(t *testing
 		t.Fatalf("retry after auth completed=%+v typed=%+v attempts=%d prompts=%d closes=%d",
 			completed, typed, attempts, prompts, authority.closes)
 	}
+}
+
+func TestRecoveryOutcomeInvariants(t *testing.T) {
+	t.Run("zero value fails closed and is distinct from RecoveryCompleted", func(t *testing.T) {
+		var zero RecoveryOutcome
+		if zero.Reason == RecoveryCompleted || zero.NeedsInspection() || zero.Retryable() || zero.RetryableAfterInspection() {
+			t.Fatalf("zero RecoveryOutcome = %+v, want unset non-completed fail-closed", zero)
+		}
+		prepared, authority := recoveryTestPreparation(t)
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			return task.Completion[Result]{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				Err:          ErrInvalidResult,
+			}
+		})
+		if completed.Value.Recovery.Retention != RetentionCheckpoints ||
+			completed.Value.Recovery.Reason != 0 ||
+			completed.Value.Recovery.Retryable() ||
+			authority.closes != 1 {
+			t.Fatalf("unclassified failure skipped retained output settlement: %+v", completed)
+		}
+	})
+
+	t.Run("intrinsic inspection states cannot invert Retryable and normalize identically", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			outcome        RecoveryOutcome
+			wantRetryAfter bool
+		}{
+			{
+				name:           "output attention",
+				outcome:        RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryOutputAttention},
+				wantRetryAfter: true,
+			},
+			{
+				name:    "contract failure",
+				outcome: RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryContractFailure},
+			},
+			{
+				name:    "cleanup pending",
+				outcome: RecoveryOutcome{Retention: RetentionCleanupPending, Reason: RecoveryTransferFailure},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if !tc.outcome.NeedsInspection() || tc.outcome.Retryable() || tc.outcome.RetryableAfterInspection() != tc.wantRetryAfter {
+					t.Fatalf("%s outcome = %+v, want NeedsInspection=true Retryable=false RetryableAfterInspection=%t",
+						tc.name, tc.outcome, tc.wantRetryAfter)
+				}
+				if normalized := tc.outcome.WithInspectionRequired(); normalized != tc.outcome {
+					t.Fatalf("%s WithInspectionRequired() = %+v, want canonical %+v", tc.name, normalized, tc.outcome)
+				}
+			})
+		}
+	})
+
+	t.Run("clean completion projects RecoveryCompleted and preserves it on authority close failure", func(t *testing.T) {
+		settled, err := Settle(SettlementInput{Result: successfulJobResult(t)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if settled.Outcome != task.OutcomeSuccess ||
+			settled.Value.Recovery != (RecoveryOutcome{Reason: RecoveryCompleted}) ||
+			settled.Value.Recovery.NeedsInspection() ||
+			settled.Value.Recovery.Retryable() ||
+			settled.Value.Recovery.RetryableAfterInspection() {
+			t.Fatalf("settled OutcomeSuccess = %+v", settled)
+		}
+
+		closeErr := errors.New("authority close failed")
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			retained.authority = &failedOutputAuthority{closeErr: closeErr}
+			return task.Completion[Result]{Outcome: task.OutcomeSuccess}
+		})
+		if completed.Outcome != task.OutcomeFailed ||
+			completed.Value.Recovery != (RecoveryOutcome{Reason: RecoveryCompleted}.WithInspectionRequired()) ||
+			!completed.Value.Recovery.NeedsInspection() ||
+			completed.Value.Recovery.Retryable() ||
+			completed.Value.Recovery.RetryableAfterInspection() ||
+			!errors.Is(completed.CleanupError, closeErr) {
+			t.Fatalf("bare OutcomeSuccess + closeErr = %+v", completed)
+		}
+	})
 }
 
 type corruptedDescriptorConnection struct{ descriptor []byte }

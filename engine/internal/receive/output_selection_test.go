@@ -224,7 +224,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			if cleanupSettled.Outcome != task.OutcomeFailed ||
 				cleanupSettled.FailureClass != task.FailureLocal ||
 				!hasFailure || !errors.Is(settledFailure, cleanupErr) ||
-				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
 				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
 				t.Fatalf("cleanupSettled=%+v failure=%+v", cleanupSettled, settledFailure)
@@ -247,7 +247,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
 		authorityCloseSettled.Outcome != task.OutcomeFailed ||
 		authorityCloseSettled.FailureClass != task.FailureLocal ||
-		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		authorityCloseSettled.Value.Recovery.RetryableAfterInspection() ||
 		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
 		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)

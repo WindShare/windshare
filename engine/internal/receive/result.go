@@ -237,12 +237,15 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		failure = Failure{Cause: cleanupErr}
 		class = task.FailureLocal
 	}
-	value := Result{Recovery: RecoveryOutcome{
-		Reason:             recoveryReason(primaryClass, primaryFailure, transfer.JobResult{}),
-		ShareStop:          stop,
-		SourceDrift:        sourceDrift,
-		InspectionRequired: failureRequiresInspection(primaryFailure, cleanupErr),
-	}}
+	rec := RecoveryOutcome{
+		Reason:      recoveryReason(primaryClass, primaryFailure, transfer.JobResult{}),
+		ShareStop:   stop,
+		SourceDrift: sourceDrift,
+	}
+	if failureRequiresInspection(primaryFailure, cleanupErr) {
+		rec = rec.WithInspectionRequired()
+	}
+	value := Result{Recovery: rec}
 	if selectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
 			value.MissingSelectionPaths = unmatched.MissingPaths()
@@ -325,27 +328,32 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError,
 		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
-	if outcome != task.OutcomeSuccess {
-		// The typed reason keeps application precedence while the error tree retains
-		// diagnostic causes that may not have decided the user-visible outcome.
-		failure := resultFailure(input, class)
-		stop := settledShareStop(input, failure)
-		result.Value.ItemFailures = settledItemFailures(input, stop)
-		if stop != ShareStopUnconfirmed {
-			failure, class = stoppedShareFailure(input, failure, class)
-			result.FailureClass = class
-			if outcome == task.OutcomePaused {
-				result.Outcome = task.OutcomeFailed
-			}
-		}
-		result.Value.Recovery = RecoveryOutcome{
-			Reason:             recoveryReason(class, failure, r),
-			ShareStop:          stop,
-			SourceDrift:        settledSourceDrift(r),
-			InspectionRequired: failureRequiresInspection(failure, input.CleanupError),
-		}
-		result.Err = errors.Join(failure, input.diagnosticCauses())
+	if outcome == task.OutcomeSuccess {
+		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryCompleted}
+		return result, nil
 	}
+	// The typed reason keeps application precedence while the error tree retains
+	// diagnostic causes that may not have decided the user-visible outcome.
+	failure := resultFailure(input, class)
+	stop := settledShareStop(input, failure)
+	result.Value.ItemFailures = settledItemFailures(input, stop)
+	if stop != ShareStopUnconfirmed {
+		failure, class = stoppedShareFailure(input, failure, class)
+		result.FailureClass = class
+		if outcome == task.OutcomePaused {
+			result.Outcome = task.OutcomeFailed
+		}
+	}
+	rec := RecoveryOutcome{
+		Reason:      recoveryReason(class, failure, r),
+		ShareStop:   stop,
+		SourceDrift: settledSourceDrift(r),
+	}
+	if failureRequiresInspection(failure, input.CleanupError) {
+		rec = rec.WithInspectionRequired()
+	}
+	result.Value.Recovery = rec
+	result.Err = errors.Join(failure, input.diagnosticCauses())
 	return result, nil
 }
 
