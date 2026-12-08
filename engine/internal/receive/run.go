@@ -171,7 +171,7 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 			return task.Completion[Result]{
 				Outcome:      task.OutcomeFailed,
 				FailureClass: task.FailureLocal,
-				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryTransferFailure, InspectionRequired: true}},
+				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure, InspectionRequired: true}},
 				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
 				CleanupError: cleanupErr,
 			}
@@ -378,7 +378,7 @@ func finishAttachedAttempt(
 			return task.Completion[Result]{
 				Outcome:      task.OutcomeFailed,
 				FailureClass: task.FailureLocal,
-				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryTransferFailure, InspectionRequired: true}},
+				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure, InspectionRequired: true}},
 				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
 			}
 		}

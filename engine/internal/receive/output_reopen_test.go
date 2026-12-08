@@ -319,7 +319,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			name:           "operation needs attention",
 			lookup:         getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
 			want:           errGetOutputOperationNeedsAttention,
-			wantReason:     RecoveryTransferFailure,
+			wantReason:     RecoveryOutputAttention,
 			wantInspection: true,
 			wantOp:         blocking,
 			wantAttn:       output.AttentionCleanup,

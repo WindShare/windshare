@@ -76,6 +76,10 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 	if err != nil {
 		t.Fatal(err)
 	}
+	outputContract, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputContract)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name           string
 		class          task.FailureClass
@@ -91,8 +95,11 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 		{"output IO can be repaired", task.FailureLocal, Failure{Fault: outputIO}, nil, false, RecoveryTransferFailure, false, true, true},
 		{"collision can be moved", task.FailureLocal, Failure{}, nil, true, RecoveryCollision, false, true, true},
 		{"invalid request", task.FailureUsage, Failure{Code: FailureInvalidInput}, nil, false, RecoveryInvalidRequest, false, false, false},
-		{"output contract", task.FailureLocal, Failure{Code: FailureOutputContract}, nil, false, RecoveryTransferFailure, true, false, true},
-		{"dependency contract", task.FailureLocal, Failure{Fault: transferfault.DependencyContractFault()}, nil, false, RecoveryTransferFailure, true, false, true},
+		{"output needs attention", task.FailureLocal, Failure{Code: FailureOutputNeedsAttention}, nil, false, RecoveryOutputAttention, true, false, true},
+		{"output contract", task.FailureLocal, Failure{Code: FailureOutputContract}, nil, false, RecoveryContractFailure, true, false, false},
+		{"output fault contract", task.FailureLocal, Failure{Fault: outputContract}, nil, false, RecoveryContractFailure, true, false, false},
+		{"peer configuration", task.FailureLocal, Failure{Code: FailurePeerConfiguration}, nil, false, RecoveryContractFailure, true, false, false},
+		{"dependency contract", task.FailureLocal, Failure{Fault: transferfault.DependencyContractFault()}, nil, false, RecoveryContractFailure, true, false, false},
 		{"cleanup failure", task.FailureLocal, Failure{}, errors.New("lease release failed"), false, RecoveryTransferFailure, true, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -184,7 +191,7 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 		{name: "interactive auto-retires without prompt", interactive: true, retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
 		{name: "busy skips auto-retire", interactive: true, busy: true, retention: RetentionCheckpoints, reason: RecoveryTransferFailure},
 		{name: "discard failure escalates to cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), retention: RetentionCleanupPending, reason: RecoveryTransferFailure, inspection: true, discards: 1},
-		{name: "preexisting inspection skips auto-retire", interactive: true, failureCode: FailureOutputContract, retention: RetentionCheckpoints, reason: RecoveryTransferFailure, inspection: true},
+		{name: "preexisting inspection skips auto-retire", interactive: true, failureCode: FailureOutputContract, retention: RetentionCheckpoints, reason: RecoveryContractFailure, inspection: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)

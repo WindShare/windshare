@@ -967,7 +967,7 @@ func TestNeedsAttentionPreparationReportsBlockingOperationID(t *testing.T) {
 			Destination:       outDir,
 			Recovery: engine.ReceiveRecoveryOutcome{
 				Retention:          engine.ReceiveRetentionNone,
-				Reason:             engine.ReceiveRecoveryTransferFailure,
+				Reason:             engine.ReceiveRecoveryOutputAttention,
 				InspectionRequired: true,
 			},
 		},

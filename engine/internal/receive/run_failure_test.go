@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
@@ -478,6 +479,55 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		if !ok || outputFailed.FailureClass != task.FailureLocal || outputFailure.ReplacementCause != nil ||
 			errors.Is(outputFailed.Err, accessDenied) || !errors.Is(outputFailed.Err, outputErr) {
 			t.Fatalf("output binding failure = %+v (failure=%+v)", outputFailed, outputFailure)
+		}
+	})
+}
+
+func TestInvalidSettlementInputSettlesAsContractFailure(t *testing.T) {
+	newInvalid := func() *SettlementInput {
+		return &SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:                transfer.DirectTreeOutcomePartial,
+				SelectionFailureReason: transfer.SelectionFailureReason(99),
+			},
+		}
+	}
+
+	t.Run("standalone settleAttempt", func(t *testing.T) {
+		active := &receiveOperation{
+			runner:      &runner{clock: systemClock{now: time.Now}},
+			observation: newObservation(task.Control{}, false, nil),
+			metrics:     downloadmetrics.Prepare(time.Now),
+		}
+		completed := active.settleAttempt(context.Background(), newInvalid(), stepReady, time.Now())
+		rec := completed.Value.Recovery
+		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			!errors.Is(completed.Err, ErrInvalidResult) ||
+			rec.Reason != RecoveryContractFailure || !rec.NeedsInspection() ||
+			rec.Retryable() || rec.RetryableAfterInspection() {
+			t.Fatalf("standalone invalid settlement = %+v", completed)
+		}
+	})
+
+	t.Run("attached finishAttachedAttempt", func(t *testing.T) {
+		capLink := validSessionCapability(t)
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		obs := newObservation(task.Control{}, false, nil)
+		completed := finishAttachedAttempt(
+			context.Background(), &runner{clock: systemClock{now: time.Now}},
+			preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), nil, false, obs, newInvalid(), stepReady,
+		)
+		rec := completed.Value.Recovery
+		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			!errors.Is(completed.Err, ErrInvalidResult) ||
+			rec.Reason != RecoveryContractFailure || !rec.NeedsInspection() ||
+			rec.Retryable() || rec.RetryableAfterInspection() {
+			t.Fatalf("attached invalid settlement = %+v", completed)
 		}
 	})
 }

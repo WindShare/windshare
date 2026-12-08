@@ -912,3 +912,34 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		}
 	})
 }
+
+func TestSettleContractFaultTakesPrecedenceOverFileOutcomes(t *testing.T) {
+	outputContract, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputContract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		fault transferfault.Fault
+	}{
+		{name: "output contract", fault: outputContract},
+		{name: "dependency contract", fault: transferfault.DependencyContractFault()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := transfer.JobResult{
+				Outcome:          transfer.DirectTreeOutcomePartial,
+				TerminationFault: tc.fault,
+			}
+			job.Progress.FileOutcomes.CollisionFiles = 1
+			settled, settleErr := Settle(SettlementInput{Result: job})
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			rec := settled.Value.Recovery
+			if rec.Reason != RecoveryContractFailure || !rec.NeedsInspection() ||
+				rec.Retryable() || rec.RetryableAfterInspection() {
+				t.Fatalf("settled recovery = %+v, want non-retryable RecoveryContractFailure with inspection", rec)
+			}
+		})
+	}
+}

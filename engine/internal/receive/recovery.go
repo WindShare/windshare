@@ -24,9 +24,11 @@ const (
 type RecoveryReason uint8
 
 const (
-	// RecoveryNone indicates the transfer itself completed without a domain
-	// failure reason (OutcomeSuccess). InspectionRequired may still be true if
-	// post-completion cleanup or authority close failed.
+	// RecoveryNone indicates no domain failure reason applies (for example, a
+	// clean completion or an unset zero value; completion itself is established
+	// by OutcomeSuccess or completedDirectTreeResult, not by the zero value
+	// alone). InspectionRequired may still be true if post-completion cleanup or
+	// authority close failed.
 	RecoveryNone RecoveryReason = iota
 	RecoveryTransferFailure
 	RecoveryCollision
@@ -36,6 +38,11 @@ const (
 	RecoverySelectionMissing
 	RecoverySourceOmitted
 	RecoveryInvalidRequest
+	// Destination preparation was rejected because an existing persisted
+	// operation needs attention before retrying the same request.
+	RecoveryOutputAttention
+	// An internal output, dependency, peer-setup, or settlement contract failed.
+	RecoveryContractFailure
 )
 
 type ShareStopSource uint8
@@ -163,13 +170,13 @@ func (outcome RecoveryOutcome) NeedsNewLink() bool {
 // RetryableAfterInspection reports whether replaying the same request can still
 // complete unfinished work once a reported failure is inspected and resolved.
 // Completed transfers, discarded output, pending cleanup, exhausted links,
-// missing selections, and invalid requests return false.
+// missing selections, invalid requests, and contract failures return false.
 func (outcome RecoveryOutcome) RetryableAfterInspection() bool {
 	if outcome.NeedsNewLink() || outcome.CleanupPending() || outcome.Retention == RetentionDiscarded {
 		return false
 	}
 	switch outcome.Reason {
-	case RecoveryTransferFailure, RecoveryCollision, RecoveryOwnershipUnknown, RecoveryCheckpointRevisionConflict:
+	case RecoveryTransferFailure, RecoveryOutputAttention, RecoveryCollision, RecoveryOwnershipUnknown, RecoveryCheckpointRevisionConflict:
 		return true
 	default:
 		return false
@@ -390,12 +397,13 @@ func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {
 	}
 }
 
-func failureRequiresInspection(failure Failure, cleanupErr error) bool {
-	if cleanupErr != nil {
-		return true
-	}
+func isOutputAttentionFailure(failure Failure) bool {
+	return failure.Code == FailureOutputNeedsAttention
+}
+
+func isContractFailure(failure Failure) bool {
 	switch failure.Code {
-	case FailureOutputContract, FailurePeerConfiguration, FailureOutputNeedsAttention:
+	case FailureOutputContract, FailurePeerConfiguration:
 		return true
 	}
 	if code, ok := failure.Fault.OutputCode(); ok && code == transferfault.OutputContract {
@@ -405,6 +413,10 @@ func failureRequiresInspection(failure Failure, cleanupErr error) bool {
 		return true
 	}
 	return false
+}
+
+func failureRequiresInspection(failure Failure, cleanupErr error) bool {
+	return cleanupErr != nil || isOutputAttentionFailure(failure) || isContractFailure(failure)
 }
 
 func recoveryReason(class task.FailureClass, failure Failure, result transfer.JobResult) RecoveryReason {
@@ -424,6 +436,12 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	}
 	if class == task.FailureUsage || failure.Code == FailureInvalidInput || failure.Code == FailureCapabilityInvalid {
 		return RecoveryInvalidRequest
+	}
+	if isOutputAttentionFailure(failure) {
+		return RecoveryOutputAttention
+	}
+	if isContractFailure(failure) {
+		return RecoveryContractFailure
 	}
 	outcomes := result.Progress.FileOutcomes
 	switch {

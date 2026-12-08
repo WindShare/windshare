@@ -53,6 +53,8 @@ const (
 	ReceiveRecoverySelectionMissing           = receive.RecoverySelectionMissing
 	ReceiveRecoverySourceOmitted              = receive.RecoverySourceOmitted
 	ReceiveRecoveryInvalidRequest             = receive.RecoveryInvalidRequest
+	ReceiveRecoveryOutputAttention            = receive.RecoveryOutputAttention
+	ReceiveRecoveryContractFailure            = receive.RecoveryContractFailure
 	ReceiveShareStopUnconfirmed               = receive.ShareStopUnconfirmed
 	ReceiveShareStopSender                    = receive.ShareStopSender
 	ReceiveShareStopRelays                    = receive.ShareStopRelays

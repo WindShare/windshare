@@ -257,6 +257,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{name: "completed transfer", reason: engine.ReceiveRecoveryNone},
 			{name: "source omitted", reason: engine.ReceiveRecoverySourceOmitted},
 			{name: "invalid request", reason: engine.ReceiveRecoveryInvalidRequest},
+			{name: "contract failure", reason: engine.ReceiveRecoveryContractFailure},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				operation, jobID := newGetReportingIDs(t)
@@ -482,6 +483,55 @@ func TestNeedsInspectionWithRetainedCheckpointsReportsCleanupCommands(t *testing
 		fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
 		"wind resume discard -o",
 	}, []string{
+		"wind resume retry",
+	})
+}
+
+func TestContractFailureWithRetainedCheckpointsAvoidsRetryAdvice(t *testing.T) {
+	operation, jobID := newGetReportingIDs(t)
+	outDir := t.TempDir()
+	app, stderr := newSourceDriftReportingApp(t)
+	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	completion := engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          engine.ErrInvalidReceiveResult,
+		Value: engine.ReceiveResult{
+			Operation:   operation,
+			Job:         jobID,
+			Destination: outDir,
+			Transfer: transfer.JobResult{
+				Outcome: transfer.DirectTreeOutcomePaused,
+				Progress: transfer.ReceiveProgressSnapshot{
+					Discovery:            transfer.DiscoveryComplete,
+					CountersExact:        true,
+					RestartReusableBytes: 512,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention:          engine.ReceiveRetentionCheckpoints,
+				Reason:             engine.ReceiveRecoveryContractFailure,
+				InspectionRequired: true,
+			},
+		},
+	}
+	code := app.reportEngineReceive(completion, receiveReportContext{
+		outputDirectory: outDir,
+	}, runtime, nil)
+	runtime.Close()
+	if code != ExitFailure {
+		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+	}
+	assertContainsAndExcludes(t, stderr.String(), []string{
+		"Saved partials: 512 B.",
+		"Inspect the reported failure.",
+		fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
+		"wind resume discard -o",
+	}, []string{
+		"before retrying",
 		"wind resume retry",
 	})
 }
