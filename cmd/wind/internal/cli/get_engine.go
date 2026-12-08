@@ -195,6 +195,8 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		}
 		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
 			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
+		} else {
+			a.reportRetainedOperationCleanup(result, outputDir)
 		}
 	default:
 		if recovery.HasSourceDrift() {

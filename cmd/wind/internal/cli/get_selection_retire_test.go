@@ -299,4 +299,94 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("finished selection with teardown cleanup error reports retained operation cleanup", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		outDir := t.TempDir()
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:       finishedJob,
+			CleanupError: errors.New("teardown cleanup failed"),
+			Destination:  outDir,
+			Operation:    operation,
+			Job:          jobID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mirror settleRetainedOutput skipping auto-retire when Reason is NeedsInspection.
+		settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+		code := app.reportEngineReceive(settled, receiveReportContext{
+			selection:       selection,
+			outputDirectory: outDir,
+		}, runtime, nil)
+		runtime.Close()
+		if code != ExitFailure {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Not found in this share:",
+			`--only "src/nope"`,
+			"Inspect the reported failure.",
+			fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
+			"wind resume discard -o",
+		}, []string{
+			"before retrying",
+			"wind resume retry",
+			"Unfinished owned output was discarded",
+		})
+	})
+}
+
+func TestNeedsInspectionWithRetainedCheckpointsReportsCleanupCommands(t *testing.T) {
+	operation, jobID := newGetReportingIDs(t)
+	outDir := t.TempDir()
+	app, stderr := newSourceDriftReportingApp(t)
+	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeErr := errors.New("authority close failed")
+	completion := engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          closeErr,
+		CleanupError: closeErr,
+		Value: engine.ReceiveResult{
+			Operation:   operation,
+			Job:         jobID,
+			Destination: outDir,
+			Transfer: transfer.JobResult{
+				Outcome: transfer.DirectTreeOutcomePaused,
+				Progress: transfer.ReceiveProgressSnapshot{
+					Discovery:            transfer.DiscoveryComplete,
+					CountersExact:        true,
+					RestartReusableBytes: 512,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryNeedsInspection,
+			},
+		},
+	}
+	code := app.reportEngineReceive(completion, receiveReportContext{
+		outputDirectory: outDir,
+	}, runtime, nil)
+	runtime.Close()
+	if code != ExitFailure {
+		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+	}
+	assertContainsAndExcludes(t, stderr.String(), []string{
+		"Saved partials: 512 B.",
+		"Inspect the reported failure before retrying.",
+		fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
+		"wind resume discard -o",
+	}, []string{
+		"wind resume retry",
+	})
 }
