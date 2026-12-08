@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/transfer"
@@ -478,6 +479,44 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		if !ok || outputFailed.FailureClass != task.FailureLocal || outputFailure.ReplacementCause != nil ||
 			errors.Is(outputFailed.Err, accessDenied) || !errors.Is(outputFailed.Err, outputErr) {
 			t.Fatalf("output binding failure = %+v (failure=%+v)", outputFailed, outputFailure)
+		}
+		if acquired.Value.Connectivity != (downloadmetrics.Snapshot{}) || outputFailed.Value.Connectivity != (downloadmetrics.Snapshot{}) {
+			t.Fatalf("attached failure connectivity must stay zero, got acquired=%+v outputFailed=%+v",
+				acquired.Value.Connectivity, outputFailed.Value.Connectivity)
+		}
+	})
+
+	t.Run("settled attached attempt leaves Connectivity zero rather than falsely finalized", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		treeSettlement, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease := newAttachedLease(t, s)
+		obs := newObservation(task.Control{}, false, nil)
+		completed := finishAttachedAttempt(
+			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), lease, true, obs, &SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:    transfer.DirectTreeOutcomeSuccess,
+					Settlement: treeSettlement,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:     transfer.DiscoveryComplete,
+						CountersExact: true,
+					},
+				},
+				Destination: "C:/out",
+			}, stepReady,
+		)
+		if completed.Outcome != task.OutcomeSuccess {
+			t.Fatalf("completed = %+v, want OutcomeSuccess", completed)
+		}
+		if completed.Value.Connectivity != (downloadmetrics.Snapshot{}) {
+			t.Fatalf("settled attached connectivity = %+v, want zero snapshot", completed.Value.Connectivity)
 		}
 	})
 }

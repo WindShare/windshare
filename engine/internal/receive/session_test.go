@@ -14,7 +14,6 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
-	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/link"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
@@ -156,12 +155,9 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	if err := s.unavailableError(); !errors.Is(err, relayset.ErrReceiverShareStopped) {
 		t.Fatalf("expected share stopped error, got %v", err)
 	}
-	comp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, nil, nil, downloadmetrics.Snapshot{Final: true})
+	comp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, nil, nil)
 	if !comp.Value.ShareStopped || !errors.Is(comp.Err, ErrSessionUnavailable) {
 		t.Fatalf("unexpected sessionCompletion: %+v", comp)
-	}
-	if snap := s.MetricsSnapshot(true); !snap.Final {
-		t.Fatalf("expected final metrics snapshot")
 	}
 }
 
@@ -853,11 +849,9 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			metrics := downloadmetrics.Prepare(time.Now)
-			obs := newObservation(task.Control{}, false, metrics)
+			obs := newObservation(task.Control{}, false, nil)
 			s.mu.Lock()
 			s.observation = obs
-			s.metrics = metrics
 			s.mu.Unlock()
 
 			step := obs.failCode(stepInvalidRequest, FailureCapabilityInvalid, relayset.ErrReceiverDescriptorAuthentication)
@@ -872,7 +866,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 
 			completedCh := make(chan task.Completion[SessionResult], 1)
 			go func() {
-				completedCh <- s.failPreparation(nil, step, obs, metrics)
+				completedCh <- s.failPreparation(nil, step, obs)
 			}()
 			synctest.Wait()
 
