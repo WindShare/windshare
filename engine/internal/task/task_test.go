@@ -74,7 +74,15 @@ func TestStopCausesAndCleanupAreIndependent(t *testing.T) {
 				_, deadline := cleanup.Deadline()
 				cleaning <- cleanup.Err() == nil && deadline
 				<-release
-				return Completion[int]{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: errors.Join(context.Cause(ctx), cleanupErr), CleanupError: cleanupErr}
+				return Completion[int]{
+					Settlement: Settlement{
+						Outcome:      OutcomeFailed,
+						FailureClass: FailureLocal,
+						Err:          context.Cause(ctx),
+						CleanupError: cleanupErr,
+						CleanupClass: FailureLocal,
+					},
+				}
 			}))
 			if err != nil {
 				t.Fatal(err)
@@ -98,7 +106,7 @@ func TestStopCausesAndCleanupAreIndependent(t *testing.T) {
 			}
 			close(release)
 			result, err := current.Wait(context.Background())
-			if err != nil || result.StopReason != reason || !errors.Is(result.Err, reason.cause()) || !errors.Is(result.CleanupError, cleanupErr) {
+			if err != nil || result.StopReason != reason || !errors.Is(result.Err, reason.cause()) || errors.Is(result.Err, cleanupErr) || !errors.Is(result.CleanupError, cleanupErr) || result.CleanupClass != FailureLocal {
 				t.Fatalf("result = %+v, %v", result, err)
 			}
 			var states []State
@@ -214,7 +222,9 @@ func TestSettlementIsIdenticalForWaitAndLifecycleObservers(t *testing.T) {
 		{Outcome: OutcomeStopped},
 		{Outcome: OutcomeFailed, FailureClass: FailureUsage, Err: cause},
 		{Outcome: OutcomePartial, FailureClass: FailureSourceDrift, Err: cause},
-		{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: errors.Join(cause, cleanupErr), CleanupError: cleanupErr},
+		{Outcome: OutcomeFailed, FailureClass: FailureNetwork, Err: cause, CleanupError: cleanupErr, CleanupClass: FailureLocal},
+		{Outcome: OutcomeFailed, FailureClass: FailureLocal, CleanupError: cleanupErr, CleanupClass: FailureLocal},
+		{Outcome: OutcomeFailed, FailureClass: FailureNetwork, CleanupError: cleanupErr, CleanupClass: FailureNetwork},
 	} {
 		current, err := Start(context.Background(), testConfig(func(context.Context, Control) Completion[int] {
 			return Completion[int]{Value: 42, Settlement: settlement}
@@ -225,6 +235,13 @@ func TestSettlementIsIdenticalForWaitAndLifecycleObservers(t *testing.T) {
 		result, err := current.Wait(context.Background())
 		if err != nil || result.Settlement != settlement || result.Value != 42 || !result.Settlement.Valid() {
 			t.Fatalf("settlement changed: want=%+v result=%+v wait=%v", settlement, result, err)
+		}
+		wantHeadline := settlement.Err
+		if wantHeadline == nil {
+			wantHeadline = settlement.CleanupError
+		}
+		if result.PrimaryOrCleanupError() != wantHeadline {
+			t.Fatalf("PrimaryOrCleanupError() = %v, want %v (settlement=%+v)", result.PrimaryOrCleanupError(), wantHeadline, settlement)
 		}
 		finished := 0
 		for observation := range current.Observations() {
@@ -258,9 +275,16 @@ func TestInvalidSettlementCannotLookSuccessful(t *testing.T) {
 		{Outcome: OutcomePartial, FailureClass: FailureLocal},
 		{Outcome: OutcomeFailed, FailureClass: FailureNone, Err: cause},
 		{Outcome: OutcomeFailed, FailureClass: FailureUsage},
-		{Outcome: OutcomePaused, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup},
-		{Outcome: OutcomeCancelled, CleanupError: cleanup},
+		{Outcome: OutcomePaused, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup, CleanupClass: FailureLocal},
+		{Outcome: OutcomeCancelled, CleanupError: cleanup, CleanupClass: FailureLocal},
+		{Outcome: OutcomeSuccess, CleanupError: cleanup, CleanupClass: FailureLocal},
 		{Outcome: OutcomeSuccess, CleanupError: cleanup},
+		{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup},
+		{Outcome: OutcomeFailed, FailureClass: FailureLocal, CleanupError: cleanup},
+		{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup, CleanupClass: FailureClass(255)},
+		{Outcome: OutcomeFailed, FailureClass: FailureUsage, CleanupError: cleanup, CleanupClass: FailureLocal},
+		{Outcome: OutcomeSuccess, CleanupClass: FailureLocal},
+		{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: cause, CleanupClass: FailureLocal},
 	} {
 		if settlement.Valid() {
 			t.Fatalf("invalid settlement accepted: %+v", settlement)
@@ -277,6 +301,15 @@ func TestInvalidSettlementCannotLookSuccessful(t *testing.T) {
 		}
 		if settlement.Err != nil && !errors.Is(result.Err, cause) || result.CleanupError != settlement.CleanupError {
 			t.Fatal("invalid settlement lost its original diagnostic or cleanup error")
+		}
+		if errors.Is(result.Err, cleanup) {
+			t.Fatalf("Checked() mixed CleanupError into Err: %+v", result.Settlement)
+		}
+		if settlement.CleanupError == nil && result.CleanupClass != FailureNone {
+			t.Fatalf("Checked() retained non-zero CleanupClass without CleanupError: %+v", result.Settlement)
+		}
+		if settlement.CleanupError != nil && result.CleanupClass == FailureNone {
+			t.Fatalf("Checked() left CleanupClass unset with CleanupError: %+v", result.Settlement)
 		}
 		for observation := range current.Observations() {
 			if lifecycle := observation.Event.(Lifecycle); lifecycle.State == Finished && lifecycle.Settlement != result.Settlement {

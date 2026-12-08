@@ -244,10 +244,7 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 		return ExitFailure
 	}
 	code := exitCodeForClass(result.FailureClass)
-	cause := result.Err
-	if cause == nil {
-		cause = result.CleanupError
-	}
+	cause := result.PrimaryOrCleanupError()
 	if code == ExitOK && closeErr != nil {
 		code = ExitFailure
 		cause = closeErr

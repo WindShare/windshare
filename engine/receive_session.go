@@ -230,11 +230,13 @@ func (session *ReceiveSession) terminalSnapshot() ReceiveSessionSnapshot {
 	result, _ := session.Wait(context.Background())
 	snapshot.Result = &result
 	snapshot.TaskState = TaskFinished
-	if snapshot.Failure == nil && result.Err != nil && result.Outcome != OutcomeCancelled {
-		if described, ok := DescribeFailure(result.Err); ok {
-			snapshot.Failure = &described
+	if snapshot.Failure == nil && result.Outcome != OutcomeCancelled {
+		if cause := result.PrimaryOrCleanupError(); cause != nil {
+			if described, ok := DescribeFailure(cause); ok {
+				snapshot.Failure = &described
+			}
+			snapshot.Error = cause
 		}
-		snapshot.Error = result.Err
 	}
 	return snapshot
 }

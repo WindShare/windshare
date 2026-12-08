@@ -102,11 +102,14 @@ func (application *Engine) InspectRecovery(ctx context.Context, authority Recove
 	if err != nil {
 		return nil, recovery.DestinationFailure(err)
 	}
-	if result.Err != nil {
-		if failure, ok := errors.AsType[*recovery.Failure](result.Err); ok {
+	if failureErr := result.PrimaryOrCleanupError(); failureErr != nil {
+		if failure, ok := errors.AsType[*recovery.Failure](failureErr); ok {
 			failure.Observations = current.Observations()
+			return nil, failure
 		}
-		return nil, result.Err
+		failure := recovery.DestinationFailure(failureErr)
+		failure.Observations = current.Observations()
+		return nil, failure
 	}
 	return &RecoveryInventory{application: application, inventory: result.Value, observations: current.Observations()}, nil
 }
@@ -158,10 +161,15 @@ func (inventory *RecoveryInventory) Discard(ctx context.Context, id receivecontr
 		}
 		control.Emit(event)
 		failure := result.Err
-		if result.Failure != nil {
+		switch {
+		case result.Failure != nil:
 			failure = result.Failure
-		} else if !result.Successful() && failure == nil {
+		case !result.Successful() && failure == nil:
 			failure = &recovery.Failure{Kind: recovery.FailureNeedsAttention, Reason: string(result.Report.Status)}
+		case result.Report.Status == RecoveryDiscarded && result.CleanupError != nil:
+			// Discard completed its target deletion; any remaining error belongs
+			// solely to authority/lease teardown rather than a primary failure.
+			failure = nil
 		}
 		return task.Completion[RecoveryDiscardResult]{Value: result, Settlement: settleRecovery(failure, result.CleanupError)}
 	})
@@ -178,19 +186,37 @@ func (inventory *RecoveryInventory) Discard(ctx context.Context, id receivecontr
 	return result.Value
 }
 
-func settleRecovery(err, cleanupErr error) task.Settlement {
-	settlement := task.Settlement{Outcome: task.OutcomeSuccess}
-	if err == nil && cleanupErr == nil {
-		return settlement
-	}
-	settlement = task.Settlement{Outcome: task.OutcomeFailed, FailureClass: task.FailureLocal,
-		Err: errors.Join(err, cleanupErr), CleanupError: cleanupErr}
+func isRecoveryCancellation(err error) bool {
 	failure, classified := errors.AsType[*recovery.Failure](err)
 	// Joined cancellation may also contain a real failure. Only a bare cause or
 	// the recovery workflow's explicit classification can establish cancellation.
 	//nolint:errorlint
-	if cleanupErr == nil && (err == context.Canceled || err == context.DeadlineExceeded || classified && failure.Kind == recovery.FailureCancelled) {
-		settlement.Outcome, settlement.FailureClass = task.OutcomeCancelled, task.FailureNone
+	return err == context.Canceled || err == context.DeadlineExceeded ||
+		(classified && failure.Kind == recovery.FailureCancelled)
+}
+
+func settleRecovery(err, cleanupErr error) task.Settlement {
+	if err == nil && cleanupErr == nil {
+		return task.Settlement{Outcome: task.OutcomeSuccess}
 	}
-	return settlement
+	if cleanupErr == nil && isRecoveryCancellation(err) {
+		return task.Settlement{Outcome: task.OutcomeCancelled, FailureClass: task.FailureNone, Err: err}
+	}
+	primaryErr := err
+	if cleanupErr != nil && isRecoveryCancellation(err) {
+		// Pure cancellation is not a primary business failure; when teardown
+		// also fails, surface the failure solely through CleanupError/CleanupClass.
+		primaryErr = nil
+	}
+	cleanupClass := task.FailureNone
+	if cleanupErr != nil {
+		cleanupClass = task.FailureLocal
+	}
+	return task.Settlement{
+		Outcome:      task.OutcomeFailed,
+		FailureClass: task.FailureLocal,
+		Err:          primaryErr,
+		CleanupError: cleanupErr,
+		CleanupClass: cleanupClass,
+	}
 }

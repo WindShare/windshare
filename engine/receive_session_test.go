@@ -16,12 +16,15 @@ import (
 
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/engine/internal/receive"
+	"github.com/windshare/windshare/engine/internal/task"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -672,5 +675,56 @@ func TestReceiveSessionConcurrentBrowseReceivesShareStoppedNotCanceled(t *testin
 	<-session.Done()
 	if snap := session.Snapshot(); snap.State != ReceiveSessionStopped || !snap.ShareStopped {
 		t.Fatalf("final session snapshot = %+v, want ReceiveSessionStopped", snap)
+	}
+}
+
+func TestReceiveSessionTerminalSnapshotSurfacesCleanupOnlyFailure(t *testing.T) {
+	capLink, err := link.NewSenderAuthenticated(
+		bytes.Repeat([]byte{3}, link.ReadSecretBytes),
+		ed25519.PublicKey(bytes.Repeat([]byte{4}, ed25519.PublicKeySize)),
+		[]string{"ws://memory.relay.example:8080"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	internalSession, err := receive.NewSession(receive.SessionRequest{
+		Capability:   capLink,
+		Connectivity: ConnectivityRelayOnly,
+	}, receive.Dependencies{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupErr := context.DeadlineExceeded
+	application, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := application.Close(context.Background()); !errors.Is(closeErr, cleanupErr) {
+			t.Errorf("engine close lost cleanup error: %v", closeErr)
+		}
+	})
+	current, err := startWorkflow(application, t.Context(), "receive_session", diagnostics.Sink{},
+		func(_ context.Context, _ task.Control) task.Completion[receive.SessionResult] {
+			return task.Completion[receive.SessionResult]{
+				Settlement: task.Settlement{
+					Outcome:      task.OutcomeFailed,
+					FailureClass: task.FailureLocal,
+					CleanupError: cleanupErr,
+					CleanupClass: task.FailureLocal,
+				},
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &ReceiveSession{Task: current, internal: internalSession}
+	<-session.Done()
+	snap := session.Snapshot()
+	if snap.Result == nil || snap.Result.Err != nil || !errors.Is(snap.Result.CleanupError, cleanupErr) {
+		t.Fatalf("result = %+v, want cleanup-only failure", snap.Result)
+	}
+	if !errors.Is(snap.Error, cleanupErr) || snap.Failure == nil || snap.Failure.Code != FailureDeadline {
+		t.Fatalf("terminal snapshot dropped cleanup-only error: err=%v failure=%+v", snap.Error, snap.Failure)
 	}
 }

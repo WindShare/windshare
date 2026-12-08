@@ -60,3 +60,119 @@ func TestDiagnosticFailuresPreserveSuccessfulApplicationSettlement(t *testing.T)
 		t.Fatalf("warning/settlement=%d/%d", warnings, finished)
 	}
 }
+
+func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) {
+	localCleanup := context.DeadlineExceeded
+	networkErr := receive.ErrSessionUnavailable
+
+	cases := []struct {
+		name             string
+		settlement       task.Settlement
+		wantFailureClass string
+		wantFailureCode  FailureCode
+		wantCleanupCode  FailureCode
+		wantCloseErr     error
+	}{
+		{
+			name: "pure local cleanup failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantFailureClass: "local",
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "pure network cleanup failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureNetwork,
+				CleanupError: networkErr,
+				CleanupClass: task.FailureNetwork,
+			},
+			wantFailureClass: "network",
+			wantCleanupCode:  FailureSessionFailed,
+		},
+		{
+			name: "dual primary and cleanup failures remain distinct",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureNetwork,
+				Err:          networkErr,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantFailureClass: "network",
+			wantFailureCode:  FailureSessionFailed,
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			application, err := New(Config{ObservationCapacity: 16})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				closeErr := application.Close(context.Background())
+				if tc.wantCloseErr == nil {
+					if closeErr != nil {
+						t.Errorf("unexpected engine close error: %v", closeErr)
+					}
+				} else if !errors.Is(closeErr, tc.wantCloseErr) {
+					t.Errorf("engine close error = %v, want %v", closeErr, tc.wantCloseErr)
+				}
+			})
+			current, err := startWorkflow(application, t.Context(), "receive", diagnostics.Sink{},
+				func(_ context.Context, _ task.Control) task.Completion[int] {
+					return task.Completion[int]{Settlement: tc.settlement}
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := current.Wait(t.Context())
+			if err != nil || result.Settlement != tc.settlement || !result.Settlement.Valid() {
+				t.Fatalf("settlement = %+v, wait err = %v", result.Settlement, err)
+			}
+			settledCount := 0
+			for envelope := range current.Observations() {
+				event, ok := envelope.Event.(TaskLifecycle)
+				if !ok || event.Stage != "task_settled" {
+					continue
+				}
+				settledCount++
+				if event.Outcome != "failed" || event.FailureClass != tc.wantFailureClass {
+					t.Fatalf("lifecycle = %+v, want failed/%s", event, tc.wantFailureClass)
+				}
+				if tc.wantFailureCode == "" {
+					if event.Failure != nil {
+						t.Fatalf("pure cleanup failure duplicated into Failure: %+v", event)
+					}
+				} else if event.Failure == nil || event.Failure.Code != tc.wantFailureCode {
+					t.Fatalf("Failure = %+v, want %q", event.Failure, tc.wantFailureCode)
+				}
+				if event.CleanupFailure == nil || event.CleanupFailure.Code != tc.wantCleanupCode {
+					t.Fatalf("CleanupFailure = %+v, want %q", event.CleanupFailure, tc.wantCleanupCode)
+				}
+				rec := event.DiagnosticRecord()
+				if !rec.Valid() {
+					t.Fatalf("invalid diagnostic record: %+v", rec)
+				}
+				if tc.wantFailureCode == "" && rec.Payload().Get("failure").Present() {
+					t.Fatalf("pure cleanup diagnostic emitted failure field: %+v", rec.Payload())
+				}
+				if !rec.Payload().Get("cleanup_failure").Present() {
+					t.Fatalf("missing cleanup_failure in diagnostic payload: %+v", rec.Payload())
+				}
+			}
+			if settledCount != 1 {
+				t.Fatalf("settled lifecycle count = %d, want 1", settledCount)
+			}
+		})
+	}
+}

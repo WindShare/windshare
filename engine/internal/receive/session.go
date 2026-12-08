@@ -223,13 +223,21 @@ func (s *Session) initRuntime(control task.Control) (*runner, *downloadmetrics.M
 func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation, metrics *downloadmetrics.Metrics) task.Completion[SessionResult] {
 	failure := observation.failureSnapshot()
 	pre := settlePreparationFailure(step, failure, ctxErr, nil)
-	closeErr := s.teardownWithState(ctxErr, pre.Err, pre.Value.Recovery.ShareStopped())
-	completed := pre
+	shareStopped := pre.Value.Recovery.ShareStopped()
+	closeErr := s.teardownWithState(ctxErr, pre.Err, shareStopped)
+	primaryErr, class := pre.Err, pre.FailureClass
 	if closeErr != nil {
-		completed = settlePreparationFailure(step, failure, ctxErr, closeErr)
-		s.finishState(ctxErr, completed.Err, completed.Value.Recovery.ShareStopped())
+		// Pure caller cancellation is not a primary business failure; when
+		// teardown also fails, surface it solely through CleanupError/CleanupClass.
+		if !shareStopped && isZeroOrCancellationPreparationFailure(failure, ctxErr) {
+			primaryErr = nil
+			class = task.FailureLocal
+		}
+		if primaryErr == nil {
+			s.finishState(ctxErr, closeErr, shareStopped)
+		}
 	}
-	return s.sessionCompletion(ctxErr, completed.Outcome, completed.FailureClass, completed.Err, completed.CleanupError, metrics.Snapshot(true))
+	return s.sessionCompletion(ctxErr, pre.Outcome, class, primaryErr, closeErr, metrics.Snapshot(true))
 }
 
 func (s *Session) activateInitialSession(
@@ -645,17 +653,17 @@ func (s *Session) shareStopErrorsFor(active *getReceiverSession) (peerStop, rela
 }
 
 func (s *Session) classifySessionOutcome(ctxErr, err error, stopped bool, closeErr error) (task.Outcome, task.FailureClass) {
-	if closeErr != nil {
-		return task.OutcomeFailed, task.FailureLocal
-	}
 	if stopped {
 		return task.OutcomeFailed, task.FailureNetwork
 	}
-	if ctxErr != nil {
-		return task.OutcomeCancelled, task.FailureNone
-	}
 	if err != nil {
 		return task.OutcomeFailed, task.FailureNetwork
+	}
+	if closeErr != nil {
+		return task.OutcomeFailed, task.FailureLocal
+	}
+	if ctxErr != nil {
+		return task.OutcomeCancelled, task.FailureNone
 	}
 	return task.OutcomeStopped, task.FailureNone
 }
@@ -667,12 +675,14 @@ func (s *Session) sessionCompletion(
 	err, cleanupErr error,
 	connectivity downloadmetrics.Snapshot,
 ) task.Completion[SessionResult] {
+	cleanupClass := localCleanupClass(cleanupErr)
 	switch {
 	case cleanupErr != nil:
 		outcome = task.OutcomeFailed
-		class = task.FailureLocal
 		if err == nil {
-			err = cleanupErr
+			class = cleanupClass
+		} else if class == task.FailureNone {
+			class = task.FailureLocal
 		}
 	case ctxErr != nil && !s.Snapshot().ShareStopped:
 		outcome = task.OutcomeCancelled
@@ -682,10 +692,13 @@ func (s *Session) sessionCompletion(
 		err = ErrSessionUnavailable
 	}
 	return task.Completion[SessionResult]{
-		Outcome:      outcome,
-		FailureClass: class,
-		Err:          err,
-		CleanupError: cleanupErr,
+		Settlement: task.Settlement{
+			Outcome:      outcome,
+			FailureClass: class,
+			Err:          err,
+			CleanupError: cleanupErr,
+			CleanupClass: cleanupClass,
+		},
 		Value: SessionResult{
 			ShareStopped: s.Snapshot().ShareStopped,
 			Connectivity: connectivity,

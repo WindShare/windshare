@@ -272,11 +272,8 @@ func terminalTaskFailure(state engine.ShareSnapshot, result *engine.TaskResult[e
 	if state.Startup == engine.ShareStartupFailed && state.StartupError != nil && !isCancellationError(state.StartupError) {
 		return engineFailure("startup_failed", state.StartupError)
 	}
-	if result.Err != nil {
-		return engineFailure("share_failed", result.Err)
-	}
-	if result.CleanupError != nil {
-		return engineFailure("share_failed", result.CleanupError)
+	if cause := result.PrimaryOrCleanupError(); cause != nil {
+		return engineFailure("share_failed", cause)
 	}
 	return nil
 }

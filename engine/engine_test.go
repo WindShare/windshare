@@ -46,7 +46,14 @@ func TestApplicationCloseJoinsTasksWithIndependentCleanup(t *testing.T) {
 			cleanup, cancel := control.CleanupContext()
 			defer cancel()
 			if cleanup.Err() != nil {
-				return task.Completion[int]{Outcome: task.OutcomeFailed, FailureClass: task.FailureLocal, Err: cleanup.Err(), CleanupError: cleanup.Err()}
+				return task.Completion[int]{
+					Settlement: task.Settlement{
+						Outcome:      task.OutcomeFailed,
+						FailureClass: task.FailureLocal,
+						CleanupError: cleanup.Err(),
+						CleanupClass: task.FailureLocal,
+					},
+				}
 			}
 			cleaning <- struct{}{}
 			<-release
@@ -113,13 +120,21 @@ func TestFinalCleanupFailureSurvivesTaskAndApplicationShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
-		return task.Completion[int]{Value: 9, Outcome: task.OutcomeFailed, FailureClass: task.FailureLocal, Err: cleanupErr, CleanupError: cleanupErr}
+		return task.Completion[int]{
+			Value: 9,
+			Settlement: task.Settlement{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				CleanupError: cleanupErr,
+				CleanupClass: task.FailureLocal,
+			},
+		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := current.Wait(context.Background())
-	if err != nil || result.Value != 9 || !errors.Is(result.CleanupError, cleanupErr) {
+	if err != nil || result.Value != 9 || result.Err != nil || !errors.Is(result.CleanupError, cleanupErr) || result.PrimaryOrCleanupError() != cleanupErr || !result.Settlement.Valid() {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
 	if err := application.Close(context.Background()); !errors.Is(err, cleanupErr) || !strings.Contains(err.Error(), string(current.ID())) {
@@ -138,15 +153,19 @@ func TestRemoteNetworkCleanupFailureDoesNotPoisonApplicationClose(t *testing.T) 
 	}
 	current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
 		return task.Completion[int]{
-			Outcome: task.OutcomeFailed, FailureClass: task.FailureNetwork,
-			Err: cleanupErr, CleanupError: cleanupErr, CleanupClass: task.FailureNetwork,
+			Settlement: task.Settlement{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureNetwork,
+				CleanupError: cleanupErr,
+				CleanupClass: task.FailureNetwork,
+			},
 		}
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, err := current.Wait(context.Background())
-	if err != nil || !errors.Is(result.CleanupError, cleanupErr) {
+	if err != nil || result.Err != nil || !errors.Is(result.CleanupError, cleanupErr) || result.PrimaryOrCleanupError() != cleanupErr || !result.Settlement.Valid() {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
 	if err := application.Close(context.Background()); err != nil {
