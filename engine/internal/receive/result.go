@@ -223,9 +223,9 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		// stale catalog ancestor leaves zero retryable work for this request.
 		sourceDrift = SourceDriftExhausted
 	}
-	if selectionMissing && cleanupErr == nil {
+	if selectionMissing {
 		// A proven unmatched selection owns no retained operation; keep teardown
-		// share stops from masking the missing-path guidance.
+		// share stops from masking the missing-path or inspection outcome.
 		stop = ShareStopUnconfirmed
 	}
 	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift {

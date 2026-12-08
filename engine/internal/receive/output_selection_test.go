@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -198,16 +199,40 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	}
 
 	// A cleanup error takes precedence for outcome, failure class, and
-	// inspection while preserving proved missing selection paths and reason orthogonally.
+	// inspection while preserving proved missing selection paths, reason, and
+	// teardown share-stop suppression orthogonally.
 	wantMissing := []string{"missing-root", "tree/nested/missing.txt"}
-	cleanupSettled := settlePreparationFailure(step, failure, nil, errors.New("cleanup failed"))
-	if cleanupSettled.Outcome != task.OutcomeFailed ||
-		cleanupSettled.FailureClass != task.FailureLocal ||
-		cleanupSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
-		!cleanupSettled.Value.Recovery.NeedsInspection() ||
-		cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
-		!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
-		t.Fatalf("cleanupSettled=%+v", cleanupSettled)
+	cleanupErr := errors.New("cleanup failed")
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	enrichedStep, enrichedPeerStop := enrichPreparationFailure(step, failure, preparationFailureEvidence{
+		peerStop:  peerStop,
+		relayStop: relayset.ErrReceiverShareStopped,
+	})
+	for _, tc := range []struct {
+		name         string
+		step         stepOutcome
+		prepFailure  Failure
+		wantStopDiag error
+	}{
+		{name: "plain cleanup failure", step: step, prepFailure: failure},
+		{name: "cleanup failure with relay share stop", step: step, prepFailure: failureWithTeardownStop, wantStopDiag: relayset.ErrReceiverShareStopped},
+		{name: "cleanup failure with enriched sender share stop", step: enrichedStep, prepFailure: enrichedPeerStop, wantStopDiag: peerStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanupSettled := settlePreparationFailure(tc.step, tc.prepFailure, nil, cleanupErr)
+			settledFailure, hasFailure := errors.AsType[Failure](cleanupSettled.Err)
+			if cleanupSettled.Outcome != task.OutcomeFailed ||
+				cleanupSettled.FailureClass != task.FailureLocal ||
+				!hasFailure || !errors.Is(settledFailure, cleanupErr) ||
+				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
+				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
+				t.Fatalf("cleanupSettled=%+v failure=%+v", cleanupSettled, settledFailure)
+			}
+			if tc.wantStopDiag != nil && !errors.Is(cleanupSettled.Err, tc.wantStopDiag) {
+				t.Fatalf("cleanupSettled.Err dropped diagnostic stop cause: %v", cleanupSettled.Err)
+			}
+		})
 	}
 	closeErr := errors.New("authority close failed")
 	authorityCloseSettled := runOperation(ctx, Request{
@@ -217,13 +242,12 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		Destination:  outDir,
 	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
 		retained.authority = &failedOutputAuthority{closeErr: closeErr}
-		return settlePreparationFailure(step, failure, nil, nil)
+		return settlePreparationFailure(step, failureWithTeardownStop, nil, nil)
 	})
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
 		authorityCloseSettled.Outcome != task.OutcomeFailed ||
 		authorityCloseSettled.FailureClass != task.FailureLocal ||
-		authorityCloseSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
-		!authorityCloseSettled.Value.Recovery.NeedsInspection() ||
+		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
 		authorityCloseSettled.Value.Recovery.RetryableAfterInspection() ||
 		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
 		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)
