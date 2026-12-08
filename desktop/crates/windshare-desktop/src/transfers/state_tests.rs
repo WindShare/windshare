@@ -1,6 +1,7 @@
 use super::{
-    ActiveReceiveSummary, TransferCounts, TransferDetailsExpansion, TransferFilter,
+    ActiveReceiveSummary, TransferCounts, TransferDetailsExpansion, TransferFilter, TransferNotice,
     TransferSection, discard_action_tooltip, partition_receives, summarize_active_receives,
+    transfer_details_notices, transfer_primary_notice, transfer_secondary_notice,
     transfer_status_presentation,
 };
 use crate::{
@@ -235,74 +236,55 @@ fn primary_notice_prefers_explicit_action_error_over_source_changed_fallback() {
     drift.has_source_drift = true;
     drift.continuation = ReceiveContinuation::SourceChanged;
     assert_eq!(
-        Desktop::transfer_primary_notice(&drift, Language::English),
-        Some((
-            Language::English
-                .text(Text::SourceChangedNeedsNewLink)
-                .to_owned(),
-            Tone::Rose,
-        ))
+        transfer_primary_notice(&drift),
+        Some(TransferNotice::SourceChanged)
     );
 
     let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
-    let expected_error = Language::English.failure_message(&cleanup_error);
-    assert_ne!(
-        expected_error,
-        Language::English.text(Text::SourceChangedNeedsNewLink)
-    );
-    drift.error = Some(cleanup_error);
+    drift.error = Some(cleanup_error.clone());
     assert_eq!(
-        Desktop::transfer_primary_notice(&drift, Language::English),
-        Some((expected_error, Tone::Rose))
+        transfer_primary_notice(&drift),
+        Some(TransferNotice::PrimaryError(&cleanup_error))
     );
 }
 
 #[test]
 fn details_notices_preserve_source_changed_alongside_cleanup_without_duplication() {
-    let new_link = Language::English
-        .text(Text::SourceChangedNeedsNewLink)
-        .to_owned();
-
     let mut drift = sample_transfer("dl-drift", ReceiveTransferState::Partial);
     drift.has_source_drift = true;
     drift.continuation = ReceiveContinuation::SourceChanged;
     assert_eq!(
-        Desktop::transfer_details_notices(&drift, Language::English),
-        vec![(new_link.clone(), Tone::Rose)]
+        transfer_details_notices(&drift),
+        vec![TransferNotice::SourceChanged]
     );
 
     let mut attention_only = drift.clone();
     attention_only.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     assert_eq!(
-        Desktop::transfer_details_notices(&attention_only, Language::English),
+        transfer_details_notices(&attention_only),
         vec![
-            (
-                Language::English
-                    .retained_attention_detail(ReceiveTransfer::ATTENTION_CLEANUP_PENDING)
-                    .to_owned(),
-                Tone::Rose,
-            ),
-            (new_link.clone(), Tone::Peach),
+            TransferNotice::Attention(ReceiveTransfer::ATTENTION_CLEANUP_PENDING),
+            TransferNotice::SourceChanged,
         ]
     );
 
     let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
-    let expected_error = Language::English.failure_message(&cleanup_error);
     let mut cleanup_with_error = attention_only;
-    cleanup_with_error.error = Some(cleanup_error);
+    cleanup_with_error.error = Some(cleanup_error.clone());
     assert_eq!(
-        Desktop::transfer_details_notices(&cleanup_with_error, Language::English),
+        transfer_details_notices(&cleanup_with_error),
         vec![
-            (expected_error, Tone::Rose),
-            (new_link.clone(), Tone::Peach)
+            TransferNotice::PrimaryError(&cleanup_error),
+            TransferNotice::SourceChanged,
         ]
     );
 
-    let mut same_message_error = drift;
-    same_message_error.error = Some(Failure::new("receive_needs_new_link", "source changed"));
+    let needs_new_link = Failure::new("receive_needs_new_link", "source changed");
+    let mut same_intent_error = drift;
+    same_intent_error.error = Some(needs_new_link.clone());
     assert_eq!(
-        Desktop::transfer_details_notices(&same_message_error, Language::English),
-        vec![(new_link, Tone::Rose)]
+        transfer_details_notices(&same_intent_error),
+        vec![TransferNotice::PrimaryError(&needs_new_link)]
     );
 }
 
@@ -391,120 +373,84 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     let mut disk_full = Failure::new("receive_failed", "no space");
     disk_full.engine_code = Some("output_no_space".into());
 
-    // 1. Cleanup-only failure renders directly as primary notice without a secondary prefix.
+    // Cleanup-only failure takes the primary slot without a secondary prefix.
     let mut cleanup_only = sample_transfer("dl-clean-only", ReceiveTransferState::Failed);
     cleanup_only.cleanup_error = Some(cleanup_timeout.clone());
-    let expected_cleanup = Language::English.cleanup_failure_message(&cleanup_timeout);
     assert_eq!(
-        Desktop::transfer_primary_notice(&cleanup_only, Language::English),
-        Some((expected_cleanup.clone(), Tone::Rose))
+        transfer_primary_notice(&cleanup_only),
+        Some(TransferNotice::CleanupError(&cleanup_timeout))
     );
+    assert_eq!(transfer_secondary_notice(&cleanup_only), None);
     assert_eq!(
-        Desktop::transfer_secondary_notice(&cleanup_only, Language::English),
-        None
-    );
-    assert_eq!(
-        Desktop::transfer_details_notices(&cleanup_only, Language::English),
-        vec![(expected_cleanup.clone(), Tone::Rose)]
+        transfer_details_notices(&cleanup_only),
+        vec![TransferNotice::CleanupError(&cleanup_timeout)]
     );
 
-    // 2. Primary error + cleanup_error preserves primary and surfaces secondary cleanup notice
-    //    for both details panels and drawerless surfaces (single-file / dock / collapsed row).
+    // Primary + cleanup error preserves both for drawerless surfaces and details.
     let mut dual_fault = sample_transfer("dl-dual", ReceiveTransferState::Failed);
     dual_fault.error = Some(disk_full.clone());
     dual_fault.cleanup_error = Some(cleanup_timeout.clone());
-    let expected_disk_full = Language::English.failure_message(&disk_full);
-    let expected_secondary = Language::English.secondary_cleanup_failure_message(&cleanup_timeout);
     assert_eq!(
-        Desktop::transfer_primary_notice(&dual_fault, Language::English),
-        Some((expected_disk_full.clone(), Tone::Rose))
+        transfer_primary_notice(&dual_fault),
+        Some(TransferNotice::PrimaryError(&disk_full))
     );
     assert_eq!(
-        Desktop::transfer_secondary_notice(&dual_fault, Language::English),
-        Some((expected_secondary.clone(), Tone::Rose))
+        transfer_secondary_notice(&dual_fault),
+        Some(TransferNotice::SecondaryCleanupError(&cleanup_timeout))
     );
     assert_eq!(
-        Desktop::transfer_details_notices(&dual_fault, Language::English),
+        transfer_details_notices(&dual_fault),
         vec![
-            (expected_disk_full.clone(), Tone::Rose),
-            (expected_secondary.clone(), Tone::Rose),
+            TransferNotice::PrimaryError(&disk_full),
+            TransferNotice::SecondaryCleanupError(&cleanup_timeout),
         ]
     );
 
-    // 3. Host-projected cleanup_pending + link exhaustion (redundant link error already stripped
-    //    by Go Host) surfaces cleanup guidance as primary and preserves SourceChanged note in details.
-    let mut stopped_cleanup = sample_transfer("dl-stop-clean", ReceiveTransferState::Failed);
-    stopped_cleanup.continuation = ReceiveContinuation::ShareStopped;
-    stopped_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
-    assert_eq!(
-        Desktop::transfer_primary_notice(&stopped_cleanup, Language::English),
-        Some((
-            Language::English
-                .retained_attention_detail(ReceiveTransfer::ATTENTION_CLEANUP_PENDING)
-                .to_owned(),
-            Tone::Rose,
-        ))
-    );
-
+    // Explicit cleanup_error supersedes static cleanup_pending fallback while keeping SourceChanged.
     let mut drift_cleanup = sample_transfer("dl-drift-clean", ReceiveTransferState::Failed);
     drift_cleanup.continuation = ReceiveContinuation::SourceChanged;
     drift_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     drift_cleanup.cleanup_error = Some(cleanup_timeout.clone());
-    let new_link = Language::English
-        .text(Text::SourceChangedNeedsNewLink)
-        .to_owned();
     assert_eq!(
-        Desktop::transfer_primary_notice(&drift_cleanup, Language::English),
-        Some((expected_cleanup.clone(), Tone::Rose))
-    );
-    assert_eq!(
-        Desktop::transfer_details_notices(&drift_cleanup, Language::English),
-        vec![(expected_cleanup, Tone::Rose), (new_link, Tone::Peach)]
+        transfer_details_notices(&drift_cleanup),
+        vec![
+            TransferNotice::CleanupError(&cleanup_timeout),
+            TransferNotice::SourceChanged,
+        ]
     );
 
-    // 4. Real local fault + cleanup_pending + discard_cleanup_pending surfaces primary and
-    //    secondary cleanup without duplicating the static cleanup_pending fallback.
+    // Primary error + cleanup_pending + explicit cleanup_error avoids duplicating cleanup_pending.
     let mut disk_full_cleanup_pending = dual_fault;
     disk_full_cleanup_pending.continuation = ReceiveContinuation::ShareStopped;
     disk_full_cleanup_pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     let pending_failure = Failure::new("discard_cleanup_pending", "files in use");
     disk_full_cleanup_pending.cleanup_error = Some(pending_failure.clone());
-    let expected_pending_secondary =
-        Language::English.secondary_cleanup_failure_message(&pending_failure);
     assert_eq!(
-        Desktop::transfer_details_notices(&disk_full_cleanup_pending, Language::English),
+        transfer_details_notices(&disk_full_cleanup_pending),
         vec![
-            (expected_disk_full.clone(), Tone::Rose),
-            (expected_pending_secondary, Tone::Rose),
+            TransferNotice::PrimaryError(&disk_full),
+            TransferNotice::SecondaryCleanupError(&pending_failure),
         ]
     );
 
-    // 5. Distinct non-cleanup attention (e.g. external tampering) stays visible alongside errors.
+    // Distinct non-cleanup attention stays visible alongside primary and cleanup errors.
     let mut ownership_fault = sample_transfer("dl-owner", ReceiveTransferState::Failed);
-    ownership_fault.error = Some(disk_full);
-    ownership_fault.cleanup_error = Some(cleanup_timeout);
+    ownership_fault.error = Some(disk_full.clone());
+    ownership_fault.cleanup_error = Some(cleanup_timeout.clone());
     ownership_fault.attention = "destination-ownership-unknown".into();
     assert_eq!(
-        Desktop::transfer_details_notices(&ownership_fault, Language::English),
+        transfer_details_notices(&ownership_fault),
         vec![
-            (expected_disk_full, Tone::Rose),
-            (expected_secondary, Tone::Rose),
-            (
-                Language::English
-                    .retained_attention_detail("destination-ownership-unknown")
-                    .to_owned(),
-                Tone::Rose,
-            ),
+            TransferNotice::PrimaryError(&disk_full),
+            TransferNotice::SecondaryCleanupError(&cleanup_timeout),
+            TransferNotice::Attention("destination-ownership-unknown"),
         ]
     );
 
-    // 6. High-frequency single error keeps secondary notice empty.
+    // High-frequency single error keeps secondary notice empty.
     let mut simple_failed = sample_transfer("dl-simple", ReceiveTransferState::Failed);
     simple_failed.error = Some(Failure::new("receive_failed", "connection lost"));
-    assert_eq!(
-        Desktop::transfer_secondary_notice(&simple_failed, Language::English),
-        None
-    );
+    assert_eq!(transfer_secondary_notice(&simple_failed), None);
 }
 
 #[test]

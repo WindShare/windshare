@@ -3,9 +3,14 @@ use crate::{
     model::{Transfer, TransferState},
 };
 use windshare_host::{
-    ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState,
+    Failure, ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState,
 };
 use windshare_ui::Tone;
+
+const CODE_DISCARD_CLEANUP_PENDING: &str = "discard_cleanup_pending";
+const CODE_DISCARD_FAILED: &str = "discard_failed";
+const CODE_DISCARD_NEEDS_ATTENTION: &str = "discard_needs_attention";
+const CODE_RECEIVE_NEEDS_NEW_LINK: &str = "receive_needs_new_link";
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
@@ -362,4 +367,98 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         status_badge: None,
         continuation_badge,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferNotice<'a> {
+    PrimaryError(&'a Failure),
+    CleanupError(&'a Failure),
+    SecondaryCleanupError(&'a Failure),
+    Attention(&'a str),
+    SourceChanged,
+    SourceDrift,
+}
+
+// Host projection strips redundant link-exhaustion errors whenever persistent
+// attention is active, so UI selects projected errors and attention directly
+// without code guessing.
+pub fn transfer_primary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
+    if let Some(error) = transfer.error.as_ref() {
+        return Some(TransferNotice::PrimaryError(error));
+    }
+    if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
+        return Some(TransferNotice::CleanupError(cleanup_error));
+    }
+    if !transfer.attention.is_empty() {
+        return Some(TransferNotice::Attention(&transfer.attention));
+    }
+    if transfer.continuation == ReceiveContinuation::SourceChanged {
+        return Some(TransferNotice::SourceChanged);
+    }
+    transfer
+        .has_source_drift
+        .then_some(TransferNotice::SourceDrift)
+}
+
+/// Surfaces a secondary cleanup or persistent attention notice alongside a
+/// primary error so surfaces without a details drawer (single-file inline
+/// view, Explorer dock, and collapsed Transfers rows) never hide why
+/// resume or retry actions were disabled.
+pub fn transfer_secondary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
+    let primary_error = transfer.error.as_ref()?;
+    if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
+        return Some(TransferNotice::SecondaryCleanupError(cleanup_error));
+    }
+    if !transfer.attention.is_empty() && !error_covers_attention(transfer, primary_error) {
+        return Some(TransferNotice::Attention(&transfer.attention));
+    }
+    None
+}
+
+// Expanded details preserve primary failure, secondary cleanup/attention
+// guidance, and link-exhaustion notes via semantic deduplication rather than
+// comparing rendered localized strings.
+pub fn transfer_details_notices(transfer: &ReceiveTransfer) -> Vec<TransferNotice<'_>> {
+    let mut notices = Vec::new();
+    let primary = transfer_primary_notice(transfer);
+    if let Some(notice) = primary {
+        notices.push(notice);
+    }
+    let secondary = transfer_secondary_notice(transfer);
+    if let Some(notice) = secondary {
+        notices.push(notice);
+    }
+    let attention_already_shown = matches!(primary, Some(TransferNotice::Attention(_)))
+        || matches!(secondary, Some(TransferNotice::Attention(_)));
+    if !attention_already_shown
+        && !transfer.attention.is_empty()
+        && !transfer.is_cleanup_pending()
+        && !transfer
+            .error
+            .as_ref()
+            .is_some_and(|err| error_covers_attention(transfer, err))
+    {
+        notices.push(TransferNotice::Attention(&transfer.attention));
+    }
+    let source_changed_covered = matches!(primary, Some(TransferNotice::SourceChanged))
+        || transfer
+            .error
+            .as_ref()
+            .is_some_and(error_covers_source_changed);
+    if transfer.continuation == ReceiveContinuation::SourceChanged && !source_changed_covered {
+        notices.push(TransferNotice::SourceChanged);
+    }
+    notices
+}
+
+fn error_covers_attention(transfer: &ReceiveTransfer, error: &Failure) -> bool {
+    match error.code.as_str() {
+        CODE_DISCARD_CLEANUP_PENDING | CODE_DISCARD_FAILED => transfer.is_cleanup_pending(),
+        CODE_DISCARD_NEEDS_ATTENTION => !transfer.attention.is_empty(),
+        _ => false,
+    }
+}
+
+fn error_covers_source_changed(error: &Failure) -> bool {
+    error.code == CODE_RECEIVE_NEEDS_NEW_LINK
 }

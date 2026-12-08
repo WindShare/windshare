@@ -1,4 +1,7 @@
-use super::state::transfer_status_presentation;
+use super::state::{
+    TransferNotice, transfer_details_notices, transfer_primary_notice, transfer_secondary_notice,
+    transfer_status_presentation,
+};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text},
@@ -6,7 +9,7 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{Failure, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -149,8 +152,8 @@ impl Desktop {
         locale: Language,
     ) -> Option<Div> {
         let mut primary_parts = Vec::new();
-        if let Some((primary, _)) = Self::transfer_primary_notice(transfer, locale) {
-            primary_parts.push(primary);
+        if let Some(primary) = transfer_primary_notice(transfer) {
+            primary_parts.push(Self::render_transfer_notice(primary, locale, true).0);
         }
         if !transfer.item_failures.is_empty() {
             let names: Vec<String> = transfer
@@ -170,7 +173,8 @@ impl Desktop {
             }
             primary_parts.push(summary);
         }
-        let secondary = Self::transfer_secondary_notice(transfer, locale);
+        let secondary = transfer_secondary_notice(transfer)
+            .map(|notice| Self::render_transfer_notice(notice, locale, false));
         match (primary_parts.is_empty(), secondary) {
             (true, None) => None,
             (false, None) => Some(
@@ -192,99 +196,31 @@ impl Desktop {
         }
     }
 
-    // Host projection strips redundant link-exhaustion errors whenever
-    // persistent attention is active, so UI renders the projected primary
-    // error, cleanup error, and attention guidance directly without code guessing.
-    pub(crate) fn transfer_primary_notice(
-        transfer: &ReceiveTransfer,
+    fn render_transfer_notice(
+        notice: TransferNotice<'_>,
         locale: Language,
-    ) -> Option<(String, Tone)> {
-        if let Some(error) = transfer.error.as_ref() {
-            return Some((locale.failure_message(error), Tone::Rose));
-        }
-        if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
-            return Some((locale.cleanup_failure_message(cleanup_error), Tone::Rose));
-        }
-        if !transfer.attention.is_empty() {
-            return Some((
-                locale
-                    .retained_attention_detail(&transfer.attention)
-                    .to_owned(),
+        is_primary: bool,
+    ) -> (String, Tone) {
+        match notice {
+            TransferNotice::PrimaryError(error) => (locale.failure_message(error), Tone::Rose),
+            TransferNotice::CleanupError(error) => {
+                (locale.cleanup_failure_message(error), Tone::Rose)
+            }
+            TransferNotice::SecondaryCleanupError(error) => {
+                (locale.secondary_cleanup_failure_message(error), Tone::Rose)
+            }
+            TransferNotice::Attention(attention) => (
+                locale.retained_attention_detail(attention).to_owned(),
                 Tone::Rose,
-            ));
-        }
-        if transfer.continuation == ReceiveContinuation::SourceChanged {
-            return Some((
+            ),
+            TransferNotice::SourceChanged => (
                 locale.text(Text::SourceChangedNeedsNewLink).to_owned(),
-                Tone::Rose,
-            ));
-        }
-        if transfer.has_source_drift {
-            return Some((locale.text(Text::SourceDriftHint).to_owned(), Tone::Peach));
-        }
-        None
-    }
-
-    /// Surfaces a secondary cleanup or persistent attention notice alongside a
-    /// primary error so surfaces without a details drawer (single-file inline
-    /// view, Explorer dock, and collapsed Transfers rows) never hide why
-    /// resume or retry actions were disabled.
-    pub(crate) fn transfer_secondary_notice(
-        transfer: &ReceiveTransfer,
-        locale: Language,
-    ) -> Option<(String, Tone)> {
-        let primary_error = transfer.error.as_ref()?;
-        if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
-            return Some((
-                locale.secondary_cleanup_failure_message(cleanup_error),
-                Tone::Rose,
-            ));
-        }
-        if !transfer.attention.is_empty() && !error_covers_attention(transfer, primary_error) {
-            return Some((
-                locale
-                    .retained_attention_detail(&transfer.attention)
-                    .to_owned(),
-                Tone::Rose,
-            ));
-        }
-        None
-    }
-
-    // Expanded details preserve primary failure, secondary cleanup/attention
-    // guidance, and link-exhaustion notes without duplicating equivalent copy.
-    pub(crate) fn transfer_details_notices(
-        transfer: &ReceiveTransfer,
-        locale: Language,
-    ) -> Vec<(String, Tone)> {
-        let mut notices = Vec::new();
-        if let Some(primary) = Self::transfer_primary_notice(transfer, locale) {
-            notices.push(primary);
-        }
-        if let Some(secondary) = Self::transfer_secondary_notice(transfer, locale)
-            && notices.iter().all(|(text, _)| text != &secondary.0)
-        {
-            notices.push(secondary);
-        }
-        if !transfer.attention.is_empty()
-            && !transfer.is_cleanup_pending()
-            && !transfer
-                .error
-                .as_ref()
-                .is_some_and(|err| error_covers_attention(transfer, err))
-        {
-            let detail = locale.retained_attention_detail(&transfer.attention);
-            if notices.iter().all(|(text, _)| text != detail) {
-                notices.push((detail.to_owned(), Tone::Rose));
+                if is_primary { Tone::Rose } else { Tone::Peach },
+            ),
+            TransferNotice::SourceDrift => {
+                (locale.text(Text::SourceDriftHint).to_owned(), Tone::Peach)
             }
         }
-        if transfer.continuation == ReceiveContinuation::SourceChanged {
-            let new_link = locale.text(Text::SourceChangedNeedsNewLink);
-            if notices.iter().all(|(text, _)| text != new_link) {
-                notices.push((new_link.to_owned(), Tone::Peach));
-            }
-        }
-        notices
     }
 
     pub(super) fn transfer_details_panel(
@@ -297,8 +233,9 @@ impl Desktop {
             .p(px(12.))
             .rounded(px(12.))
             .bg(theme.inset());
-        for (notice, tone) in Self::transfer_details_notices(transfer, locale) {
-            panel = panel.child(theme.caption(notice).text_color(tone.text(theme)));
+        for (idx, notice) in transfer_details_notices(transfer).into_iter().enumerate() {
+            let (text, tone) = Self::render_transfer_notice(notice, locale, idx == 0);
+            panel = panel.child(theme.caption(text).text_color(tone.text(theme)));
         }
         if transfer.destination_adjusted {
             panel = panel.child(theme.caption(locale.text(Text::DestinationAdjustedNote)));
@@ -341,13 +278,5 @@ impl Desktop {
             );
         }
         panel
-    }
-}
-
-fn error_covers_attention(transfer: &ReceiveTransfer, error: &Failure) -> bool {
-    match error.code.as_str() {
-        "discard_cleanup_pending" | "discard_failed" => transfer.is_cleanup_pending(),
-        "discard_needs_attention" => !transfer.attention.is_empty(),
-        _ => false,
     }
 }

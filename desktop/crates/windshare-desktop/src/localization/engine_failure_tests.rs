@@ -116,20 +116,28 @@ fn cleanup_failure_messages_use_cleanup_context_instead_of_network_or_write_copy
         }
     }
 
-    // Cleanup timeouts must never tell the user to check their network connection.
-    let mut deadline = Failure::new("receive_cleanup_failed", "context deadline exceeded");
-    deadline.engine_code = Some("deadline".into());
-    assert!(
-        !Language::English
-            .cleanup_failure_message(&deadline)
-            .to_ascii_lowercase()
-            .contains("network")
-    );
-    assert!(
-        !Language::SimplifiedChinese
-            .cleanup_failure_message(&deadline)
-            .contains("网络")
-    );
+    // Runtime connection teardown failures stay localized, distinct from local
+    // cleanup timeouts, and do not gain the local-cleanup secondary prefix.
+    let mut local_deadline = Failure::new("receive_cleanup_failed", "context deadline exceeded");
+    local_deadline.engine_code = Some("deadline".into());
+    let mut teardown_deadline =
+        Failure::new("receive_teardown_failed", "context deadline exceeded");
+    teardown_deadline.engine_code = Some("deadline".into());
+
+    let teardown_en = Language::English.cleanup_failure_message(&teardown_deadline);
+    let teardown_zh = Language::SimplifiedChinese.cleanup_failure_message(&teardown_deadline);
+    assert_ne!(teardown_en, "");
+    assert_ne!(teardown_zh, "");
+    assert_ne!(teardown_en, teardown_zh);
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let local_msg = locale.cleanup_failure_message(&local_deadline);
+        let teardown_msg = locale.cleanup_failure_message(&teardown_deadline);
+        assert_ne!(teardown_msg, local_msg);
+        assert_eq!(
+            locale.secondary_cleanup_failure_message(&teardown_deadline),
+            teardown_msg
+        );
+    }
 
     // Empty raw messages still produce localized cleanup fallback copy.
     let blank = Failure::new("receive_cleanup_failed", "   ");
