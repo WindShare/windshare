@@ -3,6 +3,7 @@ import type { ReceiveTaskRecord } from '../../output/store/types'
 import {
   isAbortError,
   isPortableLimitExceededError,
+  isSourceBusyError,
   isSourceChangedError,
   transferFailureReason,
 } from '../../transfer/fault'
@@ -400,6 +401,7 @@ export class WorkspaceTask {
     if (isAbortError(error)) reason = 'cancelled'
     else if (isPortableLimitExceededError(error)) reason = 'portable-limit-exceeded'
     else if (isSourceChangedError(error)) reason = 'source-changed'
+    else if (isSourceBusyError(error)) reason = 'source-busy'
     this.#lifecycle = transitionReceiveState(this.#lifecycle, {
       kind: 'failed',
       reason,

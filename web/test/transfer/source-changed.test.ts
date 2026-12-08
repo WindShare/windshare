@@ -1,16 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { WorkspaceTask } from '../../src/application/receive/execution-state'
 import { DirectoryFailureError } from '../../src/catalog/client'
-import type { CommittedDirectory } from '../../src/catalog/page-store'
 import {
   DIRECTORY_FAILURE_CODE_PERMANENT,
   DIRECTORY_FAILURE_CODE_PERMISSION,
   DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT,
   DIRECTORY_FAILURE_CODE_STALE,
-  type CatalogEntry,
-  type CatalogPage,
   type DirectoryFailure,
-  type ShareDescriptor,
 } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
 import {
@@ -37,14 +33,19 @@ import {
 import {
   FaultDomain,
   FaultScope,
+  OutputFaultCode,
   SourceFaultCode,
   TransferFaultError,
   createFault,
+  isPermissionDeniedError,
+  isPortableLimitExceededError,
+  isQuotaExceededError,
   isRetryableDirectoryError,
   isSourceBusyError,
   isSourceChangedError,
   isSourceRevisionChangedError,
   isStaleDirectoryError,
+  outputFault,
   sourceChangedScope,
   sourceFault,
 } from '../../src/transfer/fault'
@@ -53,9 +54,7 @@ import type { TransferOutputSession } from '../../src/transfer/output-port'
 import { initialReceiveState } from '../../src/transfer/state'
 import { mapReceiverFailure } from '../../src/ui/controller/failures'
 import { suppressesPreviewOriginalDownload } from '../../src/ui/model'
-import { id, mockDiscoveryCatalog, outputFile } from './share-fixture'
-
-const FILE_BYTES = new Uint8Array([1, 2, 3, 4])
+import { id, makeDirectoryTreeFixture, outputFile } from './share-fixture'
 
 function directoryFailureError(
   overrides: Partial<DirectoryFailure> = {},
@@ -118,120 +117,6 @@ function revisionDescriptor(exactSize: bigint, revSeed: number): FileRevisionDes
     exactSize,
     geometry: new FileGeometry(exactSize, 1024n),
   })
-}
-
-function makeDirectoryTreeFixture(options: Readonly<{
-  rootEntries: readonly CatalogEntry[]
-  failLoad?: (dirIdText: string) => unknown
-  failOpenFile?: (fileIdText: string) => unknown
-  emptySubdirId?: Uint8Array<ArrayBuffer>
-}>) {
-  const shareInstance = id(1)
-  const rootId = id(2)
-  const rootIdText = encodeBase64Url(rootId)
-  const generation = id(3)
-  const committed: CommittedDirectory = Object.freeze({
-    directoryId: rootId,
-    directoryIdText: rootIdText,
-    generation,
-    generationText: encodeBase64Url(generation),
-    pageCount: 1,
-    entryCount: options.rootEntries.length,
-    omittedCount: 0n,
-    terminalCommitment: new Uint8Array(32),
-  })
-  const rootPage: CatalogPage = Object.freeze({
-    shareInstance,
-    directoryId: rootId,
-    directoryIdText: rootIdText,
-    generation,
-    generationText: committed.generationText,
-    pageIndex: 0,
-    pageCount: 1,
-    terminal: true,
-    previousCommitment: new Uint8Array(32),
-    entries: Object.freeze([...options.rootEntries]),
-    omittedCount: 0n,
-    objectCommitment: new Uint8Array(32),
-    encodedBytes: 64,
-  })
-  const emptySubdirText = options.emptySubdirId === undefined ? undefined : encodeBase64Url(options.emptySubdirId)
-  const emptySubdirCommitted: CommittedDirectory | undefined = options.emptySubdirId === undefined
-    ? undefined
-    : Object.freeze({
-        directoryId: options.emptySubdirId,
-        directoryIdText: emptySubdirText!,
-        generation: id(4),
-        generationText: encodeBase64Url(id(4)),
-        pageCount: 1,
-        entryCount: 0,
-        omittedCount: 0n,
-        terminalCommitment: new Uint8Array(32),
-      })
-  const emptySubdirPage: CatalogPage | undefined = options.emptySubdirId === undefined
-    ? undefined
-    : Object.freeze({
-        shareInstance,
-        directoryId: options.emptySubdirId,
-        directoryIdText: emptySubdirText!,
-        generation: id(4),
-        generationText: encodeBase64Url(id(4)),
-        pageIndex: 0,
-        pageCount: 1,
-        terminal: true,
-        previousCommitment: new Uint8Array(32),
-        entries: Object.freeze([]),
-        omittedCount: 0n,
-        objectCommitment: new Uint8Array(32),
-        encodedBytes: 32,
-      })
-  const descriptor = Object.freeze({
-    shareInstance,
-    shareInstanceId: encodeBase64Url(shareInstance),
-    syntheticRoot: rootId,
-    syntheticRootId: rootIdText,
-  }) as unknown as ShareDescriptor
-  const catalog = mockDiscoveryCatalog({
-    loadDirectory: async (directoryId: Uint8Array) => {
-      const key = encodeBase64Url(directoryId)
-      const failure = options.failLoad?.(key)
-      if (failure !== undefined) throw failure
-      if (key === rootIdText) return committed
-      if (emptySubdirCommitted !== undefined && key === emptySubdirText) return emptySubdirCommitted
-      throw new Error(`unexpected directory load ${key}`)
-    },
-    page: async (dir: CommittedDirectory) => {
-      if (emptySubdirPage !== undefined && dir.directoryIdText === emptySubdirText) return emptySubdirPage
-      return rootPage
-    },
-  })
-  const revisions = Object.freeze({
-    open: async (fileId: Uint8Array) => {
-      const key = encodeBase64Url(fileId)
-      const failure = options.failOpenFile?.(key)
-      if (failure !== undefined) throw failure
-      return Object.freeze({
-        descriptor: Object.freeze({
-          shareInstance,
-          shareInstanceId: encodeBase64Url(shareInstance),
-          fileId: fileId.slice(),
-          fileIdText: key,
-          fileRevision: id(60),
-          fileRevisionText: encodeBase64Url(id(60)),
-          exactSize: BigInt(FILE_BYTES.byteLength),
-          geometry: new FileGeometry(BigInt(FILE_BYTES.byteLength), 1024n),
-        }),
-        leaseId: id(61),
-        release: async () => undefined,
-      })
-    },
-  })
-  const broker = Object.freeze({
-    readRange: async function* () {
-      yield Object.freeze({ offset: 0n, data: FILE_BYTES })
-    },
-  })
-  return { descriptor, catalog, revisions, broker }
 }
 
 function makeOutputSession(overrides: Partial<TransferOutputSession> = {}): TransferOutputSession {
@@ -332,10 +217,32 @@ describe('unified source-changed error classification', () => {
     }
   })
 
+  it('enforces FaultDomain.Output on output fault classifiers', () => {
+    expect(isPortableLimitExceededError(
+      new TransferFaultError(outputFault(FaultScope.Job, OutputFaultCode.PortableLimitExceeded), 'cap'),
+    )).toBe(true)
+    expect(isPortableLimitExceededError(
+      new TransferFaultError(createFault(FaultDomain.Source, FaultScope.Job, OutputFaultCode.PortableLimitExceeded), 'wrong'),
+    )).toBe(false)
+    expect(isQuotaExceededError(
+      new TransferFaultError(outputFault(FaultScope.FileLocal, OutputFaultCode.QuotaExceeded), 'quota'),
+    )).toBe(true)
+    expect(isQuotaExceededError(
+      new TransferFaultError(createFault(FaultDomain.Source, FaultScope.FileLocal, OutputFaultCode.QuotaExceeded), 'wrong'),
+    )).toBe(false)
+    expect(isPermissionDeniedError(
+      new TransferFaultError(outputFault(FaultScope.FileLocal, OutputFaultCode.PermissionDenied), 'perm'),
+    )).toBe(true)
+    expect(isPermissionDeniedError(
+      new TransferFaultError(createFault(FaultDomain.Source, FaultScope.FileLocal, OutputFaultCode.PermissionDenied), 'wrong'),
+    )).toBe(false)
+  })
+
   it.each([
-    ['stale directory', directoryFailureError()],
-    ['stale revision', remoteRevisionError(REVISION_CODE_STALE, false)],
-  ] as const)('classifies unsettled WorkspaceTask.markFailed(%s) as source-changed', (_label, error) => {
+    ['stale directory', directoryFailureError(), 'source-changed'],
+    ['stale revision', remoteRevisionError(REVISION_CODE_STALE, false), 'source-changed'],
+    ['busy revision', remoteRevisionError(REVISION_CODE_BUSY, false), 'source-busy'],
+  ] as const)('classifies unsettled WorkspaceTask.markFailed(%s) as %s', (_label, error, expectedReason) => {
     const workspace = new WorkspaceTask()
     workspace.beginActive({
       taskId: 'task-source-changed',
@@ -347,7 +254,7 @@ describe('unified source-changed error classification', () => {
       initialLifecycle: initialReceiveState('task-source-changed'),
     })
     workspace.markFailed(error)
-    expect(workspace.lifecycle).toMatchObject({ kind: 'failed', reason: 'source-changed' })
+    expect(workspace.lifecycle).toMatchObject({ kind: 'failed', reason: expectedReason })
   })
 })
 
@@ -398,15 +305,18 @@ describe('TransferJob stale directory boundaries', () => {
       emptySubdirId: dirId,
     })
 
-    const outputFailureResult = await new TransferJob({
+    const outputFailureJob = new TransferJob({
       ...outputFailFixture,
       selection,
       output: makeOutputSession({
         ensureDirectory: async () => { throw directoryFailureError() },
       }),
-    }).run()
+    })
+    const outputFailureResult = await outputFailureJob.run()
     expect(outputFailureResult.status).toBe('failed')
     expect(outputFailureResult.failedDirectories).toBe(1n)
+    expect(outputFailureResult.discoveryComplete).toBe(true)
+    expect(outputFailureJob.progress().discovery).toBe('complete')
 
     // Mixed stale directory + non-drift file failure must stay generic failed so the
     // non-drift failure (e.g. unreadable/busy/local conflict) is never masked.
@@ -429,5 +339,47 @@ describe('TransferJob stale directory boundaries', () => {
     expect(mixedResult.status).toBe('failed')
     expect(mixedResult.failedDirectories).toBe(1n)
     expect(mixedResult.failedFiles).toBe(1n)
+
+    // Mixed changed file + permission-denied directory stays generic failed,
+    // while pure changed file + stale directory settles as source-changed.
+    const changedFileId = id(23)
+    const changedFileText = encodeBase64Url(changedFileId)
+    const mixedFileAndPermDir = makeDirectoryTreeFixture({
+      rootEntries: [
+        Object.freeze({ kind: 'file', id: changedFileId, idText: changedFileText, name: 'edited.txt', expectedSize: 4n }),
+        Object.freeze({ kind: 'directory', id: dirId, idText: dirText, name: 'Restricted' }),
+      ],
+      failLoad: dirIdText => (
+        dirIdText === dirText
+          ? directoryFailureError({ code: DIRECTORY_FAILURE_CODE_PERMISSION, kind: 'permission' })
+          : undefined
+      ),
+      failOpenFile: fileIdText => (fileIdText === changedFileText ? remoteRevisionError(REVISION_CODE_STALE, false) : undefined),
+    })
+    const mixedFilePermResult = await new TransferJob({
+      ...mixedFileAndPermDir,
+      selection,
+      output: makeOutputSession(),
+    }).run()
+    expect(mixedFilePermResult.status).toBe('failed')
+    expect(mixedFilePermResult.failedFiles).toBe(1n)
+    expect(mixedFilePermResult.failedDirectories).toBe(1n)
+
+    const pureDriftMixedKind = makeDirectoryTreeFixture({
+      rootEntries: [
+        Object.freeze({ kind: 'file', id: changedFileId, idText: changedFileText, name: 'edited.txt', expectedSize: 4n }),
+        Object.freeze({ kind: 'directory', id: dirId, idText: dirText, name: 'Removed' }),
+      ],
+      failLoad: dirIdText => (dirIdText === dirText ? directoryFailureError() : undefined),
+      failOpenFile: fileIdText => (fileIdText === changedFileText ? remoteRevisionError(REVISION_CODE_STALE, false) : undefined),
+    })
+    const pureDriftResult = await new TransferJob({
+      ...pureDriftMixedKind,
+      selection,
+      output: makeOutputSession(),
+    }).run()
+    expect(pureDriftResult.status).toBe('source-changed')
+    expect(pureDriftResult.failedFiles).toBe(1n)
+    expect(pureDriftResult.failedDirectories).toBe(1n)
   })
 })

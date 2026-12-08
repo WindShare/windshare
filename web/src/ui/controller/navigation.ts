@@ -1,7 +1,7 @@
 import type { CatalogScanProgress } from '../../catalog/client'
 import type { CatalogEntry } from '../../catalog/records'
 import { equalBytes } from '../../crypto/bytes'
-import { isRetryableDirectoryError } from '../../transfer/fault'
+import { isRetryableDirectoryError } from '../../content/remote-errors'
 import type { FailureReporter } from '../../application/diagnostics/receive-trace'
 import type {
   BrowseDirectory,

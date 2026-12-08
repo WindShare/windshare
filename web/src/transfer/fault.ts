@@ -1,22 +1,15 @@
-import { DirectoryFailureError } from '../catalog/client'
 import { CatalogPageStoreError } from '../catalog/page-store'
-import {
-  DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT,
-  DIRECTORY_FAILURE_CODE_STALE,
-  type DirectoryFailureKind,
-} from '../catalog/records'
+import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT } from '../protocol/operation-codes'
 import { BlockLaneAttemptsError } from '../content/broker'
 import {
-  REVISION_CODE_BUSY,
-  REVISION_CODE_DRIFT,
-  REVISION_CODE_NOT_FOUND,
-  REVISION_CODE_STALE,
-} from '../content/flow'
-import { RemoteOperationError } from '../content/session-operations'
+  isPermanentDirectoryError,
+  isRemoteSourceRevisionChangedError,
+  isRetryableDirectoryError,
+  isSourceBusyError,
+  isStaleDirectoryError,
+} from '../content/remote-errors'
 import {
-  RemoteRevisionError,
   RevisionCapacityBusyError,
-  RevisionReopenedDuringRecoveryError,
   requiresRevisionLeaseReplacement,
 } from '../content/session-services'
 import { BandwidthWaitError } from '../contracts/capacity'
@@ -193,11 +186,19 @@ export function portableLimitExceededError(maxBytes: bigint): TransferFaultError
 }
 
 export function isPortableLimitExceededError(error: unknown): boolean {
-  return error instanceof TransferFaultError && error.fault.code === OutputFaultCode.PortableLimitExceeded
+  return error instanceof TransferFaultError &&
+    error.fault.domain === FaultDomain.Output &&
+    error.fault.code === OutputFaultCode.PortableLimitExceeded
 }
 
 export function isQuotaExceededError(error: unknown): boolean {
-  if (error instanceof TransferFaultError && error.fault.code === OutputFaultCode.QuotaExceeded) return true
+  if (
+    error instanceof TransferFaultError &&
+    error.fault.domain === FaultDomain.Output &&
+    error.fault.code === OutputFaultCode.QuotaExceeded
+  ) {
+    return true
+  }
   if (error instanceof DOMException) {
     return error.name === 'QuotaExceededError' || error.name === 'NS_ERROR_DOM_QUOTA_REACHED'
   }
@@ -211,7 +212,13 @@ export function isQuotaExceededError(error: unknown): boolean {
  * permission, so they stay local write failures rather than pausing the job.
  */
 export function isPermissionDeniedError(error: unknown): boolean {
-  if (error instanceof TransferFaultError && error.fault.code === OutputFaultCode.PermissionDenied) return true
+  if (
+    error instanceof TransferFaultError &&
+    error.fault.domain === FaultDomain.Output &&
+    error.fault.code === OutputFaultCode.PermissionDenied
+  ) {
+    return true
+  }
   return error instanceof DOMException && error.name === 'NotAllowedError'
 }
 
@@ -221,83 +228,22 @@ export function storagePauseReason(error: unknown): 'storage-full' | 'permission
   return undefined
 }
 
+export { isRetryableDirectoryError, isSourceBusyError, isStaleDirectoryError }
+
 export type SourceChangeScope = 'directory' | 'file'
-
-function isSourceChangedRevisionCode(code: number): boolean {
-  return code === REVISION_CODE_STALE ||
-    code === REVISION_CODE_NOT_FOUND ||
-    code === REVISION_CODE_DRIFT
-}
-
-function isPermanentDirectoryError(
-  error: unknown,
-  kind: DirectoryFailureKind,
-  code: number,
-): boolean {
-  if (error instanceof DirectoryFailureError) {
-    return error.failure.kind === kind && !error.failure.retryable
-  }
-  if (error instanceof RemoteOperationError) {
-    return error.scope === 'directory' && error.code === code && !error.retryable
-  }
-  return false
-}
-
-function matchesRemoteRevisionError(
-  error: unknown,
-  matchesCode: (code: number) => boolean,
-  permanentOnly: boolean,
-): boolean {
-  if (error instanceof RemoteRevisionError) {
-    return (!permanentOnly || !error.failure.retryable) && matchesCode(error.failure.code)
-  }
-  if (error instanceof RemoteOperationError) {
-    return error.scope === 'revision' && (!permanentOnly || !error.retryable) && matchesCode(error.code)
-  }
-  return false
-}
-
-/**
- * Identifies retryable remote directory scan failures across authenticated
- * directory-failure records and directory-scoped operation errors.
- */
-export function isRetryableDirectoryError(error: unknown): boolean {
-  if (error instanceof DirectoryFailureError) {
-    return error.failure.retryable
-  }
-  return error instanceof RemoteOperationError && error.scope === 'directory' && error.retryable
-}
-
-/**
- * Identifies permanent stale-directory discovery failures (`0x2001`) whether
- * delivered as an authenticated directory-failure record or an operation error.
- */
-export function isStaleDirectoryError(error: unknown): boolean {
-  return isPermanentDirectoryError(error, 'stale', DIRECTORY_FAILURE_CODE_STALE)
-}
 
 /**
  * Identifies permanent file-revision source drift across local fault wrapping,
  * recovery reopens, and authenticated revision/block protocol rejections.
  */
 export function isSourceRevisionChangedError(error: unknown): boolean {
-  if (error instanceof RevisionReopenedDuringRecoveryError) {
-    return error.comparison.kind === 'observed-change'
-  }
   if (error instanceof TransferFaultError) {
     return error.fault.domain === FaultDomain.Source && (
       error.fault.code === SourceFaultCode.RevisionChanged ||
       error.fault.code === SourceFaultCode.RevisionInvalidated
     )
   }
-  return matchesRemoteRevisionError(error, isSourceChangedRevisionCode, true)
-}
-
-/**
- * Identifies sender-side busy-lock rejections (`0x3009`) on file revisions.
- */
-export function isSourceBusyError(error: unknown): boolean {
-  return matchesRemoteRevisionError(error, code => code === REVISION_CODE_BUSY, false)
+  return isRemoteSourceRevisionChangedError(error)
 }
 
 /**

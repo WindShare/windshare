@@ -322,14 +322,17 @@ export class TransferJob {
 
   #recordDirectoryFailure(error: unknown, stage: 'discovery' | 'output'): void {
     if (this.#discoveryInterrupted(error)) return
-    this.#discoveryFailed = true
-    this.#failedDirectories += 1n
     // Output-stage directory creation failures are local filesystem faults,
-    // never remote source drift. Keep stale directories separate from
-    // `#sourceChangedCount` so they never fabricate file-only replacement entries.
-    if (stage === 'discovery' && isStaleDirectoryError(error)) {
-      this.#staleDirectories += 1n
+    // never catalog discovery or remote source drift. Keep stale directories
+    // separate from `#sourceChangedCount` so they never fabricate file-only
+    // replacement entries in `sourceRevisionFailures`.
+    if (stage === 'discovery') {
+      this.#discoveryFailed = true
+      if (isStaleDirectoryError(error)) {
+        this.#staleDirectories += 1n
+      }
     }
+    this.#failedDirectories += 1n
     this.#recordFailure(error)
     this.#tracker.observeDirectoryFailed()
     this.#abortAllOrNothing()
@@ -580,13 +583,7 @@ export class TransferJob {
       return 'completed'
     }
     if (this.#canProducePartial()) return 'partial'
-    if (
-      this.#sourceChangedCount > 0n ||
-      this.#missingSelectionTargets > 0n ||
-      this.#allDirectoryFailuresStale()
-    ) {
-      return 'source-changed'
-    }
+    if (this.#allFailuresSourceChanged()) return 'source-changed'
     return this.#allFailuresSourceBusy() ? 'source-busy' : 'failed'
   }
 
@@ -594,13 +591,17 @@ export class TransferJob {
     return this.#options.output.capabilities.partialOutput && this.#completedFiles > 0n
   }
 
-  #allDirectoryFailuresStale(): boolean {
-    // Only promote stale directory failures to job-level source-changed when no
-    // non-stale directory, file, or fatal discovery failure occurred alongside them.
+  #allFailuresSourceChanged(): boolean {
+    // Only promote to job-level source-changed when every recorded failure was
+    // source drift (changed file, stale directory, or missing selection target)
+    // so mixed non-drift failures (unreadable, busy, permission, capacity,
+    // local output) stay generic failed instead of being masked.
+    const sourceDriftFailures =
+      this.#sourceChangedCount + this.#staleDirectories + this.#missingSelectionTargets
+    const totalFailures = this.#failedFiles + this.#failedDirectories
     return (
-      this.#staleDirectories > 0n &&
-      this.#staleDirectories === this.#failedDirectories &&
-      this.#failedFiles === 0n &&
+      sourceDriftFailures > 0n &&
+      sourceDriftFailures === totalFailures &&
       !this.#discoveryError
     )
   }

@@ -377,7 +377,7 @@ describe('browser navigation failure reporting', () => {
       isDisposed: () => false,
       snapshot: () => snapshot,
       publish: (next) => { snapshot = next },
-      publicError: () => 'Directory scan failed with authenticated code 0x2001',
+      publicError: (error) => error instanceof Error ? error.message : 'failed',
       recordFailure: (event) => reported.push(event),
     })
     const requested = directory(2, 'first', ['First'], ['first'])
@@ -462,7 +462,7 @@ describe('browser navigation failure reporting', () => {
     expect(snapshot.directoryRetryable).toBe(false)
     expect(snapshot.browse).toEqual({
       kind: 'failed',
-      error: 'Directory scan failed with authenticated code 0x2001',
+      error: 'Directory scan failed with authenticated code 0x2002',
     })
   })
 })
