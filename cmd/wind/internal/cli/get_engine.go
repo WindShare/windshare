@@ -154,7 +154,11 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	recovery := result.Recovery
 	switch recovery.Retention {
 	case engine.ReceiveRetentionCheckpoints:
-		if !recovery.NeedsNewLink() {
+		// Only report reusable partial progress when the same request can still
+		// be retried; non-retryable outcomes (stopped share, source exhaustion,
+		// missing selection, invalid request, or contract failure) guide users
+		// to discard retained state rather than resume it.
+		if recovery.RetryableAfterInspection() {
 			if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
 				a.writeCompleteLine("%s", line)
 			}
@@ -200,14 +204,18 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
 		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		a.reportRetainedOperationCleanup(result, outputDir)
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
+		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
 		if recovery.HasSourceDrift() {
 			a.writeCompleteLine(partialSourceChangeNote)
 		}
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
 			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
+		} else {
+			a.reportRetainedOperationCleanup(result, outputDir)
 		}
 	}
 }

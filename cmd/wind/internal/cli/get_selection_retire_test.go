@@ -430,9 +430,101 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
 			"wind resume discard -o",
 		}, []string{
+			"Saved partials",
 			"before retrying",
 			"wind resume retry",
 			"Unfinished owned output was discarded",
+		})
+	})
+
+	t.Run("unfinished mixed selection with retained checkpoints reports cleanup commands without saved partials", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		outDir := t.TempDir()
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unfinished := finishedJob
+		unfinished.Progress.DiscoveredFiles = 2
+		unfinished.Progress.DiscoveredBytes = 256
+		unfinished.Progress.RestartReusableBytes = 64
+		unfinished.Progress.FileOutcomes.PausedFiles = 1
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:      unfinished,
+			Destination: outDir,
+			Operation:   operation,
+			Job:         jobID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+		code := app.reportEngineReceive(settled, receiveReportContext{
+			selection:       selection,
+			outputDirectory: outDir,
+		}, runtime, nil)
+		runtime.Close()
+		if code != ExitUsage {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitUsage, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Not found in this share:",
+			`--only "src/nope"`,
+			"Correct --only and run wind get with the intended selection.",
+			fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
+			"wind resume discard -o",
+		}, []string{
+			"Saved partials",
+			"wind resume retry",
+			"Unfinished owned output was discarded",
+		})
+	})
+
+	t.Run("invalid request with retained checkpoints reports cleanup commands without saved partials", func(t *testing.T) {
+		operation, jobID := newGetReportingIDs(t)
+		outDir := t.TempDir()
+		app, stderr := newSourceDriftReportingApp(t)
+		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completion := engine.TaskCompletion[engine.ReceiveResult]{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureUsage,
+			Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureInvalidInput},
+			Value: engine.ReceiveResult{
+				Operation:   operation,
+				Job:         jobID,
+				Destination: outDir,
+				Transfer: transfer.JobResult{
+					Outcome: transfer.DirectTreeOutcomePaused,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
+					},
+				},
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionCheckpoints,
+					Reason:    engine.ReceiveRecoveryInvalidRequest,
+				},
+			},
+		}
+		code := app.reportEngineReceive(completion, receiveReportContext{
+			outputDirectory: outDir,
+		}, runtime, nil)
+		runtime.Close()
+		if code != ExitUsage {
+			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitUsage, stderr.String())
+		}
+		assertContainsAndExcludes(t, stderr.String(), []string{
+			"Correct the request before starting another download.",
+			fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
+			"wind resume discard -o",
+		}, []string{
+			"Saved partials",
+			"wind resume retry",
 		})
 	})
 }
@@ -526,11 +618,11 @@ func TestContractFailureWithRetainedCheckpointsAvoidsRetryAdvice(t *testing.T) {
 		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
 	}
 	assertContainsAndExcludes(t, stderr.String(), []string{
-		"Saved partials: 512 B.",
 		"Inspect the reported failure.",
 		fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
 		"wind resume discard -o",
 	}, []string{
+		"Saved partials",
 		"before retrying",
 		"wind resume retry",
 	})
