@@ -107,6 +107,20 @@ func (tr *receiveTransferRecord) hasOutputNeedsAttentionError() bool {
 		(tr.cleanupErr != nil && tr.cleanupErr.EngineCode == string(engine.FailureOutputNeedsAttention))
 }
 
+// projectedAttention returns the authoritative external attention state for
+// this transfer. Retained checkpoints whose local output requires inspection
+// project needs_attention even before an async retained scan runs so UI badges,
+// recovery gating, and download deduplication stay aligned.
+func (tr *receiveTransferRecord) projectedAttention() string {
+	if tr.attention != "" {
+		return tr.attention
+	}
+	if tr.needsInspection && tr.hasRetainedCheckpoint {
+		return receiveAttentionNeedsAttention
+	}
+	return ""
+}
+
 func (a *Application) receivePauseLocked(request Request) error {
 	tr, ok := a.receives[request.OperationID]
 	if !ok {
@@ -209,7 +223,7 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 	if err := a.checkReceiveRestartableLocked(tr, "share has ended"); err != nil {
 		return err
 	}
-	if tr.needsInspection && !tr.hasRetainedCheckpoint {
+	if tr.needsInspection {
 		if tr.hasOutputNeedsAttentionError() {
 			return receiveNeedsAttentionError()
 		}
@@ -250,7 +264,7 @@ func (a *Application) checkReceiveRestartableLocked(tr *receiveTransferRecord, s
 	if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
 		return receiveNeedsNewLinkError()
 	}
-	if tr.attention != "" {
+	if tr.projectedAttention() != "" {
 		return receiveNeedsAttentionError()
 	}
 	return nil

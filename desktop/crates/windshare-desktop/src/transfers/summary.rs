@@ -192,14 +192,14 @@ impl Desktop {
         }
     }
 
-    // Explicit host/action errors outrank static status fallbacks, except when
-    // persistent attention (e.g. cleanup_pending) would be masked by a
-    // link-exhaustion error already surfaced via the continuation badge.
+    // Host projection strips redundant link-exhaustion errors whenever
+    // persistent attention is active, so UI renders the projected primary
+    // error, cleanup error, and attention guidance directly without code guessing.
     pub(crate) fn transfer_primary_notice(
         transfer: &ReceiveTransfer,
         locale: Language,
     ) -> Option<(String, Tone)> {
-        if let Some(error) = effective_primary_error(transfer) {
+        if let Some(error) = transfer.error.as_ref() {
             return Some((locale.failure_message(error), Tone::Rose));
         }
         if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
@@ -233,7 +233,7 @@ impl Desktop {
         transfer: &ReceiveTransfer,
         locale: Language,
     ) -> Option<(String, Tone)> {
-        let primary_error = effective_primary_error(transfer)?;
+        let primary_error = transfer.error.as_ref()?;
         if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
             return Some((
                 locale.secondary_cleanup_failure_message(cleanup_error),
@@ -342,22 +342,6 @@ impl Desktop {
         }
         panel
     }
-}
-
-fn is_link_exhaustion_error(transfer: &ReceiveTransfer, error: &Failure) -> bool {
-    let code = error.code.as_str();
-    let engine_code = error.engine_code.as_deref();
-    (transfer.continuation == ReceiveContinuation::ShareStopped
-        && (code == "share_stopped" || engine_code == Some("share_stopped")))
-        || (transfer.continuation == ReceiveContinuation::SourceChanged
-            && (code == "receive_needs_new_link" || engine_code == Some("source_changed")))
-}
-
-fn effective_primary_error(transfer: &ReceiveTransfer) -> Option<&Failure> {
-    transfer
-        .error
-        .as_ref()
-        .filter(|err| transfer.attention.is_empty() || !is_link_exhaustion_error(transfer, err))
 }
 
 fn error_covers_attention(transfer: &ReceiveTransfer, error: &Failure) -> bool {

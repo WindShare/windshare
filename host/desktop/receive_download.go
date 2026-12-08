@@ -309,10 +309,10 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"reason": "single_file_source_changed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, receiveNeedsNewLinkError()
-		case existing.attention != "":
+		case existing.projectedAttention() != "":
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "needs_attention", "existing_operation_id": existing.id,
-				"requested_operation_id": requestOpID, "attention": existing.attention,
+				"requested_operation_id": requestOpID, "attention": existing.projectedAttention(),
 			})
 			return true, receiveNeedsAttentionError()
 		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:

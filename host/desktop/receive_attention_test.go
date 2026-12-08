@@ -862,7 +862,7 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 		wantErrCode      string
 	}{
 		{
-			name: "share stopped non-idle skips host auto-retire and keeps CanDiscard",
+			name: "share stopped non-idle skips host auto-retire, projects needs_attention, and strips redundant share_stopped error",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
@@ -872,10 +872,9 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 			},
 			wantState:        ReceiveTransferFailed,
 			wantContinuation: ReceiveContinuationShareStopped,
-			wantErrCode:      string(engine.FailureShareStopped),
 		},
 		{
-			name: "source exhausted non-idle deduplicates error and keeps CanDiscard",
+			name: "source exhausted non-idle projects needs_attention and keeps CanDiscard",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePartial,
@@ -944,10 +943,11 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 			})
 			rx := snap.Receives[0]
 			wantErr := tc.wantErrCode != ""
-			if rx.Continuation != tc.wantContinuation || rx.Attention != "" ||
+			if rx.Continuation != tc.wantContinuation || rx.Attention != receiveAttentionNeedsAttention ||
+				rx.RestartReusableBytes != 0 ||
 				(rx.Error != nil) != wantErr || (wantErr && rx.Error.EngineCode != tc.wantErrCode) ||
 				rx.CleanupError != nil || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
-				t.Fatalf("non-idle view = %+v, want continuation=%v errCode=%q CanDiscard=true", rx, tc.wantContinuation, tc.wantErrCode)
+				t.Fatalf("non-idle view = %+v, want continuation=%v attention=%q errCode=%q CanDiscard=true", rx, tc.wantContinuation, receiveAttentionNeedsAttention, tc.wantErrCode)
 			}
 			mu.Lock()
 			gotDiscards := discardCalls

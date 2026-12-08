@@ -385,4 +385,22 @@ fn cleanup_error_deserializes_orthogonally_and_drives_fault_predicates() {
     assert!(cleanup_paused.is_fault_paused());
     assert!(cleanup_paused.needs_attention());
     assert!(cleanup_paused.has_details());
+
+    // Local inspection disables both resume and redownload via host gating/attention,
+    // while runtime teardown failures keep Retry/Resume enabled when host sets can_resume.
+    let mut inspected = sample_transfer(ReceiveTransferState::Failed, None);
+    inspected.attention = "needs_attention".into();
+    inspected.can_resume = false;
+    inspected.can_redownload = false;
+    inspected.cleanup_error = Some(Failure::new("receive_cleanup_failed", "authority close"));
+    assert_eq!(inspected.recovery_intent(), ReceiveRecoveryIntent::None);
+
+    let mut runtime_teardown = sample_transfer(ReceiveTransferState::Failed, None);
+    runtime_teardown.can_resume = true;
+    runtime_teardown.can_redownload = true;
+    runtime_teardown.cleanup_error = Some(Failure::new("receive_teardown_failed", "socket close"));
+    assert_eq!(
+        runtime_teardown.recovery_intent(),
+        ReceiveRecoveryIntent::Retry
+    );
 }

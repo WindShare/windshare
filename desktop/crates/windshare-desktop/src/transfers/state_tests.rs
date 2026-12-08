@@ -390,10 +390,6 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     cleanup_timeout.engine_code = Some("deadline".into());
     let mut disk_full = Failure::new("receive_failed", "no space");
     disk_full.engine_code = Some("output_no_space".into());
-    let mut share_stopped_err = Failure::new("receive_failed", "share stopped");
-    share_stopped_err.engine_code = Some("share_stopped".into());
-    let mut source_changed_err = Failure::new("receive_failed", "source changed");
-    source_changed_err.engine_code = Some("source_changed".into());
 
     // 1. Cleanup-only failure renders directly as primary notice without a secondary prefix.
     let mut cleanup_only = sample_transfer("dl-clean-only", ReceiveTransferState::Failed);
@@ -435,11 +431,11 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
         ]
     );
 
-    // 3. Redundant share_stopped / source_changed primary errors never mask cleanup_pending.
+    // 3. Host-projected cleanup_pending + link exhaustion (redundant link error already stripped
+    //    by Go Host) surfaces cleanup guidance as primary and preserves SourceChanged note in details.
     let mut stopped_cleanup = sample_transfer("dl-stop-clean", ReceiveTransferState::Failed);
     stopped_cleanup.continuation = ReceiveContinuation::ShareStopped;
     stopped_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
-    stopped_cleanup.error = Some(share_stopped_err);
     assert_eq!(
         Desktop::transfer_primary_notice(&stopped_cleanup, Language::English),
         Some((
@@ -453,7 +449,6 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     let mut drift_cleanup = sample_transfer("dl-drift-clean", ReceiveTransferState::Failed);
     drift_cleanup.continuation = ReceiveContinuation::SourceChanged;
     drift_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
-    drift_cleanup.error = Some(source_changed_err);
     drift_cleanup.cleanup_error = Some(cleanup_timeout.clone());
     let new_link = Language::English
         .text(Text::SourceChangedNeedsNewLink)

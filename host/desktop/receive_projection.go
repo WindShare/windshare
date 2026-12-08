@@ -68,9 +68,14 @@ func receiveViewOrderTier(view ReceiveView) int {
 
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	continuation := tr.continuation.normalized()
+	attention := tr.projectedAttention()
 	reusableBytes := tr.restartReusableBytes
-	if continuation.cannotContinueOnLink() || tr.attention != "" {
+	if continuation.cannotContinueOnLink() || attention != "" || tr.needsInspection {
 		reusableBytes = 0
+	}
+	primaryErr := cloneFailure(tr.err)
+	if attention != "" && isLinkExhaustionPrimaryFailure(continuation, primaryErr) {
+		primaryErr = nil
 	}
 	var createdAt int64
 	if !tr.createdAt.IsZero() {
@@ -81,7 +86,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		SessionID:            tr.sessionID,
 		Retained:             tr.retainedOrigin,
 		Continuation:         continuation,
-		Attention:            tr.attention,
+		Attention:            attention,
 		Name:                 tr.displayName,
 		Kind:                 tr.displayKind,
 		Destination:          tr.destination,
@@ -100,7 +105,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		CountersExact:        tr.countersExact,
 		SourceOmittedEntries: tr.sourceOmittedEntries,
 		HasSourceDrift:       tr.hasSourceDrift,
-		Error:                cloneFailure(tr.err),
+		Error:                primaryErr,
 		CleanupError:         cloneFailure(tr.cleanupErr),
 		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
 		OmittedItemFailures:  tr.omittedItemFailures,
@@ -127,10 +132,11 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
-		hasAttention := tr.attention != ""
-		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
-		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !hasAttention && !tr.discarding()
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding()
+		// Any local output inspection or attention requirement disables both
+		// Resume and Redownload until retained scratch output is cleared.
+		blockedByInspection := tr.needsInspection || attention != ""
+		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !blockedByInspection && !tr.discarding()
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !blockedByInspection && !tr.discarding()
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding()
 		view.CanDismiss = !tr.discarding() && !tr.hasRetainedCheckpoint
 	}
@@ -212,6 +218,9 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	// restart-reusable even if CompletedBytes > 0.
 	if view.Continuation.cannotContinueOnLink() {
 		view.RestartReusableBytes = 0
+	}
+	if view.Attention != "" && isLinkExhaustionPrimaryFailure(view.Continuation, view.Error) {
+		view.Error = nil
 	}
 	return view
 }
@@ -317,8 +326,10 @@ func isLinkExhaustionPrimaryFailure(continuation ReceiveContinuation, primary *F
 	if primary == nil {
 		return false
 	}
-	return (continuation == ReceiveContinuationSourceChanged && primary.EngineCode == string(engine.FailureSourceChanged)) ||
-		(continuation == ReceiveContinuationShareStopped && primary.EngineCode == string(engine.FailureShareStopped))
+	return (continuation == ReceiveContinuationSourceChanged &&
+		(primary.Code == "receive_needs_new_link" || primary.EngineCode == string(engine.FailureSourceChanged))) ||
+		(continuation == ReceiveContinuationShareStopped &&
+			(primary.Code == "share_stopped" || primary.EngineCode == string(engine.FailureShareStopped)))
 }
 
 // isCleanPauseOrCancelSettlement reports whether a user pause request or engine

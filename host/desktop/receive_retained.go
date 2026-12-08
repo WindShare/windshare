@@ -656,6 +656,9 @@ func (a *Application) markReceiveAttentionLocked(
 	tr.state = ReceiveTransferFailed
 	tr.canRetry = false
 	tr.restartReusableBytes = 0
+	if isLinkExhaustionPrimaryFailure(tr.continuation, tr.err) {
+		tr.err = nil
+	}
 	if len(blockedItems) > 0 && len(tr.itemFailures) == 0 {
 		tr.itemFailures, tr.omittedItemFailures = projectBlockedItemViews(blockedItems)
 	}
