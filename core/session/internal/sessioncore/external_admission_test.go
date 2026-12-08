@@ -10,12 +10,39 @@ import (
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
 
+func externalAdmissionRaceIterations() int {
+	if testing.Short() {
+		return 16
+	}
+	return 64
+}
+
+func TestBeginExternalAdmissionValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		runtime *Runtime
+		caller  context.Context
+		wantErr error
+	}{
+		{name: "nil runtime", caller: context.Background(), wantErr: session.ErrRuntimeConfig},
+		{name: "nil caller", runtime: &Runtime{}, wantErr: session.ErrRuntimeConfig},
+		{name: "uninitialized runtime", runtime: &Runtime{}, caller: context.Background(), wantErr: session.ErrRuntimeClosed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, release, err := tc.runtime.BeginExternalAdmission(tc.caller)
+			if !errors.Is(err, tc.wantErr) || ctx != nil || release != nil {
+				t.Fatalf("BeginExternalAdmission() = (%v, %v, %v), want (nil, nil, %v)", ctx, release != nil, err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestBeginCloseCancelsExternalAdmissionsSynchronously(t *testing.T) {
 	const (
 		admissions = 16
 		closers    = 4
 	)
-	for range 64 {
+	for range externalAdmissionRaceIterations() {
 		runtime, _ := newUnstartedRuntime(t, protocolsession.RoleReceiver)
 		runtime.Start()
 		caller := context.Background()
@@ -69,27 +96,9 @@ func TestBeginCloseCancelsExternalAdmissionsSynchronously(t *testing.T) {
 	}
 }
 
-func TestBeginExternalAdmissionValidationAndCloseRace(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		runtime *Runtime
-		caller  context.Context
-		wantErr error
-	}{
-		{name: "nil runtime", caller: context.Background(), wantErr: session.ErrRuntimeConfig},
-		{name: "nil caller", runtime: &Runtime{}, wantErr: session.ErrRuntimeConfig},
-		{name: "uninitialized runtime", runtime: &Runtime{}, caller: context.Background(), wantErr: session.ErrRuntimeClosed},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, release, err := tc.runtime.BeginExternalAdmission(tc.caller)
-			if !errors.Is(err, tc.wantErr) || ctx != nil || release != nil {
-				t.Fatalf("BeginExternalAdmission() = (%v, %v, %v), want (nil, nil, %v)", ctx, release != nil, err, tc.wantErr)
-			}
-		})
-	}
-
+func TestBeginExternalAdmissionCloseRace(t *testing.T) {
 	const contenders = 8
-	for range 64 {
+	for range externalAdmissionRaceIterations() {
 		runtime, _ := newUnstartedRuntime(t, protocolsession.RoleSender)
 		runtime.Start()
 		var wg sync.WaitGroup
@@ -118,4 +127,31 @@ func TestBeginExternalAdmissionValidationAndCloseRace(t *testing.T) {
 		close(start)
 		wg.Wait()
 	}
+}
+
+func TestCloseExternalAdmissionsCancelsLifetimeBeforeSealing(t *testing.T) {
+	runtime, _ := newUnstartedRuntime(t, protocolsession.RoleSender)
+	t.Cleanup(runtime.AbortBeforeStart)
+	ctx, release, err := runtime.BeginExternalAdmission(context.Background())
+	if err != nil {
+		t.Fatalf("BeginExternalAdmission failed on open runtime: %v", err)
+	}
+	closed := make(chan struct{})
+	go func() {
+		runtime.closeExternalAdmissions()
+		close(closed)
+	}()
+	<-ctx.Done()
+	if !errors.Is(runtime.Lifetime().Err(), context.Canceled) {
+		release()
+		<-closed
+		t.Fatalf("runtime Lifetime err = %v, want %v when closeExternalAdmissions cancels admission", runtime.Lifetime().Err(), context.Canceled)
+	}
+	select {
+	case <-closed:
+		t.Fatal("closeExternalAdmissions returned before admitted work released")
+	default:
+	}
+	release()
+	<-closed
 }

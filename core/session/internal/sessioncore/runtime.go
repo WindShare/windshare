@@ -244,6 +244,10 @@ func (runtime *Runtime) closeExternalAdmissions() {
 	if runtime == nil {
 		return
 	}
+	// Ensure Lifetime() is canceled before externalAdmissions.Close() seals and
+	// cancels any remaining admissions, preserving cancelContext ordering even
+	// when teardown enters finalization directly after component exit.
+	runtime.cancelContext()
 	runtime.externalAdmissions.Close()
 }
 
