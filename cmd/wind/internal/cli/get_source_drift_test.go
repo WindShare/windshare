@@ -179,9 +179,10 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 				Destination: t.TempDir(),
 				Transfer:    sourceDriftJob(t),
 				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention:   engine.ReceiveRetentionCleanupPending,
-					Reason:      engine.ReceiveRecoveryNeedsInspection,
-					SourceDrift: engine.ReceiveSourceDriftExhausted,
+					Retention:          engine.ReceiveRetentionCleanupPending,
+					Reason:             engine.ReceiveRecoveryTransferFailure,
+					SourceDrift:        engine.ReceiveSourceDriftExhausted,
+					InspectionRequired: true,
 				},
 			},
 		}
@@ -223,8 +224,9 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 					},
 				},
 				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionCleanupPending,
-					Reason:    engine.ReceiveRecoveryNeedsInspection,
+					Retention:          engine.ReceiveRetentionCleanupPending,
+					Reason:             engine.ReceiveRecoveryTransferFailure,
+					InspectionRequired: true,
 				},
 			},
 		}

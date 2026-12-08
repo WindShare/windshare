@@ -289,8 +289,9 @@ func TestReceiveNonRetryableOutcomePausedDisablesResume(t *testing.T) {
 			Operation:   opID,
 			Destination: filepath.Join(destRoot, "data.bin"),
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				Retention:          engine.ReceiveRetentionCheckpoints,
+				Reason:             engine.ReceiveRecoveryTransferFailure,
+				InspectionRequired: true,
 			},
 		},
 	})
@@ -625,8 +626,9 @@ func TestShareStopAutoRetiresIdlePausedAndCrossRestartCheckpoints(t *testing.T) 
 			Operation:   inspectedOpID,
 			Destination: filepath.Join(destRoot, "inspected.bin"),
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				Retention:          engine.ReceiveRetentionCheckpoints,
+				Reason:             engine.ReceiveRecoveryTransferFailure,
+				InspectionRequired: true,
 			},
 		},
 	})

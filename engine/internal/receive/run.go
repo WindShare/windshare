@@ -168,8 +168,13 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 		settlement.Connectivity = connectivity
 		completed, err := Settle(*settlement)
 		if err != nil {
-			return task.Completion[Result]{Outcome: task.OutcomeFailed, FailureClass: task.FailureLocal,
-				Err: errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()), CleanupError: cleanupErr}
+			return task.Completion[Result]{
+				Outcome:      task.OutcomeFailed,
+				FailureClass: task.FailureLocal,
+				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryTransferFailure, InspectionRequired: true}},
+				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+				CleanupError: cleanupErr,
+			}
 		}
 		return completed
 	}
@@ -373,6 +378,7 @@ func finishAttachedAttempt(
 			return task.Completion[Result]{
 				Outcome:      task.OutcomeFailed,
 				FailureClass: task.FailureLocal,
+				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryTransferFailure, InspectionRequired: true}},
 				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
 			}
 		}

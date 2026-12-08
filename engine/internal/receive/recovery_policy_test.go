@@ -76,21 +76,23 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
-		name      string
-		class     task.FailureClass
-		failure   Failure
-		cleanup   error
-		collision bool
-		reason    RecoveryReason
-		retry     bool
+		name           string
+		class          task.FailureClass
+		failure        Failure
+		cleanup        error
+		collision      bool
+		reason         RecoveryReason
+		inspection     bool
+		retry          bool
+		retryAfterInsp bool
 	}{
-		{"network", task.FailureNetwork, Failure{Cause: errors.New("connection lost")}, nil, false, RecoveryTransferFailure, true},
-		{"output IO can be repaired", task.FailureLocal, Failure{Fault: outputIO}, nil, false, RecoveryTransferFailure, true},
-		{"collision can be moved", task.FailureLocal, Failure{}, nil, true, RecoveryCollision, true},
-		{"invalid request", task.FailureUsage, Failure{Code: FailureInvalidInput}, nil, false, RecoveryInvalidRequest, false},
-		{"output contract", task.FailureLocal, Failure{Code: FailureOutputContract}, nil, false, RecoveryNeedsInspection, false},
-		{"dependency contract", task.FailureLocal, Failure{Fault: transferfault.DependencyContractFault()}, nil, false, RecoveryNeedsInspection, false},
-		{"cleanup failure", task.FailureLocal, Failure{}, errors.New("lease release failed"), false, RecoveryNeedsInspection, false},
+		{"network", task.FailureNetwork, Failure{Cause: errors.New("connection lost")}, nil, false, RecoveryTransferFailure, false, true, true},
+		{"output IO can be repaired", task.FailureLocal, Failure{Fault: outputIO}, nil, false, RecoveryTransferFailure, false, true, true},
+		{"collision can be moved", task.FailureLocal, Failure{}, nil, true, RecoveryCollision, false, true, true},
+		{"invalid request", task.FailureUsage, Failure{Code: FailureInvalidInput}, nil, false, RecoveryInvalidRequest, false, false, false},
+		{"output contract", task.FailureLocal, Failure{Code: FailureOutputContract}, nil, false, RecoveryTransferFailure, true, false, true},
+		{"dependency contract", task.FailureLocal, Failure{Fault: transferfault.DependencyContractFault()}, nil, false, RecoveryTransferFailure, true, false, true},
+		{"cleanup failure", task.FailureLocal, Failure{}, errors.New("lease release failed"), false, RecoveryTransferFailure, true, false, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)
@@ -134,6 +136,8 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 					t.Fatalf("repairable failure was not retried: %+v attempts=%d prompts=%d", completed, attempts, prompts)
 				}
 			} else if attempts != 1 || prompts != 0 || completed.Value.Recovery.Reason != test.reason ||
+				completed.Value.Recovery.NeedsInspection() != test.inspection ||
+				completed.Value.Recovery.RetryableAfterInspection() != test.retryAfterInsp ||
 				completed.Value.Recovery.Retryable() || completed.Value.Recovery.Retention != RetentionCheckpoints {
 				t.Fatalf("terminal failure recovery=%+v attempts=%d prompts=%d", completed, attempts, prompts)
 			}
@@ -172,13 +176,14 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 		failureCode FailureCode
 		retention   ProgressRetention
 		reason      RecoveryReason
+		inspection  bool
 		discards    int
 	}{
 		{name: "unattended auto-retires", retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
 		{name: "interactive auto-retires without prompt", interactive: true, retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
 		{name: "busy skips auto-retire", interactive: true, busy: true, retention: RetentionCheckpoints, reason: RecoveryTransferFailure},
-		{name: "discard failure escalates to cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), retention: RetentionCleanupPending, reason: RecoveryNeedsInspection, discards: 1},
-		{name: "preexisting inspection skips auto-retire", interactive: true, failureCode: FailureOutputContract, retention: RetentionCheckpoints, reason: RecoveryNeedsInspection},
+		{name: "discard failure escalates to cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), retention: RetentionCleanupPending, reason: RecoveryTransferFailure, inspection: true, discards: 1},
+		{name: "preexisting inspection skips auto-retire", interactive: true, failureCode: FailureOutputContract, retention: RetentionCheckpoints, reason: RecoveryTransferFailure, inspection: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)
@@ -204,6 +209,7 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 			recovery := completed.Value.Recovery
 			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
 				recovery.ShareStop != ShareStopRelays || recovery.Reason != test.reason ||
+				recovery.NeedsInspection() != test.inspection ||
 				recovery.Retryable() || recovery.Retention != test.retention {
 				t.Fatalf("recovery=%+v attempts=%d prompts=%d discards=%d", recovery, attempts, prompts, authority.discards)
 			}
@@ -253,9 +259,11 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 				return result
 			})
 			rec := completed.Value.Recovery
-			if prompts != 0 || rec.Reason != RecoveryNeedsInspection || rec.Retention != tc.wantRetention ||
-				rec.CleanupPending() != tc.cleanupPending || rec.Retryable() {
-				t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want reason=NeedsInspection retention=%v", rec, prompts, tc.wantRetention)
+			if prompts != 0 || rec.Reason != RecoveryTransferFailure || !rec.NeedsInspection() ||
+				rec.Retention != tc.wantRetention ||
+				rec.CleanupPending() != tc.cleanupPending || rec.Retryable() ||
+				rec.RetryableAfterInspection() != !tc.cleanupPending {
+				t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want inspection with retention=%v", rec, prompts, tc.wantRetention)
 			}
 			if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
 				t.Fatalf("settlement failure lost from completion error: %v", completed.Err)
@@ -290,13 +298,14 @@ func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 		discardErr  error
 		class       task.FailureClass
 		reason      RecoveryReason
+		inspection  bool
 		retention   ProgressRetention
 		discards    int
 	}{
 		{name: "unattended auto-retires", class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionDiscarded, discards: 1},
 		{name: "interactive auto-retires without prompt", interactive: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionDiscarded, discards: 1},
 		{name: "busy skips auto-retire", interactive: true, busy: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionCheckpoints},
-		{name: "discard failure preserves source exhaustion and projects cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), class: task.FailureLocal, reason: RecoveryNeedsInspection, retention: RetentionCleanupPending, discards: 1},
+		{name: "discard failure preserves source exhaustion and projects cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), class: task.FailureLocal, reason: RecoveryTransferFailure, inspection: true, retention: RetentionCleanupPending, discards: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)
@@ -322,6 +331,7 @@ func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 			recovery := completed.Value.Recovery
 			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
 				completed.FailureClass != test.class || recovery.Reason != test.reason ||
+				recovery.NeedsInspection() != test.inspection ||
 				recovery.SourceDrift != SourceDriftExhausted || !recovery.SourceExhausted() ||
 				!recovery.HasSourceDrift() || !recovery.NeedsNewLink() ||
 				recovery.Retryable() || recovery.ShareStopped() ||
@@ -514,7 +524,10 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 			}
 			return settled
 		})
-		if completed.Value.Recovery.Reason != RecoveryNeedsInspection ||
+		if !completed.Value.Recovery.NeedsInspection() ||
+			completed.Value.Recovery.Reason != RecoveryTransferFailure ||
+			!completed.Value.Recovery.RetryableAfterInspection() ||
+			completed.Value.Recovery.Retryable() ||
 			!errors.Is(completed.Err, context.DeadlineExceeded) {
 			t.Fatalf("completed = %+v, want inspection with close timeout", completed)
 		}

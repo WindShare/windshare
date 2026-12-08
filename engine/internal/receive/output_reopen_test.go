@@ -300,12 +300,13 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 	var blocking receivecontract.OperationID
 	blocking[0] = 0x62
 	tests := []struct {
-		name       string
-		lookup     getOutputLookup
-		want       error
-		wantReason RecoveryReason
-		wantOp     receivecontract.OperationID
-		wantAttn   output.AttentionReason
+		name           string
+		lookup         getOutputLookup
+		want           error
+		wantReason     RecoveryReason
+		wantInspection bool
+		wantOp         receivecontract.OperationID
+		wantAttn       output.AttentionReason
 	}{
 		{
 			name:       "lease already running",
@@ -315,12 +316,13 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			wantOp:     blocking,
 		},
 		{
-			name:       "operation needs attention",
-			lookup:     getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
-			want:       errGetOutputOperationNeedsAttention,
-			wantReason: RecoveryNeedsInspection,
-			wantOp:     blocking,
-			wantAttn:   output.AttentionCleanup,
+			name:           "operation needs attention",
+			lookup:         getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
+			want:           errGetOutputOperationNeedsAttention,
+			wantReason:     RecoveryTransferFailure,
+			wantInspection: true,
+			wantOp:         blocking,
+			wantAttn:       output.AttentionCleanup,
 		},
 		{
 			name:       "multiple matches are ambiguous",
@@ -346,6 +348,8 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			if settled.Outcome != task.OutcomeFailed || !settled.Value.Operation.IsZero() ||
 				settled.Value.Recovery.Retention != RetentionNone ||
 				settled.Value.Recovery.Reason != test.wantReason ||
+				settled.Value.Recovery.NeedsInspection() != test.wantInspection ||
+				!settled.Value.Recovery.RetryableAfterInspection() ||
 				settled.Value.BlockingOperation != test.wantOp ||
 				settled.Value.OutputAttention != test.wantAttn {
 				t.Fatalf("settled preparation failure = %+v", settled)

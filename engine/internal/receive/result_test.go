@@ -303,7 +303,7 @@ func TestPreparationFailureAfterConfirmedRelayStop(t *testing.T) {
 			t.Fatalf("settled preparation = %+v", completed)
 		}
 		if cleanup == nil && failure.Code != FailureShareStopped ||
-			cleanup != nil && (!errors.Is(failure, cleanup) || completed.Value.Recovery.Reason != RecoveryNeedsInspection) {
+			cleanup != nil && (!errors.Is(failure, cleanup) || !completed.Value.Recovery.NeedsInspection()) {
 			t.Fatalf("primary failure = %+v, cleanup=%v", failure, cleanup)
 		}
 	}
@@ -868,10 +868,11 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		cleanupErr := errors.New("close failed")
 		cleanupFailed := settlePreparationFailure(step, enriched, nil, cleanupErr)
 		if cleanupFailed.FailureClass != task.FailureLocal ||
-			cleanupFailed.Value.Recovery.Reason != RecoveryNeedsInspection ||
+			!cleanupFailed.Value.Recovery.NeedsInspection() ||
 			cleanupFailed.Value.Recovery.SourceDrift != SourceDriftExhausted ||
 			cleanupFailed.Value.Recovery.ShareStop != ShareStopSender ||
-			cleanupFailed.Value.Recovery.Retryable() {
+			cleanupFailed.Value.Recovery.Retryable() ||
+			cleanupFailed.Value.Recovery.RetryableAfterInspection() {
 			t.Fatalf("cleanup source drift = (class=%d recovery=%+v)",
 				cleanupFailed.FailureClass, cleanupFailed.Value.Recovery)
 		}

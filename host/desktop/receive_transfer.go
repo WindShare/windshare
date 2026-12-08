@@ -560,7 +560,7 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	tr.hasSourceDrift = rec.HasSourceDrift()
-	tr.needsInspection = rec.Reason == engine.ReceiveRecoveryNeedsInspection || rec.CleanupPending() || result.CleanupError != nil
+	tr.needsInspection = rec.NeedsInspection() || result.CleanupError != nil
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention.HasRetainedOutput()
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)

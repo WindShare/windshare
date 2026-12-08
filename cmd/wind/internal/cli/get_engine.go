@@ -169,10 +169,12 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 	if recovery.SourceExhausted() {
 		a.writeCompleteLine(changedSourceGuidance)
-		if recovery.Retention.HasRetainedOutput() && (recovery.CleanupPending() || recovery.Reason == engine.ReceiveRecoveryNeedsInspection) {
-			a.writeCompleteLine("Inspect the reported failure before removing saved progress.")
-		} else if recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
-			a.writeCompleteLine("Inspect the reported failure.")
+		if recovery.NeedsInspection() {
+			if recovery.Retention.HasRetainedOutput() {
+				a.writeCompleteLine("Inspect the reported failure before removing saved progress.")
+			} else {
+				a.writeCompleteLine("Inspect the reported failure.")
+			}
 		}
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
@@ -182,22 +184,24 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
+	if recovery.NeedsInspection() {
+		if recovery.RetryableAfterInspection() {
+			a.writeCompleteLine("Inspect the reported failure before retrying.")
+		} else {
+			a.writeCompleteLine("Inspect the reported failure.")
+		}
+		if !result.BlockingOperation.IsZero() && recovery.Retention == engine.ReceiveRetentionNone {
+			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
+		} else {
+			a.reportRetainedOperationCleanup(result, outputDir)
+		}
+		return
+	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
 		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
-	case engine.ReceiveRecoveryNeedsInspection:
-		if len(result.MissingSelectionPaths) != 0 || recovery.Retention == engine.ReceiveRetentionDiscarded {
-			a.writeCompleteLine("Inspect the reported failure.")
-		} else {
-			a.writeCompleteLine("Inspect the reported failure before retrying.")
-		}
-		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
-			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
-		} else {
-			a.reportRetainedOperationCleanup(result, outputDir)
-		}
 	default:
 		if recovery.HasSourceDrift() {
 			a.writeCompleteLine(partialSourceChangeNote)
@@ -209,11 +213,12 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 }
 
 func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.Retention.HasRetainedOutput() &&
-		(result.Recovery.CleanupPending() || result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection) {
-		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
-	} else if result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
-		a.writeCompleteLine("The share has stopped. Inspect the reported failure.")
+	if result.Recovery.NeedsInspection() {
+		if result.Recovery.Retention.HasRetainedOutput() {
+			a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
+		} else {
+			a.writeCompleteLine("The share has stopped. Inspect the reported failure.")
+		}
 	}
 	a.reportRetainedOperationCleanup(result, outputDir)
 }

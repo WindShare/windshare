@@ -153,7 +153,8 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 	failure, ok := errors.AsType[Failure](withCleanup.Err)
 	if cleanupAuthority.discards != 0 || withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureLocal ||
 		!ok || !errors.Is(failure, cleanupErr) ||
-		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryNeedsInspection}) ||
+		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+		withCleanup.Value.Recovery.RetryableAfterInspection() ||
 		!slices.Equal(withCleanup.Value.MissingSelectionPaths, []string{"src/nope"}) {
 		t.Fatalf("discards=%d completion=%+v failure=%+v", cleanupAuthority.discards, withCleanup, failure)
 	}
@@ -296,7 +297,9 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 	)
 	rec := completed.Value.Recovery
 	if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-		rec.Retention != RetentionCleanupPending || !rec.CleanupPending() || rec.Reason != RecoveryNeedsInspection ||
+		rec.Retention != RetentionCleanupPending || !rec.CleanupPending() ||
+		rec.Reason != RecoverySelectionMissing || !rec.NeedsInspection() ||
+		rec.RetryableAfterInspection() ||
 		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
 		!errors.Is(completed.CleanupError, discardErr) {
 		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
@@ -310,17 +313,98 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 
 func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissingPaths(t *testing.T) {
 	closeErr := errors.New("authority close failed")
-	completed, authority, _ := runSettledSelectionAttempt(
-		t,
-		SettlementInput{Result: publishedMissingSelectionResult(t)},
-		func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
-		false,
-	)
-	rec := completed.Value.Recovery
-	if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-		rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryNeedsInspection}) ||
-		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
-		!errors.Is(completed.CleanupError, closeErr) {
-		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+	for _, tc := range []struct {
+		name        string
+		missingPath []string
+	}{
+		{name: "path selection", missingPath: []string{"src/nope"}},
+		{name: "opaque node-ID selection", missingPath: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := publishedMissingSelectionResult(t)
+			job.MissingSelectionPaths = tc.missingPath
+			completed, authority, _ := runSettledSelectionAttempt(
+				t,
+				SettlementInput{Result: job},
+				func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
+				false,
+			)
+			rec := completed.Value.Recovery
+			if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+				!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+				!slices.Equal(completed.Value.MissingSelectionPaths, tc.missingPath) ||
+				!errors.Is(completed.CleanupError, closeErr) {
+				t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+			}
+		})
 	}
+}
+
+func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t *testing.T) {
+	closeErr := errors.New("authority close failed")
+	t.Run("OutcomeSuccess", func(t *testing.T) {
+		completed, authority, _ := runSettledSelectionAttempt(
+			t,
+			SettlementInput{Result: successfulJobResult(t)},
+			func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
+			false,
+		)
+		rec := completed.Value.Recovery
+		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryNone, InspectionRequired: true}) ||
+			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+			!errors.Is(completed.CleanupError, closeErr) {
+			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+	})
+	t.Run("OutcomeSuccess with teardown CleanupError", func(t *testing.T) {
+		cleanupErr := errors.New("session close failed")
+		completed, authority, _ := runSettledSelectionAttempt(
+			t,
+			SettlementInput{Result: successfulJobResult(t), CleanupError: cleanupErr},
+			nil,
+			false,
+		)
+		rec := completed.Value.Recovery
+		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryNone, InspectionRequired: true}) ||
+			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+			!errors.Is(completed.CleanupError, cleanupErr) {
+			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+	})
+	t.Run("RecoverySourceOmitted", func(t *testing.T) {
+		omitted := successfulJobResult(t)
+		omitted.Progress.SourceOmittedEntries = 1
+		completed, authority, _ := runSettledSelectionAttempt(
+			t,
+			SettlementInput{Result: omitted},
+			func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
+			false,
+		)
+		rec := completed.Value.Recovery
+		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted, InspectionRequired: true}) ||
+			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+			!errors.Is(completed.CleanupError, closeErr) {
+			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+	})
+	t.Run("RecoveryInvalidRequest", func(t *testing.T) {
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			retained.authority = &failedOutputAuthority{closeErr: closeErr}
+			return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureCapabilityInvalid}, nil, nil)
+		})
+		rec := completed.Value.Recovery
+		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryInvalidRequest, InspectionRequired: true}) ||
+			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+			!errors.Is(completed.CleanupError, closeErr) {
+			t.Fatalf("completion=%+v", completed)
+		}
+	})
 }

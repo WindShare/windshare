@@ -24,7 +24,11 @@ const (
 type RecoveryReason uint8
 
 const (
-	RecoveryTransferFailure RecoveryReason = iota + 1
+	// RecoveryNone indicates the transfer itself completed without a domain
+	// failure reason (OutcomeSuccess). InspectionRequired may still be true if
+	// post-completion cleanup or authority close failed.
+	RecoveryNone RecoveryReason = iota
+	RecoveryTransferFailure
 	RecoveryCollision
 	RecoveryOwnershipUnknown
 	// Local checkpoint metadata disagrees with the opened remote revision.
@@ -32,7 +36,6 @@ const (
 	RecoverySelectionMissing
 	RecoverySourceOmitted
 	RecoveryInvalidRequest
-	RecoveryNeedsInspection
 )
 
 type ShareStopSource uint8
@@ -116,16 +119,21 @@ func (state SourceDriftState) String() string {
 	}
 }
 
-// Retention, ShareStop, SourceDrift, and Reason are orthogonal dimensions:
+// Retention, ShareStop, SourceDrift, InspectionRequired, and Reason are
+// orthogonal dimensions:
 //   - Retention tracks the on-disk scratch lifecycle owned by this operation.
 //   - ShareStop and SourceDrift capture link exhaustion independently of local
 //     cleanup/inspection failures so requireOutputInspection never erases them.
-//   - Reason classifies the primary fault or local remediation requirement.
+//   - InspectionRequired captures local cleanup, close, contract, or attention
+//     failures independently of Reason so consumers can tell whether the
+//     underlying request still has retryable work once the failure is resolved.
+//   - Reason classifies the primary transfer or request outcome.
 type RecoveryOutcome struct {
-	Retention   ProgressRetention
-	Reason      RecoveryReason
-	ShareStop   ShareStopSource
-	SourceDrift SourceDriftState
+	Retention          ProgressRetention
+	Reason             RecoveryReason
+	ShareStop          ShareStopSource
+	SourceDrift        SourceDriftState
+	InspectionRequired bool
 }
 
 func (outcome RecoveryOutcome) ShareStopped() bool { return outcome.ShareStop != ShareStopUnconfirmed }
@@ -140,16 +148,24 @@ func (outcome RecoveryOutcome) CleanupPending() bool {
 	return outcome.Retention == RetentionCleanupPending
 }
 
+// NeedsInspection reports whether a local cleanup, close, contract, or
+// attention failure requires inspection before acting on this operation.
+func (outcome RecoveryOutcome) NeedsInspection() bool {
+	return outcome.InspectionRequired || outcome.CleanupPending()
+}
+
 // NeedsNewLink reports when this link cannot finish any remaining unfinished
 // work because either the share ended or only source-changed items remain.
 func (outcome RecoveryOutcome) NeedsNewLink() bool {
 	return outcome.ShareStopped() || outcome.SourceExhausted()
 }
 
-// Retryable describes replaying the same request after any local remediation.
-// Link viability, pending cleanup, and the primary fault are orthogonal.
-func (outcome RecoveryOutcome) Retryable() bool {
-	if outcome.NeedsNewLink() || outcome.CleanupPending() {
+// RetryableAfterInspection reports whether replaying the same request can still
+// complete unfinished work once a reported failure is inspected and resolved.
+// Completed transfers, discarded output, pending cleanup, exhausted links,
+// missing selections, and invalid requests return false.
+func (outcome RecoveryOutcome) RetryableAfterInspection() bool {
+	if outcome.NeedsNewLink() || outcome.CleanupPending() || outcome.Retention == RetentionDiscarded {
 		return false
 	}
 	switch outcome.Reason {
@@ -158,6 +174,12 @@ func (outcome RecoveryOutcome) Retryable() bool {
 	default:
 		return false
 	}
+}
+
+// Retryable describes replaying the same request without first inspecting a
+// local cleanup, contract, or ownership failure.
+func (outcome RecoveryOutcome) Retryable() bool {
+	return !outcome.NeedsInspection() && outcome.RetryableAfterInspection()
 }
 
 // Pause is a settled attempt while the operation still owns its output. The
@@ -215,7 +237,9 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		completed = attempt(ctx, input, deps, &retained)
-		if completed.Outcome == task.OutcomeSuccess || completed.Value.Recovery.Reason == RecoverySourceOmitted ||
+		if completed.Outcome == task.OutcomeSuccess ||
+			completed.Value.Recovery.Reason == RecoverySourceOmitted ||
+			(completed.Value.Recovery.Reason == RecoveryNone && completedDirectTreeResult(completed.Value.Transfer)) ||
 			retained.operation == nil || !retained.operation.Valid() {
 			return
 		}
@@ -223,17 +247,18 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		recovery := completed.Value.Recovery
 		actions := pauseActions(recovery, control != nil)
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
-			"operation":       diagnostics.Identity(completed.Value.Operation.Bytes()),
-			"attempt":         diagnostics.Uint(attemptNumber),
-			"failure_class":   diagnostics.Uint(uint64(completed.FailureClass)),
-			"reason":          diagnostics.Uint(uint64(recovery.Reason)),
-			"retention":       diagnostics.Text(recovery.Retention.String()),
-			"share_stop":      diagnostics.Text(recovery.ShareStop.String()),
-			"source_drift":    diagnostics.Text(recovery.SourceDrift.String()),
-			"cleanup_pending": diagnostics.Bool(recovery.CleanupPending()),
-			"needs_new_link":  diagnostics.Bool(recovery.NeedsNewLink()),
-			"output_idle":     diagnostics.Bool(control != nil),
-			"retry_allowed":   diagnostics.Bool(slices.Contains(actions, RecoveryRetry)),
+			"operation":           diagnostics.Identity(completed.Value.Operation.Bytes()),
+			"attempt":             diagnostics.Uint(attemptNumber),
+			"failure_class":       diagnostics.Uint(uint64(completed.FailureClass)),
+			"reason":              diagnostics.Uint(uint64(recovery.Reason)),
+			"retention":           diagnostics.Text(recovery.Retention.String()),
+			"share_stop":          diagnostics.Text(recovery.ShareStop.String()),
+			"source_drift":        diagnostics.Text(recovery.SourceDrift.String()),
+			"inspection_required": diagnostics.Bool(recovery.NeedsInspection()),
+			"cleanup_pending":     diagnostics.Bool(recovery.CleanupPending()),
+			"needs_new_link":      diagnostics.Bool(recovery.NeedsNewLink()),
+			"output_idle":         diagnostics.Bool(control != nil),
+			"retry_allowed":       diagnostics.Bool(slices.Contains(actions, RecoveryRetry)),
 		}))
 		if ctx.Err() != nil || request.OnPause == nil || len(actions) == 0 {
 			return
@@ -293,25 +318,22 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		// Retiring the operation's scratch directory failed (for example,
 		// FinalizeTree(Success) hit a locked handle on Windows); project
 		// CleanupPending directly so callers do not rely on async rescans.
-		wasRetryable := result.Recovery.Retryable()
 		result.Recovery.Retention = RetentionCleanupPending
-		if wasRetryable || result.Recovery.Reason == RecoveryTransferFailure {
-			result.Recovery.Reason = RecoveryNeedsInspection
-		}
+		result.Recovery.InspectionRequired = true
 		return nil
 	}
 	if !control.Idle() {
 		// A retained operation that did not return to idle cannot be resumed
 		// via retry; require inspection instead of advising retry.
 		if result.Recovery.Retryable() {
-			result.Recovery.Reason = RecoveryNeedsInspection
+			result.Recovery.InspectionRequired = true
 		}
 		return nil
 	}
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
 		onlyMissingSelectionRemains(result.Transfer)
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
-	if !uncontinuable || result.Recovery.Reason == RecoveryNeedsInspection {
+	if !uncontinuable || result.Recovery.NeedsInspection() {
 		return control
 	}
 	// Terminal uncontinuable outcomes (confirmed share stop, pure
@@ -338,13 +360,14 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		result.Recovery.Retention = RetentionNone
 	}
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
-		"operation":       diagnostics.Identity(result.Operation.Bytes()),
-		"reason":          diagnostics.Uint(uint64(result.Recovery.Reason)),
-		"retention":       diagnostics.Text(result.Recovery.Retention.String()),
-		"share_stop":      diagnostics.Text(result.Recovery.ShareStop.String()),
-		"source_drift":    diagnostics.Text(result.Recovery.SourceDrift.String()),
-		"cleanup_pending": diagnostics.Bool(result.Recovery.CleanupPending()),
-		"failed":          diagnostics.Bool(err != nil),
+		"operation":           diagnostics.Identity(result.Operation.Bytes()),
+		"reason":              diagnostics.Uint(uint64(result.Recovery.Reason)),
+		"retention":           diagnostics.Text(result.Recovery.Retention.String()),
+		"share_stop":          diagnostics.Text(result.Recovery.ShareStop.String()),
+		"source_drift":        diagnostics.Text(result.Recovery.SourceDrift.String()),
+		"inspection_required": diagnostics.Bool(result.Recovery.NeedsInspection()),
+		"cleanup_pending":     diagnostics.Bool(result.Recovery.CleanupPending()),
+		"failed":              diagnostics.Bool(err != nil),
 	}))
 	return nil
 }
@@ -353,12 +376,12 @@ func requireOutputInspection(completed *task.Completion[Result], err error) {
 	completed.Err = errors.Join(Failure{Cause: err}, completed.Err)
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
 	completed.Outcome, completed.FailureClass = task.OutcomeFailed, task.FailureLocal
-	completed.Value.Recovery.Reason = RecoveryNeedsInspection
+	completed.Value.Recovery.InspectionRequired = true
 }
 
 func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {
 	switch {
-	case !idle || recovery.Reason == RecoveryNeedsInspection:
+	case !idle || recovery.NeedsInspection():
 		return nil
 	case recovery.Retryable():
 		return []RecoveryAction{RecoveryRetry, RecoveryDiscard, RecoveryExit}
@@ -367,12 +390,32 @@ func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {
 	}
 }
 
-func recoveryReason(class task.FailureClass, failure Failure, result transfer.JobResult, cleanupErr error) RecoveryReason {
+func failureRequiresInspection(failure Failure, cleanupErr error) bool {
 	if cleanupErr != nil {
-		return RecoveryNeedsInspection
+		return true
+	}
+	switch failure.Code {
+	case FailureOutputContract, FailurePeerConfiguration, FailureOutputNeedsAttention:
+		return true
+	}
+	if code, ok := failure.Fault.OutputCode(); ok && code == transferfault.OutputContract {
+		return true
+	}
+	if code, ok := failure.Fault.SessionCode(); ok && code == transferfault.SessionDependencyContract {
+		return true
+	}
+	return false
+}
+
+func recoveryReason(class task.FailureClass, failure Failure, result transfer.JobResult) RecoveryReason {
+	if completedDirectTreeResult(result) {
+		if result.Progress.SourceOmittedEntries != 0 {
+			return RecoverySourceOmitted
+		}
+		return RecoveryNone
 	}
 	// Missing selections require a new request even when a simultaneous source
-	// fault took precedence in the terminal error.
+	// fault or cleanup error took precedence in the terminal error.
 	if provesMissingSelection(result) || failure.Local == LocalSelectionMissing {
 		return RecoverySelectionMissing
 	}
@@ -381,16 +424,6 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	}
 	if class == task.FailureUsage || failure.Code == FailureInvalidInput || failure.Code == FailureCapabilityInvalid {
 		return RecoveryInvalidRequest
-	}
-	switch failure.Code {
-	case FailureOutputContract, FailurePeerConfiguration, FailureOutputNeedsAttention:
-		return RecoveryNeedsInspection
-	}
-	if code, ok := failure.Fault.OutputCode(); ok && code == transferfault.OutputContract {
-		return RecoveryNeedsInspection
-	}
-	if code, ok := failure.Fault.SessionCode(); ok && code == transferfault.SessionDependencyContract {
-		return RecoveryNeedsInspection
 	}
 	outcomes := result.Progress.FileOutcomes
 	switch {

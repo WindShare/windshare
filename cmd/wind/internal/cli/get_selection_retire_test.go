@@ -96,8 +96,9 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 				Transfer:              finishedJob,
 				MissingSelectionPaths: []string{"src/nope"},
 				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionCleanupPending,
-					Reason:    engine.ReceiveRecoveryNeedsInspection,
+					Retention:          engine.ReceiveRetentionCleanupPending,
+					Reason:             engine.ReceiveRecoverySelectionMissing,
+					InspectionRequired: true,
 				},
 			},
 		}
@@ -166,50 +167,139 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 	})
 
 	t.Run("finished selection with post-retire authority close failure avoids discard and retry claims", func(t *testing.T) {
-		operation, jobID := newGetReportingIDs(t)
-		outDir := t.TempDir()
-		app, stderr := newSourceDriftReportingApp(t)
-		runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
 		closeErr := errors.New("authority close failed")
-		completion := engine.TaskCompletion[engine.ReceiveResult]{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureLocal,
-			Err:          closeErr,
-			CleanupError: closeErr,
-			Value: engine.ReceiveResult{
-				Operation:             operation,
-				Job:                   jobID,
-				Destination:           outDir,
-				Transfer:              finishedJob,
-				MissingSelectionPaths: []string{"src/nope"},
-				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionNone,
-					Reason:    engine.ReceiveRecoveryNeedsInspection,
+		for _, tc := range []struct {
+			name    string
+			missing []string
+			present []string
+			absent  []string
+		}{
+			{
+				name:    "path selection",
+				missing: []string{"src/nope"},
+				present: []string{
+					"Not found in this share:",
+					`--only "src/nope"`,
+					"Inspect the reported failure.",
+				},
+				absent: []string{
+					"Unfinished owned output was discarded",
+					"Saved partials",
+					"before retrying",
+					"before removing saved progress",
+					"wind resume",
 				},
 			},
+			{
+				name:    "opaque node-ID selection",
+				missing: nil,
+				present: []string{
+					"Inspect the reported failure.",
+				},
+				absent: []string{
+					"Not found in this share:",
+					"Unfinished owned output was discarded",
+					"Saved partials",
+					"before retrying",
+					"before removing saved progress",
+					"wind resume",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				operation, jobID := newGetReportingIDs(t)
+				outDir := t.TempDir()
+				app, stderr := newSourceDriftReportingApp(t)
+				runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				job := finishedJob
+				job.MissingSelectionPaths = tc.missing
+				completion := engine.TaskCompletion[engine.ReceiveResult]{
+					Outcome:      engine.OutcomeFailed,
+					FailureClass: engine.FailureLocal,
+					Err:          closeErr,
+					CleanupError: closeErr,
+					Value: engine.ReceiveResult{
+						Operation:             operation,
+						Job:                   jobID,
+						Destination:           outDir,
+						Transfer:              job,
+						MissingSelectionPaths: tc.missing,
+						Recovery: engine.ReceiveRecoveryOutcome{
+							Retention:          engine.ReceiveRetentionNone,
+							Reason:             engine.ReceiveRecoverySelectionMissing,
+							InspectionRequired: true,
+						},
+					},
+				}
+				code := app.reportEngineReceive(completion, receiveReportContext{
+					selection:       selection,
+					outputDirectory: outDir,
+				}, runtime, nil)
+				runtime.Close()
+				if code != ExitFailure {
+					t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+				}
+				assertContainsAndExcludes(t, stderr.String(), tc.present, tc.absent)
+			})
 		}
-		code := app.reportEngineReceive(completion, receiveReportContext{
-			selection:       selection,
-			outputDirectory: outDir,
-		}, runtime, nil)
-		runtime.Close()
-		if code != ExitFailure {
-			t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+	})
+
+	t.Run("non-retryable terminal outcomes with post-completion close failure avoid retry claims", func(t *testing.T) {
+		closeErr := errors.New("authority close failed")
+		for _, tc := range []struct {
+			name   string
+			reason engine.ReceiveRecoveryReason
+		}{
+			{name: "completed transfer", reason: engine.ReceiveRecoveryNone},
+			{name: "source omitted", reason: engine.ReceiveRecoverySourceOmitted},
+			{name: "invalid request", reason: engine.ReceiveRecoveryInvalidRequest},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				operation, jobID := newGetReportingIDs(t)
+				outDir := t.TempDir()
+				app, stderr := newSourceDriftReportingApp(t)
+				runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				completion := engine.TaskCompletion[engine.ReceiveResult]{
+					Outcome:      engine.OutcomeFailed,
+					FailureClass: engine.FailureLocal,
+					Err:          closeErr,
+					CleanupError: closeErr,
+					Value: engine.ReceiveResult{
+						Operation:   operation,
+						Job:         jobID,
+						Destination: outDir,
+						Transfer:    finishedJob,
+						Recovery: engine.ReceiveRecoveryOutcome{
+							Retention:          engine.ReceiveRetentionNone,
+							Reason:             tc.reason,
+							InspectionRequired: true,
+						},
+					},
+				}
+				code := app.reportEngineReceive(completion, receiveReportContext{
+					outputDirectory: outDir,
+				}, runtime, nil)
+				runtime.Close()
+				if code != ExitFailure {
+					t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+				}
+				assertContainsAndExcludes(t, stderr.String(), []string{
+					"Inspect the reported failure.",
+				}, []string{
+					"before retrying",
+					"before removing saved progress",
+					"Unfinished owned output was discarded",
+					"Saved partials",
+					"wind resume",
+				})
+			})
 		}
-		assertContainsAndExcludes(t, stderr.String(), []string{
-			"Not found in this share:",
-			`--only "src/nope"`,
-			"Inspect the reported failure.",
-		}, []string{
-			"Unfinished owned output was discarded",
-			"Saved partials",
-			"before retrying",
-			"before removing saved progress",
-			"wind resume",
-		})
 	})
 
 	t.Run("discarded output with post-retire close failure omits saved-progress removal and retry claims", func(t *testing.T) {
@@ -223,9 +313,10 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{
 				name: "share stopped",
 				rec: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionDiscarded,
-					Reason:    engine.ReceiveRecoveryNeedsInspection,
-					ShareStop: engine.ReceiveShareStopSender,
+					Retention:          engine.ReceiveRetentionDiscarded,
+					Reason:             engine.ReceiveRecoverySelectionMissing,
+					ShareStop:          engine.ReceiveShareStopSender,
+					InspectionRequired: true,
 				},
 				missing: []string{"src/nope"},
 				present: []string{
@@ -238,9 +329,10 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{
 				name: "source exhausted",
 				rec: engine.ReceiveRecoveryOutcome{
-					Retention:   engine.ReceiveRetentionDiscarded,
-					Reason:      engine.ReceiveRecoveryNeedsInspection,
-					SourceDrift: engine.ReceiveSourceDriftExhausted,
+					Retention:          engine.ReceiveRetentionDiscarded,
+					Reason:             engine.ReceiveRecoveryTransferFailure,
+					SourceDrift:        engine.ReceiveSourceDriftExhausted,
+					InspectionRequired: true,
 				},
 				present: []string{
 					"Unfinished owned output was discarded; completed files were kept.",
@@ -251,8 +343,9 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			{
 				name: "interactive discard",
 				rec: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionDiscarded,
-					Reason:    engine.ReceiveRecoveryNeedsInspection,
+					Retention:          engine.ReceiveRetentionDiscarded,
+					Reason:             engine.ReceiveRecoveryTransferFailure,
+					InspectionRequired: true,
 				},
 				present: []string{
 					"Unfinished owned output was discarded; completed files were kept.",
@@ -318,7 +411,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Mirror settleRetainedOutput skipping auto-retire when Reason is NeedsInspection.
+		// Mirror settleRetainedOutput skipping auto-retire when NeedsInspection() is true.
 		settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
 		code := app.reportEngineReceive(settled, receiveReportContext{
 			selection:       selection,
@@ -369,8 +462,9 @@ func TestNeedsInspectionWithRetainedCheckpointsReportsCleanupCommands(t *testing
 				},
 			},
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionCheckpoints,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				Retention:          engine.ReceiveRetentionCheckpoints,
+				Reason:             engine.ReceiveRecoveryTransferFailure,
+				InspectionRequired: true,
 			},
 		},
 	}

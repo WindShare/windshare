@@ -45,6 +45,7 @@ const (
 	ReceiveRecoveryExit                       = receive.RecoveryExit
 	ReceiveRecoveryRetry                      = receive.RecoveryRetry
 	ReceiveRecoveryDiscard                    = receive.RecoveryDiscard
+	ReceiveRecoveryNone                       = receive.RecoveryNone
 	ReceiveRecoveryTransferFailure            = receive.RecoveryTransferFailure
 	ReceiveRecoveryCollision                  = receive.RecoveryCollision
 	ReceiveRecoveryOwnershipUnknown           = receive.RecoveryOwnershipUnknown
@@ -52,7 +53,6 @@ const (
 	ReceiveRecoverySelectionMissing           = receive.RecoverySelectionMissing
 	ReceiveRecoverySourceOmitted              = receive.RecoverySourceOmitted
 	ReceiveRecoveryInvalidRequest             = receive.RecoveryInvalidRequest
-	ReceiveRecoveryNeedsInspection            = receive.RecoveryNeedsInspection
 	ReceiveShareStopUnconfirmed               = receive.ShareStopUnconfirmed
 	ReceiveShareStopSender                    = receive.ShareStopSender
 	ReceiveShareStopRelays                    = receive.ShareStopRelays

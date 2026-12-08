@@ -132,8 +132,9 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 			OutputAttention:   recovery.AttentionCleanup,
 			Destination:       destRoot,
 			Recovery: engine.ReceiveRecoveryOutcome{
-				Retention: engine.ReceiveRetentionNone,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				Retention:          engine.ReceiveRetentionNone,
+				Reason:             engine.ReceiveRecoveryTransferFailure,
+				InspectionRequired: true,
 			},
 		},
 	})

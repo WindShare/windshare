@@ -232,14 +232,16 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
 	}
+	primaryClass, primaryFailure := class, failure
 	if cleanupErr != nil {
 		failure = Failure{Cause: cleanupErr}
 		class = task.FailureLocal
 	}
 	value := Result{Recovery: RecoveryOutcome{
-		Reason:      recoveryReason(class, failure, transfer.JobResult{}, cleanupErr),
-		ShareStop:   stop,
-		SourceDrift: sourceDrift,
+		Reason:             recoveryReason(primaryClass, primaryFailure, transfer.JobResult{}),
+		ShareStop:          stop,
+		SourceDrift:        sourceDrift,
+		InspectionRequired: failureRequiresInspection(primaryFailure, cleanupErr),
 	}}
 	if selectionMissing {
 		if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](cause); ok && unmatched != nil {
@@ -328,9 +330,10 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			}
 		}
 		result.Value.Recovery = RecoveryOutcome{
-			Reason:      recoveryReason(class, failure, r, input.CleanupError),
-			ShareStop:   stop,
-			SourceDrift: settledSourceDrift(r),
+			Reason:             recoveryReason(class, failure, r),
+			ShareStop:          stop,
+			SourceDrift:        settledSourceDrift(r),
+			InspectionRequired: failureRequiresInspection(failure, input.CleanupError),
 		}
 		result.Err = errors.Join(failure, input.diagnosticCauses())
 	}
@@ -339,9 +342,9 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 
 func settledShareStop(input SettlementInput, failure Failure) ShareStopSource {
 	r := input.Result
-	if failure.Local == LocalSourceOmitted || onlyMissingSelectionRemains(r) {
+	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) || onlyMissingSelectionRemains(r) {
 		// Every matched item is already published; keep a teardown share stop
-		// from masking the authoritative omission or missing-selection outcome.
+		// from masking the authoritative completion, omission, or missing-selection outcome.
 		return ShareStopUnconfirmed
 	}
 	return shareStopSource(
@@ -378,6 +381,10 @@ func settledMissingSelectionPaths(r transfer.JobResult) []string {
 
 func provesMissingSelection(r transfer.JobResult) bool {
 	return r.Outcome == transfer.DirectTreeOutcomePartial && r.Progress.Discovery == transfer.DiscoveryComplete && r.Progress.CountersExact && containsExactError(r.SelectionResolutionFailure, transfer.ErrSelectionTargetMissing)
+}
+
+func completedDirectTreeResult(r transfer.JobResult) bool {
+	return r.Outcome == transfer.DirectTreeOutcomeSuccess && successfulGetResult(r)
 }
 
 func successfulGetResult(r transfer.JobResult) bool {
@@ -496,7 +503,7 @@ func resultFailure(input SettlementInput, class task.FailureClass) Failure {
 			}
 		}
 	}
-	if r.Outcome == transfer.DirectTreeOutcomeSuccess && successfulGetResult(r) && r.Progress.SourceOmittedEntries != 0 {
+	if completedDirectTreeResult(r) && r.Progress.SourceOmittedEntries != 0 {
 		return Failure{Local: LocalSourceOmitted}
 	}
 	for _, cause := range []error{input.AdmissionError, input.RuntimeError, input.ConnectionError, input.ReplacementError, input.ContextError, r.TerminationCause, r.SettlementFailure, r.SelectionResolutionFailure, r.SourceDriftFailure} {
