@@ -331,7 +331,7 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		return nil
 	}
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
-		onlyMissingSelectionRemains(result.Transfer)
+		result.Transfer.OnlyMissingSelectionTargets()
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
 	if !uncontinuable || result.Recovery.NeedsInspection() {
 		return control
@@ -416,7 +416,7 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 	}
 	// Missing selections require a new request even when a simultaneous source
 	// fault or cleanup error took precedence in the terminal error.
-	if provesMissingSelection(result) || failure.Local == LocalSelectionMissing {
+	if result.ProvesMissingSelection() || failure.Local == LocalSelectionMissing {
 		return RecoverySelectionMissing
 	}
 	if failure.Local == LocalSourceOmitted {

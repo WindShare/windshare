@@ -83,6 +83,21 @@ func (interruption TransferInterruption) Valid() bool {
 	return interruption >= TransferInterruptionCanceled && interruption <= TransferInterruptionDeadline
 }
 
+// SelectionFailureReason is the closed, authoritative reason explicit
+// selection targets did not all resolve against a complete catalog. Keeping it
+// separate from SelectionResolutionFailure ensures error values remain
+// diagnostic only and cannot be spoofed to alter settlement or automatic
+// scratch retirement.
+type SelectionFailureReason uint8
+
+const (
+	SelectionFailureTargetMissing SelectionFailureReason = iota + 1
+)
+
+func (reason SelectionFailureReason) Valid() bool {
+	return reason == SelectionFailureTargetMissing
+}
+
 type FailureStage uint8
 
 const (
@@ -216,13 +231,15 @@ type JobResult struct {
 	OmittedFileFailures            uint64
 	RevisionCleanupFailures        []RevisionCleanupFailure
 	OmittedRevisionCleanupFailures uint64
-	// SelectionResolutionFailure is separate from bounded diagnostics because a
-	// proven explicit miss is an authoritative job outcome, not an incidental detail.
+	// SelectionResolutionFailure preserves the diagnostic selection-resolution
+	// error separately from bounded item diagnostics; SelectionFailureReason is
+	// the authoritative settlement value.
 	SelectionResolutionFailure error
+	SelectionFailureReason     SelectionFailureReason
 	// MissingSelectionPaths lists the canonical catalog-path targets, sorted,
 	// that a complete catalog proved absent. It is non-empty only alongside
-	// SelectionResolutionFailure and is nil for node-ID selections, so consumers
-	// can name the paths without parsing error text.
+	// SelectionFailureTargetMissing and is nil for node-ID selections, so
+	// consumers can name the paths without parsing error text.
 	MissingSelectionPaths []string
 	// SourceDriftFailure preserves the first semantic drift outcome even when its
 	// per-file or per-directory diagnostic is omitted by the retention budget.
@@ -541,6 +558,7 @@ func (r *jobRun) completeDiscovery(
 		); missingErr != nil {
 			// Absence proven by a complete catalog is a closed selection result,
 			// not a resumable transport or output failure.
+			r.selectionFailureReason = SelectionFailureTargetMissing
 			r.selectionResolutionFailure = missingErr
 			r.missingSelectionPaths = missingPaths
 		}

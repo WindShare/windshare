@@ -17,6 +17,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 	finishedJob := transfer.JobResult{
 		Outcome:                    transfer.DirectTreeOutcomePartial,
 		Settlement:                 partial,
+		SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 		SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 		MissingSelectionPaths:      []string{"src/nope"},
 		SucceededFiles:             1,

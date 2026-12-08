@@ -44,6 +44,7 @@ func TestInvalidSelectionPreservesProgressWithoutOfferingSameRequestRetry(t *tes
 				*retained = prepared
 				result, err := Settle(SettlementInput{Result: transfer.JobResult{
 					Outcome:                    transfer.DirectTreeOutcomePartial,
+					SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 					Progress: transfer.ReceiveProgressSnapshot{
 						Discovery: transfer.DiscoveryComplete, CountersExact: true,

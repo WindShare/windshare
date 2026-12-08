@@ -23,6 +23,13 @@ import (
 type opaqueCanaryError struct{ value string }
 
 func (e opaqueCanaryError) Error() string { return e.value }
+
+type spoofedMissingSelectionError struct{}
+
+func (spoofedMissingSelectionError) Error() string { return "spoofed missing selection" }
+func (spoofedMissingSelectionError) Is(target error) bool {
+	return target == transfer.ErrSelectionTargetMissing
+}
 func TestReceiveSettlementPreservesOutcomeAndFailurePrecedence(t *testing.T) {
 	destination := "C:/downloads/result"
 	success := successfulJobResult(t)
@@ -49,32 +56,52 @@ func TestReceiveSettlementPreservesOutcomeAndFailurePrecedence(t *testing.T) {
 		{"nominal success invariant failure", func(input *SettlementInput) {
 			input.Result.Progress.PublishedBytes--
 		}, task.OutcomeFailed, task.FailureLocal, false},
+		{"nominal success rejects reusable partial bytes", func(input *SettlementInput) {
+			input.Result.Progress.RestartReusableBytes = 1
+		}, task.OutcomeFailed, task.FailureLocal, false},
+		{"nominal success rejects selection failure reason", func(input *SettlementInput) {
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
+		}, task.OutcomeFailed, task.FailureLocal, false},
 		{"partial missing selection", func(input *SettlementInput) {
 			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
 			input.Result.SelectionResolutionFailure = fmt.Errorf("selection wrapper: %w", transfer.ErrSelectionTargetMissing)
 		}, task.OutcomePartial, task.FailureUsage, false},
 		{"exact missing selection outranks caller cancel", func(input *SettlementInput) {
 			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
 			input.Result.SelectionResolutionFailure = transfer.ErrSelectionTargetMissing
 			input.ContextError = context.Canceled
 		}, task.OutcomePartial, task.FailureUsage, false},
+		{"spoofed selection error without reason does not prove missing selection", func(input *SettlementInput) {
+			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionResolutionFailure = spoofedMissingSelectionError{}
+		}, task.OutcomePartial, task.FailureLocal, false},
+		{"sentinel selection error without reason does not prove missing selection", func(input *SettlementInput) {
+			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionResolutionFailure = transfer.ErrSelectionTargetMissing
+		}, task.OutcomePartial, task.FailureLocal, false},
 		{"inexact complete discovery does not prove missing selection", func(input *SettlementInput) {
 			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
 			input.Result.SelectionResolutionFailure = fmt.Errorf("selection wrapper: %w", transfer.ErrSelectionTargetMissing)
 			input.Result.Progress.CountersExact = false
 		}, task.OutcomePartial, task.FailureLocal, false},
 		{"failed discovery does not prove missing selection", func(input *SettlementInput) {
 			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
 			input.Result.SelectionResolutionFailure = transfer.ErrSelectionTargetMissing
 			input.Result.Progress.Discovery = transfer.DiscoveryFailed
 		}, task.OutcomePartial, task.FailureLocal, false},
 		{"open discovery does not prove missing selection", func(input *SettlementInput) {
 			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
 			input.Result.SelectionResolutionFailure = transfer.ErrSelectionTargetMissing
 			input.Result.Progress.Discovery = transfer.DiscoveryOpen
 		}, task.OutcomePartial, task.FailureLocal, false},
 		{"drift outranks exact missing selection network and cancel", func(input *SettlementInput) {
 			input.Result.Outcome = transfer.DirectTreeOutcomePartial
+			input.Result.SelectionFailureReason = transfer.SelectionFailureTargetMissing
 			input.Result.SelectionResolutionFailure = transfer.ErrSelectionTargetMissing
 			input.Result.SourceDriftFault = sourceDrift
 			input.RuntimeError = opaqueCanaryError{"relay-token-canary"}
@@ -361,6 +388,13 @@ func TestReceiveSettlementRejectsInvalidFileInterruption(t *testing.T) {
 	invalid.Files = []transfer.FileJobFailure{{Path: "dir/file.bin", Interruption: transfer.TransferInterruption(99)}}
 	if _, err := Settle(SettlementInput{Result: invalid}); !errors.Is(err, ErrInvalidResult) {
 		t.Fatalf("invalid file interruption err = %v, want ErrInvalidResult", err)
+	}
+
+	invalidSelection := successfulJobResult(t)
+	invalidSelection.Outcome = transfer.DirectTreeOutcomePartial
+	invalidSelection.SelectionFailureReason = transfer.SelectionFailureReason(99)
+	if _, err := Settle(SettlementInput{Result: invalidSelection}); !errors.Is(err, ErrInvalidResult) {
+		t.Fatalf("invalid selection failure reason err = %v, want ErrInvalidResult", err)
 	}
 }
 

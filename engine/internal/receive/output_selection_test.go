@@ -232,6 +232,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	transferCleanupSettled, err := Settle(SettlementInput{
 		Result: transfer.JobResult{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
@@ -254,15 +255,23 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	for _, unproved := range []transfer.JobResult{
 		{
 			Outcome:                    transfer.DirectTreeOutcomePaused,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 		{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: false},
+		},
+		{
+			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionResolutionFailure: spoofedMissingSelectionError{},
+			MissingSelectionPaths:      []string{"missing-root"},
+			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 	} {
 		settled, settleErr := Settle(SettlementInput{Result: unproved})
@@ -278,6 +287,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		Result: transfer.JobResult{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SourceDriftFault:           driftFault,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},

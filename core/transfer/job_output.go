@@ -2,7 +2,6 @@ package transfer
 
 import (
 	"context"
-	"errors"
 	"math"
 	"time"
 
@@ -220,7 +219,8 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 	}
 	outcome := DirectTreeOutcomeSuccess
 	if len(directories) != 0 || len(files) != 0 || omittedDirectories != 0 || omittedFiles != 0 ||
-		r.selectionResolutionFailure != nil || sourceDriftFailure != nil || !r.selectionFullyPublished() {
+		r.selectionFailureReason != 0 || r.selectionResolutionFailure != nil ||
+		sourceDriftFailure != nil || !r.selectionFullyPublished() {
 		outcome = DirectTreeOutcomePartial
 	}
 	outcome = r.settleJob(ctx, outcome)
@@ -233,6 +233,7 @@ func (r *jobRun) finish(ctx context.Context) JobResult {
 		RevisionCleanupFailures:        r.revisionCleanupFailures,
 		OmittedRevisionCleanupFailures: r.omittedRevisionCleanupFailures,
 		SelectionResolutionFailure:     r.selectionResolutionFailure,
+		SelectionFailureReason:         r.selectionFailureReason,
 		MissingSelectionPaths:          r.missingSelectionPaths,
 		SourceDriftFailure:             sourceDriftFailure.Err(),
 		SourceDriftFault:               sourceDriftFailure.Fault(),
@@ -260,7 +261,8 @@ func (r *jobRun) selectionFullyPublished() bool {
 
 // PublishedEveryDiscoveredFile proves that discovery completed with exact
 // accounting, no transfer, settlement, source-drift, or item failure occurred,
-// and every discovered file and byte is durably published.
+// no reusable partial ranges remain, and every discovered file and byte is
+// durably published.
 func (r JobResult) PublishedEveryDiscoveredFile() bool {
 	p := r.Progress
 	f := p.FileOutcomes
@@ -272,6 +274,7 @@ func (r JobResult) PublishedEveryDiscoveredFile() bool {
 		f.PausedFiles == 0 && f.CollisionFiles == 0 && f.FailedFiles == 0 && f.ItemBlockedFiles == 0 &&
 		f.RevisionConflictFiles == 0 && f.CheckpointInvalidFiles == 0 && f.OwnedObjectUnknownFiles == 0 &&
 		p.Discovery == DiscoveryComplete && p.CountersExact &&
+		p.RestartReusableBytes == 0 &&
 		p.PublishedFiles == f.PublishedFiles() &&
 		p.PublishedFiles == r.SucceededFiles && p.PublishedFiles == p.DiscoveredFiles &&
 		p.PublishedBytes == p.DiscoveredBytes &&
@@ -279,15 +282,24 @@ func (r JobResult) PublishedEveryDiscoveredFile() bool {
 		p.VerifiedBytes == p.DiscoveredBytes-p.PreviouslyPublishedBytes
 }
 
+// ProvesMissingSelection reports whether complete, exact discovery finalized
+// the tree as partial with a proven missing explicit selection target. Other
+// matched items may still remain unfinished; use OnlyMissingSelectionTargets
+// before retiring retained output.
+func (r JobResult) ProvesMissingSelection() bool {
+	return r.Outcome == DirectTreeOutcomePartial &&
+		r.Progress.Discovery == DiscoveryComplete &&
+		r.Progress.CountersExact &&
+		r.SelectionFailureReason == SelectionFailureTargetMissing
+}
+
 // OnlyMissingSelectionTargets proves that the tree finalized as partial solely
 // because an explicit selection target was absent: every matched file is
 // published and no reusable partial ranges remain, so retrying the same link
 // and selection can never complete the missing target.
 func (r JobResult) OnlyMissingSelectionTargets() bool {
-	return r.Outcome == DirectTreeOutcomePartial &&
+	return r.ProvesMissingSelection() &&
 		r.Settlement.Kind() == DirectTreeSettlementPartial &&
-		errors.Is(r.SelectionResolutionFailure, ErrSelectionTargetMissing) &&
-		r.Progress.RestartReusableBytes == 0 &&
 		r.PublishedEveryDiscoveredFile()
 }
 
@@ -302,7 +314,7 @@ func (r JobResult) OnlySourceChangedItems() bool {
 	p := r.Progress
 	f := p.FileOutcomes
 	if r.Outcome != DirectTreeOutcomePartial || !r.SourceDriftFault.Valid() ||
-		r.SelectionResolutionFailure != nil ||
+		r.SelectionFailureReason != 0 || r.SelectionResolutionFailure != nil ||
 		r.TerminationCause != nil || r.TerminationFault.Valid() || r.TerminationInterruption != 0 ||
 		r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0 ||
 		!p.CountersExact || f.CollisionFiles != 0 || f.ItemBlockedFiles != 0 {

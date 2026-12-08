@@ -205,6 +205,7 @@ func TestGetResultIntegrationPreservesEveryNonSuccessExitClass(t *testing.T) {
 				Progress: transfer.ReceiveProgressSnapshot{
 					Discovery: transfer.DiscoveryComplete, CountersExact: true,
 				},
+				SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 				SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			},
 			wantExit: ExitUsage, wantText: "selected content was not found",
@@ -399,6 +400,7 @@ func TestMissingSelectionEchoesTypedOnlyValuesInCommandLineOrder(t *testing.T) {
 				Result: transfer.JobResult{
 					Outcome:                    transfer.DirectTreeOutcomePartial,
 					Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
+					SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 					MissingSelectionPaths:      test.missing,
 				},

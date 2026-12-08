@@ -261,18 +261,27 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		Err: errors.Join(failure, cause), CleanupError: cleanupErr}
 }
 
-func Settle(input SettlementInput) (task.Completion[Result], error) {
+func validSettlementInput(input SettlementInput) bool {
 	r := input.Result
 	if r.TerminationInterruption != 0 && !r.TerminationInterruption.Valid() ||
 		r.SettlementInterruption != 0 && !r.SettlementInterruption.Valid() ||
+		r.SelectionFailureReason != 0 && !r.SelectionFailureReason.Valid() ||
 		!input.NameAdjustments.Valid() {
-		return task.Completion[Result]{}, ErrInvalidResult
+		return false
 	}
 	for _, file := range r.Files {
 		if file.Interruption != 0 && !file.Interruption.Valid() {
-			return task.Completion[Result]{}, ErrInvalidResult
+			return false
 		}
 	}
+	return true
+}
+
+func Settle(input SettlementInput) (task.Completion[Result], error) {
+	if !validSettlementInput(input) {
+		return task.Completion[Result]{}, ErrInvalidResult
+	}
+	r := input.Result
 	outcome := task.OutcomeFailed
 	switch r.Outcome {
 	case transfer.DirectTreeOutcomeSuccess:
@@ -298,7 +307,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		class = task.FailureSourceDrift
 	case outcome == task.OutcomeSuccess:
 		class = task.FailureNone
-	case provesMissingSelection(r) && input.CleanupError == nil:
+	case r.ProvesMissingSelection() && input.CleanupError == nil:
 		class = task.FailureUsage
 	case resultHasTerminalNetworkFault(r):
 		class = task.FailureNetwork
@@ -342,7 +351,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 
 func settledShareStop(input SettlementInput, failure Failure) ShareStopSource {
 	r := input.Result
-	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) || onlyMissingSelectionRemains(r) {
+	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) || r.OnlyMissingSelectionTargets() {
 		// Every matched item is already published; keep a teardown share stop
 		// from masking the authoritative completion, omission, or missing-selection outcome.
 		return ShareStopUnconfirmed
@@ -373,14 +382,10 @@ func (input SettlementInput) diagnosticCauses() error {
 }
 
 func settledMissingSelectionPaths(r transfer.JobResult) []string {
-	if !provesMissingSelection(r) {
+	if !r.ProvesMissingSelection() {
 		return nil
 	}
 	return slices.Clone(r.MissingSelectionPaths)
-}
-
-func provesMissingSelection(r transfer.JobResult) bool {
-	return r.Outcome == transfer.DirectTreeOutcomePartial && r.Progress.Discovery == transfer.DiscoveryComplete && r.Progress.CountersExact && containsExactError(r.SelectionResolutionFailure, transfer.ErrSelectionTargetMissing)
 }
 
 func completedDirectTreeResult(r transfer.JobResult) bool {
@@ -388,16 +393,10 @@ func completedDirectTreeResult(r transfer.JobResult) bool {
 }
 
 func successfulGetResult(r transfer.JobResult) bool {
-	return r.SelectionResolutionFailure == nil &&
+	return r.SelectionFailureReason == 0 &&
+		r.SelectionResolutionFailure == nil &&
 		r.Settlement.Kind() == transfer.DirectTreeSettlementSuccess &&
 		r.PublishedEveryDiscoveredFile()
-}
-
-// onlyMissingSelectionRemains combines exact error-identity proof with
-// core/transfer's complete-publication proof so untrusted error wrappers cannot
-// trigger automatic scratch retirement.
-func onlyMissingSelectionRemains(r transfer.JobResult) bool {
-	return provesMissingSelection(r) && r.OnlyMissingSelectionTargets()
 }
 func resultHasTerminalNetworkFault(r transfer.JobResult) bool {
 	return isTerminalSessionFault(r.TerminationFault)

@@ -26,6 +26,7 @@ func publishedMissingSelectionResult(t *testing.T) transfer.JobResult {
 	return transfer.JobResult{
 		Outcome:                    transfer.DirectTreeOutcomePartial,
 		Settlement:                 settlement,
+		SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 		SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 		MissingSelectionPaths:      []string{"src/nope"},
 		SucceededFiles:             1,
@@ -190,6 +191,7 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 				Result: transfer.JobResult{
 					Outcome:                    transfer.DirectTreeOutcomePaused,
 					TerminationFault:           transport,
+					SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 					MissingSelectionPaths:      []string{"src/nope"},
 					SucceededFiles:             1,
@@ -216,6 +218,7 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 			Result: transfer.JobResult{
 				Outcome:                    transfer.DirectTreeOutcomePartial,
 				Settlement:                 partial,
+				SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 				SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 				MissingSelectionPaths:      []string{"src/nope"},
 				SucceededFiles:             2,
@@ -269,6 +272,10 @@ func TestMissingSelectionKeepsOperationWhileOtherWorkRemains(t *testing.T) {
 		{"incomplete discovery", func(r *transfer.JobResult) { r.Progress.Discovery = transfer.DiscoveryFailed }, nil},
 		{"failed settlement", func(r *transfer.JobResult) {
 			r.Settlement, _ = transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementFailed)
+		}, nil},
+		{"spoofed selection error without authoritative reason", func(r *transfer.JobResult) {
+			r.SelectionFailureReason = 0
+			r.SelectionResolutionFailure = spoofedMissingSelectionError{}
 		}, nil},
 		{"busy non-idle operation", nil, func(a *retainedAttemptAuthority) { a.busy = true }},
 	} {
