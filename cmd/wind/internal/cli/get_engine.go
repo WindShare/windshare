@@ -189,16 +189,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		return
 	}
 	if recovery.NeedsInspection() {
-		if recovery.RetryableAfterInspection() {
-			a.writeCompleteLine("Inspect the reported failure before retrying.")
-		} else {
-			a.writeCompleteLine("Inspect the reported failure.")
-		}
-		if !result.BlockingOperation.IsZero() && recovery.Retention == engine.ReceiveRetentionNone {
-			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
-		} else {
-			a.reportRetainedOperationCleanup(result, outputDir)
-		}
+		a.reportInspectionReceiveRecovery(result, outputDir)
 		return
 	}
 	switch recovery.Reason {
@@ -220,6 +211,25 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	}
 }
 
+func (a *App) reportInspectionReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
+	recovery := result.Recovery
+	switch {
+	case recovery.RetryableAfterInspection() && hasOwnedRetainedOutput(result):
+		// Keep NeedsInspection from advising an unconditional wind resume retry
+		// while bridging saved-partials recovery and optional discard cleanup.
+		a.writeCompleteLine("Inspect the reported failure before retrying or removing saved progress.")
+	case recovery.RetryableAfterInspection():
+		a.writeCompleteLine("Inspect the reported failure before retrying.")
+	default:
+		a.writeCompleteLine("Inspect the reported failure.")
+	}
+	if !result.BlockingOperation.IsZero() && recovery.Retention == engine.ReceiveRetentionNone {
+		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
+		return
+	}
+	a.reportRetainedOperationCleanup(result, outputDir)
+}
+
 func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
 	if result.Recovery.NeedsInspection() {
 		if result.Recovery.Retention.HasRetainedOutput() {
@@ -238,8 +248,12 @@ const (
 	partialSourceChangeNote = "Items " + changedSourceLabel + " need a new link from the sender."
 )
 
+func hasOwnedRetainedOutput(result engine.ReceiveResult) bool {
+	return result.Recovery.Retention.HasRetainedOutput() && !result.Operation.IsZero()
+}
+
 func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.Retention.HasRetainedOutput() && !result.Operation.IsZero() {
+	if hasOwnedRetainedOutput(result) {
 		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
 		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 	}

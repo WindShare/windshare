@@ -571,11 +571,50 @@ func TestNeedsInspectionWithRetainedCheckpointsReportsCleanupCommands(t *testing
 	}
 	assertContainsAndExcludes(t, stderr.String(), []string{
 		"Saved partials: 512 B.",
-		"Inspect the reported failure before retrying.",
+		"Inspect the reported failure before retrying or removing saved progress.",
 		fmt.Sprintf("Look for operation ID %x in: wind resume list -o", operation.Bytes()),
 		"wind resume discard -o",
 	}, []string{
 		"wind resume retry",
+	})
+}
+
+func TestNeedsInspectionWithoutOwnedOperationKeepsRetryOnlyLeadIn(t *testing.T) {
+	_, jobID := newGetReportingIDs(t)
+	outDir := t.TempDir()
+	app, stderr := newSourceDriftReportingApp(t)
+	runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeErr := errors.New("authority close failed")
+	completion := engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          closeErr,
+		CleanupError: closeErr,
+		Value: engine.ReceiveResult{
+			Job:         jobID,
+			Destination: outDir,
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention:          engine.ReceiveRetentionCheckpoints,
+				Reason:             engine.ReceiveRecoveryTransferFailure,
+				InspectionRequired: true,
+			},
+		},
+	}
+	code := app.reportEngineReceive(completion, receiveReportContext{
+		outputDirectory: outDir,
+	}, runtime, nil)
+	runtime.Close()
+	if code != ExitFailure {
+		t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+	}
+	assertContainsAndExcludes(t, stderr.String(), []string{
+		"Inspect the reported failure before retrying.",
+	}, []string{
+		"removing saved progress",
+		"wind resume",
 	})
 }
 
