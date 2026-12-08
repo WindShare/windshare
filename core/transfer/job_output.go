@@ -264,10 +264,31 @@ func (r *jobRun) selectionFullyPublished() bool {
 // no reusable partial ranges remain, and every discovered file and byte is
 // durably published.
 func (r JobResult) PublishedEveryDiscoveredFile() bool {
+	return r.SettlementFailure == nil && !r.SettlementFault.Valid() && r.SettlementInterruption == 0 &&
+		r.publishedEveryDiscoveredFileIgnoringSettlement()
+}
+
+// FailedPostPublicationSettlement proves that every discovered file and byte
+// was durably published with exact accounting and no transfer, selection, or
+// source-drift errors, and that only final tree settlement failed.
+func (r JobResult) FailedPostPublicationSettlement() bool {
+	if r.Outcome != DirectTreeOutcomePaused ||
+		r.Settlement.Kind() != 0 ||
+		r.SelectionFailureReason != 0 ||
+		r.SelectionResolutionFailure != nil {
+		return false
+	}
+	hasSettlementError := r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0
+	if !hasSettlementError {
+		return false
+	}
+	return r.publishedEveryDiscoveredFileIgnoringSettlement()
+}
+
+func (r JobResult) publishedEveryDiscoveredFileIgnoringSettlement() bool {
 	p := r.Progress
 	f := p.FileOutcomes
 	return r.TerminationCause == nil && !r.TerminationFault.Valid() && r.TerminationInterruption == 0 &&
-		r.SettlementFailure == nil && !r.SettlementFault.Valid() && r.SettlementInterruption == 0 &&
 		r.SourceDriftFailure == nil && !r.SourceDriftFault.Valid() &&
 		len(r.Directories) == 0 && len(r.Files) == 0 &&
 		r.OmittedDirectoryFailures == 0 && r.OmittedFileFailures == 0 &&

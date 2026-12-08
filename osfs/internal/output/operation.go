@@ -527,7 +527,7 @@ func (op *Operation) Discard(ctx context.Context) error {
 			operationID:  op.intent.OperationID(),
 			intentDigest: op.intent.Digest(),
 		})
-		return DiagnoseFailure(FailureClose, retireErr)
+		return wrapRetirementFailure(retireErr)
 	}
 	return nil
 }

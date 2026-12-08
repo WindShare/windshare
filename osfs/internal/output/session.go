@@ -554,10 +554,7 @@ func (s *Session) FinalizeTree(
 		retired, cleanupErr := s.retireCompletedOperation()
 		s.op.recordRetirement(retired)
 		if cleanupErr != nil {
-			finalErr := DiagnoseFailure(
-				FailureClose,
-				wrapOutputFaultError(transferfault.OutputStateIO, "retire operation control directory", cleanupErr),
-			)
+			finalErr := wrapRetirementFailure(cleanupErr)
 			s.completeClose(done, transfer.DirectTreeSettlement{}, finalErr)
 			s.emitCloseFailureTrace("finalize_tree", retirementFailureDecision(retired), FailureClose, cleanupErr)
 			return transfer.DirectTreeSettlement{}, finalErr

@@ -620,3 +620,69 @@ func TestJobResultOnlyMissingSelectionTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestJobResultFailedPostPublicationSettlement(t *testing.T) {
+	outputIO := mustOutputFault(fault.ScopeOutputPause, fault.OutputStateIO)
+	base := func() JobResult {
+		return JobResult{
+			Outcome:           DirectTreeOutcomePaused,
+			SettlementFailure: fault.Wrap(outputIO, errors.New("retire failed")),
+			SettlementFault:   outputIO,
+			SucceededFiles:    1,
+			Progress: ReceiveProgressSnapshot{
+				Discovery:       DiscoveryComplete,
+				CountersExact:   true,
+				DiscoveredFiles: 1,
+				DiscoveredBytes: 128,
+				PublishedFiles:  1,
+				PublishedBytes:  128,
+				VerifiedBytes:   128,
+				FileOutcomes:    FileOutcomeSummary{DownloadedFiles: 1},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*JobResult)
+		want   bool
+	}{
+		{"published with settlement fault", func(*JobResult) {}, true},
+		{"published with settlement interruption", func(r *JobResult) {
+			r.SettlementFailure = context.DeadlineExceeded
+			r.SettlementFault = fault.Fault{}
+			r.SettlementInterruption = TransferInterruptionDeadline
+		}, true},
+		{"no settlement error", func(r *JobResult) {
+			r.SettlementFailure = nil
+			r.SettlementFault = fault.Fault{}
+		}, false},
+		{"non-paused outcome", func(r *JobResult) {
+			r.Outcome = DirectTreeOutcomeSuccess
+		}, false},
+		{"non-zero settlement kind", func(r *JobResult) {
+			paused, err := NewDirectTreeSettlement(DirectTreeSettlementPaused)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Settlement = paused
+		}, false},
+		{"selection failure reason present", func(r *JobResult) {
+			r.SelectionFailureReason = SelectionFailureTargetMissing
+		}, false},
+		{"unpublished bytes remain", func(r *JobResult) {
+			r.Progress.PublishedBytes--
+		}, false},
+		{"termination cause present", func(r *JobResult) {
+			r.TerminationCause = errors.New("disconnected")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := base()
+			tc.mutate(&result)
+			if got := result.FailedPostPublicationSettlement(); got != tc.want {
+				t.Fatalf("FailedPostPublicationSettlement() = %t, want %t (result=%+v)", got, tc.want, result)
+			}
+		})
+	}
+}

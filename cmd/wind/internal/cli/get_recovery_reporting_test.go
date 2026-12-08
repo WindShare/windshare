@@ -545,38 +545,86 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishedJob := transfer.JobResult{
-		Outcome:           transfer.DirectTreeOutcomePaused,
-		SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire close failed")),
-		SettlementFault:   outputIO,
-		SucceededFiles:    1,
-		Progress: transfer.ReceiveProgressSnapshot{
-			Discovery:       transfer.DiscoveryComplete,
-			CountersExact:   true,
-			DiscoveredFiles: 1,
-			DiscoveredBytes: 128,
-			PublishedFiles:  1,
-			PublishedBytes:  128,
-			VerifiedBytes:   128,
-			FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
-		},
+	outputBusy, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputFileAlreadyActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishedJob := func(fault transferfault.Fault) transfer.JobResult {
+		return transfer.JobResult{
+			Outcome:           transfer.DirectTreeOutcomePaused,
+			SettlementFailure: transferfault.Wrap(fault, errors.New("retire close failed")),
+			SettlementFault:   fault,
+			SucceededFiles:    1,
+			Progress: transfer.ReceiveProgressSnapshot{
+				Discovery:       transfer.DiscoveryComplete,
+				CountersExact:   true,
+				DiscoveredFiles: 1,
+				DiscoveredBytes: 128,
+				PublishedFiles:  1,
+				PublishedBytes:  128,
+				VerifiedBytes:   128,
+				FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			},
+		}
 	}
 
 	for _, tc := range []struct {
 		name           string
+		fault          transferfault.Fault
 		retirement     output.OperationRetirement
 		sourceOmitted  uint64
 		connErr        error
 		expectRetained bool
+		wantReason     string
+		wantCleanup    string
 	}{
-		{name: "retired trailing close error", retirement: output.OperationRetired},
-		{name: "retired trailing close error with teardown share stop", retirement: output.OperationRetired, connErr: relayset.ErrReceiverShareStopped},
-		{name: "cleanup pending scratch removal failure", retirement: output.OperationCleanupPending, expectRetained: true},
-		{name: "cleanup pending with source omissions uses scratch wording", retirement: output.OperationCleanupPending, sourceOmitted: 2, expectRetained: true},
-		{name: "cleanup pending with teardown share stop suppresses share stop", retirement: output.OperationCleanupPending, connErr: relayset.ErrReceiverShareStopped, expectRetained: true},
+		{
+			name:       "retired trailing close error",
+			fault:      outputIO,
+			retirement: output.OperationRetired,
+			wantReason: "The destination could not be updated safely.",
+		},
+		{
+			name:       "retired trailing close error with teardown share stop",
+			fault:      outputIO,
+			retirement: output.OperationRetired,
+			connErr:    relayset.ErrReceiverShareStopped,
+			wantReason: "The destination could not be updated safely.",
+		},
+		{
+			name:           "cleanup pending scratch removal failure",
+			fault:          outputIO,
+			retirement:     output.OperationCleanupPending,
+			expectRetained: true,
+			wantReason:     "The destination could not be updated safely.",
+		},
+		{
+			name:           "cleanup pending busy sharing violation reports busy reason",
+			fault:          outputBusy,
+			retirement:     output.OperationCleanupPending,
+			expectRetained: true,
+			wantReason:     "The destination is busy.",
+		},
+		{
+			name:           "cleanup pending with source omissions preserves primary omission and secondary cleanup",
+			fault:          outputIO,
+			retirement:     output.OperationCleanupPending,
+			sourceOmitted:  2,
+			expectRetained: true,
+			wantReason:     "The sender could not include some source items.",
+			wantCleanup:    "Cleanup also failed: The destination could not be updated safely.",
+		},
+		{
+			name:           "cleanup pending with teardown share stop suppresses share stop",
+			fault:          outputIO,
+			retirement:     output.OperationCleanupPending,
+			connErr:        relayset.ErrReceiverShareStopped,
+			expectRetained: true,
+			wantReason:     "The destination could not be updated safely.",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			job := publishedJob
+			job := publishedJob(tc.fault)
 			job.Progress.SourceOmittedEntries = tc.sourceOmitted
 			code, stderr, operation := reportSettledReceive(
 				t,
@@ -591,10 +639,15 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 			if code != ExitFailure {
 				t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr)
 			}
-			present := []string{"Inspect", "Download failed"}
+			present := []string{"Inspect", "Download failed", tc.wantReason}
 			absent := []string{"Download paused", "Download stopped", "share has stopped", "Unfinished output", "unfinished output", "removing saved progress"}
 			if tc.expectRetained {
 				present = append(present, "Scratch directory cleanup did not finish", "scratch directory")
+			}
+			if tc.wantCleanup != "" {
+				present = append(present, tc.wantCleanup)
+			} else {
+				absent = append(absent, "Cleanup also failed:")
 			}
 			assertContainsAndExcludes(t, stderr, present, absent)
 			assertResumeCommandContract(t, stderr, operation, tc.expectRetained)

@@ -161,11 +161,27 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 					completed.Outcome, completed.FailureClass, rec, prompts,
 					tc.wantOutcome, tc.wantClass, tc.wantRetention, tc.wantReason)
 			}
-			if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
-				t.Fatalf("settlement failure lost from completion error: %v", completed.Err)
-			}
-			if failure, ok := errors.AsType[Failure](completed.Err); !ok || failure.Code == FailureShareStopped {
-				t.Fatalf("completion failure = (%+v, %t), must preserve local settlement failure instead of FailureShareStopped", failure, ok)
+			if tc.retirement == output.OperationRetained {
+				if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) || completed.CleanupError != nil {
+					t.Fatalf("retained pause settlement failure = (err=%v cleanup=%v)", completed.Err, completed.CleanupError)
+				}
+				if failure, ok := errors.AsType[Failure](completed.Err); !ok || failure.Code == FailureShareStopped {
+					t.Fatalf("completion failure = (%+v, %t), must preserve local settlement failure instead of FailureShareStopped", failure, ok)
+				}
+			} else {
+				if !completed.Settlement.Valid() || completed.CleanupClass != task.FailureLocal ||
+					!errors.Is(completed.CleanupError, completed.Value.Transfer.SettlementFailure) ||
+					errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
+					t.Fatalf("post-completion retirement violated orthogonal cleanup contract: err=%v cleanup=%v class=%v",
+						completed.Err, completed.CleanupError, completed.CleanupClass)
+				}
+				if tc.sourceOmitted != 0 {
+					if failure, ok := errors.AsType[Failure](completed.Err); !ok || failure.Local != LocalSourceOmitted {
+						t.Fatalf("primary failure = (%+v, %t), want LocalSourceOmitted", failure, ok)
+					}
+				} else if completed.Err != nil {
+					t.Fatalf("primary Err = %v, want nil when only FinalizeTree(Success) retirement failed", completed.Err)
+				}
 			}
 			eval, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 			if !ok ||
@@ -222,7 +238,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		}
 	})
 
-	t.Run("retired close failure suppresses concurrent share stop even for untyped settlement cause", func(t *testing.T) {
+	t.Run("retired close failure settles orthogonally on CleanupError and suppresses concurrent share stop", func(t *testing.T) {
 		settled, err := Settle(SettlementInput{
 			Result:       postCompletionRetirementJobResult(t, closeCause, transferfault.Fault{}, 0),
 			RuntimeError: peerStop,
@@ -231,9 +247,10 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		failure, ok := errors.AsType[Failure](settled.Err)
-		if !ok || !errors.Is(failure, closeCause) || failure.Code == FailureShareStopped {
-			t.Fatalf("primary failure = (%+v, %t), want %v without FailureShareStopped", failure, ok, closeCause)
+		if !settled.Settlement.Valid() || settled.Err != nil ||
+			!errors.Is(settled.CleanupError, closeCause) || settled.CleanupClass != task.FailureLocal {
+			t.Fatalf("settled retired close failure = (err=%v cleanup=%v class=%v valid=%t), want nil Err and CleanupError=%v",
+				settled.Err, settled.CleanupError, settled.CleanupClass, settled.Settlement.Valid(), closeCause)
 		}
 		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
 			settled.Value.Recovery != (RecoveryOutcome{
@@ -244,13 +261,19 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		}
 	})
 
-	t.Run("cleanup pending always fails closed even on nominal success result", func(t *testing.T) {
+	t.Run("cleanup pending always fails closed orthogonally even on nominal success result", func(t *testing.T) {
 		settled, err := Settle(SettlementInput{
 			Result:     successfulJobResult(t),
 			Retirement: output.OperationCleanupPending,
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		cleanupFailure, ok := errors.AsType[Failure](settled.CleanupError)
+		if !settled.Settlement.Valid() || settled.Err != nil ||
+			!ok || cleanupFailure.Code != FailureOutputNeedsAttention || settled.CleanupClass != task.FailureLocal {
+			t.Fatalf("settled cleanup pending on success = (err=%v cleanup=%v class=%v valid=%t), want nil Err and CleanupError=FailureOutputNeedsAttention",
+				settled.Err, settled.CleanupError, settled.CleanupClass, settled.Settlement.Valid())
 		}
 		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
 			settled.Value.Recovery != (RecoveryOutcome{
@@ -261,7 +284,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		}
 	})
 
-	t.Run("cleanup pending with OutputStateIO and teardown stop preserves local failure", func(t *testing.T) {
+	t.Run("cleanup pending with OutputStateIO and source omissions keeps LocalSourceOmitted primary and retirement in CleanupError", func(t *testing.T) {
 		settled, err := Settle(SettlementInput{
 			Result:          postCompletionRetirementJobResult(t, transferfault.Wrap(outputIO, closeCause), outputIO, 1),
 			ConnectionError: relayset.ErrReceiverShareStopped,
@@ -271,8 +294,14 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 			t.Fatal(err)
 		}
 		failure, ok := errors.AsType[Failure](settled.Err)
-		if !ok || failure.Fault != outputIO || failure.Code == FailureShareStopped {
-			t.Fatalf("primary failure = (%+v, %t), want OutputStateIO", failure, ok)
+		if !ok || failure.Local != LocalSourceOmitted || errors.Is(settled.Err, closeCause) {
+			t.Fatalf("primary failure = (%+v, %t, err=%v), want LocalSourceOmitted without retirement cause", failure, ok, settled.Err)
+		}
+		boundary, hasBoundary := errors.AsType[*transferfault.BoundaryError](settled.CleanupError)
+		if !settled.Settlement.Valid() || !hasBoundary || boundary.Fault() != outputIO ||
+			!errors.Is(settled.CleanupError, closeCause) || settled.CleanupClass != task.FailureLocal {
+			t.Fatalf("cleanup failure = (%v, class=%v, valid=%t), want OutputStateIO wrapping %v",
+				settled.CleanupError, settled.CleanupClass, settled.Settlement.Valid(), closeCause)
 		}
 		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
 			settled.Value.Recovery != (RecoveryOutcome{
@@ -280,6 +309,68 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 				Reason:    RecoverySourceOmitted,
 			}) || !settled.Value.Recovery.NeedsInspection() {
 			t.Fatalf("settled cleanup pending = %+v", settled)
+		}
+	})
+
+	t.Run("post-completion retirement preserves fault-only, interruption-only, sharing violation, and concurrent teardown errors", func(t *testing.T) {
+		outputBusy, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputFileAlreadyActive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		teardownErr := errors.New("teardown close failed")
+
+		faultOnly, err := Settle(SettlementInput{
+			Result:     postCompletionRetirementJobResult(t, nil, outputIO, 0),
+			Retirement: output.OperationCleanupPending,
+		})
+		if err != nil || !faultOnly.Settlement.Valid() || faultOnly.Err != nil || faultOnly.CleanupClass != task.FailureLocal {
+			t.Fatalf("fault-only retirement = (%+v, %v)", faultOnly, err)
+		}
+		if cf, ok := errors.AsType[Failure](faultOnly.CleanupError); !ok || cf.Fault != outputIO {
+			t.Fatalf("fault-only cleanup = (%+v, %t), want OutputStateIO", cf, ok)
+		}
+
+		deadlineOnlyJob := postCompletionRetirementJobResult(t, nil, transferfault.Fault{}, 0)
+		deadlineOnlyJob.SettlementInterruption = transfer.TransferInterruptionDeadline
+		deadlineOnly, err := Settle(SettlementInput{
+			Result:     deadlineOnlyJob,
+			Retirement: output.OperationCleanupPending,
+		})
+		if err != nil || !deadlineOnly.Settlement.Valid() || deadlineOnly.Err != nil || deadlineOnly.CleanupClass != task.FailureLocal {
+			t.Fatalf("deadline-only retirement = (%+v, %v)", deadlineOnly, err)
+		}
+		if cf, ok := errors.AsType[Failure](deadlineOnly.CleanupError); !ok || cf.Interruption != transfer.TransferInterruptionDeadline {
+			t.Fatalf("deadline-only cleanup = (%+v, %t), want TransferInterruptionDeadline", cf, ok)
+		}
+
+		busyWithTeardown, err := Settle(SettlementInput{
+			Result:       postCompletionRetirementJobResult(t, transferfault.Wrap(outputBusy, closeCause), outputBusy, 0),
+			CleanupError: teardownErr,
+			Retirement:   output.OperationCleanupPending,
+		})
+		if err != nil || !busyWithTeardown.Settlement.Valid() || busyWithTeardown.Err != nil ||
+			busyWithTeardown.CleanupClass != task.FailureLocal ||
+			!errors.Is(busyWithTeardown.CleanupError, closeCause) ||
+			!errors.Is(busyWithTeardown.CleanupError, teardownErr) {
+			t.Fatalf("busy retirement + teardown = (%+v, %v)", busyWithTeardown, err)
+		}
+		if boundary, ok := errors.AsType[*transferfault.BoundaryError](busyWithTeardown.CleanupError); !ok || boundary.Fault() != outputBusy {
+			t.Fatalf("busy retirement fault = (%+v, %t), want OutputFileAlreadyActive", boundary, ok)
+		}
+
+		cleanRetiredTeardown, err := Settle(SettlementInput{
+			Result:       successfulJobResult(t),
+			CleanupError: teardownErr,
+			Retirement:   output.OperationRetired,
+		})
+		if err != nil || !cleanRetiredTeardown.Settlement.Valid() ||
+			cleanRetiredTeardown.Outcome != task.OutcomeFailed ||
+			cleanRetiredTeardown.FailureClass != task.FailureLocal ||
+			cleanRetiredTeardown.Err != nil ||
+			!errors.Is(cleanRetiredTeardown.CleanupError, teardownErr) ||
+			cleanRetiredTeardown.CleanupClass != task.FailureLocal ||
+			cleanRetiredTeardown.Value.Recovery != (RecoveryOutcome{Reason: RecoveryTransferCompleted}.WithInspectionRequired()) {
+			t.Fatalf("clean retired + teardown cleanup = (%+v, %v)", cleanRetiredTeardown, err)
 		}
 	})
 

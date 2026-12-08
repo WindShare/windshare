@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"golang.org/x/sys/windows"
 )
@@ -222,9 +223,11 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		}
 		t.Cleanup(closeLock)
 
-		if err := op.Discard(ctx); err == nil {
+		discardErr := op.Discard(ctx)
+		if discardErr == nil {
 			t.Fatal("Operation.Discard succeeded while .part was locked without delete share")
 		}
+		assertRetirementBusyDiagnostic(t, discardErr)
 		if op.Retirement() != OperationCleanupPending {
 			t.Fatalf("Operation.Retirement = %v after locked Operation.Discard, want OperationCleanupPending", op.Retirement())
 		}
@@ -280,9 +283,11 @@ func TestWindowsInteractiveDiscardAndFinalizePreserveJournalWhenLocked(t *testin
 		}
 		t.Cleanup(closeLock)
 
-		if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err == nil {
+		_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		if finErr == nil {
 			t.Fatal("FinalizeTree(Success) succeeded while scratch file was locked")
 		}
+		assertRetirementBusyDiagnostic(t, finErr)
 		if op.Retirement() != OperationCleanupPending {
 			t.Fatalf("Operation.Retirement = %v after locked FinalizeTree(Success), want OperationCleanupPending", op.Retirement())
 		}
@@ -474,9 +479,11 @@ func TestWindowsFinalizeTreeSuccessWhenOpDirLockedRemainsRetryable(t *testing.T)
 	}
 	t.Cleanup(closeLock)
 
-	if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err == nil {
+	_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+	if finErr == nil {
 		t.Fatal("FinalizeTree(Success) succeeded while opDir was locked without delete share")
 	}
+	assertRetirementBusyDiagnostic(t, finErr)
 	inv, err := ListOperations(ctx, root)
 	if err != nil || inv.Status() != RecoveryListReady || inv.UnknownEntries() ||
 		len(inv.Summaries()) != 1 || inv.Summaries()[0].State() != RecoveryOperationCleanupPending {
@@ -493,5 +500,17 @@ func TestWindowsFinalizeTreeSuccessWhenOpDirLockedRemainsRetryable(t *testing.T)
 	got, err := os.ReadFile(filepath.Join(root, retirementFileName))
 	if err != nil || string(got) != retirementFullPayload {
 		t.Fatalf("published file after cleanup retry = (%q, %v)", got, err)
+	}
+}
+
+func assertRetirementBusyDiagnostic(t *testing.T, err error) {
+	t.Helper()
+	diag, ok := DiagnosticFor(err)
+	if !ok || diag.Stage != FailureClose || diag.NativeErrorClass != NativeErrorSharingViolation {
+		t.Fatalf("retirement diagnostic = (%+v, %t), want stage=FailureClose class=NativeErrorSharingViolation (err=%v)", diag, ok, err)
+	}
+	code, isOutput := diag.Fault.OutputCode()
+	if !isOutput || diag.Fault.Scope() != transferfault.ScopeOutputPause || code != transferfault.OutputFileAlreadyActive {
+		t.Fatalf("retirement fault = %v, want ScopeOutputPause/OutputFileAlreadyActive", diag.Fault)
 	}
 }

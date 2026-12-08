@@ -303,7 +303,8 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			result:            engine.TaskResult[engine.ReceiveResult]{Completion: retiredCloseCompletion},
 			wantState:         ReceiveTransferFailed,
 			wantContinuation:  ReceiveContinuationReady,
-			wantErr:           true,
+			wantErr:           false,
+			wantCleanupErr:    true,
 			wantCanResume:     false,
 			wantCanRedownload: false,
 			wantCanDiscard:    false,
@@ -619,9 +620,111 @@ func TestReceiveFinalizeRetiredCloseFailureSettlesFailed(t *testing.T) {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
 	})
 	rx := snap.Receives[0]
-	if rx.Continuation != ReceiveContinuationReady || rx.Attention != "" || rx.Error == nil ||
+	if rx.Continuation != ReceiveContinuationReady || rx.Attention != "" || rx.Error != nil ||
+		rx.CleanupError == nil || rx.CleanupError.Code != "receive_cleanup_failed" ||
+		rx.CleanupError.EngineCode != string(engine.FailureOutputFailed) ||
 		rx.CanResume || rx.CanRedownload || rx.CanDiscard || !rx.CanDismiss {
-		t.Fatalf("retired trailing close view = %+v, want Failed + dismissible without cleanup_pending", rx)
+		t.Fatalf("retired trailing close view = %+v, want Failed with CleanupError only and dismissible without cleanup_pending", rx)
+	}
+}
+
+func TestReceiveFinalizeCleanupPendingProjectsOrthogonalCleanupErrorAndSourceOmitted(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	outputBusy, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputFileAlreadyActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name             string
+		sourceOmitted    uint64
+		wantPrimaryCode  string
+		wantCleanupEC    string
+	}{
+		{
+			name:          "sharing violation projects cleanup_error only without write error",
+			sourceOmitted: 0,
+			wantCleanupEC: string(engine.FailureOutputBusy),
+		},
+		{
+			name:            "sharing violation with source omissions preserves both primary and cleanup errors",
+			sourceOmitted:   2,
+			wantPrimaryCode: string(engine.FailureSourceOmitted),
+			wantCleanupEC:   string(engine.FailureOutputBusy),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opID receivecontract.OperationID
+			opID[0] = 0xd9
+			settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:           transfer.DirectTreeOutcomePaused,
+					SettlementFailure: transferfault.Wrap(outputBusy, errors.New("sharing violation")),
+					SettlementFault:   outputBusy,
+					SucceededFiles:    1,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						DiscoveredFiles:      1,
+						DiscoveredBytes:      2_048,
+						PublishedFiles:       1,
+						PublishedBytes:       2_048,
+						VerifiedBytes:        2_048,
+						SourceOmittedEntries: tc.sourceOmitted,
+						FileOutcomes:         transfer.FileOutcomeSummary{DownloadedFiles: 1},
+					},
+				},
+				Operation:   opID,
+				Destination: filepath.Join(destRoot, "archive.bin"),
+				Retirement:  output.OperationCleanupPending,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := newFakeReceiveTask(engine.TaskID("rx-cleanup-pending"), filepath.Join(destRoot, "archive.bin"))
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-cleanup-pending",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].CanPause
+			})
+
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
+			})
+			rx := snap.Receives[0]
+			if rx.Attention != receiveAttentionCleanupPending || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
+				t.Fatalf("cleanup pending view = %+v, want cleanup_pending with CanDiscard only", rx)
+			}
+			if tc.wantPrimaryCode == "" {
+				if rx.Error != nil {
+					t.Fatalf("unexpected primary Error = %+v, want nil", rx.Error)
+				}
+			} else if rx.Error == nil || rx.Error.EngineCode != tc.wantPrimaryCode {
+				t.Fatalf("primary Error = %+v, want engine_code=%q", rx.Error, tc.wantPrimaryCode)
+			}
+			if rx.CleanupError == nil || rx.CleanupError.Code != "receive_cleanup_failed" ||
+				rx.CleanupError.EngineCode != tc.wantCleanupEC {
+				t.Fatalf("CleanupError = %+v, want receive_cleanup_failed/%s", rx.CleanupError, tc.wantCleanupEC)
+			}
+		})
 	}
 }
 

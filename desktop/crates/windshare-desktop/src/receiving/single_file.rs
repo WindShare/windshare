@@ -257,7 +257,7 @@ impl Desktop {
                 .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting);
         let show_stopped = session.state == ReceiveSessionState::Stopped
             && inline_transfer.is_none_or(|transfer| {
-                transfer.state != ReceiveTransferState::Completed && transfer.error.is_none()
+                transfer.state != ReceiveTransferState::Completed && !transfer.has_error()
             });
 
         column()

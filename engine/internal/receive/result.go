@@ -360,54 +360,23 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		return task.Completion[Result]{}, ErrInvalidResult
 	}
 	r := input.Result
-	cleanSuccess := completedDirectTreeResult(r) &&
-		input.CleanupError == nil &&
-		input.Retirement != output.OperationCleanupPending
-	postCompletionRetirementFailure := isPostCompletionRetirementFailure(input)
-	nominalSuccessContractViolation := r.Outcome == transfer.DirectTreeOutcomeSuccess &&
-		!completedDirectTreeResult(r)
-	retirementContractViolation := input.Retirement != output.OperationRetained &&
-		!cleanSuccess && !postCompletionRetirementFailure
-	contractViolation := retirementContractViolation || nominalSuccessContractViolation
-	outcome := task.OutcomeFailed
-	switch {
-	case postCompletionRetirementFailure || contractViolation:
-		outcome = task.OutcomeFailed
-	case cleanSuccess:
-		outcome = task.OutcomeSuccess
-		if r.Progress.SourceOmittedEntries != 0 {
-			// Output publication can finish even when the source selection is incomplete.
-			// Preserve its successful settlement so no recovery state is retained.
-			outcome = task.OutcomePartial
-		}
-	case r.Outcome == transfer.DirectTreeOutcomePartial:
-		outcome = task.OutcomePartial
-	case r.Outcome == transfer.DirectTreeOutcomePaused:
-		outcome = task.OutcomePaused
+	completed := completedDirectTreeResult(r)
+	retirementSettlementFailed := input.Retirement != output.OperationRetained &&
+		postCompletionSettlementError(r)
+	// FinalizeTree(Success) retirement or handle-close failures (including a
+	// nominal-success result that still reports OperationCleanupPending) belong
+	// on CleanupError rather than primary Err, while teardown input.CleanupError
+	// after a clean FinalizeTree(Success) stays on the orthogonal completion path.
+	if retirementSettlementFailed || (completed && input.Retirement == output.OperationCleanupPending) {
+		return settlePostCompletionRetirement(input), nil
 	}
-	if input.CleanupError != nil {
-		outcome = task.OutcomeFailed
-	}
-	class := task.FailureLocal
-	switch {
-	case postCompletionRetirementFailure || contractViolation:
-		class = task.FailureLocal
-	case r.SourceDriftFault.Valid():
-		class = task.FailureSourceDrift
-	case outcome == task.OutcomeSuccess:
-		class = task.FailureNone
-	case r.ProvesMissingSelection():
-		class = task.FailureUsage
-	case resultHasTerminalNetworkFault(r):
-		class = task.FailureNetwork
-	case resultHasLocalStorageFault(r):
-		class = task.FailureLocal
-	case r.TerminationInterruption.Valid() || r.SettlementInterruption.Valid():
-		class = task.FailureLocal
-	case (r.Outcome == transfer.DirectTreeOutcomePaused || r.Outcome == transfer.DirectTreeOutcomeFailed) &&
-		(input.AdmissionError != nil || input.RuntimeError != nil || input.ConnectionError != nil || input.ReplacementError != nil):
-		class = task.FailureNetwork
-	}
+	cleanSuccess := completed && input.CleanupError == nil
+	// OperationRetired or OperationCleanupPending at Settle time can only come
+	// from FinalizeTree(Success), which requires complete durable publication.
+	contractViolation := (input.Retirement != output.OperationRetained && !completed) ||
+		(r.Outcome == transfer.DirectTreeOutcomeSuccess && !completed)
+	outcome := settledOutcome(input, cleanSuccess, contractViolation)
+	class := settledFailureClass(input, outcome, contractViolation)
 	// Teardown CleanupError always forces OutcomeFailed and stays orthogonal on
 	// CleanupError/CleanupClass/NeedsInspection, while primary business failures
 	// retain Err and FailureClass (matching share.Run and task.Settlement).
@@ -424,8 +393,8 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	// The typed reason keeps application precedence while the error tree retains
 	// diagnostic causes that may not have decided the user-visible outcome.
-	failure, hasPrimary := resultFailure(input, class, postCompletionRetirementFailure, contractViolation)
-	stop := settledShareStop(input, failure, postCompletionRetirementFailure)
+	failure, hasPrimary := resultFailure(input, class, contractViolation)
+	stop := settledShareStop(input, failure)
 	result.Value.ItemFailures = settledItemFailures(input, stop)
 	if stop != ShareStopUnconfirmed {
 		if hasPrimary && !contractViolation {
@@ -436,9 +405,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			result.Outcome = task.OutcomeFailed
 		}
 	}
-	result.Value.Recovery = settledRecoveryOutcome(
-		input, class, failure, stop, postCompletionRetirementFailure, contractViolation,
-	)
+	result.Value.Recovery = settledRecoveryOutcome(input, class, failure, stop, contractViolation)
 	if hasPrimary {
 		result.Err = errors.Join(failure, input.diagnosticCauses())
 	} else {
@@ -447,19 +414,60 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	return result, nil
 }
 
+func settledOutcome(input SettlementInput, cleanSuccess, contractViolation bool) task.Outcome {
+	if contractViolation || input.CleanupError != nil {
+		return task.OutcomeFailed
+	}
+	r := input.Result
+	switch {
+	case cleanSuccess:
+		if r.Progress.SourceOmittedEntries != 0 {
+			// Output publication can finish even when the source selection is incomplete.
+			// Preserve its successful settlement so no recovery state is retained.
+			return task.OutcomePartial
+		}
+		return task.OutcomeSuccess
+	case r.Outcome == transfer.DirectTreeOutcomePartial:
+		return task.OutcomePartial
+	case r.Outcome == transfer.DirectTreeOutcomePaused:
+		return task.OutcomePaused
+	default:
+		return task.OutcomeFailed
+	}
+}
+
+func settledFailureClass(input SettlementInput, outcome task.Outcome, contractViolation bool) task.FailureClass {
+	r := input.Result
+	switch {
+	case contractViolation:
+		return task.FailureLocal
+	case r.SourceDriftFault.Valid():
+		return task.FailureSourceDrift
+	case outcome == task.OutcomeSuccess:
+		return task.FailureNone
+	case r.ProvesMissingSelection():
+		return task.FailureUsage
+	case resultHasTerminalNetworkFault(r):
+		return task.FailureNetwork
+	case resultHasLocalStorageFault(r), r.TerminationInterruption.Valid(), r.SettlementInterruption.Valid():
+		return task.FailureLocal
+	case (r.Outcome == transfer.DirectTreeOutcomePaused || r.Outcome == transfer.DirectTreeOutcomeFailed) &&
+		(input.AdmissionError != nil || input.RuntimeError != nil || input.ConnectionError != nil || input.ReplacementError != nil):
+		return task.FailureNetwork
+	default:
+		return task.FailureLocal
+	}
+}
+
 func settledRecoveryOutcome(
 	input SettlementInput,
 	class task.FailureClass,
 	failure Failure,
 	stop ShareStopSource,
-	postCompletionRetirementFailure bool,
 	contractViolation bool,
 ) RecoveryOutcome {
 	r := input.Result
-	switch {
-	case postCompletionRetirementFailure:
-		return postCompletionRetirementRecovery(r, input.Retirement, input.CleanupError != nil)
-	case contractViolation:
+	if contractViolation {
 		rec := RecoveryOutcome{
 			Reason:      RecoveryContractFailure,
 			ShareStop:   stop,
@@ -472,62 +480,86 @@ func settledRecoveryOutcome(
 			rec = rec.WithInspectionRequired()
 		}
 		return rec
-	default:
-		rec := RecoveryOutcome{
-			Reason:      recoveryReason(class, failure, r),
-			ShareStop:   stop,
-			SourceDrift: settledSourceDrift(r),
-		}
-		if requiresOrthogonalInspection(rec, failure, input.CleanupError) {
-			rec = rec.WithInspectionRequired()
-		}
-		return rec
 	}
+	rec := RecoveryOutcome{
+		Reason:      recoveryReason(class, failure, r),
+		ShareStop:   stop,
+		SourceDrift: settledSourceDrift(r),
+	}
+	if requiresOrthogonalInspection(rec, failure, input.CleanupError) {
+		rec = rec.WithInspectionRequired()
+	}
+	return rec
 }
 
-// isPostCompletionRetirementFailure reports an authentic FinalizeTree(Success)
-// retirement or teardown failure after every discovered file was published.
-// Output contract faults and inconsistent nominal-success results are excluded
-// so internal contract violations settle as RecoveryContractFailure instead of
-// being masked as RecoveryTransferCompleted.
-func isPostCompletionRetirementFailure(input SettlementInput) bool {
-	if input.Retirement == output.OperationRetained {
-		return false
-	}
+func settlePostCompletionRetirement(input SettlementInput) task.Completion[Result] {
 	r := input.Result
-	if completedDirectTreeResult(r) {
-		return input.Retirement == output.OperationCleanupPending || input.CleanupError != nil
+	cleanupErr := errors.Join(postCompletionRetirementCleanupError(input), input.CleanupError)
+	var primaryErr error
+	if r.Progress.SourceOmittedEntries != 0 {
+		primaryErr = errors.Join(Failure{Local: LocalSourceOmitted}, input.nonRetirementDiagnosticCauses())
 	}
-	return postCompletionSettlementError(r)
+	return task.Completion[Result]{
+		Outcome:      task.OutcomeFailed,
+		FailureClass: task.FailureLocal,
+		Err:          primaryErr,
+		CleanupError: cleanupErr,
+		CleanupClass: task.FailureLocal,
+		Value: Result{
+			Recovery:            postCompletionRetirementRecovery(r, input.Retirement, input.CleanupError != nil),
+			Transfer:            r,
+			ShareInstance:       input.ShareInstance,
+			Operation:           input.Operation,
+			Job:                 input.Job,
+			Destination:         input.Destination,
+			DestinationAdjusted: input.DestinationAdjusted,
+			NameAdjustments:     input.NameAdjustments.Clone(),
+			Elapsed:             input.Elapsed,
+			Connectivity:        input.Connectivity,
+		},
+	}
 }
 
+func postCompletionRetirementCleanupError(input SettlementInput) error {
+	r := input.Result
+	if r.SettlementFailure != nil {
+		if r.SettlementFault.Valid() {
+			if boundary, ok := errors.AsType[*transferfault.BoundaryError](r.SettlementFailure); !ok ||
+				boundary == nil || boundary.Fault() != r.SettlementFault {
+				return transferfault.Wrap(r.SettlementFault, r.SettlementFailure)
+			}
+		}
+		if r.SettlementInterruption.Valid() &&
+			!errors.Is(r.SettlementFailure, context.DeadlineExceeded) &&
+			!errors.Is(r.SettlementFailure, context.Canceled) {
+			return Failure{Interruption: r.SettlementInterruption, Cause: r.SettlementFailure}
+		}
+		return r.SettlementFailure
+	}
+	if r.SettlementFault.Valid() {
+		return Failure{Fault: r.SettlementFault}
+	}
+	if r.SettlementInterruption.Valid() {
+		return Failure{Interruption: r.SettlementInterruption}
+	}
+	if input.CleanupError != nil {
+		return nil
+	}
+	return Failure{Code: FailureOutputNeedsAttention}
+}
+
+// postCompletionSettlementError excludes contract faults so output or
+// dependency contract breaches still settle as RecoveryContractFailure instead
+// of being treated as post-completion retirement cleanup failures.
 func postCompletionSettlementError(r transfer.JobResult) bool {
-	if r.Outcome != transfer.DirectTreeOutcomePaused ||
-		r.Settlement.Kind() != 0 ||
-		r.SelectionFailureReason != 0 ||
-		r.SelectionResolutionFailure != nil {
-		return false
-	}
-	hasSettlementError := r.SettlementFailure != nil || r.SettlementFault.Valid() || r.SettlementInterruption != 0
-	if !hasSettlementError || isContractFault(r.SettlementFault) {
-		return false
-	}
-	// FinalizeTree(Success) only runs after every discovered file is durably
-	// published; clearing the settlement failure must satisfy the same durable
-	// publication proof required for clean completion.
-	probe := r
-	probe.SettlementFailure = nil
-	probe.SettlementFault = transferfault.Fault{}
-	probe.SettlementInterruption = 0
-	return probe.PublishedEveryDiscoveredFile()
+	return r.FailedPostPublicationSettlement() && !isContractFault(r.SettlementFault)
 }
 
-func settledShareStop(input SettlementInput, failure Failure, postCompletionRetirementFailure bool) ShareStopSource {
+func settledShareStop(input SettlementInput, failure Failure) ShareStopSource {
 	r := input.Result
-	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) ||
-		postCompletionRetirementFailure || r.OnlyMissingSelectionTargets() {
+	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) || r.OnlyMissingSelectionTargets() {
 		// Every matched item is already published; keep a teardown share stop
-		// from masking the authoritative completion, retirement, omission, or
+		// from masking the authoritative completion, omission, or
 		// missing-selection outcome.
 		return ShareStopUnconfirmed
 	}
@@ -553,6 +585,13 @@ func (input SettlementInput) diagnosticCauses() error {
 	r := input.Result
 	return errors.Join(input.AdmissionError, input.RuntimeError, input.ConnectionError,
 		input.ReplacementError, input.ContextError, r.TerminationCause, r.SettlementFailure,
+		r.SelectionResolutionFailure, r.SourceDriftFailure)
+}
+
+func (input SettlementInput) nonRetirementDiagnosticCauses() error {
+	r := input.Result
+	return errors.Join(input.AdmissionError, input.RuntimeError, input.ConnectionError,
+		input.ReplacementError, input.ContextError, r.TerminationCause,
 		r.SelectionResolutionFailure, r.SourceDriftFailure)
 }
 
@@ -667,23 +706,6 @@ func interruptionFailure(r transfer.JobResult, interruption transfer.TransferInt
 	return Failure{Interruption: interruption}, true
 }
 
-func postCompletionFailure(input SettlementInput) (failure Failure, hasPrimary bool, decided bool) {
-	r := input.Result
-	if r.SettlementFailure != nil {
-		return Failure{Cause: r.SettlementFailure}, true, true
-	}
-	if completedDirectTreeResult(r) && r.Progress.SourceOmittedEntries != 0 {
-		return Failure{Local: LocalSourceOmitted}, true, true
-	}
-	if input.CleanupError != nil {
-		return Failure{}, false, true
-	}
-	if input.Retirement == output.OperationCleanupPending {
-		return Failure{Code: FailureOutputNeedsAttention}, true, true
-	}
-	return Failure{}, false, false
-}
-
 func fallbackCauseFailure(input SettlementInput) (Failure, bool) {
 	r := input.Result
 	causes := []error{
@@ -702,7 +724,6 @@ func fallbackCauseFailure(input SettlementInput) (Failure, bool) {
 func resultFailure(
 	input SettlementInput,
 	class task.FailureClass,
-	postCompletionRetirementFailure bool,
 	contractViolation bool,
 ) (Failure, bool) {
 	r := input.Result
@@ -714,11 +735,6 @@ func resultFailure(
 	}
 	if interruption, ok := firstInterruption(r); ok {
 		return interruptionFailure(r, interruption, input.CleanupError != nil)
-	}
-	if postCompletionRetirementFailure {
-		if failure, hasPrimary, decided := postCompletionFailure(input); decided {
-			return failure, hasPrimary
-		}
 	}
 	if failure, ok := firstItemFailure(r); ok {
 		return failure, true
