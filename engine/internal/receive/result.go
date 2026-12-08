@@ -50,6 +50,8 @@ type Failure struct {
 	Cause            error
 }
 
+func (failure Failure) isReceiveFailure() {}
+
 func (failure Failure) Error() string {
 	switch {
 	case failure.Fault.Valid():
@@ -434,12 +436,31 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			result.Outcome = task.OutcomeFailed
 		}
 	}
-	var rec RecoveryOutcome
+	result.Value.Recovery = settledRecoveryOutcome(
+		input, class, failure, stop, postCompletionRetirementFailure, contractViolation,
+	)
+	if hasPrimary {
+		result.Err = errors.Join(failure, input.diagnosticCauses())
+	} else {
+		result.FailureClass = task.FailureLocal
+	}
+	return result, nil
+}
+
+func settledRecoveryOutcome(
+	input SettlementInput,
+	class task.FailureClass,
+	failure Failure,
+	stop ShareStopSource,
+	postCompletionRetirementFailure bool,
+	contractViolation bool,
+) RecoveryOutcome {
+	r := input.Result
 	switch {
 	case postCompletionRetirementFailure:
-		rec = postCompletionRetirementRecovery(r, input.Retirement, input.CleanupError != nil)
+		return postCompletionRetirementRecovery(r, input.Retirement, input.CleanupError != nil)
 	case contractViolation:
-		rec = RecoveryOutcome{
+		rec := RecoveryOutcome{
 			Reason:      RecoveryContractFailure,
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
@@ -450,8 +471,9 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		if input.CleanupError != nil {
 			rec = rec.WithInspectionRequired()
 		}
+		return rec
 	default:
-		rec = RecoveryOutcome{
+		rec := RecoveryOutcome{
 			Reason:      recoveryReason(class, failure, r),
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
@@ -459,14 +481,8 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		if requiresOrthogonalInspection(rec, failure, input.CleanupError) {
 			rec = rec.WithInspectionRequired()
 		}
+		return rec
 	}
-	result.Value.Recovery = rec
-	if hasPrimary {
-		result.Err = errors.Join(failure, input.diagnosticCauses())
-	} else {
-		result.FailureClass = task.FailureLocal
-	}
-	return result, nil
 }
 
 // isPostCompletionRetirementFailure reports an authentic FinalizeTree(Success)

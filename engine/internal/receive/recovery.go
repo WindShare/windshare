@@ -559,12 +559,15 @@ func stripPrimaryFailure(err error) error {
 	if err == nil {
 		return nil
 	}
-	if _, isFailure := err.(Failure); isFailure {
+	if _, hasFailure := errors.AsType[Failure](err); !hasFailure {
+		return err
+	}
+	if _, isSelf := err.(interface{ isReceiveFailure() }); isSelf {
 		return nil
 	}
 	joined, ok := err.(interface{ Unwrap() []error })
 	if !ok {
-		return err
+		return nil
 	}
 	var kept []error
 	for _, part := range joined.Unwrap() {
