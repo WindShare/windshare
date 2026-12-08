@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"github.com/windshare/windshare/core/session/internal/admissiongate"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 )
@@ -132,5 +134,85 @@ func TestAbsentGateOrCallerDoesNotAdmitWork(t *testing.T) {
 	var missing *admissiongate.Gate
 	if missing.Seal() {
 		t.Fatal("missing gate claimed shutdown ownership")
+	}
+}
+
+// Seal guarantees every admitted context is already canceled when it returns,
+// without needing a scheduler turn to run deferred AfterFunc callbacks. Run on
+// the real scheduler across many live admissions to catch any deferred delivery.
+func TestSealCancelsAdmittedContextsBeforeReturning(t *testing.T) {
+	const admissions = 64
+	for range 200 {
+		var gate admissiongate.Gate
+		contexts := make([]context.Context, 0, admissions)
+		releases := make([]func(), 0, admissions)
+		for range admissions {
+			ctx, release, ok := gate.Begin(context.Background())
+			if !ok {
+				t.Fatal("open gate rejected admission")
+			}
+			contexts = append(contexts, ctx)
+			releases = append(releases, release)
+		}
+		if !gate.Seal() {
+			t.Fatal("first Seal did not choose the shutdown owner")
+		}
+		for index, ctx := range contexts {
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("admission %d still live after Seal returned", index)
+			}
+		}
+		for _, release := range releases {
+			release()
+		}
+		gate.Close()
+	}
+}
+
+// Concurrent sealers must all observe canceled admissions on return, including
+// callers that lose shutdown ownership and return false.
+func TestConcurrentSealCallersAllObserveCanceledAdmissions(t *testing.T) {
+	const (
+		admissions = 32
+		sealers    = 8
+	)
+	for range 200 {
+		var gate admissiongate.Gate
+		contexts := make([]context.Context, 0, admissions)
+		releases := make([]func(), 0, admissions)
+		for range admissions {
+			ctx, release, ok := gate.Begin(context.Background())
+			if !ok {
+				t.Fatal("open gate rejected admission")
+			}
+			contexts = append(contexts, ctx)
+			releases = append(releases, release)
+		}
+		var owners atomic.Int32
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range sealers {
+			wg.Go(func() {
+				<-start
+				if gate.Seal() {
+					owners.Add(1)
+				}
+				for index, ctx := range contexts {
+					if !errors.Is(ctx.Err(), context.Canceled) {
+						t.Errorf("admission %d still live after Seal returned", index)
+						return
+					}
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		if owners.Load() != 1 {
+			t.Fatalf("Seal owners = %d, want 1", owners.Load())
+		}
+		for _, release := range releases {
+			release()
+		}
+		gate.Close()
 	}
 }

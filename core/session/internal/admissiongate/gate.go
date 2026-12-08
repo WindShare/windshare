@@ -49,8 +49,11 @@ func (gate *Gate) Begin(caller context.Context) (context.Context, func(), bool) 
 }
 
 // Seal rejects new work and synchronously cancels all admitted contexts before
-// returning, without waiting for admitted cleanup. Only the first caller
-// returns true, allowing one owner to initiate shutdown.
+// returning, without waiting for admitted cleanup. Because cancellation finishes
+// before gate.mu is released, every caller—including a concurrent Seal or Close
+// that loses shutdown ownership and returns false—observes ctx.Err() != nil on
+// return. Only the first caller returns true, allowing one owner to initiate
+// shutdown.
 func (gate *Gate) Seal() bool {
 	if gate == nil {
 		return false
@@ -62,9 +65,9 @@ func (gate *Gate) Seal() bool {
 	}
 	gate.sealed = true
 	// Cancel each admitted context directly under the lock rather than via
-	// context.AfterFunc so callers returning from Seal (including reentrant
-	// BeginClose callbacks) immediately observe ctx.Err() != nil without a
-	// goroutine scheduling race.
+	// context.AfterFunc so every caller returning from Seal (including reentrant
+	// BeginClose callbacks and concurrent losing Seal callers) immediately
+	// observes ctx.Err() != nil without a goroutine scheduling race.
 	for _, cancel := range gate.cancels {
 		cancel()
 	}
