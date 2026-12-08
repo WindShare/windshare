@@ -279,7 +279,8 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		if tr.state == ReceiveTransferPaused {
 			tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
 		}
-		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && tr.cleanupErr == nil && !tr.receiveOpID.IsZero() && !tr.discarding() {
+		hasOutputCleanupErr := tr.cleanupErr != nil && tr.cleanupErr.Code != receiveTeardownFailedCode
+		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !hasOutputCleanupErr && !tr.receiveOpID.IsZero() && !tr.discarding() {
 			a.retireStoppedTransferCheckpointLocked(tr)
 		}
 	}
@@ -399,7 +400,9 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 			}
 			tr.hasRetainedCheckpoint = false
 			tr.attention = ""
-			tr.cleanupErr = nil
+			if tr.cleanupErr != nil && tr.cleanupErr.Code != receiveTeardownFailedCode {
+				tr.cleanupErr = nil
+			}
 			tr.completedBytes = tr.publishedBytes
 			a.removeRetainedByOpIDLocked(opID)
 			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{

@@ -144,6 +144,65 @@ func (retention ProgressRetention) HasRetainedOutput() bool {
 	return retention == RetentionCheckpoints || retention == RetentionCleanupPending
 }
 
+// CleanupScope identifies which teardown boundary failed when Completion.CleanupError
+// is non-nil so callers distinguish on-disk destination/checkpoint cleanup
+// failures from non-output local runtime/connectivity teardown failures.
+type CleanupScope uint8
+
+const (
+	CleanupScopeNone CleanupScope = iota
+	// CleanupScopeOutput indicates local destination or checkpoint teardown
+	// failed, leaving on-disk state requiring inspection. When both output and
+	// runtime teardown fail, output scope takes precedence.
+	CleanupScopeOutput
+	// CleanupScopeRuntime indicates only non-output local runtime or connectivity
+	// teardown failed (for example plaintext buffer settlement or local socket
+	// close). On-disk checkpoints remain intact and retryable.
+	CleanupScopeRuntime
+)
+
+func (scope CleanupScope) String() string {
+	switch scope {
+	case CleanupScopeNone:
+		return "none"
+	case CleanupScopeOutput:
+		return "output"
+	case CleanupScopeRuntime:
+		return "runtime"
+	default:
+		return ""
+	}
+}
+
+type cleanupErrors struct {
+	output  error
+	runtime error
+}
+
+func (c cleanupErrors) combined() error {
+	switch {
+	case c.output == nil:
+		return c.runtime
+	case c.runtime == nil:
+		return c.output
+	default:
+		// Order output before runtime so DescribeFailure prioritizes actionable
+		// destination/checkpoint diagnostics when both boundaries fail together.
+		return errors.Join(c.output, c.runtime)
+	}
+}
+
+func (c cleanupErrors) scope() CleanupScope {
+	switch {
+	case c.output != nil:
+		return CleanupScopeOutput
+	case c.runtime != nil:
+		return CleanupScopeRuntime
+	default:
+		return CleanupScopeNone
+	}
+}
+
 type SourceDriftState uint8
 
 const (
@@ -297,7 +356,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.request_rejected", diagnostics.Fields{
 			"selection_path_count": diagnostics.Uint(uint64(len(request.Only))), "cause": diagnostics.Text(err.Error()),
 		}).Correlate(diagnostics.Fields{"receive_operation_id": diagnostics.Identity(request.OperationID.Bytes())}))
-		completed = settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureInvalidInput, Cause: err}, ctx.Err(), nil)
+		completed = settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureInvalidInput, Cause: err}, ctx.Err(), cleanupErrors{})
 		completed.Value.Destination = request.Destination
 		completed.Value.Connectivity.Final = true
 		completed.Value.Elapsed = max(deps.Clock.Now().Sub(startedAt), 0)
@@ -328,6 +387,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			"failure_class":       diagnostics.Text(completed.FailureClass.String()),
 			"reason":              diagnostics.Text(recovery.Reason.String()),
 			"retention":           diagnostics.Text(recovery.Retention.String()),
+			"cleanup_scope":       diagnostics.Text(completed.Value.CleanupScope.String()),
 			"share_stop":          diagnostics.Text(recovery.ShareStop.String()),
 			"source_drift":        diagnostics.Text(recovery.SourceDrift.String()),
 			"inspection_required": diagnostics.Bool(recovery.NeedsInspection()),
@@ -490,9 +550,16 @@ func requireOutputInspection(completed *task.Completion[Result], err, callerCont
 		completed.Value.Recovery.Reason = RecoveryTransferCompleted
 	}
 	reconcilePrimaryFailureForCleanup(completed, callerContextErr)
-	completed.CleanupError = errors.Join(completed.CleanupError, err)
+	if completed.Value.CleanupScope == CleanupScopeRuntime {
+		// Output teardown outranks an earlier runtime teardown error for failure
+		// description because disk integrity governs user remediation.
+		completed.CleanupError = errors.Join(err, completed.CleanupError)
+	} else {
+		completed.CleanupError = errors.Join(completed.CleanupError, err)
+	}
 	completed.CleanupClass = task.FailureLocal
 	completed.Outcome = task.OutcomeFailed
+	completed.Value.CleanupScope = CleanupScopeOutput
 	completed.Value.Recovery = completed.Value.Recovery.WithInspectionRequired()
 }
 
@@ -611,12 +678,12 @@ func isContractFault(fault transferfault.Fault) bool {
 	return false
 }
 
-func requiresOrthogonalInspection(outcome RecoveryOutcome, failure Failure, cleanupErr error) bool {
-	if cleanupErr != nil {
+func requiresOrthogonalInspection(outcome RecoveryOutcome, failure Failure, outputCleanupErr error) bool {
+	if outputCleanupErr != nil {
 		return true
 	}
 	// Intrinsic inspection reasons already guarantee NeedsInspection(); only
-	// set the orthogonal bit without a cleanup error if a higher-precedence
+	// set the orthogonal bit without an output cleanup error if a higher-precedence
 	// Reason masked an attention or contract failure.
 	return !outcome.intrinsicInspection() && (isOutputAttentionFailure(failure) || isContractFailure(failure))
 }

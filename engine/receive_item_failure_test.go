@@ -142,7 +142,7 @@ func TestSettleReceiveAgreesBetweenTaskFailureAndProjectedItemFailures(t *testin
 			mutate: func(input *ReceiveSettlementInput) {
 				input.Result.TerminationFault = terminalTransport
 				input.ReplacementError = &relayv2.RelayError{Code: v2.ErrorAccessDenied}
-				input.CleanupError = context.DeadlineExceeded
+				input.OutputCleanupError = context.DeadlineExceeded
 			},
 			wantFailureCode: FailureRelayAccessDenied,
 			wantFileKind:    ReceiveFileFailureTransfer,
@@ -152,7 +152,7 @@ func TestSettleReceiveAgreesBetweenTaskFailureAndProjectedItemFailures(t *testin
 			fileFault: outputNoSpace,
 			mutate: func(input *ReceiveSettlementInput) {
 				input.Result.TerminationFault = outputNoSpace
-				input.CleanupError = context.DeadlineExceeded
+				input.OutputCleanupError = context.DeadlineExceeded
 			},
 			wantFailureCode: FailureOutputNoSpace,
 			wantFileKind:    ReceiveFileFailureOutput,

@@ -45,8 +45,9 @@ type observationState struct {
 	failureFault transferfault.Fault
 	localFailure LocalFailure
 	failureCode  FailureCode
-	destination  string
-	cleanupError error
+	destination         string
+	outputCleanupError  error
+	runtimeCleanupError error
 }
 type getObservation struct {
 	*observationState
@@ -355,15 +356,29 @@ func (o getObservation) failureSnapshot() Failure {
 		Cause:       o.failure,
 	}
 }
-func (o getObservation) recordCleanup(cause error) {
+func (o getObservation) recordOutputCleanup(cause error) {
+	if cause == nil {
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.cleanupError = errors.Join(o.cleanupError, cause)
+	o.outputCleanupError = errors.Join(o.outputCleanupError, cause)
 }
-func (o getObservation) cleanupFailure() error {
+func (o getObservation) recordRuntimeCleanup(cause error) {
+	if cause == nil {
+		return
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.cleanupError
+	o.runtimeCleanupError = errors.Join(o.runtimeCleanupError, cause)
+}
+func (o getObservation) cleanupFailures() cleanupErrors {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return cleanupErrors{
+		output:  o.outputCleanupError,
+		runtime: o.runtimeCleanupError,
+	}
 }
 func (o getObservation) recordLoss(source ObservationSource, count uint64) {
 	o.control.Diagnostics.Lost(string(source), count)

@@ -349,7 +349,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			observation := newObservation(task.Control{}, false, nil)
 			step := reportGetOutputAdmissionFailure(observation, err)
 			for _, cleanupErr := range []error{nil, errors.New("teardown cleanup failed")} {
-				settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErr)
+				settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{output: cleanupErr})
 				wantInspection := test.wantInspection || cleanupErr != nil
 				if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
 					!settled.Value.Operation.IsZero() ||

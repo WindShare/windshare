@@ -95,7 +95,7 @@ func TestReceiveCleanupFailureRevokesNominalSuccessAndCancellation(t *testing.T)
 			job.TerminationInterruption = transfer.TransferInterruptionCanceled
 			job.TerminationCause = context.Canceled
 		}
-		result, err := Settle(SettlementInput{Result: job, ContextError: context.Canceled, CleanupError: cleanup})
+		result, err := Settle(SettlementInput{Result: job, ContextError: context.Canceled, OutputCleanupError: cleanup})
 		if err != nil || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal ||
 			result.Err != nil || !errors.Is(result.CleanupError, cleanup) ||
 			result.CleanupClass != task.FailureLocal || !result.Value.Recovery.NeedsInspection() ||
@@ -311,7 +311,7 @@ func TestSettlePreservesPrimaryFailureOverCleanupErrorWhileRequiringInspection(t
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := tc.input()
-			in.CleanupError = cleanupErr
+			in.OutputCleanupError = cleanupErr
 			settled, settleErr := Settle(in)
 			if settleErr != nil {
 				t.Fatal(settleErr)

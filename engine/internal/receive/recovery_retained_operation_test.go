@@ -28,7 +28,7 @@ func TestReceiveRetryKeepsFrozenSelection(t *testing.T) {
 		}
 		if attempts == 1 {
 			*retained = prepared
-			return settlePreparationFailure(stepNetworkFailure, Failure{}, nil, nil)
+			return settlePreparationFailure(stepNetworkFailure, Failure{}, nil, cleanupErrors{})
 		}
 		if attempts != 2 {
 			t.Fatal("unexpected extra receive attempt")
@@ -58,11 +58,11 @@ func TestRetryPreparationFailureRetainsOperationInExitResult(t *testing.T) {
 		attempts++
 		if attempts == 1 {
 			*retained = prepared
-			failed := settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("transfer paused")}, nil, nil)
+			failed := settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("transfer paused")}, nil, cleanupErrors{})
 			failed.Value.Operation = operation
 			return failed
 		}
-		return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("relay unavailable during preparation")}, nil, nil)
+		return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("relay unavailable during preparation")}, nil, cleanupErrors{})
 	})
 	if attempts != 2 || decisions != 2 || completed.Value.Operation != operation || operation.IsZero() ||
 		completed.Value.Recovery.Retention != RetentionCheckpoints || authority.closes != 1 || authority.discards != 0 {

@@ -13,6 +13,8 @@ const (
 	maxReceiveItemFailureViews     = 8
 	receiveAttentionCleanupPending = "cleanup_pending"
 	receiveAttentionNeedsAttention = "needs_attention"
+	receiveCleanupFailedCode       = "receive_cleanup_failed"
+	receiveTeardownFailedCode      = "receive_teardown_failed"
 )
 
 func (a *Application) projectReceivesLocked() []ReceiveView {
@@ -289,7 +291,10 @@ func receiveCleanupFailure(result *engine.TaskResult[engine.ReceiveResult]) *Fai
 	if result == nil || result.CleanupError == nil {
 		return nil
 	}
-	return engineFailure("receive_cleanup_failed", result.CleanupError)
+	if result.Value.CleanupScope == engine.ReceiveCleanupRuntime {
+		return engineFailure(receiveTeardownFailedCode, result.CleanupError)
+	}
+	return engineFailure(receiveCleanupFailedCode, result.CleanupError)
 }
 
 // isSourceExhaustedOnlyPrimary reports a source_changed error that is already

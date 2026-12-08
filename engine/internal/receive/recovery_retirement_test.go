@@ -344,12 +344,13 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		}
 
 		busyWithTeardown, err := Settle(SettlementInput{
-			Result:       postCompletionRetirementJobResult(t, transferfault.Wrap(outputBusy, closeCause), outputBusy, 0),
-			CleanupError: teardownErr,
-			Retirement:   output.OperationCleanupPending,
+			Result:             postCompletionRetirementJobResult(t, transferfault.Wrap(outputBusy, closeCause), outputBusy, 0),
+			OutputCleanupError: teardownErr,
+			Retirement:         output.OperationCleanupPending,
 		})
 		if err != nil || !busyWithTeardown.Settlement.Valid() || busyWithTeardown.Err != nil ||
 			busyWithTeardown.CleanupClass != task.FailureLocal ||
+			busyWithTeardown.Value.CleanupScope != CleanupScopeOutput ||
 			!errors.Is(busyWithTeardown.CleanupError, closeCause) ||
 			!errors.Is(busyWithTeardown.CleanupError, teardownErr) {
 			t.Fatalf("busy retirement + teardown = (%+v, %v)", busyWithTeardown, err)
@@ -359,9 +360,9 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		}
 
 		cleanRetiredTeardown, err := Settle(SettlementInput{
-			Result:       successfulJobResult(t),
-			CleanupError: teardownErr,
-			Retirement:   output.OperationRetired,
+			Result:             successfulJobResult(t),
+			OutputCleanupError: teardownErr,
+			Retirement:         output.OperationRetired,
 		})
 		if err != nil || !cleanRetiredTeardown.Settlement.Valid() ||
 			cleanRetiredTeardown.Outcome != task.OutcomeFailed ||
@@ -369,6 +370,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 			cleanRetiredTeardown.Err != nil ||
 			!errors.Is(cleanRetiredTeardown.CleanupError, teardownErr) ||
 			cleanRetiredTeardown.CleanupClass != task.FailureLocal ||
+			cleanRetiredTeardown.Value.CleanupScope != CleanupScopeOutput ||
 			cleanRetiredTeardown.Value.Recovery != (RecoveryOutcome{Reason: RecoveryTransferCompleted}.WithInspectionRequired()) {
 			t.Fatalf("clean retired + teardown cleanup = (%+v, %v)", cleanRetiredTeardown, err)
 		}
@@ -554,7 +556,7 @@ func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *tes
 		{
 			name: "invalid request",
 			attempt: func(*testing.T) task.Completion[Result] {
-				return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureInvalidInput}, nil, nil)
+				return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureInvalidInput}, nil, cleanupErrors{})
 			},
 			wantOutcome: task.OutcomeFailed,
 			wantClass:   task.FailureUsage,
@@ -583,7 +585,7 @@ func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *tes
 		{
 			name: "confirmed relay share stop",
 			attempt: func(*testing.T) task.Completion[Result] {
-				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: relayset.ErrReceiverShareStopped}, nil, nil)
+				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: relayset.ErrReceiverShareStopped}, nil, cleanupErrors{})
 			},
 			wantOutcome: task.OutcomeFailed,
 			wantClass:   task.FailureNetwork,

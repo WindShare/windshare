@@ -224,3 +224,33 @@ func classifyDirectoryFailure(item transfer.DirectoryJobFailure) DirectoryFailur
 	}
 	return DirectoryFailure{Path: item.Path, Kind: kind}
 }
+
+func firstItemFailure(r transfer.JobResult) (Failure, bool) {
+	f := r.Progress.FileOutcomes
+	for _, v := range []struct {
+		count uint64
+		kind  LocalFailure
+	}{
+		{f.RevisionConflictFiles, LocalRevisionConflict},
+		{f.CheckpointInvalidFiles, LocalCheckpointInvalid},
+		{f.OwnedObjectUnknownFiles, LocalOwnedObjectUnknown},
+		{f.CollisionFiles, LocalDestinationCollision},
+	} {
+		if v.count > 0 {
+			return Failure{Local: v.kind}, true
+		}
+	}
+	for _, d := range r.Directories {
+		if d.Fault.Valid() {
+			return Failure{Fault: d.Fault}, true
+		}
+	}
+	for _, file := range r.Files {
+		for _, fault := range []transferfault.Fault{file.Fault, file.SettlementFault} {
+			if fault.Valid() {
+				return Failure{Fault: fault}, true
+			}
+		}
+	}
+	return Failure{}, false
+}

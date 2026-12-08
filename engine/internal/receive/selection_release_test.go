@@ -146,9 +146,9 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 	withCleanup, cleanupAuthority, _ := runSettledSelectionAttempt(
 		t,
 		SettlementInput{
-			Result:          publishedMissingSelectionResult(t),
-			ConnectionError: relayset.ErrReceiverShareStopped,
-			CleanupError:    cleanupErr,
+			Result:             publishedMissingSelectionResult(t),
+			ConnectionError:    relayset.ErrReceiverShareStopped,
+			OutputCleanupError: cleanupErr,
 		},
 		nil,
 		false,
@@ -475,11 +475,11 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			t.Fatalf("clean OutcomeSuccess emitted unexpected recovery evaluation: %+v", eval)
 		}
 	})
-	t.Run("OutcomeSuccess with teardown CleanupError", func(t *testing.T) {
-		cleanupErr := errors.New("session close failed")
+	t.Run("OutcomeSuccess with output teardown CleanupError", func(t *testing.T) {
+		cleanupErr := errors.New("output close failed")
 		completed, authority, records := runSettledSelectionAttempt(
 			t,
-			SettlementInput{Result: successfulJobResult(t), CleanupError: cleanupErr},
+			SettlementInput{Result: successfulJobResult(t), OutputCleanupError: cleanupErr},
 			nil,
 			false,
 		)
@@ -533,7 +533,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			Connectivity: ConnectivityRelayOnly,
 		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
 			retained.authority = &failedOutputAuthority{closeErr: closeErr}
-			return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureCapabilityInvalid}, nil, nil)
+			return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureCapabilityInvalid}, nil, cleanupErrors{})
 		})
 		rec := completed.Value.Recovery
 		failure, hasFailure := errors.AsType[Failure](completed.Err)

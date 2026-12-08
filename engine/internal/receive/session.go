@@ -222,7 +222,7 @@ func (s *Session) initRuntime(control task.Control) (*runner, *downloadmetrics.M
 
 func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation, metrics *downloadmetrics.Metrics) task.Completion[SessionResult] {
 	failure := observation.failureSnapshot()
-	pre := settlePreparationFailure(step, failure, ctxErr, nil)
+	pre := settlePreparationFailure(step, failure, ctxErr, cleanupErrors{})
 	shareStopped := pre.Value.Recovery.ShareStopped()
 	closeErr := s.teardownWithState(ctxErr, pre.Err, shareStopped)
 	primaryErr, class := pre.Err, pre.FailureClass
@@ -454,7 +454,7 @@ func (s *Session) closeReplacedSession(oldSession *getReceiverSession, native *n
 		return nil
 	}
 	if err := oldSession.runtime.CleanupError(); err != nil {
-		s.observation.recordCleanup(err)
+		s.observation.recordRuntimeCleanup(err)
 		return err
 	}
 	if native != nil {
@@ -512,7 +512,7 @@ func (s *Session) teardownWithState(ctxErr, terminalErr error, stopped bool) err
 	activeSession.Close()
 	var cleanupErr error
 	if obs.observationState != nil {
-		cleanupErr = obs.cleanupFailure()
+		cleanupErr = obs.cleanupFailures().combined()
 	}
 	if activeSession != nil && activeSession.runtime != nil {
 		cleanupErr = errors.Join(cleanupErr, activeSession.runtime.CleanupError())

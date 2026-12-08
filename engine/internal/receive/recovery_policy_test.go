@@ -133,7 +133,7 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 					case task.FailureNetwork:
 						step = stepNetworkFailure
 					}
-					return settlePreparationFailure(step, test.failure, nil, test.cleanup)
+					return settlePreparationFailure(step, test.failure, nil, cleanupErrors{output: test.cleanup})
 				}
 				if attempts != 2 || !test.retry || retained.operation != prepared.operation {
 					t.Fatal("retry changed the retained operation or repeated a terminal failure")
@@ -213,7 +213,7 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 				if test.failureCode != 0 {
 					step = stepLocalFailure
 				}
-				return settlePreparationFailure(step, Failure{Code: test.failureCode, Cause: relayset.ErrReceiverShareStopped}, nil, nil)
+				return settlePreparationFailure(step, Failure{Code: test.failureCode, Cause: relayset.ErrReceiverShareStopped}, nil, cleanupErrors{})
 			})
 			recovery := completed.Value.Recovery
 			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
@@ -306,7 +306,7 @@ func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
 			}
 			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, ret *getOutputPreparation) task.Completion[Result] {
 				*ret = prepared
-				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, nil)
+				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{})
 			})
 			rec := completed.Value.Recovery
 			if prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
@@ -686,10 +686,10 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 				}
 
 				inline, err := Settle(SettlementInput{
-					Result:       tc.job,
-					RuntimeError: diagErr,
-					ContextError: context.Canceled,
-					CleanupError: closeErr,
+					Result:             tc.job,
+					RuntimeError:       diagErr,
+					ContextError:       context.Canceled,
+					OutputCleanupError: closeErr,
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -732,7 +732,7 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 			Connectivity: ConnectivityRelayOnly,
 		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
 			*retained = prepared
-			return settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, nil, nil)
+			return settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, nil, cleanupErrors{})
 		})
 		if primary, ok := errors.AsType[Failure](trailingPrep.Err); !ok || !errors.Is(primary, context.Canceled) ||
 			errors.Is(trailingPrep.Err, closeErr) || !errors.Is(trailingPrep.CleanupError, closeErr) ||
@@ -741,9 +741,9 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		}
 
 		inlineFallback, err := Settle(SettlementInput{
-			Result:       transfer.JobResult{Outcome: transfer.DirectTreeOutcomePaused},
-			RuntimeError: context.Canceled,
-			CleanupError: closeErr,
+			Result:             transfer.JobResult{Outcome: transfer.DirectTreeOutcomePaused},
+			RuntimeError:       context.Canceled,
+			OutputCleanupError: closeErr,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -874,7 +874,7 @@ func TestRetryAfterAuthenticatedOperationKeepsDescriptorAuthRetryable(t *testing
 		attempts++
 		if attempts == 1 {
 			*retained = prepared
-			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, nil)
+			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{})
 		}
 		return runAttempt(ctx, input, deps, retained)
 	})

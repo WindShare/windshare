@@ -185,7 +185,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			return RecoveryExit, nil
 		},
 	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, _ *getOutputPreparation) task.Completion[Result] {
-		settled := settlePreparationFailure(step, failureWithTeardownStop, nil, nil)
+		settled := settlePreparationFailure(step, failureWithTeardownStop, nil, cleanupErrors{})
 		settled.Value.Destination = outDir
 		return settled
 	})
@@ -219,7 +219,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		{name: "cleanup failure with enriched sender share stop", step: enrichedStep, prepFailure: enrichedPeerStop, wantStopDiag: peerStop},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cleanupSettled := settlePreparationFailure(tc.step, tc.prepFailure, nil, cleanupErr)
+			cleanupSettled := settlePreparationFailure(tc.step, tc.prepFailure, nil, cleanupErrors{output: cleanupErr})
 			settledFailure, hasFailure := errors.AsType[Failure](cleanupSettled.Err)
 			if cleanupSettled.Outcome != task.OutcomeFailed ||
 				cleanupSettled.FailureClass != task.FailureUsage ||
@@ -246,7 +246,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		Destination:  outDir,
 	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
 		retained.authority = &failedOutputAuthority{closeErr: closeErr}
-		return settlePreparationFailure(step, failureWithTeardownStop, nil, nil)
+		return settlePreparationFailure(step, failureWithTeardownStop, nil, cleanupErrors{})
 	})
 	authorityFailure, hasAuthorityFailure := errors.AsType[Failure](authorityCloseSettled.Err)
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
@@ -270,7 +270,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
-		CleanupError: transferCleanupErr,
+		OutputCleanupError: transferCleanupErr,
 	})
 	transferFailure, hasTransferFailure := errors.AsType[Failure](transferCleanupSettled.Err)
 	if err != nil || transferCleanupSettled.Outcome != task.OutcomeFailed ||

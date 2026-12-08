@@ -905,7 +905,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			}
 
 			cleanupErr := errors.New("native close failed")
-			obs.recordCleanup(cleanupErr)
+			obs.recordRuntimeCleanup(cleanupErr)
 			s.attached.Done()
 
 			completed := <-completedCh
@@ -935,7 +935,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			s.mu.Unlock()
 
 			cleanupErr := errors.New("native close failed")
-			obs.recordCleanup(cleanupErr)
+			obs.recordRuntimeCleanup(cleanupErr)
 			completed := s.failPreparation(context.Canceled, stepLocalFailure, obs, metrics)
 			if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
 				completed.Err != nil || !errors.Is(completed.CleanupError, cleanupErr) ||

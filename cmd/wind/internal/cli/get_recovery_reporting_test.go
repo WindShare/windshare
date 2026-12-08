@@ -168,6 +168,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 		retention      *engine.ReceiveProgressRetention
 		wantExit       int
 		expectRetained bool
+		expectRetry    bool
 		present        []string
 		absent         []string
 	}{
@@ -190,7 +191,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 		{
 			// Mirror settleRetainedOutput skipping auto-retire when NeedsInspection() is true.
 			name:           "teardown cleanup error retains checkpoints and cleanup commands without retry",
-			input:          engine.ReceiveSettlementInput{Result: finishedJob, CleanupError: errors.New("teardown cleanup failed")},
+			input:          engine.ReceiveSettlementInput{Result: finishedJob, OutputCleanupError: errors.New("teardown cleanup failed")},
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitFailure,
 			expectRetained: true,
@@ -322,6 +323,7 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 		recovery       engine.ReceiveRecoveryOutcome
 		wantExit       int
 		expectRetained bool
+		expectRetry    bool
 		present        []string
 		absent         []string
 	}{
@@ -697,6 +699,7 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 		retention      *engine.ReceiveProgressRetention
 		wantExit       int
 		expectRetained bool
+		expectRetry    bool
 		present        []string
 		absent         []string
 	}{
@@ -735,8 +738,8 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 						RestartReusableBytes: 512,
 					},
 				},
-				ReplacementError: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
-				CleanupError:     context.DeadlineExceeded,
+				ReplacementError:   &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitFailure,
@@ -761,7 +764,7 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 						RestartReusableBytes: 512,
 					},
 				},
-				CleanupError: context.DeadlineExceeded,
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitFailure,
@@ -787,7 +790,7 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 						RestartReusableBytes: 512,
 					},
 				},
-				CleanupError: context.DeadlineExceeded,
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitFailure,
@@ -803,8 +806,8 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 		{
 			name: "pure source drift with teardown timeout fails closed while keeping source drift guidance",
 			input: engine.ReceiveSettlementInput{
-				Result:       sourceDriftJob(t),
-				CleanupError: context.DeadlineExceeded,
+				Result:             sourceDriftJob(t),
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention: &retentionDiscarded,
 			wantExit:  ExitFailure,
@@ -821,8 +824,8 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 		{
 			name: "source omissions with teardown timeout fails closed and surfaces both failures",
 			input: engine.ReceiveSettlementInput{
-				Result:       completedJob(2),
-				CleanupError: context.DeadlineExceeded,
+				Result:             completedJob(2),
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention: &retentionNone,
 			wantExit:  ExitFailure,
@@ -847,8 +850,8 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 						RestartReusableBytes: 512,
 					},
 				},
-				ContextError: context.Canceled,
-				CleanupError: context.DeadlineExceeded,
+				ContextError:       context.Canceled,
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitFailure,
@@ -859,13 +862,39 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 		{
 			name: "nominal success revoked by cleanup timeout reports timeout once without duplicate secondary line",
 			input: engine.ReceiveSettlementInput{
-				Result:       completedJob(0),
-				CleanupError: context.DeadlineExceeded,
+				Result:             completedJob(0),
+				OutputCleanupError: context.DeadlineExceeded,
 			},
 			retention: &retentionNone,
 			wantExit:  ExitFailure,
 			present:   []string{"Inspect", "Reason: The operation timed out."},
 			absent:    []string{"Cleanup also failed:", "Saved partials", "before retrying"},
+		},
+		{
+			name: "relay access denied with runtime teardown failure keeps retry guidance and exits ExitFailure",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
+					},
+				},
+				ReplacementError:    &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+				RuntimeCleanupError: errors.New("udp socket close failed"),
+			},
+			retention:   &retentionCheckpoints,
+			wantExit:    ExitFailure,
+			expectRetry: true,
+			present: []string{
+				"Saved partials: 512 B.",
+				"wind resume retry",
+				"Cleanup also failed: An unexpected error occurred.",
+				"Relay access was denied.",
+			},
+			absent: []string{"Inspect"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -880,7 +909,7 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 					t.Fatalf("secondary cleanup must follow primary Reason: %q", stderr)
 				}
 			}
-			if tc.wantExit == ExitFailure {
+			if tc.wantExit == ExitFailure && !tc.expectRetry {
 				assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
 			}
 		})

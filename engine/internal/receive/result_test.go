@@ -166,7 +166,7 @@ func TestReceiveFailureRetainsTypedReasonWithoutLowLevelCause(t *testing.T) {
 		if reason.Error() == "" || !errors.Is(reason, reason.Cause) && reason.Cause != nil {
 			t.Fatalf("failure cannot be inspected: %+v", reason)
 		}
-		completed := settlePreparationFailure(stepInvalidRequest, reason, nil, nil)
+		completed := settlePreparationFailure(stepInvalidRequest, reason, nil, cleanupErrors{})
 		retained, ok := errors.AsType[Failure](completed.Err)
 		if !ok || retained != reason || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage || !completed.Settlement.Valid() {
 			t.Fatalf("typed failure changed: %+v", completed)
@@ -200,7 +200,7 @@ func TestReceiveSettlementRetainsSelectedReasonAndDiagnosticCauses(t *testing.T)
 	}
 
 	withCleanupInput := base
-	withCleanupInput.CleanupError = cleanup
+	withCleanupInput.OutputCleanupError = cleanup
 	withCleanup, err := Settle(withCleanupInput)
 	cleanupFailure, hasCleanupFailure := errors.AsType[Failure](withCleanup.Err)
 	if err != nil || !hasCleanupFailure || cleanupFailure.Fault != fault ||
@@ -343,7 +343,7 @@ func TestPreparationFailureAfterConfirmedRelayStop(t *testing.T) {
 	cause := fmt.Errorf("join: %w", relayset.ErrReceiverShareStopped)
 	cleanupErr := errors.New("lease release failed")
 	for _, cleanup := range []error{nil, cleanupErr} {
-		completed := settlePreparationFailure(stepNetworkFailure, Failure{Cause: cause}, nil, cleanup)
+		completed := settlePreparationFailure(stepNetworkFailure, Failure{Cause: cause}, nil, cleanupErrors{output: cleanup})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if recovery := completed.Value.Recovery; !ok || recovery.ShareStop != ShareStopRelays ||
 			recovery.Retryable() || !errors.Is(completed.Err, cause) ||
@@ -649,7 +649,7 @@ func TestPreparationReplacementFailureClassifiesNetworkAndShareStopPrecedence(t 
 		Fault:            sessionTransport,
 		ReplacementCause: relayset.ErrReceiverShareStopped,
 		Cause:            transferfault.Wrap(sessionTransport, relayset.ErrReceiverShareStopped),
-	}, nil, nil)
+	}, nil, cleanupErrors{})
 	failure, ok := errors.AsType[Failure](stopped.Err)
 	if !ok || failure.Code != FailureShareStopped || failure.Fault.Valid() || failure.ReplacementCause != nil ||
 		stopped.FailureClass != task.FailureNetwork || stopped.Value.Recovery.ShareStop != ShareStopRelays {
@@ -812,7 +812,7 @@ func TestEnrichPreparationFailurePreservesNetworkEvidenceAndLocalPrecedence(t *t
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			step, enriched := enrichPreparationFailure(tc.step, tc.failure, tc.evidence)
-			completed := settlePreparationFailure(step, enriched, tc.evidence.contextErr, nil)
+			completed := settlePreparationFailure(step, enriched, tc.evidence.contextErr, cleanupErrors{})
 			failure, ok := errors.AsType[Failure](completed.Err)
 			if !ok {
 				t.Fatalf("missing typed Failure in %v", completed.Err)
@@ -876,7 +876,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 				step, enriched := enrichPreparationFailure(step, snapshot, preparationFailureEvidence{
 					admissionErr: errReceiverP2PPathUnavailable,
 				})
-				completed := settlePreparationFailure(step, enriched, nil, nil)
+				completed := settlePreparationFailure(step, enriched, nil, cleanupErrors{})
 				failure, ok := errors.AsType[Failure](completed.Err)
 				if !ok {
 					t.Fatalf("missing typed Failure in %v", completed.Err)
@@ -901,7 +901,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		if step != stepLocalFailure {
 			t.Fatalf("step = %v, want stepLocalFailure", step)
 		}
-		completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, nil)
+		completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{})
 		rec := completed.Value.Recovery
 		if completed.FailureClass != task.FailureLocal ||
 			rec.SourceDrift != SourceDriftNone ||
@@ -917,7 +917,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		step, enriched := enrichPreparationFailure(step, observation.failureSnapshot(), preparationFailureEvidence{
 			peerStop: peerStop,
 		})
-		stopped := settlePreparationFailure(step, enriched, nil, nil)
+		stopped := settlePreparationFailure(step, enriched, nil, cleanupErrors{})
 		failure, ok := errors.AsType[Failure](stopped.Err)
 		if !ok || stopped.FailureClass != task.FailureSourceDrift || failure.Fault != catalogStale ||
 			stopped.Value.Recovery.ShareStop != ShareStopSender ||
@@ -928,7 +928,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		}
 
 		cleanupErr := errors.New("close failed")
-		cleanupFailed := settlePreparationFailure(step, enriched, nil, cleanupErr)
+		cleanupFailed := settlePreparationFailure(step, enriched, nil, cleanupErrors{output: cleanupErr})
 		cleanupFailure, hasFailure := errors.AsType[Failure](cleanupFailed.Err)
 		if !hasFailure || cleanupFailure.Fault != catalogStale ||
 			cleanupFailed.Outcome != task.OutcomeFailed ||
@@ -980,7 +980,7 @@ func TestSettleContractFaultTakesPrecedenceOverFileOutcomes(t *testing.T) {
 }
 
 func TestSettleAndPreparationPreserveUntypedCausesAndDeadlinesOverCleanupError(t *testing.T) {
-	cleanupErr := errors.New("native close failed")
+	cleanupErr := errors.New("output cleanup failed")
 
 	t.Run("untyped TerminationCause stays primary over CleanupError", func(t *testing.T) {
 		termErr := errors.New("stream reset")
@@ -989,7 +989,7 @@ func TestSettleAndPreparationPreserveUntypedCausesAndDeadlinesOverCleanupError(t
 				Outcome:          transfer.DirectTreeOutcomePaused,
 				TerminationCause: termErr,
 			},
-			CleanupError: cleanupErr,
+			OutputCleanupError: cleanupErr,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1010,7 +1010,7 @@ func TestSettleAndPreparationPreserveUntypedCausesAndDeadlinesOverCleanupError(t
 				Outcome:           transfer.DirectTreeOutcomePaused,
 				SettlementFailure: settleCause,
 			},
-			CleanupError: cleanupErr,
+			OutputCleanupError: cleanupErr,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1031,8 +1031,8 @@ func TestSettleAndPreparationPreserveUntypedCausesAndDeadlinesOverCleanupError(t
 				TerminationInterruption: transfer.TransferInterruptionDeadline,
 				TerminationCause:        context.DeadlineExceeded,
 			},
-			ContextError: context.DeadlineExceeded,
-			CleanupError: cleanupErr,
+			ContextError:       context.DeadlineExceeded,
+			OutputCleanupError: cleanupErr,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1048,14 +1048,14 @@ func TestSettleAndPreparationPreserveUntypedCausesAndDeadlinesOverCleanupError(t
 	})
 
 	t.Run("preparation cancellation yields Err while preparation deadline stays primary", func(t *testing.T) {
-		canceled := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, context.Canceled, cleanupErr)
+		canceled := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, context.Canceled, cleanupErrors{output: cleanupErr})
 		if canceled.Err != nil || canceled.Outcome != task.OutcomeFailed || canceled.FailureClass != task.FailureLocal ||
 			!errors.Is(canceled.CleanupError, cleanupErr) || canceled.CleanupClass != task.FailureLocal ||
 			!canceled.Settlement.Valid() || !canceled.Value.Recovery.NeedsInspection() {
 			t.Fatalf("canceled preparation = %+v, want nil Err with orthogonal CleanupError", canceled)
 		}
 
-		timedOut := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.DeadlineExceeded}, context.DeadlineExceeded, cleanupErr)
+		timedOut := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.DeadlineExceeded}, context.DeadlineExceeded, cleanupErrors{output: cleanupErr})
 		failure, hasFailure := errors.AsType[Failure](timedOut.Err)
 		if !hasFailure || !errors.Is(failure, context.DeadlineExceeded) || errors.Is(timedOut.Err, cleanupErr) ||
 			timedOut.Outcome != task.OutcomeFailed || timedOut.FailureClass != task.FailureLocal ||

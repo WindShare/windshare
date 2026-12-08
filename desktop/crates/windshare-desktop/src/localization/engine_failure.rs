@@ -7,6 +7,7 @@ use windshare_host::{Failure, ReceiveTransfer};
 mod tests;
 
 const MIN_HUMAN_RETRY_AFTER_MS: i64 = 1_000;
+const CODE_RECEIVE_TEARDOWN_FAILED: &str = "receive_teardown_failed";
 
 impl Language {
     pub fn engine_failure_message(self, failure: &Failure) -> Option<String> {
@@ -47,6 +48,9 @@ impl Language {
 
     pub fn secondary_cleanup_failure_message(self, failure: &Failure) -> String {
         let detail = self.cleanup_failure_message(failure);
+        if failure.code == CODE_RECEIVE_TEARDOWN_FAILED {
+            return detail;
+        }
         match self {
             Self::English => format!("Cleanup also failed: {detail}"),
             Self::SimplifiedChinese => format!("清理也失败了：{detail}"),
@@ -223,6 +227,12 @@ impl Language {
             }
             (Self::SimplifiedChinese, "discard_needs_attention") => {
                 Some("暂时无法安全清除未完成的下载数据。")
+            }
+            (Self::English, CODE_RECEIVE_TEARDOWN_FAILED) => {
+                Some("Failed to close the transfer connection cleanly.")
+            }
+            (Self::SimplifiedChinese, CODE_RECEIVE_TEARDOWN_FAILED) => {
+                Some("未能正常关闭传输连接。")
             }
             (Self::English, "invalid_destination") => Some("Choose a valid download folder."),
             (Self::SimplifiedChinese, "invalid_destination") => Some("请选择有效的保存目录。"),

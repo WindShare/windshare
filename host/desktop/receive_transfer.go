@@ -576,7 +576,11 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	tr.hasSourceDrift = rec.HasSourceDrift()
-	tr.needsInspection = rec.NeedsInspection() || result.CleanupError != nil
+	// Only output-scoped cleanup failures (or unclassified cleanup errors,
+	// failing closed) taint on-disk checkpoints; non-output runtime teardown
+	// failures keep healthy checkpoints resumable.
+	tr.needsInspection = rec.NeedsInspection() ||
+		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention.HasRetainedOutput()
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
@@ -645,9 +649,10 @@ func (a *Application) applyReceiveOutcomeLocked(
 		} else {
 			tr.err = primaryErr
 		}
-		tr.cleanupErr = cleanupErr
-		if tr.cleanupErr == nil {
+		if result.Value.CleanupScope == engine.ReceiveCleanupRuntime || cleanupErr == nil {
 			tr.cleanupErr = discardReportFailure(recovery.DiscardReport{Status: recovery.DiscardCleanupPending})
+		} else {
+			tr.cleanupErr = cleanupErr
 		}
 	case cleanPause:
 		tr.state = ReceiveTransferCancelled

@@ -19,6 +19,7 @@ type ReceiveShareStopSource = receive.ShareStopSource
 type ReceiveSourceDriftState = receive.SourceDriftState
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention
+type ReceiveCleanupScope = receive.CleanupScope
 type ReceiveFileFailureKind = receive.FileFailureKind
 type ReceiveFileFailure = receive.FileFailure
 type ReceiveDirectoryFailureKind = receive.DirectoryFailureKind
@@ -65,6 +66,9 @@ const (
 	ReceiveRetentionCheckpoints               = receive.RetentionCheckpoints
 	ReceiveRetentionCleanupPending            = receive.RetentionCleanupPending
 	ReceiveRetentionDiscarded                 = receive.RetentionDiscarded
+	ReceiveCleanupNone                        = receive.CleanupScopeNone
+	ReceiveCleanupOutput                      = receive.CleanupScopeOutput
+	ReceiveCleanupRuntime                     = receive.CleanupScopeRuntime
 
 	ReceiveFileFailureUnknown           = receive.FileFailureUnknown
 	ReceiveFileFailureItemBlocked       = receive.FileFailureItemBlocked

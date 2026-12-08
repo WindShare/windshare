@@ -62,7 +62,7 @@ func (a *runner) prepareGetOutput(
 	})
 	if err != nil {
 		if authority != nil {
-			observation.recordCleanup(authority.Close())
+			observation.recordOutputCleanup(authority.Close())
 		}
 		return getOutputPreparation{}, observation.fail(stepLocalFailure, err)
 	}
@@ -70,7 +70,7 @@ func (a *runner) prepareGetOutput(
 		return getOutputPreparation{}, observation.fail(stepLocalFailure, errGetOutputAdapterContract)
 	}
 	if err := authority.BindDestination(ctx); err != nil {
-		observation.recordCleanup(authority.Close())
+		observation.recordOutputCleanup(authority.Close())
 		return getOutputPreparation{}, observation.failDestination(stepLocalFailure, outputRoot, err)
 	}
 	return getOutputPreparation{

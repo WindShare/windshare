@@ -58,7 +58,7 @@ func TestSourceOmissionsPreserveActualFailurePrecedence(t *testing.T) {
 		},
 		{
 			name:           "cleanup",
-			mutate:         func(input *SettlementInput) { input.CleanupError = cleanup },
+			mutate:         func(input *SettlementInput) { input.OutputCleanupError = cleanup },
 			outcome:        task.OutcomeFailed,
 			wantOmittedErr: true,
 			wantCleanup:    true,

@@ -102,7 +102,7 @@ func TestReceiveAttemptLifetimeKeepsOneOperationUntilDecision(t *testing.T) {
 					if test.cancel {
 						cancel()
 					}
-					return settlePreparationFailure(stepLocalFailure, Failure{}, nil, nil)
+					return settlePreparationFailure(stepLocalFailure, Failure{}, nil, cleanupErrors{})
 				}
 				if retained.operation != &operation || authority.closes != 0 {
 					t.Fatal("retry replaced or released output authority")
@@ -133,7 +133,7 @@ func TestExplicitResumeNeverCreatesMissingOperation(t *testing.T) {
 	}
 	observation, _ := newTestObservation(t)
 	step := reportGetOutputAdmissionFailure(observation, err)
-	completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, nil)
+	completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{})
 	failure, ok := errors.AsType[Failure](completed.Err)
 	if !ok || failure.Code != FailureRetainedOutputMissing || completed.FailureClass != task.FailureLocal || !errors.Is(completed.Err, ErrRetainedOutputMissing) {
 		t.Fatalf("resume admission lost its refusal reason: %+v", completed)
@@ -215,7 +215,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		records := runWithRecords(t, nil, func(context.Context, Pause) (RecoveryAction, error) {
 			return RecoveryExit, nil
 		}, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) task.Completion[Result] {
-			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, nil)
+			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{})
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||
