@@ -310,9 +310,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		completed = attempt(ctx, input, deps, &retained)
-		if completed.Outcome == task.OutcomeSuccess ||
-			completed.Value.Recovery.Reason == RecoveryTransferCompleted ||
-			completed.Value.Recovery.Reason == RecoverySourceOmitted ||
+		if cleanCompletedAttempt(completed) ||
 			retained.operation == nil || !retained.operation.Valid() {
 			return
 		}
@@ -370,26 +368,50 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	}
 }
 
+// cleanCompletedAttempt reports an attempt whose transfer finished cleanly with
+// no local failure or inspection requirement, leaving no retained recovery state
+// to evaluate or log.
+func cleanCompletedAttempt(completed task.Completion[Result]) bool {
+	if completed.Outcome == task.OutcomeSuccess {
+		return true
+	}
+	return completed.Outcome == task.OutcomePartial &&
+		completed.Value.Recovery.Reason == RecoverySourceOmitted &&
+		!completed.Value.Recovery.NeedsInspection()
+}
+
 func settleRetainedOutput(completed *task.Completion[Result], retained *getOutputPreparation, taskControl task.Control) output.OperationControl {
 	result := &completed.Value
 	result.Operation = retained.operation.Intent.OperationID()
 	if result.ShareInstance.IsZero() {
 		result.ShareInstance = retained.operation.Intent.ShareInstance()
 	}
-	result.Recovery.Retention = RetentionCheckpoints
 	control := retained.operation.Control
 	if control == nil {
+		if !completedDirectTreeResult(result.Transfer) && result.Recovery.Retention == RetentionNone {
+			result.Recovery.Retention = RetentionCheckpoints
+		}
 		return nil
 	}
-	switch retirement := control.Retirement(); retirement {
-	case output.OperationCleanupPending, output.OperationRetired:
-		// FinalizeTree(Success) already entered retirement after publishing
-		// every discovered file. Keep outcome, failure class, link-stop state,
-		// and recovery reason consistent whether retirement failed scratch
-		// removal (CleanupPending) or only a trailing handle close (Retired).
-		projectPostCompletionRetirement(completed, retirement)
+	// Derive on-disk retention directly from the operation's retirement state
+	// instead of defaulting to checkpoints and patching it back later. Settle()
+	// already owns post-completion outcome, failure-class, share-stop, and
+	// recovery-reason projection.
+	switch control.Retirement() {
+	case output.OperationCleanupPending:
+		result.Recovery.markCleanupPending()
+		return nil
+	case output.OperationRetired:
+		result.Recovery.Retention = RetentionNone
 		return nil
 	}
+	if completedDirectTreeResult(result.Transfer) {
+		// DirectTreeSettlementSuccess proves FinalizeTree(Success) already
+		// retired the scratch directory even when a test double leaves Retirement unset.
+		result.Recovery.Retention = RetentionNone
+		return nil
+	}
+	result.Recovery.Retention = RetentionCheckpoints
 	if !control.Idle() {
 		// A retained operation that did not return to idle cannot be resumed
 		// via retry; require inspection instead of advising retry, while
@@ -488,10 +510,14 @@ func isContractFailure(failure Failure) bool {
 	case FailureOutputContract, FailurePeerConfiguration:
 		return true
 	}
-	if code, ok := failure.Fault.OutputCode(); ok && code == transferfault.OutputContract {
+	return isContractFault(failure.Fault)
+}
+
+func isContractFault(fault transferfault.Fault) bool {
+	if code, ok := fault.OutputCode(); ok && code == transferfault.OutputContract {
 		return true
 	}
-	if code, ok := failure.Fault.SessionCode(); ok && code == transferfault.SessionDependencyContract {
+	if code, ok := fault.SessionCode(); ok && code == transferfault.SessionDependencyContract {
 		return true
 	}
 	return false
@@ -501,14 +527,12 @@ func failureRequiresInspection(failure Failure, cleanupErr error) bool {
 	return cleanupErr != nil || isOutputAttentionFailure(failure) || isContractFailure(failure)
 }
 
-func projectPostCompletionRetirement(
-	completed *task.Completion[Result],
+func postCompletionRetirementRecovery(
+	result transfer.JobResult,
 	retirement output.OperationRetirement,
-) {
-	completed.Outcome = task.OutcomeFailed
-	completed.FailureClass = task.FailureLocal
+) RecoveryOutcome {
 	rec := RecoveryOutcome{
-		Reason: completedRecoveryReason(completed.Value.Transfer),
+		Reason: completedRecoveryReason(result),
 	}
 	switch retirement {
 	case output.OperationCleanupPending:
@@ -516,7 +540,7 @@ func projectPostCompletionRetirement(
 	case output.OperationRetired:
 		rec = rec.WithInspectionRequired()
 	}
-	completed.Value.Recovery = rec
+	return rec
 }
 
 func completedRecoveryReason(result transfer.JobResult) RecoveryReason {
@@ -545,6 +569,12 @@ func recoveryReason(class task.FailureClass, failure Failure, result transfer.Jo
 		return RecoveryOutputAttention
 	}
 	if isContractFailure(failure) {
+		return RecoveryContractFailure
+	}
+	if result.Outcome == transfer.DirectTreeOutcomeSuccess {
+		// DirectTreeOutcomeSuccess reached here only after completedDirectTreeResult
+		// rejected its publication or accounting proof, which is an internal
+		// settlement contract violation rather than a retryable transfer failure.
 		return RecoveryContractFailure
 	}
 	outcomes := result.Progress.FileOutcomes

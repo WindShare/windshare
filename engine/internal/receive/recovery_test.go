@@ -8,7 +8,7 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
-	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/engine/internal/task"
 	"github.com/windshare/windshare/engine/output"
@@ -234,15 +234,13 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 		}
 	})
 
-	t.Run("post-completion cleanup pending fallback logs transfer_completed instead of numeric enum", func(t *testing.T) {
+	t.Run("post-completion cleanup pending logs transfer_completed instead of numeric enum", func(t *testing.T) {
 		records := runWithRecords(t, func(authority *retainedAttemptAuthority) {
 			authority.retirement = output.OperationCleanupPending
 		}, nil, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) task.Completion[Result] {
 			settled, err := Settle(SettlementInput{
-				Result: transfer.JobResult{
-					Outcome:           transfer.DirectTreeOutcomePaused,
-					SettlementFailure: errors.New("retire scratch dir failed"),
-				},
+				Result:     postCompletionRetirementJobResult(t, errors.New("retire scratch dir failed"), transferfault.Fault{}, 0),
+				Retirement: output.OperationCleanupPending,
 			})
 			if err != nil {
 				t.Fatal(err)

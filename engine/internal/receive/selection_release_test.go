@@ -434,10 +434,13 @@ func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissi
 func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t *testing.T) {
 	closeErr := errors.New("authority close failed")
 	t.Run("OutcomeSuccess", func(t *testing.T) {
-		completed, authority, _ := runSettledSelectionAttempt(
+		completed, authority, records := runSettledSelectionAttempt(
 			t,
-			SettlementInput{Result: successfulJobResult(t)},
-			func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
+			SettlementInput{Result: successfulJobResult(t), Retirement: output.OperationRetired},
+			func(a *retainedAttemptAuthority) {
+				a.retirement = output.OperationRetired
+				a.closeErr = closeErr
+			},
 			false,
 		)
 		rec := completed.Value.Recovery
@@ -447,10 +450,13 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			!errors.Is(completed.CleanupError, closeErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 		}
+		if eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated"); found {
+			t.Fatalf("clean OutcomeSuccess emitted unexpected recovery evaluation: %+v", eval)
+		}
 	})
 	t.Run("OutcomeSuccess with teardown CleanupError", func(t *testing.T) {
 		cleanupErr := errors.New("session close failed")
-		completed, authority, _ := runSettledSelectionAttempt(
+		completed, authority, records := runSettledSelectionAttempt(
 			t,
 			SettlementInput{Result: successfulJobResult(t), CleanupError: cleanupErr},
 			nil,
@@ -463,14 +469,25 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			!errors.Is(completed.CleanupError, cleanupErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 		}
+		eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
+		if !found ||
+			eval.Payload().Get("outcome").Text() != task.OutcomeFailed.String() ||
+			eval.Payload().Get("reason").Text() != RecoveryTransferCompleted.String() ||
+			eval.Payload().Get("retention").Text() != RetentionNone.String() ||
+			!eval.Payload().Get("inspection_required").Bool() {
+			t.Fatalf("teardown cleanup failure diagnostic = (%+v, %t)", eval, found)
+		}
 	})
 	t.Run("RecoverySourceOmitted", func(t *testing.T) {
 		omitted := successfulJobResult(t)
 		omitted.Progress.SourceOmittedEntries = 1
-		completed, authority, _ := runSettledSelectionAttempt(
+		completed, authority, records := runSettledSelectionAttempt(
 			t,
-			SettlementInput{Result: omitted},
-			func(a *retainedAttemptAuthority) { a.closeErr = closeErr },
+			SettlementInput{Result: omitted, Retirement: output.OperationRetired},
+			func(a *retainedAttemptAuthority) {
+				a.retirement = output.OperationRetired
+				a.closeErr = closeErr
+			},
 			false,
 		)
 		rec := completed.Value.Recovery
@@ -479,6 +496,9 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+		if eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated"); found {
+			t.Fatalf("clean RecoverySourceOmitted emitted unexpected recovery evaluation: %+v", eval)
 		}
 	})
 	t.Run("RecoveryInvalidRequest", func(t *testing.T) {
