@@ -199,6 +199,33 @@ func isLocalOutputCause(cause error) bool {
 	return false
 }
 
+func (failure Failure) hasTypedReason() bool {
+	return failure.Fault.Valid() ||
+		failure.Interruption.Valid() ||
+		failure.Local != LocalFailureNone ||
+		failure.Code != 0 ||
+		failure.ReplacementCause != nil
+}
+
+func isZeroOrCancellationPreparationFailure(failure Failure, contextErr error) bool {
+	if failure.hasTypedReason() {
+		return false
+	}
+	if failure.Cause == nil {
+		return true
+	}
+	return contextErr != nil &&
+		errors.Is(failure.Cause, contextErr) &&
+		!isLocalOutputCause(failure.Cause)
+}
+
+func localCleanupClass(cleanupErr error) task.FailureClass {
+	if cleanupErr != nil {
+		return task.FailureLocal
+	}
+	return task.FailureNone
+}
+
 func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cleanupErr error) task.Completion[Result] {
 	class := task.FailureLocal
 	switch step {
@@ -234,7 +261,10 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		class = task.FailureNetwork
 	}
 	primaryClass, primaryFailure := class, failure
-	if cleanupErr != nil {
+	if cleanupErr != nil && isZeroOrCancellationPreparationFailure(primaryFailure, contextErr) {
+		// Teardown cleanup only takes over the primary failure and class when
+		// preparation had no primary business failure (empty failure or pure
+		// caller cancellation), matching Settle and share.Run.
 		failure = Failure{Cause: cleanupErr}
 		class = task.FailureLocal
 	}
@@ -258,9 +288,14 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 	} else if running, ok := errors.AsType[*output.AlreadyRunningError](cause); ok && running != nil {
 		value.BlockingOperation = running.Operation
 	}
-	return task.Completion[Result]{Value: value,
-		Outcome: task.OutcomeFailed, FailureClass: class,
-		Err: errors.Join(failure, cause), CleanupError: cleanupErr}
+	return task.Completion[Result]{
+		Value:        value,
+		Outcome:      task.OutcomeFailed,
+		FailureClass: class,
+		Err:          errors.Join(failure, cause, cleanupErr),
+		CleanupError: cleanupErr,
+		CleanupClass: localCleanupClass(cleanupErr),
+	}
 }
 
 func validSettlementInput(input SettlementInput) bool {
@@ -310,35 +345,31 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	if input.CleanupError != nil {
 		outcome = task.OutcomeFailed
 	}
-	primaryClass := task.FailureLocal
+	class := task.FailureLocal
 	switch {
 	case postCompletionRetirementFailure || retirementContractViolation:
-		primaryClass = task.FailureLocal
+		class = task.FailureLocal
 	case r.SourceDriftFault.Valid():
-		primaryClass = task.FailureSourceDrift
+		class = task.FailureSourceDrift
 	case outcome == task.OutcomeSuccess:
-		primaryClass = task.FailureNone
+		class = task.FailureNone
 	case r.ProvesMissingSelection():
-		primaryClass = task.FailureUsage
+		class = task.FailureUsage
 	case resultHasTerminalNetworkFault(r):
-		primaryClass = task.FailureNetwork
+		class = task.FailureNetwork
 	case resultHasLocalStorageFault(r):
-		primaryClass = task.FailureLocal
+		class = task.FailureLocal
 	case r.TerminationInterruption.Valid() || r.SettlementInterruption.Valid():
-		primaryClass = task.FailureLocal
+		class = task.FailureLocal
 	case (r.Outcome == transfer.DirectTreeOutcomePaused || r.Outcome == transfer.DirectTreeOutcomeFailed) &&
 		(input.AdmissionError != nil || input.RuntimeError != nil || input.ConnectionError != nil || input.ReplacementError != nil):
-		primaryClass = task.FailureNetwork
+		class = task.FailureNetwork
 	}
-	// A teardown cleanup failure always owns OutcomeFailed and FailureLocal
-	// (matching settlePreparationFailure and requireOutputInspection), while
-	// primaryClass and primaryFailure still drive orthogonal Recovery fields.
-	class := primaryClass
-	if input.CleanupError != nil {
-		class = task.FailureLocal
-	}
+	// Teardown CleanupError always forces OutcomeFailed and stays orthogonal on
+	// CleanupError/CleanupClass/NeedsInspection, while primary business failures
+	// retain FailureClass and primary Failure precedence (matching share.Run).
 	result := task.Completion[Result]{
-		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError,
+		Outcome: outcome, FailureClass: class, CleanupError: input.CleanupError, CleanupClass: localCleanupClass(input.CleanupError),
 		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome == task.OutcomeSuccess {
@@ -347,23 +378,17 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	// The typed reason keeps application precedence while the error tree retains
 	// diagnostic causes that may not have decided the user-visible outcome.
-	primaryFailure := resultFailure(input, primaryClass, postCompletionRetirementFailure)
-	stop := settledShareStop(input, primaryFailure, postCompletionRetirementFailure)
+	failure := resultFailure(input, class, postCompletionRetirementFailure)
+	stop := settledShareStop(input, failure, postCompletionRetirementFailure)
 	result.Value.ItemFailures = settledItemFailures(input, stop)
 	if stop != ShareStopUnconfirmed {
 		if !retirementContractViolation {
-			primaryFailure, primaryClass = stoppedShareFailure(input, primaryFailure, primaryClass)
-			if input.CleanupError == nil {
-				result.FailureClass = primaryClass
-			}
+			failure, class = stoppedShareFailure(input, failure, class)
+			result.FailureClass = class
 		}
 		if outcome == task.OutcomePaused {
 			result.Outcome = task.OutcomeFailed
 		}
-	}
-	failure := primaryFailure
-	if input.CleanupError != nil {
-		failure = Failure{Cause: input.CleanupError}
 	}
 	var rec RecoveryOutcome
 	switch {
@@ -380,11 +405,11 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		}
 	default:
 		rec = RecoveryOutcome{
-			Reason:      recoveryReason(primaryClass, primaryFailure, r),
+			Reason:      recoveryReason(class, failure, r),
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
 		}
-		if failureRequiresInspection(primaryFailure, input.CleanupError) {
+		if failureRequiresInspection(failure, input.CleanupError) {
 			rec = rec.WithInspectionRequired()
 		}
 	}
@@ -555,42 +580,88 @@ func resultFailure(input SettlementInput, class task.FailureClass, postCompletio
 	if r.SettlementFault.Valid() {
 		return Failure{Fault: r.SettlementFault}
 	}
-	for _, v := range []transfer.TransferInterruption{r.TerminationInterruption, r.SettlementInterruption} {
-		if v.Valid() {
-			return Failure{Interruption: v}
+	// A real cleanup failure outranks caller interruption, while non-interrupted
+	// primary transfer, output, selection, source, and network failures keep
+	// precedence over secondary teardown cleanup errors.
+	if interruption, ok := firstInterruption(r); ok {
+		if input.CleanupError != nil {
+			return Failure{Cause: input.CleanupError}
 		}
+		return Failure{Interruption: interruption}
 	}
 	if postCompletionRetirementFailure && r.SettlementFailure != nil {
 		return Failure{Cause: r.SettlementFailure}
 	}
-	f := r.Progress.FileOutcomes
-	for _, v := range []struct {
-		count uint64
-		kind  LocalFailure
-	}{{f.RevisionConflictFiles, LocalRevisionConflict}, {f.CheckpointInvalidFiles, LocalCheckpointInvalid}, {f.OwnedObjectUnknownFiles, LocalOwnedObjectUnknown}, {f.CollisionFiles, LocalDestinationCollision}} {
-		if v.count > 0 {
-			return Failure{Local: v.kind}
+	if failure, ok := firstItemFailure(r); ok {
+		return failure
+	}
+	if class == task.FailureNetwork {
+		if failure, ok := firstCauseFailure(input.AdmissionError, input.RuntimeError, input.ConnectionError, input.ReplacementError); ok {
+			return failure
 		}
 	}
-	for _, d := range r.Directories {
-		if d.Fault.Valid() {
-			return Failure{Fault: d.Fault}
-		}
-	}
-	for _, file := range r.Files {
-		for _, f := range []transferfault.Fault{file.Fault, file.SettlementFault} {
-			if f.Valid() {
-				return Failure{Fault: f}
-			}
-		}
+	// Source omissions are an advisory coverage gap on an otherwise completed
+	// transfer; a real teardown cleanup failure takes precedence over them while
+	// RecoverySourceOmitted and SourceOmittedEntries stay preserved orthogonally.
+	if input.CleanupError != nil {
+		return Failure{Cause: input.CleanupError}
 	}
 	if completedDirectTreeResult(r) && r.Progress.SourceOmittedEntries != 0 {
 		return Failure{Local: LocalSourceOmitted}
 	}
-	for _, cause := range []error{input.AdmissionError, input.RuntimeError, input.ConnectionError, input.ReplacementError, input.ContextError, r.TerminationCause, r.SettlementFailure, r.SelectionResolutionFailure, r.SourceDriftFailure} {
-		if cause != nil {
-			return Failure{Cause: cause}
-		}
+	if failure, ok := firstCauseFailure(
+		input.AdmissionError, input.RuntimeError, input.ConnectionError, input.ReplacementError,
+		input.ContextError, r.TerminationCause, r.SettlementFailure, r.SelectionResolutionFailure, r.SourceDriftFailure,
+	); ok {
+		return failure
 	}
 	return Failure{}
+}
+
+func firstInterruption(r transfer.JobResult) (transfer.TransferInterruption, bool) {
+	for _, v := range []transfer.TransferInterruption{r.TerminationInterruption, r.SettlementInterruption} {
+		if v.Valid() {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func firstItemFailure(r transfer.JobResult) (Failure, bool) {
+	f := r.Progress.FileOutcomes
+	for _, v := range []struct {
+		count uint64
+		kind  LocalFailure
+	}{
+		{f.RevisionConflictFiles, LocalRevisionConflict},
+		{f.CheckpointInvalidFiles, LocalCheckpointInvalid},
+		{f.OwnedObjectUnknownFiles, LocalOwnedObjectUnknown},
+		{f.CollisionFiles, LocalDestinationCollision},
+	} {
+		if v.count > 0 {
+			return Failure{Local: v.kind}, true
+		}
+	}
+	for _, d := range r.Directories {
+		if d.Fault.Valid() {
+			return Failure{Fault: d.Fault}, true
+		}
+	}
+	for _, file := range r.Files {
+		for _, fault := range []transferfault.Fault{file.Fault, file.SettlementFault} {
+			if fault.Valid() {
+				return Failure{Fault: fault}, true
+			}
+		}
+	}
+	return Failure{}, false
+}
+
+func firstCauseFailure(causes ...error) (Failure, bool) {
+	for _, cause := range causes {
+		if cause != nil {
+			return Failure{Cause: cause}, true
+		}
+	}
+	return Failure{}, false
 }

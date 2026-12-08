@@ -64,6 +64,7 @@ func TestSettleReceiveAgreesBetweenTaskFailureAndProjectedItemFailures(t *testin
 	terminalTransport := mustFault(transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport))
 	outputPauseTransport := mustFault(transferfault.NewSession(transferfault.ScopeOutputPause, transferfault.SessionTransport))
 	outputContract := mustFault(transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputContract))
+	outputNoSpace := mustFault(transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace))
 
 	peerStopBody, err := protocolsession.EncodeSessionTerminal(protocolsession.SessionTerminal{
 		Code:    session.SessionStoppedCode,
@@ -135,15 +136,25 @@ func TestSettleReceiveAgreesBetweenTaskFailureAndProjectedItemFailures(t *testin
 			wantFileKind:    ReceiveFileFailureOutput,
 		},
 		{
-			name:      "cleanup deadline owns task failure while keeping relay access denied file as transfer",
+			name:      "cleanup deadline keeps relay access denied task and transfer file failure",
 			fileFault: terminalTransport,
 			mutate: func(input *ReceiveSettlementInput) {
 				input.Result.TerminationFault = terminalTransport
 				input.ReplacementError = &relayv2.RelayError{Code: v2.ErrorAccessDenied}
 				input.CleanupError = context.DeadlineExceeded
 			},
-			wantFailureCode: FailureDeadline,
+			wantFailureCode: FailureRelayAccessDenied,
 			wantFileKind:    ReceiveFileFailureTransfer,
+		},
+		{
+			name:      "cleanup deadline keeps output no space task and output file failure",
+			fileFault: outputNoSpace,
+			mutate: func(input *ReceiveSettlementInput) {
+				input.Result.TerminationFault = outputNoSpace
+				input.CleanupError = context.DeadlineExceeded
+			},
+			wantFailureCode: FailureOutputNoSpace,
+			wantFileKind:    ReceiveFileFailureOutput,
 		},
 	}
 

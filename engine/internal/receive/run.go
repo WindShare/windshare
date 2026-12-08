@@ -180,6 +180,7 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
 				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
 				CleanupError: cleanupErr,
+				CleanupClass: localCleanupClass(cleanupErr),
 			}
 		}
 		return completed

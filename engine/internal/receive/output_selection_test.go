@@ -198,9 +198,9 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		t.Fatalf("completed=%+v prompts=%d", completed, prompts)
 	}
 
-	// A cleanup error takes precedence for outcome, failure class, and
-	// inspection while preserving proved missing selection paths, reason, and
-	// teardown share-stop suppression orthogonally.
+	// A cleanup error forces OutcomeFailed and inspection while preserving the
+	// primary missing-selection failure, usage class, missing paths, reason,
+	// and teardown share-stop suppression orthogonally.
 	wantMissing := []string{"missing-root", "tree/nested/missing.txt"}
 	cleanupErr := errors.New("cleanup failed")
 	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
@@ -222,8 +222,11 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			cleanupSettled := settlePreparationFailure(tc.step, tc.prepFailure, nil, cleanupErr)
 			settledFailure, hasFailure := errors.AsType[Failure](cleanupSettled.Err)
 			if cleanupSettled.Outcome != task.OutcomeFailed ||
-				cleanupSettled.FailureClass != task.FailureLocal ||
-				!hasFailure || !errors.Is(settledFailure, cleanupErr) ||
+				cleanupSettled.FailureClass != task.FailureUsage ||
+				!hasFailure || settledFailure.Local != LocalSelectionMissing ||
+				!errors.Is(cleanupSettled.Err, cleanupErr) ||
+				!errors.Is(cleanupSettled.CleanupError, cleanupErr) ||
+				cleanupSettled.CleanupClass != task.FailureLocal ||
 				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
 				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
@@ -244,13 +247,17 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		retained.authority = &failedOutputAuthority{closeErr: closeErr}
 		return settlePreparationFailure(step, failureWithTeardownStop, nil, nil)
 	})
+	authorityFailure, hasAuthorityFailure := errors.AsType[Failure](authorityCloseSettled.Err)
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
+		!errors.Is(authorityCloseSettled.Err, closeErr) ||
+		authorityCloseSettled.CleanupClass != task.FailureLocal ||
 		authorityCloseSettled.Outcome != task.OutcomeFailed ||
-		authorityCloseSettled.FailureClass != task.FailureLocal ||
+		authorityCloseSettled.FailureClass != task.FailureUsage ||
+		!hasAuthorityFailure || authorityFailure.Local != LocalSelectionMissing ||
 		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		authorityCloseSettled.Value.Recovery.RetryableAfterInspection() ||
 		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
-		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)
+		t.Fatalf("authorityCloseSettled=%+v failure=%+v", authorityCloseSettled, authorityFailure)
 	}
 	transferCleanupErr := errors.New("cleanup failed")
 	transferCleanupSettled, err := Settle(SettlementInput{
@@ -265,8 +272,11 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	})
 	transferFailure, hasTransferFailure := errors.AsType[Failure](transferCleanupSettled.Err)
 	if err != nil || transferCleanupSettled.Outcome != task.OutcomeFailed ||
-		transferCleanupSettled.FailureClass != task.FailureLocal ||
-		!hasTransferFailure || !errors.Is(transferFailure, transferCleanupErr) ||
+		transferCleanupSettled.FailureClass != task.FailureUsage ||
+		!hasTransferFailure || transferFailure.Local != LocalSelectionMissing ||
+		!errors.Is(transferCleanupSettled.Err, transferCleanupErr) ||
+		!errors.Is(transferCleanupSettled.CleanupError, transferCleanupErr) ||
+		transferCleanupSettled.CleanupClass != task.FailureLocal ||
 		transferCleanupSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
 		!transferCleanupSettled.Value.Recovery.NeedsInspection() ||
 		transferCleanupSettled.Value.Recovery.RetryableAfterInspection() ||

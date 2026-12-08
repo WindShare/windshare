@@ -480,13 +480,53 @@ func discardRetainedOperation(
 	return err
 }
 
+func hasPrimaryBusinessFailure(completed task.Completion[Result]) bool {
+	if completed.Outcome == task.OutcomeSuccess || completed.FailureClass == task.FailureNone || completed.Err == nil {
+		return false
+	}
+	primary, ok := errors.AsType[Failure](completed.Err)
+	if !ok {
+		return true
+	}
+	if primary.Interruption.Valid() || primary.Local == LocalSourceOmitted {
+		return false
+	}
+	if primary.hasTypedReason() {
+		return true
+	}
+	if primary.Cause == nil {
+		return false
+	}
+	if completed.CleanupError != nil {
+		// An earlier cleanup failure already owns completed.Err; keep it first
+		// and preserve subsequent close or discard errors alongside it.
+		return true
+	}
+	if isLocalOutputCause(primary.Cause) {
+		return true
+	}
+	if errors.Is(primary.Cause, context.Canceled) {
+		return false
+	}
+	if completed.FailureClass == task.FailureLocal && errors.Is(primary.Cause, context.DeadlineExceeded) {
+		return false
+	}
+	return true
+}
+
 func requireOutputInspection(completed *task.Completion[Result], err error) {
 	if completed.Outcome == task.OutcomeSuccess && completed.Value.Recovery.Reason == 0 {
 		completed.Value.Recovery.Reason = RecoveryTransferCompleted
 	}
-	completed.Err = errors.Join(Failure{Cause: err}, completed.Err)
+	if !hasPrimaryBusinessFailure(*completed) {
+		completed.Err = errors.Join(Failure{Cause: err}, completed.Err)
+		completed.FailureClass = task.FailureLocal
+	} else {
+		completed.Err = errors.Join(completed.Err, err)
+	}
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
-	completed.Outcome, completed.FailureClass = task.OutcomeFailed, task.FailureLocal
+	completed.CleanupClass = task.FailureLocal
+	completed.Outcome = task.OutcomeFailed
 	completed.Value.Recovery = completed.Value.Recovery.WithInspectionRequired()
 }
 

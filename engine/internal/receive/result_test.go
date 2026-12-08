@@ -203,11 +203,12 @@ func TestReceiveSettlementRetainsSelectedReasonAndDiagnosticCauses(t *testing.T)
 	withCleanupInput.CleanupError = cleanup
 	withCleanup, err := Settle(withCleanupInput)
 	cleanupFailure, hasCleanupFailure := errors.AsType[Failure](withCleanup.Err)
-	if err != nil || !hasCleanupFailure || !errors.Is(cleanupFailure, cleanup) || cleanupFailure.Fault.Valid() ||
-		withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureLocal ||
-		withCleanup.CleanupError != cleanup || !withCleanup.Value.Recovery.NeedsInspection() ||
+	if err != nil || !hasCleanupFailure || cleanupFailure.Fault != fault ||
+		withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureSourceDrift ||
+		withCleanup.CleanupError != cleanup || withCleanup.CleanupClass != task.FailureLocal ||
+		!withCleanup.Value.Recovery.NeedsInspection() ||
 		withCleanup.Value.Recovery.SourceDrift != SourceDriftPartial {
-		t.Fatalf("cleanup settlement lost precedence or orthogonal drift: %+v failure=%+v err=%v", withCleanup, cleanupFailure, err)
+		t.Fatalf("cleanup settlement lost primary failure or orthogonal drift: %+v failure=%+v err=%v", withCleanup, cleanupFailure, err)
 	}
 	for _, cause := range []error{admission, runtime, connection, context.Canceled, cleanup, termination, settlement, selection, source} {
 		if !errors.Is(withCleanup.Err, cause) {
@@ -344,12 +345,13 @@ func TestPreparationFailureAfterConfirmedRelayStop(t *testing.T) {
 		completed := settlePreparationFailure(stepNetworkFailure, Failure{Cause: cause}, nil, cleanup)
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if recovery := completed.Value.Recovery; !ok || recovery.ShareStop != ShareStopRelays ||
-			recovery.Retryable() || !errors.Is(completed.Err, cause) {
-			t.Fatalf("settled preparation = %+v", completed)
+			recovery.Retryable() || !errors.Is(completed.Err, cause) ||
+			failure.Code != FailureShareStopped || completed.FailureClass != task.FailureNetwork {
+			t.Fatalf("settled preparation = %+v failure=%+v", completed, failure)
 		}
-		if cleanup == nil && failure.Code != FailureShareStopped ||
-			cleanup != nil && (!errors.Is(failure, cleanup) || !completed.Value.Recovery.NeedsInspection()) {
-			t.Fatalf("primary failure = %+v, cleanup=%v", failure, cleanup)
+		if cleanup != nil && (!errors.Is(completed.Err, cleanup) || !errors.Is(completed.CleanupError, cleanup) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Value.Recovery.NeedsInspection()) {
+			t.Fatalf("cleanup failure lost orthogonal state: completed=%+v cleanup=%v", completed, cleanup)
 		}
 	}
 }
@@ -926,14 +928,20 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 
 		cleanupErr := errors.New("close failed")
 		cleanupFailed := settlePreparationFailure(step, enriched, nil, cleanupErr)
-		if cleanupFailed.FailureClass != task.FailureLocal ||
+		cleanupFailure, hasFailure := errors.AsType[Failure](cleanupFailed.Err)
+		if !hasFailure || cleanupFailure.Fault != catalogStale ||
+			cleanupFailed.Outcome != task.OutcomeFailed ||
+			cleanupFailed.FailureClass != task.FailureSourceDrift ||
+			!errors.Is(cleanupFailed.Err, cleanupErr) ||
+			!errors.Is(cleanupFailed.CleanupError, cleanupErr) ||
+			cleanupFailed.CleanupClass != task.FailureLocal ||
 			!cleanupFailed.Value.Recovery.NeedsInspection() ||
 			cleanupFailed.Value.Recovery.SourceDrift != SourceDriftExhausted ||
 			cleanupFailed.Value.Recovery.ShareStop != ShareStopSender ||
 			cleanupFailed.Value.Recovery.Retryable() ||
 			cleanupFailed.Value.Recovery.RetryableAfterInspection() {
-			t.Fatalf("cleanup source drift = (class=%d recovery=%+v)",
-				cleanupFailed.FailureClass, cleanupFailed.Value.Recovery)
+			t.Fatalf("cleanup source drift = (class=%d failure=%+v recovery=%+v)",
+				cleanupFailed.FailureClass, cleanupFailure, cleanupFailed.Value.Recovery)
 		}
 	})
 }

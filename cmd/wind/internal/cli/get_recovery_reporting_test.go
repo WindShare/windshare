@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/output"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func missingSelectionFixture() receiveSelection {
@@ -181,10 +184,14 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			name:           "teardown cleanup error retains checkpoints and cleanup commands without retry",
 			input:          engine.ReceiveSettlementInput{Result: finishedJob, CleanupError: errors.New("teardown cleanup failed")},
 			retention:      &retentionCheckpoints,
-			wantExit:       ExitFailure,
+			wantExit:       ExitUsage,
 			expectRetained: true,
-			present:        []string{"Not found in this share:", `--only "src/nope"`, "Inspect", "scratch directory"},
-			absent:         []string{"Saved partials", "before retrying", "output was discarded", "unfinished output"},
+			present: []string{
+				"Not found in this share:", `--only "src/nope"`, "Inspect", "scratch directory",
+				"Cleanup also failed: An unexpected error occurred.",
+				"The selected content was not found.",
+			},
+			absent: []string{"Saved partials", "before retrying", "output was discarded", "unfinished output"},
 		},
 		{
 			name:           "unfinished mixed selection retains cleanup commands without saved partials",
@@ -542,6 +549,122 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 				present = append(present, "Scratch directory cleanup did not finish", "scratch directory")
 			}
 			assertContainsAndExcludes(t, stderr, present, absent)
+			assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
+		})
+	}
+}
+
+func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
+	terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputNoSpace, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retentionCheckpoints := engine.ReceiveRetentionCheckpoints
+	retentionNone := engine.ReceiveRetentionNone
+
+	for _, tc := range []struct {
+		name           string
+		input          engine.ReceiveSettlementInput
+		retention      *engine.ReceiveProgressRetention
+		wantExit       int
+		expectRetained bool
+		present        []string
+		absent         []string
+	}{
+		{
+			name: "relay access denied with teardown timeout keeps network exit and surfaces both failures",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
+					},
+				},
+				ReplacementError: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+				CleanupError:     context.DeadlineExceeded,
+			},
+			retention:      &retentionCheckpoints,
+			wantExit:       ExitNetwork,
+			expectRetained: true,
+			present: []string{
+				"Saved partials: 512 B.",
+				"Inspect",
+				"Cleanup also failed: The operation timed out.",
+				"Relay access was denied.",
+			},
+			absent: []string{"wind resume retry"},
+		},
+		{
+			name: "disk full with teardown timeout keeps output no space and surfaces cleanup timeout",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: outputNoSpace,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:            transfer.DiscoveryComplete,
+						CountersExact:        true,
+						RestartReusableBytes: 512,
+					},
+				},
+				CleanupError: context.DeadlineExceeded,
+			},
+			retention:      &retentionCheckpoints,
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present: []string{
+				"Saved partials: 512 B.",
+				"Inspect",
+				"Cleanup also failed: The operation timed out.",
+				"no space left on the device",
+			},
+			absent: []string{"wind resume retry"},
+		},
+		{
+			name: "nominal success revoked by cleanup timeout reports timeout once without duplicate secondary line",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome: transfer.DirectTreeOutcomeSuccess,
+					Settlement: func() transfer.DirectTreeSettlement {
+						s, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)
+						if err != nil {
+							t.Fatal(err)
+						}
+						return s
+					}(),
+					SucceededFiles: 1,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:          transfer.DiscoveryComplete,
+						CountersExact:      true,
+						DiscoveredFiles:    1,
+						DiscoveredBytes:    128,
+						PublishedFiles:     1,
+						PublishedBytes:     128,
+						VerifiedBytes:      128,
+						NewlyVerifiedBytes: 128,
+						FileOutcomes:       transfer.FileOutcomeSummary{DownloadedFiles: 1},
+					},
+				},
+				CleanupError: context.DeadlineExceeded,
+			},
+			retention: &retentionNone,
+			wantExit:  ExitFailure,
+			present:   []string{"Inspect", "The operation timed out."},
+			absent:    []string{"Cleanup also failed:", "Saved partials", "before retrying"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stderr, operation := reportSettledReceive(t, tc.input, tc.retention, receiveSelection{})
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr)
+			}
+			assertContainsAndExcludes(t, stderr, tc.present, tc.absent)
 			assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
 		})
 	}

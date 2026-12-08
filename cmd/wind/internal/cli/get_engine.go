@@ -62,6 +62,9 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 		a.writeCompleteLine("Searched output directory: %q. Check -o, --only, and --operation, or use wind get to start a download.", result.Value.Destination)
 	}
 	a.reportReceiveRecovery(result.Value, report)
+	if secondary, ok := secondaryCleanupFailure(result, failure, hasFailure); ok {
+		a.writeCompleteLine("Cleanup also failed: %s", humanoutput.FailureReason(secondary))
+	}
 	if result.Value.Job.IsZero() {
 		if !hasFailure {
 			failure = engine.Failure{Code: engine.FailureUnexpected}
@@ -87,6 +90,41 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	}
 	runtime.StageTransferResult(finalProgress, code, transferResult, result.Value.Connectivity)
 	return code
+}
+
+func secondaryCleanupFailure(
+	result engine.TaskCompletion[engine.ReceiveResult],
+	primary engine.Failure,
+	hasPrimary bool,
+) (engine.Failure, bool) {
+	if result.Err == nil || result.CleanupError == nil {
+		return engine.Failure{}, false
+	}
+	cleanup, ok := engine.DescribeFailure(result.CleanupError)
+	if !ok {
+		return engine.Failure{}, false
+	}
+	if hasPrimary && sameEngineFailure(primary, cleanup) {
+		return engine.Failure{}, false
+	}
+	return cleanup, true
+}
+
+func sameEngineFailure(left, right engine.Failure) bool {
+	if left.Code != right.Code ||
+		left.SourcePath != right.SourcePath ||
+		left.DestinationPath != right.DestinationPath ||
+		left.DestinationBinding != right.DestinationBinding ||
+		left.SourceInvalidName != right.SourceInvalidName ||
+		left.RelayBaseHint != right.RelayBaseHint ||
+		left.Fault != right.Fault ||
+		left.RetryAfter != right.RetryAfter {
+		return false
+	}
+	if left.SelectionCollision == nil || right.SelectionCollision == nil {
+		return left.SelectionCollision == right.SelectionCollision
+	}
+	return *left.SelectionCollision == *right.SelectionCollision
 }
 
 func buildTransferResult(

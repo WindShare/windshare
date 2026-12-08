@@ -15,6 +15,8 @@ import (
 	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
+	"github.com/windshare/windshare/transport/relayv2"
 )
 
 func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
@@ -584,5 +586,95 @@ func TestReceiveFinalizeRetiredCloseFailureSettlesFailed(t *testing.T) {
 	if rx.Continuation != ReceiveContinuationReady || rx.Attention != "" || rx.Error == nil ||
 		rx.CanResume || rx.CanRedownload || rx.CanDiscard || !rx.CanDismiss {
 		t.Fatalf("retired trailing close view = %+v, want Failed + dismissible without cleanup_pending", rx)
+	}
+}
+
+func TestReceiveCleanupTimeoutPreservesPrimaryFailureInDesktopView(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var opID receivecontract.OperationID
+	opID[0] = 0xd8
+	outputNoSpace, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		input          engine.ReceiveSettlementInput
+		wantEngineCode engine.FailureCode
+	}{
+		{
+			name: "disk full preserved over cleanup timeout",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: outputNoSpace,
+				},
+				CleanupError: context.DeadlineExceeded,
+				Operation:    opID,
+				Destination:  filepath.Join(destRoot, "archive.bin"),
+			},
+			wantEngineCode: engine.FailureOutputNoSpace,
+		},
+		{
+			name: "relay access denied preserved over cleanup timeout",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+				},
+				ReplacementError: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+				CleanupError:     context.DeadlineExceeded,
+				Operation:        opID,
+				Destination:      filepath.Join(destRoot, "archive.bin"),
+			},
+			wantEngineCode: engine.FailureRelayAccessDenied,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settled, settleErr := engine.SettleReceive(tc.input)
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+			task := newFakeReceiveTask(engine.TaskID("rx-cleanup-primary"), filepath.Join(destRoot, "archive.bin"))
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-cleanup",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].CanPause
+			})
+
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
+			})
+			rx := snap.Receives[0]
+			if rx.Error == nil || rx.Error.EngineCode != string(tc.wantEngineCode) ||
+				rx.CanResume || !rx.CanRedownload || !rx.CanDiscard {
+				t.Fatalf("view = %+v, want EngineCode=%q with inspection-gated resume", rx, tc.wantEngineCode)
+			}
+		})
 	}
 }

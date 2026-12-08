@@ -303,6 +303,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 		name           string
 		lookup         getOutputLookup
 		want           error
+		wantCode       FailureCode
 		wantReason     RecoveryReason
 		wantInspection bool
 		wantOp         receivecontract.OperationID
@@ -312,6 +313,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			name:       "lease already running",
 			lookup:     getOutputLookup{Kind: getOutputLookupAlreadyRunning, BlockingOperation: blocking},
 			want:       errGetOutputOperationAlreadyRunning,
+			wantCode:   FailureOutputOperationAlreadyRunning,
 			wantReason: RecoveryTransferFailure,
 			wantOp:     blocking,
 		},
@@ -319,6 +321,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			name:           "operation needs attention",
 			lookup:         getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
 			want:           errGetOutputOperationNeedsAttention,
+			wantCode:       FailureOutputNeedsAttention,
 			wantReason:     RecoveryOutputAttention,
 			wantInspection: true,
 			wantOp:         blocking,
@@ -328,6 +331,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			name:       "multiple matches are ambiguous",
 			lookup:     getOutputLookup{Kind: getOutputLookupAmbiguous},
 			want:       errGetOutputOperationAmbiguous,
+			wantCode:   FailureOutputOwnership,
 			wantReason: RecoveryTransferFailure,
 		},
 	}
@@ -357,11 +361,12 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 					settled.Value.OutputAttention != test.wantAttn {
 					t.Fatalf("cleanupErr=%v settled preparation failure = %+v", cleanupErr, settled)
 				}
-				if cleanupErr != nil {
-					failure, hasFailure := errors.AsType[Failure](settled.Err)
-					if !hasFailure || !errors.Is(failure, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) {
-						t.Fatalf("cleanupErr lost primary failure: settled=%+v failure=%+v", settled, failure)
-					}
+				failure, hasFailure := errors.AsType[Failure](settled.Err)
+				if !hasFailure || failure.Code != test.wantCode {
+					t.Fatalf("cleanupErr=%v primary failure = (%+v, %t), want code %d", cleanupErr, failure, hasFailure, test.wantCode)
+				}
+				if cleanupErr != nil && (!errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) || settled.CleanupClass != task.FailureLocal) {
+					t.Fatalf("cleanupErr lost orthogonal cleanup state: settled=%+v", settled)
 				}
 			}
 		})

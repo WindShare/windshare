@@ -93,13 +93,14 @@ func TestReceiveCleanupFailureRevokesNominalSuccessAndCancellation(t *testing.T)
 		}
 		result, err := Settle(SettlementInput{Result: job, ContextError: context.Canceled, CleanupError: cleanup})
 		failure, classified := errors.AsType[Failure](result.Err)
-		if err != nil || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal || !classified || !errors.Is(failure.Cause, cleanup) {
+		if err != nil || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal ||
+			result.CleanupClass != task.FailureLocal || !classified || !errors.Is(failure.Cause, cleanup) {
 			t.Fatalf("canceled=%v result=%+v err=%v", canceled, result, err)
 		}
 	}
 }
 
-func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery(t *testing.T) {
+func TestSettlePreservesPrimaryFailureOverCleanupErrorWhileRequiringInspection(t *testing.T) {
 	sessionTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
 	if err != nil {
 		t.Fatal(err)
@@ -112,31 +113,71 @@ func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery
 	if err != nil {
 		t.Fatal(err)
 	}
+	outputNoSpace, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
 	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
-	cleanupErr := errors.New("teardown cleanup failed")
+	accessDenied := &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+	runtimeErr := errors.New("relay connection closed")
+	cleanupErr := context.DeadlineExceeded
 
 	for _, tc := range []struct {
 		name               string
 		input              func() SettlementInput
+		wantClass          task.FailureClass
+		checkFailure       func(t *testing.T, failure Failure)
 		wantReason         RecoveryReason
 		wantShareStop      ShareStopSource
 		wantSourceDrift    SourceDriftState
 		wantRetryAfterInsp bool
 	}{
 		{
-			name:               "exhausted source drift",
-			input:              func() SettlementInput { return pureSourceDrift(t) },
+			name:      "exhausted source drift",
+			input:     func() SettlementInput { return pureSourceDrift(t) },
+			wantClass: task.FailureSourceDrift,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if !failure.Fault.SourceChanged() {
+					t.Fatalf("failure = %+v, want SourceChanged fault", failure)
+				}
+			},
 			wantReason:         RecoveryTransferFailure,
 			wantSourceDrift:    SourceDriftExhausted,
 			wantRetryAfterInsp: false,
 		},
 		{
-			name: "terminal session transport",
+			name: "terminal session transport keeps replacement access denied",
+			input: func() SettlementInput {
+				return SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:          transfer.DirectTreeOutcomePaused,
+						TerminationFault: sessionTransport,
+					},
+					ReplacementError: accessDenied,
+				}
+			},
+			wantClass: task.FailureNetwork,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != sessionTransport || !errors.Is(failure.ReplacementCause, accessDenied) {
+					t.Fatalf("failure = %+v, want SessionTransport with AccessDenied", failure)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "output no space keeps disk full over cleanup timeout",
 			input: func() SettlementInput {
 				return SettlementInput{Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
-					TerminationFault: sessionTransport,
+					TerminationFault: outputNoSpace,
 				}}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputNoSpace {
+					t.Fatalf("failure = %+v, want OutputNoSpace", failure)
+				}
 			},
 			wantReason:         RecoveryTransferFailure,
 			wantRetryAfterInsp: true,
@@ -149,6 +190,12 @@ func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery
 					TerminationFault: outputContract,
 				}}
 			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputContract {
+					t.Fatalf("failure = %+v, want OutputContract", failure)
+				}
+			},
 			wantReason:         RecoveryContractFailure,
 			wantRetryAfterInsp: false,
 		},
@@ -160,11 +207,17 @@ func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery
 					SettlementFault: outputContract,
 				}}
 			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputContract {
+					t.Fatalf("failure = %+v, want OutputContract", failure)
+				}
+			},
 			wantReason:         RecoveryContractFailure,
 			wantRetryAfterInsp: false,
 		},
 		{
-			name: "dependency contract explained by sender stop matches no-cleanup reason",
+			name: "dependency contract explained by sender stop promotes to share stopped",
 			input: func() SettlementInput {
 				return SettlementInput{
 					Result: transfer.JobResult{
@@ -172,6 +225,12 @@ func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery
 						TerminationFault: transferfault.DependencyContractFault(),
 					},
 					RuntimeError: peerStop,
+				}
+			},
+			wantClass: task.FailureNetwork,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Code != FailureShareStopped {
+					t.Fatalf("failure = %+v, want FailureShareStopped", failure)
 				}
 			},
 			wantReason:         RecoveryTransferFailure,
@@ -186,15 +245,60 @@ func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery
 					TerminationFault: outputIO,
 				}}
 			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputIO {
+					t.Fatalf("failure = %+v, want OutputStateIO", failure)
+				}
+			},
 			wantReason:         RecoveryTransferFailure,
 			wantRetryAfterInsp: true,
 		},
 		{
-			name: "source omitted completion preserves reason",
+			name: "destination collision keeps collision over cleanup timeout",
+			input: func() SettlementInput {
+				job := transfer.JobResult{Outcome: transfer.DirectTreeOutcomePartial}
+				job.Progress.FileOutcomes.CollisionFiles = 1
+				return SettlementInput{Result: job}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Local != LocalDestinationCollision {
+					t.Fatalf("failure = %+v, want LocalDestinationCollision", failure)
+				}
+			},
+			wantReason:         RecoveryCollision,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "runtime network error without fault keeps network class over cleanup timeout",
+			input: func() SettlementInput {
+				return SettlementInput{
+					Result:       transfer.JobResult{Outcome: transfer.DirectTreeOutcomeFailed},
+					RuntimeError: runtimeErr,
+				}
+			},
+			wantClass: task.FailureNetwork,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if !errors.Is(failure, runtimeErr) {
+					t.Fatalf("failure = %+v, want %v", failure, runtimeErr)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "source omitted completion yields primary failure to cleanup while preserving reason",
 			input: func() SettlementInput {
 				job := successfulJobResult(t)
 				job.Progress.SourceOmittedEntries = 1
 				return SettlementInput{Result: job}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if !errors.Is(failure, cleanupErr) || failure.Local != LocalFailureNone {
+					t.Fatalf("failure = %+v, want cleanup error", failure)
+				}
 			},
 			wantReason:         RecoverySourceOmitted,
 			wantRetryAfterInsp: false,
@@ -209,14 +313,16 @@ func TestSettleCleanupErrorTakesLocalPrecedenceWhilePreservingOrthogonalRecovery
 			}
 			failure, ok := errors.AsType[Failure](settled.Err)
 			rec := settled.Value.Recovery
-			if !ok || !errors.Is(failure, cleanupErr) || failure.Fault.Valid() || failure.Code != 0 || failure.Local != LocalFailureNone ||
-				settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
-				!errors.Is(settled.CleanupError, cleanupErr) ||
+			if !ok || settled.Outcome != task.OutcomeFailed || settled.FailureClass != tc.wantClass ||
+				!errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
+				settled.CleanupClass != task.FailureLocal ||
 				rec.Reason != tc.wantReason || rec.ShareStop != tc.wantShareStop ||
 				rec.SourceDrift != tc.wantSourceDrift || !rec.NeedsInspection() ||
 				rec.Retryable() || rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
-				t.Fatalf("settled=(outcome=%d class=%d failure=%+v rec=%+v)", settled.Outcome, settled.FailureClass, failure, rec)
+				t.Fatalf("settled=(outcome=%d class=%d cleanupClass=%d failure=%+v rec=%+v)",
+					settled.Outcome, settled.FailureClass, settled.CleanupClass, failure, rec)
 			}
+			tc.checkFailure(t, failure)
 		})
 	}
 }
