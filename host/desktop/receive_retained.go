@@ -277,12 +277,9 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		tr.canRetry = false
 		tr.restartReusableBytes = 0
 		if tr.state == ReceiveTransferPaused {
-			tr.state = stoppedPausedTransferState(
-				tr.publishedFiles,
-				tr.err != nil || tr.needsInspection || tr.attention != "",
-			)
+			tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
 		}
-		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.receiveOpID.IsZero() && !tr.discarding() {
+		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && tr.cleanupErr == nil && !tr.receiveOpID.IsZero() && !tr.discarding() {
 			a.retireStoppedTransferCheckpointLocked(tr)
 		}
 	}
@@ -395,15 +392,14 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		case receiveDiscardIncomplete:
 			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
 		case receiveDiscardFailed:
-			if tr.err == nil {
-				tr.err = engineFailure("discard_failed", err)
-			}
+			tr.cleanupErr = engineFailure("discard_failed", err)
 		case receiveDiscardRetired:
 			if err != nil {
 				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
 			}
 			tr.hasRetainedCheckpoint = false
 			tr.attention = ""
+			tr.cleanupErr = nil
 			tr.completedBytes = tr.publishedBytes
 			a.removeRetainedByOpIDLocked(opID)
 			a.deps.log("host.receive_stopped_checkpoint_retired", map[string]any{
@@ -601,7 +597,7 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		return errors.New("receive discard is unavailable in this host")
 	}
 	tr.discardKind = receiveDiscardManual
-	tr.err = nil
+	tr.clearErrors()
 	root := tr.destinationRoot
 	opID := tr.receiveOpID
 	a.work.Go(func() {
@@ -633,14 +629,17 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 func (a *Application) applyReceiveDiscardIncompleteLocked(
 	tr *receiveTransferRecord,
 	report recovery.DiscardReport,
-	preserveErr bool,
+	backgroundCleanup bool,
 ) {
 	if attention := receiveDiscardAttention(report); attention != "" {
 		a.markReceiveAttentionLocked(tr, attention, report.BlockedItems)
 	}
-	if !preserveErr || tr.err == nil {
-		tr.err = discardReportFailure(report)
+	failure := discardReportFailure(report)
+	if backgroundCleanup {
+		tr.cleanupErr = failure
+		return
 	}
+	tr.err = failure
 }
 
 func (a *Application) markReceiveAttentionLocked(

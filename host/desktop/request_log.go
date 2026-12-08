@@ -135,6 +135,12 @@ func (a *Application) logReceiveState(view ReceiveView) {
 			fields["engine_error_code"] = view.Error.EngineCode
 		}
 	}
+	if view.CleanupError != nil {
+		fields["cleanup_error_code"] = view.CleanupError.Code
+		if view.CleanupError.EngineCode != "" {
+			fields["cleanup_engine_error_code"] = view.CleanupError.EngineCode
+		}
+	}
 	a.deps.log("host.receive_state", fields)
 }
 
@@ -163,6 +169,12 @@ func (a *Application) logReceivePauseOverriddenLocked(
 		fields["error_code"] = tr.err.Code
 		if tr.err.EngineCode != "" {
 			fields["engine_error_code"] = tr.err.EngineCode
+		}
+	}
+	if tr.cleanupErr != nil {
+		fields["cleanup_error_code"] = tr.cleanupErr.Code
+		if tr.cleanupErr.EngineCode != "" {
+			fields["cleanup_engine_error_code"] = tr.cleanupErr.EngineCode
 		}
 	}
 	a.deps.log("host.receive_pause_overridden", fields)

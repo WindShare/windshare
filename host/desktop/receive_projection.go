@@ -99,6 +99,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		SourceOmittedEntries: tr.sourceOmittedEntries,
 		HasSourceDrift:       tr.hasSourceDrift,
 		Error:                cloneFailure(tr.err),
+		CleanupError:         cloneFailure(tr.cleanupErr),
 		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
 		OmittedItemFailures:  tr.omittedItemFailures,
 		NameAdjustmentsCount: tr.nameAdjustmentsCount,
@@ -273,17 +274,89 @@ func discardReportFailure(report recovery.DiscardReport) *Failure {
 	}
 }
 
-func receiveTerminalFailure(result *engine.TaskResult[engine.ReceiveResult]) *Failure {
-	if result == nil {
+func receivePrimaryFailure(result *engine.TaskResult[engine.ReceiveResult]) *Failure {
+	if result == nil || result.Err == nil {
 		return nil
 	}
-	if result.Err != nil {
-		return engineFailure("receive_failed", result.Err)
+	primary := engineFailure("receive_failed", result.Err)
+	if isSourceExhaustedOnlyPrimary(result, primary) {
+		return nil
 	}
-	if result.CleanupError != nil {
-		return engineFailure("receive_failed", result.CleanupError)
+	return primary
+}
+
+func receiveCleanupFailure(result *engine.TaskResult[engine.ReceiveResult]) *Failure {
+	if result == nil || result.CleanupError == nil {
+		return nil
 	}
-	return nil
+	return engineFailure("receive_cleanup_failed", result.CleanupError)
+}
+
+// isSourceExhaustedOnlyPrimary reports a source_changed error that is already
+// projected via Continuation=SourceChanged so later ShareStopped transitions
+// never clash with a redundant error field, while keeping genuinely distinct
+// primary faults (e.g. contract or output-attention failures) intact.
+func isSourceExhaustedOnlyPrimary(result *engine.TaskResult[engine.ReceiveResult], primary *Failure) bool {
+	rec := result.Value.Recovery
+	if !rec.SourceExhausted() {
+		return false
+	}
+	if rec.Reason == engine.ReceiveRecoveryContractFailure || rec.Reason == engine.ReceiveRecoveryOutputAttention {
+		return false
+	}
+	return result.FailureClass == engine.FailureSourceDrift ||
+		primary.EngineCode == string(engine.FailureSourceChanged)
+}
+
+func isLinkExhaustionPrimaryFailure(continuation ReceiveContinuation, primary *Failure) bool {
+	if primary == nil {
+		return false
+	}
+	return (continuation == ReceiveContinuationSourceChanged && primary.EngineCode == string(engine.FailureSourceChanged)) ||
+		(continuation == ReceiveContinuationShareStopped && primary.EngineCode == string(engine.FailureShareStopped))
+}
+
+// isCleanPauseOrCancelSettlement reports whether a user pause request or engine
+// cancellation can project as a clean Paused/Cancelled state without masking
+// inspection, cleanup, or non-retryable terminal failures.
+func isCleanPauseOrCancelSettlement(
+	tr *receiveTransferRecord,
+	result *engine.TaskResult[engine.ReceiveResult],
+) bool {
+	if tr.needsInspection || result.CleanupError != nil {
+		return false
+	}
+	if result.Outcome == engine.OutcomeCancelled {
+		return true
+	}
+	return tr.pauseRequested && result.Value.Recovery.Retryable()
+}
+
+func pausedOrStoppedState(tr *receiveTransferRecord, hasLocalFault bool) ReceiveTransferState {
+	if tr.continuation.cannotContinueOnLink() {
+		return stoppedPausedTransferState(tr.publishedFiles, hasLocalFault)
+	}
+	return ReceiveTransferPaused
+}
+
+func isPureShareStopFailure(
+	tr *receiveTransferRecord,
+	result *engine.TaskResult[engine.ReceiveResult],
+	primaryErr *Failure,
+) bool {
+	if tr.continuation != ReceiveContinuationShareStopped || tr.needsInspection || tr.attention != "" ||
+		result.CleanupError != nil || result.FailureClass == engine.FailureLocal || result.FailureClass == engine.FailureUsage {
+		return false
+	}
+	return primaryErr == nil || primaryErr.EngineCode == string(engine.FailureShareStopped)
+}
+
+func isShareStoppedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	described, ok := engine.DescribeFailure(err)
+	return ok && described.Code == engine.FailureShareStopped
 }
 
 func projectReceiveItemFailures(failures engine.ReceiveItemFailures) ([]ReceiveItemFailureView, uint64) {

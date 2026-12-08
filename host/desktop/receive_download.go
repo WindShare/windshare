@@ -606,10 +606,7 @@ func (a *Application) markSingleFileTransfersSourceChangedLocked(
 			tr.canRetry = false
 			tr.restartReusableBytes = 0
 			if tr.state == ReceiveTransferPaused {
-				tr.state = stoppedPausedTransferState(
-					tr.publishedFiles,
-					tr.err != nil || tr.needsInspection || tr.attention != "",
-				)
+				tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
 			}
 			changed = true
 		}
