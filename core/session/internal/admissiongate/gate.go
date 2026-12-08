@@ -9,11 +9,12 @@ import (
 // Gate's zero value admits work. Sealing is permanent; role-specific shutdown
 // and the lifetime of resources transferred by admitted work remain with the owner.
 type Gate struct {
-	mu      sync.Mutex
-	sealed  bool
-	nextID  uint64
-	cancels map[uint64]context.CancelFunc
-	pending sync.WaitGroup
+	mu       sync.Mutex
+	sealed   bool
+	sealDone chan struct{}
+	nextID   uint64
+	cancels  map[uint64]context.CancelFunc
+	pending  sync.WaitGroup
 }
 
 // Begin borrows the caller's context without making it the gate's lifetime.
@@ -49,26 +50,44 @@ func (gate *Gate) Begin(caller context.Context) (context.Context, func(), bool) 
 }
 
 // Seal rejects new work and synchronously cancels all admitted contexts before
-// returning, without waiting for admitted cleanup. Only the first caller
-// returns true, allowing one owner to initiate shutdown.
+// returning, without waiting for admitted cleanup. Every caller—including a
+// concurrent Seal or Close that loses shutdown ownership and returns false—
+// observes ctx.Err() != nil on return. Cancellation runs outside gate.mu so
+// release and Begin cannot deadlock with custom caller contexts during cancel.
+// Only the first caller returns true, allowing one owner to initiate shutdown.
 func (gate *Gate) Seal() bool {
 	if gate == nil {
 		return false
 	}
 	gate.mu.Lock()
-	defer gate.mu.Unlock()
 	if gate.sealed {
+		done := gate.sealDone
+		gate.mu.Unlock()
+		if done != nil {
+			<-done
+		}
 		return false
 	}
 	gate.sealed = true
-	// Cancel each admitted context directly under the lock rather than via
-	// context.AfterFunc so callers returning from Seal (including reentrant
-	// BeginClose callbacks) immediately observe ctx.Err() != nil without a
-	// goroutine scheduling race.
-	for _, cancel := range gate.cancels {
-		cancel()
-	}
+	cancels := gate.cancels
 	gate.cancels = nil
+	var done chan struct{}
+	if len(cancels) > 0 {
+		done = make(chan struct{})
+		gate.sealDone = done
+	}
+	gate.mu.Unlock()
+
+	if done != nil {
+		defer close(done)
+		// Cancel each admitted context directly rather than via context.AfterFunc
+		// so every caller returning from Seal (including reentrant BeginClose
+		// callbacks and concurrent losing Seal callers) immediately observes
+		// ctx.Err() != nil without a goroutine scheduling race.
+		for _, cancel := range cancels {
+			cancel()
+		}
+	}
 	return true
 }
 

@@ -100,9 +100,15 @@ func (runtime *Runtime) claimTermination(cause TerminationCause, err error) (Ter
 }
 
 func (runtime *Runtime) cancelContext() {
-	if runtime != nil && runtime.cancelLifecycle != nil {
+	if runtime == nil {
+		return
+	}
+	// Cancel runtime.ctx before sealing externalAdmissions so callers woken by
+	// synchronous admission cancellation already observe Lifetime().Err() != nil.
+	if runtime.cancelLifecycle != nil {
 		runtime.cancelLifecycle()
 	}
+	runtime.externalAdmissions.Seal()
 }
 
 func (runtime *Runtime) terminate(cause TerminationCause) {

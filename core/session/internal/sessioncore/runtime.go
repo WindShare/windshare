@@ -10,6 +10,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/observationstream"
 	"github.com/windshare/windshare/core/session"
+	"github.com/windshare/windshare/core/session/internal/admissiongate"
 	sessionobs "github.com/windshare/windshare/core/session/observation"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/requestlane"
@@ -55,9 +56,7 @@ type Runtime struct {
 	finalizers []func()
 	finalizing bool
 
-	externalMu         sync.Mutex
-	externalClosing    bool
-	externalAdmissions sync.WaitGroup
+	externalAdmissions admissiongate.Gate
 }
 
 type Config struct {
@@ -224,34 +223,32 @@ func (runtime *Runtime) BeginExternalAdmission(
 	if runtime == nil || caller == nil {
 		return nil, nil, session.ErrRuntimeConfig
 	}
-	runtime.externalMu.Lock()
-	if runtime.externalClosing || runtime.ctx.Err() != nil {
-		runtime.externalMu.Unlock()
+	if runtime.ctx == nil || runtime.ctx.Err() != nil {
 		return nil, nil, session.ErrRuntimeClosed
 	}
-	runtime.externalAdmissions.Add(1)
-	lifecycle := runtime.ctx
-	runtime.externalMu.Unlock()
-	ctx, cancel := context.WithCancel(caller)
-	stopLifecycle := context.AfterFunc(lifecycle, cancel)
-	var once sync.Once
-	return ctx, func() {
-		once.Do(func() {
-			stopLifecycle()
-			cancel()
-			runtime.externalAdmissions.Done()
-		})
-	}, nil
+	ctx, release, ok := runtime.externalAdmissions.Begin(caller)
+	if !ok {
+		return nil, nil, session.ErrRuntimeClosed
+	}
+	// Re-check runtime.ctx after admitting so a concurrent cancelContext that
+	// canceled Lifetime() before sealing externalAdmissions cannot admit live
+	// work alongside a canceled runtime lifetime.
+	if runtime.ctx.Err() != nil {
+		release()
+		return nil, nil, session.ErrRuntimeClosed
+	}
+	return ctx, release, nil
 }
 
 func (runtime *Runtime) closeExternalAdmissions() {
 	if runtime == nil {
 		return
 	}
-	runtime.externalMu.Lock()
-	runtime.externalClosing = true
-	runtime.externalMu.Unlock()
-	runtime.externalAdmissions.Wait()
+	// Ensure Lifetime() is canceled before externalAdmissions.Close() seals and
+	// cancels any remaining admissions, preserving cancelContext ordering even
+	// when teardown enters finalization directly after component exit.
+	runtime.cancelContext()
+	runtime.externalAdmissions.Close()
 }
 
 func (runtime *Runtime) AddFinalizer(finalize func()) error {
