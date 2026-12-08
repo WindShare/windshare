@@ -183,8 +183,8 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitFailure,
 			expectRetained: true,
-			present:        []string{"Not found in this share:", `--only "src/nope"`, "Inspect"},
-			absent:         []string{"Saved partials", "before retrying", "output was discarded"},
+			present:        []string{"Not found in this share:", `--only "src/nope"`, "Inspect", "scratch directory"},
+			absent:         []string{"Saved partials", "before retrying", "output was discarded", "unfinished output"},
 		},
 		{
 			name:           "unfinished mixed selection retains cleanup commands without saved partials",
@@ -192,7 +192,7 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			retention:      &retentionCheckpoints,
 			wantExit:       ExitUsage,
 			expectRetained: true,
-			present:        []string{"Not found in this share:", `--only "src/nope"`, "wind get"},
+			present:        []string{"Not found in this share:", `--only "src/nope"`, "wind get", "unfinished output"},
 			absent:         []string{"Saved partials", "output was discarded"},
 		},
 	} {
@@ -224,8 +224,8 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 			retention:      engine.ReceiveRetentionCleanupPending,
 			missing:        []string{"src/nope"},
 			expectRetained: true,
-			present:        []string{"Not found in this share:", `--only "src/nope"`, "cleanup", "Inspect", "removing saved progress"},
-			absent:         []string{"Saved partials", "before retrying"},
+			present:        []string{"Not found in this share:", `--only "src/nope"`, "Scratch directory cleanup did not finish", "Inspect", "scratch directory"},
+			absent:         []string{"Saved partials", "before retrying", "Unfinished output", "unfinished output", "removing saved progress"},
 		},
 		{
 			name:      "post-retire close failure on path selection omits discard and retry claims",
@@ -393,6 +393,66 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			present:  []string{"output was discarded", "Inspect"},
 			absent:   []string{"removing saved progress", "before retrying", "Saved partials"},
 		},
+		{
+			name:       "partial source drift with retryable inspection keeps new-link note",
+			err:        closeErr,
+			cleanupErr: closeErr,
+			job:        pausedPartialJob(512),
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionCheckpoints,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftPartial,
+			}.WithInspectionRequired(),
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present:        []string{"Saved partials: 512 B.", partialSourceChangeNote, "Inspect", "before retrying", "removing saved progress", "unfinished output"},
+		},
+		{
+			name: "partial source drift with contract failure inspection keeps new-link note without retry",
+			err:  engine.ErrInvalidReceiveResult,
+			job:  pausedPartialJob(512),
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionCheckpoints,
+				Reason:      engine.ReceiveRecoveryContractFailure,
+				SourceDrift: engine.ReceiveSourceDriftPartial,
+			},
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present:        []string{partialSourceChangeNote, "Inspect", "unfinished output"},
+			absent:         []string{"Saved partials", "before retrying"},
+		},
+		{
+			name:       "partial source drift with cleanup pending keeps new-link note and unfinished cleanup wording",
+			err:        closeErr,
+			cleanupErr: closeErr,
+			job:        pausedPartialJob(512),
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionCleanupPending,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftPartial,
+			},
+			wantExit:       ExitFailure,
+			expectRetained: true,
+			present:        []string{partialSourceChangeNote, "Unfinished output cleanup did not finish", "removing saved progress", "unfinished output"},
+			absent:         []string{"Saved partials", "before retrying"},
+		},
+		{
+			name:      "partial source drift with missing selection reports both missing paths and new-link note",
+			class:     engine.FailureUsage,
+			err:       engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+			job:       pausedPartialJob(512),
+			missing:   []string{"src/nope"},
+			selection: selection,
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionCheckpoints,
+				Reason:      engine.ReceiveRecoverySelectionMissing,
+				SourceDrift: engine.ReceiveSourceDriftPartial,
+			},
+			wantExit:       ExitUsage,
+			expectRetained: true,
+			present:        []string{"Not found in this share:", `--only "src/nope"`, partialSourceChangeNote, "Correct --only", "unfinished output"},
+			absent:         []string{"Saved partials", "before retrying"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			operation, jobID := newGetReportingIDs(t)
@@ -450,19 +510,23 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 	for _, tc := range []struct {
 		name           string
 		retirement     output.OperationRetirement
+		sourceOmitted  uint64
 		connErr        error
 		expectRetained bool
 	}{
 		{name: "retired trailing close error", retirement: output.OperationRetired},
 		{name: "retired trailing close error with teardown share stop", retirement: output.OperationRetired, connErr: relayset.ErrReceiverShareStopped},
 		{name: "cleanup pending scratch removal failure", retirement: output.OperationCleanupPending, expectRetained: true},
+		{name: "cleanup pending with source omissions uses scratch wording", retirement: output.OperationCleanupPending, sourceOmitted: 2, expectRetained: true},
 		{name: "cleanup pending with teardown share stop suppresses share stop", retirement: output.OperationCleanupPending, connErr: relayset.ErrReceiverShareStopped, expectRetained: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			job := publishedJob
+			job.Progress.SourceOmittedEntries = tc.sourceOmitted
 			code, stderr, operation := reportSettledReceive(
 				t,
 				engine.ReceiveSettlementInput{
-					Result:          publishedJob,
+					Result:          job,
 					ConnectionError: tc.connErr,
 					Retirement:      tc.retirement,
 				},
@@ -473,10 +537,11 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 				t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr)
 			}
 			present := []string{"Inspect", "Download failed"}
+			absent := []string{"Download paused", "Download stopped", "share has stopped", "Unfinished output", "unfinished output", "removing saved progress"}
 			if tc.expectRetained {
-				present = append(present, "cleanup", "removing saved progress")
+				present = append(present, "Scratch directory cleanup did not finish", "scratch directory")
 			}
-			assertContainsAndExcludes(t, stderr, present, []string{"Download paused", "Download stopped", "share has stopped"})
+			assertContainsAndExcludes(t, stderr, present, absent)
 			assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
 		})
 	}

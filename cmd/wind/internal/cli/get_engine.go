@@ -154,11 +154,7 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	recovery := result.Recovery
 	switch recovery.Retention {
 	case engine.ReceiveRetentionCheckpoints:
-		// Only report reusable partial progress when the same request can still
-		// be retried; non-retryable outcomes (stopped share, source exhaustion,
-		// missing selection, invalid request, or contract failure) guide users
-		// to discard retained state rather than resume it.
-		if recovery.RetryableAfterInspection() {
+		if hasReusableCheckpoints(recovery) {
 			if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
 				a.writeCompleteLine("%s", line)
 			}
@@ -183,8 +179,17 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
+	// SourceDriftPartial is orthogonal to local inspection, cleanup, and
+	// selection outcomes; emit its new-link note before early returns.
+	if recovery.HasSourceDrift() {
+		a.writeCompleteLine(partialSourceChangeNote)
+	}
 	if recovery.CleanupPending() {
-		a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
+		if retainsOnlyScratchDirectory(result) {
+			a.writeCompleteLine("Scratch directory cleanup did not finish. Inspect the reported failure before removing it.")
+		} else {
+			a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
+		}
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
@@ -200,9 +205,6 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 		a.writeCompleteLine("Correct the request before starting another download.")
 		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
-		if recovery.HasSourceDrift() {
-			a.writeCompleteLine(partialSourceChangeNote)
-		}
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
 			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
 		} else {
@@ -248,15 +250,41 @@ const (
 	partialSourceChangeNote = "Items " + changedSourceLabel + " need a new link from the sender."
 )
 
+// hasReusableCheckpoints reports whether retained checkpoints belong to a
+// request that can still resume (immediately or after inspecting a local
+// failure), distinguishing reusable RestartReusableBytes from terminal scratch
+// state that can only be discarded.
+func hasReusableCheckpoints(recovery engine.ReceiveRecoveryOutcome) bool {
+	return recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.RetryableAfterInspection()
+}
+
 func hasOwnedRetainedOutput(result engine.ReceiveResult) bool {
 	return result.Recovery.Retention.HasRetainedOutput() && !result.Operation.IsZero()
 }
 
-func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
-	if hasOwnedRetainedOutput(result) {
-		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
-		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
+// retainsOnlyScratchDirectory reports whether every discovered or matched file
+// is already published, leaving only a leftover scratch directory to remove.
+func retainsOnlyScratchDirectory(result engine.ReceiveResult) bool {
+	switch result.Recovery.Reason {
+	case engine.ReceiveRecoveryCompleted, engine.ReceiveRecoverySourceOmitted:
+		return true
+	case engine.ReceiveRecoverySelectionMissing:
+		return result.Transfer.OnlyMissingSelectionTargets()
+	default:
+		return false
 	}
+}
+
+func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
+	if !hasOwnedRetainedOutput(result) {
+		return
+	}
+	a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
+	if retainsOnlyScratchDirectory(result) {
+		a.writeCompleteLine("To remove its scratch directory, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
+		return
+	}
+	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 }
 
 // maxReportedMissingSelections keeps a long mistyped selection from flooding
