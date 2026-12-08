@@ -902,9 +902,8 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 				t.Fatal(settleErr)
 			}
 			// Mirror settleRetainedOutput when !control.Idle() blocks auto-retire.
-			settled.Value.Recovery = settled.Value.Recovery.
-				WithRetention(engine.ReceiveRetentionCheckpoints).
-				WithInspectionRequired()
+			settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+			settled.Value.Recovery = settled.Value.Recovery.WithInspectionRequired()
 			if !settled.Settlement.Valid() {
 				t.Fatalf("settled violates orthogonal Settlement contract: %+v", settled.Settlement)
 			}

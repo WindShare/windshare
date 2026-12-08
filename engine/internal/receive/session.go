@@ -229,7 +229,7 @@ func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation ge
 	if closeErr != nil {
 		// Pure caller cancellation is not a primary business failure; when
 		// teardown also fails, surface it solely through CleanupError/CleanupClass.
-		if !shareStopped && isZeroOrCancellationPreparationFailure(failure, ctxErr) {
+		if !shareStopped && shouldYieldPreparationPrimary(pre.FailureClass, failure, ctxErr) {
 			primaryErr = nil
 			class = task.FailureLocal
 		}

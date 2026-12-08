@@ -632,6 +632,155 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		}
 	})
 
+	t.Run("authority close failure after caller cancellation with item failure promotes item failure", func(t *testing.T) {
+		outputIO, err := transferfault.NewOutput(transferfault.ScopeFileLocal, transferfault.OutputStateIO)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diagErr := errors.New("relay notice")
+		closeErr := errors.New("authority close failed")
+		for _, tc := range []struct {
+			name      string
+			job       transfer.JobResult
+			wantLocal LocalFailure
+			wantFault transferfault.Fault
+		}{
+			{
+				name: "collision file outcome",
+				job: transfer.JobResult{
+					Outcome:                 transfer.DirectTreeOutcomePaused,
+					TerminationInterruption: transfer.TransferInterruptionCanceled,
+					TerminationCause:        context.Canceled,
+					Progress: transfer.ReceiveProgressSnapshot{
+						FileOutcomes: transfer.FileOutcomeSummary{CollisionFiles: 1},
+					},
+				},
+				wantLocal: LocalDestinationCollision,
+			},
+			{
+				name: "per-file output fault",
+				job: transfer.JobResult{
+					Outcome:                 transfer.DirectTreeOutcomePaused,
+					TerminationInterruption: transfer.TransferInterruptionCanceled,
+					TerminationCause:        context.Canceled,
+					Files: []transfer.FileJobFailure{{
+						Path: "payload.bin", Stage: transfer.FailureBlockTransfer, Fault: outputIO,
+					}},
+				},
+				wantFault: outputIO,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Without cleanup failure, voluntary cancellation remains the primary reason.
+				noCleanup, err := Settle(SettlementInput{
+					Result:       tc.job,
+					RuntimeError: diagErr,
+					ContextError: context.Canceled,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				noCleanupFailure, ok := errors.AsType[Failure](noCleanup.Err)
+				if !ok || noCleanupFailure.Interruption != transfer.TransferInterruptionCanceled {
+					t.Fatalf("without cleanup error primary = (%+v, %t), want TransferInterruptionCanceled", noCleanupFailure, ok)
+				}
+
+				inline, err := Settle(SettlementInput{
+					Result:       tc.job,
+					RuntimeError: diagErr,
+					ContextError: context.Canceled,
+					CleanupError: closeErr,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				prepared, authority := recoveryTestPreparation(t)
+				authority.closeErr = closeErr
+				trailing := runOperation(t.Context(), Request{
+					Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+					Connectivity: ConnectivityRelayOnly,
+				}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+					*retained = prepared
+					return noCleanup
+				})
+				for label, got := range map[string]task.Completion[Result]{"inline": inline, "trailing": trailing} {
+					primary, hasFailure := errors.AsType[Failure](got.Err)
+					if !hasFailure || primary.Local != tc.wantLocal || primary.Fault != tc.wantFault ||
+						primary.Interruption != 0 ||
+						!errors.Is(got.Err, diagErr) ||
+						errors.Is(got.Err, closeErr) ||
+						!errors.Is(got.CleanupError, closeErr) ||
+						got.CleanupClass != task.FailureLocal ||
+						got.Outcome != task.OutcomeFailed ||
+						got.FailureClass != task.FailureLocal ||
+						!got.Settlement.Valid() ||
+						!got.Value.Recovery.NeedsInspection() {
+						t.Fatalf("%s settled = %+v primary=%+v, want promoted item failure (local=%d fault=%v) + orthogonal closeErr",
+							label, got, primary, tc.wantLocal, tc.wantFault)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("internal non-caller cancellation stays primary across inline and trailing cleanup", func(t *testing.T) {
+		closeErr := errors.New("authority close failed")
+		prepared, authority := recoveryTestPreparation(t)
+		authority.closeErr = closeErr
+		trailingPrep := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			return settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, nil, nil)
+		})
+		if primary, ok := errors.AsType[Failure](trailingPrep.Err); !ok || !errors.Is(primary, context.Canceled) ||
+			errors.Is(trailingPrep.Err, closeErr) || !errors.Is(trailingPrep.CleanupError, closeErr) ||
+			!trailingPrep.Value.Recovery.NeedsInspection() {
+			t.Fatalf("internal preparation cancel + trailing close = %+v, want primary preserved", trailingPrep)
+		}
+
+		inlineFallback, err := Settle(SettlementInput{
+			Result:       transfer.JobResult{Outcome: transfer.DirectTreeOutcomePaused},
+			RuntimeError: context.Canceled,
+			CleanupError: closeErr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if primary, ok := errors.AsType[Failure](inlineFallback.Err); !ok || !errors.Is(primary, context.Canceled) ||
+			errors.Is(inlineFallback.Err, closeErr) || !errors.Is(inlineFallback.CleanupError, closeErr) {
+			t.Fatalf("internal fallback cancel + inline cleanup = %+v, want primary preserved", inlineFallback)
+		}
+
+		fsyncErr := errors.New("journal fsync failed")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		preparedFallback, authorityFallback := recoveryTestPreparation(t)
+		authorityFallback.closeErr = closeErr
+		trailingFallback := runOperation(ctx, Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = preparedFallback
+			settled, settleErr := Settle(SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:           transfer.DirectTreeOutcomePaused,
+					SettlementFailure: fsyncErr,
+				},
+				ContextError: context.Canceled,
+			})
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			return settled
+		})
+		if primary, ok := errors.AsType[Failure](trailingFallback.Err); !ok || !errors.Is(primary, fsyncErr) ||
+			errors.Is(trailingFallback.Err, closeErr) || !errors.Is(trailingFallback.CleanupError, closeErr) {
+			t.Fatalf("caller cancel + settlement cause + trailing close = %+v, want fsyncErr promoted", trailingFallback)
+		}
+	})
+
 	t.Run("authority close failure after caller deadline preserves deadline primary error", func(t *testing.T) {
 		prepared, authority := recoveryTestPreparation(t)
 		closeErr := errors.New("authority close failed")
@@ -767,7 +916,7 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("intrinsic inspection states cannot invert Retryable and normalize identically", func(t *testing.T) {
+	t.Run("intrinsic inspection states cannot invert Retryable and preserve lossless orthogonal inspection", func(t *testing.T) {
 		for _, tc := range []struct {
 			name           string
 			outcome        RecoveryOutcome
@@ -792,27 +941,48 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 					t.Fatalf("%s outcome = %+v, want NeedsInspection=true Retryable=false RetryableAfterInspection=%t",
 						tc.name, tc.outcome, tc.wantRetryAfter)
 				}
-				if normalized := tc.outcome.WithInspectionRequired(); normalized != tc.outcome {
-					t.Fatalf("%s WithInspectionRequired() = %+v, want canonical %+v", tc.name, normalized, tc.outcome)
+				withOrthogonal := tc.outcome.WithInspectionRequired()
+				if !withOrthogonal.Equal(tc.outcome) {
+					t.Fatalf("%s WithInspectionRequired() = %+v, want Equal(%+v)", tc.name, withOrthogonal, tc.outcome)
+				}
+				// Moving out of an intrinsic inspection state must keep the
+				// orthogonal inspection flag intact instead of erasing it.
+				withOrthogonal.Retention = RetentionCheckpoints
+				withOrthogonal.Reason = RecoveryTransferFailure
+				if !withOrthogonal.NeedsInspection() || withOrthogonal.Retryable() {
+					t.Fatalf("%s lost orthogonal inspection after leaving intrinsic state: %+v", tc.name, withOrthogonal)
 				}
 			})
 		}
 	})
 
-	t.Run("WithRetention WithReason Normalized and Equal preserve canonical inspection equality", func(t *testing.T) {
+	t.Run("orthogonal inspection survives round-trips through intrinsic states and Equal compares observable semantics", func(t *testing.T) {
 		inspected := RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryTransferFailure}.WithInspectionRequired()
+		throughCleanup := inspected
+		throughCleanup.Retention = RetentionCleanupPending
 		canonicalCleanup := RecoveryOutcome{Retention: RetentionCleanupPending, Reason: RecoveryTransferFailure}
-		if got := inspected.WithRetention(RetentionCleanupPending); got != canonicalCleanup {
-			t.Fatalf("WithRetention(CleanupPending) = %+v, want canonical %+v", got, canonicalCleanup)
+		if !throughCleanup.Equal(canonicalCleanup) {
+			t.Fatalf("throughCleanup %+v should be semantically Equal to %+v", throughCleanup, canonicalCleanup)
 		}
+		throughCleanup.Retention = RetentionDiscarded
+		if !throughCleanup.NeedsInspection() || throughCleanup.Retryable() {
+			t.Fatalf("Retention round-trip erased orthogonal inspection: %+v", throughCleanup)
+		}
+
+		throughContract := inspected
+		throughContract.Reason = RecoveryContractFailure
 		canonicalContract := RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryContractFailure}
-		if got := inspected.WithReason(RecoveryContractFailure); got != canonicalContract {
-			t.Fatalf("WithReason(ContractFailure) = %+v, want canonical %+v", got, canonicalContract)
+		if !throughContract.Equal(canonicalContract) {
+			t.Fatalf("throughContract %+v should be semantically Equal to %+v", throughContract, canonicalContract)
 		}
-		denormalized := inspected
-		denormalized.Retention = RetentionCleanupPending
-		if !denormalized.Equal(canonicalCleanup) || denormalized.Normalized() != canonicalCleanup {
-			t.Fatalf("denormalized %+v failed Equal/Normalized against %+v", denormalized, canonicalCleanup)
+		throughContract.Reason = RecoveryTransferFailure
+		if !throughContract.NeedsInspection() || throughContract.Retryable() {
+			t.Fatalf("Reason round-trip erased orthogonal inspection: %+v", throughContract)
+		}
+
+		plain := RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryTransferFailure}
+		if plain.Equal(inspected) {
+			t.Fatalf("Equal must distinguish NeedsInspection=false (%+v) from NeedsInspection=true (%+v)", plain, inspected)
 		}
 	})
 

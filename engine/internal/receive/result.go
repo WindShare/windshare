@@ -207,18 +207,52 @@ func (failure Failure) hasTypedReason() bool {
 		failure.ReplacementCause != nil
 }
 
-func isZeroOrCancellationPreparationFailure(failure Failure, contextErr error) bool {
+// isCanceledNonOutputCause reports whether cause represents cancellation
+// without an embedded local output or storage failure.
+func isCanceledNonOutputCause(cause error) bool {
+	return errors.Is(cause, context.Canceled) && !isLocalOutputCause(cause)
+}
+
+// isVoluntaryCallerCancellation reports whether an untyped cause reflects
+// voluntary caller cancellation rather than an internal cancellation, deadline
+// timeout, or local output failure.
+func isVoluntaryCallerCancellation(cause, callerContextErr error) bool {
+	return errors.Is(callerContextErr, context.Canceled) && isCanceledNonOutputCause(cause)
+}
+
+// isYieldableUntypedFailure reports whether an untyped Failure carries no
+// primary business failure (empty Failure or voluntary caller cancellation)
+// and should yield to an orthogonal CleanupError.
+func isYieldableUntypedFailure(failure Failure, callerContextErr error) bool {
 	if failure.hasTypedReason() {
 		return false
 	}
-	if failure.Cause == nil {
-		return true
+	cause := failure.Cause
+	if cause == nil {
+		cause = callerContextErr
 	}
-	// Only voluntary caller cancellation yields to teardown cleanup; a deadline
-	// timeout or local output error remains a primary business failure.
-	return errors.Is(contextErr, context.Canceled) &&
-		errors.Is(failure.Cause, context.Canceled) &&
-		!isLocalOutputCause(failure.Cause)
+	return cause == nil || isVoluntaryCallerCancellation(cause, callerContextErr)
+}
+
+// shouldYieldPreparationPrimary reports whether a preparation failure carries
+// no primary business failure (not usage or source drift, and either an empty
+// Failure or voluntary caller cancellation) so teardown CleanupError can carry
+// the sole failure orthogonally.
+func shouldYieldPreparationPrimary(class task.FailureClass, failure Failure, callerContextErr error) bool {
+	if class == task.FailureUsage || class == task.FailureSourceDrift {
+		return false
+	}
+	return isYieldableUntypedFailure(failure, callerContextErr)
+}
+
+// resolveCanceledTransferPrimary selects the primary failure when voluntary
+// transfer cancellation coexists with an orthogonal CleanupError: surface any
+// concrete item failure first, otherwise yield Err to nil.
+func resolveCanceledTransferPrimary(r transfer.JobResult) (Failure, bool) {
+	if failure, hasItem := firstItemFailure(r); hasItem {
+		return failure, true
+	}
+	return Failure{}, false
 }
 
 func localCleanupClass(cleanupErr error) task.FailureClass {
@@ -264,10 +298,7 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 	}
 	primaryClass, primaryFailure := class, failure
 	var primaryErr error
-	if cleanupErr != nil &&
-		primaryClass != task.FailureUsage &&
-		primaryClass != task.FailureSourceDrift &&
-		isZeroOrCancellationPreparationFailure(primaryFailure, contextErr) {
+	if cleanupErr != nil && shouldYieldPreparationPrimary(primaryClass, primaryFailure, contextErr) {
 		// Pure caller cancellation or an empty preparation failure is not a
 		// primary business failure; keep Err nil so teardown CleanupError
 		// carries the sole failure orthogonally.
@@ -280,7 +311,7 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr, cle
 		ShareStop:   stop,
 		SourceDrift: sourceDrift,
 	}
-	if failureRequiresInspection(primaryFailure, cleanupErr) {
+	if requiresOrthogonalInspection(rec, primaryFailure, cleanupErr) {
 		rec = rec.WithInspectionRequired()
 	}
 	value := Result{Recovery: rec}
@@ -406,7 +437,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	var rec RecoveryOutcome
 	switch {
 	case postCompletionRetirementFailure:
-		rec = postCompletionRetirementRecovery(r, input.Retirement)
+		rec = postCompletionRetirementRecovery(r, input.Retirement, input.CleanupError != nil)
 	case contractViolation:
 		rec = RecoveryOutcome{
 			Reason:      RecoveryContractFailure,
@@ -414,7 +445,10 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			SourceDrift: settledSourceDrift(r),
 		}
 		if input.Retirement == output.OperationCleanupPending {
-			rec = rec.WithRetention(RetentionCleanupPending)
+			rec.Retention = RetentionCleanupPending
+		}
+		if input.CleanupError != nil {
+			rec = rec.WithInspectionRequired()
 		}
 	default:
 		rec = RecoveryOutcome{
@@ -422,7 +456,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 			ShareStop:   stop,
 			SourceDrift: settledSourceDrift(r),
 		}
-		if failureRequiresInspection(failure, input.CleanupError) {
+		if requiresOrthogonalInspection(rec, failure, input.CleanupError) {
 			rec = rec.WithInspectionRequired()
 		}
 	}
@@ -612,13 +646,7 @@ func resultPrimaryFault(input SettlementInput, class task.FailureClass) (Failure
 
 func interruptionFailure(r transfer.JobResult, interruption transfer.TransferInterruption, hasCleanupErr bool) (Failure, bool) {
 	if interruption == transfer.TransferInterruptionCanceled && hasCleanupErr {
-		// Voluntary caller cancellation is not a primary business failure;
-		// surface any concrete item failure first, otherwise leave Err nil so
-		// CleanupError carries the sole failure orthogonally.
-		if failure, hasItem := firstItemFailure(r); hasItem {
-			return failure, true
-		}
-		return Failure{}, false
+		return resolveCanceledTransferPrimary(r)
 	}
 	return Failure{Interruption: interruption}, true
 }
@@ -647,7 +675,7 @@ func fallbackCauseFailure(input SettlementInput) (Failure, bool) {
 		input.ContextError, r.TerminationCause, r.SettlementFailure, r.SelectionResolutionFailure, r.SourceDriftFailure,
 	}
 	if input.CleanupError != nil {
-		return firstNonCanceledCauseFailure(causes...)
+		return firstNonCanceledCauseFailure(input.ContextError, causes...)
 	}
 	if failure, ok := firstCauseFailure(causes...); ok {
 		return failure, true
@@ -743,12 +771,9 @@ func firstCauseFailure(causes ...error) (Failure, bool) {
 	return Failure{}, false
 }
 
-func firstNonCanceledCauseFailure(causes ...error) (Failure, bool) {
+func firstNonCanceledCauseFailure(callerContextErr error, causes ...error) (Failure, bool) {
 	for _, cause := range causes {
-		if cause == nil {
-			continue
-		}
-		if errors.Is(cause, context.Canceled) && !isLocalOutputCause(cause) {
+		if cause == nil || isVoluntaryCallerCancellation(cause, callerContextErr) {
 			continue
 		}
 		return Failure{Cause: cause}, true

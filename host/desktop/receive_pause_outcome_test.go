@@ -677,7 +677,7 @@ func TestReceiveCleanupTimeoutPreservesPrimaryFailureInDesktopView(t *testing.T)
 			if settleErr != nil {
 				t.Fatal(settleErr)
 			}
-			settled.Value.Recovery = settled.Value.Recovery.WithRetention(engine.ReceiveRetentionCheckpoints)
+			settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
 			task := newFakeReceiveTask(engine.TaskID("rx-cleanup-primary"), filepath.Join(destRoot, "archive.bin"))
 			app := newApplication("sess", dependencies{
 				defaultFrontend: "https://front.example",
