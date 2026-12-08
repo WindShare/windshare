@@ -394,15 +394,25 @@ func TestSenderDirectPathRecoveryProductionNativeWiringWhilePreviousLaneStillOpe
 	session.lane = coreSession.LaneIdentity{ID: session.lane.ID + 1, Epoch: 1}
 	recoveryOp := sendOffer(84, recoveryBinding)
 
-	select {
-	case answer2 := <-session.controls:
-		if answer2.kind != p.MessagePeerAnswer || answer2.operation != recoveryOp.ID() {
-			t.Fatalf("recovery control = %+v, want answer for %v", answer2, recoveryOp.ID())
+	// Real Pion ICE gathering on firstOp can enqueue host candidates before
+	// attempt1 stops local candidate emission on DataChannel open.
+	deadline := time.NewTimer(peerTestTimeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case control := <-session.controls:
+			if control.kind == p.MessagePeerCandidate && control.operation == firstOp.ID() {
+				continue
+			}
+			if control.kind != p.MessagePeerAnswer || control.operation != recoveryOp.ID() {
+				t.Fatalf("recovery control = %+v, want answer for %v", control, recoveryOp.ID())
+			}
+		case failure := <-session.failures:
+			t.Fatalf("production-wired recovery on same PeerPathID failed while prior lane open: %+v", failure)
+		case <-deadline.C:
+			t.Fatal("timed out waiting for production-wired recovery answer")
 		}
-	case failure := <-session.failures:
-		t.Fatalf("production-wired recovery on same PeerPathID failed while prior lane open: %+v", failure)
-	case <-time.After(peerTestTimeout):
-		t.Fatal("timed out waiting for production-wired recovery answer")
+		break
 	}
 	lease2 := receiveTest(t, leases)
 	if lease1.SameAllocation(lease2) {

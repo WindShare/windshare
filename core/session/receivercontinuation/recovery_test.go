@@ -642,24 +642,20 @@ func TestCloseBlocksPostCloseRecoveryAndCallerCancelPreservesLiveSession(t *test
 			start := make(chan struct{})
 			var wg sync.WaitGroup
 			for i := range 6 {
-				wg.Add(1)
 				callerCtx := context.Background()
 				if i%2 == 1 {
 					callerCtx = canceled
 				}
-				go func(ctx context.Context) {
-					defer wg.Done()
+				wg.Go(func() {
 					<-start
-					_ = s.recover(ctx, runtime)
-				}(callerCtx)
+					_ = s.recover(callerCtx, runtime)
+				})
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				s.Close()
 				closeReturned.Store(true)
-			}()
+			})
 			close(start)
 			wg.Wait()
 

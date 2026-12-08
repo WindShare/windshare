@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -191,19 +192,14 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 
 			mu.Lock()
 			gotStarts := startCalls
-			sawFailureLog := false
-			for _, ev := range loggedEvents {
-				if ev == "host.receive_redownload_discard_failed" {
-					sawFailureLog = true
-					break
-				}
-			}
+			sawFailureLog := slices.Contains(loggedEvents, "host.receive_redownload_discard_failed")
+			eventsSnapshot := slices.Clone(loggedEvents)
 			mu.Unlock()
 			if gotStarts != 1 {
 				t.Fatalf("startReceive calls = %d, want 1 (must not launch fresh redownload after discard error)", gotStarts)
 			}
 			if !sawFailureLog {
-				t.Fatalf("expected host.receive_redownload_discard_failed log, got %v", loggedEvents)
+				t.Fatalf("expected host.receive_redownload_discard_failed log, got %v", eventsSnapshot)
 			}
 
 			// Retrying redownload after the transient failure clears must discard and start fresh.
