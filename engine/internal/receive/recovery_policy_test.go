@@ -266,7 +266,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 			wantOutcome:        task.OutcomeFailed,
 			wantClass:          task.FailureLocal,
 			wantRetention:      RetentionCleanupPending,
-			wantReason:         RecoveryCompleted,
+			wantReason:         RecoveryTransferCompleted,
 			wantCleanupPending: true,
 		},
 		{
@@ -288,7 +288,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 			wantOutcome:        task.OutcomeFailed,
 			wantClass:          task.FailureLocal,
 			wantRetention:      RetentionCleanupPending,
-			wantReason:         RecoveryCompleted,
+			wantReason:         RecoveryTransferCompleted,
 			wantCleanupPending: true,
 		},
 		{
@@ -298,7 +298,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 			wantOutcome:   task.OutcomeFailed,
 			wantClass:     task.FailureLocal,
 			wantRetention: RetentionNone,
-			wantReason:    RecoveryCompleted,
+			wantReason:    RecoveryTransferCompleted,
 		},
 		{
 			name:          "finalize retired with source omissions and teardown stop suppresses share stop",
@@ -318,7 +318,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 			wantOutcome:   task.OutcomeFailed,
 			wantClass:     task.FailureLocal,
 			wantRetention: RetentionNone,
-			wantReason:    RecoveryCompleted,
+			wantReason:    RecoveryTransferCompleted,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -390,7 +390,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 			Retirement: output.OperationRetired,
 		})
 		if err != nil || settled.Outcome != task.OutcomeSuccess || settled.FailureClass != task.FailureNone ||
-			settled.Value.Recovery != (RecoveryOutcome{Reason: RecoveryCompleted}) {
+			settled.Value.Recovery != (RecoveryOutcome{Reason: RecoveryTransferCompleted}) {
 			t.Fatalf("clean retired success = (%+v, %v)", settled, err)
 		}
 
@@ -425,7 +425,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
 			settled.Value.Recovery != (RecoveryOutcome{
 				Retention: RetentionNone,
-				Reason:    RecoveryCompleted,
+				Reason:    RecoveryTransferCompleted,
 			}.WithInspectionRequired()) {
 			t.Fatalf("settled retired close failure = %+v", settled)
 		}
@@ -442,7 +442,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
 			settled.Value.Recovery != (RecoveryOutcome{
 				Retention: RetentionCleanupPending,
-				Reason:    RecoveryCompleted,
+				Reason:    RecoveryTransferCompleted,
 			}) || !settled.Value.Recovery.NeedsInspection() {
 			t.Fatalf("settled cleanup pending on success = %+v", settled)
 		}
@@ -906,9 +906,9 @@ func TestRetryAfterAuthenticatedOperationKeepsDescriptorAuthRetryable(t *testing
 }
 
 func TestRecoveryOutcomeInvariants(t *testing.T) {
-	t.Run("zero value fails closed and is distinct from RecoveryCompleted", func(t *testing.T) {
+	t.Run("zero value fails closed and is distinct from RecoveryTransferCompleted", func(t *testing.T) {
 		var zero RecoveryOutcome
-		if zero.Reason == RecoveryCompleted || zero.NeedsInspection() || zero.Retryable() || zero.RetryableAfterInspection() {
+		if zero.Reason == RecoveryTransferCompleted || zero.NeedsInspection() || zero.Retryable() || zero.RetryableAfterInspection() {
 			t.Fatalf("zero RecoveryOutcome = %+v, want unset non-completed fail-closed", zero)
 		}
 		prepared, authority := recoveryTestPreparation(t)
@@ -963,13 +963,13 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("clean completion projects RecoveryCompleted and preserves it on authority close failure", func(t *testing.T) {
+	t.Run("clean completion projects RecoveryTransferCompleted and preserves it on authority close failure", func(t *testing.T) {
 		settled, err := Settle(SettlementInput{Result: successfulJobResult(t)})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if settled.Outcome != task.OutcomeSuccess ||
-			settled.Value.Recovery != (RecoveryOutcome{Reason: RecoveryCompleted}) ||
+			settled.Value.Recovery != (RecoveryOutcome{Reason: RecoveryTransferCompleted}) ||
 			settled.Value.Recovery.NeedsInspection() ||
 			settled.Value.Recovery.Retryable() ||
 			settled.Value.Recovery.RetryableAfterInspection() {
@@ -985,7 +985,7 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 			return task.Completion[Result]{Outcome: task.OutcomeSuccess}
 		})
 		if completed.Outcome != task.OutcomeFailed ||
-			completed.Value.Recovery != (RecoveryOutcome{Reason: RecoveryCompleted}.WithInspectionRequired()) ||
+			completed.Value.Recovery != (RecoveryOutcome{Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||
 			!completed.Value.Recovery.NeedsInspection() ||
 			completed.Value.Recovery.Retryable() ||
 			completed.Value.Recovery.RetryableAfterInspection() ||

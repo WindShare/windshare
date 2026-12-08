@@ -378,3 +378,38 @@ func TestCompletionHidesFinishedUntilDoneClosesAndRejectsLateStop(t *testing.T) 
 		})
 	}
 }
+
+func TestOutcomeAndFailureClassStrings(t *testing.T) {
+	for _, tc := range []struct {
+		outcome Outcome
+		want    string
+	}{
+		{0, ""},
+		{OutcomeSuccess, "success"},
+		{OutcomePartial, "partial"},
+		{OutcomePaused, "paused"},
+		{OutcomeCancelled, "cancelled"},
+		{OutcomeStopped, "stopped"},
+		{OutcomeFailed, "failed"},
+		{Outcome(99), ""},
+	} {
+		if got := tc.outcome.String(); got != tc.want {
+			t.Fatalf("Outcome(%d).String() = %q, want %q", tc.outcome, got, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		class FailureClass
+		want  string
+	}{
+		{FailureNone, "none"},
+		{FailureLocal, "local"},
+		{FailureNetwork, "network"},
+		{FailureUsage, "usage"},
+		{FailureSourceDrift, "source_drift"},
+		{FailureClass(99), ""},
+	} {
+		if got := tc.class.String(); got != tc.want {
+			t.Fatalf("FailureClass(%d).String() = %q, want %q", tc.class, got, tc.want)
+		}
+	}
+}

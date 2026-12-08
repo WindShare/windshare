@@ -477,35 +477,17 @@ func stopReasonName(reason task.StopReason) string {
 }
 
 func outcomeName(outcome task.Outcome) string {
-	switch outcome {
-	case task.OutcomeSuccess:
-		return "success"
-	case task.OutcomePartial:
-		return "partial"
-	case task.OutcomePaused:
-		return "paused"
-	case task.OutcomeCancelled:
-		return "cancelled"
-	case task.OutcomeStopped:
-		return "stopped"
-	default:
-		return "failed"
+	if name := outcome.String(); name != "" {
+		return name
 	}
+	return "failed"
 }
 
 func failureClassName(class task.FailureClass) string {
-	switch class {
-	case task.FailureNone:
-		return "none"
-	case task.FailureNetwork:
-		return "network"
-	case task.FailureUsage:
-		return "usage"
-	case task.FailureSourceDrift:
-		return "source_drift"
-	default:
-		return "local"
+	if name := class.String(); name != "" {
+		return name
 	}
+	return "local"
 }
 
 func translateContentPath(path receive.ContentPath) ContentPath {

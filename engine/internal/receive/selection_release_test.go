@@ -117,7 +117,8 @@ func TestFullyPublishedMissingSelectionRetiresItsOperation(t *testing.T) {
 				t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 			}
 			retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
-			if !ok || retired.Payload().Get("retention").Text() != "none" ||
+			if !ok || retired.Payload().Get("reason").Text() != "selection_missing" ||
+				retired.Payload().Get("retention").Text() != "none" ||
 				retired.Payload().Get("cleanup_pending").Bool() || retired.Payload().Get("failed").Bool() {
 				t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
 			}
@@ -313,7 +314,8 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 	}
 	retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
-	if !ok || retired.Payload().Get("retention").Text() != "cleanup_pending" ||
+	if !ok || retired.Payload().Get("reason").Text() != "selection_missing" ||
+		retired.Payload().Get("retention").Text() != "cleanup_pending" ||
 		!retired.Payload().Get("cleanup_pending").Bool() || !retired.Payload().Get("failed").Bool() {
 		t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
 	}
@@ -391,7 +393,8 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
-		if !ok || diag.Payload().Get("retention").Text() != "discarded" ||
+		if !ok || diag.Payload().Get("reason").Text() != "transfer_failure" ||
+			diag.Payload().Get("retention").Text() != "discarded" ||
 			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
 			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
 		}
@@ -439,7 +442,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryCompleted}.WithInspectionRequired()) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
@@ -455,7 +458,7 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryCompleted}.WithInspectionRequired()) ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, cleanupErr) {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)

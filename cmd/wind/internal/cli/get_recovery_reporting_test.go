@@ -334,7 +334,7 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 			err:        closeErr,
 			cleanupErr: closeErr,
 			job:        finishedJob,
-			recovery:   engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoveryCompleted}.WithInspectionRequired(),
+			recovery:   engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoveryTransferCompleted}.WithInspectionRequired(),
 			wantExit:   ExitFailure,
 			present:    []string{"Inspect"},
 			absent:     []string{"before retrying", "removing saved progress", "output was discarded", "Saved partials"},

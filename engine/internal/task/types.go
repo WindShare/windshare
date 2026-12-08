@@ -74,6 +74,25 @@ const (
 	OutcomeFailed
 )
 
+func (outcome Outcome) String() string {
+	switch outcome {
+	case OutcomeSuccess:
+		return "success"
+	case OutcomePartial:
+		return "partial"
+	case OutcomePaused:
+		return "paused"
+	case OutcomeCancelled:
+		return "cancelled"
+	case OutcomeStopped:
+		return "stopped"
+	case OutcomeFailed:
+		return "failed"
+	default:
+		return ""
+	}
+}
+
 type FailureClass uint8
 
 const (
@@ -83,6 +102,23 @@ const (
 	FailureUsage
 	FailureSourceDrift
 )
+
+func (class FailureClass) String() string {
+	switch class {
+	case FailureNone:
+		return "none"
+	case FailureLocal:
+		return "local"
+	case FailureNetwork:
+		return "network"
+	case FailureUsage:
+		return "usage"
+	case FailureSourceDrift:
+		return "source_drift"
+	default:
+		return ""
+	}
+}
 
 // Event admits concrete domain observations without importing presentation types.
 // Receivers switch on the concrete workflow event; terminal wording is not an

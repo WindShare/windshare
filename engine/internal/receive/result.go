@@ -342,7 +342,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		Value: Result{MissingSelectionPaths: settledMissingSelectionPaths(r), Transfer: r, ShareInstance: input.ShareInstance, Operation: input.Operation, Job: input.Job, Destination: input.Destination, DestinationAdjusted: input.DestinationAdjusted, NameAdjustments: input.NameAdjustments.Clone(), Elapsed: input.Elapsed, Connectivity: input.Connectivity},
 	}
 	if outcome == task.OutcomeSuccess {
-		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryCompleted}
+		result.Value.Recovery = RecoveryOutcome{Reason: RecoveryTransferCompleted}
 		return result, nil
 	}
 	// The typed reason keeps application precedence while the error tree retains

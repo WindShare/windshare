@@ -21,15 +21,29 @@ const (
 	RecoveryDiscard
 )
 
+func (action RecoveryAction) String() string {
+	switch action {
+	case RecoveryExit:
+		return "exit"
+	case RecoveryRetry:
+		return "retry"
+	case RecoveryDiscard:
+		return "discard"
+	default:
+		return ""
+	}
+}
+
 type RecoveryReason uint8
 
 const (
 	// Zero value is reserved for an unset or unclassified RecoveryOutcome so
 	// uninitialized failures fail closed (not completed and not retryable).
-	// RecoveryCompleted indicates the transfer completed cleanly with no domain
-	// failure reason; NeedsInspection() may still be true if post-completion
-	// cleanup or authority close failed.
-	RecoveryCompleted RecoveryReason = iota + 1
+	// RecoveryTransferCompleted indicates the transfer itself finished with no
+	// domain failure reason (nothing left to retry); NeedsInspection() or
+	// CleanupPending() may still be true if post-completion retirement or
+	// authority close failed.
+	RecoveryTransferCompleted RecoveryReason = iota + 1
 	RecoveryTransferFailure
 	RecoveryCollision
 	RecoveryOwnershipUnknown
@@ -44,6 +58,35 @@ const (
 	// An internal output, dependency, peer-setup, or settlement contract failed.
 	RecoveryContractFailure
 )
+
+func (reason RecoveryReason) String() string {
+	switch reason {
+	case 0:
+		return "unclassified"
+	case RecoveryTransferCompleted:
+		return "transfer_completed"
+	case RecoveryTransferFailure:
+		return "transfer_failure"
+	case RecoveryCollision:
+		return "collision"
+	case RecoveryOwnershipUnknown:
+		return "ownership_unknown"
+	case RecoveryCheckpointRevisionConflict:
+		return "checkpoint_revision_conflict"
+	case RecoverySelectionMissing:
+		return "selection_missing"
+	case RecoverySourceOmitted:
+		return "source_omitted"
+	case RecoveryInvalidRequest:
+		return "invalid_request"
+	case RecoveryOutputAttention:
+		return "output_attention"
+	case RecoveryContractFailure:
+		return "contract_failure"
+	default:
+		return ""
+	}
+}
 
 type ShareStopSource uint8
 
@@ -268,7 +311,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	for attemptNumber := uint64(1); ; attemptNumber++ {
 		completed = attempt(ctx, input, deps, &retained)
 		if completed.Outcome == task.OutcomeSuccess ||
-			completed.Value.Recovery.Reason == RecoveryCompleted ||
+			completed.Value.Recovery.Reason == RecoveryTransferCompleted ||
 			completed.Value.Recovery.Reason == RecoverySourceOmitted ||
 			retained.operation == nil || !retained.operation.Valid() {
 			return
@@ -279,9 +322,9 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
 			"operation":           diagnostics.Identity(completed.Value.Operation.Bytes()),
 			"attempt":             diagnostics.Uint(attemptNumber),
-			"outcome":             diagnostics.Uint(uint64(completed.Outcome)),
-			"failure_class":       diagnostics.Uint(uint64(completed.FailureClass)),
-			"reason":              diagnostics.Uint(uint64(recovery.Reason)),
+			"outcome":             diagnostics.Text(completed.Outcome.String()),
+			"failure_class":       diagnostics.Text(completed.FailureClass.String()),
+			"reason":              diagnostics.Text(recovery.Reason.String()),
 			"retention":           diagnostics.Text(recovery.Retention.String()),
 			"share_stop":          diagnostics.Text(recovery.ShareStop.String()),
 			"source_drift":        diagnostics.Text(recovery.SourceDrift.String()),
@@ -311,8 +354,8 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		}
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_decision", diagnostics.Fields{
-			"operation": diagnostics.Identity(paused.Operation.Bytes()), "action": diagnostics.Uint(uint64(action)),
-			"reason": diagnostics.Uint(uint64(recovery.Reason)), "retention": diagnostics.Text(recovery.Retention.String()),
+			"operation": diagnostics.Identity(paused.Operation.Bytes()), "action": diagnostics.Text(action.String()),
+			"reason": diagnostics.Text(recovery.Reason.String()), "retention": diagnostics.Text(recovery.Retention.String()),
 			"verified_bytes": diagnostics.Uint(paused.Transfer.Progress.VerifiedBytes),
 		}))
 		switch action {
@@ -381,7 +424,7 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	err := discardRetainedOperation(completed, control, ctx, retiredRetention)
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
-		"reason":              diagnostics.Uint(uint64(result.Recovery.Reason)),
+		"reason":              diagnostics.Text(result.Recovery.Reason.String()),
 		"retention":           diagnostics.Text(result.Recovery.Retention.String()),
 		"share_stop":          diagnostics.Text(result.Recovery.ShareStop.String()),
 		"source_drift":        diagnostics.Text(result.Recovery.SourceDrift.String()),
@@ -417,7 +460,7 @@ func discardRetainedOperation(
 
 func requireOutputInspection(completed *task.Completion[Result], err error) {
 	if completed.Outcome == task.OutcomeSuccess && completed.Value.Recovery.Reason == 0 {
-		completed.Value.Recovery.Reason = RecoveryCompleted
+		completed.Value.Recovery.Reason = RecoveryTransferCompleted
 	}
 	completed.Err = errors.Join(Failure{Cause: err}, completed.Err)
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
@@ -480,7 +523,7 @@ func completedRecoveryReason(result transfer.JobResult) RecoveryReason {
 	if result.Progress.SourceOmittedEntries != 0 {
 		return RecoverySourceOmitted
 	}
-	return RecoveryCompleted
+	return RecoveryTransferCompleted
 }
 
 func recoveryReason(class task.FailureClass, failure Failure, result transfer.JobResult) RecoveryReason {

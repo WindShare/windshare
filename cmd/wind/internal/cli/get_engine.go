@@ -266,7 +266,7 @@ func hasOwnedRetainedOutput(result engine.ReceiveResult) bool {
 // is already published, leaving only a leftover scratch directory to remove.
 func retainsOnlyScratchDirectory(result engine.ReceiveResult) bool {
 	switch result.Recovery.Reason {
-	case engine.ReceiveRecoveryCompleted, engine.ReceiveRecoverySourceOmitted:
+	case engine.ReceiveRecoveryTransferCompleted, engine.ReceiveRecoverySourceOmitted:
 		return true
 	case engine.ReceiveRecoverySelectionMissing:
 		return result.Transfer.OnlyMissingSelectionTargets()
