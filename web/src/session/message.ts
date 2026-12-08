@@ -1,6 +1,12 @@
 import { decodeTURNGrants } from '../protocol/turn-control'
 import { decodePeerPathControl } from '../protocol/peer-path-control'
 import { requirePeerSlot } from './peer-slots/slots'
+import {
+  DIRECTORY_FAILURE_CODE_CANCELLED,
+  DIRECTORY_FAILURE_CODE_STALE,
+  REVISION_CODE_BUSY,
+  REVISION_CODE_STALE,
+} from '../protocol/operation-codes'
 import { isWellFormedUnicode } from '../protocol/text'
 import {
   decodeCanonicalCbor,
@@ -226,9 +232,9 @@ function operationErrorCodeRange(
 ): readonly [bigint, bigint] {
   switch (scope) {
     case 'directory':
-      return [0x2001n, 0x2008n]
+      return [BigInt(DIRECTORY_FAILURE_CODE_STALE), BigInt(DIRECTORY_FAILURE_CODE_CANCELLED)]
     case 'revision':
-      return [0x3001n, 0x3009n]
+      return [BigInt(REVISION_CODE_STALE), BigInt(REVISION_CODE_BUSY)]
     case 'block':
       return [0x4001n, 0x4006n]
     case 'peer':
@@ -378,7 +384,7 @@ function validateOpenResult(value: unknown): void {
     throw new MessageError('Open result has an unknown outcome shape')
   }
   const code = requireUnsigned(item[2], 'revision failure code')
-  if (code < 0x3001n || code > 0x3009n) {
+  if (code < BigInt(REVISION_CODE_STALE) || code > BigInt(REVISION_CODE_BUSY)) {
     throw new MessageError('Revision failure code is outside its scope')
   }
   const retryable = requireBoolean(item[3], 'revision failure retryable')

@@ -10,7 +10,7 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
-import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isDirectoryStaleError, isRecoverableTransferInterruption, storagePauseReason, transferFailureReason } from './fault'
+import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isRecoverableTransferInterruption, isStaleDirectoryError, storagePauseReason, transferFailureReason } from './fault'
 import { transferSingleFile, type FileTransferContext, type SingleFileTransferOutcome, type TransferExit, type TransferPause } from './file-transfer'
 import type { TransferOutputSession } from './output-port'
 import { TransferProgressTracker, type TransferProgress } from './progress'
@@ -278,7 +278,7 @@ export class TransferJob {
           this.#sourceOmittedEntries += count
           this.#tracker.observeOmittedEntries(count)
         },
-        onDirectoryFailed: (_id, error) => this.#recordDirectoryFailure(error),
+        onDirectoryFailed: (_id, error) => this.#recordDirectoryFailure(error, 'discovery'),
         onFileDiscovered: file => {
           this.#discoveredFiles += 1n
           this.#discoveredBytes += file.entry.expectedSize
@@ -316,17 +316,23 @@ export class TransferJob {
         }),
       }, this.#abort.signal)
     } catch (error) {
-      this.#recordDirectoryFailure(error)
+      this.#recordDirectoryFailure(error, 'output')
     }
   }
 
-  #recordDirectoryFailure(error: unknown): void {
+  #recordDirectoryFailure(error: unknown, stage: 'discovery' | 'output'): void {
     if (this.#discoveryInterrupted(error)) return
-    this.#discoveryFailed = true
+    // Output-stage directory creation failures are local filesystem faults,
+    // never catalog discovery or remote source drift. Keep stale directories
+    // separate from `#sourceChangedCount` so they never fabricate file-only
+    // replacement entries in `sourceRevisionFailures`.
+    if (stage === 'discovery') {
+      this.#discoveryFailed = true
+      if (isStaleDirectoryError(error)) {
+        this.#staleDirectories += 1n
+      }
+    }
     this.#failedDirectories += 1n
-    // Track stale directories separately from `#sourceChangedCount` so they never
-    // fabricate file-only replacement entries in `sourceRevisionFailures`.
-    if (isDirectoryStaleError(error)) this.#staleDirectories += 1n
     this.#recordFailure(error)
     this.#tracker.observeDirectoryFailed()
     this.#abortAllOrNothing()
@@ -577,13 +583,7 @@ export class TransferJob {
       return 'completed'
     }
     if (this.#canProducePartial()) return 'partial'
-    if (
-      this.#sourceChangedCount > 0n ||
-      this.#missingSelectionTargets > 0n ||
-      this.#allDirectoryFailuresStale()
-    ) {
-      return 'source-changed'
-    }
+    if (this.#allFailuresSourceChanged()) return 'source-changed'
     return this.#allFailuresSourceBusy() ? 'source-busy' : 'failed'
   }
 
@@ -591,13 +591,17 @@ export class TransferJob {
     return this.#options.output.capabilities.partialOutput && this.#completedFiles > 0n
   }
 
-  #allDirectoryFailuresStale(): boolean {
-    // Only promote stale directory failures to job-level source-changed when no
-    // non-stale directory, file, or fatal discovery failure occurred alongside them.
+  #allFailuresSourceChanged(): boolean {
+    // Only promote to job-level source-changed when every recorded failure was
+    // source drift (changed file, stale directory, or missing selection target)
+    // so mixed non-drift failures (unreadable, busy, permission, capacity,
+    // local output) stay generic failed instead of being masked.
+    const sourceDriftFailures =
+      this.#sourceChangedCount + this.#staleDirectories + this.#missingSelectionTargets
+    const totalFailures = this.#failedFiles + this.#failedDirectories
     return (
-      this.#staleDirectories > 0n &&
-      this.#staleDirectories === this.#failedDirectories &&
-      this.#failedFiles === 0n &&
+      sourceDriftFailures > 0n &&
+      sourceDriftFailures === totalFailures &&
       !this.#discoveryError
     )
   }

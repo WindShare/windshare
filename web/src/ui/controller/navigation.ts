@@ -1,7 +1,7 @@
-import { DirectoryFailureError, type CatalogScanProgress } from '../../catalog/client'
+import type { CatalogScanProgress } from '../../catalog/client'
 import type { CatalogEntry } from '../../catalog/records'
-import { RemoteOperationError } from '../../content/session-operations'
 import { equalBytes } from '../../crypto/bytes'
+import { isRetryableDirectoryError } from '../../content/remote-errors'
 import type { FailureReporter } from '../../application/diagnostics/receive-trace'
 import type {
   BrowseDirectory,
@@ -258,9 +258,7 @@ export class BrowserNavigationCoordinator {
     if (this.#navigation !== navigation || navigation.signal.aborted || this.#options.isDisposed()) {
       return
     }
-    const retryable =
-      (error instanceof DirectoryFailureError && error.failure.retryable) ||
-      (error instanceof RemoteOperationError && error.scope === 'directory' && error.retryable)
+    const retryable = isRetryableDirectoryError(error)
     this.#retryableBrowse = retryable ? Object.freeze({ directory, pageIndex, route }) : undefined
     this.#reportFailure(error, retryable)
     this.#options.publish({
