@@ -88,6 +88,10 @@ const (
 	OperationRetired
 )
 
+func (retirement OperationRetirement) Valid() bool {
+	return retirement <= OperationRetired
+}
+
 // Operation couples immutable intent with the authority that can open it.
 // It does not expose a filesystem path or a provider-specific operation handle.
 type OperationControl interface {

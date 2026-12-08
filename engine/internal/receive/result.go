@@ -113,6 +113,7 @@ type SettlementInput struct {
 	Destination                                                                                 string
 	DestinationAdjusted                                                                         bool
 	NameAdjustments                                                                             output.NameAdjustmentSummary
+	Retirement                                                                                  output.OperationRetirement
 	ShareInstance                                                                               catalog.ShareInstance
 	Operation                                                                                   receivecontract.OperationID
 	Job                                                                                         transfer.TransferJobID
@@ -267,7 +268,8 @@ func validSettlementInput(input SettlementInput) bool {
 	if r.TerminationInterruption != 0 && !r.TerminationInterruption.Valid() ||
 		r.SettlementInterruption != 0 && !r.SettlementInterruption.Valid() ||
 		r.SelectionFailureReason != 0 && !r.SelectionFailureReason.Valid() ||
-		!input.NameAdjustments.Valid() {
+		!input.NameAdjustments.Valid() ||
+		!input.Retirement.Valid() {
 		return false
 	}
 	for _, file := range r.Files {
@@ -283,20 +285,26 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		return task.Completion[Result]{}, ErrInvalidResult
 	}
 	r := input.Result
+	cleanSuccess := r.Outcome == transfer.DirectTreeOutcomeSuccess &&
+		successfulGetResult(r) &&
+		input.CleanupError == nil &&
+		input.Retirement != output.OperationCleanupPending
+	postCompletionRetirementFailure := input.Retirement == output.OperationCleanupPending ||
+		(input.Retirement == output.OperationRetired && !cleanSuccess)
 	outcome := task.OutcomeFailed
-	switch r.Outcome {
-	case transfer.DirectTreeOutcomeSuccess:
-		if successfulGetResult(r) && input.CleanupError == nil {
-			outcome = task.OutcomeSuccess
-			if r.Progress.SourceOmittedEntries != 0 {
-				// Output publication can finish even when the source selection is incomplete.
-				// Preserve its successful settlement so no recovery state is retained.
-				outcome = task.OutcomePartial
-			}
+	switch {
+	case postCompletionRetirementFailure:
+		outcome = task.OutcomeFailed
+	case cleanSuccess:
+		outcome = task.OutcomeSuccess
+		if r.Progress.SourceOmittedEntries != 0 {
+			// Output publication can finish even when the source selection is incomplete.
+			// Preserve its successful settlement so no recovery state is retained.
+			outcome = task.OutcomePartial
 		}
-	case transfer.DirectTreeOutcomePartial:
+	case r.Outcome == transfer.DirectTreeOutcomePartial:
 		outcome = task.OutcomePartial
-	case transfer.DirectTreeOutcomePaused:
+	case r.Outcome == transfer.DirectTreeOutcomePaused:
 		outcome = task.OutcomePaused
 	}
 	if input.CleanupError != nil {
@@ -304,6 +312,8 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	primaryClass := task.FailureLocal
 	switch {
+	case postCompletionRetirementFailure:
+		primaryClass = task.FailureLocal
 	case r.SourceDriftFault.Valid():
 		primaryClass = task.FailureSourceDrift
 	case outcome == task.OutcomeSuccess:
@@ -362,15 +372,20 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		rec = rec.WithInspectionRequired()
 	}
 	result.Value.Recovery = rec
+	if postCompletionRetirementFailure {
+		projectPostCompletionRetirement(&result, input.Retirement)
+	}
 	result.Err = errors.Join(failure, input.diagnosticCauses())
 	return result, nil
 }
 
 func settledShareStop(input SettlementInput, failure Failure) ShareStopSource {
 	r := input.Result
-	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) || r.OnlyMissingSelectionTargets() {
+	if failure.Local == LocalSourceOmitted || completedDirectTreeResult(r) ||
+		input.Retirement != output.OperationRetained || r.OnlyMissingSelectionTargets() {
 		// Every matched item is already published; keep a teardown share stop
-		// from masking the authoritative completion, omission, or missing-selection outcome.
+		// from masking the authoritative completion, retirement, omission, or
+		// missing-selection outcome.
 		return ShareStopUnconfirmed
 	}
 	return shareStopSource(
@@ -493,6 +508,9 @@ func resultFailure(input SettlementInput, class task.FailureClass) Failure {
 		if v.Valid() {
 			return Failure{Interruption: v}
 		}
+	}
+	if input.Retirement != output.OperationRetained && r.SettlementFailure != nil {
+		return Failure{Cause: r.SettlementFailure}
 	}
 	f := r.Progress.FileOutcomes
 	for _, v := range []struct {

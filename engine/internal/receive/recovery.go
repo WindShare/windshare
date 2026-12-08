@@ -279,6 +279,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
 			"operation":           diagnostics.Identity(completed.Value.Operation.Bytes()),
 			"attempt":             diagnostics.Uint(attemptNumber),
+			"outcome":             diagnostics.Uint(uint64(completed.Outcome)),
 			"failure_class":       diagnostics.Uint(uint64(completed.FailureClass)),
 			"reason":              diagnostics.Uint(uint64(recovery.Reason)),
 			"retention":           diagnostics.Text(recovery.Retention.String()),
@@ -337,25 +338,13 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	if control == nil {
 		return nil
 	}
-	switch control.Retirement() {
-	case output.OperationCleanupPending:
-		// Retiring the operation's scratch directory failed (for example,
-		// FinalizeTree(Success) hit a locked handle on Windows); project
-		// CleanupPending directly so callers do not rely on async rescans.
-		result.Recovery.markCleanupPending()
-		return nil
-	case output.OperationRetired:
-		// FinalizeTree(Success) already removed the scratch control directory
-		// after publishing every discovered file; only a trailing handle close
-		// failed. Project completed non-retryable inspection rather than stale
-		// retained checkpoints.
-		result.Recovery.Retention = RetentionNone
-		if result.Transfer.Progress.SourceOmittedEntries != 0 {
-			result.Recovery.Reason = RecoverySourceOmitted
-		} else {
-			result.Recovery.Reason = RecoveryCompleted
-		}
-		result.Recovery = result.Recovery.WithInspectionRequired()
+	switch retirement := control.Retirement(); retirement {
+	case output.OperationCleanupPending, output.OperationRetired:
+		// FinalizeTree(Success) already entered retirement after publishing
+		// every discovered file. Keep outcome, failure class, link-stop state,
+		// and recovery reason consistent whether retirement failed scratch
+		// removal (CleanupPending) or only a trailing handle close (Retired).
+		projectPostCompletionRetirement(completed, retirement)
 		return nil
 	}
 	if !control.Idle() {
@@ -469,12 +458,34 @@ func failureRequiresInspection(failure Failure, cleanupErr error) bool {
 	return cleanupErr != nil || isOutputAttentionFailure(failure) || isContractFailure(failure)
 }
 
+func projectPostCompletionRetirement(
+	completed *task.Completion[Result],
+	retirement output.OperationRetirement,
+) {
+	completed.Outcome = task.OutcomeFailed
+	completed.FailureClass = task.FailureLocal
+	rec := RecoveryOutcome{
+		Reason: completedRecoveryReason(completed.Value.Transfer),
+	}
+	switch retirement {
+	case output.OperationCleanupPending:
+		rec.markCleanupPending()
+	case output.OperationRetired:
+		rec = rec.WithInspectionRequired()
+	}
+	completed.Value.Recovery = rec
+}
+
+func completedRecoveryReason(result transfer.JobResult) RecoveryReason {
+	if result.Progress.SourceOmittedEntries != 0 {
+		return RecoverySourceOmitted
+	}
+	return RecoveryCompleted
+}
+
 func recoveryReason(class task.FailureClass, failure Failure, result transfer.JobResult) RecoveryReason {
 	if completedDirectTreeResult(result) {
-		if result.Progress.SourceOmittedEntries != 0 {
-			return RecoverySourceOmitted
-		}
-		return RecoveryCompleted
+		return completedRecoveryReason(result)
 	}
 	// Missing selections require a new request even when a simultaneous source
 	// fault or cleanup error took precedence in the terminal error.

@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/core/senderobject"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -234,10 +235,16 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
 	for _, tc := range []struct {
 		name               string
 		retirement         output.OperationRetirement
+		passToSettle       bool
 		sourceOmitted      uint64
+		runtimeErr         error
+		connectionErr      error
+		wantOutcome        task.Outcome
+		wantClass          task.FailureClass
 		wantRetention      ProgressRetention
 		wantReason         RecoveryReason
 		wantCleanupPending bool
@@ -246,29 +253,72 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 		{
 			name:               "non-idle busy operation",
 			retirement:         output.OperationRetained,
+			wantOutcome:        task.OutcomePaused,
+			wantClass:          task.FailureLocal,
 			wantRetention:      RetentionCheckpoints,
 			wantReason:         RecoveryTransferFailure,
 			wantRetryAfterInsp: true,
 		},
 		{
-			name:               "finalize cleanup failure projects cleanup_pending",
+			name:               "finalize cleanup failure projects failed cleanup_pending",
 			retirement:         output.OperationCleanupPending,
+			passToSettle:       true,
+			wantOutcome:        task.OutcomeFailed,
+			wantClass:          task.FailureLocal,
 			wantRetention:      RetentionCleanupPending,
-			wantReason:         RecoveryTransferFailure,
+			wantReason:         RecoveryCompleted,
 			wantCleanupPending: true,
 		},
 		{
-			name:          "finalize retired with trailing close error projects completed inspection",
+			name:               "finalize cleanup failure with source omissions and teardown stop stays failed without share stop",
+			retirement:         output.OperationCleanupPending,
+			passToSettle:       true,
+			sourceOmitted:      2,
+			runtimeErr:         peerStop,
+			wantOutcome:        task.OutcomeFailed,
+			wantClass:          task.FailureLocal,
+			wantRetention:      RetentionCleanupPending,
+			wantReason:         RecoverySourceOmitted,
+			wantCleanupPending: true,
+		},
+		{
+			name:               "finalize cleanup failure without settlement retirement input still converges",
+			retirement:         output.OperationCleanupPending,
+			connectionErr:      relayset.ErrReceiverShareStopped,
+			wantOutcome:        task.OutcomeFailed,
+			wantClass:          task.FailureLocal,
+			wantRetention:      RetentionCleanupPending,
+			wantReason:         RecoveryCompleted,
+			wantCleanupPending: true,
+		},
+		{
+			name:          "finalize retired with trailing close error projects failed completed inspection",
 			retirement:    output.OperationRetired,
+			passToSettle:  true,
+			wantOutcome:   task.OutcomeFailed,
+			wantClass:     task.FailureLocal,
 			wantRetention: RetentionNone,
 			wantReason:    RecoveryCompleted,
 		},
 		{
-			name:          "finalize retired with source omissions and trailing close error preserves source omitted",
+			name:          "finalize retired with source omissions and teardown stop suppresses share stop",
 			retirement:    output.OperationRetired,
+			passToSettle:  true,
 			sourceOmitted: 2,
+			runtimeErr:    peerStop,
+			wantOutcome:   task.OutcomeFailed,
+			wantClass:     task.FailureLocal,
 			wantRetention: RetentionNone,
 			wantReason:    RecoverySourceOmitted,
+		},
+		{
+			name:          "finalize retired without settlement retirement input still clears teardown stop",
+			retirement:    output.OperationRetired,
+			runtimeErr:    peerStop,
+			wantOutcome:   task.OutcomeFailed,
+			wantClass:     task.FailureLocal,
+			wantRetention: RetentionNone,
+			wantReason:    RecoveryCompleted,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -286,30 +336,144 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 			}
 			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
 				*retained = prepared
-				result, settleErr := Settle(SettlementInput{Result: transfer.JobResult{
-					Outcome:           transfer.DirectTreeOutcomePaused,
-					SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire control dir failed")),
-					SettlementFault:   outputIO,
-					Progress:          transfer.ReceiveProgressSnapshot{SourceOmittedEntries: tc.sourceOmitted},
-				}})
+				input := SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:           transfer.DirectTreeOutcomePaused,
+						SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire control dir failed")),
+						SettlementFault:   outputIO,
+						Progress:          transfer.ReceiveProgressSnapshot{SourceOmittedEntries: tc.sourceOmitted},
+					},
+					RuntimeError:    tc.runtimeErr,
+					ConnectionError: tc.connectionErr,
+				}
+				if tc.passToSettle {
+					input.Retirement = tc.retirement
+				}
+				result, settleErr := Settle(input)
 				if settleErr != nil {
 					t.Fatal(settleErr)
 				}
 				return result
 			})
 			rec := completed.Value.Recovery
-			if prompts != 0 || rec.Reason != tc.wantReason || !rec.NeedsInspection() ||
+			if prompts != 0 || completed.Outcome != tc.wantOutcome || completed.FailureClass != tc.wantClass ||
+				rec.Reason != tc.wantReason || rec.ShareStop != ShareStopUnconfirmed ||
+				rec.SourceDrift != SourceDriftNone || !rec.NeedsInspection() ||
 				rec.Retention != tc.wantRetention ||
 				rec.CleanupPending() != tc.wantCleanupPending || rec.Retryable() ||
 				rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
-				t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want retention=%v reason=%v",
-					rec, prompts, tc.wantRetention, tc.wantReason)
+				t.Fatalf("non-idle output failure outcome=%v class=%v recovery=%+v prompts=%d, want outcome=%v class=%v retention=%v reason=%v",
+					completed.Outcome, completed.FailureClass, rec, prompts,
+					tc.wantOutcome, tc.wantClass, tc.wantRetention, tc.wantReason)
 			}
 			if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
 				t.Fatalf("settlement failure lost from completion error: %v", completed.Err)
 			}
+			if failure, ok := errors.AsType[Failure](completed.Err); !ok || failure.Code == FailureShareStopped {
+				t.Fatalf("completion failure = (%+v, %t), must preserve local settlement failure instead of FailureShareStopped", failure, ok)
+			}
 		})
 	}
+}
+
+func TestSettlePostCompletionRetirement(t *testing.T) {
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	closeCause := errors.New("close dirLock failed")
+
+	t.Run("clean retired completion preserves success and source omitted", func(t *testing.T) {
+		settled, err := Settle(SettlementInput{
+			Result:     successfulJobResult(t),
+			Retirement: output.OperationRetired,
+		})
+		if err != nil || settled.Outcome != task.OutcomeSuccess || settled.FailureClass != task.FailureNone ||
+			settled.Value.Recovery != (RecoveryOutcome{Reason: RecoveryCompleted}) {
+			t.Fatalf("clean retired success = (%+v, %v)", settled, err)
+		}
+
+		omitted := successfulJobResult(t)
+		omitted.Progress.SourceOmittedEntries = 1
+		settledOmitted, err := Settle(SettlementInput{
+			Result:     omitted,
+			Retirement: output.OperationRetired,
+		})
+		if err != nil || settledOmitted.Outcome != task.OutcomePartial || settledOmitted.FailureClass != task.FailureLocal ||
+			settledOmitted.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted}) {
+			t.Fatalf("clean retired source omitted = (%+v, %v)", settledOmitted, err)
+		}
+	})
+
+	t.Run("retired close failure suppresses concurrent share stop even for untyped settlement cause", func(t *testing.T) {
+		settled, err := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:           transfer.DirectTreeOutcomePaused,
+				SettlementFailure: closeCause,
+			},
+			RuntimeError: peerStop,
+			Retirement:   output.OperationRetired,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, ok := errors.AsType[Failure](settled.Err)
+		if !ok || !errors.Is(failure, closeCause) || failure.Code == FailureShareStopped {
+			t.Fatalf("primary failure = (%+v, %t), want %v without FailureShareStopped", failure, ok, closeCause)
+		}
+		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+			settled.Value.Recovery != (RecoveryOutcome{
+				Retention: RetentionNone,
+				Reason:    RecoveryCompleted,
+			}.WithInspectionRequired()) {
+			t.Fatalf("settled retired close failure = %+v", settled)
+		}
+	})
+
+	t.Run("cleanup pending always fails closed even on nominal success result", func(t *testing.T) {
+		settled, err := Settle(SettlementInput{
+			Result:     successfulJobResult(t),
+			Retirement: output.OperationCleanupPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+			settled.Value.Recovery != (RecoveryOutcome{
+				Retention: RetentionCleanupPending,
+				Reason:    RecoveryCompleted,
+			}) || !settled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("settled cleanup pending on success = %+v", settled)
+		}
+	})
+
+	t.Run("cleanup pending with OutputStateIO and teardown stop preserves local failure", func(t *testing.T) {
+		settled, err := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:           transfer.DirectTreeOutcomePaused,
+				SettlementFailure: transferfault.Wrap(outputIO, closeCause),
+				SettlementFault:   outputIO,
+				Progress:          transfer.ReceiveProgressSnapshot{SourceOmittedEntries: 1},
+			},
+			ConnectionError: relayset.ErrReceiverShareStopped,
+			Retirement:      output.OperationCleanupPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, ok := errors.AsType[Failure](settled.Err)
+		if !ok || failure.Fault != outputIO || failure.Code == FailureShareStopped {
+			t.Fatalf("primary failure = (%+v, %t), want OutputStateIO", failure, ok)
+		}
+		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+			settled.Value.Recovery != (RecoveryOutcome{
+				Retention: RetentionCleanupPending,
+				Reason:    RecoverySourceOmitted,
+			}) || !settled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("settled cleanup pending = %+v", settled)
+		}
+	})
 }
 
 func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {

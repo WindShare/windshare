@@ -17,6 +17,7 @@ import (
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 )
 
 const (
@@ -110,9 +111,13 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 		connectionErr = nil
 	}
 	active.execution.CloseWithReason(getSettlementStopReason(ctx.Err(), admissionErr, runtimeErr, connectionErr))
-	var nameAdjustments NameAdjustmentSummary
+	var (
+		nameAdjustments NameAdjustmentSummary
+		retirement      output.OperationRetirement
+	)
 	if prepared.operation.Control != nil {
 		nameAdjustments = prepared.operation.Control.NameAdjustments()
+		retirement = prepared.operation.Control.Retirement()
 	}
 	settlement = &SettlementInput{
 		Result:              result,
@@ -124,6 +129,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 		Destination:         prepared.destination,
 		DestinationAdjusted: prepared.destinationAdjusted,
 		NameAdjustments:     nameAdjustments,
+		Retirement:          retirement,
 		ShareInstance:       shareInstance,
 		Operation:           prepared.job.ReceiveIntent().OperationID(),
 		Job:                 prepared.job.JobID(),
@@ -310,9 +316,13 @@ func runAttachedAttempt(
 		})
 	})
 	admissionErr, runtimeErr, connectionErr, replacementErr, _, _ := lease.SettlementErrors()
-	var nameAdjustments NameAdjustmentSummary
+	var (
+		nameAdjustments NameAdjustmentSummary
+		retirement      output.OperationRetirement
+	)
 	if operation.Control != nil {
 		nameAdjustments = operation.Control.NameAdjustments()
+		retirement = operation.Control.Retirement()
 	}
 	settlement = &SettlementInput{
 		Result:              result,
@@ -324,6 +334,7 @@ func runAttachedAttempt(
 		Destination:         destination,
 		DestinationAdjusted: adjusted,
 		NameAdjustments:     nameAdjustments,
+		Retirement:          retirement,
 		ShareInstance:       shareInstance,
 		Operation:           job.ReceiveIntent().OperationID(),
 		Job:                 job.JobID(),

@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 )
 
 func TestMissingSelectionAutoRetireReporting(t *testing.T) {
@@ -656,4 +659,125 @@ func TestContractFailureWithRetainedCheckpointsAvoidsRetryAdvice(t *testing.T) {
 		"before retrying",
 		"wind resume retry",
 	})
+}
+
+func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testing.T) {
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		retirement output.OperationRetirement
+		connErr    error
+		wantHas    []string
+		wantNot    []string
+	}{
+		{
+			name:       "retired trailing close error",
+			retirement: output.OperationRetired,
+			wantHas: []string{
+				"Inspect the reported failure.",
+				"Download failed after",
+			},
+			wantNot: []string{
+				"Download paused",
+				"Download stopped",
+				"The share has stopped",
+				"wind resume",
+			},
+		},
+		{
+			name:       "retired trailing close error with teardown share stop",
+			retirement: output.OperationRetired,
+			connErr:    relayset.ErrReceiverShareStopped,
+			wantHas: []string{
+				"Inspect the reported failure.",
+				"Download failed after",
+			},
+			wantNot: []string{
+				"Download paused",
+				"Download stopped",
+				"The share has stopped",
+				"wind resume",
+			},
+		},
+		{
+			name:       "cleanup pending scratch removal failure",
+			retirement: output.OperationCleanupPending,
+			wantHas: []string{
+				"Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.",
+				"wind resume list -o",
+				"wind resume discard -o",
+				"Download failed after",
+			},
+			wantNot: []string{
+				"Download paused",
+				"Download stopped",
+				"The share has stopped",
+				"wind resume retry",
+			},
+		},
+		{
+			name:       "cleanup pending with teardown share stop suppresses share stop",
+			retirement: output.OperationCleanupPending,
+			connErr:    relayset.ErrReceiverShareStopped,
+			wantHas: []string{
+				"Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.",
+				"wind resume list -o",
+				"wind resume discard -o",
+				"Download failed after",
+			},
+			wantNot: []string{
+				"Download paused",
+				"Download stopped",
+				"The share has stopped",
+				"wind resume retry",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			operation, jobID := newGetReportingIDs(t)
+			outDir := t.TempDir()
+			app, stderr := newSourceDriftReportingApp(t)
+			runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:           transfer.DirectTreeOutcomePaused,
+					SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire close failed")),
+					SettlementFault:   outputIO,
+					SucceededFiles:    1,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:       transfer.DiscoveryComplete,
+						CountersExact:   true,
+						DiscoveredFiles: 1,
+						DiscoveredBytes: 128,
+						PublishedFiles:  1,
+						PublishedBytes:  128,
+						VerifiedBytes:   128,
+						FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+					},
+				},
+				ConnectionError: tc.connErr,
+				Destination:     outDir,
+				Operation:       operation,
+				Job:             jobID,
+				Retirement:      tc.retirement,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			code := app.reportEngineReceive(settled, receiveReportContext{
+				outputDirectory: outDir,
+			}, runtime, nil)
+			runtime.Close()
+			if code != ExitFailure {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+			}
+			assertContainsAndExcludes(t, stderr.String(), tc.wantHas, tc.wantNot)
+		})
+	}
 }

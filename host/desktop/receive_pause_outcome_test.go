@@ -9,8 +9,10 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -21,6 +23,34 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 	var opID, blockingOp receivecontract.OperationID
 	opID[0] = 0xc1
 	blockingOp[0] = 0xc2
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredCloseCompletion, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+		Result: transfer.JobResult{
+			Outcome:           transfer.DirectTreeOutcomePaused,
+			SettlementFailure: transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
+			SettlementFault:   outputIO,
+			SucceededFiles:    1,
+			Progress: transfer.ReceiveProgressSnapshot{
+				Discovery:       transfer.DiscoveryComplete,
+				CountersExact:   true,
+				DiscoveredFiles: 1,
+				DiscoveredBytes: 1_024,
+				PublishedFiles:  1,
+				PublishedBytes:  1_024,
+				VerifiedBytes:   1_024,
+				FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			},
+		},
+		Operation:   opID,
+		Destination: filepath.Join(destRoot, "archive.bin"),
+		Retirement:  output.OperationRetired,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	cases := []struct {
 		name              string
@@ -233,6 +263,17 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			wantCanDiscard:    false,
 			wantCanDismiss:    true,
 			wantItemFailures:  1,
+		},
+		{
+			name:              "finalize retired trailing close failure settles failed not paused",
+			result:            engine.TaskResult[engine.ReceiveResult]{Completion: retiredCloseCompletion},
+			wantState:         ReceiveTransferFailed,
+			wantContinuation:  ReceiveContinuationReady,
+			wantErr:           true,
+			wantCanResume:     false,
+			wantCanRedownload: false,
+			wantCanDiscard:    false,
+			wantCanDismiss:    true,
 		},
 	}
 
@@ -474,5 +515,74 @@ func TestReceivePausePreservesCleanPauseOnRetryableOutcomes(t *testing.T) {
 				t.Fatalf("clean retryable pause must not log host.receive_pause_overridden")
 			}
 		})
+	}
+}
+
+func TestReceiveFinalizeRetiredCloseFailureSettlesFailed(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var opID receivecontract.OperationID
+	opID[0] = 0xd7
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+		Result: transfer.JobResult{
+			Outcome:           transfer.DirectTreeOutcomePaused,
+			SettlementFailure: transferfault.Wrap(outputIO, errors.New("close ctrlDir failed")),
+			SettlementFault:   outputIO,
+			SucceededFiles:    1,
+			Progress: transfer.ReceiveProgressSnapshot{
+				Discovery:       transfer.DiscoveryComplete,
+				CountersExact:   true,
+				DiscoveredFiles: 1,
+				DiscoveredBytes: 2_048,
+				PublishedFiles:  1,
+				PublishedBytes:  2_048,
+				VerifiedBytes:   2_048,
+				FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+			},
+		},
+		Operation:   opID,
+		Destination: filepath.Join(destRoot, "archive.bin"),
+		Retirement:  output.OperationRetired,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	task := newFakeReceiveTask(engine.TaskID("rx-retired-close"), filepath.Join(destRoot, "archive.bin"))
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return task, nil
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{
+		ID:          "1",
+		Command:     "receive_download",
+		OperationID: "dl-retired",
+		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+	}); res.Error != nil {
+		t.Fatalf("download: %+v", res.Error)
+	}
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].CanPause
+	})
+
+	task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
+	})
+	rx := snap.Receives[0]
+	if rx.Continuation != ReceiveContinuationReady || rx.Attention != "" || rx.Error == nil ||
+		rx.CanResume || rx.CanRedownload || rx.CanDiscard || !rx.CanDismiss {
+		t.Fatalf("retired trailing close view = %+v, want Failed + dismissible without cleanup_pending", rx)
 	}
 }

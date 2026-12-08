@@ -414,6 +414,13 @@ func TestReceiveSettlementRejectsInvalidFileInterruption(t *testing.T) {
 	if _, err := Settle(SettlementInput{Result: invalidSelection}); !errors.Is(err, ErrInvalidResult) {
 		t.Fatalf("invalid selection failure reason err = %v, want ErrInvalidResult", err)
 	}
+
+	if _, err := Settle(SettlementInput{
+		Result:     successfulJobResult(t),
+		Retirement: output.OperationRetirement(99),
+	}); !errors.Is(err, ErrInvalidResult) {
+		t.Fatalf("invalid retirement err = %v, want ErrInvalidResult", err)
+	}
 }
 
 func TestReceiveSettlementPreservesReplacementCauseOnlyForTerminalSessionTransport(t *testing.T) {
