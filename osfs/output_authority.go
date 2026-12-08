@@ -132,8 +132,11 @@ func (operation *OutputOperation) Idle() bool {
 	return operation != nil && operation.native != nil && operation.native.Idle()
 }
 
-func (operation *OutputOperation) CleanupPending() bool {
-	return operation != nil && operation.native != nil && operation.native.CleanupPending()
+func (operation *OutputOperation) Retirement() OutputOperationRetirement {
+	if operation == nil || operation.native == nil {
+		return OutputOperationRetained
+	}
+	return operation.native.Retirement()
 }
 
 func (operation *OutputOperation) Discard(ctx context.Context) error {

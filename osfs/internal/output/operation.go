@@ -15,6 +15,22 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
+// OperationRetirement reports the on-disk retirement state of an operation's
+// private scratch control directory.
+type OperationRetirement uint8
+
+const (
+	// OperationRetained reports that the scratch control directory has not
+	// been retired and remains intact on disk.
+	OperationRetained OperationRetirement = iota
+	// OperationCleanupPending reports that retiring the scratch control
+	// directory failed and requires later cleanup.
+	OperationCleanupPending
+	// OperationRetired reports that the scratch control directory has been
+	// removed from disk, even if a trailing handle close failed.
+	OperationRetired
+)
+
 // Operation owns an active task lock, journal, and top-level destination root
 // for one receive intent.
 type Operation struct {
@@ -30,10 +46,10 @@ type Operation struct {
 	summaryMu       sync.Mutex
 	nameAdjustments NameAdjustmentSummary
 
-	opened         bool
-	completed      bool
-	closed         bool
-	cleanupPending bool
+	opened     bool
+	completed  bool
+	closed     bool
+	retirement OperationRetirement
 }
 
 func (a *Authority) CreateOperation(
@@ -462,13 +478,13 @@ func (op *Operation) Idle() bool {
 	return !op.authority.closed && op.authority.operation == op && !op.closed && !op.completed && !op.opened
 }
 
-func (op *Operation) CleanupPending() bool {
+func (op *Operation) Retirement() OperationRetirement {
 	if op == nil || op.authority == nil {
-		return false
+		return OperationRetained
 	}
 	op.authority.mu.Lock()
 	defer op.authority.mu.Unlock()
-	return op.cleanupPending
+	return op.retirement
 }
 
 func (op *Operation) Discard(ctx context.Context) error {
@@ -485,27 +501,25 @@ func (op *Operation) Discard(ctx context.Context) error {
 		a.mu.Unlock()
 		return err
 	}
-	a.closed = true
+	// Detach the operation and stop this authority from starting new work while
+	// leaving a.root owned by Authority.Close, matching Session.FinalizeTree.
 	a.operation = nil
 	a.admission = nil
 	root := a.root
-	a.root = nil
 	a.stage = stageStopped
 	opDirName := op.opDirName
 	a.mu.Unlock()
 
 	// Acquire the directory lock before closing op so task.lock is never
 	// released ahead of directory removal.
-	retireErr := retireControlDir(root, opDirName, op.closeResources)
+	retired, retireErr := retireControlDir(root, opDirName, op.closeResources)
+	op.recordRetirement(retired)
 	if retireErr != nil {
-		a.mu.Lock()
-		op.cleanupPending = true
-		a.mu.Unlock()
 		nativeClass, _ := ClassifyNativeError(retireErr)
 		emitTrace(a.diagnostics, traceEvent{
 			component:    "session",
 			operation:    "discard_operation",
-			decision:     "cleanup_pending",
+			decision:     retirementFailureDecision(retired),
 			failed:       true,
 			failureStage: FailureClose,
 			nativeClass:  nativeClass,
@@ -513,12 +527,26 @@ func (op *Operation) Discard(ctx context.Context) error {
 			operationID:  op.intent.OperationID(),
 			intentDigest: op.intent.Digest(),
 		})
-	}
-	rootErr := root.Close()
-	if err := errors.Join(retireErr, rootErr); err != nil {
-		return DiagnoseFailure(FailureClose, err)
+		return DiagnoseFailure(FailureClose, retireErr)
 	}
 	return nil
+}
+
+func (op *Operation) recordRetirement(retired bool) {
+	state := OperationCleanupPending
+	if retired {
+		state = OperationRetired
+	}
+	op.authority.mu.Lock()
+	op.retirement = state
+	op.authority.mu.Unlock()
+}
+
+func retirementFailureDecision(retired bool) string {
+	if retired {
+		return "close_failed"
+	}
+	return "cleanup_pending"
 }
 
 func (op *Operation) closeResources() error {
@@ -548,7 +576,9 @@ func (op *Operation) closeResources() error {
 }
 
 // retireControlDir deletes one completed or discarded operation directory and
-// removes .windshare-tmp altogether when no other operations remain.
+// removes .windshare-tmp altogether when no other operations remain. It reports
+// retired == true once the scratch control directory is absent on disk, even if
+// closing the control directory or directory lock handles subsequently fails.
 //
 // When beforeRemove is non-nil, it runs after acquiring the directory lock and
 // before removing opDirName so an active owner can release task.lock and open
@@ -556,14 +586,14 @@ func (op *Operation) closeResources() error {
 // gap where another instance can reopen opDirName. Acquiring the blocking
 // directory lock while holding task.lock is deadlock-free because every
 // task.lock acquisition in this package is non-blocking.
-func retireControlDir(root *Dir, opDirName string, beforeRemove func() error) error {
+func retireControlDir(root *Dir, opDirName string, beforeRemove func() error) (bool, error) {
 	dirLock, lockErr := acquireDirLock(root)
 	if lockErr != nil {
 		var releaseErr error
 		if beforeRemove != nil {
 			releaseErr = beforeRemove()
 		}
-		return errors.Join(lockErr, releaseErr)
+		return false, errors.Join(lockErr, releaseErr)
 	}
 	ctrlDir, err := openChildDir(root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -571,22 +601,25 @@ func retireControlDir(root *Dir, opDirName string, beforeRemove func() error) er
 		if beforeRemove != nil {
 			releaseErr = beforeRemove()
 		}
-		return errors.Join(releaseErr, dirLock.Close())
+		return true, errors.Join(releaseErr, dirLock.Close())
 	}
 	if err != nil {
 		var releaseErr error
 		if beforeRemove != nil {
 			releaseErr = beforeRemove()
 		}
-		return errors.Join(err, releaseErr, dirLock.Close())
+		return false, errors.Join(err, releaseErr, dirLock.Close())
 	}
 	if beforeRemove != nil {
 		if releaseErr := beforeRemove(); releaseErr != nil {
-			return errors.Join(releaseErr, ctrlDir.Close(), dirLock.Close())
+			return false, errors.Join(releaseErr, ctrlDir.Close(), dirLock.Close())
 		}
 	}
 	removeErr, closeErr := removeOperationLocked(root, ctrlDir, dirLock, opDirName)
-	return errors.Join(removeErr, closeErr)
+	if removeErr != nil {
+		return false, errors.Join(removeErr, closeErr)
+	}
+	return true, closeErr
 }
 
 // removeOperationLocked deletes opDirName while holding ctrlDir and dirLock,

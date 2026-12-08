@@ -209,7 +209,7 @@ func TestOperationDiscardKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 		done <- op.Discard(ctx)
 	}()
 
-	// Discard transitions Authority to closed before blocking on dirLock.
+	// Discard detaches the operation and stops Authority before blocking on dirLock.
 	waitUntil(t, func() bool { return !op.Idle() })
 
 	probe, _, probeErr := acquireLockFile(opDir, taskLockFileName, true)
@@ -232,11 +232,109 @@ func TestOperationDiscardKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 	case <-time.After(retirementWaitTimeout):
 		t.Fatal("timed out waiting for Operation.Discard")
 	}
+	if op.Retirement() != OperationRetired {
+		t.Fatalf("Operation.Retirement after Discard = %v, want OperationRetired", op.Retirement())
+	}
 	if err := auth.Close(); err != nil {
 		t.Fatalf("Authority.Close after Discard = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, ControlDirName)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("control dir survived Operation.Discard: %v", err)
+	}
+}
+
+func TestOperationDiscardLeavesRootCloseToAuthorityClose(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	auth, op, intent := openActiveSingleFileOp(t, root, 0xa4)
+
+	if err := op.Discard(ctx); err != nil {
+		_ = auth.Close()
+		t.Fatalf("Operation.Discard = %v", err)
+	}
+	if op.Retirement() != OperationRetired {
+		_ = auth.Close()
+		t.Fatalf("Operation.Retirement = %v, want OperationRetired", op.Retirement())
+	}
+	if op.Idle() {
+		_ = auth.Close()
+		t.Fatal("Operation stayed idle after Discard")
+	}
+	if _, err := auth.OpenOperation(ctx, op); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
+		_ = auth.Close()
+		t.Fatalf("OpenOperation after Discard = %v, want ErrInvalidOutputBinding", err)
+	}
+	if err := op.Discard(ctx); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
+		_ = auth.Close()
+		t.Fatalf("repeat Discard = %v, want ErrInvalidOutputBinding", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()))); !errors.Is(err, fs.ErrNotExist) {
+		_ = auth.Close()
+		t.Fatalf("operation dir survived Discard: %v", err)
+	}
+
+	// Pre-closing the underlying root handle proves Authority.Close (not
+	// Operation.Discard) owns closing a.root and surfaces trailing close errors.
+	if auth.root == nil || auth.root.handle == nil {
+		t.Fatal("Authority.root was closed prematurely by Operation.Discard")
+	}
+	if err := auth.root.handle.Close(); err != nil {
+		t.Fatalf("pre-close root handle = %v", err)
+	}
+	closeErr := auth.Close()
+	if closeErr == nil {
+		t.Fatal("Authority.Close returned nil after pre-closed root handle")
+	}
+	diag, ok := DiagnosticFor(closeErr)
+	if !ok || diag.Stage != FailureClose {
+		t.Fatalf("Authority.Close diagnostic = (%+v, %t), want FailureClose", diag, ok)
+	}
+}
+
+func TestOperationDiscardCanceledContextRetainsDirectory(t *testing.T) {
+	root := t.TempDir()
+	auth, op, intent := openActiveSingleFileOp(t, root, 0xa7)
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := op.Discard(canceledCtx); !errors.Is(err, context.Canceled) {
+		_ = auth.Close()
+		t.Fatalf("canceled Operation.Discard = %v, want context.Canceled", err)
+	}
+	if op.Retirement() != OperationRetained {
+		_ = auth.Close()
+		t.Fatalf("Operation.Retirement after canceled Discard = %v, want OperationRetained", op.Retirement())
+	}
+	if !op.Idle() {
+		_ = auth.Close()
+		t.Fatal("Operation stopped being idle after pre-mutation canceled Discard")
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatalf("Authority.Close after canceled Discard = %v", err)
+	}
+	inv, err := ListOperations(context.Background(), root)
+	if err != nil || len(inv.Summaries()) != 1 ||
+		inv.Summaries()[0].OperationID() != intent.OperationID() ||
+		inv.Summaries()[0].State() != RecoveryOperationIncomplete ||
+		inv.Summaries()[0].Busy() {
+		t.Fatalf("ListOperations after canceled Discard = (%+v, %v), want idle incomplete operation", inv, err)
+	}
+}
+
+func TestRetireControlDirDistinguishesAbsentDirCloseErrorFromUnremovedDir(t *testing.T) {
+	root := t.TempDir()
+	rootDir, _, err := OpenContainer(root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootDir.Close()
+
+	closeErr := errors.New("trailing release failed")
+	retired, err := retireControlDir(rootDir, "00000000000000000000000000000000", func() error {
+		return closeErr
+	})
+	if !retired || !errors.Is(err, closeErr) {
+		t.Fatalf("retireControlDir(absent) = (retired=%t, err=%v), want (true, %v)", retired, err, closeErr)
 	}
 }
 

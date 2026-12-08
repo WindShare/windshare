@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 )
 
 // publishedMissingSelectionResult is a settled partial tree whose only gap is a
@@ -316,6 +317,85 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		!retired.Payload().Get("cleanup_pending").Bool() || !retired.Payload().Get("failed").Bool() {
 		t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
 	}
+
+	t.Run("retired with trailing close failure projects none instead of checkpoints", func(t *testing.T) {
+		closeErr := errors.New("dir lock close failed")
+		state := output.OperationRetired
+		completed, authority, records := runSettledSelectionAttempt(
+			t,
+			SettlementInput{Result: publishedMissingSelectionResult(t)},
+			func(a *retainedAttemptAuthority) {
+				a.discardErr = closeErr
+				a.discardRetirement = &state
+			},
+			false,
+		)
+		rec := completed.Value.Recovery
+		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+			rec.CleanupPending() || rec.RetryableAfterInspection() ||
+			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+			!errors.Is(completed.CleanupError, closeErr) {
+			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
+		if !ok || diag.Payload().Get("retention").Text() != "none" ||
+			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
+			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
+		}
+	})
+
+	t.Run("pre-mutation cancel keeps retained checkpoints", func(t *testing.T) {
+		state := output.OperationRetained
+		completed, authority, records := runSettledSelectionAttempt(
+			t,
+			SettlementInput{Result: publishedMissingSelectionResult(t)},
+			func(a *retainedAttemptAuthority) {
+				a.discardErr = context.DeadlineExceeded
+				a.discardRetirement = &state
+			},
+			false,
+		)
+		rec := completed.Value.Recovery
+		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing, InspectionRequired: true}) ||
+			rec.CleanupPending() || rec.RetryableAfterInspection() ||
+			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
+			!errors.Is(completed.CleanupError, context.DeadlineExceeded) {
+			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
+		if !ok || diag.Payload().Get("retention").Text() != "checkpoints" ||
+			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
+			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
+		}
+	})
+
+	t.Run("source exhausted retired with trailing close failure projects discarded", func(t *testing.T) {
+		closeErr := errors.New("ctrl dir close failed")
+		state := output.OperationRetired
+		completed, authority, records := runSettledSelectionAttempt(
+			t,
+			pureSourceDrift(t),
+			func(a *retainedAttemptAuthority) {
+				a.discardErr = closeErr
+				a.discardRetirement = &state
+			},
+			false,
+		)
+		rec := completed.Value.Recovery
+		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			rec.Retention != RetentionDiscarded || rec.CleanupPending() || !rec.NeedsInspection() ||
+			!rec.SourceExhausted() || rec.RetryableAfterInspection() ||
+			!errors.Is(completed.CleanupError, closeErr) {
+			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+		}
+		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
+		if !ok || diag.Payload().Get("retention").Text() != "discarded" ||
+			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
+			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
+		}
+	})
 }
 
 func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissingPaths(t *testing.T) {

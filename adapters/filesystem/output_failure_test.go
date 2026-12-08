@@ -131,3 +131,18 @@ func TestSealOutputErrorSealsNativeDiagnosticWithoutLeakingHostPath(t *testing.T
 		t.Fatalf("sealed destination binding = (%+v, %t)", got, present)
 	}
 }
+
+func TestProjectOperationRetirementMapsAllNativeStates(t *testing.T) {
+	for _, tc := range []struct {
+		native osfs.OutputOperationRetirement
+		want   output.OperationRetirement
+	}{
+		{native: osfs.OutputOperationRetained, want: output.OperationRetained},
+		{native: osfs.OutputOperationCleanupPending, want: output.OperationCleanupPending},
+		{native: osfs.OutputOperationRetired, want: output.OperationRetired},
+	} {
+		if got := projectOperationRetirement(tc.native); got != tc.want {
+			t.Fatalf("projectOperationRetirement(%v) = %v, want %v", tc.native, got, tc.want)
+		}
+	}
+}

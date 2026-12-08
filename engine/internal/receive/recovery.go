@@ -297,14 +297,7 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		case RecoveryRetry:
 			continue
 		case RecoveryDiscard:
-			if err := control.Discard(ctx); err != nil {
-				if control.CleanupPending() {
-					completed.Value.Recovery.Retention = RetentionCleanupPending
-				}
-				requireOutputInspection(&completed, err)
-			} else {
-				completed.Value.Recovery.Retention = RetentionDiscarded
-			}
+			_ = discardRetainedOperation(&completed, control, ctx, RetentionDiscarded)
 			return
 		}
 	}
@@ -321,11 +314,25 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	if control == nil {
 		return nil
 	}
-	if control.CleanupPending() {
+	switch control.Retirement() {
+	case output.OperationCleanupPending:
 		// Retiring the operation's scratch directory failed (for example,
 		// FinalizeTree(Success) hit a locked handle on Windows); project
 		// CleanupPending directly so callers do not rely on async rescans.
 		result.Recovery.Retention = RetentionCleanupPending
+		result.Recovery.InspectionRequired = true
+		return nil
+	case output.OperationRetired:
+		// FinalizeTree(Success) already removed the scratch control directory
+		// after publishing every discovered file; only a trailing handle close
+		// failed. Project completed non-retryable inspection rather than stale
+		// retained checkpoints.
+		result.Recovery.Retention = RetentionNone
+		if result.Transfer.Progress.SourceOmittedEntries != 0 {
+			result.Recovery.Reason = RecoverySourceOmitted
+		} else {
+			result.Recovery.Reason = RecoveryNone
+		}
 		result.Recovery.InspectionRequired = true
 		return nil
 	}
@@ -351,21 +358,14 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	// already-published files.
 	ctx, cancel := taskControl.CleanupContext()
 	defer cancel()
-	err := control.Discard(ctx)
-	switch {
-	case err != nil:
-		if control.CleanupPending() {
-			result.Recovery.Retention = RetentionCleanupPending
-		}
-		requireOutputInspection(completed, err)
-	case result.Recovery.NeedsNewLink():
-		result.Recovery.Retention = RetentionDiscarded
-	default:
-		// Every matched file is already published and zero partial bytes
-		// remained, so retiring the empty control directory discards no
-		// unfinished output (matching OutcomeSuccess and RecoverySourceOmitted).
-		result.Recovery.Retention = RetentionNone
+	retiredRetention := RetentionNone
+	if result.Recovery.NeedsNewLink() {
+		// Link-exhausted outcomes discard unfinished staged output or
+		// checkpoints, whereas a finished selection with only missing targets
+		// retires an empty control directory (matching OutcomeSuccess).
+		retiredRetention = RetentionDiscarded
 	}
+	err := discardRetainedOperation(completed, control, ctx, retiredRetention)
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
 		"reason":              diagnostics.Uint(uint64(result.Recovery.Reason)),
@@ -377,6 +377,29 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		"failed":              diagnostics.Bool(err != nil),
 	}))
 	return nil
+}
+
+func discardRetainedOperation(
+	completed *task.Completion[Result],
+	control output.OperationControl,
+	ctx context.Context,
+	retiredRetention ProgressRetention,
+) error {
+	err := control.Discard(ctx)
+	switch control.Retirement() {
+	case output.OperationRetired:
+		completed.Value.Recovery.Retention = retiredRetention
+	case output.OperationCleanupPending:
+		completed.Value.Recovery.Retention = RetentionCleanupPending
+	default:
+		if err == nil {
+			completed.Value.Recovery.Retention = retiredRetention
+		}
+	}
+	if err != nil {
+		requireOutputInspection(completed, err)
+	}
+	return err
 }
 
 func requireOutputInspection(completed *task.Completion[Result], err error) {

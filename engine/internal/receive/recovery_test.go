@@ -14,12 +14,13 @@ import (
 
 type retainedAttemptAuthority struct {
 	getOutputAuthority
-	closes         int
-	discards       int
-	discardErr     error
-	closeErr       error
-	busy           bool
-	cleanupPending bool
+	closes            int
+	discards          int
+	discardErr        error
+	discardRetirement *output.OperationRetirement
+	closeErr          error
+	busy              bool
+	retirement        output.OperationRetirement
 }
 
 func (authority *retainedAttemptAuthority) Close() error {
@@ -27,15 +28,20 @@ func (authority *retainedAttemptAuthority) Close() error {
 	return authority.closeErr
 }
 func (authority *retainedAttemptAuthority) Idle() bool {
-	return authority.closes == 0 && !authority.busy && !authority.cleanupPending
+	return authority.closes == 0 && !authority.busy && authority.retirement == output.OperationRetained
 }
-func (authority *retainedAttemptAuthority) CleanupPending() bool {
-	return authority.cleanupPending
+func (authority *retainedAttemptAuthority) Retirement() output.OperationRetirement {
+	return authority.retirement
 }
 func (authority *retainedAttemptAuthority) Discard(context.Context) error {
 	authority.discards++
-	if authority.discardErr != nil {
-		authority.cleanupPending = true
+	switch {
+	case authority.discardRetirement != nil:
+		authority.retirement = *authority.discardRetirement
+	case authority.discardErr != nil:
+		authority.retirement = output.OperationCleanupPending
+	default:
+		authority.retirement = output.OperationRetired
 	}
 	return authority.discardErr
 }

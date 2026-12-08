@@ -56,6 +56,14 @@ const (
 	OutputLookupAmbiguous      = output.LookupAmbiguous
 )
 
+type OutputOperationRetirement = output.OperationRetirement
+
+const (
+	OutputOperationRetained       = output.OperationRetained
+	OutputOperationCleanupPending = output.OperationCleanupPending
+	OutputOperationRetired        = output.OperationRetired
+)
+
 type OutputAttentionReason = output.AttentionReason
 
 const (

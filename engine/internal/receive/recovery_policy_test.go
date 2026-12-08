@@ -20,6 +20,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -234,17 +235,46 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name           string
-		cleanupPending bool
-		wantRetention  ProgressRetention
+		name               string
+		retirement         output.OperationRetirement
+		sourceOmitted      uint64
+		wantRetention      ProgressRetention
+		wantReason         RecoveryReason
+		wantCleanupPending bool
+		wantRetryAfterInsp bool
 	}{
-		{name: "non-idle busy operation", cleanupPending: false, wantRetention: RetentionCheckpoints},
-		{name: "finalize cleanup failure projects cleanup_pending", cleanupPending: true, wantRetention: RetentionCleanupPending},
+		{
+			name:               "non-idle busy operation",
+			retirement:         output.OperationRetained,
+			wantRetention:      RetentionCheckpoints,
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name:               "finalize cleanup failure projects cleanup_pending",
+			retirement:         output.OperationCleanupPending,
+			wantRetention:      RetentionCleanupPending,
+			wantReason:         RecoveryTransferFailure,
+			wantCleanupPending: true,
+		},
+		{
+			name:          "finalize retired with trailing close error projects completed inspection",
+			retirement:    output.OperationRetired,
+			wantRetention: RetentionNone,
+			wantReason:    RecoveryNone,
+		},
+		{
+			name:          "finalize retired with source omissions and trailing close error preserves source omitted",
+			retirement:    output.OperationRetired,
+			sourceOmitted: 2,
+			wantRetention: RetentionNone,
+			wantReason:    RecoverySourceOmitted,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prepared, authority := recoveryTestPreparation(t)
-			authority.busy = !tc.cleanupPending
-			authority.cleanupPending = tc.cleanupPending
+			authority.busy = tc.retirement == output.OperationRetained
+			authority.retirement = tc.retirement
 			prompts := 0
 			request := Request{
 				Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
@@ -260,6 +290,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 					Outcome:           transfer.DirectTreeOutcomePaused,
 					SettlementFailure: transferfault.Wrap(outputIO, errors.New("retire control dir failed")),
 					SettlementFault:   outputIO,
+					Progress:          transfer.ReceiveProgressSnapshot{SourceOmittedEntries: tc.sourceOmitted},
 				}})
 				if settleErr != nil {
 					t.Fatal(settleErr)
@@ -267,14 +298,104 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 				return result
 			})
 			rec := completed.Value.Recovery
-			if prompts != 0 || rec.Reason != RecoveryTransferFailure || !rec.NeedsInspection() ||
+			if prompts != 0 || rec.Reason != tc.wantReason || !rec.NeedsInspection() ||
 				rec.Retention != tc.wantRetention ||
-				rec.CleanupPending() != tc.cleanupPending || rec.Retryable() ||
-				rec.RetryableAfterInspection() != !tc.cleanupPending {
-				t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want inspection with retention=%v", rec, prompts, tc.wantRetention)
+				rec.CleanupPending() != tc.wantCleanupPending || rec.Retryable() ||
+				rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
+				t.Fatalf("non-idle output failure recovery = %+v prompts=%d, want retention=%v reason=%v",
+					rec, prompts, tc.wantRetention, tc.wantReason)
 			}
 			if !errors.Is(completed.Err, completed.Value.Transfer.SettlementFailure) {
 				t.Fatalf("settlement failure lost from completion error: %v", completed.Err)
+			}
+		})
+	}
+}
+
+func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
+	retired := output.OperationRetired
+	retained := output.OperationRetained
+	cleanupPending := output.OperationCleanupPending
+	closeErr := errors.New("close handle failed")
+	removeErr := errors.New("remove scratch failed")
+	for _, tc := range []struct {
+		name               string
+		discardErr         error
+		discardRetirement  *output.OperationRetirement
+		closeErr           error
+		wantRetention      ProgressRetention
+		wantInspection     bool
+		wantCleanupPending bool
+		wantRetryAfterInsp bool
+		wantErr            error
+	}{
+		{
+			name:          "clean discard",
+			wantRetention: RetentionDiscarded,
+		},
+		{
+			name:           "clean discard with authority close failure keeps discarded",
+			closeErr:       closeErr,
+			wantRetention:  RetentionDiscarded,
+			wantInspection: true,
+			wantErr:        closeErr,
+		},
+		{
+			name:              "discard retired with trailing close failure keeps discarded",
+			discardErr:        closeErr,
+			discardRetirement: &retired,
+			wantRetention:     RetentionDiscarded,
+			wantInspection:    true,
+			wantErr:           closeErr,
+		},
+		{
+			name:               "discard failed before disk mutation keeps checkpoints",
+			discardErr:         context.Canceled,
+			discardRetirement:  &retained,
+			wantRetention:      RetentionCheckpoints,
+			wantInspection:     true,
+			wantRetryAfterInsp: true,
+			wantErr:            context.Canceled,
+		},
+		{
+			name:               "discard removal failure projects cleanup pending",
+			discardErr:         removeErr,
+			discardRetirement:  &cleanupPending,
+			wantRetention:      RetentionCleanupPending,
+			wantInspection:     true,
+			wantCleanupPending: true,
+			wantErr:            removeErr,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepared, authority := recoveryTestPreparation(t)
+			authority.discardErr = tc.discardErr
+			authority.discardRetirement = tc.discardRetirement
+			authority.closeErr = tc.closeErr
+			prompts := 0
+			request := Request{
+				Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+				Connectivity: ConnectivityRelayOnly,
+				OnPause: func(context.Context, Pause) (RecoveryAction, error) {
+					prompts++
+					return RecoveryDiscard, nil
+				},
+			}
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, ret *getOutputPreparation) task.Completion[Result] {
+				*ret = prepared
+				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, nil)
+			})
+			rec := completed.Value.Recovery
+			if prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
+				rec.Retention != tc.wantRetention ||
+				rec.NeedsInspection() != tc.wantInspection ||
+				rec.CleanupPending() != tc.wantCleanupPending ||
+				rec.Retryable() ||
+				rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
+				t.Fatalf("recovery=%+v prompts=%d discards=%d closes=%d", rec, prompts, authority.discards, authority.closes)
+			}
+			if tc.wantErr != nil && (!errors.Is(completed.Err, tc.wantErr) || !errors.Is(completed.CleanupError, tc.wantErr)) {
+				t.Fatalf("missing discard/close error: err=%v cleanupErr=%v want=%v", completed.Err, completed.CleanupError, tc.wantErr)
 			}
 		})
 	}
