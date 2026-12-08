@@ -10,7 +10,7 @@ import {
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
-import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isDirectoryStaleError, isRecoverableTransferInterruption, storagePauseReason, transferFailureReason } from './fault'
+import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isRecoverableTransferInterruption, isStaleDirectoryError, storagePauseReason, transferFailureReason } from './fault'
 import { transferSingleFile, type FileTransferContext, type SingleFileTransferOutcome, type TransferExit, type TransferPause } from './file-transfer'
 import type { TransferOutputSession } from './output-port'
 import { TransferProgressTracker, type TransferProgress } from './progress'
@@ -278,7 +278,7 @@ export class TransferJob {
           this.#sourceOmittedEntries += count
           this.#tracker.observeOmittedEntries(count)
         },
-        onDirectoryFailed: (_id, error) => this.#recordDirectoryFailure(error),
+        onDirectoryFailed: (_id, error) => this.#recordDirectoryFailure(error, 'discovery'),
         onFileDiscovered: file => {
           this.#discoveredFiles += 1n
           this.#discoveredBytes += file.entry.expectedSize
@@ -316,17 +316,20 @@ export class TransferJob {
         }),
       }, this.#abort.signal)
     } catch (error) {
-      this.#recordDirectoryFailure(error)
+      this.#recordDirectoryFailure(error, 'output')
     }
   }
 
-  #recordDirectoryFailure(error: unknown): void {
+  #recordDirectoryFailure(error: unknown, stage: 'discovery' | 'output'): void {
     if (this.#discoveryInterrupted(error)) return
     this.#discoveryFailed = true
     this.#failedDirectories += 1n
-    // Track stale directories separately from `#sourceChangedCount` so they never
-    // fabricate file-only replacement entries in `sourceRevisionFailures`.
-    if (isDirectoryStaleError(error)) this.#staleDirectories += 1n
+    // Output-stage directory creation failures are local filesystem faults,
+    // never remote source drift. Keep stale directories separate from
+    // `#sourceChangedCount` so they never fabricate file-only replacement entries.
+    if (stage === 'discovery' && isStaleDirectoryError(error)) {
+      this.#staleDirectories += 1n
+    }
     this.#recordFailure(error)
     this.#tracker.observeDirectoryFailed()
     this.#abortAllOrNothing()

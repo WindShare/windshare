@@ -3,6 +3,7 @@ import type {
   RetainedInventorySnapshot,
   SaveUnavailableReason,
 } from '../application/receive/contracts'
+import type { SourceChangeScope } from '../transfer/fault'
 import type { OutputPresentationSnapshot } from './output'
 
 export type ReceiverPhase = 'awaiting-key' | 'joining' | 'browsing' | 'failed'
@@ -97,13 +98,22 @@ export type ReceiverFailure =
   | string
   | Readonly<{ kind: 'blocked'; reason: ReceiveBlockReason }>
   | Readonly<{ kind: 'save-unavailable'; reason: SaveUnavailableReason }>
-  | Readonly<{ kind: 'source-changed' }>
+  | Readonly<{ kind: 'source-changed'; scope: SourceChangeScope }>
   | Readonly<{ kind: 'replacement-not-found'; path: string }>
   | Readonly<{ kind: 'restore-target-missing'; directoryLabel: string }>
   | Readonly<{
       kind: 'open' | 'invalidLink' | 'secureContext' | 'permissionDenied' | 'relayAccessDenied' | 'browserCatalogLimit' | 'shareCatalogLimit'
       detail: string
     }>
+
+/**
+ * Failures where downloading the original file from the current share link is
+ * futile because relay access is denied or the source has already changed.
+ */
+export function suppressesPreviewOriginalDownload(failure: ReceiverFailure): boolean {
+  return typeof failure !== 'string' &&
+    (failure.kind === 'relayAccessDenied' || failure.kind === 'source-changed')
+}
 
 export interface LocalChoiceAdmission {
   readonly choiceId: string

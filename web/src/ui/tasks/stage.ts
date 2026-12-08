@@ -109,7 +109,7 @@ function failedStage(
 ): StageCopy {
   const t = receiverCopy[language].stage
   if (reason === 'source-changed') {
-    return stage('failed', t.sourceChanged, receiverCopy[language].failures.sourceChangedHint, 'source_invalidated')
+    return stage('failed', t.sourceChanged, t.sourceChangedHint, 'source_invalidated')
   }
   if (reason === 'source-busy') {
     return stage('failed', t.sourceBusy, t.sourceBusyHint, reason)

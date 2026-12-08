@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { DirectoryFailureError } from '../../src/catalog/client'
 import type { CommittedDirectory } from '../../src/catalog/page-store'
-import { DIRECTORY_FAILURE_CODE_STALE, type CatalogEntry, type CatalogPage } from '../../src/catalog/records'
+import {
+  DIRECTORY_FAILURE_CODE_PERMISSION,
+  DIRECTORY_FAILURE_CODE_STALE,
+  type CatalogEntry,
+  type CatalogPage,
+} from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
-import { REVISION_CODE_BUSY } from '../../src/content/flow'
+import { REVISION_CODE_BUSY, REVISION_CODE_STALE, REVISION_CODE_UNREADABLE } from '../../src/content/flow'
 import { RemoteOperationError } from '../../src/content/session-operations'
 import { RemoteRevisionError } from '../../src/content/session-services'
 import { encodeBase64Url } from '../../src/crypto/bytes'
@@ -12,8 +17,6 @@ import { createProtocolOperationIdentity, createProtocolSessionIdentity } from '
 import { TransferJob } from '../../src/transfer/job'
 import { id, makeShareFixture, mockDiscoveryCatalog, outputFile } from './share-fixture'
 
-const REVISION_CODE_STALE = 0x3001
-const REVISION_CODE_UNREADABLE = 0x3003
 const SOURCE_FAILURE_SAMPLE_LIMIT = 20
 const FILE_PAYLOAD = new Uint8Array([1, 2, 3, 4])
 const selection = new SelectionPolicy(true).snapshot()
@@ -331,7 +334,7 @@ describe('TransferJob source revision failure summary', () => {
       directoryIdText: otherDirIdText,
       attemptId: id(76),
       attemptIdText: encodeBase64Url(id(76)),
-      code: 0x2002,
+      code: DIRECTORY_FAILURE_CODE_PERMISSION,
       kind: 'permission',
       retryable: false,
     }))

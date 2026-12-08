@@ -1,5 +1,4 @@
 import { BLOCK_BROKER_PARALLEL_READS, type BlockRangeReader } from '../content/broker'
-import { REVISION_CODE_BUSY } from '../content/flow'
 import { ByteRangeSet, byteRange } from '../content/geometry'
 import type { FileRevisionDescriptor } from '../content/records'
 import { compareRevisionDescriptors, compareRevisionMetadata } from '../content/revision-comparison'
@@ -11,7 +10,6 @@ import {
   type OpenedRevision,
   type RevisionReader,
 } from '../content/session-services'
-import { RemoteOperationError } from '../content/session-operations'
 import { encodeBase64Url } from '../crypto/bytes'
 import { ActiveFileWrite } from './active-file-write'
 import type { DiscoveredFile } from './discovery'
@@ -23,6 +21,8 @@ import {
   TransferPauseError,
   TransferStopError,
   isRecoverableTransferInterruption,
+  isSourceBusyError,
+  isSourceRevisionChangedError,
   sourceFault,
   storagePauseReason,
 } from './fault'
@@ -317,7 +317,7 @@ async function handleFileError(
   const exit = ctx.getExit()
   if (exit !== undefined && exit.kind !== 'paused') return abortFile(ctx, writer, error, exit)
   if (error instanceof TransferStopError) return abortFile(ctx, writer, error, { kind: 'stopped' })
-  if (isSourceChangedError(error)) return abortFile(ctx, writer, error, { kind: 'source-changed' })
+  if (isSourceRevisionChangedError(error)) return abortFile(ctx, writer, error, { kind: 'source-changed' })
   if (exit?.sharedOutputFailure !== undefined) return abortFile(ctx, writer, exit.sharedOutputFailure, exit)
   if (active?.failure !== undefined || error instanceof TransferFaultError || storagePauseReason(error) !== undefined) {
     return abortFile(ctx, writer, error, outputFailureOutcome(ctx, error))
@@ -427,41 +427,6 @@ function nextRetryStateFor(
 function isReusableReopenedRevisionError(error: unknown): error is RevisionReopenedDuringRecoveryError {
   return error instanceof RevisionReopenedDuringRecoveryError &&
     error.comparison.kind === 'metadata-agreement'
-}
-
-const REVISION_CODE_STALE = 0x3001
-const REVISION_CODE_NOT_FOUND = 0x3002
-const REVISION_CODE_DRIFT = 0x3007
-
-function isSourceChangedRevisionCode(code: number): boolean {
-  return code === REVISION_CODE_STALE || code === REVISION_CODE_NOT_FOUND || code === REVISION_CODE_DRIFT
-}
-
-function isSourceBusyError(error: unknown): boolean {
-  if (error instanceof RemoteRevisionError) {
-    return error.failure.code === REVISION_CODE_BUSY
-  }
-  if (error instanceof RemoteOperationError) {
-    return error.scope === 'revision' && error.code === REVISION_CODE_BUSY
-  }
-  return false
-}
-
-function isSourceChangedError(error: unknown): boolean {
-  if (error instanceof RevisionReopenedDuringRecoveryError) {
-    return error.comparison.kind === 'observed-change'
-  }
-  if (error instanceof TransferFaultError) {
-    return error.fault.code === SourceFaultCode.RevisionChanged ||
-      error.fault.code === SourceFaultCode.RevisionInvalidated
-  }
-  if (error instanceof RemoteRevisionError) {
-    return !error.failure.retryable && isSourceChangedRevisionCode(error.failure.code)
-  }
-  if (error instanceof RemoteOperationError) {
-    return error.scope === 'revision' && !error.retryable && isSourceChangedRevisionCode(error.code)
-  }
-  return false
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {

@@ -1,9 +1,24 @@
 import { DirectoryFailureError } from '../catalog/client'
 import { CatalogPageStoreError } from '../catalog/page-store'
-import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT, DIRECTORY_FAILURE_CODE_STALE } from '../catalog/records'
+import {
+  DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT,
+  DIRECTORY_FAILURE_CODE_STALE,
+  type DirectoryFailureKind,
+} from '../catalog/records'
 import { BlockLaneAttemptsError } from '../content/broker'
+import {
+  REVISION_CODE_BUSY,
+  REVISION_CODE_DRIFT,
+  REVISION_CODE_NOT_FOUND,
+  REVISION_CODE_STALE,
+} from '../content/flow'
 import { RemoteOperationError } from '../content/session-operations'
-import { RevisionCapacityBusyError, requiresRevisionLeaseReplacement } from '../content/session-services'
+import {
+  RemoteRevisionError,
+  RevisionCapacityBusyError,
+  RevisionReopenedDuringRecoveryError,
+  requiresRevisionLeaseReplacement,
+} from '../content/session-services'
 import { BandwidthWaitError } from '../contracts/capacity'
 import { GenerationRecoveryExhaustedError } from '../receiver/generation-recovery'
 import {
@@ -206,28 +221,101 @@ export function storagePauseReason(error: unknown): 'storage-full' | 'permission
   return undefined
 }
 
-export function isDirectoryStaleError(error: unknown): boolean {
-  if (
-    error instanceof DirectoryFailureError &&
-    error.failure.kind === 'stale' &&
-    !error.failure.retryable
-  ) {
-    return true
-  }
-  return (
-    error instanceof RemoteOperationError &&
-    error.scope === 'directory' &&
-    error.code === DIRECTORY_FAILURE_CODE_STALE &&
-    !error.retryable
-  )
+export type SourceChangeScope = 'directory' | 'file'
+
+function isSourceChangedRevisionCode(code: number): boolean {
+  return code === REVISION_CODE_STALE ||
+    code === REVISION_CODE_NOT_FOUND ||
+    code === REVISION_CODE_DRIFT
 }
 
-export function isSourceInvalidatedError(error: unknown): boolean {
-  if (isDirectoryStaleError(error)) return true
-  return error instanceof TransferFaultError && (
-    error.fault.code === SourceFaultCode.RevisionChanged ||
-    error.fault.code === SourceFaultCode.RevisionInvalidated
-  )
+function isPermanentDirectoryError(
+  error: unknown,
+  kind: DirectoryFailureKind,
+  code: number,
+): boolean {
+  if (error instanceof DirectoryFailureError) {
+    return error.failure.kind === kind && !error.failure.retryable
+  }
+  if (error instanceof RemoteOperationError) {
+    return error.scope === 'directory' && error.code === code && !error.retryable
+  }
+  return false
+}
+
+function matchesRemoteRevisionError(
+  error: unknown,
+  matchesCode: (code: number) => boolean,
+  permanentOnly: boolean,
+): boolean {
+  if (error instanceof RemoteRevisionError) {
+    return (!permanentOnly || !error.failure.retryable) && matchesCode(error.failure.code)
+  }
+  if (error instanceof RemoteOperationError) {
+    return error.scope === 'revision' && (!permanentOnly || !error.retryable) && matchesCode(error.code)
+  }
+  return false
+}
+
+/**
+ * Identifies retryable remote directory scan failures across authenticated
+ * directory-failure records and directory-scoped operation errors.
+ */
+export function isRetryableDirectoryError(error: unknown): boolean {
+  if (error instanceof DirectoryFailureError) {
+    return error.failure.retryable
+  }
+  return error instanceof RemoteOperationError && error.scope === 'directory' && error.retryable
+}
+
+/**
+ * Identifies permanent stale-directory discovery failures (`0x2001`) whether
+ * delivered as an authenticated directory-failure record or an operation error.
+ */
+export function isStaleDirectoryError(error: unknown): boolean {
+  return isPermanentDirectoryError(error, 'stale', DIRECTORY_FAILURE_CODE_STALE)
+}
+
+/**
+ * Identifies permanent file-revision source drift across local fault wrapping,
+ * recovery reopens, and authenticated revision/block protocol rejections.
+ */
+export function isSourceRevisionChangedError(error: unknown): boolean {
+  if (error instanceof RevisionReopenedDuringRecoveryError) {
+    return error.comparison.kind === 'observed-change'
+  }
+  if (error instanceof TransferFaultError) {
+    return error.fault.domain === FaultDomain.Source && (
+      error.fault.code === SourceFaultCode.RevisionChanged ||
+      error.fault.code === SourceFaultCode.RevisionInvalidated
+    )
+  }
+  return matchesRemoteRevisionError(error, isSourceChangedRevisionCode, true)
+}
+
+/**
+ * Identifies sender-side busy-lock rejections (`0x3009`) on file revisions.
+ */
+export function isSourceBusyError(error: unknown): boolean {
+  return matchesRemoteRevisionError(error, code => code === REVISION_CODE_BUSY, false)
+}
+
+/**
+ * Classifies permanent source drift by target scope so UI notices report
+ * folder vs. file invalidation from the error itself rather than render context.
+ */
+export function sourceChangedScope(error: unknown): SourceChangeScope | undefined {
+  if (isStaleDirectoryError(error)) return 'directory'
+  if (isSourceRevisionChangedError(error)) return 'file'
+  return undefined
+}
+
+/**
+ * Single authoritative predicate for permanent source drift across file
+ * revisions and directory scans.
+ */
+export function isSourceChangedError(error: unknown): boolean {
+  return sourceChangedScope(error) !== undefined
 }
 
 /**
@@ -240,19 +328,7 @@ export function catalogCapacityReason(error: unknown): CatalogCapacityReason | u
   if (error instanceof CatalogPageStoreError && error.kind === 'resource-limit') {
     return 'browser-catalog-limit'
   }
-  if (
-    error instanceof DirectoryFailureError &&
-    error.failure.kind === 'resource-limit' &&
-    !error.failure.retryable
-  ) {
-    return 'share-catalog-limit'
-  }
-  if (
-    error instanceof RemoteOperationError &&
-    error.scope === 'directory' &&
-    error.code === DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT &&
-    !error.retryable
-  ) {
+  if (isPermanentDirectoryError(error, 'resource-limit', DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT)) {
     return 'share-catalog-limit'
   }
   return undefined

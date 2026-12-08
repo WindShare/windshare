@@ -2,7 +2,7 @@ import { useEffect, useRef, type MouseEvent, type ReactNode, type RefObject } fr
 import { FailureNotice } from '../controls/FailureNotice'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
-import type { PreviewSnapshot, ReceiverFailure } from '../model'
+import { suppressesPreviewOriginalDownload, type PreviewSnapshot, type ReceiverFailure } from '../model'
 import { ReceiverIcon, type ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
 import { VideoFrame } from './VideoFrame'
 
@@ -220,14 +220,15 @@ export function MediaPreview({
   }, [hasNavigation])
 
   if (preview.state === 'idle') return null
+  const suppressOriginalDownload =
+    preview.state === 'error' && suppressesPreviewOriginalDownload(preview.failure)
 
   return <section className={`media-preview ${inline ? 'media-preview-inline' : ''}`} aria-label={t.filePreview}>
     {preview.state === 'loading' && <p className="preview-loading" role="status"><ReceiverIcon name="image" />{t.loadingPreview}</p>}
     {preview.state === 'error' && <div className="preview-failure">
       <ReceiverIcon name="file" />
       <div role="alert"><FailureNotice failure={preview.failure} context="preview" /></div>
-      {(typeof preview.failure === 'string' ||
-        (preview.failure.kind !== 'relayAccessDenied' && preview.failure.kind !== 'source-changed')) && <p>{t.downloadOriginalHint}</p>}
+      {!suppressOriginalDownload && <p>{t.downloadOriginalHint}</p>}
     </div>}
     {preview.state === 'image' && <img className="preview-media" src={preview.url}
       alt={t.previewOf(preview.name)}
@@ -244,7 +245,7 @@ export function MediaPreview({
       nextButtonRef={nextButtonRef}
       onBoundaryFocus={target => { pendingNavFocusRef.current = target }}
       {...(navigation === undefined ? {} : { navigation })}
-      {...(download === undefined ? {} : { download })}
+      {...(download === undefined || suppressOriginalDownload ? {} : { download })}
       downloadError={downloadError}
       statusStrip={statusStrip}
     />}

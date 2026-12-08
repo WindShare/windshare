@@ -4,6 +4,11 @@ import type { ReceiveWindowPort } from '../../src/application/receive/coordinato
 import * as outputContract from '../../src/output/backends/contract'
 import { ReceiveStore } from '../../src/output/store/database'
 import { AutomaticPhotoDeferredError } from '../../src/preview/automatic-photo'
+import { PreviewRevisionChangedError } from '../../src/preview/preview'
+import { REVISION_CODE_STALE } from '../../src/content/flow'
+import { RemoteRevisionError } from '../../src/content/session-services'
+import { createReceivedProtocolError } from '../../src/session/diagnostics'
+import { createDiagnosticIdentity } from '../../src/session/identities'
 import { ReceiverController } from '../../src/ui/controller'
 import { PreviewController } from '../../src/ui/preview-controller'
 import { dismissedTaskKey, resolveWorkspaceTaskLayout } from '../../src/ui/experience/retained-match'
@@ -479,6 +484,32 @@ describe('preview target download, single-photo blob reuse, and workspace task d
     })
     expect(controller.getSnapshot().error).toBeNull()
     expect(bigPreviewFail).toHaveBeenCalledTimes(1)
+
+    // Source-changed preview failures refuse futile original-file downloads at the controller too.
+    for (const driftError of [
+      new PreviewRevisionChangedError('Preview revision changed from its catalog size'),
+      new RemoteRevisionError(createReceivedProtocolError({
+        requestKind: 'open_revisions',
+        correlation: Object.freeze({
+          protocolSessionId: createDiagnosticIdentity('protocol_session', identity(30)),
+          protocolOperationId: createDiagnosticIdentity('protocol_operation', 31n),
+        }),
+        content: { scope: 'revision', code: REVISION_CODE_STALE, retryable: false },
+      })),
+    ]) {
+      vi.spyOn(joined, 'preview').mockRejectedValueOnce(driftError)
+      controller.previewFile(brokenEntry.idText)
+      await waitFor(() => {
+        const p = controller.getSnapshot().preview
+        return p.state === 'error' && p.fileId === brokenEntry.idText &&
+          typeof p.failure !== 'string' && p.failure.kind === 'source-changed'
+      })
+      expect(controller.downloadPreviewedFile()).toEqual({
+        kind: 'failed',
+        failure: { kind: 'source-changed', scope: 'file' },
+      })
+      expect(jobCalls).toBe(3)
+    }
 
     await controller.dispose()
   })

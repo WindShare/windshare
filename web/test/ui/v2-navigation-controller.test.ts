@@ -3,7 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CatalogClient, DirectoryFailureError } from '../../src/catalog/client'
 import { CatalogPageStoreError } from '../../src/catalog/page-store'
 import { SelectionPolicy } from '../../src/catalog/selection'
-import type { CatalogEntry } from '../../src/catalog/records'
+import {
+  DIRECTORY_FAILURE_CODE_PERMISSION,
+  DIRECTORY_FAILURE_CODE_STALE,
+  type CatalogEntry,
+} from '../../src/catalog/records'
 import { encodeBase64Url } from '../../src/crypto/bytes'
 import { createReceivedProtocolError } from '../../src/session/diagnostics'
 import { createDiagnosticIdentity } from '../../src/session/identities'
@@ -383,7 +387,7 @@ describe('browser navigation failure reporting', () => {
       directoryIdText: 'first',
       attemptId: identity(5),
       attemptIdText: identityText(5),
-      code: 0x2001,
+      code: DIRECTORY_FAILURE_CODE_STALE,
       kind: 'stale',
       retryable: false,
     }))
@@ -395,7 +399,7 @@ describe('browser navigation failure reporting', () => {
     expect(snapshot.directoryRetryable).toBe(false)
     expect(snapshot.browse).toEqual({
       kind: 'failed',
-      error: { kind: 'source-changed' },
+      error: { kind: 'source-changed', scope: 'directory' },
     })
     expect(reported).toEqual([{ stage: 'browse', error: staleFailure, retryable: false }])
 
@@ -408,7 +412,7 @@ describe('browser navigation failure reporting', () => {
         protocolSessionId: createDiagnosticIdentity('protocol_session', identity(9)),
         protocolOperationId: createDiagnosticIdentity('protocol_operation', 12n),
       }),
-      content: { scope: 'directory', code: 0x2001, retryable: false },
+      content: { scope: 'directory', code: DIRECTORY_FAILURE_CODE_STALE, retryable: false },
     }))
     const secondLoad = navigation.loadPage(requested, 0, Object.freeze([requested]))
     joined.requests[1]?.result.reject(staleOperation)
@@ -417,7 +421,7 @@ describe('browser navigation failure reporting', () => {
     expect(snapshot.directoryRetryable).toBe(false)
     expect(snapshot.browse).toEqual({
       kind: 'failed',
-      error: { kind: 'source-changed' },
+      error: { kind: 'source-changed', scope: 'directory' },
     })
 
     const retryableStale = new DirectoryFailureError(Object.freeze({
@@ -426,7 +430,7 @@ describe('browser navigation failure reporting', () => {
       directoryIdText: 'first',
       attemptId: identity(6),
       attemptIdText: identityText(6),
-      code: 0x2001,
+      code: DIRECTORY_FAILURE_CODE_STALE,
       kind: 'stale',
       retryable: true,
       retryAfterMilliseconds: 250,
@@ -436,6 +440,26 @@ describe('browser navigation failure reporting', () => {
     await thirdLoad
 
     expect(snapshot.directoryRetryable).toBe(true)
+    expect(snapshot.browse).toEqual({
+      kind: 'failed',
+      error: 'Directory scan failed with authenticated code 0x2001',
+    })
+
+    const permissionFailure = new DirectoryFailureError(Object.freeze({
+      shareInstance: identity(7),
+      directoryId: identity(2),
+      directoryIdText: 'first',
+      attemptId: identity(7),
+      attemptIdText: identityText(7),
+      code: DIRECTORY_FAILURE_CODE_PERMISSION,
+      kind: 'permission',
+      retryable: false,
+    }))
+    const fourthLoad = navigation.loadPage(requested, 0, Object.freeze([requested]))
+    joined.requests[3]?.result.reject(permissionFailure)
+    await fourthLoad
+
+    expect(snapshot.directoryRetryable).toBe(false)
     expect(snapshot.browse).toEqual({
       kind: 'failed',
       error: 'Directory scan failed with authenticated code 0x2001',
