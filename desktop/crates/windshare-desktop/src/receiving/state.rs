@@ -64,6 +64,7 @@ impl PendingResumeTarget {
                 && transfer.state != ReceiveTransferState::Completed
                 && !transfer.continuation.cannot_continue_on_link()
                 && transfer.attention.is_empty()
+                && transfer.cleanup_error.is_none()
         })
     }
 }

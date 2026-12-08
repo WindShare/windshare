@@ -6,7 +6,7 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveContinuation, ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{Failure, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -148,9 +148,9 @@ impl Desktop {
         transfer: &ReceiveTransfer,
         locale: Language,
     ) -> Option<Div> {
-        let mut lines = Vec::new();
+        let mut primary_parts = Vec::new();
         if let Some((primary, _)) = Self::transfer_primary_notice(transfer, locale) {
-            lines.push(primary);
+            primary_parts.push(primary);
         }
         if !transfer.item_failures.is_empty() {
             let names: Vec<String> = transfer
@@ -168,26 +168,42 @@ impl Desktop {
             if extra > 0 {
                 let _ = write!(summary, " (+{extra})");
             }
-            lines.push(summary);
+            primary_parts.push(summary);
         }
-        if lines.is_empty() {
-            return None;
+        let secondary = Self::transfer_secondary_notice(transfer, locale);
+        match (primary_parts.is_empty(), secondary) {
+            (true, None) => None,
+            (false, None) => Some(
+                theme
+                    .caption(primary_parts.join(" · "))
+                    .text_color(Tone::Rose.text(theme)),
+            ),
+            (true, Some((text, tone))) => Some(theme.caption(text).text_color(tone.text(theme))),
+            (false, Some((text, tone))) => Some(
+                column()
+                    .gap(px(2.))
+                    .child(
+                        theme
+                            .caption(primary_parts.join(" · "))
+                            .text_color(Tone::Rose.text(theme)),
+                    )
+                    .child(theme.caption(text).text_color(tone.text(theme))),
+            ),
         }
-        Some(
-            theme
-                .caption(lines.join(" · "))
-                .text_color(Tone::Rose.text(theme)),
-        )
     }
 
-    // Explicit host/action errors (including failed cleanup or discard) always
-    // outrank static status fallbacks so subsequent failures are never masked.
+    // Explicit host/action errors outrank static status fallbacks, except when
+    // persistent attention (e.g. cleanup_pending) would be masked by a
+    // link-exhaustion error already surfaced via the continuation badge.
     pub(crate) fn transfer_primary_notice(
         transfer: &ReceiveTransfer,
         locale: Language,
     ) -> Option<(String, Tone)> {
-        if let Some(error) = transfer.error.as_ref() {
+        if let Some(error) = effective_primary_error(transfer) {
             return Some((locale.failure_message(error), Tone::Rose));
+        }
+        if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
+            return Some((locale.cleanup_failure_message(cleanup_error), Tone::Rose));
         }
         if !transfer.attention.is_empty() {
             return Some((
@@ -209,8 +225,34 @@ impl Desktop {
         None
     }
 
-    // Expanded details preserve both the active local fault (e.g. cleanup_pending)
-    // and link-exhaustion guidance without bloating collapsed rows or duplicating copy.
+    /// Surfaces a secondary cleanup or persistent attention notice alongside a
+    /// primary error so surfaces without a details drawer (single-file inline
+    /// view, Explorer dock, and collapsed Transfers rows) never hide why
+    /// resume or retry actions were disabled.
+    pub(crate) fn transfer_secondary_notice(
+        transfer: &ReceiveTransfer,
+        locale: Language,
+    ) -> Option<(String, Tone)> {
+        let primary_error = effective_primary_error(transfer)?;
+        if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
+            return Some((
+                locale.secondary_cleanup_failure_message(cleanup_error),
+                Tone::Rose,
+            ));
+        }
+        if !transfer.attention.is_empty() && !error_covers_attention(transfer, primary_error) {
+            return Some((
+                locale
+                    .retained_attention_detail(&transfer.attention)
+                    .to_owned(),
+                Tone::Rose,
+            ));
+        }
+        None
+    }
+
+    // Expanded details preserve primary failure, secondary cleanup/attention
+    // guidance, and link-exhaustion notes without duplicating equivalent copy.
     pub(crate) fn transfer_details_notices(
         transfer: &ReceiveTransfer,
         locale: Language,
@@ -218,6 +260,23 @@ impl Desktop {
         let mut notices = Vec::new();
         if let Some(primary) = Self::transfer_primary_notice(transfer, locale) {
             notices.push(primary);
+        }
+        if let Some(secondary) = Self::transfer_secondary_notice(transfer, locale)
+            && notices.iter().all(|(text, _)| text != &secondary.0)
+        {
+            notices.push(secondary);
+        }
+        if !transfer.attention.is_empty()
+            && !transfer.is_cleanup_pending()
+            && !transfer
+                .error
+                .as_ref()
+                .is_some_and(|err| error_covers_attention(transfer, err))
+        {
+            let detail = locale.retained_attention_detail(&transfer.attention);
+            if notices.iter().all(|(text, _)| text != detail) {
+                notices.push((detail.to_owned(), Tone::Rose));
+            }
         }
         if transfer.continuation == ReceiveContinuation::SourceChanged {
             let new_link = locale.text(Text::SourceChangedNeedsNewLink);
@@ -282,5 +341,29 @@ impl Desktop {
             );
         }
         panel
+    }
+}
+
+fn is_link_exhaustion_error(transfer: &ReceiveTransfer, error: &Failure) -> bool {
+    let code = error.code.as_str();
+    let engine_code = error.engine_code.as_deref();
+    (transfer.continuation == ReceiveContinuation::ShareStopped
+        && (code == "share_stopped" || engine_code == Some("share_stopped")))
+        || (transfer.continuation == ReceiveContinuation::SourceChanged
+            && (code == "receive_needs_new_link" || engine_code == Some("source_changed")))
+}
+
+fn effective_primary_error(transfer: &ReceiveTransfer) -> Option<&Failure> {
+    transfer
+        .error
+        .as_ref()
+        .filter(|err| transfer.attention.is_empty() || !is_link_exhaustion_error(transfer, err))
+}
+
+fn error_covers_attention(transfer: &ReceiveTransfer, error: &Failure) -> bool {
+    match error.code.as_str() {
+        "discard_cleanup_pending" | "discard_failed" => transfer.is_cleanup_pending(),
+        "discard_needs_attention" => !transfer.attention.is_empty(),
+        _ => false,
     }
 }

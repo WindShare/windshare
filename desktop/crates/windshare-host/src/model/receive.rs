@@ -367,6 +367,8 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub error: Option<Failure>,
     #[serde(default)]
+    pub cleanup_error: Option<Failure>,
+    #[serde(default)]
     pub item_failures: Vec<ReceiveItemFailure>,
     #[serde(default)]
     pub omitted_item_failures: u64,
@@ -425,19 +427,25 @@ impl ReceiveTransfer {
                 || self.published_files > 0)
     }
 
-    /// True when the transfer paused because of a fault (such as disk full or a
-    /// broken session) rather than an explicit user pause.
+    /// True when either a primary transfer/action error or a teardown/cleanup
+    /// error is present on this transfer.
+    pub const fn has_error(&self) -> bool {
+        self.error.is_some() || self.cleanup_error.is_some()
+    }
+
+    /// True when the transfer paused because of a fault (such as disk full, a
+    /// broken session, or a cleanup failure) rather than an explicit user pause.
     pub const fn is_fault_paused(&self) -> bool {
-        matches!(self.state, ReceiveTransferState::Paused) && self.error.is_some()
+        matches!(self.state, ReceiveTransferState::Paused) && self.has_error()
     }
 
     /// True when an idle transfer ended solely because its share stopped and
     /// its dead scratch checkpoint retired cleanly, leaving no error, cleanup
-    /// attention, source-drift notice, or item failures that require user action.
+    /// failure, attention, source-drift notice, or item failures that require user action.
     pub const fn is_quietly_share_stopped(&self) -> bool {
         matches!(self.continuation, ReceiveContinuation::ShareStopped)
             && self.attention.is_empty()
-            && self.error.is_none()
+            && !self.has_error()
             && self.item_failures.is_empty()
             && self.omitted_item_failures == 0
             && !self.has_source_drift
@@ -446,6 +454,7 @@ impl ReceiveTransfer {
 
     pub const fn needs_attention(&self) -> bool {
         !self.attention.is_empty()
+            || self.cleanup_error.is_some()
             || (matches!(
                 self.state,
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial
@@ -470,7 +479,7 @@ impl ReceiveTransfer {
             || self.destination_adjusted
             || self.has_source_drift
             || matches!(self.continuation, ReceiveContinuation::SourceChanged)
-            || self.error.is_some()
+            || self.has_error()
             || !self.attention.is_empty()
     }
 

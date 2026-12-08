@@ -86,3 +86,56 @@ fn browse_source_changed_messages_distinguish_root_scope_and_dedicate_browse_cop
         assert_eq!(banner, subdir_detail);
     }
 }
+
+#[test]
+fn cleanup_failure_messages_use_cleanup_context_instead_of_network_or_write_copy() {
+    for engine_code in ["deadline", "canceled", "output_failed", "output_busy"] {
+        let mut transfer_err = Failure::new("receive_failed", "raw");
+        transfer_err.engine_code = Some(engine_code.into());
+
+        let mut cleanup_err = Failure::new("receive_cleanup_failed", "raw");
+        cleanup_err.engine_code = Some(engine_code.into());
+
+        let mut discard_err = Failure::new("discard_failed", "raw");
+        discard_err.engine_code = Some(engine_code.into());
+
+        for locale in [Language::English, Language::SimplifiedChinese] {
+            let transfer_msg = locale.failure_message(&transfer_err);
+            let cleanup_msg = locale.cleanup_failure_message(&cleanup_err);
+            let discard_msg = locale.failure_message(&discard_err);
+            let secondary = locale.secondary_cleanup_failure_message(&cleanup_err);
+
+            assert_ne!(cleanup_msg, "");
+            assert_ne!(
+                cleanup_msg, transfer_msg,
+                "cleanup {engine_code} should not reuse transfer copy"
+            );
+            assert_eq!(discard_msg, cleanup_msg);
+            assert!(secondary.ends_with(&cleanup_msg));
+            assert_ne!(secondary, cleanup_msg);
+        }
+    }
+
+    // Cleanup timeouts must never tell the user to check their network connection.
+    let mut deadline = Failure::new("receive_cleanup_failed", "context deadline exceeded");
+    deadline.engine_code = Some("deadline".into());
+    assert!(
+        !Language::English
+            .cleanup_failure_message(&deadline)
+            .to_ascii_lowercase()
+            .contains("network")
+    );
+    assert!(
+        !Language::SimplifiedChinese
+            .cleanup_failure_message(&deadline)
+            .contains("网络")
+    );
+
+    // Empty raw messages still produce localized cleanup fallback copy.
+    let blank = Failure::new("receive_cleanup_failed", "   ");
+    assert_ne!(Language::English.cleanup_failure_message(&blank), "");
+    assert_ne!(
+        Language::SimplifiedChinese.cleanup_failure_message(&blank),
+        ""
+    );
+}

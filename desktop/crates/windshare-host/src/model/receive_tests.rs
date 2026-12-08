@@ -46,6 +46,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         can_discard: !state.is_active(),
         can_dismiss: state == ReceiveTransferState::Completed,
         error,
+        cleanup_error: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,
@@ -176,12 +177,18 @@ fn uncontinuable_transfers_suppress_progress_and_quiet_share_stop_avoids_attenti
     assert!(quiet_partial.is_quietly_share_stopped());
     assert!(!quiet_partial.needs_attention());
 
-    // Active-interrupted, local-error, cleanup-pending, unretired-inspection, or
-    // source-drift ShareStopped records still demand user attention.
+    // Active-interrupted, local-error, cleanup-error, cleanup-pending,
+    // unretired-inspection, or source-drift ShareStopped records still demand user attention.
     let mut active_stopped = quiet_failed.clone();
     active_stopped.error = Some(Failure::new("receive_failed", "share stopped"));
     assert!(!active_stopped.is_quietly_share_stopped());
     assert!(active_stopped.needs_attention());
+
+    let mut cleanup_err_stopped = quiet_failed.clone();
+    cleanup_err_stopped.cleanup_error = Some(Failure::new("receive_cleanup_failed", "timed out"));
+    assert!(!cleanup_err_stopped.is_quietly_share_stopped());
+    assert!(cleanup_err_stopped.needs_attention());
+    assert!(cleanup_err_stopped.has_details());
 
     let mut cleanup_stopped = quiet_failed.clone();
     cleanup_stopped.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
@@ -330,4 +337,52 @@ fn single_file_source_changed_deserializes_and_disables_session_download() {
     let healthy = sample_session(ReceiveSessionState::Connected);
     assert!(!healthy.single_file_source_changed);
     assert!(healthy.can_download());
+}
+
+#[test]
+fn cleanup_error_deserializes_orthogonally_and_drives_fault_predicates() {
+    let raw = r#"{
+        "operation_id": "rx-clean",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "failed",
+        "cleanup_error": {
+            "code": "receive_cleanup_failed",
+            "message": "context deadline exceeded",
+            "engine_code": "deadline"
+        }
+    }"#;
+    let transfer: ReceiveTransfer =
+        serde_json::from_str(raw).expect("valid receive transfer with cleanup_error");
+    assert!(transfer.error.is_none());
+    let cleanup = transfer
+        .cleanup_error
+        .as_ref()
+        .expect("cleanup_error present");
+    assert_eq!(cleanup.code, "receive_cleanup_failed");
+    assert_eq!(cleanup.engine_code.as_deref(), Some("deadline"));
+    assert!(transfer.has_error());
+    assert!(transfer.needs_attention());
+    assert!(transfer.has_details());
+
+    // Omitting cleanup_error defaults cleanly to None for high-frequency snapshots.
+    let raw_without = r#"{
+        "operation_id": "rx-clean-2",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "paused"
+    }"#;
+    let paused: ReceiveTransfer =
+        serde_json::from_str(raw_without).expect("valid receive transfer without cleanup_error");
+    assert!(paused.cleanup_error.is_none());
+    assert!(!paused.is_fault_paused());
+    assert!(!paused.needs_attention());
+    assert!(!paused.has_details());
+
+    // A defensive Paused snapshot carrying only cleanup_error still surfaces as a fault pause.
+    let mut cleanup_paused = paused;
+    cleanup_paused.cleanup_error = Some(Failure::new("receive_cleanup_failed", "io error"));
+    assert!(cleanup_paused.is_fault_paused());
+    assert!(cleanup_paused.needs_attention());
+    assert!(cleanup_paused.has_details());
 }

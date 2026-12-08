@@ -80,6 +80,7 @@ fn transfer(
         can_discard: false,
         can_dismiss: !state.is_active(),
         error: None,
+        cleanup_error: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,

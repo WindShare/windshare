@@ -120,6 +120,7 @@ fn host_entry_transfer_badge_matches_target_path_and_prioritizes_active_over_pau
                 can_discard: false,
                 can_dismiss: !state.is_active(),
                 error: None,
+                cleanup_error: None,
                 item_failures: Vec::new(),
                 omitted_item_failures: 0,
                 name_adjustments_count: 0,
@@ -231,6 +232,7 @@ fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
         can_discard: true,
         can_dismiss: false,
         error: None,
+        cleanup_error: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,
@@ -252,6 +254,13 @@ fn pending_resume_target_clears_when_uncontinuable_or_attention_or_terminal() {
     let mut attention = base.clone();
     attention.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     assert!(!target.is_waiting_in(&[attention]));
+
+    let mut cleanup_failed = base.clone();
+    cleanup_failed.cleanup_error = Some(windshare_host::Failure::new(
+        "receive_cleanup_failed",
+        "timed out",
+    ));
+    assert!(!target.is_waiting_in(&[cleanup_failed]));
 
     let mut external = base.clone();
     external.external_running = true;
