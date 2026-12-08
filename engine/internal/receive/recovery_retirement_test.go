@@ -289,6 +289,8 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 			input         func() SettlementInput
 			wantRetention ProgressRetention
 			wantShareStop ShareStopSource
+			wantCode      FailureCode
+			wantFault     transferfault.Fault
 		}{
 			{
 				name: "retained nominal success failing PublishedEveryDiscoveredFile",
@@ -298,6 +300,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 					return SettlementInput{Result: job}
 				},
 				wantRetention: RetentionNone,
+				wantCode:      FailureOutputContract,
 			},
 			{
 				name: "retired nominal success failing PublishedEveryDiscoveredFile",
@@ -307,6 +310,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 					return SettlementInput{Result: job, Retirement: output.OperationRetired}
 				},
 				wantRetention: RetentionNone,
+				wantCode:      FailureOutputContract,
 			},
 			{
 				name: "cleanup pending nominal success with reusable partial bytes",
@@ -316,6 +320,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 					return SettlementInput{Result: job, Retirement: output.OperationCleanupPending}
 				},
 				wantRetention: RetentionCleanupPending,
+				wantCode:      FailureOutputContract,
 			},
 			{
 				name: "retired OutputContract settlement fault",
@@ -326,6 +331,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 					}
 				},
 				wantRetention: RetentionNone,
+				wantFault:     outputContract,
 			},
 			{
 				name: "cleanup pending OutputContract settlement fault",
@@ -336,6 +342,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 					}
 				},
 				wantRetention: RetentionCleanupPending,
+				wantFault:     outputContract,
 			},
 			{
 				name: "retired incomplete transfer with session fault stays local contract failure",
@@ -351,6 +358,7 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 				},
 				wantRetention: RetentionNone,
 				wantShareStop: ShareStopSender,
+				wantCode:      FailureOutputContract,
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -359,13 +367,16 @@ func TestSettlePostCompletionRetirement(t *testing.T) {
 					t.Fatal(err)
 				}
 				rec := settled.Value.Recovery
-				if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+				failure, hasFailure := errors.AsType[Failure](settled.Err)
+				if !settled.Settlement.Valid() ||
+					settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+					!hasFailure || failure.Code != tc.wantCode || failure.Fault != tc.wantFault ||
 					rec.Reason != RecoveryContractFailure ||
 					rec.Retention != tc.wantRetention ||
 					rec.ShareStop != tc.wantShareStop ||
 					!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() {
-					t.Fatalf("contract violation settled = (outcome=%v class=%v rec=%+v), want Failed/Local/ContractFailure retention=%v stop=%v",
-						settled.Outcome, settled.FailureClass, rec, tc.wantRetention, tc.wantShareStop)
+					t.Fatalf("contract violation settled = (outcome=%v class=%v failure=%+v rec=%+v), want Failed/Local/ContractFailure code=%v fault=%v retention=%v stop=%v",
+						settled.Outcome, settled.FailureClass, failure, rec, tc.wantCode, tc.wantFault, tc.wantRetention, tc.wantShareStop)
 				}
 			})
 		}

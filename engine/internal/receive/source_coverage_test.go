@@ -41,17 +41,45 @@ func TestSourceOmissionsDoNotOfferRetryOrClaimRetainedCheckpoints(t *testing.T) 
 func TestSourceOmissionsPreserveActualFailurePrecedence(t *testing.T) {
 	cleanup := errors.New("cleanup failed")
 	for _, test := range []struct {
-		name    string
-		mutate  func(*SettlementInput)
-		outcome task.Outcome
+		name           string
+		mutate         func(*SettlementInput)
+		outcome        task.Outcome
+		wantOmittedErr bool
+		wantCode       FailureCode
+		wantCleanup    bool
+		wantReason     RecoveryReason
 	}{
-		{"published", func(*SettlementInput) {}, task.OutcomePartial},
-		{"cleanup", func(input *SettlementInput) { input.CleanupError = cleanup }, task.OutcomeFailed},
-		{"inconsistent publication", func(input *SettlementInput) { input.Result.Progress.PublishedBytes-- }, task.OutcomeFailed},
-		{"paused", func(input *SettlementInput) {
-			input.Result.Outcome = transfer.DirectTreeOutcomePaused
-			input.ContextError = context.Canceled
-		}, task.OutcomePaused},
+		{
+			name:           "published",
+			mutate:         func(*SettlementInput) {},
+			outcome:        task.OutcomePartial,
+			wantOmittedErr: true,
+			wantReason:     RecoverySourceOmitted,
+		},
+		{
+			name:           "cleanup",
+			mutate:         func(input *SettlementInput) { input.CleanupError = cleanup },
+			outcome:        task.OutcomeFailed,
+			wantOmittedErr: true,
+			wantCleanup:    true,
+			wantReason:     RecoverySourceOmitted,
+		},
+		{
+			name:       "inconsistent publication",
+			mutate:     func(input *SettlementInput) { input.Result.Progress.PublishedBytes-- },
+			outcome:    task.OutcomeFailed,
+			wantCode:   FailureOutputContract,
+			wantReason: RecoveryContractFailure,
+		},
+		{
+			name: "paused",
+			mutate: func(input *SettlementInput) {
+				input.Result.Outcome = transfer.DirectTreeOutcomePaused
+				input.ContextError = context.Canceled
+			},
+			outcome:    task.OutcomePaused,
+			wantReason: RecoveryTransferFailure,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			input := SettlementInput{Result: successfulJobResult(t)}
@@ -59,9 +87,17 @@ func TestSourceOmissionsPreserveActualFailurePrecedence(t *testing.T) {
 			test.mutate(&input)
 			completed, err := Settle(input)
 			failure, ok := errors.AsType[Failure](completed.Err)
-			if err != nil || !ok || completed.Outcome != test.outcome ||
-				(failure.Local == LocalSourceOmitted) != (test.name == "published") {
-				t.Fatalf("source omission masked a failure: %+v %v", completed, err)
+			if err != nil || !ok || !completed.Settlement.Valid() || completed.Outcome != test.outcome ||
+				(failure.Local == LocalSourceOmitted) != test.wantOmittedErr ||
+				failure.Code != test.wantCode ||
+				completed.Value.Recovery.Reason != test.wantReason {
+				t.Fatalf("unexpected source omission settlement: %+v failure=%+v err=%v", completed, failure, err)
+			}
+			if test.wantCleanup {
+				if errors.Is(completed.Err, cleanup) || !errors.Is(completed.CleanupError, cleanup) ||
+					completed.CleanupClass != task.FailureLocal || !completed.Value.Recovery.NeedsInspection() {
+					t.Fatalf("cleanup failure violated orthogonal contract: %+v", completed)
+				}
 			}
 		})
 	}

@@ -205,12 +205,13 @@ func TestReceiveSettlementRetainsSelectedReasonAndDiagnosticCauses(t *testing.T)
 	cleanupFailure, hasCleanupFailure := errors.AsType[Failure](withCleanup.Err)
 	if err != nil || !hasCleanupFailure || cleanupFailure.Fault != fault ||
 		withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureSourceDrift ||
-		withCleanup.CleanupError != cleanup || withCleanup.CleanupClass != task.FailureLocal ||
+		errors.Is(withCleanup.Err, cleanup) || withCleanup.CleanupError != cleanup || withCleanup.CleanupClass != task.FailureLocal ||
+		!withCleanup.Settlement.Valid() ||
 		!withCleanup.Value.Recovery.NeedsInspection() ||
 		withCleanup.Value.Recovery.SourceDrift != SourceDriftPartial {
 		t.Fatalf("cleanup settlement lost primary failure or orthogonal drift: %+v failure=%+v err=%v", withCleanup, cleanupFailure, err)
 	}
-	for _, cause := range []error{admission, runtime, connection, context.Canceled, cleanup, termination, settlement, selection, source} {
+	for _, cause := range []error{admission, runtime, connection, context.Canceled, termination, settlement, selection, source} {
 		if !errors.Is(withCleanup.Err, cause) {
 			t.Fatalf("cleanup settlement lost diagnostic %v: %v", cause, withCleanup.Err)
 		}
@@ -349,8 +350,8 @@ func TestPreparationFailureAfterConfirmedRelayStop(t *testing.T) {
 			failure.Code != FailureShareStopped || completed.FailureClass != task.FailureNetwork {
 			t.Fatalf("settled preparation = %+v failure=%+v", completed, failure)
 		}
-		if cleanup != nil && (!errors.Is(completed.Err, cleanup) || !errors.Is(completed.CleanupError, cleanup) ||
-			completed.CleanupClass != task.FailureLocal || !completed.Value.Recovery.NeedsInspection()) {
+		if cleanup != nil && (errors.Is(completed.Err, cleanup) || !errors.Is(completed.CleanupError, cleanup) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() || !completed.Value.Recovery.NeedsInspection()) {
 			t.Fatalf("cleanup failure lost orthogonal state: completed=%+v cleanup=%v", completed, cleanup)
 		}
 	}
@@ -932,9 +933,10 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		if !hasFailure || cleanupFailure.Fault != catalogStale ||
 			cleanupFailed.Outcome != task.OutcomeFailed ||
 			cleanupFailed.FailureClass != task.FailureSourceDrift ||
-			!errors.Is(cleanupFailed.Err, cleanupErr) ||
+			errors.Is(cleanupFailed.Err, cleanupErr) ||
 			!errors.Is(cleanupFailed.CleanupError, cleanupErr) ||
 			cleanupFailed.CleanupClass != task.FailureLocal ||
+			!cleanupFailed.Settlement.Valid() ||
 			!cleanupFailed.Value.Recovery.NeedsInspection() ||
 			cleanupFailed.Value.Recovery.SourceDrift != SourceDriftExhausted ||
 			cleanupFailed.Value.Recovery.ShareStop != ShareStopSender ||
@@ -975,4 +977,91 @@ func TestSettleContractFaultTakesPrecedenceOverFileOutcomes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSettleAndPreparationPreserveUntypedCausesAndDeadlinesOverCleanupError(t *testing.T) {
+	cleanupErr := errors.New("native close failed")
+
+	t.Run("untyped TerminationCause stays primary over CleanupError", func(t *testing.T) {
+		termErr := errors.New("stream reset")
+		settled, err := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:          transfer.DirectTreeOutcomePaused,
+				TerminationCause: termErr,
+			},
+			CleanupError: cleanupErr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, hasFailure := errors.AsType[Failure](settled.Err)
+		if !hasFailure || !errors.Is(failure, termErr) || errors.Is(settled.Err, cleanupErr) ||
+			!errors.Is(settled.CleanupError, cleanupErr) || settled.CleanupClass != task.FailureLocal ||
+			settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+			!settled.Settlement.Valid() || !settled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("untyped TerminationCause settled = %+v failure=%+v", settled, failure)
+		}
+	})
+
+	t.Run("untyped SettlementFailure stays primary over CleanupError", func(t *testing.T) {
+		settleCause := errors.New("journal fsync failed")
+		settled, err := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:           transfer.DirectTreeOutcomePaused,
+				SettlementFailure: settleCause,
+			},
+			CleanupError: cleanupErr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, hasFailure := errors.AsType[Failure](settled.Err)
+		if !hasFailure || !errors.Is(failure, settleCause) || errors.Is(settled.Err, cleanupErr) ||
+			!errors.Is(settled.CleanupError, cleanupErr) || settled.CleanupClass != task.FailureLocal ||
+			settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+			!settled.Settlement.Valid() || !settled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("untyped SettlementFailure settled = %+v failure=%+v", settled, failure)
+		}
+	})
+
+	t.Run("TransferInterruptionDeadline stays primary over CleanupError", func(t *testing.T) {
+		settled, err := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:                 transfer.DirectTreeOutcomePaused,
+				TerminationInterruption: transfer.TransferInterruptionDeadline,
+				TerminationCause:        context.DeadlineExceeded,
+			},
+			ContextError: context.DeadlineExceeded,
+			CleanupError: cleanupErr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		failure, hasFailure := errors.AsType[Failure](settled.Err)
+		if !hasFailure || failure.Interruption != transfer.TransferInterruptionDeadline ||
+			errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
+			settled.CleanupClass != task.FailureLocal || settled.Outcome != task.OutcomeFailed ||
+			settled.FailureClass != task.FailureLocal || !settled.Settlement.Valid() ||
+			!settled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("deadline interruption settled = %+v failure=%+v", settled, failure)
+		}
+	})
+
+	t.Run("preparation cancellation yields Err while preparation deadline stays primary", func(t *testing.T) {
+		canceled := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, context.Canceled, cleanupErr)
+		if canceled.Err != nil || canceled.Outcome != task.OutcomeFailed || canceled.FailureClass != task.FailureLocal ||
+			!errors.Is(canceled.CleanupError, cleanupErr) || canceled.CleanupClass != task.FailureLocal ||
+			!canceled.Settlement.Valid() || !canceled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("canceled preparation = %+v, want nil Err with orthogonal CleanupError", canceled)
+		}
+
+		timedOut := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.DeadlineExceeded}, context.DeadlineExceeded, cleanupErr)
+		failure, hasFailure := errors.AsType[Failure](timedOut.Err)
+		if !hasFailure || !errors.Is(failure, context.DeadlineExceeded) || errors.Is(timedOut.Err, cleanupErr) ||
+			timedOut.Outcome != task.OutcomeFailed || timedOut.FailureClass != task.FailureLocal ||
+			!errors.Is(timedOut.CleanupError, cleanupErr) || timedOut.CleanupClass != task.FailureLocal ||
+			!timedOut.Settlement.Valid() || !timedOut.Value.Recovery.NeedsInspection() {
+			t.Fatalf("deadline preparation = %+v failure=%+v, want deadline primary Err with orthogonal CleanupError", timedOut, failure)
+		}
+	})
 }

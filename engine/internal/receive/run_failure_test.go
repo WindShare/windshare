@@ -58,7 +58,9 @@ func TestReceivePreparationRetainsCleanupFailureAndJoinsBeforeReturn(t *testing.
 				dialed = true
 				return nil, nil
 			}})
-			if dialed || output.closed != 1 || !errors.Is(result.Err, test.want) || !errors.Is(result.CleanupError, closeErr) || result.Outcome != task.OutcomeFailed {
+			if dialed || output.closed != 1 || !errors.Is(result.Err, test.want) || errors.Is(result.Err, closeErr) ||
+				!errors.Is(result.CleanupError, closeErr) || result.CleanupClass != task.FailureLocal ||
+				result.Outcome != task.OutcomeFailed || !result.Settlement.Valid() {
 				t.Fatalf("closed=%d dialed=%v result=%+v", output.closed, dialed, result)
 			}
 		})
@@ -70,7 +72,9 @@ func TestReceiveCancellationCannotHideOutputCleanupFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result := Run(ctx, Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly, Output: OutputFactoryFunc(func(OutputConfig) (OutputAuthority, error) { return output, nil }), Destination: t.TempDir()}, Dependencies{})
-	if !errors.Is(result.Err, context.Canceled) || !errors.Is(result.CleanupError, cleanup) || output.closed != 1 || result.Outcome != task.OutcomeFailed {
+	if result.Err != nil || !errors.Is(result.CleanupError, cleanup) || result.CleanupClass != task.FailureLocal ||
+		result.FailureClass != task.FailureLocal || output.closed != 1 || result.Outcome != task.OutcomeFailed ||
+		!result.Value.Recovery.NeedsInspection() || !result.Settlement.Valid() {
 		t.Fatalf("closed=%d result=%+v", output.closed, result)
 	}
 }
@@ -92,9 +96,10 @@ func TestReceiveCleanupFailureRevokesNominalSuccessAndCancellation(t *testing.T)
 			job.TerminationCause = context.Canceled
 		}
 		result, err := Settle(SettlementInput{Result: job, ContextError: context.Canceled, CleanupError: cleanup})
-		failure, classified := errors.AsType[Failure](result.Err)
 		if err != nil || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal ||
-			result.CleanupClass != task.FailureLocal || !classified || !errors.Is(failure.Cause, cleanup) {
+			result.Err != nil || !errors.Is(result.CleanupError, cleanup) ||
+			result.CleanupClass != task.FailureLocal || !result.Value.Recovery.NeedsInspection() ||
+			!result.Settlement.Valid() {
 			t.Fatalf("canceled=%v result=%+v err=%v", canceled, result, err)
 		}
 	}
@@ -288,7 +293,7 @@ func TestSettlePreservesPrimaryFailureOverCleanupErrorWhileRequiringInspection(t
 			wantRetryAfterInsp: true,
 		},
 		{
-			name: "source omitted completion yields primary failure to cleanup while preserving reason",
+			name: "source omitted completion preserves omission primary alongside orthogonal cleanup failure",
 			input: func() SettlementInput {
 				job := successfulJobResult(t)
 				job.Progress.SourceOmittedEntries = 1
@@ -296,8 +301,8 @@ func TestSettlePreservesPrimaryFailureOverCleanupErrorWhileRequiringInspection(t
 			},
 			wantClass: task.FailureLocal,
 			checkFailure: func(t *testing.T, failure Failure) {
-				if !errors.Is(failure, cleanupErr) || failure.Local != LocalFailureNone {
-					t.Fatalf("failure = %+v, want cleanup error", failure)
+				if failure.Local != LocalSourceOmitted {
+					t.Fatalf("failure = %+v, want LocalSourceOmitted", failure)
 				}
 			},
 			wantReason:         RecoverySourceOmitted,
@@ -314,8 +319,8 @@ func TestSettlePreservesPrimaryFailureOverCleanupErrorWhileRequiringInspection(t
 			failure, ok := errors.AsType[Failure](settled.Err)
 			rec := settled.Value.Recovery
 			if !ok || settled.Outcome != task.OutcomeFailed || settled.FailureClass != tc.wantClass ||
-				!errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
-				settled.CleanupClass != task.FailureLocal ||
+				errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
+				settled.CleanupClass != task.FailureLocal || !settled.Settlement.Valid() ||
 				rec.Reason != tc.wantReason || rec.ShareStop != tc.wantShareStop ||
 				rec.SourceDrift != tc.wantSourceDrift || !rec.NeedsInspection() ||
 				rec.Retryable() || rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
@@ -707,6 +712,33 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		if !ok || outputFailed.FailureClass != task.FailureLocal || outputFailure.ReplacementCause != nil ||
 			errors.Is(outputFailed.Err, accessDenied) || !errors.Is(outputFailed.Err, outputErr) {
 			t.Fatalf("output binding failure = %+v (failure=%+v)", outputFailed, outputFailure)
+		}
+	})
+
+	t.Run("attached output preparation rollback preserves orthogonal CleanupError", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		bindErr := errors.New("destination revoked")
+		closeErr := errors.New("authority close failed")
+		authority := &failedOutputAuthority{bindErr: bindErr, closeErr: closeErr}
+
+		result := Run(context.Background(), Request{
+			Capability:   capLink,
+			Session:      s,
+			Connectivity: ConnectivityAuto,
+			Output: OutputFactoryFunc(func(OutputConfig) (OutputAuthority, error) {
+				return authority, nil
+			}),
+			Destination: t.TempDir(),
+		}, Dependencies{})
+		if authority.closed != 1 || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal ||
+			!errors.Is(result.Err, bindErr) || errors.Is(result.Err, closeErr) ||
+			!errors.Is(result.CleanupError, closeErr) || result.CleanupClass != task.FailureLocal ||
+			!result.Value.Recovery.NeedsInspection() || !result.Settlement.Valid() {
+			t.Fatalf("attached bind+close failure = %+v (closed=%d)", result, authority.closed)
 		}
 	})
 }

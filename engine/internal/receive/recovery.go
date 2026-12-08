@@ -205,6 +205,15 @@ func (outcome RecoveryOutcome) intrinsicInspection() bool {
 		outcome.Reason == RecoveryContractFailure
 }
 
+// Normalized returns outcome with its internal inspection flag canonicalized
+// for intrinsic inspection states so semantically equal values compare equal.
+func (outcome RecoveryOutcome) Normalized() RecoveryOutcome {
+	if outcome.intrinsicInspection() {
+		outcome.inspectionRequired = false
+	}
+	return outcome
+}
+
 // WithInspectionRequired returns a copy that requires local inspection before
 // acting on this operation (for example, after a cleanup, handle-close, or
 // non-idle output failure orthogonal to Reason). Intrinsic inspection states
@@ -216,9 +225,24 @@ func (outcome RecoveryOutcome) WithInspectionRequired() RecoveryOutcome {
 	return outcome
 }
 
-func (outcome *RecoveryOutcome) markCleanupPending() {
-	outcome.Retention = RetentionCleanupPending
-	outcome.inspectionRequired = false
+// WithRetention returns a copy with Retention updated while preserving the
+// canonical inspection normalization invariant.
+func (outcome RecoveryOutcome) WithRetention(retention ProgressRetention) RecoveryOutcome {
+	outcome.Retention = retention
+	return outcome.Normalized()
+}
+
+// WithReason returns a copy with Reason updated while preserving the canonical
+// inspection normalization invariant.
+func (outcome RecoveryOutcome) WithReason(reason RecoveryReason) RecoveryOutcome {
+	outcome.Reason = reason
+	return outcome.Normalized()
+}
+
+// Equal reports whether two RecoveryOutcome values represent the same recovery
+// state even if a caller modified exported fields directly.
+func (outcome RecoveryOutcome) Equal(other RecoveryOutcome) bool {
+	return outcome.Normalized() == other.Normalized()
 }
 
 // NeedsInspection reports whether a local cleanup, close, contract, or
@@ -389,7 +413,7 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	control := retained.operation.Control
 	if control == nil {
 		if !completedDirectTreeResult(result.Transfer) && result.Recovery.Retention == RetentionNone {
-			result.Recovery.Retention = RetentionCheckpoints
+			result.Recovery = result.Recovery.WithRetention(RetentionCheckpoints)
 		}
 		return nil
 	}
@@ -399,27 +423,25 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	// recovery-reason projection.
 	switch control.Retirement() {
 	case output.OperationCleanupPending:
-		result.Recovery.markCleanupPending()
+		result.Recovery = result.Recovery.WithRetention(RetentionCleanupPending)
 		return nil
 	case output.OperationRetired:
-		result.Recovery.Retention = RetentionNone
+		result.Recovery = result.Recovery.WithRetention(RetentionNone)
 		return nil
 	}
 	if completedDirectTreeResult(result.Transfer) {
 		// DirectTreeSettlementSuccess proves FinalizeTree(Success) already
 		// retired the scratch directory even when a test double leaves Retirement unset.
-		result.Recovery.Retention = RetentionNone
+		result.Recovery = result.Recovery.WithRetention(RetentionNone)
 		return nil
 	}
-	result.Recovery.Retention = RetentionCheckpoints
+	result.Recovery = result.Recovery.WithRetention(RetentionCheckpoints)
 	if !control.Idle() {
-		// A retained operation that did not return to idle cannot be resumed
-		// via retry; require inspection instead of advising retry, while
-		// leaving already non-retryable outcomes without a local failure
-		// untouched so their primary guidance and post-close cleanup stay intact.
-		if result.Recovery.Retryable() {
-			result.Recovery = result.Recovery.WithInspectionRequired()
-		}
+		// A retained operation that did not return to idle after transfer
+		// settlement indicates an abnormal output lifecycle that also blocks
+		// automatic retirement; require inspection unconditionally without
+		// erasing Reason, ShareStop, or SourceDrift.
+		result.Recovery = result.Recovery.WithInspectionRequired()
 		return nil
 	}
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
@@ -466,12 +488,12 @@ func discardRetainedOperation(
 	err := control.Discard(ctx)
 	switch control.Retirement() {
 	case output.OperationRetired:
-		completed.Value.Recovery.Retention = retiredRetention
+		completed.Value.Recovery = completed.Value.Recovery.WithRetention(retiredRetention)
 	case output.OperationCleanupPending:
-		completed.Value.Recovery.markCleanupPending()
+		completed.Value.Recovery = completed.Value.Recovery.WithRetention(RetentionCleanupPending)
 	default:
 		if err == nil {
-			completed.Value.Recovery.Retention = retiredRetention
+			completed.Value.Recovery = completed.Value.Recovery.WithRetention(retiredRetention)
 		}
 	}
 	if err != nil {
@@ -480,49 +502,40 @@ func discardRetainedOperation(
 	return err
 }
 
-func hasPrimaryBusinessFailure(completed task.Completion[Result]) bool {
-	if completed.Outcome == task.OutcomeSuccess || completed.FailureClass == task.FailureNone || completed.Err == nil {
+// isPureCancellationOrEmptyFailure reports whether a settled completion carries
+// no primary business failure (already empty, zero Failure, or voluntary caller
+// cancellation) so a trailing discard or authority-close failure settles
+// identically to an inline teardown CleanupError.
+func isPureCancellationOrEmptyFailure(completed task.Completion[Result]) bool {
+	if completed.Err == nil {
+		return true
+	}
+	if completed.FailureClass == task.FailureUsage || completed.FailureClass == task.FailureSourceDrift {
 		return false
 	}
 	primary, ok := errors.AsType[Failure](completed.Err)
 	if !ok {
-		return true
+		return errors.Is(completed.Err, context.Canceled) && !isLocalOutputCause(completed.Err)
 	}
-	if primary.Interruption.Valid() || primary.Local == LocalSourceOmitted {
-		return false
+	if primary.Interruption == transfer.TransferInterruptionCanceled {
+		return true
 	}
 	if primary.hasTypedReason() {
-		return true
+		return false
 	}
 	if primary.Cause == nil {
-		return false
-	}
-	if completed.CleanupError != nil {
-		// An earlier cleanup failure already owns completed.Err; keep it first
-		// and preserve subsequent close or discard errors alongside it.
 		return true
 	}
-	if isLocalOutputCause(primary.Cause) {
-		return true
-	}
-	if errors.Is(primary.Cause, context.Canceled) {
-		return false
-	}
-	if completed.FailureClass == task.FailureLocal && errors.Is(primary.Cause, context.DeadlineExceeded) {
-		return false
-	}
-	return true
+	return errors.Is(primary.Cause, context.Canceled) && !isLocalOutputCause(primary.Cause)
 }
 
 func requireOutputInspection(completed *task.Completion[Result], err error) {
 	if completed.Outcome == task.OutcomeSuccess && completed.Value.Recovery.Reason == 0 {
-		completed.Value.Recovery.Reason = RecoveryTransferCompleted
+		completed.Value.Recovery = completed.Value.Recovery.WithReason(RecoveryTransferCompleted)
 	}
-	if !hasPrimaryBusinessFailure(*completed) {
-		completed.Err = errors.Join(Failure{Cause: err}, completed.Err)
+	if isPureCancellationOrEmptyFailure(*completed) {
+		completed.Err = nil
 		completed.FailureClass = task.FailureLocal
-	} else {
-		completed.Err = errors.Join(completed.Err, err)
 	}
 	completed.CleanupError = errors.Join(completed.CleanupError, err)
 	completed.CleanupClass = task.FailureLocal
@@ -576,7 +589,7 @@ func postCompletionRetirementRecovery(
 	}
 	switch retirement {
 	case output.OperationCleanupPending:
-		rec.markCleanupPending()
+		rec = rec.WithRetention(RetentionCleanupPending)
 	case output.OperationRetired:
 		rec = rec.WithInspectionRequired()
 	}

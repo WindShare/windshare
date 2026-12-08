@@ -13,6 +13,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/receive"
+	"github.com/windshare/windshare/engine/output"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 	"github.com/windshare/windshare/transport/relayv2"
 )
@@ -200,6 +201,95 @@ func TestSettleReceiveAgreesBetweenTaskFailureAndProjectedItemFailures(t *testin
 			}
 			if len(projectedPause.ItemFailures.Files) != 1 || projectedPause.ItemFailures.Files[0].Kind != test.wantFileKind {
 				t.Fatalf("projectReceivePause ItemFailures = %+v, want kind %q", projectedPause.ItemFailures, test.wantFileKind)
+			}
+		})
+	}
+}
+
+func TestSettleReceiveContractViolationsDescribeOutputFailure(t *testing.T) {
+	terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputContract, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputContract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successSettlement, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		input     ReceiveSettlementInput
+		wantFault transferfault.Fault
+	}{
+		{
+			name: "retired incomplete transfer with session transport does not report session_failed",
+			input: ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+				},
+				Retirement: output.OperationRetired,
+			},
+		},
+		{
+			name: "retained nominal success failing durable publication proof does not report unexpected",
+			input: ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:        transfer.DirectTreeOutcomeSuccess,
+					Settlement:     successSettlement,
+					SucceededFiles: 1,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:       transfer.DiscoveryComplete,
+						CountersExact:   true,
+						DiscoveredFiles: 1,
+						DiscoveredBytes: 100,
+						PublishedFiles:  1,
+						PublishedBytes:  99,
+						VerifiedBytes:   100,
+						FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+					},
+				},
+			},
+		},
+		{
+			name: "retired OutputContract settlement fault preserves contract fault metadata",
+			input: ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:           transfer.DirectTreeOutcomePaused,
+					SettlementFault:   outputContract,
+					SettlementFailure: transferfault.Wrap(outputContract, errors.New("contract violation")),
+					SucceededFiles:    1,
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery:       transfer.DiscoveryComplete,
+						CountersExact:   true,
+						DiscoveredFiles: 1,
+						DiscoveredBytes: 100,
+						PublishedFiles:  1,
+						PublishedBytes:  100,
+						VerifiedBytes:   100,
+						FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+					},
+				},
+				Retirement: output.OperationRetired,
+			},
+			wantFault: outputContract,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settled, settleErr := SettleReceive(tc.input)
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			failure, ok := DescribeFailure(settled.Err)
+			if !ok || failure.Code != FailureOutputFailed || failure.Fault != tc.wantFault ||
+				settled.Outcome != OutcomeFailed || settled.FailureClass != FailureLocal ||
+				settled.Value.Recovery.Reason != ReceiveRecoveryContractFailure {
+				t.Fatalf("settled=(outcome=%v class=%v rec=%+v) DescribeFailure=(%+v, %t), want FailureOutputFailed fault=%v",
+					settled.Outcome, settled.FailureClass, settled.Value.Recovery, failure, ok, tc.wantFault)
 			}
 		})
 	}

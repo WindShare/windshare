@@ -156,8 +156,8 @@ func TestFullyPublishedMissingSelectionWithTeardownShareStopPreservesMissingPath
 	failure, ok := errors.AsType[Failure](withCleanup.Err)
 	if cleanupAuthority.discards != 0 || withCleanup.Outcome != task.OutcomeFailed || withCleanup.FailureClass != task.FailureUsage ||
 		!ok || failure.Local != LocalSelectionMissing ||
-		!errors.Is(withCleanup.Err, cleanupErr) || !errors.Is(withCleanup.CleanupError, cleanupErr) ||
-		withCleanup.CleanupClass != task.FailureLocal ||
+		errors.Is(withCleanup.Err, cleanupErr) || !errors.Is(withCleanup.CleanupError, cleanupErr) ||
+		withCleanup.CleanupClass != task.FailureLocal || !withCleanup.Settlement.Valid() ||
 		withCleanup.Value.Recovery != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 		withCleanup.Value.Recovery.RetryableAfterInspection() ||
 		!slices.Equal(withCleanup.Value.MissingSelectionPaths, []string{"src/nope"}) {
@@ -263,25 +263,26 @@ func TestMissingSelectionKeepsOperationWhileOtherWorkRemains(t *testing.T) {
 		name               string
 		mutate             func(*transfer.JobResult)
 		configureAuthority func(*retainedAttemptAuthority)
+		wantInspection     bool
 	}{
-		{"reusable partial ranges", func(r *transfer.JobResult) { r.Progress.RestartReusableBytes = 1 }, nil},
+		{"reusable partial ranges", func(r *transfer.JobResult) { r.Progress.RestartReusableBytes = 1 }, nil, false},
 		{"unpublished matched file", func(r *transfer.JobResult) {
 			r.Progress.DiscoveredFiles, r.Progress.DiscoveredBytes = 2, 4
 			r.Progress.FileOutcomes.PausedFiles = 1
-		}, nil},
+		}, nil, false},
 		{"file outcomes published mismatch", func(r *transfer.JobResult) {
 			r.Progress.FileOutcomes.DownloadedFiles = 0
-		}, nil},
-		{"source drift", func(r *transfer.JobResult) { r.SourceDriftFault = drift }, nil},
-		{"incomplete discovery", func(r *transfer.JobResult) { r.Progress.Discovery = transfer.DiscoveryFailed }, nil},
+		}, nil, false},
+		{"source drift", func(r *transfer.JobResult) { r.SourceDriftFault = drift }, nil, false},
+		{"incomplete discovery", func(r *transfer.JobResult) { r.Progress.Discovery = transfer.DiscoveryFailed }, nil, false},
 		{"failed settlement", func(r *transfer.JobResult) {
 			r.Settlement, _ = transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementFailed)
-		}, nil},
+		}, nil, false},
 		{"spoofed selection error without authoritative reason", func(r *transfer.JobResult) {
 			r.SelectionFailureReason = 0
 			r.SelectionResolutionFailure = spoofedMissingSelectionError{}
-		}, nil},
-		{"busy non-idle operation", nil, func(a *retainedAttemptAuthority) { a.busy = true }},
+		}, nil, false},
+		{"busy non-idle operation", nil, func(a *retainedAttemptAuthority) { a.busy = true }, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			result := publishedMissingSelectionResult(t)
@@ -291,8 +292,9 @@ func TestMissingSelectionKeepsOperationWhileOtherWorkRemains(t *testing.T) {
 			completed, authority, _ := runSettledSelectionAttempt(
 				t, SettlementInput{Result: result}, test.configureAuthority, false,
 			)
-			if authority.discards != 0 || completed.Value.Recovery.Retention != RetentionCheckpoints {
-				t.Fatalf("discards=%d recovery=%+v", authority.discards, completed.Value.Recovery)
+			if authority.discards != 0 || completed.Value.Recovery.Retention != RetentionCheckpoints ||
+				completed.Value.Recovery.NeedsInspection() != test.wantInspection {
+				t.Fatalf("discards=%d recovery=%+v wantInspection=%t", authority.discards, completed.Value.Recovery, test.wantInspection)
 			}
 		})
 	}
@@ -314,8 +316,8 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		rec.Reason != RecoverySelectionMissing || !rec.NeedsInspection() ||
 		rec.RetryableAfterInspection() ||
 		!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
-		!errors.Is(completed.Err, discardErr) || !errors.Is(completed.CleanupError, discardErr) ||
-		completed.CleanupClass != task.FailureLocal {
+		errors.Is(completed.Err, discardErr) || !errors.Is(completed.CleanupError, discardErr) ||
+		completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 		t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 	}
 	retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
@@ -344,8 +346,8 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 			rec.CleanupPending() || rec.RetryableAfterInspection() ||
 			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
-			!errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-			completed.CleanupClass != task.FailureLocal {
+			errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
@@ -373,8 +375,8 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 			rec != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 			rec.CleanupPending() || rec.RetryableAfterInspection() ||
 			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
-			!errors.Is(completed.Err, context.DeadlineExceeded) || !errors.Is(completed.CleanupError, context.DeadlineExceeded) ||
-			completed.CleanupClass != task.FailureLocal {
+			errors.Is(completed.Err, context.DeadlineExceeded) || !errors.Is(completed.CleanupError, context.DeadlineExceeded) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
@@ -402,8 +404,8 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 			!hasFailure || !failure.Fault.SourceChanged() ||
 			rec.Retention != RetentionDiscarded || rec.CleanupPending() || !rec.NeedsInspection() ||
 			!rec.SourceExhausted() || rec.RetryableAfterInspection() ||
-			!errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-			completed.CleanupClass != task.FailureLocal {
+			errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
@@ -440,8 +442,8 @@ func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissi
 				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 				!slices.Equal(completed.Value.MissingSelectionPaths, tc.missingPath) ||
-				!errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-				completed.CleanupClass != task.FailureLocal {
+				errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
+				completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 				t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 			}
 		})
@@ -462,9 +464,11 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			completed.Err != nil ||
 			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
-			!errors.Is(completed.CleanupError, closeErr) {
+			!errors.Is(completed.CleanupError, closeErr) || completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 		}
 		if eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated"); found {
@@ -481,9 +485,11 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			completed.Err != nil ||
 			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
-			!errors.Is(completed.CleanupError, cleanupErr) {
+			!errors.Is(completed.CleanupError, cleanupErr) || completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 		}
 		eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
@@ -508,11 +514,14 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			false,
 		)
 		rec := completed.Value.Recovery
+		omittedFailure, hasOmitted := errors.AsType[Failure](completed.Err)
 		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			!hasOmitted || omittedFailure.Local != LocalSourceOmitted || errors.Is(completed.Err, closeErr) ||
 			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
-			!errors.Is(completed.CleanupError, closeErr) {
-			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
+			!errors.Is(completed.CleanupError, closeErr) || completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() {
+			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, omittedFailure)
 		}
 		if eval, found := findDiagnosticRecord(records, "receive.output_recovery_evaluated"); found {
 			t.Fatalf("clean RecoverySourceOmitted emitted unexpected recovery evaluation: %+v", eval)
@@ -532,8 +541,8 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			!hasFailure || failure.Code != FailureCapabilityInvalid ||
 			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryInvalidRequest}.WithInspectionRequired()) ||
 			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
-			!errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-			completed.CleanupClass != task.FailureLocal {
+			errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 			t.Fatalf("completion=%+v failure=%+v", completed, failure)
 		}
 	})

@@ -190,7 +190,7 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 	}{
 		{name: "unattended auto-retires", retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
 		{name: "interactive auto-retires without prompt", interactive: true, retention: RetentionDiscarded, reason: RecoveryTransferFailure, discards: 1},
-		{name: "busy skips auto-retire", interactive: true, busy: true, retention: RetentionCheckpoints, reason: RecoveryTransferFailure},
+		{name: "busy skips auto-retire", interactive: true, busy: true, retention: RetentionCheckpoints, reason: RecoveryTransferFailure, inspection: true},
 		{name: "discard failure escalates to cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), retention: RetentionCleanupPending, reason: RecoveryTransferFailure, inspection: true, discards: 1},
 		{name: "preexisting inspection skips auto-retire", interactive: true, failureCode: FailureOutputContract, retention: RetentionCheckpoints, reason: RecoveryContractFailure, inspection: true},
 	} {
@@ -226,8 +226,8 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 				failure, ok := errors.AsType[Failure](completed.Err)
 				if !ok || failure.Code != FailureShareStopped || completed.Outcome != task.OutcomeFailed ||
 					completed.FailureClass != task.FailureNetwork ||
-					!errors.Is(completed.Err, test.discardErr) || !errors.Is(completed.CleanupError, test.discardErr) ||
-					completed.CleanupClass != task.FailureLocal {
+					errors.Is(completed.Err, test.discardErr) || !errors.Is(completed.CleanupError, test.discardErr) ||
+					completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 					t.Fatalf("missing discard failure or primary share stop: recovery=%+v class=%d failure=%+v err=%v", recovery, completed.FailureClass, failure, completed.Err)
 				}
 			}
@@ -317,8 +317,9 @@ func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
 				rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
 				t.Fatalf("recovery=%+v prompts=%d discards=%d closes=%d", rec, prompts, authority.discards, authority.closes)
 			}
-			if tc.wantErr != nil && (!errors.Is(completed.Err, tc.wantErr) || !errors.Is(completed.CleanupError, tc.wantErr)) {
-				t.Fatalf("missing discard/close error: err=%v cleanupErr=%v want=%v", completed.Err, completed.CleanupError, tc.wantErr)
+			if tc.wantErr != nil && (errors.Is(completed.Err, tc.wantErr) || !errors.Is(completed.CleanupError, tc.wantErr) ||
+				completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid()) {
+				t.Fatalf("discard/close error violated orthogonal contract: err=%v cleanupErr=%v want=%v", completed.Err, completed.CleanupError, tc.wantErr)
 			}
 		})
 	}
@@ -356,7 +357,7 @@ func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 	}{
 		{name: "unattended auto-retires", class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionDiscarded, discards: 1},
 		{name: "interactive auto-retires without prompt", interactive: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionDiscarded, discards: 1},
-		{name: "busy skips auto-retire", interactive: true, busy: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, retention: RetentionCheckpoints},
+		{name: "busy skips auto-retire", interactive: true, busy: true, class: task.FailureSourceDrift, reason: RecoveryTransferFailure, inspection: true, retention: RetentionCheckpoints},
 		{name: "discard failure preserves source exhaustion and projects cleanup pending", interactive: true, discardErr: errors.New("remove scratch failed"), class: task.FailureSourceDrift, reason: RecoveryTransferFailure, inspection: true, retention: RetentionCleanupPending, discards: 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -394,8 +395,8 @@ func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 			if test.discardErr != nil {
 				failure, ok := errors.AsType[Failure](completed.Err)
 				if !ok || !failure.Fault.SourceChanged() || completed.Outcome != task.OutcomeFailed ||
-					!errors.Is(completed.Err, test.discardErr) || !errors.Is(completed.CleanupError, test.discardErr) ||
-					completed.CleanupClass != task.FailureLocal {
+					errors.Is(completed.Err, test.discardErr) || !errors.Is(completed.CleanupError, test.discardErr) ||
+					completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
 					t.Fatalf("missing discard failure or primary source drift: recovery=%+v failure=%+v err=%v", recovery, failure, completed.Err)
 				}
 			}
@@ -589,17 +590,18 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 			completed.Value.Recovery.Reason != RecoveryTransferFailure ||
 			!completed.Value.Recovery.RetryableAfterInspection() ||
 			completed.Value.Recovery.Retryable() ||
-			!errors.Is(completed.Err, context.DeadlineExceeded) ||
+			errors.Is(completed.Err, context.DeadlineExceeded) ||
 			!errors.Is(completed.CleanupError, context.DeadlineExceeded) ||
-			completed.CleanupClass != task.FailureLocal {
-			t.Fatalf("completed = %+v failure=%+v, want inspection preserving transport failure alongside close timeout", completed, failure)
+			completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() {
+			t.Fatalf("completed = %+v failure=%+v, want inspection preserving transport failure alongside orthogonal close timeout", completed, failure)
 		}
 		if len(completed.Value.ItemFailures.Files) != 1 || completed.Value.ItemFailures.Files[0].Kind != FileFailureTransfer {
 			t.Fatalf("ItemFailures = %+v, want transfer failure unaffected by close timeout", completed.Value.ItemFailures)
 		}
 	})
 
-	t.Run("authority close failure after caller cancellation owns primary local failure", func(t *testing.T) {
+	t.Run("authority close failure after caller cancellation surfaces solely via CleanupError", func(t *testing.T) {
 		prepared, authority := recoveryTestPreparation(t)
 		closeErr := errors.New("authority close failed")
 		authority.closeErr = closeErr
@@ -621,13 +623,45 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 			}
 			return settled
 		})
-		failure, hasFailure := errors.AsType[Failure](completed.Err)
-		if !hasFailure || !errors.Is(failure, closeErr) || failure.Interruption.Valid() ||
+		if completed.Err != nil ||
 			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			!errors.Is(completed.Err, context.Canceled) ||
 			!errors.Is(completed.CleanupError, closeErr) || completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() ||
 			!completed.Value.Recovery.NeedsInspection() {
-			t.Fatalf("completed = %+v failure=%+v, want close failure revoking cancellation", completed, failure)
+			t.Fatalf("completed = %+v, want nil primary Err with orthogonal close failure", completed)
+		}
+	})
+
+	t.Run("authority close failure after caller deadline preserves deadline primary error", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		closeErr := errors.New("authority close failed")
+		authority.closeErr = closeErr
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			*retained = prepared
+			settled, settleErr := Settle(SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:                 transfer.DirectTreeOutcomePaused,
+					TerminationInterruption: transfer.TransferInterruptionDeadline,
+					TerminationCause:        context.DeadlineExceeded,
+				},
+				ContextError: context.DeadlineExceeded,
+			})
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			return settled
+		})
+		failure, hasFailure := errors.AsType[Failure](completed.Err)
+		if !hasFailure || failure.Interruption != transfer.TransferInterruptionDeadline ||
+			errors.Is(completed.Err, closeErr) ||
+			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			!errors.Is(completed.CleanupError, closeErr) || completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() ||
+			!completed.Value.Recovery.NeedsInspection() {
+			t.Fatalf("completed = %+v failure=%+v, want deadline primary Err with orthogonal close failure", completed, failure)
 		}
 	})
 }
@@ -762,6 +796,23 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 					t.Fatalf("%s WithInspectionRequired() = %+v, want canonical %+v", tc.name, normalized, tc.outcome)
 				}
 			})
+		}
+	})
+
+	t.Run("WithRetention WithReason Normalized and Equal preserve canonical inspection equality", func(t *testing.T) {
+		inspected := RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryTransferFailure}.WithInspectionRequired()
+		canonicalCleanup := RecoveryOutcome{Retention: RetentionCleanupPending, Reason: RecoveryTransferFailure}
+		if got := inspected.WithRetention(RetentionCleanupPending); got != canonicalCleanup {
+			t.Fatalf("WithRetention(CleanupPending) = %+v, want canonical %+v", got, canonicalCleanup)
+		}
+		canonicalContract := RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoveryContractFailure}
+		if got := inspected.WithReason(RecoveryContractFailure); got != canonicalContract {
+			t.Fatalf("WithReason(ContractFailure) = %+v, want canonical %+v", got, canonicalContract)
+		}
+		denormalized := inspected
+		denormalized.Retention = RetentionCleanupPending
+		if !denormalized.Equal(canonicalCleanup) || denormalized.Normalized() != canonicalCleanup {
+			t.Fatalf("denormalized %+v failed Equal/Normalized against %+v", denormalized, canonicalCleanup)
 		}
 	})
 

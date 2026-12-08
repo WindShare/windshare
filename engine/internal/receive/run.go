@@ -175,12 +175,14 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 		completed, err := Settle(*settlement)
 		if err != nil {
 			return task.Completion[Result]{
-				Outcome:      task.OutcomeFailed,
-				FailureClass: task.FailureLocal,
-				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
-				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
-				CleanupError: cleanupErr,
-				CleanupClass: localCleanupClass(cleanupErr),
+				Settlement: task.Settlement{
+					Outcome:      task.OutcomeFailed,
+					FailureClass: task.FailureLocal,
+					Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+					CleanupError: cleanupErr,
+					CleanupClass: localCleanupClass(cleanupErr),
+				},
+				Value: Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
 			}
 		}
 		return completed
@@ -370,6 +372,7 @@ func finishAttachedAttempt(
 	if shareInstance.IsZero() && input.session != nil {
 		shareInstance = input.session.Snapshot().ShareInstance
 	}
+	cleanupErr := observation.cleanupFailure()
 	observation.complete()
 	elapsed := max(a.clock.Now().Sub(startedAt), 0)
 	connectivity := input.session.MetricsSnapshot(true)
@@ -383,15 +386,20 @@ func finishAttachedAttempt(
 		if relayStop != nil {
 			settlement.ConnectionError = errors.Join(settlement.ConnectionError, relayStop)
 		}
+		settlement.CleanupError = errors.Join(settlement.CleanupError, cleanupErr)
 		settlement.Elapsed = elapsed
 		settlement.Connectivity = connectivity
 		settled, err := Settle(*settlement)
 		if err != nil {
 			return task.Completion[Result]{
-				Outcome:      task.OutcomeFailed,
-				FailureClass: task.FailureLocal,
-				Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
-				Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+				Settlement: task.Settlement{
+					Outcome:      task.OutcomeFailed,
+					FailureClass: task.FailureLocal,
+					Err:          errors.Join(Failure{Cause: err}, settlement.diagnosticCauses()),
+					CleanupError: settlement.CleanupError,
+					CleanupClass: localCleanupClass(settlement.CleanupError),
+				},
+				Value: Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
 			}
 		}
 		return settled
@@ -403,7 +411,7 @@ func finishAttachedAttempt(
 		relayStop:      relayStop,
 		contextErr:     ctx.Err(),
 	})
-	completed := settlePreparationFailure(step, failure, ctx.Err(), nil)
+	completed := settlePreparationFailure(step, failure, ctx.Err(), cleanupErr)
 	completed.Value.ShareInstance = shareInstance
 	completed.Value.Destination = input.outDir
 	completed.Value.Elapsed = elapsed

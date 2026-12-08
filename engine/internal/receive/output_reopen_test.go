@@ -365,8 +365,9 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 				if !hasFailure || failure.Code != test.wantCode {
 					t.Fatalf("cleanupErr=%v primary failure = (%+v, %t), want code %d", cleanupErr, failure, hasFailure, test.wantCode)
 				}
-				if cleanupErr != nil && (!errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) || settled.CleanupClass != task.FailureLocal) {
-					t.Fatalf("cleanupErr lost orthogonal cleanup state: settled=%+v", settled)
+				if cleanupErr != nil && (errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
+					settled.CleanupClass != task.FailureLocal || !settled.Settlement.Valid()) {
+					t.Fatalf("cleanupErr violated orthogonal cleanup contract: settled=%+v", settled)
 				}
 			}
 		})

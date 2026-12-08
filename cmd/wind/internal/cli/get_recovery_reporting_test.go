@@ -107,7 +107,7 @@ func reportSettledReceive(
 		t.Fatal(err)
 	}
 	if overrideRetention != nil {
-		settled.Value.Recovery.Retention = *overrideRetention
+		settled.Value.Recovery = settled.Value.Recovery.WithRetention(*overrideRetention)
 	}
 	code, stderr := reportReceiveCompletion(t, settled, selection)
 	return code, stderr, input.Operation

@@ -224,9 +224,10 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			if cleanupSettled.Outcome != task.OutcomeFailed ||
 				cleanupSettled.FailureClass != task.FailureUsage ||
 				!hasFailure || settledFailure.Local != LocalSelectionMissing ||
-				!errors.Is(cleanupSettled.Err, cleanupErr) ||
+				errors.Is(cleanupSettled.Err, cleanupErr) ||
 				!errors.Is(cleanupSettled.CleanupError, cleanupErr) ||
 				cleanupSettled.CleanupClass != task.FailureLocal ||
+				!cleanupSettled.Settlement.Valid() ||
 				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
 				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
@@ -249,8 +250,9 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	})
 	authorityFailure, hasAuthorityFailure := errors.AsType[Failure](authorityCloseSettled.Err)
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
-		!errors.Is(authorityCloseSettled.Err, closeErr) ||
+		errors.Is(authorityCloseSettled.Err, closeErr) ||
 		authorityCloseSettled.CleanupClass != task.FailureLocal ||
+		!authorityCloseSettled.Settlement.Valid() ||
 		authorityCloseSettled.Outcome != task.OutcomeFailed ||
 		authorityCloseSettled.FailureClass != task.FailureUsage ||
 		!hasAuthorityFailure || authorityFailure.Local != LocalSelectionMissing ||
@@ -274,9 +276,10 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	if err != nil || transferCleanupSettled.Outcome != task.OutcomeFailed ||
 		transferCleanupSettled.FailureClass != task.FailureUsage ||
 		!hasTransferFailure || transferFailure.Local != LocalSelectionMissing ||
-		!errors.Is(transferCleanupSettled.Err, transferCleanupErr) ||
+		errors.Is(transferCleanupSettled.Err, transferCleanupErr) ||
 		!errors.Is(transferCleanupSettled.CleanupError, transferCleanupErr) ||
 		transferCleanupSettled.CleanupClass != task.FailureLocal ||
+		!transferCleanupSettled.Settlement.Valid() ||
 		transferCleanupSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
 		!transferCleanupSettled.Value.Recovery.NeedsInspection() ||
 		transferCleanupSettled.Value.Recovery.RetryableAfterInspection() ||
