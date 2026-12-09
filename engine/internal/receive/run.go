@@ -26,7 +26,7 @@ const (
 	receiveSleepInhibitReason = "WindShare active download"
 )
 
-func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) (completed task.Completion[Result]) {
+func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) (outcome attemptOutcome) {
 	if input.session != nil {
 		return runAttachedAttempt(ctx, input, deps, retained)
 	}
@@ -44,7 +44,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 	}
 	var settlement *SettlementInput
 	step := stepReady
-	defer func() { completed = active.settleAttempt(ctx, settlement, step, startedAt) }()
+	defer func() { outcome = active.finishAttempt(ctx, settlement, step, startedAt) }()
 	if retained.authority == nil {
 		*retained, step = a.prepareGetOutput(ctx, input, observation)
 		if step != stepReady {
@@ -140,7 +140,7 @@ func runAttempt(ctx context.Context, input preparedRequest, deps Dependencies, r
 
 // Teardown participates in settlement, so recovery advice must include its
 // outcome rather than being decided while an attempt still owns resources.
-func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *SettlementInput, step stepOutcome, startedAt time.Time) task.Completion[Result] {
+func (active *receiveOperation) finishAttempt(ctx context.Context, settlement *SettlementInput, step stepOutcome, startedAt time.Time) attemptOutcome {
 	cleanup := active.close()
 	elapsed := max(active.runner.clock.Now().Sub(startedAt), 0)
 	connectivity := active.metrics.Snapshot(true)
@@ -160,39 +160,23 @@ func (active *receiveOperation) settleAttempt(ctx context.Context, settlement *S
 			relayStop = relayset.ErrReceiverShareStopped
 		}
 	}
-	if settlement != nil {
-		if settlement.ShareInstance.IsZero() {
-			settlement.ShareInstance = shareInstance
-		}
-		if peerStop != nil {
-			settlement.RuntimeError = peerStop
-		}
-		if relayStop != nil {
-			settlement.ConnectionError = errors.Join(settlement.ConnectionError, relayStop)
-		}
-		settlement.OutputCleanupError = joinOptionalError(settlement.OutputCleanupError, cleanup.output)
-		settlement.RuntimeCleanupError = joinOptionalError(settlement.RuntimeCleanupError, cleanup.runtime)
-		settlement.Elapsed = elapsed
-		settlement.Connectivity = connectivity
-		completed, err := Settle(*settlement)
-		if err != nil {
-			return settleContractError(*settlement, err)
-		}
-		return completed
-	}
-	step, failure := enrichPreparationFailure(step, active.observation.failureSnapshot(), preparationFailureEvidence{
-		admissionErr:   admissionErr,
-		replacementErr: active.replacementFailure(),
-		peerStop:       peerStop,
-		relayStop:      relayStop,
-		contextErr:     ctx.Err(),
-	})
-	completed := settlePreparationFailure(step, failure, ctx.Err(), cleanup)
-	completed.Value.ShareInstance = shareInstance
-	completed.Value.Destination = active.input.outDir
-	completed.Value.Elapsed = elapsed
-	completed.Value.Connectivity = connectivity
-	return completed
+	return buildAttemptOutcome(
+		settlement,
+		step,
+		active.observation.failureSnapshot(),
+		preparationFailureEvidence{
+			admissionErr:   admissionErr,
+			replacementErr: active.replacementFailure(),
+			peerStop:       peerStop,
+			relayStop:      relayStop,
+			contextErr:     ctx.Err(),
+		},
+		cleanup,
+		shareInstance,
+		active.input.outDir,
+		elapsed,
+		connectivity,
+	)
 }
 
 func runWithSleepInhibition(inhibitor SleepInhibitor, sink diagnostics.Sink, fn func() transfer.JobResult) transfer.JobResult {
@@ -230,7 +214,7 @@ func runAttachedAttempt(
 	input preparedRequest,
 	deps Dependencies,
 	retained *getOutputPreparation,
-) (completed task.Completion[Result]) {
+) (outcome attemptOutcome) {
 	a := &runner{
 		getOutputFactory: input.output,
 		control:          deps.Control,
@@ -247,7 +231,7 @@ func runAttachedAttempt(
 	acquireAttempted := false
 	step := stepReady
 	defer func() {
-		completed = finishAttachedAttempt(ctx, a, input, startedAt, lease, acquireAttempted, observation, settlement, step)
+		outcome = finishAttachedAttempt(ctx, a, input, startedAt, lease, acquireAttempted, observation, settlement, step)
 	}()
 
 	if retained.authority == nil {
@@ -348,7 +332,7 @@ func finishAttachedAttempt(
 	observation getObservation,
 	settlement *SettlementInput,
 	step stepOutcome,
-) task.Completion[Result] {
+) attemptOutcome {
 	var shareInstance catalog.ShareInstance
 	var admissionErr, replacementErr, peerStop, relayStop error
 	if lease != nil {
@@ -369,39 +353,63 @@ func finishAttachedAttempt(
 	observation.complete()
 	elapsed := max(a.clock.Now().Sub(startedAt), 0)
 	connectivity := input.session.MetricsSnapshot(true)
+	return buildAttemptOutcome(
+		settlement,
+		step,
+		observation.failureSnapshot(),
+		preparationFailureEvidence{
+			admissionErr:   admissionErr,
+			replacementErr: replacementErr,
+			peerStop:       peerStop,
+			relayStop:      relayStop,
+			contextErr:     ctx.Err(),
+		},
+		cleanup,
+		shareInstance,
+		input.outDir,
+		elapsed,
+		connectivity,
+	)
+}
+
+func buildAttemptOutcome(
+	settlement *SettlementInput,
+	step stepOutcome,
+	failureSnapshot Failure,
+	evidence preparationFailureEvidence,
+	cleanup cleanupErrors,
+	shareInstance catalog.ShareInstance,
+	destination string,
+	elapsed time.Duration,
+	connectivity downloadmetrics.Snapshot,
+) attemptOutcome {
 	if settlement != nil {
 		if settlement.ShareInstance.IsZero() {
 			settlement.ShareInstance = shareInstance
 		}
-		if peerStop != nil {
-			settlement.RuntimeError = peerStop
+		if evidence.peerStop != nil {
+			settlement.RuntimeError = evidence.peerStop
 		}
-		if relayStop != nil {
-			settlement.ConnectionError = errors.Join(settlement.ConnectionError, relayStop)
+		if evidence.relayStop != nil {
+			settlement.ConnectionError = errors.Join(settlement.ConnectionError, evidence.relayStop)
 		}
 		settlement.OutputCleanupError = joinOptionalError(settlement.OutputCleanupError, cleanup.output)
 		settlement.RuntimeCleanupError = joinOptionalError(settlement.RuntimeCleanupError, cleanup.runtime)
 		settlement.Elapsed = elapsed
 		settlement.Connectivity = connectivity
-		settled, err := Settle(*settlement)
-		if err != nil {
-			return settleContractError(*settlement, err)
-		}
-		return settled
+		return transferAttemptOutcome(*settlement)
 	}
-	step, failure := enrichPreparationFailure(step, observation.failureSnapshot(), preparationFailureEvidence{
-		admissionErr:   admissionErr,
-		replacementErr: replacementErr,
-		peerStop:       peerStop,
-		relayStop:      relayStop,
-		contextErr:     ctx.Err(),
+	step, failure := enrichPreparationFailure(step, failureSnapshot, evidence)
+	return preparationAttemptOutcome(preparationOutcome{
+		step:          step,
+		failure:       failure,
+		contextErr:    evidence.contextErr,
+		cleanup:       cleanup,
+		shareInstance: shareInstance,
+		destination:   destination,
+		elapsed:       elapsed,
+		connectivity:  connectivity,
 	})
-	completed := settlePreparationFailure(step, failure, ctx.Err(), cleanup)
-	completed.Value.ShareInstance = shareInstance
-	completed.Value.Destination = input.outDir
-	completed.Value.Elapsed = elapsed
-	completed.Value.Connectivity = connectivity
-	return completed
 }
 
 func (a *runner) runTransferJob(ctx context.Context, job *transfer.TransferJob, observation getObservation, observeContent func(context.Context)) transfer.JobResult {
@@ -477,12 +485,106 @@ func getSettlementStopReason(contextErr, admissionErr, runtimeErr, connectionErr
 	}
 }
 
+type attemptOutcomeKind uint8
+
+const (
+	attemptOutcomeUnset attemptOutcomeKind = iota
+	attemptOutcomeTransfer
+	attemptOutcomePreparation
+)
+
+type preparationOutcome struct {
+	step          stepOutcome
+	failure       Failure
+	contextErr    error
+	cleanup       cleanupErrors
+	shareInstance catalog.ShareInstance
+	destination   string
+	elapsed       time.Duration
+	connectivity  downloadmetrics.Snapshot
+}
+
+// attemptOutcome carries the unsettled evidence collected by one standalone or
+// attached attempt so runOperation owns a single authoritative settlement pass
+// across auto/manual Discard, Authority.Close, and interactive retries.
+type attemptOutcome struct {
+	kind        attemptOutcomeKind
+	transfer    SettlementInput
+	preparation preparationOutcome
+}
+
+func transferAttemptOutcome(input SettlementInput) attemptOutcome {
+	return attemptOutcome{kind: attemptOutcomeTransfer, transfer: input}
+}
+
+func preparationAttemptOutcome(prep preparationOutcome) attemptOutcome {
+	return attemptOutcome{kind: attemptOutcomePreparation, preparation: prep}
+}
+
+func (outcome attemptOutcome) runtimeCleanupError() error {
+	switch outcome.kind {
+	case attemptOutcomeTransfer:
+		return outcome.transfer.RuntimeCleanupError
+	case attemptOutcomePreparation:
+		return outcome.preparation.cleanup.runtime
+	default:
+		return nil
+	}
+}
+
+func (outcome attemptOutcome) settle(extra cleanupErrors) task.Completion[Result] {
+	switch outcome.kind {
+	case attemptOutcomeTransfer:
+		input := outcome.transfer
+		input.OutputCleanupError = joinOptionalError(input.OutputCleanupError, extra.output)
+		input.RuntimeCleanupError = joinOptionalError(extra.runtime, input.RuntimeCleanupError)
+		completed, err := Settle(input)
+		if err != nil {
+			return settleContractError(input, err)
+		}
+		return completed
+	case attemptOutcomePreparation:
+		prep := outcome.preparation
+		cleanup := cleanupErrors{
+			output:  joinOptionalError(prep.cleanup.output, extra.output),
+			runtime: joinOptionalError(extra.runtime, prep.cleanup.runtime),
+		}
+		completed := settlePreparationFailure(prep.step, prep.failure, prep.contextErr, cleanup)
+		completed.Value.ShareInstance = prep.shareInstance
+		completed.Value.Destination = prep.destination
+		completed.Value.Elapsed = prep.elapsed
+		completed.Value.Connectivity = prep.connectivity
+		return completed
+	default:
+		cleanupErr := extra.combined()
+		rec := RecoveryOutcome{}
+		if extra.output != nil {
+			rec = rec.WithInspectionRequired()
+		}
+		return task.Completion[Result]{
+			Outcome:      task.OutcomeFailed,
+			FailureClass: task.FailureLocal,
+			Err:          ErrInvalidResult,
+			CleanupError: cleanupErr,
+			CleanupClass: localCleanupClass(cleanupErr),
+			Value: Result{
+				CleanupScope: extra.scope(),
+				Recovery:     rec,
+			},
+		}
+	}
+}
+
 func settleContractError(settlement SettlementInput, err error) task.Completion[Result] {
 	combinedCleanup := cleanupErrors{
 		output:  settlement.OutputCleanupError,
 		runtime: settlement.RuntimeCleanupError,
 	}
 	cleanupErr := combinedCleanup.combined()
+	rec := RecoveryOutcome{Reason: RecoveryContractFailure}
+	if settlement.OutputCleanupError != nil {
+		rec = rec.WithInspectionRequired()
+	}
 	return task.Completion[Result]{
 		Outcome:      task.OutcomeFailed,
 		FailureClass: task.FailureLocal,
@@ -490,8 +592,15 @@ func settleContractError(settlement SettlementInput, err error) task.Completion[
 		CleanupError: cleanupErr,
 		CleanupClass: localCleanupClass(cleanupErr),
 		Value: Result{
-			CleanupScope: combinedCleanup.scope(),
-			Recovery:     RecoveryOutcome{Reason: RecoveryContractFailure},
+			CleanupScope:        combinedCleanup.scope(),
+			Recovery:            rec,
+			ShareInstance:       settlement.ShareInstance,
+			Operation:           settlement.Operation,
+			Job:                 settlement.Job,
+			Destination:         settlement.Destination,
+			DestinationAdjusted: settlement.DestinationAdjusted,
+			Elapsed:             settlement.Elapsed,
+			Connectivity:        settlement.Connectivity,
 		},
 	}
 }

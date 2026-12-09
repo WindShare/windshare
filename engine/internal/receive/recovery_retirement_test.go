@@ -116,7 +116,7 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 					return RecoveryRetry, nil
 				},
 			}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				*retained = prepared
 				var job transfer.JobResult
 				if tc.retirement == output.OperationRetained {
@@ -134,16 +134,12 @@ func TestNonIdleRetainedOutputRequiresInspectionInsteadOfAdvisingRetry(t *testin
 						tc.sourceOmitted,
 					)
 				}
-				result, settleErr := Settle(SettlementInput{
+				return transferAttemptOutcome(SettlementInput{
 					Result:          job,
 					RuntimeError:    tc.runtimeErr,
 					ConnectionError: tc.connectionErr,
 					Retirement:      tc.retirement,
 				})
-				if settleErr != nil {
-					t.Fatal(settleErr)
-				}
-				return result
 			})
 			stream.Close()
 			var records []diagnostics.Record
@@ -497,14 +493,14 @@ func TestRunOperationContractFailurePreservesReasonAcrossRetirementStates(t *tes
 				Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 				Connectivity: ConnectivityRelayOnly,
 				Diagnostics:  stream.Sink(),
-			}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				*retained = prepared
-				return task.Completion[Result]{
-					Outcome:      task.OutcomeFailed,
-					FailureClass: task.FailureLocal,
-					Value:        Result{Recovery: RecoveryOutcome{Reason: RecoveryContractFailure}},
-					Err:          Failure{Cause: ErrInvalidResult},
-				}
+				return transferAttemptOutcome(SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:                transfer.DirectTreeOutcomePartial,
+						SelectionFailureReason: transfer.SelectionFailureReason(99),
+					},
+				})
 			})
 			stream.Close()
 			var records []diagnostics.Record
@@ -532,31 +528,27 @@ func TestRunOperationContractFailurePreservesReasonAcrossRetirementStates(t *tes
 }
 
 func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *testing.T) {
-	unfinishedMissingSelection := func(t *testing.T) task.Completion[Result] {
+	unfinishedMissingSelection := func(t *testing.T) attemptOutcome {
 		t.Helper()
 		job := publishedMissingSelectionResult(t)
 		job.Progress.DiscoveredFiles = 2
 		job.Progress.DiscoveredBytes = 8
 		job.Progress.RestartReusableBytes = 2
 		job.Progress.FileOutcomes.PausedFiles = 1
-		settled, err := Settle(SettlementInput{Result: job})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return settled
+		return transferAttemptOutcome(SettlementInput{Result: job})
 	}
 
 	for _, tc := range []struct {
 		name        string
-		attempt     func(*testing.T) task.Completion[Result]
+		attempt     func(*testing.T) attemptOutcome
 		wantOutcome task.Outcome
 		wantClass   task.FailureClass
 		wantReason  RecoveryReason
 	}{
 		{
 			name: "invalid request",
-			attempt: func(*testing.T) task.Completion[Result] {
-				return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureInvalidInput}, nil, cleanupErrors{})
+			attempt: func(*testing.T) attemptOutcome {
+				return preparationAttemptOutcome(preparationOutcome{step: stepInvalidRequest, failure: Failure{Code: FailureInvalidInput}})
 			},
 			wantOutcome: task.OutcomeFailed,
 			wantClass:   task.FailureUsage,
@@ -571,12 +563,8 @@ func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *tes
 		},
 		{
 			name: "unclassified zero reason",
-			attempt: func(*testing.T) task.Completion[Result] {
-				return task.Completion[Result]{
-					Outcome:      task.OutcomeFailed,
-					FailureClass: task.FailureLocal,
-					Err:          ErrInvalidResult,
-				}
+			attempt: func(*testing.T) attemptOutcome {
+				return attemptOutcome{}
 			},
 			wantOutcome: task.OutcomeFailed,
 			wantClass:   task.FailureLocal,
@@ -584,8 +572,8 @@ func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *tes
 		},
 		{
 			name: "confirmed relay share stop",
-			attempt: func(*testing.T) task.Completion[Result] {
-				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: relayset.ErrReceiverShareStopped}, nil, cleanupErrors{})
+			attempt: func(*testing.T) attemptOutcome {
+				return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: relayset.ErrReceiverShareStopped}})
 			},
 			wantOutcome: task.OutcomeFailed,
 			wantClass:   task.FailureNetwork,
@@ -593,12 +581,8 @@ func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *tes
 		},
 		{
 			name: "exhausted source drift",
-			attempt: func(t *testing.T) task.Completion[Result] {
-				settled, err := Settle(pureSourceDrift(t))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return settled
+			attempt: func(t *testing.T) attemptOutcome {
+				return transferAttemptOutcome(pureSourceDrift(t))
 			},
 			wantOutcome: task.OutcomePartial,
 			wantClass:   task.FailureSourceDrift,
@@ -621,7 +605,7 @@ func TestNonIdleRetainedOutputRequiresInspectionAcrossNonRetryableReasons(t *tes
 					prompts++
 					return RecoveryExit, nil
 				},
-			}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				*retained = prepared
 				return tc.attempt(t)
 			})

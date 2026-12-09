@@ -73,14 +73,10 @@ func runSettledSelectionAttempt(
 		}
 	}
 	attempts := 0
-	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		attempts++
 		*retained = prepared
-		settled, settleErr := Settle(input)
-		if settleErr != nil {
-			t.Fatal(settleErr)
-		}
-		return settled
+		return transferAttemptOutcome(input)
 	})
 	stream.Close()
 	var records []diagnostics.Record
@@ -187,11 +183,11 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 			return RecoveryRetry, nil
 		},
 	}
-	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		attempts++
 		if attempts == 1 {
 			*retained = prepared
-			settled, settleErr := Settle(SettlementInput{
+			return transferAttemptOutcome(SettlementInput{
 				Result: transfer.JobResult{
 					Outcome:                    transfer.DirectTreeOutcomePaused,
 					TerminationFault:           transport,
@@ -213,12 +209,8 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 					},
 				},
 			})
-			if settleErr != nil {
-				t.Fatal(settleErr)
-			}
-			return settled
 		}
-		settled, settleErr := Settle(SettlementInput{
+		return transferAttemptOutcome(SettlementInput{
 			Result: transfer.JobResult{
 				Outcome:                    transfer.DirectTreeOutcomePartial,
 				Settlement:                 partial,
@@ -240,10 +232,6 @@ func TestInterruptedMissingSelectionRetiresAfterRetryCompletesMatchedWork(t *tes
 				},
 			},
 		})
-		if settleErr != nil {
-			t.Fatal(settleErr)
-		}
-		return settled
 	})
 	if attempts != 2 || prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
 		completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
@@ -531,9 +519,9 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			retained.authority = &failedOutputAuthority{closeErr: closeErr}
-			return settlePreparationFailure(stepInvalidRequest, Failure{Code: FailureCapabilityInvalid}, nil, cleanupErrors{})
+			return preparationAttemptOutcome(preparationOutcome{step: stepInvalidRequest, failure: Failure{Code: FailureCapabilityInvalid}})
 		})
 		rec := completed.Value.Recovery
 		failure, hasFailure := errors.AsType[Failure](completed.Err)

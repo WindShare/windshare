@@ -20,16 +20,12 @@ func TestSourceOmissionsDoNotOfferRetryOrClaimRetainedCheckpoints(t *testing.T) 
 		},
 	}
 	attempts := 0
-	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		attempts++
 		*retained = prepared
 		job := successfulJobResult(t)
 		job.Progress.SourceOmittedEntries = 1
-		result, err := Settle(SettlementInput{Result: job})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return result
+		return transferAttemptOutcome(SettlementInput{Result: job})
 	})
 	if attempts != 1 || authority.closes != 1 || authority.discards != 0 ||
 		completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureLocal ||

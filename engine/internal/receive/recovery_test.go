@@ -95,19 +95,19 @@ func TestReceiveAttemptLifetimeKeepsOneOperationUntilDecision(t *testing.T) {
 			if test.unattended {
 				request.OnPause = nil
 			}
-			result := runOperation(ctx, request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			result := runOperation(ctx, request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				attempts++
 				if attempts == 1 {
 					*retained = getOutputPreparation{authority: authority, operation: &operation}
 					if test.cancel {
 						cancel()
 					}
-					return settlePreparationFailure(stepLocalFailure, Failure{}, nil, cleanupErrors{})
+					return preparationAttemptOutcome(preparationOutcome{step: stepLocalFailure})
 				}
 				if retained.operation != &operation || authority.closes != 0 {
 					t.Fatal("retry replaced or released output authority")
 				}
-				return task.Completion[Result]{Outcome: task.OutcomeSuccess}
+				return transferAttemptOutcome(SettlementInput{Result: successfulJobResult(t)})
 			})
 			if attempts != test.attempts || result.Value.Recovery.Retention != test.outcome || authority.closes != 1 || authority.discards != test.discarded {
 				t.Fatalf("attempts=%d recovery=%v close=%d discard=%d", attempts, result.Value.Recovery, authority.closes, authority.discards)
@@ -199,7 +199,7 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 			Connectivity: ConnectivityRelayOnly,
 			Diagnostics:  stream.Sink(),
 			OnPause:      onPause,
-		}, Dependencies{}, func(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
 			return attempt(ctx, input, deps, retained)
 		})
@@ -214,8 +214,8 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 	t.Run("evaluated and decision events emit readable text tokens", func(t *testing.T) {
 		records := runWithRecords(t, nil, func(context.Context, Pause) (RecoveryAction, error) {
 			return RecoveryExit, nil
-		}, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) task.Completion[Result] {
-			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{})
+		}, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) attemptOutcome {
+			return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: errors.New("connection lost")}})
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||
@@ -237,15 +237,11 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 	t.Run("post-completion cleanup pending logs transfer_completed instead of numeric enum", func(t *testing.T) {
 		records := runWithRecords(t, func(authority *retainedAttemptAuthority) {
 			authority.retirement = output.OperationCleanupPending
-		}, nil, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) task.Completion[Result] {
-			settled, err := Settle(SettlementInput{
+		}, nil, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) attemptOutcome {
+			return transferAttemptOutcome(SettlementInput{
 				Result:     postCompletionRetirementJobResult(t, errors.New("retire scratch dir failed"), transferfault.Fault{}, 0),
 				Retirement: output.OperationCleanupPending,
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return settled
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||
@@ -259,12 +255,8 @@ func TestRecoveryDiagnosticsEmitReadableEnumText(t *testing.T) {
 	})
 
 	t.Run("unclassified zero reason logs unclassified", func(t *testing.T) {
-		records := runWithRecords(t, nil, nil, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) task.Completion[Result] {
-			return task.Completion[Result]{
-				Outcome:      task.OutcomeFailed,
-				FailureClass: task.FailureLocal,
-				Err:          ErrInvalidResult,
-			}
+		records := runWithRecords(t, nil, nil, func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) attemptOutcome {
+			return attemptOutcome{}
 		})
 		evaluated, ok := findDiagnosticRecord(records, "receive.output_recovery_evaluated")
 		if !ok ||

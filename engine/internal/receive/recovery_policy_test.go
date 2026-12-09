@@ -37,13 +37,13 @@ func TestInvalidSelectionPreservesProgressWithoutOfferingSameRequestRetry(t *tes
 					return RecoveryExit, nil
 				}
 			}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				attempts++
 				if attempts > 1 {
 					t.Fatal("repeated a request whose selection is missing")
 				}
 				*retained = prepared
-				result, err := Settle(SettlementInput{Result: transfer.JobResult{
+				return transferAttemptOutcome(SettlementInput{Result: transfer.JobResult{
 					Outcome:                    transfer.DirectTreeOutcomePartial,
 					SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 					SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
@@ -53,10 +53,6 @@ func TestInvalidSelectionPreservesProgressWithoutOfferingSameRequestRetry(t *tes
 						FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 1},
 					},
 				}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				return result
 			})
 			if attempts != 1 || authority.closes != 1 || authority.discards != 0 ||
 				completed.FailureClass != task.FailureUsage || completed.Outcome != task.OutcomePartial ||
@@ -113,18 +109,14 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 				}
 				return RecoveryRetry, nil
 			}}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				attempts++
 				if attempts == 1 {
 					*retained = prepared
 					if test.collision {
 						job := transfer.JobResult{Outcome: transfer.DirectTreeOutcomePartial}
 						job.Progress.FileOutcomes.CollisionFiles = 1
-						result, err := Settle(SettlementInput{Result: job})
-						if err != nil {
-							t.Fatal(err)
-						}
-						return result
+						return transferAttemptOutcome(SettlementInput{Result: job})
 					}
 					step := stepLocalFailure
 					switch test.class {
@@ -133,12 +125,16 @@ func TestRecoveryDistinguishesRequestAndContractFailuresFromRepairableFailures(t
 					case task.FailureNetwork:
 						step = stepNetworkFailure
 					}
-					return settlePreparationFailure(step, test.failure, nil, cleanupErrors{output: test.cleanup})
+					return preparationAttemptOutcome(preparationOutcome{
+						step:    step,
+						failure: test.failure,
+						cleanup: cleanupErrors{output: test.cleanup},
+					})
 				}
 				if attempts != 2 || !test.retry || retained.operation != prepared.operation {
 					t.Fatal("retry changed the retained operation or repeated a terminal failure")
 				}
-				return task.Completion[Result]{Outcome: task.OutcomeSuccess}
+				return transferAttemptOutcome(SettlementInput{Result: successfulJobResult(t)})
 			})
 			if test.retry {
 				if attempts != 2 || prompts != 1 || completed.Outcome != task.OutcomeSuccess {
@@ -206,14 +202,17 @@ func TestStoppedShareRecoveryRetiresRetainedOutputAuthority(t *testing.T) {
 					return RecoveryExit, nil
 				}
 			}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				attempts++
 				*retained = prepared
 				step := stepNetworkFailure
 				if test.failureCode != 0 {
 					step = stepLocalFailure
 				}
-				return settlePreparationFailure(step, Failure{Code: test.failureCode, Cause: relayset.ErrReceiverShareStopped}, nil, cleanupErrors{})
+				return preparationAttemptOutcome(preparationOutcome{
+					step:    step,
+					failure: Failure{Code: test.failureCode, Cause: relayset.ErrReceiverShareStopped},
+				})
 			})
 			recovery := completed.Value.Recovery
 			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
@@ -304,9 +303,12 @@ func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
 					return RecoveryDiscard, nil
 				},
 			}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, ret *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, ret *getOutputPreparation) attemptOutcome {
 				*ret = prepared
-				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{})
+				return preparationAttemptOutcome(preparationOutcome{
+					step:    stepNetworkFailure,
+					failure: Failure{Cause: errors.New("connection lost")},
+				})
 			})
 			rec := completed.Value.Recovery
 			if prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
@@ -372,14 +374,10 @@ func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 					return RecoveryExit, nil
 				}
 			}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				attempts++
 				*retained = prepared
-				result, err := Settle(pureSourceDrift(t))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return result
+				return transferAttemptOutcome(pureSourceDrift(t))
 			})
 			recovery := completed.Value.Recovery
 			if attempts != 1 || prompts != 0 || authority.discards != test.discards ||
@@ -411,13 +409,9 @@ func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 		input.Result.Progress.RestartReusableBytes = 1 << 20
 		completed := runOperation(t.Context(), Request{
 			Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			result, err := Settle(input)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return result
+			return transferAttemptOutcome(input)
 		})
 		rec := completed.Value.Recovery
 		if completed.FailureClass != task.FailureSourceDrift || authority.discards != 1 ||
@@ -487,23 +481,15 @@ func TestSourceDriftKeepsRetryWhileOtherWorkCanFinish(t *testing.T) {
 				}
 				return RecoveryRetry, nil
 			}}
-			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+			completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 				attempts++
 				if attempts > 1 {
-					result, err := Settle(pureSourceDrift(t))
-					if err != nil {
-						t.Fatal(err)
-					}
-					return result
+					return transferAttemptOutcome(pureSourceDrift(t))
 				}
 				*retained = prepared
 				input := pureSourceDrift(t)
 				test.mutate(&input)
-				result, err := Settle(input)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return result
+				return transferAttemptOutcome(input)
 			})
 			recovery := completed.Value.Recovery
 			if attempts != 2 || prompts != 1 || authority.discards != 1 || recovery.Retention != RetentionDiscarded ||
@@ -534,9 +520,9 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 				return RecoveryExit, nil
 			},
 		}
-		runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			settled, settleErr := Settle(SettlementInput{
+			return transferAttemptOutcome(SettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
 					TerminationFault: terminalTransport,
@@ -546,10 +532,6 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 				},
 				ReplacementError: relayset.ErrReceiverWaitExpired,
 			})
-			if settleErr != nil {
-				t.Fatal(settleErr)
-			}
-			return settled
 		})
 		if !errors.Is(observed.Cause, relayset.ErrReceiverWaitExpired) {
 			t.Fatalf("Pause.Cause = %v, want wrapped %v", observed.Cause, relayset.ErrReceiverWaitExpired)
@@ -566,9 +548,9 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
 		}
-		completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			settled, settleErr := Settle(SettlementInput{
+			return transferAttemptOutcome(SettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
 					TerminationFault: terminalTransport,
@@ -577,10 +559,6 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 					}},
 				},
 			})
-			if settleErr != nil {
-				t.Fatal(settleErr)
-			}
-			return settled
 		})
 		failure, hasFailure := errors.AsType[Failure](completed.Err)
 		if !hasFailure || failure.Fault != terminalTransport ||
@@ -608,9 +586,9 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			settled, settleErr := Settle(SettlementInput{
+			return transferAttemptOutcome(SettlementInput{
 				Result: transfer.JobResult{
 					Outcome:                 transfer.DirectTreeOutcomePaused,
 					TerminationInterruption: transfer.TransferInterruptionCanceled,
@@ -618,10 +596,6 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 				},
 				ContextError: context.Canceled,
 			})
-			if settleErr != nil {
-				t.Fatal(settleErr)
-			}
-			return settled
 		})
 		if completed.Err != nil ||
 			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
@@ -699,9 +673,13 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 				trailing := runOperation(t.Context(), Request{
 					Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 					Connectivity: ConnectivityRelayOnly,
-				}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+				}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 					*retained = prepared
-					return noCleanup
+					return transferAttemptOutcome(SettlementInput{
+						Result:       tc.job,
+						RuntimeError: diagErr,
+						ContextError: context.Canceled,
+					})
 				})
 				for label, got := range map[string]task.Completion[Result]{"inline": inline, "trailing": trailing} {
 					primary, hasFailure := errors.AsType[Failure](got.Err)
@@ -730,9 +708,12 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		trailingPrep := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			return settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, nil, cleanupErrors{})
+			return preparationAttemptOutcome(preparationOutcome{
+				step:    stepLocalFailure,
+				failure: Failure{Cause: context.Canceled},
+			})
 		})
 		if primary, ok := errors.AsType[Failure](trailingPrep.Err); !ok || !errors.Is(primary, context.Canceled) ||
 			errors.Is(trailingPrep.Err, closeErr) || !errors.Is(trailingPrep.CleanupError, closeErr) ||
@@ -761,19 +742,15 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		trailingFallback := runOperation(ctx, Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = preparedFallback
-			settled, settleErr := Settle(SettlementInput{
+			return transferAttemptOutcome(SettlementInput{
 				Result: transfer.JobResult{
 					Outcome:           transfer.DirectTreeOutcomePaused,
 					SettlementFailure: fsyncErr,
 				},
 				ContextError: context.Canceled,
 			})
-			if settleErr != nil {
-				t.Fatal(settleErr)
-			}
-			return settled
 		})
 		if primary, ok := errors.AsType[Failure](trailingFallback.Err); !ok || !errors.Is(primary, fsyncErr) ||
 			errors.Is(trailingFallback.Err, closeErr) || !errors.Is(trailingFallback.CleanupError, closeErr) {
@@ -788,9 +765,9 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			settled, settleErr := Settle(SettlementInput{
+			return transferAttemptOutcome(SettlementInput{
 				Result: transfer.JobResult{
 					Outcome:                 transfer.DirectTreeOutcomePaused,
 					TerminationInterruption: transfer.TransferInterruptionDeadline,
@@ -798,10 +775,6 @@ func TestPauseCarriesSettledAttemptCauseAndItemFailures(t *testing.T) {
 				},
 				ContextError: context.DeadlineExceeded,
 			})
-			if settleErr != nil {
-				t.Fatal(settleErr)
-			}
-			return settled
 		})
 		failure, hasFailure := errors.AsType[Failure](completed.Err)
 		if !hasFailure || failure.Interruption != transfer.TransferInterruptionDeadline ||
@@ -870,11 +843,14 @@ func TestRetryAfterAuthenticatedOperationKeepsDescriptorAuthRetryable(t *testing
 			return &corruptedDescriptorConnection{descriptor: corruptedDescriptor}, nil
 		},
 	}
-	completed := runOperation(t.Context(), request, deps, func(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	completed := runOperation(t.Context(), request, deps, func(ctx context.Context, input preparedRequest, deps Dependencies, retained *getOutputPreparation) attemptOutcome {
 		attempts++
 		if attempts == 1 {
 			*retained = prepared
-			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{})
+			return preparationAttemptOutcome(preparationOutcome{
+				step:    stepNetworkFailure,
+				failure: Failure{Cause: errors.New("connection lost")},
+			})
 		}
 		return runAttempt(ctx, input, deps, retained)
 	})
@@ -900,13 +876,9 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			return task.Completion[Result]{
-				Outcome:      task.OutcomeFailed,
-				FailureClass: task.FailureLocal,
-				Err:          ErrInvalidResult,
-			}
+			return attemptOutcome{}
 		})
 		if completed.Value.Recovery.Retention != RetentionCheckpoints ||
 			completed.Value.Recovery.Reason != 0 ||
@@ -1003,9 +975,9 @@ func TestRecoveryOutcomeInvariants(t *testing.T) {
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			retained.authority = &failedOutputAuthority{closeErr: closeErr}
-			return task.Completion[Result]{Outcome: task.OutcomeSuccess}
+			return transferAttemptOutcome(SettlementInput{Result: successfulJobResult(t)})
 		})
 		if completed.Outcome != task.OutcomeFailed ||
 			completed.Value.Recovery != (RecoveryOutcome{Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||

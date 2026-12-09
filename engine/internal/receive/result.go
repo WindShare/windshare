@@ -50,8 +50,6 @@ type Failure struct {
 	Cause            error
 }
 
-func (failure Failure) isReceiveFailure() {}
-
 func (failure Failure) Error() string {
 	switch {
 	case failure.Fault.Valid():

@@ -184,10 +184,12 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			prompts++
 			return RecoveryExit, nil
 		},
-	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, _ *getOutputPreparation) task.Completion[Result] {
-		settled := settlePreparationFailure(step, failureWithTeardownStop, nil, cleanupErrors{})
-		settled.Value.Destination = outDir
-		return settled
+	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, _ *getOutputPreparation) attemptOutcome {
+		return preparationAttemptOutcome(preparationOutcome{
+			step:        step,
+			failure:     failureWithTeardownStop,
+			destination: outDir,
+		})
 	})
 	if prompts != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
 		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
@@ -244,9 +246,12 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		Connectivity: ConnectivityRelayOnly,
 		Only:         []string{"missing-root"},
 		Destination:  outDir,
-	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		retained.authority = &failedOutputAuthority{closeErr: closeErr}
-		return settlePreparationFailure(step, failureWithTeardownStop, nil, cleanupErrors{})
+		return preparationAttemptOutcome(preparationOutcome{
+			step:    step,
+			failure: failureWithTeardownStop,
+		})
 	})
 	authorityFailure, hasAuthorityFailure := errors.AsType[Failure](authorityCloseSettled.Err)
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||

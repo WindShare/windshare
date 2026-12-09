@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -232,7 +233,7 @@ func (state SourceDriftState) String() string {
 // are independent dimensions:
 //   - Retention tracks the on-disk scratch lifecycle owned by this operation.
 //   - ShareStop and SourceDrift capture link exhaustion independently of local
-//     cleanup/inspection failures so requireOutputInspection never erases them.
+//     cleanup/inspection failures so trailing cleanup re-settlement never erases them.
 //   - Reason classifies the primary transfer or request outcome.
 //   - inspectionRequired (unexported; projected through NeedsInspection)
 //     records an orthogonal local cleanup, handle-close, or non-idle output
@@ -339,7 +340,71 @@ func Run(ctx context.Context, request Request, deps Dependencies) task.Completio
 	return runOperation(ctx, request, deps, runAttempt)
 }
 
-type attemptRunner func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) task.Completion[Result]
+// operationSettlement tracks operation-scoped teardown and retained-output
+// state around the active attemptOutcome so trailing Discard, Authority.Close,
+// and cross-retry runtime cleanup errors always flow through the same pure
+// settlement functions without post-hoc error-tree rewriting.
+type operationSettlement struct {
+	attempt               attemptOutcome
+	priorRuntimeCleanup   error
+	trailingOutputCleanup error
+	operation             receivecontract.OperationID
+	shareInstance         catalog.ShareInstance
+	hasRetention          bool
+	retention             ProgressRetention
+	outputNonIdle         bool
+	pauseErr              error
+}
+
+func (s *operationSettlement) beginAttempt(outcome attemptOutcome) task.Completion[Result] {
+	s.attempt = outcome
+	s.trailingOutputCleanup = nil
+	s.operation = receivecontract.OperationID{}
+	s.shareInstance = catalog.ShareInstance{}
+	s.hasRetention = false
+	s.retention = RetentionNone
+	s.outputNonIdle = false
+	s.pauseErr = nil
+	return s.settle()
+}
+
+func (s *operationSettlement) recordRetry() {
+	s.priorRuntimeCleanup = joinOptionalError(s.priorRuntimeCleanup, s.attempt.runtimeCleanupError())
+}
+
+func (s *operationSettlement) recordOutputCleanup(err error) {
+	s.trailingOutputCleanup = joinOptionalError(s.trailingOutputCleanup, err)
+}
+
+func (s *operationSettlement) setRetention(retention ProgressRetention) {
+	s.hasRetention = true
+	s.retention = retention
+}
+
+func (s *operationSettlement) settle() task.Completion[Result] {
+	completed := s.attempt.settle(cleanupErrors{
+		output:  s.trailingOutputCleanup,
+		runtime: s.priorRuntimeCleanup,
+	})
+	if !s.operation.IsZero() {
+		completed.Value.Operation = s.operation
+	}
+	if completed.Value.ShareInstance.IsZero() && !s.shareInstance.IsZero() {
+		completed.Value.ShareInstance = s.shareInstance
+	}
+	if s.hasRetention {
+		completed.Value.Recovery.Retention = s.retention
+	}
+	if s.outputNonIdle {
+		completed.Value.Recovery = completed.Value.Recovery.WithInspectionRequired()
+	}
+	if s.pauseErr != nil {
+		completed.Err = errors.Join(completed.Err, s.pauseErr)
+	}
+	return completed
+}
+
+type attemptRunner func(context.Context, preparedRequest, Dependencies, *getOutputPreparation) attemptOutcome
 
 func runOperation(ctx context.Context, request Request, deps Dependencies, attempt attemptRunner) (completed task.Completion[Result]) {
 	deps = deps.normalized()
@@ -362,22 +427,26 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		completed.Value.Elapsed = max(deps.Clock.Now().Sub(startedAt), 0)
 		return completed
 	}
-	var retained getOutputPreparation
+	var (
+		retained getOutputPreparation
+		state    operationSettlement
+	)
 	defer func() {
 		if retained.authority == nil {
 			return
 		}
 		if err := retained.authority.Close(); err != nil {
-			requireOutputInspection(&completed, err, ctx.Err())
+			state.recordOutputCleanup(err)
+			completed = state.settle()
 		}
 	}()
 	for attemptNumber := uint64(1); ; attemptNumber++ {
-		completed = attempt(ctx, input, deps, &retained)
+		completed = state.beginAttempt(attempt(ctx, input, deps, &retained))
 		if cleanCompletedAttempt(completed) ||
 			retained.operation == nil || !retained.operation.Valid() {
 			return
 		}
-		control := settleRetainedOutput(&completed, &retained, deps.Control)
+		control := settleRetainedOutput(&completed, &state, &retained, deps.Control)
 		recovery := completed.Value.Recovery
 		actions := pauseActions(recovery, control != nil)
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_evaluated", diagnostics.Fields{
@@ -412,7 +481,8 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		}
 		if err != nil || !paused.Allows(action) {
-			completed.Err = errors.Join(completed.Err, err, ErrInvalidResult)
+			state.pauseErr = errors.Join(err, ErrInvalidResult)
+			completed = state.settle()
 			return
 		}
 		deps.Control.Diagnostics.Emit(diagnostics.New("receive.output_recovery_decision", diagnostics.Fields{
@@ -424,9 +494,10 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 		case RecoveryExit:
 			return
 		case RecoveryRetry:
+			state.recordRetry()
 			continue
 		case RecoveryDiscard:
-			_ = discardRetainedOperation(&completed, control, ctx, RetentionDiscarded)
+			_ = discardRetainedOperation(&completed, &state, control, ctx, RetentionDiscarded)
 			return
 		}
 	}
@@ -444,17 +515,20 @@ func cleanCompletedAttempt(completed task.Completion[Result]) bool {
 		!completed.Value.Recovery.NeedsInspection()
 }
 
-func settleRetainedOutput(completed *task.Completion[Result], retained *getOutputPreparation, taskControl task.Control) output.OperationControl {
-	result := &completed.Value
-	result.Operation = retained.operation.Intent.OperationID()
-	if result.ShareInstance.IsZero() {
-		result.ShareInstance = retained.operation.Intent.ShareInstance()
-	}
+func settleRetainedOutput(
+	completed *task.Completion[Result],
+	state *operationSettlement,
+	retained *getOutputPreparation,
+	taskControl task.Control,
+) output.OperationControl {
+	state.operation = retained.operation.Intent.OperationID()
+	state.shareInstance = retained.operation.Intent.ShareInstance()
 	control := retained.operation.Control
 	if control == nil {
-		if !completedDirectTreeResult(result.Transfer) && result.Recovery.Retention == RetentionNone {
-			result.Recovery.Retention = RetentionCheckpoints
+		if !completedDirectTreeResult(completed.Value.Transfer) && completed.Value.Recovery.Retention == RetentionNone {
+			state.setRetention(RetentionCheckpoints)
 		}
+		*completed = state.settle()
 		return nil
 	}
 	// Derive on-disk retention directly from the operation's retirement state
@@ -463,27 +537,33 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 	// recovery-reason projection.
 	switch control.Retirement() {
 	case output.OperationCleanupPending:
-		result.Recovery.Retention = RetentionCleanupPending
+		state.setRetention(RetentionCleanupPending)
+		*completed = state.settle()
 		return nil
 	case output.OperationRetired:
-		result.Recovery.Retention = RetentionNone
+		state.setRetention(RetentionNone)
+		*completed = state.settle()
 		return nil
 	}
-	if completedDirectTreeResult(result.Transfer) {
+	if completedDirectTreeResult(completed.Value.Transfer) {
 		// DirectTreeSettlementSuccess proves FinalizeTree(Success) already
 		// retired the scratch directory even when a test double leaves Retirement unset.
-		result.Recovery.Retention = RetentionNone
+		state.setRetention(RetentionNone)
+		*completed = state.settle()
 		return nil
 	}
-	result.Recovery.Retention = RetentionCheckpoints
+	state.setRetention(RetentionCheckpoints)
 	if !control.Idle() {
 		// A retained operation that did not return to idle after transfer
 		// settlement indicates an abnormal output lifecycle that also blocks
 		// automatic retirement; require inspection unconditionally without
 		// erasing Reason, ShareStop, or SourceDrift.
-		result.Recovery = result.Recovery.WithInspectionRequired()
+		state.outputNonIdle = true
+		*completed = state.settle()
 		return nil
 	}
+	*completed = state.settle()
+	result := &completed.Value
 	finishedMissingSelection := result.Recovery.Reason == RecoverySelectionMissing &&
 		result.Transfer.OnlyMissingSelectionTargets()
 	uncontinuable := result.Recovery.NeedsNewLink() || finishedMissingSelection
@@ -505,7 +585,8 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 		// retires an empty control directory (matching OutcomeSuccess).
 		retiredRetention = RetentionDiscarded
 	}
-	err := discardRetainedOperation(completed, control, ctx, retiredRetention)
+	err := discardRetainedOperation(completed, state, control, ctx, retiredRetention)
+	result = &completed.Value
 	taskControl.Diagnostics.Emit(diagnostics.New("receive.uncontinuable_output_retired", diagnostics.Fields{
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
 		"reason":              diagnostics.Text(result.Recovery.Reason.String()),
@@ -521,6 +602,7 @@ func settleRetainedOutput(completed *task.Completion[Result], retained *getOutpu
 
 func discardRetainedOperation(
 	completed *task.Completion[Result],
+	state *operationSettlement,
 	control output.OperationControl,
 	ctx context.Context,
 	retiredRetention ProgressRetention,
@@ -528,121 +610,19 @@ func discardRetainedOperation(
 	err := control.Discard(ctx)
 	switch control.Retirement() {
 	case output.OperationRetired:
-		completed.Value.Recovery.Retention = retiredRetention
+		state.setRetention(retiredRetention)
 	case output.OperationCleanupPending:
-		completed.Value.Recovery.Retention = RetentionCleanupPending
+		state.setRetention(RetentionCleanupPending)
 	default:
 		if err == nil {
-			completed.Value.Recovery.Retention = retiredRetention
+			state.setRetention(retiredRetention)
 		}
 	}
 	if err != nil {
-		requireOutputInspection(completed, err, nil)
+		state.recordOutputCleanup(err)
 	}
+	*completed = state.settle()
 	return err
-}
-
-// requireOutputInspection overlays a trailing discard or authority-close
-// failure onto an already-settled completion while keeping primary business
-// errors orthogonal from CleanupError identically to inline settlement.
-func requireOutputInspection(completed *task.Completion[Result], err, callerContextErr error) {
-	if completed.Outcome == task.OutcomeSuccess && completed.Value.Recovery.Reason == 0 {
-		completed.Value.Recovery.Reason = RecoveryTransferCompleted
-	}
-	reconcilePrimaryFailureForCleanup(completed, callerContextErr)
-	if completed.Value.CleanupScope == CleanupScopeRuntime {
-		// Output teardown outranks an earlier runtime teardown error for failure
-		// description because disk integrity governs user remediation.
-		completed.CleanupError = errors.Join(err, completed.CleanupError)
-	} else {
-		completed.CleanupError = errors.Join(completed.CleanupError, err)
-	}
-	completed.CleanupClass = task.FailureLocal
-	completed.Outcome = task.OutcomeFailed
-	completed.Value.CleanupScope = CleanupScopeOutput
-	completed.Value.Recovery = completed.Value.Recovery.WithInspectionRequired()
-}
-
-// reconcilePrimaryFailureForCleanup applies the same cancellation-vs-business
-// precedence as inline Settle/settlePreparationFailure: voluntary caller
-// cancellation or an empty failure promotes any concrete transfer item failure
-// (or remaining non-canceled transfer cause for untyped failures) before
-// yielding Err to nil so CleanupError carries the sole failure.
-func reconcilePrimaryFailureForCleanup(completed *task.Completion[Result], callerContextErr error) {
-	if completed.Err == nil {
-		completed.FailureClass = task.FailureLocal
-		return
-	}
-	if completed.FailureClass == task.FailureUsage || completed.FailureClass == task.FailureSourceDrift {
-		return
-	}
-	primary, hasTyped := errors.AsType[Failure](completed.Err)
-	switch {
-	case !hasTyped:
-		if !isVoluntaryCallerCancellation(completed.Err, callerContextErr) {
-			return
-		}
-	case primary.Interruption == transfer.TransferInterruptionCanceled:
-		if promoted, ok := resolveCanceledTransferPrimary(completed.Value.Transfer); ok {
-			replacePrimaryFailure(completed, promoted)
-			return
-		}
-		completed.Err = nil
-		completed.FailureClass = task.FailureLocal
-		return
-	default:
-		if !isYieldableUntypedFailure(primary, callerContextErr) {
-			return
-		}
-	}
-	if promoted, ok := resolveCanceledTransferPrimary(completed.Value.Transfer); ok {
-		replacePrimaryFailure(completed, promoted)
-		return
-	}
-	r := completed.Value.Transfer
-	if promoted, ok := firstNonCanceledCauseFailure(
-		callerContextErr,
-		r.TerminationCause, r.SettlementFailure, r.SelectionResolutionFailure, r.SourceDriftFailure,
-	); ok {
-		replacePrimaryFailure(completed, promoted)
-		return
-	}
-	completed.Err = nil
-	completed.FailureClass = task.FailureLocal
-}
-
-func replacePrimaryFailure(completed *task.Completion[Result], replacement Failure) {
-	if diag := stripPrimaryFailure(completed.Err); diag != nil {
-		completed.Err = errors.Join(replacement, diag)
-	} else {
-		completed.Err = replacement
-	}
-	completed.FailureClass = task.FailureLocal
-}
-
-// stripPrimaryFailure extracts diagnostic causes attached alongside a settled
-// Failure (via errors.Join) without retaining the superseded Failure itself.
-func stripPrimaryFailure(err error) error {
-	if err == nil {
-		return nil
-	}
-	if _, hasFailure := errors.AsType[Failure](err); !hasFailure {
-		return err
-	}
-	if _, isSelf := err.(interface{ isReceiveFailure() }); isSelf {
-		return nil
-	}
-	joined, ok := err.(interface{ Unwrap() []error })
-	if !ok {
-		return nil
-	}
-	var kept []error
-	for _, part := range joined.Unwrap() {
-		if remaining := stripPrimaryFailure(part); remaining != nil {
-			kept = append(kept, remaining)
-		}
-	}
-	return errors.Join(kept...)
 }
 
 func pauseActions(recovery RecoveryOutcome, idle bool) []RecoveryAction {

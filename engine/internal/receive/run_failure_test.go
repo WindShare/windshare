@@ -606,7 +606,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		completed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), lease, true, obs, nil, step,
-		)
+		).settle(cleanupErrors{})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if !ok || failure.Code != FailureShareStopped || completed.FailureClass != task.FailureNetwork ||
 			completed.Value.Recovery.ShareStop != ShareStopRelays || completed.Value.Recovery.Retryable() {
@@ -635,7 +635,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		completed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), lease, true, obs, nil, step,
-		)
+		).settle(cleanupErrors{})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if !ok || failure.Fault != sessionTransport || failure.ReplacementCause != waitExpired ||
 			completed.FailureClass != task.FailureNetwork {
@@ -670,7 +670,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		completed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), lease, true, obs, nil, step,
-		)
+		).settle(cleanupErrors{})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if !ok || failure.Code != FailurePeerStopped || completed.FailureClass != task.FailureNetwork ||
 			!errors.Is(completed.Err, errReceiverP2PPathUnavailable) {
@@ -693,7 +693,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		acquired := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), nil, true, acquireObs, nil, acquireStep,
-		)
+		).settle(cleanupErrors{})
 		acquireFailure, ok := errors.AsType[Failure](acquired.Err)
 		if !ok || acquireFailure.Fault != sessionTransport || acquireFailure.ReplacementCause != accessDenied ||
 			acquired.FailureClass != task.FailureNetwork {
@@ -707,7 +707,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		outputFailed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), nil, false, outputObs, nil, outputStep,
-		)
+		).settle(cleanupErrors{})
 		outputFailure, ok := errors.AsType[Failure](outputFailed.Err)
 		if !ok || outputFailed.FailureClass != task.FailureLocal || outputFailure.ReplacementCause != nil ||
 			errors.Is(outputFailed.Err, accessDenied) || !errors.Is(outputFailed.Err, outputErr) {
@@ -753,13 +753,13 @@ func TestInvalidSettlementInputSettlesAsContractFailure(t *testing.T) {
 		}
 	}
 
-	t.Run("standalone settleAttempt", func(t *testing.T) {
+	t.Run("standalone finishAttempt", func(t *testing.T) {
 		active := &receiveOperation{
 			runner:      &runner{clock: systemClock{now: time.Now}},
 			observation: newObservation(task.Control{}, false, nil),
 			metrics:     downloadmetrics.Prepare(time.Now),
 		}
-		completed := active.settleAttempt(context.Background(), newInvalid(), stepReady, time.Now())
+		completed := active.finishAttempt(context.Background(), newInvalid(), stepReady, time.Now()).settle(cleanupErrors{})
 		rec := completed.Value.Recovery
 		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
 			!errors.Is(completed.Err, ErrInvalidResult) ||
@@ -781,7 +781,7 @@ func TestInvalidSettlementInputSettlesAsContractFailure(t *testing.T) {
 			context.Background(), &runner{clock: systemClock{now: time.Now}},
 			preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), nil, false, obs, newInvalid(), stepReady,
-		)
+		).settle(cleanupErrors{})
 		rec := completed.Value.Recovery
 		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
 			!errors.Is(completed.Err, ErrInvalidResult) ||

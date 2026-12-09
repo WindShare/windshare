@@ -141,7 +141,7 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		}
 	})
 
-	t.Run("interactive runOperation allows retry after runtime cleanup failure", func(t *testing.T) {
+	t.Run("interactive runOperation allows retry after runtime cleanup failure and preserves prior leak on success", func(t *testing.T) {
 		prepared, authority := recoveryTestPreparation(t)
 		attempts, prompts := 0, 0
 		completed := runOperation(t.Context(), Request{
@@ -154,17 +154,171 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 				}
 				return RecoveryRetry, nil
 			},
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			attempts++
 			if attempts == 1 {
 				*retained = prepared
-				return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{runtime: runtimeErr})
+				return preparationAttemptOutcome(preparationOutcome{
+					step:    stepNetworkFailure,
+					failure: Failure{Cause: errors.New("connection lost")},
+					cleanup: cleanupErrors{runtime: runtimeErr},
+				})
 			}
-			return task.Completion[Result]{Outcome: task.OutcomeSuccess}
+			authority.retirement = output.OperationRetired
+			return transferAttemptOutcome(SettlementInput{
+				Result:     successfulJobResult(t),
+				Retirement: output.OperationRetired,
+			})
 		})
-		if attempts != 2 || prompts != 1 || completed.Outcome != task.OutcomeSuccess || authority.closes != 1 || authority.discards != 0 {
+		rec := completed.Value.Recovery
+		if attempts != 2 || prompts != 1 || authority.closes != 1 || authority.discards != 0 ||
+			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			completed.Err != nil || !errors.Is(completed.CleanupError, runtimeErr) ||
+			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() != runtimeErr ||
+			completed.Value.CleanupScope != CleanupScopeRuntime || !completed.Settlement.Valid() ||
+			rec.Reason != RecoveryTransferCompleted || rec.Retention != RetentionNone ||
+			rec.NeedsInspection() || rec.CleanupPending() {
 			t.Fatalf("attempts=%d prompts=%d closes=%d discards=%d completed=%+v",
 				attempts, prompts, authority.closes, authority.discards, completed)
+		}
+	})
+
+	t.Run("interactive runOperation accumulates runtime cleanup errors across multiple retries without duplication", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		runtimeErr1 := errors.New("attempt 1 socket close failed")
+		runtimeErr2 := errors.New("attempt 2 plaintext settlement leaked")
+		finalNetErr := errors.New("attempt 3 relay dropped")
+		attempts, prompts := 0, 0
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+			OnPause: func(_ context.Context, pause Pause) (RecoveryAction, error) {
+				prompts++
+				if !pause.Allows(RecoveryRetry) || pause.Recovery.NeedsInspection() {
+					t.Fatalf("runtime cleanup unexpectedly blocked retry on prompt %d: %+v", prompts, pause)
+				}
+				if prompts < 3 {
+					return RecoveryRetry, nil
+				}
+				return RecoveryExit, nil
+			},
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			attempts++
+			switch attempts {
+			case 1:
+				*retained = prepared
+				return preparationAttemptOutcome(preparationOutcome{
+					step:    stepNetworkFailure,
+					failure: Failure{Cause: errors.New("attempt 1 lost")},
+					cleanup: cleanupErrors{runtime: runtimeErr1},
+				})
+			case 2:
+				return transferAttemptOutcome(SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:          transfer.DirectTreeOutcomePaused,
+						TerminationFault: sessionTransport,
+					},
+					RuntimeCleanupError: runtimeErr2,
+				})
+			default:
+				return preparationAttemptOutcome(preparationOutcome{
+					step:    stepNetworkFailure,
+					failure: Failure{Cause: finalNetErr},
+				})
+			}
+		})
+		rec := completed.Value.Recovery
+		if attempts != 3 || prompts != 3 || authority.closes != 1 || authority.discards != 0 ||
+			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureNetwork ||
+			!errors.Is(completed.Err, finalNetErr) || errors.Is(completed.Err, runtimeErr1) || errors.Is(completed.Err, runtimeErr2) ||
+			!errors.Is(completed.CleanupError, runtimeErr1) || !errors.Is(completed.CleanupError, runtimeErr2) ||
+			completed.CleanupClass != task.FailureLocal || completed.Value.CleanupScope != CleanupScopeRuntime ||
+			!completed.Settlement.Valid() || rec.Retention != RetentionCheckpoints ||
+			rec.NeedsInspection() || !rec.Retryable() {
+			t.Fatalf("multi-retry completed=%+v", completed)
+		}
+		joined, ok := completed.CleanupError.(interface{ Unwrap() []error })
+		if !ok || len(joined.Unwrap()) != 2 || joined.Unwrap()[0] != runtimeErr1 || joined.Unwrap()[1] != runtimeErr2 {
+			t.Fatalf("expected exactly [runtimeErr1, runtimeErr2] in chronological order, got %v", completed.CleanupError)
+		}
+	})
+
+	t.Run("interactive retry with prior runtime leak upgrades cleanly on trailing authority close failure", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		authority.closeErr = outputErr
+		attempts := 0
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+			OnPause: func(_ context.Context, _ Pause) (RecoveryAction, error) {
+				return RecoveryRetry, nil
+			},
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			attempts++
+			if attempts == 1 {
+				*retained = prepared
+				return preparationAttemptOutcome(preparationOutcome{
+					step:    stepNetworkFailure,
+					failure: Failure{Cause: errors.New("connection lost")},
+					cleanup: cleanupErrors{runtime: runtimeErr},
+				})
+			}
+			authority.retirement = output.OperationRetired
+			return transferAttemptOutcome(SettlementInput{
+				Result:     successfulJobResult(t),
+				Retirement: output.OperationRetired,
+			})
+		})
+		rec := completed.Value.Recovery
+		if attempts != 2 || authority.closes != 1 ||
+			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			completed.Err != nil || completed.Value.CleanupScope != CleanupScopeOutput ||
+			!errors.Is(completed.CleanupError, outputErr) || !errors.Is(completed.CleanupError, runtimeErr) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() ||
+			rec.Reason != RecoveryTransferCompleted || rec.Retention != RetentionNone ||
+			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() {
+			t.Fatalf("retry+closeErr completed=%+v", completed)
+		}
+		joined, ok := completed.CleanupError.(interface{ Unwrap() []error })
+		if !ok || len(joined.Unwrap()) < 2 || joined.Unwrap()[0] != outputErr {
+			t.Fatalf("expected output cleanup error prioritized first, got %v", completed.CleanupError)
+		}
+	})
+
+	t.Run("trailing authority close after caller cancel preserves SettlementInput.RuntimeError identically to inline Settle", func(t *testing.T) {
+		netCause := errors.New("relay session dropped")
+		input := SettlementInput{
+			Result:       transfer.JobResult{Outcome: transfer.DirectTreeOutcomePaused},
+			RuntimeError: netCause,
+			ContextError: context.Canceled,
+		}
+		inlineInput := input
+		inlineInput.OutputCleanupError = outputErr
+		inline, err := Settle(inlineInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		prepared, authority := recoveryTestPreparation(t)
+		authority.closeErr = outputErr
+		trailing := runOperation(ctx, Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return transferAttemptOutcome(input)
+		})
+		for label, got := range map[string]task.Completion[Result]{"inline": inline, "trailing": trailing} {
+			primary, hasFailure := errors.AsType[Failure](got.Err)
+			if !hasFailure || !errors.Is(primary, netCause) ||
+				got.Outcome != task.OutcomeFailed || got.FailureClass != task.FailureNetwork ||
+				errors.Is(got.Err, outputErr) || !errors.Is(got.CleanupError, outputErr) ||
+				got.CleanupClass != task.FailureLocal || got.Value.CleanupScope != CleanupScopeOutput ||
+				!got.Settlement.Valid() || !got.Value.Recovery.NeedsInspection() {
+				t.Fatalf("%s settled=%+v primary=%+v, want netCause primary + orthogonal outputErr", label, got, primary)
+			}
 		}
 	})
 
@@ -173,14 +327,13 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			return settlePreparationFailure(
-				stepNetworkFailure,
-				Failure{Cause: relayset.ErrReceiverShareStopped},
-				nil,
-				cleanupErrors{runtime: runtimeErr},
-			)
+			return preparationAttemptOutcome(preparationOutcome{
+				step:    stepNetworkFailure,
+				failure: Failure{Cause: relayset.ErrReceiverShareStopped},
+				cleanup: cleanupErrors{runtime: runtimeErr},
+			})
 		})
 		rec := completed.Value.Recovery
 		if authority.discards != 1 || authority.closes != 1 ||
@@ -198,9 +351,13 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		completed := runOperation(t.Context(), Request{
 			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
 			Connectivity: ConnectivityRelayOnly,
-		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 			*retained = prepared
-			return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("connection lost")}, nil, cleanupErrors{runtime: runtimeErr})
+			return preparationAttemptOutcome(preparationOutcome{
+				step:    stepNetworkFailure,
+				failure: Failure{Cause: errors.New("connection lost")},
+				cleanup: cleanupErrors{runtime: runtimeErr},
+			})
 		})
 		if completed.Value.CleanupScope != CleanupScopeOutput ||
 			!completed.Value.Recovery.NeedsInspection() || completed.Value.Recovery.Retryable() ||
