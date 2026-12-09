@@ -311,11 +311,13 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 	retired, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 	if !ok || retired.Payload().Get("reason").Text() != "selection_missing" ||
 		retired.Payload().Get("retention").Text() != "cleanup_pending" ||
+		retired.Payload().Get("cleanup_scope").Text() != "output" ||
+		!retired.Payload().Get("inspection_required").Bool() ||
 		!retired.Payload().Get("cleanup_pending").Bool() || !retired.Payload().Get("failed").Bool() {
 		t.Fatalf("retired diagnostic = (%+v, %t)", retired, ok)
 	}
 
-	t.Run("retired with trailing close failure projects none instead of checkpoints", func(t *testing.T) {
+	t.Run("retired with trailing close failure projects none with runtime cleanup", func(t *testing.T) {
 		closeErr := errors.New("dir lock close failed")
 		state := output.OperationRetired
 		completed, authority, records := runSettledSelectionAttempt(
@@ -329,17 +331,21 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		)
 		rec := completed.Value.Recovery
 		failure, hasFailure := errors.AsType[Failure](completed.Err)
-		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
+		if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
 			!hasFailure || failure.Local != LocalSelectionMissing ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
-			rec.CleanupPending() || rec.RetryableAfterInspection() ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
+			rec.NeedsInspection() || rec.CleanupPending() || rec.RetryableAfterInspection() ||
 			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
 			errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
+			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
+			!completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 		if !ok || diag.Payload().Get("retention").Text() != "none" ||
+			diag.Payload().Get("cleanup_scope").Text() != "runtime" ||
+			diag.Payload().Get("inspection_required").Bool() ||
 			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
 			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
 		}
@@ -360,6 +366,7 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		failure, hasFailure := errors.AsType[Failure](completed.Err)
 		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
 			!hasFailure || failure.Local != LocalSelectionMissing ||
+			completed.Value.CleanupScope != CleanupScopeOutput ||
 			rec != (RecoveryOutcome{Retention: RetentionCheckpoints, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
 			rec.CleanupPending() || rec.RetryableAfterInspection() ||
 			!slices.Equal(completed.Value.MissingSelectionPaths, []string{"src/nope"}) ||
@@ -369,12 +376,14 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 		if !ok || diag.Payload().Get("retention").Text() != "checkpoints" ||
+			diag.Payload().Get("cleanup_scope").Text() != "output" ||
+			!diag.Payload().Get("inspection_required").Bool() ||
 			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
 			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
 		}
 	})
 
-	t.Run("source exhausted retired with trailing close failure projects discarded", func(t *testing.T) {
+	t.Run("source exhausted retired with trailing close failure projects discarded with runtime cleanup", func(t *testing.T) {
 		closeErr := errors.New("ctrl dir close failed")
 		state := output.OperationRetired
 		completed, authority, records := runSettledSelectionAttempt(
@@ -388,17 +397,21 @@ func TestMissingSelectionRetireFailureProjectsCleanupPendingAndPreservesMissingP
 		)
 		rec := completed.Value.Recovery
 		failure, hasFailure := errors.AsType[Failure](completed.Err)
-		if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureSourceDrift ||
+		if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureSourceDrift ||
 			!hasFailure || !failure.Fault.SourceChanged() ||
-			rec.Retention != RetentionDiscarded || rec.CleanupPending() || !rec.NeedsInspection() ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec.Retention != RetentionDiscarded || rec.CleanupPending() || rec.NeedsInspection() ||
 			!rec.SourceExhausted() || rec.RetryableAfterInspection() ||
 			errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
+			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
+			!completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 		}
 		diag, ok := findDiagnosticRecord(records, "receive.uncontinuable_output_retired")
 		if !ok || diag.Payload().Get("reason").Text() != "transfer_failure" ||
 			diag.Payload().Get("retention").Text() != "discarded" ||
+			diag.Payload().Get("cleanup_scope").Text() != "runtime" ||
+			diag.Payload().Get("inspection_required").Bool() ||
 			diag.Payload().Get("cleanup_pending").Bool() || !diag.Payload().Get("failed").Bool() {
 			t.Fatalf("retired diagnostic = (%+v, %t)", diag, ok)
 		}
@@ -425,13 +438,15 @@ func TestFinishedMissingSelectionAuthorityCloseFailureKeepsRetentionNoneAndMissi
 			)
 			rec := completed.Value.Recovery
 			failure, hasFailure := errors.AsType[Failure](completed.Err)
-			if authority.discards != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
+			if authority.discards != 1 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureUsage ||
 				!hasFailure || failure.Local != LocalSelectionMissing ||
-				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
-				!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+				completed.Value.CleanupScope != CleanupScopeRuntime ||
+				rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
+				rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 				!slices.Equal(completed.Value.MissingSelectionPaths, tc.missingPath) ||
 				errors.Is(completed.Err, closeErr) || !errors.Is(completed.CleanupError, closeErr) ||
-				completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
+				completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
+				!completed.Settlement.Valid() {
 				t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, failure)
 			}
 		})

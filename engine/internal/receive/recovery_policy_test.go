@@ -239,6 +239,7 @@ func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
 	retained := output.OperationRetained
 	cleanupPending := output.OperationCleanupPending
 	closeErr := errors.New("close handle failed")
+	authorityCloseErr := errors.New("authority close failed")
 	removeErr := errors.New("remove scratch failed")
 	for _, tc := range []struct {
 		name               string
@@ -246,47 +247,60 @@ func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
 		discardRetirement  *output.OperationRetirement
 		closeErr           error
 		wantRetention      ProgressRetention
+		wantCleanupScope   CleanupScope
 		wantInspection     bool
 		wantCleanupPending bool
 		wantRetryAfterInsp bool
-		wantErr            error
+		wantErrs           []error
 	}{
 		{
-			name:          "clean discard",
-			wantRetention: RetentionDiscarded,
+			name:             "clean discard",
+			wantRetention:    RetentionDiscarded,
+			wantCleanupScope: CleanupScopeNone,
 		},
 		{
-			name:           "clean discard with authority close failure keeps discarded",
-			closeErr:       closeErr,
-			wantRetention:  RetentionDiscarded,
-			wantInspection: true,
-			wantErr:        closeErr,
+			name:             "clean discard with authority close failure keeps discarded with runtime cleanup",
+			closeErr:         authorityCloseErr,
+			wantRetention:    RetentionDiscarded,
+			wantCleanupScope: CleanupScopeRuntime,
+			wantErrs:         []error{authorityCloseErr},
 		},
 		{
-			name:              "discard retired with trailing close failure keeps discarded",
+			name:              "discard retired with trailing close failure keeps discarded with runtime cleanup",
 			discardErr:        closeErr,
 			discardRetirement: &retired,
 			wantRetention:     RetentionDiscarded,
-			wantInspection:    true,
-			wantErr:           closeErr,
+			wantCleanupScope:  CleanupScopeRuntime,
+			wantErrs:          []error{closeErr},
+		},
+		{
+			name:              "discard retired with both discard and authority close failures preserves both under runtime cleanup",
+			discardErr:        closeErr,
+			discardRetirement: &retired,
+			closeErr:          authorityCloseErr,
+			wantRetention:     RetentionDiscarded,
+			wantCleanupScope:  CleanupScopeRuntime,
+			wantErrs:          []error{closeErr, authorityCloseErr},
 		},
 		{
 			name:               "discard failed before disk mutation keeps checkpoints",
 			discardErr:         context.Canceled,
 			discardRetirement:  &retained,
 			wantRetention:      RetentionCheckpoints,
+			wantCleanupScope:   CleanupScopeOutput,
 			wantInspection:     true,
 			wantRetryAfterInsp: true,
-			wantErr:            context.Canceled,
+			wantErrs:           []error{context.Canceled},
 		},
 		{
 			name:               "discard removal failure projects cleanup pending",
 			discardErr:         removeErr,
 			discardRetirement:  &cleanupPending,
 			wantRetention:      RetentionCleanupPending,
+			wantCleanupScope:   CleanupScopeOutput,
 			wantInspection:     true,
 			wantCleanupPending: true,
-			wantErr:            removeErr,
+			wantErrs:           []error{removeErr},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -312,16 +326,27 @@ func TestInteractiveDiscardProjectsRetirementStateAcrossFailures(t *testing.T) {
 			})
 			rec := completed.Value.Recovery
 			if prompts != 1 || authority.discards != 1 || authority.closes != 1 ||
+				completed.FailureClass != task.FailureNetwork ||
+				completed.Value.CleanupScope != tc.wantCleanupScope ||
 				rec.Retention != tc.wantRetention ||
 				rec.NeedsInspection() != tc.wantInspection ||
 				rec.CleanupPending() != tc.wantCleanupPending ||
 				rec.Retryable() ||
 				rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
-				t.Fatalf("recovery=%+v prompts=%d discards=%d closes=%d", rec, prompts, authority.discards, authority.closes)
+				t.Fatalf("scope=%v class=%v recovery=%+v prompts=%d discards=%d closes=%d",
+					completed.Value.CleanupScope, completed.FailureClass, rec, prompts, authority.discards, authority.closes)
 			}
-			if tc.wantErr != nil && (errors.Is(completed.Err, tc.wantErr) || !errors.Is(completed.CleanupError, tc.wantErr) ||
-				completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid()) {
-				t.Fatalf("discard/close error violated orthogonal contract: err=%v cleanupErr=%v want=%v", completed.Err, completed.CleanupError, tc.wantErr)
+			if len(tc.wantErrs) > 0 {
+				if completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil || !completed.Settlement.Valid() {
+					t.Fatalf("discard/close error violated orthogonal contract: err=%v cleanupErr=%v class=%v",
+						completed.Err, completed.CleanupError, completed.CleanupClass)
+				}
+				for _, wantErr := range tc.wantErrs {
+					if errors.Is(completed.Err, wantErr) || !errors.Is(completed.CleanupError, wantErr) {
+						t.Fatalf("discard/close error violated orthogonal contract: err=%v cleanupErr=%v want=%v",
+							completed.Err, completed.CleanupError, wantErr)
+					}
+				}
 			}
 		})
 	}

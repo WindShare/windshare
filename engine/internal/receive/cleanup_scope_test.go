@@ -453,4 +453,131 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 			t.Fatalf("expected output cleanup error prioritized first, got %v", completed.CleanupError)
 		}
 	})
+
+	t.Run("uncontinuable share stop with OperationRetired discard close and authority close stays runtime-scoped", func(t *testing.T) {
+		discardCloseErr := errors.New("dir lock close failed")
+		authorityCloseErr := errors.New("root handle close failed")
+		retired := output.OperationRetired
+		prepared, authority := recoveryTestPreparation(t)
+		authority.discardErr = discardCloseErr
+		authority.discardRetirement = &retired
+		authority.closeErr = authorityCloseErr
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return preparationAttemptOutcome(preparationOutcome{
+				step:    stepNetworkFailure,
+				failure: Failure{Cause: relayset.ErrReceiverShareStopped},
+			})
+		})
+		rec := completed.Value.Recovery
+		failure, hasFailure := errors.AsType[Failure](completed.Err)
+		if authority.discards != 1 || authority.closes != 1 ||
+			!hasFailure || failure.Code != FailureShareStopped ||
+			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureNetwork ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec.Retention != RetentionDiscarded || rec.ShareStop != ShareStopRelays ||
+			rec.NeedsInspection() || rec.CleanupPending() || rec.Retryable() ||
+			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
+			!completed.Settlement.Valid() {
+			t.Fatalf("discards=%d closes=%d completed=%+v failure=%+v", authority.discards, authority.closes, completed, failure)
+		}
+		joined, ok := completed.CleanupError.(interface{ Unwrap() []error })
+		if !ok || len(joined.Unwrap()) != 2 || joined.Unwrap()[0] != discardCloseErr || joined.Unwrap()[1] != authorityCloseErr {
+			t.Fatalf("expected chronological [discardCloseErr, authorityCloseErr], got %v", completed.CleanupError)
+		}
+	})
+
+	t.Run("source exhausted auto-retire with trailing authority close stays partial and runtime-scoped", func(t *testing.T) {
+		authorityCloseErr := errors.New("root handle close failed")
+		prepared, authority := recoveryTestPreparation(t)
+		authority.closeErr = authorityCloseErr
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return transferAttemptOutcome(pureSourceDrift(t))
+		})
+		rec := completed.Value.Recovery
+		failure, hasFailure := errors.AsType[Failure](completed.Err)
+		if authority.discards != 1 || authority.closes != 1 ||
+			!hasFailure || !failure.Fault.SourceChanged() ||
+			completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureSourceDrift ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec.Retention != RetentionDiscarded || !rec.SourceExhausted() ||
+			rec.NeedsInspection() || rec.CleanupPending() ||
+			!errors.Is(completed.CleanupError, authorityCloseErr) ||
+			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
+			!completed.Settlement.Valid() {
+			t.Fatalf("discards=%d closes=%d completed=%+v failure=%+v", authority.discards, authority.closes, completed, failure)
+		}
+	})
+
+	t.Run("interactive discard on paused transfer with OperationRetired close errors preserves OutcomePaused and runtime scope", func(t *testing.T) {
+		discardCloseErr := errors.New("ctrl dir close failed")
+		authorityCloseErr := errors.New("root handle close failed")
+		retired := output.OperationRetired
+		prepared, authority := recoveryTestPreparation(t)
+		authority.discardErr = discardCloseErr
+		authority.discardRetirement = &retired
+		authority.closeErr = authorityCloseErr
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+			OnPause: func(context.Context, Pause) (RecoveryAction, error) {
+				return RecoveryDiscard, nil
+			},
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return transferAttemptOutcome(SettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: sessionTransport,
+				},
+			})
+		})
+		rec := completed.Value.Recovery
+		if authority.discards != 1 || authority.closes != 1 ||
+			completed.Outcome != task.OutcomePaused || completed.FailureClass != task.FailureNetwork ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec.Retention != RetentionDiscarded || rec.NeedsInspection() || rec.CleanupPending() ||
+			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() == nil ||
+			!completed.Settlement.Valid() {
+			t.Fatalf("discards=%d closes=%d completed=%+v", authority.discards, authority.closes, completed)
+		}
+		joined, ok := completed.CleanupError.(interface{ Unwrap() []error })
+		if !ok || len(joined.Unwrap()) != 2 || joined.Unwrap()[0] != discardCloseErr || joined.Unwrap()[1] != authorityCloseErr {
+			t.Fatalf("expected chronological [discardCloseErr, authorityCloseErr], got %v", completed.CleanupError)
+		}
+	})
+
+	t.Run("contract failure with OperationRetired and trailing authority close stays output-scoped and inspection-gated", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		authority.retirement = output.OperationRetired
+		authority.closeErr = outputErr
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			job := successfulJobResult(t)
+			job.Progress.PublishedBytes--
+			return transferAttemptOutcome(SettlementInput{
+				Result:     job,
+				Retirement: output.OperationRetired,
+			})
+		})
+		rec := completed.Value.Recovery
+		if authority.discards != 0 || authority.closes != 1 ||
+			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			completed.Value.CleanupScope != CleanupScopeOutput ||
+			rec.Reason != RecoveryContractFailure || rec.Retention != RetentionNone ||
+			!rec.NeedsInspection() || !errors.Is(completed.CleanupError, outputErr) ||
+			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
+			t.Fatalf("discards=%d closes=%d completed=%+v", authority.discards, authority.closes, completed)
+		}
+	})
 }

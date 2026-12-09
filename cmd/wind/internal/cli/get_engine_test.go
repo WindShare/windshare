@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/observationstream"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/internal/diaglog"
 )
@@ -288,4 +289,125 @@ func TestObserveReceivePauseHandoffCancellationAndCloseNeverDeadlock(t *testing.
 			}
 		})
 	})
+}
+
+func TestReportRetiredUncontinuableRuntimeCleanupPreservesExitCodeAndGuidance(t *testing.T) {
+	operation, jobID := newGetReportingIDs(t)
+	closeErr := errors.New("dir lock close failed")
+	for _, tc := range []struct {
+		name      string
+		outcome   engine.Outcome
+		class     engine.FailureClass
+		err       error
+		recovery  engine.ReceiveRecoveryOutcome
+		missing   []string
+		selection receiveSelection
+		wantExit  int
+		present   []string
+		absent    []string
+	}{
+		{
+			name:    "finished missing selection keeps ExitUsage and --only guidance",
+			outcome: engine.OutcomePartial,
+			class:   engine.FailureUsage,
+			err:     engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionNone,
+				Reason:    engine.ReceiveRecoverySelectionMissing,
+			},
+			missing:   []string{"missing.txt"},
+			selection: receiveSelection{paths: []string{"a.txt", "missing.txt"}, typed: []string{"a.txt", "missing.txt"}},
+			wantExit:  ExitUsage,
+			present: []string{
+				"Download finished partially",
+				"Not found in this share:",
+				"missing.txt",
+				"Correct --only and run wind get with the intended selection.",
+				"Cleanup also failed:",
+			},
+			absent: []string{"Inspect", "Download failed", "wind resume discard"},
+		},
+		{
+			name:    "share stopped auto-retire keeps ExitNetwork without inspection prompt",
+			outcome: engine.OutcomeFailed,
+			class:   engine.FailureNetwork,
+			err:     engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped},
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionDiscarded,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+				ShareStop: engine.ReceiveShareStopSender,
+			},
+			wantExit: ExitNetwork,
+			present: []string{
+				"Download stopped",
+				"Unfinished owned output was discarded; completed files were kept.",
+				"Cleanup also failed:",
+			},
+			absent: []string{"Inspect", "wind resume discard"},
+		},
+		{
+			name:    "source exhausted auto-retire keeps ExitDrift and new-link guidance",
+			outcome: engine.OutcomePartial,
+			class:   engine.FailureSourceDrift,
+			err:     engine.ReceiveFailure{Fault: mustCLIFault(transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged))},
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionDiscarded,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
+			},
+			wantExit: ExitDrift,
+			present: []string{
+				"Download stopped",
+				"Unfinished owned output was discarded; completed files were kept.",
+				"Ask the sender to share again and download the new link.",
+				"Cleanup also failed:",
+			},
+			absent: []string{"Inspect", "wind resume discard"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr := &bytes.Buffer{}
+			app := &App{Stderr: stderr}
+			runtime, err := app.newCommandRuntime(commandGet, observationOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			completion := engine.TaskCompletion[engine.ReceiveResult]{
+				Settlement: engine.TaskSettlement{
+					Outcome:      tc.outcome,
+					FailureClass: tc.class,
+					Err:          tc.err,
+					CleanupError: closeErr,
+					CleanupClass: engine.FailureLocal,
+				},
+				Value: engine.ReceiveResult{
+					Operation:             operation,
+					Job:                   jobID,
+					Destination:           t.TempDir(),
+					CleanupScope:          engine.ReceiveCleanupRuntime,
+					Recovery:              tc.recovery,
+					MissingSelectionPaths: tc.missing,
+					Transfer: transfer.JobResult{
+						Progress: transfer.ReceiveProgressSnapshot{
+							Discovery:       transfer.DiscoveryComplete,
+							CountersExact:   true,
+							DiscoveredFiles: 1,
+							PublishedFiles:  1,
+							PublishedBytes:  128,
+							FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
+						},
+					},
+				},
+			}
+			code := app.reportEngineReceive(completion, receiveReportContext{
+				selection:       tc.selection,
+				outputDirectory: completion.Value.Destination,
+			}, runtime, nil)
+			runtime.Close()
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr.String())
+			}
+			assertContainsAndExcludes(t, stderr.String(), tc.present, tc.absent)
+		})
+	}
 }

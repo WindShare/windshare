@@ -444,9 +444,10 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		}
 		if err := retained.authority.Close(); err != nil {
-			if isPostCompletionRetired(completed, retained) {
-				// All files were published and the scratch directory is already
-				// retired from disk; only closing the root handle failed.
+			if isRetiredWithoutInspection(completed, retained) {
+				// The scratch control directory is already retired from disk
+				// with no inspection requirement; only closing the root handle
+				// failed.
 				state.recordRuntimeCleanup(err)
 			} else {
 				state.recordOutputCleanup(err)
@@ -531,11 +532,14 @@ func cleanCompletedAttempt(completed task.Completion[Result]) bool {
 		completed.Value.Recovery.Reason == RecoverySourceOmitted
 }
 
-// isPostCompletionRetired reports whether the transfer already completed and
-// retired its scratch directory from disk so a trailing Authority.Close failure
-// reflects only handle closure rather than retained on-disk output state.
-func isPostCompletionRetired(completed task.Completion[Result], retained getOutputPreparation) bool {
-	return cleanCompletedAttempt(completed) &&
+// isRetiredWithoutInspection reports whether the operation's scratch control
+// directory is already removed from disk and no inspection requirement exists,
+// so a trailing Authority.Close failure reflects only root-handle release
+// rather than retained on-disk output state.
+func isRetiredWithoutInspection(completed task.Completion[Result], retained getOutputPreparation) bool {
+	recovery := completed.Value.Recovery
+	return !recovery.NeedsInspection() &&
+		!recovery.Retention.HasRetainedOutput() &&
 		retained.operation != nil &&
 		retained.operation.Control != nil &&
 		retained.operation.Control.Retirement() == output.OperationRetired
@@ -617,6 +621,7 @@ func settleRetainedOutput(
 		"operation":           diagnostics.Identity(result.Operation.Bytes()),
 		"reason":              diagnostics.Text(result.Recovery.Reason.String()),
 		"retention":           diagnostics.Text(result.Recovery.Retention.String()),
+		"cleanup_scope":       diagnostics.Text(result.CleanupScope.String()),
 		"share_stop":          diagnostics.Text(result.Recovery.ShareStop.String()),
 		"source_drift":        diagnostics.Text(result.Recovery.SourceDrift.String()),
 		"inspection_required": diagnostics.Bool(result.Recovery.NeedsInspection()),
@@ -634,7 +639,8 @@ func discardRetainedOperation(
 	retiredRetention ProgressRetention,
 ) error {
 	err := control.Discard(ctx)
-	switch control.Retirement() {
+	retirement := control.Retirement()
+	switch retirement {
 	case output.OperationRetired:
 		state.setRetention(retiredRetention)
 	case output.OperationCleanupPending:
@@ -645,7 +651,13 @@ func discardRetainedOperation(
 		}
 	}
 	if err != nil {
-		state.recordOutputCleanup(err)
+		if retirement == output.OperationRetired {
+			// The scratch control directory is already gone from disk; only
+			// trailing handle release failed, matching FinalizeTree(Success).
+			state.recordRuntimeCleanup(err)
+		} else {
+			state.recordOutputCleanup(err)
+		}
 	}
 	*completed = state.settle()
 	return err

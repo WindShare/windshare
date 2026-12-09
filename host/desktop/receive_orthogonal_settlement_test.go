@@ -32,12 +32,14 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var opOmitted, opRetiredCompleted, opRetiredOmitted, opPartial, opCancelled receivecontract.OperationID
+	var opOmitted, opRetiredCompleted, opRetiredOmitted, opPartial, opCancelled, opStoppedRetired, opSourceExhaustedRetired receivecontract.OperationID
 	opOmitted[0] = 0xe1
 	opRetiredCompleted[0] = 0xe0
 	opRetiredOmitted[0] = 0xe2
 	opPartial[0] = 0xe3
 	opCancelled[0] = 0xe4
+	opStoppedRetired[0] = 0xe6
+	opSourceExhaustedRetired[0] = 0xe7
 
 	sourceOmittedRuntime, err := engine.SettleReceive(engine.ReceiveSettlementInput{
 		Result: transfer.JobResult{
@@ -160,6 +162,68 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 		},
 	}
 
+	sourceDriftFault, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stoppedRetiredRuntime := engine.TaskCompletion[engine.ReceiveResult]{
+		Settlement: engine.TaskSettlement{
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureNetwork,
+			Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped},
+			CleanupError: transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
+			CleanupClass: engine.FailureLocal,
+		},
+		Value: engine.ReceiveResult{
+			Operation:    opStoppedRetired,
+			Destination:  filepath.Join(destRoot, "stopped-retired"),
+			CleanupScope: engine.ReceiveCleanupRuntime,
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					Discovery:       transfer.DiscoveryComplete,
+					CountersExact:   true,
+					DiscoveredFiles: 2,
+					PublishedFiles:  1,
+					PublishedBytes:  2_048,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionDiscarded,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+				ShareStop: engine.ReceiveShareStopSender,
+			},
+		},
+	}
+
+	sourceExhaustedRetiredRuntime := engine.TaskCompletion[engine.ReceiveResult]{
+		Settlement: engine.TaskSettlement{
+			Outcome:      engine.OutcomePartial,
+			FailureClass: engine.FailureSourceDrift,
+			Err:          engine.ReceiveFailure{Fault: sourceDriftFault},
+			CleanupError: transferfault.Wrap(outputIO, errors.New("close ctrlDir failed")),
+			CleanupClass: engine.FailureLocal,
+		},
+		Value: engine.ReceiveResult{
+			Operation:    opSourceExhaustedRetired,
+			Destination:  filepath.Join(destRoot, "drift-retired"),
+			CleanupScope: engine.ReceiveCleanupRuntime,
+			Transfer: transfer.JobResult{
+				Progress: transfer.ReceiveProgressSnapshot{
+					Discovery:       transfer.DiscoveryComplete,
+					CountersExact:   true,
+					DiscoveredFiles: 2,
+					PublishedFiles:  1,
+					PublishedBytes:  2_048,
+				},
+			},
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention:   engine.ReceiveRetentionDiscarded,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
+				SourceDrift: engine.ReceiveSourceDriftExhausted,
+			},
+		},
+	}
+
 	cases := []struct {
 		name               string
 		completion         engine.TaskCompletion[engine.ReceiveResult]
@@ -211,6 +275,23 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 			wantCanResume:  true,
 			wantCanDiscard: true,
 			wantCanDismiss: false,
+		},
+		{
+			name:               "auto-retired share stopped with published files and trailing handle close stays Partial with runtime scope",
+			completion:         stoppedRetiredRuntime,
+			wantState:          ReceiveTransferPartial,
+			wantPrimaryEngCode: string(engine.FailureShareStopped),
+			wantCanResume:      false,
+			wantCanDiscard:     false,
+			wantCanDismiss:     true,
+		},
+		{
+			name:           "auto-retired source exhausted with trailing handle close stays Partial with runtime scope",
+			completion:     sourceExhaustedRetiredRuntime,
+			wantState:      ReceiveTransferPartial,
+			wantCanResume:  false,
+			wantCanDiscard: false,
+			wantCanDismiss: true,
 		},
 	}
 
