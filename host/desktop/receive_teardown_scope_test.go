@@ -630,38 +630,37 @@ func TestReceiveRuntimeCleanupCompletedAndPausedProjection(t *testing.T) {
 			return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPausing
 		})
 
-		task.finish(engine.TaskResult[engine.ReceiveResult]{
-			Completion: engine.TaskCompletion[engine.ReceiveResult]{
-				Settlement: engine.TaskSettlement{
-					Outcome:      engine.OutcomeFailed,
-					FailureClass: engine.FailureLocal,
-					CleanupError: errors.New("socket close failed"),
-					CleanupClass: engine.FailureLocal,
-				},
-				Value: engine.ReceiveResult{
-					Operation:     opID,
-					ShareInstance: shareInstance,
-					Destination:   filepath.Join(destRoot, "photos"),
-					CleanupScope:  engine.ReceiveCleanupRuntime,
-					Transfer: transfer.JobResult{
-						Progress: transfer.ReceiveProgressSnapshot{
-							DiscoveredFiles:      3,
-							DiscoveredBytes:      10_000,
-							PublishedFiles:       1,
-							PublishedBytes:       2_000,
-							VerifiedBytes:        4_000,
-							RestartReusableBytes: 4_000,
-							Discovery:            transfer.DiscoveryComplete,
-							CountersExact:        true,
-						},
-					},
-					Recovery: engine.ReceiveRecoveryOutcome{
-						Retention: engine.ReceiveRetentionCheckpoints,
-						Reason:    engine.ReceiveRecoveryTransferFailure,
-					},
+		settled, settleErr := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result: transfer.JobResult{
+				Outcome:                 transfer.DirectTreeOutcomePaused,
+				TerminationInterruption: transfer.TransferInterruptionCanceled,
+				TerminationCause:        context.Canceled,
+				Progress: transfer.ReceiveProgressSnapshot{
+					DiscoveredFiles:      3,
+					DiscoveredBytes:      10_000,
+					PublishedFiles:       1,
+					PublishedBytes:       2_000,
+					VerifiedBytes:        4_000,
+					RestartReusableBytes: 4_000,
+					Discovery:            transfer.DiscoveryComplete,
+					CountersExact:        true,
 				},
 			},
+			ContextError:        context.Canceled,
+			RuntimeCleanupError: errors.New("socket close failed"),
+			Operation:           opID,
+			Destination:         filepath.Join(destRoot, "photos"),
 		})
+		if settleErr != nil {
+			t.Fatal(settleErr)
+		}
+		if settled.Outcome != engine.OutcomePaused || settled.Err == nil || settled.Value.CleanupScope != engine.ReceiveCleanupRuntime {
+			t.Fatalf("expected orthogonal Paused settlement for user pause + runtime cleanup, got %+v", settled)
+		}
+		settled.Value.ShareInstance = shareInstance
+		settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+
+		task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
 		snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 			return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused
 		})
@@ -809,10 +808,10 @@ func TestSyncOwnedReceiveInspectionClearsOnlyWhenDiskHealthyAndIdle(t *testing.T
 			tc.diskOp.ID = opID
 
 			var (
-				mu             sync.Mutex
-				scanPhase      int
-				startCalls     int
-				sawClearedLog  bool
+				mu            sync.Mutex
+				scanPhase     int
+				startCalls    int
+				sawClearedLog bool
 			)
 			firstTask := newFakeReceiveTask(engine.TaskID("rx-health-1"), filepath.Join(destRoot, "big.iso"))
 			resumedTask := newFakeReceiveTask(engine.TaskID("rx-health-2"), filepath.Join(destRoot, "big.iso"))

@@ -642,10 +642,10 @@ func TestReceiveFinalizeCleanupPendingProjectsOrthogonalCleanupErrorAndSourceOmi
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name             string
-		sourceOmitted    uint64
-		wantPrimaryCode  string
-		wantCleanupEC    string
+		name            string
+		sourceOmitted   uint64
+		wantPrimaryCode string
+		wantCleanupEC   string
 	}{
 		{
 			name:          "sharing violation projects cleanup_error only without write error",
@@ -762,7 +762,7 @@ func TestReceiveCleanupTimeoutPreservesPrimaryFailureInDesktopView(t *testing.T)
 				},
 				OutputCleanupError: context.DeadlineExceeded,
 				Operation:          opID,
-				Destination:  filepath.Join(destRoot, "archive.bin"),
+				Destination:        filepath.Join(destRoot, "archive.bin"),
 			},
 			wantEngineCode: engine.FailureOutputNoSpace,
 		},
@@ -776,7 +776,7 @@ func TestReceiveCleanupTimeoutPreservesPrimaryFailureInDesktopView(t *testing.T)
 				ReplacementError:   &relayv2.RelayError{Code: v2.ErrorAccessDenied},
 				OutputCleanupError: context.DeadlineExceeded,
 				Operation:          opID,
-				Destination:      filepath.Join(destRoot, "archive.bin"),
+				Destination:        filepath.Join(destRoot, "archive.bin"),
 			},
 			wantEngineCode: engine.FailureRelayAccessDenied,
 		},

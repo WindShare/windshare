@@ -29,38 +29,38 @@ type receiveRestartRequest struct {
 }
 
 type receiveTransferRecord struct {
-	id                    string
-	hasRequestDigest      bool
-	requestDigest         [32]byte
-	sessionID             string
-	shareInstance         catalog.ShareInstance
-	singleFileShare       bool
-	capability            link.Link
-	connectivity          engine.ConnectivityPolicy
-	only                  []string
-	selection             *transfer.SelectionRules
-	selectionRules        transfer.SelectionRules
-	displayName           string
-	displayKind           string
-	destinationRoot       string
-	destination           string
-	destinationAdjusted   bool
-	createdAt             time.Time
-	receiveOpID           receivecontract.OperationID
-	state                 ReceiveTransferState
-	contentPath           engine.ContentPath
-	discoveredFiles       uint64
-	discoveredBytes       uint64
-	publishedFiles        uint64
-	publishedBytes        uint64
-	completedBytes        uint64
-	restartReusableBytes  uint64
-	bytesPerSecond        uint64
-	discoveryComplete     bool
-	countersExact         bool
-	sourceOmittedEntries  uint64
-	continuation          ReceiveContinuation
-	attention             string
+	id                       string
+	hasRequestDigest         bool
+	requestDigest            [32]byte
+	sessionID                string
+	shareInstance            catalog.ShareInstance
+	singleFileShare          bool
+	capability               link.Link
+	connectivity             engine.ConnectivityPolicy
+	only                     []string
+	selection                *transfer.SelectionRules
+	selectionRules           transfer.SelectionRules
+	displayName              string
+	displayKind              string
+	destinationRoot          string
+	destination              string
+	destinationAdjusted      bool
+	createdAt                time.Time
+	receiveOpID              receivecontract.OperationID
+	state                    ReceiveTransferState
+	contentPath              engine.ContentPath
+	discoveredFiles          uint64
+	discoveredBytes          uint64
+	publishedFiles           uint64
+	publishedBytes           uint64
+	completedBytes           uint64
+	restartReusableBytes     uint64
+	bytesPerSecond           uint64
+	discoveryComplete        bool
+	countersExact            bool
+	sourceOmittedEntries     uint64
+	continuation             ReceiveContinuation
+	attention                string
 	hasSourceDrift           bool
 	canRetry                 bool
 	retryableAfterInspection bool

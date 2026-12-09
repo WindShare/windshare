@@ -974,6 +974,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		withJob         bool
+		outcome         engine.Outcome
 		class           engine.FailureClass
 		err             error
 		cleanupErr      error
@@ -987,6 +988,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 		{
 			name:            "runtime cleanup with network failure keeps ExitNetwork and records transfer_settled cleanup_failure",
 			withJob:         true,
+			outcome:         engine.OutcomePaused,
 			class:           engine.FailureNetwork,
 			err:             &relayv2.RelayError{Code: v2.ErrorAccessDenied},
 			cleanupErr:      errors.New("udp socket close failed"),
@@ -1000,6 +1002,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 		{
 			name:            "runtime cleanup with source drift keeps ExitDrift and records transfer_settled cleanup_failure",
 			withJob:         true,
+			outcome:         engine.OutcomePartial,
 			class:           engine.FailureSourceDrift,
 			err:             sourceDriftErr,
 			cleanupErr:      errors.New("udp socket close failed"),
@@ -1013,6 +1016,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 		{
 			name:            "output cleanup requiring inspection fails closed with ExitFailure and records transfer_settled cleanup_failure",
 			withJob:         true,
+			outcome:         engine.OutcomeFailed,
 			class:           engine.FailureNetwork,
 			err:             &relayv2.RelayError{Code: v2.ErrorAccessDenied},
 			cleanupErr:      context.DeadlineExceeded,
@@ -1026,6 +1030,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 		{
 			name:            "zero-job preparation failure with runtime cleanup keeps ExitUsage and records command_failed cleanup_failure",
 			withJob:         false,
+			outcome:         engine.OutcomeFailed,
 			class:           engine.FailureUsage,
 			err:             engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
 			cleanupErr:      errors.New("udp socket close failed"),
@@ -1039,6 +1044,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 		{
 			name:            "zero-job preparation failure requiring inspection fails closed and orders cleanup after Error",
 			withJob:         false,
+			outcome:         engine.OutcomeFailed,
 			class:           engine.FailureUsage,
 			err:             engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
 			cleanupErr:      errors.New("authority close failed"),
@@ -1072,7 +1078,7 @@ func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 				val.Transfer = pausedPartialJob(512)
 			}
 			completion := engine.TaskCompletion[engine.ReceiveResult]{
-				Outcome:      engine.OutcomeFailed,
+				Outcome:      tc.outcome,
 				FailureClass: tc.class,
 				Err:          tc.err,
 				CleanupError: tc.cleanupErr,

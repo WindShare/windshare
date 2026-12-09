@@ -423,6 +423,12 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 	const taskID engine.TaskID = "eng-1:1"
 	runtimeErr := errors.New("udp socket close failed")
 	taskCloseErr := &engine.TaskCleanupError{TaskID: taskID, Err: runtimeErr}
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredHandleErr := transferfault.Wrap(outputIO, errors.New("close dirLock failed"))
+	retiredHandleCloseErr := &engine.TaskCleanupError{TaskID: taskID, Err: retiredHandleErr}
 
 	settleSuccess := func(t *testing.T, withRuntimeCleanup bool) engine.TaskCompletion[engine.ReceiveResult] {
 		t.Helper()
@@ -446,17 +452,17 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name             string
-		completion       func(*testing.T) engine.TaskCompletion[engine.ReceiveResult]
-		closeErr         error
-		wantExit         int
-		wantLevel        string
-		wantStatus       string
-		wantFailure      bool
-		wantCleanup      bool
-		wantCloseLine    bool
-		present          []string
-		absent           []string
+		name          string
+		completion    func(*testing.T) engine.TaskCompletion[engine.ReceiveResult]
+		closeErr      error
+		wantExit      int
+		wantLevel     string
+		wantStatus    string
+		wantFailure   bool
+		wantCleanup   bool
+		wantCloseLine bool
+		present       []string
+		absent        []string
 	}{
 		{
 			name:        "task-only runtime cleanup closeErr keeps ExitOK green headline and suppresses duplicate close line",
@@ -468,6 +474,36 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			wantCleanup: true,
 			present:     []string{"Download completed", "Cleanup warning: An unexpected error occurred."},
 			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:"},
+		},
+		{
+			name: "post-retirement handle close error after OperationRetired keeps ExitOK green headline and suppresses duplicate close line",
+			completion: func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] {
+				receiveID, jobID := newGetReportingIDs(t)
+				retiredJob := successJob
+				retiredJob.Outcome = transfer.DirectTreeOutcomePaused
+				retiredJob.Settlement = transfer.DirectTreeSettlement{}
+				retiredJob.SettlementFailure = retiredHandleErr
+				retiredJob.SettlementFault = outputIO
+				settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+					Result:      retiredJob,
+					Retirement:  output.OperationRetired,
+					Destination: filepath.Join(t.TempDir(), "project"),
+					Operation:   receiveID,
+					Job:         jobID,
+					Elapsed:     time.Second,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return settled
+			},
+			closeErr:    retiredHandleCloseErr,
+			wantExit:    ExitOK,
+			wantLevel:   "warn",
+			wantStatus:  "success",
+			wantCleanup: true,
+			present:     []string{"Download completed", "Cleanup warning:"},
+			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:", "Inspect"},
 		},
 		{
 			name:          "structural closeErr joined with task cleanup still fails closed",
@@ -640,8 +676,8 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 					t.Fatalf("transfer_settled level=%q want=%q", rec.Level, tc.wantLevel)
 				}
 				var payload struct {
-					ResultStatus   string `json:"result_status"`
-					ExitCode       int    `json:"exit_code"`
+					ResultStatus   string                 `json:"result_status"`
+					ExitCode       int                    `json:"exit_code"`
 					Failure        *struct{ Code string } `json:"failure"`
 					CleanupFailure *struct{ Code string } `json:"cleanup_failure"`
 				}
@@ -729,9 +765,13 @@ func TestGetOutcomeCancelledNeverExitsOK(t *testing.T) {
 				}
 				found = true
 				var payload struct {
-					ExitCode       int `json:"exit_code"`
-					Failure        *struct{ Code string `json:"code"` } `json:"failure"`
-					CleanupFailure *struct{ Code string `json:"code"` } `json:"cleanup_failure"`
+					ExitCode int `json:"exit_code"`
+					Failure  *struct {
+						Code string `json:"code"`
+					} `json:"failure"`
+					CleanupFailure *struct {
+						Code string `json:"code"`
+					} `json:"cleanup_failure"`
 				}
 				decodeRecordPayload(t, rec.Payload, &payload)
 				if payload.ExitCode != ExitFailure || payload.Failure == nil || payload.Failure.Code != "canceled" ||

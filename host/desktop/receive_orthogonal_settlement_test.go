@@ -32,8 +32,9 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var opOmitted, opRetiredOmitted, opPartial, opCancelled receivecontract.OperationID
+	var opOmitted, opRetiredCompleted, opRetiredOmitted, opPartial, opCancelled receivecontract.OperationID
 	opOmitted[0] = 0xe1
+	opRetiredCompleted[0] = 0xe0
 	opRetiredOmitted[0] = 0xe2
 	opPartial[0] = 0xe3
 	opCancelled[0] = 0xe4
@@ -59,6 +60,31 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 		Operation:           opOmitted,
 		Destination:         filepath.Join(destRoot, "photos"),
 		Retirement:          output.OperationRetired,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	retiredCloseCompleted, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+		Result: transfer.JobResult{
+			Outcome:           transfer.DirectTreeOutcomePaused,
+			SettlementFailure: transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
+			SettlementFault:   outputIO,
+			SucceededFiles:    2,
+			Progress: transfer.ReceiveProgressSnapshot{
+				Discovery:       transfer.DiscoveryComplete,
+				CountersExact:   true,
+				DiscoveredFiles: 2,
+				DiscoveredBytes: 4_096,
+				PublishedFiles:  2,
+				PublishedBytes:  4_096,
+				VerifiedBytes:   4_096,
+				FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 2},
+			},
+		},
+		Operation:   opRetiredCompleted,
+		Destination: filepath.Join(destRoot, "photos-retired-clean"),
+		Retirement:  output.OperationRetired,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -153,6 +179,14 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 			wantCanDismiss:     true,
 		},
 		{
+			name:           "post-retirement handle close without source omissions stays Completed",
+			completion:     retiredCloseCompleted,
+			wantState:      ReceiveTransferCompleted,
+			wantCanResume:  false,
+			wantCanDiscard: false,
+			wantCanDismiss: true,
+		},
+		{
 			name:               "post-retirement handle close with source omitted stays Partial",
 			completion:         retiredCloseSourceOmitted,
 			wantState:          ReceiveTransferPartial,
@@ -221,12 +255,16 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 			} else if rx.Error == nil || rx.Error.EngineCode != tc.wantPrimaryEngCode {
 				t.Fatalf("Error = %+v, want engine_code=%q", rx.Error, tc.wantPrimaryEngCode)
 			}
-			if rx.CleanupError == nil || rx.CleanupError.Code != receiveTeardownFailedCode ||
+			if rx.Attention != "" ||
+				rx.CleanupError == nil || rx.CleanupError.Code != receiveTeardownFailedCode ||
 				rx.CleanupScope != receiveCleanupScopeRuntime ||
 				rx.CanResume != tc.wantCanResume ||
 				rx.CanDiscard != tc.wantCanDiscard ||
 				rx.CanDismiss != tc.wantCanDismiss {
 				t.Fatalf("view = %+v", rx)
+			}
+			if tc.wantState == ReceiveTransferCompleted && (rx.CanRedownload || rx.RestartReusableBytes != 0) {
+				t.Fatalf("completed post-retirement view must not advertise Redownload or reusable bytes: %+v", rx)
 			}
 		})
 	}

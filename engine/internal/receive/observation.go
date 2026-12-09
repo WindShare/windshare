@@ -34,17 +34,17 @@ type observedSource struct {
 	kind     ObservationSource
 }
 type observationState struct {
-	control      task.Control
-	detailed     bool
-	metrics      *downloadmetrics.Metrics
-	mu           sync.Mutex
-	sources      []observedSource
-	relays       map[v2.RelayIdentity]observedSource
-	protocol     observationstream.Producer[sessionobs.ProtocolObservation]
-	failure      error
-	failureFault transferfault.Fault
-	localFailure LocalFailure
-	failureCode  FailureCode
+	control             task.Control
+	detailed            bool
+	metrics             *downloadmetrics.Metrics
+	mu                  sync.Mutex
+	sources             []observedSource
+	relays              map[v2.RelayIdentity]observedSource
+	protocol            observationstream.Producer[sessionobs.ProtocolObservation]
+	failure             error
+	failureFault        transferfault.Fault
+	localFailure        LocalFailure
+	failureCode         FailureCode
 	destination         string
 	outputCleanupError  error
 	runtimeCleanupError error
