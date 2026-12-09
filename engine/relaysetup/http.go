@@ -370,7 +370,7 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		if hint, ok := networkendpoint.WebSocketBaseHint(address); ok && sameRelay(hint.URL(), result.RelayURL) {
 			return result, fmt.Errorf("this is the WebSocket endpoint. Use the advertised relay_url %q", result.RelayURL)
 		}
-		return result, errors.New("relay discovery returned a different relay identity")
+		return result, relayIdentityMismatch(result.RelayURL)
 	}
 	if (result.Access == "restricted" || result.ConsoleURL != "") && !secureEndpoint(result.ConsoleURL) {
 		return result, errors.New("restricted relay requires HTTPS access endpoints")
@@ -386,6 +386,23 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	}
 	return result, nil
 }
+
+const relayIdentityMismatchMessage = "relay discovery returned a different relay identity"
+
+// relayIdentityMismatch names the relay_url the contacted relay advertises, so
+// the user can rerun setup with that address (for example when the entered URL
+// is a host alias such as localhost for a relay that advertises 127.0.0.1).
+// An advertised value that is not itself a valid relay address is not echoed.
+func relayIdentityMismatch(advertised string) error {
+	if advertised == "" {
+		return errors.New(relayIdentityMismatchMessage)
+	}
+	if _, err := v2.NormalizeRelayEndpoint(advertised); err != nil {
+		return errors.New(relayIdentityMismatchMessage)
+	}
+	return fmt.Errorf("%s; the relay advertises relay_url %q", relayIdentityMismatchMessage, advertised)
+}
+
 func sameRelay(left, right string) bool {
 	a, errA := v2.NormalizeRelayEndpoint(left)
 	b, errB := v2.NormalizeRelayEndpoint(right)
