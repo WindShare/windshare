@@ -440,7 +440,12 @@ func translateTaskLifecycle(workflow string, id task.ID, at time.Time, value tas
 	if value.State == task.Finished {
 		event.Outcome = outcomeName(value.Outcome)
 		event.FailureClass = failureClassName(value.FailureClass)
-		if value.Outcome != task.OutcomeSuccess && value.Outcome != task.OutcomeStopped {
+		// Non-failing outcomes (including OutcomeCancelled, which may retain its
+		// cancellation cause in Err with FailureClass == FailureNone) never emit
+		// a primary Failure while still reporting orthogonal CleanupFailure.
+		if value.Outcome != task.OutcomeSuccess &&
+			value.Outcome != task.OutcomeStopped &&
+			value.Outcome != task.OutcomeCancelled {
 			if f, ok := DescribeFailure(value.Err); ok {
 				event.Failure = &f
 			}

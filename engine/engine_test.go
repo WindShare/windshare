@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"github.com/windshare/windshare/connectivity/relayset"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
@@ -133,12 +134,135 @@ func TestFinalCleanupFailureSurvivesTaskAndApplicationShutdown(t *testing.T) {
 	if err != nil || result.Value != 9 || result.Err != nil || !errors.Is(result.CleanupError, cleanupErr) || result.PrimaryOrCleanupError() != cleanupErr || !result.Settlement.Valid() {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
-	if err := application.Close(context.Background()); !errors.Is(err, cleanupErr) || !strings.Contains(err.Error(), string(current.ID())) {
-		t.Fatalf("application cleanup = %v", err)
+	closeErr := application.Close(context.Background())
+	if !errors.Is(closeErr, cleanupErr) || !strings.Contains(closeErr.Error(), string(current.ID())) {
+		t.Fatalf("application cleanup = %v", closeErr)
+	}
+	taskCleanup, ok := errors.AsType[*TaskCleanupError](closeErr)
+	if !ok || taskCleanup.TaskID != current.ID() || !errors.Is(taskCleanup.Err, cleanupErr) {
+		t.Fatalf("close error missing TaskCleanupError wrapper: %v", closeErr)
+	}
+	if !IsOnlyTaskCleanupError(closeErr, current.ID()) || !IsOnlyTaskCleanupError(closeErr, "") {
+		t.Fatalf("IsOnlyTaskCleanupError rejected pure task cleanup error: %v", closeErr)
+	}
+	if IsOnlyTaskCleanupError(closeErr, TaskID("other:1")) {
+		t.Fatalf("IsOnlyTaskCleanupError matched unrelated task ID: %v", closeErr)
 	}
 	if err := application.Close(context.Background()); !errors.Is(err, cleanupErr) {
 		t.Fatalf("repeated close = %v", err)
 	}
+}
+
+func TestSuccessWithLocalCleanupErrorSurfacesTypedTaskCleanupErrorOnClose(t *testing.T) {
+	cleanupErr := errors.Join(errors.New("socket close failed"), errors.New("tail handle close failed"))
+	application, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
+		return task.Completion[int]{
+			Value:        7,
+			Outcome:      task.OutcomeSuccess,
+			CleanupError: cleanupErr,
+			CleanupClass: task.FailureLocal,
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := current.Wait(context.Background())
+	if err != nil || result.Value != 7 || result.Outcome != OutcomeSuccess || result.FailureClass != FailureNone ||
+		result.Err != nil || result.PrimaryOrCleanupError() != nil || !errors.Is(result.CleanupError, cleanupErr) || !result.Settlement.Valid() {
+		t.Fatalf("result = %+v, %v", result, err)
+	}
+	closeErr := application.Close(context.Background())
+	if !errors.Is(closeErr, cleanupErr) || !IsOnlyTaskCleanupError(closeErr, current.ID()) {
+		t.Fatalf("close error = %v, want pure TaskCleanupError for %s", closeErr, current.ID())
+	}
+}
+
+func TestIsOnlyTaskCleanupErrorFailsClosedOnStructuralAndMixedErrors(t *testing.T) {
+	causeA := errors.New("socket close failed")
+	causeB := errors.New("handle close failed")
+	taskA := &TaskCleanupError{TaskID: "e:1", Err: errors.Join(causeA, causeB)}
+	taskB := &TaskCleanupError{TaskID: "e:2", Err: causeB}
+	structural := &UnreleasedResourcesError{CacheBytes: 64}
+
+	cases := []struct {
+		name   string
+		err    error
+		taskID TaskID
+		want   bool
+	}{
+		{name: "nil error", err: nil, taskID: "e:1", want: false},
+		{name: "single matching task error with joined causes", err: taskA, taskID: "e:1", want: true},
+		{name: "single matching task error wildcard", err: taskA, taskID: "", want: true},
+		{name: "single mismatched task ID", err: taskA, taskID: "e:2", want: false},
+		{name: "malformed nil inner error", err: &TaskCleanupError{TaskID: "e:1"}, taskID: "e:1", want: false},
+		{name: "malformed empty task ID", err: &TaskCleanupError{Err: causeA}, taskID: "", want: false},
+		{name: "typed nil task cleanup error", err: (*TaskCleanupError)(nil), taskID: "", want: false},
+		{name: "joined multiple tasks wildcard", err: errors.Join(taskA, taskB), taskID: "", want: true},
+		{name: "joined multiple tasks filtered to one", err: errors.Join(taskA, taskB), taskID: "e:1", want: false},
+		{name: "joined task cleanup and unreleased resources", err: errors.Join(taskA, structural), taskID: "e:1", want: false},
+		{name: "joined task cleanup and unreleased resources wildcard", err: errors.Join(taskA, structural), taskID: "", want: false},
+		{name: "joined task cleanup and plain structural error", err: errors.Join(taskA, errors.New("pool leak")), taskID: "e:1", want: false},
+		{name: "close context cancellation", err: context.Canceled, taskID: "", want: false},
+		{name: "opaque single-error wrapper fails closed", err: fmt.Errorf("close engine: %w", taskA), taskID: "e:1", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsOnlyTaskCleanupError(tc.err, tc.taskID); got != tc.want {
+				t.Fatalf("IsOnlyTaskCleanupError(%v, %q) = %v, want %v", tc.err, tc.taskID, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("engine close combining task cleanup error and unreleased budget fails closed", func(t *testing.T) {
+		application, err := New(Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		shareBudget, err := catalog.NewBudgetAccount("test-share", catalog.DefaultShareBudgetLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessionBudget, err := catalog.NewBudgetAccount("test-session", catalog.DefaultSessionBudgetLimits())
+		if err != nil {
+			t.Fatal(err)
+		}
+		reservation, err := catalog.ReserveHierarchy(
+			catalog.BudgetHierarchy{Process: application.catalog, Share: shareBudget, Session: sessionBudget},
+			catalog.ResourceUsage{Entries: 1, MemoryBytes: 64},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reservation.Release()
+
+		current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
+			return task.Completion[int]{
+				Outcome:      task.OutcomeSuccess,
+				CleanupError: causeA,
+				CleanupClass: task.FailureLocal,
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := current.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		closeErr := application.Close(context.Background())
+		if !errors.Is(closeErr, causeA) {
+			t.Fatalf("close error lost task cleanup cause: %v", closeErr)
+		}
+		if _, ok := errors.AsType[*UnreleasedResourcesError](closeErr); !ok {
+			t.Fatalf("close error lost UnreleasedResourcesError: %v", closeErr)
+		}
+		if IsOnlyTaskCleanupError(closeErr, current.ID()) || IsOnlyTaskCleanupError(closeErr, "") {
+			t.Fatalf("IsOnlyTaskCleanupError failed to reject mixed structural shutdown error: %v", closeErr)
+		}
+	})
 }
 
 func TestRemoteNetworkCleanupFailureDoesNotPoisonApplicationClose(t *testing.T) {

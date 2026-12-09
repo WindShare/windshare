@@ -48,6 +48,67 @@ func (failure *UnreleasedResourcesError) Error() string {
 
 func (failure *UnreleasedResourcesError) Unwrap() error { return failure.cause }
 
+// TaskCleanupError identifies a task's local resource cleanup failure recorded
+// during task completion and surfaced by Engine.Close, keeping task-scoped
+// cleanup faults distinguishable from engine-level structural shutdown failures
+// (such as UnreleasedResourcesError, pool close errors, or close cancellation).
+type TaskCleanupError struct {
+	TaskID TaskID
+	Err    error
+}
+
+func (failure *TaskCleanupError) Error() string {
+	if failure == nil {
+		return ""
+	}
+	if failure.Err == nil {
+		return fmt.Sprintf("task %s cleanup failed", failure.TaskID)
+	}
+	return fmt.Sprintf("task %s cleanup: %v", failure.TaskID, failure.Err)
+}
+
+func (failure *TaskCleanupError) Unwrap() error {
+	if failure == nil {
+		return nil
+	}
+	return failure.Err
+}
+
+func (failure *TaskCleanupError) taskCleanupError() *TaskCleanupError { return failure }
+
+// IsOnlyTaskCleanupError reports whether err is non-nil and consists solely of
+// one or more *TaskCleanupError values (optionally joined via errors.Join),
+// failing closed if any engine-level structural shutdown failure or unknown
+// error is present. When taskID is non-empty, every leaf *TaskCleanupError must
+// also belong to taskID.
+func IsOnlyTaskCleanupError(err error, taskID TaskID) bool {
+	if err == nil {
+		return false
+	}
+	if tagged, ok := err.(interface{ taskCleanupError() *TaskCleanupError }); ok {
+		failure := tagged.taskCleanupError()
+		if failure == nil || failure.TaskID == "" || failure.Err == nil {
+			return false
+		}
+		return taskID == "" || failure.TaskID == taskID
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		matched := false
+		for _, child := range children {
+			if child == nil {
+				continue
+			}
+			if !IsOnlyTaskCleanupError(child, taskID) {
+				return false
+			}
+			matched = true
+		}
+		return matched
+	}
+	return false
+}
+
 type managedTask interface {
 	Stop(task.StopReason)
 	Done() <-chan struct{}
@@ -191,7 +252,7 @@ func startWorkflow[T any](engine *Engine, ctx context.Context, workflow string, 
 			engine.mu.Lock()
 			delete(engine.tasks, id)
 			if localCleanupErr != nil {
-				engine.cleanupErrors = append(engine.cleanupErrors, fmt.Errorf("task %s cleanup: %w", id, localCleanupErr))
+				engine.cleanupErrors = append(engine.cleanupErrors, &TaskCleanupError{TaskID: id, Err: localCleanupErr})
 			}
 			engine.mu.Unlock()
 		},

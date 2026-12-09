@@ -10,14 +10,20 @@ var ErrInvalidSettlement = errors.New("task result violates its settlement contr
 // Both Wait and lifecycle observers receive this same decision; neither infers
 // an outcome from a stop request or the presence of a low-level cause.
 //
-// Err and CleanupError stay orthogonal so secondary teardown faults never
-// overwrite or corrupt primary workflow error classification:
-//   - Err carries only the primary workflow error (or an optional cancellation
-//     cause under OutcomeCancelled); under OutcomeFailed it is nil when only
-//     teardown failed.
-//   - CleanupError and CleanupClass carry teardown failure independently.
-//   - FailureClass is the authoritative task failure class: the primary failure
-//     class when Err != nil, or CleanupClass when Err == nil && CleanupError != nil.
+// Outcome/FailureClass/Err and CleanupError/CleanupClass stay orthogonal so
+// teardown faults never overwrite or corrupt primary workflow classification:
+//   - Outcome, FailureClass, and Err carry the authoritative task verdict
+//     (business outcome plus any gating cleanup failure that requires caller
+//     remediation). Under OutcomeCancelled, Err may retain the cancellation
+//     cause without becoming a business failure (FailureClass == FailureNone).
+//     Under OutcomeFailed, Err is nil when only a gating cleanup fault occurred.
+//   - CleanupError and CleanupClass carry teardown failure independently on any
+//     terminal outcome; non-gating teardown faults may attach to OutcomeSuccess,
+//     OutcomeStopped, OutcomeCancelled, OutcomePartial, or OutcomePaused without
+//     forcing OutcomeFailed or altering FailureClass.
+//   - FailureClass is the authoritative task failure class: FailureNone for
+//     non-failing outcomes, the primary failure class when Err != nil, or
+//     CleanupClass when Outcome == OutcomeFailed && Err == nil.
 type Settlement struct {
 	Outcome      Outcome
 	FailureClass FailureClass
@@ -29,12 +35,18 @@ type Settlement struct {
 }
 
 // PrimaryOrCleanupError returns Err when present, falling back to CleanupError
-// when teardown failed without a primary business error.
+// only when the task failed solely because of a gating cleanup fault
+// (OutcomeFailed && Err == nil). Non-failing outcomes carrying an orthogonal
+// CleanupError return nil (or their cancellation Err) so callers do not
+// misclassify a secondary teardown fault as a primary task failure.
 func (settlement Settlement) PrimaryOrCleanupError() error {
 	if settlement.Err != nil {
 		return settlement.Err
 	}
-	return settlement.CleanupError
+	if settlement.Outcome == OutcomeFailed {
+		return settlement.CleanupError
+	}
+	return nil
 }
 
 // LocalCleanupError returns CleanupError when local resource teardown failed.
@@ -56,7 +68,7 @@ func (settlement Settlement) Valid() bool {
 		if settlement.CleanupClass != FailureNone {
 			return false
 		}
-	} else if settlement.CleanupClass == FailureNone || settlement.Outcome != OutcomeFailed {
+	} else if settlement.CleanupClass == FailureNone {
 		return false
 	}
 	switch settlement.Outcome {

@@ -213,20 +213,30 @@ func TestSettlementIsIdenticalForWaitAndLifecycleObservers(t *testing.T) {
 	cause, cleanupErr := errors.New("workflow failed"), errors.New("cleanup failed")
 	for _, settlement := range []Settlement{
 		{Outcome: OutcomeSuccess},
+		{Outcome: OutcomeSuccess, CleanupError: cleanupErr, CleanupClass: FailureLocal},
+		{Outcome: OutcomeSuccess, CleanupError: cleanupErr, CleanupClass: FailureNetwork},
 		{Outcome: OutcomePartial, FailureClass: FailureLocal, Err: cause},
+		{Outcome: OutcomePartial, FailureClass: FailureLocal, Err: cause, CleanupError: cleanupErr, CleanupClass: FailureLocal},
 		{Outcome: OutcomePaused, FailureClass: FailureNetwork, Err: cause},
+		{Outcome: OutcomePaused, FailureClass: FailureNetwork, Err: cause, CleanupError: cleanupErr, CleanupClass: FailureLocal},
 		{Outcome: OutcomeCancelled},
 		{Outcome: OutcomeCancelled, Err: context.Canceled},
+		{Outcome: OutcomeCancelled, CleanupError: cleanupErr, CleanupClass: FailureLocal},
+		{Outcome: OutcomeCancelled, Err: context.Canceled, CleanupError: cleanupErr, CleanupClass: FailureLocal},
 		{Outcome: OutcomeStopped},
+		{Outcome: OutcomeStopped, CleanupError: cleanupErr, CleanupClass: FailureLocal},
 		{Outcome: OutcomeFailed, FailureClass: FailureUsage, Err: cause},
 		{Outcome: OutcomePartial, FailureClass: FailureSourceDrift, Err: cause},
 		{Outcome: OutcomeFailed, FailureClass: FailureNetwork, Err: cause, CleanupError: cleanupErr, CleanupClass: FailureLocal},
 		{Outcome: OutcomeFailed, FailureClass: FailureLocal, CleanupError: cleanupErr, CleanupClass: FailureLocal},
 		{Outcome: OutcomeFailed, FailureClass: FailureNetwork, CleanupError: cleanupErr, CleanupClass: FailureNetwork},
 	} {
-		current, err := Start(context.Background(), testConfig(func(context.Context, Control) Completion[int] {
+		completedCh := make(chan error, 1)
+		cfg := testConfig(func(context.Context, Control) Completion[int] {
 			return Completion[int]{Value: 42, Settlement: settlement}
-		}))
+		})
+		cfg.Completed = func(localCleanupErr error) { completedCh <- localCleanupErr }
+		current, err := Start(context.Background(), cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,11 +245,18 @@ func TestSettlementIsIdenticalForWaitAndLifecycleObservers(t *testing.T) {
 			t.Fatalf("settlement changed: want=%+v result=%+v wait=%v", settlement, result, err)
 		}
 		wantHeadline := settlement.Err
-		if wantHeadline == nil {
+		if wantHeadline == nil && settlement.Outcome == OutcomeFailed {
 			wantHeadline = settlement.CleanupError
 		}
 		if result.PrimaryOrCleanupError() != wantHeadline {
 			t.Fatalf("PrimaryOrCleanupError() = %v, want %v (settlement=%+v)", result.PrimaryOrCleanupError(), wantHeadline, settlement)
+		}
+		var wantLocalCleanup error
+		if settlement.CleanupError != nil && settlement.CleanupClass != FailureNetwork {
+			wantLocalCleanup = settlement.CleanupError
+		}
+		if gotLocalCleanup := <-completedCh; gotLocalCleanup != wantLocalCleanup {
+			t.Fatalf("Completed localCleanupErr = %v, want %v (settlement=%+v)", gotLocalCleanup, wantLocalCleanup, settlement)
 		}
 		finished := 0
 		for observation := range current.Observations() {
@@ -268,15 +285,19 @@ func TestInvalidSettlementCannotLookSuccessful(t *testing.T) {
 		{Outcome: OutcomeFailed, FailureClass: FailureClass(255), Err: cause},
 		{Outcome: OutcomeSuccess, Err: cause},
 		{Outcome: OutcomeSuccess, FailureClass: FailureLocal},
+		{Outcome: OutcomeSuccess, FailureClass: FailureLocal, CleanupError: cleanup, CleanupClass: FailureLocal},
 		{Outcome: OutcomeStopped, Err: cause},
+		{Outcome: OutcomeStopped, FailureClass: FailureLocal, CleanupError: cleanup, CleanupClass: FailureLocal},
 		{Outcome: OutcomeCancelled, FailureClass: FailureLocal},
+		{Outcome: OutcomeCancelled, FailureClass: FailureLocal, CleanupError: cleanup, CleanupClass: FailureLocal},
 		{Outcome: OutcomePartial, FailureClass: FailureLocal},
+		{Outcome: OutcomePartial, FailureClass: FailureLocal, CleanupError: cleanup, CleanupClass: FailureLocal},
+		{Outcome: OutcomePaused, FailureClass: FailureLocal, CleanupError: cleanup, CleanupClass: FailureLocal},
 		{Outcome: OutcomeFailed, FailureClass: FailureNone, Err: cause},
 		{Outcome: OutcomeFailed, FailureClass: FailureUsage},
-		{Outcome: OutcomePaused, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup, CleanupClass: FailureLocal},
-		{Outcome: OutcomeCancelled, CleanupError: cleanup, CleanupClass: FailureLocal},
-		{Outcome: OutcomeSuccess, CleanupError: cleanup, CleanupClass: FailureLocal},
 		{Outcome: OutcomeSuccess, CleanupError: cleanup},
+		{Outcome: OutcomePaused, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup},
+		{Outcome: OutcomeCancelled, CleanupError: cleanup},
 		{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup},
 		{Outcome: OutcomeFailed, FailureClass: FailureLocal, CleanupError: cleanup},
 		{Outcome: OutcomeFailed, FailureClass: FailureLocal, Err: cause, CleanupError: cleanup, CleanupClass: FailureClass(255)},

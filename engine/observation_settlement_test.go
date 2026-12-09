@@ -68,6 +68,7 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 	cases := []struct {
 		name             string
 		settlement       task.Settlement
+		wantOutcome      string
 		wantFailureClass string
 		wantFailureCode  FailureCode
 		wantCleanupCode  FailureCode
@@ -81,6 +82,7 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 				CleanupError: localCleanup,
 				CleanupClass: task.FailureLocal,
 			},
+			wantOutcome:      "failed",
 			wantFailureClass: "local",
 			wantCleanupCode:  FailureDeadline,
 			wantCloseErr:     localCleanup,
@@ -93,6 +95,7 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 				CleanupError: networkErr,
 				CleanupClass: task.FailureNetwork,
 			},
+			wantOutcome:      "failed",
 			wantFailureClass: "network",
 			wantCleanupCode:  FailureSessionFailed,
 		},
@@ -105,6 +108,86 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 				CleanupError: localCleanup,
 				CleanupClass: task.FailureLocal,
 			},
+			wantOutcome:      "failed",
+			wantFailureClass: "network",
+			wantFailureCode:  FailureSessionFailed,
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "success carries orthogonal cleanup failure without primary failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeSuccess,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantOutcome:      "success",
+			wantFailureClass: "none",
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "stopped carries orthogonal cleanup failure without primary failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeStopped,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantOutcome:      "stopped",
+			wantFailureClass: "none",
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "cancelled without cause carries orthogonal cleanup failure without primary failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeCancelled,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantOutcome:      "cancelled",
+			wantFailureClass: "none",
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "cancelled with cause omits primary failure while retaining cleanup failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomeCancelled,
+				Err:          context.Canceled,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantOutcome:      "cancelled",
+			wantFailureClass: "none",
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "paused preserves primary failure alongside orthogonal cleanup failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomePaused,
+				FailureClass: task.FailureNetwork,
+				Err:          networkErr,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantOutcome:      "paused",
+			wantFailureClass: "network",
+			wantFailureCode:  FailureSessionFailed,
+			wantCleanupCode:  FailureDeadline,
+			wantCloseErr:     localCleanup,
+		},
+		{
+			name: "partial preserves primary failure alongside orthogonal cleanup failure",
+			settlement: task.Settlement{
+				Outcome:      task.OutcomePartial,
+				FailureClass: task.FailureNetwork,
+				Err:          networkErr,
+				CleanupError: localCleanup,
+				CleanupClass: task.FailureLocal,
+			},
+			wantOutcome:      "partial",
 			wantFailureClass: "network",
 			wantFailureCode:  FailureSessionFailed,
 			wantCleanupCode:  FailureDeadline,
@@ -118,14 +201,15 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			var taskID TaskID
 			t.Cleanup(func() {
 				closeErr := application.Close(context.Background())
 				if tc.wantCloseErr == nil {
 					if closeErr != nil {
 						t.Errorf("unexpected engine close error: %v", closeErr)
 					}
-				} else if !errors.Is(closeErr, tc.wantCloseErr) {
-					t.Errorf("engine close error = %v, want %v", closeErr, tc.wantCloseErr)
+				} else if !errors.Is(closeErr, tc.wantCloseErr) || !IsOnlyTaskCleanupError(closeErr, taskID) {
+					t.Errorf("engine close error = %v, want pure TaskCleanupError(%s) wrapping %v", closeErr, taskID, tc.wantCloseErr)
 				}
 			})
 			current, err := startWorkflow(application, t.Context(), "receive", diagnostics.Sink{},
@@ -135,6 +219,7 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
+			taskID = current.ID()
 			result, err := current.Wait(t.Context())
 			if err != nil || result.Settlement != tc.settlement || !result.Settlement.Valid() {
 				t.Fatalf("settlement = %+v, wait err = %v", result.Settlement, err)
@@ -146,12 +231,12 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 					continue
 				}
 				settledCount++
-				if event.Outcome != "failed" || event.FailureClass != tc.wantFailureClass {
-					t.Fatalf("lifecycle = %+v, want failed/%s", event, tc.wantFailureClass)
+				if event.Outcome != tc.wantOutcome || event.FailureClass != tc.wantFailureClass {
+					t.Fatalf("lifecycle = %+v, want %s/%s", event, tc.wantOutcome, tc.wantFailureClass)
 				}
 				if tc.wantFailureCode == "" {
 					if event.Failure != nil {
-						t.Fatalf("pure cleanup failure duplicated into Failure: %+v", event)
+						t.Fatalf("unexpected primary Failure emitted: %+v", event)
 					}
 				} else if event.Failure == nil || event.Failure.Code != tc.wantFailureCode {
 					t.Fatalf("Failure = %+v, want %q", event.Failure, tc.wantFailureCode)
@@ -164,7 +249,7 @@ func TestTaskLifecycleProjectsOrthogonalPrimaryAndCleanupFailures(t *testing.T) 
 					t.Fatalf("invalid diagnostic record: %+v", rec)
 				}
 				if tc.wantFailureCode == "" && rec.Payload().Get("failure").Present() {
-					t.Fatalf("pure cleanup diagnostic emitted failure field: %+v", rec.Payload())
+					t.Fatalf("diagnostic emitted unexpected failure field: %+v", rec.Payload())
 				}
 				if !rec.Payload().Get("cleanup_failure").Present() {
 					t.Fatalf("missing cleanup_failure in diagnostic payload: %+v", rec.Payload())
