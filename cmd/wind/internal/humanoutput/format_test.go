@@ -194,3 +194,99 @@ func TestShareFailureGuidancePrefersRelayAddOverConfigImport(t *testing.T) {
 		}
 	}
 }
+
+func TestCleanupFailureReasonRespectsCleanupScope(t *testing.T) {
+	t.Parallel()
+	runtimeWant := "Could not finish closing transfer resources cleanly."
+	for _, failure := range []engine.Failure{
+		{Code: engine.FailureUnexpected},
+		{Code: engine.FailureOutputFailed},
+		{Code: engine.FailureOutputBusy},
+		{Code: engine.FailureDeadline, RetryAfter: 5 * time.Second},
+		{Code: engine.FailureDestinationBinding, DestinationPath: "/tmp/out", DestinationBinding: engine.DestinationBindingIO},
+	} {
+		if got := CleanupFailureReason(failure, engine.ReceiveCleanupRuntime); got != runtimeWant {
+			t.Errorf("Runtime cleanup(%v) = %q, want %q", failure.Code, got, runtimeWant)
+		}
+		if got := CleanupFailureReason(failure, engine.ReceiveCleanupNone); got != FailureReason(failure) {
+			t.Errorf("Unscoped cleanup(%v) = %q, want FailureReason %q", failure.Code, got, FailureReason(failure))
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		failure engine.Failure
+		want    string
+	}{
+		{
+			name:    "output deadline uses temporary-file timeout copy",
+			failure: engine.Failure{Code: engine.FailureDeadline},
+			want:    "Cleaning up temporary files timed out.",
+		},
+		{
+			name:    "output canceled uses temporary-file interruption copy",
+			failure: engine.Failure{Code: engine.FailureCanceled},
+			want:    "Cleaning up temporary files was interrupted.",
+		},
+		{
+			name:    "output busy advises closing programs before cleanup without retry claim",
+			failure: engine.Failure{Code: engine.FailureOutputBusy},
+			want:    "Some temporary files are still in use. Close any program holding them open before cleaning up.",
+		},
+		{
+			name:    "output already running names temporary files",
+			failure: engine.Failure{Code: engine.FailureOutputOperationAlreadyRunning},
+			want:    "Another WindShare command is still using this destination's temporary files.",
+		},
+		{
+			name:    "output needs attention describes unsafe temporary cleanup",
+			failure: engine.Failure{Code: engine.FailureOutputNeedsAttention},
+			want:    "Temporary download data could not be cleaned up safely.",
+		},
+		{
+			name:    "owned object unknown describes destination change blocking cleanup",
+			failure: engine.Failure{Code: engine.FailureOwnedObjectUnknown},
+			want:    "Files in the destination changed unexpectedly, so temporary data could not be removed safely.",
+		},
+		{
+			name:    "checkpoint failure describes checkpoint cleanup",
+			failure: engine.Failure{Code: engine.FailureCheckpointFailed},
+			want:    "Temporary checkpoint data could not be cleaned up safely.",
+		},
+		{
+			name:    "output no space keeps disk space diagnosis in cleanup context",
+			failure: engine.Failure{Code: engine.FailureOutputNoSpace},
+			want:    "Not enough disk space in the destination while finishing cleanup.",
+		},
+		{
+			name:    "output failed advises checking folder permissions for temporary cleanup",
+			failure: engine.Failure{Code: engine.FailureOutputFailed},
+			want:    "Could not clean up temporary files in the destination. Check folder permissions.",
+		},
+		{
+			name: "destination binding preserves path and existing-directory cause without -o advice",
+			failure: engine.Failure{
+				Code:               engine.FailureDestinationBinding,
+				DestinationPath:    "/data/out",
+				DestinationBinding: engine.DestinationBindingAccessDenied,
+			},
+			want: `Output directory "/data/out" could not be opened or written: permission denied.`,
+		},
+		{
+			name:    "unexpected output cleanup explains cleanup context",
+			failure: engine.Failure{Code: engine.FailureUnexpected},
+			want:    "An unexpected error occurred while cleaning up temporary files.",
+		},
+		{
+			name:    "non-output code falls back to FailureReason without losing specifics",
+			failure: engine.Failure{Code: engine.FailureRelayUnavailable},
+			want:    "The relay is unavailable.",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CleanupFailureReason(tc.failure, engine.ReceiveCleanupOutput); got != tc.want {
+				t.Errorf("Output cleanup = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

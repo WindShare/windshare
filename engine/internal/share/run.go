@@ -58,14 +58,17 @@ func Run(ctx context.Context, request Request, dependencies Dependencies) task.C
 		}
 	}
 	result := Result{Elapsed: max(d.Control.Now().Sub(started), 0), Ready: active.ready}
-	finishErr := errors.Join(runErr, cleanupErr)
+	finishErr := runErr
 	if finishErr == nil && !active.ready {
 		finishErr = context.Cause(ctx)
+	}
+	if finishErr == nil {
+		finishErr = cleanupErr
 	}
 	d.Controller.finish(finishErr)
 	d.Control.NotifyStateChanged()
 	return task.Completion[Result]{Value: result,
-		Outcome: outcome, FailureClass: class, Err: errors.Join(runErr, cleanupErr),
+		Outcome: outcome, FailureClass: class, Err: runErr,
 		CleanupError: cleanupErr, CleanupClass: cleanupClass}
 }
 

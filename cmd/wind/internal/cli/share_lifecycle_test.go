@@ -117,10 +117,13 @@ func TestSharePublicationFailureStopsAndJoinsService(t *testing.T) {
 						Failure struct {
 							Code string `json:"code"`
 						} `json:"failure"`
+						CleanupFailure *struct {
+							Code string `json:"code"`
+						} `json:"cleanup_failure"`
 					}
 					decodeRecordPayload(t, rec.Payload, &p)
-					if p.Failure.Code != string(test.failure) {
-						t.Fatalf("publication failure lost: %+v", p)
+					if p.Failure.Code != string(test.failure) || (p.CleanupFailure != nil) != (test.cleanupError != nil) {
+						t.Fatalf("publication failure lost or cleanup mismatch: %+v", p)
 					}
 				case "engine_task_observed":
 					var p struct {
@@ -310,4 +313,125 @@ type preparedShareAdapter struct {
 
 func (prepared preparedShareAdapter) NewRuntimeFactory(config liveshare.RuntimeFactoryConfig) (engine.ShareSessionFactory, error) {
 	return prepared.PreparedSender.NewRuntimeFactory(config)
+}
+
+func TestShareResultReportsOrthogonalCleanupFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ready    bool
+		class    engine.FailureClass
+		err      error
+		cleanup  error
+		cleanCls engine.FailureClass
+		wantExit int
+		present  []string
+		absent   []string
+	}{
+		{
+			name:     "published cleanup-only failure reports cleanup once",
+			ready:    true,
+			class:    engine.FailureNetwork,
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureNetwork,
+			wantExit: ExitNetwork,
+			present:  []string{"Sharing failed: The operation timed out."},
+			absent:   []string{"Cleanup also failed:"},
+		},
+		{
+			name:     "unpublished cleanup-only failure reports cleanup once",
+			ready:    false,
+			class:    engine.FailureLocal,
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureLocal,
+			wantExit: ExitFailure,
+			present:  []string{"The operation timed out."},
+			absent:   []string{"Cleanup also failed:"},
+		},
+		{
+			name:     "published primary and same-type cleanup failures both render",
+			ready:    true,
+			class:    engine.FailureNetwork,
+			err:      context.DeadlineExceeded,
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureLocal,
+			wantExit: ExitNetwork,
+			present: []string{
+				"Cleanup also failed: The operation timed out.",
+				"Sharing failed: The operation timed out.",
+			},
+		},
+		{
+			name:     "unpublished primary and cleanup failures keep primary exit and surface cleanup",
+			ready:    false,
+			class:    engine.FailureUsage,
+			err:      errors.New("invalid source"),
+			cleanup:  context.DeadlineExceeded,
+			cleanCls: engine.FailureLocal,
+			wantExit: ExitUsage,
+			present: []string{
+				"Cleanup also failed: The operation timed out.",
+				"An unexpected error occurred.",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, stderr := newSourceDriftReportingApp(t)
+			trace := newFakeUserTrace(diaglog.RunStatus{})
+			app.openUserTrace = func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+				return trace, nil
+			}
+			runtime, err := app.newCommandRuntime(commandShare, testExactTraceOptions(filepath.Join(t.TempDir(), "share.ndjson")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := engine.TaskResult[engine.ShareResult]{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: tc.class,
+				Err:          tc.err,
+				CleanupError: tc.cleanup,
+				CleanupClass: tc.cleanCls,
+				Value:        engine.ShareResult{Ready: tc.ready},
+			}
+			code := reportShareResult(runtime, result, nil, nil, "")
+			runtime.Close()
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr.String())
+			}
+			assertContainsAndExcludes(t, stderr.String(), tc.present, tc.absent)
+			wantSecondary := tc.err != nil && tc.cleanup != nil
+			if wantSecondary {
+				summaryIdx := strings.Index(stderr.String(), tc.present[len(tc.present)-1])
+				cleanupIdx := strings.Index(stderr.String(), "Cleanup also failed:")
+				if cleanupIdx < 0 || summaryIdx < 0 || summaryIdx >= cleanupIdx {
+					t.Fatalf("secondary cleanup must follow primary summary: %q", stderr.String())
+				}
+			}
+			wantEvent := "sharing_stopped"
+			if !tc.ready {
+				wantEvent = "command_failed"
+			}
+			foundTerminal := false
+			for _, rec := range trace.recorded() {
+				if rec.Event != wantEvent {
+					continue
+				}
+				foundTerminal = true
+				var payload struct {
+					Failure *struct {
+						Code string `json:"code"`
+					} `json:"failure"`
+					CleanupFailure *struct {
+						Code string `json:"code"`
+					} `json:"cleanup_failure"`
+				}
+				decodeRecordPayload(t, rec.Payload, &payload)
+				if payload.Failure == nil || (payload.CleanupFailure != nil) != wantSecondary {
+					t.Fatalf("%s trace payload = %+v, wantSecondary=%t", wantEvent, payload, wantSecondary)
+				}
+			}
+			if !foundTerminal {
+				t.Fatalf("missing terminal %s trace record: %+v", wantEvent, trace.recorded())
+			}
+		})
+	}
 }

@@ -33,6 +33,8 @@ type TransferResult struct {
 	PublishedBytes       uint64
 	CountersExact        bool
 	Failure              *engine.Failure
+	CleanupFailure       *engine.Failure
+	CleanupScope         engine.ReceiveCleanupScope
 }
 
 type ShareResult struct {
@@ -40,6 +42,15 @@ type ShareResult struct {
 	StoppedCleanly bool
 	Elapsed        time.Duration
 	Failure        *engine.Failure
+	CleanupFailure *engine.Failure
+}
+
+type CommandFailure struct {
+	Command         CommandKind
+	Failure         engine.Failure
+	OverrideMessage string
+	CleanupFailure  *engine.Failure
+	CleanupScope    engine.ReceiveCleanupScope
 }
 
 func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanvas.Line {
@@ -73,13 +84,49 @@ func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanv
 	if result.SourceOmittedEntries != 0 {
 		lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; all of its contents are excluded."))
 	}
-	if result.Failure != nil && result.Failure.Valid() {
+	hasPrimaryFailure := result.Failure != nil && result.Failure.Valid()
+	if hasPrimaryFailure {
 		lines = append(lines, terminalcanvas.NewLine(
 			terminalcanvas.Span{Text: "  Reason: ", Style: terminalcanvas.StyleMuted},
 			terminalcanvas.Span{Text: failureMessage(*result.Failure)},
 		))
 	}
+	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
+		lines = append(lines, formatTransferCleanupLine(*result.CleanupFailure, result.CleanupScope, result.Status, hasPrimaryFailure))
+	}
 	return lines
+}
+
+func formatTransferCleanupLine(
+	failure engine.Failure,
+	scope engine.ReceiveCleanupScope,
+	status ResultStatus,
+	hasPrimaryFailure bool,
+) terminalcanvas.Line {
+	if hasPrimaryFailure {
+		return formatSecondaryCleanupLine(failure, scope)
+	}
+	if status != ResultSuccess {
+		// A gating cleanup failure (such as OperationCleanupPending) with no
+		// primary business error is the sole cause of the non-success outcome;
+		// present it on the Reason line using cleanup-scoped copy without a
+		// duplicate secondary line.
+		return terminalcanvas.NewLine(
+			terminalcanvas.Span{Text: "  Reason: ", Style: terminalcanvas.StyleMuted},
+			terminalcanvas.Span{Text: cleanupFailureReason(failure, scope)},
+		)
+	}
+	return terminalcanvas.NewLine(
+		terminalcanvas.Span{Text: "  Cleanup warning: ", Style: terminalcanvas.StyleWarning},
+		terminalcanvas.Span{Text: cleanupFailureReason(failure, scope)},
+	)
+}
+
+func formatSecondaryCleanupLine(failure engine.Failure, scope engine.ReceiveCleanupScope) terminalcanvas.Line {
+	return terminalcanvas.NewLine(
+		terminalcanvas.Span{Text: "  Cleanup also failed: ", Style: terminalcanvas.StyleMuted},
+		terminalcanvas.Span{Text: cleanupFailureReason(failure, scope)},
+	)
 }
 
 func withDrift(headline string, sourceDrift bool) string {
@@ -219,19 +266,43 @@ func formatNameAdjustments(summary engine.NameAdjustmentSummary) []terminalcanva
 	return lines
 }
 
-func formatShareResult(result ShareResult, symbols Symbols) terminalcanvas.Line {
+func formatShareResult(result ShareResult, symbols Symbols) []terminalcanvas.Line {
 	if result.StoppedCleanly {
 		if !result.Published {
-			return statusLine(symbols.Success, "Sharing canceled; no link was published", terminalcanvas.StyleSuccess)
+			return []terminalcanvas.Line{
+				statusLine(symbols.Success, "Sharing canceled; no link was published", terminalcanvas.StyleSuccess),
+			}
 		}
 		// No sender traffic total exists with stable multi-receiver semantics yet.
-		return statusLine(symbols.Success, "Sharing stopped", terminalcanvas.StyleSuccess)
+		return []terminalcanvas.Line{
+			statusLine(symbols.Success, "Sharing stopped", terminalcanvas.StyleSuccess),
+		}
 	}
 	var failure engine.Failure
 	if result.Failure != nil {
 		failure = *result.Failure
 	}
-	return statusLine(symbols.Failure, "Sharing failed: "+failureMessage(failure), terminalcanvas.StyleError)
+	lines := []terminalcanvas.Line{
+		statusLine(symbols.Failure, "Sharing failed: "+failureMessage(failure), terminalcanvas.StyleError),
+	}
+	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
+		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure, engine.ReceiveCleanupNone))
+	}
+	return lines
+}
+
+func formatCommandFailure(result CommandFailure, symbols Symbols) []terminalcanvas.Line {
+	message := commandFailureMessage(result.Command, result.Failure)
+	if result.OverrideMessage != "" {
+		message = escapedDisplay(result.OverrideMessage)
+	}
+	lines := []terminalcanvas.Line{
+		statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError),
+	}
+	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
+		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure, result.CleanupScope))
+	}
+	return lines
 }
 
 // FormatRetainedProgress formats a transfer job's persisted partial bytes

@@ -3,19 +3,14 @@ use super::{
     state::PendingResumeTarget,
 };
 use crate::{
-    desktop::Desktop,
-    live::Runtime,
-    localization::{Text, language},
-    model::{Action, Page},
-    preferences::{DownloadDirectorySettings, ReceiveConnectivitySettings},
+    desktop::Desktop, live::Runtime, model::Page, preferences::ReceiveConnectivitySettings,
 };
-use gpui::{Context, Focusable, PromptButton, PromptLevel, Window};
-use std::{path::Path, sync::Arc, time::Instant};
+use gpui::{Context, Focusable, Window};
+use std::{sync::Arc, time::Instant};
 use windshare_host::{
-    Model, ReceiveBrowseInput, ReceiveDownloadInput, ReceiveOpenInput, ReceivePreviewMode,
-    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransferKind,
+    Model, ReceiveBrowseInput, ReceiveOpenInput, ReceivePreviewMode, ReceiveSession,
+    ReceiveSessionState,
 };
-use windshare_ui::Icon;
 
 impl Desktop {
     pub fn open_native_receive_link(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,231 +321,6 @@ impl Desktop {
         }
     }
 
-    pub(super) fn download_explorer_selection(
-        &mut self,
-        session_id: String,
-        scope_path: Option<String>,
-        scope_name: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (selection, display_name, display_kind) = match self.receive_ui.build_selection() {
-            Some(built) => (built.selection, built.display_name, built.display_kind),
-            None => match scope_path {
-                Some(path) => (
-                    ReceiveSelection::Paths(vec![path]),
-                    scope_name,
-                    Some(ReceiveTransferKind::Directory),
-                ),
-                None => (ReceiveSelection::All, scope_name, None),
-            },
-        };
-        if self
-            .start_native_receive_download(
-                session_id,
-                selection,
-                display_name,
-                display_kind,
-                false,
-                window,
-                cx,
-            )
-            .is_some()
-        {
-            self.receive_ui.clear_selection();
-        }
-    }
-
-    pub(super) fn start_entry_quick_download(
-        &mut self,
-        session_id: String,
-        canonical_path: String,
-        display_name: String,
-        kind: ReceiveTransferKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.is_native_entry_downloading(&canonical_path, cx) {
-            return;
-        }
-        let _ = self.start_native_receive_download(
-            session_id,
-            ReceiveSelection::Paths(vec![canonical_path]),
-            Some(display_name),
-            Some(kind),
-            false,
-            window,
-            cx,
-        );
-    }
-
-    pub(super) fn resume_entry_transfer(&mut self, operation_id: &str, cx: &mut Context<Self>) {
-        self.receive_ui.undismiss_dock_transfer(operation_id);
-        self.resume_native_receive(operation_id, cx);
-        cx.notify();
-    }
-
-    pub(super) fn redownload_entry_transfer(&mut self, operation_id: &str, cx: &mut Context<Self>) {
-        self.receive_ui.undismiss_dock_transfer(operation_id);
-        self.redownload_native_receive(operation_id, cx);
-        cx.notify();
-    }
-
-    pub(super) fn resume_retained_from_stage(
-        &mut self,
-        operation_id: &str,
-        inline: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.receive_ui.clear_pending_resume_for(operation_id);
-        self.resume_native_receive(operation_id, cx);
-        if inline {
-            self.receive_ui.inline_transfer_op = Some(operation_id.to_owned());
-        } else {
-            self.receive_ui.undismiss_dock_transfer(operation_id);
-        }
-        cx.notify();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_native_receive_download(
-        &mut self,
-        session_id: String,
-        selection: ReceiveSelection,
-        display_name: Option<String>,
-        display_kind: Option<ReceiveTransferKind>,
-        inline: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let destination = cx.global::<DownloadDirectorySettings>().display_path();
-        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
-        let Runtime::Native(session) = &self.runtime else {
-            return None;
-        };
-        let host = session.host.clone();
-        // Yield any in-flight loading preview so the user's explicit download gets
-        // full P2P/relay priority without fetching the file twice; already-decoded
-        // previews stay visible and any loading lightbox closes cleanly.
-        self.yield_loading_receive_preview_for_download(window, cx);
-        let op_id = host.update(cx, |store, cx| {
-            store.receive_download(
-                ReceiveDownloadInput {
-                    session_id,
-                    destination,
-                    selection,
-                    display_name,
-                    display_kind,
-                    connectivity: Some(connectivity),
-                },
-                cx,
-            )
-        });
-        if let Some(ref op_id) = op_id {
-            if inline {
-                self.receive_ui.inline_transfer_op = Some(op_id.clone());
-            } else {
-                self.receive_ui.undismiss_dock_transfer(op_id);
-                if self.page != Page::Receive {
-                    self.notify_with_action(
-                        Text::DownloadStartedToast,
-                        Some((
-                            Text::ViewTransfers,
-                            Icon::Activity,
-                            Action::Navigate(Page::Transfers),
-                        )),
-                        cx,
-                    );
-                }
-            }
-            cx.notify();
-        }
-        op_id
-    }
-
-    pub fn pause_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| store.receive_pause(operation_id, cx));
-        }
-    }
-
-    pub fn resume_native_receive(&mut self, operation_id: &str, cx: &mut Context<Self>) {
-        self.receive_ui.clear_pending_resume_for(operation_id);
-        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| {
-                store.receive_resume(operation_id, Some(connectivity), cx);
-            });
-        }
-    }
-
-    pub fn redownload_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
-        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| {
-                store.receive_redownload(operation_id, Some(connectivity), cx);
-            });
-        }
-    }
-
-    pub fn confirm_discard_native_receive(
-        &mut self,
-        operation_id: &str,
-        has_reusable_progress: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !has_reusable_progress {
-            self.discard_native_receive(operation_id, cx);
-            return;
-        }
-        let locale = language(cx);
-        let op_id = operation_id.to_owned();
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            locale.text(Text::DiscardConfirmTitle),
-            Some(locale.text(Text::DiscardConfirmDetail)),
-            &[
-                PromptButton::Cancel(locale.text(Text::Cancel).into()),
-                PromptButton::Other(locale.text(Text::DiscardConfirmAction).into()),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |view, cx| {
-            if answer.await == Ok(1) {
-                let _ = view.update(cx, |this, cx| {
-                    this.discard_native_receive(&op_id, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    pub fn discard_native_receive(&mut self, operation_id: &str, cx: &mut Context<Self>) {
-        self.receive_ui.clear_pending_resume_for(operation_id);
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| store.receive_discard(operation_id, cx));
-        }
-    }
-
-    pub fn dismiss_native_receive(&self, operation_id: &str, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, |store, cx| store.receive_dismiss(operation_id, cx));
-        }
-    }
-
-    pub fn clear_completed_native_receives(&self, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, crate::live::HostStore::receive_clear_completed);
-        }
-    }
-
     fn sync_browse_loading_indicator(
         &mut self,
         session: Option<&ReceiveSession>,
@@ -673,18 +443,5 @@ impl Desktop {
             return true;
         }
         false
-    }
-
-    pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
-        let path = Path::new(target);
-        if path.is_file() {
-            cx.reveal_path(path);
-        } else if path.is_dir() {
-            cx.open_with_system(path);
-        } else if let Some(parent) = path.parent().filter(|dir| dir.is_dir()) {
-            cx.open_with_system(parent);
-        } else {
-            self.notify(Text::SavedFolderUnavailable, cx);
-        }
     }
 }

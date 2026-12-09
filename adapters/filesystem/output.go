@@ -126,8 +126,19 @@ type outputOperationControl struct {
 
 func (control outputOperationControl) Idle() bool { return control.operation.Idle() }
 
-func (control outputOperationControl) CleanupPending() bool {
-	return control.operation.CleanupPending()
+func (control outputOperationControl) Retirement() output.OperationRetirement {
+	return projectOperationRetirement(control.operation.Retirement())
+}
+
+func projectOperationRetirement(retirement osfs.OutputOperationRetirement) output.OperationRetirement {
+	switch retirement {
+	case osfs.OutputOperationCleanupPending:
+		return output.OperationCleanupPending
+	case osfs.OutputOperationRetired:
+		return output.OperationRetired
+	default:
+		return output.OperationRetained
+	}
 }
 
 func (control outputOperationControl) Discard(ctx context.Context) error {

@@ -223,7 +223,8 @@ func TestTransferJobStreamingReplaySkipsEmptyPhases(t *testing.T) {
 			t.Fatal(err)
 		}
 		result := job.Run(context.Background())
-		if result.Outcome != DirectTreeOutcomePartial || !errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) {
+		if result.Outcome != DirectTreeOutcomePartial || result.SelectionFailureReason != SelectionFailureTargetMissing ||
+			!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) {
 			t.Fatalf("result=%+v", result)
 		}
 		// Leaf has no subdirectories; opaque probe must not reopen it to scan for children.

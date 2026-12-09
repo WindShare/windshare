@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/link"
+	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
@@ -183,10 +184,12 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 			prompts++
 			return RecoveryExit, nil
 		},
-	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, _ *getOutputPreparation) task.Completion[Result] {
-		settled := settlePreparationFailure(step, failureWithTeardownStop, nil, nil)
-		settled.Value.Destination = outDir
-		return settled
+	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, _ *getOutputPreparation) attemptOutcome {
+		return preparationAttemptOutcome(preparationOutcome{
+			step:        step,
+			failure:     failureWithTeardownStop,
+			destination: outDir,
+		})
 	})
 	if prompts != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
 		completed.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}) ||
@@ -197,13 +200,45 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		t.Fatalf("completed=%+v prompts=%d", completed, prompts)
 	}
 
-	// A cleanup error takes precedence and must not report missing selection paths
-	// on preparation settlement, transfer settlement, or deferred authority close.
-	cleanupSettled := settlePreparationFailure(step, failure, nil, errors.New("cleanup failed"))
-	if cleanupSettled.FailureClass != task.FailureLocal ||
-		cleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
-		cleanupSettled.Value.MissingSelectionPaths != nil {
-		t.Fatalf("cleanupSettled=%+v", cleanupSettled)
+	// A cleanup error forces OutcomeFailed and inspection while preserving the
+	// primary missing-selection failure, usage class, missing paths, reason,
+	// and teardown share-stop suppression orthogonally.
+	wantMissing := []string{"missing-root", "tree/nested/missing.txt"}
+	cleanupErr := errors.New("cleanup failed")
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	enrichedStep, enrichedPeerStop := enrichPreparationFailure(step, failure, preparationFailureEvidence{
+		peerStop:  peerStop,
+		relayStop: relayset.ErrReceiverShareStopped,
+	})
+	for _, tc := range []struct {
+		name         string
+		step         stepOutcome
+		prepFailure  Failure
+		wantStopDiag error
+	}{
+		{name: "plain cleanup failure", step: step, prepFailure: failure},
+		{name: "cleanup failure with relay share stop", step: step, prepFailure: failureWithTeardownStop, wantStopDiag: relayset.ErrReceiverShareStopped},
+		{name: "cleanup failure with enriched sender share stop", step: enrichedStep, prepFailure: enrichedPeerStop, wantStopDiag: peerStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cleanupSettled := settlePreparationFailure(tc.step, tc.prepFailure, nil, cleanupErrors{output: cleanupErr})
+			settledFailure, hasFailure := errors.AsType[Failure](cleanupSettled.Err)
+			if cleanupSettled.Outcome != task.OutcomeFailed ||
+				cleanupSettled.FailureClass != task.FailureUsage ||
+				!hasFailure || settledFailure.Local != LocalSelectionMissing ||
+				errors.Is(cleanupSettled.Err, cleanupErr) ||
+				!errors.Is(cleanupSettled.CleanupError, cleanupErr) ||
+				cleanupSettled.CleanupClass != task.FailureLocal ||
+				!cleanupSettled.Settlement.Valid() ||
+				cleanupSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
+				cleanupSettled.Value.Recovery.RetryableAfterInspection() ||
+				!slices.Equal(cleanupSettled.Value.MissingSelectionPaths, wantMissing) {
+				t.Fatalf("cleanupSettled=%+v failure=%+v", cleanupSettled, settledFailure)
+			}
+			if tc.wantStopDiag != nil && !errors.Is(cleanupSettled.Err, tc.wantStopDiag) {
+				t.Fatalf("cleanupSettled.Err dropped diagnostic stop cause: %v", cleanupSettled.Err)
+			}
+		})
 	}
 	closeErr := errors.New("authority close failed")
 	authorityCloseSettled := runOperation(ctx, Request{
@@ -211,28 +246,50 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		Connectivity: ConnectivityRelayOnly,
 		Only:         []string{"missing-root"},
 		Destination:  outDir,
-	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		retained.authority = &failedOutputAuthority{closeErr: closeErr}
-		return settlePreparationFailure(step, failure, nil, nil)
+		return preparationAttemptOutcome(preparationOutcome{
+			step:    step,
+			failure: failureWithTeardownStop,
+		})
 	})
+	authorityFailure, hasAuthorityFailure := errors.AsType[Failure](authorityCloseSettled.Err)
 	if !errors.Is(authorityCloseSettled.CleanupError, closeErr) ||
-		authorityCloseSettled.FailureClass != task.FailureLocal ||
-		authorityCloseSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
-		authorityCloseSettled.Value.MissingSelectionPaths != nil {
-		t.Fatalf("authorityCloseSettled=%+v", authorityCloseSettled)
+		errors.Is(authorityCloseSettled.Err, closeErr) ||
+		authorityCloseSettled.CleanupClass != task.FailureLocal ||
+		!authorityCloseSettled.Settlement.Valid() ||
+		authorityCloseSettled.Outcome != task.OutcomeFailed ||
+		authorityCloseSettled.FailureClass != task.FailureUsage ||
+		!hasAuthorityFailure || authorityFailure.Local != LocalSelectionMissing ||
+		authorityCloseSettled.Value.Recovery != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySelectionMissing}.WithInspectionRequired()) ||
+		authorityCloseSettled.Value.Recovery.RetryableAfterInspection() ||
+		!slices.Equal(authorityCloseSettled.Value.MissingSelectionPaths, wantMissing) {
+		t.Fatalf("authorityCloseSettled=%+v failure=%+v", authorityCloseSettled, authorityFailure)
 	}
+	transferCleanupErr := errors.New("cleanup failed")
 	transferCleanupSettled, err := Settle(SettlementInput{
 		Result: transfer.JobResult{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
-		CleanupError: errors.New("cleanup failed"),
+		OutputCleanupError: transferCleanupErr,
 	})
-	if err != nil || transferCleanupSettled.Value.Recovery.Reason != RecoveryNeedsInspection ||
-		transferCleanupSettled.Value.MissingSelectionPaths != nil {
-		t.Fatalf("transferCleanupSettled=%+v err=%v", transferCleanupSettled, err)
+	transferFailure, hasTransferFailure := errors.AsType[Failure](transferCleanupSettled.Err)
+	if err != nil || transferCleanupSettled.Outcome != task.OutcomeFailed ||
+		transferCleanupSettled.FailureClass != task.FailureUsage ||
+		!hasTransferFailure || transferFailure.Local != LocalSelectionMissing ||
+		errors.Is(transferCleanupSettled.Err, transferCleanupErr) ||
+		!errors.Is(transferCleanupSettled.CleanupError, transferCleanupErr) ||
+		transferCleanupSettled.CleanupClass != task.FailureLocal ||
+		!transferCleanupSettled.Settlement.Valid() ||
+		transferCleanupSettled.Value.Recovery.Reason != RecoverySelectionMissing ||
+		!transferCleanupSettled.Value.Recovery.NeedsInspection() ||
+		transferCleanupSettled.Value.Recovery.RetryableAfterInspection() ||
+		!slices.Equal(transferCleanupSettled.Value.MissingSelectionPaths, []string{"missing-root"}) {
+		t.Fatalf("transferCleanupSettled=%+v failure=%+v err=%v", transferCleanupSettled, transferFailure, err)
 	}
 
 	// Transfer settlement only exposes MissingSelectionPaths when discovery proves
@@ -240,15 +297,23 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	for _, unproved := range []transfer.JobResult{
 		{
 			Outcome:                    transfer.DirectTreeOutcomePaused,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 		{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: false},
+		},
+		{
+			Outcome:                    transfer.DirectTreeOutcomePartial,
+			SelectionResolutionFailure: spoofedMissingSelectionError{},
+			MissingSelectionPaths:      []string{"missing-root"},
+			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
 		},
 	} {
 		settled, settleErr := Settle(SettlementInput{Result: unproved})
@@ -264,6 +329,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		Result: transfer.JobResult{
 			Outcome:                    transfer.DirectTreeOutcomePartial,
 			SourceDriftFault:           driftFault,
+			SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 			SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			MissingSelectionPaths:      []string{"missing-root"},
 			Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},

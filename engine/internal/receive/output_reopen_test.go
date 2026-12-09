@@ -300,32 +300,38 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 	var blocking receivecontract.OperationID
 	blocking[0] = 0x62
 	tests := []struct {
-		name       string
-		lookup     getOutputLookup
-		want       error
-		wantReason RecoveryReason
-		wantOp     receivecontract.OperationID
-		wantAttn   output.AttentionReason
+		name           string
+		lookup         getOutputLookup
+		want           error
+		wantCode       FailureCode
+		wantReason     RecoveryReason
+		wantInspection bool
+		wantOp         receivecontract.OperationID
+		wantAttn       output.AttentionReason
 	}{
 		{
 			name:       "lease already running",
 			lookup:     getOutputLookup{Kind: getOutputLookupAlreadyRunning, BlockingOperation: blocking},
 			want:       errGetOutputOperationAlreadyRunning,
+			wantCode:   FailureOutputOperationAlreadyRunning,
 			wantReason: RecoveryTransferFailure,
 			wantOp:     blocking,
 		},
 		{
-			name:       "operation needs attention",
-			lookup:     getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
-			want:       errGetOutputOperationNeedsAttention,
-			wantReason: RecoveryNeedsInspection,
-			wantOp:     blocking,
-			wantAttn:   output.AttentionCleanup,
+			name:           "operation needs attention",
+			lookup:         getOutputLookup{Kind: getOutputLookupNeedsAttention, Attention: output.AttentionCleanup, BlockingOperation: blocking},
+			want:           errGetOutputOperationNeedsAttention,
+			wantCode:       FailureOutputNeedsAttention,
+			wantReason:     RecoveryOutputAttention,
+			wantInspection: true,
+			wantOp:         blocking,
+			wantAttn:       output.AttentionCleanup,
 		},
 		{
 			name:       "multiple matches are ambiguous",
 			lookup:     getOutputLookup{Kind: getOutputLookupAmbiguous},
 			want:       errGetOutputOperationAmbiguous,
+			wantCode:   FailureOutputOwnership,
 			wantReason: RecoveryTransferFailure,
 		},
 	}
@@ -342,13 +348,27 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 			}
 			observation := newObservation(task.Control{}, false, nil)
 			step := reportGetOutputAdmissionFailure(observation, err)
-			settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, nil)
-			if settled.Outcome != task.OutcomeFailed || !settled.Value.Operation.IsZero() ||
-				settled.Value.Recovery.Retention != RetentionNone ||
-				settled.Value.Recovery.Reason != test.wantReason ||
-				settled.Value.BlockingOperation != test.wantOp ||
-				settled.Value.OutputAttention != test.wantAttn {
-				t.Fatalf("settled preparation failure = %+v", settled)
+			for _, cleanupErr := range []error{nil, errors.New("teardown cleanup failed")} {
+				settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{output: cleanupErr})
+				wantInspection := test.wantInspection || cleanupErr != nil
+				if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
+					!settled.Value.Operation.IsZero() ||
+					settled.Value.Recovery.Retention != RetentionNone ||
+					settled.Value.Recovery.Reason != test.wantReason ||
+					settled.Value.Recovery.NeedsInspection() != wantInspection ||
+					!settled.Value.Recovery.RetryableAfterInspection() ||
+					settled.Value.BlockingOperation != test.wantOp ||
+					settled.Value.OutputAttention != test.wantAttn {
+					t.Fatalf("cleanupErr=%v settled preparation failure = %+v", cleanupErr, settled)
+				}
+				failure, hasFailure := errors.AsType[Failure](settled.Err)
+				if !hasFailure || failure.Code != test.wantCode {
+					t.Fatalf("cleanupErr=%v primary failure = (%+v, %t), want code %d", cleanupErr, failure, hasFailure, test.wantCode)
+				}
+				if cleanupErr != nil && (errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
+					settled.CleanupClass != task.FailureLocal || !settled.Settlement.Valid()) {
+					t.Fatalf("cleanupErr violated orthogonal cleanup contract: settled=%+v", settled)
+				}
 			}
 		})
 	}

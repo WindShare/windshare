@@ -10,7 +10,7 @@ use crate::{
     localization::{Language, Text, language},
     model::{Action, Page},
     motion::reveal,
-    transfers::discard_action_tooltip,
+    transfers::{discard_action_tooltip, should_promote_retry_cleanup},
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
 use std::{fmt::Write as _, time::Instant};
@@ -257,7 +257,7 @@ impl Desktop {
                 .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting);
         let show_stopped = session.state == ReceiveSessionState::Stopped
             && inline_transfer.is_none_or(|transfer| {
-                transfer.state != ReceiveTransferState::Completed && transfer.error.is_none()
+                transfer.state != ReceiveTransferState::Completed && !transfer.has_blocking_error()
             });
 
         column()
@@ -498,6 +498,16 @@ impl Desktop {
                 ));
             return actions;
         }
+        if transfer.can_reveal_output() {
+            actions = actions.child(
+                Button::new("inline-open-folder", locale.text(Text::OpenFolder))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Secondary)
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    })),
+            );
+        }
         if transfer.can_pause {
             let pause_id = op_id.clone();
             actions = actions.child(
@@ -546,8 +556,8 @@ impl Desktop {
                     Button::new("inline-redownload", locale.text(Text::Redownload))
                         .icon(Icon::Refresh)
                         .style(ButtonStyle::Primary)
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.redownload_native_receive(&redl_id, cx);
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.confirm_redownload_native_receive(&redl_id, window, cx);
                         })),
                 );
             }
@@ -567,8 +577,8 @@ impl Desktop {
                         Button::new("inline-redownload", locale.text(Text::Redownload))
                             .icon(Icon::Refresh)
                             .style(ButtonStyle::Secondary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.redownload_native_receive(&redl_id, cx);
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redl_id, window, cx);
                             })),
                     );
             }
@@ -580,8 +590,8 @@ impl Desktop {
                         Button::new("inline-redownload", locale.text(Text::Redownload))
                             .icon(Icon::Refresh)
                             .style(ButtonStyle::Primary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.redownload_native_receive(&redl_id, cx);
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redl_id, window, cx);
                             })),
                     )
                     .child(
@@ -610,10 +620,15 @@ impl Desktop {
         if transfer.can_discard {
             let confirm = transfer.has_reusable_progress();
             let tip = discard_action_tooltip(transfer);
+            let (icon_kind, style) = if should_promote_retry_cleanup(transfer) {
+                (Icon::Refresh, ButtonStyle::Secondary)
+            } else {
+                (Icon::Trash, ButtonStyle::Ghost)
+            };
             actions = actions.child(
                 Button::new("inline-discard", locale.text(tip))
-                    .icon(Icon::Trash)
-                    .style(ButtonStyle::Ghost)
+                    .icon(icon_kind)
+                    .style(style)
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.confirm_discard_native_receive(&op_id, confirm, window, cx);
                     })),

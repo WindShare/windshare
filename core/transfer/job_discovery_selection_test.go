@@ -460,7 +460,9 @@ func TestTransferJobReportsMissingPathTargetAfterCompleteTraversal(t *testing.T)
 	}
 	result := job.Run(context.Background())
 	if result.Outcome != DirectTreeOutcomePartial || result.TerminationCause != nil ||
-		len(result.Directories) != 0 || !errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		len(result.Directories) != 0 || result.SelectionFailureReason != SelectionFailureTargetMissing ||
+		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		!result.OnlyMissingSelectionTargets() ||
 		output.aborted || output.pauseCalls != 0 || output.completeCalls != 1 ||
 		!slices.Equal(output.directories, []string{"windshare"}) || !slices.Equal(output.finalized, []string{"windshare"}) {
 		t.Fatalf("result=%+v output aborted=%v", result, output.aborted)
@@ -614,9 +616,11 @@ func TestTransferJobNamesOnlyTheMissingPathTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	result := job.Run(context.Background())
-	if !errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) || result.SucceededFiles != 1 ||
+	if result.SelectionFailureReason != SelectionFailureTargetMissing ||
+		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		!result.OnlyMissingSelectionTargets() || result.SucceededFiles != 1 ||
 		!slices.Equal(result.MissingSelectionPaths, []string{"folder/missing.txt", "missing.bin"}) {
-		t.Fatalf("missing paths=%q succeeded=%d failure=%v",
-			result.MissingSelectionPaths, result.SucceededFiles, result.SelectionResolutionFailure)
+		t.Fatalf("reason=%v missing paths=%q succeeded=%d failure=%v",
+			result.SelectionFailureReason, result.MissingSelectionPaths, result.SucceededFiles, result.SelectionResolutionFailure)
 	}
 }

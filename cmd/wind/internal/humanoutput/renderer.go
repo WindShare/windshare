@@ -432,23 +432,23 @@ const (
 )
 
 func (renderer *Renderer) RenderCommandFailed(command CommandKind, failure engine.Failure) {
-	renderer.RenderCommandFailedWithOverride(command, failure, "")
+	renderer.RenderCommandFailure(CommandFailure{
+		Command: command,
+		Failure: failure,
+	})
 }
 
-// RenderCommandFailedWithOverride replaces the default command failure line with
-// overrideMessage when non-empty (after terminal escaping).
-func (renderer *Renderer) RenderCommandFailedWithOverride(command CommandKind, failure engine.Failure, overrideMessage string) {
+// RenderCommandFailure renders a terminal command error line (using
+// OverrideMessage when non-empty) followed by any orthogonal secondary
+// cleanup failure.
+func (renderer *Renderer) RenderCommandFailure(result CommandFailure) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	message := commandFailureMessage(command, failure)
-	if overrideMessage != "" {
-		message = escapedDisplay(overrideMessage)
-	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
-	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))
+	renderer.finish(formatCommandFailure(result, symbols)...)
 }
 
 func (renderer *Renderer) RenderTransferResult(result TransferResult) {
@@ -484,7 +484,7 @@ func (renderer *Renderer) RenderShareResult(result ShareResult) {
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
 	caps := renderer.capabilities.Snapshot()
-	renderer.finish(formatShareResult(result, SelectSymbols(caps.Unicode)))
+	renderer.finish(formatShareResult(result, SelectSymbols(caps.Unicode))...)
 }
 
 func (renderer *Renderer) FinishProgress() {

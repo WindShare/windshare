@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
@@ -100,7 +101,11 @@ func TestTransferResultVocabularyAndOutcomeAuthority(t *testing.T) {
 func TestShareResultNeverInfersTrafficTotals(t *testing.T) {
 	t.Parallel()
 	clean := ShareResult{Published: true, StoppedCleanly: true, Elapsed: time.Hour}
-	text := lineText(formatShareResult(clean, SelectSymbols(true)))
+	lines := formatShareResult(clean, SelectSymbols(true))
+	if len(lines) != 1 {
+		t.Fatalf("clean share lines = %d, want 1", len(lines))
+	}
+	text := lineText(lines[0])
 	if text != "✔ Sharing stopped" || strings.ContainsAny(text, "0123456789") {
 		t.Fatalf("clean share result = %q", text)
 	}
@@ -109,8 +114,116 @@ func TestShareResultNeverInfersTrafficTotals(t *testing.T) {
 		Published: true,
 		Failure:   &engine.Failure{Code: engine.FailureRelayUnavailable},
 	}
-	if text := lineText(formatShareResult(failed, SelectSymbols(false))); !strings.Contains(text, "Sharing failed") {
-		t.Fatalf("failed share result = %q", text)
+	failedLines := formatShareResult(failed, SelectSymbols(false))
+	if len(failedLines) != 1 || !strings.Contains(lineText(failedLines[0]), "Sharing failed") {
+		t.Fatalf("failed share result = %v", failedLines)
+	}
+}
+
+func TestSecondaryCleanupFailureFollowsPrimaryFailure(t *testing.T) {
+	t.Parallel()
+	renderLines := func(lines []terminalcanvas.Line) string {
+		var out strings.Builder
+		for _, line := range lines {
+			out.WriteString(lineText(line))
+			out.WriteByte('\n')
+		}
+		return out.String()
+	}
+
+	cleanup := &engine.Failure{Code: engine.FailureDeadline}
+	primary := &engine.Failure{Code: engine.FailureRelayAccessDenied}
+
+	transferOut := renderLines(formatTransferResult(TransferResult{
+		Status: ResultFailed, Elapsed: time.Second, Destination: "out",
+		CountersExact: true, Failure: primary, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	reasonIdx := strings.Index(transferOut, "Reason:")
+	cleanupIdx := strings.Index(transferOut, "Cleanup also failed: The operation timed out.")
+	if reasonIdx < 0 || cleanupIdx < 0 || reasonIdx >= cleanupIdx {
+		t.Fatalf("transfer cleanup must follow Reason: %q", transferOut)
+	}
+
+	successCleanupLines := formatTransferResult(TransferResult{
+		Status: ResultSuccess, Elapsed: time.Second, Destination: "out",
+		CountersExact: true, CleanupFailure: cleanup,
+	}, SelectSymbols(false))
+	successCleanupOut := renderLines(successCleanupLines)
+	if !strings.Contains(successCleanupOut, "Download completed") ||
+		!strings.Contains(successCleanupOut, "Cleanup warning: The operation timed out.") ||
+		strings.Contains(successCleanupOut, "Cleanup also failed:") ||
+		strings.Contains(successCleanupOut, "Reason:") {
+		t.Fatalf("success transfer cleanup output = %q", successCleanupOut)
+	}
+	if last := successCleanupLines[len(successCleanupLines)-1]; len(last.Spans()) == 0 || last.Spans()[0].Style != terminalcanvas.StyleWarning {
+		t.Fatalf("success cleanup label style = %+v, want warning", last.Spans())
+	}
+
+	shareOut := renderLines(formatShareResult(ShareResult{
+		Published: true, Failure: primary, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	sharePrimaryIdx := strings.Index(shareOut, "Sharing failed:")
+	shareCleanupIdx := strings.Index(shareOut, "Cleanup also failed: The operation timed out.")
+	if sharePrimaryIdx < 0 || shareCleanupIdx < 0 || sharePrimaryIdx >= shareCleanupIdx {
+		t.Fatalf("share cleanup must follow Sharing failed: %q", shareOut)
+	}
+
+	cleanShareOut := renderLines(formatShareResult(ShareResult{
+		Published: true, StoppedCleanly: true, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	if strings.Contains(cleanShareOut, "Cleanup also failed:") {
+		t.Fatalf("clean share rendered secondary cleanup: %q", cleanShareOut)
+	}
+
+	cmdOut := renderLines(formatCommandFailure(CommandFailure{
+		Command: CommandGet, Failure: *primary, CleanupFailure: cleanup,
+	}, SelectSymbols(false)))
+	cmdPrimaryIdx := strings.Index(cmdOut, "Error:")
+	cmdCleanupIdx := strings.Index(cmdOut, "Cleanup also failed: The operation timed out.")
+	if cmdPrimaryIdx < 0 || cmdCleanupIdx < 0 || cmdPrimaryIdx >= cmdCleanupIdx {
+		t.Fatalf("command cleanup must follow Error: %q", cmdOut)
+	}
+
+	// Explicit CleanupScope routes Runtime vs Output copy across success warnings,
+	// sole-cause output cleanup failures, and secondary failure lines.
+	for _, code := range []engine.FailureCode{engine.FailureOutputFailed, engine.FailureOutputBusy, engine.FailureUnexpected} {
+		runtimeSuccess := renderLines(formatTransferResult(TransferResult{
+			Status: ResultSuccess, Elapsed: time.Second, Destination: "out", CountersExact: true,
+			CleanupFailure: &engine.Failure{Code: code}, CleanupScope: engine.ReceiveCleanupRuntime,
+		}, SelectSymbols(false)))
+		if !strings.Contains(runtimeSuccess, "Download completed") ||
+			!strings.Contains(runtimeSuccess, "Cleanup warning: Could not finish closing transfer resources cleanly.") ||
+			strings.Contains(runtimeSuccess, "could not be updated safely") ||
+			strings.Contains(runtimeSuccess, "destination is busy") ||
+			strings.Contains(runtimeSuccess, "before retrying") ||
+			strings.Contains(runtimeSuccess, "Reason:") {
+			t.Fatalf("runtime success cleanup(%v) = %q", code, runtimeSuccess)
+		}
+	}
+
+	soleOutputCleanup := renderLines(formatTransferResult(TransferResult{
+		Status: ResultFailed, Elapsed: time.Second, Destination: "out", CountersExact: true,
+		CleanupFailure: &engine.Failure{Code: engine.FailureOutputBusy}, CleanupScope: engine.ReceiveCleanupOutput,
+	}, SelectSymbols(false)))
+	if !strings.Contains(soleOutputCleanup, "Download failed") ||
+		!strings.Contains(soleOutputCleanup, "Reason: Some temporary files are still in use. Close any program holding them open before cleaning up.") ||
+		strings.Contains(soleOutputCleanup, "Cleanup also failed:") ||
+		strings.Contains(soleOutputCleanup, "Cleanup warning:") ||
+		strings.Contains(soleOutputCleanup, "before retrying") {
+		t.Fatalf("sole output cleanup failure = %q", soleOutputCleanup)
+	}
+
+	scopedCmdOut := renderLines(formatCommandFailure(CommandFailure{
+		Command: CommandGet, Failure: *primary, CleanupFailure: cleanup, CleanupScope: engine.ReceiveCleanupOutput,
+	}, SelectSymbols(false)))
+	if !strings.Contains(scopedCmdOut, "Cleanup also failed: Cleaning up temporary files timed out.") {
+		t.Fatalf("scoped output command cleanup = %q", scopedCmdOut)
+	}
+	runtimeCmdOut := renderLines(formatCommandFailure(CommandFailure{
+		Command: CommandGet, Failure: *primary, CleanupFailure: cleanup, CleanupScope: engine.ReceiveCleanupRuntime,
+	}, SelectSymbols(false)))
+	if !strings.Contains(runtimeCmdOut, "Cleanup also failed: Could not finish closing transfer resources cleanly.") {
+		t.Fatalf("scoped runtime command cleanup = %q", runtimeCmdOut)
 	}
 }
 

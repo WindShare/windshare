@@ -466,7 +466,7 @@ func (s *Session) PauseTree(ctx context.Context) (transfer.DirectTreeSettlement,
 	return settlement, nil
 }
 
-func (s *Session) retireCompletedOperation() error {
+func (s *Session) retireCompletedOperation() (bool, error) {
 	// Completed transfer: acquire the directory lock before releasing
 	// journal/task.lock and deleting .windshare-tmp/<opID> so no concurrent
 	// receiver can reopen the completed operation before removal.
@@ -484,7 +484,7 @@ func (s *Session) retireCompletedOperation() error {
 	if root != nil {
 		return retireControlDir(root, opDirName, op.closeResources)
 	}
-	return op.closeResources()
+	return false, errors.Join(transfer.ErrInvalidOutputBinding, op.closeResources())
 }
 
 func (s *Session) FinalizeTree(
@@ -551,16 +551,12 @@ func (s *Session) FinalizeTree(
 	s.op.refreshNameAdjustments()
 
 	if outcome == transfer.DirectTreeOutcomeSuccess {
-		if cleanupErr := s.retireCompletedOperation(); cleanupErr != nil {
-			s.authority.mu.Lock()
-			s.op.cleanupPending = true
-			s.authority.mu.Unlock()
-			finalErr := DiagnoseFailure(
-				FailureClose,
-				wrapOutputFaultError(transferfault.OutputStateIO, "retire operation control directory", cleanupErr),
-			)
+		retired, cleanupErr := s.retireCompletedOperation()
+		s.op.recordRetirement(retired)
+		if cleanupErr != nil {
+			finalErr := wrapRetirementFailure(cleanupErr)
 			s.completeClose(done, transfer.DirectTreeSettlement{}, finalErr)
-			s.emitCloseFailureTrace("finalize_tree", "cleanup_pending", FailureClose, cleanupErr)
+			s.emitCloseFailureTrace("finalize_tree", retirementFailureDecision(retired), FailureClose, cleanupErr)
 			return transfer.DirectTreeSettlement{}, finalErr
 		}
 		s.completeClose(done, settlement, nil)

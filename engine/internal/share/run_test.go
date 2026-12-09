@@ -306,14 +306,17 @@ func TestSharePreparationFailuresReturnCleanupAndResolveReadiness(t *testing.T) 
 			f.prepared.closeErr = cleanup
 			test.configure(f)
 			result := Run(context.Background(), Request{}, f.dependencies)
-			if result.Outcome != task.OutcomeFailed || result.FailureClass != test.class || result.Err == nil {
+			if result.Outcome != task.OutcomeFailed || result.FailureClass != test.class || result.Err == nil || !result.Settlement.Valid() {
 				t.Fatalf("result=%+v", result)
 			}
-			if test.name != "missing_prepared" && !errors.Is(result.CleanupError, cleanup) {
-				t.Fatalf("cleanup failure lost: %v", result.CleanupError)
+			if errors.Is(result.Err, cleanup) {
+				t.Fatalf("cleanup failure leaked into primary Err: %v", result.Err)
 			}
-			if _, err := f.dependencies.Controller.Ready(context.Background()); err == nil {
-				t.Fatal("failed preparation retained pending readiness")
+			if test.name != "missing_prepared" && (!errors.Is(result.CleanupError, cleanup) || result.CleanupClass != task.FailureLocal) {
+				t.Fatalf("cleanup failure lost: err=%v class=%v", result.CleanupError, result.CleanupClass)
+			}
+			if _, readyErr := f.dependencies.Controller.Ready(context.Background()); readyErr == nil || errors.Is(readyErr, cleanup) {
+				t.Fatalf("readiness error = %v, want pure primary failure", readyErr)
 			}
 		})
 	}
@@ -340,14 +343,14 @@ func TestShareCallerCancellationKeepsIndependentStopAndSourceFailures(t *testing
 			}
 			cancel()
 			result := awaitResult(t, done)
-			if result.FailureClass != want || (result.Err != nil) != (failureOwner != "none") {
+			if result.FailureClass != want || result.Err != nil || !result.Settlement.Valid() {
 				t.Fatalf("result=%+v", result)
 			}
 			if failureOwner == "none" {
-				if result.Outcome != task.OutcomeCancelled || result.CleanupError != nil {
+				if result.Outcome != task.OutcomeCancelled || result.CleanupError != nil || result.CleanupClass != task.FailureNone {
 					t.Fatalf("result=%+v", result)
 				}
-			} else if result.Outcome != task.OutcomeFailed || !errors.Is(result.CleanupError, failure) || !errors.Is(result.Err, failure) {
+			} else if result.Outcome != task.OutcomeFailed || result.CleanupClass != want || !errors.Is(result.CleanupError, failure) || result.PrimaryOrCleanupError() != result.CleanupError {
 				t.Fatalf("result=%+v", result)
 			}
 		})
@@ -426,7 +429,7 @@ func TestShareCleanupClassSeparatesLocalAndRemoteTeardown(t *testing.T) {
 		}
 		stop(task.ErrShareStopped)
 		result := awaitResult(t, done)
-		if result.CleanupClass != task.FailureNetwork || result.LocalCleanupError() != nil {
+		if result.Err != nil || result.CleanupClass != task.FailureNetwork || result.LocalCleanupError() != nil || !result.Settlement.Valid() {
 			t.Fatalf("remote cleanup leaked into local scope: %+v", result)
 		}
 	})
@@ -441,7 +444,7 @@ func TestShareCleanupClassSeparatesLocalAndRemoteTeardown(t *testing.T) {
 		}
 		stop(task.ErrShareStopped)
 		result := awaitResult(t, done)
-		if result.CleanupClass != task.FailureLocal || !errors.Is(result.LocalCleanupError(), f.prepared.closeErr) {
+		if result.Err != nil || result.CleanupClass != task.FailureLocal || !errors.Is(result.LocalCleanupError(), f.prepared.closeErr) || !result.Settlement.Valid() {
 			t.Fatalf("local cleanup lost precedence: %+v", result)
 		}
 	})
@@ -455,7 +458,7 @@ func TestShareCleanupClassSeparatesLocalAndRemoteTeardown(t *testing.T) {
 		}
 		stop(task.ErrShareStopped)
 		result := awaitResult(t, done)
-		if result.CleanupClass != task.FailureLocal || !errors.Is(result.LocalCleanupError(), sendersession.ErrSessionCleanup) {
+		if result.Err != nil || result.CleanupClass != task.FailureLocal || !errors.Is(result.LocalCleanupError(), sendersession.ErrSessionCleanup) || !result.Settlement.Valid() {
 			t.Fatalf("factory local session cleanup misclassified: %+v", result)
 		}
 	})

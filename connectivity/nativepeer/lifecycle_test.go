@@ -3,6 +3,7 @@ package nativepeer
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/windshare/windshare/connectivity/networkstate"
 	"github.com/windshare/windshare/connectivity/pionpeer"
 	"github.com/windshare/windshare/connectivity/reachability"
+	"github.com/windshare/windshare/connectivity/socketauthority"
 	"github.com/windshare/windshare/connectivity/v2signal"
 	"github.com/windshare/windshare/core/session/protocolsession"
 )
@@ -759,4 +761,109 @@ func TestRetainMaintenanceReconcilesMappingAsynchronously(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("async reconciler did not publish MappingReady")
 	}
+}
+
+type failingCloseListener struct {
+	net.Listener
+	address  *net.TCPAddr
+	closeErr error
+}
+
+func (l failingCloseListener) Addr() net.Addr { return l.address }
+
+func (l failingCloseListener) Close() error {
+	_ = l.Listener.Close()
+	return l.closeErr
+}
+
+func TestCloseIgnoresExpiredCallerContextAndReportsSocketCloseFailure(t *testing.T) {
+	t.Run("expired or nil context returns nil when local sockets close cleanly", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		expiredCtx, expire := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer expire()
+
+		for _, tc := range []struct {
+			name string
+			ctx  context.Context
+		}{
+			{name: "canceled", ctx: canceledCtx},
+			{name: "deadline exceeded", ctx: expiredCtx},
+			{name: "nil context", ctx: nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHarness(t)
+				_, _ = h.native.NewPeerConnection(context.Background(), request(1))
+				if err := h.native.Close(tc.ctx); err != nil {
+					t.Fatalf("Close(%s) = %v, want nil after clean local teardown", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("local socket close failure still surfaces without ctx.Err", func(t *testing.T) {
+		socketCloseErr := errors.New("tcp mux listener close failed")
+		sockets := socketauthority.New(socketauthority.Config{
+			ListenPacket: func(_, address string) (net.PacketConn, error) {
+				requested, err := netip.ParseAddrPort(address)
+				if err != nil {
+					return nil, err
+				}
+				conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					return nil, err
+				}
+				port := conn.LocalAddr().(*net.UDPAddr).AddrPort().Port()
+				return addressedPacket{
+					PacketConn: conn,
+					address:    net.UDPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port)),
+				}, nil
+			},
+			ListenTCP: func(_, address string) (net.Listener, error) {
+				requested, err := netip.ParseAddrPort(address)
+				if err != nil {
+					return nil, err
+				}
+				listener, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					return nil, err
+				}
+				port := listener.Addr().(*net.TCPAddr).AddrPort().Port()
+				return failingCloseListener{
+					Listener: listener,
+					address:  net.TCPAddrFromAddrPort(netip.AddrPortFrom(requested.Addr().Unmap(), port)),
+					closeErr: socketCloseErr,
+				}, nil
+			},
+		})
+		now := time.Unix(800, 0)
+		clock := func() time.Time { return now }
+		source := &countingNetworkSource{state: networkstate.State{
+			Addresses: []networkstate.Address{{IP: netip.MustParseAddr("192.0.2.1"), InterfaceIndex: 1}},
+		}}
+		watcher := networkstate.NewWatcher(networkstate.WatcherConfig{Source: source, Debounce: time.Nanosecond, Interval: time.Hour, Now: clock})
+		defer watcher.Close()
+		native := newTestConnectivity(t, Config{
+			Monitor: watcher,
+			Sockets: sockets,
+			Now:     clock,
+			Connect: func(pion.Configuration, pionpeer.AttemptConfig) (*pionpeer.Connection, error) {
+				return nil, context.Canceled
+			},
+		})
+		lease, err := sockets.Acquire([16]byte{1}, 1, [16]byte{2}, []netip.Addr{netip.MustParseAddr("192.0.2.1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lease.PrepareTCP(); err != nil {
+			t.Fatal(err)
+		}
+
+		expiredCtx, expire := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer expire()
+		err = native.Close(expiredCtx)
+		if !errors.Is(err, socketCloseErr) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close() = %v, want socket close error without DeadlineExceeded", err)
+		}
+	})
 }

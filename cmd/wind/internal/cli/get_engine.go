@@ -23,6 +23,7 @@ import (
 type receiveReportContext struct {
 	selection       receiveSelection
 	outputDirectory string
+	taskID          engine.TaskID
 }
 
 func (a *App) receiveDependencies() engine.ReceiveDependencies {
@@ -45,16 +46,17 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 }
 
 func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
-	code := exitCodeForClass(result.FailureClass)
-	cause := result.Err
-	if cause == nil {
-		cause = result.CleanupError
-	}
-	if code == ExitOK && closeErr != nil {
+	code := receiveExitCode(result)
+	primaryErr := result.Err
+	if code == ExitOK && closeErr != nil && !isNonGatingReceiveCleanupCloseErr(closeErr, report.taskID, result) {
 		code = ExitFailure
-		cause = closeErr
+		primaryErr = unreportedReceiveCloseErr(closeErr, report.taskID, result)
 	}
-	failure, hasFailure := engine.DescribeFailure(cause)
+	failure, hasFailure := engine.DescribeFailure(primaryErr)
+	if !hasFailure && result.Outcome == engine.OutcomeCancelled {
+		failure, hasFailure = engine.Failure{Code: engine.FailureCanceled}, true
+	}
+	cleanupFailure, cleanupScope := receiveCleanupFailure(result)
 	if result.Outcome != engine.OutcomeSuccess {
 		a.reportBlockedReceiveItems(result.Value.ItemFailures)
 	}
@@ -63,21 +65,32 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	}
 	a.reportReceiveRecovery(result.Value, report)
 	if result.Value.Job.IsZero() {
-		if !hasFailure {
-			failure = engine.Failure{Code: engine.FailureUnexpected}
+		if hasFailure {
+			runtime.stageCommandFailure(code, failure, "", cleanupFailure, cleanupScope)
+			return code
 		}
-		runtime.StageCommandFailure(code, failure)
+		if cleanupFailure != nil {
+			// command_failed traces require a primary failure object; carry a
+			// sole gating cleanup failure there while rendering cleanup-scoped
+			// copy once without a duplicate secondary line.
+			runtime.stageCommandFailure(code, *cleanupFailure, humanoutput.CleanupFailureReason(*cleanupFailure, cleanupScope), nil, engine.ReceiveCleanupNone)
+			return code
+		}
+		runtime.stageCommandFailure(code, engine.Failure{Code: engine.FailureUnexpected}, "", nil, engine.ReceiveCleanupNone)
 		return code
 	}
-	transferResult := buildTransferResult(result, failure, hasFailure)
+	transferResult := buildTransferResult(result, failure, hasFailure, cleanupFailure, cleanupScope)
 	if code != ExitOK && transferResult.Status == humanoutput.ResultSuccess {
 		// Preserve published destination, file counts, and connectivity metrics
-		// while refusing to report a green completion when engine close failed.
+		// while refusing to report a green completion when engine close or
+		// inspection gating failed.
 		transferResult.Status = humanoutput.ResultFailed
-		if !hasFailure {
-			failure = engine.Failure{Code: engine.FailureUnexpected}
+		if hasFailure {
+			transferResult.Failure = &failure
+		} else if transferResult.CleanupFailure == nil {
+			fallback := engine.Failure{Code: engine.FailureUnexpected}
+			transferResult.Failure = &fallback
 		}
-		transferResult.Failure = &failure
 	}
 	finalProgress := engine.TransferProgress{
 		Operation:           result.Value.Operation,
@@ -89,10 +102,108 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	return code
 }
 
+func receiveExitCode(result engine.TaskCompletion[engine.ReceiveResult]) int {
+	code := exitCodeForClass(result.FailureClass)
+	// Only a completed receive task may exit 0; non-success outcomes such as
+	// OutcomeCancelled carry FailureNone yet must never tell scripts the
+	// download succeeded.
+	if code == ExitOK && result.Outcome != engine.OutcomeSuccess {
+		code = ExitFailure
+	}
+	// Inspection-gated outcomes forbid blind script retries or ignoring retained
+	// local output state, so fail closed as ExitFailure while preserving the
+	// primary failure in human output. Runtime-only cleanup failures leave
+	// on-disk checkpoints intact and preserve primary exit codes.
+	if result.Value.Recovery.NeedsInspection() {
+		code = ExitFailure
+	}
+	return code
+}
+
+// isAlreadyReportedReceiveCleanupCloseErr reports whether Engine.Close returned
+// solely this receive task's own TaskCleanupError, which reportEngineReceive
+// already presents via Completion.CleanupError.
+func isAlreadyReportedReceiveCleanupCloseErr(
+	closeErr error,
+	taskID engine.TaskID,
+	result engine.TaskCompletion[engine.ReceiveResult],
+) bool {
+	if closeErr == nil || taskID == "" || result.CleanupError == nil {
+		return false
+	}
+	return engine.IsOnlyTaskCleanupError(closeErr, taskID)
+}
+
+// unreportedReceiveCloseErr removes this receive task's own already-reported
+// *TaskCleanupError from closeErr before primary failure classification so a
+// structural engine close failure or another task's cleanup failure is never
+// disguised as this task's cleanup error. Falls back to the full closeErr if
+// stripping would leave nothing to classify.
+func unreportedReceiveCloseErr(
+	closeErr error,
+	taskID engine.TaskID,
+	result engine.TaskCompletion[engine.ReceiveResult],
+) error {
+	if closeErr == nil || taskID == "" || result.CleanupError == nil {
+		return closeErr
+	}
+	if remaining := engine.WithoutTaskCleanupError(closeErr, taskID); remaining != nil {
+		return remaining
+	}
+	return closeErr
+}
+
+// isNonGatingReceiveCleanupCloseErr reports whether closeErr only re-surfaces a
+// non-inspection runtime/post-retirement cleanup warning already carried on
+// result, so ExitOK and green completion remain intact while any engine-level
+// structural close error still fails closed.
+func isNonGatingReceiveCleanupCloseErr(
+	closeErr error,
+	taskID engine.TaskID,
+	result engine.TaskCompletion[engine.ReceiveResult],
+) bool {
+	return isAlreadyReportedReceiveCleanupCloseErr(closeErr, taskID, result) &&
+		!result.Value.Recovery.NeedsInspection() &&
+		result.Value.CleanupScope == engine.ReceiveCleanupRuntime
+}
+
+// receiveCleanupFailure projects Completion.CleanupError alongside its
+// teardown scope, failing closed to ReceiveCleanupOutput when a receive
+// cleanup error lacks an explicit Runtime classification.
+func receiveCleanupFailure(result engine.TaskCompletion[engine.ReceiveResult]) (*engine.Failure, engine.ReceiveCleanupScope) {
+	if result.CleanupError == nil {
+		return nil, engine.ReceiveCleanupNone
+	}
+	failure, ok := engine.DescribeFailure(result.CleanupError)
+	if !ok {
+		return nil, engine.ReceiveCleanupNone
+	}
+	if result.Value.CleanupScope == engine.ReceiveCleanupRuntime {
+		return &failure, engine.ReceiveCleanupRuntime
+	}
+	return &failure, engine.ReceiveCleanupOutput
+}
+
+// secondaryCleanupFailure returns the independent teardown failure when a
+// primary error already owns the main Reason line; cleanup-only failures are
+// rendered as the primary cause via PrimaryOrCleanupError instead.
+func secondaryCleanupFailure(primaryErr, cleanupErr error) *engine.Failure {
+	if primaryErr == nil || cleanupErr == nil {
+		return nil
+	}
+	failure, ok := engine.DescribeFailure(cleanupErr)
+	if !ok {
+		return nil
+	}
+	return &failure
+}
+
 func buildTransferResult(
 	input engine.TaskCompletion[engine.ReceiveResult],
 	failure engine.Failure,
 	hasFailure bool,
+	cleanupFailure *engine.Failure,
+	cleanupScope engine.ReceiveCleanupScope,
 ) humanoutput.TransferResult {
 	status := humanoutput.ResultFailed
 	switch input.Outcome {
@@ -120,12 +231,16 @@ func buildTransferResult(
 		OmittedDiagnostics:   saturatingAddUint64(r.OmittedDirectoryFailures, r.OmittedFileFailures),
 		PublishedBytes:       r.Progress.PublishedBytes,
 		CountersExact:        r.Progress.CountersExact,
+		CleanupFailure:       cleanupFailure,
+		CleanupScope:         cleanupScope,
 	}
 	if input.Outcome != engine.OutcomeSuccess {
-		if !hasFailure {
-			failure = engine.Failure{Code: engine.FailureUnexpected}
+		if hasFailure {
+			res.Failure = &failure
+		} else if cleanupFailure == nil {
+			fallback := engine.Failure{Code: engine.FailureUnexpected}
+			res.Failure = &fallback
 		}
-		res.Failure = &failure
 	}
 	return res
 }
@@ -154,59 +269,91 @@ func (a *App) reportReceiveRecovery(result engine.ReceiveResult, report receiveR
 	recovery := result.Recovery
 	switch recovery.Retention {
 	case engine.ReceiveRetentionCheckpoints:
-		if !recovery.NeedsNewLink() {
+		if hasReusableCheckpoints(recovery) {
 			if line, ok := humanoutput.FormatRetainedProgress(result.Transfer.Progress); ok {
 				a.writeCompleteLine("%s", line)
 			}
 		}
 	case engine.ReceiveRetentionDiscarded:
 		a.writeCompleteLine("Unfinished owned output was discarded; completed files were kept.")
-		if recovery.SourceExhausted() {
-			a.writeCompleteLine(changedSourceGuidance)
-		}
-		return
 	}
+	a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 	if recovery.ShareStopped() {
 		a.reportStoppedReceiveRecovery(result, outputDir)
 		return
 	}
 	if recovery.SourceExhausted() {
 		a.writeCompleteLine(changedSourceGuidance)
-		if recovery.CleanupPending() || recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
-			a.writeCompleteLine("Inspect the reported failure before removing saved progress.")
+		if recovery.NeedsInspection() {
+			if recovery.Retention.HasRetainedOutput() {
+				a.writeCompleteLine("Inspect the reported failure before removing saved progress.")
+			} else {
+				a.writeCompleteLine("Inspect the reported failure.")
+			}
 		}
 		a.reportRetainedOperationCleanup(result, outputDir)
 		return
 	}
+	// SourceDriftPartial is orthogonal to local inspection, cleanup, and
+	// selection outcomes; emit its new-link note before early returns.
+	if recovery.HasSourceDrift() {
+		a.writeCompleteLine(partialSourceChangeNote)
+	}
 	if recovery.CleanupPending() {
-		a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
+		if retainsOnlyScratchDirectory(result) {
+			a.writeCompleteLine("Scratch directory cleanup did not finish. Inspect the reported failure before removing it.")
+		} else {
+			a.writeCompleteLine("Unfinished output cleanup did not finish. Inspect the reported failure before removing saved progress.")
+		}
 		a.reportRetainedOperationCleanup(result, outputDir)
+		return
+	}
+	if recovery.NeedsInspection() {
+		a.reportInspectionReceiveRecovery(result, outputDir)
 		return
 	}
 	switch recovery.Reason {
 	case engine.ReceiveRecoverySelectionMissing:
-		a.reportMissingSelection(result.MissingSelectionPaths, report.selection)
 		a.writeCompleteLine("Correct --only and run wind get with the intended selection.")
+		a.reportRetainedOperationCleanup(result, outputDir)
 	case engine.ReceiveRecoveryInvalidRequest:
 		a.writeCompleteLine("Correct the request before starting another download.")
-	case engine.ReceiveRecoveryNeedsInspection:
-		a.writeCompleteLine("Inspect the reported failure before retrying.")
-		if !result.BlockingOperation.IsZero() && result.Recovery.Retention == engine.ReceiveRetentionNone {
-			a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
-		}
+		a.reportRetainedOperationCleanup(result, outputDir)
 	default:
-		if recovery.HasSourceDrift() {
-			a.writeCompleteLine(partialSourceChangeNote)
-		}
 		if recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.Retryable() {
 			a.writeCompleteLine("Retry with wind resume retry -o %s --operation %x and the same link and selection.", outputDir, result.Operation.Bytes())
+		} else {
+			a.reportRetainedOperationCleanup(result, outputDir)
 		}
 	}
 }
 
+func (a *App) reportInspectionReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
+	recovery := result.Recovery
+	switch {
+	case recovery.RetryableAfterInspection() && hasOwnedRetainedOutput(result):
+		// Keep NeedsInspection from advising an unconditional wind resume retry
+		// while bridging saved-partials recovery and optional discard cleanup.
+		a.writeCompleteLine("Inspect the reported failure before retrying or removing saved progress.")
+	case recovery.RetryableAfterInspection():
+		a.writeCompleteLine("Inspect the reported failure before retrying.")
+	default:
+		a.writeCompleteLine("Inspect the reported failure.")
+	}
+	if !result.BlockingOperation.IsZero() && recovery.Retention == engine.ReceiveRetentionNone {
+		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.BlockingOperation.Bytes(), outputDir)
+		return
+	}
+	a.reportRetainedOperationCleanup(result, outputDir)
+}
+
 func (a *App) reportStoppedReceiveRecovery(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.CleanupPending() || result.Recovery.Reason == engine.ReceiveRecoveryNeedsInspection {
-		a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
+	if result.Recovery.NeedsInspection() {
+		if result.Recovery.Retention.HasRetainedOutput() {
+			a.writeCompleteLine("The share has stopped. Inspect the reported failure before removing saved progress.")
+		} else {
+			a.writeCompleteLine("The share has stopped. Inspect the reported failure.")
+		}
 	}
 	a.reportRetainedOperationCleanup(result, outputDir)
 }
@@ -218,11 +365,41 @@ const (
 	partialSourceChangeNote = "Items " + changedSourceLabel + " need a new link from the sender."
 )
 
-func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
-	if result.Recovery.Retention.HasRetainedOutput() && !result.Operation.IsZero() {
-		a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
-		a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
+// hasReusableCheckpoints reports whether retained checkpoints belong to a
+// request that can still resume (immediately or after inspecting a local
+// failure), distinguishing reusable RestartReusableBytes from terminal scratch
+// state that can only be discarded.
+func hasReusableCheckpoints(recovery engine.ReceiveRecoveryOutcome) bool {
+	return recovery.Retention == engine.ReceiveRetentionCheckpoints && recovery.RetryableAfterInspection()
+}
+
+func hasOwnedRetainedOutput(result engine.ReceiveResult) bool {
+	return result.Recovery.Retention.HasRetainedOutput() && !result.Operation.IsZero()
+}
+
+// retainsOnlyScratchDirectory reports whether every discovered or matched file
+// is already published, leaving only a leftover scratch directory to remove.
+func retainsOnlyScratchDirectory(result engine.ReceiveResult) bool {
+	switch result.Recovery.Reason {
+	case engine.ReceiveRecoveryTransferCompleted, engine.ReceiveRecoverySourceOmitted:
+		return true
+	case engine.ReceiveRecoverySelectionMissing:
+		return result.Transfer.OnlyMissingSelectionTargets()
+	default:
+		return false
 	}
+}
+
+func (a *App) reportRetainedOperationCleanup(result engine.ReceiveResult, outputDir shellArgument) {
+	if !hasOwnedRetainedOutput(result) {
+		return
+	}
+	a.writeCompleteLine("Look for operation ID %x in: wind resume list -o %s", result.Operation.Bytes(), outputDir)
+	if retainsOnlyScratchDirectory(result) {
+		a.writeCompleteLine("To remove its scratch directory, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
+		return
+	}
+	a.writeCompleteLine("To remove its unfinished output, run wind resume discard -o %s --item <N> in an interactive terminal.", outputDir)
 }
 
 // maxReportedMissingSelections keeps a long mistyped selection from flooding

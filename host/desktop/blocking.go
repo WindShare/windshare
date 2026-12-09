@@ -69,7 +69,8 @@ func (a *Application) retainFailedSelectionLocked(op *operation, current running
 		return false
 	}
 	if state.Startup != engine.ShareStartupFailed || state.Authorization != nil || state.Result == nil ||
-		state.Result.Outcome != engine.OutcomeFailed || state.Result.FailureClass != engine.FailureNetwork {
+		state.Result.Outcome != engine.OutcomeFailed || state.Result.FailureClass != engine.FailureNetwork ||
+		state.Result.Err == nil {
 		return false
 	}
 	if op.cancel != nil {

@@ -219,14 +219,22 @@ func (s *Session) initRuntime(control task.Control) (*runner, getObservation, *r
 
 func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation) task.Completion[SessionResult] {
 	failure := observation.failureSnapshot()
-	pre := settlePreparationFailure(step, failure, ctxErr, nil)
-	closeErr := s.teardownWithState(ctxErr, pre.Err, pre.Value.Recovery.ShareStopped())
-	completed := pre
+	pre := settlePreparationFailure(step, failure, ctxErr, cleanupErrors{})
+	shareStopped := pre.Value.Recovery.ShareStopped()
+	closeErr := s.teardownWithState(ctxErr, pre.Err, shareStopped)
+	primaryErr, class := pre.Err, pre.FailureClass
 	if closeErr != nil {
-		completed = settlePreparationFailure(step, failure, ctxErr, closeErr)
-		s.finishState(ctxErr, completed.Err, completed.Value.Recovery.ShareStopped())
+		// Pure caller cancellation is not a primary business failure; when
+		// teardown also fails, surface it solely through CleanupError/CleanupClass.
+		if !shareStopped && shouldYieldPreparationPrimary(pre.FailureClass, failure, ctxErr) {
+			primaryErr = nil
+			class = task.FailureLocal
+		}
+		if primaryErr == nil {
+			s.finishState(ctxErr, closeErr, shareStopped)
+		}
 	}
-	return s.sessionCompletion(ctxErr, completed.Outcome, completed.FailureClass, completed.Err, completed.CleanupError)
+	return s.sessionCompletion(ctxErr, pre.Outcome, class, primaryErr, closeErr)
 }
 
 func (s *Session) activateInitialSession(
@@ -439,7 +447,7 @@ func (s *Session) closeReplacedSession(oldSession *getReceiverSession, native *n
 		return nil
 	}
 	if err := oldSession.runtime.CleanupError(); err != nil {
-		s.observation.recordCleanup(err)
+		s.observation.recordRuntimeCleanup(err)
 		return err
 	}
 	if native != nil {
@@ -497,7 +505,7 @@ func (s *Session) teardownWithState(ctxErr, terminalErr error, stopped bool) err
 	activeSession.Close()
 	var cleanupErr error
 	if obs.observationState != nil {
-		cleanupErr = obs.cleanupFailure()
+		cleanupErr = obs.cleanupFailures().combined()
 	}
 	if activeSession != nil && activeSession.runtime != nil {
 		cleanupErr = errors.Join(cleanupErr, activeSession.runtime.CleanupError())
@@ -638,17 +646,17 @@ func (s *Session) shareStopErrorsFor(active *getReceiverSession) (peerStop, rela
 }
 
 func (s *Session) classifySessionOutcome(ctxErr, err error, stopped bool, closeErr error) (task.Outcome, task.FailureClass) {
-	if closeErr != nil {
-		return task.OutcomeFailed, task.FailureLocal
-	}
 	if stopped {
 		return task.OutcomeFailed, task.FailureNetwork
 	}
-	if ctxErr != nil {
-		return task.OutcomeCancelled, task.FailureNone
-	}
 	if err != nil {
 		return task.OutcomeFailed, task.FailureNetwork
+	}
+	if closeErr != nil {
+		return task.OutcomeFailed, task.FailureLocal
+	}
+	if ctxErr != nil {
+		return task.OutcomeCancelled, task.FailureNone
 	}
 	return task.OutcomeStopped, task.FailureNone
 }
@@ -659,12 +667,14 @@ func (s *Session) sessionCompletion(
 	class task.FailureClass,
 	err, cleanupErr error,
 ) task.Completion[SessionResult] {
+	cleanupClass := localCleanupClass(cleanupErr)
 	switch {
 	case cleanupErr != nil:
 		outcome = task.OutcomeFailed
-		class = task.FailureLocal
 		if err == nil {
-			err = cleanupErr
+			class = cleanupClass
+		} else if class == task.FailureNone {
+			class = task.FailureLocal
 		}
 	case ctxErr != nil && !s.Snapshot().ShareStopped:
 		outcome = task.OutcomeCancelled
@@ -678,6 +688,7 @@ func (s *Session) sessionCompletion(
 		FailureClass: class,
 		Err:          err,
 		CleanupError: cleanupErr,
+		CleanupClass: cleanupClass,
 		Value: SessionResult{
 			ShareStopped: s.Snapshot().ShareStopped,
 		},

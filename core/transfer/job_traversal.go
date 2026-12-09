@@ -263,6 +263,7 @@ type jobRun struct {
 	admitted                       bool
 	needsAttention                 bool
 	selectionResolutionFailure     error
+	selectionFailureReason         SelectionFailureReason
 	missingSelectionPaths          []string
 	matchedPaths                   map[string]struct{}
 	matchedDirectories             map[catalog.DirectoryID]struct{}

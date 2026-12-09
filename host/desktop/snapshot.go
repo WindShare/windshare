@@ -57,7 +57,7 @@ func (a *Application) snapshotLocked() Snapshot {
 		prevReceives[a.snapshotValue.Receives[i].OperationID] = &a.snapshotValue.Receives[i]
 	}
 	for _, view := range next.Receives {
-		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.Attention != view.Attention || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
+		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.Attention != view.Attention || before.ContentPath != view.ContentPath || before.CleanupScope != view.CleanupScope || !reflect.DeepEqual(before.Error, view.Error) || !reflect.DeepEqual(before.CleanupError, view.CleanupError) {
 			a.logReceiveState(view)
 		}
 	}
@@ -272,11 +272,8 @@ func terminalTaskFailure(state engine.ShareSnapshot, result *engine.TaskResult[e
 	if state.Startup == engine.ShareStartupFailed && state.StartupError != nil && !isCancellationError(state.StartupError) {
 		return engineFailure("startup_failed", state.StartupError)
 	}
-	if result.Err != nil {
-		return engineFailure("share_failed", result.Err)
-	}
-	if result.CleanupError != nil {
-		return engineFailure("share_failed", result.CleanupError)
+	if cause := result.PrimaryOrCleanupError(); cause != nil {
+		return engineFailure("share_failed", cause)
 	}
 	return nil
 }

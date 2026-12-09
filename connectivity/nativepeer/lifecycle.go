@@ -2,7 +2,6 @@ package nativepeer
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/windshare/windshare/connectivity/reachability"
@@ -64,6 +63,9 @@ func (n *NativePeerConnectivity) scheduleCleanupLocked(authority *reachability.A
 	})
 }
 func (n *NativePeerConnectivity) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
@@ -92,7 +94,11 @@ func (n *NativePeerConnectivity) Close(ctx context.Context) error {
 		authority.Close(ctx)
 	}
 	n.cleanup.Wait()
-	return errors.Join(n.config.Sockets.Close(), ctx.Err())
+	// Close synchronously joins every local worker, bounded best-effort gateway
+	// revocation, and OS socket before returning. Only a socket close error
+	// indicates unreleased local resources; an expired caller deadline must not
+	// poison an already completed local teardown.
+	return n.config.Sockets.Close()
 }
 
 func (n *NativePeerConnectivity) Retired(session [16]byte, pathID v2signal.PeerPathID) bool {

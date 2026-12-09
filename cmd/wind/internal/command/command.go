@@ -20,7 +20,7 @@ type ExitCode int
 
 const (
 	ExitOK      ExitCode = 0
-	ExitFailure ExitCode = 1 // Runtime failure: interrupted transfer, local IO, internal error.
+	ExitFailure ExitCode = 1 // Runtime failure: interrupted transfer, local IO, cleanup/inspection failure, internal error.
 	ExitUsage   ExitCode = 2 // User error: arguments, capability/key, selection, manifest limit.
 	ExitNetwork ExitCode = 3 // Network or relay unreachable or denied.
 	ExitDrift   ExitCode = 4 // Source modified during share.

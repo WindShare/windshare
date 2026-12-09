@@ -408,7 +408,9 @@ func TestTransferJobMissingOpaqueTargetsRemainKindSafe(t *testing.T) {
 	})
 	result := job.Run(context.Background())
 	if result.Outcome != DirectTreeOutcomePartial || result.TerminationCause != nil ||
-		len(result.Directories) != 0 || !errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		len(result.Directories) != 0 || result.SelectionFailureReason != SelectionFailureTargetMissing ||
+		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		!result.ProvesMissingSelection() || !result.OnlyMissingSelectionTargets() ||
 		output.aborted || output.pauseCalls != 0 || output.completeCalls != 1 ||
 		!slices.Equal(output.directories, []string{"windshare"}) || !slices.Equal(output.finalized, []string{"windshare"}) {
 		t.Fatalf("result=%+v", result)
@@ -431,7 +433,9 @@ func TestTransferJobMissingOpaqueDirectoryTargetAborts(t *testing.T) {
 	})
 	result := job.Run(context.Background())
 	if result.Outcome != DirectTreeOutcomePartial || result.TerminationCause != nil ||
-		len(result.Directories) != 0 || !errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		len(result.Directories) != 0 || result.SelectionFailureReason != SelectionFailureTargetMissing ||
+		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		!result.ProvesMissingSelection() || !result.OnlyMissingSelectionTargets() ||
 		result.MissingSelectionPaths != nil ||
 		output.aborted || output.pauseCalls != 0 || output.completeCalls != 1 ||
 		!slices.Equal(output.directories, []string{"windshare"}) || !slices.Equal(output.finalized, []string{"windshare"}) {
@@ -487,9 +491,198 @@ func TestTransferJobMissingPathDescendantLeavesAncestorVirtual(t *testing.T) {
 	})
 	result := job.Run(context.Background())
 	if result.Outcome != DirectTreeOutcomePartial || result.TerminationCause != nil ||
-		len(result.Directories) != 0 || !errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		len(result.Directories) != 0 || result.SelectionFailureReason != SelectionFailureTargetMissing ||
+		!errors.Is(result.SelectionResolutionFailure, ErrSelectionTargetMissing) ||
+		!result.ProvesMissingSelection() || !result.OnlyMissingSelectionTargets() ||
 		output.aborted || output.pauseCalls != 0 || output.completeCalls != 1 ||
 		!slices.Equal(output.directories, []string{"windshare"}) || !slices.Equal(output.finalized, []string{"windshare"}) {
 		t.Fatalf("result=%+v directories=%v finalized=%v", result, output.directories, output.finalized)
+	}
+}
+
+type spoofedSelectionMissingError struct{}
+
+func (spoofedSelectionMissingError) Error() string        { return "spoofed selection error" }
+func (spoofedSelectionMissingError) Is(target error) bool { return target == ErrSelectionTargetMissing }
+
+func TestJobResultOnlyMissingSelectionTargets(t *testing.T) {
+	partial, err := NewDirectTreeSettlement(DirectTreeSettlementPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed, err := NewDirectTreeSettlement(DirectTreeSettlementFailed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drift, err := fault.NewSource(fault.ScopeFileLocal, fault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := func() JobResult {
+		return JobResult{
+			Outcome:                    DirectTreeOutcomePartial,
+			Settlement:                 partial,
+			SelectionFailureReason:     SelectionFailureTargetMissing,
+			SelectionResolutionFailure: ErrSelectionTargetMissing,
+			MissingSelectionPaths:      []string{"src/nope"},
+			SucceededFiles:             2,
+			Progress: ReceiveProgressSnapshot{
+				Discovery:                DiscoveryComplete,
+				CountersExact:            true,
+				DiscoveredFiles:          2,
+				DiscoveredBytes:          10,
+				PublishedFiles:           2,
+				PublishedBytes:           10,
+				PreviouslyPublishedBytes: 4,
+				VerifiedBytes:            6,
+				NewlyVerifiedBytes:       6,
+				FileOutcomes: FileOutcomeSummary{
+					PreviouslyPublishedFiles: 1,
+					ResumedFiles:             1,
+				},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name            string
+		mutate          func(*JobResult)
+		wantPublished   bool
+		wantProves      bool
+		wantOnlyMissing bool
+	}{
+		{"all matched files published including prior delivery and resume", func(*JobResult) {}, true, true, true},
+		{"authoritative reason proves missing without diagnostic error text", func(r *JobResult) {
+			r.SelectionResolutionFailure = nil
+		}, true, true, true},
+		{"zero matched files with missing target", func(r *JobResult) {
+			r.SucceededFiles = 0
+			r.Progress = ReceiveProgressSnapshot{Discovery: DiscoveryComplete, CountersExact: true}
+		}, true, true, true},
+		{"source omissions alongside missing target", func(r *JobResult) {
+			r.Progress.SourceOmittedEntries = 1
+		}, true, true, true},
+		{"reusable partial ranges remain", func(r *JobResult) {
+			r.Progress.RestartReusableBytes = 1
+		}, false, true, false},
+		{"file outcome published count disagrees with published files", func(r *JobResult) {
+			r.Progress.FileOutcomes.ResumedFiles = 0
+		}, false, true, false},
+		{"revision conflict sub-counter set", func(r *JobResult) {
+			r.Progress.FileOutcomes.RevisionConflictFiles = 1
+		}, false, true, false},
+		{"checkpoint invalid sub-counter set", func(r *JobResult) {
+			r.Progress.FileOutcomes.CheckpointInvalidFiles = 1
+		}, false, true, false},
+		{"owned object unknown sub-counter set", func(r *JobResult) {
+			r.Progress.FileOutcomes.OwnedObjectUnknownFiles = 1
+		}, false, true, false},
+		{"unpublished matched file", func(r *JobResult) {
+			r.Progress.DiscoveredFiles = 3
+			r.Progress.DiscoveredBytes = 12
+			r.Progress.FileOutcomes.PausedFiles = 1
+		}, false, true, false},
+		{"source drift present", func(r *JobResult) {
+			r.SourceDriftFault = drift
+		}, false, true, false},
+		{"incomplete discovery", func(r *JobResult) {
+			r.Progress.Discovery = DiscoveryFailed
+		}, false, false, false},
+		{"failed settlement", func(r *JobResult) {
+			r.Settlement = failed
+		}, true, true, false},
+		{"spoofed error wrapper without authoritative reason", func(r *JobResult) {
+			r.SelectionFailureReason = 0
+			r.SelectionResolutionFailure = spoofedSelectionMissingError{}
+		}, true, false, false},
+		{"sentinel error without authoritative reason", func(r *JobResult) {
+			r.SelectionFailureReason = 0
+		}, true, false, false},
+		{"invalid selection failure reason", func(r *JobResult) {
+			r.SelectionFailureReason = SelectionFailureReason(99)
+		}, true, false, false},
+		{"non-missing selection error", func(r *JobResult) {
+			r.SelectionFailureReason = 0
+			r.SelectionResolutionFailure = errors.New("other selection failure")
+		}, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := base()
+			tc.mutate(&result)
+			if got := result.PublishedEveryDiscoveredFile(); got != tc.wantPublished {
+				t.Fatalf("PublishedEveryDiscoveredFile() = %t, want %t (result=%+v)", got, tc.wantPublished, result)
+			}
+			if got := result.ProvesMissingSelection(); got != tc.wantProves {
+				t.Fatalf("ProvesMissingSelection() = %t, want %t (result=%+v)", got, tc.wantProves, result)
+			}
+			if got := result.OnlyMissingSelectionTargets(); got != tc.wantOnlyMissing {
+				t.Fatalf("OnlyMissingSelectionTargets() = %t, want %t (result=%+v)", got, tc.wantOnlyMissing, result)
+			}
+		})
+	}
+}
+
+func TestJobResultFailedPostPublicationSettlement(t *testing.T) {
+	outputIO := mustOutputFault(fault.ScopeOutputPause, fault.OutputStateIO)
+	base := func() JobResult {
+		return JobResult{
+			Outcome:           DirectTreeOutcomePaused,
+			SettlementFailure: fault.Wrap(outputIO, errors.New("retire failed")),
+			SettlementFault:   outputIO,
+			SucceededFiles:    1,
+			Progress: ReceiveProgressSnapshot{
+				Discovery:       DiscoveryComplete,
+				CountersExact:   true,
+				DiscoveredFiles: 1,
+				DiscoveredBytes: 128,
+				PublishedFiles:  1,
+				PublishedBytes:  128,
+				VerifiedBytes:   128,
+				FileOutcomes:    FileOutcomeSummary{DownloadedFiles: 1},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*JobResult)
+		want   bool
+	}{
+		{"published with settlement fault", func(*JobResult) {}, true},
+		{"published with settlement interruption", func(r *JobResult) {
+			r.SettlementFailure = context.DeadlineExceeded
+			r.SettlementFault = fault.Fault{}
+			r.SettlementInterruption = TransferInterruptionDeadline
+		}, true},
+		{"no settlement error", func(r *JobResult) {
+			r.SettlementFailure = nil
+			r.SettlementFault = fault.Fault{}
+		}, false},
+		{"non-paused outcome", func(r *JobResult) {
+			r.Outcome = DirectTreeOutcomeSuccess
+		}, false},
+		{"non-zero settlement kind", func(r *JobResult) {
+			paused, err := NewDirectTreeSettlement(DirectTreeSettlementPaused)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Settlement = paused
+		}, false},
+		{"selection failure reason present", func(r *JobResult) {
+			r.SelectionFailureReason = SelectionFailureTargetMissing
+		}, false},
+		{"unpublished bytes remain", func(r *JobResult) {
+			r.Progress.PublishedBytes--
+		}, false},
+		{"termination cause present", func(r *JobResult) {
+			r.TerminationCause = errors.New("disconnected")
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := base()
+			tc.mutate(&result)
+			if got := result.FailedPostPublicationSettlement(); got != tc.want {
+				t.Fatalf("FailedPostPublicationSettlement() = %t, want %t (result=%+v)", got, tc.want, result)
+			}
+		})
 	}
 }

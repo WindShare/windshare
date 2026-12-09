@@ -327,8 +327,8 @@ impl Desktop {
                 .icon(Icon::Refresh)
                 .disabled(!session.can_download())
                 .tooltip(locale.text(Text::Redownload))
-                .on_press(cx.listener(move |this, (), _, cx| {
-                    this.redownload_entry_transfer(&redl_op, cx);
+                .on_press(cx.listener(move |this, (), window, cx| {
+                    this.redownload_entry_transfer(&redl_op, window, cx);
                 }));
         }
         if let Some(EntryTransferBadge::NeedsNewLink { reveal_target }) = transfer_badge {

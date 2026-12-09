@@ -68,8 +68,8 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
 		return ExitFailure
 	}
-	closeEngine := a.observeApplicationClose(closeApp)
-	defer func() { _ = closeEngine() }()
+	closeEngine := a.newObservedApplicationClose(closeApp)
+	defer func() { _ = closeEngine.Close() }()
 	destination, err := filepath.Abs(request.outDir)
 	if err != nil {
 		runtime.StageCommandFailure(ExitFailure, classifyFailure(err))
@@ -111,11 +111,16 @@ func (a *App) runReceive(ctx context.Context, command receiveCommand, args []str
 	}
 	// Close the engine before staging the final transfer outcome so shutdown
 	// failures align across exit code, trace, and human summary without erasing
-	// published transfer facts.
+	// published transfer facts. Suppress duplicate close lines when Engine.Close
+	// only re-surfaces this receive task's own already-reported cleanup error.
+	closeErr := closeEngine.CloseFiltered(func(err error) bool {
+		return isAlreadyReportedReceiveCleanupCloseErr(err, task.ID(), result.Completion)
+	})
 	return a.reportReceiveTask(result, receiveReportContext{
 		selection:       request.selection,
 		outputDirectory: destination,
-	}, runtime, closeEngine())
+		taskID:          task.ID(),
+	}, runtime, closeErr)
 }
 
 const (

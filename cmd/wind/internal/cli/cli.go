@@ -378,23 +378,40 @@ func (a *App) closeCommandApplication(closeApp func() error, code *int) {
 	}
 }
 
+// observedApplicationClose wraps an engine closer for share/get so shutdown
+// runs at most once, writes concrete close details to stderr before
+// commandRuntime renders the final panel, and still fires via defer on early
+// error returns.
+type observedApplicationClose struct {
+	app      *App
+	closeApp func() error
+	once     sync.Once
+	closeErr error
+}
+
+func (a *App) newObservedApplicationClose(closeApp func() error) *observedApplicationClose {
+	return &observedApplicationClose{app: a, closeApp: closeApp}
+}
+
+func (c *observedApplicationClose) Close() error {
+	return c.CloseFiltered(nil)
+}
+
+func (c *observedApplicationClose) CloseFiltered(suppress func(error) bool) error {
+	c.once.Do(func() {
+		c.closeErr = c.closeApp()
+		if c.closeErr != nil && (suppress == nil || !suppress(c.closeErr)) {
+			c.app.writeCompleteLine("%s: close application: %v", command.Name, c.closeErr)
+		}
+	})
+	return c.closeErr
+}
+
 // observeApplicationClose wraps an engine closer for share/get so shutdown runs
 // at most once, writes concrete close details to stderr before commandRuntime
 // renders the final panel, and still fires via defer on early error returns.
 func (a *App) observeApplicationClose(closeApp func() error) func() error {
-	var (
-		once     sync.Once
-		closeErr error
-	)
-	return func() error {
-		once.Do(func() {
-			closeErr = closeApp()
-			if closeErr != nil {
-				a.writeCompleteLine("%s: close application: %v", command.Name, closeErr)
-			}
-		})
-		return closeErr
-	}
+	return a.newObservedApplicationClose(closeApp).Close
 }
 
 type engineCommandClock struct{ commandClock }

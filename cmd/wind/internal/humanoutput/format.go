@@ -149,6 +149,56 @@ func FailureReason(failure engine.Failure) string {
 	return failureReason(failure)
 }
 
+const runtimeTeardownCleanupMessage = "Could not finish closing transfer resources cleanly."
+
+// CleanupFailureReason describes a teardown or cleanup failure in the context
+// of its cleanup scope so runtime handle/socket teardown never blames on-disk
+// destination writes and output cleanup errors describe temporary-file cleanup
+// instead of active download writes.
+func CleanupFailureReason(failure engine.Failure, scope engine.ReceiveCleanupScope) string {
+	return cleanupFailureReason(failure, scope)
+}
+
+func cleanupFailureReason(failure engine.Failure, scope engine.ReceiveCleanupScope) string {
+	switch scope {
+	case engine.ReceiveCleanupRuntime:
+		return runtimeTeardownCleanupMessage
+	case engine.ReceiveCleanupOutput:
+		return outputCleanupFailureReason(failure)
+	default:
+		return failureReason(failure)
+	}
+}
+
+func outputCleanupFailureReason(failure engine.Failure) string {
+	switch failure.Code {
+	case engine.FailureDeadline:
+		return "Cleaning up temporary files timed out."
+	case engine.FailureCanceled:
+		return "Cleaning up temporary files was interrupted."
+	case engine.FailureOutputBusy:
+		return "Some temporary files are still in use. Close any program holding them open before cleaning up."
+	case engine.FailureOutputOperationAlreadyRunning:
+		return "Another WindShare command is still using this destination's temporary files."
+	case engine.FailureOutputNeedsAttention:
+		return "Temporary download data could not be cleaned up safely."
+	case engine.FailureOwnedObjectUnknown:
+		return "Files in the destination changed unexpectedly, so temporary data could not be removed safely."
+	case engine.FailureCheckpointFailed, engine.FailureCheckpointInvalid, engine.FailureCheckpointRevisionConflict:
+		return "Temporary checkpoint data could not be cleaned up safely."
+	case engine.FailureOutputNoSpace:
+		return "Not enough disk space in the destination while finishing cleanup."
+	case engine.FailureOutputFailed:
+		return "Could not clean up temporary files in the destination. Check folder permissions."
+	case engine.FailureDestinationBinding:
+		return destinationBindingCause(failure, true)
+	case engine.FailureUnexpected:
+		return "An unexpected error occurred while cleaning up temporary files."
+	default:
+		return failureReason(failure)
+	}
+}
+
 func failureReason(failure engine.Failure) string {
 	return appendFailureSourcePath(failureCause(failure), failure)
 }

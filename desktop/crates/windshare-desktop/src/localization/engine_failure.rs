@@ -1,6 +1,6 @@
 use super::Language;
 use std::fmt::Write as _;
-use windshare_host::{Failure, ReceiveTransfer};
+use windshare_host::{Failure, ReceiveCleanupScope, ReceiveTransfer};
 
 #[cfg(test)]
 #[path = "engine_failure_tests.rs"]
@@ -10,11 +10,63 @@ const MIN_HUMAN_RETRY_AFTER_MS: i64 = 1_000;
 
 impl Language {
     pub fn engine_failure_message(self, failure: &Failure) -> Option<String> {
+        let cleanup_context = matches!(
+            failure.code.as_str(),
+            "receive_cleanup_failed" | "discard_failed"
+        );
         let base = self
             .host_failure_text(&failure.code)
+            .or_else(|| {
+                cleanup_context
+                    .then(|| self.cleanup_engine_code_text(failure))
+                    .flatten()
+            })
             .or_else(|| self.engine_code_text(failure))?;
-        let mut text = base.to_owned();
-        if let Some(retry_ms) = failure.retry_after_ms
+        Some(self.append_retry_after(base.to_owned(), failure.retry_after_ms))
+    }
+
+    /// Formats a teardown/cleanup failure using explicit scope-specific wording so
+    /// output cleanup errors never reuse network/write copy and runtime teardown
+    /// errors never misreport temporary-file cleanup problems.
+    pub fn cleanup_failure_message(self, failure: &Failure, scope: ReceiveCleanupScope) -> String {
+        if let Some(config) = failure.config_failure.as_deref() {
+            return self.config_failure_error(config);
+        }
+        match scope {
+            ReceiveCleanupScope::Runtime => self.runtime_teardown_text().to_owned(),
+            ReceiveCleanupScope::Output => {
+                let base = self
+                    .host_failure_text(&failure.code)
+                    .or_else(|| self.cleanup_engine_code_text(failure))
+                    .or_else(|| self.engine_code_text(failure));
+                if let Some(text) = base {
+                    return self.append_retry_after(text.to_owned(), failure.retry_after_ms);
+                }
+                if !failure.message.trim().is_empty() {
+                    return failure.message.clone();
+                }
+                self.cleanup_unexpected_text().to_owned()
+            }
+        }
+    }
+
+    pub fn secondary_cleanup_failure_message(
+        self,
+        failure: &Failure,
+        scope: ReceiveCleanupScope,
+    ) -> String {
+        let detail = self.cleanup_failure_message(failure, scope);
+        match scope {
+            ReceiveCleanupScope::Runtime => detail,
+            ReceiveCleanupScope::Output => match self {
+                Self::English => format!("Cleanup also failed: {detail}"),
+                Self::SimplifiedChinese => format!("清理也失败了：{detail}"),
+            },
+        }
+    }
+
+    fn append_retry_after(self, mut text: String, retry_after_ms: Option<i64>) -> String {
+        if let Some(retry_ms) = retry_after_ms
             && retry_ms >= MIN_HUMAN_RETRY_AFTER_MS
         {
             let seconds = u64::try_from(retry_ms).unwrap_or(0).div_ceil(1_000);
@@ -28,7 +80,66 @@ impl Language {
                 }
             }
         }
-        Some(text)
+        text
+    }
+
+    const fn cleanup_unexpected_text(self) -> &'static str {
+        match self {
+            Self::English => "An unexpected error occurred while cleaning up temporary files.",
+            Self::SimplifiedChinese => "清理临时文件时发生意外错误。",
+        }
+    }
+
+    const fn runtime_teardown_text(self) -> &'static str {
+        match self {
+            Self::English => "Could not finish closing transfer resources cleanly.",
+            Self::SimplifiedChinese => "未能正常释放传输收尾资源。",
+        }
+    }
+
+    fn cleanup_engine_code_text(self, failure: &Failure) -> Option<&'static str> {
+        let code = failure.engine_code.as_deref()?;
+        if code == "destination_binding_failed" {
+            return Some(self.destination_binding_text(failure.destination_binding.as_deref()));
+        }
+        match (self, code) {
+            (Self::English, "deadline") => Some("Cleaning up temporary files timed out."),
+            (Self::SimplifiedChinese, "deadline") => Some("清理临时文件超时。"),
+            (Self::English, "canceled") => Some("Cleaning up temporary files was interrupted."),
+            (Self::SimplifiedChinese, "canceled") => Some("清理临时文件时被中断。"),
+            (Self::English, "output_busy") => Some(
+                "Some temporary files are still in use. Close apps using them and retry cleanup.",
+            ),
+            (Self::SimplifiedChinese, "output_busy") => {
+                Some("部分临时文件正被占用，请关闭相关程序后重试清理。")
+            }
+            (Self::English, "output_needs_attention") => {
+                Some("Temporary download data could not be cleaned up safely.")
+            }
+            (Self::SimplifiedChinese, "output_needs_attention") => {
+                Some("暂时无法安全清理未完成的下载数据。")
+            }
+            (Self::English, "owned_object_unknown") => Some(
+                "Files in the save folder changed unexpectedly, so temporary data could not be removed safely.",
+            ),
+            (Self::SimplifiedChinese, "owned_object_unknown") => {
+                Some("目标目录文件归属发生变化，无法安全清理临时数据。")
+            }
+            (Self::English, "output_no_space") => {
+                Some("Not enough disk space in the save folder while finishing cleanup.")
+            }
+            (Self::SimplifiedChinese, "output_no_space") => {
+                Some("清理临时文件时保存目录所在磁盘空间不足。")
+            }
+            (Self::English, "output_failed") => Some(
+                "Could not clean up temporary files in the save folder. Check folder permissions.",
+            ),
+            (Self::SimplifiedChinese, "output_failed") => {
+                Some("无法清理保存目录中的临时文件，请检查目录权限。")
+            }
+            (_, "unexpected") => Some(self.cleanup_unexpected_text()),
+            _ => None,
+        }
     }
 
     pub fn item_failure_kind_label(self, kind: &str) -> &'static str {
@@ -70,16 +181,18 @@ impl Language {
             (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "上次清理未完成，请关闭占用该目录的程序后重试清理。"
             }
-            (Self::English, "destination-ownership-unknown") => {
+            (Self::English, ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN) => {
                 "The target folder or file changed outside WindShare."
             }
-            (Self::SimplifiedChinese, "destination-ownership-unknown") => {
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN) => {
                 "目标文件夹或文件在 WindShare 外部发生了变化。"
             }
-            (Self::English, "lease-ownership-unknown") => {
+            (Self::English, ReceiveTransfer::ATTENTION_LEASE_OWNERSHIP_UNKNOWN) => {
                 "The download lock could not be verified safely."
             }
-            (Self::SimplifiedChinese, "lease-ownership-unknown") => "无法安全验证下载锁状态。",
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_LEASE_OWNERSHIP_UNKNOWN) => {
+                "无法安全验证下载锁状态。"
+            }
             (Self::English, _) => {
                 "Saved partial data could not be resumed safely. Clear it to start fresh."
             }

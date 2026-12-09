@@ -456,6 +456,22 @@ func wrapOutputFaultError(code transferfault.OutputCode, op string, cause error)
 	return transferfault.Wrap(value, fmt.Errorf("%s: %w", op, cause))
 }
 
+// wrapRetirementFailure classifies control-directory retirement and trailing
+// handle-close failures consistently across FinalizeTree(Success) and
+// Operation.Discard. Sharing violations (for example Windows antivirus or
+// Explorer locks on .windshare-tmp) map to OutputFileAlreadyActive so callers
+// advise closing apps holding those files instead of blaming permissions.
+func wrapRetirementFailure(cause error) error {
+	code := transferfault.OutputStateIO
+	if class, ok := ClassifyNativeError(cause); ok && class == NativeErrorSharingViolation {
+		code = transferfault.OutputFileAlreadyActive
+	}
+	return DiagnoseFailure(
+		FailureClose,
+		wrapOutputFaultError(code, "retire operation control directory", cause),
+	)
+}
+
 // resolveOutputFault escalates destination volume or quota exhaustion to
 // ScopeOutputPause + OutputNoSpace because a full volume affects the whole
 // output root rather than a single isolated file; pausing immediately avoids

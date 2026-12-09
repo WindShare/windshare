@@ -7,8 +7,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
@@ -104,7 +106,9 @@ func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *
 	})
 	rx := snap.Receives[0]
 	if rx.State != ReceiveTransferFailed || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss ||
-		rx.RestartReusableBytes != 0 || rx.Error == nil || rx.Error.Code != "discard_cleanup_pending" {
+		rx.RestartReusableBytes != 0 || rx.Error != nil ||
+		rx.CleanupError == nil || rx.CleanupError.Code != receiveDiscardCleanupPendingCode ||
+		rx.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("in-memory cleanup_pending view = %+v", rx)
 	}
 
@@ -246,13 +250,82 @@ func TestShareStopAutoRetireCleanupPendingSetsAttentionAndPreservesLocalError(t 
 	}
 	paused := byID["dl-paused"]
 	if paused.Continuation != ReceiveContinuationShareStopped || paused.State != ReceiveTransferFailed ||
-		paused.Error == nil || paused.Error.Code != "discard_cleanup_pending" || paused.RestartReusableBytes != 0 {
+		paused.Error != nil || paused.CleanupError == nil || paused.CleanupError.Code != "discard_cleanup_pending" ||
+		paused.CleanupScope != receiveCleanupScopeOutput || paused.RestartReusableBytes != 0 {
 		t.Fatalf("paused after failed stop auto-retire = %+v", paused)
 	}
 	failed := byID["dl-failed"]
 	if failed.Continuation != ReceiveContinuationShareStopped || failed.State != ReceiveTransferFailed ||
-		failed.Error == nil || failed.Error.Message != "disk full" || failed.RestartReusableBytes != 0 {
-		t.Fatalf("failed after failed stop auto-retire must preserve local error = %+v", failed)
+		failed.Error == nil || failed.Error.Message != "disk full" ||
+		failed.CleanupError == nil || failed.CleanupError.Code != "discard_cleanup_pending" ||
+		failed.CleanupScope != receiveCleanupScopeOutput || failed.RestartReusableBytes != 0 {
+		t.Fatalf("failed after failed stop auto-retire must preserve local error and orthogonal cleanup error = %+v", failed)
+	}
+}
+
+func TestShareStopAutoRetireDiscardErrorPreservesLocalErrorInCleanupSlot(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	var shareInstance catalog.ShareInstance
+	shareInstance[0] = 0xd9
+	var opID receivecontract.OperationID
+	opID[0] = 0xda
+
+	task := newFakeReceiveTask(engine.TaskID("rx-f-err"), filepath.Join(destRoot, "failed.bin"))
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			return task, nil
+		},
+		discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+			return recovery.DiscardReport{}, errors.New("access denied")
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{
+		ID:          "1",
+		Command:     "receive_download",
+		OperationID: "dl-failed",
+		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+	}); res.Error != nil {
+		t.Fatalf("download: %+v", res.Error)
+	}
+	app.mu.Lock()
+	app.receives["dl-failed"].shareInstance = shareInstance
+	app.mu.Unlock()
+
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome: engine.OutcomeFailed,
+		Err:     errors.New("disk full"),
+		Value: engine.ReceiveResult{
+			Operation:   opID,
+			Destination: filepath.Join(destRoot, "failed.bin"),
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			},
+		},
+	})
+	waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].CanDiscard
+	})
+
+	app.mu.Lock()
+	app.markShareInstanceStoppedLocked(shareInstance)
+	app.mu.Unlock()
+
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return len(s.Receives) == 1 && s.Receives[0].CleanupError != nil
+	})
+	rx := snap.Receives[0]
+	if rx.Continuation != ReceiveContinuationShareStopped || rx.State != ReceiveTransferFailed ||
+		rx.Error == nil || rx.Error.Message != "disk full" ||
+		rx.CleanupError.Code != "discard_failed" || rx.CleanupScope != receiveCleanupScopeOutput || !rx.CanDiscard {
+		t.Fatalf("auto-retire discard failure view = %+v", rx)
 	}
 }
 
@@ -319,7 +392,8 @@ func TestRedownloadPreDiscardCleanupPendingStopsInsteadOfLaunchingFreshDownload(
 	})
 	rx := snap.Receives[0]
 	if rx.State != ReceiveTransferFailed || rx.CanResume || rx.CanRedownload || !rx.CanDiscard ||
-		rx.Error == nil || rx.Error.Code != "discard_cleanup_pending" {
+		rx.Error != nil || rx.CleanupError == nil || rx.CleanupError.Code != receiveDiscardCleanupPendingCode ||
+		rx.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("redownload cleanup_pending view = %+v", rx)
 	}
 	mu.Lock()
@@ -403,7 +477,9 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 	})
 	retView := retSnap.Receives[0]
 	if retView.State != ReceiveTransferFailed || retView.CanResume || !retView.CanDiscard ||
-		retView.RestartReusableBytes != 0 || retView.Error == nil || retView.Error.Code != "discard_cleanup_pending" {
+		retView.RestartReusableBytes != 0 || retView.Error != nil ||
+		retView.CleanupError == nil || retView.CleanupError.Code != receiveDiscardCleanupPendingCode ||
+		retView.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("retained cleanup_pending view = %+v", retView)
 	}
 
@@ -428,15 +504,17 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 	})
 	mu.Unlock()
 	task.finish(engine.TaskResult[engine.ReceiveResult]{
-		Outcome: engine.OutcomeFailed,
-		Err:     errors.New("cleanup failed"),
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		CleanupError: errors.New("cleanup failed"),
+		CleanupClass: engine.FailureLocal,
 		Value: engine.ReceiveResult{
 			Operation:   ownedOpID,
 			Destination: filepath.Join(destRoot, "dir"),
 			Recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionCheckpoints,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
-			},
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			}.WithInspectionRequired(),
 		},
 	})
 	ownedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
@@ -538,7 +616,8 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 	if view.OperationID != retainedViewID(retainedOpID) || !view.Retained ||
 		view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
 		view.CanDismiss || view.PublishedFiles != 7 || view.Destination != filepath.Join(destRoot, "archive") ||
-		view.Error == nil || view.Error.Code != "discard_cleanup_pending" {
+		view.Error != nil || view.CleanupError == nil || view.CleanupError.Code != "discard_cleanup_pending" ||
+		view.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("cross-restart cleanup_pending view = %+v", view)
 	}
 
@@ -589,48 +668,108 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)
 	destRoot := t.TempDir()
+	sourceChangedFault, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputNoSpaceFault, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name             string
+		defensive        bool
 		outcome          engine.Outcome
+		failureClass     engine.FailureClass
+		primaryErr       error
+		cleanupErr       error
 		recovery         engine.ReceiveRecoveryOutcome
 		wantContinuation ReceiveContinuation
 		wantSourceDrift  bool
+		wantErrCode      string
+		wantCleanupCode  string
 		wantCommandCode  string
 	}{
 		{
-			name:    "source changed auto-discard failure",
-			outcome: engine.OutcomeFailed,
+			name:         "source changed auto-discard failure",
+			outcome:      engine.OutcomeFailed,
+			failureClass: engine.FailureSourceDrift,
+			primaryErr:   transferfault.Wrap(sourceChangedFault, errors.New("source changed")),
+			cleanupErr:   errors.New("sharing violation"),
 			recovery: engine.ReceiveRecoveryOutcome{
 				Retention:   engine.ReceiveRetentionCleanupPending,
-				Reason:      engine.ReceiveRecoveryNeedsInspection,
+				Reason:      engine.ReceiveRecoveryTransferFailure,
 				SourceDrift: engine.ReceiveSourceDriftExhausted,
 			},
 			wantContinuation: ReceiveContinuationSourceChanged,
 			wantSourceDrift:  true,
+			wantCleanupCode:  "receive_cleanup_failed",
 			wantCommandCode:  "receive_needs_new_link",
 		},
 		{
-			name:    "share stopped auto-discard failure",
-			outcome: engine.OutcomeFailed,
+			name:         "share stopped auto-discard failure",
+			outcome:      engine.OutcomeFailed,
+			failureClass: engine.FailureNetwork,
+			primaryErr:   relayset.ErrReceiverShareStopped,
+			cleanupErr:   errors.New("sharing violation"),
 			recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionCleanupPending,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
-				ShareStop: engine.ReceiveShareStopSender,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+				ShareStop: engine.ReceiveShareStopRelays,
 			},
 			wantContinuation: ReceiveContinuationShareStopped,
 			wantSourceDrift:  false,
+			wantCleanupCode:  "receive_cleanup_failed",
 			wantCommandCode:  "share_stopped",
 		},
 		{
-			name:    "finalize success cleanup failure settled as paused",
-			outcome: engine.OutcomePaused,
+			name:         "local primary failure plus cleanup pending preserves both",
+			outcome:      engine.OutcomeFailed,
+			failureClass: engine.FailureLocal,
+			primaryErr:   transferfault.Wrap(outputNoSpaceFault, errors.New("disk full")),
+			cleanupErr:   errors.New("sharing violation"),
 			recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionCleanupPending,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
 			},
 			wantContinuation: ReceiveContinuationReady,
 			wantSourceDrift:  false,
+			wantErrCode:      string(engine.FailureOutputNoSpace),
+			wantCleanupCode:  "receive_cleanup_failed",
+			wantCommandCode:  "output_needs_attention",
+		},
+		{
+			name:         "post-completion cleanup pending without CleanupError synthesizes discard_cleanup_pending",
+			outcome:      engine.OutcomeFailed,
+			failureClass: engine.FailureLocal,
+			primaryErr:   engine.ReceiveFailure{Code: engine.ReceiveFailureOutputNeedsAttention},
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryTransferCompleted,
+			},
+			wantContinuation: ReceiveContinuationReady,
+			wantSourceDrift:  false,
+			wantErrCode:      string(engine.FailureOutputNeedsAttention),
+			wantCleanupCode:  "discard_cleanup_pending",
+			wantCommandCode:  "output_needs_attention",
+		},
+		{
+			// Host-side fail-closed guard: task.Settlement.Valid() rejects
+			// OutcomePaused with CleanupError, but even a non-conforming
+			// snapshot with RetentionCleanupPending must settle as Failed.
+			name:         "defensive: non-failed outcome with cleanup pending still fails closed",
+			defensive:    true,
+			outcome:      engine.OutcomePaused,
+			failureClass: engine.FailureLocal,
+			cleanupErr:   errors.New("sharing violation"),
+			recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCleanupPending,
+				Reason:    engine.ReceiveRecoveryTransferCompleted,
+			},
+			wantContinuation: ReceiveContinuationReady,
+			wantSourceDrift:  false,
+			wantCleanupCode:  "receive_cleanup_failed",
 			wantCommandCode:  "output_needs_attention",
 		},
 	} {
@@ -660,11 +799,16 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 				t.Fatalf("download: %+v", res.Error)
 			}
 			task.updateProgress(8_192, 4_096, 4_096, 0, engine.ContentPathRelay)
-			task.finish(engine.TaskResult[engine.ReceiveResult]{
+			var cleanupClass engine.FailureClass
+			if tc.cleanupErr != nil {
+				cleanupClass = engine.FailureLocal
+			}
+			result := engine.TaskResult[engine.ReceiveResult]{
 				Outcome:      tc.outcome,
-				FailureClass: engine.FailureLocal,
-				Err:          errors.New("sharing violation"),
-				CleanupError: errors.New("sharing violation"),
+				FailureClass: tc.failureClass,
+				Err:          tc.primaryErr,
+				CleanupError: tc.cleanupErr,
+				CleanupClass: cleanupClass,
 				Value: engine.ReceiveResult{
 					Operation:   opID,
 					Destination: filepath.Join(destRoot, "payload.bin"),
@@ -675,22 +819,149 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 					},
 					Recovery: tc.recovery,
 				},
-			})
+			}
+			if !tc.defensive && !result.Settlement.Valid() {
+				t.Fatalf("test fixture violates orthogonal Settlement contract: %+v", result.Settlement)
+			}
+			task.finish(result)
 
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
 			})
 			rx := snap.Receives[0]
+			wantErr := tc.wantErrCode != ""
 			if rx.Continuation != tc.wantContinuation || rx.Attention != receiveAttentionCleanupPending ||
 				rx.HasSourceDrift != tc.wantSourceDrift || rx.CanResume || rx.CanRedownload ||
-				!rx.CanDiscard || rx.CanDismiss || rx.RestartReusableBytes != 0 || rx.Error == nil {
-				t.Fatalf("direct settlement view = %+v", rx)
+				!rx.CanDiscard || rx.CanDismiss || rx.RestartReusableBytes != 0 ||
+				(rx.Error != nil) != wantErr ||
+				(wantErr && rx.Error.EngineCode != tc.wantErrCode) ||
+				rx.CleanupError == nil || rx.CleanupError.Code != tc.wantCleanupCode ||
+				rx.CleanupScope != receiveCleanupScopeOutput {
+				t.Fatalf("direct settlement view = %+v (wantErrCode=%q, wantCleanupCode=%q)", rx, tc.wantErrCode, tc.wantCleanupCode)
 			}
 			for _, cmd := range []string{"receive_resume", "receive_redownload"} {
 				res := app.execute(Request{ID: cmd, Command: cmd, OperationID: "dl-direct"})
 				if res.Error == nil || res.Error.Code != tc.wantCommandCode {
 					t.Fatalf("%s error = %+v, want code %q", cmd, res.Error, tc.wantCommandCode)
 				}
+			}
+		})
+	}
+}
+
+func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscard(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	destRoot := t.TempDir()
+	sourceChanged, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name             string
+		input            engine.ReceiveSettlementInput
+		wantState        ReceiveTransferState
+		wantContinuation ReceiveContinuation
+		wantErrCode      string
+	}{
+		{
+			name: "share stopped non-idle skips host auto-retire without synthesizing fake attention",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: terminalTransport,
+				},
+				ConnectionError: relayset.ErrReceiverShareStopped,
+			},
+			wantState:        ReceiveTransferFailed,
+			wantContinuation: ReceiveContinuationShareStopped,
+			wantErrCode:      string(engine.FailureShareStopped),
+		},
+		{
+			name: "source exhausted non-idle deduplicates error and keeps CanDiscard without fake attention",
+			input: engine.ReceiveSettlementInput{
+				Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePartial,
+					SourceDriftFault: sourceChanged,
+					Files:            []transfer.FileJobFailure{{Path: "photo.jpg", Stage: transfer.FailureRevisionOpen, Fault: sourceChanged}},
+					Progress: transfer.ReceiveProgressSnapshot{
+						Discovery: transfer.DiscoveryComplete, CountersExact: true,
+						DiscoveredFiles: 2, PublishedFiles: 1,
+						FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
+					},
+				},
+			},
+			wantState:        ReceiveTransferPartial,
+			wantContinuation: ReceiveContinuationSourceChanged,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opID receivecontract.OperationID
+			opID[0] = 0xeb
+			tc.input.Operation = opID
+			tc.input.Destination = filepath.Join(destRoot, "photo.jpg")
+			settled, settleErr := engine.SettleReceive(tc.input)
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			// Mirror settleRetainedOutput when !control.Idle() blocks auto-retire.
+			settled.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
+			settled.Value.Recovery = settled.Value.Recovery.WithInspectionRequired()
+			if !settled.Settlement.Valid() {
+				t.Fatalf("settled violates orthogonal Settlement contract: %+v", settled.Settlement)
+			}
+
+			var (
+				mu           sync.Mutex
+				discardCalls int
+			)
+			task := newFakeReceiveTask(engine.TaskID("rx-non-idle"), filepath.Join(destRoot, "photo.jpg"))
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+				discardReceive: func(_ context.Context, _ string, _ receivecontract.OperationID) (recovery.DiscardReport, error) {
+					mu.Lock()
+					discardCalls++
+					mu.Unlock()
+					return recovery.DiscardReport{Status: recovery.Discarded}, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-non-idle",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == tc.wantState
+			})
+			rx := snap.Receives[0]
+			wantErr := tc.wantErrCode != ""
+			if rx.Continuation != tc.wantContinuation || rx.Attention != "" ||
+				rx.RestartReusableBytes != 0 ||
+				(rx.Error != nil) != wantErr || (wantErr && rx.Error.EngineCode != tc.wantErrCode) ||
+				rx.CleanupError != nil || rx.CleanupScope != "" || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
+				t.Fatalf("non-idle view = %+v, want continuation=%v attention=\"\" errCode=%q CanDiscard=true", rx, tc.wantContinuation, tc.wantErrCode)
+			}
+			mu.Lock()
+			gotDiscards := discardCalls
+			mu.Unlock()
+			if gotDiscards != 0 {
+				t.Fatalf("discardReceive calls = %d, want 0 when needsInspection is true", gotDiscards)
 			}
 		})
 	}

@@ -19,6 +19,7 @@ type ReceiveShareStopSource = receive.ShareStopSource
 type ReceiveSourceDriftState = receive.SourceDriftState
 type ReceiveRecoveryOutcome = receive.RecoveryOutcome
 type ReceiveProgressRetention = receive.ProgressRetention
+type ReceiveCleanupScope = receive.CleanupScope
 type ReceiveFileFailureKind = receive.FileFailureKind
 type ReceiveFileFailure = receive.FileFailure
 type ReceiveDirectoryFailureKind = receive.DirectoryFailureKind
@@ -45,6 +46,7 @@ const (
 	ReceiveRecoveryExit                       = receive.RecoveryExit
 	ReceiveRecoveryRetry                      = receive.RecoveryRetry
 	ReceiveRecoveryDiscard                    = receive.RecoveryDiscard
+	ReceiveRecoveryTransferCompleted          = receive.RecoveryTransferCompleted
 	ReceiveRecoveryTransferFailure            = receive.RecoveryTransferFailure
 	ReceiveRecoveryCollision                  = receive.RecoveryCollision
 	ReceiveRecoveryOwnershipUnknown           = receive.RecoveryOwnershipUnknown
@@ -52,7 +54,8 @@ const (
 	ReceiveRecoverySelectionMissing           = receive.RecoverySelectionMissing
 	ReceiveRecoverySourceOmitted              = receive.RecoverySourceOmitted
 	ReceiveRecoveryInvalidRequest             = receive.RecoveryInvalidRequest
-	ReceiveRecoveryNeedsInspection            = receive.RecoveryNeedsInspection
+	ReceiveRecoveryOutputAttention            = receive.RecoveryOutputAttention
+	ReceiveRecoveryContractFailure            = receive.RecoveryContractFailure
 	ReceiveShareStopUnconfirmed               = receive.ShareStopUnconfirmed
 	ReceiveShareStopSender                    = receive.ShareStopSender
 	ReceiveShareStopRelays                    = receive.ShareStopRelays
@@ -63,6 +66,9 @@ const (
 	ReceiveRetentionCheckpoints               = receive.RetentionCheckpoints
 	ReceiveRetentionCleanupPending            = receive.RetentionCleanupPending
 	ReceiveRetentionDiscarded                 = receive.RetentionDiscarded
+	ReceiveCleanupNone                        = receive.CleanupScopeNone
+	ReceiveCleanupOutput                      = receive.CleanupScopeOutput
+	ReceiveCleanupRuntime                     = receive.CleanupScopeRuntime
 
 	ReceiveFileFailureUnknown           = receive.FileFailureUnknown
 	ReceiveFileFailureItemBlocked       = receive.FileFailureItemBlocked

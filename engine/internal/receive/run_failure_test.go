@@ -58,7 +58,9 @@ func TestReceivePreparationRetainsCleanupFailureAndJoinsBeforeReturn(t *testing.
 				dialed = true
 				return nil, nil
 			}})
-			if dialed || output.closed != 1 || !errors.Is(result.Err, test.want) || !errors.Is(result.CleanupError, closeErr) || result.Outcome != task.OutcomeFailed {
+			if dialed || output.closed != 1 || !errors.Is(result.Err, test.want) || errors.Is(result.Err, closeErr) ||
+				!errors.Is(result.CleanupError, closeErr) || result.CleanupClass != task.FailureLocal ||
+				result.Outcome != task.OutcomeFailed || !result.Settlement.Valid() {
 				t.Fatalf("closed=%d dialed=%v result=%+v", output.closed, dialed, result)
 			}
 		})
@@ -70,7 +72,9 @@ func TestReceiveCancellationCannotHideOutputCleanupFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	result := Run(ctx, Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly, Output: OutputFactoryFunc(func(OutputConfig) (OutputAuthority, error) { return output, nil }), Destination: t.TempDir()}, Dependencies{})
-	if !errors.Is(result.Err, context.Canceled) || !errors.Is(result.CleanupError, cleanup) || output.closed != 1 || result.Outcome != task.OutcomeFailed {
+	if result.Err != nil || !errors.Is(result.CleanupError, cleanup) || result.CleanupClass != task.FailureLocal ||
+		result.FailureClass != task.FailureLocal || output.closed != 1 || result.Outcome != task.OutcomeFailed ||
+		!result.Value.Recovery.NeedsInspection() || !result.Settlement.Valid() {
 		t.Fatalf("closed=%d result=%+v", output.closed, result)
 	}
 }
@@ -91,11 +95,240 @@ func TestReceiveCleanupFailureRevokesNominalSuccessAndCancellation(t *testing.T)
 			job.TerminationInterruption = transfer.TransferInterruptionCanceled
 			job.TerminationCause = context.Canceled
 		}
-		result, err := Settle(SettlementInput{Result: job, ContextError: context.Canceled, CleanupError: cleanup})
-		failure, classified := errors.AsType[Failure](result.Err)
-		if err != nil || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal || !classified || !errors.Is(failure.Cause, cleanup) {
+		result, err := Settle(SettlementInput{Result: job, ContextError: context.Canceled, OutputCleanupError: cleanup})
+		if err != nil || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal ||
+			result.Err != nil || !errors.Is(result.CleanupError, cleanup) ||
+			result.CleanupClass != task.FailureLocal || !result.Value.Recovery.NeedsInspection() ||
+			!result.Settlement.Valid() {
 			t.Fatalf("canceled=%v result=%+v err=%v", canceled, result, err)
 		}
+	}
+}
+
+func TestSettlePreservesPrimaryFailureOverCleanupErrorWhileRequiringInspection(t *testing.T) {
+	sessionTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputContract, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputContract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputNoSpace, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputNoSpace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	accessDenied := &relayv2.RelayError{Code: v2.ErrorAccessDenied}
+	runtimeErr := errors.New("relay connection closed")
+	cleanupErr := context.DeadlineExceeded
+
+	for _, tc := range []struct {
+		name               string
+		input              func() SettlementInput
+		wantClass          task.FailureClass
+		checkFailure       func(t *testing.T, failure Failure)
+		wantReason         RecoveryReason
+		wantShareStop      ShareStopSource
+		wantSourceDrift    SourceDriftState
+		wantRetryAfterInsp bool
+	}{
+		{
+			name:      "exhausted source drift",
+			input:     func() SettlementInput { return pureSourceDrift(t) },
+			wantClass: task.FailureSourceDrift,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if !failure.Fault.SourceChanged() {
+					t.Fatalf("failure = %+v, want SourceChanged fault", failure)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantSourceDrift:    SourceDriftExhausted,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "terminal session transport keeps replacement access denied",
+			input: func() SettlementInput {
+				return SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:          transfer.DirectTreeOutcomePaused,
+						TerminationFault: sessionTransport,
+					},
+					ReplacementError: accessDenied,
+				}
+			},
+			wantClass: task.FailureNetwork,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != sessionTransport || !errors.Is(failure.ReplacementCause, accessDenied) {
+					t.Fatalf("failure = %+v, want SessionTransport with AccessDenied", failure)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "output no space keeps disk full over cleanup timeout",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: outputNoSpace,
+				}}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputNoSpace {
+					t.Fatalf("failure = %+v, want OutputNoSpace", failure)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "termination output contract stays non-retryable",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePartial,
+					TerminationFault: outputContract,
+				}}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputContract {
+					t.Fatalf("failure = %+v, want OutputContract", failure)
+				}
+			},
+			wantReason:         RecoveryContractFailure,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "settlement output contract stays non-retryable",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:         transfer.DirectTreeOutcomePaused,
+					SettlementFault: outputContract,
+				}}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputContract {
+					t.Fatalf("failure = %+v, want OutputContract", failure)
+				}
+			},
+			wantReason:         RecoveryContractFailure,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "dependency contract explained by sender stop promotes to share stopped",
+			input: func() SettlementInput {
+				return SettlementInput{
+					Result: transfer.JobResult{
+						Outcome:          transfer.DirectTreeOutcomePaused,
+						TerminationFault: transferfault.DependencyContractFault(),
+					},
+					RuntimeError: peerStop,
+				}
+			},
+			wantClass: task.FailureNetwork,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Code != FailureShareStopped {
+					t.Fatalf("failure = %+v, want FailureShareStopped", failure)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantShareStop:      ShareStopSender,
+			wantRetryAfterInsp: false,
+		},
+		{
+			name: "local storage fault stays retryable after inspection",
+			input: func() SettlementInput {
+				return SettlementInput{Result: transfer.JobResult{
+					Outcome:          transfer.DirectTreeOutcomePaused,
+					TerminationFault: outputIO,
+				}}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Fault != outputIO {
+					t.Fatalf("failure = %+v, want OutputStateIO", failure)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "destination collision keeps collision over cleanup timeout",
+			input: func() SettlementInput {
+				job := transfer.JobResult{Outcome: transfer.DirectTreeOutcomePartial}
+				job.Progress.FileOutcomes.CollisionFiles = 1
+				return SettlementInput{Result: job}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Local != LocalDestinationCollision {
+					t.Fatalf("failure = %+v, want LocalDestinationCollision", failure)
+				}
+			},
+			wantReason:         RecoveryCollision,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "runtime network error without fault keeps network class over cleanup timeout",
+			input: func() SettlementInput {
+				return SettlementInput{
+					Result:       transfer.JobResult{Outcome: transfer.DirectTreeOutcomeFailed},
+					RuntimeError: runtimeErr,
+				}
+			},
+			wantClass: task.FailureNetwork,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if !errors.Is(failure, runtimeErr) {
+					t.Fatalf("failure = %+v, want %v", failure, runtimeErr)
+				}
+			},
+			wantReason:         RecoveryTransferFailure,
+			wantRetryAfterInsp: true,
+		},
+		{
+			name: "source omitted completion preserves omission primary alongside orthogonal cleanup failure",
+			input: func() SettlementInput {
+				job := successfulJobResult(t)
+				job.Progress.SourceOmittedEntries = 1
+				return SettlementInput{Result: job}
+			},
+			wantClass: task.FailureLocal,
+			checkFailure: func(t *testing.T, failure Failure) {
+				if failure.Local != LocalSourceOmitted {
+					t.Fatalf("failure = %+v, want LocalSourceOmitted", failure)
+				}
+			},
+			wantReason:         RecoverySourceOmitted,
+			wantRetryAfterInsp: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.input()
+			in.OutputCleanupError = cleanupErr
+			settled, settleErr := Settle(in)
+			if settleErr != nil {
+				t.Fatal(settleErr)
+			}
+			failure, ok := errors.AsType[Failure](settled.Err)
+			rec := settled.Value.Recovery
+			if !ok || settled.Outcome != task.OutcomeFailed || settled.FailureClass != tc.wantClass ||
+				errors.Is(settled.Err, cleanupErr) || !errors.Is(settled.CleanupError, cleanupErr) ||
+				settled.CleanupClass != task.FailureLocal || !settled.Settlement.Valid() ||
+				rec.Reason != tc.wantReason || rec.ShareStop != tc.wantShareStop ||
+				rec.SourceDrift != tc.wantSourceDrift || !rec.NeedsInspection() ||
+				rec.Retryable() || rec.RetryableAfterInspection() != tc.wantRetryAfterInsp {
+				t.Fatalf("settled=(outcome=%d class=%d cleanupClass=%d failure=%+v rec=%+v)",
+					settled.Outcome, settled.FailureClass, settled.CleanupClass, failure, rec)
+			}
+			tc.checkFailure(t, failure)
+		})
 	}
 }
 
@@ -373,7 +606,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		completed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), lease, true, obs, nil, step,
-		)
+		).settle(settlementExtraCleanup{})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if !ok || failure.Code != FailureShareStopped || completed.FailureClass != task.FailureNetwork ||
 			completed.Value.Recovery.ShareStop != ShareStopRelays || completed.Value.Recovery.Retryable() {
@@ -402,7 +635,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		completed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), lease, true, obs, nil, step,
-		)
+		).settle(settlementExtraCleanup{})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if !ok || failure.Fault != sessionTransport || failure.ReplacementCause != waitExpired ||
 			completed.FailureClass != task.FailureNetwork {
@@ -437,7 +670,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		completed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), lease, true, obs, nil, step,
-		)
+		).settle(settlementExtraCleanup{})
 		failure, ok := errors.AsType[Failure](completed.Err)
 		if !ok || failure.Code != FailurePeerStopped || completed.FailureClass != task.FailureNetwork ||
 			!errors.Is(completed.Err, errReceiverP2PPathUnavailable) {
@@ -460,7 +693,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		acquired := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), nil, true, acquireObs, nil, acquireStep,
-		)
+		).settle(settlementExtraCleanup{})
 		acquireFailure, ok := errors.AsType[Failure](acquired.Err)
 		if !ok || acquireFailure.Fault != sessionTransport || acquireFailure.ReplacementCause != accessDenied ||
 			acquired.FailureClass != task.FailureNetwork {
@@ -474,7 +707,7 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 		outputFailed := finishAttachedAttempt(
 			context.Background(), newTestRunner(), preparedRequest{session: s, outDir: "C:/out"},
 			time.Now(), nil, false, outputObs, nil, outputStep,
-		)
+		).settle(settlementExtraCleanup{})
 		outputFailure, ok := errors.AsType[Failure](outputFailed.Err)
 		if !ok || outputFailed.FailureClass != task.FailureLocal || outputFailure.ReplacementCause != nil ||
 			errors.Is(outputFailed.Err, accessDenied) || !errors.Is(outputFailed.Err, outputErr) {
@@ -511,12 +744,88 @@ func TestFinishAttachedAttemptEnrichesPreparationFailures(t *testing.T) {
 				},
 				Destination: "C:/out",
 			}, stepReady,
-		)
+		).settle(settlementExtraCleanup{})
 		if completed.Outcome != task.OutcomeSuccess {
 			t.Fatalf("completed = %+v, want OutcomeSuccess", completed)
 		}
 		if completed.Value.Connectivity != (downloadmetrics.Snapshot{}) {
 			t.Fatalf("settled attached connectivity = %+v, want zero snapshot", completed.Value.Connectivity)
+		}
+	})
+
+	t.Run("attached output preparation rollback preserves orthogonal CleanupError", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		bindErr := errors.New("destination revoked")
+		closeErr := errors.New("authority close failed")
+		authority := &failedOutputAuthority{bindErr: bindErr, closeErr: closeErr}
+
+		result := Run(context.Background(), Request{
+			Capability:   capLink,
+			Session:      s,
+			Connectivity: ConnectivityAuto,
+			Output: OutputFactoryFunc(func(OutputConfig) (OutputAuthority, error) {
+				return authority, nil
+			}),
+			Destination: t.TempDir(),
+		}, Dependencies{})
+		if authority.closed != 1 || result.Outcome != task.OutcomeFailed || result.FailureClass != task.FailureLocal ||
+			!errors.Is(result.Err, bindErr) || errors.Is(result.Err, closeErr) ||
+			!errors.Is(result.CleanupError, closeErr) || result.CleanupClass != task.FailureLocal ||
+			!result.Value.Recovery.NeedsInspection() || !result.Settlement.Valid() {
+			t.Fatalf("attached bind+close failure = %+v (closed=%d)", result, authority.closed)
+		}
+	})
+}
+
+func TestInvalidSettlementInputSettlesAsContractFailure(t *testing.T) {
+	newInvalid := func() *SettlementInput {
+		return &SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:                transfer.DirectTreeOutcomePartial,
+				SelectionFailureReason: transfer.SelectionFailureReason(99),
+			},
+		}
+	}
+
+	t.Run("standalone finishAttempt", func(t *testing.T) {
+		active := &receiveOperation{
+			runner:      &runner{clock: systemClock{now: time.Now}},
+			observation: newObservation(task.Control{}, false, nil),
+			metrics:     downloadmetrics.Prepare(time.Now),
+		}
+		completed := active.finishAttempt(context.Background(), newInvalid(), stepReady, time.Now()).settle(settlementExtraCleanup{})
+		rec := completed.Value.Recovery
+		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			!errors.Is(completed.Err, ErrInvalidResult) ||
+			rec.Reason != RecoveryContractFailure || !rec.NeedsInspection() ||
+			rec.Retryable() || rec.RetryableAfterInspection() {
+			t.Fatalf("standalone invalid settlement = %+v", completed)
+		}
+	})
+
+	t.Run("attached finishAttachedAttempt", func(t *testing.T) {
+		capLink := validSessionCapability(t)
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityAuto}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.cancel()
+		obs := newObservation(task.Control{}, false, nil)
+		completed := finishAttachedAttempt(
+			context.Background(), &runner{clock: systemClock{now: time.Now}},
+			preparedRequest{session: s, outDir: "C:/out"},
+			time.Now(), nil, false, obs, newInvalid(), stepReady,
+		).settle(settlementExtraCleanup{})
+		rec := completed.Value.Recovery
+		if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			!errors.Is(completed.Err, ErrInvalidResult) ||
+			rec.Reason != RecoveryContractFailure || !rec.NeedsInspection() ||
+			rec.Retryable() || rec.RetryableAfterInspection() {
+			t.Fatalf("attached invalid settlement = %+v", completed)
 		}
 	})
 }

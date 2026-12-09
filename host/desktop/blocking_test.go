@@ -274,3 +274,43 @@ func TestFrontendAdmissionGuardsUnconfiguredBuildsAndBackupFallback(t *testing.T
 		t.Fatalf("backup-only default frontend did not admit share: starts=%d", backupStarts.Load())
 	}
 }
+
+func TestRetainFailedSelectionIgnoresCleanupOnlyNetworkFailure(t *testing.T) {
+	a, _, _ := fixture(t)
+	cleanupErr := errors.New("relay deregistration timed out")
+	op := &operation{
+		id:        "op:cleanup-only",
+		createdAt: time.Now(),
+		paths:     []string{"file.txt"},
+		phase: running{
+			selectedRelays: true,
+			task: &fakeShare{
+				id: "engine:cleanup-only",
+				state: engine.ShareSnapshot{
+					State:        engine.TaskFinished,
+					Startup:      engine.ShareStartupFailed,
+					StartupError: context.Canceled,
+					Result: &engine.TaskResult[engine.ShareResult]{
+						Outcome:      engine.OutcomeFailed,
+						FailureClass: engine.FailureNetwork,
+						CleanupError: cleanupErr,
+						CleanupClass: engine.FailureNetwork,
+						StopReason:   engine.Cancelled,
+					},
+				},
+			},
+		},
+	}
+	a.mu.Lock()
+	view := a.reconcileAndProjectLocked(op)
+	phase := op.phase
+	a.mu.Unlock()
+	if _, waiting := phase.(awaitingNetwork); waiting {
+		t.Fatalf("cleanup-only network failure entered awaitingNetwork: view=%+v", view)
+	}
+	if view.State != Finished || view.Error == nil || view.Error.Code != "share_failed" ||
+		view.Error.Message != cleanupErr.Error() ||
+		view.Result == nil || view.Result.Error != "" || view.Result.CleanupError != cleanupErr.Error() {
+		t.Fatalf("cleanup-only share view = %+v (result=%+v, error=%+v)", view, view.Result, view.Error)
+	}
+}

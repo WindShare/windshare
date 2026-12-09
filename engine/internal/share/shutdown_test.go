@@ -68,8 +68,11 @@ func TestShareJoinsRelayCleanupEvenAfterFactoryTerminalWorkerReturned(t *testing
 	}
 	close(relays.release)
 	result := awaitResult(t, done)
-	if !errors.Is(result.CleanupError, context.DeadlineExceeded) || result.FailureClass != task.FailureNetwork {
-		t.Fatalf("bounded cleanup failure lost: %+v", result)
+	if result.Outcome != task.OutcomeFailed || result.Err != nil ||
+		!errors.Is(result.CleanupError, context.DeadlineExceeded) ||
+		result.FailureClass != task.FailureNetwork || result.CleanupClass != task.FailureNetwork ||
+		!result.Settlement.Valid() {
+		t.Fatalf("bounded cleanup failure lost or violated orthogonal contract: %+v", result)
 	}
 	steps := f.snapshot()
 	if slices.Index(steps, "cleanup_joined") >= slices.Index(steps, "source_closed") {

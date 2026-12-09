@@ -208,6 +208,7 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 		"command_failed": v5TraceSchema(
 			v5TraceFields(v5TraceInteger, "exit_code"),
 			v5TraceObjectField("failure", failure, false),
+			v5TraceObjectField("cleanup_failure", failure, true),
 		),
 		"transfer_settled": v5TraceSchema(
 			v5TraceObjectField("download_connectivity", v5DownloadConnectivitySchema(), true),
@@ -218,6 +219,7 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 			v5TraceFields(v5TraceBool, "destination_adjusted", "counters_exact"),
 			v5TraceObjectField("file_outcomes", fileOutcomes, false),
 			v5TraceObjectField("failure", failure, true),
+			v5TraceObjectField("cleanup_failure", failure, true),
 		),
 		"sharing_stopped": v5TraceSchema(
 			v5TraceFields(v5TraceString, "publication"),
@@ -225,6 +227,7 @@ func buildV5TracePayloadSchemas() map[string]*v5TraceObjectSchema {
 			v5TraceFields(v5TraceDecimal, "result_elapsed_ms"),
 			v5TraceFields(v5TraceBool, "stopped_cleanly"),
 			v5TraceObjectField("failure", failure, true),
+			v5TraceObjectField("cleanup_failure", failure, true),
 		),
 		"lane_adopted": v5TraceSchema(v5TraceFields(v5TraceString, "transport")),
 		"trace_summary": v5TraceSchema(

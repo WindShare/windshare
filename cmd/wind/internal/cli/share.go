@@ -232,29 +232,30 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	if publicationErr != nil {
 		// The engine settles service shutdown separately. Its stop outcome and
 		// cleanup failures cannot turn an output error into success or usage error.
+		exit := ExitFailure
+		var primary engine.Failure
 		switch {
 		case errors.Is(publicationErr, errShareCapabilityEncoding):
-			runtime.StageCommandFailure(ExitUsage, engine.Failure{Code: engine.FailureCapabilityInvalid})
-			return ExitUsage
+			exit = ExitUsage
+			primary = engine.Failure{Code: engine.FailureCapabilityInvalid}
 		case errors.Is(publicationErr, errShareCapabilityOutput):
-			runtime.StageCommandFailure(ExitFailure, engine.Failure{Code: engine.FailurePublication})
-			return ExitFailure
+			primary = engine.Failure{Code: engine.FailurePublication}
+		default:
+			primary = classifyFailure(publicationErr)
 		}
-		runtime.StageCommandFailure(ExitFailure, classifyFailure(publicationErr))
-		return ExitFailure
+		runtime.stageCommandFailure(exit, primary, "", secondaryCleanupFailure(publicationErr, result.CleanupError), engine.ReceiveCleanupNone)
+		return exit
 	}
 	code := exitCodeForClass(result.FailureClass)
-	cause := result.Err
-	if cause == nil {
-		cause = result.CleanupError
-	}
+	cause := result.PrimaryOrCleanupError()
 	if code == ExitOK && closeErr != nil {
 		code = ExitFailure
 		cause = closeErr
 	}
+	cleanupFailure := secondaryCleanupFailure(result.Err, result.CleanupError)
 	if !result.Value.Ready && cause != nil {
 		if code != ExitOK {
-			runtime.StageCommandFailureWithOverride(code, classifyFailure(cause), startupDetail)
+			runtime.stageCommandFailure(code, classifyFailure(cause), startupDetail, cleanupFailure, engine.ReceiveCleanupNone)
 		}
 		return code
 	}
@@ -263,12 +264,15 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	if !stoppedCleanly {
 		f := classifyFailure(cause)
 		failure = &f
+	} else {
+		cleanupFailure = nil
 	}
 	runtime.StageShareResult(code, humanoutput.ShareResult{
 		Published:      result.Value.Ready,
 		StoppedCleanly: stoppedCleanly,
 		Elapsed:        result.Value.Elapsed,
 		Failure:        failure,
+		CleanupFailure: cleanupFailure,
 	})
 	return code
 }

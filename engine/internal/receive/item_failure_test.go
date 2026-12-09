@@ -430,8 +430,8 @@ func TestSettleProjectsItemFailuresWithAuthoritativeTaskVerdicts(t *testing.T) {
 					Path: "dir/file.bin", Stage: transfer.FailureBlockTransfer, Fault: terminalTransport, Settlement: paused,
 				}},
 			},
-			ReplacementError: &relayv2.RelayError{Code: v2.ErrorAccessDenied},
-			CleanupError:     context.DeadlineExceeded,
+			ReplacementError:   &relayv2.RelayError{Code: v2.ErrorAccessDenied},
+			OutputCleanupError: context.DeadlineExceeded,
 		})
 		if err != nil {
 			t.Fatal(err)

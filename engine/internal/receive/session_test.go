@@ -135,6 +135,12 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	if out, cls := s.classifySessionOutcome(nil, nil, false, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureLocal {
 		t.Fatalf("cleanup failure classification = (%v, %v)", out, cls)
 	}
+	if out, cls := s.classifySessionOutcome(nil, errors.New("boom"), false, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureNetwork {
+		t.Fatalf("primary+cleanup failure classification = (%v, %v)", out, cls)
+	}
+	if out, cls := s.classifySessionOutcome(nil, relayset.ErrReceiverShareStopped, true, errors.New("cleanup")); out != task.OutcomeFailed || cls != task.FailureNetwork {
+		t.Fatalf("stopped+cleanup failure classification = (%v, %v)", out, cls)
+	}
 	if out, cls := s.classifySessionOutcome(context.Canceled, nil, false, nil); out != task.OutcomeCancelled || cls != task.FailureNone {
 		t.Fatalf("canceled classification = (%v, %v)", out, cls)
 	}
@@ -149,6 +155,21 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	}
 	if out, cls := s.classifySessionOutcome(nil, nil, false, nil); out != task.OutcomeStopped || cls != task.FailureNone {
 		t.Fatalf("clean stop classification = (%v, %v)", out, cls)
+	}
+
+	cleanupOnlyErr := errors.New("native close failed")
+	cleanupComp := s.sessionCompletion(context.Canceled, task.OutcomeFailed, task.FailureLocal, nil, cleanupOnlyErr)
+	if cleanupComp.Outcome != task.OutcomeFailed || cleanupComp.FailureClass != task.FailureLocal ||
+		cleanupComp.Err != nil || !errors.Is(cleanupComp.CleanupError, cleanupOnlyErr) ||
+		cleanupComp.CleanupClass != task.FailureLocal || !cleanupComp.Settlement.Valid() {
+		t.Fatalf("cleanup-only sessionCompletion = %+v", cleanupComp)
+	}
+	primaryErr := errors.New("transport failed")
+	dualComp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, primaryErr, cleanupOnlyErr)
+	if dualComp.Outcome != task.OutcomeFailed || dualComp.FailureClass != task.FailureNetwork ||
+		!errors.Is(dualComp.Err, primaryErr) || errors.Is(dualComp.Err, cleanupOnlyErr) ||
+		!errors.Is(dualComp.CleanupError, cleanupOnlyErr) || dualComp.CleanupClass != task.FailureLocal || !dualComp.Settlement.Valid() {
+		t.Fatalf("dual-failure sessionCompletion = %+v", dualComp)
 	}
 
 	s.finishState(nil, relayset.ErrReceiverShareStopped, true)
@@ -843,7 +864,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 		})
 	})
 
-	t.Run("failPreparation latches real failure before teardown and preserves cleanup error precedence", func(t *testing.T) {
+	t.Run("failPreparation latches real failure before teardown and keeps cleanup error orthogonal", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
 			if err != nil {
@@ -878,15 +899,40 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			}
 
 			cleanupErr := errors.New("native close failed")
-			obs.recordCleanup(cleanupErr)
+			obs.recordRuntimeCleanup(cleanupErr)
 			s.attached.Done()
 
 			completed := <-completedCh
-			if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal || !errors.Is(completed.CleanupError, cleanupErr) {
-				t.Fatalf("failPreparation completion = %+v, want cleanup local failure", completed)
+			if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureUsage ||
+				!errors.Is(completed.Err, relayset.ErrReceiverDescriptorAuthentication) || errors.Is(completed.Err, cleanupErr) ||
+				!errors.Is(completed.CleanupError, cleanupErr) || completed.CleanupClass != task.FailureLocal ||
+				!completed.Settlement.Valid() {
+				t.Fatalf("failPreparation completion = %+v, want orthogonal usage primary + local cleanup", completed)
 			}
-			if snap := s.Snapshot(); snap.State != SessionFailed || !errors.Is(snap.Err, cleanupErr) {
-				t.Fatalf("final snapshot after cleanup failure = %+v, want cleanupErr", snap)
+			if snap := s.Snapshot(); snap.State != SessionFailed || !errors.Is(snap.Err, relayset.ErrReceiverDescriptorAuthentication) || errors.Is(snap.Err, cleanupErr) {
+				t.Fatalf("final snapshot after cleanup failure = %+v, want primary failure preserved", snap)
+			}
+		})
+	})
+
+	t.Run("failPreparation on pure caller cancel with cleanup failure leaves Err nil", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			obs := newObservation(task.Control{}, false, nil)
+			s.mu.Lock()
+			s.observation = obs
+			s.mu.Unlock()
+
+			cleanupErr := errors.New("native close failed")
+			obs.recordRuntimeCleanup(cleanupErr)
+			completed := s.failPreparation(context.Canceled, stepLocalFailure, obs)
+			if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+				completed.Err != nil || !errors.Is(completed.CleanupError, cleanupErr) ||
+				completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {
+				t.Fatalf("cancel+cleanup failPreparation = %+v, want cleanup-only local failure", completed)
 			}
 		})
 	})

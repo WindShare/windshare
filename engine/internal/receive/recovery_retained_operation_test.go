@@ -21,19 +21,19 @@ func TestReceiveRetryKeepsFrozenSelection(t *testing.T) {
 		},
 	}
 	attempts := 0
-	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, input preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, input preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		attempts++
 		if !input.selection.DirectorySelectedAt(catalog.DirectoryID{}, "tree", false) {
 			t.Fatal("receive attempt lost the original selection")
 		}
 		if attempts == 1 {
 			*retained = prepared
-			return settlePreparationFailure(stepNetworkFailure, Failure{}, nil, nil)
+			return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure})
 		}
 		if attempts != 2 {
 			t.Fatal("unexpected extra receive attempt")
 		}
-		return task.Completion[Result]{Outcome: task.OutcomeSuccess}
+		return transferAttemptOutcome(SettlementInput{Result: successfulJobResult(t)})
 	})
 	if attempts != 2 || completed.Outcome != task.OutcomeSuccess {
 		t.Fatalf("retry reinterpreted caller input: attempts=%d result=%+v", attempts, completed)
@@ -54,15 +54,13 @@ func TestRetryPreparationFailureRetainsOperationInExitResult(t *testing.T) {
 		}
 		return RecoveryExit, nil
 	}}
-	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) task.Completion[Result] {
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
 		attempts++
 		if attempts == 1 {
 			*retained = prepared
-			failed := settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("transfer paused")}, nil, nil)
-			failed.Value.Operation = operation
-			return failed
+			return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: errors.New("transfer paused")}})
 		}
-		return settlePreparationFailure(stepNetworkFailure, Failure{Cause: errors.New("relay unavailable during preparation")}, nil, nil)
+		return preparationAttemptOutcome(preparationOutcome{step: stepNetworkFailure, failure: Failure{Cause: errors.New("relay unavailable during preparation")}})
 	})
 	if attempts != 2 || decisions != 2 || completed.Value.Operation != operation || operation.IsZero() ||
 		completed.Value.Recovery.Retention != RetentionCheckpoints || authority.closes != 1 || authority.discards != 0 {

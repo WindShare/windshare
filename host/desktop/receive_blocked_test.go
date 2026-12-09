@@ -133,7 +133,7 @@ func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRet
 			Destination:       destRoot,
 			Recovery: engine.ReceiveRecoveryOutcome{
 				Retention: engine.ReceiveRetentionNone,
-				Reason:    engine.ReceiveRecoveryNeedsInspection,
+				Reason:    engine.ReceiveRecoveryOutputAttention,
 			},
 		},
 	})

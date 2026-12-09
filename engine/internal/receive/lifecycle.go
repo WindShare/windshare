@@ -48,7 +48,7 @@ func (g *receiveOperation) replacementFailure() error {
 	return g.replacementErr
 }
 
-func (g *receiveOperation) close() error {
+func (g *receiveOperation) close() cleanupErrors {
 	if g.continuation != nil {
 		g.continuation.Close()
 	}
@@ -57,17 +57,17 @@ func (g *receiveOperation) close() error {
 	g.mu.Unlock()
 	execution.Close()
 	session.Close()
-	cleanupErr := g.observation.cleanupFailure()
+	cleanup := g.observation.cleanupFailures()
 	if session != nil && session.runtime != nil {
-		cleanupErr = errors.Join(cleanupErr, session.runtime.CleanupError())
+		cleanup.runtime = errors.Join(cleanup.runtime, session.runtime.CleanupError())
 	}
 	if g.options.native != nil {
 		cleanupCtx, cancel := g.runner.control.CleanupContext()
-		cleanupErr = errors.Join(cleanupErr, g.options.native.Close(cleanupCtx))
+		cleanup.runtime = errors.Join(cleanup.runtime, g.options.native.Close(cleanupCtx))
 		cancel()
 	}
 	g.observation.complete()
-	return cleanupErr
+	return cleanup
 }
 
 func (g *receiveOperation) replace(ctx context.Context, _ *receiversession.Runtime) (*receiversession.Runtime, error) {
@@ -80,7 +80,7 @@ func (g *receiveOperation) replace(ctx context.Context, _ *receiversession.Runti
 	oldExecution.CloseWithReason(ReceiverLocalStopRuntimeSessionFailure)
 	oldSession.Close()
 	if err := oldSession.runtime.CleanupError(); err != nil {
-		g.observation.recordCleanup(err)
+		g.observation.recordRuntimeCleanup(err)
 		return nil, err
 	}
 	g.options.native.CloseSession([16]byte(oldSession.runtime.ProtocolSessionID()))

@@ -29,42 +29,43 @@ type receiveRestartRequest struct {
 }
 
 type receiveTransferRecord struct {
-	id                    string
-	hasRequestDigest      bool
-	requestDigest         [32]byte
-	sessionID             string
-	shareInstance         catalog.ShareInstance
-	singleFileShare       bool
-	capability            link.Link
-	connectivity          engine.ConnectivityPolicy
-	only                  []string
-	selection             *transfer.SelectionRules
-	selectionRules        transfer.SelectionRules
-	displayName           string
-	displayKind           string
-	destinationRoot       string
-	destination           string
-	destinationAdjusted   bool
-	createdAt             time.Time
-	receiveOpID           receivecontract.OperationID
-	state                 ReceiveTransferState
-	contentPath           engine.ContentPath
-	discoveredFiles       uint64
-	discoveredBytes       uint64
-	publishedFiles        uint64
-	publishedBytes        uint64
-	completedBytes        uint64
-	restartReusableBytes  uint64
-	bytesPerSecond        uint64
-	discoveryComplete     bool
-	countersExact         bool
-	sourceOmittedEntries  uint64
-	continuation          ReceiveContinuation
-	attention             string
-	hasSourceDrift        bool
-	canRetry              bool
-	needsInspection       bool
-	hasRetainedCheckpoint bool
+	id                       string
+	hasRequestDigest         bool
+	requestDigest            [32]byte
+	sessionID                string
+	shareInstance            catalog.ShareInstance
+	singleFileShare          bool
+	capability               link.Link
+	connectivity             engine.ConnectivityPolicy
+	only                     []string
+	selection                *transfer.SelectionRules
+	selectionRules           transfer.SelectionRules
+	displayName              string
+	displayKind              string
+	destinationRoot          string
+	destination              string
+	destinationAdjusted      bool
+	createdAt                time.Time
+	receiveOpID              receivecontract.OperationID
+	state                    ReceiveTransferState
+	contentPath              engine.ContentPath
+	discoveredFiles          uint64
+	discoveredBytes          uint64
+	publishedFiles           uint64
+	publishedBytes           uint64
+	completedBytes           uint64
+	restartReusableBytes     uint64
+	bytesPerSecond           uint64
+	discoveryComplete        bool
+	countersExact            bool
+	sourceOmittedEntries     uint64
+	continuation             ReceiveContinuation
+	attention                string
+	hasSourceDrift           bool
+	canRetry                 bool
+	retryableAfterInspection bool
+	needsInspection          bool
+	hasRetainedCheckpoint    bool
 	// retainedOrigin marks rows materialized from cross-restart checkpoints that
 	// were never resumed in this session (e.g. auto-retired on ShareStopped) so
 	// they stay in Transfers without attaching to the live Receive stage.
@@ -72,6 +73,8 @@ type receiveTransferRecord struct {
 	discardKind          receiveDiscardKind
 	pauseRequested       bool
 	err                  *Failure
+	cleanupErr           *Failure
+	cleanupScope         engine.ReceiveCleanupScope
 	itemFailures         []ReceiveItemFailureView
 	omittedItemFailures  uint64
 	nameAdjustmentsCount uint64
@@ -90,6 +93,43 @@ func (tr *receiveTransferRecord) running() bool {
 
 func (tr *receiveTransferRecord) discarding() bool {
 	return tr.discardKind != receiveDiscardNone
+}
+
+func (tr *receiveTransferRecord) hasLocalFault() bool {
+	return tr.err != nil || tr.hasOutputCleanupError() || tr.needsInspection || tr.attention != ""
+}
+
+func (tr *receiveTransferRecord) clearErrors() {
+	tr.err = nil
+	tr.clearCleanupError()
+}
+
+func (tr *receiveTransferRecord) clearCleanupError() {
+	tr.cleanupErr = nil
+	tr.cleanupScope = engine.ReceiveCleanupNone
+}
+
+func (tr *receiveTransferRecord) setCleanupError(f *Failure, scope engine.ReceiveCleanupScope) {
+	if f == nil {
+		tr.clearCleanupError()
+		return
+	}
+	tr.cleanupErr = f
+	if scope == engine.ReceiveCleanupRuntime {
+		tr.cleanupScope = engine.ReceiveCleanupRuntime
+		return
+	}
+	// Fail closed on unclassified cleanup errors so on-disk safety is preserved.
+	tr.cleanupScope = engine.ReceiveCleanupOutput
+}
+
+func (tr *receiveTransferRecord) hasOutputCleanupError() bool {
+	return tr.cleanupErr != nil && tr.cleanupScope != engine.ReceiveCleanupRuntime
+}
+
+func (tr *receiveTransferRecord) hasOutputNeedsAttentionError() bool {
+	return (tr.err != nil && tr.err.EngineCode == string(engine.FailureOutputNeedsAttention)) ||
+		(tr.cleanupErr != nil && tr.cleanupErr.EngineCode == string(engine.FailureOutputNeedsAttention))
 }
 
 func (a *Application) receivePauseLocked(request Request) error {
@@ -144,8 +184,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	if err := a.checkReceiveRestartableLocked(tr, "receive transfer cannot be resumed because the share ended"); err != nil {
 		return err
 	}
-	if tr.needsInspection && !tr.hasRetainedCheckpoint &&
-		tr.err != nil && tr.err.EngineCode == string(engine.FailureOutputNeedsAttention) {
+	if tr.needsInspection && !tr.hasRetainedCheckpoint && tr.hasOutputNeedsAttentionError() {
 		return receiveNeedsAttentionError()
 	}
 	if !tr.canRetry {
@@ -196,7 +235,7 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 		return err
 	}
 	if tr.needsInspection && !tr.hasRetainedCheckpoint {
-		if tr.err != nil && tr.err.EngineCode == string(engine.FailureOutputNeedsAttention) {
+		if tr.hasOutputNeedsAttentionError() {
 			return receiveNeedsAttentionError()
 		}
 		return errors.New("receive transfer requires inspection before redownloading")
@@ -212,7 +251,7 @@ func (a *Application) receiveRedownloadLocked(request Request) error {
 		// fresh redownload so temporary files are never silently stranded.
 		prevState := tr.state
 		tr.discardKind = receiveDiscardForRedownload
-		tr.err = nil
+		tr.clearErrors()
 		tr.state = ReceiveTransferPreparing
 		a.work.Go(func() {
 			report, discardErr := a.deps.discardReceive(a.lifetime, oldRoot, oldOpID)
@@ -242,6 +281,38 @@ func (a *Application) checkReceiveRestartableLocked(tr *receiveTransferRecord, s
 	return nil
 }
 
+func (tr *receiveTransferRecord) disableContinuation(continuation ReceiveContinuation) {
+	tr.continuation = continuation
+	tr.canRetry = false
+	tr.retryableAfterInspection = false
+	tr.restartReusableBytes = 0
+}
+
+func (tr *receiveTransferRecord) markCompleted(runtimeCleanupErr *Failure) {
+	tr.state = ReceiveTransferCompleted
+	tr.continuation = ReceiveContinuationReady
+	tr.err = nil
+	if runtimeCleanupErr != nil {
+		tr.setCleanupError(runtimeCleanupErr, engine.ReceiveCleanupRuntime)
+	} else {
+		tr.clearCleanupError()
+	}
+	tr.canRetry = false
+	tr.retryableAfterInspection = false
+	tr.needsInspection = false
+	tr.attention = ""
+	tr.hasRetainedCheckpoint = false
+	tr.restartReusableBytes = 0
+}
+
+func (a *Application) refreshLinkExhaustedContinuationLocked(tr *receiveTransferRecord) {
+	if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
+		tr.disableContinuation(ReceiveContinuationShareStopped)
+	} else if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
+		tr.disableContinuation(ReceiveContinuationSourceChanged)
+	}
+}
+
 func (a *Application) settleRedownloadDiscardLocked(
 	tr *receiveTransferRecord,
 	oldOpID receivecontract.OperationID,
@@ -255,43 +326,20 @@ func (a *Application) settleRedownloadDiscardLocked(
 	}
 	switch classifyReceiveDiscard(report, discardErr) {
 	case receiveDiscardIncomplete:
-		if a.isShareInstanceStoppedLocked(tr.shareInstance) {
-			tr.continuation = ReceiveContinuationShareStopped
-		} else if a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
-			tr.continuation = ReceiveContinuationSourceChanged
-		}
-		a.applyReceiveDiscardIncompleteLocked(tr, report, false)
+		a.refreshLinkExhaustedContinuationLocked(tr)
+		a.applyReceiveDiscardIncompleteLocked(tr, report)
 		if tr.state == ReceiveTransferPreparing {
 			tr.state = ReceiveTransferFailed
-		}
-		if tr.continuation.cannotContinueOnLink() {
-			tr.canRetry = false
-			tr.restartReusableBytes = 0
 		}
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
 		return
 	case receiveDiscardFailed:
-		if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
-			tr.continuation = ReceiveContinuationShareStopped
-			tr.canRetry = false
-			tr.restartReusableBytes = 0
-		} else if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
-			tr.continuation = ReceiveContinuationSourceChanged
-			tr.canRetry = false
-			tr.restartReusableBytes = 0
-		}
-		f := engineFailure("discard_failed", discardErr)
-		tr.err = f
+		a.refreshLinkExhaustedContinuationLocked(tr)
+		f := engineFailure(receiveDiscardFailedCode, discardErr)
+		tr.setCleanupError(f, engine.ReceiveCleanupOutput)
 		tr.state = restoredRedownloadFailureState(tr, prevState)
-		if a.deps.log != nil {
-			a.deps.log("host.receive_redownload_discard_failed", map[string]any{
-				"operation_id":         tr.id,
-				"receive_operation_id": encodeIdentity(oldOpID[:]),
-				"error_code":           f.Code,
-				"engine_error_code":    f.EngineCode,
-			})
-		}
+		a.logReceiveRedownloadDiscardFailed(tr.id, oldOpID, f)
 		a.scheduleRetainedRefreshLocked()
 		a.snapshotLocked()
 		return
@@ -307,25 +355,20 @@ func (a *Application) settleRedownloadDiscardLocked(
 		// tr.receiveOpID ownership so oldOpID cannot resurrect as a ghost row.
 		a.scheduleRetainedRefreshLocked()
 	}
-	if tr.continuation == ReceiveContinuationShareStopped || a.isShareInstanceStoppedLocked(tr.shareInstance) {
-		tr.continuation = ReceiveContinuationShareStopped
-		tr.canRetry = false
+	a.refreshLinkExhaustedContinuationLocked(tr)
+	if tr.continuation.cannotContinueOnLink() {
 		tr.completedBytes = tr.publishedBytes
 		tr.state = ReceiveTransferFailed
-		tr.err = &Failure{
-			Code:       "share_stopped",
-			EngineCode: string(engine.FailureShareStopped),
-			Message:    "share has ended",
+		if tr.continuation == ReceiveContinuationShareStopped {
+			tr.err = &Failure{
+				Code:       "share_stopped",
+				EngineCode: string(engine.FailureShareStopped),
+				Message:    "share has ended",
+			}
+			tr.clearCleanupError()
+		} else {
+			tr.clearErrors()
 		}
-		a.snapshotLocked()
-		return
-	}
-	if tr.continuation == ReceiveContinuationSourceChanged || a.isSingleFileSourceChangedInstanceLocked(tr.shareInstance) {
-		tr.continuation = ReceiveContinuationSourceChanged
-		tr.canRetry = false
-		tr.completedBytes = tr.publishedBytes
-		tr.state = ReceiveTransferFailed
-		tr.err = nil
 		a.snapshotLocked()
 		return
 	}
@@ -362,11 +405,12 @@ func (a *Application) startFreshRedownloadLocked(tr *receiveTransferRecord) {
 
 func (a *Application) resetReceiveForRestartLocked(tr *receiveTransferRecord) {
 	tr.pauseRequested = false
-	tr.err = nil
+	tr.clearErrors()
 	tr.itemFailures = nil
 	tr.omittedItemFailures = 0
 	tr.bytesPerSecond = 0
 	tr.hasSourceDrift = false
+	tr.retryableAfterInspection = false
 	tr.needsInspection = false
 	tr.attention = ""
 	tr.retainedOrigin = false
@@ -442,15 +486,17 @@ func (a *Application) settleReceiveStartFailureLocked(tr *receiveTransferRecord,
 	switch {
 	case tr.pauseRequested && !a.closing:
 		tr.state = pausedOrStoppedState(tr, tr.needsInspection || tr.attention != "")
-		tr.err = nil
+		tr.clearErrors()
 	case isCancellationError(startErr) || a.closing:
 		tr.state = ReceiveTransferCancelled
-		tr.err = nil
+		tr.clearErrors()
 	default:
 		tr.state = ReceiveTransferFailed
 		tr.err = engineFailure("receive_failed", startErr)
+		tr.clearCleanupError()
 	}
 	tr.canRetry = !tr.continuation.cannotContinueOnLink()
+	tr.retryableAfterInspection = false
 	if pending := tr.restartOnSettle; pending != nil {
 		tr.restartOnSettle = nil
 		if !a.closing && !tr.continuation.cannotContinueOnLink() {
@@ -560,7 +606,12 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	tr.hasSourceDrift = rec.HasSourceDrift()
-	tr.needsInspection = rec.Reason == engine.ReceiveRecoveryNeedsInspection || rec.CleanupPending() || result.CleanupError != nil
+	// Only output-scoped cleanup failures (or unclassified cleanup errors,
+	// failing closed) taint on-disk checkpoints; non-output runtime teardown
+	// failures keep healthy checkpoints resumable.
+	tr.needsInspection = rec.NeedsInspection() ||
+		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
+	tr.retryableAfterInspection = rec.RetryableAfterInspection()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
 	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention.HasRetainedOutput()
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
@@ -573,15 +624,12 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		tr.restartReusableBytes = 0
 	}
 
-	// Pure source-changed exhaustion without a cleanup/inspection failure is
-	// projected via Continuation so later ShareStopped transitions never clash
-	// with a duplicated error field; cleanup errors remain visible in tr.err.
-	var terminalErr *Failure
-	if !rec.SourceExhausted() || tr.needsInspection || result.CleanupError != nil {
-		terminalErr = receiveTerminalFailure(result)
-	}
+	// Project primary business failure and teardown cleanup failure
+	// independently so neither masks the other across Desktop views.
+	primaryErr := receivePrimaryFailure(result)
+	cleanupErr := receiveCleanupFailure(result)
 
-	a.applyReceiveOutcomeLocked(tr, result, terminalErr)
+	a.applyReceiveOutcomeLocked(tr, result, primaryErr, cleanupErr)
 	if tr.continuation == ReceiveContinuationSourceChanged &&
 		tr.state != ReceiveTransferCancelled &&
 		tr.state != ReceiveTransferCompleted &&
@@ -603,117 +651,75 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 func (a *Application) applyReceiveOutcomeLocked(
 	tr *receiveTransferRecord,
 	result *engine.TaskResult[engine.ReceiveResult],
-	terminalErr *Failure,
+	primaryErr *Failure,
+	cleanupErr *Failure,
 ) {
 	rec := result.Value.Recovery
 	cleanPause := isCleanPauseOrCancelSettlement(tr, result)
 	switch {
-	case result.Outcome == engine.OutcomeSuccess:
-		tr.state = ReceiveTransferCompleted
-		tr.continuation = ReceiveContinuationReady
-		tr.err = nil
-		tr.canRetry = false
-		tr.needsInspection = false
-		tr.attention = ""
-		tr.hasRetainedCheckpoint = false
-		tr.restartReusableBytes = 0
 	case rec.CleanupPending():
 		// Pending scratch cleanup is authoritative even if pause was requested
 		// or FinalizeTree(Success) settled as Paused: project cleanup_pending
 		// directly instead of waiting for an async retained scan.
 		a.markReceiveAttentionLocked(tr, receiveAttentionCleanupPending, nil)
 		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero()
-		tr.err = terminalErr
-		if tr.err == nil {
-			tr.err = discardReportFailure(recovery.DiscardReport{Status: recovery.DiscardCleanupPending})
+		// Continuation already carries SourceChanged/ShareStopped; keep only
+		// non-link-exhaustion primary errors (e.g. disk full) in tr.err so
+		// cleanup_pending attention and CleanupError are never masked.
+		if isLinkExhaustionPrimaryFailure(tr.continuation, primaryErr) {
+			tr.err = nil
+		} else {
+			tr.err = primaryErr
 		}
+		if result.Value.CleanupScope == engine.ReceiveCleanupRuntime || cleanupErr == nil {
+			tr.setCleanupError(discardReportFailure(recovery.DiscardReport{Status: recovery.DiscardCleanupPending}), engine.ReceiveCleanupOutput)
+		} else {
+			tr.setCleanupError(cleanupErr, engine.ReceiveCleanupOutput)
+		}
+	case result.Outcome == engine.OutcomeSuccess && !tr.needsInspection:
+		// All files published and scratch retired cleanly; keep Completed state
+		// with Open folder while surfacing any non-output runtime/post-retirement
+		// teardown failure as a secondary note.
+		tr.markCompleted(cleanupErr)
 	case cleanPause:
 		tr.state = ReceiveTransferCancelled
 		if tr.pauseRequested {
 			tr.state = pausedOrStoppedState(tr, tr.attention != "")
 		}
 		tr.err = nil
+		tr.setCleanupError(cleanupErr, result.Value.CleanupScope)
 		tr.itemFailures = nil
 		tr.omittedItemFailures = 0
 		tr.canRetry = !tr.continuation.cannotContinueOnLink()
+		tr.retryableAfterInspection = false
 	case result.Outcome == engine.OutcomePaused, result.Outcome == engine.OutcomePartial:
+		tr.err = primaryErr
+		tr.setCleanupError(cleanupErr, result.Value.CleanupScope)
 		if result.Outcome == engine.OutcomePartial {
 			tr.state = ReceiveTransferPartial
 		} else {
-			tr.state = pausedOrStoppedState(tr, terminalErr != nil || tr.needsInspection || tr.attention != "")
+			tr.state = pausedOrStoppedState(tr, tr.hasLocalFault())
 		}
-		tr.err = terminalErr
 		tr.canRetry = !tr.continuation.cannotContinueOnLink() && !tr.needsInspection && rec.Retryable()
 	default:
 		tr.state = ReceiveTransferFailed
-		if isPureShareStopFailure(tr, result, terminalErr) && tr.publishedFiles > 0 {
+		if isPureShareStopFailure(tr, result, primaryErr) && tr.publishedFiles > 0 {
 			tr.state = ReceiveTransferPartial
 		}
-		tr.err = terminalErr
+		tr.err = primaryErr
+		tr.setCleanupError(cleanupErr, result.Value.CleanupScope)
 		tr.canRetry = !tr.continuation.cannotContinueOnLink() && !tr.needsInspection && rec.Retryable()
 		if tr.receiveOpID.IsZero() && !result.Value.BlockingOperation.IsZero() {
 			// Keep the rejected attempt honestly settled as Failed so the UI
 			// always surfaces the exact failure cause in place while the
 			// retained scan below loads the authoritative on-disk operation.
 			tr.restartOnSettle = nil
-			a.deps.log("host.receive_blocked_attempt_settled", map[string]any{
-				"operation_id":          tr.id,
-				"blocking_operation_id": encodeIdentity(result.Value.BlockingOperation[:]),
-				"needs_inspection":      tr.needsInspection,
-			})
+			a.logReceiveBlockedAttemptSettled(tr, result.Value.BlockingOperation)
 		}
 	}
-	if tr.pauseRequested && result.Outcome != engine.OutcomeSuccess && !cleanPause {
+	if tr.pauseRequested && tr.state != ReceiveTransferCompleted && !cleanPause {
 		a.logReceivePauseOverriddenLocked(tr, result)
 	}
-}
-
-// isCleanPauseOrCancelSettlement reports whether a user pause request or engine
-// cancellation can project as a clean Paused/Cancelled state without masking
-// inspection, cleanup, or non-retryable terminal failures.
-func isCleanPauseOrCancelSettlement(
-	tr *receiveTransferRecord,
-	result *engine.TaskResult[engine.ReceiveResult],
-) bool {
-	if tr.needsInspection || result.CleanupError != nil {
-		return false
-	}
-	if result.Outcome == engine.OutcomeCancelled {
-		return true
-	}
-	return tr.pauseRequested && result.Value.Recovery.Retryable()
-}
-
-func pausedOrStoppedState(tr *receiveTransferRecord, hasLocalFault bool) ReceiveTransferState {
-	if tr.continuation.cannotContinueOnLink() {
-		return stoppedPausedTransferState(tr.publishedFiles, hasLocalFault)
-	}
-	return ReceiveTransferPaused
-}
-
-func (a *Application) isSingleFileTransferLocked(tr *receiveTransferRecord) bool {
-	if tr == nil {
-		return false
-	}
-	if tr.singleFileShare {
-		return true
-	}
-	if tr.sessionID != "" {
-		if rec := a.receiveSessions[tr.sessionID]; rec != nil && rec.singleFile != nil {
-			return true
-		}
-	}
-	if !tr.shareInstance.IsZero() {
-		if a.receiveStage != nil && a.receiveStage.shareInstance == tr.shareInstance && a.receiveStage.singleFile != nil {
-			return true
-		}
-		for _, rec := range a.receiveSessions {
-			if rec.shareInstance == tr.shareInstance && rec.singleFile != nil {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecord, shareStopped, sourceChanged bool) ReceiveContinuation {
@@ -727,24 +733,4 @@ func (a *Application) resolveTransferContinuationLocked(tr *receiveTransferRecor
 		return ReceiveContinuationSourceChanged
 	}
 	return ReceiveContinuationReady
-}
-
-func isPureShareStopFailure(
-	tr *receiveTransferRecord,
-	result *engine.TaskResult[engine.ReceiveResult],
-	terminalErr *Failure,
-) bool {
-	if tr.continuation != ReceiveContinuationShareStopped || tr.needsInspection || tr.attention != "" ||
-		result.CleanupError != nil || result.FailureClass == engine.FailureLocal || result.FailureClass == engine.FailureUsage {
-		return false
-	}
-	return terminalErr == nil || terminalErr.EngineCode == string(engine.FailureShareStopped)
-}
-
-func isShareStoppedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	described, ok := engine.DescribeFailure(err)
-	return ok && described.Code == engine.FailureShareStopped
 }

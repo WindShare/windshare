@@ -622,9 +622,11 @@ func TestTransferJobSelectionResolutionSurvivesSaturatedDiagnostics(t *testing.T
 	drift := sourceInvalidatedFailure(content.ErrRevisionDrift)
 	run.recordFileFailure(FileJobFailure{Path: "omitted-drift.bin", Cause: drift})
 	want := errors.Join(ErrSelectionTargetMissing, errors.New("path missing.bin"))
+	run.selectionFailureReason = SelectionFailureTargetMissing
 	run.selectionResolutionFailure = want
 	result := run.finish(context.Background())
 	if result.Outcome != DirectTreeOutcomePartial ||
+		result.SelectionFailureReason != SelectionFailureTargetMissing ||
 		result.SelectionResolutionFailure != want ||
 		result.SourceDriftFailure != drift ||
 		result.SourceDriftFault != mustSourceFault(fault.ScopeFileLocal, fault.SourceRevisionInvalidated) ||

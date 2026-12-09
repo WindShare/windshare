@@ -637,6 +637,7 @@ func TestTransferResultEventsPreserveExitCodePrecedence(t *testing.T) {
 				Progress: transfer.ReceiveProgressSnapshot{
 					Discovery: transfer.DiscoveryComplete, CountersExact: true,
 				},
+				SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 				SelectionResolutionFailure: errors.Join(transfer.ErrSelectionTargetMissing, errors.New("path: missing")),
 			},
 			wantCode: ExitUsage, wantText: []string{"finished partially", "selected content was not found"},
@@ -647,6 +648,7 @@ func TestTransferResultEventsPreserveExitCodePrecedence(t *testing.T) {
 				Outcome:                    transfer.DirectTreeOutcomePartial,
 				Settlement:                 partial,
 				Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryOpen, CountersExact: true},
+				SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
 				SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
 			},
 			wantCode: ExitFailure, wantText: []string{"finished partially"},

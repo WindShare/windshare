@@ -509,6 +509,31 @@ func sameDestinationRoot(left, right string) bool {
 	return l == r
 }
 
+func (a *Application) isSingleFileTransferLocked(tr *receiveTransferRecord) bool {
+	if tr == nil {
+		return false
+	}
+	if tr.singleFileShare {
+		return true
+	}
+	if tr.sessionID != "" {
+		if rec := a.receiveSessions[tr.sessionID]; rec != nil && rec.singleFile != nil {
+			return true
+		}
+	}
+	if !tr.shareInstance.IsZero() {
+		if a.receiveStage != nil && a.receiveStage.shareInstance == tr.shareInstance && a.receiveStage.singleFile != nil {
+			return true
+		}
+		for _, rec := range a.receiveSessions {
+			if rec.shareInstance == tr.shareInstance && rec.singleFile != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *Application) isSingleFileSourceChangedInstanceLocked(instance catalog.ShareInstance) bool {
 	if instance.IsZero() {
 		return false
@@ -601,15 +626,13 @@ func (a *Application) markSingleFileTransfersSourceChangedLocked(
 		if tr.running() || tr.continuation == ReceiveContinuationShareStopped {
 			continue
 		}
-		if tr.continuation != ReceiveContinuationSourceChanged || tr.canRetry || tr.restartReusableBytes != 0 || tr.state == ReceiveTransferPaused {
+		if tr.continuation != ReceiveContinuationSourceChanged || tr.canRetry || tr.retryableAfterInspection || tr.restartReusableBytes != 0 || tr.state == ReceiveTransferPaused {
 			tr.continuation = ReceiveContinuationSourceChanged
 			tr.canRetry = false
+			tr.retryableAfterInspection = false
 			tr.restartReusableBytes = 0
 			if tr.state == ReceiveTransferPaused {
-				tr.state = stoppedPausedTransferState(
-					tr.publishedFiles,
-					tr.err != nil || tr.needsInspection || tr.attention != "",
-				)
+				tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
 			}
 			changed = true
 		}

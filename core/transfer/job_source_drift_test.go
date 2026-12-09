@@ -511,7 +511,8 @@ func TestOnlySourceChangedItemsRequiresEveryInvariant(t *testing.T) {
 			}
 			r.Progress.DiscoveredFiles++
 		}, false},
-		{"missing selection", func(r *JobResult) { r.SelectionResolutionFailure = ErrSelectionTargetMissing }, false},
+		{"missing selection error", func(r *JobResult) { r.SelectionResolutionFailure = ErrSelectionTargetMissing }, false},
+		{"missing selection reason", func(r *JobResult) { r.SelectionFailureReason = SelectionFailureTargetMissing }, false},
 		{"no drift fault", func(r *JobResult) { r.SourceDriftFault = fault.Fault{} }, false},
 		{"termination interruption", func(r *JobResult) {
 			r.TerminationCause, r.TerminationInterruption = context.Canceled, TransferInterruptionCanceled

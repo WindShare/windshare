@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/engine/output"
 )
 
 type resumeTestAuthority struct {
@@ -73,7 +74,7 @@ func TestRecoveryFacadeKeepsBoundIdentityAndFinalCleanupOutcome(t *testing.T) {
 	if result.Report.Status != RecoveryDiscarded || result.Successful() || !errors.Is(result.Err, closeErr) || !errors.Is(result.CleanupError, closeErr) {
 		t.Fatalf("close outcome=%+v", result)
 	}
-	var inspected, discarded bool
+	var inspected, discarded, discardedSettlement bool
 	for envelope := range inventory.Observations() {
 		if envelope.TaskID == "" {
 			t.Fatal("recovery observation lost task identity")
@@ -89,9 +90,18 @@ func TestRecoveryFacadeKeepsBoundIdentityAndFinalCleanupOutcome(t *testing.T) {
 		if event, ok := envelope.Event.(RecoveryObservation); ok && event.Phase == RecoveryDiscardCompleted {
 			discarded = event.OperationID == operation.ID && event.DiscardStatus == RecoveryDiscarded && event.Failed
 		}
+		if event, ok := envelope.Event.(LifecycleObservation); ok && event.State == TaskFinished {
+			discardedSettlement = event.Outcome == OutcomeFailed &&
+				event.FailureClass == FailureLocal &&
+				event.Err == nil &&
+				errors.Is(event.CleanupError, closeErr) &&
+				event.CleanupClass == FailureLocal &&
+				event.Settlement.Valid()
+		}
 	}
-	if !inspected || !discarded {
-		t.Fatal("completed recovery observations lost final authority decisions")
+	if !inspected || !discarded || !discardedSettlement {
+		t.Fatalf("completed recovery observations lost final authority decisions: inspected=%v discarded=%v settlement=%v",
+			inspected, discarded, discardedSettlement)
 	}
 }
 
@@ -244,23 +254,64 @@ func TestRecoveryDiscardIncompleteReportRetainsGenericFailure(t *testing.T) {
 
 func TestRecoveryCancellationDoesNotHideIndependentFailure(t *testing.T) {
 	cleanup := errors.New("authority close failed")
+	opErr := errors.New("operation failed")
 	for _, test := range []struct {
+		name           string
 		cause, cleanup error
 		outcome        Outcome
+		wantErr        error
+		wantCleanClass FailureClass
 	}{
-		{nil, nil, OutcomeSuccess},
-		{context.Canceled, nil, OutcomeCancelled},
-		{context.DeadlineExceeded, nil, OutcomeCancelled},
-		{RecoveryDestinationFailure(context.Canceled), nil, OutcomeCancelled},
-		{errors.Join(context.Canceled, errors.New("operation failed")), nil, OutcomeFailed},
-		{context.Canceled, cleanup, OutcomeFailed},
+		{name: "clean", outcome: OutcomeSuccess, wantCleanClass: FailureNone},
+		{name: "cleanup only", cleanup: cleanup, outcome: OutcomeFailed, wantCleanClass: FailureLocal},
+		{name: "bare cancel", cause: context.Canceled, outcome: OutcomeCancelled, wantErr: context.Canceled, wantCleanClass: FailureNone},
+		{name: "bare deadline", cause: context.DeadlineExceeded, outcome: OutcomeCancelled, wantErr: context.DeadlineExceeded, wantCleanClass: FailureNone},
+		{name: "classified cancel", cause: RecoveryDestinationFailure(context.Canceled), outcome: OutcomeCancelled, wantErr: context.Canceled, wantCleanClass: FailureNone},
+		{name: "joined cancel and op failure", cause: errors.Join(context.Canceled, opErr), outcome: OutcomeFailed, wantErr: opErr, wantCleanClass: FailureNone},
+		{name: "cancel plus cleanup stays orthogonal", cause: context.Canceled, cleanup: cleanup, outcome: OutcomeFailed, wantCleanClass: FailureLocal},
+		{name: "primary plus cleanup stays orthogonal", cause: opErr, cleanup: cleanup, outcome: OutcomeFailed, wantErr: opErr, wantCleanClass: FailureLocal},
 	} {
-		result := settleRecovery(test.cause, test.cleanup)
-		if result.Outcome != test.outcome || !result.Valid() || result.CleanupError != test.cleanup {
-			t.Fatalf("recovery settlement = %+v", result)
+		t.Run(test.name, func(t *testing.T) {
+			result := settleRecovery(test.cause, test.cleanup)
+			if result.Outcome != test.outcome || !result.Valid() || result.CleanupError != test.cleanup || result.CleanupClass != test.wantCleanClass {
+				t.Fatalf("recovery settlement = %+v", result)
+			}
+			if test.wantErr == nil {
+				if result.Err != nil {
+					t.Fatalf("unexpected primary Err = %v in %+v", result.Err, result)
+				}
+			} else if !errors.Is(result.Err, test.wantErr) {
+				t.Fatalf("recovery lost primary cause %v: %+v", test.wantErr, result)
+			}
+			if test.cleanup != nil && errors.Is(result.Err, test.cleanup) {
+				t.Fatalf("recovery mixed cleanup error into primary Err: %+v", result)
+			}
+		})
+	}
+}
+
+func TestInspectRecoverySurfacesCloseErrorWhenCancelled(t *testing.T) {
+	application, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeCause := errors.New("destination authority close failed")
+	closeErr := resumeCleanupFailure(output.FailureClose, closeCause)
+	t.Cleanup(func() {
+		if err := application.Close(context.Background()); !errors.Is(err, closeCause) {
+			t.Errorf("shutdown lost close cause: %v", err)
 		}
-		if test.cause != nil && !errors.Is(result.Err, test.cause) || test.cleanup != nil && !errors.Is(result.Err, test.cleanup) {
-			t.Fatalf("recovery lost a cause: %+v", result)
-		}
+	})
+	inv, err := application.InspectRecovery(context.Background(), resumeTestAuthority{
+		list: func(context.Context) (RecoverySnapshot, error) {
+			return RecoverySnapshot{}, errors.Join(context.Canceled, closeErr)
+		},
+	})
+	if inv != nil || err == nil || !errors.Is(err, closeCause) {
+		t.Fatalf("InspectRecovery(cancel+close) = (%+v, %v), want error wrapping %v", inv, err, closeCause)
+	}
+	failure, ok := errors.AsType[*RecoveryFailure](err)
+	if !ok || failure.Observations == nil {
+		t.Fatalf("expected typed *RecoveryFailure with Observations, got %T (%+v)", err, err)
 	}
 }

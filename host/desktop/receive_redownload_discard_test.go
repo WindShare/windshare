@@ -173,15 +173,18 @@ func TestReceiveRedownloadHaltsOnGenericDiscardFailureWithoutStrandingCheckpoint
 			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				return len(s.Receives) == 1 &&
 					s.Receives[0].OperationID == "dl-rd-err" &&
-					s.Receives[0].Error != nil &&
-					s.Receives[0].Error.Code == "discard_failed"
+					s.Receives[0].CleanupError != nil &&
+					s.Receives[0].CleanupError.Code == receiveDiscardFailedCode
 			})
 			rx := snap.Receives[0]
 			if rx.State != tc.wantState {
 				t.Fatalf("state after discard error = %q, want %q (view=%+v)", rx.State, tc.wantState, rx)
 			}
-			if tc.wantEngineCode != "" && rx.Error.EngineCode != tc.wantEngineCode {
-				t.Fatalf("engine code = %q, want %q", rx.Error.EngineCode, tc.wantEngineCode)
+			if rx.Error != nil || rx.CleanupScope != receiveCleanupScopeOutput {
+				t.Fatalf("discard error must use output cleanup slot only, got %+v", rx)
+			}
+			if tc.wantEngineCode != "" && rx.CleanupError.EngineCode != tc.wantEngineCode {
+				t.Fatalf("engine code = %q, want %q", rx.CleanupError.EngineCode, tc.wantEngineCode)
 			}
 			if rx.ReceiveOperationID != encodeIdentity(oldOpID[:]) || !rx.CanDiscard || rx.CanDismiss || !rx.CanRedownload {
 				t.Fatalf("checkpoint ownership or actions corrupted after discard failure: %+v", rx)
@@ -850,11 +853,12 @@ func TestReceiveRedownloadShareStoppedDuringDiscardClearsOrRetainsOwnershipAccur
 		snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 			return len(s.Receives) == 1 &&
 				s.Receives[0].State == ReceiveTransferFailed &&
-				s.Receives[0].Error != nil &&
-				s.Receives[0].Error.Code == "discard_failed"
+				s.Receives[0].CleanupError != nil &&
+				s.Receives[0].CleanupError.Code == receiveDiscardFailedCode
 		})
 		rx := snap.Receives[0]
-		if rx.Continuation != ReceiveContinuationShareStopped || !rx.CanDiscard || rx.CanDismiss || rx.CanRedownload || rx.CanResume ||
+		if rx.Error != nil || rx.CleanupScope != receiveCleanupScopeOutput ||
+			rx.Continuation != ReceiveContinuationShareStopped || !rx.CanDiscard || rx.CanDismiss || rx.CanRedownload || rx.CanResume ||
 			rx.ReceiveOperationID != encodeIdentity(opID[:]) || rx.RestartReusableBytes != 0 {
 			t.Fatalf("share-stopped view after failed redownload discard = %+v", rx)
 		}

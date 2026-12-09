@@ -72,14 +72,34 @@ const (
 	OutputLookupAmbiguous
 )
 
+// OperationRetirement reports the on-disk retirement state of an operation's
+// private scratch control directory.
+type OperationRetirement uint8
+
+const (
+	// OperationRetained reports that the scratch control directory has not
+	// been retired and remains intact on disk.
+	OperationRetained OperationRetirement = iota
+	// OperationCleanupPending reports that retiring the scratch control
+	// directory failed and requires later cleanup.
+	OperationCleanupPending
+	// OperationRetired reports that the scratch control directory has been
+	// removed from disk, even if a trailing handle close failed.
+	OperationRetired
+)
+
+func (retirement OperationRetirement) Valid() bool {
+	return retirement <= OperationRetired
+}
+
 // Operation couples immutable intent with the authority that can open it.
 // It does not expose a filesystem path or a provider-specific operation handle.
 type OperationControl interface {
 	// Idle reports whether this binding still owns the operation between output sessions.
 	Idle() bool
-	// CleanupPending reports whether retiring this operation's scratch control
-	// directory failed and requires later cleanup.
-	CleanupPending() bool
+	// Retirement reports the on-disk retirement state of this operation's
+	// scratch control directory.
+	Retirement() OperationRetirement
 	Discard(context.Context) error
 	// NameAdjustments returns a bounded value snapshot of compatible-name
 	// repairs made for this operation. It remains readable after terminal close.
