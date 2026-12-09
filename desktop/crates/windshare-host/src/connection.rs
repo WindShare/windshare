@@ -231,7 +231,7 @@ fn receive(shared: &Shared, pending: &mut BTreeMap<u64, Request>, text: &str) ->
         .parse::<u64>()
         .ok()
         .and_then(|id| pending.remove(&id));
-    if message.error.is_none() && message.snapshot.is_none() {
+    if acknowledged.is_none() && message.error.is_none() && message.snapshot.is_none() {
         return Ok(());
     }
     shared.update(|draft| {
@@ -296,7 +296,9 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
             if let Some(id) = pending_receive_id {
                 model.pending_receive_starts.remove(&id);
             }
-        } else if draft.read().matches_session(&snapshot) {
+            return;
+        }
+        if draft.read().matches_session(&snapshot) {
             settle_unchanged_setup_reply(
                 draft,
                 cancel_acknowledged.as_deref(),
@@ -305,12 +307,15 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
             if stop_acknowledged && !draft.read().stopping_operations.is_empty() {
                 draft.write().prune_stopping_operations();
             }
-            if let Some(id) = pending_receive_id
-                && draft.read().pending_receive_starts.contains_key(&id)
-            {
-                draft.write().pending_receive_starts.remove(&id);
-            }
         }
+    }
+    if let Some(id) = pending_receive_id
+        && draft.read().pending_receive_starts.contains_key(&id)
+    {
+        // Once the host acknowledges this request ID, release its local fence even
+        // when revision did not advance or no snapshot was attached so unfinished
+        // work cannot stick.
+        draft.write().pending_receive_starts.remove(&id);
     }
 }
 
@@ -537,15 +542,17 @@ fn clear_rejected_receive_fence(
     draft: &mut crate::ModelDraft<'_>,
     command: &'static str,
     operation_id: &str,
-    pending_id: Option<u64>,
+    pending_id: u64,
     error: &crate::Failure,
 ) {
-    let cleared_fence = pending_id.is_some_and(|id| {
-        draft.read().pending_receive_starts.contains_key(&id) && {
-            draft.write().pending_receive_starts.remove(&id);
+    let cleared_fence = draft
+        .read()
+        .pending_receive_starts
+        .contains_key(&pending_id)
+        && {
+            draft.write().pending_receive_starts.remove(&pending_id);
             true
-        }
-    });
+        };
     if cleared_fence {
         // Never log target_path here: user filenames stay out of host control logs.
         tracing::warn!(

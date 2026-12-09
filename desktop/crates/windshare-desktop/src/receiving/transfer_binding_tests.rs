@@ -3,8 +3,8 @@ use super::{
     host_entry_transfer_badges, reconcile_inline_single_file_op, transfer_to_entry_badge,
 };
 use windshare_host::{
-    Failure, Model, PendingReceiveTarget, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
-    ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    Failure, Model, PendingReceiveStart, PendingReceiveTarget, ReceiveContinuation, ReceiveEntry,
+    ReceiveEntryKind, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState,
 };
 
@@ -264,23 +264,28 @@ fn host_entry_transfer_badges_project_pending_receive_starts_across_empty_and_se
     needs_new_link.has_source_drift = true;
     needs_new_link.continuation = ReceiveContinuation::SourceChanged;
 
-    // Pending starts project Downloading even before any ReceiveTransfer exists.
+    // Pending starts project Downloading even before any ReceiveTransfer exists,
+    // while unscoped launches never fabricate Explorer row badges.
     let mut empty_receives = Model::default();
     empty_receives.pending_receive_starts.insert(
         1,
-        PendingReceiveTarget {
+        PendingReceiveStart::Entry(PendingReceiveTarget {
             share_instance: "inst-a".into(),
             target_path: "fresh.bin".into(),
-        },
+        }),
     );
     empty_receives.pending_receive_starts.insert(
         2,
-        PendingReceiveTarget {
+        PendingReceiveStart::Entry(PendingReceiveTarget {
             share_instance: "inst-other".into(),
             target_path: "other.bin".into(),
-        },
+        }),
     );
+    empty_receives
+        .pending_receive_starts
+        .insert(4, PendingReceiveStart::Unscoped);
     let indexed = host_entry_transfer_badges(&empty_receives, &session);
+    assert_eq!(indexed.len(), 1);
     assert_eq!(
         indexed.get("fresh.bin"),
         Some(&EntryTransferBadge::Downloading)
@@ -302,10 +307,10 @@ fn host_entry_transfer_badges_project_pending_receive_starts_across_empty_and_se
     };
     with_drift.pending_receive_starts.insert(
         3,
-        PendingReceiveTarget {
+        PendingReceiveStart::Entry(PendingReceiveTarget {
             share_instance: "inst-a".into(),
             target_path: "drifted.bin".into(),
-        },
+        }),
     );
     assert_eq!(
         host_entry_transfer_badge(&with_drift, &session, "drifted.bin"),

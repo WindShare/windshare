@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use windshare_host::{
-    Model, ReceiveContinuation, ReceiveRecoveryIntent, ReceiveSession, ReceiveTransfer,
-    ReceiveTransferState,
+    Model, PendingReceiveStart, ReceiveContinuation, ReceiveRecoveryIntent, ReceiveSession,
+    ReceiveTransfer, ReceiveTransferState,
 };
 
 #[cfg(test)]
@@ -117,7 +117,11 @@ pub fn host_entry_transfer_badges<'a>(
         return HashMap::new();
     }
     let mut badges: HashMap<&'a str, EntryTransferBadge> = HashMap::new();
-    for target in model.pending_receive_starts.values() {
+    for target in model
+        .pending_receive_starts
+        .values()
+        .filter_map(PendingReceiveStart::entry)
+    {
         if target.share_instance == session.share_instance && !target.target_path.is_empty() {
             badges.insert(target.target_path.as_str(), EntryTransferBadge::Downloading);
         }

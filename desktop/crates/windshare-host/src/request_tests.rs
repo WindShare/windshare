@@ -214,7 +214,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
             paths: vec![SECRET_FILE.into()],
             ..Default::default()
         },
-        pending_id: Some(41),
+        pending_id: 41,
     };
     let dl_fields = download.log_fields();
     assert_eq!(dl_fields.command, "receive_download");
@@ -238,7 +238,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
             display_name: SECRET_FILE.into(),
             ..Default::default()
         },
-        pending_id: None,
+        pending_id: 42,
     };
     let nodes_fields = nodes_download.log_fields();
     assert_eq!(nodes_fields.command, "receive_download");
@@ -249,6 +249,7 @@ fn receive_commands_never_log_urls_keys_or_paths() {
     assert!(!nodes_log.contains(SECRET_FILE));
     assert!(!nodes_log.contains("01020304"));
     let nodes_wire = serde_json::to_value(&nodes_download).unwrap();
+    assert!(nodes_wire.get("pending_id").is_none());
     assert_eq!(nodes_wire["receive"]["selection_mode"], "nodes");
     assert_eq!(
         nodes_wire["receive"]["include_directory_ids"],
@@ -286,7 +287,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
             connectivity: Some(crate::ReceiveConnectivity::RelayOnly),
             ..Default::default()
         }),
-        pending_id: Some(42),
+        pending_id: 42,
     };
     let resume_fields = resume.log_fields();
     assert_eq!(resume_fields.command, "receive_resume");
@@ -301,7 +302,7 @@ fn receive_recovery_and_maintenance_commands_log_safely() {
             connectivity: Some(crate::ReceiveConnectivity::P2pOnly),
             ..Default::default()
         }),
-        pending_id: Some(43),
+        pending_id: 43,
     };
     let redownload_fields = redownload.log_fields();
     assert_eq!(redownload_fields.command, "receive_redownload");
@@ -354,7 +355,7 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
             paths: oversized_paths,
             ..Default::default()
         },
-        pending_id: None,
+        pending_id: 44,
     };
     let download_error = receive_download
         .validate()

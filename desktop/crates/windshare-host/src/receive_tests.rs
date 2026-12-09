@@ -1,5 +1,5 @@
 use crate::{
-    COMMAND_QUEUE_CAPACITY, Command, Connection, Failure, ReceiveConnectivity,
+    COMMAND_QUEUE_CAPACITY, Command, Connection, Failure, PendingReceiveStart, ReceiveConnectivity,
     ReceiveDownloadInput, ReceiveOpenInput, ReceiveOpenRequest, ReceiveSelection, ReceiveSession,
     ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
     supershare::tests::test_controller,
@@ -86,13 +86,17 @@ fn download_input(session_id: &str, selection: ReceiveSelection) -> ReceiveDownl
 }
 
 #[test]
-fn receive_download_installs_fence_only_for_single_path_on_matching_session() {
+fn receive_download_tracks_all_launches_and_scopes_entry_badge_to_single_path() {
     let (controller, receiver) = test_controller();
     controller.shared.update(|draft| {
         draft.write().receive_session = Some(connected_session("rs:1", "inst-a"));
     });
+    assert!(!controller.model().has_active_receives());
+    assert!(!controller.model().has_unfinished_work());
 
-    // Multi-path, All, Nodes, and mismatched-session downloads never install a single-entry fence.
+    // Whole-share, multi-path, node-selection, and mismatched-session downloads all install
+    // unscoped pending launch fences so unfinished work stays accurate without faking row badges.
+    let mut expected_count = 0_usize;
     for (sid, selection) in [
         ("rs:1", ReceiveSelection::All),
         (
@@ -116,12 +120,21 @@ fn receive_download_installs_fence_only_for_single_path_on_matching_session() {
                 .receive_download(download_input(sid, selection))
                 .is_some()
         );
+        expected_count += 1;
         let command = receiver.try_recv().unwrap();
-        assert_eq!(command.pending_receive_id(), None);
-        assert!(controller.model().pending_receive_starts.is_empty());
+        let pending_id = command.pending_receive_id().expect("expected pending id");
+        let model = controller.model();
+        assert_eq!(model.pending_receive_starts.len(), expected_count);
+        assert_eq!(
+            model.pending_receive_starts.get(&pending_id),
+            Some(&PendingReceiveStart::Unscoped)
+        );
+        assert!(model.has_active_receives());
+        assert!(model.unfinished_work().has_receives());
+        assert!(!model.has_pending_receive_start("inst-a", "a.bin"));
     }
 
-    // Single-path download on the active session installs a scoped fence with matching pending_id.
+    // Single-path download on the active session additionally binds an Explorer entry target.
     assert!(
         controller
             .receive_download(download_input(
@@ -130,17 +143,25 @@ fn receive_download_installs_fence_only_for_single_path_on_matching_session() {
             ))
             .is_some()
     );
+    expected_count += 1;
     let command = receiver.try_recv().unwrap();
     let pending_id = command.pending_receive_id().expect("expected fence id");
     let model = controller.model();
+    assert!(model.has_active_receives());
     assert!(model.has_pending_receive_start("inst-a", "docs/report.pdf"));
     assert!(!model.has_pending_receive_start("inst-b", "docs/report.pdf"));
-    assert_eq!(model.pending_receive_starts.len(), 1);
-    assert!(model.pending_receive_starts.contains_key(&pending_id));
+    assert_eq!(model.pending_receive_starts.len(), expected_count);
+    assert!(
+        model
+            .pending_receive_starts
+            .get(&pending_id)
+            .and_then(PendingReceiveStart::entry)
+            .is_some()
+    );
 }
 
 #[test]
-fn receive_resume_and_redownload_install_fences_for_single_entry_transfers() {
+fn receive_resume_and_redownload_track_all_restarts_and_scope_single_entries() {
     let (controller, receiver) = test_controller();
     controller.shared.update(|draft| {
         let model = draft.write();
@@ -149,10 +170,42 @@ fn receive_resume_and_redownload_install_fences_for_single_entry_transfers() {
             paused_transfer("op-whole", "inst-a", ""),
         ];
     });
+    assert!(!controller.model().has_active_receives());
 
     assert!(controller.receive_resume("op-whole", None));
-    assert_eq!(receiver.try_recv().unwrap().pending_receive_id(), None);
-    assert!(controller.model().pending_receive_starts.is_empty());
+    let whole_resume_id = receiver
+        .try_recv()
+        .unwrap()
+        .pending_receive_id()
+        .expect("whole resume fence");
+    assert_eq!(
+        controller
+            .model()
+            .pending_receive_starts
+            .get(&whole_resume_id),
+        Some(&PendingReceiveStart::Unscoped)
+    );
+    assert!(controller.model().has_active_receives());
+    assert!(
+        !controller
+            .model()
+            .has_pending_receive_start("inst-a", "photos/cat.png")
+    );
+
+    assert!(controller.receive_redownload("op-whole", None));
+    let whole_redl_id = receiver
+        .try_recv()
+        .unwrap()
+        .pending_receive_id()
+        .expect("whole redownload fence");
+    assert_ne!(whole_resume_id, whole_redl_id);
+    assert_eq!(
+        controller
+            .model()
+            .pending_receive_starts
+            .get(&whole_redl_id),
+        Some(&PendingReceiveStart::Unscoped)
+    );
 
     assert!(controller.receive_resume("op-file", Some(ReceiveConnectivity::RelayOnly)));
     let resume_id = receiver
@@ -169,7 +222,9 @@ fn receive_resume_and_redownload_install_fences_for_single_entry_transfers() {
         controller
             .model()
             .pending_receive_starts
-            .contains_key(&resume_id)
+            .get(&resume_id)
+            .and_then(PendingReceiveStart::entry)
+            .is_some()
     );
 
     assert!(controller.receive_redownload("op-file", None));
@@ -179,7 +234,7 @@ fn receive_resume_and_redownload_install_fences_for_single_entry_transfers() {
         .pending_receive_id()
         .expect("redownload fence");
     assert_ne!(resume_id, redl_id);
-    assert_eq!(controller.model().pending_receive_starts.len(), 2);
+    assert_eq!(controller.model().pending_receive_starts.len(), 4);
 }
 
 #[test]
@@ -206,6 +261,7 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
     assert!(!controller.receive_resume("op-file", None));
     assert!(!controller.receive_redownload("op-file", None));
     assert!(controller.model().pending_receive_starts.is_empty());
+    assert!(!controller.model().has_unfinished_work());
     assert!(controller.model().command_error.is_some());
 
     // Drain queue, install a fence, and verify Closing / Closed clears it cleanly.
@@ -223,16 +279,19 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
             .model()
             .has_pending_receive_start("inst-a", "a.bin")
     );
+    assert!(controller.model().has_unfinished_work());
 
     controller.shared.update(|draft| {
         draft.set_connection(Connection::Closed(Ok(())));
     });
     assert!(controller.model().pending_receive_starts.is_empty());
+    assert!(!controller.model().has_unfinished_work());
 
     // Shutdown / disconnected commands never install fences either.
     controller.begin_shutdown();
     assert!(!controller.receive_resume("op-file", None));
     assert!(controller.model().pending_receive_starts.is_empty());
+    assert!(!controller.model().has_unfinished_work());
 }
 
 fn open_input(url: &str) -> ReceiveOpenInput {

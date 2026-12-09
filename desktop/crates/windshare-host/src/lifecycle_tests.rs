@@ -1,6 +1,7 @@
 use crate::{
     AccountAction, AccountRequest, AccountView, Failure, Model, Operation, OperationState,
-    ReceiveTransfer, RelayAvailability, RelayStatus, Setup, SetupRequest, SetupRequestKind, Share,
+    PendingReceiveStart, PendingReceiveTarget, ReceiveTransfer, RelayAvailability, RelayStatus,
+    Setup, SetupRequest, SetupRequestKind, Share,
 };
 
 #[test]
@@ -216,6 +217,21 @@ fn assert_unfinished(model: &Model, (shares, receives, setup, account): (bool, b
 fn unfinished_work_classifies_shares_receives_setup_and_account_independently() {
     let mut model = Model::default();
     assert_unfinished(&model, (false, false, false, false));
+
+    // Pending receive launch (unscoped or single-entry) with no host receives yet.
+    model
+        .pending_receive_starts
+        .insert(1, PendingReceiveStart::Unscoped);
+    assert_unfinished(&model, (false, true, false, false));
+    model.pending_receive_starts.insert(
+        1,
+        PendingReceiveStart::Entry(PendingReceiveTarget {
+            share_instance: "inst-a".into(),
+            target_path: "clip.mp4".into(),
+        }),
+    );
+    assert_unfinished(&model, (false, true, false, false));
+    model.pending_receive_starts.clear();
 
     // Local setup command in flight with no shares or receives.
     model.setup_request = SetupRequest::Pending {

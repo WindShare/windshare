@@ -311,6 +311,158 @@ fn concurrent_receive_fences_survive_unrelated_snapshots_and_release_per_reply()
     assert!(controller.model().pending_receive_starts.is_empty());
 }
 
+#[test]
+fn unscoped_receive_launches_count_as_unfinished_work_until_represented_or_rejected() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    seed_receive_session(&controller, &mut pending, &serde_json::json!([]));
+    assert!(!controller.model().has_unfinished_work());
+
+    let whole_op = controller
+        .receive_download(ReceiveDownloadInput {
+            session_id: "rs:1".into(),
+            destination: "/tmp/downloads".into(),
+            selection: ReceiveSelection::All,
+            display_name: Some("bundle".into()),
+            display_kind: None,
+            connectivity: None,
+        })
+        .unwrap();
+    pending.insert(
+        1,
+        Request {
+            id: "1".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    let _nodes_op = controller
+        .receive_download(ReceiveDownloadInput {
+            session_id: "rs:1".into(),
+            destination: "/tmp/downloads".into(),
+            selection: ReceiveSelection::Nodes {
+                default_selected: false,
+                include_directory_ids: vec!["d1".into()],
+                include_file_ids: Vec::new(),
+                exclude_directory_ids: Vec::new(),
+                exclude_file_ids: Vec::new(),
+            },
+            display_name: Some("subset".into()),
+            display_kind: None,
+            connectivity: None,
+        })
+        .unwrap();
+    pending.insert(
+        2,
+        Request {
+            id: "2".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+
+    let queued = controller.model();
+    assert!(queued.has_active_receives());
+    assert!(queued.unfinished_work().has_receives());
+    assert!(queued.has_unfinished_work());
+    assert_eq!(queued.pending_receive_starts.len(), 2);
+
+    // Transient reconnect preserves pending launches because pump replays them.
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Reconnecting("transient drop".into()));
+    });
+    assert!(controller.model().has_unfinished_work());
+    controller.shared.update(|draft| {
+        draft.set_connection(Connection::Connected);
+    });
+
+    // Rejecting request #2 clears its fence while #1 stays pending.
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"2","error":{"code":"share_stopped","message":"share ended"}}"#,
+    )
+    .unwrap();
+    assert_eq!(controller.model().pending_receive_starts.len(), 1);
+    assert!(controller.model().has_unfinished_work());
+
+    // Accepted reply for #1 hands off atomically to the host-authoritative transfer.
+    let ack_whole = serde_json::json!({
+        "version": 1,
+        "id": "1",
+        "snapshot": {
+            "session_id": "session-1",
+            "revision": 2,
+            "shares": [],
+            "receives": [{
+                "operation_id": whole_op,
+                "session_id": "rs:1",
+                "share_instance": "inst-a",
+                "name": "bundle",
+                "kind": "directory",
+                "destination": "/tmp/downloads/bundle",
+                "destination_root": "/tmp/downloads",
+                "state": "preparing"
+            }]
+        }
+    });
+    receive(&controller.shared, &mut pending, &ack_whole.to_string()).unwrap();
+    let represented = controller.model();
+    assert!(represented.pending_receive_starts.is_empty());
+    assert!(represented.has_active_receives());
+    assert!(represented.has_unfinished_work());
+
+    // Once the host transfer settles, unfinished work clears completely.
+    let completed = serde_json::json!({
+        "version": 1,
+        "snapshot": {
+            "session_id": "session-1",
+            "revision": 3,
+            "shares": [],
+            "receives": [{
+                "operation_id": whole_op,
+                "session_id": "rs:1",
+                "share_instance": "inst-a",
+                "name": "bundle",
+                "kind": "directory",
+                "destination": "/tmp/downloads/bundle",
+                "destination_root": "/tmp/downloads",
+                "state": "completed"
+            }]
+        }
+    });
+    receive(&controller.shared, &mut pending, &completed.to_string()).unwrap();
+    assert!(!controller.model().has_unfinished_work());
+
+    // Even an error-free ack without a snapshot releases the local fence instead of leaking.
+    assert!(
+        controller
+            .receive_download(ReceiveDownloadInput {
+                session_id: "rs:1".into(),
+                destination: "/tmp/downloads".into(),
+                selection: ReceiveSelection::All,
+                display_name: None,
+                display_kind: None,
+                connectivity: None,
+            })
+            .is_some()
+    );
+    pending.insert(
+        3,
+        Request {
+            id: "3".into(),
+            command: receiver.try_recv().unwrap(),
+        },
+    );
+    assert!(controller.model().has_unfinished_work());
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"3"}"#,
+    )
+    .unwrap();
+    assert!(controller.model().pending_receive_starts.is_empty());
+    assert!(!controller.model().has_unfinished_work());
+}
+
 fn receive_open_input(url: &str) -> ReceiveOpenInput {
     ReceiveOpenInput {
         url: url.into(),

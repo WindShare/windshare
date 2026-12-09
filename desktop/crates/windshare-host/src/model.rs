@@ -115,12 +115,33 @@ impl Operation {
     }
 }
 
-/// Logical entry target for an in-flight receive download, resume, or redownload
+/// Logical entry target for an in-flight single-entry receive launch
 /// awaiting its host reply (authoritative snapshot or rejection).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingReceiveTarget {
     pub share_instance: String,
     pub target_path: String,
+}
+
+/// Locally accepted receive launch (download, resume, or redownload) awaiting
+/// its host reply.
+///
+/// Every entry counts toward `Model::has_active_receives` so quitting before
+/// the first host snapshot prompts instead of dropping the queued command;
+/// `Entry` additionally binds a single-path target for Explorer row badges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingReceiveStart {
+    Entry(PendingReceiveTarget),
+    Unscoped,
+}
+
+impl PendingReceiveStart {
+    pub const fn entry(&self) -> Option<&PendingReceiveTarget> {
+        match self {
+            Self::Entry(target) => Some(target),
+            Self::Unscoped => None,
+        }
+    }
 }
 
 /// Active host work that quitting would interrupt or pause.
@@ -177,8 +198,9 @@ pub struct Model {
     pub operations: Vec<Operation>,
     /// Operation IDs with a queued stop/cancel not yet reflected by a host snapshot.
     pub stopping_operations: HashSet<String>,
-    /// Single-entry receive launches queued locally and awaiting their host reply.
-    pub pending_receive_starts: HashMap<u64, PendingReceiveTarget>,
+    /// Locally accepted receive launches (download, resume, or redownload)
+    /// queued for the host and awaiting their reply.
+    pub pending_receive_starts: HashMap<u64, PendingReceiveStart>,
     pub command_error: Option<Failure>,
     pub account_request: crate::AccountRequest,
     pub supershare_request: crate::SuperShareRequest,
@@ -223,9 +245,13 @@ impl Model {
     pub fn has_pending_receive_start(&self, share_instance: &str, target_path: &str) -> bool {
         !share_instance.is_empty()
             && !target_path.is_empty()
-            && self.pending_receive_starts.values().any(|target| {
-                target.share_instance == share_instance && target.target_path == target_path
-            })
+            && self
+                .pending_receive_starts
+                .values()
+                .filter_map(PendingReceiveStart::entry)
+                .any(|target| {
+                    target.share_instance == share_instance && target.target_path == target_path
+                })
     }
     pub fn account_busy(&self) -> bool {
         self.account_request.is_pending()
@@ -378,7 +404,8 @@ impl Model {
     }
 
     pub fn has_active_receives(&self) -> bool {
-        self.receives.iter().any(ReceiveTransfer::is_active)
+        !self.pending_receive_starts.is_empty()
+            || self.receives.iter().any(ReceiveTransfer::is_active)
     }
 
     pub fn unfinished_work(&self) -> UnfinishedWork {

@@ -1,6 +1,6 @@
 use crate::{
-    Command, Controller, Failure, PendingReceiveTarget, ReceiveBrowseInput, ReceiveDownloadInput,
-    ReceiveOpenInput, ReceiveSelection, model::ReceiveWireInput,
+    Command, Controller, Failure, PendingReceiveStart, PendingReceiveTarget, ReceiveBrowseInput,
+    ReceiveDownloadInput, ReceiveOpenInput, ReceiveSelection, model::ReceiveWireInput,
 };
 
 #[cfg(test)]
@@ -211,16 +211,18 @@ impl Controller {
         };
         let mut queued = false;
         self.shared.update(|draft| {
-            let target = single_path.and_then(|target_path| {
-                let session = draft.read().receive_session.as_ref()?;
-                (!session.share_instance.is_empty() && session.session_id == session_id).then(
-                    || PendingReceiveTarget {
-                        share_instance: session.share_instance.clone(),
-                        target_path,
-                    },
-                )
-            });
-            let pending_id = target.as_ref().map(|_| self.next_sequence());
+            let pending = single_path
+                .and_then(|target_path| {
+                    let session = draft.read().receive_session.as_ref()?;
+                    (!session.share_instance.is_empty() && session.session_id == session_id).then(
+                        || PendingReceiveTarget {
+                            share_instance: session.share_instance.clone(),
+                            target_path,
+                        },
+                    )
+                })
+                .map_or(PendingReceiveStart::Unscoped, PendingReceiveStart::Entry);
+            let pending_id = self.next_sequence();
             // Hold the model lock across enqueue and fence installation so a fast
             // loopback reply (accepted snapshot or rejection) can never outrun it.
             match self.enqueue_command(Command::ReceiveDownload {
@@ -231,9 +233,10 @@ impl Controller {
                 Ok(()) => {
                     queued = true;
                     draft.set_command_error(None);
-                    if let (Some(id), Some(target)) = (pending_id, target) {
-                        draft.write().pending_receive_starts.insert(id, target);
-                    }
+                    draft
+                        .write()
+                        .pending_receive_starts
+                        .insert(pending_id, pending);
                 }
                 Err(error) => {
                     let reason = error.reason();
@@ -293,7 +296,7 @@ impl Controller {
         &self,
         operation_id: &str,
         connectivity: Option<crate::ReceiveConnectivity>,
-        make_command: impl FnOnce(String, Option<ReceiveWireInput>, Option<u64>) -> Command,
+        make_command: impl FnOnce(String, Option<ReceiveWireInput>, u64) -> Command,
     ) -> bool {
         let receive = connectivity.map(|choice| ReceiveWireInput {
             connectivity: Some(choice),
@@ -301,7 +304,7 @@ impl Controller {
         });
         let mut queued = false;
         self.shared.update(|draft| {
-            let target = draft
+            let pending = draft
                 .read()
                 .receives
                 .iter()
@@ -313,15 +316,17 @@ impl Controller {
                 .map(|transfer| PendingReceiveTarget {
                     share_instance: transfer.share_instance.clone(),
                     target_path: transfer.target_path.clone(),
-                });
-            let pending_id = target.as_ref().map(|_| self.next_sequence());
+                })
+                .map_or(PendingReceiveStart::Unscoped, PendingReceiveStart::Entry);
+            let pending_id = self.next_sequence();
             match self.enqueue_command(make_command(operation_id.into(), receive, pending_id)) {
                 Ok(()) => {
                     queued = true;
                     draft.set_command_error(None);
-                    if let (Some(id), Some(target)) = (pending_id, target) {
-                        draft.write().pending_receive_starts.insert(id, target);
-                    }
+                    draft
+                        .write()
+                        .pending_receive_starts
+                        .insert(pending_id, pending);
                 }
                 Err(error) => draft.set_command_error(Some(error.into_failure())),
             }
