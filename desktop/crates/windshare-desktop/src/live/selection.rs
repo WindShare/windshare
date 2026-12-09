@@ -368,8 +368,17 @@ impl Desktop {
                 match result {
                     Ok(Some(paths)) => {
                         if let Some(folder) = paths.into_iter().next() {
-                            crate::preferences::select_download_directory(folder, cx);
-                            this.refresh_retained_receives(cx);
+                            match crate::preferences::select_download_directory(&folder, cx) {
+                                Ok(()) => this.refresh_retained_receives(cx),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        event = "desktop.save_directory_picker_rejected",
+                                        picker_token = token.as_u64(),
+                                        %error,
+                                    );
+                                    this.report_download_directory_error(error, cx);
+                                }
+                            }
                         }
                     }
                     Ok(None) => tracing::info!(

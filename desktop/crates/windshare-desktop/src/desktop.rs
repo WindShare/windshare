@@ -141,12 +141,7 @@ impl Desktop {
         if let Runtime::Native(session) = &runtime {
             subscriptions.push(Self::observe_runtime(&session.host, window, cx));
             Self::observe_activations(session.application.clone(), window, cx);
-            if session.model(cx).connection == windshare_host::Connection::Connected {
-                let destination = cx
-                    .global::<crate::preferences::DownloadDirectorySettings>()
-                    .destination_path();
-                session.controller(cx).receive_refresh_retained(destination);
-            }
+            session.refresh_initial_retained_receives(cx);
             let view = cx.entity().downgrade();
             // Visibility can change while the window is no longer drawing frames.
             subscriptions.push(window.observe_window_visibility(move |_, window, cx| {

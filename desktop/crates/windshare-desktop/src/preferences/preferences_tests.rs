@@ -69,6 +69,27 @@ fn receive_connectivity_defaults_to_auto_and_survives_restart() {
     assert_round_trip(&ReceiveConnectivityPreference::ALL);
 }
 
+#[cfg(unix)]
+fn non_utf8_path() -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+
+    PathBuf::from(std::ffi::OsString::from_vec(
+        b"/tmp/windshare-\xff-dir".to_vec(),
+    ))
+}
+
+#[cfg(windows)]
+fn non_utf8_path() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+
+    PathBuf::from(std::ffi::OsString::from_wide(&[
+        u16::from(b'C'),
+        u16::from(b':'),
+        u16::from(b'\\'),
+        0xD800,
+    ]))
+}
+
 #[test]
 fn download_directory_persists_custom_path_and_resets_cleanly() {
     let directory = tempfile::tempdir().unwrap();
@@ -76,20 +97,27 @@ fn download_directory_persists_custom_path_and_resets_cleanly() {
     let custom_dir = directory.path().join("SavedFiles");
 
     let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
-    assert_eq!(settings.custom, None);
+    assert!(!settings.has_custom());
+    assert_eq!(settings.custom_path(), None);
     assert_eq!(settings.persistence, Persistence::Saved);
 
-    settings.select(custom_dir.clone());
+    assert_eq!(settings.select(&custom_dir), Ok(()));
     assert_eq!(settings.persistence, Persistence::Saved);
+    assert!(settings.has_custom());
     assert_eq!(settings.effective_path(), custom_dir);
+    assert_eq!(
+        settings.destination_path().unwrap(),
+        custom_dir.to_str().unwrap()
+    );
     assert_eq!(settings.display_name(), "SavedFiles");
 
     let reopened = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
-    assert_eq!(reopened.custom, Some(custom_dir));
+    assert_eq!(reopened.custom_path(), Some(custom_dir.as_path()));
 
     settings.reset_to_default();
     assert_eq!(settings.persistence, Persistence::Saved);
-    assert_eq!(settings.custom, None);
+    assert!(!settings.has_custom());
+    assert_eq!(settings.custom_path(), None);
     assert!(!pref_path.exists());
 }
 
@@ -107,15 +135,21 @@ fn download_directory_preserves_exact_whitespace_and_rejects_corrupt_storage() {
     ] {
         let custom_dir = directory.path().join(leaf);
         let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
-        settings.select(custom_dir.clone());
+        assert_eq!(settings.select(&custom_dir), Ok(()));
         assert_eq!(settings.persistence, Persistence::Saved);
         assert_eq!(settings.effective_path(), custom_dir);
-        assert_eq!(settings.destination_path(), custom_dir.to_str().unwrap());
+        assert_eq!(
+            settings.destination_path().unwrap(),
+            custom_dir.to_str().unwrap()
+        );
 
         let reopened = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
         assert_eq!(reopened.persistence, Persistence::Saved);
-        assert_eq!(reopened.custom, Some(custom_dir.clone()));
-        assert_eq!(reopened.destination_path(), custom_dir.to_str().unwrap());
+        assert_eq!(reopened.custom_path(), Some(custom_dir.as_path()));
+        assert_eq!(
+            reopened.destination_path().unwrap(),
+            custom_dir.to_str().unwrap()
+        );
 
         // Appending a trailing newline outside the JSON string must not alter
         // the encoded path.
@@ -124,7 +158,7 @@ fn download_directory_preserves_exact_whitespace_and_rejects_corrupt_storage() {
         fs::write(&pref_path, raw).unwrap();
         let edited = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
         assert_eq!(edited.persistence, Persistence::Saved);
-        assert_eq!(edited.custom, Some(custom_dir));
+        assert_eq!(edited.custom_path(), Some(custom_dir.as_path()));
     }
 
     for invalid in [
@@ -136,15 +170,113 @@ fn download_directory_preserves_exact_whitespace_and_rejects_corrupt_storage() {
     ] {
         fs::write(&pref_path, invalid).unwrap();
         let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
-        assert_eq!(settings.custom, None);
+        assert_eq!(settings.custom_path(), None);
         assert_eq!(settings.persistence, Persistence::LoadFailed);
 
         let replacement = directory.path().join("Recovered\u{00A0}");
-        settings.select(replacement.clone());
+        assert_eq!(settings.select(&replacement), Ok(()));
         assert_eq!(settings.persistence, Persistence::Saved);
         let reopened = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
-        assert_eq!(reopened.custom, Some(replacement));
+        assert_eq!(reopened.custom_path(), Some(replacement.as_path()));
     }
+}
+
+#[test]
+fn download_directory_rejects_non_utf8_and_blank_selection_without_activating_or_corrupting() {
+    let directory = tempfile::tempdir().unwrap();
+    let pref_path = directory.path().join("desktop").join("download_directory");
+    let custom_dir = directory.path().join("SavedFiles");
+    let invalid = non_utf8_path();
+    assert!(invalid.to_str().is_none());
+
+    let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+    assert_eq!(
+        settings.select(&invalid),
+        Err(DownloadDirectoryError::NonUtf8Path)
+    );
+    assert_eq!(
+        settings.select(Path::new("   ")),
+        Err(DownloadDirectoryError::EmptyPath)
+    );
+    assert!(!settings.has_custom());
+    assert_eq!(settings.persistence, Persistence::Saved);
+    assert!(!pref_path.exists());
+
+    assert_eq!(settings.select(&custom_dir), Ok(()));
+    assert_eq!(settings.persistence, Persistence::Saved);
+
+    assert_eq!(
+        settings.select(&invalid),
+        Err(DownloadDirectoryError::NonUtf8Path)
+    );
+    assert_eq!(
+        settings.select(Path::new("")),
+        Err(DownloadDirectoryError::EmptyPath)
+    );
+    assert_eq!(settings.custom_path(), Some(custom_dir.as_path()));
+    assert_eq!(
+        settings.destination_path().unwrap(),
+        custom_dir.to_str().unwrap()
+    );
+    assert_eq!(settings.persistence, Persistence::Saved);
+
+    let reopened = DownloadDirectorySettings::load_from(Some(pref_path));
+    assert_eq!(reopened.custom_path(), Some(custom_dir.as_path()));
+}
+
+#[test]
+fn download_directory_keeps_live_valid_choice_when_preference_save_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("blocked");
+    fs::write(&parent, "not a directory").unwrap();
+    let pref_path = parent.join("download_directory");
+    let custom_dir = directory.path().join("SavedFiles");
+
+    let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+    assert_eq!(settings.select(&custom_dir), Ok(()));
+    assert_eq!(settings.custom_path(), Some(custom_dir.as_path()));
+    assert_eq!(
+        settings.destination_path().unwrap(),
+        custom_dir.to_str().unwrap()
+    );
+    assert_eq!(settings.persistence, Persistence::SaveFailed);
+
+    assert_eq!(
+        settings.select(&non_utf8_path()),
+        Err(DownloadDirectoryError::NonUtf8Path)
+    );
+    assert_eq!(settings.custom_path(), Some(custom_dir.as_path()));
+    assert_eq!(settings.persistence, Persistence::SaveFailed);
+
+    fs::remove_file(&parent).unwrap();
+    settings.retry_save();
+    assert_eq!(settings.persistence, Persistence::Saved);
+
+    let reopened = DownloadDirectorySettings::load_from(Some(pref_path));
+    assert_eq!(reopened.custom_path(), Some(custom_dir.as_path()));
+}
+
+#[test]
+fn download_directory_rejects_non_utf8_default_destination_without_lossy_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let pref_path = directory.path().join("desktop").join("download_directory");
+    let custom_dir = directory.path().join("SavedFiles");
+
+    let mut settings = DownloadDirectorySettings::load_from(Some(pref_path));
+    assert_eq!(
+        settings.destination_path_with_default(non_utf8_path),
+        Err(DownloadDirectoryError::NonUtf8Path)
+    );
+    assert_eq!(
+        settings.destination_path_with_default(|| PathBuf::from("   ")),
+        Err(DownloadDirectoryError::EmptyPath)
+    );
+
+    assert_eq!(settings.select(&custom_dir), Ok(()));
+    assert_eq!(
+        settings.destination_path_with_default(non_utf8_path),
+        Ok(custom_dir.to_str().unwrap().to_owned())
+    );
 }
 
 #[test]

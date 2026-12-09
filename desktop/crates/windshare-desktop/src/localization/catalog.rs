@@ -500,6 +500,8 @@ messages! {
     ParentFolder => ("Parent folder", "返回上一级"),
     CloseNotice => ("Close", "关闭"),
     OpenDownloadFolder => ("Open folder", "打开文件夹"),
+    DownloadFolderInvalidEncoding => ("This download folder path uses an invalid text encoding. Choose another folder.", "该下载位置路径包含无效的文本编码，请选择其他文件夹。"),
+    DownloadFolderInvalidPath => ("This download folder path is empty. Choose another folder.", "该下载位置路径为空，请选择其他文件夹。"),
     DownloadFolderSaveFailed => ("Download folder changed, but could not be saved. Please retry.", "下载位置已切换，但无法保存，请重试。"),
     DownloadFolderLoadFailed => ("Could not read the saved download folder. Using the default.", "无法读取已保存的下载位置，暂时使用默认位置。"),
     ReceiveConnectionSaveFailed => ("Connection mode changed, but could not be saved. Please retry.", "接收连接方式已切换，但无法保存，请重试。"),

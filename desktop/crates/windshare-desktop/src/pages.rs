@@ -201,7 +201,7 @@ impl Desktop {
     fn download_folder_setting(theme: Theme, cx: &Context<Self>) -> Div {
         let settings = cx.global::<DownloadDirectorySettings>();
         let locale = language(cx);
-        let has_custom = settings.custom.is_some();
+        let has_custom = settings.has_custom();
         let display_path = Language::safe_display_name(&settings.display_path());
         column()
             .py(px(24.))

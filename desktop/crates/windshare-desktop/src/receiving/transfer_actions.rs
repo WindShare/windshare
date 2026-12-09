@@ -3,7 +3,7 @@ use crate::{
     live::Runtime,
     localization::{Text, language},
     model::{Action, Page},
-    preferences::{DownloadDirectorySettings, ReceiveConnectivitySettings},
+    preferences::{DownloadDirectoryError, DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
 use gpui::{Context, PromptButton, PromptLevel, Window};
 use std::path::Path;
@@ -145,12 +145,24 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let destination = cx.global::<DownloadDirectorySettings>().destination_path();
-        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
             return None;
         };
         let host = session.host.clone();
+        let destination = match cx.global::<DownloadDirectorySettings>().destination_path() {
+            Ok(destination) => destination,
+            Err(error) => {
+                tracing::warn!(
+                    event = "desktop.receive_download_rejected",
+                    session = std::process::id(),
+                    session_id = %session_id,
+                    %error,
+                );
+                self.report_download_directory_error(error, cx);
+                return None;
+            }
+        };
+        let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         // Yield any in-flight loading preview so the user's explicit download gets
         // full P2P/relay priority without fetching the file twice; already-decoded
         // previews stay visible and any loading lightbox closes cleanly.
@@ -376,6 +388,23 @@ impl Desktop {
         if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, crate::live::HostStore::receive_clear_completed);
+        }
+    }
+
+    pub(crate) fn report_download_directory_error(
+        &mut self,
+        error: DownloadDirectoryError,
+        cx: &mut Context<Self>,
+    ) {
+        let message = match error {
+            DownloadDirectoryError::NonUtf8Path => Text::DownloadFolderInvalidEncoding,
+            DownloadDirectoryError::EmptyPath => Text::DownloadFolderInvalidPath,
+        };
+        if let Runtime::Native(session) = &mut self.runtime {
+            session.error = Some(language(cx).text(message).to_owned());
+            cx.notify();
+        } else {
+            self.notify(message, cx);
         }
     }
 

@@ -1,15 +1,41 @@
 use super::{CONFIG_DIRECTORY, PREFERENCES_DIRECTORY, Persistence, storage_unavailable};
 use gpui::{App, BorrowAppContext, Global};
 use std::{
-    fs,
+    fmt, fs,
     io::{self, Write},
     path::{Path, PathBuf},
 };
 
 const DOWNLOAD_DIRECTORY_KEY: &str = "download_directory";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadDirectoryError {
+    NonUtf8Path,
+    EmptyPath,
+}
+
+impl DownloadDirectoryError {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::NonUtf8Path => "non_utf8_path",
+            Self::EmptyPath => "empty_path",
+        }
+    }
+}
+
+impl fmt::Display for DownloadDirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonUtf8Path => f.write_str("download directory path must be valid UTF-8"),
+            Self::EmptyPath => f.write_str("download directory path cannot be empty"),
+        }
+    }
+}
+
 pub struct DownloadDirectorySettings {
-    pub custom: Option<PathBuf>,
+    // Store only UTF-8-validated custom paths so both the preference file and
+    // the JSON host control protocol stay lossless without silent U+FFFD drift.
+    custom: Option<String>,
     pub persistence: Persistence,
     path: Option<PathBuf>,
 }
@@ -20,6 +46,14 @@ pub fn default_download_directory() -> PathBuf {
     dirs::download_dir()
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn validate_destination_path(path: &Path) -> Result<String, DownloadDirectoryError> {
+    let raw = path.to_str().ok_or(DownloadDirectoryError::NonUtf8Path)?;
+    if raw.trim().is_empty() {
+        return Err(DownloadDirectoryError::EmptyPath);
+    }
+    Ok(raw.to_owned())
 }
 
 impl DownloadDirectorySettings {
@@ -57,10 +91,38 @@ impl DownloadDirectorySettings {
         }
     }
 
+    pub const fn has_custom(&self) -> bool {
+        self.custom.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn custom_path(&self) -> Option<&Path> {
+        self.custom.as_deref().map(Path::new)
+    }
+
+    /// Native filesystem path for in-process OS actions such as revealing the folder.
     pub fn effective_path(&self) -> PathBuf {
         self.custom
-            .clone()
-            .unwrap_or_else(default_download_directory)
+            .as_deref()
+            .map_or_else(default_download_directory, PathBuf::from)
+    }
+
+    /// Lossless UTF-8 destination path required by the Go host JSON protocol.
+    ///
+    /// Never falls back to lossy conversion, so non-UTF-8 OS defaults cannot be
+    /// silently rewritten into replacement-character directories on disk.
+    pub fn destination_path(&self) -> Result<String, DownloadDirectoryError> {
+        self.destination_path_with_default(default_download_directory)
+    }
+
+    pub(super) fn destination_path_with_default(
+        &self,
+        default: impl FnOnce() -> PathBuf,
+    ) -> Result<String, DownloadDirectoryError> {
+        if let Some(custom) = &self.custom {
+            return Ok(custom.clone());
+        }
+        validate_destination_path(&default())
     }
 
     pub fn display_name(&self) -> String {
@@ -72,18 +134,31 @@ impl DownloadDirectorySettings {
             .map_or_else(|| target.to_string_lossy().into_owned(), str::to_owned)
     }
 
+    /// Lossy human-readable path for UI labels and tooltips only.
     pub fn display_path(&self) -> String {
         self.effective_path().to_string_lossy().into_owned()
     }
 
-    /// Exact native destination path sent to the host; kept separate from
-    /// `display_path` so UI formatting changes never rewrite filesystem targets.
-    pub fn destination_path(&self) -> String {
-        self.effective_path().to_string_lossy().into_owned()
-    }
-
-    pub fn select(&mut self, directory: PathBuf) {
-        self.custom = Some(directory);
+    pub fn select(&mut self, directory: &Path) -> Result<(), DownloadDirectoryError> {
+        // Reject unrepresentable or blank paths before mutating live state so an
+        // invalid folder neither masquerades as a retryable storage error nor
+        // reaches the Go host via lossy conversion. Valid paths still take effect
+        // live even if writing the preference file fails.
+        let validated = match validate_destination_path(directory) {
+            Ok(validated) => validated,
+            Err(error) => {
+                tracing::warn!(
+                    operation = "desktop.preference.rejected",
+                    session = std::process::id(),
+                    key = DOWNLOAD_DIRECTORY_KEY,
+                    reason = error.reason(),
+                    has_previous_custom = self.custom.is_some(),
+                    persistence = ?self.persistence,
+                );
+                return Err(error);
+            }
+        };
+        self.custom = Some(validated);
         self.persistence = match self.save() {
             Ok(()) => Persistence::Saved,
             Err(error) => {
@@ -97,6 +172,7 @@ impl DownloadDirectorySettings {
                 Persistence::SaveFailed
             }
         };
+        Ok(())
     }
 
     pub fn reset_to_default(&mut self) {
@@ -120,7 +196,7 @@ impl DownloadDirectorySettings {
         };
     }
 
-    fn read(path: &Path) -> io::Result<Option<PathBuf>> {
+    fn read(path: &Path) -> io::Result<Option<String>> {
         match fs::read_to_string(path) {
             Ok(raw) => {
                 let decoded: String = serde_json::from_str(&raw)
@@ -134,7 +210,7 @@ impl DownloadDirectorySettings {
                         "download directory preference is empty",
                     ));
                 }
-                Ok(Some(PathBuf::from(decoded)))
+                Ok(Some(decoded))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -143,25 +219,13 @@ impl DownloadDirectorySettings {
 
     fn save(&self) -> io::Result<()> {
         let path = self.path.as_deref().ok_or_else(storage_unavailable)?;
-        let Some(directory) = self.custom.as_deref() else {
+        let Some(raw_path) = self.custom.as_deref() else {
             return match fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error),
             };
         };
-        let raw_path = directory.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "download directory path must be valid UTF-8",
-            )
-        })?;
-        if raw_path.trim().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "download directory path cannot be empty",
-            ));
-        }
         // Encode as a JSON string so significant leading/trailing whitespace
         // survives round-trips even when an editor appends a trailing newline.
         let encoded = serde_json::to_string(raw_path)
@@ -181,8 +245,11 @@ impl DownloadDirectorySettings {
     }
 }
 
-pub fn select_download_directory(directory: PathBuf, cx: &mut App) {
-    cx.update_global::<DownloadDirectorySettings, _>(|settings, _| settings.select(directory));
+pub fn select_download_directory(
+    directory: &Path,
+    cx: &mut App,
+) -> Result<(), DownloadDirectoryError> {
+    cx.update_global::<DownloadDirectorySettings, _>(|settings, _| settings.select(directory))
 }
 
 pub fn reset_download_directory(cx: &mut App) {

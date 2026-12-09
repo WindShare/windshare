@@ -69,6 +69,24 @@ pub struct Session {
     retry_wakeup: Option<gpui::Task<()>>,
 }
 
+fn retained_destination_path(source: &'static str, cx: &App) -> Option<String> {
+    match cx
+        .global::<crate::preferences::DownloadDirectorySettings>()
+        .destination_path()
+    {
+        Ok(destination) => Some(destination),
+        Err(error) => {
+            tracing::warn!(
+                event = "desktop.receive_retained_refresh_skipped",
+                session = std::process::id(),
+                source,
+                %error,
+            );
+            None
+        }
+    }
+}
+
 impl Session {
     pub fn model<'a>(&self, cx: &'a App) -> &'a Arc<Model> {
         self.host.read(cx).model()
@@ -76,6 +94,15 @@ impl Session {
 
     pub fn controller<'a>(&self, cx: &'a App) -> &'a Controller {
         self.host.read(cx).controller()
+    }
+
+    pub(crate) fn refresh_initial_retained_receives(&self, cx: &App) {
+        if self.model(cx).connection != Connection::Connected {
+            return;
+        }
+        if let Some(destination) = retained_destination_path("startup", cx) {
+            self.controller(cx).receive_refresh_retained(destination);
+        }
     }
 }
 
@@ -332,9 +359,9 @@ impl Desktop {
         let Runtime::Native(session) = &self.runtime else {
             return;
         };
-        let destination = cx
-            .global::<crate::preferences::DownloadDirectorySettings>()
-            .destination_path();
+        let Some(destination) = retained_destination_path("runtime", cx) else {
+            return;
+        };
         let host = session.host.clone();
         host.update(cx, |store, cx| {
             store.receive_refresh_retained(destination, cx);
