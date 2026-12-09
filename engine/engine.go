@@ -48,6 +48,49 @@ func (failure *UnreleasedResourcesError) Error() string {
 
 func (failure *UnreleasedResourcesError) Unwrap() error { return failure.cause }
 
+func (failure *UnreleasedResourcesError) isStructuralShutdownError() bool { return failure != nil }
+
+// structuralShutdownError tags engine shutdown invariant failures outside
+// UnreleasedResourcesError (such as leaked revision or receive capacity) so
+// DescribeFailure classifies them as FailureUnexpected ahead of any co-joined
+// *TaskCleanupError without obscuring errors.Is/errors.As inspection.
+type structuralShutdownError struct {
+	err error
+}
+
+func wrapStructuralShutdownError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &structuralShutdownError{err: err}
+}
+
+func (failure *structuralShutdownError) Error() string {
+	if failure == nil || failure.err == nil {
+		return ""
+	}
+	return failure.err.Error()
+}
+
+func (failure *structuralShutdownError) Unwrap() error {
+	if failure == nil {
+		return nil
+	}
+	return failure.err
+}
+
+func (failure *structuralShutdownError) isStructuralShutdownError() bool {
+	return failure != nil && failure.err != nil
+}
+
+func isStructuralShutdownError(cause error) bool {
+	structural, ok := errors.AsType[interface {
+		error
+		isStructuralShutdownError() bool
+	}](cause)
+	return ok && structural.isStructuralShutdownError()
+}
+
 // TaskCleanupError identifies a task's local resource cleanup failure recorded
 // during task completion and surfaced by Engine.Close, keeping task-scoped
 // cleanup faults distinguishable from engine-level structural shutdown failures
@@ -76,37 +119,70 @@ func (failure *TaskCleanupError) Unwrap() error {
 
 func (failure *TaskCleanupError) taskCleanupError() *TaskCleanupError { return failure }
 
+// WithoutTaskCleanupError returns err with any well-formed leaf
+// *TaskCleanupError matching taskID (or any non-empty task ID when taskID is
+// empty) removed from top-level errors.Join trees. Engine-level structural
+// shutdown failures, other tasks' cleanup errors, malformed *TaskCleanupError
+// values, and opaquely wrapped errors are preserved intact so callers fail
+// closed while classifying only unreported shutdown errors.
+func WithoutTaskCleanupError(err error, taskID TaskID) error {
+	remaining, _ := excludeTaskCleanupError(err, taskID)
+	return remaining
+}
+
 // IsOnlyTaskCleanupError reports whether err is non-nil and consists solely of
 // one or more *TaskCleanupError values (optionally joined via errors.Join),
 // failing closed if any engine-level structural shutdown failure or unknown
 // error is present. When taskID is non-empty, every leaf *TaskCleanupError must
 // also belong to taskID.
 func IsOnlyTaskCleanupError(err error, taskID TaskID) bool {
+	remaining, removed := excludeTaskCleanupError(err, taskID)
+	return removed && remaining == nil
+}
+
+func excludeTaskCleanupError(err error, taskID TaskID) (error, bool) {
 	if err == nil {
-		return false
+		return nil, false
 	}
 	if tagged, ok := err.(interface{ taskCleanupError() *TaskCleanupError }); ok {
 		failure := tagged.taskCleanupError()
 		if failure == nil || failure.TaskID == "" || failure.Err == nil {
-			return false
+			return err, false
 		}
-		return taskID == "" || failure.TaskID == taskID
+		if taskID == "" || failure.TaskID == taskID {
+			return nil, true
+		}
+		return err, false
 	}
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		children := joined.Unwrap()
-		matched := false
+		var kept []error
+		removed := false
 		for _, child := range children {
 			if child == nil {
 				continue
 			}
-			if !IsOnlyTaskCleanupError(child, taskID) {
-				return false
+			childRemaining, childRemoved := excludeTaskCleanupError(child, taskID)
+			if childRemoved {
+				removed = true
 			}
-			matched = true
+			if childRemaining != nil {
+				kept = append(kept, childRemaining)
+			}
 		}
-		return matched
+		if !removed {
+			return err, false
+		}
+		switch len(kept) {
+		case 0:
+			return nil, true
+		case 1:
+			return kept[0], true
+		default:
+			return errors.Join(kept...), true
+		}
 	}
-	return false
+	return err, false
 }
 
 type managedTask interface {
@@ -297,8 +373,8 @@ func (engine *Engine) shutdown(active []managedTask) {
 	}
 	engine.network.Close()
 	engine.networkState.Close()
-	capacityErr := engine.revisions.Close()
-	receiveCapacityErr := engine.receiveCapacity.Close()
+	capacityErr := wrapStructuralShutdownError(engine.revisions.Close())
+	receiveCapacityErr := wrapStructuralShutdownError(engine.receiveCapacity.Close())
 	var retainedErr error
 	catalogUsage, cacheBytes := engine.catalog.Snapshot().Used, engine.cache.Used()
 	cacheErr := engine.cache.Close()
@@ -307,7 +383,12 @@ func (engine *Engine) shutdown(active []managedTask) {
 	}
 	engine.mu.Lock()
 	taskCleanupErrors := uint64(len(engine.cleanupErrors))
-	engine.closeErr = errors.Join(append(engine.cleanupErrors, capacityErr, receiveCapacityErr, retainedErr)...)
+	// Order engine-level structural shutdown failures ahead of task-scoped
+	// cleanup errors so raw close output leads with process invariant leaks.
+	closeErrors := make([]error, 0, 3+len(engine.cleanupErrors))
+	closeErrors = append(closeErrors, capacityErr, receiveCapacityErr, retainedErr)
+	closeErrors = append(closeErrors, engine.cleanupErrors...)
+	engine.closeErr = errors.Join(closeErrors...)
 	engine.cleanupErrors = nil
 	closeErr := engine.closeErr
 	engine.mu.Unlock()

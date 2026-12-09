@@ -50,7 +50,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	primaryErr := result.Err
 	if code == ExitOK && closeErr != nil && !isNonGatingReceiveCleanupCloseErr(closeErr, report.taskID, result) {
 		code = ExitFailure
-		primaryErr = closeErr
+		primaryErr = unreportedReceiveCloseErr(closeErr, report.taskID, result)
 	}
 	failure, hasFailure := engine.DescribeFailure(primaryErr)
 	if !hasFailure && result.Outcome == engine.OutcomeCancelled {
@@ -132,6 +132,25 @@ func isAlreadyReportedReceiveCleanupCloseErr(
 		return false
 	}
 	return engine.IsOnlyTaskCleanupError(closeErr, taskID)
+}
+
+// unreportedReceiveCloseErr removes this receive task's own already-reported
+// *TaskCleanupError from closeErr before primary failure classification so a
+// structural engine close failure or another task's cleanup failure is never
+// disguised as this task's cleanup error. Falls back to the full closeErr if
+// stripping would leave nothing to classify.
+func unreportedReceiveCloseErr(
+	closeErr error,
+	taskID engine.TaskID,
+	result engine.TaskCompletion[engine.ReceiveResult],
+) error {
+	if closeErr == nil || taskID == "" || result.CleanupError == nil {
+		return closeErr
+	}
+	if remaining := engine.WithoutTaskCleanupError(closeErr, taskID); remaining != nil {
+		return remaining
+	}
+	return closeErr
 }
 
 // isNonGatingReceiveCleanupCloseErr reports whether closeErr only re-surfaces a

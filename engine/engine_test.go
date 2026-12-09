@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +16,9 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
+	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -261,6 +264,141 @@ func TestIsOnlyTaskCleanupErrorFailsClosedOnStructuralAndMixedErrors(t *testing.
 		}
 		if IsOnlyTaskCleanupError(closeErr, current.ID()) || IsOnlyTaskCleanupError(closeErr, "") {
 			t.Fatalf("IsOnlyTaskCleanupError failed to reject mixed structural shutdown error: %v", closeErr)
+		}
+		if idxLeak, idxCleanup := strings.Index(closeErr.Error(), "engine shutdown retained"), strings.Index(closeErr.Error(), "task "); idxLeak < 0 || idxCleanup < 0 || idxLeak >= idxCleanup {
+			t.Fatalf("close error should list structural leak ahead of task cleanup: %q", closeErr.Error())
+		}
+	})
+}
+
+func TestWithoutTaskCleanupErrorPreservesUnreportedAndMalformedErrors(t *testing.T) {
+	causeA := errors.New("socket close failed")
+	causeB := errors.New("handle close failed")
+	taskA := &TaskCleanupError{TaskID: "e:1", Err: errors.Join(causeA, causeB)}
+	taskB := &TaskCleanupError{TaskID: "e:2", Err: causeB}
+	structural := &UnreleasedResourcesError{CacheBytes: 64}
+	plainLeak := errors.New("pool leak")
+	malformedNilInner := &TaskCleanupError{TaskID: "e:1"}
+	malformedEmptyID := &TaskCleanupError{Err: causeA}
+	wrappedTaskA := fmt.Errorf("close engine: %w", taskA)
+
+	if got := WithoutTaskCleanupError(nil, "e:1"); got != nil {
+		t.Fatalf("WithoutTaskCleanupError(nil) = %v, want nil", got)
+	}
+	if got := WithoutTaskCleanupError(taskA, "e:1"); got != nil {
+		t.Fatalf("WithoutTaskCleanupError(matching) = %v, want nil", got)
+	}
+	if got := WithoutTaskCleanupError(taskA, ""); got != nil {
+		t.Fatalf("WithoutTaskCleanupError(wildcard) = %v, want nil", got)
+	}
+	if got := WithoutTaskCleanupError(taskA, "e:2"); got != taskA {
+		t.Fatalf("WithoutTaskCleanupError(mismatched) = %v, want %v", got, taskA)
+	}
+	if got := WithoutTaskCleanupError(errors.Join(taskA, taskB), "e:1"); got != taskB {
+		t.Fatalf("WithoutTaskCleanupError(mixed tasks) = %v, want %v", got, taskB)
+	}
+	if got := WithoutTaskCleanupError(errors.Join(taskA, structural), "e:1"); got != structural {
+		t.Fatalf("WithoutTaskCleanupError(task + structural) = %v, want %v", got, structural)
+	}
+	if got := WithoutTaskCleanupError(errors.Join(taskA, structural, plainLeak), "e:1"); !errors.Is(got, structural) || !errors.Is(got, plainLeak) || errors.Is(got, causeA) {
+		t.Fatalf("WithoutTaskCleanupError(task + multiple leaks) = %v, want structural and plainLeak without causeA", got)
+	}
+	for name, err := range map[string]error{
+		"malformed nil inner":    malformedNilInner,
+		"malformed empty ID":     malformedEmptyID,
+		"typed nil task cleanup": (*TaskCleanupError)(nil),
+		"opaque wrapper":         wrappedTaskA,
+	} {
+		if got := WithoutTaskCleanupError(err, "e:1"); got != err {
+			t.Fatalf("WithoutTaskCleanupError(%s) = %v, want original error", name, got)
+		}
+	}
+}
+
+func TestDescribeFailurePrioritizesStructuralShutdownErrorsOverTaskCleanup(t *testing.T) {
+	outputIO, err := transferfault.NewOutput(transferfault.ScopeOutputPause, transferfault.OutputStateIO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredHandleCause := errors.New("close dirLock failed")
+	retiredHandleErr, ok := output.SealFailure(
+		transferfault.Wrap(outputIO, retiredHandleCause),
+		output.FailureDiagnostic{Stage: output.FailureClose, Fault: outputIO},
+	)
+	if !ok {
+		t.Fatal("SealFailure returned false")
+	}
+	netErr := &net.OpError{Op: "close", Net: "udp", Err: errors.New("socket close failed")}
+
+	t.Run("UnreleasedResourcesError supersedes co-joined TaskCleanupError regardless of join order", func(t *testing.T) {
+		structural := &UnreleasedResourcesError{CacheBytes: 128}
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "task output diagnostic before structural", err: errors.Join(&TaskCleanupError{TaskID: "e:1", Err: retiredHandleErr}, structural)},
+			{name: "structural before task output diagnostic", err: errors.Join(structural, &TaskCleanupError{TaskID: "e:1", Err: retiredHandleErr})},
+			{name: "task net op error before structural", err: errors.Join(&TaskCleanupError{TaskID: "e:1", Err: netErr}, structural)},
+			{name: "task deadline before structural", err: errors.Join(&TaskCleanupError{TaskID: "e:1", Err: context.DeadlineExceeded}, structural)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				failure, described := DescribeFailure(tc.err)
+				if !described || failure.Code != FailureUnexpected {
+					t.Fatalf("DescribeFailure(%v) = (%+v, %v), want FailureUnexpected", tc.err, failure, described)
+				}
+			})
+		}
+	})
+
+	t.Run("standalone TaskCleanupError preserves inner classification when no structural error is present", func(t *testing.T) {
+		failure, described := DescribeFailure(&TaskCleanupError{TaskID: "e:1", Err: context.DeadlineExceeded})
+		if !described || failure.Code != FailureDeadline {
+			t.Fatalf("DescribeFailure(standalone TaskCleanupError) = (%+v, %v), want FailureDeadline", failure, described)
+		}
+	})
+
+	t.Run("Engine.Close with live revision store and retired handle cleanup classifies as unexpected", func(t *testing.T) {
+		application, err := New(Config{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, _, err := newEngineTestRevisionStore(application.revisions, 1, content.DefaultShareCapacityLimits(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = store.Close() }()
+
+		current, err := start(application, context.Background(), func(context.Context, task.Control) task.Completion[int] {
+			return task.Completion[int]{
+				Outcome:      task.OutcomeSuccess,
+				CleanupError: retiredHandleErr,
+				CleanupClass: task.FailureLocal,
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := current.Wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		closeErr := application.Close(context.Background())
+		if _, ok := errors.AsType[*content.LiveStoresError](closeErr); !ok {
+			t.Fatalf("close error lost LiveStoresError: %v", closeErr)
+		}
+		if !errors.Is(closeErr, retiredHandleCause) {
+			t.Fatalf("close error lost task cleanup cause: %v", closeErr)
+		}
+		if IsOnlyTaskCleanupError(closeErr, current.ID()) {
+			t.Fatalf("IsOnlyTaskCleanupError failed to reject live-store leak: %v", closeErr)
+		}
+		failure, described := DescribeFailure(closeErr)
+		if !described || failure.Code != FailureUnexpected {
+			t.Fatalf("DescribeFailure(closeErr) = (%+v, %v), want FailureUnexpected", failure, described)
+		}
+		remaining := WithoutTaskCleanupError(closeErr, current.ID())
+		if _, ok := errors.AsType[*content.LiveStoresError](remaining); !ok || errors.Is(remaining, retiredHandleCause) {
+			t.Fatalf("WithoutTaskCleanupError(closeErr) = %v, want only LiveStoresError", remaining)
 		}
 	})
 }

@@ -207,6 +207,12 @@ func classifyError(cause error) (Failure, bool) {
 	if cause == nil {
 		return Failure{}, false
 	}
+	// Process-wide structural shutdown invariant leaks supersede any co-joined
+	// *TaskCleanupError so engine close failures never misclassify as
+	// destination, source, or relay faults.
+	if isStructuralShutdownError(cause) {
+		return Failure{Code: FailureUnexpected}, true
+	}
 	if f, ok := classifyDomainError(cause); ok {
 		return f, true
 	}

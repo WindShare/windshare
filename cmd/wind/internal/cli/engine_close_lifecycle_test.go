@@ -427,8 +427,36 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retiredHandleErr := transferfault.Wrap(outputIO, errors.New("close dirLock failed"))
+	retiredHandleErr, ok := output.SealFailure(
+		transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
+		output.FailureDiagnostic{Stage: output.FailureClose, Fault: outputIO},
+	)
+	if !ok {
+		t.Fatal("SealFailure returned false")
+	}
 	retiredHandleCloseErr := &engine.TaskCleanupError{TaskID: taskID, Err: retiredHandleErr}
+
+	settleRetiredHandleSuccess := func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] {
+		t.Helper()
+		receiveID, jobID := newGetReportingIDs(t)
+		retiredJob := successJob
+		retiredJob.Outcome = transfer.DirectTreeOutcomePaused
+		retiredJob.Settlement = transfer.DirectTreeSettlement{}
+		retiredJob.SettlementFailure = retiredHandleErr
+		retiredJob.SettlementFault = outputIO
+		settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+			Result:      retiredJob,
+			Retirement:  output.OperationRetired,
+			Destination: filepath.Join(t.TempDir(), "project"),
+			Operation:   receiveID,
+			Job:         jobID,
+			Elapsed:     time.Second,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settled
+	}
 
 	settleSuccess := func(t *testing.T, withRuntimeCleanup bool) engine.TaskCompletion[engine.ReceiveResult] {
 		t.Helper()
@@ -452,17 +480,18 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name          string
-		completion    func(*testing.T) engine.TaskCompletion[engine.ReceiveResult]
-		closeErr      error
-		wantExit      int
-		wantLevel     string
-		wantStatus    string
-		wantFailure   bool
-		wantCleanup   bool
-		wantCloseLine bool
-		present       []string
-		absent        []string
+		name            string
+		completion      func(*testing.T) engine.TaskCompletion[engine.ReceiveResult]
+		closeErr        error
+		wantExit        int
+		wantLevel       string
+		wantStatus      string
+		wantFailure     bool
+		wantFailureCode string
+		wantCleanup     bool
+		wantCloseLine   bool
+		present         []string
+		absent          []string
 	}{
 		{
 			name:        "task-only runtime cleanup closeErr keeps ExitOK green headline and suppresses duplicate close line",
@@ -476,27 +505,8 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:"},
 		},
 		{
-			name: "post-retirement handle close error after OperationRetired keeps ExitOK green headline and suppresses duplicate close line",
-			completion: func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] {
-				receiveID, jobID := newGetReportingIDs(t)
-				retiredJob := successJob
-				retiredJob.Outcome = transfer.DirectTreeOutcomePaused
-				retiredJob.Settlement = transfer.DirectTreeSettlement{}
-				retiredJob.SettlementFailure = retiredHandleErr
-				retiredJob.SettlementFault = outputIO
-				settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
-					Result:      retiredJob,
-					Retirement:  output.OperationRetired,
-					Destination: filepath.Join(t.TempDir(), "project"),
-					Operation:   receiveID,
-					Job:         jobID,
-					Elapsed:     time.Second,
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				return settled
-			},
+			name:        "post-retirement handle close error after OperationRetired keeps ExitOK green headline and suppresses duplicate close line",
+			completion:  settleRetiredHandleSuccess,
 			closeErr:    retiredHandleCloseErr,
 			wantExit:    ExitOK,
 			wantLevel:   "warn",
@@ -506,17 +516,77 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:", "Inspect", "could not be updated safely", "destination is busy", "before retrying"},
 		},
 		{
-			name:          "structural closeErr joined with task cleanup still fails closed",
-			completion:    func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] { return settleSuccess(t, true) },
-			closeErr:      errors.Join(taskCloseErr, &engine.UnreleasedResourcesError{CacheBytes: 4096}),
-			wantExit:      ExitFailure,
-			wantLevel:     "error",
-			wantStatus:    "failed",
-			wantFailure:   true,
-			wantCleanup:   true,
-			wantCloseLine: true,
-			present:       []string{"wind: close application:", "4096 cached bytes", "Download failed", "Reason:", "Cleanup also failed:"},
-			absent:        []string{"Download completed", "Cleanup warning:"},
+			name:            "post-retirement handle close error joined with UnreleasedResourcesError fails closed as unexpected without blaming destination",
+			completion:      settleRetiredHandleSuccess,
+			closeErr:        errors.Join(retiredHandleCloseErr, &engine.UnreleasedResourcesError{CacheBytes: 4096}),
+			wantExit:        ExitFailure,
+			wantLevel:       "error",
+			wantStatus:      "failed",
+			wantFailure:     true,
+			wantFailureCode: "unexpected",
+			wantCleanup:     true,
+			wantCloseLine:   true,
+			present: []string{
+				"wind: close application:",
+				"4096 cached bytes",
+				"Download failed",
+				"Reason: An unexpected error occurred.",
+				"Cleanup also failed: Could not finish closing transfer resources cleanly.",
+			},
+			absent: []string{"Download completed", "Cleanup warning:", "could not be updated safely", "destination is busy", "Check folder permissions"},
+		},
+		{
+			name:            "post-retirement handle close error joined with plain structural close error strips self task cleanup before classifying primary failure",
+			completion:      settleRetiredHandleSuccess,
+			closeErr:        errors.Join(retiredHandleCloseErr, errors.New("receive capacity leak")),
+			wantExit:        ExitFailure,
+			wantLevel:       "error",
+			wantStatus:      "failed",
+			wantFailure:     true,
+			wantFailureCode: "unexpected",
+			wantCleanup:     true,
+			wantCloseLine:   true,
+			present: []string{
+				"wind: close application:",
+				"receive capacity leak",
+				"Download failed",
+				"Reason: An unexpected error occurred.",
+				"Cleanup also failed: Could not finish closing transfer resources cleanly.",
+			},
+			absent: []string{"Download completed", "Cleanup warning:", "could not be updated safely", "destination is busy"},
+		},
+		{
+			name:            "post-retirement handle close error joined with another task cleanup timeout reports the other task failure",
+			completion:      settleRetiredHandleSuccess,
+			closeErr:        errors.Join(retiredHandleCloseErr, &engine.TaskCleanupError{TaskID: "eng-1:99", Err: context.DeadlineExceeded}),
+			wantExit:        ExitFailure,
+			wantLevel:       "error",
+			wantStatus:      "failed",
+			wantFailure:     true,
+			wantFailureCode: "deadline",
+			wantCleanup:     true,
+			wantCloseLine:   true,
+			present: []string{
+				"wind: close application:",
+				"Download failed",
+				"Reason: The operation timed out.",
+				"Cleanup also failed: Could not finish closing transfer resources cleanly.",
+			},
+			absent: []string{"Download completed", "Cleanup warning:", "could not be updated safely", "destination is busy"},
+		},
+		{
+			name:            "structural closeErr joined with task cleanup still fails closed",
+			completion:      func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] { return settleSuccess(t, true) },
+			closeErr:        errors.Join(taskCloseErr, &engine.UnreleasedResourcesError{CacheBytes: 4096}),
+			wantExit:        ExitFailure,
+			wantLevel:       "error",
+			wantStatus:      "failed",
+			wantFailure:     true,
+			wantFailureCode: "unexpected",
+			wantCleanup:     true,
+			wantCloseLine:   true,
+			present:         []string{"wind: close application:", "4096 cached bytes", "Download failed", "Reason: An unexpected error occurred.", "Cleanup also failed:"},
+			absent:          []string{"Download completed", "Cleanup warning:"},
 		},
 		{
 			name:          "task cleanup closeErr from another task fails closed",
@@ -685,6 +755,9 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 				if payload.ResultStatus != tc.wantStatus || payload.ExitCode != tc.wantExit ||
 					(payload.Failure != nil) != tc.wantFailure || (payload.CleanupFailure != nil) != tc.wantCleanup {
 					t.Fatalf("transfer_settled payload = %+v", payload)
+				}
+				if tc.wantFailureCode != "" && (payload.Failure == nil || payload.Failure.Code != tc.wantFailureCode) {
+					t.Fatalf("transfer_settled failure = %+v, want code %q", payload.Failure, tc.wantFailureCode)
 				}
 			}
 			if !found {
