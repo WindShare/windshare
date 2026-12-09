@@ -58,7 +58,7 @@ func probeDirectoryTraversal(handle *os.File) error {
 		return err
 	}
 	if probeErr != nil {
-		return &fs.PathError{Op: "fstatat", Path: handle.Name(), Err: probeErr}
+		return &os.SyscallError{Syscall: "fstatat", Err: probeErr}
 	}
 	return nil
 }

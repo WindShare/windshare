@@ -168,7 +168,8 @@ func (source *SelectedCatalogSource) traceChildTraversalProbeDeferred(
 		"cause":         diag.Text(diagnosticErrorCause(err)),
 	}
 	record := diag.New("catalog_source_policy", fields)
-	if !request.AttemptID.IsZero() || !request.Generation.IsZero() {
+	directory, _ := request.Directory.DirectoryID()
+	if !directory.IsZero() || !request.AttemptID.IsZero() || !request.Generation.IsZero() {
 		record = record.Correlate(catalogScanCorrelation(request))
 	}
 	source.diagnostics.Emit(record)

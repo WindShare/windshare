@@ -211,10 +211,37 @@ func denyCatalogTraversal(t *testing.T, path string) {
 	if err := os.Chmod(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(path, "inside.txt")); err == nil {
+	// OpenRoot still opens the readable directory FD, while Open(".") performs
+	// an openat(".") lookup that requires search permission without assuming
+	// any specific child entry exists inside path.
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		t.Fatalf("traversal-denial fixture open root: %v", err)
+	}
+	defer root.Close()
+	if probe, err := root.Open("."); err == nil {
+		_ = probe.Close()
 		t.Skip("current privileges bypass search permissions")
 	} else if !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("traversal-denial fixture: %v", err)
+	}
+}
+
+func TestCatalogSelectionRejectsListableButUntraversableExplicitRoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "untraversable-root")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	denyCatalogTraversal(t, path)
+	source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+		Paths: []string{path}, SyntheticRoot: catalog.DirectoryID{1},
+	})
+	if source != nil {
+		_ = source.Close()
+	}
+	var sourceErr *catalog.SourceError
+	if !errors.Is(err, fs.ErrPermission) || !errors.As(err, &sourceErr) || sourceErr.Failure != catalog.SourceFailureAccessDenied {
+		t.Fatalf("explicit untraversable selection = %v, want SourceFailureAccessDenied wrapping fs.ErrPermission", err)
 	}
 }
 
