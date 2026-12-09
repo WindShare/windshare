@@ -1,6 +1,7 @@
 use crate::{
     Authority, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier, Rate, Store,
     StoredPassword,
+    admission::ThrottleTarget,
     password::invalid_credentials,
     registration::{digest, username},
     store::{key, load, save},
@@ -89,7 +90,11 @@ impl<R: Store, E: Environment> Authority<R, E> {
         name: &str,
         verifier: &PasswordVerifier,
     ) -> Result<String> {
-        self.check_throttle("admin-login", source.as_bytes(), &ADMIN_LOGIN_SOURCE_RATE)?;
+        self.check_throttle(
+            "admin-login",
+            ThrottleTarget::Source(source),
+            &ADMIN_LOGIN_SOURCE_RATE,
+        )?;
         let administrator =
             load::<Administrator>(&self.store, ADMINISTRATOR_KEY)?.ok_or(Fault::Invalid)?;
         if username(name)? != administrator.username {
@@ -104,8 +109,16 @@ impl<R: Store, E: Environment> Authority<R, E> {
             return Err(invalid_credentials().into());
         }
         self.throttle_all([
-            ("admin-login", source.as_bytes(), ADMIN_LOGIN_SOURCE_RATE),
-            ("admin-login-global", b"global", ADMIN_LOGIN_GLOBAL_RATE),
+            (
+                "admin-login",
+                ThrottleTarget::Source(source),
+                ADMIN_LOGIN_SOURCE_RATE,
+            ),
+            (
+                "admin-login-global",
+                ThrottleTarget::Global,
+                ADMIN_LOGIN_GLOBAL_RATE,
+            ),
         ])?;
         if !administrator
             .password
@@ -159,12 +172,12 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.throttle_all([
             (
                 "admin-password",
-                source.as_bytes(),
+                ThrottleTarget::Source(source),
                 ADMIN_PASSWORD_CHANGE_SOURCE_RATE,
             ),
             (
                 "admin-password-global",
-                b"global",
+                ThrottleTarget::Global,
                 ADMIN_PASSWORD_CHANGE_GLOBAL_RATE,
             ),
         ])?;

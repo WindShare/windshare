@@ -501,3 +501,134 @@ fn email_registration_recovers_existing_accounts_and_blocks_evasion() {
         Some(Fault::Verification { challenge }) if challenge.id.is_empty()
     ));
 }
+
+#[test]
+fn email_recipient_account_and_global_throttles_survive_utc_day_rollover() {
+    let mut authority = fixture();
+    let next_midnight = (authority.environment.now / DAY_SECONDS + 1) * DAY_SECONDS;
+    authority.environment.now = next_midnight - 5;
+    authority.environment.registration_email_configured = true;
+    let mut settings = authority.settings().unwrap();
+    settings.registration = RegistrationPolicy::Email;
+    save(&mut authority.store, "settings", &settings).unwrap();
+
+    // Exhaust email-recipient (3) at 5s before UTC midnight.
+    let victim = Mailbox::parse("victim@gmail.com").unwrap();
+    for idx in 0..3u8 {
+        authority
+            .deliver_email(
+                &format!("r-ip-{idx}"),
+                registration_email(&registration(1 + idx)),
+                &victim,
+            )
+            .unwrap();
+    }
+    let unkeyed_recipient = URL_SAFE_NO_PAD.encode(crate::registration::digest(victim.canonical()));
+    let recipient_rows = authority
+        .store
+        .scan("throttle/email-recipient/", None)
+        .unwrap();
+    assert_eq!(recipient_rows.len(), 1);
+    assert!(!recipient_rows[0].0.contains(victim.canonical()));
+    assert!(!recipient_rows[0].0.contains(&unkeyed_recipient));
+
+    // Exhaust email-account (3).
+    settings.registration = RegistrationPolicy::Automatic;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let secret = registration(10).client_secret;
+    authority.register("acct-seed", registration(10)).unwrap();
+    for idx in 0..3u8 {
+        let mailbox = Mailbox::parse(&format!("acct{idx}@163.com")).unwrap();
+        authority
+            .deliver_email(&format!("a-ip-{idx}"), profile_email(&secret), &mailbox)
+            .unwrap();
+    }
+
+    // Exhaust remaining email-global burst (54 left of 60).
+    settings.registration = RegistrationPolicy::Email;
+    save(&mut authority.store, "settings", &settings).unwrap();
+    for idx in 0..54u8 {
+        let mailbox = Mailbox::parse(&format!("g{idx}@qq.com")).unwrap();
+        authority
+            .deliver_email(
+                &format!("g-ip-{idx}"),
+                registration_email(&registration(20 + idx)),
+                &mailbox,
+            )
+            .unwrap();
+    }
+
+    // Crossing UTC midnight must not reset global, account, or recipient cooldowns.
+    authority.environment.now = next_midnight;
+    let global_err = authority
+        .deliver_email(
+            "post-ip-1",
+            registration_email(&registration(100)),
+            &Mailbox::parse("fresh1@qq.com").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        global_err.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 5 })
+    ));
+
+    authority.environment.now += 5;
+    let recipient_err = authority
+        .deliver_email("post-ip-2", registration_email(&registration(101)), &victim)
+        .unwrap_err();
+    assert!(matches!(
+        recipient_err.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 590 })
+    ));
+
+    let account_err = authority
+        .deliver_email(
+            "post-ip-3",
+            profile_email(&secret),
+            &Mailbox::parse("fresh2@qq.com").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        account_err.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 290 })
+    ));
+
+    // Pepper rotation must also preserve account and global limits.
+    authority.environment.peppers = PepperRing::parse(&format!(
+        "v2:{},v1:{}",
+        URL_SAFE_NO_PAD.encode([0xa5_u8; 32]),
+        URL_SAFE_NO_PAD.encode([0x5a_u8; 32])
+    ))
+    .unwrap();
+    let account_after_pepper = authority
+        .deliver_email(
+            "post-ip-4",
+            profile_email(&secret),
+            &Mailbox::parse("fresh3@qq.com").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        account_after_pepper.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 290 })
+    ));
+
+    // Only the single refilled global token is available; spending it immediately re-throttles.
+    authority
+        .deliver_email(
+            "post-ip-5",
+            registration_email(&registration(102)),
+            &Mailbox::parse("fresh4@qq.com").unwrap(),
+        )
+        .unwrap();
+    let global_after_pepper = authority
+        .deliver_email(
+            "post-ip-6",
+            registration_email(&registration(103)),
+            &Mailbox::parse("fresh5@qq.com").unwrap(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        global_after_pepper.downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 10 })
+    ));
+}

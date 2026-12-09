@@ -1,5 +1,6 @@
 use crate::{
     Authority, Challenge, Environment, Fault, Mailbox, Rate, RegistrationMode, Settings, Store,
+    admission::ThrottleTarget,
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
 };
@@ -273,19 +274,27 @@ impl<R: Store, E: Environment> Authority<R, E> {
         owner: EmailOwner,
         address: &Mailbox,
     ) -> Result<EmailDelivery> {
-        let source_limit = ("email-source", source.as_bytes(), EMAIL_SOURCE_RATE);
+        let source_limit = (
+            "email-source",
+            ThrottleTarget::Source(source),
+            EMAIL_SOURCE_RATE,
+        );
         let recipient_limit = (
             "email-recipient",
-            address.canonical().as_bytes(),
+            ThrottleTarget::Recipient(address.canonical()),
             EMAIL_RECIPIENT_RATE,
         );
-        let global_limit = ("email-global", b"global".as_slice(), EMAIL_GLOBAL_RATE);
+        let global_limit = ("email-global", ThrottleTarget::Global, EMAIL_GLOBAL_RATE);
         match &owner {
             EmailOwner::Registration(_) => {
                 self.throttle_all([source_limit, recipient_limit, global_limit])?;
             }
             EmailOwner::Account(id) => {
-                let account_limit = ("email-account", id.as_slice(), EMAIL_ACCOUNT_RATE);
+                let account_limit = (
+                    "email-account",
+                    ThrottleTarget::Account(id),
+                    EMAIL_ACCOUNT_RATE,
+                );
                 self.throttle_all([source_limit, recipient_limit, account_limit, global_limit])?;
             }
         }

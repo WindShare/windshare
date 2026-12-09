@@ -518,3 +518,100 @@ fn registration_rejects_credential_fields_and_consumes_pow_proof_atomically() {
     });
     assert!(serde_json::from_value::<Registration>(probe).is_err());
 }
+
+#[test]
+fn account_and_global_throttle_buckets_survive_day_rollover_and_pepper_rotation() {
+    let mut authority = fixture();
+    let next_midnight = (authority.environment.now / DAY_SECONDS + 1) * DAY_SECONDS;
+    authority.environment.now = next_midnight - 1;
+    let verifier = test_verifier("correct horse battery");
+    seed_password_account(&mut authority, 1, "alice", &verifier);
+    authority
+        .initialize_admin("init", "init", "admin", &verifier)
+        .unwrap();
+
+    for idx in 0..10 {
+        authority
+            .login(&format!("dist-{idx}"), "alice", &verifier)
+            .unwrap();
+    }
+    assert!(matches!(
+        fault_of(authority.login("dist-check", "alice", &verifier)),
+        Fault::RateLimited { retry_after: 60 }
+    ));
+
+    for idx in 0..30 {
+        authority
+            .admin_login(&format!("adm-{idx}"), "admin", &verifier)
+            .unwrap();
+    }
+    assert!(matches!(
+        fault_of(authority.admin_login("adm-check", "admin", &verifier)),
+        Fault::RateLimited { retry_after: 2 }
+    ));
+
+    for _ in 0..10 {
+        authority
+            .report("203.0.113.55", [7; 12], "spam".into())
+            .unwrap();
+    }
+    assert!(matches!(
+        fault_of(authority.report("203.0.113.55", [7; 12], "spam".into())),
+        Fault::RateLimited { retry_after: 60 }
+    ));
+
+    // Advance 1s across UTC midnight and rotate the active pepper.
+    authority.environment.now = next_midnight;
+    authority.environment.peppers = PepperRing::parse(&format!(
+        "v2:{},v1:{}",
+        URL_SAFE_NO_PAD.encode([0xa5_u8; 32]),
+        URL_SAFE_NO_PAD.encode([0x5a_u8; 32])
+    ))
+    .unwrap();
+
+    // Account and global cooldowns remain active, while source buckets rotate for privacy.
+    assert!(matches!(
+        fault_of(authority.login("post-midnight-ip", "alice", &verifier)),
+        Fault::RateLimited { retry_after: 59 }
+    ));
+    assert!(matches!(
+        fault_of(authority.admin_login("post-midnight-admin", "admin", &verifier)),
+        Fault::RateLimited { retry_after: 1 }
+    ));
+    authority
+        .report("203.0.113.55", [7; 12], "spam".into())
+        .unwrap();
+    let unkeyed_source = URL_SAFE_NO_PAD.encode(crate::registration::digest("203.0.113.55"));
+    assert!(
+        authority
+            .store
+            .scan("throttle/reports/", None)
+            .unwrap()
+            .iter()
+            .all(
+                |(stored, _)| !stored.contains("203.0.113.55") && !stored.contains(&unkeyed_source)
+            )
+    );
+
+    // Stable account and global rows stay under `throttle/*` so pruning still reclaims them.
+    authority.environment.now += 600;
+    authority
+        .report("203.0.113.99", [8; 12], "prune".into())
+        .unwrap();
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/account-login-account/", None)
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        authority
+            .store
+            .scan("throttle/admin-login-global/", None)
+            .unwrap()
+            .len(),
+        0
+    );
+}

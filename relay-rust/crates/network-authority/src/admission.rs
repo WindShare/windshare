@@ -7,7 +7,11 @@ use crate::{
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
-use windshare_relay_access::{entitlement::DAY_SECONDS, source::daily_bucket_digest};
+use windshare_relay_access::{
+    AccountId,
+    entitlement::DAY_SECONDS,
+    source::{daily_bucket_digest, hmac_sha256},
+};
 
 const SOURCE_BURSTS_FOR_WORK: u64 = 2;
 const WORK_ISSUANCE_HEADROOM: u64 = 4;
@@ -16,7 +20,21 @@ const GLOBAL_WORK_ISSUANCE_KEY: &str = "work-issuance-global";
 const SOURCE_BUCKET_DOMAIN: &[u8] = b"windshare/authority-source-bucket/v1";
 const SOURCE_LOG_DOMAIN: &[u8] = b"windshare/authority-source-log/v1";
 const THROTTLE_BUCKET_DOMAIN: &[u8] = b"windshare/authority-throttle-bucket/v1";
+const RECIPIENT_BUCKET_DOMAIN: &[u8] = b"windshare/authority-recipient-bucket/v1";
 const SOURCE_LOG_DIGEST_BYTES: usize = 16;
+
+#[derive(Clone, Copy)]
+pub enum ThrottleTarget<'a> {
+    /// Caller IP or `/64` source: rotates daily with the active pepper for IPv4 privacy.
+    Source(&'a str),
+    /// Canonical email recipient: keyed with the active pepper without UTC day rollover
+    /// so unregistered addresses resist offline inversion without resetting cooldowns at midnight.
+    Recipient(&'a str),
+    /// Internal random 128-bit account ID: stable across day rollover and pepper rotation.
+    Account(&'a AccountId),
+    /// Singleton global budget: stable across day rollover and pepper rotation.
+    Global,
+}
 
 #[derive(Clone, Copy)]
 pub struct AdmissionProof<'a> {
@@ -136,7 +154,7 @@ struct CreationContext<'a> {
 
 impl<R: Store, E: Environment> Authority<R, E> {
     fn daily_digest(&self, domain: &[u8], identity: &[u8], now: u64) -> [u8; 32] {
-        // Key source and throttle buckets with the active PASSWORD_PEPPER plus the UTC day
+        // Key source buckets and logs with the active PASSWORD_PEPPER plus the UTC day
         // epoch so stored keys and logs resist IPv4 inversion without requiring a new secret.
         daily_bucket_digest(
             self.environment.password_peppers().active_key(),
@@ -146,11 +164,24 @@ impl<R: Store, E: Environment> Authority<R, E> {
         )
     }
 
-    fn throttle_key(&self, scope: &str, identity: &[u8], now: u64) -> String {
-        key(
-            &format!("throttle/{scope}"),
-            &self.daily_digest(THROTTLE_BUCKET_DOMAIN, identity, now),
-        )
+    fn throttle_key(&self, scope: &str, target: ThrottleTarget<'_>, now: u64) -> String {
+        // Keep all throttle records under `throttle/*` so `prune_rate_limits` reclaims
+        // refilled rows while confining daily privacy rotation to source identifiers.
+        match target {
+            ThrottleTarget::Source(source) => key(
+                &format!("throttle/{scope}"),
+                &self.daily_digest(THROTTLE_BUCKET_DOMAIN, source.as_bytes(), now),
+            ),
+            ThrottleTarget::Recipient(canonical) => key(
+                &format!("throttle/{scope}"),
+                &hmac_sha256(
+                    self.environment.password_peppers().active_key(),
+                    &[RECIPIENT_BUCKET_DOMAIN, b"\0", canonical.as_bytes()],
+                ),
+            ),
+            ThrottleTarget::Account(account) => key(&format!("throttle/{scope}"), account),
+            ThrottleTarget::Global => format!("throttle/{scope}/global"),
+        }
     }
 
     fn source_log_tag(&self, source: &str, now: u64) -> String {
@@ -158,9 +189,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
         URL_SAFE_NO_PAD.encode(&digest[..SOURCE_LOG_DIGEST_BYTES])
     }
 
-    pub(crate) fn check_throttle(&self, scope: &str, identity: &[u8], rate: &Rate) -> Result<()> {
+    pub(crate) fn check_throttle(
+        &self,
+        scope: &str,
+        target: ThrottleTarget<'_>,
+        rate: &Rate,
+    ) -> Result<()> {
         let now = self.environment.now();
-        let bucket_key = self.throttle_key(scope, identity, now);
+        let bucket_key = self.throttle_key(scope, target, now);
         let bucket = TokenBucket::load(&self.store, &bucket_key, rate, now)?;
         let retry_after = bucket.retry_after(rate, now);
         if retry_after > 0 {
@@ -179,7 +215,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     ) -> Result<()> {
         self.throttle_all([(
             scope,
-            source.as_bytes(),
+            ThrottleTarget::Source(source),
             Rate {
                 burst,
                 refill_seconds,
@@ -189,14 +225,14 @@ impl<R: Store, E: Environment> Authority<R, E> {
 
     pub(crate) fn throttle_all<const N: usize>(
         &mut self,
-        limits: [(&str, &[u8], Rate); N],
+        limits: [(&str, ThrottleTarget<'_>, Rate); N],
     ) -> Result<()> {
         let now = self.environment.now();
         let mut buckets = Vec::with_capacity(N);
         let mut retry_after = 0;
         let mut blocking_scope = "";
-        for (scope, identity, rate) in limits {
-            let bucket_key = self.throttle_key(scope, identity, now);
+        for (scope, target, rate) in limits {
+            let bucket_key = self.throttle_key(scope, target, now);
             let bucket = TokenBucket::load(&self.store, &bucket_key, &rate, now)?;
             let wait = bucket.retry_after(&rate, now);
             if wait > retry_after {

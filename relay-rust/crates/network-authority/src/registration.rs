@@ -1,7 +1,7 @@
 use crate::{
     Account, Authority, Credential, Environment, Fault, PASSWORD_SALT_BYTES, PasswordVerifier,
     Profile, Rate, Registration, RegistrationPolicy, Session, Store, StoredPassword,
-    admission::AdmissionProof,
+    admission::{AdmissionProof, ThrottleTarget},
     password::invalid_credentials,
     profile::email_owner_key,
     store::{key, load, save},
@@ -205,7 +205,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     ) -> Result<Account> {
         self.check_throttle(
             "account-login",
-            source.as_bytes(),
+            ThrottleTarget::Source(source),
             &ACCOUNT_LOGIN_SOURCE_RATE,
         )?;
         let name = username(name)?;
@@ -233,11 +233,19 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.throttle_all([
             (
                 "account-login",
-                source.as_bytes(),
+                ThrottleTarget::Source(source),
                 ACCOUNT_LOGIN_SOURCE_RATE,
             ),
-            ("account-login-account", &id, ACCOUNT_LOGIN_ACCOUNT_RATE),
-            ("account-login-global", b"global", ACCOUNT_LOGIN_GLOBAL_RATE),
+            (
+                "account-login-account",
+                ThrottleTarget::Account(&id),
+                ACCOUNT_LOGIN_ACCOUNT_RATE,
+            ),
+            (
+                "account-login-global",
+                ThrottleTarget::Global,
+                ACCOUNT_LOGIN_GLOBAL_RATE,
+            ),
         ])?;
         if !password.verify(verifier, self.environment.password_peppers()) {
             tracing::debug!(event = "account_login_denied", account = ?id);
@@ -276,7 +284,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
     ) -> Result<Session> {
         self.check_throttle(
             "account-password-source",
-            source.as_bytes(),
+            ThrottleTarget::Source(source),
             &PASSWORD_CHANGE_SOURCE_RATE,
         )?;
         let name = username(name)?;
@@ -298,17 +306,17 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.throttle_all([
             (
                 "account-password-source",
-                source.as_bytes(),
+                ThrottleTarget::Source(source),
                 PASSWORD_CHANGE_SOURCE_RATE,
             ),
             (
                 "account-password-account",
-                &account.id,
+                ThrottleTarget::Account(&account.id),
                 PASSWORD_CHANGE_ACCOUNT_RATE,
             ),
             (
                 "account-password-global",
-                b"global",
+                ThrottleTarget::Global,
                 PASSWORD_CHANGE_GLOBAL_RATE,
             ),
         ])?;
