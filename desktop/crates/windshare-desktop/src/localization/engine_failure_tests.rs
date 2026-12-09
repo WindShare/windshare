@@ -143,6 +143,20 @@ fn cleanup_failure_messages_use_cleanup_context_instead_of_network_or_write_copy
         );
     }
 
+    // Runtime teardown copy omits meaningless retry_after countdowns while Output preserves them.
+    let mut with_retry_after = shared_deadline.clone();
+    with_retry_after.retry_after_ms = Some(5_000);
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        assert_eq!(
+            locale.cleanup_failure_message(&with_retry_after, ReceiveCleanupScope::Runtime),
+            locale.cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Runtime)
+        );
+        assert_ne!(
+            locale.cleanup_failure_message(&with_retry_after, ReceiveCleanupScope::Output),
+            locale.cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Output)
+        );
+    }
+
     // Empty raw messages still produce localized scope-specific fallback copy.
     let blank = Failure::new("receive_cleanup_failed", "   ");
     for locale in [Language::English, Language::SimplifiedChinese] {

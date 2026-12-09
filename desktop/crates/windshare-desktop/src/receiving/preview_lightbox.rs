@@ -379,11 +379,9 @@ impl Desktop {
                 .disabled(!can_redownload)
                 .on_press(cx.listener(move |this, (), window, cx| {
                     if inline_origin {
-                        this.receive_ui.inline_transfer_op = Some(operation_id.clone());
-                        this.redownload_native_receive(&operation_id, cx);
-                        this.close_receive_preview_overlay_if_open(window, cx);
+                        this.confirm_redownload_inline_preview(&operation_id, window, cx);
                     } else {
-                        this.redownload_entry_transfer(&operation_id, cx);
+                        this.redownload_entry_transfer(&operation_id, window, cx);
                     }
                 }));
         }

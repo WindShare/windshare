@@ -8,9 +8,6 @@ use windshare_host::{
 };
 use windshare_ui::Tone;
 
-const CODE_DISCARD_CLEANUP_PENDING: &str = "discard_cleanup_pending";
-const CODE_DISCARD_FAILED: &str = "discard_failed";
-const CODE_DISCARD_NEEDS_ATTENTION: &str = "discard_needs_attention";
 const CODE_RECEIVE_NEEDS_NEW_LINK: &str = "receive_needs_new_link";
 const ENGINE_CODE_OUTPUT_NEEDS_ATTENTION: &str = "output_needs_attention";
 
@@ -393,18 +390,56 @@ pub enum TransferNotice<'a> {
     SourceDrift,
 }
 
+/// Orders concrete transfer faults from highest operational urgency to lowest
+/// without heap allocation:
+/// `PrimaryError` > `CleanupError(Output)` > uncovered `Attention` > `CleanupError(Runtime)`.
+///
+/// Primary, secondary, and expanded detail views all project from this single
+/// ordering so compact drawerless surfaces and expanded rows never diverge or
+/// mask blocking on-disk attention behind non-blocking runtime teardown notes.
+fn ordered_fault_notices(transfer: &ReceiveTransfer) -> ([Option<TransferNotice<'_>>; 3], usize) {
+    let mut notices = [None; 3];
+    let mut len = 0;
+
+    if let Some(error) = transfer.error.as_ref() {
+        notices[len] = Some(TransferNotice::PrimaryError(error));
+        len += 1;
+    }
+
+    let cleanup = transfer.cleanup_failure();
+    if let Some((cleanup_error, ReceiveCleanupScope::Output)) = cleanup {
+        notices[len] = Some(if len == 0 {
+            TransferNotice::CleanupError(cleanup_error, ReceiveCleanupScope::Output)
+        } else {
+            TransferNotice::SecondaryCleanupError(cleanup_error, ReceiveCleanupScope::Output)
+        });
+        len += 1;
+    }
+
+    if !is_attention_covered(transfer) {
+        notices[len] = Some(TransferNotice::Attention(&transfer.attention));
+        len += 1;
+    }
+
+    if let Some((cleanup_error, ReceiveCleanupScope::Runtime)) = cleanup {
+        notices[len] = Some(if len == 0 {
+            TransferNotice::CleanupError(cleanup_error, ReceiveCleanupScope::Runtime)
+        } else {
+            TransferNotice::SecondaryCleanupError(cleanup_error, ReceiveCleanupScope::Runtime)
+        });
+        len += 1;
+    }
+
+    (notices, len)
+}
+
 // Host projection strips redundant link-exhaustion errors whenever persistent
 // attention is active, so UI selects projected errors and attention directly
 // without code guessing.
 pub fn transfer_primary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
-    if let Some(error) = transfer.error.as_ref() {
-        return Some(TransferNotice::PrimaryError(error));
-    }
-    if let Some((cleanup_error, scope)) = transfer.cleanup_failure() {
-        return Some(TransferNotice::CleanupError(cleanup_error, scope));
-    }
-    if !transfer.attention.is_empty() {
-        return Some(TransferNotice::Attention(&transfer.attention));
+    let (faults, _) = ordered_fault_notices(transfer);
+    if let Some(primary) = faults[0] {
+        return Some(primary);
     }
     if transfer.continuation == ReceiveContinuation::SourceChanged {
         return Some(TransferNotice::SourceChanged);
@@ -414,68 +449,58 @@ pub fn transfer_primary_notice(transfer: &ReceiveTransfer) -> Option<TransferNot
         .then_some(TransferNotice::SourceDrift)
 }
 
-/// Surfaces a secondary cleanup or persistent attention notice alongside a
-/// primary error so surfaces without a details drawer (single-file inline
-/// view, Explorer dock, and collapsed Transfers rows) never hide why
-/// resume or retry actions were disabled.
+/// Surfaces the second highest-priority fault notice alongside the primary
+/// notice so surfaces without a details drawer (single-file inline view,
+/// Explorer dock, and collapsed Transfers rows) never hide why resume or retry
+/// actions were disabled.
 pub fn transfer_secondary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
-    let primary_error = transfer.error.as_ref()?;
-    if let Some((cleanup_error, scope)) = transfer.cleanup_failure() {
-        return Some(TransferNotice::SecondaryCleanupError(cleanup_error, scope));
-    }
-    if !transfer.attention.is_empty() && !error_covers_attention(transfer, primary_error) {
-        return Some(TransferNotice::Attention(&transfer.attention));
-    }
-    None
+    let (faults, _) = ordered_fault_notices(transfer);
+    faults[1]
 }
 
-// Expanded details preserve primary failure, secondary cleanup/attention
-// guidance, and link-exhaustion notes via semantic deduplication rather than
-// comparing rendered localized strings.
+// Expanded details preserve all concrete faults plus link-exhaustion guidance
+// via semantic deduplication rather than comparing rendered localized strings.
 pub fn transfer_details_notices(transfer: &ReceiveTransfer) -> Vec<TransferNotice<'_>> {
-    let mut notices = Vec::new();
-    let primary = transfer_primary_notice(transfer);
-    if let Some(notice) = primary {
-        notices.push(notice);
-    }
-    let secondary = transfer_secondary_notice(transfer);
-    if let Some(notice) = secondary {
-        notices.push(notice);
-    }
-    let attention_already_shown = matches!(primary, Some(TransferNotice::Attention(_)))
-        || matches!(secondary, Some(TransferNotice::Attention(_)));
-    if !attention_already_shown
-        && !transfer.attention.is_empty()
-        && !transfer.is_cleanup_pending()
-        && !transfer
-            .error
-            .as_ref()
-            .is_some_and(|err| error_covers_attention(transfer, err))
-    {
-        notices.push(TransferNotice::Attention(&transfer.attention));
-    }
-    let source_changed_covered = matches!(primary, Some(TransferNotice::SourceChanged))
-        || transfer
-            .error
-            .as_ref()
-            .is_some_and(error_covers_source_changed);
+    let (faults, len) = ordered_fault_notices(transfer);
+    let mut notices: Vec<TransferNotice<'_>> = faults[..len].iter().flatten().copied().collect();
+    let source_changed_covered = transfer
+        .error
+        .as_ref()
+        .is_some_and(error_covers_source_changed);
     if transfer.continuation == ReceiveContinuation::SourceChanged && !source_changed_covered {
         notices.push(TransferNotice::SourceChanged);
+    } else if notices.is_empty() && transfer.has_source_drift {
+        notices.push(TransferNotice::SourceDrift);
     }
     notices
 }
 
-fn error_covers_attention(transfer: &ReceiveTransfer, error: &Failure) -> bool {
-    match error.code.as_str() {
-        CODE_DISCARD_CLEANUP_PENDING | CODE_DISCARD_FAILED => transfer.is_cleanup_pending(),
-        CODE_DISCARD_NEEDS_ATTENTION => {
-            !transfer.attention.is_empty() && !transfer.has_specific_attention()
+fn is_generic_attention_covered_by(transfer: &ReceiveTransfer, failure: &Failure) -> bool {
+    failure.engine_code.as_deref() == Some(ENGINE_CODE_OUTPUT_NEEDS_ATTENTION)
+        && !transfer.attention.is_empty()
+        && !transfer.has_specific_attention()
+}
+
+fn is_attention_covered(transfer: &ReceiveTransfer) -> bool {
+    if transfer.attention.is_empty() {
+        return true;
+    }
+    if transfer
+        .error
+        .as_ref()
+        .is_some_and(|err| is_generic_attention_covered_by(transfer, err))
+    {
+        return true;
+    }
+    match transfer.cleanup_failure() {
+        Some((cleanup_error, ReceiveCleanupScope::Output)) => {
+            // Output-scoped cleanup errors explain pending cleanup directly, and
+            // output_needs_attention cleanup errors cover generic attention
+            // without suppressing specific reasons like external folder edits.
+            transfer.is_cleanup_pending()
+                || is_generic_attention_covered_by(transfer, cleanup_error)
         }
-        _ => {
-            error.engine_code.as_deref() == Some(ENGINE_CODE_OUTPUT_NEEDS_ATTENTION)
-                && !transfer.attention.is_empty()
-                && !transfer.has_specific_attention()
-        }
+        Some((_, ReceiveCleanupScope::Runtime)) | None => false,
     }
 }
 

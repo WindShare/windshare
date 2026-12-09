@@ -12,6 +12,7 @@ mod progress_motion;
 mod selection;
 mod single_file;
 mod state;
+mod transfer_actions;
 mod transfer_binding;
 mod transfer_dock;
 

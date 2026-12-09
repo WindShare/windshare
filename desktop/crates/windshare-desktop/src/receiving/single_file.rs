@@ -500,6 +500,16 @@ impl Desktop {
                 ));
             return actions;
         }
+        if transfer.can_reveal_output() {
+            actions = actions.child(
+                Button::new("inline-open-folder", locale.text(Text::OpenFolder))
+                    .icon(Icon::Folder)
+                    .style(ButtonStyle::Secondary)
+                    .on_press(cx.listener(move |this, (), _, cx| {
+                        this.reveal_received_path(&target, cx);
+                    })),
+            );
+        }
         if transfer.can_pause {
             let pause_id = op_id.clone();
             actions = actions.child(
@@ -548,8 +558,8 @@ impl Desktop {
                     Button::new("inline-redownload", locale.text(Text::Redownload))
                         .icon(Icon::Refresh)
                         .style(ButtonStyle::Primary)
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.redownload_native_receive(&redl_id, cx);
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.confirm_redownload_native_receive(&redl_id, window, cx);
                         })),
                 );
             }
@@ -569,8 +579,8 @@ impl Desktop {
                         Button::new("inline-redownload", locale.text(Text::Redownload))
                             .icon(Icon::Refresh)
                             .style(ButtonStyle::Secondary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.redownload_native_receive(&redl_id, cx);
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redl_id, window, cx);
                             })),
                     );
             }
@@ -582,8 +592,8 @@ impl Desktop {
                         Button::new("inline-redownload", locale.text(Text::Redownload))
                             .icon(Icon::Refresh)
                             .style(ButtonStyle::Primary)
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.redownload_native_receive(&redl_id, cx);
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redl_id, window, cx);
                             })),
                     )
                     .child(

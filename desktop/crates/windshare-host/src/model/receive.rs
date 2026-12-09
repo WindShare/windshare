@@ -452,6 +452,13 @@ impl ReceiveTransfer {
                 || self.published_files > 0)
     }
 
+    /// True when redownloading would discard reusable on-disk progress that has
+    /// not been invalidated by a checkpoint conflict. Conflicted checkpoints and
+    /// zero-progress failures stay one-click.
+    pub fn should_confirm_redownload(&self) -> bool {
+        self.has_reusable_progress() && !self.has_checkpoint_conflict()
+    }
+
     /// Pairs any cleanup failure with its effective scope, failing closed as
     /// `Output` when a cleanup error arrives without an explicit scope so local
     /// disk safety and inspection gating are never weakened.

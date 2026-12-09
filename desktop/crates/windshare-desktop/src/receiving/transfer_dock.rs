@@ -633,8 +633,8 @@ impl Desktop {
                         .icon(Icon::Refresh)
                         .style(ButtonStyle::Secondary)
                         .compact()
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.redownload_native_receive(&op_id, cx);
+                        .on_press(cx.listener(move |this, (), window, cx| {
+                            this.confirm_redownload_native_receive(&op_id, window, cx);
                         })),
                 );
             }
@@ -656,8 +656,8 @@ impl Desktop {
                             .style(ButtonStyle::Ghost)
                             .compact()
                             .tooltip(locale.text(Text::Redownload))
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.redownload_native_receive(&redl_id, cx);
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&redl_id, window, cx);
                             })),
                     );
             }
@@ -669,8 +669,8 @@ impl Desktop {
                             .icon(Icon::Refresh)
                             .style(ButtonStyle::Primary)
                             .compact()
-                            .on_press(cx.listener(move |this, (), _, cx| {
-                                this.redownload_native_receive(&op_id, cx);
+                            .on_press(cx.listener(move |this, (), window, cx| {
+                                this.confirm_redownload_native_receive(&op_id, window, cx);
                             })),
                     )
                     .child(

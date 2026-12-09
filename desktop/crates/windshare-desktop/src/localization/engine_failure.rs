@@ -33,10 +33,7 @@ impl Language {
             return self.config_failure_error(config);
         }
         match scope {
-            ReceiveCleanupScope::Runtime => self.append_retry_after(
-                self.runtime_teardown_text().to_owned(),
-                failure.retry_after_ms,
-            ),
+            ReceiveCleanupScope::Runtime => self.runtime_teardown_text().to_owned(),
             ReceiveCleanupScope::Output => {
                 let base = self
                     .host_failure_text(&failure.code)
@@ -95,8 +92,8 @@ impl Language {
 
     const fn runtime_teardown_text(self) -> &'static str {
         match self {
-            Self::English => "Failed to close the transfer connection cleanly.",
-            Self::SimplifiedChinese => "未能正常关闭传输连接。",
+            Self::English => "Could not finish closing transfer resources cleanly.",
+            Self::SimplifiedChinese => "未能正常释放传输收尾资源。",
         }
     }
 

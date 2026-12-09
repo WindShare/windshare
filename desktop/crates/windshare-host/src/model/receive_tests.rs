@@ -151,6 +151,62 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
 }
 
 #[test]
+fn redownload_confirmation_protects_reusable_progress_while_keeping_conflicts_one_click() {
+    // Pure in-memory inspection (e.g. Authority.Close failed before disk scan verifies health):
+    // RestartReusableBytes is zeroed while completed_bytes still reflects staged disk progress.
+    let mut mem_inspected = sample_transfer(ReceiveTransferState::Failed, None);
+    mem_inspected.can_resume = false;
+    mem_inspected.can_redownload = true;
+    mem_inspected.can_discard = true;
+    mem_inspected.restart_reusable_bytes = 0;
+    mem_inspected.completed_bytes = 40_000_000_000;
+    assert!(mem_inspected.should_confirm_redownload());
+
+    // Mixed source drift with reusable progress confirms before wiping progress on secondary Redownload.
+    let mut mixed_drift = sample_transfer(ReceiveTransferState::Partial, None);
+    mixed_drift.has_source_drift = true;
+    mixed_drift.can_resume = true;
+    mixed_drift.can_redownload = true;
+    mixed_drift.can_discard = true;
+    assert_eq!(
+        mixed_drift.recovery_intent(),
+        ReceiveRecoveryIntent::RetryOrRedownload
+    );
+    assert!(mixed_drift.should_confirm_redownload());
+
+    // Conflicted or invalid checkpoints stay one-click even when prior bytes were recorded.
+    for code in [
+        "checkpoint_revision_conflict",
+        "checkpoint_invalid",
+        "checkpoint_failed",
+        "retained_output_missing",
+    ] {
+        let mut err = Failure::new("receive_failed", code);
+        err.engine_code = Some(code.into());
+        let mut conflicted = sample_transfer(ReceiveTransferState::Failed, Some(err));
+        conflicted.can_resume = false;
+        conflicted.can_redownload = true;
+        conflicted.can_discard = true;
+        assert!(
+            !conflicted.should_confirm_redownload(),
+            "checkpoint conflict {code} should remain one-click"
+        );
+    }
+
+    // Zero-progress or checkpointless failures stay one-click.
+    let mut zero_progress = sample_transfer(ReceiveTransferState::Failed, None);
+    zero_progress.completed_bytes = 0;
+    zero_progress.restart_reusable_bytes = 0;
+    zero_progress.published_files = 0;
+    zero_progress.can_discard = true;
+    assert!(!zero_progress.should_confirm_redownload());
+
+    let mut no_checkpoint = sample_transfer(ReceiveTransferState::Failed, None);
+    no_checkpoint.can_discard = false;
+    assert!(!no_checkpoint.should_confirm_redownload());
+}
+
+#[test]
 fn uncontinuable_transfers_suppress_progress_and_quiet_share_stop_avoids_attention() {
     let user_paused = sample_transfer(ReceiveTransferState::Paused, None);
     assert_eq!(user_paused.progress_fraction(), Some(0.5));

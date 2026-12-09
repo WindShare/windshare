@@ -256,10 +256,14 @@ fn primary_notice_prefers_explicit_action_error_over_source_changed_fallback() {
     );
 
     let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
-    drift.error = Some(cleanup_error.clone());
+    drift.cleanup_error = Some(cleanup_error.clone());
+    drift.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert_eq!(
         transfer_primary_notice(&drift),
-        Some(TransferNotice::PrimaryError(&cleanup_error))
+        Some(TransferNotice::CleanupError(
+            &cleanup_error,
+            ReceiveCleanupScope::Output
+        ))
     );
 }
 
@@ -285,11 +289,12 @@ fn details_notices_preserve_source_changed_alongside_cleanup_without_duplication
 
     let cleanup_error = Failure::new("discard_cleanup_pending", "partial files remain on disk");
     let mut cleanup_with_error = attention_only;
-    cleanup_with_error.error = Some(cleanup_error.clone());
+    cleanup_with_error.cleanup_error = Some(cleanup_error.clone());
+    cleanup_with_error.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert_eq!(
         transfer_details_notices(&cleanup_with_error),
         vec![
-            TransferNotice::PrimaryError(&cleanup_error),
+            TransferNotice::CleanupError(&cleanup_error, ReceiveCleanupScope::Output),
             TransferNotice::SourceChanged,
         ]
     );
@@ -532,6 +537,114 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     let mut simple_failed = sample_transfer("dl-simple", ReceiveTransferState::Failed);
     simple_failed.error = Some(Failure::new("receive_failed", "connection lost"));
     assert_eq!(transfer_secondary_notice(&simple_failed), None);
+}
+
+#[test]
+fn persistent_attention_beats_runtime_cleanup_and_surfaces_alongside_output_cleanup() {
+    let runtime_teardown = Failure::new("receive_teardown_failed", "socket close");
+    let mut disk_full = Failure::new("receive_failed", "no space");
+    disk_full.engine_code = Some("output_no_space".into());
+    let mut discard_needs_attention =
+        Failure::new("discard_needs_attention", "retained data needs attention");
+    discard_needs_attention.engine_code = Some("output_needs_attention".into());
+
+    // Persistent disk attention (cleanup_pending or ownership) takes priority over Runtime
+    // teardown errors and is never swallowed in compact or details views.
+    for attention in [
+        ReceiveTransfer::ATTENTION_CLEANUP_PENDING,
+        ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN,
+    ] {
+        let mut runtime_and_attention = sample_transfer("dl-rt-attn", ReceiveTransferState::Failed);
+        runtime_and_attention.cleanup_error = Some(runtime_teardown.clone());
+        runtime_and_attention.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+        runtime_and_attention.attention = attention.into();
+
+        assert_eq!(
+            transfer_primary_notice(&runtime_and_attention),
+            Some(TransferNotice::Attention(attention))
+        );
+        assert_eq!(
+            transfer_secondary_notice(&runtime_and_attention),
+            Some(TransferNotice::SecondaryCleanupError(
+                &runtime_teardown,
+                ReceiveCleanupScope::Runtime
+            ))
+        );
+        assert_eq!(
+            transfer_details_notices(&runtime_and_attention),
+            vec![
+                TransferNotice::Attention(attention),
+                TransferNotice::SecondaryCleanupError(
+                    &runtime_teardown,
+                    ReceiveCleanupScope::Runtime
+                ),
+            ]
+        );
+    }
+
+    // Three-way PrimaryError + Runtime teardown + cleanup_pending surfaces blocking
+    // cleanup_pending in the secondary compact slot ahead of Runtime and preserves all three in details.
+    let mut triple = sample_transfer("dl-triple", ReceiveTransferState::Failed);
+    triple.error = Some(disk_full.clone());
+    triple.cleanup_error = Some(runtime_teardown.clone());
+    triple.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    triple.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    assert_eq!(
+        transfer_primary_notice(&triple),
+        Some(TransferNotice::PrimaryError(&disk_full))
+    );
+    assert_eq!(
+        transfer_secondary_notice(&triple),
+        Some(TransferNotice::Attention(
+            ReceiveTransfer::ATTENTION_CLEANUP_PENDING
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&triple),
+        vec![
+            TransferNotice::PrimaryError(&disk_full),
+            TransferNotice::Attention(ReceiveTransfer::ATTENTION_CLEANUP_PENDING),
+            TransferNotice::SecondaryCleanupError(&runtime_teardown, ReceiveCleanupScope::Runtime),
+        ]
+    );
+
+    // Output cleanup error without primary error still surfaces specific attention in the
+    // secondary compact slot, while deduplicating generic needs_attention.
+    let mut output_specific = sample_transfer("dl-out-spec", ReceiveTransferState::Failed);
+    output_specific.cleanup_error = Some(discard_needs_attention.clone());
+    output_specific.cleanup_scope = Some(ReceiveCleanupScope::Output);
+    output_specific.attention = ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN.into();
+    assert_eq!(
+        transfer_primary_notice(&output_specific),
+        Some(TransferNotice::CleanupError(
+            &discard_needs_attention,
+            ReceiveCleanupScope::Output
+        ))
+    );
+    assert_eq!(
+        transfer_secondary_notice(&output_specific),
+        Some(TransferNotice::Attention(
+            ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&output_specific),
+        vec![
+            TransferNotice::CleanupError(&discard_needs_attention, ReceiveCleanupScope::Output),
+            TransferNotice::Attention(ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN),
+        ]
+    );
+
+    let mut output_generic = output_specific;
+    output_generic.attention = "needs_attention".into();
+    assert_eq!(transfer_secondary_notice(&output_generic), None);
+    assert_eq!(
+        transfer_details_notices(&output_generic),
+        vec![TransferNotice::CleanupError(
+            &discard_needs_attention,
+            ReceiveCleanupScope::Output
+        )]
+    );
 }
 
 #[test]
