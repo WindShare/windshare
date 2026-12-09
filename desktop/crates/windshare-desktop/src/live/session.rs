@@ -334,7 +334,7 @@ impl Desktop {
         };
         let destination = cx
             .global::<crate::preferences::DownloadDirectorySettings>()
-            .display_path();
+            .destination_path();
         let host = session.host.clone();
         host.update(cx, |store, cx| {
             store.receive_refresh_retained(destination, cx);

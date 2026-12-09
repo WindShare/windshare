@@ -687,6 +687,14 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
         Language::SimplifiedChinese.save_folder_tooltip(r"C:\Downloads"),
         r"选择保存位置 · C:\Downloads"
     );
+    assert_eq!(
+        Language::English.save_folder_tooltip("C:\\Downloads\\Inbox\u{00A0}"),
+        "Choose save folder · C:\\Downloads\\Inbox\u{00A0}"
+    );
+    assert_eq!(
+        Language::English.save_folder_tooltip("   "),
+        "Choose save folder"
+    );
 }
 
 #[test]

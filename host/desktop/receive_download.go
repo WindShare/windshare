@@ -53,15 +53,13 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 		return errors.New("receive is unavailable in this host")
 	}
 	input := request.Receive
-	dest := strings.TrimSpace(input.Destination)
-	if dest == "" {
+	absDest, ok, err := resolveDestinationRoot(input.Destination)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return requestError{code: "invalid_destination", err: errors.New("destination folder is required")}
 	}
-	absDest, err := filepath.Abs(dest)
-	if err != nil {
-		return requestError{code: "invalid_destination", err: err}
-	}
-	absDest = filepath.Clean(absDest)
 
 	sessionRec, capability, connectivity, err := a.resolveDownloadSourceLocked(input)
 	if err != nil {
@@ -499,6 +497,21 @@ func (a *Application) evictSupersededReceiveOpLocked(owner *receiveTransferRecor
 			})
 		}
 	}
+}
+
+// resolveDestinationRoot validates and canonicalizes a native destination
+// directory without trimming leading or trailing whitespace: Windows
+// distinguishes trailing Unicode spaces (such as U+00A0 or U+3000) and POSIX
+// distinguishes ASCII spaces from their trimmed spellings.
+func resolveDestinationRoot(raw string) (string, bool, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", false, nil
+	}
+	absDest, err := filepath.Abs(raw)
+	if err != nil {
+		return "", false, requestError{code: "invalid_destination", err: err}
+	}
+	return filepath.Clean(absDest), true, nil
 }
 
 func sameDestinationRoot(left, right string) bool {

@@ -76,6 +76,12 @@ impl DownloadDirectorySettings {
         self.effective_path().to_string_lossy().into_owned()
     }
 
+    /// Exact native destination path sent to the host; kept separate from
+    /// `display_path` so UI formatting changes never rewrite filesystem targets.
+    pub fn destination_path(&self) -> String {
+        self.effective_path().to_string_lossy().into_owned()
+    }
+
     pub fn select(&mut self, directory: PathBuf) {
         self.custom = Some(directory);
         self.persistence = match self.save() {
@@ -116,13 +122,19 @@ impl DownloadDirectorySettings {
 
     fn read(path: &Path) -> io::Result<Option<PathBuf>> {
         match fs::read_to_string(path) {
-            Ok(value) => {
-                let trimmed = value.trim();
-                if trimmed.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(PathBuf::from(trimmed)))
+            Ok(raw) => {
+                let decoded: String = serde_json::from_str(&raw)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                // Preserve leading/trailing whitespace inside the JSON string verbatim
+                // because OS filesystems distinguish trailing Unicode spaces on Windows
+                // and ASCII spaces on POSIX, while still rejecting blank entries.
+                if decoded.trim().is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "download directory preference is empty",
+                    ));
                 }
+                Ok(Some(PathBuf::from(decoded)))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -138,12 +150,22 @@ impl DownloadDirectorySettings {
                 Err(error) => Err(error),
             };
         };
-        let encoded = directory.to_str().ok_or_else(|| {
+        let raw_path = directory.to_str().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "download directory path must be valid UTF-8",
             )
         })?;
+        if raw_path.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "download directory path cannot be empty",
+            ));
+        }
+        // Encode as a JSON string so significant leading/trailing whitespace
+        // survives round-trips even when an editor appends a trailing newline.
+        let encoded = serde_json::to_string(raw_path)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let parent = path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,

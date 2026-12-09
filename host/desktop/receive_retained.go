@@ -95,15 +95,10 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 	if input == nil {
 		return nil
 	}
-	dest := strings.TrimSpace(input.Destination)
-	if dest == "" {
-		return nil
+	clean, ok, err := resolveDestinationRoot(input.Destination)
+	if err != nil || !ok {
+		return err
 	}
-	absDest, err := filepath.Abs(dest)
-	if err != nil {
-		return requestError{code: "invalid_destination", err: err}
-	}
-	clean := filepath.Clean(absDest)
 	if clean != a.retainedRoot {
 		a.retainedRoot = clean
 		a.retainedOps = nil

@@ -6,19 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/observationstream"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
@@ -1010,5 +1014,157 @@ func TestReceiveClearCompletedAndPriorityOrdering(t *testing.T) {
 	res2 := app.execute(Request{ID: "clear-2", Command: "receive_clear_completed"})
 	if res2.Error != nil || res2.Snapshot == nil || res2.Snapshot.Revision != beforeRev {
 		t.Fatalf("expected idempotent no-op clear, got err=%+v rev=%d want=%d", res2.Error, res2.Snapshot.Revision, beforeRev)
+	}
+}
+
+func TestReceiveDestinationPreservesWhitespaceAndRejectsBlank(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+
+	blankApp := newApplication("session-dest-blank", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { return nil },
+		log:             func(string, any) {},
+		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			t.Errorf("startReceive must not be called for blank destinations")
+			return nil, errors.New("unexpected startReceive")
+		},
+		listRetainedReceives: func(_ context.Context, root string) (recovery.Snapshot, error) {
+			t.Errorf("listRetainedReceives must not be called for blank destination, got %q", root)
+			return recovery.Snapshot{}, errors.New("unexpected listRetainedReceives")
+		},
+	})
+	t.Cleanup(func() { _ = blankApp.close() })
+
+	for i, blank := range []string{"", "   ", "\t\n"} {
+		res := blankApp.execute(Request{
+			ID:          "blank-dl-" + string(rune('a'+i)),
+			Command:     "receive_download",
+			OperationID: "blank-op-" + string(rune('a'+i)),
+			Receive:     &ReceiveInput{URL: fullURL, Destination: blank, SelectionMode: "all"},
+		})
+		if res.Error == nil || res.Error.Code != "invalid_destination" {
+			t.Fatalf("blank destination %q: expected invalid_destination, got %+v", blank, res.Error)
+		}
+		resRetained := blankApp.execute(Request{
+			ID:      "blank-ret-" + string(rune('a'+i)),
+			Command: "receive_refresh_retained",
+			Receive: &ReceiveInput{Destination: blank},
+		})
+		if resRetained.Error != nil {
+			t.Fatalf("blank retained root %q: unexpected error %+v", blank, resRetained.Error)
+		}
+	}
+	if blankApp.retainedRoot != "" {
+		t.Fatalf("blank retained destinations must not bind retainedRoot, got %q", blankApp.retainedRoot)
+	}
+
+	candidates := []struct {
+		name string
+		leaf string
+	}{
+		{name: "trailing-nbsp", leaf: "downloads\u00A0"},
+		{name: "trailing-ideographic-space", leaf: "downloads\u3000"},
+		{name: "nbsp-only-leaf", leaf: "\u00A0"},
+	}
+	if runtime.GOOS != "windows" {
+		candidates = append(candidates, struct {
+			name string
+			leaf string
+		}{name: "trailing-ascii-space", leaf: "downloads "})
+	}
+
+	for _, tc := range candidates {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			chosen := filepath.Join(parent, tc.leaf)
+			if err := os.Mkdir(chosen, 0o755); err != nil {
+				t.Fatalf("mkdir %q: %v", chosen, err)
+			}
+
+			// Verify native output binding targets the chosen directory verbatim
+			// without creating a trimmed sibling directory.
+			auth, err := (filesystem.FilesystemOutput{RootPath: chosen, CreateRoot: true}).NewOutputAuthority(output.Config{})
+			if err != nil {
+				t.Fatalf("NewOutputAuthority(%q): %v", chosen, err)
+			}
+			if err := auth.BindDestination(context.Background()); err != nil {
+				_ = auth.Close()
+				t.Fatalf("BindDestination(%q): %v", chosen, err)
+			}
+			if err := auth.Close(); err != nil {
+				t.Fatalf("Close(%q): %v", chosen, err)
+			}
+			if trimmed := strings.TrimSpace(chosen); trimmed != chosen && trimmed != parent && trimmed != parent+string(filepath.Separator) {
+				if _, err := os.Stat(trimmed); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("trimmed sibling %q should not exist after binding %q (stat err=%v)", trimmed, chosen, err)
+				}
+			}
+
+			downloadRootCh := make(chan string, 1)
+			retainedRootCh := make(chan string, 2)
+			app := newApplication("session-dest-"+tc.name, dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log:             func(string, any) {},
+				startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					downloadRootCh <- req.Destination
+					task := newFakeReceiveTask(engine.TaskID("dl:"+tc.name), req.Destination)
+					task.finish(engine.TaskResult[engine.ReceiveResult]{
+						Outcome: engine.OutcomeSuccess,
+						Value:   engine.ReceiveResult{Destination: filepath.Join(req.Destination, "file.bin")},
+					})
+					return task, nil
+				},
+				listRetainedReceives: func(_ context.Context, root string) (recovery.Snapshot, error) {
+					retainedRootCh <- root
+					return recovery.Snapshot{}, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
+
+			res := app.execute(Request{
+				ID:          "dl",
+				Command:     "receive_download",
+				OperationID: "op-" + tc.name,
+				Receive:     &ReceiveInput{URL: fullURL, Destination: chosen, SelectionMode: "all"},
+			})
+			if res.Error != nil {
+				t.Fatalf("receive_download(%q) failed: %+v", chosen, res.Error)
+			}
+			select {
+			case gotDownloadRoot := <-downloadRootCh:
+				if gotDownloadRoot != chosen {
+					t.Fatalf("startReceive destination = %q, want %q", gotDownloadRoot, chosen)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for startReceive")
+			}
+
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferCompleted
+			})
+			if snap.Receives[0].DestinationRoot != chosen {
+				t.Fatalf("projected DestinationRoot = %q, want %q", snap.Receives[0].DestinationRoot, chosen)
+			}
+
+			resRet := app.execute(Request{
+				ID:      "ret",
+				Command: "receive_refresh_retained",
+				Receive: &ReceiveInput{Destination: chosen},
+			})
+			if resRet.Error != nil {
+				t.Fatalf("receive_refresh_retained(%q) failed: %+v", chosen, resRet.Error)
+			}
+			select {
+			case gotRetainedRoot := <-retainedRootCh:
+				if gotRetainedRoot != chosen {
+					t.Fatalf("retained scan root = %q, want %q", gotRetainedRoot, chosen)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for retained scan")
+			}
+		})
 	}
 }

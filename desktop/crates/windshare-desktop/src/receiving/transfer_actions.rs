@@ -145,7 +145,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let destination = cx.global::<DownloadDirectorySettings>().display_path();
+        let destination = cx.global::<DownloadDirectorySettings>().destination_path();
         let connectivity = cx.global::<ReceiveConnectivitySettings>().choice.to_host();
         let Runtime::Native(session) = &self.runtime else {
             return None;
@@ -380,7 +380,10 @@ impl Desktop {
     }
 
     pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
-        let path = Path::new(target);
+        self.reveal_path(Path::new(target), cx);
+    }
+
+    pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         if path.is_file() {
             cx.reveal_path(path);
         } else if path.is_dir() {

@@ -144,7 +144,7 @@ impl Desktop {
             if session.model(cx).connection == windshare_host::Connection::Connected {
                 let destination = cx
                     .global::<crate::preferences::DownloadDirectorySettings>()
-                    .display_path();
+                    .destination_path();
                 session.controller(cx).receive_refresh_retained(destination);
             }
             let view = cx.entity().downgrade();

@@ -94,6 +94,60 @@ fn download_directory_persists_custom_path_and_resets_cleanly() {
 }
 
 #[test]
+fn download_directory_preserves_exact_whitespace_and_rejects_corrupt_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let pref_path = directory.path().join("desktop").join("download_directory");
+
+    for leaf in [
+        "Saved\u{00A0}",
+        "Saved\u{3000}",
+        "Saved ",
+        " Saved",
+        "\u{00A0}",
+    ] {
+        let custom_dir = directory.path().join(leaf);
+        let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+        settings.select(custom_dir.clone());
+        assert_eq!(settings.persistence, Persistence::Saved);
+        assert_eq!(settings.effective_path(), custom_dir);
+        assert_eq!(settings.destination_path(), custom_dir.to_str().unwrap());
+
+        let reopened = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+        assert_eq!(reopened.persistence, Persistence::Saved);
+        assert_eq!(reopened.custom, Some(custom_dir.clone()));
+        assert_eq!(reopened.destination_path(), custom_dir.to_str().unwrap());
+
+        // Appending a trailing newline outside the JSON string must not alter
+        // the encoded path.
+        let mut raw = fs::read_to_string(&pref_path).unwrap();
+        raw.push_str("\r\n");
+        fs::write(&pref_path, raw).unwrap();
+        let edited = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+        assert_eq!(edited.persistence, Persistence::Saved);
+        assert_eq!(edited.custom, Some(custom_dir));
+    }
+
+    for invalid in [
+        b"".as_slice(),
+        b"\"\"",
+        b"\"   \"",
+        b"C:\\plain-unquoted",
+        &[0xff],
+    ] {
+        fs::write(&pref_path, invalid).unwrap();
+        let mut settings = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+        assert_eq!(settings.custom, None);
+        assert_eq!(settings.persistence, Persistence::LoadFailed);
+
+        let replacement = directory.path().join("Recovered\u{00A0}");
+        settings.select(replacement.clone());
+        assert_eq!(settings.persistence, Persistence::Saved);
+        let reopened = DownloadDirectorySettings::load_from(Some(pref_path.clone()));
+        assert_eq!(reopened.custom, Some(replacement));
+    }
+}
+
+#[test]
 fn appearance_and_language_save_independently() {
     let directory = tempfile::tempdir().unwrap();
     let language_path = directory.path().join(LanguageChoice::KEY);

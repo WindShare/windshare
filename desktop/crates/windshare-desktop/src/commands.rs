@@ -180,8 +180,8 @@ impl Desktop {
             Action::OpenDownloadDirectory => {
                 let path = cx
                     .global::<crate::preferences::DownloadDirectorySettings>()
-                    .display_path();
-                self.reveal_received_path(&path, cx);
+                    .effective_path();
+                self.reveal_path(&path, cx);
             }
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);

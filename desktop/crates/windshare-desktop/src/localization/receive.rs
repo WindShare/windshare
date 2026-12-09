@@ -15,11 +15,10 @@ impl Language {
     }
 
     pub fn save_folder_tooltip(self, full_path: &str) -> String {
-        let trimmed = full_path.trim();
-        if trimmed.is_empty() {
+        if full_path.trim().is_empty() {
             return self.text(Text::ChooseSaveFolder).to_owned();
         }
-        let path = sanitize_display_text(trimmed);
+        let path = sanitize_display_text(full_path);
         format!("{} · {path}", self.text(Text::ChooseSaveFolder))
     }
 
