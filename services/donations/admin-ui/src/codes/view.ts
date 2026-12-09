@@ -7,6 +7,8 @@ import type { Locale } from '../preferences'
 import { codeCopy, type CodeCopy } from './copy'
 import {
   DeliveredCodes,
+  formatDeliveredCodes,
+  selectionCoversBatch,
   type DeliveredCodesCallbacks,
   type PreservedCodesStatus,
 } from './delivered-codes'
@@ -210,7 +212,7 @@ export function generatedCodes(
   let copy = initialCopy
   let feedbackState: CopyFeedbackState = 'none'
   let preservedStatus: PreservedCodesStatus = 'none'
-  const text = result.codes.join('\n')
+  const text = formatDeliveredCodes(result.codes)
   const heading = h('h2', null, copy.savedCodes)
   const statusBadge = h('span', { className: 'badge warning', attrs: { hidden: true } })
   const hint = h('p', null, copy.once)
@@ -282,15 +284,28 @@ export function generatedCodes(
     {
       className: 'code-plaintext',
       attrs: { tabindex: '0' },
-      // Manual Ctrl+C from the code box counts as saving so single-code users aren't nagged.
-      on: { copy: () => callbacks.onSaved() },
     },
     text,
   )
 
   const element = h(
     'section',
-    { className: 'code-panel' },
+    {
+      className: 'code-panel',
+      // Count manual Ctrl+C as saved only when the copied selection covers every code in the
+      // batch, keeping single-code ergonomics without disarming guards after a partial copy.
+      on: {
+        copy: event => {
+          if (event.defaultPrevented) return
+          const selection = window.getSelection()
+          if (selection === null || selection.isCollapsed) return
+          if (selectionCoversBatch(selection.toString(), text)) {
+            setFeedback('copied')
+            callbacks.onSaved()
+          }
+        },
+      },
+    },
     h('div', { className: 'code-panel-head' }, heading, statusBadge),
     hint,
     plaintext,

@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { CodeCopy } from '../admin-ui/src/codes/copy'
 import {
   DeliveredCodes,
+  formatDeliveredCodes,
+  selectionCoversBatch,
   type BeforeUnloadGuardEvent,
   type DeliveredCodesCallbacks,
   type DeliveredCodesHost,
@@ -207,6 +209,40 @@ describe('DeliveredCodes lifecycle across passive session expiry and sign-in', (
     h.delivered.discard()
     expect(h.delivered.hasActive()).toBe(false)
     expect(h.beforeUnloadListeners.size).toBe(0)
+  })
+})
+
+describe('selectionCoversBatch whole-batch manual copy check', () => {
+  const singleBatch = formatDeliveredCodes(['WS-0123-4567-89AB-CDEF'])
+  const multiBatch = formatDeliveredCodes([
+    'WS-0123-4567-89AB-CDEF',
+    'WS-1111-2222-3333-4444',
+    'WS-5555-6666-7777-8888',
+  ])
+
+  it('acknowledges full single-code and multi-code selections including platform line endings', () => {
+    expect(selectionCoversBatch('WS-0123-4567-89AB-CDEF', singleBatch)).toBe(true)
+    expect(selectionCoversBatch('WS-0123-4567-89AB-CDEF\n', singleBatch)).toBe(true)
+    expect(selectionCoversBatch(multiBatch, multiBatch)).toBe(true)
+    expect(
+      selectionCoversBatch(
+        'WS-0123-4567-89AB-CDEF\r\nWS-1111-2222-3333-4444\r\nWS-5555-6666-7777-8888\r\n',
+        multiBatch,
+      ),
+    ).toBe(true)
+    expect(selectionCoversBatch(`Header\n${multiBatch}\nFooter`, multiBatch)).toBe(true)
+  })
+
+  it('rejects empty, truncated, single-segment, and partial multi-code selections', () => {
+    expect(selectionCoversBatch(null, singleBatch)).toBe(false)
+    expect(selectionCoversBatch(undefined, singleBatch)).toBe(false)
+    expect(selectionCoversBatch('', singleBatch)).toBe(false)
+    expect(selectionCoversBatch('0123', singleBatch)).toBe(false)
+    expect(selectionCoversBatch('WS-0123-4567-89AB-CDE', singleBatch)).toBe(false)
+    expect(selectionCoversBatch('WS-0123-4567-89AB-CDEF', multiBatch)).toBe(false)
+    expect(selectionCoversBatch('WS-0123-4567-89AB-CDEF\nWS-1111-2222-3333-4444', multiBatch)).toBe(false)
+    expect(selectionCoversBatch('WS-1111-2222-3333-4444\nWS-5555-6666-7777-8888', multiBatch)).toBe(false)
+    expect(selectionCoversBatch('anything', '')).toBe(false)
   })
 })
 

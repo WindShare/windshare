@@ -48,6 +48,20 @@ function preservedStatus(entry: ActiveDelivery<unknown>): PreservedCodesStatus {
   return entry.saved ? 'saved' : 'unsaved'
 }
 
+export function formatDeliveredCodes(codes: readonly string[]): string {
+  return codes.join('\n')
+}
+
+// Normalize CRLF/CR from platform selection serialization so manual whole-batch copies match
+// identically across operating systems while rejecting partial or empty selections.
+export function selectionCoversBatch(
+  selectionText: string | null | undefined,
+  batchText: string,
+): boolean {
+  if (!selectionText || batchText.length === 0) return false
+  return selectionText.replaceAll('\r\n', '\n').replaceAll('\r', '\n').includes(batchText)
+}
+
 /**
  * Owns already-delivered one-time plaintext codes independently of the authenticated
  * server session so passive expiry can clear server-backed views immediately without
