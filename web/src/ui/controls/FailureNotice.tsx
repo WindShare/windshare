@@ -15,7 +15,7 @@ export function FailureNotice({ failure, context }: {
     return <div><p>{description}</p>{desktopGuidance !== null && <p>{desktopGuidance}</p>}</div>
   }
   if (typeof failure !== 'string' && failure.kind === 'source-changed') {
-    return <p>{context === 'directory' ? t.directorySourceChanged : t.sourceChangedHint}</p>
+    return <p>{failure.scope === 'directory' ? t.directorySourceChanged : t.fileSourceChanged}</p>
   }
   if (typeof failure !== 'string' && failure.kind === 'replacement-not-found') {
     return <p>{t.replacementNotFound(failure.path)}</p>

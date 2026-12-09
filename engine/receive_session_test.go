@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/adapters/filesystem"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/liveshare"
@@ -323,6 +324,10 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 		t.Fatalf("attached receive missing share instance: snap=%x result=%x want=%x",
 			snapSingle.ShareInstance, singleRes.Value.ShareInstance, sessionShareInstance)
 	}
+	if snapSingle.Connectivity != (downloadmetrics.Snapshot{}) || singleRes.Value.Connectivity != (downloadmetrics.Snapshot{}) {
+		t.Fatalf("attached single download should leave Connectivity zero: snap=%+v result=%+v",
+			snapSingle.Connectivity, singleRes.Value.Connectivity)
+	}
 
 	// Download whole share with exclusion of beta.txt using SelectionByNodeID (zero opaque search!).
 	betaID, _ := albumPage.Entries[1].FileID()
@@ -350,6 +355,9 @@ func TestReceiveSessionBrowseAndAttachedDownloads(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(excludedRes.Value.Destination, "alpha.txt")); err != nil {
 		t.Fatalf("expected alpha.txt in excluded download destination %q: %v", excludedRes.Value.Destination, err)
+	}
+	if excludedRes.Value.Connectivity != (downloadmetrics.Snapshot{}) {
+		t.Fatalf("attached second download should leave Connectivity zero: %+v", excludedRes.Value.Connectivity)
 	}
 	if _, err := os.Stat(filepath.Join(excludedRes.Value.Destination, "beta.txt")); !os.IsNotExist(err) {
 		t.Fatalf("beta.txt should have been excluded from %q, stat err = %v", excludedRes.Value.Destination, err)

@@ -14,7 +14,6 @@ import (
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/catalog"
-	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/link"
 	receiversession "github.com/windshare/windshare/core/session/receiversession"
 	transferlanes "github.com/windshare/windshare/core/transfer/lanes"
@@ -159,14 +158,14 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	}
 
 	cleanupOnlyErr := errors.New("native close failed")
-	cleanupComp := s.sessionCompletion(context.Canceled, task.OutcomeFailed, task.FailureLocal, nil, cleanupOnlyErr, downloadmetrics.Snapshot{Final: true})
+	cleanupComp := s.sessionCompletion(context.Canceled, task.OutcomeFailed, task.FailureLocal, nil, cleanupOnlyErr)
 	if cleanupComp.Outcome != task.OutcomeFailed || cleanupComp.FailureClass != task.FailureLocal ||
 		cleanupComp.Err != nil || !errors.Is(cleanupComp.CleanupError, cleanupOnlyErr) ||
 		cleanupComp.CleanupClass != task.FailureLocal || !cleanupComp.Settlement.Valid() {
 		t.Fatalf("cleanup-only sessionCompletion = %+v", cleanupComp)
 	}
 	primaryErr := errors.New("transport failed")
-	dualComp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, primaryErr, cleanupOnlyErr, downloadmetrics.Snapshot{Final: true})
+	dualComp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, primaryErr, cleanupOnlyErr)
 	if dualComp.Outcome != task.OutcomeFailed || dualComp.FailureClass != task.FailureNetwork ||
 		!errors.Is(dualComp.Err, primaryErr) || errors.Is(dualComp.Err, cleanupOnlyErr) ||
 		!errors.Is(dualComp.CleanupError, cleanupOnlyErr) || dualComp.CleanupClass != task.FailureLocal || !dualComp.Settlement.Valid() {
@@ -177,12 +176,9 @@ func TestSessionValidationStateAndOutcomeClassification(t *testing.T) {
 	if err := s.unavailableError(); !errors.Is(err, relayset.ErrReceiverShareStopped) {
 		t.Fatalf("expected share stopped error, got %v", err)
 	}
-	comp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, nil, nil, downloadmetrics.Snapshot{Final: true})
+	comp := s.sessionCompletion(nil, task.OutcomeFailed, task.FailureNetwork, nil, nil)
 	if !comp.Value.ShareStopped || !errors.Is(comp.Err, ErrSessionUnavailable) {
 		t.Fatalf("unexpected sessionCompletion: %+v", comp)
-	}
-	if snap := s.MetricsSnapshot(true); !snap.Final {
-		t.Fatalf("expected final metrics snapshot")
 	}
 }
 
@@ -874,11 +870,9 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			metrics := downloadmetrics.Prepare(time.Now)
-			obs := newObservation(task.Control{}, false, metrics)
+			obs := newObservation(task.Control{}, false, nil)
 			s.mu.Lock()
 			s.observation = obs
-			s.metrics = metrics
 			s.mu.Unlock()
 
 			step := obs.failCode(stepInvalidRequest, FailureCapabilityInvalid, relayset.ErrReceiverDescriptorAuthentication)
@@ -893,7 +887,7 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 
 			completedCh := make(chan task.Completion[SessionResult], 1)
 			go func() {
-				completedCh <- s.failPreparation(nil, step, obs, metrics)
+				completedCh <- s.failPreparation(nil, step, obs)
 			}()
 			synctest.Wait()
 
@@ -927,16 +921,14 @@ func TestSessionTeardownLatchesTerminalErrorBeforeWakingBeginOperation(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			metrics := downloadmetrics.Prepare(time.Now)
-			obs := newObservation(task.Control{}, false, metrics)
+			obs := newObservation(task.Control{}, false, nil)
 			s.mu.Lock()
 			s.observation = obs
-			s.metrics = metrics
 			s.mu.Unlock()
 
 			cleanupErr := errors.New("native close failed")
 			obs.recordRuntimeCleanup(cleanupErr)
-			completed := s.failPreparation(context.Canceled, stepLocalFailure, obs, metrics)
+			completed := s.failPreparation(context.Canceled, stepLocalFailure, obs)
 			if completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
 				completed.Err != nil || !errors.Is(completed.CleanupError, cleanupErr) ||
 				completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() {

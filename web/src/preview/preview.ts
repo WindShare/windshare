@@ -72,9 +72,10 @@ export type PreviewPresentation =
 // segment (VideoPreviewError) qualifies. Decoder failures and the presentation
 // deadline happen after seek resolves and are the UI's to classify. Every
 // other seek failure (a broker range read or disconnect, lease or source
-// invalidation such as ReceiveSourceInvalidatedError, an integrity check such
-// as PreviewRuntimeError, a remote rejection whether retryable or not, or a
-// dead peer session) says the session itself cannot serve another seek.
+// invalidation such as PreviewRevisionChangedError or remote revision drift,
+// an integrity check such as PreviewRuntimeError, a remote rejection whether
+// retryable or not, or a dead peer session) says the session itself cannot
+// serve another seek.
 export function isPositionLocalPreviewFailure(error: unknown): boolean {
   return error instanceof VideoPreviewError
 }
@@ -83,6 +84,18 @@ export class PreviewRuntimeError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options)
     this.name = 'PreviewRuntimeError'
+  }
+}
+
+/**
+ * Raised when an opened preview revision disagrees with its catalog metadata,
+ * keeping source-drift classification distinct from format/codec failures
+ * without coupling the preview domain to transfer fault internals.
+ */
+export class PreviewRevisionChangedError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'PreviewRevisionChangedError'
   }
 }
 
@@ -156,7 +169,7 @@ export class FilePreview {
     const opened = await revisions.open(entry.id, signal)
     if (opened.descriptor.exactSize !== entry.expectedSize) {
       await opened.release().catch(() => undefined)
-      throw new PreviewRuntimeError('Preview revision changed from its catalog size')
+      throw new PreviewRevisionChangedError('Preview revision changed from its catalog size')
     }
     const preview = new FilePreview(entry, opened, broker, ports)
     try {

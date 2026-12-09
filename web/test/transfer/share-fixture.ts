@@ -159,3 +159,121 @@ export function makeShareFixture(files: readonly {
   }
   return { descriptor, catalog, revisions, broker, readRanges, openedFileIds }
 }
+
+const DEFAULT_TREE_FILE_BYTES = new Uint8Array([1, 2, 3, 4])
+
+export function makeDirectoryTreeFixture(options: Readonly<{
+  rootEntries: readonly CatalogEntry[]
+  failLoad?: (dirIdText: string) => unknown
+  failOpenFile?: (fileIdText: string) => unknown
+  emptySubdirId?: Uint8Array<ArrayBuffer>
+  fileBytes?: Uint8Array<ArrayBuffer>
+}>) {
+  const fileBytes = options.fileBytes ?? DEFAULT_TREE_FILE_BYTES
+  const shareInstance = id(1)
+  const rootId = id(2)
+  const rootIdText = encodeBase64Url(rootId)
+  const generation = id(3)
+  const committed: CommittedDirectory = Object.freeze({
+    directoryId: rootId,
+    directoryIdText: rootIdText,
+    generation,
+    generationText: encodeBase64Url(generation),
+    pageCount: 1,
+    entryCount: options.rootEntries.length,
+    omittedCount: 0n,
+    terminalCommitment: new Uint8Array(32),
+  })
+  const rootPage: CatalogPage = Object.freeze({
+    shareInstance,
+    directoryId: rootId,
+    directoryIdText: rootIdText,
+    generation,
+    generationText: committed.generationText,
+    pageIndex: 0,
+    pageCount: 1,
+    terminal: true,
+    previousCommitment: new Uint8Array(32),
+    entries: Object.freeze([...options.rootEntries]),
+    omittedCount: 0n,
+    objectCommitment: new Uint8Array(32),
+    encodedBytes: 64,
+  })
+  const emptySubdirText = options.emptySubdirId === undefined ? undefined : encodeBase64Url(options.emptySubdirId)
+  const emptySubdirCommitted: CommittedDirectory | undefined = options.emptySubdirId === undefined
+    ? undefined
+    : Object.freeze({
+        directoryId: options.emptySubdirId,
+        directoryIdText: emptySubdirText!,
+        generation: id(4),
+        generationText: encodeBase64Url(id(4)),
+        pageCount: 1,
+        entryCount: 0,
+        omittedCount: 0n,
+        terminalCommitment: new Uint8Array(32),
+      })
+  const emptySubdirPage: CatalogPage | undefined = options.emptySubdirId === undefined
+    ? undefined
+    : Object.freeze({
+        shareInstance,
+        directoryId: options.emptySubdirId,
+        directoryIdText: emptySubdirText!,
+        generation: id(4),
+        generationText: encodeBase64Url(id(4)),
+        pageIndex: 0,
+        pageCount: 1,
+        terminal: true,
+        previousCommitment: new Uint8Array(32),
+        entries: Object.freeze([]),
+        omittedCount: 0n,
+        objectCommitment: new Uint8Array(32),
+        encodedBytes: 32,
+      })
+  const descriptor = Object.freeze({
+    shareInstance,
+    shareInstanceId: encodeBase64Url(shareInstance),
+    syntheticRoot: rootId,
+    syntheticRootId: rootIdText,
+  }) as unknown as ShareDescriptor
+  const catalog = mockDiscoveryCatalog({
+    loadDirectory: async (directoryId: Uint8Array) => {
+      const key = encodeBase64Url(directoryId)
+      const failure = options.failLoad?.(key)
+      if (failure !== undefined) throw failure
+      if (key === rootIdText) return committed
+      if (emptySubdirCommitted !== undefined && key === emptySubdirText) return emptySubdirCommitted
+      throw new Error(`unexpected directory load ${key}`)
+    },
+    page: async (dir: CommittedDirectory) => {
+      if (emptySubdirPage !== undefined && dir.directoryIdText === emptySubdirText) return emptySubdirPage
+      return rootPage
+    },
+  })
+  const revisions: RevisionReader = Object.freeze({
+    open: async (fileId: Uint8Array) => {
+      const key = encodeBase64Url(fileId)
+      const failure = options.failOpenFile?.(key)
+      if (failure !== undefined) throw failure
+      return Object.freeze({
+        descriptor: Object.freeze({
+          shareInstance,
+          shareInstanceId: encodeBase64Url(shareInstance),
+          fileId: fileId.slice(),
+          fileIdText: key,
+          fileRevision: id(60),
+          fileRevisionText: encodeBase64Url(id(60)),
+          exactSize: BigInt(fileBytes.byteLength),
+          geometry: new FileGeometry(BigInt(fileBytes.byteLength), 1024n),
+        }),
+        leaseId: id(61),
+        release: async () => undefined,
+      })
+    },
+  })
+  const broker: BlockRangeReader = Object.freeze({
+    readRange: async function* () {
+      yield Object.freeze({ offset: 0n, data: fileBytes })
+    },
+  })
+  return { descriptor, catalog, revisions, broker }
+}

@@ -11,7 +11,6 @@ import (
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
-	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/link"
 	"github.com/windshare/windshare/core/session"
 	"github.com/windshare/windshare/core/session/receivercontinuation"
@@ -82,7 +81,6 @@ type SessionRequest struct {
 
 type SessionResult struct {
 	ShareStopped bool
-	Connectivity downloadmetrics.Snapshot
 }
 
 // Session owns a joined share connection for progressive directory browsing and
@@ -116,7 +114,6 @@ type Session struct {
 	contentReady     chan struct{}
 	contentReadyOpen bool
 	paths            *receiverContentPaths
-	metrics          *downloadmetrics.Metrics
 	observation      getObservation
 	options          receiverPeerOptions
 	continuation     *receivercontinuation.Session
@@ -162,7 +159,7 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 	defer stopLifetime()
 	defer s.cancel()
 
-	a, metrics, observation, paths := s.initRuntime(control)
+	a, observation, paths := s.initRuntime(control)
 	startedAt := a.clock.Now()
 	prepared := preparedRequest{
 		link:         s.request.Capability,
@@ -180,10 +177,10 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 		receiversession.CatalogScanProgressObserverFunc(s.observeCatalogScanProgress),
 	)
 	if step != stepReady {
-		return s.failPreparation(ctx.Err(), step, observation, metrics)
+		return s.failPreparation(ctx.Err(), step, observation)
 	}
 
-	if completion, failed := s.activateInitialSession(ctx, control, a, prepared, initial, startedAt, metrics, observation, paths); failed {
+	if completion, failed := s.activateInitialSession(ctx, control, a, prepared, initial, startedAt, observation, paths); failed {
 		return completion
 	}
 
@@ -194,10 +191,10 @@ func (s *Session) Run(ctx context.Context, control task.Control) task.Completion
 		s.finishState(ctxErr, closeErr, stopped)
 	}
 	outcome, class := s.classifySessionOutcome(ctxErr, terminalErr, stopped, closeErr)
-	return s.sessionCompletion(ctxErr, outcome, class, terminalErr, closeErr, metrics.Snapshot(true))
+	return s.sessionCompletion(ctxErr, outcome, class, terminalErr, closeErr)
 }
 
-func (s *Session) initRuntime(control task.Control) (*runner, *downloadmetrics.Metrics, getObservation, *receiverContentPaths) {
+func (s *Session) initRuntime(control task.Control) (*runner, getObservation, *receiverContentPaths) {
 	a := &runner{
 		receiverRecoveryOptions: s.deps.Recovery,
 		receiverPeerFactory:     s.deps.PeerFactory,
@@ -209,18 +206,18 @@ func (s *Session) initRuntime(control task.Control) (*runner, *downloadmetrics.M
 		resolveEndpoints:        s.deps.ResolveEndpoints,
 	}
 	s.runner = a
-	metrics := downloadmetrics.Prepare(a.clock.Now)
-	observation := newObservation(control, control.Diagnostics.Enabled(), metrics)
+	// A Session multiplexes browsing, previews, and multiple attached downloads,
+	// so it must not bind a single per-download downloadmetrics.Metrics ledger.
+	observation := newObservation(control, control.Diagnostics.Enabled(), nil)
 	paths := newReceiverContentPaths(observation)
 	s.mu.Lock()
-	s.metrics = metrics
 	s.observation = observation
 	s.paths = paths
 	s.mu.Unlock()
-	return a, metrics, observation, paths
+	return a, observation, paths
 }
 
-func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation, metrics *downloadmetrics.Metrics) task.Completion[SessionResult] {
+func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation getObservation) task.Completion[SessionResult] {
 	failure := observation.failureSnapshot()
 	pre := settlePreparationFailure(step, failure, ctxErr, cleanupErrors{})
 	shareStopped := pre.Value.Recovery.ShareStopped()
@@ -237,7 +234,7 @@ func (s *Session) failPreparation(ctxErr error, step stepOutcome, observation ge
 			s.finishState(ctxErr, closeErr, shareStopped)
 		}
 	}
-	return s.sessionCompletion(ctxErr, pre.Outcome, class, primaryErr, closeErr, metrics.Snapshot(true))
+	return s.sessionCompletion(ctxErr, pre.Outcome, class, primaryErr, closeErr)
 }
 
 func (s *Session) activateInitialSession(
@@ -247,7 +244,6 @@ func (s *Session) activateInitialSession(
 	prepared preparedRequest,
 	initial *getReceiverSession,
 	startedAt time.Time,
-	metrics *downloadmetrics.Metrics,
 	observation getObservation,
 	paths *receiverContentPaths,
 ) (task.Completion[SessionResult], bool) {
@@ -261,11 +257,10 @@ func (s *Session) activateInitialSession(
 		initial.Close()
 		ctxErr := ctx.Err()
 		closeErr := s.teardownWithState(ctxErr, err, false)
-		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr, metrics.Snapshot(true)), true
+		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr), true
 	}
 	options := receiverPeerOptions{budget: peerset.NewBudget(startedAt), native: native}
 	observation.registerNative(native)
-	initial.runtime.BindDownloadMetrics(metrics)
 
 	s.mu.Lock()
 	s.options = options
@@ -276,16 +271,15 @@ func (s *Session) activateInitialSession(
 	outputPrep := getOutputPreparation{contentReady: contentGate, paths: paths}
 	execution, step := a.prepareGetConnectivity(s.lifetime, prepared, outputPrep, initial.runtime, observation, options)
 	if step != stepReady {
-		return s.failPreparation(ctx.Err(), step, observation, metrics), true
+		return s.failPreparation(ctx.Err(), step, observation), true
 	}
 	continuation, err := receivercontinuation.New(s.lifetime, initial.runtime, s.replace)
 	if err != nil {
 		execution.Close()
 		ctxErr := ctx.Err()
 		closeErr := s.teardownWithState(ctxErr, err, false)
-		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr, metrics.Snapshot(true)), true
+		return s.sessionCompletion(ctxErr, task.OutcomeFailed, task.FailureLocal, err, closeErr), true
 	}
-	continuation.BindDownloadMetrics(metrics)
 	if rootPage, ok := initial.runtime.PreloadedRootPage(); ok {
 		s.browse.SeedPage(rootPage)
 	}
@@ -380,7 +374,6 @@ func (s *Session) replace(ctx context.Context, _ *receiversession.Runtime) (*rec
 		}
 		return nil, err
 	}
-	next.runtime.BindDownloadMetrics(s.metrics)
 
 	s.mu.Lock()
 	if s.closing || ctx.Err() != nil {
@@ -673,7 +666,6 @@ func (s *Session) sessionCompletion(
 	outcome task.Outcome,
 	class task.FailureClass,
 	err, cleanupErr error,
-	connectivity downloadmetrics.Snapshot,
 ) task.Completion[SessionResult] {
 	cleanupClass := localCleanupClass(cleanupErr)
 	switch {
@@ -699,7 +691,6 @@ func (s *Session) sessionCompletion(
 		CleanupClass: cleanupClass,
 		Value: SessionResult{
 			ShareStopped: s.Snapshot().ShareStopped,
-			Connectivity: connectivity,
 		},
 	}
 }

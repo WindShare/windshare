@@ -4,7 +4,8 @@ import { ReceiveBlockedError, SaveUnavailableError } from '../../application/rec
 import { CryptoError } from '../../crypto/errors'
 import { InitialDescriptorAuthenticationError, isRelayAccessDenied } from '../../receiver/recovery-failure'
 import { FSARestoreTargetMissingError } from '../../output/model'
-import { catalogCapacityReason, isPermissionDeniedError, isSourceInvalidatedError } from '../../transfer/fault'
+import { PreviewRevisionChangedError } from '../../preview/preview'
+import { catalogCapacityReason, isPermissionDeniedError, sourceChangedScope } from '../../transfer/fault'
 import type { ReceiverFailure } from '../model'
 
 export type ChooseArtifactIntent = 'default' | 'redownload'
@@ -56,8 +57,12 @@ export function mapReceiverFailure(
     return Object.freeze({ kind: 'replacement-not-found', path: error.path })
   }
   if (isRelayAccessDenied(error)) return { kind: 'relayAccessDenied', detail: publicError(error) }
-  if (isSourceInvalidatedError(error)) {
-    return Object.freeze({ kind: 'source-changed' })
+  if (error instanceof PreviewRevisionChangedError) {
+    return Object.freeze({ kind: 'source-changed', scope: 'file' })
+  }
+  const sourceChange = sourceChangedScope(error)
+  if (sourceChange !== undefined) {
+    return Object.freeze({ kind: 'source-changed', scope: sourceChange })
   }
   if (isPermissionDeniedError(error)) {
     return Object.freeze({ kind: 'permissionDenied', detail: publicError(error) })

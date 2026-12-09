@@ -255,7 +255,6 @@ func runAttachedAttempt(
 		}
 		return
 	}
-	observation.metrics = lease.Metrics()
 	lease.BindPaths(outputPrep.paths)
 
 	attemptCtx, cancelAttempt := context.WithCancel(ctx)
@@ -352,7 +351,8 @@ func finishAttachedAttempt(
 	cleanup := observation.cleanupFailures()
 	observation.complete()
 	elapsed := max(a.clock.Now().Sub(startedAt), 0)
-	connectivity := input.session.MetricsSnapshot(true)
+	// Attached downloads leave Connectivity zero (Final == false) rather than
+	// sharing a session-scoped downloadmetrics.Metrics across downloads and previews.
 	return buildAttemptOutcome(
 		settlement,
 		step,
@@ -368,7 +368,7 @@ func finishAttachedAttempt(
 		shareInstance,
 		input.outDir,
 		elapsed,
-		connectivity,
+		downloadmetrics.Snapshot{},
 	)
 }
 

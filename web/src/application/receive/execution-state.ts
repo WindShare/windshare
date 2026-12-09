@@ -1,6 +1,12 @@
 import type { ReceiveOperationDisplay, SaveBackendKind } from '../../output/model'
 import type { ReceiveTaskRecord } from '../../output/store/types'
-import { transferFailureReason, isAbortError, isPortableLimitExceededError } from '../../transfer/fault'
+import {
+  isAbortError,
+  isPortableLimitExceededError,
+  isSourceBusyError,
+  isSourceChangedError,
+  transferFailureReason,
+} from '../../transfer/fault'
 import type { TransferJob } from '../../transfer/job'
 import { EMPTY_TRANSFER_PROGRESS, type TransferProgress } from '../../transfer/progress'
 import {
@@ -394,6 +400,8 @@ export class WorkspaceTask {
     let reason: ReceiveFailureReason = transferFailureReason(error)
     if (isAbortError(error)) reason = 'cancelled'
     else if (isPortableLimitExceededError(error)) reason = 'portable-limit-exceeded'
+    else if (isSourceChangedError(error)) reason = 'source-changed'
+    else if (isSourceBusyError(error)) reason = 'source-busy'
     this.#lifecycle = transitionReceiveState(this.#lifecycle, {
       kind: 'failed',
       reason,

@@ -21,9 +21,29 @@ import {
   requireUnsigned,
   CborError,
 } from '../protocol/cbor'
+import {
+  DIRECTORY_FAILURE_CODE_CANCELLED,
+  DIRECTORY_FAILURE_CODE_COLLISION,
+  DIRECTORY_FAILURE_CODE_PERMANENT,
+  DIRECTORY_FAILURE_CODE_PERMISSION,
+  DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT,
+  DIRECTORY_FAILURE_CODE_RETRYABLE,
+  DIRECTORY_FAILURE_CODE_STALE,
+  DIRECTORY_FAILURE_CODE_TOO_WIDE,
+} from '../protocol/operation-codes'
 import { isCatalogName, PATH_POLICY } from './path-policy'
 
 export { PATH_POLICY } from './path-policy'
+export {
+  DIRECTORY_FAILURE_CODE_CANCELLED,
+  DIRECTORY_FAILURE_CODE_COLLISION,
+  DIRECTORY_FAILURE_CODE_PERMANENT,
+  DIRECTORY_FAILURE_CODE_PERMISSION,
+  DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT,
+  DIRECTORY_FAILURE_CODE_RETRYABLE,
+  DIRECTORY_FAILURE_CODE_STALE,
+  DIRECTORY_FAILURE_CODE_TOO_WIDE,
+}
 
 export const CATALOG_IDENTITY_BYTES = 16
 export const CATALOG_COMMITMENT_BYTES = 32
@@ -31,8 +51,6 @@ export const CATALOG_PAGE_ENTRIES = 256
 export const CATALOG_DIRECTORY_ENTRIES = 1_048_576
 export const MAX_CATALOG_PAYLOAD_BYTES = 60 << 10
 export const DIRECTORY_ERROR_OBJECT_BYTES = 16 << 10
-export const DIRECTORY_FAILURE_CODE_STALE = 0x2001
-export const DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT = 0x2005
 export const MINIMUM_CHUNK_BYTES = 1 << 10
 export const MAXIMUM_CHUNK_BYTES = 4 << 20
 
@@ -334,7 +352,7 @@ function decodeDirectoryFailureFields(value: unknown): DirectoryFailure {
   const attemptId = requireBytes(fields.get(3), 16, 'failure attempt ID', true)
   const codeValue = requireUnsigned(fields.get(4), 'directory failure code')
   const retryable = requireBoolean(fields.get(5), 'directory retryable')
-  if (codeValue < 0x2001n || codeValue > 0x2008n) {
+  if (codeValue < BigInt(DIRECTORY_FAILURE_CODE_STALE) || codeValue > BigInt(DIRECTORY_FAILURE_CODE_CANCELLED)) {
     throw new CborError('Directory failure code is outside its scope')
   }
   const retryAfter = fields.get(6)
@@ -349,7 +367,7 @@ function decodeDirectoryFailureFields(value: unknown): DirectoryFailure {
     throw new CborError('Permanent directory failure carries a retry delay')
   }
   const code = Number(codeValue)
-  if (code === 0x2007 && !retryable) {
+  if (code === DIRECTORY_FAILURE_CODE_RETRYABLE && !retryable) {
     throw new CborError('Directory transient I/O must be retryable')
   }
   return Object.freeze({
@@ -468,13 +486,13 @@ function requireCatalogPageIdentity(
 function directoryFailureKind(code: number): DirectoryFailureKind {
   switch (code) {
     case DIRECTORY_FAILURE_CODE_STALE: return 'stale'
-    case 0x2002: return 'permission'
-    case 0x2003: return 'collision'
-    case 0x2004: return 'too-wide'
+    case DIRECTORY_FAILURE_CODE_PERMISSION: return 'permission'
+    case DIRECTORY_FAILURE_CODE_COLLISION: return 'collision'
+    case DIRECTORY_FAILURE_CODE_TOO_WIDE: return 'too-wide'
     case DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT: return 'resource-limit'
-    case 0x2006: return 'permanent'
-    case 0x2007: return 'retryable'
-    case 0x2008: return 'cancelled'
+    case DIRECTORY_FAILURE_CODE_PERMANENT: return 'permanent'
+    case DIRECTORY_FAILURE_CODE_RETRYABLE: return 'retryable'
+    case DIRECTORY_FAILURE_CODE_CANCELLED: return 'cancelled'
     default: throw new CborError('Directory failure code is unknown')
   }
 }

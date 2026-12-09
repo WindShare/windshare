@@ -9,7 +9,6 @@ import (
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/connectivity/v2peer/peerset"
 	"github.com/windshare/windshare/core/catalog"
-	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/session/catalogflow"
 	"github.com/windshare/windshare/core/session/protocolsession"
 	"github.com/windshare/windshare/core/session/receivercontinuation"
@@ -268,16 +267,6 @@ func (s *Session) syncContentDemandLocked() {
 	}
 }
 
-func (s *Session) MetricsSnapshot(final bool) downloadmetrics.Snapshot {
-	s.mu.Lock()
-	metrics := s.metrics
-	s.mu.Unlock()
-	if metrics == nil {
-		return downloadmetrics.Snapshot{Final: final}
-	}
-	return metrics.Snapshot(final)
-}
-
 func (s *Session) setAttachedPhase(phase Phase) {
 	s.mu.Lock()
 	if s.closing {
@@ -297,7 +286,6 @@ func (s *Session) setAttachedPhase(phase Phase) {
 func (l *ContentLease) Continuation() *receivercontinuation.Session { return l.cont }
 func (l *ContentLease) Context() context.Context                    { return l.session.lifetime }
 func (l *ContentLease) Done() <-chan struct{}                       { return l.session.lifetime.Done() }
-func (l *ContentLease) Metrics() *downloadmetrics.Metrics           { return l.session.metrics }
 
 func (l *ContentLease) BindPaths(paths *receiverContentPaths) {
 	l.paths = paths

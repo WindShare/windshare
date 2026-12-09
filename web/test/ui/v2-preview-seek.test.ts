@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { PreviewRuntimeError } from '../../src/preview/preview'
+import { REVISION_CODE_DRIFT, REVISION_CODE_NOT_FOUND, REVISION_CODE_STALE } from '../../src/content/flow'
+import { RemoteOperationError } from '../../src/content/session-operations'
+import { RemoteRevisionError } from '../../src/content/session-services'
+import { PreviewRevisionChangedError, PreviewRuntimeError } from '../../src/preview/preview'
 import { VideoPreviewError } from '../../src/preview/mp4-range'
+import { createReceivedProtocolError } from '../../src/session/diagnostics'
+import { createDiagnosticIdentity } from '../../src/session/identities'
 import { FaultScope, SourceFaultCode, TransferFaultError, sourceFault } from '../../src/transfer/fault'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
@@ -8,6 +13,7 @@ import { PreviewController } from '../../src/ui/preview-controller'
 import type { JoinedBrowserShare } from '../../src/application/browser-share/gateway'
 import {
   entry,
+  identity,
   rootDirectory,
   remoteOperationError,
   nonRetryableRemoteRevisionError,
@@ -98,7 +104,7 @@ describe('v2 preview seek failure presentation', () => {
 
     expect(snapshot.preview).toEqual({
       state: 'error', fileId: entry.idText, name: entry.name,
-      failure: error instanceof TransferFaultError ? { kind: 'source-changed' } : error.message,
+      failure: error instanceof TransferFaultError ? { kind: 'source-changed', scope: 'file' } : error.message,
     })
     expect(joined.closed).toBe(1)
     expect(failures.events).toMatchObject([{ stage: 'preview_seek', error }])
@@ -383,5 +389,73 @@ describe('v2 preview stale media failure during a newer seek', () => {
     expect(video()).toMatchObject({ seeking: false, failure: 'preview failed', requestedSeconds: 0 })
     expect(failures.events).toEqual([{ stage: 'preview_media' }])
     await previews.close()
+  })
+
+  it.each([
+    ['RemoteRevisionError(stale)', new RemoteRevisionError(createReceivedProtocolError({
+      requestKind: 'open_revisions',
+      correlation: Object.freeze({
+        protocolSessionId: createDiagnosticIdentity('protocol_session', identity(20)),
+        protocolOperationId: createDiagnosticIdentity('protocol_operation', 21n),
+      }),
+      content: { scope: 'revision', code: REVISION_CODE_STALE, retryable: false },
+    }))],
+    ['RemoteRevisionError(not-found)', new RemoteRevisionError(createReceivedProtocolError({
+      requestKind: 'open_revisions',
+      correlation: Object.freeze({
+        protocolSessionId: createDiagnosticIdentity('protocol_session', identity(22)),
+        protocolOperationId: createDiagnosticIdentity('protocol_operation', 23n),
+      }),
+      content: { scope: 'revision', code: REVISION_CODE_NOT_FOUND, retryable: false },
+    }))],
+    ['RemoteOperationError(revision drift)', new RemoteOperationError(createReceivedProtocolError({
+      requestKind: 'request_blocks',
+      correlation: Object.freeze({
+        protocolSessionId: createDiagnosticIdentity('protocol_session', identity(24)),
+        protocolOperationId: createDiagnosticIdentity('protocol_operation', 25n),
+      }),
+      content: { scope: 'revision', code: REVISION_CODE_DRIFT, retryable: false },
+    }))],
+    ['PreviewRevisionChangedError', new PreviewRevisionChangedError('Preview revision changed from its catalog size')],
+  ] as const)('maps preview %s to a typed source-changed failure', async (_label, error) => {
+    const joined = new DiagnosticPreviewJoined({ openFailure: error })
+    let snapshot = directPreviewSnapshot()
+    const previews = new PreviewController({
+      snapshot: () => snapshot,
+      publish: next => { snapshot = next },
+      publicError: () => 'preview failed',
+    })
+
+    previews.open(joined as unknown as JoinedBrowserShare, entry, rootDirectory)
+    await turn()
+
+    expect(snapshot.preview).toEqual({
+      state: 'error',
+      fileId: entry.idText,
+      name: entry.name,
+      failure: { kind: 'source-changed', scope: 'file' },
+    })
+  })
+
+  it('keeps non-drift PreviewRuntimeError as a generic preview failure string', async () => {
+    const joined = new DiagnosticPreviewJoined({
+      openFailure: new PreviewRuntimeError('File is not a supported preview image or MP4 video'),
+    })
+    let snapshot = directPreviewSnapshot()
+    const previews = new PreviewController({
+      snapshot: () => snapshot,
+      publish: next => { snapshot = next },
+      publicError: () => 'unsupported preview',
+    })
+
+    previews.open(joined as unknown as JoinedBrowserShare, entry, rootDirectory)
+    await turn()
+
+    expect(snapshot.preview).toEqual({
+      state: 'error',
+      fileId: entry.idText,
+      name: entry.name,
+      failure: 'unsupported preview',
+    })
   })
 })

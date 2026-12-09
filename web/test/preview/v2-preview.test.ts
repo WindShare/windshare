@@ -21,6 +21,7 @@ import { FaultScope, SourceFaultCode, TransferFaultError, sourceFault } from '..
 import {
   FilePreview,
   isPositionLocalPreviewFailure,
+  PreviewRevisionChangedError,
   PreviewRuntimeError,
   type PreviewPorts,
   type VideoRangePort,
@@ -268,6 +269,21 @@ describe('v2 file preview runtime', () => {
       fixture.revisions, fixture.broker, new AbortController().signal,
     )).rejects.toThrow(/Animated|ended before its frame header/i)
     expect(fixture.releases()).toBe(2)
+  })
+
+  it('releases the revision and throws PreviewRevisionChangedError when revision size disagrees with catalog metadata', async () => {
+    const bytes = pngFile(128, 20, 10)
+    const fixture = runtime(bytes, 64n)
+    const staleEntry = fileEntry(BigInt(bytes.byteLength + 16), 'edited.png')
+
+    const error = await FilePreview.open(
+      staleEntry, fixture.revisions, fixture.broker, new AbortController().signal,
+    ).catch((caught: unknown) => caught)
+
+    expect(error).toBeInstanceOf(PreviewRevisionChangedError)
+    expect(error).not.toBeInstanceOf(PreviewRuntimeError)
+    expect(isPositionLocalPreviewFailure(error)).toBe(false)
+    expect(fixture.releases()).toBe(1)
   })
 
   it('retains browser decode evidence when automatic presentation is deferred', async () => {

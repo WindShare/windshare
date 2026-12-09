@@ -105,7 +105,10 @@ type Result struct {
 	DestinationAdjusted bool
 	NameAdjustments     output.NameAdjustmentSummary
 	Elapsed             time.Duration
-	Connectivity        downloadmetrics.Snapshot
+	// Connectivity is populated for standalone receive runs; session-attached
+	// downloads leave it zero (Final == false) until per-download metrics scoping
+	// is wired through shared sessions.
+	Connectivity downloadmetrics.Snapshot
 }
 type SettlementInput struct {
 	Result                                                                        transfer.JobResult

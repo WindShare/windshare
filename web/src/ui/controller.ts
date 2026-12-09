@@ -39,7 +39,7 @@ import {
 import { projectDraft, scopeSelection } from './draft/model'
 import { SelectionDraftScope } from './draft/scope'
 import { ReceiverExperienceObservability } from './experience/observability'
-import type { ReceiverSnapshot, ShareIdentity } from './model'
+import { suppressesPreviewOriginalDownload, type ReceiverSnapshot, type ShareIdentity } from './model'
 import type { KeySubmissionOutcome } from './portal/commands'
 import { ReceiveOperationTransitions } from './operation-ownership/transitions'
 import { presentReceiveOutput } from './output'
@@ -359,10 +359,14 @@ export class ReceiverController {
 
   downloadPreviewedFile(callbacks?: AsyncActionCallbacks): PreviewDownloadResult {
     const target = this.#previews.activeTarget()
-    const previewState = this.#snapshot.preview.state
-    if (this.#disposed || target === undefined || previewState === 'idle') {
+    const preview = this.#snapshot.preview
+    if (this.#disposed || target === undefined || preview.state === 'idle') {
       return Object.freeze({ kind: 'failed', failure: Object.freeze({ kind: 'blocked', reason: 'actionUnavailable' }) })
     }
+    if (preview.state === 'error' && suppressesPreviewOriginalDownload(preview.failure)) {
+      return Object.freeze({ kind: 'failed', failure: preview.failure })
+    }
+    const previewState = preview.state
     if (target.imageBlob !== undefined) {
       this.recordExperienceIntent('save-preview-image')
       if (this.#receive.saveLocalBlob(target.imageBlob, target.entry.name)) {
