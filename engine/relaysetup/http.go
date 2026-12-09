@@ -32,7 +32,7 @@ const (
 	maximumRetry             = 30 * time.Second
 	defaultRetryDelay        = 5 * time.Second
 	maximumReportedCodeBytes = 64
-	// Bounds the advertised relay_url echoed by the identity-mismatch message.
+	// maximumAdvertisedRelayURLBytes bounds the advertised relay_url echoed by the identity-mismatch message.
 	maximumAdvertisedRelayURLBytes = 512
 
 	relayIdentityMismatchMessage = "relay discovery returned a different relay identity"
