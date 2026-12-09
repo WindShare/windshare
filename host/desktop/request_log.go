@@ -213,7 +213,7 @@ func (a *Application) logDiscardSettledWithError(
 	if a.deps.log == nil || err == nil {
 		return
 	}
-	f := engineFailure("discard_failed", err)
+	f := engineFailure(receiveDiscardFailedCode, err)
 	a.deps.log("host.receive_discard_settled_with_error", map[string]any{
 		"operation_id":         operationID,
 		"receive_operation_id": encodeIdentity(receiveOpID[:]),

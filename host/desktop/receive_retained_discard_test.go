@@ -173,7 +173,7 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 			settled := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 				for _, r := range s.Receives {
 					if r.OperationID == retainedViewID(opID) {
-						return r.CanDiscard && r.Error != nil && r.Error.Code == tc.wantErrorCode
+						return r.CanDiscard && r.CleanupError != nil && r.CleanupError.Code == tc.wantErrorCode
 					}
 				}
 				return false
@@ -184,7 +184,8 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 					target = r
 				}
 			}
-			if target.Attention != tc.wantAttention || len(target.ItemFailures) != tc.wantBlocked {
+			if target.Error != nil || target.CleanupScope != receiveCleanupScopeOutput ||
+				target.Attention != tc.wantAttention || len(target.ItemFailures) != tc.wantBlocked {
 				t.Fatalf("settled view after concurrent refresh = %+v", target)
 			}
 
@@ -209,7 +210,9 @@ func TestRetainedDiscardFailureSurvivesConcurrentRefresh(t *testing.T) {
 					refreshedTarget = r
 				}
 			}
-			if !refreshedTarget.CanDiscard || refreshedTarget.Error == nil || refreshedTarget.Error.Code != tc.wantErrorCode {
+			if !refreshedTarget.CanDiscard || refreshedTarget.Error != nil ||
+				refreshedTarget.CleanupError == nil || refreshedTarget.CleanupError.Code != tc.wantErrorCode ||
+				refreshedTarget.CleanupScope != receiveCleanupScopeOutput {
 				t.Fatalf("view after post-failure refresh = %+v", refreshedTarget)
 			}
 			if res := app.execute(Request{ID: "6", Command: "receive_discard", OperationID: retainedViewID(opID)}); res.Error != nil {

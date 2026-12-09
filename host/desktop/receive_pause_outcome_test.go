@@ -31,30 +31,6 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	retiredCloseCompletion, err := engine.SettleReceive(engine.ReceiveSettlementInput{
-		Result: transfer.JobResult{
-			Outcome:           transfer.DirectTreeOutcomePaused,
-			SettlementFailure: transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
-			SettlementFault:   outputIO,
-			SucceededFiles:    1,
-			Progress: transfer.ReceiveProgressSnapshot{
-				Discovery:       transfer.DiscoveryComplete,
-				CountersExact:   true,
-				DiscoveredFiles: 1,
-				DiscoveredBytes: 1_024,
-				PublishedFiles:  1,
-				PublishedBytes:  1_024,
-				VerifiedBytes:   1_024,
-				FileOutcomes:    transfer.FileOutcomeSummary{DownloadedFiles: 1},
-			},
-		},
-		Operation:   opID,
-		Destination: filepath.Join(destRoot, "archive.bin"),
-		Retirement:  output.OperationRetired,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	cases := []struct {
 		name              string
@@ -306,19 +282,6 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			wantCanDismiss:    true,
 			wantItemFailures:  1,
 		},
-		{
-			name:              "finalize retired trailing close failure settles failed not paused",
-			result:            engine.TaskResult[engine.ReceiveResult]{Completion: retiredCloseCompletion},
-			wantState:         ReceiveTransferFailed,
-			wantContinuation:  ReceiveContinuationReady,
-			wantErr:           false,
-			wantCleanupErr:    true,
-			wantCleanupScope:  receiveCleanupScopeOutput,
-			wantCanResume:     false,
-			wantCanRedownload: false,
-			wantCanDiscard:    false,
-			wantCanDismiss:    true,
-		},
 	}
 
 	for _, tc := range cases {
@@ -568,7 +531,7 @@ func TestReceivePausePreservesCleanPauseOnRetryableOutcomes(t *testing.T) {
 	}
 }
 
-func TestReceiveFinalizeRetiredCloseFailureSettlesFailed(t *testing.T) {
+func TestReceiveFinalizeRetiredCloseFailureSettlesCompleted(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)
 	destRoot := t.TempDir()
 	var opID receivecontract.OperationID
@@ -602,40 +565,72 @@ func TestReceiveFinalizeRetiredCloseFailureSettlesFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	task := newFakeReceiveTask(engine.TaskID("rx-retired-close"), filepath.Join(destRoot, "archive.bin"))
-	app := newApplication("sess", dependencies{
-		defaultFrontend: "https://front.example",
-		load:            func() (relayconfig.Config, error) { return configured(), nil },
-		close:           func(context.Context) error { return nil },
-		log:             func(string, any) {},
-		startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
-			return task, nil
-		},
-	})
-	t.Cleanup(func() { _ = app.close() })
+	for _, racedWithPause := range []bool{false, true} {
+		name := "without pause race"
+		if racedWithPause {
+			name = "raced with pause"
+		}
+		t.Run(name, func(t *testing.T) {
+			var (
+				mu             sync.Mutex
+				sawOverrideLog bool
+			)
+			task := newFakeReceiveTask(engine.TaskID("rx-retired-close"), filepath.Join(destRoot, "archive.bin"))
+			app := newApplication("sess", dependencies{
+				defaultFrontend: "https://front.example",
+				load:            func() (relayconfig.Config, error) { return configured(), nil },
+				close:           func(context.Context) error { return nil },
+				log: func(event string, _ any) {
+					if event == "host.receive_pause_overridden" {
+						mu.Lock()
+						sawOverrideLog = true
+						mu.Unlock()
+					}
+				},
+				startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+					return task, nil
+				},
+			})
+			t.Cleanup(func() { _ = app.close() })
 
-	if res := app.execute(Request{
-		ID:          "1",
-		Command:     "receive_download",
-		OperationID: "dl-retired",
-		Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
-	}); res.Error != nil {
-		t.Fatalf("download: %+v", res.Error)
-	}
-	waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].CanPause
-	})
+			if res := app.execute(Request{
+				ID:          "1",
+				Command:     "receive_download",
+				OperationID: "dl-retired",
+				Receive:     &ReceiveInput{URL: fullURL, Destination: destRoot, SelectionMode: "all"},
+			}); res.Error != nil {
+				t.Fatalf("download: %+v", res.Error)
+			}
+			waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].CanPause
+			})
+			if racedWithPause {
+				if res := app.execute(Request{ID: "2", Command: "receive_pause", OperationID: "dl-retired"}); res.Error != nil {
+					t.Fatalf("pause: %+v", res.Error)
+				}
+				waitSnapshotCondition(t, app, func(s Snapshot) bool {
+					return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPausing
+				})
+			}
 
-	task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
-	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
-	})
-	rx := snap.Receives[0]
-	if rx.Continuation != ReceiveContinuationReady || rx.Attention != "" || rx.Error != nil ||
-		rx.CleanupError == nil || rx.CleanupError.Code != "receive_cleanup_failed" ||
-		rx.CleanupError.EngineCode != string(engine.FailureOutputFailed) ||
-		rx.CanResume || rx.CanRedownload || rx.CanDiscard || !rx.CanDismiss {
-		t.Fatalf("retired trailing close view = %+v, want Failed with CleanupError only and dismissible without cleanup_pending", rx)
+			task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
+			snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferCompleted
+			})
+			rx := snap.Receives[0]
+			if rx.Continuation != ReceiveContinuationReady || rx.Attention != "" || rx.Error != nil ||
+				rx.CleanupError == nil || rx.CleanupError.Code != receiveTeardownFailedCode ||
+				rx.CleanupScope != receiveCleanupScopeRuntime ||
+				rx.CanResume || rx.CanRedownload || rx.CanDiscard || !rx.CanDismiss {
+				t.Fatalf("retired trailing close view = %+v, want Completed with runtime teardown warning and dismissible", rx)
+			}
+			mu.Lock()
+			gotOverride := sawOverrideLog
+			mu.Unlock()
+			if gotOverride {
+				t.Fatalf("retired trailing close completion must not log host.receive_pause_overridden")
+			}
+		})
 	}
 }
 
@@ -1048,17 +1043,21 @@ func TestReceiveCleanupErrorOrthogonalProjectionAndReset(t *testing.T) {
 				s.Receives[0].Attention == "" && s.Receives[0].CanRedownload && s.Receives[0].CanDiscard
 		})
 
-		// First manual discard fails with ErrBusy: stale CleanupError and CleanupScope clear
-		// while safe discard-first Redownload stays available for the owned checkpoint.
+		// First manual discard fails with ErrBusy: prior primary and cleanup errors
+		// clear and discard_failed lands in the unified output cleanup slot while
+		// safe discard-first Redownload stays available for the owned checkpoint.
 		if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: "dl-reset"}); res.Error != nil {
 			t.Fatalf("manual discard: %+v", res.Error)
 		}
 		afterDiscard := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-			return len(s.Receives) == 1 && s.Receives[0].Error != nil && s.Receives[0].Error.Code == "discard_failed"
+			return len(s.Receives) == 1 &&
+				s.Receives[0].CleanupError != nil &&
+				s.Receives[0].CleanupError.Code == receiveDiscardFailedCode
 		})
-		if afterDiscard.Receives[0].CleanupError != nil || afterDiscard.Receives[0].CleanupScope != "" ||
+		if afterDiscard.Receives[0].Error != nil ||
+			afterDiscard.Receives[0].CleanupScope != receiveCleanupScopeOutput ||
 			!afterDiscard.Receives[0].CanRedownload || afterDiscard.Receives[0].Attention != "" {
-			t.Fatalf("manual discard must clear stale CleanupError/CleanupScope and keep owned redownload, got %+v", afterDiscard.Receives[0])
+			t.Fatalf("manual discard must report discard_failed in output cleanup slot and keep owned redownload, got %+v", afterDiscard.Receives[0])
 		}
 
 		// Redownload retires the retained checkpoint first, then starts fresh and completes cleanly.

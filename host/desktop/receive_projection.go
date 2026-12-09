@@ -10,13 +10,16 @@ import (
 )
 
 const (
-	maxReceiveItemFailureViews     = 8
-	receiveAttentionCleanupPending = "cleanup_pending"
-	receiveAttentionNeedsAttention = "needs_attention"
-	receiveCleanupFailedCode       = "receive_cleanup_failed"
-	receiveTeardownFailedCode      = "receive_teardown_failed"
-	receiveCleanupScopeOutput      = "output"
-	receiveCleanupScopeRuntime     = "runtime"
+	maxReceiveItemFailureViews       = 8
+	receiveAttentionCleanupPending   = "cleanup_pending"
+	receiveAttentionNeedsAttention   = "needs_attention"
+	receiveCleanupFailedCode         = "receive_cleanup_failed"
+	receiveTeardownFailedCode        = "receive_teardown_failed"
+	receiveDiscardFailedCode         = "discard_failed"
+	receiveDiscardCleanupPendingCode = "discard_cleanup_pending"
+	receiveDiscardNeedsAttentionCode = "discard_needs_attention"
+	receiveCleanupScopeOutput        = "output"
+	receiveCleanupScopeRuntime       = "runtime"
 )
 
 func (a *Application) projectReceivesLocked() []ReceiveView {
@@ -165,7 +168,8 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		RestartReusableBytes: saved,
 		DiscoveredBytes:      knownTotal,
 		DiscoveryComplete:    ret.entryKind == recovery.OperationKindFile && knownTotal > 0,
-		Error:                cloneFailure(ret.err),
+		CleanupError:         cloneFailure(ret.cleanupErr),
+		CleanupScope:         projectCleanupScope(ret.cleanupErr, engine.ReceiveCleanupOutput),
 	}
 	if !ret.shareInstance.IsZero() {
 		view.ShareInstance = encodeIdentity(ret.shareInstance[:])
@@ -201,12 +205,12 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 		view.State = ReceiveTransferPaused
 		view.CanDiscard = !discarding
 		if shareStopped {
-			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
+			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.cleanupErr != nil)
 			view.Continuation = ReceiveContinuationShareStopped
 			break
 		}
 		if singleFileSourceChanged {
-			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
+			view.State = stoppedPausedTransferState(ret.publishedFiles, ret.cleanupErr != nil)
 			view.Continuation = ReceiveContinuationSourceChanged
 			break
 		}
@@ -223,9 +227,6 @@ func (a *Application) projectRetainedViewLocked(ret *retainedReceiveRecord) Rece
 	// restart-reusable even if CompletedBytes > 0.
 	if view.Continuation.cannotContinueOnLink() {
 		view.RestartReusableBytes = 0
-	}
-	if view.Attention != "" && isLinkExhaustionPrimaryFailure(view.Continuation, view.Error) {
-		view.Error = nil
 	}
 	return view
 }
@@ -277,13 +278,13 @@ func discardReportFailure(report recovery.DiscardReport) *Failure {
 	switch report.Status {
 	case recovery.DiscardCleanupPending:
 		return &Failure{
-			Code:       "discard_cleanup_pending",
+			Code:       receiveDiscardCleanupPendingCode,
 			EngineCode: string(engine.FailureOutputNeedsAttention),
 			Message:    "partial data cleanup did not finish",
 		}
 	default:
 		return &Failure{
-			Code:       "discard_needs_attention",
+			Code:       receiveDiscardNeedsAttentionCode,
 			EngineCode: string(engine.FailureOutputNeedsAttention),
 			Message:    "retained data needs attention before it can be discarded",
 		}
@@ -321,25 +322,6 @@ func projectCleanupScope(cleanupErr *Failure, scope engine.ReceiveCleanupScope) 
 	return receiveCleanupScopeOutput
 }
 
-// isCompletedWithRuntimeCleanup reports a transfer whose files were completely
-// published and whose scratch directory retired cleanly, with only a non-output
-// runtime/connection teardown failure left as a secondary notice.
-func isCompletedWithRuntimeCleanup(
-	tr *receiveTransferRecord,
-	result *engine.TaskResult[engine.ReceiveResult],
-	primaryErr *Failure,
-	cleanupErr *Failure,
-) bool {
-	rec := result.Value.Recovery
-	return !tr.needsInspection &&
-		tr.attention == "" &&
-		primaryErr == nil &&
-		cleanupErr != nil &&
-		result.Value.CleanupScope == engine.ReceiveCleanupRuntime &&
-		rec.Reason == engine.ReceiveRecoveryTransferCompleted &&
-		rec.Retention == engine.ReceiveRetentionNone
-}
-
 // isSourceExhaustedOnlyPrimary reports a source_changed error that is already
 // projected via Continuation=SourceChanged so later ShareStopped transitions
 // never clash with a redundant error field, while keeping genuinely distinct
@@ -373,8 +355,7 @@ func isCleanPauseOrCancelSettlement(
 	tr *receiveTransferRecord,
 	result *engine.TaskResult[engine.ReceiveResult],
 ) bool {
-	if tr.needsInspection ||
-		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime) {
+	if tr.needsInspection {
 		return false
 	}
 	if result.Outcome == engine.OutcomeCancelled {

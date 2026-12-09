@@ -74,14 +74,14 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 
 		task.finish(engine.TaskResult[engine.ReceiveResult]{Completion: settled})
 		snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
-			return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
+			return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused
 		})
 		rx := snap.Receives[0]
 		if rx.Error == nil || rx.Error.EngineCode != string(engine.FailureRelayAccessDenied) ||
-			rx.CleanupError == nil || rx.CleanupError.Code != "receive_teardown_failed" ||
+			rx.CleanupError == nil || rx.CleanupError.Code != receiveTeardownFailedCode ||
 			rx.CleanupScope != receiveCleanupScopeRuntime ||
 			!rx.CanResume || !rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
-			t.Fatalf("view = %+v, want receive_teardown_failed (scope=runtime) with CanResume=true and preserved primary error", rx)
+			t.Fatalf("view = %+v, want Paused with receive_teardown_failed (scope=runtime), CanResume=true, and preserved primary error", rx)
 		}
 	})
 

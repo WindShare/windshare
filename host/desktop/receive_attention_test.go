@@ -106,7 +106,9 @@ func TestInMemoryReceiveDiscardCleanupPendingProjectsAttentionAndAllowsRetry(t *
 	})
 	rx := snap.Receives[0]
 	if rx.State != ReceiveTransferFailed || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss ||
-		rx.RestartReusableBytes != 0 || rx.Error == nil || rx.Error.Code != "discard_cleanup_pending" {
+		rx.RestartReusableBytes != 0 || rx.Error != nil ||
+		rx.CleanupError == nil || rx.CleanupError.Code != receiveDiscardCleanupPendingCode ||
+		rx.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("in-memory cleanup_pending view = %+v", rx)
 	}
 
@@ -390,7 +392,8 @@ func TestRedownloadPreDiscardCleanupPendingStopsInsteadOfLaunchingFreshDownload(
 	})
 	rx := snap.Receives[0]
 	if rx.State != ReceiveTransferFailed || rx.CanResume || rx.CanRedownload || !rx.CanDiscard ||
-		rx.Error == nil || rx.Error.Code != "discard_cleanup_pending" {
+		rx.Error != nil || rx.CleanupError == nil || rx.CleanupError.Code != receiveDiscardCleanupPendingCode ||
+		rx.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("redownload cleanup_pending view = %+v", rx)
 	}
 	mu.Lock()
@@ -474,7 +477,9 @@ func TestRetainedScanMirrorsCleanupPendingOntoOwnedInMemoryTransferAndRetainedDi
 	})
 	retView := retSnap.Receives[0]
 	if retView.State != ReceiveTransferFailed || retView.CanResume || !retView.CanDiscard ||
-		retView.RestartReusableBytes != 0 || retView.Error == nil || retView.Error.Code != "discard_cleanup_pending" {
+		retView.RestartReusableBytes != 0 || retView.Error != nil ||
+		retView.CleanupError == nil || retView.CleanupError.Code != receiveDiscardCleanupPendingCode ||
+		retView.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("retained cleanup_pending view = %+v", retView)
 	}
 

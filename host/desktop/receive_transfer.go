@@ -327,7 +327,7 @@ func (a *Application) settleRedownloadDiscardLocked(
 	switch classifyReceiveDiscard(report, discardErr) {
 	case receiveDiscardIncomplete:
 		a.refreshLinkExhaustedContinuationLocked(tr)
-		a.applyReceiveDiscardIncompleteLocked(tr, report, false)
+		a.applyReceiveDiscardIncompleteLocked(tr, report)
 		if tr.state == ReceiveTransferPreparing {
 			tr.state = ReceiveTransferFailed
 		}
@@ -336,8 +336,8 @@ func (a *Application) settleRedownloadDiscardLocked(
 		return
 	case receiveDiscardFailed:
 		a.refreshLinkExhaustedContinuationLocked(tr)
-		f := engineFailure("discard_failed", discardErr)
-		tr.err = f
+		f := engineFailure(receiveDiscardFailedCode, discardErr)
+		tr.setCleanupError(f, engine.ReceiveCleanupOutput)
 		tr.state = restoredRedownloadFailureState(tr, prevState)
 		a.logReceiveRedownloadDiscardFailed(tr.id, oldOpID, f)
 		a.scheduleRetainedRefreshLocked()
@@ -655,15 +655,8 @@ func (a *Application) applyReceiveOutcomeLocked(
 	cleanupErr *Failure,
 ) {
 	rec := result.Value.Recovery
-	completedWithRuntimeCleanup := isCompletedWithRuntimeCleanup(tr, result, primaryErr, cleanupErr)
 	cleanPause := isCleanPauseOrCancelSettlement(tr, result)
 	switch {
-	case result.Outcome == engine.OutcomeSuccess:
-		tr.markCompleted(nil)
-	case completedWithRuntimeCleanup:
-		// All files published and scratch retired cleanly; keep Completed state
-		// with Open folder while surfacing runtime teardown as a secondary note.
-		tr.markCompleted(cleanupErr)
 	case rec.CleanupPending():
 		// Pending scratch cleanup is authoritative even if pause was requested
 		// or FinalizeTree(Success) settled as Paused: project cleanup_pending
@@ -683,17 +676,18 @@ func (a *Application) applyReceiveOutcomeLocked(
 		} else {
 			tr.setCleanupError(cleanupErr, engine.ReceiveCleanupOutput)
 		}
+	case result.Outcome == engine.OutcomeSuccess && !tr.needsInspection:
+		// All files published and scratch retired cleanly; keep Completed state
+		// with Open folder while surfacing any non-output runtime/post-retirement
+		// teardown failure as a secondary note.
+		tr.markCompleted(cleanupErr)
 	case cleanPause:
 		tr.state = ReceiveTransferCancelled
 		if tr.pauseRequested {
 			tr.state = pausedOrStoppedState(tr, tr.attention != "")
 		}
 		tr.err = nil
-		if cleanupErr != nil && result.Value.CleanupScope == engine.ReceiveCleanupRuntime {
-			tr.setCleanupError(cleanupErr, engine.ReceiveCleanupRuntime)
-		} else {
-			tr.clearCleanupError()
-		}
+		tr.setCleanupError(cleanupErr, result.Value.CleanupScope)
 		tr.itemFailures = nil
 		tr.omittedItemFailures = 0
 		tr.canRetry = !tr.continuation.cannotContinueOnLink()

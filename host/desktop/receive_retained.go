@@ -34,7 +34,7 @@ type retainedReceiveRecord struct {
 	partialFiles      uint64
 	stagedBytes       uint64
 	partialTotalBytes uint64
-	err               *Failure
+	cleanupErr        *Failure
 }
 
 func retainedViewID(id receivecontract.OperationID) string {
@@ -154,7 +154,7 @@ func (a *Application) applyRetainedSnapshotLocked(root string, snap recovery.Sna
 	for _, op := range snap.Operations {
 		rec := retainedRecordFromOperation(root, op)
 		if prev, ok := prevByID[op.ID]; ok {
-			rec.err = cloneFailure(prev.err)
+			rec.cleanupErr = cloneFailure(prev.cleanupErr)
 		}
 		next = append(next, rec)
 	}
@@ -302,7 +302,7 @@ func (a *Application) retireStoppedRetainedOpsLocked() {
 		}
 	}
 	for _, ret := range a.retainedOps {
-		if !a.isShareInstanceStoppedLocked(ret.shareInstance) || ret.running || a.isRetainedDiscardingLocked(ret.opID) || ret.err != nil {
+		if !a.isShareInstanceStoppedLocked(ret.shareInstance) || ret.running || a.isRetainedDiscardingLocked(ret.opID) || ret.cleanupErr != nil {
 			continue
 		}
 		if _, owned := ownedOps[ret.opID]; owned {
@@ -360,7 +360,7 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 	}
 	tr := newReceiveTransferFromRetained(ret)
 	tr.retainedOrigin = true
-	tr.state = stoppedPausedTransferState(ret.publishedFiles, ret.err != nil)
+	tr.state = stoppedPausedTransferState(ret.publishedFiles, ret.cleanupErr != nil)
 	tr.continuation = ReceiveContinuationShareStopped
 	tr.restartReusableBytes = 0
 	if len(ret.blockedItems) > 0 {
@@ -391,9 +391,9 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		}
 		switch classifyReceiveDiscard(report, err) {
 		case receiveDiscardIncomplete:
-			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
+			a.applyReceiveDiscardIncompleteLocked(tr, report)
 		case receiveDiscardFailed:
-			tr.setCleanupError(engineFailure("discard_failed", err), engine.ReceiveCleanupOutput)
+			tr.setCleanupError(engineFailure(receiveDiscardFailedCode, err), engine.ReceiveCleanupOutput)
 		case receiveDiscardRetired:
 			if err != nil {
 				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
@@ -495,7 +495,7 @@ func (a *Application) discardRetainedLocked(ret *retainedReceiveRecord) error {
 	// than on the retainedReceiveRecord snapshot so concurrent directory rescans
 	// and download-root switches cannot orphan the completion writeback.
 	a.retainedDiscards[ret.opID] = struct{}{}
-	ret.err = nil
+	ret.cleanupErr = nil
 	root := ret.root
 	opID := ret.opID
 	a.work.Go(func() {
@@ -526,7 +526,7 @@ func (a *Application) settleRetainedDiscardLocked(
 	switch outcome {
 	case receiveDiscardIncomplete:
 		if live != nil {
-			live.err = discardReportFailure(report)
+			live.cleanupErr = discardReportFailure(report)
 			switch report.Status {
 			case recovery.DiscardCleanupPending:
 				live.state = recovery.OperationCleanupPending
@@ -541,7 +541,7 @@ func (a *Application) settleRetainedDiscardLocked(
 		}
 	case receiveDiscardFailed:
 		if live != nil {
-			live.err = engineFailure("discard_failed", discardErr)
+			live.cleanupErr = engineFailure(receiveDiscardFailedCode, discardErr)
 		}
 	case receiveDiscardRetired:
 		if discardErr != nil {
@@ -613,9 +613,9 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 		}
 		switch classifyReceiveDiscard(report, err) {
 		case receiveDiscardIncomplete:
-			a.applyReceiveDiscardIncompleteLocked(tr, report, false)
+			a.applyReceiveDiscardIncompleteLocked(tr, report)
 		case receiveDiscardFailed:
-			tr.err = engineFailure("discard_failed", err)
+			tr.setCleanupError(engineFailure(receiveDiscardFailedCode, err), engine.ReceiveCleanupOutput)
 		case receiveDiscardRetired:
 			if err != nil {
 				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
@@ -632,17 +632,11 @@ func (a *Application) receiveDiscardLocked(request Request) error {
 func (a *Application) applyReceiveDiscardIncompleteLocked(
 	tr *receiveTransferRecord,
 	report recovery.DiscardReport,
-	backgroundCleanup bool,
 ) {
 	if attention := receiveDiscardAttention(report); attention != "" {
 		a.markReceiveAttentionLocked(tr, attention, report.BlockedItems)
 	}
-	failure := discardReportFailure(report)
-	if backgroundCleanup {
-		tr.setCleanupError(failure, engine.ReceiveCleanupOutput)
-		return
-	}
-	tr.err = failure
+	tr.setCleanupError(discardReportFailure(report), engine.ReceiveCleanupOutput)
 }
 
 func (a *Application) markReceiveAttentionLocked(
@@ -659,6 +653,11 @@ func (a *Application) markReceiveAttentionLocked(
 	tr.restartReusableBytes = 0
 	if isLinkExhaustionPrimaryFailure(tr.continuation, tr.err) {
 		tr.err = nil
+	}
+	// Stale non-output runtime teardown warnings must never shadow an
+	// authoritative on-disk attention state discovered after settlement.
+	if tr.cleanupScope == engine.ReceiveCleanupRuntime {
+		tr.clearCleanupError()
 	}
 	if len(blockedItems) > 0 && len(tr.itemFailures) == 0 {
 		tr.itemFailures, tr.omittedItemFailures = projectBlockedItemViews(blockedItems)
@@ -703,7 +702,9 @@ func (a *Application) syncOwnedReceiveAttentionLocked() {
 
 func (a *Application) clearVerifiedReceiveInspectionLocked(tr *receiveTransferRecord, ret *retainedReceiveRecord) {
 	var clearedCleanupCode string
-	if tr.hasOutputCleanupError() {
+	// Only clear task-settlement output cleanup errors resolved by this disk
+	// scan; preserve explicit discard_failed errors from Discard or Redownload.
+	if tr.hasOutputCleanupError() && tr.cleanupErr.Code != receiveDiscardFailedCode {
 		clearedCleanupCode = tr.cleanupErr.Code
 		tr.clearCleanupError()
 	}
