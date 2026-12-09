@@ -3,6 +3,7 @@
 package output
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
@@ -495,4 +497,281 @@ func assertCreateOperationTraceDecision(t *testing.T, stream *diagnostics.Stream
 			t.Fatalf("missing filesystem_output trace with runtime_operation=create_operation runtime_decision=%s", wantDecision)
 		}
 	}
+}
+
+func TestRetireControlDirEarlyFailuresRecordCleanupPendingBeforeRelease(t *testing.T) {
+	ctx := context.Background()
+
+	openPausedOp := func(t *testing.T, root string, seed byte) (*Authority, *Operation, transfer.ReceiveIntent) {
+		t.Helper()
+		auth, op, intent := openActiveSingleFileOp(t, root, seed)
+		session, err := auth.OpenOperation(ctx, op)
+		if err != nil {
+			_ = auth.Close()
+			t.Fatal(err)
+		}
+		fileID := testID16[catalog.FileID](seed + 2)
+		f := testSingleFileMaterialization(t, session, intent, fileID, seed+3, retirementFileName, uint64(len(retirementFullPayload)))
+		start, err := session.BeginFile(ctx, f)
+		if err != nil {
+			_ = auth.Close()
+			t.Fatal(err)
+		}
+		tx, _, ok := start.Transaction()
+		if !ok {
+			_ = auth.Close()
+			t.Fatal("expected file transaction")
+		}
+		if err := tx.WriteRange(ctx, 0, []byte(retirementFirstHalf)); err != nil {
+			_ = auth.Close()
+			t.Fatal(err)
+		}
+		if _, err := tx.Pause(ctx); err != nil {
+			_ = auth.Close()
+			t.Fatal(err)
+		}
+		if _, err := session.PauseTree(ctx); err != nil {
+			_ = auth.Close()
+			t.Fatal(err)
+		}
+		return auth, op, intent
+	}
+
+	assertCleanupPendingAndRetryable := func(t *testing.T, root string, intent transfer.ReceiveIntent) {
+		t.Helper()
+		opID := intent.OperationID()
+		inv, err := ListOperations(ctx, root)
+		if err != nil || inv.Status() != RecoveryListReady || inv.UnknownEntries() ||
+			len(inv.Summaries()) != 1 || inv.Summaries()[0].OperationID() != opID ||
+			inv.Summaries()[0].State() != RecoveryOperationCleanupPending ||
+			inv.Summaries()[0].NeedsAttentionReason() != AttentionCleanup ||
+			len(inv.Summaries()[0].Items()) != 0 {
+			t.Fatalf("ListOperations after early retirement failure = (%+v, %v), want cleanup-pending", inv, err)
+		}
+
+		byID, err := receivecontract.SelectOperationID(opID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			selector receivecontract.OperationSelection
+		}{
+			{name: "automatic", selector: receivecontract.AutomaticOperation()},
+			{name: "by_id", selector: byID},
+		} {
+			reopen, err := New(Config{RootPath: root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reopen.BindDestination(ctx); err != nil {
+				_ = reopen.Close()
+				t.Fatal(err)
+			}
+			lookup, lookupErr := reopen.SelectOperation(ctx, intent.SelectionSpec(), tc.selector)
+			_ = reopen.Close()
+			if lookupErr != nil || lookup.Kind() != LookupNeedsAttention || lookup.Attention() != AttentionCleanup {
+				t.Fatalf("SelectOperation(%s) = (kind=%v attn=%q err=%v), want LookupNeedsAttention(%q)",
+					tc.name, lookup.Kind(), lookup.Attention(), lookupErr, AttentionCleanup)
+			}
+		}
+
+		if summary, err := DiscardOperation(ctx, root, opID); err != nil || summary.State() != RecoveryOperationDiscarded {
+			t.Fatalf("retry DiscardOperation = (%+v, %v), want discarded", summary, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(root, ControlDirName)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("control dir survived retry discard: %v", statErr)
+		}
+	}
+
+	t.Run("dirLockFailure", func(t *testing.T) {
+		root := t.TempDir()
+		auth, op, intent := openPausedOp(t, root, 0xa8)
+		defer auth.Close()
+
+		lockErr := errors.New("injected dir lock failure")
+		retired, err := retireControlDirWith(
+			auth.root,
+			op.opDirName,
+			op.retirementHooks(),
+			func(*Dir) (*DirLock, error) { return nil, lockErr },
+			openChildDir,
+		)
+		if retired || !errors.Is(err, lockErr) {
+			t.Fatalf("retireControlDirWith(dirLock fail) = (retired=%t, err=%v), want (false, %v)", retired, err, lockErr)
+		}
+		assertCleanupPendingAndRetryable(t, root, intent)
+	})
+
+	t.Run("controlDirOpenFailure", func(t *testing.T) {
+		root := t.TempDir()
+		auth, op, intent := openPausedOp(t, root, 0xa9)
+		defer auth.Close()
+
+		// Simulate a journal exceeding the compaction threshold to verify
+		// cleanup_pending recording never triggers compaction on a failure path.
+		op.journal.mu.Lock()
+		op.journal.state.lineCount = journalCompactMinLines + 16
+		op.journal.mu.Unlock()
+
+		openErr := fs.ErrPermission
+		retired, err := retireControlDirWith(
+			auth.root,
+			op.opDirName,
+			op.retirementHooks(),
+			acquireDirLock,
+			func(*Dir, string) (*Dir, error) { return nil, openErr },
+		)
+		if retired || !errors.Is(err, openErr) {
+			t.Fatalf("retireControlDirWith(openCtrl fail) = (retired=%t, err=%v), want (false, %v)", retired, err, openErr)
+		}
+		journalPath := filepath.Join(root, ControlDirName, op.opDirName, journalFileName)
+		raw, readErr := os.ReadFile(journalPath)
+		if readErr != nil || bytes.Count(raw, []byte("\n")) != 3 {
+			t.Fatalf("state.log after cleanup_pending write = (lines=%d err=%v), want 3 uncompacted lines",
+				bytes.Count(raw, []byte("\n")), readErr)
+		}
+		assertCleanupPendingAndRetryable(t, root, intent)
+	})
+
+	t.Run("releaseFailure", func(t *testing.T) {
+		root := t.TempDir()
+		auth, op, intent := openPausedOp(t, root, 0xaa)
+		defer auth.Close()
+
+		releaseErr := errors.New("injected handle close failure")
+		hooks := op.retirementHooks()
+		baseRelease := hooks.release
+		hooks.release = func() error {
+			return errors.Join(baseRelease(), releaseErr)
+		}
+		retired, err := retireControlDir(auth.root, op.opDirName, hooks)
+		if retired || !errors.Is(err, releaseErr) {
+			t.Fatalf("retireControlDir(release fail) = (retired=%t, err=%v), want (false, %v)", retired, err, releaseErr)
+		}
+		assertCleanupPendingAndRetryable(t, root, intent)
+	})
+
+	t.Run("markFailureEmitsTraceWithoutMaskingPrimaryError", func(t *testing.T) {
+		root := t.TempDir()
+		stream, err := diagnostics.NewStream(16, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		auth, err := New(Config{RootPath: root, CreateRoot: true, Diagnostics: stream.Sink()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer auth.Close()
+		if err := auth.BindDestination(ctx); err != nil {
+			t.Fatal(err)
+		}
+		sel := testSelectionSpec(t, 0xab)
+		lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
+		if err != nil || lookup.Kind() != LookupCreateReady {
+			t.Fatalf("SelectOperation = (%v, %v)", lookup.Kind(), err)
+		}
+		art, err := receivecontract.NewSingleFileDirectoryTree(testID16[catalog.FileID](0xad), retirementFileName, retirementFileName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op, err := auth.CreateOperation(ctx, lookup, art)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		op.journal.mu.Lock()
+		op.journal.appendHook = func(kind string) error {
+			if kind == "meta" {
+				return errors.New("disk full")
+			}
+			return nil
+		}
+		op.journal.mu.Unlock()
+
+		openErr := errors.New("control dir locked")
+		retired, retireErr := retireControlDirWith(
+			auth.root,
+			op.opDirName,
+			op.retirementHooks(),
+			acquireDirLock,
+			func(*Dir, string) (*Dir, error) { return nil, openErr },
+		)
+		if retired || !errors.Is(retireErr, openErr) {
+			t.Fatalf("retireControlDirWith = (retired=%t, err=%v), want (false, %v)", retired, retireErr, openErr)
+		}
+		if !op.closed {
+			t.Fatal("operation resources were not closed after failed cleanup_pending write")
+		}
+		sawMarkFailed := false
+		for !sawMarkFailed {
+			select {
+			case rec := <-stream.Records():
+				p := rec.Payload()
+				if p.Get("runtime_operation").Text() == "mark_cleanup_pending" &&
+					p.Get("runtime_decision").Text() == "failed" {
+					sawMarkFailed = true
+				}
+			default:
+				t.Fatal("missing filesystem_output trace for failed mark_cleanup_pending")
+			}
+		}
+	})
+
+	t.Run("normalRetirementWritesZeroExtraMetaRecords", func(t *testing.T) {
+		for _, mode := range []string{"discard", "complete"} {
+			t.Run(mode, func(t *testing.T) {
+				root := t.TempDir()
+				seed := byte(0xb5)
+				if mode == "complete" {
+					seed = 0xb9
+				}
+				auth, op, intent := openActiveSingleFileOp(t, root, seed)
+				defer auth.Close()
+
+				metaAppends := 0
+				op.journal.mu.Lock()
+				op.journal.appendHook = func(kind string) error {
+					if kind == "meta" {
+						metaAppends++
+					}
+					return nil
+				}
+				op.journal.mu.Unlock()
+
+				if mode == "discard" {
+					if err := op.Discard(ctx); err != nil {
+						t.Fatalf("Operation.Discard = %v", err)
+					}
+				} else {
+					session, err := auth.OpenOperation(ctx, op)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fileID := testID16[catalog.FileID](seed + 2)
+					f := testSingleFileMaterialization(t, session, intent, fileID, seed+3, retirementFileName, uint64(len(retirementFullPayload)))
+					start, err := session.BeginFile(ctx, f)
+					if err != nil {
+						t.Fatal(err)
+					}
+					tx, _, ok := start.Transaction()
+					if !ok {
+						t.Fatal("expected transaction")
+					}
+					if err := tx.WriteRange(ctx, 0, []byte(retirementFullPayload)); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := tx.Commit(ctx); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess); err != nil {
+						t.Fatalf("FinalizeTree(Success) = %v", err)
+					}
+				}
+				if metaAppends != 0 {
+					t.Fatalf("normal %s retirement appended %d extra meta records, want 0", mode, metaAppends)
+				}
+			})
+		}
+	})
 }

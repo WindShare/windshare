@@ -332,6 +332,11 @@ func (j *taskJournal) rollbackAppendLocked(cause error) error {
 }
 
 func (j *taskJournal) shouldCompactLocked() bool {
+	// Skip compaction once cleanup is pending so a retiring operation never
+	// rewrites or replaces state.log on a cleanup-failure path.
+	if j.state.meta.Lifecycle == journalLifecycleCleanupPending {
+		return false
+	}
 	live := 1 + len(j.state.names) + len(j.state.partials) + len(j.state.publishing) + len(j.state.delivered)
 	return j.state.lineCount >= journalCompactMinLines && j.state.lineCount > 2*live
 }

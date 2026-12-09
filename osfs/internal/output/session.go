@@ -482,9 +482,9 @@ func (s *Session) retireCompletedOperation() (bool, error) {
 	s.authority.mu.Unlock()
 
 	if root != nil {
-		return retireControlDir(root, opDirName, op.closeResources)
+		return retireControlDir(root, opDirName, op.retirementHooks())
 	}
-	return false, errors.Join(transfer.ErrInvalidOutputBinding, op.closeResources())
+	return false, errors.Join(transfer.ErrInvalidOutputBinding, op.retirementHooks().abortBeforeRemove())
 }
 
 func (s *Session) FinalizeTree(

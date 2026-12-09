@@ -330,11 +330,20 @@ func TestRetireControlDirDistinguishesAbsentDirCloseErrorFromUnremovedDir(t *tes
 	defer rootDir.Close()
 
 	closeErr := errors.New("trailing release failed")
-	retired, err := retireControlDir(rootDir, "00000000000000000000000000000000", func() error {
-		return closeErr
+	marked := false
+	retired, err := retireControlDir(rootDir, "00000000000000000000000000000000", operationRetirementHooks{
+		markCleanupPending: func() {
+			marked = true
+		},
+		release: func() error {
+			return closeErr
+		},
 	})
 	if !retired || !errors.Is(err, closeErr) {
 		t.Fatalf("retireControlDir(absent) = (retired=%t, err=%v), want (true, %v)", retired, err, closeErr)
+	}
+	if marked {
+		t.Fatal("retireControlDir(absent) unexpectedly marked cleanup_pending")
 	}
 }
 

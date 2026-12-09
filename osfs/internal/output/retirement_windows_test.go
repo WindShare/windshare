@@ -64,6 +64,29 @@ func openDirWithoutDeleteShare(t *testing.T, path string) windows.Handle {
 	return h
 }
 
+func openDirExclusive(t *testing.T, path string) windows.Handle {
+	t.Helper()
+	encoded, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Omit all share flags so openChildDir on .windshare-tmp fails with
+	// ERROR_SHARING_VIOLATION while already-open descendant handles stay usable.
+	h, err := windows.CreateFile(
+		encoded,
+		windows.GENERIC_READ,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("CreateFile dir(%q) exclusive: %v", path, err)
+	}
+	return h
+}
+
 func findSinglePartFile(t *testing.T, opDir string) string {
 	t.Helper()
 	entries, err := os.ReadDir(opDir)
@@ -501,6 +524,163 @@ func TestWindowsFinalizeTreeSuccessWhenOpDirLockedRemainsRetryable(t *testing.T)
 	if err != nil || string(got) != retirementFullPayload {
 		t.Fatalf("published file after cleanup retry = (%q, %v)", got, err)
 	}
+}
+
+func TestWindowsExclusiveControlDirLockMarksCleanupPendingBeforeRelease(t *testing.T) {
+	ctx := context.Background()
+
+	assertCleanupPendingBlocksReopen := func(t *testing.T, root string, intent transfer.ReceiveIntent) {
+		t.Helper()
+		opID := intent.OperationID()
+		inv, err := ListOperations(ctx, root)
+		if err != nil || inv.Status() != RecoveryListReady || inv.UnknownEntries() ||
+			len(inv.Summaries()) != 1 || inv.Summaries()[0].OperationID() != opID ||
+			inv.Summaries()[0].State() != RecoveryOperationCleanupPending ||
+			inv.Summaries()[0].NeedsAttentionReason() != AttentionCleanup ||
+			len(inv.Summaries()[0].Items()) != 0 {
+			t.Fatalf("ListOperations after control-dir lock cleared = (%+v, %v), want cleanup-pending", inv, err)
+		}
+
+		byID, err := receivecontract.SelectOperationID(opID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name     string
+			selector receivecontract.OperationSelection
+		}{
+			{name: "automatic", selector: receivecontract.AutomaticOperation()},
+			{name: "by_id", selector: byID},
+		} {
+			reopen, err := New(Config{RootPath: root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reopen.BindDestination(ctx); err != nil {
+				_ = reopen.Close()
+				t.Fatal(err)
+			}
+			lookup, lookupErr := reopen.SelectOperation(ctx, intent.SelectionSpec(), tc.selector)
+			_ = reopen.Close()
+			if lookupErr != nil || lookup.Kind() != LookupNeedsAttention || lookup.Attention() != AttentionCleanup {
+				t.Fatalf("SelectOperation(%s) = (kind=%v attn=%q err=%v), want LookupNeedsAttention(%q)",
+					tc.name, lookup.Kind(), lookup.Attention(), lookupErr, AttentionCleanup)
+			}
+		}
+
+		if summary, err := DiscardOperation(ctx, root, opID); err != nil ||
+			summary.State() != RecoveryOperationDiscarded {
+			t.Fatalf("retry DiscardOperation = (%+v, %v), want discarded", summary, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(root, ControlDirName)); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("control dir survived retry discard: %v", statErr)
+		}
+	}
+
+	t.Run("OperationDiscard", func(t *testing.T) {
+		root := t.TempDir()
+		auth, op, intent := openActiveSingleFileOp(t, root, 0xd8)
+		defer auth.Close()
+		session, err := auth.OpenOperation(ctx, op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileID := testID16[catalog.FileID](0xda)
+		f := testSingleFileMaterialization(t, session, intent, fileID, 0xdb, retirementFileName, uint64(len(retirementFullPayload)))
+		start, err := session.BeginFile(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, _, ok := start.Transaction()
+		if !ok {
+			t.Fatal("expected transaction")
+		}
+		if err := tx.WriteRange(ctx, 0, []byte(retirementFirstHalf)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Pause(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := session.PauseTree(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		ctrlPath := filepath.Join(root, ControlDirName)
+		lockHandle := openDirExclusive(t, ctrlPath)
+		closed := false
+		closeLock := func() {
+			if !closed {
+				closed = true
+				_ = windows.CloseHandle(lockHandle)
+			}
+		}
+		t.Cleanup(closeLock)
+
+		discardErr := op.Discard(ctx)
+		if discardErr == nil {
+			t.Fatal("Operation.Discard succeeded while .windshare-tmp was exclusively locked")
+		}
+		assertRetirementBusyDiagnostic(t, discardErr)
+		if op.Retirement() != OperationCleanupPending {
+			t.Fatalf("Operation.Retirement = %v after locked .windshare-tmp Discard, want OperationCleanupPending", op.Retirement())
+		}
+
+		closeLock()
+		assertCleanupPendingBlocksReopen(t, root, intent)
+	})
+
+	t.Run("FinalizeTreeSuccess", func(t *testing.T) {
+		root := t.TempDir()
+		auth, op, intent := openActiveSingleFileOp(t, root, 0xe1)
+		defer auth.Close()
+		session, err := auth.OpenOperation(ctx, op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fileID := testID16[catalog.FileID](0xe3)
+		f := testSingleFileMaterialization(t, session, intent, fileID, 0xe4, retirementFileName, uint64(len(retirementFullPayload)))
+		start, err := session.BeginFile(ctx, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, _, ok := start.Transaction()
+		if !ok {
+			t.Fatal("expected transaction")
+		}
+		if err := tx.WriteRange(ctx, 0, []byte(retirementFullPayload)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		ctrlPath := filepath.Join(root, ControlDirName)
+		lockHandle := openDirExclusive(t, ctrlPath)
+		closed := false
+		closeLock := func() {
+			if !closed {
+				closed = true
+				_ = windows.CloseHandle(lockHandle)
+			}
+		}
+		t.Cleanup(closeLock)
+
+		_, finErr := session.FinalizeTree(ctx, transfer.DirectTreeOutcomeSuccess)
+		if finErr == nil {
+			t.Fatal("FinalizeTree(Success) succeeded while .windshare-tmp was exclusively locked")
+		}
+		assertRetirementBusyDiagnostic(t, finErr)
+		if op.Retirement() != OperationCleanupPending {
+			t.Fatalf("Operation.Retirement = %v after locked .windshare-tmp FinalizeTree, want OperationCleanupPending", op.Retirement())
+		}
+
+		closeLock()
+		assertCleanupPendingBlocksReopen(t, root, intent)
+		got, err := os.ReadFile(filepath.Join(root, retirementFileName))
+		if err != nil || string(got) != retirementFullPayload {
+			t.Fatalf("published file after cleanup retry = (%q, %v)", got, err)
+		}
+	})
 }
 
 func assertRetirementBusyDiagnostic(t *testing.T, err error) {
