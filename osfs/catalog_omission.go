@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"sync"
 
@@ -25,27 +24,6 @@ func classifyChildAccessError(name string, err error) (catalog.SourceOmission, e
 		return catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionAccessDenied}, nil
 	}
 	return catalog.SourceOmission{}, catalog.NewTransientScanError(err, 0)
-}
-
-// A listable but untraversable directory would otherwise be admitted and then
-// fail every later scan for the share lifetime with no sender-side report. The
-// handle is closed when the child is omitted; other probe failures keep their
-// existing classification when the directory itself is scanned.
-func (source *SelectedCatalogSource) untraversableChildOmission(
-	name string, kind sourceEntryKind, handle *os.File,
-) (catalog.SourceOmission, bool) {
-	if kind != sourceEntryDirectory {
-		return catalog.SourceOmission{}, false
-	}
-	probe := probeDirectoryTraversal
-	if source.probeChildTraversalFn != nil {
-		probe = source.probeChildTraversalFn
-	}
-	if err := probe(handle); !errors.Is(err, fs.ErrPermission) {
-		return catalog.SourceOmission{}, false
-	}
-	_ = handle.Close()
-	return catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionAccessDenied}, true
 }
 
 func (source *SelectedCatalogSource) newScanOmissionReporter(
@@ -175,6 +153,35 @@ func (source *SelectedCatalogSource) traceSelectedRootLink(slot RootSlot, audit 
 		fields["reparse_tag"] = diag.Text(fmt.Sprintf("0x%08x", audit.reparseTag))
 	}
 	source.diagnostics.Emit(diag.New("catalog_source_policy", fields))
+}
+
+func (source *SelectedCatalogSource) traceChildTraversalProbeDeferred(
+	request catalog.ScanRequest, parent sourceLocation, name string, err error,
+) {
+	if !source.diagnostics.Enabled() || err == nil {
+		return
+	}
+	fields := diag.Fields{
+		"root_slot":     diag.Uint(uint64(parent.RootSlot())),
+		"relative_path": diag.Text(filepath.ToSlash(filepath.Join(parent.RelativePath(), name))),
+		"decision":      diag.Text("traversal_probe_deferred"),
+		"cause":         diag.Text(diagnosticErrorCause(err)),
+	}
+	record := diag.New("catalog_source_policy", fields)
+	if !request.AttemptID.IsZero() || !request.Generation.IsZero() {
+		record = record.Correlate(catalogScanCorrelation(request))
+	}
+	source.diagnostics.Emit(record)
+}
+
+// diagnosticErrorCause strips native host paths wrapped inside fs.PathError so
+// diagnostic traces retain the underlying OS cause without leaking host layout.
+func diagnosticErrorCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Err != nil {
+		return pathErr.Err.Error()
+	}
+	return err.Error()
 }
 
 func (source *SelectedCatalogSource) traceCatalogOmissionSummary(request catalog.ScanRequest, count uint64) {
