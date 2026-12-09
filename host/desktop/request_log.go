@@ -137,6 +137,9 @@ func (a *Application) logReceiveState(view ReceiveView) {
 	}
 	if view.CleanupError != nil {
 		fields["cleanup_error_code"] = view.CleanupError.Code
+		if view.CleanupScope != "" {
+			fields["cleanup_scope"] = view.CleanupScope
+		}
 		if view.CleanupError.EngineCode != "" {
 			fields["cleanup_engine_error_code"] = view.CleanupError.EngineCode
 		}
@@ -173,6 +176,9 @@ func (a *Application) logReceivePauseOverriddenLocked(
 	}
 	if tr.cleanupErr != nil {
 		fields["cleanup_error_code"] = tr.cleanupErr.Code
+		if scope := projectCleanupScope(tr.cleanupErr, tr.cleanupScope); scope != "" {
+			fields["cleanup_scope"] = scope
+		}
 		if tr.cleanupErr.EngineCode != "" {
 			fields["cleanup_engine_error_code"] = tr.cleanupErr.EngineCode
 		}
@@ -214,6 +220,57 @@ func (a *Application) logDiscardSettledWithError(
 		"report_status":        string(status),
 		"error_code":           f.Code,
 		"engine_error_code":    f.EngineCode,
+	})
+}
+
+func (a *Application) logReceiveInspectionClearedLocked(
+	tr *receiveTransferRecord,
+	retainedState recovery.OperationState,
+	clearedCleanupCode string,
+) {
+	if a.deps.log == nil {
+		return
+	}
+	fields := map[string]any{
+		"operation_id":         tr.id,
+		"receive_operation_id": encodeIdentity(tr.receiveOpID[:]),
+		"retained_state":       retainedState.String(),
+		"state":                tr.state,
+		"cleared_output_error": clearedCleanupCode != "",
+	}
+	if clearedCleanupCode != "" {
+		fields["cleared_cleanup_error_code"] = clearedCleanupCode
+	}
+	a.deps.log("host.receive_inspection_cleared", fields)
+}
+
+func (a *Application) logReceiveRedownloadDiscardFailed(
+	operationID string,
+	oldOpID receivecontract.OperationID,
+	f *Failure,
+) {
+	if a.deps.log == nil || f == nil {
+		return
+	}
+	a.deps.log("host.receive_redownload_discard_failed", map[string]any{
+		"operation_id":         operationID,
+		"receive_operation_id": encodeIdentity(oldOpID[:]),
+		"error_code":           f.Code,
+		"engine_error_code":    f.EngineCode,
+	})
+}
+
+func (a *Application) logReceiveBlockedAttemptSettled(
+	tr *receiveTransferRecord,
+	blockingOp receivecontract.OperationID,
+) {
+	if a.deps.log == nil {
+		return
+	}
+	a.deps.log("host.receive_blocked_attempt_settled", map[string]any{
+		"operation_id":          tr.id,
+		"blocking_operation_id": encodeIdentity(blockingOp[:]),
+		"needs_inspection":      tr.needsInspection,
 	})
 }
 

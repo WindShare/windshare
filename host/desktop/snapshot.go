@@ -57,7 +57,7 @@ func (a *Application) snapshotLocked() Snapshot {
 		prevReceives[a.snapshotValue.Receives[i].OperationID] = &a.snapshotValue.Receives[i]
 	}
 	for _, view := range next.Receives {
-		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.Attention != view.Attention || before.ContentPath != view.ContentPath || !reflect.DeepEqual(before.Error, view.Error) {
+		if before, ok := prevReceives[view.OperationID]; !ok || before.State != view.State || before.Continuation != view.Continuation || before.Attention != view.Attention || before.ContentPath != view.ContentPath || before.CleanupScope != view.CleanupScope || !reflect.DeepEqual(before.Error, view.Error) || !reflect.DeepEqual(before.CleanupError, view.CleanupError) {
 			a.logReceiveState(view)
 		}
 	}

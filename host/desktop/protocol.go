@@ -211,6 +211,7 @@ type ReceiveView struct {
 	CanDismiss           bool                     `json:"can_dismiss"`
 	Error                *Failure                 `json:"error,omitempty"`
 	CleanupError         *Failure                 `json:"cleanup_error,omitempty"`
+	CleanupScope         string                   `json:"cleanup_scope,omitempty"`
 	ItemFailures         []ReceiveItemFailureView `json:"item_failures,omitempty"`
 	OmittedItemFailures  uint64                   `json:"omitted_item_failures,omitempty"`
 	NameAdjustmentsCount uint64                   `json:"name_adjustments_count,omitempty"`

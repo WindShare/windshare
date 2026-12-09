@@ -15,6 +15,8 @@ const (
 	receiveAttentionNeedsAttention = "needs_attention"
 	receiveCleanupFailedCode       = "receive_cleanup_failed"
 	receiveTeardownFailedCode      = "receive_teardown_failed"
+	receiveCleanupScopeOutput      = "output"
+	receiveCleanupScopeRuntime     = "runtime"
 )
 
 func (a *Application) projectReceivesLocked() []ReceiveView {
@@ -68,7 +70,7 @@ func receiveViewOrderTier(view ReceiveView) int {
 
 func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	continuation := tr.continuation.normalized()
-	attention := tr.projectedAttention()
+	attention := tr.attention
 	reusableBytes := tr.restartReusableBytes
 	if continuation.cannotContinueOnLink() || attention != "" || tr.needsInspection {
 		reusableBytes = 0
@@ -107,6 +109,7 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 		HasSourceDrift:       tr.hasSourceDrift,
 		Error:                primaryErr,
 		CleanupError:         cloneFailure(tr.cleanupErr),
+		CleanupScope:         projectCleanupScope(tr.cleanupErr, tr.cleanupScope),
 		ItemFailures:         append([]ReceiveItemFailureView(nil), tr.itemFailures...),
 		OmittedItemFailures:  tr.omittedItemFailures,
 		NameAdjustmentsCount: tr.nameAdjustmentsCount,
@@ -132,11 +135,13 @@ func projectReceiveView(tr *receiveTransferRecord) ReceiveView {
 	default:
 		// Paused (including non-retryable OutcomePaused), partial, failed, and
 		// cancelled transfers share the same retryability and retention rules.
-		// Any local output inspection or attention requirement disables both
-		// Resume and Redownload until retained scratch output is cleared.
-		blockedByInspection := tr.needsInspection || attention != ""
-		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !blockedByInspection && !tr.discarding()
-		view.CanRedownload = !continuation.cannotContinueOnLink() && !blockedByInspection && !tr.discarding()
+		// Persistent disk/cleanup attention disables both Resume and Redownload;
+		// pure in-memory inspection disables Resume until disk health is verified
+		// while keeping discard-first Redownload available when this row owns its checkpoint.
+		hasAttention := attention != ""
+		unownedInspection := tr.needsInspection && !tr.hasRetainedCheckpoint
+		view.CanResume = tr.canRetry && !continuation.cannotContinueOnLink() && !tr.needsInspection && !hasAttention && !tr.discarding()
+		view.CanRedownload = !continuation.cannotContinueOnLink() && !hasAttention && !unownedInspection && !tr.discarding()
 		view.CanDiscard = tr.hasRetainedCheckpoint && !tr.receiveOpID.IsZero() && !tr.discarding()
 		view.CanDismiss = !tr.discarding() && !tr.hasRetainedCheckpoint
 	}
@@ -306,6 +311,35 @@ func receiveCleanupFailure(result *engine.TaskResult[engine.ReceiveResult]) *Fai
 	return engineFailure(receiveCleanupFailedCode, result.CleanupError)
 }
 
+func projectCleanupScope(cleanupErr *Failure, scope engine.ReceiveCleanupScope) string {
+	if cleanupErr == nil {
+		return ""
+	}
+	if scope == engine.ReceiveCleanupRuntime {
+		return receiveCleanupScopeRuntime
+	}
+	return receiveCleanupScopeOutput
+}
+
+// isCompletedWithRuntimeCleanup reports a transfer whose files were completely
+// published and whose scratch directory retired cleanly, with only a non-output
+// runtime/connection teardown failure left as a secondary notice.
+func isCompletedWithRuntimeCleanup(
+	tr *receiveTransferRecord,
+	result *engine.TaskResult[engine.ReceiveResult],
+	primaryErr *Failure,
+	cleanupErr *Failure,
+) bool {
+	rec := result.Value.Recovery
+	return !tr.needsInspection &&
+		tr.attention == "" &&
+		primaryErr == nil &&
+		cleanupErr != nil &&
+		result.Value.CleanupScope == engine.ReceiveCleanupRuntime &&
+		rec.Reason == engine.ReceiveRecoveryTransferCompleted &&
+		rec.Retention == engine.ReceiveRetentionNone
+}
+
 // isSourceExhaustedOnlyPrimary reports a source_changed error that is already
 // projected via Continuation=SourceChanged so later ShareStopped transitions
 // never clash with a redundant error field, while keeping genuinely distinct
@@ -334,12 +368,13 @@ func isLinkExhaustionPrimaryFailure(continuation ReceiveContinuation, primary *F
 
 // isCleanPauseOrCancelSettlement reports whether a user pause request or engine
 // cancellation can project as a clean Paused/Cancelled state without masking
-// inspection, cleanup, or non-retryable terminal failures.
+// inspection, output cleanup, or non-retryable terminal failures.
 func isCleanPauseOrCancelSettlement(
 	tr *receiveTransferRecord,
 	result *engine.TaskResult[engine.ReceiveResult],
 ) bool {
-	if tr.needsInspection || result.CleanupError != nil {
+	if tr.needsInspection ||
+		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime) {
 		return false
 	}
 	if result.Outcome == engine.OutcomeCancelled {
@@ -360,8 +395,9 @@ func isPureShareStopFailure(
 	result *engine.TaskResult[engine.ReceiveResult],
 	primaryErr *Failure,
 ) bool {
+	hasOutputCleanup := result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime
 	if tr.continuation != ReceiveContinuationShareStopped || tr.needsInspection || tr.attention != "" ||
-		result.CleanupError != nil || result.FailureClass == engine.FailureLocal || result.FailureClass == engine.FailureUsage {
+		hasOutputCleanup || result.FailureClass == engine.FailureLocal || result.FailureClass == engine.FailureUsage {
 		return false
 	}
 	return primaryErr == nil || primaryErr.EngineCode == string(engine.FailureShareStopped)

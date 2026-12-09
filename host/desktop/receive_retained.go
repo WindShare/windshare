@@ -275,12 +275,12 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		}
 		tr.continuation = ReceiveContinuationShareStopped
 		tr.canRetry = false
+		tr.retryableAfterInspection = false
 		tr.restartReusableBytes = 0
 		if tr.state == ReceiveTransferPaused {
 			tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
 		}
-		hasOutputCleanupErr := tr.cleanupErr != nil && tr.cleanupErr.Code != receiveTeardownFailedCode
-		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !hasOutputCleanupErr && !tr.receiveOpID.IsZero() && !tr.discarding() {
+		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.hasOutputCleanupError() && !tr.receiveOpID.IsZero() && !tr.discarding() {
 			a.retireStoppedTransferCheckpointLocked(tr)
 		}
 	}
@@ -393,15 +393,15 @@ func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferR
 		case receiveDiscardIncomplete:
 			a.applyReceiveDiscardIncompleteLocked(tr, report, true)
 		case receiveDiscardFailed:
-			tr.cleanupErr = engineFailure("discard_failed", err)
+			tr.setCleanupError(engineFailure("discard_failed", err), engine.ReceiveCleanupOutput)
 		case receiveDiscardRetired:
 			if err != nil {
 				a.logDiscardSettledWithError(tr.id, opID, report.Status, err)
 			}
 			tr.hasRetainedCheckpoint = false
 			tr.attention = ""
-			if tr.cleanupErr != nil && tr.cleanupErr.Code != receiveTeardownFailedCode {
-				tr.cleanupErr = nil
+			if tr.hasOutputCleanupError() {
+				tr.clearCleanupError()
 			}
 			tr.completedBytes = tr.publishedBytes
 			a.removeRetainedByOpIDLocked(opID)
@@ -639,7 +639,7 @@ func (a *Application) applyReceiveDiscardIncompleteLocked(
 	}
 	failure := discardReportFailure(report)
 	if backgroundCleanup {
-		tr.cleanupErr = failure
+		tr.setCleanupError(failure, engine.ReceiveCleanupOutput)
 		return
 	}
 	tr.err = failure
@@ -652,6 +652,7 @@ func (a *Application) markReceiveAttentionLocked(
 ) {
 	tr.hasRetainedCheckpoint = true
 	tr.needsInspection = true
+	tr.retryableAfterInspection = false
 	tr.attention = attention
 	tr.state = ReceiveTransferFailed
 	tr.canRetry = false
@@ -685,11 +686,33 @@ func (a *Application) syncOwnedReceiveAttentionLocked() {
 		if !ok || !sameDestinationRoot(ret.root, tr.destinationRoot) {
 			continue
 		}
-		if ret.state != recovery.OperationCleanupPending && ret.state != recovery.OperationNeedsAttention {
+		if ret.state == recovery.OperationCleanupPending || ret.state == recovery.OperationNeedsAttention {
+			a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
 			continue
 		}
-		a.markReceiveAttentionLocked(tr, retainedAttentionCode(ret.state, ret.attention), ret.blockedItems)
+		// Pure in-memory inspection (e.g. Authority.Close failed while releasing
+		// handles) clears once an idle disk scan confirms task.lock is free and
+		// the on-disk checkpoint journal is healthy, preserving resumability.
+		if tr.needsInspection && tr.attention == "" && tr.retryableAfterInspection &&
+			!tr.continuation.cannotContinueOnLink() && !ret.running &&
+			(ret.state == recovery.OperationResumable || ret.state == recovery.OperationIncomplete) {
+			a.clearVerifiedReceiveInspectionLocked(tr, ret)
+		}
 	}
+}
+
+func (a *Application) clearVerifiedReceiveInspectionLocked(tr *receiveTransferRecord, ret *retainedReceiveRecord) {
+	var clearedCleanupCode string
+	if tr.hasOutputCleanupError() {
+		clearedCleanupCode = tr.cleanupErr.Code
+		tr.clearCleanupError()
+	}
+	tr.needsInspection = false
+	tr.canRetry = true
+	if tr.state == ReceiveTransferFailed && tr.err == nil && !tr.hasOutputCleanupError() {
+		tr.state = ReceiveTransferPaused
+	}
+	a.logReceiveInspectionClearedLocked(tr, ret.state, clearedCleanupCode)
 }
 
 type receiveDiscardOutcome uint8

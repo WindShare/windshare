@@ -249,14 +249,14 @@ func TestShareStopAutoRetireCleanupPendingSetsAttentionAndPreservesLocalError(t 
 	paused := byID["dl-paused"]
 	if paused.Continuation != ReceiveContinuationShareStopped || paused.State != ReceiveTransferFailed ||
 		paused.Error != nil || paused.CleanupError == nil || paused.CleanupError.Code != "discard_cleanup_pending" ||
-		paused.RestartReusableBytes != 0 {
+		paused.CleanupScope != receiveCleanupScopeOutput || paused.RestartReusableBytes != 0 {
 		t.Fatalf("paused after failed stop auto-retire = %+v", paused)
 	}
 	failed := byID["dl-failed"]
 	if failed.Continuation != ReceiveContinuationShareStopped || failed.State != ReceiveTransferFailed ||
 		failed.Error == nil || failed.Error.Message != "disk full" ||
 		failed.CleanupError == nil || failed.CleanupError.Code != "discard_cleanup_pending" ||
-		failed.RestartReusableBytes != 0 {
+		failed.CleanupScope != receiveCleanupScopeOutput || failed.RestartReusableBytes != 0 {
 		t.Fatalf("failed after failed stop auto-retire must preserve local error and orthogonal cleanup error = %+v", failed)
 	}
 }
@@ -322,7 +322,7 @@ func TestShareStopAutoRetireDiscardErrorPreservesLocalErrorInCleanupSlot(t *test
 	rx := snap.Receives[0]
 	if rx.Continuation != ReceiveContinuationShareStopped || rx.State != ReceiveTransferFailed ||
 		rx.Error == nil || rx.Error.Message != "disk full" ||
-		rx.CleanupError.Code != "discard_failed" || !rx.CanDiscard {
+		rx.CleanupError.Code != "discard_failed" || rx.CleanupScope != receiveCleanupScopeOutput || !rx.CanDiscard {
 		t.Fatalf("auto-retire discard failure view = %+v", rx)
 	}
 }
@@ -611,7 +611,8 @@ func TestShareStopCrossRestartAutoRetireCleanupPendingAndRetryDiscard(t *testing
 	if view.OperationID != retainedViewID(retainedOpID) || !view.Retained ||
 		view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
 		view.CanDismiss || view.PublishedFiles != 7 || view.Destination != filepath.Join(destRoot, "archive") ||
-		view.Error != nil || view.CleanupError == nil || view.CleanupError.Code != "discard_cleanup_pending" {
+		view.Error != nil || view.CleanupError == nil || view.CleanupError.Code != "discard_cleanup_pending" ||
+		view.CleanupScope != receiveCleanupScopeOutput {
 		t.Fatalf("cross-restart cleanup_pending view = %+v", view)
 	}
 
@@ -829,7 +830,8 @@ func TestSettlementCleanupPendingProjectsImmediatelyWithoutRetainedScan(t *testi
 				!rx.CanDiscard || rx.CanDismiss || rx.RestartReusableBytes != 0 ||
 				(rx.Error != nil) != wantErr ||
 				(wantErr && rx.Error.EngineCode != tc.wantErrCode) ||
-				rx.CleanupError == nil || rx.CleanupError.Code != tc.wantCleanupCode {
+				rx.CleanupError == nil || rx.CleanupError.Code != tc.wantCleanupCode ||
+				rx.CleanupScope != receiveCleanupScopeOutput {
 				t.Fatalf("direct settlement view = %+v (wantErrCode=%q, wantCleanupCode=%q)", rx, tc.wantErrCode, tc.wantCleanupCode)
 			}
 			for _, cmd := range []string{"receive_resume", "receive_redownload"} {
@@ -862,7 +864,7 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 		wantErrCode      string
 	}{
 		{
-			name: "share stopped non-idle skips host auto-retire, projects needs_attention, and strips redundant share_stopped error",
+			name: "share stopped non-idle skips host auto-retire without synthesizing fake attention",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
@@ -872,9 +874,10 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 			},
 			wantState:        ReceiveTransferFailed,
 			wantContinuation: ReceiveContinuationShareStopped,
+			wantErrCode:      string(engine.FailureShareStopped),
 		},
 		{
-			name: "source exhausted non-idle projects needs_attention and keeps CanDiscard",
+			name: "source exhausted non-idle deduplicates error and keeps CanDiscard without fake attention",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePartial,
@@ -943,11 +946,11 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 			})
 			rx := snap.Receives[0]
 			wantErr := tc.wantErrCode != ""
-			if rx.Continuation != tc.wantContinuation || rx.Attention != receiveAttentionNeedsAttention ||
+			if rx.Continuation != tc.wantContinuation || rx.Attention != "" ||
 				rx.RestartReusableBytes != 0 ||
 				(rx.Error != nil) != wantErr || (wantErr && rx.Error.EngineCode != tc.wantErrCode) ||
-				rx.CleanupError != nil || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
-				t.Fatalf("non-idle view = %+v, want continuation=%v attention=%q errCode=%q CanDiscard=true", rx, tc.wantContinuation, receiveAttentionNeedsAttention, tc.wantErrCode)
+				rx.CleanupError != nil || rx.CleanupScope != "" || rx.CanResume || rx.CanRedownload || !rx.CanDiscard || rx.CanDismiss {
+				t.Fatalf("non-idle view = %+v, want continuation=%v attention=\"\" errCode=%q CanDiscard=true", rx, tc.wantContinuation, tc.wantErrCode)
 			}
 			mu.Lock()
 			gotDiscards := discardCalls

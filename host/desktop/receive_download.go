@@ -309,10 +309,10 @@ func (a *Application) deduplicateReceiveDownloadLocked(
 				"reason": "single_file_source_changed", "existing_operation_id": existing.id, "requested_operation_id": requestOpID,
 			})
 			return true, receiveNeedsNewLinkError()
-		case existing.projectedAttention() != "":
+		case existing.attention != "":
 			a.deps.log("host.receive_download_deduplicated", map[string]any{
 				"reason": "needs_attention", "existing_operation_id": existing.id,
-				"requested_operation_id": requestOpID, "attention": existing.projectedAttention(),
+				"requested_operation_id": requestOpID, "attention": existing.attention,
 			})
 			return true, receiveNeedsAttentionError()
 		case existing.canRetry && !existing.continuation.cannotContinueOnLink() && existing.hasRetainedCheckpoint:
@@ -509,6 +509,31 @@ func sameDestinationRoot(left, right string) bool {
 	return l == r
 }
 
+func (a *Application) isSingleFileTransferLocked(tr *receiveTransferRecord) bool {
+	if tr == nil {
+		return false
+	}
+	if tr.singleFileShare {
+		return true
+	}
+	if tr.sessionID != "" {
+		if rec := a.receiveSessions[tr.sessionID]; rec != nil && rec.singleFile != nil {
+			return true
+		}
+	}
+	if !tr.shareInstance.IsZero() {
+		if a.receiveStage != nil && a.receiveStage.shareInstance == tr.shareInstance && a.receiveStage.singleFile != nil {
+			return true
+		}
+		for _, rec := range a.receiveSessions {
+			if rec.shareInstance == tr.shareInstance && rec.singleFile != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (a *Application) isSingleFileSourceChangedInstanceLocked(instance catalog.ShareInstance) bool {
 	if instance.IsZero() {
 		return false
@@ -601,9 +626,10 @@ func (a *Application) markSingleFileTransfersSourceChangedLocked(
 		if tr.running() || tr.continuation == ReceiveContinuationShareStopped {
 			continue
 		}
-		if tr.continuation != ReceiveContinuationSourceChanged || tr.canRetry || tr.restartReusableBytes != 0 || tr.state == ReceiveTransferPaused {
+		if tr.continuation != ReceiveContinuationSourceChanged || tr.canRetry || tr.retryableAfterInspection || tr.restartReusableBytes != 0 || tr.state == ReceiveTransferPaused {
 			tr.continuation = ReceiveContinuationSourceChanged
 			tr.canRetry = false
+			tr.retryableAfterInspection = false
 			tr.restartReusableBytes = 0
 			if tr.state == ReceiveTransferPaused {
 				tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())

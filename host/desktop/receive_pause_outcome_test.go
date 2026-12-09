@@ -64,6 +64,7 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 		wantAttention     string
 		wantErr           bool
 		wantCleanupErr    bool
+		wantCleanupScope  string
 		wantCanResume     bool
 		wantCanRedownload bool
 		wantCanDiscard    bool
@@ -89,11 +90,12 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			},
 			wantState:         ReceiveTransferFailed,
 			wantContinuation:  ReceiveContinuationReady,
-			wantAttention:     receiveAttentionNeedsAttention,
+			wantAttention:     "",
 			wantErr:           false,
 			wantCleanupErr:    true,
+			wantCleanupScope:  receiveCleanupScopeOutput,
 			wantCanResume:     false,
-			wantCanRedownload: false,
+			wantCanRedownload: true,
 			wantCanDiscard:    true,
 			wantCanDismiss:    false,
 		},
@@ -116,11 +118,12 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			},
 			wantState:         ReceiveTransferFailed,
 			wantContinuation:  ReceiveContinuationReady,
-			wantAttention:     receiveAttentionNeedsAttention,
+			wantAttention:     "",
 			wantErr:           true,
 			wantCleanupErr:    true,
+			wantCleanupScope:  receiveCleanupScopeOutput,
 			wantCanResume:     false,
-			wantCanRedownload: false,
+			wantCanRedownload: true,
 			wantCanDiscard:    true,
 			wantCanDismiss:    false,
 		},
@@ -143,6 +146,7 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			wantContinuation:  ReceiveContinuationReady,
 			wantErr:           false,
 			wantCleanupErr:    true,
+			wantCleanupScope:  receiveCleanupScopeOutput,
 			wantCanResume:     false,
 			wantCanRedownload: false,
 			wantCanDiscard:    false,
@@ -165,10 +169,10 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			},
 			wantState:         ReceiveTransferPaused,
 			wantContinuation:  ReceiveContinuationReady,
-			wantAttention:     receiveAttentionNeedsAttention,
+			wantAttention:     "",
 			wantErr:           true,
 			wantCanResume:     false,
-			wantCanRedownload: false,
+			wantCanRedownload: true,
 			wantCanDiscard:    true,
 			wantCanDismiss:    false,
 		},
@@ -309,6 +313,7 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 			wantContinuation:  ReceiveContinuationReady,
 			wantErr:           false,
 			wantCleanupErr:    true,
+			wantCleanupScope:  receiveCleanupScopeOutput,
 			wantCanResume:     false,
 			wantCanRedownload: false,
 			wantCanDiscard:    false,
@@ -393,6 +398,7 @@ func TestReceivePausePreservesAuthoritativeFailures(t *testing.T) {
 				rx.Attention != tc.wantAttention ||
 				(rx.Error != nil) != tc.wantErr ||
 				(rx.CleanupError != nil) != tc.wantCleanupErr ||
+				rx.CleanupScope != tc.wantCleanupScope ||
 				rx.CanResume != tc.wantCanResume ||
 				rx.CanRedownload != tc.wantCanRedownload ||
 				rx.CanDiscard != tc.wantCanDiscard ||
@@ -815,26 +821,24 @@ func TestReceiveCleanupTimeoutPreservesPrimaryFailureInDesktopView(t *testing.T)
 				return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferFailed
 			})
 			rx := snap.Receives[0]
-			if rx.Attention != receiveAttentionNeedsAttention ||
+			if rx.Attention != "" ||
 				rx.RestartReusableBytes != 0 ||
 				rx.Error == nil || rx.Error.EngineCode != string(tc.wantEngineCode) ||
 				rx.CleanupError == nil || rx.CleanupError.Code != "receive_cleanup_failed" ||
 				rx.CleanupError.EngineCode != string(engine.FailureDeadline) ||
-				rx.CanResume || rx.CanRedownload || !rx.CanDiscard {
-				t.Fatalf("view = %+v, want EngineCode=%q and orthogonal CleanupError=deadline with inspection-gated resume/redownload", rx, tc.wantEngineCode)
+				rx.CleanupScope != receiveCleanupScopeOutput ||
+				rx.CanResume || !rx.CanRedownload || !rx.CanDiscard {
+				t.Fatalf("view = %+v, want EngineCode=%q and orthogonal CleanupError=deadline (scope=output) with inspection-gated resume and discard-first redownload", rx, tc.wantEngineCode)
 			}
-			for _, cmd := range []string{"receive_resume", "receive_redownload"} {
-				res := app.execute(Request{ID: cmd, Command: cmd, OperationID: "dl-cleanup"})
-				if res.Error == nil || res.Error.Code != "output_needs_attention" {
-					t.Fatalf("%s error = %+v, want output_needs_attention", cmd, res.Error)
-				}
+			if res := app.execute(Request{ID: "resume", Command: "receive_resume", OperationID: "dl-cleanup"}); res.Error == nil {
+				t.Fatalf("receive_resume expected rejection during inspection, got nil")
 			}
 			encoded, marshalErr := json.Marshal(rx)
 			if marshalErr != nil {
 				t.Fatalf("marshal ReceiveView: %v", marshalErr)
 			}
-			if !strings.Contains(string(encoded), `"cleanup_error":{`) {
-				t.Fatalf("expected cleanup_error in JSON wire view, got %s", encoded)
+			if !strings.Contains(string(encoded), `"cleanup_error":{`) || !strings.Contains(string(encoded), `"cleanup_scope":"output"`) {
+				t.Fatalf("expected cleanup_error and cleanup_scope in JSON wire view, got %s", encoded)
 			}
 		})
 	}
@@ -972,26 +976,35 @@ func TestReceiveCleanupErrorOrthogonalProjectionAndReset(t *testing.T) {
 		if marshalErr != nil {
 			t.Fatalf("marshal ReceiveView: %v", marshalErr)
 		}
-		if strings.Contains(string(encoded), "cleanup_error") {
-			t.Fatalf("expected cleanup_error omitted when nil, got %s", encoded)
+		if strings.Contains(string(encoded), "cleanup_error") || strings.Contains(string(encoded), "cleanup_scope") {
+			t.Fatalf("expected cleanup_error and cleanup_scope omitted when nil, got %s", encoded)
 		}
 	})
 
-	t.Run("manual discard clears stale output cleanup error while blocking redownload until retired", func(t *testing.T) {
+	t.Run("manual discard and redownload clear stale output cleanup error and scope", func(t *testing.T) {
 		var opID receivecontract.OperationID
 		opID[0] = 0xda
 		var (
 			mu          sync.Mutex
 			discardStep int
+			startCalls  int
 		)
 		firstTask := newFakeReceiveTask(engine.TaskID("rx-reset-1"), filepath.Join(destRoot, "archive.bin"))
+		secondTask := newFakeReceiveTask(engine.TaskID("rx-reset-2"), filepath.Join(destRoot, "archive.bin"))
 		app := newApplication("sess", dependencies{
 			defaultFrontend: "https://front.example",
 			load:            func() (relayconfig.Config, error) { return configured(), nil },
 			close:           func(context.Context) error { return nil },
 			log:             func(string, any) {},
 			startReceive: func(_ context.Context, _ engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
-				return firstTask, nil
+				mu.Lock()
+				startCalls++
+				call := startCalls
+				mu.Unlock()
+				if call == 1 {
+					return firstTask, nil
+				}
+				return secondTask, nil
 			},
 			discardReceive: func(_ context.Context, _ string, id receivecontract.OperationID) (recovery.DiscardReport, error) {
 				mu.Lock()
@@ -1031,31 +1044,44 @@ func TestReceiveCleanupErrorOrthogonalProjectionAndReset(t *testing.T) {
 		})
 		waitSnapshotCondition(t, app, func(s Snapshot) bool {
 			return len(s.Receives) == 1 && s.Receives[0].CleanupError != nil &&
-				s.Receives[0].Attention == receiveAttentionNeedsAttention && !s.Receives[0].CanRedownload && s.Receives[0].CanDiscard
+				s.Receives[0].CleanupScope == receiveCleanupScopeOutput &&
+				s.Receives[0].Attention == "" && s.Receives[0].CanRedownload && s.Receives[0].CanDiscard
 		})
 
-		// First manual discard fails with ErrBusy: stale CleanupError must be cleared
-		// while redownload stays blocked until the retained operation is retired.
+		// First manual discard fails with ErrBusy: stale CleanupError and CleanupScope clear
+		// while safe discard-first Redownload stays available for the owned checkpoint.
 		if res := app.execute(Request{ID: "2", Command: "receive_discard", OperationID: "dl-reset"}); res.Error != nil {
 			t.Fatalf("manual discard: %+v", res.Error)
 		}
 		afterDiscard := waitSnapshotCondition(t, app, func(s Snapshot) bool {
 			return len(s.Receives) == 1 && s.Receives[0].Error != nil && s.Receives[0].Error.Code == "discard_failed"
 		})
-		if afterDiscard.Receives[0].CleanupError != nil || afterDiscard.Receives[0].CanRedownload ||
-			afterDiscard.Receives[0].Attention != receiveAttentionNeedsAttention {
-			t.Fatalf("manual discard must clear stale CleanupError and keep inspection gating, got %+v", afterDiscard.Receives[0])
-		}
-		if res := app.execute(Request{ID: "3", Command: "receive_redownload", OperationID: "dl-reset"}); res.Error == nil || res.Error.Code != "output_needs_attention" {
-			t.Fatalf("receive_redownload during inspection = %+v, want output_needs_attention", res.Error)
+		if afterDiscard.Receives[0].CleanupError != nil || afterDiscard.Receives[0].CleanupScope != "" ||
+			!afterDiscard.Receives[0].CanRedownload || afterDiscard.Receives[0].Attention != "" {
+			t.Fatalf("manual discard must clear stale CleanupError/CleanupScope and keep owned redownload, got %+v", afterDiscard.Receives[0])
 		}
 
-		// Retrying discard retires the retained checkpoint and removes the row.
-		if res := app.execute(Request{ID: "4", Command: "receive_discard", OperationID: "dl-reset"}); res.Error != nil {
-			t.Fatalf("retry discard: %+v", res.Error)
+		// Redownload retires the retained checkpoint first, then starts fresh and completes cleanly.
+		if res := app.execute(Request{ID: "3", Command: "receive_redownload", OperationID: "dl-reset"}); res.Error != nil {
+			t.Fatalf("redownload: %+v", res.Error)
 		}
 		waitSnapshotCondition(t, app, func(s Snapshot) bool {
-			return len(s.Receives) == 0
+			mu.Lock()
+			calls := startCalls
+			mu.Unlock()
+			return calls == 2 && len(s.Receives) == 1 && s.Receives[0].CanPause
 		})
+		secondTask.finish(engine.TaskResult[engine.ReceiveResult]{
+			Outcome: engine.OutcomeSuccess,
+			Value: engine.ReceiveResult{
+				Destination: filepath.Join(destRoot, "archive.bin"),
+			},
+		})
+		done := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+			return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferCompleted
+		})
+		if done.Receives[0].Error != nil || done.Receives[0].CleanupError != nil || done.Receives[0].CleanupScope != "" {
+			t.Fatalf("completed view must clear errors and cleanup_scope, got %+v", done.Receives[0])
+		}
 	})
 }

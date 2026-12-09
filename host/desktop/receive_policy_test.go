@@ -299,13 +299,11 @@ func TestReceiveNonRetryableOutcomePausedDisablesResume(t *testing.T) {
 		return len(s.Receives) == 1 && s.Receives[0].State == ReceiveTransferPaused
 	})
 	rx := snap.Receives[0]
-	if rx.Attention != receiveAttentionNeedsAttention || rx.CanResume || rx.CanRedownload || !rx.CanDiscard {
-		t.Fatalf("inspection-required OutcomePaused must disable resume and redownload: %+v", rx)
+	if rx.Attention != "" || rx.RestartReusableBytes != 0 || rx.CanResume || !rx.CanRedownload || !rx.CanDiscard {
+		t.Fatalf("inspection-required OutcomePaused must disable resume while preserving discard-first redownload: %+v", rx)
 	}
-	for _, cmd := range []string{"receive_resume", "receive_redownload"} {
-		if res := app.execute(Request{ID: cmd, Command: cmd, OperationID: "dl-nonretry"}); res.Error == nil || res.Error.Code != "output_needs_attention" {
-			t.Fatalf("expected %s to reject inspection-required paused transfer with output_needs_attention, got %+v", cmd, res.Error)
-		}
+	if res := app.execute(Request{ID: "2", Command: "receive_resume", OperationID: "dl-nonretry"}); res.Error == nil {
+		t.Fatalf("expected receive_resume to reject inspection-required paused transfer")
 	}
 }
 
