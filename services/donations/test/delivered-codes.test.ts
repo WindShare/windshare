@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { ApiResult } from '../admin-ui/src/api'
+import type { CodeApi } from '../admin-ui/src/codes/api'
+import { CodesController } from '../admin-ui/src/codes/controller'
 import type { CodeCopy } from '../admin-ui/src/codes/copy'
 import {
   DeliveredCodes,
@@ -11,7 +14,11 @@ import {
   type PreservedCodesStatus,
 } from '../admin-ui/src/codes/delivered-codes'
 import { SessionExpiryCoordinator } from '../admin-ui/src/session-expiry'
-import type { CreatedCodes } from '../src/model'
+import {
+  performManualSignOut,
+  type SignOutConfirmationReason,
+} from '../admin-ui/src/sign-out'
+import type { BatchInput, CodeBatch, CodePage, CreatedCodes } from '../src/model'
 
 interface FakeView extends DeliveredCodesViewPort {
   readonly result: CreatedCodes
@@ -347,5 +354,234 @@ describe('SessionExpiryCoordinator handoff with in-flight code generation', () =
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+interface Deferred<T> {
+  readonly promise: Promise<T>
+  resolve(value: T): void
+}
+
+function createDeferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(res => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+const SAMPLE_BATCH_INPUT: BatchInput = {
+  plan: 'month',
+  count: 1,
+  max_uses: 1,
+  expires_at: null,
+  note: 'Test batch',
+}
+
+function createSignOutHarness(apiOverrides: Partial<CodeApi> = {}) {
+  const deliveredHarness = createHarness()
+  let activeSession = true
+  let signingOut = false
+  const expireSession = vi.fn(() => {
+    activeSession = false
+    deliveredHarness.delivered.onSessionExpired()
+  })
+  const controller = new CodesController({
+    api: {
+      batches:
+        apiOverrides.batches ??
+        vi.fn<CodeApi['batches']>(async () => ({
+          ok: true,
+          status: 200,
+          data: { items: [], nextCursor: null },
+        })),
+      codes:
+        apiOverrides.codes ??
+        vi.fn<CodeApi['codes']>(async () => ({
+          ok: true,
+          status: 200,
+          data: { items: [], nextCursor: null },
+        })),
+      generate:
+        apiOverrides.generate ??
+        vi.fn<CodeApi['generate']>(async () => ({
+          ok: true,
+          status: 201,
+          data: makeCreatedCodes(),
+        })),
+      revoke:
+        apiOverrides.revoke ??
+        vi.fn<CodeApi['revoke']>(async () => ({
+          ok: true,
+          status: 200,
+          data: { ok: true },
+        })),
+    },
+    locale: 'en',
+    delivered: deliveredHarness.delivered,
+    openRevokeDialog: () => ({ close: vi.fn() }),
+    onStateChange: vi.fn(),
+    onChromeChange: vi.fn(),
+    onBatchCreated: vi.fn(),
+    onGenerateSettled: () => coordinator.onGenerationSettled(),
+  })
+  const coordinator = new SessionExpiryCoordinator({
+    isActiveSession: () => activeSession && !signingOut,
+    isGeneratingCodes: () => controller.generating,
+    clearCredentials: vi.fn(),
+    expireSession,
+  })
+  const confirmReasons: SignOutConfirmationReason[] = []
+  let nextConfirm = true
+  let logoutImpl: () => Promise<void> = async () => {}
+  const logout = vi.fn(() => logoutImpl())
+  const finishSignOut = vi.fn(() => {
+    activeSession = false
+    signingOut = false
+    controller.dispose()
+    deliveredHarness.delivered.discard()
+  })
+
+  return {
+    ...deliveredHarness,
+    controller,
+    coordinator,
+    expireSession,
+    confirmReasons,
+    logout,
+    finishSignOut,
+    isSigningOut: () => signingOut,
+    setNextConfirm: (value: boolean) => {
+      nextConfirm = value
+    },
+    setLogoutImpl: (impl: () => Promise<void>) => {
+      logoutImpl = impl
+    },
+    signOut: () =>
+      performManualSignOut({
+        isSigningOut: () => signingOut,
+        isGeneratingCodes: () => controller.generating,
+        hasUnsavedCodes: () => deliveredHarness.delivered.hasUnsaved(),
+        confirm: reason => {
+          confirmReasons.push(reason)
+          return nextConfirm
+        },
+        beginSignOut: () => {
+          coordinator.cancel()
+          controller.cancelSession()
+          signingOut = true
+        },
+        logout,
+        finishSignOut,
+      }),
+  }
+}
+
+describe('performManualSignOut coordination with in-flight code generation and DeliveredCodes', () => {
+  it('guards in-flight generation, switches to unsaved guard after delivery, and skips prompting once saved', async () => {
+    const generateDeferred = createDeferred<ApiResult<CreatedCodes> | null>()
+    let generateSignal: AbortSignal | undefined
+    const h = createSignOutHarness({
+      generate: vi.fn<CodeApi['generate']>((_input, signal) => {
+        generateSignal = signal
+        return generateDeferred.promise
+      }),
+    })
+
+    h.controller.generate(SAMPLE_BATCH_INPUT)
+    expect(h.controller.generating).toBe(true)
+
+    // Declining confirmation during pending generation leaves the request and session untouched.
+    h.setNextConfirm(false)
+    expect(await h.signOut()).toBe(false)
+    expect(h.confirmReasons).toEqual(['generating_codes'])
+    expect(generateSignal?.aborted).toBe(false)
+    expect(h.logout).not.toHaveBeenCalled()
+    expect(h.isSigningOut()).toBe(false)
+
+    // Once the 201 lands, sign-out switches to guarding the unsaved plaintext batch.
+    generateDeferred.resolve({ ok: true, status: 201, data: makeCreatedCodes() })
+    await vi.waitFor(() => expect(h.delivered.hasUnsaved()).toBe(true))
+    expect(h.controller.generating).toBe(false)
+
+    expect(await h.signOut()).toBe(false)
+    expect(h.confirmReasons).toEqual(['generating_codes', 'unsaved_codes'])
+    expect(h.logout).not.toHaveBeenCalled()
+
+    // Saving the codes removes the guard so subsequent sign-out proceeds without prompting.
+    h.createdViews[0]!.callbacks.onSaved()
+    expect(h.delivered.hasUnsaved()).toBe(false)
+    expect(await h.signOut()).toBe(true)
+    expect(h.confirmReasons).toEqual(['generating_codes', 'unsaved_codes'])
+    expect(h.logout).toHaveBeenCalledTimes(1)
+    expect(h.finishSignOut).toHaveBeenCalledTimes(1)
+    expect(h.delivered.hasActive()).toBe(false)
+  })
+
+  it('cancels generation before awaiting logout so a late 201 response or duplicate click cannot repopulate codes', async () => {
+    const generateDeferred = createDeferred<ApiResult<CreatedCodes> | null>()
+    const logoutDeferred = createDeferred<void>()
+    let generateSignal: AbortSignal | undefined
+    const generateFn = vi.fn<CodeApi['generate']>((_input, signal) => {
+      generateSignal = signal
+      return generateDeferred.promise
+    })
+    const h = createSignOutHarness({ generate: generateFn })
+    h.setLogoutImpl(() => logoutDeferred.promise)
+
+    h.controller.generate(SAMPLE_BATCH_INPUT)
+    // Simulate passive expiry arriving while generation was already in flight.
+    h.coordinator.notifyExpired()
+    expect(h.expireSession).not.toHaveBeenCalled()
+
+    h.setNextConfirm(true)
+    const signOutPromise = h.signOut()
+
+    // Confirmation synchronously aborts the codes session before /logout settles.
+    expect(h.confirmReasons).toEqual(['generating_codes'])
+    expect(generateSignal?.aborted).toBe(true)
+    expect(h.isSigningOut()).toBe(true)
+    expect(h.logout).toHaveBeenCalledTimes(1)
+
+    // Duplicate sign-out clicks and late generate attempts during /logout are ignored.
+    expect(await h.signOut()).toBe(false)
+    h.controller.generate(SAMPLE_BATCH_INPUT)
+    expect(generateFn).toHaveBeenCalledTimes(1)
+    expect(h.logout).toHaveBeenCalledTimes(1)
+
+    // Even if a buffered 201 payload resolves while /logout is pending, DeliveredCodes stays empty.
+    generateDeferred.resolve({ ok: true, status: 201, data: makeCreatedCodes() })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(h.delivered.hasActive()).toBe(false)
+    expect(h.delivered.hasUnsaved()).toBe(false)
+    expect(h.expireSession).not.toHaveBeenCalled()
+
+    logoutDeferred.resolve()
+    expect(await signOutPromise).toBe(true)
+    expect(h.finishSignOut).toHaveBeenCalledTimes(1)
+    expect(h.delivered.hasActive()).toBe(false)
+  })
+
+  it('does not prompt during non-generating read operations such as batch refreshes', async () => {
+    const refreshDeferred = createDeferred<ApiResult<CodePage<CodeBatch>> | null>()
+    let refreshSignal: AbortSignal | undefined
+    const h = createSignOutHarness({
+      batches: vi.fn<CodeApi['batches']>((_after, signal) => {
+        refreshSignal = signal
+        return refreshDeferred.promise
+      }),
+    })
+
+    h.controller.onEnter()
+    expect(h.controller.busy).toBe(true)
+    expect(h.controller.refreshing).toBe(true)
+    expect(h.controller.generating).toBe(false)
+
+    expect(await h.signOut()).toBe(true)
+    expect(h.confirmReasons).toEqual([])
+    expect(refreshSignal?.aborted).toBe(true)
+    expect(h.logout).toHaveBeenCalledTimes(1)
+    expect(h.finishSignOut).toHaveBeenCalledTimes(1)
   })
 })

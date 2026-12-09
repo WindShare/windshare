@@ -35,6 +35,7 @@ import {
   saveLocale,
 } from './preferences'
 import { SessionExpiryCoordinator } from './session-expiry'
+import { performManualSignOut } from './sign-out'
 import {
   buildConfigPatch,
   configToDraft,
@@ -196,6 +197,7 @@ class DonationsAdminApp {
   }
 
   private activeTabRefreshDisabled(): boolean {
+    if (this.state.signingOut) return true
     if (this.state.activeTab === 'codes') return this.codes?.busy === true
     if (this.state.activeTab === 'settings') return this.state.settingsSaving
     return this.state.syncingAfdian
@@ -340,6 +342,7 @@ class DonationsAdminApp {
       )
       return
     }
+    if (this.state.signingOut) return
     this.renderSignedInWorkspace()
   }
 
@@ -575,19 +578,34 @@ class DonationsAdminApp {
   }
 
   private async handleSignOut(): Promise<void> {
-    if (this.state.signingOut) return
-    if (
-      this.deliveredCodes.hasUnsaved()
-      && !window.confirm(getCopy(this.state.locale).confirmSignOutUnsavedCodes)
-    ) {
-      return
-    }
-    this.sessionExpiry.cancel()
-    this.state.signingOut = true
-    this.render()
-    await this.api.logout()
-    this.api.clearCsrf()
-    this.transitionToSignedOut({ kind: 'success', format: t => t.signedOut }, 'manual')
+    await performManualSignOut({
+      isSigningOut: () => this.state.signingOut,
+      isGeneratingCodes: () => this.codes?.generating === true,
+      hasUnsavedCodes: () => this.deliveredCodes.hasUnsaved(),
+      confirm: reason => {
+        const t = getCopy(this.state.locale)
+        return window.confirm(
+          reason === 'generating_codes'
+            ? t.confirmSignOutGeneratingCodes
+            : t.confirmSignOutUnsavedCodes,
+        )
+      },
+      beginSignOut: () => {
+        this.sessionExpiry.cancel()
+        // Freeze the active codes session before awaiting /logout while keeping workspace DOM
+        // mounted until transitionToSignedOut swaps cleanly to the login screen.
+        this.codes?.cancelSession()
+        this.state.signingOut = true
+        this.render()
+      },
+      logout: async () => {
+        await this.api.logout()
+      },
+      finishSignOut: () => {
+        this.api.clearCsrf()
+        this.transitionToSignedOut({ kind: 'success', format: t => t.signedOut }, 'manual')
+      },
+    })
   }
 
   private async probeSession(): Promise<void> {

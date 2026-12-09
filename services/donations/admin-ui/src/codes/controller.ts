@@ -130,12 +130,18 @@ export class CodesController<TView extends DeliveredCodesViewPort> {
     this.closeActiveDialog()
   }
 
-  dispose(): void {
+  // Abort in-flight requests and block new mutations without detaching UI state so manual
+  // sign-out can freeze the workspace before awaiting POST /logout.
+  cancelSession(): void {
     this.session.abort()
     this.closeActiveDialog()
     this.busy = false
     this.refreshing = false
     this.generating = false
+  }
+
+  dispose(): void {
+    this.cancelSession()
   }
 
   refresh(): void {

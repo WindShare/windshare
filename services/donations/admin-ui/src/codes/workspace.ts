@@ -106,6 +106,10 @@ export class CodesWorkspace {
     }
   }
 
+  cancelSession(): void {
+    this.controller.cancelSession()
+  }
+
   dispose(): void {
     this.controller.dispose()
     this.element.replaceChildren()
