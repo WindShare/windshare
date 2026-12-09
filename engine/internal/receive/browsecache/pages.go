@@ -8,23 +8,29 @@ type cachedPageEntry struct {
 	touched uint64
 }
 
-func (s *Store) storePagesLocked(dir *dirState, pages []catalog.CatalogPage) {
+func (s *Store) storeBatchPagesLocked(dir *dirState, batch *FetchBatch) {
 	limit := s.maxBytesLimitLocked()
 	maxDirs := s.maxDirsLimitLocked()
-	for _, page := range pages {
-		pageBytes := page.EstimatedMemoryBytes()
-		if pageBytes == 0 || pageBytes > limit {
-			continue
-		}
-		if !s.ensureDirCacheSlotLocked(dir, maxDirs) {
-			return
-		}
-		s.removePageLocked(dir, page.PageIndex())
-		if !s.ensurePageByteBudgetLocked(dir, pageBytes, limit) {
-			continue
-		}
-		s.insertPageLocked(dir, page, pageBytes)
+	_ = batch.forEachRetained(func(page catalog.CatalogPage) error {
+		s.storePageLocked(dir, page, limit, maxDirs)
+		return nil
+	})
+}
+
+func (s *Store) storePageLocked(dir *dirState, page catalog.CatalogPage, limit uint64, maxDirs int) bool {
+	pageBytes := page.EstimatedMemoryBytes()
+	if pageBytes == 0 || pageBytes > limit {
+		return false
 	}
+	if !s.ensureDirCacheSlotLocked(dir, maxDirs) {
+		return false
+	}
+	s.removePageLocked(dir, page.PageIndex())
+	if !s.ensurePageByteBudgetLocked(dir, pageBytes, limit) {
+		return false
+	}
+	s.insertPageLocked(dir, page, pageBytes)
+	return true
 }
 
 func (s *Store) ensureDirCacheSlotLocked(dir *dirState, maxDirs int) bool {

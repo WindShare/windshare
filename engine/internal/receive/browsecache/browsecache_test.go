@@ -130,6 +130,27 @@ func makePages(
 	return makePagesWithOptions(t, dir, gen, count, 64, 0)
 }
 
+func makeBatch(t *testing.T, tok FetchToken, pages []catalog.CatalogPage) FetchBatch {
+	t.Helper()
+	batch := tok.NewBatch()
+	for _, page := range pages {
+		if err := batch.Append(page); err != nil {
+			t.Fatalf("batch.Append(page %d): %v", page.PageIndex(), err)
+		}
+	}
+	return batch
+}
+
+func appendBatch(tok FetchToken, pages []catalog.CatalogPage) (FetchBatch, error) {
+	batch := tok.NewBatch()
+	for _, page := range pages {
+		if err := batch.Append(page); err != nil {
+			return batch, err
+		}
+	}
+	return batch, nil
+}
+
 func TestStorePageLRUWindowPrefetchAndClose(t *testing.T) {
 	ctx := context.Background()
 	var gen catalog.DirectoryGeneration
@@ -144,7 +165,8 @@ func TestStorePageLRUWindowPrefetchAndClose(t *testing.T) {
 
 	commitSingle := func(dir catalog.DirectoryID, page catalog.CatalogPage) {
 		tok, _, _ := store.BeginFetch(dir, 0, false)
-		if _, err := store.CommitFetch(ctx, &tok, []catalog.CatalogPage{page}, page, nil, 1, nil, DefaultMaxBytes); err != nil {
+		batch := makeBatch(t, tok, []catalog.CatalogPage{page})
+		if _, err := store.CommitFetch(ctx, &tok, &batch, nil, nil, DefaultMaxBytes); err != nil {
 			t.Fatalf("CommitFetch: %v", err)
 		}
 	}
@@ -172,7 +194,12 @@ func TestStorePageLRUWindowPrefetchAndClose(t *testing.T) {
 	prefetch := newFakePrefetchSink()
 	store.SetMaxBytes(wide[0].EstimatedMemoryBytes() * 2)
 	tok, _, _ := store.BeginFetch(wideDir, 2, false)
-	if _, err := store.CommitFetch(ctx, &tok, wide, wide[2], nil, 3, prefetch, DefaultMaxBytes); err != nil {
+	wideBatch := makeBatch(t, tok, wide)
+	if wideBatch.RetainedCount() != 2 || wideBatch.RetainedBytes() != wide[0].EstimatedMemoryBytes()*2 {
+		t.Fatalf("wide batch retained=(%d, %d), want (2, %d)",
+			wideBatch.RetainedCount(), wideBatch.RetainedBytes(), wide[0].EstimatedMemoryBytes()*2)
+	}
+	if _, err := store.CommitFetch(ctx, &tok, &wideBatch, nil, prefetch, DefaultMaxBytes); err != nil {
 		t.Fatalf("wide CommitFetch: %v", err)
 	}
 	if _, ok := store.Get(wideDir, 0); ok {
@@ -194,7 +221,8 @@ func TestStorePageLRUWindowPrefetchAndClose(t *testing.T) {
 		t.Fatalf("after Close DirCount=%d CursorCount=%d, want 0/0", store.DirCount(), store.CursorCount())
 	}
 	tokLate, _, _ := store.BeginFetch(dir1, 0, false)
-	if kept, err := store.CommitFetch(ctx, &tokLate, []catalog.CatalogPage{p1}, p1, &stubCursor{}, 1, nil, DefaultMaxBytes); err != nil || kept {
+	lateBatch := makeBatch(t, tokLate, []catalog.CatalogPage{p1})
+	if kept, err := store.CommitFetch(ctx, &tokLate, &lateBatch, &stubCursor{}, nil, DefaultMaxBytes); err != nil || kept {
 		t.Fatalf("late CommitFetch after Close = (%v, %v), want (false, nil)", kept, err)
 	}
 	if _, ok := store.Get(dir1, 0); ok {
@@ -222,7 +250,8 @@ func TestStoreCursorOwnershipEvictionAndGenerationTransitions(t *testing.T) {
 	// Park dir1@4 (G1).
 	c1 := newCursor()
 	tok1, _, _ := store.BeginFetch(dir1, 3, false)
-	kept, err := store.CommitFetch(ctx, &tok1, pages1[:4], pages1[3], c1, 4, nil, DefaultMaxBytes)
+	b1 := makeBatch(t, tok1, pages1[:4])
+	kept, err := store.CommitFetch(ctx, &tok1, &b1, c1, nil, DefaultMaxBytes)
 	if err != nil || !kept {
 		t.Fatalf("park G1@4 = (%v, %v)", kept, err)
 	}
@@ -245,7 +274,8 @@ func TestStoreCursorOwnershipEvictionAndGenerationTransitions(t *testing.T) {
 
 	// Re-park c1 at nextIndex=5 (G1), then verify Issue #1: a fresher G2 page 0
 	// commit (forceRefresh=false) replaces G1@5 instead of discarding G2@1.
-	if kept, err := store.CommitFetch(ctx, &tokTake, pages1[4:5], pages1[4], c1, 5, nil, DefaultMaxBytes); err != nil || !kept {
+	bTake := makeBatch(t, tokTake, pages1[4:5])
+	if kept, err := store.CommitFetch(ctx, &tokTake, &bTake, c1, nil, DefaultMaxBytes); err != nil || !kept {
 		t.Fatalf("re-park G1@5 = (%v, %v)", kept, err)
 	}
 	c2 := newCursor()
@@ -253,7 +283,8 @@ func TestStoreCursorOwnershipEvictionAndGenerationTransitions(t *testing.T) {
 	if gotForGen2 != nil {
 		t.Fatalf("expected nil cursor for page 0 while G1@5 parked")
 	}
-	if kept, err := store.CommitFetch(ctx, &tokGen2, pages2[:1], pages2[0], c2, 1, nil, DefaultMaxBytes); err != nil || !kept {
+	bGen2 := makeBatch(t, tokGen2, pages2[:1])
+	if kept, err := store.CommitFetch(ctx, &tokGen2, &bGen2, c2, nil, DefaultMaxBytes); err != nil || !kept {
 		t.Fatalf("G2@1 commit = (%v, %v), want (true, nil)", kept, err)
 	}
 	if closeCount.Load() != 1 {
@@ -265,12 +296,14 @@ func TestStoreCursorOwnershipEvictionAndGenerationTransitions(t *testing.T) {
 	}
 	// Issue #2: park c2@5 (G2), then start a newer request at page 0 (same G2) ->
 	// newer active cursor c3@1 must replace stale c2@5 so forward paging stays O(1).
-	if kept, err := store.CommitFetch(ctx, &tokNextG2, pages2[1:5], pages2[4], c2, 5, nil, DefaultMaxBytes); err != nil || !kept {
+	bNextG2 := makeBatch(t, tokNextG2, pages2[1:5])
+	if kept, err := store.CommitFetch(ctx, &tokNextG2, &bNextG2, c2, nil, DefaultMaxBytes); err != nil || !kept {
 		t.Fatalf("park G2@5 = (%v, %v)", kept, err)
 	}
 	c3 := newCursor()
 	tokBack, _, _ := store.BeginFetch(dir1, 0, false)
-	if kept, err := store.CommitFetch(ctx, &tokBack, pages2[:1], pages2[0], c3, 1, nil, DefaultMaxBytes); err != nil || !kept {
+	bBack := makeBatch(t, tokBack, pages2[:1])
+	if kept, err := store.CommitFetch(ctx, &tokBack, &bBack, c3, nil, DefaultMaxBytes); err != nil || !kept {
 		t.Fatalf("same-gen back-nav commit = (%v, %v), want (true, nil)", kept, err)
 	}
 	if closeCount.Load() != 2 {
@@ -280,17 +313,20 @@ func TestStoreCursorOwnershipEvictionAndGenerationTransitions(t *testing.T) {
 	if gotC3 != c3 || idxC3 != 1 {
 		t.Fatalf("after back-nav got (%v, %d), want (%v, 1)", gotC3, idxC3, c3)
 	}
-	if kept, err := store.CommitFetch(ctx, &tokVerify, pages2[1:2], pages2[1], c3, 2, nil, DefaultMaxBytes); err != nil || !kept {
+	bVerify := makeBatch(t, tokVerify, pages2[1:2])
+	if kept, err := store.CommitFetch(ctx, &tokVerify, &bVerify, c3, nil, DefaultMaxBytes); err != nil || !kept {
 		t.Fatalf("re-park c3@2 = (%v, %v)", kept, err)
 	}
 
 	// Exceeding cursor cap evicts and closes the oldest parked cursor outside the lock.
 	tok2, _, _ := store.BeginFetch(dir2, 0, false)
-	if _, err := store.CommitFetch(ctx, &tok2, dir2Pages[:1], dir2Pages[0], newCursor(), 1, nil, DefaultMaxBytes); err != nil {
+	bDir2 := makeBatch(t, tok2, dir2Pages[:1])
+	if _, err := store.CommitFetch(ctx, &tok2, &bDir2, newCursor(), nil, DefaultMaxBytes); err != nil {
 		t.Fatal(err)
 	}
 	tok3, _, _ := store.BeginFetch(dir3, 0, false)
-	if _, err := store.CommitFetch(ctx, &tok3, dir3Pages[:1], dir3Pages[0], newCursor(), 1, nil, DefaultMaxBytes); err != nil {
+	bDir3 := makeBatch(t, tok3, dir3Pages[:1])
+	if _, err := store.CommitFetch(ctx, &tok3, &bDir3, newCursor(), nil, DefaultMaxBytes); err != nil {
 		t.Fatal(err)
 	}
 	if store.CursorCount() != 2 || closeCount.Load() != 3 {
@@ -329,7 +365,8 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 		cancel1()
 		c2 := &stubCursor{onClose: func() { closes.Add(1) }}
 		tok2, _, _ := store.BeginFetch(dir, 0, true)
-		if kept, err := store.CommitFetch(ctx, &tok2, pages2[:1], pages2[0], c2, 1, prefetch, DefaultMaxBytes); err != nil || !kept {
+		b2 := makeBatch(t, tok2, pages2[:1])
+		if kept, err := store.CommitFetch(ctx, &tok2, &b2, c2, prefetch, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("R2 commit = (%v, %v)", kept, err)
 		}
 		// Seed a complete G2 prefetch to verify R1 cannot invalidate it.
@@ -337,7 +374,8 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 
 		// R1 reaches CommitFetch after cancellation.
 		c1 := &stubCursor{onClose: func() { closes.Add(1) }}
-		kept, err := store.CommitFetch(ctx1, &tok1, pages1[:5], pages1[4], c1, 5, prefetch, DefaultMaxBytes)
+		b1 := makeBatch(t, tok1, pages1[:5])
+		kept, err := store.CommitFetch(ctx1, &tok1, &b1, c1, prefetch, DefaultMaxBytes)
 		if !errors.Is(err, context.Canceled) || kept {
 			t.Fatalf("canceled R1 CommitFetch = (%v, %v), want (false, context.Canceled)", kept, err)
 		}
@@ -370,7 +408,8 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 		// Park initial G1@1 so R1 can reuse an older-origin cursor.
 		c0 := &stubCursor{onClose: func() { closes.Add(1) }}
 		tok0, _, _ := store.BeginFetch(dir, 0, false)
-		if kept, err := store.CommitFetch(ctx, &tok0, pages1[:1], pages1[0], c0, 1, prefetch, DefaultMaxBytes); err != nil || !kept {
+		b0 := makeBatch(t, tok0, pages1[:1])
+		if kept, err := store.CommitFetch(ctx, &tok0, &b0, c0, prefetch, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("initial G1@1 commit = (%v, %v)", kept, err)
 		}
 
@@ -380,7 +419,8 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 			t.Fatal("expected R1 to check out c0")
 		}
 		tok2, _, _ := store.BeginFetch(dir, 0, false)
-		if kept, err := store.CommitFetch(ctx, &tok2, singleG2, singleG2[0], nil, 1, prefetch, DefaultMaxBytes); err != nil || kept {
+		b2 := makeBatch(t, tok2, singleG2)
+		if kept, err := store.CommitFetch(ctx, &tok2, &b2, nil, prefetch, DefaultMaxBytes); err != nil || kept {
 			t.Fatalf("R2 terminal G2 commit = (%v, %v), want (false, nil)", kept, err)
 		}
 		if len(prefetch.dirs[dir]) != 1 || prefetch.dirs[dir][0].Generation() != gen2 {
@@ -388,7 +428,8 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 		}
 
 		// R1 (uncanceled!) finishes late with G1: must NOT error, must NOT overwrite G2 cache/prefetch/cursor.
-		kept, err := store.CommitFetch(ctx, &tok1, pages1[1:5], pages1[4], reusedC, 5, prefetch, DefaultMaxBytes)
+		b1 := makeBatch(t, tok1, pages1[1:5])
+		kept, err := store.CommitFetch(ctx, &tok1, &b1, reusedC, prefetch, DefaultMaxBytes)
 		if err != nil || kept {
 			t.Fatalf("stale uncanceled R1 CommitFetch = (%v, %v), want (false, nil)", kept, err)
 		}
@@ -407,17 +448,20 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 		gen3[0] = 0x03
 		pages3 := makePages(t, dir, gen3, 2)
 		tokSeed3, _, _ := store.BeginFetch(dir, 1, false)
-		if kept, err := store.CommitFetch(ctx, &tokSeed3, pages3, pages3[1], nil, 2, prefetch, DefaultMaxBytes); err != nil || kept {
+		bSeed3 := makeBatch(t, tokSeed3, pages3)
+		if kept, err := store.CommitFetch(ctx, &tokSeed3, &bSeed3, nil, prefetch, DefaultMaxBytes); err != nil || kept {
 			t.Fatalf("seed G3 commit = (%v, %v)", kept, err)
 		}
 		tokPreRefresh, _, _ := store.BeginFetch(dir, 1, false)
 		cRefresh := &stubCursor{onClose: func() { closes.Add(1) }}
 		tokRefresh, _, _ := store.BeginFetch(dir, 0, true)
-		if kept, err := store.CommitFetch(ctx, &tokRefresh, pages3[:1], pages3[0], cRefresh, 1, prefetch, DefaultMaxBytes); err != nil || !kept {
+		bRefresh := makeBatch(t, tokRefresh, pages3[:1])
+		if kept, err := store.CommitFetch(ctx, &tokRefresh, &bRefresh, cRefresh, prefetch, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("same-gen forceRefresh commit = (%v, %v)", kept, err)
 		}
 		cStale := &stubCursor{onClose: func() { closes.Add(1) }}
-		if kept, err := store.CommitFetch(ctx, &tokPreRefresh, pages3[1:2], pages3[1], cStale, 2, prefetch, DefaultMaxBytes); err != nil || kept {
+		bPreRefresh := makeBatch(t, tokPreRefresh, pages3[1:2])
+		if kept, err := store.CommitFetch(ctx, &tokPreRefresh, &bPreRefresh, cStale, prefetch, DefaultMaxBytes); err != nil || kept {
 			t.Fatalf("pre-refresh stale commit = (%v, %v), want (false, nil)", kept, err)
 		}
 		if _, leaked := store.Get(dir, 1); leaked {
@@ -433,7 +477,8 @@ func TestStoreGuardsAgainstCanceledAndStaleConcurrentCommits(t *testing.T) {
 		store := NewStore(DefaultMaxDirs, DefaultMaxBytes, DefaultMaxCursors)
 		c1 := &stubCursor{}
 		tok1, _, _ := store.BeginFetch(dir, 0, false)
-		if kept, err := store.CommitFetch(ctx, &tok1, pages1[:1], pages1[0], c1, 1, nil, DefaultMaxBytes); err != nil || !kept {
+		b1 := makeBatch(t, tok1, pages1[:1])
+		if kept, err := store.CommitFetch(ctx, &tok1, &b1, c1, nil, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("initial commit = (%v, %v)", kept, err)
 		}
 
@@ -520,8 +565,13 @@ func TestStoreConcurrentStressNoRaceOrLeak(t *testing.T) {
 				if curIdx > pageIdx {
 					curIdx = 0
 				}
-				fetched := pages[curIdx : pageIdx+1]
-				kept, _ := store.CommitFetch(ctx, &tok, fetched, pages[pageIdx], cur, pageIdx+1, prefetch, DefaultMaxBytes)
+				batch, appendErr := appendBatch(tok, pages[curIdx:pageIdx+1])
+				if appendErr != nil {
+					store.AbortFetch(&tok)
+					_ = cur.Close()
+					continue
+				}
+				kept, _ := store.CommitFetch(ctx, &tok, &batch, cur, prefetch, DefaultMaxBytes)
 				if !kept {
 					_ = cur.Close()
 				}
@@ -595,7 +645,8 @@ func TestStoreSeedPageContracts(t *testing.T) {
 	}
 
 	tokRefresh, _, _ := store.BeginFetch(dir, 0, true)
-	if _, err := store.CommitFetch(ctx, &tokRefresh, []catalog.CatalogPage{singleG2}, singleG2, nil, 1, nil, DefaultMaxBytes); err != nil {
+	bRefresh := makeBatch(t, tokRefresh, []catalog.CatalogPage{singleG2})
+	if _, err := store.CommitFetch(ctx, &tokRefresh, &bRefresh, nil, nil, DefaultMaxBytes); err != nil {
 		t.Fatalf("forceRefresh CommitFetch: %v", err)
 	}
 	gotRefreshed, ok := store.Get(dir, 0)
@@ -629,7 +680,8 @@ func TestStoreRejectsSameGenerationEquivocationAndProtectsPrefetch(t *testing.T)
 
 		// 1-page window: committing pages 0..1 evicts page 0 while retaining page 1 and cursor@2.
 		tok1, _, _ := store.BeginFetch(dir, 1, false)
-		if kept, err := store.CommitFetch(ctx, &tok1, forkA[:2], forkA[1], c1, 2, prefetch, DefaultMaxBytes); err != nil || !kept {
+		b1 := makeBatch(t, tok1, forkA[:2])
+		if kept, err := store.CommitFetch(ctx, &tok1, &b1, c1, prefetch, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("seed forkA[:2] = (%v, %v)", kept, err)
 		}
 		if _, ok := store.Get(dir, 0); ok {
@@ -648,7 +700,15 @@ func TestStoreRejectsSameGenerationEquivocationAndProtectsPrefetch(t *testing.T)
 			{"omitted-count-mutation", mutatedOmitted[:1], false},
 		} {
 			tok, _, _ := store.BeginFetch(dir, 0, tc.forceRefresh)
-			kept, err := store.CommitFetch(ctx, &tok, tc.pages, tc.pages[0], &stubCursor{}, 1, prefetch, DefaultMaxBytes)
+			b, err := appendBatch(tok, tc.pages)
+			if err != nil {
+				store.AbortFetch(&tok)
+				if !errors.Is(err, catalog.ErrPageSequence) {
+					t.Fatalf("%s: appendBatch err = %v, want ErrPageSequence", tc.name, err)
+				}
+				continue
+			}
+			kept, err := store.CommitFetch(ctx, &tok, &b, &stubCursor{}, prefetch, DefaultMaxBytes)
 			if !errors.Is(err, catalog.ErrPageSequence) || kept {
 				t.Fatalf("%s: CommitFetch = (%v, %v), want (false, ErrPageSequence)", tc.name, kept, err)
 			}
@@ -677,7 +737,8 @@ func TestStoreRejectsSameGenerationEquivocationAndProtectsPrefetch(t *testing.T)
 		// Seed page 0 (fork A) + cursor@1.
 		c1 := &stubCursor{}
 		tok0, _, _ := store.BeginFetch(dir, 0, false)
-		if kept, err := store.CommitFetch(ctx, &tok0, forkA[:1], forkA[0], c1, 1, prefetch, DefaultMaxBytes); err != nil || !kept {
+		b0 := makeBatch(t, tok0, forkA[:1])
+		if kept, err := store.CommitFetch(ctx, &tok0, &b0, c1, prefetch, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("seed page 0 = (%v, %v)", kept, err)
 		}
 		// R1 checks out cursor@1 to advance to terminal page 2 (fork A).
@@ -687,11 +748,13 @@ func TestStoreRejectsSameGenerationEquivocationAndProtectsPrefetch(t *testing.T)
 		}
 		// Concurrent R2 misses cache on page 1, opens fresh cursor, and receives fork B [P0B, P1B].
 		tokR2, _, _ := store.BeginFetch(dir, 1, false)
-		if kept, err := store.CommitFetch(ctx, &tokR2, forkB[:2], forkB[1], &stubCursor{}, 2, prefetch, DefaultMaxBytes); !errors.Is(err, catalog.ErrPageSequence) || kept {
+		bR2 := makeBatch(t, tokR2, forkB[:2])
+		if kept, err := store.CommitFetch(ctx, &tokR2, &bR2, &stubCursor{}, prefetch, DefaultMaxBytes); !errors.Is(err, catalog.ErrPageSequence) || kept {
 			t.Fatalf("fork B R2 CommitFetch = (%v, %v), want (false, ErrPageSequence)", kept, err)
 		}
 		// Honest R1 completes fork A [P1A, P2A] and records an unbroken chain into prefetch.
-		if kept, err := store.CommitFetch(ctx, &tokR1, forkA[1:3], forkA[2], nil, 3, prefetch, DefaultMaxBytes); err != nil || kept {
+		bR1 := makeBatch(t, tokR1, forkA[1:3])
+		if kept, err := store.CommitFetch(ctx, &tokR1, &bR1, nil, prefetch, DefaultMaxBytes); err != nil || kept {
 			t.Fatalf("honest fork A R1 CommitFetch = (%v, %v)", kept, err)
 		}
 		recorded := prefetch.dirs[dir]
@@ -709,12 +772,14 @@ func TestStoreRejectsSameGenerationEquivocationAndProtectsPrefetch(t *testing.T)
 		store := NewStore(1, DefaultMaxBytes, DefaultMaxCursors)
 		c1 := &stubCursor{}
 		tok0, _, _ := store.BeginFetch(dir, 0, false)
-		if kept, err := store.CommitFetch(ctx, &tok0, forkA[:1], forkA[0], c1, 1, nil, DefaultMaxBytes); err != nil || !kept {
+		b0 := makeBatch(t, tok0, forkA[:1])
+		if kept, err := store.CommitFetch(ctx, &tok0, &b0, c1, nil, DefaultMaxBytes); err != nil || !kept {
 			t.Fatalf("seed page 0 = (%v, %v)", kept, err)
 		}
 		// Evict dir's page cache slot via otherDir while keeping dir's parked cursor@1 alive.
 		tokOther, _, _ := store.BeginFetch(otherDir, 0, false)
-		if _, err := store.CommitFetch(ctx, &tokOther, otherPages, otherPages[0], nil, 1, nil, DefaultMaxBytes); err != nil {
+		bOther := makeBatch(t, tokOther, otherPages)
+		if _, err := store.CommitFetch(ctx, &tokOther, &bOther, nil, nil, DefaultMaxBytes); err != nil {
 			t.Fatalf("otherDir commit: %v", err)
 		}
 		if _, ok := store.Get(dir, 0); ok {
@@ -722,7 +787,8 @@ func TestStoreRejectsSameGenerationEquivocationAndProtectsPrefetch(t *testing.T)
 		}
 
 		tokFork, _, _ := store.BeginFetch(dir, 0, false)
-		if kept, err := store.CommitFetch(ctx, &tokFork, forkB[:1], forkB[0], &stubCursor{}, 1, nil, DefaultMaxBytes); !errors.Is(err, catalog.ErrPageSequence) || kept {
+		bFork := makeBatch(t, tokFork, forkB[:1])
+		if kept, err := store.CommitFetch(ctx, &tokFork, &bFork, &stubCursor{}, nil, DefaultMaxBytes); !errors.Is(err, catalog.ErrPageSequence) || kept {
 			t.Fatalf("cursor-only fork B page 0 = (%v, %v), want (false, ErrPageSequence)", kept, err)
 		}
 		store.Close()

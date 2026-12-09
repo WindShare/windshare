@@ -25,9 +25,11 @@ type PrefetchSink interface {
 // and underlying cursor observation sequence so out-of-order or canceled
 // commits cannot overwrite fresher cache, cursor, or prefetch state.
 type FetchToken struct {
+	store        *Store
 	directory    catalog.DirectoryID
 	startSeq     uint64
 	originSeq    uint64
+	maxBytes     uint64
 	forceRefresh bool
 	active       bool
 }
@@ -155,7 +157,7 @@ func (s *Store) SeedPage(page catalog.CatalogPage) bool {
 	dir.omittedCount = page.OmittedCount()
 	dir.hasPage0Commitment = true
 	dir.page0Commitment = page.Commitment()
-	s.storePagesLocked(dir, []catalog.CatalogPage{page})
+	s.storePageLocked(dir, page, s.maxBytesLimitLocked(), s.maxDirsLimitLocked())
 	s.pruneDirLocked(directory)
 	return dir.inPageCache
 }
@@ -172,8 +174,9 @@ func (s *Store) BeginFetch(
 ) (FetchToken, catalog.DirectoryPageCursor, uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	maxBytes := s.maxBytesLimitLocked()
 	if s.closed {
-		return FetchToken{}, nil, 0
+		return FetchToken{store: s, directory: directory, maxBytes: maxBytes}, nil, 0
 	}
 	s.seq++
 	startSeq := s.seq
@@ -197,9 +200,11 @@ func (s *Store) BeginFetch(
 		originSeq = parked.originSeq
 	}
 	return FetchToken{
+		store:        s,
 		directory:    directory,
 		startSeq:     startSeq,
 		originSeq:    originSeq,
+		maxBytes:     maxBytes,
 		forceRefresh: forceRefresh,
 		active:       true,
 	}, cursor, currentIndex
@@ -218,22 +223,22 @@ func (s *Store) AbortFetch(token *FetchToken) {
 }
 
 // CommitFetch atomically validates cancellation and freshness ordering, then
-// updates cached pages, transfer prefetch, and parked cursor state. It returns
-// keptCursor=true only when Store took ownership of cursor; otherwise the
-// caller remains responsible for closing cursor.
+// updates cached pages, transfer prefetch, and parked cursor state from batch.
+// It returns keptCursor=true only when Store took ownership of cursor;
+// otherwise the caller remains responsible for closing cursor.
 func (s *Store) CommitFetch(
 	ctx context.Context,
 	token *FetchToken,
-	fetched []catalog.CatalogPage,
-	target catalog.CatalogPage,
+	batch *FetchBatch,
 	cursor catalog.DirectoryPageCursor,
-	nextIndex uint32,
 	prefetch PrefetchSink,
 	maxPrefetchBytes uint64,
 ) (keptCursor bool, err error) {
-	directory := target.DirectoryID()
+	var directory catalog.DirectoryID
 	if token != nil && !token.directory.IsZero() {
 		directory = token.directory
+	} else if batch != nil && batch.HasTarget() {
+		directory = batch.directory
 	}
 
 	s.mu.Lock()
@@ -247,19 +252,20 @@ func (s *Store) CommitFetch(
 		s.mu.Unlock()
 		return false, ctxErr
 	}
-	if s.closed || len(fetched) == 0 {
+	if s.closed || batch == nil || !batch.HasTarget() {
 		s.pruneDirLocked(directory)
 		s.mu.Unlock()
 		return false, nil
 	}
 
 	dir := s.ensureDirLocked(directory)
-	if err := validateFetchedPages(directory, fetched, target); err != nil {
+	if err := validateBatchTarget(directory, batch); err != nil {
 		s.pruneDirLocked(directory)
 		s.mu.Unlock()
 		return false, err
 	}
-	if err := validateSameGenerationCommit(dir, fetched, target); err != nil {
+	target := batch.target
+	if err := validateSameGenerationCommit(dir, batch); err != nil {
 		s.pruneDirLocked(directory)
 		s.mu.Unlock()
 		return false, err
@@ -270,22 +276,54 @@ func (s *Store) CommitFetch(
 		return false, nil
 	}
 
-	isNewest, replacePages := applyCommitMetadata(dir, token, fetched, target)
+	isNewest, replacePages := applyCommitMetadata(dir, token, batch)
 	if replacePages {
 		s.clearDirPagesLocked(dir)
 	}
-	s.storePagesLocked(dir, fetched)
+	s.storeBatchPagesLocked(dir, batch)
 	s.syncPrefetchLocked(dir, target, prefetch, maxPrefetchBytes)
 
 	var toClose []catalog.DirectoryPageCursor
 	if isNewest {
-		keptCursor, toClose = s.updateParkedCursorLocked(dir, token, target, cursor, nextIndex)
+		keptCursor, toClose = s.updateParkedCursorLocked(dir, token, target, cursor, target.PageIndex()+1)
 	}
 
 	s.pruneDirLocked(directory)
 	s.mu.Unlock()
 	closeCursors(toClose)
 	return keptCursor, nil
+}
+
+func (s *Store) verifyDroppedPageConsistency(directory catalog.DirectoryID, page catalog.CatalogPage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	dir := s.dirs[directory]
+	if dir == nil {
+		return nil
+	}
+	return validateDroppedPageAgainstDir(dir, page)
+}
+
+func (s *Store) verifyDroppedRingConsistency(directory catalog.DirectoryID, batch *FetchBatch, count int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	dir := s.dirs[directory]
+	if dir == nil {
+		return nil
+	}
+	for i := range count {
+		idx := (batch.ringHead + i) % len(batch.ring)
+		if err := validateDroppedPageAgainstDir(dir, batch.ring[idx].page); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func isStaleCommit(dir *dirState, token *FetchToken, targetGen catalog.DirectoryGeneration) bool {
@@ -301,9 +339,9 @@ func isStaleCommit(dir *dirState, token *FetchToken, targetGen catalog.Directory
 func applyCommitMetadata(
 	dir *dirState,
 	token *FetchToken,
-	fetched []catalog.CatalogPage,
-	target catalog.CatalogPage,
+	batch *FetchBatch,
 ) (isNewest, replacePages bool) {
+	target := batch.target
 	targetGen := target.Generation()
 	genChanged := dir.hasGeneration && dir.generation != targetGen
 	firstOrNewGen := !dir.hasGeneration || genChanged
@@ -328,9 +366,9 @@ func applyCommitMetadata(
 			dir.lastCommitSeq = token.startSeq
 		}
 	}
-	if fetched[0].PageIndex() == 0 {
+	if batch.hasPage0 {
 		dir.hasPage0Commitment = true
-		dir.page0Commitment = fetched[0].Commitment()
+		dir.page0Commitment = batch.page0Commitment
 	}
 	if token != nil && token.forceRefresh && token.startSeq > dir.refreshCommitSeq {
 		dir.refreshCommitSeq = token.startSeq

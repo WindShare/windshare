@@ -443,6 +443,222 @@ func TestSessionBrowseCommitBoundaryRegressions(t *testing.T) {
 			t.Fatalf("cursor leak: opens=%d closes=%d", opener.opens.Load(), opener.closeCalls.Load())
 		}
 	})
+
+	t.Run("late-page forceRefresh bounds prefix retention preserves window and isolates failures", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x86
+		var gen1, gen2 catalog.DirectoryGeneration
+		gen1[0], gen2[0] = 0x71, 0x72
+		pages1 := makeMultiPageCatalogFixtureWithGeneration(t, dir, gen1, 10)
+		pages2 := makeMultiPageCatalogFixtureWithGeneration(t, dir, gen2, 10)
+
+		// 2-page window so refreshing at page 7 forces prefix eviction of pages 0..5.
+		s.browse.SetMaxBytes(pages1[0].EstimatedMemoryBytes() * 2)
+
+		var mu sync.Mutex
+		currentPages := pages1
+		var failAtPage5 atomic.Bool
+		opener := &dynamicBrowseOpener{
+			pagesFor: func(d catalog.DirectoryID) ([]catalog.CatalogPage, bool) {
+				if d != dir {
+					return nil, false
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				return currentPages, true
+			},
+			nextHook: func(_ context.Context, _ catalog.DirectoryID, idx int) error {
+				if idx == 5 && failAtPage5.Load() {
+					return errors.New("transient mid-refresh failure")
+				}
+				return nil
+			},
+		}
+		prefetch := newFakeBrowsePrefetchSink()
+		prefetch.RecordPrefetchedDirectory(dir, pages1)
+
+		for want := range uint32(8) {
+			if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, want, false); err != nil {
+				t.Fatalf("G1 page %d: %v", want, err)
+			}
+		}
+
+		// Failed late forceRefresh leaves G1 window [6, 7], parked cursor@8, and prefetch intact.
+		failAtPage5.Store(true)
+		if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 7, true); err == nil {
+			t.Fatal("expected failed mid-refresh at page 5")
+		}
+		if _, exists := prefetch.dirs[dir]; !exists {
+			t.Fatal("failed late forceRefresh invalidated prefetch")
+		}
+		nextsBefore := opener.nextCalls.Load()
+		if got6, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 6, false); err != nil || got6.Generation != gen1 {
+			t.Fatalf("cached G1 page 6 after failed refresh = (%+v, %v)", got6, err)
+		}
+		if opener.nextCalls.Load() != nextsBefore {
+			t.Fatalf("G1 page 6 should still hit cache after failed refresh: delta=%d", opener.nextCalls.Load()-nextsBefore)
+		}
+
+		// Successful cross-generation late forceRefresh at page 7 commits G2 window [6, 7],
+		// invalidates G1 prefetch, parks G2 cursor@8, and preserves G2 page-0 anchor.
+		failAtPage5.Store(false)
+		mu.Lock()
+		currentPages = pages2
+		mu.Unlock()
+		got7, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 7, true)
+		if err != nil || got7.Generation != gen2 || got7.PageIndex != 7 {
+			t.Fatalf("G2 late forceRefresh page 7 = (%+v, %v)", got7, err)
+		}
+		if _, exists := prefetch.dirs[dir]; exists {
+			t.Fatal("cross-generation late forceRefresh failed to invalidate G1 prefetch")
+		}
+		nextsAfterRefresh := opener.nextCalls.Load()
+		if got6, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 6, false); err != nil || got6.Generation != gen2 || got6.PageIndex != 6 {
+			t.Fatalf("G2 trailing window page 6 = (%+v, %v)", got6, err)
+		}
+		if opener.nextCalls.Load() != nextsAfterRefresh {
+			t.Fatalf("G2 page 6 should hit trailing window in 0 RPC, got %d fetches", opener.nextCalls.Load()-nextsAfterRefresh)
+		}
+		opensBefore8 := opener.opens.Load()
+		nextsBefore8 := opener.nextCalls.Load()
+		if got8, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 8, false); err != nil || got8.Generation != gen2 || got8.PageIndex != 8 {
+			t.Fatalf("G2 forward page 8 = (%+v, %v)", got8, err)
+		}
+		if opener.opens.Load() != opensBefore8 || opener.nextCalls.Load()-nextsBefore8 != 1 {
+			t.Fatalf("G2 page 8 did not reuse refreshed cursor in 1 RPC: opensDelta=%d nextsDelta=%d",
+				opener.opens.Load()-opensBefore8, opener.nextCalls.Load()-nextsBefore8)
+		}
+
+		// Rewinding to evicted G2 page 0 with an equivocated G2 page 0 is still rejected.
+		var inst catalog.ShareInstance
+		inst[0] = 0x55
+		var fid catalog.FileID
+		fid[0], fid[1], fid[2] = 0xAA, dir[0], gen2[0]
+		badEntry, err := catalog.NewFileEntry(fid, "fork-g2-000.bin", 4096, catalog.ModifiedTime{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badPage0, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+			ShareInstance: inst,
+			DirectoryID:   dir,
+			Generation:    gen2,
+			PageIndex:     0,
+			PageCount:     10,
+			Entries:       []catalog.Entry{badEntry},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		currentPages = []catalog.CatalogPage{badPage0}
+		mu.Unlock()
+		if _, err := s.listDirectoryPage(ctx, opener, prefetch, dir, 0, false); !errors.Is(err, catalog.ErrPageSequence) {
+			t.Fatalf("equivocated G2 page 0 after late refresh err = %v, want ErrPageSequence", err)
+		}
+
+		_ = s.teardown()
+		if opener.opens.Load() != opener.closeCalls.Load() {
+			t.Fatalf("cursor leak: opens=%d closes=%d", opener.opens.Load(), opener.closeCalls.Load())
+		}
+	})
+
+	t.Run("same-generation late forceRefresh rejects mid-chain fork before reading full suffix", func(t *testing.T) {
+		s, err := NewSession(SessionRequest{Capability: capLink, Connectivity: ConnectivityRelayOnly}, Dependencies{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.teardown() }()
+
+		var dir catalog.DirectoryID
+		dir[0] = 0x87
+		var gen catalog.DirectoryGeneration
+		gen[0] = 0x73
+		honest := makeMultiPageCatalogFixtureWithGeneration(t, dir, gen, 8)
+
+		// Build a same-generation fork with identical page 0 commitment, diverging at page 1..7.
+		fork := make([]catalog.CatalogPage, len(honest))
+		fork[0] = honest[0]
+		prev := fork[0].Commitment()
+		for idx := uint32(1); idx < uint32(len(honest)); idx++ {
+			var fid catalog.FileID
+			fid[0], fid[1], fid[2] = 0xBB, dir[0], byte(idx+1)
+			entry, err := catalog.NewFileEntry(fid, honest[idx].Entries()[0].Name(), 9999, catalog.ModifiedTime{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			page, _, err := catalog.NewCatalogPage(catalog.CatalogPageSpec{
+				ShareInstance: honest[0].ShareInstance(),
+				DirectoryID:   dir,
+				Generation:    gen,
+				PageIndex:     idx,
+				PageCount:     uint32(len(honest)),
+				Previous:      prev,
+				Entries:       []catalog.Entry{entry},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fork[idx] = page
+			prev = page.Commitment()
+		}
+
+		// 2-page window: browse honest 0..2 so cache holds [1, 2] and cursor parks at 3.
+		s.browse.SetMaxBytes(honest[0].EstimatedMemoryBytes() * 2)
+		var mu sync.Mutex
+		currentPages := honest
+		opener := &dynamicBrowseOpener{
+			pagesFor: func(d catalog.DirectoryID) ([]catalog.CatalogPage, bool) {
+				if d != dir {
+					return nil, false
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				return currentPages, true
+			},
+		}
+		for want := range uint32(3) {
+			if _, err := s.listDirectoryPage(ctx, opener, nil, dir, want, false); err != nil {
+				t.Fatalf("honest page %d: %v", want, err)
+			}
+		}
+
+		mu.Lock()
+		currentPages = fork
+		mu.Unlock()
+		nextsBefore := opener.nextCalls.Load()
+		if _, err := s.listDirectoryPage(ctx, opener, nil, dir, 7, true); !errors.Is(err, catalog.ErrPageSequence) {
+			t.Fatalf("mid-chain fork late forceRefresh err = %v, want ErrPageSequence", err)
+		}
+		if readCount := opener.nextCalls.Load() - nextsBefore; readCount >= int32(len(fork)) {
+			t.Fatalf("mid-chain fork scanned %d pages, want fail-fast before reading all %d", readCount, len(fork))
+		}
+		// Honest cached page 2 and parked cursor@3 remain usable.
+		mu.Lock()
+		currentPages = honest
+		mu.Unlock()
+		if got2, ok := s.browse.Get(dir, 2); !ok || got2.Commitment() != honest[2].Commitment() {
+			t.Fatalf("honest page 2 disturbed after mid-chain fork rejection: ok=%v", ok)
+		}
+		opensBefore3 := opener.opens.Load()
+		nextsBefore3 := opener.nextCalls.Load()
+		if got3, err := s.listDirectoryPage(ctx, opener, nil, dir, 3, false); err != nil || got3.PageIndex != 3 {
+			t.Fatalf("honest page 3 via surviving cursor = (%+v, %v)", got3, err)
+		}
+		if opener.opens.Load() != opensBefore3 || opener.nextCalls.Load()-nextsBefore3 != 1 {
+			t.Fatalf("surviving cursor@3 was disturbed: opensDelta=%d nextsDelta=%d",
+				opener.opens.Load()-opensBefore3, opener.nextCalls.Load()-nextsBefore3)
+		}
+		_ = s.teardown()
+		if opener.opens.Load() != opener.closeCalls.Load() {
+			t.Fatalf("cursor leak: opens=%d closes=%d", opener.opens.Load(), opener.closeCalls.Load())
+		}
+	})
 }
 
 type dynamicBrowseOpener struct {

@@ -113,9 +113,7 @@ func (s *Session) listDirectoryPage(
 		}
 	}()
 
-	initialCap := min(uint64(pageIndex-currentIndex)+1, 16)
-	fetched := make([]catalog.CatalogPage, 0, initialCap)
-	var target catalog.CatalogPage
+	batch := fetch.NewBatch()
 	var found bool
 	for {
 		page, ok, nextErr := cursor.Next(browseCtx)
@@ -128,10 +126,11 @@ func (s *Session) listDirectoryPage(
 		if page.PageIndex() != currentIndex {
 			return DirectoryPage{}, catalog.ErrPageSequence
 		}
-		fetched = append(fetched, page)
+		if err := batch.Append(page); err != nil {
+			return DirectoryPage{}, err
+		}
 		currentIndex++
 		if page.PageIndex() == pageIndex {
-			target = page
 			found = true
 			break
 		}
@@ -146,10 +145,8 @@ func (s *Session) listDirectoryPage(
 	kept, commitErr := s.browse.CommitFetch(
 		browseCtx,
 		&fetch,
-		fetched,
-		target,
+		&batch,
 		cursor,
-		currentIndex,
 		prefetch,
 		receiversession.MaxPrefetchedDirectoryBytes,
 	)
@@ -158,7 +155,7 @@ func (s *Session) listDirectoryPage(
 	}
 	keepCursor = kept
 
-	return directoryPageFromCatalog(directory, target), nil
+	return directoryPageFromCatalog(directory, batch.Target()), nil
 }
 
 func directoryPageFromCatalog(directory catalog.DirectoryID, page catalog.CatalogPage) DirectoryPage {

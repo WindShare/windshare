@@ -199,7 +199,11 @@ func TestSessionBrowseCacheLRUAndActivePathDetection(t *testing.T) {
 		dir[0] = byte(i + 1)
 		page := makeTestCatalogPage(t, dir, 0, "file.bin", true)
 		tok, _, _ := s.browse.BeginFetch(dir, 0, false)
-		if _, err := s.browse.CommitFetch(context.Background(), &tok, []catalog.CatalogPage{page}, page, nil, 1, nil, maxBrowseCacheBytes); err != nil {
+		batch := tok.NewBatch()
+		if err := batch.Append(page); err != nil {
+			t.Fatalf("batch.Append dir %d: %v", i, err)
+		}
+		if _, err := s.browse.CommitFetch(context.Background(), &tok, &batch, nil, nil, maxBrowseCacheBytes); err != nil {
 			t.Fatalf("CommitFetch dir %d: %v", i, err)
 		}
 	}
