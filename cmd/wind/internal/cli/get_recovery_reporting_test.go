@@ -168,7 +168,6 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 		retention      *engine.ReceiveProgressRetention
 		wantExit       int
 		expectRetained bool
-		expectRetry    bool
 		present        []string
 		absent         []string
 	}{
@@ -323,7 +322,6 @@ func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 		recovery       engine.ReceiveRecoveryOutcome
 		wantExit       int
 		expectRetained bool
-		expectRetry    bool
 		present        []string
 		absent         []string
 	}{
@@ -699,7 +697,6 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 		retention      *engine.ReceiveProgressRetention
 		wantExit       int
 		expectRetained bool
-		expectRetry    bool
 		present        []string
 		absent         []string
 	}{
@@ -871,7 +868,19 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 			absent:    []string{"Cleanup also failed:", "Saved partials", "before retrying"},
 		},
 		{
-			name: "relay access denied with runtime teardown failure keeps retry guidance and exits ExitFailure",
+			name: "nominal success revoked by runtime cleanup failure exits ExitFailure without inspection",
+			input: engine.ReceiveSettlementInput{
+				Result:              completedJob(0),
+				Retirement:          output.OperationRetired,
+				RuntimeCleanupError: errors.New("udp socket close failed"),
+			},
+			retention: &retentionNone,
+			wantExit:  ExitFailure,
+			present:   []string{"Reason: An unexpected error occurred."},
+			absent:    []string{"Inspect", "Cleanup also failed:", "Saved partials", "before retrying"},
+		},
+		{
+			name: "relay access denied with runtime teardown failure keeps retry guidance and ExitNetwork",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
@@ -885,9 +894,8 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 				ReplacementError:    &relayv2.RelayError{Code: v2.ErrorAccessDenied},
 				RuntimeCleanupError: errors.New("udp socket close failed"),
 			},
-			retention:   &retentionCheckpoints,
-			wantExit:    ExitFailure,
-			expectRetry: true,
+			retention: &retentionCheckpoints,
+			wantExit:  ExitNetwork,
 			present: []string{
 				"Saved partials: 512 B.",
 				"wind resume retry",
@@ -909,63 +917,63 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 					t.Fatalf("secondary cleanup must follow primary Reason: %q", stderr)
 				}
 			}
-			if tc.wantExit == ExitFailure && !tc.expectRetry {
+			if tc.wantExit == ExitFailure {
 				assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
 			}
 		})
 	}
 }
 
-func TestReceiveCleanupClassExitCodeAndTerminalTrace(t *testing.T) {
+func TestReceiveCleanupScopeExitCodeAndTerminalTrace(t *testing.T) {
 	operation, jobID := newGetReportingIDs(t)
 	sourceDriftErr := engine.ReceiveFailure{Fault: mustCLIFault(transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged))}
 
 	for _, tc := range []struct {
-		name             string
-		withJob          bool
-		class            engine.FailureClass
-		err              error
-		cleanupErr       error
-		cleanupClass     engine.FailureClass
-		recovery         engine.ReceiveRecoveryOutcome
-		wantExit         int
-		wantEvent        string
-		wantPrimaryLead  string
-		wantCleanupCode  string
+		name            string
+		withJob         bool
+		class           engine.FailureClass
+		err             error
+		cleanupErr      error
+		cleanupScope    engine.ReceiveCleanupScope
+		recovery        engine.ReceiveRecoveryOutcome
+		wantExit        int
+		wantEvent       string
+		wantPrimaryLead string
+		wantCleanupCode string
 	}{
 		{
-			name:            "pure network teardown keeps ExitNetwork and records transfer_settled cleanup_failure",
+			name:            "runtime cleanup with network failure keeps ExitNetwork and records transfer_settled cleanup_failure",
 			withJob:         true,
 			class:           engine.FailureNetwork,
 			err:             &relayv2.RelayError{Code: v2.ErrorAccessDenied},
-			cleanupErr:      context.DeadlineExceeded,
-			cleanupClass:    engine.FailureNetwork,
+			cleanupErr:      errors.New("udp socket close failed"),
+			cleanupScope:    engine.ReceiveCleanupRuntime,
 			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
 			wantExit:        ExitNetwork,
 			wantEvent:       "transfer_settled",
 			wantPrimaryLead: "Reason:",
-			wantCleanupCode: "deadline",
+			wantCleanupCode: "unexpected",
 		},
 		{
-			name:            "pure network teardown on source drift keeps ExitDrift",
+			name:            "runtime cleanup with source drift keeps ExitDrift and records transfer_settled cleanup_failure",
 			withJob:         true,
 			class:           engine.FailureSourceDrift,
 			err:             sourceDriftErr,
-			cleanupErr:      context.DeadlineExceeded,
-			cleanupClass:    engine.FailureNetwork,
+			cleanupErr:      errors.New("udp socket close failed"),
+			cleanupScope:    engine.ReceiveCleanupRuntime,
 			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionDiscarded, Reason: engine.ReceiveRecoveryTransferFailure, SourceDrift: engine.ReceiveSourceDriftExhausted},
 			wantExit:        ExitDrift,
 			wantEvent:       "transfer_settled",
 			wantPrimaryLead: "Reason:",
-			wantCleanupCode: "deadline",
+			wantCleanupCode: "unexpected",
 		},
 		{
-			name:            "local teardown failure fails closed with ExitFailure and records transfer_settled cleanup_failure",
+			name:            "output cleanup requiring inspection fails closed with ExitFailure and records transfer_settled cleanup_failure",
 			withJob:         true,
 			class:           engine.FailureNetwork,
 			err:             &relayv2.RelayError{Code: v2.ErrorAccessDenied},
 			cleanupErr:      context.DeadlineExceeded,
-			cleanupClass:    engine.FailureLocal,
+			cleanupScope:    engine.ReceiveCleanupOutput,
 			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure}.WithInspectionRequired(),
 			wantExit:        ExitFailure,
 			wantEvent:       "transfer_settled",
@@ -973,25 +981,25 @@ func TestReceiveCleanupClassExitCodeAndTerminalTrace(t *testing.T) {
 			wantCleanupCode: "deadline",
 		},
 		{
-			name:            "zero-job preparation failure with network teardown keeps ExitUsage and records command_failed cleanup_failure",
+			name:            "zero-job preparation failure with runtime cleanup keeps ExitUsage and records command_failed cleanup_failure",
 			withJob:         false,
 			class:           engine.FailureUsage,
 			err:             engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
-			cleanupErr:      context.DeadlineExceeded,
-			cleanupClass:    engine.FailureNetwork,
+			cleanupErr:      errors.New("udp socket close failed"),
+			cleanupScope:    engine.ReceiveCleanupRuntime,
 			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoverySelectionMissing},
 			wantExit:        ExitUsage,
 			wantEvent:       "command_failed",
 			wantPrimaryLead: "Error:",
-			wantCleanupCode: "deadline",
+			wantCleanupCode: "unexpected",
 		},
 		{
-			name:            "zero-job preparation failure with local teardown fails closed and orders cleanup after Error",
+			name:            "zero-job preparation failure requiring inspection fails closed and orders cleanup after Error",
 			withJob:         false,
 			class:           engine.FailureUsage,
 			err:             engine.ReceiveFailure{Local: engine.ReceiveLocalSelectionMissing},
 			cleanupErr:      errors.New("authority close failed"),
-			cleanupClass:    engine.FailureLocal,
+			cleanupScope:    engine.ReceiveCleanupOutput,
 			recovery:        engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionNone, Reason: engine.ReceiveRecoverySelectionMissing}.WithInspectionRequired(),
 			wantExit:        ExitFailure,
 			wantEvent:       "command_failed",
@@ -1011,9 +1019,10 @@ func TestReceiveCleanupClassExitCodeAndTerminalTrace(t *testing.T) {
 			}
 			outDir := t.TempDir()
 			val := engine.ReceiveResult{
-				Operation:   operation,
-				Destination: outDir,
-				Recovery:    tc.recovery,
+				Operation:    operation,
+				Destination:  outDir,
+				Recovery:     tc.recovery,
+				CleanupScope: tc.cleanupScope,
 			}
 			if tc.withJob {
 				val.Job = jobID
@@ -1024,10 +1033,10 @@ func TestReceiveCleanupClassExitCodeAndTerminalTrace(t *testing.T) {
 				FailureClass: tc.class,
 				Err:          tc.err,
 				CleanupError: tc.cleanupErr,
-				CleanupClass: tc.cleanupClass,
+				CleanupClass: engine.FailureLocal,
 				Value:        val,
 			}
-			if !completion.Settlement.Valid() {
+			if !completion.Settlement.Valid() || completion.LocalCleanupError() == nil {
 				t.Fatalf("invalid receive completion settlement: %+v", completion.Settlement)
 			}
 			code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: outDir}, runtime, nil)

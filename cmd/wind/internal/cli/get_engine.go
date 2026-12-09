@@ -46,11 +46,12 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 
 func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
 	code := exitCodeForClass(result.FailureClass)
-	// Inspection-gated and local cleanup-failed outcomes forbid blind script
-	// retries or ignoring retained local state, so fail closed as ExitFailure
-	// while keeping pure network teardown failures on the primary exit code
-	// and preserving the primary business failure in human output.
-	if result.Value.Recovery.NeedsInspection() || result.LocalCleanupError() != nil {
+	// Inspection-gated outcomes forbid blind script retries or ignoring retained
+	// local output state, so fail closed as ExitFailure while preserving the
+	// primary failure in human output. Runtime-only cleanup failures leave
+	// on-disk checkpoints intact and preserve primary exit codes (cleanup-only
+	// failures already settle with FailureLocal -> ExitFailure).
+	if result.Value.Recovery.NeedsInspection() {
 		code = ExitFailure
 	}
 	cause := result.PrimaryOrCleanupError()
