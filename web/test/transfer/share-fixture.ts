@@ -39,9 +39,29 @@ export function mockDiscoveryCatalog(methods: {
     onPage: (page: CatalogPage) => 'continue' | 'stop',
     options?: CatalogScanOptions,
   ) => Promise<void>
+  readonly findEntry?: CatalogDiscoverySession['findEntry']
 }): CatalogClient {
   const scan = methods.scanDirectoryUnordered ?? (async () => {
     throw new Error('unexpected scanDirectoryUnordered')
+  })
+  const findEntry: CatalogDiscoverySession['findEntry'] = methods.findEntry ?? (async (directoryId, name, options) => {
+    let matched: { readonly entry: CatalogEntry; readonly page: CatalogPage } | undefined
+    await scan(
+      directoryId,
+      (page) => {
+        const entry = page.entries.find(candidate => candidate.name === name)
+        if (entry === undefined) return 'continue'
+        matched = { entry, page }
+        return 'stop'
+      },
+      options,
+    )
+    if (matched === undefined) return undefined
+    return Object.freeze({
+      entry: matched.entry,
+      page: matched.page,
+      claim: async () => undefined,
+    })
   })
   return Object.freeze({
     loadDirectory: methods.loadDirectory,
@@ -53,6 +73,8 @@ export function mockDiscoveryCatalog(methods: {
         page: (directory, pageIndex, signal) => this.page(directory, pageIndex, signal),
         scanDirectoryUnordered: (directoryId, onPage, options) =>
           this.scanDirectoryUnordered(directoryId, (page: CatalogPage) => onPage(page, NOOP_DISCOVERY_OWNERSHIP), options),
+        findEntry,
+        completeDirectoryScan: () => undefined,
       })
     },
   }) as unknown as CatalogClient

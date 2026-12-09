@@ -77,6 +77,27 @@ export function canonicalizeCatalogPath(path: string): string {
   return segments.join('/')
 }
 
+/**
+ * Validates one incremental path segment against depth, frozen-name, and
+ * total UTF-8 byte limits in O(1) without re-validating ancestor segments.
+ */
+export function extendCatalogPathBytes(
+  parentDepth: number,
+  parentPathBytes: number,
+  segment: string,
+): number {
+  const depth = parentDepth + 1
+  if (depth > CATALOG_PATH_DEPTH || !isCatalogName(segment)) {
+    throw new TypeError('Catalog path violates the frozen path policy')
+  }
+  const nextBytes =
+    parentPathBytes + (parentDepth === 0 ? 0 : 1) + TEXT_ENCODER.encode(segment).byteLength
+  if (nextBytes > CATALOG_PATH_BYTES) {
+    throw new TypeError('Catalog path violates the frozen path policy')
+  }
+  return nextBytes
+}
+
 /** Validates an already segmented path without hiding traversal ownership in a joined string. */
 export function snapshotCatalogPath(path: readonly string[]): readonly string[] {
   if (SNAPSHOTTED_CATALOG_PATHS.has(path)) return path

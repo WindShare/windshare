@@ -31,6 +31,7 @@ import { classifyNativeError, isAbortError } from '../../transfer/fault'
 import {
   artifactRootPath,
   createTaskId,
+  discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
   selectionKey,
   selectionSpecFromPolicy,
@@ -654,6 +655,7 @@ export class ReceiveCoordinator {
       selection,
       activeSelectionKey: key,
       rootPath: artifactRootPath(choice.artifact),
+      discoveryPathHints: discoveryPathHintsForArtifact(selection, choice.artifact),
       singleFileId: choice.artifact.singleFileId ?? null,
       isZipArchive: choice.artifact.kind === 'zip-archive',
       display: session.record?.display ?? display ?? null,

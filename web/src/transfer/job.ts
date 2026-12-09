@@ -7,6 +7,7 @@ import {
   discoverSelection,
   type DiscoveredDirectory,
   type DiscoveredFile,
+  type DiscoveryPathHint,
   type MissingSelectionTarget,
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
@@ -39,6 +40,7 @@ export interface TransferJobOptions {
   readonly lanes?: ContentLaneStatus
   readonly output: TransferOutputSession
   readonly rootPath?: readonly string[]
+  readonly discoveryPathHints?: readonly DiscoveryPathHint[]
   readonly onUncheckpointedWrite?: () => void
   readonly onProgress?: (progress: TransferProgress) => void
 }
@@ -288,6 +290,9 @@ export class TransferJob {
           this.#unmatchedTargets = targets
         },
       },
+      this.#options.discoveryPathHints === undefined
+        ? undefined
+        : { pathHints: this.#options.discoveryPathHints },
     )
 
     for await (const item of items) {

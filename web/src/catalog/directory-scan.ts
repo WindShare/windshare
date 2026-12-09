@@ -1,3 +1,4 @@
+import type { CatalogEntryMatch } from './entry-lookup'
 import {
   CatalogClientError,
   CatalogProtocolError,
@@ -5,13 +6,25 @@ import {
   type CatalogRequestOptions,
 } from './errors'
 import { identityText, type CatalogPageFetcher } from './page-fetcher'
-import type { CommittedDirectory } from './page-store'
+import {
+  CatalogPageStoreError,
+  type CommittedDirectory,
+} from './page-store'
 import { DirectoryPageChainValidator } from './page-validator'
 import { catalogNameCollisionKey } from './path-policy'
 import type { CatalogEntry, CatalogPage } from './records'
 
 export type CatalogScanAction = 'continue' | 'stop'
 export type CatalogScanPageVisitor = (page: CatalogPage) => CatalogScanAction
+
+// Bounds session-scoped discovery ownership state outside MemoryCatalogPageStore
+// so cold unhinted fallback walks over pathological folder trees fail closed
+// with browser-catalog-limit instead of growing tab heap unboundedly.
+export const DEFAULT_MAX_DISCOVERY_CLAIMED_NODES = 65_536
+
+export interface CatalogDiscoverySessionLimits {
+  readonly maxClaimedNodes?: number
+}
 
 export interface CatalogDiscoveryPageOwnership {
   /**
@@ -21,6 +34,16 @@ export interface CatalogDiscoveryPageOwnership {
    * `CatalogClient` without indexing unselected files.
    */
   claimEntry(entry: CatalogEntry): void
+}
+
+export interface CatalogDiscoveryEntryMatch {
+  readonly entry: CatalogEntry
+  readonly page: CatalogPage
+  /**
+   * Records this authenticated entry in the session's bounded ownership ledger
+   * once the caller confirms the resolved path belongs to a selected target.
+   */
+  claim(signal?: AbortSignal): Promise<void>
 }
 
 export type CatalogDiscoveryScanVisitor = (
@@ -43,6 +66,16 @@ export interface CatalogDiscoverySession {
     onPage: CatalogDiscoveryScanVisitor,
     options?: CatalogScanOptions,
   ): Promise<void>
+  findEntry(
+    directoryId: Uint8Array,
+    name: string,
+    options?: CatalogRequestOptions,
+  ): Promise<CatalogDiscoveryEntryMatch | undefined>
+  /**
+   * Releases per-directory portable sibling-name state once an unselected
+   * directory finishes scanning and will not resume via deferral.
+   */
+  completeDirectoryScan(directoryIdText: string): void
 }
 
 export type InternalScanVisitor = (
@@ -335,17 +368,36 @@ export type LoadCommittedDirectoryFn = (
   options?: CatalogRequestOptions,
 ) => Promise<CommittedDirectory>
 
+export type FindDirectoryEntryFn = (
+  directoryId: Uint8Array,
+  name: string,
+  options?: CatalogRequestOptions,
+) => Promise<CatalogEntryMatch | undefined>
+
+export function validateDiscoverySessionLimits(
+  limits: CatalogDiscoverySessionLimits,
+): number {
+  const maxClaimedNodes = limits.maxClaimedNodes ?? DEFAULT_MAX_DISCOVERY_CLAIMED_NODES
+  if (!Number.isSafeInteger(maxClaimedNodes) || maxClaimedNodes <= 0) {
+    throw new RangeError('Catalog discovery claimed-node limit must be a positive safe integer')
+  }
+  return maxClaimedNodes
+}
+
 export function createCatalogDiscoverySession(
   fetcher: CatalogPageFetcher,
   loadDirectory: LoadCommittedDirectoryFn,
+  findEntry: FindDirectoryEntryFn,
+  limits?: CatalogDiscoverySessionLimits,
 ): CatalogDiscoverySession {
-  return new ScopedCatalogDiscoverySession(fetcher, loadDirectory)
+  return new ScopedCatalogDiscoverySession(fetcher, loadDirectory, findEntry, limits)
 }
 
 /**
  * Enforces bounded discovery-run ownership across mixed `loadDirectory`
- * (selected directories committed in `CatalogPageStore`) and early-stopping
- * `scanDirectoryUnordered` (unselected directories).
+ * (selected directories committed in `CatalogPageStore`), `findEntry`
+ * (path-hinted single-entry lookup), and early-stopping `scanDirectoryUnordered`
+ * (unselected directories).
  *
  * Unselected files are never indexed into Maps/Sets so wide directories
  * exceeding `CatalogPageStore`'s budget remain downloadable; every scanned
@@ -355,12 +407,21 @@ export function createCatalogDiscoverySession(
 class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
   readonly #fetcher: CatalogPageFetcher
   readonly #loadDirectory: LoadCommittedDirectoryFn
+  readonly #findEntry: FindDirectoryEntryFn
+  readonly #maxClaimedNodes: number
   readonly #claimedNodes = new Map<string, ClaimedDiscoveryNode>()
   readonly #claimedSiblingNames = new Map<string, Map<string, number>>()
 
-  constructor(fetcher: CatalogPageFetcher, loadDirectory: LoadCommittedDirectoryFn) {
+  constructor(
+    fetcher: CatalogPageFetcher,
+    loadDirectory: LoadCommittedDirectoryFn,
+    findEntry: FindDirectoryEntryFn,
+    limits: CatalogDiscoverySessionLimits = {},
+  ) {
     this.#fetcher = fetcher
     this.#loadDirectory = loadDirectory
+    this.#findEntry = findEntry
+    this.#maxClaimedNodes = validateDiscoverySessionLimits(limits)
   }
 
   async loadDirectory(
@@ -407,6 +468,42 @@ class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
       },
       { ...options, unordered: true },
     )
+  }
+
+  async findEntry(
+    directoryId: Uint8Array,
+    name: string,
+    options: CatalogRequestOptions = {},
+  ): Promise<CatalogDiscoveryEntryMatch | undefined> {
+    this.#fetcher.state.requireOpen()
+    options.signal?.throwIfAborted()
+    const directoryIdText = identityText(directoryId, 'directory ID')
+    const match = await this.#findEntry(directoryId, name, options)
+    if (match === undefined) return undefined
+    await this.#fetcher.runProtocolGuarded(async () => {
+      this.#fetcher.state.requireOpen()
+      options.signal?.throwIfAborted()
+      this.#verifyScannedPageOwnership(directoryIdText, match.page)
+      this.#validateClaimableEntry(directoryIdText, match.page.pageIndex, match.entry)
+    }, options.signal)
+    let claimed = false
+    return Object.freeze({
+      entry: match.entry,
+      page: match.page,
+      claim: async (signal?: AbortSignal) => {
+        if (claimed) return
+        await this.#fetcher.runProtocolGuarded(async () => {
+          this.#fetcher.state.requireOpen()
+          signal?.throwIfAborted()
+          this.#recordClaim(directoryIdText, match.page.pageIndex, match.entry)
+          claimed = true
+        }, signal)
+      },
+    })
+  }
+
+  completeDirectoryScan(directoryIdText: string): void {
+    this.#claimedSiblingNames.delete(directoryIdText)
   }
 
   #verifyCommittedAgainstClaimed(
@@ -483,15 +580,61 @@ class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
     directoryIdText: string,
     pageIndex: number,
     nameKey: string,
-    pageClaimedNames: Set<string>,
+    pageClaimedNames?: Set<string>,
   ): void {
-    pageClaimedNames.add(nameKey)
+    pageClaimedNames?.add(nameKey)
     let siblingNames = this.#claimedSiblingNames.get(directoryIdText)
     if (siblingNames === undefined) {
       siblingNames = new Map<string, number>()
       this.#claimedSiblingNames.set(directoryIdText, siblingNames)
     }
     siblingNames.set(nameKey, pageIndex)
+  }
+
+  #validateClaimableEntry(
+    directoryIdText: string,
+    pageIndex: number,
+    entry: CatalogEntry,
+    pageClaimedNodes?: ReadonlySet<string>,
+    pageClaimedNames?: ReadonlySet<string>,
+  ): string {
+    const syntheticRootId = this.#fetcher.state.descriptor.syntheticRootId
+    if (entry.idText === syntheticRootId) {
+      throw new CatalogProtocolError('Catalog entry reuses the synthetic-root identity')
+    }
+    if (pageClaimedNodes?.has(entry.idText) === true) {
+      throw new CatalogProtocolError('Catalog directory repeats a node identity')
+    }
+    this.#assertNodeAvailable(directoryIdText, pageIndex, entry.idText)
+    return this.#checkClaimedSiblingName(directoryIdText, pageIndex, entry.name, pageClaimedNames ?? EMPTY_NAME_SET)
+  }
+
+  #recordClaim(
+    directoryIdText: string,
+    pageIndex: number,
+    entry: CatalogEntry,
+    pageClaimedNodes?: Set<string>,
+    pageClaimedNames?: Set<string>,
+  ): void {
+    const nameKey = this.#validateClaimableEntry(
+      directoryIdText,
+      pageIndex,
+      entry,
+      pageClaimedNodes,
+      pageClaimedNames,
+    )
+    if (!this.#claimedNodes.has(entry.idText) && this.#claimedNodes.size >= this.#maxClaimedNodes) {
+      // Fail closed as a local browser capacity ceiling rather than a remote
+      // protocol violation once bounded session ownership is saturated.
+      throw new CatalogPageStoreError(
+        'resource-limit',
+        'Catalog discovery exceeded its ownership tracking budget',
+        { storeExhausted: true },
+      )
+    }
+    pageClaimedNodes?.add(entry.idText)
+    this.#claimedNodes.set(entry.idText, { directoryIdText, pageIndex })
+    this.#recordClaimedSiblingName(directoryIdText, pageIndex, nameKey, pageClaimedNames)
   }
 
   #createPageOwnership(
@@ -501,24 +644,15 @@ class ScopedCatalogDiscoverySession implements CatalogDiscoverySession {
   ): CatalogDiscoveryPageOwnership {
     const pageClaimedNodes = new Set<string>()
     const pageClaimedNames = new Set<string>()
-    const syntheticRootId = this.#fetcher.state.descriptor.syntheticRootId
     return {
       claimEntry: (entry) => {
         if (!isActive()) {
           throw new CatalogClientError('Catalog discovery page ownership guard is no longer active')
         }
-        if (entry.idText === syntheticRootId) {
-          throw new CatalogProtocolError('Catalog entry reuses the synthetic-root identity')
-        }
-        if (pageClaimedNodes.has(entry.idText)) {
-          throw new CatalogProtocolError('Catalog directory repeats a node identity')
-        }
-        this.#assertNodeAvailable(directoryIdText, pageIndex, entry.idText)
-        const nameKey = this.#checkClaimedSiblingName(directoryIdText, pageIndex, entry.name, pageClaimedNames)
-        pageClaimedNodes.add(entry.idText)
-        this.#claimedNodes.set(entry.idText, { directoryIdText, pageIndex })
-        this.#recordClaimedSiblingName(directoryIdText, pageIndex, nameKey, pageClaimedNames)
+        this.#recordClaim(directoryIdText, pageIndex, entry, pageClaimedNodes, pageClaimedNames)
       },
     }
   }
 }
+
+const EMPTY_NAME_SET: ReadonlySet<string> = new Set<string>()

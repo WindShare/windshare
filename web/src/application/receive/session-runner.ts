@@ -3,6 +3,7 @@ import type { ReceiveOperationDisplay } from '../../output/model'
 import type { OutputSessionHandle } from '../../output/backends/contract'
 import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import type { ReceiveTaskRecord } from '../../output/store/types'
+import type { DiscoveryPathHint } from '../../transfer/discovery'
 import type { TransferJobResult } from '../../transfer/job'
 import type { TransferProgress } from '../../transfer/progress'
 import type { ReceiveLifecycleState, SafeRenamedSummary } from '../../transfer/state'
@@ -27,6 +28,7 @@ export interface SessionRunInput {
   readonly selection: FrozenSelectionPolicy
   readonly activeSelectionKey: string
   readonly rootPath: readonly string[]
+  readonly discoveryPathHints?: readonly DiscoveryPathHint[]
   readonly singleFileId: string | null
   readonly isZipArchive: boolean
   readonly display: ReceiveOperationDisplay | null
@@ -119,7 +121,7 @@ export class ReceiveSessionRunner {
   async run(input: SessionRunInput): Promise<void> {
     const {
       transferToken, joined, session, selection, activeSelectionKey,
-      rootPath, singleFileId, isZipArchive, display, initialLifecycle, callbacks,
+      rootPath, discoveryPathHints, singleFileId, isZipArchive, display, initialLifecycle, callbacks,
     } = input
     if (this.#isDisposed() || !this.#execution.transitionToRunning(transferToken, session.taskId, singleFileId)) {
       return this.closeUnactivated(session)
@@ -134,6 +136,7 @@ export class ReceiveSessionRunner {
       const job = joined.createTransferJob(session.transferOutput, connectivity, {
         selection,
         rootPath,
+        ...(discoveryPathHints === undefined ? {} : { discoveryPathHints }),
         onProgress: progress => this.#observeProgress(progress),
         onUncheckpointedWrite: () => this.#disconnectGuard?.invalidate(),
       })

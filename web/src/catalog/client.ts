@@ -6,7 +6,9 @@ import {
 import {
   createCatalogDiscoverySession,
   streamDirectoryPagesUnordered,
+  validateDiscoverySessionLimits,
   type CatalogDiscoverySession,
+  type CatalogDiscoverySessionLimits,
   type CatalogScanOptions,
   type CatalogScanPageVisitor,
 } from './directory-scan'
@@ -41,10 +43,13 @@ import type {
 
 export { type CatalogBrowseSession } from './browse-session'
 export {
+  DEFAULT_MAX_DISCOVERY_CLAIMED_NODES,
   SMALL_DIRECTORY_MAX_PAGES,
+  type CatalogDiscoveryEntryMatch,
   type CatalogDiscoveryPageOwnership,
   type CatalogDiscoveryScanVisitor,
   type CatalogDiscoverySession,
+  type CatalogDiscoverySessionLimits,
   type CatalogScanAction,
   type CatalogScanOptions,
   type CatalogScanPageVisitor,
@@ -75,6 +80,7 @@ export interface CatalogClientOptions {
    */
   readonly maximumConcurrentLoads?: number
   readonly browseCacheLimits?: CatalogBrowseCacheLimits
+  readonly discoveryLimits?: CatalogDiscoverySessionLimits
 }
 
 interface DirectoryLoadCall {
@@ -103,6 +109,7 @@ interface DirectoryLoadCall {
 export class CatalogClient {
   readonly #fetcher: CatalogPageFetcher
   readonly #browse: CatalogBrowseCoordinator
+  readonly #discoveryLimits: CatalogDiscoverySessionLimits | undefined
   /** Joinable, non-aborted active full-directory loads keyed by directoryIdText. */
   readonly #inflightLoads = new Map<string, DirectoryLoadCall>()
   /** All unsettled load promises, including detached aborted calls pending staging cleanup. */
@@ -118,6 +125,10 @@ export class CatalogClient {
       ...(options.browseCacheLimits === undefined ? {} : { browseCacheLimits: options.browseCacheLimits }),
     })
     this.#browse = new CatalogBrowseCoordinator(this.#fetcher)
+    if (options.discoveryLimits !== undefined) {
+      validateDiscoverySessionLimits(options.discoveryLimits)
+    }
+    this.#discoveryLimits = options.discoveryLimits
   }
 
   async loadDirectory(
@@ -162,10 +173,12 @@ export class CatalogClient {
    * loads with early-stopping unselected scans under bounded cross-page,
    * cross-directory, and cross-store ownership enforcement.
    */
-  createDiscoverySession(): CatalogDiscoverySession {
+  createDiscoverySession(limits?: CatalogDiscoverySessionLimits): CatalogDiscoverySession {
     return createCatalogDiscoverySession(
       this.#fetcher,
       (directoryId, options) => this.loadDirectory(directoryId, options),
+      (directoryId, name, options) => this.findEntry(directoryId, name, options),
+      limits ?? this.#discoveryLimits,
     )
   }
 

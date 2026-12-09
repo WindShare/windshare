@@ -10,7 +10,11 @@ import type {
 import { formatInlineRestoreCommand } from '../../output/names/restore-plan'
 import { TaskBusyError } from '../../output/store/tab-lock'
 import { isPermissionDeniedError } from '../../transfer/fault'
-import { artifactRootPath, policyFromSelectionSpec } from '../../transfer/selection'
+import {
+  artifactRootPath,
+  discoveryPathHintsForArtifact,
+  policyFromSelectionSpec,
+} from '../../transfer/selection'
 import type { JoinedBrowserShare } from '../browser-share/gateway'
 import type { TerminalConnectionBlock } from './contracts'
 import type { ExecutionState, RetainedLocalCommand, WorkspaceTask } from './execution-state'
@@ -158,13 +162,15 @@ export class RetainedTaskActions {
       }
       let sessionInput: SessionRunInput
       try {
+        const selection = policyFromSelectionSpec(task.selection)
         sessionInput = {
           transferToken: token,
           joined,
           session,
-          selection: policyFromSelectionSpec(task.selection),
+          selection,
           activeSelectionKey: task.selectionKey,
           rootPath: artifactRootPath(task.artifact),
+          discoveryPathHints: discoveryPathHintsForArtifact(selection, task.artifact),
           singleFileId: task.artifact.singleFileId ?? null,
           isZipArchive: task.artifact.kind === 'zip-archive',
           display: task.display ?? null,

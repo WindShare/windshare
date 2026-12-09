@@ -1,8 +1,122 @@
+import {
+  CATALOG_PATH_DEPTH,
+  extendCatalogPathBytes,
+  snapshotCatalogPath,
+} from '../catalog/path-policy'
 import type { CatalogEntry } from '../catalog/records'
 import type { FrozenSelectionPolicy } from '../catalog/selection'
-import { encodeBase64Url } from '../crypto/bytes'
+import { decodeBase64Url, encodeBase64Url } from '../crypto/bytes'
 
 export const EMPTY_PATH: readonly string[] = Object.freeze([])
+
+/**
+ * Compact parent-linked directory chain avoiding per-sibling `path` and
+ * `ancestry` array copies while waiting in discovery fallback stacks.
+ */
+export interface DirectoryChainNode {
+  readonly parent: DirectoryChainNode | null
+  readonly idText: string
+  readonly name: string
+  readonly depth: number
+  readonly pathBytes: number
+}
+
+export function createRootChainNode(syntheticRootId: string): DirectoryChainNode {
+  return {
+    parent: null,
+    idText: syntheticRootId,
+    name: '',
+    depth: 0,
+    pathBytes: 0,
+  }
+}
+
+export function createChildChainNode(
+  parent: DirectoryChainNode,
+  idText: string,
+  name: string,
+): DirectoryChainNode {
+  const pathBytes = extendCatalogPathBytes(parent.depth, parent.pathBytes, name)
+  return {
+    parent,
+    idText,
+    name,
+    depth: parent.depth + 1,
+    pathBytes,
+  }
+}
+
+export function directoryChainAncestry(node: DirectoryChainNode): readonly string[] {
+  const ancestry = new Array<string>(node.depth + 1)
+  let cursor: DirectoryChainNode | null = node
+  while (cursor !== null) {
+    ancestry[cursor.depth] = cursor.idText
+    cursor = cursor.parent
+  }
+  return ancestry
+}
+
+export function directoryChainSourcePath(node: DirectoryChainNode): readonly string[] {
+  if (node.depth === 0) return EMPTY_PATH
+  const segments = new Array<string>(node.depth)
+  let cursor: DirectoryChainNode | null = node
+  while (cursor !== null && cursor.depth > 0) {
+    segments[cursor.depth - 1] = cursor.name
+    cursor = cursor.parent
+  }
+  return snapshotCatalogPath(segments)
+}
+
+export function buildChainFileSourcePath(
+  parent: DirectoryChainNode,
+  fileName: string,
+): readonly string[] {
+  extendCatalogPathBytes(parent.depth, parent.pathBytes, fileName)
+  const segments = new Array<string>(parent.depth + 1)
+  segments[parent.depth] = fileName
+  let cursor: DirectoryChainNode | null = parent
+  while (cursor !== null && cursor.depth > 0) {
+    segments[cursor.depth - 1] = cursor.name
+    cursor = cursor.parent
+  }
+  return snapshotCatalogPath(segments)
+}
+
+export function directoryChainIdBytes(
+  node: DirectoryChainNode,
+  syntheticRoot: Uint8Array<ArrayBuffer>,
+): Uint8Array<ArrayBuffer> {
+  if (node.depth === 0) return syntheticRoot
+  const decoded = decodeBase64Url(node.idText)
+  if (decoded === undefined) {
+    throw new TypeError('Discovery directory node carries an invalid identity')
+  }
+  return decoded
+}
+
+export function isValidDiscoveryPathHint(sourcePath: readonly string[]): boolean {
+  if (sourcePath.length === 0 || sourcePath.length > CATALOG_PATH_DEPTH) return false
+  let pathBytes = 0
+  for (let index = 0; index < sourcePath.length; index += 1) {
+    try {
+      pathBytes = extendCatalogPathBytes(index, pathBytes, sourcePath[index]!)
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+export function stripDiscoveryRootPath(
+  sourcePath: readonly string[],
+  rootPath: readonly string[],
+): readonly string[] {
+  if (rootPath.length === 0 || sourcePath.length < rootPath.length) return sourcePath
+  for (let index = 0; index < rootPath.length; index += 1) {
+    if (sourcePath[index] !== rootPath[index]) return sourcePath
+  }
+  return Object.freeze(sourcePath.slice(rootPath.length))
+}
 
 export interface MissingSelectionTarget {
   readonly kind: 'directory' | 'file'
@@ -56,6 +170,24 @@ export class SelectionDiscoveryTracker {
     return this.#remaining.size > 0
   }
 
+  /**
+   * Returns true when every unmatched positive override carries a draft
+   * parent-ancestry hint so guided scans can defer unhinted sibling folders
+   * unless a hint proves stale.
+   */
+  get allRemainingTargetsHinted(): boolean {
+    if (this.#remaining.size === 0) return false
+    for (const target of this.#remaining.values()) {
+      if (target.parentAncestry === undefined) return false
+    }
+    return true
+  }
+
+  hasTarget(kind: 'directory' | 'file', idText: string): boolean {
+    const target = this.#remaining.get(idText)
+    return target !== undefined && target.kind === kind
+  }
+
   remainingTargets(): readonly MissingSelectionTarget[] {
     return Object.freeze(
       [...this.#remaining.entries()]
@@ -74,6 +206,22 @@ export class SelectionDiscoveryTracker {
   isHintedDirectory(directoryAncestry: readonly string[]): boolean {
     for (const target of this.#remaining.values()) {
       if (target.parentAncestry !== undefined && isSegmentPrefix(directoryAncestry, target.parentAncestry)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  isHintedChildDirectory(parentAncestry: readonly string[], childIdText: string): boolean {
+    const childDepth = parentAncestry.length
+    for (const target of this.#remaining.values()) {
+      const hint = target.parentAncestry
+      if (
+        hint !== undefined &&
+        hint.length > childDepth &&
+        hint[childDepth] === childIdText &&
+        isSegmentPrefix(parentAncestry, hint)
+      ) {
         return true
       }
     }
@@ -105,10 +253,64 @@ export class SelectionDiscoveryTracker {
   }
 }
 
-export class DiscoveryQueues<T extends TraversableFrame> {
+export interface QueueableDiscoveryFrame {
+  readonly selected: boolean
+}
+
+export interface DiscoveryQueuesOptions<T extends QueueableDiscoveryFrame> {
+  readonly fallbackOrder?: 'fifo' | 'lifo'
+  readonly ancestryOf: (frame: T) => readonly string[]
+}
+
+const FIFO_COMPACT_HEAD_THRESHOLD = 64
+
+class FifoQueue<T> {
+  #items: T[] = []
+  #head = 0
+
+  get length(): number {
+    return this.#items.length - this.#head
+  }
+
+  push(item: T): void {
+    this.#items.push(item)
+  }
+
+  shift(): T | undefined {
+    if (this.#head >= this.#items.length) return undefined
+    const item = this.#items[this.#head]!
+    this.#head += 1
+    if (this.#head >= FIFO_COMPACT_HEAD_THRESHOLD && this.#head * 2 >= this.#items.length) {
+      this.#items = this.#items.slice(this.#head)
+      this.#head = 0
+    }
+    return item
+  }
+
+  clear(): void {
+    this.#items.length = 0
+    this.#head = 0
+  }
+
+  forEach(visit: (item: T) => void): void {
+    for (let index = this.#head; index < this.#items.length; index += 1) {
+      visit(this.#items[index]!)
+    }
+  }
+}
+
+export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
+  readonly #fallbackOrder: 'fifo' | 'lifo'
+  readonly #ancestryOf: (frame: T) => readonly string[]
   readonly #guided: T[] = []
-  readonly #selected: T[] = []
-  readonly #fallback: T[] = []
+  readonly #selected = new FifoQueue<T>()
+  readonly #fallbackFifo = new FifoQueue<T>()
+  readonly #fallbackStack: T[] = []
+
+  constructor(options: DiscoveryQueuesOptions<T>) {
+    this.#fallbackOrder = options.fallbackOrder ?? 'fifo'
+    this.#ancestryOf = options.ancestryOf
+  }
 
   enqueue(frame: T, hinted: boolean): void {
     if (hinted) {
@@ -116,7 +318,23 @@ export class DiscoveryQueues<T extends TraversableFrame> {
     } else if (frame.selected) {
       this.#selected.push(frame)
     } else {
-      this.#fallback.push(frame)
+      this.#pushFallback(frame)
+    }
+  }
+
+  /**
+   * Queues a directory's fallback children in canonical visit order while
+   * keeping LIFO DFS stacks bounded to active tree depth rather than full width.
+   */
+  enqueueFallbackBatch(frames: readonly T[]): void {
+    if (this.#fallbackOrder === 'lifo') {
+      for (let index = frames.length - 1; index >= 0; index -= 1) {
+        this.#fallbackStack.push(frames[index]!)
+      }
+      return
+    }
+    for (const frame of frames) {
+      this.#fallbackFifo.push(frame)
     }
   }
 
@@ -125,46 +343,67 @@ export class DiscoveryQueues<T extends TraversableFrame> {
    * so it only resumes if hints fail to resolve every positive target.
    */
   deferFallback(frame: T): void {
-    this.#fallback.push(frame)
+    this.#pushFallback(frame)
   }
 
   next(tracker: SelectionDiscoveryTracker): { readonly frame: T; readonly guided: boolean } | undefined {
     const guided = this.#nextGuided(tracker)
     if (guided !== undefined) return { frame: guided, guided: true }
-    if (this.#selected.length > 0) {
-      return { frame: this.#selected.shift()!, guided: false }
-    }
+    const selected = this.#selected.shift()
+    if (selected !== undefined) return { frame: selected, guided: false }
     if (!tracker.hasRemainingTargets) {
-      this.#fallback.length = 0
+      this.#clearFallback()
       return undefined
     }
-    if (this.#fallback.length > 0) {
-      return { frame: this.#fallback.shift()!, guided: false }
-    }
+    const fallback = this.#popFallback()
+    if (fallback !== undefined) return { frame: fallback, guided: false }
     return undefined
   }
 
-  forEachPendingPath(
+  forEachPendingFrame(
     tracker: SelectionDiscoveryTracker,
-    visit: (path: readonly string[]) => void,
+    visit: (frame: T) => void,
   ): void {
     for (const frame of this.#guided) {
-      if (frame.selected || tracker.hasRemainingTargets) visit(frame.path)
+      if (frame.selected || tracker.hasRemainingTargets) visit(frame)
     }
-    for (const frame of this.#selected) visit(frame.path)
+    this.#selected.forEach(visit)
     if (tracker.hasRemainingTargets) {
-      for (const frame of this.#fallback) visit(frame.path)
+      if (this.#fallbackOrder === 'lifo') {
+        for (const frame of this.#fallbackStack) visit(frame)
+      } else {
+        this.#fallbackFifo.forEach(visit)
+      }
     }
+  }
+
+  #pushFallback(frame: T): void {
+    if (this.#fallbackOrder === 'lifo') {
+      this.#fallbackStack.push(frame)
+    } else {
+      this.#fallbackFifo.push(frame)
+    }
+  }
+
+  #popFallback(): T | undefined {
+    return this.#fallbackOrder === 'lifo'
+      ? this.#fallbackStack.pop()
+      : this.#fallbackFifo.shift()
+  }
+
+  #clearFallback(): void {
+    this.#fallbackStack.length = 0
+    this.#fallbackFifo.clear()
   }
 
   #nextGuided(tracker: SelectionDiscoveryTracker): T | undefined {
     while (this.#guided.length > 0) {
       const frame = this.#guided.pop()!
-      if (tracker.isHintedDirectory(frame.ancestry)) return frame
+      if (tracker.isHintedDirectory(this.#ancestryOf(frame))) return frame
       if (frame.selected) {
         this.#selected.push(frame)
       } else if (tracker.hasRemainingTargets) {
-        this.#fallback.push(frame)
+        this.#pushFallback(frame)
       }
     }
     return undefined

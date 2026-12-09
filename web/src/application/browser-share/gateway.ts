@@ -237,7 +237,7 @@ export class JoinedBrowserShare {
     connectivity: ConnectivityActivation,
     options: Partial<Pick<
       TransferJobOptions,
-      'transferJobId' | 'onProgress' | 'onUncheckpointedWrite' | 'rootPath'
+      'transferJobId' | 'onProgress' | 'onUncheckpointedWrite' | 'rootPath' | 'discoveryPathHints'
     >> & {
       readonly selection?: FrozenSelectionPolicy
     } = {},

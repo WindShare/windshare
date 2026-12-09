@@ -654,6 +654,8 @@ describe('unselected visitor errors and mid-scan failures', () => {
             },
           })
         },
+        findEntry: async () => { throw new Error('unexpected findEntry') },
+        completeDirectoryScan: () => undefined,
       }),
     }
     const targetPolicy = frozenSelectionPolicy(false, [
@@ -992,9 +994,10 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       client1.close()
     }
 
-    // Case 2: UnselectedDir runs guided FIRST (claiming directory alias with inheritedFileId),
+    // Case 2: UnselectedDir runs guided FIRST (traversing ancestor directory alias inheritedFileId),
     // then SelectedDir commits via loadDirectory containing inherited file inheritedFileId ->
     // session.loadDirectory catches the cross-boundary alias before yielding any file from SelectedDir.
+    const inheritedFileIdText = encodeBase64Url(inheritedFileId)
     const unselectedFirstPages = new Map<string, readonly SealedCatalogPage[]>([
       [
         rootIdText,
@@ -1008,10 +1011,13 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       [
         unselectedIdText,
         await sealPages(fixture, unselectedId, signedCatalogIdentity(0x95), [
-          [
-            { kind: 'directory', id: inheritedFileId, name: 'AliasedAsDir' },
-            { kind: 'file', id: keepFileId, name: 'keep.txt', expectedSize: 32n },
-          ],
+          [{ kind: 'directory', id: inheritedFileId, name: 'AliasedAsDir' }],
+        ]),
+      ],
+      [
+        inheritedFileIdText,
+        await sealPages(fixture, inheritedFileId, signedCatalogIdentity(0x98), [
+          [{ kind: 'file', id: keepFileId, name: 'keep.txt', expectedSize: 32n }],
         ]),
       ],
       [
@@ -1035,14 +1041,15 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
     try {
       const browse = client2.createBrowseSession()
       const rootPage = await browse.browsePage(rootId, 0)
-      const unselectedPage = await browse.browsePage(unselectedId, 0)
+      await browse.browsePage(unselectedId, 0)
+      const aliasedPage = await browse.browsePage(inheritedFileId, 0)
       browse.cancel()
       const selectedEntry = rootPage.entries.find(entry => entry.idText === selectedIdText)!
-      const keepEntry = unselectedPage.entries.find(entry => entry.idText === encodeBase64Url(keepFileId))!
+      const keepEntry = aliasedPage.entries.find(entry => entry.idText === encodeBase64Url(keepFileId))!
 
       const policy2 = new SelectionPolicy(false)
       policy2.set(selectedEntry, [rootIdText], true)
-      policy2.set(keepEntry, [rootIdText, unselectedIdText], true)
+      policy2.set(keepEntry, [rootIdText, unselectedIdText, inheritedFileIdText], true)
       const discovered2: string[] = []
       const failedDirs2: string[] = []
       await expect(
@@ -1056,9 +1063,10 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       expect(case2Failures).toHaveLength(1)
       expect(case2Failures[0]).toBeInstanceOf(CatalogProtocolError)
       expect(failedDirs2).toEqual([selectedIdText])
-      // SelectedDir failed before yielding a-earlier.txt; only keep.txt from UnselectedDir was emitted earlier.
-      expect(discovered2).toEqual(['Unselected/keep.txt'])
+      // SelectedDir failed before yielding a-earlier.txt; only keep.txt from Unselected/AliasedAsDir was emitted earlier.
+      expect(discovered2).toEqual(['Unselected/AliasedAsDir/keep.txt'])
       expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
+      expect(browse.peekCachedPage(inheritedFileId, 0)).toBeUndefined()
     } finally {
       client2.close()
     }
@@ -1100,6 +1108,7 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
     const selectedId = makeNodeId(82, 2)
     const selectedIdText = encodeBase64Url(selectedId)
     const aliasedSubId = makeNodeId(82, 3)
+    const aliasedSubIdText = encodeBase64Url(aliasedSubId)
     const keepFileId = makeNodeId(82, 4)
 
     const sealedByDir = new Map<string, readonly SealedCatalogPage[]>([
@@ -1115,10 +1124,13 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       [
         unselectedIdText,
         await sealPages(fixture, unselectedId, signedCatalogIdentity(0x84), [
-          [
-            { kind: 'directory', id: aliasedSubId, name: 'SharedSub' },
-            { kind: 'file', id: keepFileId, name: 'keep.txt', expectedSize: 512n },
-          ],
+          [{ kind: 'directory', id: aliasedSubId, name: 'SharedSub' }],
+        ]),
+      ],
+      [
+        aliasedSubIdText,
+        await sealPages(fixture, aliasedSubId, signedCatalogIdentity(0x86), [
+          [{ kind: 'file', id: keepFileId, name: 'keep.txt', expectedSize: 512n }],
         ]),
       ],
       [
@@ -1145,19 +1157,21 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
     try {
       const browse = client.createBrowseSession()
       const rootPage = await browse.browsePage(rootId, 0)
-      const unselectedPage = await browse.browsePage(unselectedId, 0)
+      await browse.browsePage(unselectedId, 0)
+      const sharedSubPage = await browse.browsePage(aliasedSubId, 0)
       browse.cancel()
       expect(browse.peekCachedPage(rootId, 0)).toBeDefined()
       expect(browse.peekCachedPage(unselectedId, 0)).toBeDefined()
+      expect(browse.peekCachedPage(aliasedSubId, 0)).toBeDefined()
 
       const selectedEntry = rootPage.entries.find(entry => entry.idText === selectedIdText)!
-      const keepEntry = unselectedPage.entries.find(entry => entry.idText === encodeBase64Url(keepFileId))!
+      const keepEntry = sharedSubPage.entries.find(entry => entry.idText === encodeBase64Url(keepFileId))!
 
-      // 1. Unselected branch runs guided first and caches SharedSub; selected branch commits via
+      // 1. Unselected branch runs guided first and traverses SharedSub; selected branch commits via
       //    loadDirectory and detects the cross-boundary alias inside discoverSelectedDirectory.
       const policy = new SelectionPolicy(false)
       policy.set(selectedEntry, [rootIdText], true)
-      policy.set(keepEntry, [rootIdText, unselectedIdText], true)
+      policy.set(keepEntry, [rootIdText, unselectedIdText, aliasedSubIdText], true)
       const failedDirs: string[] = []
       await expect(
         collectDiscovery(fixture.descriptor, client, policy.snapshot(), [], new AbortController().signal, {
@@ -1170,9 +1184,10 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       expect(protocolFailures).toHaveLength(1)
       expect(protocolFailures[0]).toBeInstanceOf(CatalogProtocolError)
       expect(failedDirs).toEqual([selectedIdText])
-      // Share-wide browse invalidation clears poisoned uncommitted pages from root and Unselected.
+      // Share-wide browse invalidation clears poisoned uncommitted pages from root, Unselected, and SharedSub.
       expect(browse.peekCachedPage(rootId, 0)).toBeUndefined()
       expect(browse.peekCachedPage(unselectedId, 0)).toBeUndefined()
+      expect(browse.peekCachedPage(aliasedSubId, 0)).toBeUndefined()
 
       // 2. Now that selectedId is already committed in sharedStore (owning SharedSub), scanning
       //    unselectedId on a fresh client catches the cross-boundary alias immediately via
@@ -1182,7 +1197,7 @@ describe('cross-boundary store ownership and bounded unselected scans with real 
       committedBrowse.cancel()
       expect(committedBrowse.peekCachedPage(unselectedId, 0)).toBeDefined()
       const committedScanPolicy = new SelectionPolicy(false)
-      committedScanPolicy.set(keepEntry, [rootIdText, unselectedIdText], true)
+      committedScanPolicy.set(keepEntry, [rootIdText, unselectedIdText, aliasedSubIdText], true)
       const missingTarget = makeFileEntry(82, 99, 'missing.bin')
       committedScanPolicy.set(missingTarget, [rootIdText, selectedIdText], true)
       const committedFailedDirs: string[] = []

@@ -118,7 +118,7 @@ async function probeSelectionSubtree(
     selection,
     tracker,
     visited: new Set<string>([descriptor.syntheticRootId]),
-    queues: new DiscoveryQueues<ProbeFrame>(),
+    queues: new DiscoveryQueues<ProbeFrame>({ ancestryOf: frame => frame.ancestry }),
     state: {
       singleFile: undefined,
       selectedFiles: 0,
@@ -162,8 +162,8 @@ async function probeSelectionSubtree(
     if (next.frame.resume === undefined && !admitProbeDirectory(next.guided, budget)) {
       ctx.state.complete = false
       ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, next.frame.path)
-      ctx.queues.forEachPendingPath(tracker, path => {
-        ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, path)
+      ctx.queues.forEachPendingFrame(tracker, frame => {
+        ctx.state.unprobedRoot = mergePathPrefix(ctx.state.unprobedRoot, frame.path)
       })
       break
     }
