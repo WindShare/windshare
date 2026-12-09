@@ -233,6 +233,61 @@ describe('document runtime ownership', () => {
     expect(lanPrepare).toHaveBeenCalledWith(`${lanUrl}#${key.encoded}`)
     await lanOwner.dispose()
 
+    // Portal-root bare keys must fail retryably when chunk loading fails rather than committing /#<key>.
+    const retryPrepare = vi.fn(() => true)
+    const retryEvents: unknown[] = []
+    const buildWithRetry = vi.fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch dynamically imported module'))
+      .mockResolvedValueOnce(`https://receiver.test/${key.shareId}#${key.encoded}`)
+    const retryOwner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      inAppBrowser: browser,
+      prepareHandoffUrl: retryPrepare,
+      buildBareKeyHandoffUrl: buildWithRetry,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: event => retryEvents.push(event),
+    })
+    expect(await retryOwner.submitKey(key.encoded)).toBe('failed')
+    expect(retryOwner.getSnapshot()).toMatchObject({ view: 'portal', handoff: null })
+    expect(retryPrepare).not.toHaveBeenCalled()
+    expect(retryEvents).toContainEqual(expect.objectContaining({
+      transition: 'handoff-failed',
+      handoffFailure: 'share-id-resolution-failed',
+    }))
+    expect(JSON.stringify(retryEvents)).not.toContain(key.encoded)
+    expect(await retryOwner.submitKey(key.encoded)).toBe('accepted')
+    expect(retryOwner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: { browser, shareUrl: `https://receiver.test/${key.shareId}#${key.encoded}`, canUseMenuHandoff: true },
+    })
+    expect(retryPrepare).toHaveBeenCalledExactlyOnceWith(`https://receiver.test/${key.shareId}#${key.encoded}`)
+    await retryOwner.dispose()
+
+    // Portal-root bare keys without WebCrypto require a full share link rather than committing /#<key>.
+    const insecurePrepare = vi.fn(() => true)
+    const insecureEvents: unknown[] = []
+    const insecureOwner = new DocumentOwner({
+      pageUrl: new URL('/', lanUrl).href,
+      inAppBrowser: browser,
+      prepareHandoffUrl: insecurePrepare,
+      buildBareKeyHandoffUrl: async () => {
+        throw new CryptoError('webcrypto-unavailable', 'WebCrypto is not available')
+      },
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: event => insecureEvents.push(event),
+    })
+    expect(await insecureOwner.submitKey(key.encoded)).toBe('requires-full-link')
+    expect(insecureOwner.getSnapshot()).toMatchObject({ view: 'portal', handoff: null })
+    expect(insecurePrepare).not.toHaveBeenCalled()
+    expect(insecureEvents).toContainEqual(expect.objectContaining({
+      transition: 'handoff-failed',
+      handoffFailure: 'webcrypto-unavailable',
+    }))
+    expect(JSON.stringify(insecureEvents)).not.toContain(key.encoded)
+    await insecureOwner.dispose()
+
     // A stale bare-key resolution superseded by clearing location or disposing must not commit.
     const pendingBare = deferred<string>()
     const prepareStale = vi.fn(() => true)

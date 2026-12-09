@@ -1,4 +1,9 @@
-export type KeySubmissionOutcome = 'accepted' | 'invalid' | 'ignored'
+export type KeySubmissionOutcome =
+  | 'accepted'
+  | 'invalid'
+  | 'failed'
+  | 'requires-full-link'
+  | 'ignored'
 
 /** The homepage submits intent without owning a receiver or its storage. */
 export interface PortalCommands {

@@ -25,7 +25,7 @@
 .portal-btn-paste:hover:not(:disabled) { color: var(--portal-text); background: var(--portal-hover); }
 .portal-btn-paste:disabled, .portal-btn-copy:disabled { cursor: wait; opacity: .6; }
 .portal-field-feedback { min-height: 18px; margin: 0; color: var(--portal-dim); font-size: 11px; line-height: 1.7; }
-.portal-field-feedback[data-state="empty"], .portal-field-feedback[data-state="unavailable"], .portal-field-feedback[data-state="invalid"] { color: var(--portal-error); }
+.portal-field-feedback[data-state="empty"], .portal-field-feedback[data-state="unavailable"], .portal-field-feedback[data-state="invalid"], .portal-field-feedback[data-state="failed"], .portal-field-feedback[data-state="requiresFullLink"] { color: var(--portal-error); }
 .portal-field-feedback[data-state="pasted"] { color: var(--portal-accent); }
 .portal-btn-primary { display: flex; align-items: center; justify-content: center; gap: 12px; min-height: 50px; width: 100%; padding: 12px 18px; border: 1px solid transparent; border-radius: 8px; background: var(--portal-accent); color: var(--portal-on-accent); font-size: 14px; font-weight: 650; cursor: pointer; transition: background-color 180ms, transform 180ms var(--portal-ease); }
 .portal-btn-primary svg { transition: transform 200ms var(--portal-ease); }

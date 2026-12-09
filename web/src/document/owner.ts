@@ -7,6 +7,7 @@ import {
   type BareKeyHandoffUrlBuilder,
   type ExternalBrowserHandoff,
   type InAppBrowser,
+  type ShareHandoffFailureReason,
   type ShareHandoffRejectionReason,
   type ShareHandoffResolutionKind,
 } from './in-app-browser'
@@ -53,9 +54,10 @@ export interface DocumentOwnerOptions {
   readonly record: (event: Readonly<{
     attempt: number
     intentId: number | null
-    transition: 'handoff' | 'handoff-rejected' | 'loading' | 'ready' | 'failed' | 'disposed'
+    transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed'
     handoffResolution?: ShareHandoffResolutionKind
     handoffRejection?: ShareHandoffRejectionReason
+    handoffFailure?: ShareHandoffFailureReason
     error?: unknown
   }>) => void
 }
@@ -194,13 +196,23 @@ export class DocumentOwner {
         this.#record('handoff-rejected', intent, { handoffRejection: resolved.reason })
         return 'invalid'
       }
+      if (resolved.kind === 'failed') {
+        this.#record('handoff-failed', intent, {
+          handoffFailure: resolved.reason,
+          ...(resolved.error === undefined ? {} : { error: resolved.error }),
+        })
+        return resolved.reason === 'webcrypto-unavailable' ? 'requires-full-link' : 'failed'
+      }
       this.#commitInAppHandoff(browser, intent, resolved.shareUrl, resolved.resolution)
       return 'accepted'
     } catch (error: unknown) {
       if (this.#state.kind === 'disposed' || this.#pendingHandoffId !== intent.id) return 'ignored'
       this.#pendingHandoffId = null
-      this.#record('failed', intent, { error })
-      return 'ignored'
+      this.#record('handoff-failed', intent, {
+        handoffFailure: 'share-id-resolution-failed',
+        error,
+      })
+      return 'failed'
     }
   }
 
@@ -273,6 +285,7 @@ export class DocumentOwner {
       readonly error?: unknown
       readonly handoffResolution?: ShareHandoffResolutionKind
       readonly handoffRejection?: ShareHandoffRejectionReason
+      readonly handoffFailure?: ShareHandoffFailureReason
     }>,
   ): void {
     try {
@@ -282,6 +295,7 @@ export class DocumentOwner {
         transition,
         ...(details?.handoffResolution === undefined ? {} : { handoffResolution: details.handoffResolution }),
         ...(details?.handoffRejection === undefined ? {} : { handoffRejection: details.handoffRejection }),
+        ...(details?.handoffFailure === undefined ? {} : { handoffFailure: details.handoffFailure }),
         ...(details?.error === undefined ? {} : { error: details.error }),
       })
     } catch {

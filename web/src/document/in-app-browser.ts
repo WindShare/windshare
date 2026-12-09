@@ -1,3 +1,8 @@
+import {
+  hasExplicitSuite02ShareIdPath,
+  hasSuite02ShareIdPathSegment,
+  isValidSuite02CapabilityKeyFormat,
+} from '../crypto/suite02-format'
 import { capabilityUrlRejection, type CapabilityUrlRejection } from '../ui/capability/location'
 import { isPortalFragment } from '../ui/portal/navigation'
 
@@ -59,6 +64,10 @@ export type ShareHandoffRejectionReason =
   | 'invalid-url'
   | 'malformed-key'
 
+export type ShareHandoffFailureReason =
+  | 'share-id-resolution-failed'
+  | 'webcrypto-unavailable'
+
 export type ShareHandoffInputClassification =
   | Readonly<{ readonly kind: 'direct-url'; readonly shareUrl: string }>
   | Readonly<{ readonly kind: 'bare-key'; readonly bareKeyInput: string }>
@@ -74,8 +83,13 @@ export type BareKeyShareHandoffResult =
       readonly kind: 'invalid'
       readonly reason: ShareHandoffRejectionReason
     }>
+  | Readonly<{
+      readonly kind: 'failed'
+      readonly reason: ShareHandoffFailureReason
+      readonly error?: unknown
+    }>
 
-// Match CryptoError codes structurally so landing and direct-link handoff avoid static crypto imports.
+// Match CryptoError codes structurally so landing and direct-link handoff stay out of crypto derivation chunks.
 const MALFORMED_CAPABILITY_ERROR_CODES = new Set([
   'malformed-key',
   'malformed-link',
@@ -104,12 +118,18 @@ function validateShareHandoffUrl(url: URL, rawInput: string): ShareHandoffReject
   return capabilityUrlRejection(url)
 }
 
-function isMalformedCapabilityError(error: unknown): boolean {
+function cryptoErrorCode(error: unknown): string | null {
   return error instanceof Error
     && error.name === 'CryptoError'
     && 'code' in error
     && typeof error.code === 'string'
-    && MALFORMED_CAPABILITY_ERROR_CODES.has(error.code)
+    ? error.code
+    : null
+}
+
+function isMalformedCapabilityError(error: unknown): boolean {
+  const code = cryptoErrorCode(error)
+  return code !== null && MALFORMED_CAPABILITY_ERROR_CODES.has(code)
 }
 
 export function classifyShareHandoffInput(capabilityInput: string): ShareHandoffInputClassification {
@@ -132,12 +152,27 @@ export function classifyShareHandoffInput(capabilityInput: string): ShareHandoff
   return Object.freeze({ kind: 'bare-key', bareKeyInput: trimmed })
 }
 
-function fallbackBareKeyHandoff(normalizedKey: string, pageUrl: string): BareKeyShareHandoffResult {
+function fallbackBareKeyHandoff(
+  normalizedKey: string,
+  pageUrl: string,
+  error: unknown,
+): BareKeyShareHandoffResult {
   const resolved = tryParseUrl(pageUrl)
   if (resolved === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
   resolved.hash = normalizedKey
   const rejection = validateShareHandoffUrl(resolved, resolved.href)
   if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
+  if (!isValidSuite02CapabilityKeyFormat(normalizedKey)) {
+    return Object.freeze({ kind: 'invalid', reason: 'malformed-key' })
+  }
+  // Never synthesize a root `/#<key>` link when share ID derivation fails: every
+  // receiver rejects capability URLs that lack a valid share ID route segment.
+  if (!hasExplicitSuite02ShareIdPath(resolved.pathname)) {
+    const reason: ShareHandoffFailureReason = cryptoErrorCode(error) === 'webcrypto-unavailable'
+      ? 'webcrypto-unavailable'
+      : 'share-id-resolution-failed'
+    return Object.freeze({ kind: 'failed', reason, error })
+  }
   return Object.freeze({
     kind: 'resolved',
     shareUrl: resolved.href,
@@ -166,6 +201,9 @@ export async function resolveBareKeyShareHandoff(
     if (parsed === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
     const rejection = validateShareHandoffUrl(parsed, shareUrl)
     if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
+    if (!hasSuite02ShareIdPathSegment(parsed.pathname)) {
+      return Object.freeze({ kind: 'failed', reason: 'share-id-resolution-failed' })
+    }
     return Object.freeze({
       kind: 'resolved',
       shareUrl: parsed.href,
@@ -175,9 +213,10 @@ export async function resolveBareKeyShareHandoff(
     if (isMalformedCapabilityError(error)) {
       return Object.freeze({ kind: 'invalid', reason: 'malformed-key' })
     }
-    // Preserve fragment handoff when WebCrypto or the crypto chunk is unavailable (e.g.
-    // HTTP LAN split-key links) so the external browser can still open a valid share URL.
-    return fallbackBareKeyHandoff(normalizedKey, pageUrl)
+    // Preserve fragment handoff when WebCrypto or the crypto chunk is unavailable ONLY
+    // if pageUrl already carries an explicit split-key share ID (e.g. HTTP LAN split-key
+    // links) so the external browser or CLI still receives a valid share URL.
+    return fallbackBareKeyHandoff(normalizedKey, pageUrl, error)
   }
 }
 

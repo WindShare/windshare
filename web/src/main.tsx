@@ -50,6 +50,16 @@ const owner = new DocumentOwner({
         ...(event.handoffRejection === undefined ? {} : { reason: event.handoffRejection }),
       })
     }
+    if (event.transition === 'handoff-failed' && inAppBrowser !== null) {
+      console.error({
+        event: 'in_app_browser_handoff_failed',
+        app: inAppBrowser.app,
+        platform: inAppBrowser.platform,
+        intentId: event.intentId,
+        ...(event.handoffFailure === undefined ? {} : { reason: event.handoffFailure }),
+        ...(event.error === undefined ? {} : { error: event.error }),
+      })
+    }
     if (event.transition === 'failed') console.error({ event: 'document_runtime', ...event })
   },
 })

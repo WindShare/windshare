@@ -12,7 +12,7 @@ import {
   syncHandoffLocation,
 } from '../../src/document/in-app-browser'
 
-describe('in-app browser detection and handoff URLs', () => {
+describe('in-app browser detection', () => {
   it.each([
     [
       'Android WeChat XWeb',
@@ -98,6 +98,9 @@ describe('in-app browser detection and handoff URLs', () => {
   ])('does not gate normal browser: %s', (_label, userAgent) => {
     expect(detectInAppBrowser(userAgent)).toBeNull()
   })
+})
+
+describe('in-app browser handoff URLs', () => {
 
   it('classifies direct share links, bare keys, and invalid inputs synchronously', () => {
     const fullLink = 'https://other.test/s/abc?r=https%3A%2F%2Fr1.test#secret-key'
@@ -307,13 +310,61 @@ describe('in-app browser detection and handoff URLs', () => {
 
     const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(5), new Uint8Array(16).fill(6))
     const splitBareUrl = `http://192.168.1.10:8484/${key.shareId}`
+    const webCryptoError = new CryptoError('webcrypto-unavailable', 'WebCrypto is not available')
     const unavailableCrypto = vi.fn(async () => {
-      throw new CryptoError('webcrypto-unavailable', 'WebCrypto is not available')
+      throw webCryptoError
+    })
+    const chunkError = new TypeError('Failed to fetch dynamically imported module')
+    const failingChunk = vi.fn(async () => {
+      throw chunkError
     })
     expect(await resolveBareKeyShareHandoff(key.encoded, splitBareUrl, unavailableCrypto)).toEqual({
       kind: 'resolved',
       shareUrl: `${splitBareUrl}#${key.encoded}`,
       resolution: 'fallback-bare-key',
+    })
+    expect(await resolveBareKeyShareHandoff(
+      key.encoded,
+      `https://windshare.test/${key.shareId}?n=cn1`,
+      failingChunk,
+    )).toEqual({
+      kind: 'resolved',
+      shareUrl: `https://windshare.test/${key.shareId}?n=cn1#${key.encoded}`,
+      resolution: 'fallback-bare-key',
+    })
+    // Without an explicit split-key shareId in pageUrl, never synthesize a root /#<key> dead link.
+    for (const rootOrSubpath of [
+      'https://windshare.test/',
+      pageUrl,
+      'https://windshare.test/app/',
+      'https://windshare.test/my-windshare-app/',
+    ]) {
+      expect(await resolveBareKeyShareHandoff(key.encoded, rootOrSubpath, failingChunk), rootOrSubpath).toEqual({
+        kind: 'failed',
+        reason: 'share-id-resolution-failed',
+        error: chunkError,
+      })
+    }
+    expect(await resolveBareKeyShareHandoff(key.encoded, new URL('/', splitBareUrl).href, unavailableCrypto)).toEqual({
+      kind: 'failed',
+      reason: 'webcrypto-unavailable',
+      error: webCryptoError,
+    })
+    expect(await resolveBareKeyShareHandoff('not-a-valid-key', 'https://windshare.test/', failingChunk)).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-key',
+    })
+    expect(await resolveBareKeyShareHandoff('not-a-valid-key', splitBareUrl, unavailableCrypto)).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-key',
+    })
+    expect(await resolveBareKeyShareHandoff(
+      key.encoded,
+      pageUrl,
+      async () => `https://windshare.test/#${key.encoded}`,
+    )).toEqual({
+      kind: 'failed',
+      reason: 'share-id-resolution-failed',
     })
     expect(await resolveBareKeyShareHandoff(key.encoded, 'https://windshare.test/donate', unavailableCrypto)).toEqual({
       kind: 'invalid',

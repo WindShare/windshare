@@ -2,17 +2,26 @@ import { concatBytes, decodeBase64Url, encodeBase64Url, equalBytes } from './byt
 import { CryptoError } from './errors'
 import { sha256 } from './digest'
 import {
+  isValidSuite02ShareIdSegment,
+  splitShareIdPathname,
+  SUITE02,
+  SUITE02_KEY_BYTES,
+  SUITE02_KEY_CHARACTERS,
   SUITE02_PK_HASH_BYTES,
   SUITE02_READ_SECRET_BYTES,
-} from './suite02-key-derivation'
+  SUITE02_SHARE_ID_BYTES,
+  SUITE02_SHARE_ID_CHARACTERS,
+} from './suite02-format'
 import { type CryptoRuntime, defaultCryptoRuntime } from './webcrypto'
 import { validNodeAlias } from '../network/contracts/alias'
 
-export const SUITE02 = 0x02
-export const SUITE02_SHARE_ID_BYTES = 12
-export const SUITE02_SHARE_ID_CHARACTERS = 16
-export const SUITE02_KEY_BYTES = 1 + SUITE02_READ_SECRET_BYTES + SUITE02_PK_HASH_BYTES
-export const SUITE02_KEY_CHARACTERS = 44
+export {
+  SUITE02,
+  SUITE02_KEY_BYTES,
+  SUITE02_KEY_CHARACTERS,
+  SUITE02_SHARE_ID_BYTES,
+  SUITE02_SHARE_ID_CHARACTERS,
+}
 
 const TEXT_ENCODER = new TextEncoder()
 const SENDER_KEY_DOMAIN = TEXT_ENCODER.encode('windshare/v2 sender-key\0')
@@ -135,32 +144,14 @@ export function capabilityNodeAliases(url: URL): readonly string[] {
   return Object.freeze(aliases)
 }
 
-function isValidSuite02ShareIdSegment(segment: string): boolean {
-  return (
-    segment.length === SUITE02_SHARE_ID_CHARACTERS &&
-    decodeBase64Url(segment)?.byteLength === SUITE02_SHARE_ID_BYTES
-  )
-}
-
-function safeDecodePathSegment(rawSegment: string): string {
-  try {
-    return decodeURIComponent(rawSegment)
-  } catch {
-    return ''
-  }
-}
-
 function resolveBareKeyPathname(pathname: string, shareId: string): string {
-  const hasTrailingSlash = pathname.endsWith('/')
-  let trimmed = pathname
-  while (trimmed.endsWith('/')) trimmed = trimmed.slice(0, -1)
-  const segment = safeDecodePathSegment(trimmed.slice(trimmed.lastIndexOf('/') + 1))
+  const { hasTrailingSlash, trimmedPathname, lastSegment } = splitShareIdPathname(pathname)
   // Keep an already-present matching shareId (split-key bare link) and do not
   // silently replace a different explicit bare-link shareId with another share.
-  if (segment === shareId || (!hasTrailingSlash && isValidSuite02ShareIdSegment(segment))) {
+  if (lastSegment === shareId || (!hasTrailingSlash && isValidSuite02ShareIdSegment(lastSegment))) {
     return pathname
   }
-  return `${trimmed}/${shareId}`
+  return `${trimmedPathname}/${shareId}`
 }
 
 /**

@@ -3,11 +3,39 @@ import type { KeySubmissionOutcome, PortalCommands } from '../commands'
 import { PortalIcon } from '../PortalIcon'
 import { usePortalCopy, type PortalMessageKey } from '../locales/use-portal-copy'
 
-type FieldFeedbackStatus = 'idle' | 'reading' | 'pasted' | 'empty' | 'unavailable' | 'invalid'
+type FieldFeedbackStatus =
+  | 'idle'
+  | 'reading'
+  | 'opening'
+  | 'pasted'
+  | 'empty'
+  | 'unavailable'
+  | 'invalid'
+  | 'failed'
+  | 'requiresFullLink'
 
 const FEEDBACK_MESSAGES: Record<FieldFeedbackStatus, PortalMessageKey> = {
-  idle: 'clipboardIdle', reading: 'clipboardReading', pasted: 'clipboardPasted',
-  empty: 'clipboardEmpty', unavailable: 'clipboardUnavailable', invalid: 'invalidInput',
+  idle: 'clipboardIdle',
+  reading: 'clipboardReading',
+  opening: 'openingShare',
+  pasted: 'clipboardPasted',
+  empty: 'clipboardEmpty',
+  unavailable: 'clipboardUnavailable',
+  invalid: 'invalidInput',
+  failed: 'openShareFailed',
+  requiresFullLink: 'openShareRequiresFullLink',
+}
+
+const ALERT_FEEDBACK_STATES = new Set<FieldFeedbackStatus>([
+  'invalid',
+  'failed',
+  'requiresFullLink',
+])
+
+const OUTCOME_FEEDBACK: Record<Exclude<KeySubmissionOutcome, 'accepted' | 'ignored'>, FieldFeedbackStatus> = {
+  invalid: 'invalid',
+  failed: 'failed',
+  'requires-full-link': 'requiresFullLink',
 }
 
 export function ReceiveForm({ controller }: {
@@ -55,9 +83,13 @@ export function ReceiveForm({ controller }: {
         setFeedbackStatus('idle')
         return
       }
-      if (outcome === 'invalid') {
-        // Keep invalid input visible so visitors can correct typos or truncated links in place.
-        setFeedbackStatus('invalid')
+      if (outcome === 'ignored') {
+        setFeedbackStatus('idle')
+        return
+      }
+      // Keep the entered key visible so visitors can fix typos, retry transient errors, or replace with a full link.
+      setFeedbackStatus(OUTCOME_FEEDBACK[outcome])
+      if (outcome === 'invalid' || outcome === 'requires-full-link') {
         input.current?.focus()
       }
     }
@@ -66,10 +98,12 @@ export function ReceiveForm({ controller }: {
       applyOutcome(outcome)
       return
     }
-    void outcome.then(applyOutcome, () => undefined)
+    setFeedbackStatus('opening')
+    void outcome.then(applyOutcome, () => applyOutcome('failed'))
   }
 
   const invalid = feedbackStatus === 'invalid'
+  const alertFeedback = ALERT_FEEDBACK_STATES.has(feedbackStatus)
 
   return (
     <form className="portal-key-form" onSubmit={receive}>
@@ -99,10 +133,10 @@ export function ReceiveForm({ controller }: {
           </button>
         </div>
         <p id="portal-clipboard-feedback" className="portal-field-feedback"
-          role={invalid ? 'alert' : 'status'}
+          role={alertFeedback ? 'alert' : 'status'}
           data-state={feedbackStatus}>{t[FEEDBACK_MESSAGES[feedbackStatus]]}</p>
       </div>
-      <button type="submit" className="portal-btn-primary" disabled={!keyInput.trim()}>
+      <button type="submit" className="portal-btn-primary" disabled={!keyInput.trim() || feedbackStatus === 'opening'}>
         {t.receive}<PortalIcon name="arrow" size={18} />
       </button>
       <div className="portal-privacy-note"><PortalIcon name="shield" size={15} />

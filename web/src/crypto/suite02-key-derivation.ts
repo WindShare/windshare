@@ -1,11 +1,12 @@
 import { concatBytes, copyBytes } from './bytes'
 import { CryptoError } from './errors'
+import { SUITE02_PK_HASH_BYTES, SUITE02_READ_SECRET_BYTES } from './suite02-format'
 import { type CryptoRuntime, defaultCryptoRuntime } from './webcrypto'
 
+export { SUITE02_PK_HASH_BYTES, SUITE02_READ_SECRET_BYTES }
+
 export const SUITE02_DERIVED_KEY_BYTES = 32
-export const SUITE02_READ_SECRET_BYTES = 16
 export const SUITE02_IDENTITY_BYTES = 16
-export const SUITE02_PK_HASH_BYTES = 16
 
 export const SUITE02_DESCRIPTOR_LABEL = 'windshare/v2 descriptor' as const
 export const SUITE02_SESSION_AUTH_LABEL = 'windshare/v2 session-auth' as const
