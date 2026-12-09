@@ -32,6 +32,10 @@ const (
 	maximumRetry             = 30 * time.Second
 	defaultRetryDelay        = 5 * time.Second
 	maximumReportedCodeBytes = 64
+	// Bounds the advertised relay_url echoed by the identity-mismatch message.
+	maximumAdvertisedRelayURLBytes = 512
+
+	relayIdentityMismatchMessage = "relay discovery returned a different relay identity"
 
 	codeAccessDenied           = "access_denied"
 	codeExpiredToken           = "expired_token"
@@ -387,14 +391,13 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-const relayIdentityMismatchMessage = "relay discovery returned a different relay identity"
-
 // relayIdentityMismatch names the relay_url the contacted relay advertises, so
 // the user can rerun setup with that address (for example when the entered URL
 // is a host alias such as localhost for a relay that advertises 127.0.0.1).
-// An advertised value that is not itself a valid relay address is not echoed.
+// An advertised value that is not itself a valid relay address, or that is
+// longer than maximumAdvertisedRelayURLBytes, is not echoed.
 func relayIdentityMismatch(advertised string) error {
-	if advertised == "" {
+	if len(advertised) > maximumAdvertisedRelayURLBytes {
 		return errors.New(relayIdentityMismatchMessage)
 	}
 	if _, err := v2.NormalizeRelayEndpoint(advertised); err != nil {
