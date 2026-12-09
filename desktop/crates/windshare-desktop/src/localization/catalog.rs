@@ -410,6 +410,7 @@ messages! {
     RedownloadBadge => ("Redownload", "需重新下载"),
     ClearSelection => ("Clear", "清空选择"),
     EmptyFolder => ("This folder is empty", "此文件夹为空"),
+    NoAvailableFolderItems => ("No items available in this folder", "此文件夹中没有可下载的项目"),
     LoadingFolder => ("Loading folder…", "正在加载文件夹…"),
     PreviousPage => ("Previous", "上一页"),
     NextPage => ("Next", "下一页"),

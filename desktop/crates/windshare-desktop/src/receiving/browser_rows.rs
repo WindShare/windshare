@@ -13,11 +13,50 @@ use crate::{
 };
 use gpui::{Div, FontWeight, Role, SharedString, Stateful, Window, div, prelude::*, px};
 use std::sync::Arc;
-use windshare_host::{Model, ReceiveEntry, ReceiveEntryKind, ReceiveSession, ReceiveTransferKind};
+use windshare_host::{
+    BrowseLoading, Model, ReceiveEntry, ReceiveEntryKind, ReceivePageError, ReceiveSession,
+    ReceiveTransferKind,
+};
 use windshare_ui::{
     Button, ButtonStyle, Icon, StatefulHover, Theme, Tone, column, icon, row, tabular_figures,
     text_tooltip,
 };
+
+#[cfg(test)]
+#[path = "browser_rows_tests.rs"]
+mod tests;
+
+const EMPTY_STATE_ICON_SIZE: f32 = 48.;
+const EMPTY_STATE_DETAIL_MAX_WIDTH: f32 = 420.;
+
+/// Exhaustive presentation states when a directory page has zero visible entries,
+/// keeping directories whose entries were all omitted by the sender distinct from
+/// genuinely empty folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyEntryListState<'a> {
+    Loading(&'a BrowseLoading),
+    Error(&'a ReceivePageError),
+    AllOmitted(u64),
+    Empty,
+}
+
+impl<'a> EmptyEntryListState<'a> {
+    const fn from_session(session: &'a ReceiveSession) -> Option<Self> {
+        if !session.entries.is_empty() {
+            return None;
+        }
+        if let Some(loading) = session.browse_loading.as_ref() {
+            return Some(Self::Loading(loading));
+        }
+        if let Some(error) = session.page_error.as_ref() {
+            return Some(Self::Error(error));
+        }
+        if session.omitted_count > 0 {
+            return Some(Self::AllOmitted(session.omitted_count));
+        }
+        Some(Self::Empty)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenEntryAction {
@@ -48,87 +87,8 @@ impl Desktop {
     ) -> Div {
         let locale = language(cx);
         let session = scope.session;
-        if session.entries.is_empty() {
-            if let Some(loading) = session.browse_loading.as_ref() {
-                return column()
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.))
-                    .py(px(40.))
-                    .child(theme.icon_tile(Icon::Folder, Tone::Neutral, 48.))
-                    .child(theme.caption(locale.browse_loading_label(loading)))
-                    .child(
-                        div().w(px(180.)).child(
-                            theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()),
-                        ),
-                    );
-            }
-            if let Some(error) = session.page_error.as_ref() {
-                let session_id = session.session_id.clone();
-                let in_subdir = session.is_in_subdirectory();
-                let detail = locale.browse_page_error_detail(error, !in_subdir);
-                let action = if error.retryable {
-                    Button::new("retry-empty-browse-page", locale.text(Text::Retry))
-                        .icon(Icon::Refresh)
-                        .style(ButtonStyle::Secondary)
-                        .compact()
-                        .disabled(!session.can_browse())
-                        .on_press(cx.listener(move |this, (), _, cx| {
-                            this.retry_native_browse(session_id.clone(), cx);
-                        }))
-                } else if in_subdir {
-                    let parent_idx = session.breadcrumbs.len().saturating_sub(2);
-                    Button::new("parent-empty-browse-page", locale.text(Text::ParentFolder))
-                        .icon(Icon::ArrowLeft)
-                        .style(ButtonStyle::Secondary)
-                        .compact()
-                        .disabled(!session.can_browse())
-                        .on_press(cx.listener(move |this, (), window, cx| {
-                            this.browse_native_breadcrumb(
-                                session_id.clone(),
-                                parent_idx,
-                                window,
-                                cx,
-                            );
-                        }))
-                } else {
-                    Button::new(
-                        "open-another-link-browse-page",
-                        locale.text(Text::AnotherLink),
-                    )
-                    .icon(Icon::Link)
-                    .style(ButtonStyle::Secondary)
-                    .compact()
-                    .on_press(cx.listener(|this, (), window, cx| {
-                        this.reset_native_receive(window, cx);
-                    }))
-                };
-                return column()
-                    .flex_1()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.))
-                    .px(px(24.))
-                    .py(px(40.))
-                    .child(theme.icon_tile(Icon::Alert, Tone::Rose, 48.))
-                    .child(theme.heading(locale.text(Text::DirectoryLoadFailed), 16.))
-                    .when(!detail.is_empty(), |col| {
-                        col.child(theme.caption(detail).text_center().max_w(px(420.)))
-                    })
-                    .child(action);
-            }
-            return column()
-                .flex_1()
-                .min_h_0()
-                .items_center()
-                .justify_center()
-                .gap(px(12.))
-                .py(px(40.))
-                .child(theme.icon_tile(Icon::Folder, Tone::Neutral, 48.))
-                .child(theme.caption(locale.text(Text::EmptyFolder)));
+        if let Some(empty_state) = EmptyEntryListState::from_session(session) {
+            return Self::explorer_empty_state(theme, session, empty_state, cx);
         }
 
         let scroll_id = gpui::SharedString::from(format!(
@@ -156,6 +116,113 @@ impl Desktop {
                     )
                 }),
         )
+    }
+
+    fn explorer_empty_state(
+        theme: Theme,
+        session: &ReceiveSession,
+        state: EmptyEntryListState<'_>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let locale = language(cx);
+        let container = column()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .px(px(24.))
+            .py(px(40.));
+        match state {
+            EmptyEntryListState::Loading(loading) => container
+                .child(theme.icon_tile(Icon::Folder, Tone::Neutral, EMPTY_STATE_ICON_SIZE))
+                .child(
+                    theme
+                        .caption(locale.browse_loading_label(loading))
+                        .text_center(),
+                )
+                .child(
+                    div()
+                        .w(px(180.))
+                        .child(theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion())),
+                ),
+            EmptyEntryListState::Error(error) => {
+                let in_subdir = session.is_in_subdirectory();
+                let detail = locale.browse_page_error_detail(error, !in_subdir);
+                container
+                    .child(theme.icon_tile(Icon::Alert, Tone::Rose, EMPTY_STATE_ICON_SIZE))
+                    .child(
+                        theme
+                            .heading(locale.text(Text::DirectoryLoadFailed), 16.)
+                            .text_center(),
+                    )
+                    .when(!detail.is_empty(), |col| {
+                        col.child(
+                            theme
+                                .caption(detail)
+                                .text_center()
+                                .max_w(px(EMPTY_STATE_DETAIL_MAX_WIDTH)),
+                        )
+                    })
+                    .child(Self::explorer_empty_error_action(session, error, cx))
+            }
+            EmptyEntryListState::AllOmitted(omitted_count) => container
+                .child(theme.icon_tile(Icon::Alert, Tone::Peach, EMPTY_STATE_ICON_SIZE))
+                .child(
+                    theme
+                        .heading(locale.text(Text::NoAvailableFolderItems), 16.)
+                        .text_center(),
+                )
+                .child(
+                    theme
+                        .caption(locale.omitted_entries_note(omitted_count))
+                        .text_center()
+                        .max_w(px(EMPTY_STATE_DETAIL_MAX_WIDTH)),
+                ),
+            EmptyEntryListState::Empty => container
+                .child(theme.icon_tile(Icon::Folder, Tone::Neutral, EMPTY_STATE_ICON_SIZE))
+                .child(theme.caption(locale.text(Text::EmptyFolder)).text_center()),
+        }
+    }
+
+    fn explorer_empty_error_action(
+        session: &ReceiveSession,
+        error: &ReceivePageError,
+        cx: &Context<Self>,
+    ) -> Button {
+        let locale = language(cx);
+        let session_id = session.session_id.clone();
+        if error.retryable {
+            Button::new("retry-empty-browse-page", locale.text(Text::Retry))
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Secondary)
+                .compact()
+                .disabled(!session.can_browse())
+                .on_press(cx.listener(move |this, (), _, cx| {
+                    this.retry_native_browse(session_id.clone(), cx);
+                }))
+        } else if session.is_in_subdirectory() {
+            let parent_idx = session.breadcrumbs.len().saturating_sub(2);
+            Button::new("parent-empty-browse-page", locale.text(Text::ParentFolder))
+                .icon(Icon::ArrowLeft)
+                .style(ButtonStyle::Secondary)
+                .compact()
+                .disabled(!session.can_browse())
+                .on_press(cx.listener(move |this, (), window, cx| {
+                    this.browse_native_breadcrumb(session_id.clone(), parent_idx, window, cx);
+                }))
+        } else {
+            Button::new(
+                "open-another-link-browse-page",
+                locale.text(Text::AnotherLink),
+            )
+            .icon(Icon::Link)
+            .style(ButtonStyle::Secondary)
+            .compact()
+            .on_press(cx.listener(|this, (), window, cx| {
+                this.reset_native_receive(window, cx);
+            }))
+        }
     }
 
     fn explorer_entry_row(
