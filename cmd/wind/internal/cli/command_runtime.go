@@ -316,11 +316,11 @@ func (runtime *commandRuntime) failToStart(cause error) int {
 }
 
 func (runtime *commandRuntime) StageCommandFailure(exit int, failure engine.Failure) {
-	runtime.stageCommandFailure(exit, failure, "", nil)
+	runtime.stageCommandFailure(exit, failure, "", nil, engine.ReceiveCleanupNone)
 }
 
 func (runtime *commandRuntime) StageCommandFailureWithOverride(exit int, failure engine.Failure, overrideMessage string) {
-	runtime.stageCommandFailure(exit, failure, overrideMessage, nil)
+	runtime.stageCommandFailure(exit, failure, overrideMessage, nil, engine.ReceiveCleanupNone)
 }
 
 func (runtime *commandRuntime) stageCommandFailure(
@@ -328,6 +328,7 @@ func (runtime *commandRuntime) stageCommandFailure(
 	failure engine.Failure,
 	overrideMessage string,
 	cleanupFailure *engine.Failure,
+	cleanupScope engine.ReceiveCleanupScope,
 ) {
 	if runtime == nil {
 		return
@@ -340,9 +341,11 @@ func (runtime *commandRuntime) stageCommandFailure(
 		Failure:  failure.DiagnosticValue(),
 	}
 	var secondary *engine.Failure
+	var secondaryScope engine.ReceiveCleanupScope
 	if cleanupFailure != nil && cleanupFailure.Valid() {
 		cloned := *cleanupFailure
 		secondary = &cloned
+		secondaryScope = cleanupScope
 		payload.CleanupFailure = diagnosticFailureValue(secondary)
 	}
 	result := humanoutput.CommandFailure{
@@ -350,6 +353,7 @@ func (runtime *commandRuntime) stageCommandFailure(
 		Failure:         failure,
 		OverrideMessage: overrideMessage,
 		CleanupFailure:  secondary,
+		CleanupScope:    secondaryScope,
 	}
 	runtime.stageTerminal(nil, terminalOutcome{
 		event:   "command_failed",

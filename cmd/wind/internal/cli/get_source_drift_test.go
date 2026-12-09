@@ -176,10 +176,11 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 			CleanupError: errors.New("remove scratch failed"),
 			CleanupClass: engine.FailureLocal,
 			Value: engine.ReceiveResult{
-				Operation:   operation,
-				Job:         jobID,
-				Destination: t.TempDir(),
-				Transfer:    job,
+				Operation:    operation,
+				Job:          jobID,
+				Destination:  t.TempDir(),
+				Transfer:     job,
+				CleanupScope: engine.ReceiveCleanupOutput,
 				Recovery: engine.ReceiveRecoveryOutcome{
 					Retention:   engine.ReceiveRetentionCleanupPending,
 					Reason:      engine.ReceiveRecoveryTransferFailure,
@@ -195,7 +196,7 @@ func TestSourceDriftReportingMatchesSameLinkViability(t *testing.T) {
 		assertContainsAndExcludes(t, stderr.String(), []string{
 			changedSourceGuidance,
 			"Inspect the reported failure before removing saved progress.",
-			"Cleanup also failed: An unexpected error occurred.",
+			"Cleanup also failed: An unexpected error occurred while cleaning up temporary files.",
 			fmt.Sprintf("%x", operation.Bytes()),
 			"wind resume list",
 			"wind resume discard",

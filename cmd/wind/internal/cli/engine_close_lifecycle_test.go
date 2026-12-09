@@ -472,7 +472,7 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			wantLevel:   "warn",
 			wantStatus:  "success",
 			wantCleanup: true,
-			present:     []string{"Download completed", "Cleanup warning: An unexpected error occurred."},
+			present:     []string{"Download completed", "Cleanup warning: Could not finish closing transfer resources cleanly."},
 			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:"},
 		},
 		{
@@ -502,8 +502,8 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			wantLevel:   "warn",
 			wantStatus:  "success",
 			wantCleanup: true,
-			present:     []string{"Download completed", "Cleanup warning:"},
-			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:", "Inspect"},
+			present:     []string{"Download completed", "Cleanup warning: Could not finish closing transfer resources cleanly."},
+			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:", "Inspect", "could not be updated safely", "destination is busy", "before retrying"},
 		},
 		{
 			name:          "structural closeErr joined with task cleanup still fails closed",
@@ -575,7 +575,7 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			wantStatus:  "paused",
 			wantFailure: true,
 			wantCleanup: true,
-			present:     []string{"Download paused", "Reason:", "Cleanup also failed: An unexpected error occurred."},
+			present:     []string{"Download paused", "Reason:", "Cleanup also failed: Could not finish closing transfer resources cleanly."},
 			absent:      []string{"wind: close application:", "Download failed", "Cleanup warning:"},
 		},
 		{
@@ -611,7 +611,7 @@ func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
 			wantStatus:  "partial",
 			wantFailure: true,
 			wantCleanup: true,
-			present:     []string{"Download finished partially", "Reason:", "Cleanup also failed: An unexpected error occurred."},
+			present:     []string{"Download finished partially", "Reason:", "Cleanup also failed: Could not finish closing transfer resources cleanly."},
 			absent:      []string{"wind: close application:", "Download failed", "Cleanup warning:"},
 		},
 	} {
@@ -755,7 +755,7 @@ func TestGetOutcomeCancelledNeverExitsOK(t *testing.T) {
 			}
 			outputText := stderr.String()
 			assertContainsAndExcludes(t, outputText,
-				[]string{"The operation was interrupted.", "Cleanup also failed: An unexpected error occurred."},
+				[]string{"The operation was interrupted.", "Cleanup also failed: Could not finish closing transfer resources cleanly."},
 				[]string{"Download completed", "Cleanup warning:"},
 			)
 			found := false

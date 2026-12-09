@@ -47,16 +47,16 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 
 func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
 	code := receiveExitCode(result)
-	cause := result.PrimaryOrCleanupError()
+	primaryErr := result.Err
 	if code == ExitOK && closeErr != nil && !isNonGatingReceiveCleanupCloseErr(closeErr, report.taskID, result) {
 		code = ExitFailure
-		cause = closeErr
+		primaryErr = closeErr
 	}
-	failure, hasFailure := engine.DescribeFailure(cause)
+	failure, hasFailure := engine.DescribeFailure(primaryErr)
 	if !hasFailure && result.Outcome == engine.OutcomeCancelled {
 		failure, hasFailure = engine.Failure{Code: engine.FailureCanceled}, true
 	}
-	cleanupFailure := receiveCleanupFailure(result)
+	cleanupFailure, cleanupScope := receiveCleanupFailure(result)
 	if result.Outcome != engine.OutcomeSuccess {
 		a.reportBlockedReceiveItems(result.Value.ItemFailures)
 	}
@@ -65,22 +65,32 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	}
 	a.reportReceiveRecovery(result.Value, report)
 	if result.Value.Job.IsZero() {
-		if !hasFailure {
-			failure = engine.Failure{Code: engine.FailureUnexpected}
+		if hasFailure {
+			runtime.stageCommandFailure(code, failure, "", cleanupFailure, cleanupScope)
+			return code
 		}
-		runtime.stageCommandFailure(code, failure, "", cleanupFailure)
+		if cleanupFailure != nil {
+			// command_failed traces require a primary failure object; carry a
+			// sole gating cleanup failure there while rendering cleanup-scoped
+			// copy once without a duplicate secondary line.
+			runtime.stageCommandFailure(code, *cleanupFailure, humanoutput.CleanupFailureReason(*cleanupFailure, cleanupScope), nil, engine.ReceiveCleanupNone)
+			return code
+		}
+		runtime.stageCommandFailure(code, engine.Failure{Code: engine.FailureUnexpected}, "", nil, engine.ReceiveCleanupNone)
 		return code
 	}
-	transferResult := buildTransferResult(result, failure, hasFailure, cleanupFailure)
+	transferResult := buildTransferResult(result, failure, hasFailure, cleanupFailure, cleanupScope)
 	if code != ExitOK && transferResult.Status == humanoutput.ResultSuccess {
 		// Preserve published destination, file counts, and connectivity metrics
 		// while refusing to report a green completion when engine close or
 		// inspection gating failed.
 		transferResult.Status = humanoutput.ResultFailed
-		if !hasFailure {
-			failure = engine.Failure{Code: engine.FailureUnexpected}
+		if hasFailure {
+			transferResult.Failure = &failure
+		} else if transferResult.CleanupFailure == nil {
+			fallback := engine.Failure{Code: engine.FailureUnexpected}
+			transferResult.Failure = &fallback
 		}
-		transferResult.Failure = &failure
 	}
 	finalProgress := engine.TransferProgress{
 		Operation:           result.Value.Operation,
@@ -138,21 +148,21 @@ func isNonGatingReceiveCleanupCloseErr(
 		result.Value.CleanupScope == engine.ReceiveCleanupRuntime
 }
 
-// receiveCleanupFailure returns the independent teardown failure unless
-// CleanupError is already serving as the sole primary cause (OutcomeFailed
-// with Err == nil).
-func receiveCleanupFailure(result engine.TaskCompletion[engine.ReceiveResult]) *engine.Failure {
+// receiveCleanupFailure projects Completion.CleanupError alongside its
+// teardown scope, failing closed to ReceiveCleanupOutput when a receive
+// cleanup error lacks an explicit Runtime classification.
+func receiveCleanupFailure(result engine.TaskCompletion[engine.ReceiveResult]) (*engine.Failure, engine.ReceiveCleanupScope) {
 	if result.CleanupError == nil {
-		return nil
-	}
-	if result.Outcome == engine.OutcomeFailed && result.Err == nil {
-		return nil
+		return nil, engine.ReceiveCleanupNone
 	}
 	failure, ok := engine.DescribeFailure(result.CleanupError)
 	if !ok {
-		return nil
+		return nil, engine.ReceiveCleanupNone
 	}
-	return &failure
+	if result.Value.CleanupScope == engine.ReceiveCleanupRuntime {
+		return &failure, engine.ReceiveCleanupRuntime
+	}
+	return &failure, engine.ReceiveCleanupOutput
 }
 
 // secondaryCleanupFailure returns the independent teardown failure when a
@@ -174,6 +184,7 @@ func buildTransferResult(
 	failure engine.Failure,
 	hasFailure bool,
 	cleanupFailure *engine.Failure,
+	cleanupScope engine.ReceiveCleanupScope,
 ) humanoutput.TransferResult {
 	status := humanoutput.ResultFailed
 	switch input.Outcome {
@@ -202,12 +213,15 @@ func buildTransferResult(
 		PublishedBytes:       r.Progress.PublishedBytes,
 		CountersExact:        r.Progress.CountersExact,
 		CleanupFailure:       cleanupFailure,
+		CleanupScope:         cleanupScope,
 	}
 	if input.Outcome != engine.OutcomeSuccess {
-		if !hasFailure {
-			failure = engine.Failure{Code: engine.FailureUnexpected}
+		if hasFailure {
+			res.Failure = &failure
+		} else if cleanupFailure == nil {
+			fallback := engine.Failure{Code: engine.FailureUnexpected}
+			res.Failure = &fallback
 		}
-		res.Failure = &failure
 	}
 	return res
 }

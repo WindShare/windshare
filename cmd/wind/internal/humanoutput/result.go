@@ -34,6 +34,7 @@ type TransferResult struct {
 	CountersExact        bool
 	Failure              *engine.Failure
 	CleanupFailure       *engine.Failure
+	CleanupScope         engine.ReceiveCleanupScope
 }
 
 type ShareResult struct {
@@ -49,6 +50,7 @@ type CommandFailure struct {
 	Failure         engine.Failure
 	OverrideMessage string
 	CleanupFailure  *engine.Failure
+	CleanupScope    engine.ReceiveCleanupScope
 }
 
 func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanvas.Line {
@@ -90,25 +92,40 @@ func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanv
 		))
 	}
 	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
-		lines = append(lines, formatTransferCleanupLine(*result.CleanupFailure, hasPrimaryFailure))
+		lines = append(lines, formatTransferCleanupLine(*result.CleanupFailure, result.CleanupScope, result.Status, hasPrimaryFailure))
 	}
 	return lines
 }
 
-func formatTransferCleanupLine(failure engine.Failure, hasPrimaryFailure bool) terminalcanvas.Line {
+func formatTransferCleanupLine(
+	failure engine.Failure,
+	scope engine.ReceiveCleanupScope,
+	status ResultStatus,
+	hasPrimaryFailure bool,
+) terminalcanvas.Line {
 	if hasPrimaryFailure {
-		return formatSecondaryCleanupLine(failure)
+		return formatSecondaryCleanupLine(failure, scope)
+	}
+	if status != ResultSuccess {
+		// A gating cleanup failure (such as OperationCleanupPending) with no
+		// primary business error is the sole cause of the non-success outcome;
+		// present it on the Reason line using cleanup-scoped copy without a
+		// duplicate secondary line.
+		return terminalcanvas.NewLine(
+			terminalcanvas.Span{Text: "  Reason: ", Style: terminalcanvas.StyleMuted},
+			terminalcanvas.Span{Text: cleanupFailureReason(failure, scope)},
+		)
 	}
 	return terminalcanvas.NewLine(
 		terminalcanvas.Span{Text: "  Cleanup warning: ", Style: terminalcanvas.StyleWarning},
-		terminalcanvas.Span{Text: failureReason(failure)},
+		terminalcanvas.Span{Text: cleanupFailureReason(failure, scope)},
 	)
 }
 
-func formatSecondaryCleanupLine(failure engine.Failure) terminalcanvas.Line {
+func formatSecondaryCleanupLine(failure engine.Failure, scope engine.ReceiveCleanupScope) terminalcanvas.Line {
 	return terminalcanvas.NewLine(
 		terminalcanvas.Span{Text: "  Cleanup also failed: ", Style: terminalcanvas.StyleMuted},
-		terminalcanvas.Span{Text: failureReason(failure)},
+		terminalcanvas.Span{Text: cleanupFailureReason(failure, scope)},
 	)
 }
 
@@ -269,7 +286,7 @@ func formatShareResult(result ShareResult, symbols Symbols) []terminalcanvas.Lin
 		statusLine(symbols.Failure, "Sharing failed: "+failureMessage(failure), terminalcanvas.StyleError),
 	}
 	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
-		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure))
+		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure, engine.ReceiveCleanupNone))
 	}
 	return lines
 }
@@ -283,7 +300,7 @@ func formatCommandFailure(result CommandFailure, symbols Symbols) []terminalcanv
 		statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError),
 	}
 	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
-		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure))
+		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure, result.CleanupScope))
 	}
 	return lines
 }

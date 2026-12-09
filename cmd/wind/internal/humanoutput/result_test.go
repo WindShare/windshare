@@ -183,6 +183,48 @@ func TestSecondaryCleanupFailureFollowsPrimaryFailure(t *testing.T) {
 	if cmdPrimaryIdx < 0 || cmdCleanupIdx < 0 || cmdPrimaryIdx >= cmdCleanupIdx {
 		t.Fatalf("command cleanup must follow Error: %q", cmdOut)
 	}
+
+	// Explicit CleanupScope routes Runtime vs Output copy across success warnings,
+	// sole-cause output cleanup failures, and secondary failure lines.
+	for _, code := range []engine.FailureCode{engine.FailureOutputFailed, engine.FailureOutputBusy, engine.FailureUnexpected} {
+		runtimeSuccess := renderLines(formatTransferResult(TransferResult{
+			Status: ResultSuccess, Elapsed: time.Second, Destination: "out", CountersExact: true,
+			CleanupFailure: &engine.Failure{Code: code}, CleanupScope: engine.ReceiveCleanupRuntime,
+		}, SelectSymbols(false)))
+		if !strings.Contains(runtimeSuccess, "Download completed") ||
+			!strings.Contains(runtimeSuccess, "Cleanup warning: Could not finish closing transfer resources cleanly.") ||
+			strings.Contains(runtimeSuccess, "could not be updated safely") ||
+			strings.Contains(runtimeSuccess, "destination is busy") ||
+			strings.Contains(runtimeSuccess, "before retrying") ||
+			strings.Contains(runtimeSuccess, "Reason:") {
+			t.Fatalf("runtime success cleanup(%v) = %q", code, runtimeSuccess)
+		}
+	}
+
+	soleOutputCleanup := renderLines(formatTransferResult(TransferResult{
+		Status: ResultFailed, Elapsed: time.Second, Destination: "out", CountersExact: true,
+		CleanupFailure: &engine.Failure{Code: engine.FailureOutputBusy}, CleanupScope: engine.ReceiveCleanupOutput,
+	}, SelectSymbols(false)))
+	if !strings.Contains(soleOutputCleanup, "Download failed") ||
+		!strings.Contains(soleOutputCleanup, "Reason: Some temporary files are still in use. Close any program holding them open before cleaning up.") ||
+		strings.Contains(soleOutputCleanup, "Cleanup also failed:") ||
+		strings.Contains(soleOutputCleanup, "Cleanup warning:") ||
+		strings.Contains(soleOutputCleanup, "before retrying") {
+		t.Fatalf("sole output cleanup failure = %q", soleOutputCleanup)
+	}
+
+	scopedCmdOut := renderLines(formatCommandFailure(CommandFailure{
+		Command: CommandGet, Failure: *primary, CleanupFailure: cleanup, CleanupScope: engine.ReceiveCleanupOutput,
+	}, SelectSymbols(false)))
+	if !strings.Contains(scopedCmdOut, "Cleanup also failed: Cleaning up temporary files timed out.") {
+		t.Fatalf("scoped output command cleanup = %q", scopedCmdOut)
+	}
+	runtimeCmdOut := renderLines(formatCommandFailure(CommandFailure{
+		Command: CommandGet, Failure: *primary, CleanupFailure: cleanup, CleanupScope: engine.ReceiveCleanupRuntime,
+	}, SelectSymbols(false)))
+	if !strings.Contains(runtimeCmdOut, "Cleanup also failed: Could not finish closing transfer resources cleanly.") {
+		t.Fatalf("scoped runtime command cleanup = %q", runtimeCmdOut)
+	}
 }
 
 func TestTransferResultPreservesPublishedDestinationKind(t *testing.T) {

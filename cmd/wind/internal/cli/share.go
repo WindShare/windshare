@@ -243,7 +243,7 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 		default:
 			primary = classifyFailure(publicationErr)
 		}
-		runtime.stageCommandFailure(exit, primary, "", secondaryCleanupFailure(publicationErr, result.CleanupError))
+		runtime.stageCommandFailure(exit, primary, "", secondaryCleanupFailure(publicationErr, result.CleanupError), engine.ReceiveCleanupNone)
 		return exit
 	}
 	code := exitCodeForClass(result.FailureClass)
@@ -255,7 +255,7 @@ func reportShareResult(runtime *commandRuntime, result engine.TaskResult[engine.
 	cleanupFailure := secondaryCleanupFailure(result.Err, result.CleanupError)
 	if !result.Value.Ready && cause != nil {
 		if code != ExitOK {
-			runtime.stageCommandFailure(code, classifyFailure(cause), startupDetail, cleanupFailure)
+			runtime.stageCommandFailure(code, classifyFailure(cause), startupDetail, cleanupFailure, engine.ReceiveCleanupNone)
 		}
 		return code
 	}
