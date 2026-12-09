@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -678,6 +679,153 @@ func TestMidShareDehydratedDirectoryClassifiesAsStale(t *testing.T) {
 			observed[0].Samples[0].Name != "cloud-sub" ||
 			observed[0].Samples[0].Reason != catalog.SourceOmissionCloudPlaceholder {
 			t.Fatalf("omissions = %+v, want cloud-sub omitted as SourceOmissionCloudPlaceholder", observed)
+		}
+	})
+}
+
+func TestCatalogScanTraversalProbeOnlyOmitsPermissionDenials(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		probeErr        func(dirPath string) error
+		attempt         catalog.ScanAttemptID
+		generation      catalog.DirectoryGeneration
+		omitted         bool
+		wantDeferredLog bool
+		wantCause       string
+	}{
+		{name: "traversable"},
+		{
+			name:     "permission denied",
+			probeErr: func(string) error { return &os.SyscallError{Syscall: "fstatat", Err: syscall.EACCES} },
+			omitted:  true,
+		},
+		{
+			name:     "operation not permitted",
+			probeErr: func(string) error { return &os.SyscallError{Syscall: "fstatat", Err: syscall.EPERM} },
+			omitted:  true,
+		},
+		// Non-permission probe failures keep admitting the child so the later
+		// directory scan applies its existing stale, transient, or permanent rules.
+		{
+			name:            "syscall failure",
+			probeErr:        func(string) error { return &os.SyscallError{Syscall: "fstatat", Err: syscall.EIO} },
+			attempt:         catalog.ScanAttemptID{7},
+			generation:      catalog.DirectoryGeneration{9},
+			wantDeferredLog: true,
+			wantCause:       "fstatat: " + syscall.EIO.Error(),
+		},
+		{
+			name: "path error strips host path and correlates directory id alone",
+			probeErr: func(dirPath string) error {
+				return &fs.PathError{Op: "SyscallConn.Control", Path: dirPath, Err: syscall.EIO}
+			},
+			wantDeferredLog: true,
+			wantCause:       syscall.EIO.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dirPath := filepath.Join(root, "dir")
+			if err := os.Mkdir(dirPath, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "file.txt"), []byte("content"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stream, err := diag.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { stream.Close() })
+			source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+				Paths: []string{root}, SyntheticRoot: catalog.DirectoryID{1}, Diagnostics: stream.Sink(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = source.Close() })
+			probed := 0
+			source.probeChildTraversalFn = func(*os.File) error {
+				probed++
+				if tc.probeErr == nil {
+					return nil
+				}
+				return tc.probeErr(dirPath)
+			}
+			children := &collectingScanChildren{}
+			selectedRoot := source.SelectedRoots()[0]
+			rootID, _ := selectedRoot.DirectoryID()
+			result, err := source.ScanDirectory(t.Context(), catalog.ScanRequest{
+				Directory: selectedRoot, AttemptID: tc.attempt, Generation: tc.generation,
+				Work: &countingScanWork{}, Children: children,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream.Close()
+			if probed != 1 {
+				t.Fatalf("traversal probes = %d, want exactly one for the child directory and none for files", probed)
+			}
+			names := map[string]bool{}
+			for _, child := range children.items {
+				names[child.Name] = true
+			}
+			if !names["file.txt"] || names["dir"] == tc.omitted || (result.OmittedCount == 1) != tc.omitted {
+				t.Fatalf("scan=%+v children=%v, want dir omitted=%t", result, names, tc.omitted)
+			}
+			deferredTraces := 0
+			for record := range stream.Records() {
+				if record.Name() != "catalog_source_policy" || record.Payload().Get("decision").Text() != "traversal_probe_deferred" {
+					continue
+				}
+				deferredTraces++
+				if record.Correlation().Get("directory_id").Text() != diag.Identity(rootID.Bytes()).Text() ||
+					record.Correlation().Get("scan_attempt_id").Text() != diag.Identity(tc.attempt.Bytes()).Text() ||
+					record.Correlation().Get("generation_id").Text() != diag.Identity(tc.generation.Bytes()).Text() {
+					t.Fatalf("deferred probe trace lost scan correlation: %+v", record.Correlation())
+				}
+				if gotPath := record.Payload().Get("relative_path").Text(); gotPath != "dir" {
+					t.Fatalf("deferred probe trace relative_path = %q, want %q", gotPath, "dir")
+				}
+				causeText := record.Payload().Get("cause").Text()
+				if causeText != tc.wantCause || strings.Contains(causeText, root) {
+					t.Fatalf("deferred probe trace cause = %q, want %q without host path %q", causeText, tc.wantCause, root)
+				}
+			}
+			wantTraces := 0
+			if tc.wantDeferredLog {
+				wantTraces = 1
+			}
+			if deferredTraces != wantTraces {
+				t.Fatalf("deferred probe traces = %d, want %d", deferredTraces, wantTraces)
+			}
+		})
+	}
+
+	t.Run("close error on denied child surfaces as transient scan error", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+			Paths: []string{root}, SyntheticRoot: catalog.DirectoryID{1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = source.Close() })
+		source.probeChildTraversalFn = func(handle *os.File) error {
+			// Closing the handle here makes scanChild's subsequent handle.Close()
+			// return fs.ErrClosed so we verify close errors are not discarded.
+			_ = handle.Close()
+			return &os.SyscallError{Syscall: "fstatat", Err: syscall.EACCES}
+		}
+		_, err = source.ScanDirectory(t.Context(), catalog.ScanRequest{
+			Directory: source.SelectedRoots()[0], Work: &countingScanWork{}, Children: &collectingScanChildren{},
+		})
+		var scanErr *catalog.ScanError
+		if !errors.Is(err, fs.ErrClosed) || !errors.As(err, &scanErr) {
+			t.Fatalf("ScanDirectory err = %v, want transient *catalog.ScanError wrapping fs.ErrClosed", err)
 		}
 	})
 }

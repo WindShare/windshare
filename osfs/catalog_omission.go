@@ -155,6 +155,36 @@ func (source *SelectedCatalogSource) traceSelectedRootLink(slot RootSlot, audit 
 	source.diagnostics.Emit(diag.New("catalog_source_policy", fields))
 }
 
+func (source *SelectedCatalogSource) traceChildTraversalProbeDeferred(
+	request catalog.ScanRequest, parent sourceLocation, name string, err error,
+) {
+	if !source.diagnostics.Enabled() || err == nil {
+		return
+	}
+	fields := diag.Fields{
+		"root_slot":     diag.Uint(uint64(parent.RootSlot())),
+		"relative_path": diag.Text(filepath.ToSlash(filepath.Join(parent.RelativePath(), name))),
+		"decision":      diag.Text("traversal_probe_deferred"),
+		"cause":         diag.Text(diagnosticErrorCause(err)),
+	}
+	record := diag.New("catalog_source_policy", fields)
+	directory, _ := request.Directory.DirectoryID()
+	if !directory.IsZero() || !request.AttemptID.IsZero() || !request.Generation.IsZero() {
+		record = record.Correlate(catalogScanCorrelation(request))
+	}
+	source.diagnostics.Emit(record)
+}
+
+// diagnosticErrorCause strips native host paths wrapped inside fs.PathError so
+// diagnostic traces retain the underlying OS cause without leaking host layout.
+func diagnosticErrorCause(err error) string {
+	var pathErr *fs.PathError
+	if errors.As(err, &pathErr) && pathErr.Err != nil {
+		return pathErr.Err.Error()
+	}
+	return err.Error()
+}
+
 func (source *SelectedCatalogSource) traceCatalogOmissionSummary(request catalog.ScanRequest, count uint64) {
 	if count == 0 || !source.diagnostics.Enabled() {
 		return

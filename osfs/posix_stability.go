@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/diagnostics"
+	"golang.org/x/sys/unix"
 )
 
 const posixMutationTokenBytes = 56
@@ -30,6 +31,36 @@ func platformCatalogBaseline(file *os.File) (catalog.SourceIdentity, catalog.Ver
 
 func newPlatformRootedRevisionSource(roots []*os.Root, sink diagnostics.Sink) (*RootedRevisionSource, error) {
 	return newRetainedRootedRevisionSource(roots, POSIXStabilityBinder{}, nil, sink)
+}
+
+// probeDirectoryTraversal looks up "." through an opened directory. POSIX
+// read permission without search permission lists names but cannot open or
+// stat any entry, which is exactly what a later scan of the directory needs.
+// fstatat needs no extra descriptor, so the probe cannot add EMFILE pressure.
+func probeDirectoryTraversal(handle *os.File) error {
+	if handle == nil {
+		return os.ErrInvalid
+	}
+	conn, err := handle.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var probeErr error
+	if err := conn.Control(func(fd uintptr) {
+		var stat unix.Stat_t
+		for {
+			probeErr = unix.Fstatat(int(fd), ".", &stat, unix.AT_SYMLINK_NOFOLLOW)
+			if !errors.Is(probeErr, unix.EINTR) {
+				return
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	if probeErr != nil {
+		return &os.SyscallError{Syscall: "fstatat", Err: probeErr}
+	}
+	return nil
 }
 
 type posixMutationToken struct {

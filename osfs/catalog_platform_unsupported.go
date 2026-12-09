@@ -22,3 +22,7 @@ func platformCatalogBaseline(*os.File) (catalog.SourceIdentity, catalog.VersionC
 func newPlatformRootedRevisionSource([]*os.Root, diagnostics.Sink) (*RootedRevisionSource, error) {
 	return nil, content.ErrUnsupportedStability
 }
+
+// probeDirectoryTraversal is a no-op on platforms outside windows/linux/darwin,
+// where catalog stability itself is unsupported.
+func probeDirectoryTraversal(*os.File) error { return nil }

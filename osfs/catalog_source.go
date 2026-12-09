@@ -64,6 +64,8 @@ type SelectedCatalogSource struct {
 	closed               bool
 	inspectChildHandleFn func(string, *os.File) (openedSourceHandle, error)
 	catalogBaselineFn    func(*os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error)
+	// probeChildTraversalFn replaces the native traversal probe in tests.
+	probeChildTraversalFn func(*os.File) error
 }
 
 func NewSelectedCatalogSource(config SelectedCatalogSourceConfig) (*SelectedCatalogSource, error) {
@@ -457,7 +459,7 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 			if err := request.Work.Consume(1); err != nil {
 				return catalogOmissions{}, [sha256.Size]byte{}, err
 			}
-			child, omission, audit, err := source.scanChild(ctx, directory, handle, locator, entry)
+			child, omission, audit, err := source.scanChild(ctx, request, directory, handle, locator, entry)
 			if err != nil {
 				return catalogOmissions{}, [sha256.Size]byte{}, err
 			}
@@ -543,8 +545,41 @@ func (source *SelectedCatalogSource) catalogBaseline(handle *os.File) (catalog.S
 	return platformCatalogBaseline(handle)
 }
 
+func (source *SelectedCatalogSource) probeChildTraversal(handle *os.File) error {
+	if source.probeChildTraversalFn != nil {
+		return source.probeChildTraversalFn(handle)
+	}
+	return probeDirectoryTraversal(handle)
+}
+
+// childTraversalDenied reports whether an opened child directory lacks search
+// permission and must be omitted as access_denied. Non-permission probe errors
+// are traced and deferred so the directory's own scan keeps its existing
+// stale, transient, or permanent classification.
+func (source *SelectedCatalogSource) childTraversalDenied(
+	request catalog.ScanRequest,
+	parent sourceLocation,
+	name string,
+	kind sourceEntryKind,
+	handle *os.File,
+) bool {
+	if kind != sourceEntryDirectory {
+		return false
+	}
+	probeErr := source.probeChildTraversal(handle)
+	if probeErr == nil {
+		return false
+	}
+	if errors.Is(probeErr, fs.ErrPermission) {
+		return true
+	}
+	source.traceChildTraversalProbeDeferred(request, parent, name, probeErr)
+	return false
+}
+
 func (source *SelectedCatalogSource) scanChild(
 	ctx context.Context,
+	request catalog.ScanRequest,
 	directory *os.Root,
 	dirHandle *os.File,
 	parentLocator sourceLocation,
@@ -595,6 +630,12 @@ func (source *SelectedCatalogSource) scanChild(
 	if !sameObject || opened.kind != kind {
 		_ = handle.Close()
 		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
+	}
+	if source.childTraversalDenied(request, parentLocator, name, opened.kind, handle) {
+		if closeErr := handle.Close(); closeErr != nil {
+			return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewTransientScanError(closeErr, 0)
+		}
+		return catalog.ScannedChild{}, catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionAccessDenied}, sourceEntryAudit{}, nil
 	}
 	identity, candidate, baselineErr := source.catalogBaseline(handle)
 	closeErr := handle.Close()
