@@ -1,12 +1,95 @@
 use std::{
+    borrow::Cow,
+    ffi::OsStr,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
+    process::{Command, Output},
 };
 
 const OVERLAY_VIRTUAL_GO_FILE: &str = "cmd/windshare-host/supershare_origin_override.go";
 const OVERLAY_GO_FILENAME: &str = "supershare_origin_override.go";
 const OVERLAY_JSON_FILENAME: &str = "supershare_origin_overlay.json";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GoflagsSource {
+    ProcessEnv,
+    GoEnv,
+}
+
+impl GoflagsSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProcessEnv => "GOFLAGS",
+            Self::GoEnv => "go env GOFLAGS",
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct EffectiveGoflags<'a> {
+    pub value: Cow<'a, str>,
+    pub source: GoflagsSource,
+}
+
+/// Resolves the effective `GOFLAGS` that `go build` will apply.
+///
+/// Matches Go's `cfg.Getenv("GOFLAGS")` precedence: any non-empty process
+/// `GOFLAGS` wins directly (including whitespace-only values such as `" "`
+/// that suppress persisted flags), while an absent or empty process `GOFLAGS`
+/// falls back to `go env GOFLAGS`.
+pub fn resolve_effective_goflags<F, E>(
+    process_goflags: Option<&OsStr>,
+    read_go_env: F,
+) -> Result<EffectiveGoflags<'_>, E>
+where
+    F: FnOnce() -> Result<String, E>,
+{
+    if let Some(raw) = process_goflags
+        && !raw.is_empty()
+    {
+        return Ok(EffectiveGoflags {
+            // Lossy decoding preserves ASCII tokens (`-overlay`) even if a Unix
+            // path in GOFLAGS contains non-UTF-8 bytes, avoiding fail-open skips.
+            value: raw.to_string_lossy(),
+            source: GoflagsSource::ProcessEnv,
+        });
+    }
+    Ok(EffectiveGoflags {
+        value: Cow::Owned(read_go_env()?),
+        source: GoflagsSource::GoEnv,
+    })
+}
+
+/// Builds the `go env GOFLAGS` probe used when process `GOFLAGS` is absent or
+/// empty, keeping caller `GOENV` active while matching the host build's
+/// `GOWORK` and `GOTOOLCHAIN` isolation.
+pub fn go_env_goflags_command(root: &Path) -> Command {
+    let mut command = Command::new("go");
+    command
+        .current_dir(root)
+        .env("GOWORK", "off")
+        .env("GOTOOLCHAIN", "local")
+        .args(["env", "GOFLAGS"]);
+    command
+}
+
+/// Extracts the effective `GOFLAGS` string from `go env GOFLAGS` output.
+pub fn parse_go_env_goflags_output(output: &Output) -> Result<String, String> {
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("`go env GOFLAGS` exited with {}", output.status)
+        } else {
+            format!("`go env GOFLAGS` failed: {detail}")
+        });
+    }
+    // Lossy decoding preserves ASCII flag tokens even when a persisted Unix
+    // path contains non-UTF-8 bytes.
+    let raw = String::from_utf8_lossy(&output.stdout);
+    Ok(raw.trim_end_matches(['\r', '\n']).to_owned())
+}
 
 /// Detects `-overlay` / `--overlay` in `GOFLAGS` using Go's `quoted.Split`
 /// tokenizing rules so we fail fast instead of silently shadowing a caller's

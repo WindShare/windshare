@@ -64,6 +64,31 @@ fn validate_supershare_origin(root: &Path, raw: &str, host_target: HostGoTarget)
     canonical.to_owned()
 }
 
+fn read_go_env_goflags(root: &Path) -> Result<String, String> {
+    let output = build_overlay::go_env_goflags_command(root)
+        .output()
+        .map_err(|error| format!("Install Go to inspect effective GOFLAGS: {error}"))?;
+    build_overlay::parse_go_env_goflags_output(&output)
+}
+
+fn ensure_no_conflicting_overlay(root: &Path) {
+    let process_goflags = env::var_os("GOFLAGS");
+    let effective =
+        build_overlay::resolve_effective_goflags(process_goflags.as_deref(), || {
+            read_go_env_goflags(root)
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "Failed to inspect effective GOFLAGS before injecting {SUPERSHARE_ORIGIN_ENV} -overlay: {error}"
+            )
+        });
+    assert!(
+        !build_overlay::goflags_sets_overlay(&effective.value),
+        "{SUPERSHARE_ORIGIN_ENV} injects a Go -overlay and cannot be combined with -overlay in {}",
+        effective.source.label()
+    );
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let root = manifest.ancestors().nth(3).expect("repository root");
@@ -79,6 +104,7 @@ fn main() {
     let host_target = HostGoTarget::from_cargo(&target_os, &target_arch, target_endian.as_deref())
         .unwrap_or_else(|| panic!("Unsupported desktop host: {target_os:?}"));
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=GOENV");
     println!("cargo:rerun-if-env-changed=GOFLAGS");
     for path in [
         "go.mod",
@@ -113,15 +139,7 @@ fn main() {
         .args(["build", "-trimpath", "-buildmode=c-shared"]);
     host_target.apply(&mut go);
     if let Some(origin) = resolve_supershare_origin(root, host_target) {
-        if let Some(goflags) = env::var_os("GOFLAGS")
-            && goflags
-                .to_str()
-                .is_some_and(build_overlay::goflags_sets_overlay)
-        {
-            panic!(
-                "{SUPERSHARE_ORIGIN_ENV} injects a Go -overlay and cannot be combined with -overlay in GOFLAGS"
-            );
-        }
+        ensure_no_conflicting_overlay(root);
         // Inject via an OUT_DIR overlay instead of `-ldflags=-X=...` so
         // caller-supplied `-ldflags` in GOFLAGS (e.g. `-s -w` or hardening
         // `-extldflags`) are preserved rather than silently overwritten.
