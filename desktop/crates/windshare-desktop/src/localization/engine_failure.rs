@@ -1,13 +1,12 @@
 use super::Language;
 use std::fmt::Write as _;
-use windshare_host::{Failure, ReceiveTransfer};
+use windshare_host::{Failure, ReceiveCleanupScope, ReceiveTransfer};
 
 #[cfg(test)]
 #[path = "engine_failure_tests.rs"]
 mod tests;
 
 const MIN_HUMAN_RETRY_AFTER_MS: i64 = 1_000;
-const CODE_RECEIVE_TEARDOWN_FAILED: &str = "receive_teardown_failed";
 
 impl Language {
     pub fn engine_failure_message(self, failure: &Failure) -> Option<String> {
@@ -26,34 +25,46 @@ impl Language {
         Some(self.append_retry_after(base.to_owned(), failure.retry_after_ms))
     }
 
-    /// Formats a teardown/cleanup failure using cleanup-specific wording so local
-    /// cleanup errors (such as `deadline` or `output_failed`) never display
-    /// misleading network-transfer or write-path copy.
-    pub fn cleanup_failure_message(self, failure: &Failure) -> String {
+    /// Formats a teardown/cleanup failure using explicit scope-specific wording so
+    /// output cleanup errors never reuse network/write copy and runtime teardown
+    /// errors never misreport temporary-file cleanup problems.
+    pub fn cleanup_failure_message(self, failure: &Failure, scope: ReceiveCleanupScope) -> String {
         if let Some(config) = failure.config_failure.as_deref() {
             return self.config_failure_error(config);
         }
-        let base = self
-            .host_failure_text(&failure.code)
-            .or_else(|| self.cleanup_engine_code_text(failure))
-            .or_else(|| self.engine_code_text(failure));
-        if let Some(text) = base {
-            return self.append_retry_after(text.to_owned(), failure.retry_after_ms);
+        match scope {
+            ReceiveCleanupScope::Runtime => self.append_retry_after(
+                self.runtime_teardown_text().to_owned(),
+                failure.retry_after_ms,
+            ),
+            ReceiveCleanupScope::Output => {
+                let base = self
+                    .host_failure_text(&failure.code)
+                    .or_else(|| self.cleanup_engine_code_text(failure))
+                    .or_else(|| self.engine_code_text(failure));
+                if let Some(text) = base {
+                    return self.append_retry_after(text.to_owned(), failure.retry_after_ms);
+                }
+                if !failure.message.trim().is_empty() {
+                    return failure.message.clone();
+                }
+                self.cleanup_unexpected_text().to_owned()
+            }
         }
-        if !failure.message.trim().is_empty() {
-            return failure.message.clone();
-        }
-        self.cleanup_unexpected_text().to_owned()
     }
 
-    pub fn secondary_cleanup_failure_message(self, failure: &Failure) -> String {
-        let detail = self.cleanup_failure_message(failure);
-        if failure.code == CODE_RECEIVE_TEARDOWN_FAILED {
-            return detail;
-        }
-        match self {
-            Self::English => format!("Cleanup also failed: {detail}"),
-            Self::SimplifiedChinese => format!("清理也失败了：{detail}"),
+    pub fn secondary_cleanup_failure_message(
+        self,
+        failure: &Failure,
+        scope: ReceiveCleanupScope,
+    ) -> String {
+        let detail = self.cleanup_failure_message(failure, scope);
+        match scope {
+            ReceiveCleanupScope::Runtime => detail,
+            ReceiveCleanupScope::Output => match self {
+                Self::English => format!("Cleanup also failed: {detail}"),
+                Self::SimplifiedChinese => format!("清理也失败了：{detail}"),
+            },
         }
     }
 
@@ -79,6 +90,13 @@ impl Language {
         match self {
             Self::English => "An unexpected error occurred while cleaning up temporary files.",
             Self::SimplifiedChinese => "清理临时文件时发生意外错误。",
+        }
+    }
+
+    const fn runtime_teardown_text(self) -> &'static str {
+        match self {
+            Self::English => "Failed to close the transfer connection cleanly.",
+            Self::SimplifiedChinese => "未能正常关闭传输连接。",
         }
     }
 
@@ -166,16 +184,18 @@ impl Language {
             (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_CLEANUP_PENDING) => {
                 "上次清理未完成，请关闭占用该目录的程序后重试清理。"
             }
-            (Self::English, "destination-ownership-unknown") => {
+            (Self::English, ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN) => {
                 "The target folder or file changed outside WindShare."
             }
-            (Self::SimplifiedChinese, "destination-ownership-unknown") => {
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN) => {
                 "目标文件夹或文件在 WindShare 外部发生了变化。"
             }
-            (Self::English, "lease-ownership-unknown") => {
+            (Self::English, ReceiveTransfer::ATTENTION_LEASE_OWNERSHIP_UNKNOWN) => {
                 "The download lock could not be verified safely."
             }
-            (Self::SimplifiedChinese, "lease-ownership-unknown") => "无法安全验证下载锁状态。",
+            (Self::SimplifiedChinese, ReceiveTransfer::ATTENTION_LEASE_OWNERSHIP_UNKNOWN) => {
+                "无法安全验证下载锁状态。"
+            }
             (Self::English, _) => {
                 "Saved partial data could not be resumed safely. Clear it to start fresh."
             }
@@ -227,12 +247,6 @@ impl Language {
             }
             (Self::SimplifiedChinese, "discard_needs_attention") => {
                 Some("暂时无法安全清除未完成的下载数据。")
-            }
-            (Self::English, CODE_RECEIVE_TEARDOWN_FAILED) => {
-                Some("Failed to close the transfer connection cleanly.")
-            }
-            (Self::SimplifiedChinese, CODE_RECEIVE_TEARDOWN_FAILED) => {
-                Some("未能正常关闭传输连接。")
             }
             (Self::English, "invalid_destination") => Some("Choose a valid download folder."),
             (Self::SimplifiedChinese, "invalid_destination") => Some("请选择有效的保存目录。"),

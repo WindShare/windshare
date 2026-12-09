@@ -10,7 +10,7 @@ use crate::{
     localization::{Language, Text, language},
     model::{Action, Page},
     motion::reveal,
-    transfers::discard_action_tooltip,
+    transfers::{discard_action_tooltip, should_promote_retry_cleanup},
 };
 use gpui::{Div, FocusHandle, prelude::*, px};
 use std::{fmt::Write as _, time::Instant};
@@ -257,7 +257,9 @@ impl Desktop {
                 .is_some_and(|transfer| transfer.state == ReceiveTransferState::Reconnecting);
         let show_stopped = session.state == ReceiveSessionState::Stopped
             && inline_transfer.is_none_or(|transfer| {
-                transfer.state != ReceiveTransferState::Completed && !transfer.has_error()
+                transfer.state != ReceiveTransferState::Completed
+                    && transfer.error.is_none()
+                    && !transfer.has_output_cleanup_error()
             });
 
         column()
@@ -610,10 +612,15 @@ impl Desktop {
         if transfer.can_discard {
             let confirm = transfer.has_reusable_progress();
             let tip = discard_action_tooltip(transfer);
+            let (icon_kind, style) = if should_promote_retry_cleanup(transfer) {
+                (Icon::Refresh, ButtonStyle::Secondary)
+            } else {
+                (Icon::Trash, ButtonStyle::Ghost)
+            };
             actions = actions.child(
                 Button::new("inline-discard", locale.text(tip))
-                    .icon(Icon::Trash)
-                    .style(ButtonStyle::Ghost)
+                    .icon(icon_kind)
+                    .style(style)
                     .on_press(cx.listener(move |this, (), window, cx| {
                         this.confirm_discard_native_receive(&op_id, confirm, window, cx);
                     })),

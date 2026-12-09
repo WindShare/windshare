@@ -79,6 +79,7 @@ fn transfer(
         can_dismiss: !state.is_active(),
         error: None,
         cleanup_error: None,
+        cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,
@@ -141,6 +142,30 @@ fn dock_prioritizes_fault_paused_above_user_paused() {
     let dock = select_share_transfer_dock(&model, &session("inst-a"), |_| false).unwrap();
     assert_eq!(dock.primary.operation_id, "paused-full");
     assert_eq!(dock.represented_ops, vec!["paused-full", "paused-user"]);
+
+    // Non-output runtime teardown failures neither promote Completed transfers above
+    // Paused work nor treat user-initiated pauses as fault pauses.
+    let mut done_runtime = transfer("done-rt", "inst-a", ReceiveTransferState::Completed, false);
+    done_runtime.cleanup_error = Some(Failure::new("receive_teardown_failed", "socket close"));
+    done_runtime.cleanup_scope = Some(windshare_host::ReceiveCleanupScope::Runtime);
+    let mut paused_runtime = transfer("paused-rt", "inst-a", ReceiveTransferState::Paused, false);
+    paused_runtime.cleanup_error = Some(Failure::new("receive_teardown_failed", "socket close"));
+    paused_runtime.cleanup_scope = Some(windshare_host::ReceiveCleanupScope::Runtime);
+    let runtime_model = Model {
+        receives: vec![
+            done_runtime,
+            transfer("paused-user", "inst-a", ReceiveTransferState::Paused, false),
+            paused_runtime,
+        ],
+        ..Model::default()
+    };
+    let runtime_dock =
+        select_share_transfer_dock(&runtime_model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(runtime_dock.primary.operation_id, "paused-user");
+    assert_eq!(
+        runtime_dock.represented_ops,
+        vec!["paused-user", "paused-rt", "done-rt"]
+    );
 }
 
 #[test]

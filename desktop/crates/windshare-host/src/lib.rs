@@ -53,13 +53,13 @@ pub fn check_host() -> anyhow::Result<()> {
 pub use model::{
     BlockingReason, BrowseLoading, Completion, Connection, CreationBlock, Failure, Model,
     Operation, OperationState, Outcome, PendingReceiveTarget, ReceiveBreadcrumb,
-    ReceiveBrowseInput, ReceiveConnectivity, ReceiveContentPath, ReceiveContinuation,
-    ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure, ReceiveOpenInput,
-    ReceivePageError, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession, ReceiveSessionState,
-    ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState, RecoveryAction, RelayAvailability,
-    RelayStatus, SelectedRoot, Selection, SelectionCollision, SenderTrace, SenderTraceChange,
-    Share, ShareState, Snapshot, SourceInvalidName, SourceOmission, SourceOmissions, StopReason,
-    UnfinishedWork,
+    ReceiveBrowseInput, ReceiveCleanupScope, ReceiveConnectivity, ReceiveContentPath,
+    ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
+    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection, SelectionCollision,
+    SenderTrace, SenderTraceChange, Share, ShareState, Snapshot, SourceInvalidName, SourceOmission,
+    SourceOmissions, StopReason, UnfinishedWork,
 };
 pub use preview::{
     PreviewCancelToken, ReceivePreviewData, ReceivePreviewError, ReceivePreviewImageFormat,

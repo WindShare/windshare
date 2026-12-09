@@ -299,6 +299,15 @@ impl ReceiveContinuation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiveCleanupScope {
+    /// Local destination/checkpoint teardown failure that leaves on-disk state requiring attention.
+    Output,
+    /// Non-output runtime/connection teardown failure whose on-disk files and checkpoints remain intact.
+    Runtime,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveTransfer {
@@ -369,6 +378,8 @@ pub struct ReceiveTransfer {
     #[serde(default)]
     pub cleanup_error: Option<Failure>,
     #[serde(default)]
+    pub cleanup_scope: Option<ReceiveCleanupScope>,
+    #[serde(default)]
     pub item_failures: Vec<ReceiveItemFailure>,
     #[serde(default)]
     pub omitted_item_failures: u64,
@@ -393,6 +404,9 @@ pub enum ReceiveRecoveryIntent {
 
 impl ReceiveTransfer {
     pub const ATTENTION_CLEANUP_PENDING: &'static str = "cleanup_pending";
+    pub const ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN: &'static str =
+        "destination-ownership-unknown";
+    pub const ATTENTION_LEASE_OWNERSHIP_UNKNOWN: &'static str = "lease-ownership-unknown";
 
     pub const fn is_active(&self) -> bool {
         self.state.is_active() && !self.external_running
@@ -400,6 +414,17 @@ impl ReceiveTransfer {
 
     pub fn is_cleanup_pending(&self) -> bool {
         self.attention == Self::ATTENTION_CLEANUP_PENDING
+    }
+
+    /// True when `attention` names a specific actionable wire reason rather
+    /// than a generic fallback attention marker.
+    pub fn has_specific_attention(&self) -> bool {
+        matches!(
+            self.attention.as_str(),
+            Self::ATTENTION_CLEANUP_PENDING
+                | Self::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN
+                | Self::ATTENTION_LEASE_OWNERSHIP_UNKNOWN
+        )
     }
 
     pub const fn is_clearable_completed(&self) -> bool {
@@ -427,16 +452,43 @@ impl ReceiveTransfer {
                 || self.published_files > 0)
     }
 
+    /// Pairs any cleanup failure with its effective scope, failing closed as
+    /// `Output` when a cleanup error arrives without an explicit scope so local
+    /// disk safety and inspection gating are never weakened.
+    pub const fn cleanup_failure(&self) -> Option<(&Failure, ReceiveCleanupScope)> {
+        match self.cleanup_error.as_ref() {
+            Some(failure) => {
+                let scope = match self.cleanup_scope {
+                    Some(scope) => scope,
+                    None => ReceiveCleanupScope::Output,
+                };
+                Some((failure, scope))
+            }
+            None => None,
+        }
+    }
+
+    /// True when an output-scoped (or unclassified, failing closed) cleanup
+    /// failure is present, indicating on-disk state may require attention.
+    pub const fn has_output_cleanup_error(&self) -> bool {
+        matches!(
+            self.cleanup_failure(),
+            Some((_, ReceiveCleanupScope::Output))
+        )
+    }
+
     /// True when either a primary transfer/action error or a teardown/cleanup
     /// error is present on this transfer.
     pub const fn has_error(&self) -> bool {
         self.error.is_some() || self.cleanup_error.is_some()
     }
 
-    /// True when the transfer paused because of a fault (such as disk full, a
-    /// broken session, or a cleanup failure) rather than an explicit user pause.
+    /// True when the transfer paused because of a blocking fault (such as disk
+    /// full, a broken session, or an output cleanup failure) rather than an
+    /// explicit user pause (even if non-output runtime teardown also failed).
     pub const fn is_fault_paused(&self) -> bool {
-        matches!(self.state, ReceiveTransferState::Paused) && self.has_error()
+        matches!(self.state, ReceiveTransferState::Paused)
+            && (self.error.is_some() || self.has_output_cleanup_error())
     }
 
     /// True when an idle transfer ended solely because its share stopped and
@@ -454,7 +506,7 @@ impl ReceiveTransfer {
 
     pub const fn needs_attention(&self) -> bool {
         !self.attention.is_empty()
-            || self.cleanup_error.is_some()
+            || self.has_output_cleanup_error()
             || (matches!(
                 self.state,
                 ReceiveTransferState::Failed | ReceiveTransferState::Partial

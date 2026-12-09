@@ -4,8 +4,8 @@ mod summary;
 
 pub use state::{
     ActiveReceiveSummary, TransferCounts, TransferDetailsExpansion, TransferFilter,
-    TransferSection, discard_action_tooltip, summarize_active_receives,
-    transfer_status_presentation,
+    TransferSection, discard_action_tooltip, should_promote_retry_cleanup,
+    summarize_active_receives, transfer_status_presentation,
 };
 
 use crate::{

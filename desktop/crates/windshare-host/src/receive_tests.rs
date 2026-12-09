@@ -67,6 +67,7 @@ fn paused_transfer(operation_id: &str, share_instance: &str, target_path: &str) 
         can_dismiss: true,
         error: None,
         cleanup_error: None,
+        cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,

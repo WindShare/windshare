@@ -7,7 +7,9 @@ use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
     model::{Action, Page},
-    transfers::{discard_action_tooltip, transfer_status_presentation},
+    transfers::{
+        discard_action_tooltip, should_promote_retry_cleanup, transfer_status_presentation,
+    },
 };
 use gpui::{Div, FontWeight, div, prelude::*, px};
 use std::time::Instant;
@@ -384,17 +386,22 @@ impl Desktop {
         if transfer.can_discard {
             let discard_id = op_id.clone();
             let confirm = transfer.has_reusable_progress();
-            let tip = discard_action_tooltip(transfer);
-            actions = actions.child(
+            let button = if should_promote_retry_cleanup(transfer) {
+                Button::new("dock-discard", locale.text(Text::RetryCleanup))
+                    .icon(Icon::Refresh)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+            } else {
+                let tip = discard_action_tooltip(transfer);
                 Button::new("dock-discard", "")
                     .icon(Icon::Trash)
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(tip))
-                    .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
-                    })),
-            );
+            };
+            actions = actions.child(button.on_press(cx.listener(move |this, (), window, cx| {
+                this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
+            })));
         }
         actions = Self::append_dock_transfers_link(actions, extra_count, true, compact, cx);
         if !transfer.is_active() {

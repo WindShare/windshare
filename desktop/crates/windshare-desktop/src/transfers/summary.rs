@@ -9,7 +9,7 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use std::fmt::Write as _;
-use windshare_host::{ReceiveTransfer, ReceiveTransferState};
+use windshare_host::{ReceiveCleanupScope, ReceiveTransfer, ReceiveTransferState};
 use windshare_ui::{Theme, Tone, column, row};
 
 const MAX_ITEM_FAILURE_HINTS: usize = 2;
@@ -152,9 +152,11 @@ impl Desktop {
         locale: Language,
     ) -> Option<Div> {
         let mut primary_parts = Vec::new();
-        if let Some(primary) = transfer_primary_notice(transfer) {
-            primary_parts.push(Self::render_transfer_notice(primary, locale, true).0);
-        }
+        let notice_tone = transfer_primary_notice(transfer).map(|primary| {
+            let (text, tone) = Self::render_transfer_notice(primary, locale, true);
+            primary_parts.push(text);
+            tone
+        });
         if !transfer.item_failures.is_empty() {
             let names: Vec<String> = transfer
                 .item_failures
@@ -173,6 +175,11 @@ impl Desktop {
             }
             primary_parts.push(summary);
         }
+        let primary_tone = if transfer.item_failures.is_empty() {
+            notice_tone.unwrap_or(Tone::Rose)
+        } else {
+            Tone::Rose
+        };
         let secondary = transfer_secondary_notice(transfer)
             .map(|notice| Self::render_transfer_notice(notice, locale, false));
         match (primary_parts.is_empty(), secondary) {
@@ -180,7 +187,7 @@ impl Desktop {
             (false, None) => Some(
                 theme
                     .caption(primary_parts.join(" · "))
-                    .text_color(Tone::Rose.text(theme)),
+                    .text_color(primary_tone.text(theme)),
             ),
             (true, Some((text, tone))) => Some(theme.caption(text).text_color(tone.text(theme))),
             (false, Some((text, tone))) => Some(
@@ -189,10 +196,17 @@ impl Desktop {
                     .child(
                         theme
                             .caption(primary_parts.join(" · "))
-                            .text_color(Tone::Rose.text(theme)),
+                            .text_color(primary_tone.text(theme)),
                     )
                     .child(theme.caption(text).text_color(tone.text(theme))),
             ),
+        }
+    }
+
+    const fn cleanup_notice_tone(scope: ReceiveCleanupScope) -> Tone {
+        match scope {
+            ReceiveCleanupScope::Output => Tone::Rose,
+            ReceiveCleanupScope::Runtime => Tone::Peach,
         }
     }
 
@@ -203,12 +217,14 @@ impl Desktop {
     ) -> (String, Tone) {
         match notice {
             TransferNotice::PrimaryError(error) => (locale.failure_message(error), Tone::Rose),
-            TransferNotice::CleanupError(error) => {
-                (locale.cleanup_failure_message(error), Tone::Rose)
-            }
-            TransferNotice::SecondaryCleanupError(error) => {
-                (locale.secondary_cleanup_failure_message(error), Tone::Rose)
-            }
+            TransferNotice::CleanupError(error, scope) => (
+                locale.cleanup_failure_message(error, scope),
+                Self::cleanup_notice_tone(scope),
+            ),
+            TransferNotice::SecondaryCleanupError(error, scope) => (
+                locale.secondary_cleanup_failure_message(error, scope),
+                Self::cleanup_notice_tone(scope),
+            ),
             TransferNotice::Attention(attention) => (
                 locale.retained_attention_detail(attention).to_owned(),
                 Tone::Rose,

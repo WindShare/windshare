@@ -1,6 +1,6 @@
 use super::{
-    ReceiveBreadcrumb, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind, ReceivePageError,
-    ReceiveRecoveryIntent, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
+    ReceiveBreadcrumb, ReceiveCleanupScope, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
+    ReceivePageError, ReceiveRecoveryIntent, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
     ReceiveTransferKind, ReceiveTransferState,
 };
 use crate::Failure;
@@ -47,6 +47,7 @@ fn sample_transfer(state: ReceiveTransferState, error: Option<Failure>) -> Recei
         can_dismiss: state == ReceiveTransferState::Completed,
         error,
         cleanup_error: None,
+        cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,
@@ -340,7 +341,7 @@ fn single_file_source_changed_deserializes_and_disables_session_download() {
 }
 
 #[test]
-fn cleanup_error_deserializes_orthogonally_and_drives_fault_predicates() {
+fn cleanup_error_deserializes_orthogonally_and_fails_closed_without_scope() {
     let raw = r#"{
         "operation_id": "rx-clean",
         "name": "archive.tar",
@@ -350,20 +351,43 @@ fn cleanup_error_deserializes_orthogonally_and_drives_fault_predicates() {
             "code": "receive_cleanup_failed",
             "message": "context deadline exceeded",
             "engine_code": "deadline"
-        }
+        },
+        "cleanup_scope": "output"
     }"#;
     let transfer: ReceiveTransfer =
-        serde_json::from_str(raw).expect("valid receive transfer with cleanup_error");
+        serde_json::from_str(raw).expect("valid receive transfer with output cleanup_error");
     assert!(transfer.error.is_none());
-    let cleanup = transfer
-        .cleanup_error
-        .as_ref()
-        .expect("cleanup_error present");
+    let (cleanup, scope) = transfer.cleanup_failure().expect("cleanup_failure present");
+    assert_eq!(scope, ReceiveCleanupScope::Output);
     assert_eq!(cleanup.code, "receive_cleanup_failed");
     assert_eq!(cleanup.engine_code.as_deref(), Some("deadline"));
     assert!(transfer.has_error());
+    assert!(transfer.has_output_cleanup_error());
     assert!(transfer.needs_attention());
     assert!(transfer.has_details());
+
+    // Unclassified cleanup errors (omitted cleanup_scope) fail closed as Output.
+    let raw_unclassified = r#"{
+        "operation_id": "rx-clean-unclassified",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "paused",
+        "cleanup_error": {
+            "code": "receive_cleanup_failed",
+            "message": "io error"
+        }
+    }"#;
+    let unclassified: ReceiveTransfer = serde_json::from_str(raw_unclassified)
+        .expect("valid receive transfer with omitted cleanup_scope");
+    assert_eq!(unclassified.cleanup_scope, None);
+    assert_eq!(
+        unclassified.cleanup_failure().map(|(_, s)| s),
+        Some(ReceiveCleanupScope::Output)
+    );
+    assert!(unclassified.has_output_cleanup_error());
+    assert!(unclassified.is_fault_paused());
+    assert!(unclassified.needs_attention());
+    assert!(unclassified.has_details());
 
     // Omitting cleanup_error defaults cleanly to None for high-frequency snapshots.
     let raw_without = r#"{
@@ -375,30 +399,104 @@ fn cleanup_error_deserializes_orthogonally_and_drives_fault_predicates() {
     let paused: ReceiveTransfer =
         serde_json::from_str(raw_without).expect("valid receive transfer without cleanup_error");
     assert!(paused.cleanup_error.is_none());
+    assert!(paused.cleanup_scope.is_none());
+    assert!(paused.cleanup_failure().is_none());
     assert!(!paused.is_fault_paused());
     assert!(!paused.needs_attention());
     assert!(!paused.has_details());
+}
 
-    // A defensive Paused snapshot carrying only cleanup_error still surfaces as a fault pause.
-    let mut cleanup_paused = paused;
-    cleanup_paused.cleanup_error = Some(Failure::new("receive_cleanup_failed", "io error"));
-    assert!(cleanup_paused.is_fault_paused());
-    assert!(cleanup_paused.needs_attention());
-    assert!(cleanup_paused.has_details());
+#[test]
+fn runtime_cleanup_scope_preserves_completed_and_paused_while_output_inspection_gates_recovery() {
+    // Completed transfer with runtime teardown failure stays Completed without
+    // raising attention badges, keeps Open folder and Dismiss, and remains expandable.
+    let raw_completed_runtime = r#"{
+        "operation_id": "rx-done-runtime",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "completed",
+        "can_dismiss": true,
+        "cleanup_error": {
+            "code": "receive_teardown_failed",
+            "message": "socket close failed"
+        },
+        "cleanup_scope": "runtime"
+    }"#;
+    let completed_runtime: ReceiveTransfer = serde_json::from_str(raw_completed_runtime)
+        .expect("valid completed transfer with runtime cleanup_error");
+    assert_eq!(
+        completed_runtime.cleanup_failure().map(|(_, s)| s),
+        Some(ReceiveCleanupScope::Runtime)
+    );
+    assert!(completed_runtime.has_error());
+    assert!(!completed_runtime.has_output_cleanup_error());
+    assert!(!completed_runtime.is_fault_paused());
+    assert!(!completed_runtime.needs_attention());
+    assert!(completed_runtime.has_details());
+    assert!(completed_runtime.can_reveal_output());
+    assert!(completed_runtime.is_clearable_completed());
+    assert_eq!(
+        completed_runtime.recovery_intent(),
+        ReceiveRecoveryIntent::None
+    );
 
-    // Local inspection disables both resume and redownload via host gating/attention,
-    // while runtime teardown failures keep Retry/Resume enabled when host sets can_resume.
-    let mut inspected = sample_transfer(ReceiveTransferState::Failed, None);
-    inspected.attention = "needs_attention".into();
-    inspected.can_resume = false;
-    inspected.can_redownload = false;
-    inspected.cleanup_error = Some(Failure::new("receive_cleanup_failed", "authority close"));
-    assert_eq!(inspected.recovery_intent(), ReceiveRecoveryIntent::None);
+    // User-paused transfer with runtime teardown failure stays a normal resumable
+    // pause (not fault-paused, no attention alert) while retaining details.
+    let raw_paused_runtime = r#"{
+        "operation_id": "rx-paused-runtime",
+        "name": "archive.tar",
+        "destination_root": "C:/Downloads",
+        "state": "paused",
+        "can_resume": true,
+        "can_redownload": true,
+        "cleanup_error": {
+            "code": "receive_teardown_failed",
+            "message": "socket close failed"
+        },
+        "cleanup_scope": "runtime"
+    }"#;
+    let paused_runtime: ReceiveTransfer = serde_json::from_str(raw_paused_runtime)
+        .expect("valid paused transfer with runtime cleanup_error");
+    assert!(paused_runtime.has_error());
+    assert!(!paused_runtime.has_output_cleanup_error());
+    assert!(!paused_runtime.is_fault_paused());
+    assert!(!paused_runtime.needs_attention());
+    assert!(paused_runtime.has_details());
+    assert!(paused_runtime.shows_row_progress_bar());
+    assert_eq!(
+        paused_runtime.recovery_intent(),
+        ReceiveRecoveryIntent::Resume
+    );
+
+    // Pure in-memory inspection (empty attention, owned checkpoint) keeps discard-first
+    // Redownload while persistent disk attention disables both Resume and Redownload.
+    let mut mem_inspected = sample_transfer(ReceiveTransferState::Failed, None);
+    mem_inspected.can_resume = false;
+    mem_inspected.can_redownload = true;
+    mem_inspected.cleanup_error = Some(Failure::new("receive_cleanup_failed", "authority close"));
+    mem_inspected.cleanup_scope = Some(ReceiveCleanupScope::Output);
+    assert!(mem_inspected.has_output_cleanup_error());
+    assert!(mem_inspected.needs_attention());
+    assert_eq!(
+        mem_inspected.recovery_intent(),
+        ReceiveRecoveryIntent::Redownload
+    );
+
+    let mut disk_attention = mem_inspected;
+    disk_attention.attention = "needs_attention".into();
+    disk_attention.can_redownload = false;
+    assert_eq!(
+        disk_attention.recovery_intent(),
+        ReceiveRecoveryIntent::None
+    );
 
     let mut runtime_teardown = sample_transfer(ReceiveTransferState::Failed, None);
     runtime_teardown.can_resume = true;
     runtime_teardown.can_redownload = true;
     runtime_teardown.cleanup_error = Some(Failure::new("receive_teardown_failed", "socket close"));
+    runtime_teardown.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert!(!runtime_teardown.has_output_cleanup_error());
+    assert!(runtime_teardown.needs_attention());
     assert_eq!(
         runtime_teardown.recovery_intent(),
         ReceiveRecoveryIntent::Retry

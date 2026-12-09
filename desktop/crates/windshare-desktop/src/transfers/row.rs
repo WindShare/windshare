@@ -1,4 +1,4 @@
-use super::state::discard_action_tooltip;
+use super::state::{discard_action_tooltip, should_promote_retry_cleanup};
 use crate::{
     desktop::Desktop,
     localization::{Language, Text, language},
@@ -186,17 +186,22 @@ impl Desktop {
         if transfer.can_discard {
             let discard_id = op_id.clone();
             let confirm = transfer.has_reusable_progress();
-            let tip = discard_action_tooltip(transfer);
-            actions = actions.child(
+            let button = if should_promote_retry_cleanup(transfer) {
+                Button::new(("rx-discard", index), locale.text(Text::RetryCleanup))
+                    .icon(Icon::Refresh)
+                    .style(ButtonStyle::Secondary)
+                    .compact()
+            } else {
+                let tip = discard_action_tooltip(transfer);
                 Button::new(("rx-discard", index), "")
                     .icon(Icon::Trash)
                     .style(ButtonStyle::Ghost)
                     .compact()
                     .tooltip(locale.text(tip))
-                    .on_press(cx.listener(move |this, (), window, cx| {
-                        this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
-                    })),
-            );
+            };
+            actions = actions.child(button.on_press(cx.listener(move |this, (), window, cx| {
+                this.confirm_discard_native_receive(&discard_id, confirm, window, cx);
+            })));
         }
         if transfer.can_dismiss {
             let dismiss_id = op_id.clone();
@@ -515,7 +520,9 @@ fn should_stack_transfer_actions(transfer: &ReceiveTransfer) -> bool {
             labeled_buttons += 1;
         }
     }
-    if transfer.can_discard {
+    if should_promote_retry_cleanup(transfer) {
+        labeled_buttons += 1;
+    } else if transfer.can_discard {
         icon_buttons += 1;
     }
     if transfer.can_dismiss {

@@ -1,5 +1,5 @@
 use super::Language;
-use windshare_host::{Failure, ReceivePageError};
+use windshare_host::{Failure, ReceiveCleanupScope, ReceivePageError};
 
 #[test]
 fn host_failure_codes_localize_in_english_and_chinese() {
@@ -101,9 +101,11 @@ fn cleanup_failure_messages_use_cleanup_context_instead_of_network_or_write_copy
 
         for locale in [Language::English, Language::SimplifiedChinese] {
             let transfer_msg = locale.failure_message(&transfer_err);
-            let cleanup_msg = locale.cleanup_failure_message(&cleanup_err);
+            let cleanup_msg =
+                locale.cleanup_failure_message(&cleanup_err, ReceiveCleanupScope::Output);
             let discard_msg = locale.failure_message(&discard_err);
-            let secondary = locale.secondary_cleanup_failure_message(&cleanup_err);
+            let secondary =
+                locale.secondary_cleanup_failure_message(&cleanup_err, ReceiveCleanupScope::Output);
 
             assert_ne!(cleanup_msg, "");
             assert_ne!(
@@ -116,34 +118,38 @@ fn cleanup_failure_messages_use_cleanup_context_instead_of_network_or_write_copy
         }
     }
 
-    // Runtime connection teardown failures stay localized, distinct from local
-    // cleanup timeouts, and do not gain the local-cleanup secondary prefix.
-    let mut local_deadline = Failure::new("receive_cleanup_failed", "context deadline exceeded");
-    local_deadline.engine_code = Some("deadline".into());
-    let mut teardown_deadline =
-        Failure::new("receive_teardown_failed", "context deadline exceeded");
-    teardown_deadline.engine_code = Some("deadline".into());
+    // Explicit ReceiveCleanupScope drives routing regardless of wire failure.code
+    // so runtime teardown errors never fall back to temporary-file copy.
+    let mut shared_deadline = Failure::new("receive_cleanup_failed", "context deadline exceeded");
+    shared_deadline.engine_code = Some("deadline".into());
 
-    let teardown_en = Language::English.cleanup_failure_message(&teardown_deadline);
-    let teardown_zh = Language::SimplifiedChinese.cleanup_failure_message(&teardown_deadline);
+    let teardown_en =
+        Language::English.cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Runtime);
+    let teardown_zh = Language::SimplifiedChinese
+        .cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Runtime);
     assert_ne!(teardown_en, "");
     assert_ne!(teardown_zh, "");
     assert_ne!(teardown_en, teardown_zh);
     for locale in [Language::English, Language::SimplifiedChinese] {
-        let local_msg = locale.cleanup_failure_message(&local_deadline);
-        let teardown_msg = locale.cleanup_failure_message(&teardown_deadline);
-        assert_ne!(teardown_msg, local_msg);
+        let output_msg =
+            locale.cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Output);
+        let runtime_msg =
+            locale.cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Runtime);
+        assert_ne!(runtime_msg, output_msg);
         assert_eq!(
-            locale.secondary_cleanup_failure_message(&teardown_deadline),
-            teardown_msg
+            locale
+                .secondary_cleanup_failure_message(&shared_deadline, ReceiveCleanupScope::Runtime),
+            runtime_msg
         );
     }
 
-    // Empty raw messages still produce localized cleanup fallback copy.
+    // Empty raw messages still produce localized scope-specific fallback copy.
     let blank = Failure::new("receive_cleanup_failed", "   ");
-    assert_ne!(Language::English.cleanup_failure_message(&blank), "");
-    assert_ne!(
-        Language::SimplifiedChinese.cleanup_failure_message(&blank),
-        ""
-    );
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let blank_output = locale.cleanup_failure_message(&blank, ReceiveCleanupScope::Output);
+        let blank_runtime = locale.cleanup_failure_message(&blank, ReceiveCleanupScope::Runtime);
+        assert_ne!(blank_output, "");
+        assert_ne!(blank_runtime, "");
+        assert_ne!(blank_output, blank_runtime);
+    }
 }

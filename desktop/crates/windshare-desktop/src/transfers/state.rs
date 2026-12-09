@@ -3,7 +3,8 @@ use crate::{
     model::{Transfer, TransferState},
 };
 use windshare_host::{
-    Failure, ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferState,
+    Failure, ReceiveCleanupScope, ReceiveContentPath, ReceiveContinuation, ReceiveRecoveryIntent,
+    ReceiveTransfer, ReceiveTransferState,
 };
 use windshare_ui::Tone;
 
@@ -11,6 +12,7 @@ const CODE_DISCARD_CLEANUP_PENDING: &str = "discard_cleanup_pending";
 const CODE_DISCARD_FAILED: &str = "discard_failed";
 const CODE_DISCARD_NEEDS_ATTENTION: &str = "discard_needs_attention";
 const CODE_RECEIVE_NEEDS_NEW_LINK: &str = "receive_needs_new_link";
+const ENGINE_CODE_OUTPUT_NEEDS_ATTENTION: &str = "output_needs_attention";
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
@@ -282,6 +284,15 @@ pub fn discard_action_tooltip(transfer: &ReceiveTransfer) -> Text {
     }
 }
 
+/// True when retrying pending cleanup is the transfer's sole actionable
+/// remediation, so transfer surfaces promote it from an icon-only trash control
+/// to an explicit labeled "Retry cleanup" button.
+pub fn should_promote_retry_cleanup(transfer: &ReceiveTransfer) -> bool {
+    transfer.can_discard
+        && transfer.is_cleanup_pending()
+        && transfer.recovery_intent() == ReceiveRecoveryIntent::None
+}
+
 /// Derives non-overlapping status text and badges so attention states
 /// (`cleanup_pending`, `needs_attention`) never render duplicated labels.
 pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatusPresentation {
@@ -349,7 +360,10 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
         ReceiveTransferState::Reconnecting => Text::Reconnecting,
         ReceiveTransferState::Pausing => Text::Pausing,
         ReceiveTransferState::Paused if transfer.continuation.cannot_continue_on_link() => {
-            if transfer.published_files > 0 && !transfer.has_error() {
+            if transfer.published_files > 0
+                && transfer.error.is_none()
+                && !transfer.has_output_cleanup_error()
+            {
                 Text::PartialTransfer
             } else {
                 Text::TransferFailed
@@ -372,8 +386,8 @@ pub fn transfer_status_presentation(transfer: &ReceiveTransfer) -> TransferStatu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransferNotice<'a> {
     PrimaryError(&'a Failure),
-    CleanupError(&'a Failure),
-    SecondaryCleanupError(&'a Failure),
+    CleanupError(&'a Failure, ReceiveCleanupScope),
+    SecondaryCleanupError(&'a Failure, ReceiveCleanupScope),
     Attention(&'a str),
     SourceChanged,
     SourceDrift,
@@ -386,8 +400,8 @@ pub fn transfer_primary_notice(transfer: &ReceiveTransfer) -> Option<TransferNot
     if let Some(error) = transfer.error.as_ref() {
         return Some(TransferNotice::PrimaryError(error));
     }
-    if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
-        return Some(TransferNotice::CleanupError(cleanup_error));
+    if let Some((cleanup_error, scope)) = transfer.cleanup_failure() {
+        return Some(TransferNotice::CleanupError(cleanup_error, scope));
     }
     if !transfer.attention.is_empty() {
         return Some(TransferNotice::Attention(&transfer.attention));
@@ -406,8 +420,8 @@ pub fn transfer_primary_notice(transfer: &ReceiveTransfer) -> Option<TransferNot
 /// resume or retry actions were disabled.
 pub fn transfer_secondary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
     let primary_error = transfer.error.as_ref()?;
-    if let Some(cleanup_error) = transfer.cleanup_error.as_ref() {
-        return Some(TransferNotice::SecondaryCleanupError(cleanup_error));
+    if let Some((cleanup_error, scope)) = transfer.cleanup_failure() {
+        return Some(TransferNotice::SecondaryCleanupError(cleanup_error, scope));
     }
     if !transfer.attention.is_empty() && !error_covers_attention(transfer, primary_error) {
         return Some(TransferNotice::Attention(&transfer.attention));
@@ -454,8 +468,14 @@ pub fn transfer_details_notices(transfer: &ReceiveTransfer) -> Vec<TransferNotic
 fn error_covers_attention(transfer: &ReceiveTransfer, error: &Failure) -> bool {
     match error.code.as_str() {
         CODE_DISCARD_CLEANUP_PENDING | CODE_DISCARD_FAILED => transfer.is_cleanup_pending(),
-        CODE_DISCARD_NEEDS_ATTENTION => !transfer.attention.is_empty(),
-        _ => false,
+        CODE_DISCARD_NEEDS_ATTENTION => {
+            !transfer.attention.is_empty() && !transfer.has_specific_attention()
+        }
+        _ => {
+            error.engine_code.as_deref() == Some(ENGINE_CODE_OUTPUT_NEEDS_ATTENTION)
+                && !transfer.attention.is_empty()
+                && !transfer.has_specific_attention()
+        }
     }
 }
 

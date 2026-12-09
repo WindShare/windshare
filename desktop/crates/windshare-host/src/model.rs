@@ -2,10 +2,11 @@ mod receive;
 mod share;
 pub use receive::ReceiveWireInput;
 pub use receive::{
-    BrowseLoading, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveConnectivity, ReceiveContentPath,
-    ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind, ReceiveItemFailure,
-    ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent, ReceiveSelection, ReceiveSession,
-    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
+    BrowseLoading, ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveCleanupScope, ReceiveConnectivity,
+    ReceiveContentPath, ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind,
+    ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,
+    ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
+    ReceiveTransferState,
 };
 pub use share::{
     BlockingReason, Completion, CreationBlock, Failure, Outcome, RecoveryAction, RelayAvailability,

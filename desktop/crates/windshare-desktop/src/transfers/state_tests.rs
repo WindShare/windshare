@@ -1,16 +1,16 @@
 use super::{
     ActiveReceiveSummary, TransferCounts, TransferDetailsExpansion, TransferFilter, TransferNotice,
-    TransferSection, discard_action_tooltip, partition_receives, summarize_active_receives,
-    transfer_details_notices, transfer_primary_notice, transfer_secondary_notice,
-    transfer_status_presentation,
+    TransferSection, discard_action_tooltip, partition_receives, should_promote_retry_cleanup,
+    summarize_active_receives, transfer_details_notices, transfer_primary_notice,
+    transfer_secondary_notice, transfer_status_presentation,
 };
 use crate::{
     desktop::Desktop,
     localization::{Language, Text},
 };
 use windshare_host::{
-    Failure, ReceiveContentPath, ReceiveContinuation, ReceiveTransfer, ReceiveTransferKind,
-    ReceiveTransferState,
+    Failure, ReceiveCleanupScope, ReceiveContentPath, ReceiveContinuation, ReceiveTransfer,
+    ReceiveTransferKind, ReceiveTransferState,
 };
 use windshare_ui::Tone;
 
@@ -51,6 +51,7 @@ fn sample_transfer(op_id: &str, state: ReceiveTransferState) -> ReceiveTransfer 
         can_dismiss: matches!(state, ReceiveTransferState::Completed),
         error: None,
         cleanup_error: None,
+        cleanup_scope: None,
         item_failures: Vec::new(),
         omitted_item_failures: 0,
         name_adjustments_count: 0,
@@ -215,19 +216,33 @@ fn discard_action_tooltip_distinguishes_cleanup_pending_from_discardable_data() 
         Text::DiscardPartial
     ));
 
-    // Pending cleanup always presents Retry cleanup across both resumable and stopped transfers.
+    // Pending cleanup promotes to an explicit labeled Retry cleanup button only when
+    // it is the sole actionable remediation and discard is available.
     let mut active_cleanup = sample_transfer("dl-clean", ReceiveTransferState::Failed);
     active_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    active_cleanup.can_discard = true;
     assert!(matches!(
         discard_action_tooltip(&active_cleanup),
         Text::RetryCleanup
     ));
+    assert!(should_promote_retry_cleanup(&active_cleanup));
+
+    let mut discarding_cleanup = active_cleanup;
+    discarding_cleanup.can_discard = false;
+    assert!(!should_promote_retry_cleanup(&discarding_cleanup));
+
+    let mut normal_paused = sample_transfer("dl-paused-discard", ReceiveTransferState::Paused);
+    normal_paused.can_discard = true;
+    normal_paused.can_resume = true;
+    assert!(!should_promote_retry_cleanup(&normal_paused));
 
     share_stopped.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
+    share_stopped.can_discard = true;
     assert!(matches!(
         discard_action_tooltip(&share_stopped),
         Text::RetryCleanup
     ));
+    assert!(should_promote_retry_cleanup(&share_stopped));
 }
 
 #[test]
@@ -359,7 +374,14 @@ fn share_stopped_presentation_and_facts_never_show_paused_or_zero_denominator() 
         transfer_status_presentation(&legacy_paused_partial).caption,
         Some(Text::PartialTransfer)
     ));
+    legacy_paused_partial.cleanup_error = Some(Failure::new("receive_teardown_failed", "socket"));
+    legacy_paused_partial.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert!(matches!(
+        transfer_status_presentation(&legacy_paused_partial).caption,
+        Some(Text::PartialTransfer)
+    ));
     legacy_paused_partial.cleanup_error = Some(Failure::new("receive_cleanup_failed", "timed out"));
+    legacy_paused_partial.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert!(matches!(
         transfer_status_presentation(&legacy_paused_partial).caption,
         Some(Text::TransferFailed)
@@ -376,33 +398,62 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     // Cleanup-only failure takes the primary slot without a secondary prefix.
     let mut cleanup_only = sample_transfer("dl-clean-only", ReceiveTransferState::Failed);
     cleanup_only.cleanup_error = Some(cleanup_timeout.clone());
+    cleanup_only.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert_eq!(
         transfer_primary_notice(&cleanup_only),
-        Some(TransferNotice::CleanupError(&cleanup_timeout))
+        Some(TransferNotice::CleanupError(
+            &cleanup_timeout,
+            ReceiveCleanupScope::Output
+        ))
     );
     assert_eq!(transfer_secondary_notice(&cleanup_only), None);
     assert_eq!(
         transfer_details_notices(&cleanup_only),
-        vec![TransferNotice::CleanupError(&cleanup_timeout)]
+        vec![TransferNotice::CleanupError(
+            &cleanup_timeout,
+            ReceiveCleanupScope::Output
+        )]
     );
 
-    // Primary + cleanup error preserves both for drawerless surfaces and details.
+    // Completed transfer with runtime teardown carries Runtime scope while staying Completed.
+    let runtime_teardown = Failure::new("receive_teardown_failed", "socket close");
+    let mut completed_runtime = sample_transfer("dl-done-rt", ReceiveTransferState::Completed);
+    completed_runtime.cleanup_error = Some(runtime_teardown.clone());
+    completed_runtime.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert_eq!(
+        transfer_primary_notice(&completed_runtime),
+        Some(TransferNotice::CleanupError(
+            &runtime_teardown,
+            ReceiveCleanupScope::Runtime
+        ))
+    );
+    assert_eq!(transfer_secondary_notice(&completed_runtime), None);
+    assert!(matches!(
+        transfer_status_presentation(&completed_runtime).caption,
+        Some(Text::Complete)
+    ));
+
+    // Primary + cleanup error preserves both with typed scope for drawerless surfaces and details.
     let mut dual_fault = sample_transfer("dl-dual", ReceiveTransferState::Failed);
     dual_fault.error = Some(disk_full.clone());
     dual_fault.cleanup_error = Some(cleanup_timeout.clone());
+    dual_fault.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert_eq!(
         transfer_primary_notice(&dual_fault),
         Some(TransferNotice::PrimaryError(&disk_full))
     );
     assert_eq!(
         transfer_secondary_notice(&dual_fault),
-        Some(TransferNotice::SecondaryCleanupError(&cleanup_timeout))
+        Some(TransferNotice::SecondaryCleanupError(
+            &cleanup_timeout,
+            ReceiveCleanupScope::Output
+        ))
     );
     assert_eq!(
         transfer_details_notices(&dual_fault),
         vec![
             TransferNotice::PrimaryError(&disk_full),
-            TransferNotice::SecondaryCleanupError(&cleanup_timeout),
+            TransferNotice::SecondaryCleanupError(&cleanup_timeout, ReceiveCleanupScope::Output),
         ]
     );
 
@@ -411,10 +462,11 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     drift_cleanup.continuation = ReceiveContinuation::SourceChanged;
     drift_cleanup.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     drift_cleanup.cleanup_error = Some(cleanup_timeout.clone());
+    drift_cleanup.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert_eq!(
         transfer_details_notices(&drift_cleanup),
         vec![
-            TransferNotice::CleanupError(&cleanup_timeout),
+            TransferNotice::CleanupError(&cleanup_timeout, ReceiveCleanupScope::Output),
             TransferNotice::SourceChanged,
         ]
     );
@@ -425,11 +477,39 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     disk_full_cleanup_pending.attention = ReceiveTransfer::ATTENTION_CLEANUP_PENDING.into();
     let pending_failure = Failure::new("discard_cleanup_pending", "files in use");
     disk_full_cleanup_pending.cleanup_error = Some(pending_failure.clone());
+    disk_full_cleanup_pending.cleanup_scope = Some(ReceiveCleanupScope::Output);
     assert_eq!(
         transfer_details_notices(&disk_full_cleanup_pending),
         vec![
             TransferNotice::PrimaryError(&disk_full),
-            TransferNotice::SecondaryCleanupError(&pending_failure),
+            TransferNotice::SecondaryCleanupError(&pending_failure, ReceiveCleanupScope::Output),
+        ]
+    );
+
+    // Generic output_needs_attention deduplicates generic needs_attention while
+    // preserving specific actionable attention reasons (e.g. external modification).
+    let mut output_needs_attention = Failure::new("receive_failed", "unfinished data");
+    output_needs_attention.engine_code = Some("output_needs_attention".into());
+    let mut generic_attention = sample_transfer("dl-gen-attn", ReceiveTransferState::Failed);
+    generic_attention.error = Some(output_needs_attention.clone());
+    generic_attention.attention = "needs_attention".into();
+    assert_eq!(transfer_secondary_notice(&generic_attention), None);
+    assert_eq!(
+        transfer_details_notices(&generic_attention),
+        vec![TransferNotice::PrimaryError(&output_needs_attention)]
+    );
+
+    let mut specific_attention = generic_attention;
+    specific_attention.attention = "destination-ownership-unknown".into();
+    assert_eq!(
+        transfer_secondary_notice(&specific_attention),
+        Some(TransferNotice::Attention("destination-ownership-unknown"))
+    );
+    assert_eq!(
+        transfer_details_notices(&specific_attention),
+        vec![
+            TransferNotice::PrimaryError(&output_needs_attention),
+            TransferNotice::Attention("destination-ownership-unknown"),
         ]
     );
 
@@ -437,12 +517,13 @@ fn cleanup_error_and_attention_notices_preserve_primary_and_secondary_faults_wit
     let mut ownership_fault = sample_transfer("dl-owner", ReceiveTransferState::Failed);
     ownership_fault.error = Some(disk_full.clone());
     ownership_fault.cleanup_error = Some(cleanup_timeout.clone());
+    ownership_fault.cleanup_scope = Some(ReceiveCleanupScope::Output);
     ownership_fault.attention = "destination-ownership-unknown".into();
     assert_eq!(
         transfer_details_notices(&ownership_fault),
         vec![
             TransferNotice::PrimaryError(&disk_full),
-            TransferNotice::SecondaryCleanupError(&cleanup_timeout),
+            TransferNotice::SecondaryCleanupError(&cleanup_timeout, ReceiveCleanupScope::Output),
             TransferNotice::Attention("destination-ownership-unknown"),
         ]
     );
