@@ -234,8 +234,9 @@ fn uncontinuable_transfers_suppress_progress_and_quiet_share_stop_avoids_attenti
     assert!(quiet_partial.is_quietly_share_stopped());
     assert!(!quiet_partial.needs_attention());
 
-    // Active-interrupted, local-error, cleanup-error, cleanup-pending,
-    // unretired-inspection, or source-drift ShareStopped records still demand user attention.
+    // Active-interrupted, local-error, output/unclassified cleanup-error,
+    // cleanup-pending, unretired-inspection, or source-drift ShareStopped
+    // records still demand user attention.
     let mut active_stopped = quiet_failed.clone();
     active_stopped.error = Some(Failure::new("receive_failed", "share stopped"));
     assert!(!active_stopped.is_quietly_share_stopped());
@@ -270,6 +271,53 @@ fn uncontinuable_transfers_suppress_progress_and_quiet_share_stop_avoids_attenti
     let mut done = sample_transfer(ReceiveTransferState::Completed, None);
     done.continuation = ReceiveContinuation::ShareStopped;
     assert_eq!(done.progress_fraction(), Some(1.0));
+}
+
+#[test]
+fn quiet_share_stop_ignores_runtime_teardown_while_gating_blocking_errors() {
+    let mut quiet_failed_runtime = sample_transfer(ReceiveTransferState::Failed, None);
+    quiet_failed_runtime.continuation = ReceiveContinuation::ShareStopped;
+    quiet_failed_runtime.completed_bytes = 0;
+    quiet_failed_runtime.can_discard = false;
+    quiet_failed_runtime.can_dismiss = true;
+    quiet_failed_runtime.cleanup_error =
+        Some(Failure::new("receive_teardown_failed", "socket close"));
+    quiet_failed_runtime.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert!(!quiet_failed_runtime.has_blocking_error());
+    assert!(quiet_failed_runtime.is_quietly_share_stopped());
+    assert!(!quiet_failed_runtime.needs_attention());
+    assert!(quiet_failed_runtime.has_details());
+
+    let mut quiet_partial_runtime = quiet_failed_runtime.clone();
+    quiet_partial_runtime.state = ReceiveTransferState::Partial;
+    quiet_partial_runtime.published_files = 4;
+    quiet_partial_runtime.published_bytes = 400;
+    quiet_partial_runtime.completed_bytes = 400;
+    assert!(!quiet_partial_runtime.has_blocking_error());
+    assert!(quiet_partial_runtime.is_quietly_share_stopped());
+    assert!(!quiet_partial_runtime.needs_attention());
+    assert!(quiet_partial_runtime.has_details());
+
+    // Primary error alongside a runtime teardown note still demands attention.
+    let mut active_stopped = quiet_failed_runtime.clone();
+    active_stopped.error = Some(Failure::new("receive_failed", "share stopped"));
+    assert!(active_stopped.has_blocking_error());
+    assert!(!active_stopped.is_quietly_share_stopped());
+    assert!(active_stopped.needs_attention());
+
+    // Explicit output cleanup failure and unclassified cleanup failure (fail-closed)
+    // both remain blocking errors that raise attention.
+    let mut output_cleanup = quiet_failed_runtime.clone();
+    output_cleanup.cleanup_scope = Some(ReceiveCleanupScope::Output);
+    assert!(output_cleanup.has_blocking_error());
+    assert!(!output_cleanup.is_quietly_share_stopped());
+    assert!(output_cleanup.needs_attention());
+
+    let mut unclassified_cleanup = quiet_failed_runtime;
+    unclassified_cleanup.cleanup_scope = None;
+    assert!(unclassified_cleanup.has_blocking_error());
+    assert!(!unclassified_cleanup.is_quietly_share_stopped());
+    assert!(unclassified_cleanup.needs_attention());
 }
 
 fn sample_session(state: ReceiveSessionState) -> ReceiveSession {
@@ -417,7 +465,7 @@ fn cleanup_error_deserializes_orthogonally_and_fails_closed_without_scope() {
     assert_eq!(scope, ReceiveCleanupScope::Output);
     assert_eq!(cleanup.code, "receive_cleanup_failed");
     assert_eq!(cleanup.engine_code.as_deref(), Some("deadline"));
-    assert!(transfer.has_error());
+    assert!(transfer.has_blocking_error());
     assert!(transfer.has_output_cleanup_error());
     assert!(transfer.needs_attention());
     assert!(transfer.has_details());
@@ -484,7 +532,7 @@ fn runtime_cleanup_scope_preserves_completed_and_paused_while_output_inspection_
         completed_runtime.cleanup_failure().map(|(_, s)| s),
         Some(ReceiveCleanupScope::Runtime)
     );
-    assert!(completed_runtime.has_error());
+    assert!(!completed_runtime.has_blocking_error());
     assert!(!completed_runtime.has_output_cleanup_error());
     assert!(!completed_runtime.is_fault_paused());
     assert!(!completed_runtime.needs_attention());
@@ -513,7 +561,7 @@ fn runtime_cleanup_scope_preserves_completed_and_paused_while_output_inspection_
     }"#;
     let paused_runtime: ReceiveTransfer = serde_json::from_str(raw_paused_runtime)
         .expect("valid paused transfer with runtime cleanup_error");
-    assert!(paused_runtime.has_error());
+    assert!(!paused_runtime.has_blocking_error());
     assert!(!paused_runtime.has_output_cleanup_error());
     assert!(!paused_runtime.is_fault_paused());
     assert!(!paused_runtime.needs_attention());

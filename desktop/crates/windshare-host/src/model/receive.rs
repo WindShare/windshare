@@ -484,27 +484,29 @@ impl ReceiveTransfer {
         )
     }
 
-    /// True when either a primary transfer/action error or a teardown/cleanup
-    /// error is present on this transfer.
-    pub const fn has_error(&self) -> bool {
-        self.error.is_some() || self.cleanup_error.is_some()
+    /// True when a blocking transfer error or an output-scoped (or
+    /// unclassified, failing closed) cleanup failure is present, excluding
+    /// non-blocking runtime teardown notes.
+    pub const fn has_blocking_error(&self) -> bool {
+        self.error.is_some() || self.has_output_cleanup_error()
     }
 
     /// True when the transfer paused because of a blocking fault (such as disk
     /// full, a broken session, or an output cleanup failure) rather than an
     /// explicit user pause (even if non-output runtime teardown also failed).
     pub const fn is_fault_paused(&self) -> bool {
-        matches!(self.state, ReceiveTransferState::Paused)
-            && (self.error.is_some() || self.has_output_cleanup_error())
+        matches!(self.state, ReceiveTransferState::Paused) && self.has_blocking_error()
     }
 
     /// True when an idle transfer ended solely because its share stopped and
-    /// its dead scratch checkpoint retired cleanly, leaving no error, cleanup
-    /// failure, attention, source-drift notice, or item failures that require user action.
+    /// its dead scratch checkpoint retired cleanly, leaving no blocking error,
+    /// output cleanup failure, attention, source-drift notice, or item failures
+    /// that require user action (advisory runtime teardown notes stay in details
+    /// without raising attention alerts).
     pub const fn is_quietly_share_stopped(&self) -> bool {
         matches!(self.continuation, ReceiveContinuation::ShareStopped)
             && self.attention.is_empty()
-            && !self.has_error()
+            && !self.has_blocking_error()
             && self.item_failures.is_empty()
             && self.omitted_item_failures == 0
             && !self.has_source_drift
@@ -538,7 +540,8 @@ impl ReceiveTransfer {
             || self.destination_adjusted
             || self.has_source_drift
             || matches!(self.continuation, ReceiveContinuation::SourceChanged)
-            || self.has_error()
+            || self.error.is_some()
+            || self.cleanup_error.is_some()
             || !self.attention.is_empty()
     }
 

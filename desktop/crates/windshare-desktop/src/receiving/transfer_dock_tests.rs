@@ -166,6 +166,34 @@ fn dock_prioritizes_fault_paused_above_user_paused() {
         runtime_dock.represented_ops,
         vec!["paused-user", "paused-rt", "done-rt"]
     );
+
+    // A cleanly retired ShareStopped transfer with a runtime teardown note must
+    // stay below real output cleanup faults in the dock.
+    let mut quiet_stopped_rt =
+        transfer("stopped-rt", "inst-a", ReceiveTransferState::Partial, false);
+    quiet_stopped_rt.continuation = windshare_host::ReceiveContinuation::ShareStopped;
+    quiet_stopped_rt.can_discard = false;
+    quiet_stopped_rt.can_dismiss = true;
+    quiet_stopped_rt.cleanup_error = Some(Failure::new("receive_teardown_failed", "socket close"));
+    quiet_stopped_rt.cleanup_scope = Some(windshare_host::ReceiveCleanupScope::Runtime);
+    let mut output_fault_stopped =
+        transfer("stopped-out", "inst-a", ReceiveTransferState::Failed, false);
+    output_fault_stopped.continuation = windshare_host::ReceiveContinuation::ShareStopped;
+    output_fault_stopped.can_discard = true;
+    output_fault_stopped.cleanup_error =
+        Some(Failure::new("discard_cleanup_pending", "files locked"));
+    output_fault_stopped.cleanup_scope = Some(windshare_host::ReceiveCleanupScope::Output);
+    let stopped_model = Model {
+        receives: vec![quiet_stopped_rt, output_fault_stopped],
+        ..Model::default()
+    };
+    let stopped_dock =
+        select_share_transfer_dock(&stopped_model, &session("inst-a"), |_| false).unwrap();
+    assert_eq!(stopped_dock.primary.operation_id, "stopped-out");
+    assert_eq!(
+        stopped_dock.represented_ops,
+        vec!["stopped-out", "stopped-rt"]
+    );
 }
 
 #[test]
