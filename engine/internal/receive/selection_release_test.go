@@ -451,11 +451,13 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 			false,
 		)
 		rec := completed.Value.Recovery
-		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			completed.Err != nil ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryTransferCompleted}.WithInspectionRequired()) ||
-			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+		if authority.discards != 0 || completed.Outcome != task.OutcomeSuccess || completed.FailureClass != task.FailureNone ||
+			completed.Err != nil || completed.PrimaryOrCleanupError() != nil ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoveryTransferCompleted}) ||
+			rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) || completed.CleanupClass != task.FailureLocal ||
+			completed.LocalCleanupError() == nil ||
 			!completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v", authority.discards, completed)
 		}
@@ -503,11 +505,13 @@ func TestTerminalNonRetryableOutcomesRemainNonRetryableWhenAuthorityCloseFails(t
 		)
 		rec := completed.Value.Recovery
 		omittedFailure, hasOmitted := errors.AsType[Failure](completed.Err)
-		if authority.discards != 0 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+		if authority.discards != 0 || completed.Outcome != task.OutcomePartial || completed.FailureClass != task.FailureLocal ||
 			!hasOmitted || omittedFailure.Local != LocalSourceOmitted || errors.Is(completed.Err, closeErr) ||
-			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted}.WithInspectionRequired()) ||
-			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
+			rec != (RecoveryOutcome{Retention: RetentionNone, Reason: RecoverySourceOmitted}) ||
+			rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() ||
 			!errors.Is(completed.CleanupError, closeErr) || completed.CleanupClass != task.FailureLocal ||
+			completed.LocalCleanupError() == nil ||
 			!completed.Settlement.Valid() {
 			t.Fatalf("discards=%d completion=%+v failure=%+v", authority.discards, completed, omittedFailure)
 		}

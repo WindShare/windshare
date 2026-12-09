@@ -156,9 +156,10 @@ const (
 	// failed, leaving on-disk state requiring inspection. When both output and
 	// runtime teardown fail, output scope takes precedence.
 	CleanupScopeOutput
-	// CleanupScopeRuntime indicates only non-output local runtime or connectivity
-	// teardown failed (for example plaintext buffer settlement or local socket
-	// close). On-disk checkpoints remain intact and retryable.
+	// CleanupScopeRuntime indicates only non-disk-residual teardown failed
+	// (for example plaintext buffer settlement, local socket close, or
+	// post-retirement handle close after the scratch directory was removed).
+	// On-disk output and checkpoints remain clean and unblocked.
 	CleanupScopeRuntime
 )
 
@@ -345,19 +346,21 @@ func Run(ctx context.Context, request Request, deps Dependencies) task.Completio
 // and cross-retry runtime cleanup errors always flow through the same pure
 // settlement functions without post-hoc error-tree rewriting.
 type operationSettlement struct {
-	attempt               attemptOutcome
-	priorRuntimeCleanup   error
-	trailingOutputCleanup error
-	operation             receivecontract.OperationID
-	shareInstance         catalog.ShareInstance
-	hasRetention          bool
-	retention             ProgressRetention
-	outputNonIdle         bool
-	pauseErr              error
+	attempt                attemptOutcome
+	priorRuntimeCleanup    error
+	trailingRuntimeCleanup error
+	trailingOutputCleanup  error
+	operation              receivecontract.OperationID
+	shareInstance          catalog.ShareInstance
+	hasRetention           bool
+	retention              ProgressRetention
+	outputNonIdle          bool
+	pauseErr               error
 }
 
 func (s *operationSettlement) beginAttempt(outcome attemptOutcome) task.Completion[Result] {
 	s.attempt = outcome
+	s.trailingRuntimeCleanup = nil
 	s.trailingOutputCleanup = nil
 	s.operation = receivecontract.OperationID{}
 	s.shareInstance = catalog.ShareInstance{}
@@ -376,15 +379,20 @@ func (s *operationSettlement) recordOutputCleanup(err error) {
 	s.trailingOutputCleanup = joinOptionalError(s.trailingOutputCleanup, err)
 }
 
+func (s *operationSettlement) recordRuntimeCleanup(err error) {
+	s.trailingRuntimeCleanup = joinOptionalError(s.trailingRuntimeCleanup, err)
+}
+
 func (s *operationSettlement) setRetention(retention ProgressRetention) {
 	s.hasRetention = true
 	s.retention = retention
 }
 
 func (s *operationSettlement) settle() task.Completion[Result] {
-	completed := s.attempt.settle(cleanupErrors{
-		output:  s.trailingOutputCleanup,
-		runtime: s.priorRuntimeCleanup,
+	completed := s.attempt.settle(settlementExtraCleanup{
+		output:          s.trailingOutputCleanup,
+		priorRuntime:    s.priorRuntimeCleanup,
+		trailingRuntime: s.trailingRuntimeCleanup,
 	})
 	if !s.operation.IsZero() {
 		completed.Value.Operation = s.operation
@@ -436,7 +444,13 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 			return
 		}
 		if err := retained.authority.Close(); err != nil {
-			state.recordOutputCleanup(err)
+			if isPostCompletionRetired(completed, retained) {
+				// All files were published and the scratch directory is already
+				// retired from disk; only closing the root handle failed.
+				state.recordRuntimeCleanup(err)
+			} else {
+				state.recordOutputCleanup(err)
+			}
 			completed = state.settle()
 		}
 	}()
@@ -503,16 +517,28 @@ func runOperation(ctx context.Context, request Request, deps Dependencies, attem
 	}
 }
 
-// cleanCompletedAttempt reports an attempt whose transfer finished cleanly with
-// no local failure or inspection requirement, leaving no retained recovery state
-// to evaluate or log.
+// cleanCompletedAttempt reports an attempt whose transfer finished with no
+// retained recovery state or inspection requirement (including completed
+// transfers carrying only non-output runtime/post-retirement cleanup errors).
 func cleanCompletedAttempt(completed task.Completion[Result]) bool {
+	if completed.Value.Recovery.NeedsInspection() || completed.Value.Recovery.Retention != RetentionNone {
+		return false
+	}
 	if completed.Outcome == task.OutcomeSuccess {
 		return true
 	}
 	return completed.Outcome == task.OutcomePartial &&
-		completed.Value.Recovery.Reason == RecoverySourceOmitted &&
-		!completed.Value.Recovery.NeedsInspection()
+		completed.Value.Recovery.Reason == RecoverySourceOmitted
+}
+
+// isPostCompletionRetired reports whether the transfer already completed and
+// retired its scratch directory from disk so a trailing Authority.Close failure
+// reflects only handle closure rather than retained on-disk output state.
+func isPostCompletionRetired(completed task.Completion[Result], retained getOutputPreparation) bool {
+	return cleanCompletedAttempt(completed) &&
+		retained.operation != nil &&
+		retained.operation.Control != nil &&
+		retained.operation.Control.Retirement() == output.OperationRetired
 }
 
 func settleRetainedOutput(
@@ -671,18 +697,15 @@ func requiresOrthogonalInspection(outcome RecoveryOutcome, failure Failure, outp
 func postCompletionRetirementRecovery(
 	result transfer.JobResult,
 	retirement output.OperationRetirement,
-	hasCleanupErr bool,
+	hasOutputCleanupErr bool,
 ) RecoveryOutcome {
 	rec := RecoveryOutcome{
 		Reason: completedRecoveryReason(result),
 	}
-	switch retirement {
-	case output.OperationCleanupPending:
+	if retirement == output.OperationCleanupPending {
 		rec.Retention = RetentionCleanupPending
-	case output.OperationRetired:
-		rec = rec.WithInspectionRequired()
 	}
-	if hasCleanupErr {
+	if hasOutputCleanupErr {
 		rec = rec.WithInspectionRequired()
 	}
 	return rec

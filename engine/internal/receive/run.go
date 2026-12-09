@@ -532,12 +532,21 @@ func (outcome attemptOutcome) runtimeCleanupError() error {
 	}
 }
 
-func (outcome attemptOutcome) settle(extra cleanupErrors) task.Completion[Result] {
+type settlementExtraCleanup struct {
+	output          error
+	priorRuntime    error
+	trailingRuntime error
+}
+
+func (outcome attemptOutcome) settle(extra settlementExtraCleanup) task.Completion[Result] {
 	switch outcome.kind {
 	case attemptOutcomeTransfer:
 		input := outcome.transfer
 		input.OutputCleanupError = joinOptionalError(input.OutputCleanupError, extra.output)
-		input.RuntimeCleanupError = joinOptionalError(extra.runtime, input.RuntimeCleanupError)
+		input.RuntimeCleanupError = joinOptionalError(
+			extra.priorRuntime,
+			joinOptionalError(input.RuntimeCleanupError, extra.trailingRuntime),
+		)
 		completed, err := Settle(input)
 		if err != nil {
 			return settleContractError(input, err)
@@ -546,8 +555,11 @@ func (outcome attemptOutcome) settle(extra cleanupErrors) task.Completion[Result
 	case attemptOutcomePreparation:
 		prep := outcome.preparation
 		cleanup := cleanupErrors{
-			output:  joinOptionalError(prep.cleanup.output, extra.output),
-			runtime: joinOptionalError(extra.runtime, prep.cleanup.runtime),
+			output: joinOptionalError(prep.cleanup.output, extra.output),
+			runtime: joinOptionalError(
+				extra.priorRuntime,
+				joinOptionalError(prep.cleanup.runtime, extra.trailingRuntime),
+			),
 		}
 		completed := settlePreparationFailure(prep.step, prep.failure, prep.contextErr, cleanup)
 		completed.Value.ShareInstance = prep.shareInstance
@@ -556,7 +568,11 @@ func (outcome attemptOutcome) settle(extra cleanupErrors) task.Completion[Result
 		completed.Value.Connectivity = prep.connectivity
 		return completed
 	default:
-		cleanupErr := extra.combined()
+		cleanup := cleanupErrors{
+			output:  extra.output,
+			runtime: joinOptionalError(extra.priorRuntime, extra.trailingRuntime),
+		}
+		cleanupErr := cleanup.combined()
 		rec := RecoveryOutcome{}
 		if extra.output != nil {
 			rec = rec.WithInspectionRequired()
@@ -568,7 +584,7 @@ func (outcome attemptOutcome) settle(extra cleanupErrors) task.Completion[Result
 			CleanupError: cleanupErr,
 			CleanupClass: localCleanupClass(cleanupErr),
 			Value: Result{
-				CleanupScope: extra.scope(),
+				CleanupScope: cleanup.scope(),
 				Recovery:     rec,
 			},
 		}

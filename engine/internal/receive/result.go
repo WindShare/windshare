@@ -112,9 +112,10 @@ type SettlementInput struct {
 	AdmissionError, RuntimeError, ConnectionError, ReplacementError, ContextError error
 	// OutputCleanupError records local destination/checkpoint teardown failures
 	// that leave on-disk state requiring inspection.
-	// RuntimeCleanupError records non-output local runtime/connectivity teardown
-	// failures (plaintext settlement, local socket close) that fail the task and
-	// Engine.Close without tainting on-disk checkpoints.
+	// RuntimeCleanupError records non-output teardown failures (plaintext
+	// settlement, local socket close, or post-retirement handle close after the
+	// scratch directory was removed) that attach orthogonally to CleanupError
+	// and Engine.Close without forcing OutcomeFailed or tainting on-disk state.
 	OutputCleanupError  error
 	RuntimeCleanupError error
 	Elapsed             time.Duration
@@ -245,9 +246,9 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr erro
 	combinedCleanup := cleanup.combined()
 	primaryClass, primaryFailure := class, failure
 	var primaryErr error
-	if combinedCleanup != nil && shouldYieldPreparationPrimary(primaryClass, primaryFailure, contextErr) {
+	if cleanup.output != nil && shouldYieldPreparationPrimary(primaryClass, primaryFailure, contextErr) {
 		// Pure caller cancellation or an empty preparation failure is not a
-		// primary business failure; keep Err nil so teardown CleanupError
+		// primary business failure; keep Err nil so gating output CleanupError
 		// carries the sole failure orthogonally.
 		class = task.FailureLocal
 	} else {
@@ -310,25 +311,25 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 		postCompletionSettlementError(r)
 	// FinalizeTree(Success) retirement or handle-close failures (including a
 	// nominal-success result that still reports OperationCleanupPending) belong
-	// on CleanupError with CleanupScopeOutput rather than primary Err, while
-	// teardown cleanup errors after a clean FinalizeTree(Success) stay on the
-	// orthogonal completion path.
+	// on CleanupError rather than primary Err, gating OutcomeFailed/NeedsInspection
+	// only while on-disk cleanup remains pending or an output cleanup error arrived.
 	if retirementSettlementFailed || (completed && input.Retirement == output.OperationCleanupPending) {
 		return settlePostCompletionRetirement(input), nil
 	}
 	cleanup := cleanupErrors{output: input.OutputCleanupError, runtime: input.RuntimeCleanupError}
 	combinedCleanup := cleanup.combined()
-	cleanSuccess := completed && combinedCleanup == nil
+	hasOutputCleanup := cleanup.output != nil
+	cleanSuccess := completed && !hasOutputCleanup
 	// OperationRetired or OperationCleanupPending at Settle time can only come
 	// from FinalizeTree(Success), which requires complete durable publication.
 	contractViolation := (input.Retirement != output.OperationRetained && !completed) ||
 		(r.Outcome == transfer.DirectTreeOutcomeSuccess && !completed)
-	outcome := settledOutcome(input, cleanSuccess, contractViolation, combinedCleanup != nil)
+	outcome := settledOutcome(input, cleanSuccess, contractViolation, hasOutputCleanup)
 	class := settledFailureClass(input, outcome, contractViolation)
-	// Teardown CleanupError always forces OutcomeFailed and stays orthogonal on
-	// CleanupError/CleanupClass/CleanupScope, while primary business failures
-	// retain Err and FailureClass (matching share.Run and task.Settlement).
-	// Only output-scope teardown failures taint on-disk checkpoints via NeedsInspection.
+	// Only output-scope teardown failures force OutcomeFailed and taint on-disk
+	// checkpoints via NeedsInspection; non-output runtime teardown errors stay
+	// orthogonal on CleanupError/CleanupClass/CleanupScope without altering
+	// Outcome, FailureClass, or Err.
 	result := task.Completion[Result]{
 		Outcome:      outcome,
 		FailureClass: class,
@@ -342,7 +343,7 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	}
 	// The typed reason keeps application precedence while the error tree retains
 	// diagnostic causes that may not have decided the user-visible outcome.
-	failure, hasPrimary := resultFailure(input, class, contractViolation, combinedCleanup != nil)
+	failure, hasPrimary := resultFailure(input, class, contractViolation, hasOutputCleanup)
 	stop := settledShareStop(input, failure)
 	result.Value.ItemFailures = settledItemFailures(input, stop)
 	if stop != ShareStopUnconfirmed {
@@ -363,8 +364,8 @@ func Settle(input SettlementInput) (task.Completion[Result], error) {
 	return result, nil
 }
 
-func settledOutcome(input SettlementInput, cleanSuccess, contractViolation, hasCleanupErr bool) task.Outcome {
-	if contractViolation || hasCleanupErr {
+func settledOutcome(input SettlementInput, cleanSuccess, contractViolation, hasOutputCleanup bool) task.Outcome {
+	if contractViolation || hasOutputCleanup {
 		return task.OutcomeFailed
 	}
 	r := input.Result
@@ -443,20 +444,47 @@ func settledRecoveryOutcome(
 
 func settlePostCompletionRetirement(input SettlementInput) task.Completion[Result] {
 	r := input.Result
-	outputCleanup := joinOptionalError(postCompletionRetirementCleanupError(input), input.OutputCleanupError)
-	cleanup := cleanupErrors{output: outputCleanup, runtime: input.RuntimeCleanupError}
+	retirementErr := postCompletionRetirementCleanupError(input)
+	var cleanup cleanupErrors
+	if input.Retirement == output.OperationCleanupPending {
+		cleanup = cleanupErrors{
+			output:  joinOptionalError(retirementErr, input.OutputCleanupError),
+			runtime: input.RuntimeCleanupError,
+		}
+	} else {
+		// OperationRetired proves every file is published and the scratch
+		// directory is already gone from disk; treat the trailing handle-close
+		// error as non-output teardown unless an explicit OutputCleanupError
+		// arrived alongside it.
+		cleanup = cleanupErrors{
+			output:  input.OutputCleanupError,
+			runtime: joinOptionalError(retirementErr, input.RuntimeCleanupError),
+		}
+	}
+	outputGated := cleanup.output != nil
 	var primaryErr error
 	if r.Progress.SourceOmittedEntries != 0 {
 		primaryErr = errors.Join(Failure{Local: LocalSourceOmitted}, input.nonRetirementDiagnosticCauses())
 	}
+	outcome := task.OutcomeFailed
+	failureClass := task.FailureLocal
+	if !outputGated {
+		if r.Progress.SourceOmittedEntries != 0 {
+			outcome = task.OutcomePartial
+			failureClass = task.FailureLocal
+		} else {
+			outcome = task.OutcomeSuccess
+			failureClass = task.FailureNone
+		}
+	}
 	return task.Completion[Result]{
-		Outcome:      task.OutcomeFailed,
-		FailureClass: task.FailureLocal,
+		Outcome:      outcome,
+		FailureClass: failureClass,
 		Err:          primaryErr,
 		CleanupError: cleanup.combined(),
 		CleanupClass: task.FailureLocal,
 		Value: Result{
-			CleanupScope:        CleanupScopeOutput,
+			CleanupScope:        cleanup.scope(),
 			Recovery:            postCompletionRetirementRecovery(r, input.Retirement, input.OutputCleanupError != nil),
 			Transfer:            r,
 			ShareInstance:       input.ShareInstance,
@@ -650,20 +678,20 @@ func resultPrimaryFault(input SettlementInput, class task.FailureClass) (Failure
 	return Failure{}, false
 }
 
-func interruptionFailure(r transfer.JobResult, interruption transfer.TransferInterruption, hasCleanupErr bool) (Failure, bool) {
-	if interruption == transfer.TransferInterruptionCanceled && hasCleanupErr {
+func interruptionFailure(r transfer.JobResult, interruption transfer.TransferInterruption, hasOutputCleanup bool) (Failure, bool) {
+	if interruption == transfer.TransferInterruptionCanceled && hasOutputCleanup {
 		return resolveCanceledTransferPrimary(r)
 	}
 	return Failure{Interruption: interruption}, true
 }
 
-func fallbackCauseFailure(input SettlementInput, hasCleanupErr bool) (Failure, bool) {
+func fallbackCauseFailure(input SettlementInput, hasOutputCleanup bool) (Failure, bool) {
 	r := input.Result
 	causes := []error{
 		input.AdmissionError, input.RuntimeError, input.ConnectionError, input.ReplacementError,
 		input.ContextError, r.TerminationCause, r.SettlementFailure, r.SelectionResolutionFailure, r.SourceDriftFailure,
 	}
-	if hasCleanupErr {
+	if hasOutputCleanup {
 		return firstNonCanceledCauseFailure(input.ContextError, causes...)
 	}
 	if failure, ok := firstCauseFailure(causes...); ok {
@@ -676,7 +704,7 @@ func resultFailure(
 	input SettlementInput,
 	class task.FailureClass,
 	contractViolation bool,
-	hasCleanupErr bool,
+	hasOutputCleanup bool,
 ) (Failure, bool) {
 	r := input.Result
 	if contractViolation {
@@ -686,7 +714,7 @@ func resultFailure(
 		return failure, true
 	}
 	if interruption, ok := firstInterruption(r); ok {
-		return interruptionFailure(r, interruption, hasCleanupErr)
+		return interruptionFailure(r, interruption, hasOutputCleanup)
 	}
 	if failure, ok := firstItemFailure(r); ok {
 		return failure, true
@@ -700,11 +728,11 @@ func resultFailure(
 		if r.Progress.SourceOmittedEntries != 0 {
 			return Failure{Local: LocalSourceOmitted}, true
 		}
-		if hasCleanupErr {
+		if hasOutputCleanup {
 			return Failure{}, false
 		}
 	}
-	return fallbackCauseFailure(input, hasCleanupErr)
+	return fallbackCauseFailure(input, hasOutputCleanup)
 }
 
 func firstInterruption(r transfer.JobResult) (transfer.TransferInterruption, bool) {

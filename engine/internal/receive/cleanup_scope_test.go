@@ -40,7 +40,7 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 	runtimeErr := errors.New("receiver session plaintext settlement: unreleased buffer holds")
 	outputErr := errors.New("output authority close failed")
 
-	t.Run("network pause with runtime cleanup keeps checkpoints retryable and local cleanup ownership", func(t *testing.T) {
+	t.Run("network pause with runtime cleanup preserves OutcomePaused, retryability, and local cleanup ownership", func(t *testing.T) {
 		settled, settleErr := Settle(SettlementInput{
 			Result: transfer.JobResult{
 				Outcome:          transfer.DirectTreeOutcomePaused,
@@ -55,7 +55,7 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		failure, ok := errors.AsType[Failure](settled.Err)
 		rec := settled.Value.Recovery
 		if !ok || failure.Fault != sessionTransport || !errors.Is(failure.ReplacementCause, accessDenied) ||
-			settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureNetwork ||
+			settled.Outcome != task.OutcomePaused || settled.FailureClass != task.FailureNetwork ||
 			errors.Is(settled.Err, runtimeErr) || settled.CleanupError != runtimeErr ||
 			settled.CleanupClass != task.FailureLocal || settled.LocalCleanupError() != runtimeErr ||
 			settled.Value.CleanupScope != CleanupScopeRuntime || !settled.Settlement.Valid() ||
@@ -64,7 +64,7 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		}
 	})
 
-	t.Run("voluntary cancel with runtime cleanup surfaces orthogonal runtime failure without inspection", func(t *testing.T) {
+	t.Run("voluntary cancel with runtime cleanup preserves OutcomePaused and primary cancellation without inspection", func(t *testing.T) {
 		job := successfulJobResult(t)
 		job.Outcome = transfer.DirectTreeOutcomePaused
 		job.TerminationInterruption = transfer.TransferInterruptionCanceled
@@ -77,17 +77,19 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		if settleErr != nil {
 			t.Fatal(settleErr)
 		}
+		failure, ok := errors.AsType[Failure](settled.Err)
 		rec := settled.Value.Recovery
-		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
-			settled.Err != nil || settled.CleanupError != runtimeErr ||
+		if !ok || failure.Interruption != transfer.TransferInterruptionCanceled ||
+			settled.Outcome != task.OutcomePaused || settled.FailureClass != task.FailureLocal ||
+			errors.Is(settled.Err, runtimeErr) || settled.CleanupError != runtimeErr ||
 			settled.CleanupClass != task.FailureLocal || settled.LocalCleanupError() != runtimeErr ||
 			settled.Value.CleanupScope != CleanupScopeRuntime || !settled.Settlement.Valid() ||
 			rec.NeedsInspection() || !rec.Retryable() {
-			t.Fatalf("cancel+runtime settled = %+v", settled)
+			t.Fatalf("cancel+runtime settled = %+v failure=%+v", settled, failure)
 		}
 	})
 
-	t.Run("completed transfer with retired output and runtime cleanup does not claim post-completion output retirement failure", func(t *testing.T) {
+	t.Run("completed transfer with retired output and runtime cleanup preserves OutcomeSuccess orthogonally", func(t *testing.T) {
 		settled, settleErr := Settle(SettlementInput{
 			Result:              successfulJobResult(t),
 			Retirement:          output.OperationRetired,
@@ -97,8 +99,9 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 			t.Fatal(settleErr)
 		}
 		rec := settled.Value.Recovery
-		if settled.Outcome != task.OutcomeFailed || settled.FailureClass != task.FailureLocal ||
-			settled.Err != nil || settled.CleanupError != runtimeErr ||
+		if settled.Outcome != task.OutcomeSuccess || settled.FailureClass != task.FailureNone ||
+			settled.Err != nil || settled.PrimaryOrCleanupError() != nil ||
+			settled.CleanupError != runtimeErr ||
 			settled.CleanupClass != task.FailureLocal || settled.LocalCleanupError() != runtimeErr ||
 			settled.Value.CleanupScope != CleanupScopeRuntime || !settled.Settlement.Valid() ||
 			rec.Reason != RecoveryTransferCompleted || rec.Retention != RetentionNone ||
@@ -107,7 +110,52 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		}
 	})
 
-	t.Run("preparation failure with runtime cleanup keeps retryable network failure", func(t *testing.T) {
+	t.Run("partial transfer and source-omitted completion with runtime cleanup preserve OutcomePartial", func(t *testing.T) {
+		drift, faultErr := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceRevisionChanged)
+		if faultErr != nil {
+			t.Fatal(faultErr)
+		}
+		partialSettled, settleErr := Settle(SettlementInput{
+			Result: transfer.JobResult{
+				Outcome:          transfer.DirectTreeOutcomePartial,
+				SourceDriftFault: drift,
+			},
+			RuntimeCleanupError: runtimeErr,
+		})
+		if settleErr != nil {
+			t.Fatal(settleErr)
+		}
+		if partialSettled.Outcome != task.OutcomePartial || partialSettled.FailureClass != task.FailureSourceDrift ||
+			partialSettled.Err == nil || errors.Is(partialSettled.Err, runtimeErr) ||
+			partialSettled.CleanupError != runtimeErr || partialSettled.CleanupClass != task.FailureLocal ||
+			partialSettled.Value.CleanupScope != CleanupScopeRuntime || !partialSettled.Settlement.Valid() ||
+			partialSettled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("partial+runtime settled = %+v", partialSettled)
+		}
+
+		omitted := successfulJobResult(t)
+		omitted.Progress.SourceOmittedEntries = 2
+		omittedSettled, settleErr := Settle(SettlementInput{
+			Result:              omitted,
+			Retirement:          output.OperationRetired,
+			RuntimeCleanupError: runtimeErr,
+		})
+		if settleErr != nil {
+			t.Fatal(settleErr)
+		}
+		failure, ok := errors.AsType[Failure](omittedSettled.Err)
+		if !ok || failure.Local != LocalSourceOmitted ||
+			omittedSettled.Outcome != task.OutcomePartial || omittedSettled.FailureClass != task.FailureLocal ||
+			omittedSettled.CleanupError != runtimeErr || omittedSettled.CleanupClass != task.FailureLocal ||
+			omittedSettled.Value.CleanupScope != CleanupScopeRuntime || !omittedSettled.Settlement.Valid() ||
+			omittedSettled.Value.Recovery.Reason != RecoverySourceOmitted ||
+			omittedSettled.Value.Recovery.Retention != RetentionNone ||
+			omittedSettled.Value.Recovery.NeedsInspection() {
+			t.Fatalf("source-omitted+runtime settled = %+v failure=%+v", omittedSettled, failure)
+		}
+	})
+
+	t.Run("preparation failure and caller cancel with runtime cleanup preserve primary error without inspection", func(t *testing.T) {
 		netErr := errors.New("relay connection dropped")
 		settled := settlePreparationFailure(stepNetworkFailure, Failure{Cause: netErr}, nil, cleanupErrors{runtime: runtimeErr})
 		rec := settled.Value.Recovery
@@ -117,6 +165,15 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 			settled.Value.CleanupScope != CleanupScopeRuntime || !settled.Settlement.Valid() ||
 			rec.NeedsInspection() || !rec.Retryable() {
 			t.Fatalf("prep+runtime settled = %+v", settled)
+		}
+
+		canceled := settlePreparationFailure(stepLocalFailure, Failure{Cause: context.Canceled}, context.Canceled, cleanupErrors{runtime: runtimeErr})
+		if canceled.Outcome != task.OutcomeFailed || canceled.FailureClass != task.FailureLocal ||
+			!errors.Is(canceled.Err, context.Canceled) || errors.Is(canceled.Err, runtimeErr) ||
+			canceled.CleanupError != runtimeErr || canceled.CleanupClass != task.FailureLocal ||
+			canceled.Value.CleanupScope != CleanupScopeRuntime || !canceled.Settlement.Valid() ||
+			canceled.Value.Recovery.NeedsInspection() || !canceled.Value.Recovery.Retryable() {
+			t.Fatalf("prep-cancel+runtime settled = %+v", canceled)
 		}
 	})
 
@@ -141,7 +198,7 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		}
 	})
 
-	t.Run("interactive runOperation allows retry after runtime cleanup failure and preserves prior leak on success", func(t *testing.T) {
+	t.Run("interactive runOperation allows retry after runtime cleanup failure and preserves OutcomeSuccess with prior leak", func(t *testing.T) {
 		prepared, authority := recoveryTestPreparation(t)
 		attempts, prompts := 0, 0
 		completed := runOperation(t.Context(), Request{
@@ -172,8 +229,9 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		})
 		rec := completed.Value.Recovery
 		if attempts != 2 || prompts != 1 || authority.closes != 1 || authority.discards != 0 ||
-			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			completed.Err != nil || !errors.Is(completed.CleanupError, runtimeErr) ||
+			completed.Outcome != task.OutcomeSuccess || completed.FailureClass != task.FailureNone ||
+			completed.Err != nil || completed.PrimaryOrCleanupError() != nil ||
+			!errors.Is(completed.CleanupError, runtimeErr) ||
 			completed.CleanupClass != task.FailureLocal || completed.LocalCleanupError() != runtimeErr ||
 			completed.Value.CleanupScope != CleanupScopeRuntime || !completed.Settlement.Valid() ||
 			rec.Reason != RecoveryTransferCompleted || rec.Retention != RetentionNone ||
@@ -243,7 +301,7 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		}
 	})
 
-	t.Run("interactive retry with prior runtime leak upgrades cleanly on trailing authority close failure", func(t *testing.T) {
+	t.Run("interactive retry with prior runtime leak keeps OutcomeSuccess when trailing authority close fails after OperationRetired", func(t *testing.T) {
 		prepared, authority := recoveryTestPreparation(t)
 		authority.closeErr = outputErr
 		attempts := 0
@@ -271,17 +329,42 @@ func TestRuntimeCleanupPreservesRetryabilityAndLocalOwnershipWithoutOutputInspec
 		})
 		rec := completed.Value.Recovery
 		if attempts != 2 || authority.closes != 1 ||
-			completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
-			completed.Err != nil || completed.Value.CleanupScope != CleanupScopeOutput ||
+			completed.Outcome != task.OutcomeSuccess || completed.FailureClass != task.FailureNone ||
+			completed.Err != nil || completed.PrimaryOrCleanupError() != nil ||
+			completed.Value.CleanupScope != CleanupScopeRuntime ||
 			!errors.Is(completed.CleanupError, outputErr) || !errors.Is(completed.CleanupError, runtimeErr) ||
 			completed.CleanupClass != task.FailureLocal || !completed.Settlement.Valid() ||
 			rec.Reason != RecoveryTransferCompleted || rec.Retention != RetentionNone ||
-			!rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() {
-			t.Fatalf("retry+closeErr completed=%+v", completed)
+			rec.NeedsInspection() || rec.Retryable() || rec.RetryableAfterInspection() {
+			t.Fatalf("retry+retiredCloseErr completed=%+v", completed)
 		}
 		joined, ok := completed.CleanupError.(interface{ Unwrap() []error })
-		if !ok || len(joined.Unwrap()) < 2 || joined.Unwrap()[0] != outputErr {
-			t.Fatalf("expected output cleanup error prioritized first, got %v", completed.CleanupError)
+		if !ok || len(joined.Unwrap()) != 2 || joined.Unwrap()[0] != runtimeErr || joined.Unwrap()[1] != outputErr {
+			t.Fatalf("expected chronological [runtimeErr, outputErr], got %v", completed.CleanupError)
+		}
+	})
+
+	t.Run("trailing authority close after OperationCleanupPending stays output-scoped and inspection-gated", func(t *testing.T) {
+		prepared, authority := recoveryTestPreparation(t)
+		authority.closeErr = outputErr
+		authority.retirement = output.OperationCleanupPending
+		completed := runOperation(t.Context(), Request{
+			Capability:   link.Link{Suite: link.SuiteSenderAuthenticated},
+			Connectivity: ConnectivityRelayOnly,
+		}, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+			*retained = prepared
+			return transferAttemptOutcome(SettlementInput{
+				Result:     successfulJobResult(t),
+				Retirement: output.OperationCleanupPending,
+			})
+		})
+		rec := completed.Value.Recovery
+		if authority.closes != 1 || completed.Outcome != task.OutcomeFailed || completed.FailureClass != task.FailureLocal ||
+			completed.Err != nil || completed.Value.CleanupScope != CleanupScopeOutput ||
+			!errors.Is(completed.CleanupError, outputErr) || completed.CleanupClass != task.FailureLocal ||
+			!completed.Settlement.Valid() || rec.Retention != RetentionCleanupPending ||
+			!rec.NeedsInspection() || !rec.CleanupPending() {
+			t.Fatalf("cleanup-pending+closeErr completed=%+v", completed)
 		}
 	})
 
