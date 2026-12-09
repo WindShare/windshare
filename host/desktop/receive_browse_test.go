@@ -536,3 +536,230 @@ func TestReceiveSingleFolderAutoEnterStaleRootIsNotRetryable(t *testing.T) {
 		t.Fatalf("expected non-retryable source_changed root page_error, got %+v", snap.ReceiveSession.PageError)
 	}
 }
+
+func TestReceiveBrowseWhitespaceFolderPreservesCanonicalPathAndUsesDisplayFallback(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var rootID, blankID, siblingID, nestedBlankID, unknownID catalog.DirectoryID
+	var blankChildID, siblingChildID, nestedLeafID catalog.FileID
+	rootID[0] = 0xb0
+	// Choose a deterministic ID prefix ("deadbeef") that collides with a sibling folder name.
+	blankID[0], blankID[1], blankID[2], blankID[3] = 0xde, 0xad, 0xbe, 0xef
+	siblingID[0] = 0xb1
+	nestedBlankID[0], nestedBlankID[1], nestedBlankID[2], nestedBlankID[3] = 0xca, 0xfe, 0xba, 0xbe
+	unknownID[0] = 0xb9
+	blankChildID[0] = 0xc1
+	siblingChildID[0] = 0xc2
+	nestedLeafID[0] = 0xc3
+
+	blankName := "   "
+	nestedBlankName := "\u3000"
+	blankPrefix := encodeIdentity(blankID[:])[:breadcrumbFallbackIDPrefixLen]
+
+	blankDirEntry, err := catalog.NewDirectoryEntry(blankID, blankName, catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatalf("whitespace directory entry rejected: %v", err)
+	}
+	siblingDirEntry, _ := catalog.NewDirectoryEntry(siblingID, blankPrefix, catalog.ModifiedTime{})
+	nestedDirEntry, err := catalog.NewDirectoryEntry(nestedBlankID, nestedBlankName, catalog.ModifiedTime{})
+	if err != nil {
+		t.Fatalf("fullwidth-space directory entry rejected: %v", err)
+	}
+	blankChildEntry, _ := catalog.NewFileEntry(blankChildID, "report.pdf", 512, catalog.ModifiedTime{})
+	siblingChildEntry, _ := catalog.NewFileEntry(siblingChildID, "report.pdf", 128, catalog.ModifiedTime{})
+	nestedLeafEntry, _ := catalog.NewFileEntry(nestedLeafID, "leaf.txt", 32, catalog.ModifiedTime{})
+
+	blankGate := make(chan struct{})
+	fakeSession := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID:        {DirectoryID: rootID, Entries: []catalog.Entry{blankDirEntry, siblingDirEntry}},
+		blankID:       {DirectoryID: blankID, Entries: []catalog.Entry{nestedDirEntry, blankChildEntry}},
+		siblingID:     {DirectoryID: siblingID, Entries: []catalog.Entry{siblingChildEntry}},
+		nestedBlankID: {DirectoryID: nestedBlankID, Entries: []catalog.Entry{nestedLeafEntry}},
+	})
+	fakeSession.pageGate = map[catalog.DirectoryID]chan struct{}{blankID: blankGate}
+
+	downloadOnlyCh := make(chan []string, 2)
+	app := newApplication("sess-blank-folder", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { fakeSession.Close(); return nil },
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			fakeSession.markConnected(rootID)
+			return fakeSession, nil
+		},
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			downloadOnlyCh <- append([]string(nil), req.Only...)
+			task := newFakeReceiveTask(engine.TaskID("dl-blank"), req.Destination)
+			task.finish(engine.TaskResult[engine.ReceiveResult]{
+				Outcome: engine.OutcomeSuccess,
+				Value:   engine.ReceiveResult{Destination: req.Destination},
+			})
+			return task, nil
+		},
+		log: func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("receive_open failed: %+v", res.Error)
+	}
+	rootSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 2
+	})
+
+	// Enter the whitespace-only folder: loading view uses the short ID prefix for
+	// display while the committed breadcrumb preserves the exact catalog name.
+	if res := app.execute(Request{
+		ID:      "2",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:   rootSnap.ReceiveSession.SessionID,
+			DirectoryID: encodeIdentity(blankID[:]),
+			Name:        blankName,
+		},
+	}); res.Error != nil {
+		t.Fatalf("browse blank folder failed: %+v", res.Error)
+	}
+	loadingSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading != nil
+	})
+	if loadingSnap.ReceiveSession.BrowseLoading.DirectoryName != blankPrefix {
+		t.Fatalf("loading directory_name = %q, want display fallback %q", loadingSnap.ReceiveSession.BrowseLoading.DirectoryName, blankPrefix)
+	}
+	close(blankGate)
+
+	blankSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Breadcrumbs) == 2
+	})
+	if got := blankSnap.ReceiveSession.Breadcrumbs[1].Name; got != blankName {
+		t.Fatalf("breadcrumb name = %q, want exact catalog component %q", got, blankName)
+	}
+	var reportEntry ReceiveEntryView
+	for _, entry := range blankSnap.ReceiveSession.Entries {
+		if entry.Name == "report.pdf" {
+			reportEntry = entry
+		}
+	}
+	wantReportPath := blankName + "/report.pdf"
+	if reportEntry.CanonicalPath != wantReportPath {
+		t.Fatalf("child canonical_path = %q, want %q", reportEntry.CanonicalPath, wantReportPath)
+	}
+
+	// Quick download of the visible child must target "   /report.pdf", never "deadbeef/report.pdf".
+	if res := app.execute(Request{
+		ID:          "3",
+		Command:     "receive_download",
+		OperationID: "quick-blank-child",
+		Receive: &ReceiveInput{
+			SessionID:     blankSnap.ReceiveSession.SessionID,
+			Destination:   t.TempDir(),
+			SelectionMode: receiveSelectionPaths,
+			Paths:         []string{reportEntry.CanonicalPath},
+			DisplayName:   reportEntry.Name,
+			DisplayKind:   "file",
+		},
+	}); res.Error != nil {
+		t.Fatalf("quick download of whitespace folder child failed: %+v", res.Error)
+	}
+	select {
+	case gotOnly := <-downloadOnlyCh:
+		if len(gotOnly) != 1 || gotOnly[0] != wantReportPath {
+			t.Fatalf("startReceive only = %q, want [%q]", gotOnly, wantReportPath)
+		}
+		rules, err := transfer.NewPathSelectionRules(gotOnly)
+		if err != nil {
+			t.Fatalf("path selection rules rejected %q: %v", gotOnly, err)
+		}
+		if !rules.FileSelectedAt(blankChildID, wantReportPath, false) {
+			t.Fatalf("path selection did not match real child path %q", wantReportPath)
+		}
+		if rules.FileSelectedAt(siblingChildID, blankPrefix+"/report.pdf", false) {
+			t.Fatalf("path selection collided with sibling folder named %q", blankPrefix)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for startReceive")
+	}
+
+	// Entering a visible nested fullwidth-space folder resolves the authoritative
+	// catalog name from committed entries even if the caller omits Name.
+	if res := app.execute(Request{
+		ID:      "4",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:   blankSnap.ReceiveSession.SessionID,
+			DirectoryID: encodeIdentity(nestedBlankID[:]),
+		},
+	}); res.Error != nil {
+		t.Fatalf("browse nested blank folder failed: %+v", res.Error)
+	}
+	nestedSnap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Breadcrumbs) == 3
+	})
+	if nestedSnap.ReceiveSession.Breadcrumbs[2].Name != nestedBlankName {
+		t.Fatalf("nested breadcrumb name = %q, want %q", nestedSnap.ReceiveSession.Breadcrumbs[2].Name, nestedBlankName)
+	}
+	wantLeafPath := blankName + "/" + nestedBlankName + "/leaf.txt"
+	if len(nestedSnap.ReceiveSession.Entries) != 1 || nestedSnap.ReceiveSession.Entries[0].CanonicalPath != wantLeafPath {
+		t.Fatalf("nested entries = %+v, want canonical path %q", nestedSnap.ReceiveSession.Entries, wantLeafPath)
+	}
+
+	// Unknown directory navigation without a valid catalog name must fail rather
+	// than fabricating an ID prefix as a path segment.
+	invalidRes := app.execute(Request{
+		ID:      "5",
+		Command: "receive_browse",
+		Receive: &ReceiveInput{
+			SessionID:   nestedSnap.ReceiveSession.SessionID,
+			DirectoryID: encodeIdentity(unknownID[:]),
+		},
+	})
+	if invalidRes.Error == nil || invalidRes.Error.Code != "invalid_browse_name" {
+		t.Fatalf("expected invalid_browse_name rejection for unknown dir without name, got %+v", invalidRes.Error)
+	}
+}
+
+func TestReceiveSingleFolderAutoEnterWhitespaceUsesDisplayFallbackForMeta(t *testing.T) {
+	fullURL, _, _ := testReceiveLinks(t)
+	var rootID, blankID catalog.DirectoryID
+	var fileID catalog.FileID
+	rootID[0] = 0xd0
+	blankID[0], blankID[1], blankID[2], blankID[3] = 0x12, 0x34, 0x56, 0x78
+	fileID[0] = 0xd2
+
+	blankDirEntry, _ := catalog.NewDirectoryEntry(blankID, " ", catalog.ModifiedTime{})
+	soleFile, _ := catalog.NewFileEntry(fileID, "cover.jpg", 64, catalog.ModifiedTime{})
+	fakeSession := newFakeReceiveSession(map[catalog.DirectoryID]engine.ReceiveDirectoryPage{
+		rootID:  {DirectoryID: rootID, Entries: []catalog.Entry{blankDirEntry}},
+		blankID: {DirectoryID: blankID, Entries: []catalog.Entry{soleFile}},
+	})
+
+	app := newApplication("sess-auto-blank", dependencies{
+		defaultFrontend: "https://front.example",
+		load:            func() (relayconfig.Config, error) { return configured(), nil },
+		close:           func(context.Context) error { fakeSession.Close(); return nil },
+		openReceiveSession: func(_ context.Context, _ engine.ReceiveSessionRequest) (receiveSessionHandle, error) {
+			fakeSession.markConnected(rootID)
+			return fakeSession, nil
+		},
+		log: func(string, any) {},
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	if res := app.execute(Request{ID: "1", Command: "receive_open", Receive: &ReceiveInput{URL: fullURL}}); res.Error != nil {
+		t.Fatalf("receive_open failed: %+v", res.Error)
+	}
+	snap := waitSnapshotCondition(t, app, func(s Snapshot) bool {
+		return s.ReceiveSession != nil && s.ReceiveSession.RootLoaded && s.ReceiveSession.BrowseLoading == nil && len(s.ReceiveSession.Entries) == 1
+	})
+	if len(snap.ReceiveSession.Breadcrumbs) != 1 || snap.ReceiveSession.Breadcrumbs[0].Name != " " {
+		t.Fatalf("auto-entered breadcrumb = %+v, want exact whitespace name", snap.ReceiveSession.Breadcrumbs)
+	}
+	if snap.ReceiveSession.Entries[0].CanonicalPath != " /cover.jpg" {
+		t.Fatalf("auto-entered child canonical_path = %q, want %q", snap.ReceiveSession.Entries[0].CanonicalPath, " /cover.jpg")
+	}
+	displayName, _ := resolveReceiveDisplayMeta(&ReceiveInput{}, &receiveSessionRecord{
+		breadcrumbs: snap.ReceiveSession.Breadcrumbs,
+	}, nil)
+	if displayName != "12345678" {
+		t.Fatalf("resolveReceiveDisplayMeta display name = %q, want %q", displayName, "12345678")
+	}
+}

@@ -439,7 +439,7 @@ func (a *Application) projectReceiveStageLocked() *ReceiveSessionView {
 	}
 	if rec.activeBrowse != nil {
 		loading := &BrowseLoadingView{
-			DirectoryName: rec.activeBrowse.target.directoryName(),
+			DirectoryName: rec.activeBrowse.target.loadingDisplayName(),
 		}
 		if rec.activeBrowse.discoveredEntries != nil {
 			count := *rec.activeBrowse.discoveredEntries

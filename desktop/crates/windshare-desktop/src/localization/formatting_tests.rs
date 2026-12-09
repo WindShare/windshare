@@ -680,6 +680,20 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
         "正在加载文件夹…"
     );
     assert_eq!(
+        Language::English.browse_loading_label(&windshare_host::BrowseLoading {
+            directory_name: "   ".into(),
+            discovered_entries: None,
+        }),
+        "Loading folder…"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.browse_loading_label(&windshare_host::BrowseLoading {
+            directory_name: "\u{3000}".into(),
+            discovered_entries: Some(256),
+        }),
+        "正在扫描文件夹 · 已发现 256 项…"
+    );
+    assert_eq!(
         Language::English.unfinished_downloads_found(3),
         "3 unfinished downloads found"
     );

@@ -52,11 +52,33 @@ pub enum ReceiveEntryKind {
     Directory,
 }
 
+/// Short hex prefix length used solely when presenting a non-root directory
+/// whose valid catalog name consists entirely of whitespace.
+const BREADCRUMB_FALLBACK_ID_PREFIX_LEN: usize = 8;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct ReceiveBreadcrumb {
     pub directory_id: String,
     #[serde(default)]
     pub name: String,
+}
+
+impl ReceiveBreadcrumb {
+    /// Returns a visible display label for a non-root breadcrumb without
+    /// altering the canonical catalog component stored in `name`.
+    pub fn display_name(&self) -> Option<&str> {
+        if self.name.is_empty() {
+            return None;
+        }
+        if !self.name.trim().is_empty() {
+            return Some(self.name.as_str());
+        }
+        let end = self
+            .directory_id
+            .floor_char_boundary(BREADCRUMB_FALLBACK_ID_PREFIX_LEN.min(self.directory_id.len()));
+        let prefix = &self.directory_id[..end];
+        (!prefix.is_empty()).then_some(prefix)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -195,11 +217,10 @@ impl ReceiveSession {
             && !self.is_root_permanently_unavailable()
     }
 
-    pub fn current_directory_name(&self) -> Option<&str> {
+    pub fn current_directory_display_name(&self) -> Option<&str> {
         self.breadcrumbs
             .last()
-            .map(|crumb| crumb.name.as_str())
-            .filter(|name| !name.is_empty())
+            .and_then(ReceiveBreadcrumb::display_name)
     }
 
     pub fn current_canonical_path(&self) -> Option<String> {

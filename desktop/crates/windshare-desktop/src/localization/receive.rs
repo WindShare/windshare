@@ -92,18 +92,19 @@ impl Language {
 
     pub fn browse_loading_label(self, loading: &BrowseLoading) -> String {
         let name = sanitize_display_text(&loading.directory_name);
+        let blank = name.trim().is_empty();
         if let Some(count) = loading
             .discovered_entries
             .filter(|&n| n >= SCAN_PROGRESS_DISPLAY_THRESHOLD)
         {
-            return match (self, name.is_empty()) {
+            return match (self, blank) {
                 (Self::English, true) => format!("Scanning folder · {count} items…"),
                 (Self::English, false) => format!("Scanning {name} · {count} items…"),
                 (Self::SimplifiedChinese, true) => format!("正在扫描文件夹 · 已发现 {count} 项…"),
                 (Self::SimplifiedChinese, false) => format!("正在扫描 {name} · 已发现 {count} 项…"),
             };
         }
-        if name.is_empty() {
+        if blank {
             return self.text(Text::LoadingFolder).to_owned();
         }
         match self {

@@ -159,7 +159,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let title = session.current_directory_name().map_or_else(
+        let title = session.current_directory_display_name().map_or_else(
             || locale.text(Text::SharedFiles).to_owned(),
             Language::safe_display_name,
         );
@@ -460,11 +460,10 @@ impl Desktop {
                     .iter()
                     .enumerate()
                     .map(|(index, crumb)| {
-                        let label = if crumb.name.is_empty() {
-                            locale.text(Text::SharedFiles).to_owned()
-                        } else {
-                            Language::safe_display_name(&crumb.name)
-                        };
+                        let label = crumb.display_name().map_or_else(
+                            || locale.text(Text::SharedFiles).to_owned(),
+                            Language::safe_display_name,
+                        );
                         let current = index == last_idx;
                         let session_id = session.session_id.clone();
                         row()
@@ -588,7 +587,7 @@ impl Desktop {
         let can_download = session.can_download();
         let summary = footer.summary;
         let scope_path = footer.scope_path.clone();
-        let scope_name = session.current_directory_name().map(str::to_owned);
+        let scope_name = session.current_directory_display_name().map(str::to_owned);
 
         let (primary_label, primary_icon, primary_style) = if !summary.is_empty() {
             (

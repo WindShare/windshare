@@ -9,6 +9,20 @@ import (
 	"github.com/windshare/windshare/engine"
 )
 
+const breadcrumbFallbackIDPrefixLen = 8
+
+// displayName returns a visible label for a non-root breadcrumb without mutating
+// the canonical catalog component stored in Name.
+func (b ReceiveBreadcrumb) displayName() string {
+	if b.Name == "" {
+		return ""
+	}
+	if strings.TrimSpace(b.Name) != "" {
+		return b.Name
+	}
+	return b.DirectoryID[:min(breadcrumbFallbackIDPrefixLen, len(b.DirectoryID))]
+}
+
 type browseTarget struct {
 	directoryID  catalog.DirectoryID
 	pageIndex    uint32
@@ -25,11 +39,11 @@ func (t browseTarget) clone() browseTarget {
 	}
 }
 
-func (t browseTarget) directoryName() string {
+func (t browseTarget) loadingDisplayName() string {
 	if len(t.breadcrumbs) == 0 {
 		return ""
 	}
-	return t.breadcrumbs[len(t.breadcrumbs)-1].Name
+	return t.breadcrumbs[len(t.breadcrumbs)-1].displayName()
 }
 
 type browseLoadState struct {
@@ -120,7 +134,10 @@ func resolveBrowseTarget(rec *receiveSessionRecord, input *ReceiveInput) (browse
 		}
 		targetDir = decoded
 		if decoded != rec.currentDirectory {
-			breadcrumbs = advanceBrowseBreadcrumbs(breadcrumbs, input.DirectoryID, input.Name)
+			breadcrumbs, err = advanceBrowseBreadcrumbs(breadcrumbs, rec.entries, encodeIdentity(decoded[:]), input.Name)
+			if err != nil {
+				return browseTarget{}, err
+			}
 		}
 	default:
 		targetDir = rec.currentDirectory
@@ -141,20 +158,41 @@ func resolveBrowseTarget(rec *receiveSessionRecord, input *ReceiveInput) (browse
 	}, nil
 }
 
-func advanceBrowseBreadcrumbs(breadcrumbs []ReceiveBreadcrumb, directoryID, rawName string) []ReceiveBreadcrumb {
+// advanceBrowseBreadcrumbs records the exact canonical catalog component in
+// ReceiveBreadcrumb.Name so descendant CanonicalPath construction never drifts
+// from the authenticated catalog, even for valid whitespace-only folder names.
+// Any readable fallback label belongs strictly to presentation.
+func advanceBrowseBreadcrumbs(
+	breadcrumbs []ReceiveBreadcrumb,
+	currentEntries []ReceiveEntryView,
+	directoryID, rawName string,
+) ([]ReceiveBreadcrumb, error) {
 	for i, crumb := range breadcrumbs {
 		if crumb.DirectoryID == directoryID {
-			return breadcrumbs[:i+1]
+			return breadcrumbs[:i+1], nil
 		}
 	}
-	name := rawName
-	if strings.TrimSpace(name) == "" {
-		name = directoryID[:min(8, len(directoryID))]
+	name := ""
+	for _, entry := range currentEntries {
+		if entry.Kind == "directory" && entry.NodeID == directoryID {
+			name = entry.Name
+			break
+		}
+	}
+	if name == "" {
+		canonical, err := catalog.CanonicalName(rawName)
+		if err != nil {
+			return nil, requestError{
+				code: "invalid_browse_name",
+				err:  errors.New("directory name must be a valid catalog component"),
+			}
+		}
+		name = canonical
 	}
 	return append(breadcrumbs, ReceiveBreadcrumb{
 		DirectoryID: directoryID,
 		Name:        name,
-	})
+	}), nil
 }
 
 // startBrowseLocked keeps the committed directory, breadcrumbs, and entries intact

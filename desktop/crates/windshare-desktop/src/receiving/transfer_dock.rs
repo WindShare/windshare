@@ -422,7 +422,7 @@ impl Desktop {
         let locale = language(cx);
         let session_id = session.session_id.clone();
         let scope_path = footer.scope_path.clone();
-        let scope_name = session.current_directory_name().map(str::to_owned);
+        let scope_name = session.current_directory_display_name().map(str::to_owned);
         let can_download = session.can_download();
 
         actions = Self::append_dock_transfers_link(actions, extra_count, false, compact, cx);

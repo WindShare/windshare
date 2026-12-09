@@ -243,7 +243,7 @@ func resolveReceiveDisplayMeta(input *ReceiveInput, rec *receiveSessionRecord, o
 		case rec != nil && rec.singleFile != nil:
 			name = rec.singleFile.Name
 		case rec != nil && len(rec.breadcrumbs) == 1 && rec.breadcrumbs[0].Name != "":
-			name = rec.breadcrumbs[0].Name
+			name = rec.breadcrumbs[0].displayName()
 		case rec != nil && len(rec.breadcrumbs) == 1 && len(rec.entries) == 1:
 			name = rec.entries[0].Name
 		default:

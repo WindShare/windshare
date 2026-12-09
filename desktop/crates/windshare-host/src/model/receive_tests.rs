@@ -663,3 +663,49 @@ fn runtime_cleanup_scope_preserves_completed_and_paused_while_output_inspection_
         ReceiveRecoveryIntent::Retry
     );
 }
+
+#[test]
+fn breadcrumb_display_fallback_preserves_whitespace_canonical_path() {
+    let mut session = sample_session(ReceiveSessionState::Connected);
+    session.breadcrumbs = vec![
+        ReceiveBreadcrumb {
+            directory_id: "0102030405060708".into(),
+            name: String::new(),
+        },
+        ReceiveBreadcrumb {
+            directory_id: "deadbeef11223344".into(),
+            name: "   ".into(),
+        },
+        ReceiveBreadcrumb {
+            directory_id: "cafebabe55667788".into(),
+            name: "\u{3000}".into(),
+        },
+    ];
+
+    assert_eq!(session.breadcrumbs[0].display_name(), None);
+    assert_eq!(session.breadcrumbs[1].display_name(), Some("deadbeef"));
+    assert_eq!(session.breadcrumbs[2].display_name(), Some("cafebabe"));
+    assert_eq!(session.current_directory_display_name(), Some("cafebabe"));
+    assert_eq!(
+        session.current_canonical_path().as_deref(),
+        Some("   /\u{3000}")
+    );
+
+    // Non-blank names with leading/trailing spaces keep their exact spelling in both display and path.
+    session.breadcrumbs.push(ReceiveBreadcrumb {
+        directory_id: "9988776655443322".into(),
+        name: " Photos ".into(),
+    });
+    assert_eq!(session.current_directory_display_name(), Some(" Photos "));
+    assert_eq!(
+        session.current_canonical_path().as_deref(),
+        Some("   /\u{3000}/ Photos ")
+    );
+
+    // Whitespace-only breadcrumb without a directory_id degrades safely to None.
+    let no_id = ReceiveBreadcrumb {
+        directory_id: String::new(),
+        name: " ".into(),
+    };
+    assert_eq!(no_id.display_name(), None);
+}
