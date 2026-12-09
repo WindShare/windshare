@@ -29,6 +29,7 @@ func TestWindowsPlatformDestinationBindingClassification(t *testing.T) {
 		{"probe ERROR_WRITE_PROTECT", bindingStepProbeDestination, windows.ERROR_WRITE_PROTECT, DestinationBindingReadOnly},
 		{"open ERROR_DISK_FULL", bindingStepOpenContainer, windows.ERROR_DISK_FULL, DestinationBindingNoSpace},
 		{"probe ERROR_HANDLE_DISK_FULL", bindingStepProbeDestination, windows.ERROR_HANDLE_DISK_FULL, DestinationBindingNoSpace},
+		{"probe ERROR_DISK_QUOTA_EXCEEDED", bindingStepProbeDestination, windows.ERROR_DISK_QUOTA_EXCEEDED, DestinationBindingNoSpace},
 		{"probe ERROR_SHARING_VIOLATION", bindingStepProbeDestination, windows.ERROR_SHARING_VIOLATION, DestinationBindingInUse},
 		{"probe ERROR_PATH_NOT_FOUND stays unclassified", bindingStepProbeDestination, windows.ERROR_PATH_NOT_FOUND, 0},
 		{"open ERROR_PATH_NOT_FOUND", bindingStepOpenContainer, windows.ERROR_PATH_NOT_FOUND, DestinationBindingNotFound},
@@ -95,6 +96,8 @@ func TestWindowsNoSpaceEscalatesOutputFaultsToOutputPause(t *testing.T) {
 	}{
 		{"file write ERROR_DISK_FULL", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"file write ERROR_HANDLE_DISK_FULL", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_HANDLE_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"file write ERROR_DISK_QUOTA_EXCEEDED", true, transferfault.OutputStateIO, &os.PathError{Op: "write", Err: windows.ERROR_DISK_QUOTA_EXCEEDED}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
+		{"nt create STATUS_DISK_QUOTA_EXCEEDED", true, transferfault.OutputStateIO, &os.PathError{Op: "openat", Err: ntStatusToError(windows.STATUS_DISK_QUOTA_EXCEEDED, windowsSyncFileOpts)}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"mkdir ERROR_DISK_FULL", false, transferfault.OutputNamespaceUnsafe, &os.PathError{Op: "mkdir", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"name map ERROR_DISK_FULL", true, transferfault.OutputNamespaceUnsafe, &os.PathError{Op: "write", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
 		{"operation create ERROR_DISK_FULL", false, transferfault.OutputOwnership, &os.PathError{Op: "open", Err: windows.ERROR_DISK_FULL}, transferfault.ScopeOutputPause, transferfault.OutputNoSpace},
