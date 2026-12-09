@@ -16,6 +16,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/output"
 	"github.com/windshare/windshare/engine/relayprofile"
 	"github.com/windshare/windshare/internal/diaglog"
 )
@@ -402,6 +403,346 @@ func TestObserveApplicationCloseRunsAndReportsOnce(t *testing.T) {
 	}
 	if count := strings.Count(stderr.String(), "wind: close application:"); count != 1 {
 		t.Fatalf("close lines = %d, stderr=%q", count, stderr.String())
+	}
+}
+
+func TestGetTaskCleanupCloseErrorHandling(t *testing.T) {
+	settlement, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementSuccess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successJob := transfer.JobResult{
+		Outcome: transfer.DirectTreeOutcomeSuccess, Settlement: settlement, SucceededFiles: 1,
+		Progress: transfer.ReceiveProgressSnapshot{
+			Discovery: transfer.DiscoveryComplete, CountersExact: true,
+			DiscoveredFiles: 1, DiscoveredBytes: 4, VerifiedBytes: 4,
+			PublishedFiles: 1, PublishedBytes: 4,
+			FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1},
+		},
+	}
+	const taskID engine.TaskID = "eng-1:1"
+	runtimeErr := errors.New("udp socket close failed")
+	taskCloseErr := &engine.TaskCleanupError{TaskID: taskID, Err: runtimeErr}
+
+	settleSuccess := func(t *testing.T, withRuntimeCleanup bool) engine.TaskCompletion[engine.ReceiveResult] {
+		t.Helper()
+		receiveID, jobID := newGetReportingIDs(t)
+		input := engine.ReceiveSettlementInput{
+			Result:      successJob,
+			Retirement:  output.OperationRetired,
+			Destination: filepath.Join(t.TempDir(), "project"),
+			Operation:   receiveID,
+			Job:         jobID,
+			Elapsed:     time.Second,
+		}
+		if withRuntimeCleanup {
+			input.RuntimeCleanupError = runtimeErr
+		}
+		settled, err := engine.SettleReceive(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return settled
+	}
+
+	for _, tc := range []struct {
+		name             string
+		completion       func(*testing.T) engine.TaskCompletion[engine.ReceiveResult]
+		closeErr         error
+		wantExit         int
+		wantLevel        string
+		wantStatus       string
+		wantFailure      bool
+		wantCleanup      bool
+		wantCloseLine    bool
+		present          []string
+		absent           []string
+	}{
+		{
+			name:        "task-only runtime cleanup closeErr keeps ExitOK green headline and suppresses duplicate close line",
+			completion:  func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] { return settleSuccess(t, true) },
+			closeErr:    taskCloseErr,
+			wantExit:    ExitOK,
+			wantLevel:   "warn",
+			wantStatus:  "success",
+			wantCleanup: true,
+			present:     []string{"Download completed", "Cleanup warning: An unexpected error occurred."},
+			absent:      []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:"},
+		},
+		{
+			name:          "structural closeErr joined with task cleanup still fails closed",
+			completion:    func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] { return settleSuccess(t, true) },
+			closeErr:      errors.Join(taskCloseErr, &engine.UnreleasedResourcesError{CacheBytes: 4096}),
+			wantExit:      ExitFailure,
+			wantLevel:     "error",
+			wantStatus:    "failed",
+			wantFailure:   true,
+			wantCleanup:   true,
+			wantCloseLine: true,
+			present:       []string{"wind: close application:", "4096 cached bytes", "Download failed", "Reason:", "Cleanup also failed:"},
+			absent:        []string{"Download completed", "Cleanup warning:"},
+		},
+		{
+			name:          "task cleanup closeErr from another task fails closed",
+			completion:    func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] { return settleSuccess(t, true) },
+			closeErr:      &engine.TaskCleanupError{TaskID: "eng-1:99", Err: runtimeErr},
+			wantExit:      ExitFailure,
+			wantLevel:     "error",
+			wantStatus:    "failed",
+			wantFailure:   true,
+			wantCleanup:   true,
+			wantCloseLine: true,
+			present:       []string{"wind: close application:", "Download failed", "Reason:", "Cleanup also failed:"},
+			absent:        []string{"Download completed", "Cleanup warning:"},
+		},
+		{
+			name:          "clean completion with unexpected task cleanup closeErr fails closed",
+			completion:    func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] { return settleSuccess(t, false) },
+			closeErr:      taskCloseErr,
+			wantExit:      ExitFailure,
+			wantLevel:     "error",
+			wantStatus:    "failed",
+			wantFailure:   true,
+			wantCloseLine: true,
+			present:       []string{"wind: close application:", "Download failed", "Reason:"},
+			absent:        []string{"Download completed", "Cleanup warning:", "Cleanup also failed:"},
+		},
+		{
+			name: "paused network failure with runtime cleanup keeps paused headline and suppresses duplicate close line",
+			completion: func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] {
+				receiveID, jobID := newGetReportingIDs(t)
+				terminalTransport, err := transferfault.NewSession(transferfault.ScopeSessionTerminal, transferfault.SessionTransport)
+				if err != nil {
+					t.Fatal(err)
+				}
+				settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+					Result: transfer.JobResult{
+						Outcome:          transfer.DirectTreeOutcomePaused,
+						TerminationFault: terminalTransport,
+						Progress: transfer.ReceiveProgressSnapshot{
+							Discovery: transfer.DiscoveryComplete, CountersExact: true, RestartReusableBytes: 64,
+						},
+					},
+					RuntimeCleanupError: runtimeErr,
+					Destination:         filepath.Join(t.TempDir(), "project"),
+					Operation:           receiveID,
+					Job:                 jobID,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return settled
+			},
+			closeErr:    taskCloseErr,
+			wantExit:    ExitNetwork,
+			wantLevel:   "warn",
+			wantStatus:  "paused",
+			wantFailure: true,
+			wantCleanup: true,
+			present:     []string{"Download paused", "Reason:", "Cleanup also failed: An unexpected error occurred."},
+			absent:      []string{"wind: close application:", "Download failed", "Cleanup warning:"},
+		},
+		{
+			name: "partial missing selection with runtime cleanup keeps partial headline and suppresses duplicate close line",
+			completion: func(t *testing.T) engine.TaskCompletion[engine.ReceiveResult] {
+				receiveID, jobID := newGetReportingIDs(t)
+				partial, err := transfer.NewDirectTreeSettlement(transfer.DirectTreeSettlementPartial)
+				if err != nil {
+					t.Fatal(err)
+				}
+				settled, err := engine.SettleReceive(engine.ReceiveSettlementInput{
+					Result: transfer.JobResult{
+						Outcome:                    transfer.DirectTreeOutcomePartial,
+						Settlement:                 partial,
+						SelectionFailureReason:     transfer.SelectionFailureTargetMissing,
+						SelectionResolutionFailure: transfer.ErrSelectionTargetMissing,
+						MissingSelectionPaths:      []string{"src/nope"},
+						Progress:                   transfer.ReceiveProgressSnapshot{Discovery: transfer.DiscoveryComplete, CountersExact: true},
+					},
+					RuntimeCleanupError: runtimeErr,
+					Destination:         filepath.Join(t.TempDir(), "project"),
+					Operation:           receiveID,
+					Job:                 jobID,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return settled
+			},
+			closeErr:    taskCloseErr,
+			wantExit:    ExitUsage,
+			wantLevel:   "warn",
+			wantStatus:  "partial",
+			wantFailure: true,
+			wantCleanup: true,
+			present:     []string{"Download finished partially", "Reason:", "Cleanup also failed: An unexpected error occurred."},
+			absent:      []string{"wind: close application:", "Download failed", "Cleanup warning:"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr := &bytes.Buffer{}
+			recorder := newFakeUserTrace(diaglog.RunStatus{})
+			app := &App{
+				Stderr: stderr,
+				terminalCapabilities: terminalcanvas.CapabilityProviderFunc(func() terminalcanvas.Capabilities {
+					return terminalcanvas.Capabilities{Columns: 500}
+				}),
+				openUserTrace: func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+					return recorder, nil
+				},
+			}
+			t.Cleanup(app.closeTerminalOutput)
+
+			runtime, err := app.newCommandRuntime(commandGet, testExactTraceOptions(filepath.Join(t.TempDir(), "get.ndjson")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			settled := tc.completion(t)
+			if !settled.Settlement.Valid() {
+				t.Fatalf("invalid receive completion settlement: %+v", settled.Settlement)
+			}
+			closeEngine := app.newObservedApplicationClose(func() error { return tc.closeErr })
+			closeErr := closeEngine.CloseFiltered(func(err error) bool {
+				return isAlreadyReportedReceiveCleanupCloseErr(err, taskID, settled)
+			})
+			_ = closeEngine.Close()
+			code := app.reportReceiveTask(
+				engine.TaskResult[engine.ReceiveResult]{Completion: settled},
+				receiveReportContext{outputDirectory: settled.Value.Destination, taskID: taskID},
+				runtime,
+				closeErr,
+			)
+			runtime.Close()
+
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr.String())
+			}
+			outputText := stderr.String()
+			assertContainsAndExcludes(t, outputText, tc.present, tc.absent)
+			if gotClose := strings.Contains(outputText, "wind: close application:"); gotClose != tc.wantCloseLine {
+				t.Fatalf("close line present=%v want=%v stderr=%q", gotClose, tc.wantCloseLine, outputText)
+			}
+			if tc.wantFailure && tc.wantCleanup {
+				reasonIdx := strings.Index(outputText, "Reason:")
+				cleanupIdx := strings.Index(outputText, "Cleanup also failed:")
+				if reasonIdx < 0 || cleanupIdx < 0 || reasonIdx >= cleanupIdx {
+					t.Fatalf("Cleanup also failed must follow Reason: %q", outputText)
+				}
+			}
+
+			found := false
+			for _, rec := range recorder.recorded() {
+				if rec.Event != "transfer_settled" {
+					continue
+				}
+				found = true
+				if rec.Level != tc.wantLevel {
+					t.Fatalf("transfer_settled level=%q want=%q", rec.Level, tc.wantLevel)
+				}
+				var payload struct {
+					ResultStatus   string `json:"result_status"`
+					ExitCode       int    `json:"exit_code"`
+					Failure        *struct{ Code string } `json:"failure"`
+					CleanupFailure *struct{ Code string } `json:"cleanup_failure"`
+				}
+				decodeRecordPayload(t, rec.Payload, &payload)
+				if payload.ResultStatus != tc.wantStatus || payload.ExitCode != tc.wantExit ||
+					(payload.Failure != nil) != tc.wantFailure || (payload.CleanupFailure != nil) != tc.wantCleanup {
+					t.Fatalf("transfer_settled payload = %+v", payload)
+				}
+			}
+			if !found {
+				t.Fatal("transfer_settled missing from trace")
+			}
+		})
+	}
+}
+
+func TestGetOutcomeCancelledNeverExitsOK(t *testing.T) {
+	receiveID, jobID := newGetReportingIDs(t)
+	runtimeErr := errors.New("udp socket close failed")
+
+	for _, tc := range []struct {
+		name      string
+		withJob   bool
+		err       error
+		wantEvent string
+	}{
+		{name: "zero job with context.Canceled and cleanup error", withJob: false, err: context.Canceled, wantEvent: "command_failed"},
+		{name: "zero job with nil Err and cleanup error", withJob: false, err: nil, wantEvent: "command_failed"},
+		{name: "active job with context.Canceled and cleanup error", withJob: true, err: context.Canceled, wantEvent: "transfer_settled"},
+		{name: "active job with nil Err and cleanup error", withJob: true, err: nil, wantEvent: "transfer_settled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr := &bytes.Buffer{}
+			recorder := newFakeUserTrace(diaglog.RunStatus{})
+			app := &App{
+				Stderr: stderr,
+				terminalCapabilities: terminalcanvas.CapabilityProviderFunc(func() terminalcanvas.Capabilities {
+					return terminalcanvas.Capabilities{Columns: 500}
+				}),
+				openUserTrace: func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+					return recorder, nil
+				},
+			}
+			t.Cleanup(app.closeTerminalOutput)
+
+			runtime, err := app.newCommandRuntime(commandGet, testExactTraceOptions(filepath.Join(t.TempDir(), "get.ndjson")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			outDir := t.TempDir()
+			val := engine.ReceiveResult{
+				Operation:    receiveID,
+				Destination:  outDir,
+				CleanupScope: engine.ReceiveCleanupRuntime,
+			}
+			if tc.withJob {
+				val.Job = jobID
+			}
+			completion := engine.TaskCompletion[engine.ReceiveResult]{
+				Outcome:      engine.OutcomeCancelled,
+				FailureClass: engine.FailureNone,
+				Err:          tc.err,
+				CleanupError: runtimeErr,
+				CleanupClass: engine.FailureLocal,
+				Value:        val,
+			}
+			if !completion.Settlement.Valid() {
+				t.Fatalf("invalid cancelled settlement: %+v", completion.Settlement)
+			}
+			code := app.reportEngineReceive(completion, receiveReportContext{outputDirectory: outDir}, runtime, nil)
+			runtime.Close()
+
+			if code != ExitFailure {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr.String())
+			}
+			outputText := stderr.String()
+			assertContainsAndExcludes(t, outputText,
+				[]string{"The operation was interrupted.", "Cleanup also failed: An unexpected error occurred."},
+				[]string{"Download completed", "Cleanup warning:"},
+			)
+			found := false
+			for _, rec := range recorder.recorded() {
+				if rec.Event != tc.wantEvent {
+					continue
+				}
+				found = true
+				var payload struct {
+					ExitCode       int `json:"exit_code"`
+					Failure        *struct{ Code string `json:"code"` } `json:"failure"`
+					CleanupFailure *struct{ Code string `json:"code"` } `json:"cleanup_failure"`
+				}
+				decodeRecordPayload(t, rec.Payload, &payload)
+				if payload.ExitCode != ExitFailure || payload.Failure == nil || payload.Failure.Code != "canceled" ||
+					payload.CleanupFailure == nil || payload.CleanupFailure.Code != "unexpected" {
+					t.Fatalf("%s payload = %+v", tc.wantEvent, payload)
+				}
+			}
+			if !found {
+				t.Fatalf("%s missing from trace", tc.wantEvent)
+			}
+		})
 	}
 }
 

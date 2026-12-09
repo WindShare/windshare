@@ -574,27 +574,47 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 		retirement     output.OperationRetirement
 		sourceOmitted  uint64
 		connErr        error
+		wantExit       int
+		wantHeadline   string
+		wantInspect    bool
 		expectRetained bool
 		wantReason     string
 		wantCleanup    string
 	}{
 		{
-			name:       "retired trailing close error",
-			fault:      outputIO,
-			retirement: output.OperationRetired,
-			wantReason: "The destination could not be updated safely.",
+			name:         "retired trailing close error",
+			fault:        outputIO,
+			retirement:   output.OperationRetired,
+			wantExit:     ExitOK,
+			wantHeadline: "Download completed",
+			wantCleanup:  "Cleanup warning: The destination could not be updated safely.",
 		},
 		{
-			name:       "retired trailing close error with teardown share stop",
-			fault:      outputIO,
-			retirement: output.OperationRetired,
-			connErr:    relayset.ErrReceiverShareStopped,
-			wantReason: "The destination could not be updated safely.",
+			name:         "retired trailing close error with teardown share stop",
+			fault:        outputIO,
+			retirement:   output.OperationRetired,
+			connErr:      relayset.ErrReceiverShareStopped,
+			wantExit:     ExitOK,
+			wantHeadline: "Download completed",
+			wantCleanup:  "Cleanup warning: The destination could not be updated safely.",
+		},
+		{
+			name:          "retired trailing close error with source omissions keeps partial completion",
+			fault:         outputIO,
+			retirement:    output.OperationRetired,
+			sourceOmitted: 2,
+			wantExit:      ExitFailure,
+			wantHeadline:  "Download finished partially",
+			wantReason:    "The sender could not include some source items.",
+			wantCleanup:   "Cleanup also failed: The destination could not be updated safely.",
 		},
 		{
 			name:           "cleanup pending scratch removal failure",
 			fault:          outputIO,
 			retirement:     output.OperationCleanupPending,
+			wantExit:       ExitFailure,
+			wantHeadline:   "Download failed",
+			wantInspect:    true,
 			expectRetained: true,
 			wantReason:     "The destination could not be updated safely.",
 		},
@@ -602,6 +622,9 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 			name:           "cleanup pending busy sharing violation reports busy reason",
 			fault:          outputBusy,
 			retirement:     output.OperationCleanupPending,
+			wantExit:       ExitFailure,
+			wantHeadline:   "Download failed",
+			wantInspect:    true,
 			expectRetained: true,
 			wantReason:     "The destination is busy.",
 		},
@@ -610,6 +633,9 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 			fault:          outputIO,
 			retirement:     output.OperationCleanupPending,
 			sourceOmitted:  2,
+			wantExit:       ExitFailure,
+			wantHeadline:   "Download failed",
+			wantInspect:    true,
 			expectRetained: true,
 			wantReason:     "The sender could not include some source items.",
 			wantCleanup:    "Cleanup also failed: The destination could not be updated safely.",
@@ -619,6 +645,9 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 			fault:          outputIO,
 			retirement:     output.OperationCleanupPending,
 			connErr:        relayset.ErrReceiverShareStopped,
+			wantExit:       ExitFailure,
+			wantHeadline:   "Download failed",
+			wantInspect:    true,
 			expectRetained: true,
 			wantReason:     "The destination could not be updated safely.",
 		},
@@ -636,18 +665,31 @@ func TestFinalizeRetirementFailureReportsFailedInsteadOfPausedOrStopped(t *testi
 				nil,
 				receiveSelection{},
 			)
-			if code != ExitFailure {
-				t.Fatalf("exit=%d want=%d stderr=%q", code, ExitFailure, stderr)
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr)
 			}
-			present := []string{"Inspect", "Download failed", tc.wantReason}
+			present := []string{tc.wantHeadline}
 			absent := []string{"Download paused", "Download stopped", "share has stopped", "Unfinished output", "unfinished output", "removing saved progress"}
+			if tc.wantHeadline != "Download failed" {
+				absent = append(absent, "Download failed")
+			}
+			if tc.wantInspect {
+				present = append(present, "Inspect")
+			} else {
+				absent = append(absent, "Inspect")
+			}
+			if tc.wantReason != "" {
+				present = append(present, tc.wantReason)
+			} else {
+				absent = append(absent, "Reason:")
+			}
 			if tc.expectRetained {
 				present = append(present, "Scratch directory cleanup did not finish", "scratch directory")
 			}
 			if tc.wantCleanup != "" {
 				present = append(present, tc.wantCleanup)
 			} else {
-				absent = append(absent, "Cleanup also failed:")
+				absent = append(absent, "Cleanup also failed:", "Cleanup warning:")
 			}
 			assertContainsAndExcludes(t, stderr, present, absent)
 			assertResumeCommandContract(t, stderr, operation, tc.expectRetained)
@@ -868,19 +910,19 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 			absent:    []string{"Cleanup also failed:", "Saved partials", "before retrying"},
 		},
 		{
-			name: "nominal success revoked by runtime cleanup failure exits ExitFailure without inspection",
+			name: "nominal success with runtime cleanup failure keeps ExitOK and cleanup warning",
 			input: engine.ReceiveSettlementInput{
 				Result:              completedJob(0),
 				Retirement:          output.OperationRetired,
 				RuntimeCleanupError: errors.New("udp socket close failed"),
 			},
 			retention: &retentionNone,
-			wantExit:  ExitFailure,
-			present:   []string{"Reason: An unexpected error occurred."},
-			absent:    []string{"Inspect", "Cleanup also failed:", "Saved partials", "before retrying"},
+			wantExit:  ExitOK,
+			present:   []string{"Download completed", "Cleanup warning: An unexpected error occurred."},
+			absent:    []string{"Download failed", "Reason:", "Inspect", "Cleanup also failed:", "Saved partials", "before retrying"},
 		},
 		{
-			name: "relay access denied with runtime teardown failure keeps retry guidance and ExitNetwork",
+			name: "relay access denied with runtime teardown failure keeps paused headline retry guidance and ExitNetwork",
 			input: engine.ReceiveSettlementInput{
 				Result: transfer.JobResult{
 					Outcome:          transfer.DirectTreeOutcomePaused,
@@ -897,12 +939,13 @@ func TestReceivePrimaryFailureAndSecondaryCleanupReporting(t *testing.T) {
 			retention: &retentionCheckpoints,
 			wantExit:  ExitNetwork,
 			present: []string{
+				"Download paused",
 				"Saved partials: 512 B.",
 				"wind resume retry",
 				"Cleanup also failed: An unexpected error occurred.",
 				"Relay access was denied.",
 			},
-			absent: []string{"Inspect"},
+			absent: []string{"Inspect", "Download failed"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

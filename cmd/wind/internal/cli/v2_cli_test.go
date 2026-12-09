@@ -305,5 +305,5 @@ func projectTestGetResult(input engine.ReceiveSettlementInput) (humanoutput.Tran
 		return humanoutput.TransferResult{}, 0, err
 	}
 	f, ok := engine.DescribeFailure(result.PrimaryOrCleanupError())
-	return buildTransferResult(result, f, ok, secondaryCleanupFailure(result.Err, result.CleanupError)), exitCodeForClass(result.FailureClass), nil
+	return buildTransferResult(result, f, ok, receiveCleanupFailure(result)), receiveExitCode(result), nil
 }

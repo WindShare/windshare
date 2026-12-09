@@ -23,6 +23,7 @@ import (
 type receiveReportContext struct {
 	selection       receiveSelection
 	outputDirectory string
+	taskID          engine.TaskID
 }
 
 func (a *App) receiveDependencies() engine.ReceiveDependencies {
@@ -45,22 +46,17 @@ func (a *App) receiveDependencies() engine.ReceiveDependencies {
 }
 
 func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveResult], report receiveReportContext, runtime *commandRuntime, closeErr error) int {
-	code := exitCodeForClass(result.FailureClass)
-	// Inspection-gated outcomes forbid blind script retries or ignoring retained
-	// local output state, so fail closed as ExitFailure while preserving the
-	// primary failure in human output. Runtime-only cleanup failures leave
-	// on-disk checkpoints intact and preserve primary exit codes (cleanup-only
-	// failures already settle with FailureLocal -> ExitFailure).
-	if result.Value.Recovery.NeedsInspection() {
-		code = ExitFailure
-	}
+	code := receiveExitCode(result)
 	cause := result.PrimaryOrCleanupError()
-	if code == ExitOK && closeErr != nil {
+	if code == ExitOK && closeErr != nil && !isNonGatingReceiveCleanupCloseErr(closeErr, report.taskID, result) {
 		code = ExitFailure
 		cause = closeErr
 	}
 	failure, hasFailure := engine.DescribeFailure(cause)
-	cleanupFailure := secondaryCleanupFailure(result.Err, result.CleanupError)
+	if !hasFailure && result.Outcome == engine.OutcomeCancelled {
+		failure, hasFailure = engine.Failure{Code: engine.FailureCanceled}, true
+	}
+	cleanupFailure := receiveCleanupFailure(result)
 	if result.Outcome != engine.OutcomeSuccess {
 		a.reportBlockedReceiveItems(result.Value.ItemFailures)
 	}
@@ -78,7 +74,8 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	transferResult := buildTransferResult(result, failure, hasFailure, cleanupFailure)
 	if code != ExitOK && transferResult.Status == humanoutput.ResultSuccess {
 		// Preserve published destination, file counts, and connectivity metrics
-		// while refusing to report a green completion when engine close failed.
+		// while refusing to report a green completion when engine close or
+		// inspection gating failed.
 		transferResult.Status = humanoutput.ResultFailed
 		if !hasFailure {
 			failure = engine.Failure{Code: engine.FailureUnexpected}
@@ -93,6 +90,69 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	}
 	runtime.StageTransferResult(finalProgress, code, transferResult, result.Value.Connectivity)
 	return code
+}
+
+func receiveExitCode(result engine.TaskCompletion[engine.ReceiveResult]) int {
+	code := exitCodeForClass(result.FailureClass)
+	// Only a completed receive task may exit 0; non-success outcomes such as
+	// OutcomeCancelled carry FailureNone yet must never tell scripts the
+	// download succeeded.
+	if code == ExitOK && result.Outcome != engine.OutcomeSuccess {
+		code = ExitFailure
+	}
+	// Inspection-gated outcomes forbid blind script retries or ignoring retained
+	// local output state, so fail closed as ExitFailure while preserving the
+	// primary failure in human output. Runtime-only cleanup failures leave
+	// on-disk checkpoints intact and preserve primary exit codes.
+	if result.Value.Recovery.NeedsInspection() {
+		code = ExitFailure
+	}
+	return code
+}
+
+// isAlreadyReportedReceiveCleanupCloseErr reports whether Engine.Close returned
+// solely this receive task's own TaskCleanupError, which reportEngineReceive
+// already presents via Completion.CleanupError.
+func isAlreadyReportedReceiveCleanupCloseErr(
+	closeErr error,
+	taskID engine.TaskID,
+	result engine.TaskCompletion[engine.ReceiveResult],
+) bool {
+	if closeErr == nil || taskID == "" || result.CleanupError == nil {
+		return false
+	}
+	return engine.IsOnlyTaskCleanupError(closeErr, taskID)
+}
+
+// isNonGatingReceiveCleanupCloseErr reports whether closeErr only re-surfaces a
+// non-inspection runtime/post-retirement cleanup warning already carried on
+// result, so ExitOK and green completion remain intact while any engine-level
+// structural close error still fails closed.
+func isNonGatingReceiveCleanupCloseErr(
+	closeErr error,
+	taskID engine.TaskID,
+	result engine.TaskCompletion[engine.ReceiveResult],
+) bool {
+	return isAlreadyReportedReceiveCleanupCloseErr(closeErr, taskID, result) &&
+		!result.Value.Recovery.NeedsInspection() &&
+		result.Value.CleanupScope == engine.ReceiveCleanupRuntime
+}
+
+// receiveCleanupFailure returns the independent teardown failure unless
+// CleanupError is already serving as the sole primary cause (OutcomeFailed
+// with Err == nil).
+func receiveCleanupFailure(result engine.TaskCompletion[engine.ReceiveResult]) *engine.Failure {
+	if result.CleanupError == nil {
+		return nil
+	}
+	if result.Outcome == engine.OutcomeFailed && result.Err == nil {
+		return nil
+	}
+	failure, ok := engine.DescribeFailure(result.CleanupError)
+	if !ok {
+		return nil
+	}
+	return &failure
 }
 
 // secondaryCleanupFailure returns the independent teardown failure when a
@@ -141,13 +201,13 @@ func buildTransferResult(
 		OmittedDiagnostics:   saturatingAddUint64(r.OmittedDirectoryFailures, r.OmittedFileFailures),
 		PublishedBytes:       r.Progress.PublishedBytes,
 		CountersExact:        r.Progress.CountersExact,
+		CleanupFailure:       cleanupFailure,
 	}
 	if input.Outcome != engine.OutcomeSuccess {
 		if !hasFailure {
 			failure = engine.Failure{Code: engine.FailureUnexpected}
 		}
 		res.Failure = &failure
-		res.CleanupFailure = cleanupFailure
 	}
 	return res
 }

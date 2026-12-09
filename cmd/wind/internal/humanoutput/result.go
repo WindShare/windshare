@@ -82,16 +82,27 @@ func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanv
 	if result.SourceOmittedEntries != 0 {
 		lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; all of its contents are excluded."))
 	}
-	if result.Failure != nil && result.Failure.Valid() {
+	hasPrimaryFailure := result.Failure != nil && result.Failure.Valid()
+	if hasPrimaryFailure {
 		lines = append(lines, terminalcanvas.NewLine(
 			terminalcanvas.Span{Text: "  Reason: ", Style: terminalcanvas.StyleMuted},
 			terminalcanvas.Span{Text: failureMessage(*result.Failure)},
 		))
 	}
 	if result.CleanupFailure != nil && result.CleanupFailure.Valid() {
-		lines = append(lines, formatSecondaryCleanupLine(*result.CleanupFailure))
+		lines = append(lines, formatTransferCleanupLine(*result.CleanupFailure, hasPrimaryFailure))
 	}
 	return lines
+}
+
+func formatTransferCleanupLine(failure engine.Failure, hasPrimaryFailure bool) terminalcanvas.Line {
+	if hasPrimaryFailure {
+		return formatSecondaryCleanupLine(failure)
+	}
+	return terminalcanvas.NewLine(
+		terminalcanvas.Span{Text: "  Cleanup warning: ", Style: terminalcanvas.StyleWarning},
+		terminalcanvas.Span{Text: failureReason(failure)},
+	)
 }
 
 func formatSecondaryCleanupLine(failure engine.Failure) terminalcanvas.Line {

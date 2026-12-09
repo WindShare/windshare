@@ -144,6 +144,21 @@ func TestSecondaryCleanupFailureFollowsPrimaryFailure(t *testing.T) {
 		t.Fatalf("transfer cleanup must follow Reason: %q", transferOut)
 	}
 
+	successCleanupLines := formatTransferResult(TransferResult{
+		Status: ResultSuccess, Elapsed: time.Second, Destination: "out",
+		CountersExact: true, CleanupFailure: cleanup,
+	}, SelectSymbols(false))
+	successCleanupOut := renderLines(successCleanupLines)
+	if !strings.Contains(successCleanupOut, "Download completed") ||
+		!strings.Contains(successCleanupOut, "Cleanup warning: The operation timed out.") ||
+		strings.Contains(successCleanupOut, "Cleanup also failed:") ||
+		strings.Contains(successCleanupOut, "Reason:") {
+		t.Fatalf("success transfer cleanup output = %q", successCleanupOut)
+	}
+	if last := successCleanupLines[len(successCleanupLines)-1]; len(last.Spans()) == 0 || last.Spans()[0].Style != terminalcanvas.StyleWarning {
+		t.Fatalf("success cleanup label style = %+v, want warning", last.Spans())
+	}
+
 	shareOut := renderLines(formatShareResult(ShareResult{
 		Published: true, Failure: primary, CleanupFailure: cleanup,
 	}, SelectSymbols(false)))

@@ -409,6 +409,9 @@ func (runtime *commandRuntime) StageTransferResult(
 	case humanoutput.ResultFailed:
 		level = "error"
 	}
+	if level == "info" && result.CleanupFailure != nil && result.CleanupFailure.Valid() {
+		level = "warn"
+	}
 	drift := "none"
 	if result.SourceDrift {
 		drift = "source"
