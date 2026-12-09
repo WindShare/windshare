@@ -169,19 +169,20 @@ func (lanes *runtimeLanes) addWithAdmission(
 
 	lanes.mu.Lock()
 	var rejection error
-	switch {
-	case lanes.stopping:
-		rejection = session.ErrRuntimeClosed
-	case !initial && lanes.terminalFanout:
-		rejection = session.ErrRuntimeClosed
-	case !initial && !lanes.hasUsableLocked():
-		rejection = session.ErrRuntimeClosed
-	case lanes.active[identity.ID].usableLocked():
-		rejection = ErrLaneUnavailable
-	}
 	previous, seen := lanes.latestEpochByID[identity.ID]
-	if rejection == nil && seen && identity.Epoch <= previous {
+	switch {
+	case lanes.stopping, !initial && (lanes.terminalFanout || !lanes.hasUsableLocked()):
+		rejection = session.ErrRuntimeClosed
+	case lanes.active[identity.ID].activeLocked():
+		rejection = ErrLaneUnavailable
+	case seen && identity.Epoch <= previous:
 		rejection = ErrLaneStale
+	}
+	if rejection == nil {
+		lane.requests = requestlane.New(requestlane.InitialResponse)
+		if admit != nil {
+			rejection = admit(lane)
+		}
 	}
 	if rejection != nil {
 		lanes.mu.Unlock()
@@ -189,25 +190,37 @@ func (lanes *runtimeLanes) addWithAdmission(
 		lane.releaseRuntimeReferences()
 		return nil, rejection
 	}
-	lane.requests = requestlane.New(requestlane.InitialResponse)
+	// Register a closing or stopped predecessor in draining atomically with
+	// publishing its replacement so finishLane skipping the overwritten slot
+	// never drops LaneDone or DetachLane teardown barriers.
+	replaced := lanes.active[identity.ID]
+	var replacedStarted bool
+	var replacedCancel context.CancelFunc
+	var replacedChannel protocolsession.FrameChannel
+	if replaced != nil {
+		replaced.closing = true
+		lanes.draining[replaced.identity] = replaced.done
+		replacedStarted, replacedCancel, replacedChannel = replaced.started, replaced.cancel, replaced.channel
+	}
 	lanes.active[identity.ID] = lane
 	lanes.latestEpochByID[identity.ID] = identity.Epoch
 	if !seen {
 		lanes.logicalOrder = append(lanes.logicalOrder, identity.ID)
 	}
-	if admit != nil {
-		if err := admit(lane); err != nil {
-			delete(lanes.active, identity.ID)
-			lanes.mu.Unlock()
-			lane.closeChannel()
-			lane.releaseRuntimeReferences()
-			return nil, err
-		}
-	}
 	if lanes.started {
 		lanes.startLocked(lane)
 	}
 	lanes.mu.Unlock()
+	if replaced != nil {
+		if replacedStarted {
+			if replacedCancel != nil {
+				replacedCancel()
+			}
+		} else {
+			replaced.closeChannelReference(replacedChannel)
+			lanes.completeLane(replaced)
+		}
+	}
 	return lane, nil
 }
 
