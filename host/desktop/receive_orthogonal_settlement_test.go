@@ -145,12 +145,10 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 	partialRuntime.Value.Recovery.Retention = engine.ReceiveRetentionCheckpoints
 
 	cancelledRuntime := engine.TaskCompletion[engine.ReceiveResult]{
-		Settlement: engine.TaskSettlement{
-			Outcome:      engine.OutcomeCancelled,
-			Err:          context.Canceled,
-			CleanupError: errors.New("udp socket close failed"),
-			CleanupClass: engine.FailureLocal,
-		},
+		Outcome:      engine.OutcomeCancelled,
+		Err:          context.Canceled,
+		CleanupError: errors.New("udp socket close failed"),
+		CleanupClass: engine.FailureLocal,
 		Value: engine.ReceiveResult{
 			Operation:    opCancelled,
 			Destination:  filepath.Join(destRoot, "clip.mp4"),
@@ -167,13 +165,11 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	stoppedRetiredRuntime := engine.TaskCompletion[engine.ReceiveResult]{
-		Settlement: engine.TaskSettlement{
-			Outcome:      engine.OutcomeFailed,
-			FailureClass: engine.FailureNetwork,
-			Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped},
-			CleanupError: transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
-			CleanupClass: engine.FailureLocal,
-		},
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureNetwork,
+		Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped},
+		CleanupError: transferfault.Wrap(outputIO, errors.New("close dirLock failed")),
+		CleanupClass: engine.FailureLocal,
 		Value: engine.ReceiveResult{
 			Operation:    opStoppedRetired,
 			Destination:  filepath.Join(destRoot, "stopped-retired"),
@@ -196,13 +192,11 @@ func TestReceiveOrthogonalRuntimeCleanupPreservesNativeStates(t *testing.T) {
 	}
 
 	sourceExhaustedRetiredRuntime := engine.TaskCompletion[engine.ReceiveResult]{
-		Settlement: engine.TaskSettlement{
-			Outcome:      engine.OutcomePartial,
-			FailureClass: engine.FailureSourceDrift,
-			Err:          engine.ReceiveFailure{Fault: sourceDriftFault},
-			CleanupError: transferfault.Wrap(outputIO, errors.New("close ctrlDir failed")),
-			CleanupClass: engine.FailureLocal,
-		},
+		Outcome:      engine.OutcomePartial,
+		FailureClass: engine.FailureSourceDrift,
+		Err:          engine.ReceiveFailure{Fault: sourceDriftFault},
+		CleanupError: transferfault.Wrap(outputIO, errors.New("close ctrlDir failed")),
+		CleanupClass: engine.FailureLocal,
 		Value: engine.ReceiveResult{
 			Operation:    opSourceExhaustedRetired,
 			Destination:  filepath.Join(destRoot, "drift-retired"),
@@ -367,21 +361,17 @@ func TestReceiveOutcomeSuccessFailsClosedOnOutputInspectionOrCleanupPending(t *t
 		{
 			name: "OutcomeSuccess with output cleanup error fails closed",
 			result: engine.TaskResult[engine.ReceiveResult]{
-				Completion: engine.TaskCompletion[engine.ReceiveResult]{
-					Settlement: engine.TaskSettlement{
-						Outcome:      engine.OutcomeSuccess,
-						CleanupError: errors.New("authority close failed"),
-						CleanupClass: engine.FailureLocal,
-					},
-					Value: engine.ReceiveResult{
-						Operation:    opID,
-						Destination:  filepath.Join(destRoot, "done.bin"),
-						CleanupScope: engine.ReceiveCleanupOutput,
-						Recovery: engine.ReceiveRecoveryOutcome{
-							Retention: engine.ReceiveRetentionCheckpoints,
-							Reason:    engine.ReceiveRecoveryTransferCompleted,
-						}.WithInspectionRequired(),
-					},
+				Outcome:      engine.OutcomeSuccess,
+				CleanupError: errors.New("authority close failed"),
+				CleanupClass: engine.FailureLocal,
+				Value: engine.ReceiveResult{
+					Operation:    opID,
+					Destination:  filepath.Join(destRoot, "done.bin"),
+					CleanupScope: engine.ReceiveCleanupOutput,
+					Recovery: engine.ReceiveRecoveryOutcome{
+						Retention: engine.ReceiveRetentionCheckpoints,
+						Reason:    engine.ReceiveRecoveryTransferCompleted,
+					}.WithInspectionRequired(),
 				},
 			},
 			wantCleanupCode:   receiveCleanupFailedCode,
@@ -390,20 +380,16 @@ func TestReceiveOutcomeSuccessFailsClosedOnOutputInspectionOrCleanupPending(t *t
 		{
 			name: "OutcomeSuccess with cleanup_pending fails closed",
 			result: engine.TaskResult[engine.ReceiveResult]{
-				Completion: engine.TaskCompletion[engine.ReceiveResult]{
-					Settlement: engine.TaskSettlement{
-						Outcome:      engine.OutcomeSuccess,
-						CleanupError: errors.New("sharing violation"),
-						CleanupClass: engine.FailureLocal,
-					},
-					Value: engine.ReceiveResult{
-						Operation:    opID,
-						Destination:  filepath.Join(destRoot, "done.bin"),
-						CleanupScope: engine.ReceiveCleanupRuntime,
-						Recovery: engine.ReceiveRecoveryOutcome{
-							Retention: engine.ReceiveRetentionCleanupPending,
-							Reason:    engine.ReceiveRecoveryTransferCompleted,
-						},
+				Outcome:      engine.OutcomeSuccess,
+				CleanupError: errors.New("sharing violation"),
+				CleanupClass: engine.FailureLocal,
+				Value: engine.ReceiveResult{
+					Operation:    opID,
+					Destination:  filepath.Join(destRoot, "done.bin"),
+					CleanupScope: engine.ReceiveCleanupRuntime,
+					Recovery: engine.ReceiveRecoveryOutcome{
+						Retention: engine.ReceiveRetentionCleanupPending,
+						Reason:    engine.ReceiveRecoveryTransferCompleted,
 					},
 				},
 			},
@@ -567,16 +553,14 @@ func TestReceiveAttentionSyncClearsStaleRuntimeCleanupError(t *testing.T) {
 				settlement.Err = context.Canceled
 			}
 			task.finish(engine.TaskResult[engine.ReceiveResult]{
-				Completion: engine.TaskCompletion[engine.ReceiveResult]{
-					Settlement: settlement,
-					Value: engine.ReceiveResult{
-						Operation:    opID,
-						Destination:  filepath.Join(destRoot, "archive.bin"),
-						CleanupScope: engine.ReceiveCleanupRuntime,
-						Recovery: engine.ReceiveRecoveryOutcome{
-							Retention: engine.ReceiveRetentionCheckpoints,
-							Reason:    engine.ReceiveRecoveryTransferFailure,
-						},
+				Settlement: settlement,
+				Value: engine.ReceiveResult{
+					Operation:    opID,
+					Destination:  filepath.Join(destRoot, "archive.bin"),
+					CleanupScope: engine.ReceiveCleanupRuntime,
+					Recovery: engine.ReceiveRecoveryOutcome{
+						Retention: engine.ReceiveRetentionCheckpoints,
+						Reason:    engine.ReceiveRecoveryTransferFailure,
 					},
 				},
 			})
@@ -699,22 +683,18 @@ func TestReceiveInspectionClearPreservesExplicitDiscardFailedError(t *testing.T)
 
 	// Settle with retryable in-memory inspection (Authority.Close failed).
 	task.finish(engine.TaskResult[engine.ReceiveResult]{
-		Completion: engine.TaskCompletion[engine.ReceiveResult]{
-			Settlement: engine.TaskSettlement{
-				Outcome:      engine.OutcomeFailed,
-				FailureClass: engine.FailureLocal,
-				CleanupError: errors.New("authority close failed"),
-				CleanupClass: engine.FailureLocal,
-			},
-			Value: engine.ReceiveResult{
-				Operation:    opID,
-				Destination:  filepath.Join(destRoot, "archive.bin"),
-				CleanupScope: engine.ReceiveCleanupOutput,
-				Recovery: engine.ReceiveRecoveryOutcome{
-					Retention: engine.ReceiveRetentionCheckpoints,
-					Reason:    engine.ReceiveRecoveryTransferFailure,
-				}.WithInspectionRequired(),
-			},
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		CleanupError: errors.New("authority close failed"),
+		CleanupClass: engine.FailureLocal,
+		Value: engine.ReceiveResult{
+			Operation:    opID,
+			Destination:  filepath.Join(destRoot, "archive.bin"),
+			CleanupScope: engine.ReceiveCleanupOutput,
+			Recovery: engine.ReceiveRecoveryOutcome{
+				Retention: engine.ReceiveRetentionCheckpoints,
+				Reason:    engine.ReceiveRecoveryTransferFailure,
+			}.WithInspectionRequired(),
 		},
 	})
 	waitSnapshotCondition(t, app, func(s Snapshot) bool {

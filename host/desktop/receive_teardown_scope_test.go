@@ -118,23 +118,19 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 		})
 
 		task.finish(engine.TaskResult[engine.ReceiveResult]{
-			Completion: engine.TaskCompletion[engine.ReceiveResult]{
-				Settlement: engine.TaskSettlement{
-					Outcome:      engine.OutcomeFailed,
-					FailureClass: engine.FailureNetwork,
-					Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped},
-					CleanupError: errors.New("socket close failed"),
-					CleanupClass: engine.FailureLocal,
-				},
-				Value: engine.ReceiveResult{
-					Operation:    opID,
-					Destination:  filepath.Join(destRoot, "movie.mkv"),
-					CleanupScope: engine.ReceiveCleanupRuntime,
-					Recovery: engine.ReceiveRecoveryOutcome{
-						Retention: engine.ReceiveRetentionCheckpoints,
-						Reason:    engine.ReceiveRecoveryTransferFailure,
-						ShareStop: engine.ReceiveShareStopSender,
-					},
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureNetwork,
+			Err:          engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped},
+			CleanupError: errors.New("socket close failed"),
+			CleanupClass: engine.FailureLocal,
+			Value: engine.ReceiveResult{
+				Operation:    opID,
+				Destination:  filepath.Join(destRoot, "movie.mkv"),
+				CleanupScope: engine.ReceiveCleanupRuntime,
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionCheckpoints,
+					Reason:    engine.ReceiveRecoveryTransferFailure,
+					ShareStop: engine.ReceiveShareStopSender,
 				},
 			},
 		})
@@ -179,21 +175,17 @@ func TestReceiveRuntimeCleanupScopePreservesResumeAndAutoRetire(t *testing.T) {
 		})
 
 		task.finish(engine.TaskResult[engine.ReceiveResult]{
-			Completion: engine.TaskCompletion[engine.ReceiveResult]{
-				Settlement: engine.TaskSettlement{
-					Outcome:      engine.OutcomeFailed,
-					FailureClass: engine.FailureLocal,
-					CleanupError: errors.New("socket close failed"),
-					CleanupClass: engine.FailureLocal,
-				},
-				Value: engine.ReceiveResult{
-					Operation:    opID,
-					Destination:  filepath.Join(destRoot, "bundle"),
-					CleanupScope: engine.ReceiveCleanupRuntime,
-					Recovery: engine.ReceiveRecoveryOutcome{
-						Retention: engine.ReceiveRetentionCleanupPending,
-						Reason:    engine.ReceiveRecoveryTransferCompleted,
-					},
+			Outcome:      engine.OutcomeFailed,
+			FailureClass: engine.FailureLocal,
+			CleanupError: errors.New("socket close failed"),
+			CleanupClass: engine.FailureLocal,
+			Value: engine.ReceiveResult{
+				Operation:    opID,
+				Destination:  filepath.Join(destRoot, "bundle"),
+				CleanupScope: engine.ReceiveCleanupRuntime,
+				Recovery: engine.ReceiveRecoveryOutcome{
+					Retention: engine.ReceiveRetentionCleanupPending,
+					Reason:    engine.ReceiveRecoveryTransferCompleted,
 				},
 			},
 		})

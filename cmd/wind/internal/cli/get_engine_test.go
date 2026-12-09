@@ -373,13 +373,11 @@ func TestReportRetiredUncontinuableRuntimeCleanupPreservesExitCodeAndGuidance(t 
 				t.Fatal(err)
 			}
 			completion := engine.TaskCompletion[engine.ReceiveResult]{
-				Settlement: engine.TaskSettlement{
-					Outcome:      tc.outcome,
-					FailureClass: tc.class,
-					Err:          tc.err,
-					CleanupError: closeErr,
-					CleanupClass: engine.FailureLocal,
-				},
+				Outcome:      tc.outcome,
+				FailureClass: tc.class,
+				Err:          tc.err,
+				CleanupError: closeErr,
+				CleanupClass: engine.FailureLocal,
 				Value: engine.ReceiveResult{
 					Operation:             operation,
 					Job:                   jobID,
