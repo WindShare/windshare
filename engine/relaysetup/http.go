@@ -32,10 +32,12 @@ const (
 	maximumRetry             = 30 * time.Second
 	defaultRetryDelay        = 5 * time.Second
 	maximumReportedCodeBytes = 64
-	// maximumAdvertisedRelayURLBytes bounds the advertised relay_url echoed by the identity-mismatch message.
+	// maximumAdvertisedRelayURLBytes bounds the advertised relay_url echoed in
+	// discovery mismatch errors and structured logs.
 	maximumAdvertisedRelayURLBytes = 512
 
 	relayIdentityMismatchMessage = "relay discovery returned a different relay identity"
+	webSocketEndpointMessage     = "this is the WebSocket endpoint"
 
 	codeAccessDenied           = "access_denied"
 	codeExpiredToken           = "expired_token"
@@ -147,6 +149,38 @@ func (failure *apiFailure) temporary() bool {
 	return false
 }
 
+// relayIdentityError records a discovery relay_url that does not match the
+// entered address. Only a bounded, safe, discoverable URL is retained so error
+// messages and structured logs never echo oversized text or suggest an address
+// that discovery itself would reject.
+type relayIdentityError struct {
+	advertised        string
+	websocketEndpoint bool
+}
+
+func newRelayIdentityError(advertised string, websocketEndpoint bool) *relayIdentityError {
+	if !validAdvertisedRelayURL(advertised) {
+		advertised = ""
+	}
+	return &relayIdentityError{
+		advertised:        advertised,
+		websocketEndpoint: websocketEndpoint,
+	}
+}
+
+func (failure *relayIdentityError) Error() string {
+	if failure.websocketEndpoint {
+		if failure.advertised == "" {
+			return webSocketEndpointMessage + "; use the relay base URL instead"
+		}
+		return fmt.Sprintf("%s. Use the advertised relay_url %q", webSocketEndpointMessage, failure.advertised)
+	}
+	if failure.advertised == "" {
+		return relayIdentityMismatchMessage
+	}
+	return fmt.Sprintf("%s; the relay advertises relay_url %q", relayIdentityMismatchMessage, failure.advertised)
+}
+
 // transientFailure classifies failures that polling loops should back off and
 // retry, mapping transport outages and 5xx responses onto the same progress
 // stage while preserving distinct error types for callers and logs.
@@ -181,6 +215,9 @@ func failureDiagnosticAttr(err error) (slog.Attr, bool) {
 		if code := sanitizeRemoteCode(apiErr.ErrorCode); code != "" {
 			return slog.String("error_code", code), true
 		}
+	}
+	if mismatch, ok := errors.AsType[*relayIdentityError](err); ok && mismatch.advertised != "" {
+		return slog.String("advertised_relay_url", mismatch.advertised), true
 	}
 	return slog.Attr{}, false
 }
@@ -337,19 +374,11 @@ func (run *workflow) call(ctx context.Context, method, address string, body, out
 }
 func (run *workflow) discover(ctx context.Context, address string) (discovery, error) {
 	var result discovery
-	parsed, err := url.Parse(address)
+	parsed, err := discoveryBaseURL(address)
 	if err != nil {
-		return result, errors.New("invalid relay URL")
+		return result, err
 	}
-	if parsed.Scheme == "wss" {
-		parsed.Scheme = "https"
-	}
-	if parsed.Scheme == "ws" {
-		parsed.Scheme = "http"
-	}
-	if relayconfig.ValidateFrontURL(parsed.String()) != nil {
-		return result, errors.New("relay discovery requires an HTTP(S) base URL")
-	}
+	// RFC 8615: WindShare discovery lives at origin root even for subpath mounts.
 	parsed.Path = "/.well-known/windshare"
 	var raw json.RawMessage
 	if err = run.call(ctx, http.MethodGet, parsed.String(), nil, &raw); err != nil {
@@ -371,10 +400,9 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 		result.Node.Platform = result.Platform
 	}
 	if !sameRelay(address, result.RelayURL) {
-		if hint, ok := networkendpoint.WebSocketBaseHint(address); ok && sameRelay(hint.URL(), result.RelayURL) {
-			return result, fmt.Errorf("this is the WebSocket endpoint. Use the advertised relay_url %q", result.RelayURL)
-		}
-		return result, relayIdentityMismatch(result.RelayURL)
+		hint, ok := networkendpoint.WebSocketBaseHint(address)
+		websocketEndpoint := ok && sameRelay(hint.URL(), result.RelayURL)
+		return result, newRelayIdentityError(result.RelayURL, websocketEndpoint)
 	}
 	if (result.Access == "restricted" || result.ConsoleURL != "") && !secureEndpoint(result.ConsoleURL) {
 		return result, errors.New("restricted relay requires HTTPS access endpoints")
@@ -391,19 +419,44 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-// relayIdentityMismatch names the relay_url the contacted relay advertises, so
-// the user can rerun setup with that address (for example when the entered URL
-// is a host alias such as localhost for a relay that advertises 127.0.0.1).
-// An advertised value that is not itself a valid relay address, or that is
-// longer than maximumAdvertisedRelayURLBytes, is not echoed.
-func relayIdentityMismatch(advertised string) error {
-	if len(advertised) > maximumAdvertisedRelayURLBytes {
-		return errors.New(relayIdentityMismatchMessage)
+func discoveryBaseURL(address string) (*url.URL, error) {
+	parsed, err := url.Parse(address)
+	if err != nil {
+		return nil, errors.New("invalid relay URL")
 	}
-	if _, err := v2.NormalizeRelayEndpoint(advertised); err != nil {
-		return errors.New(relayIdentityMismatchMessage)
+	switch parsed.Scheme {
+	case "wss":
+		parsed.Scheme = "https"
+	case "ws":
+		parsed.Scheme = "http"
 	}
-	return fmt.Errorf("%s; the relay advertises relay_url %q", relayIdentityMismatchMessage, advertised)
+	if relayconfig.ValidateFrontURL(parsed.String()) != nil {
+		return nil, errors.New("relay discovery requires an HTTP(S) base URL")
+	}
+	return parsed, nil
+}
+
+// validAdvertisedRelayURL enforces the same base-URL contract as discover() in
+// addition to relay endpoint normalization and display-character safety, so
+// echoing a remote relay_url never injects free-form text or suggests an
+// address that discovery itself rejects.
+func validAdvertisedRelayURL(advertised string) bool {
+	if advertised == "" || len(advertised) > maximumAdvertisedRelayURLBytes || !utf8.ValidString(advertised) {
+		return false
+	}
+	if strings.ContainsFunc(advertised, isUnsafeDisplayRune) {
+		return false
+	}
+	if _, err := discoveryBaseURL(advertised); err != nil {
+		return false
+	}
+	_, err := v2.NormalizeRelayEndpoint(advertised)
+	return err == nil
+}
+
+func isUnsafeDisplayRune(value rune) bool {
+	return unicode.IsSpace(value) || unicode.IsControl(value) ||
+		unicode.Is(unicode.Cf, value) || unicode.Is(unicode.Zl, value) || unicode.Is(unicode.Zp, value)
 }
 
 func sameRelay(left, right string) bool {
