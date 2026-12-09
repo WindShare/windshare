@@ -333,11 +333,17 @@ func (attempt *peerAttempt) finish(
 	if cleanup != nil {
 		attempt.config.factory.reportDiagnostic(PeerDiagnosticSenderAttempt, PeerDiagnosticCleanupResidue)
 	}
-	return attempt.deliverFailure(
+	err := attempt.deliverFailure(
 		ctx,
 		result,
 		operationCanceled || attempt.signalingRetired.Load() || errors.Is(primary, errAnswerDropped) || errors.Is(primary, errCandidateDropped),
 	)
+	// Out-of-band DataChannel settlement (admitted or post-settlement failure)
+	// and skipped wire failures do not emit a final OperationError; release the
+	// core operation slot locally after deliverFailure has settled so a lost
+	// best-effort receiver CANCEL cannot occupy MaxActive indefinitely.
+	attempt.config.session.RetirePeerOperation(attempt.config.operation)
+	return err
 }
 
 type attemptExecution struct {

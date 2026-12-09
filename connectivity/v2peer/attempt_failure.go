@@ -213,6 +213,9 @@ func (handler *senderHandler) rejectOperation(
 		failureContext, op, rejection.code, rejection.message,
 	)
 	cancel()
+	// Backstop local slot release when FailPeerOperation could not reach
+	// outbound SendOperationError (for example missing peer binding metadata).
+	handler.session.RetirePeerOperation(op)
 	if err != nil {
 		handler.factory.reportDiagnostic(PeerDiagnosticSenderAttempt, PeerDiagnosticCleanupResidue)
 	}

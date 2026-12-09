@@ -884,6 +884,126 @@ func TestOperationTableProductionCapTombstoneFIFO(t *testing.T) {
 	}
 }
 
+func TestOperationTableRetireOwnedOperationReleasesSlotAndHandlesLatePeerFrames(t *testing.T) {
+	table, err := newOperationTable(
+		protocolsession.OperationLimits{MaxActive: 1, MaxRecentTombstones: 2},
+		peerSlotTestClassifier{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := newOperationTable(
+		protocolsession.OperationLimits{MaxActive: 1, MaxRecentTombstones: 2},
+		peerSlotTestClassifier{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lane := session.LaneIdentity{ID: 1, Epoch: 0}
+	binding := protocolsession.PeerAttemptBinding{
+		PeerSlot: 1, PeerPathID: [16]byte{7}, AttemptID: [16]byte{8}, AttemptSequence: 1,
+	}
+	offerBody := encodeTestPeerBindingBody(t, binding)
+	offerID := protocolsession.OperationID(1)
+	offerMsg := operationMessageForTest(t, protocolsession.MessagePeerOffer, offerID, offerBody)
+
+	admitted, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, offerMsg)
+	if err != nil || admitted.disposition != protocolsession.OperationDeliver {
+		t.Fatalf("admit peer offer: disp=%d err=%v", admitted.disposition, err)
+	}
+	// Sending non-terminal peer_answer keeps the active slot occupied.
+	answerMsg := operationMessageForTest(t, protocolsession.MessagePeerAnswer, offerID, offerBody)
+	lease, err := table.BeginOutboundResponse(admitted.op, answerMsg)
+	if err != nil {
+		t.Fatalf("begin peer answer: %v", err)
+	}
+	table.CompleteOutboundResponse(lease, answerMsg, false, true, false)
+	lease.releaseInFlight(true)
+
+	// Reject zero handles, sibling-table handles, and mismatched request kinds.
+	if table.RetireOwnedOperation(protocolsession.Operation{}, protocolsession.MessagePeerOffer) {
+		t.Fatal("retired zero operation")
+	}
+	if sibling.RetireOwnedOperation(admitted.op, protocolsession.MessagePeerOffer) {
+		t.Fatal("sibling table retired foreign operation")
+	}
+	if table.RetireOwnedOperation(admitted.op, protocolsession.MessageListChildren) {
+		t.Fatal("retired peer_offer with mismatched request kind")
+	}
+	if table.ActiveCount() != 1 {
+		t.Fatalf("active count = %d, want 1 before retirement", table.ActiveCount())
+	}
+
+	// Capacity waiter blocks until RetireOwnedOperation releases the sole slot.
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- table.WaitForCapacity(context.Background(), nil)
+	}()
+	if !table.RetireOwnedOperation(admitted.op, protocolsession.MessagePeerOffer) {
+		t.Fatal("RetireOwnedOperation failed to retire owned active peer_offer")
+	}
+	if table.RetireOwnedOperation(admitted.op, protocolsession.MessagePeerOffer) {
+		t.Fatal("second RetireOwnedOperation was not idempotent")
+	}
+	if table.ActiveCount() != 0 {
+		t.Fatalf("active count = %d, want 0 after retirement", table.ActiveCount())
+	}
+	if waitErr := <-waitDone; waitErr != nil {
+		t.Fatalf("WaitForCapacity after RetireOwnedOperation: %v", waitErr)
+	}
+	if _, err := table.BeginOutboundResponse(admitted.op, answerMsg); !errors.Is(err, protocolsession.ErrOperationSuppressed) {
+		t.Fatalf("outbound response after retirement = %v, want ErrOperationSuppressed", err)
+	}
+
+	// Late CANCEL, matching PeerCandidate, and identical PeerOffer replay drop cleanly.
+	cancelBody, err := protocolsession.EncodeCancelReason(protocolsession.CancelReasonAdmitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateCancel := operationMessageForTest(t, protocolsession.MessageCancel, offerID, cancelBody)
+	if adm, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, lateCancel); err != nil || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("late CANCEL = (disp=%d, err=%v), want (OperationDrop, nil)", adm.disposition, err)
+	}
+	lateCandidate := operationMessageForTest(t, protocolsession.MessagePeerCandidate, offerID, offerBody)
+	if adm, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, lateCandidate); err != nil || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("late matching PeerCandidate = (disp=%d, err=%v), want (OperationDrop, nil)", adm.disposition, err)
+	}
+	if adm, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, offerMsg); err != nil || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("identical PeerOffer replay = (disp=%d, err=%v), want (OperationDrop, nil)", adm.disposition, err)
+	}
+
+	// Security check: conflicting binding on a late candidate while tombstoned still fails closed.
+	wrongBinding := binding
+	wrongBinding.AttemptID[0]++
+	wrongCandidate := operationMessageForTest(t, protocolsession.MessagePeerCandidate, offerID, encodeTestPeerBindingBody(t, wrongBinding))
+	if _, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, wrongCandidate); !errors.Is(err, protocolsession.ErrConflictingContinuation) {
+		t.Fatalf("conflicting late PeerCandidate = %v, want ErrConflictingContinuation", err)
+	}
+
+	// Evict the peer_offer tombstone with catalog operations and verify late CANCEL
+	// and PeerCandidate still drop cleanly via replay-window and peerSlots retirement.
+	for rawID := uint64(2); rawID <= 4; rawID++ {
+		id := protocolsession.OperationID(rawID)
+		req := operationMessageForTest(t, protocolsession.MessageListChildren, id, []byte{0xa0})
+		adm, admitErr := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, req)
+		if admitErr != nil || adm.disposition != protocolsession.OperationDeliver {
+			t.Fatalf("catalog op %d admit: disp=%d err=%v", id, adm.disposition, admitErr)
+		}
+		if table.RetireOwnedOperation(adm.op, protocolsession.MessagePeerOffer) {
+			t.Fatalf("catalog op %d retired via MessagePeerOffer kind", id)
+		}
+		if _, cancelErr := table.CancelOperation(adm.op.ID()); cancelErr != nil {
+			t.Fatalf("cancel catalog op %d: %v", id, cancelErr)
+		}
+	}
+	if adm, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, lateCancel); err != nil || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("post-eviction late CANCEL = (disp=%d, err=%v), want (OperationDrop, nil)", adm.disposition, err)
+	}
+	if adm, err := table.ObserveInbound(protocolsession.DirectionReceiverToSender, lane, lateCandidate); err != nil || adm.disposition != protocolsession.OperationDrop {
+		t.Fatalf("post-eviction late PeerCandidate = (disp=%d, err=%v), want (OperationDrop, nil)", adm.disposition, err)
+	}
+}
+
 func BenchmarkOperationTableRetireAtFullTombstoneCap(b *testing.B) {
 	table, err := newOperationTable(
 		protocolsession.OperationLimits{

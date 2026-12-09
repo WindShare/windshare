@@ -887,6 +887,33 @@ func TestRPCCancelOnReplacementLaneDoesNotReplayCancelledRequest(t *testing.T) {
 			t.Fatalf("final queued slot = (kind=%d, op=%d), want (MessageCancel, %d)", lastMsg.Kind(), opID, fixture.call.id)
 		}
 	})
+
+	t.Run("CancelAndEnd falls back on preferred lane backpressure without poisoning preferred lane", func(t *testing.T) {
+		fixture := newContinuationReplayFixture(t, 114)
+		fillID := protocolsession.OperationID(901)
+		filler, fillErr := protocolsession.NewMessage(protocolsession.MessageListChildren, &fillID, []byte{0xa0})
+		if fillErr != nil {
+			t.Fatal(fillErr)
+		}
+		for i := range protocolsession.RegularControlQueueFrameLimit {
+			if eqErr := fixture.preferred.writer.EnqueueControl(filler, nil); eqErr != nil {
+				t.Fatalf("fill preferred control queue slot %d: %v", i, eqErr)
+			}
+		}
+		startContinuationReplayWriter(t, fixture.replacement.writer)
+
+		if cancelErr := fixture.rpc.CancelAndEnd(fixture.call, protocolsession.CancelReasonAdmitted); cancelErr != nil {
+			t.Fatalf("CancelAndEnd under preferred backpressure: %v", cancelErr)
+		}
+		assertSingleCancelOnly(t, fixture)
+
+		fixture.runtime.lanes.mu.Lock()
+		preferredClosing := fixture.runtime.lanes.active[fixture.preferred.identity.ID].closing
+		fixture.runtime.lanes.mu.Unlock()
+		if preferredClosing {
+			t.Fatal("preferred lane marked closing=true on ErrControlQueueFull during best-effort cancel")
+		}
+	})
 }
 
 func startContinuationReplayWriter(t *testing.T, writer *lanewriter.Writer) {

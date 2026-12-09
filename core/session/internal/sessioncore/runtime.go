@@ -385,6 +385,16 @@ func (runtime *Runtime) RetireLaneIfCovered(identity session.LaneIdentity, succe
 	return runtime.lanes.retireIfCovered(identity, successor)
 }
 
+func (runtime *Runtime) RetireOwnedOperation(
+	op protocolsession.Operation,
+	requestKind protocolsession.MessageKind,
+) bool {
+	if runtime == nil || runtime.operations == nil {
+		return false
+	}
+	return runtime.operations.RetireOwnedOperation(op, requestKind)
+}
+
 func (runtime *Runtime) UsableLaneDone(identity session.LaneIdentity) (<-chan struct{}, bool) {
 	if !runtime.lanes.transportOpen(identity) {
 		return nil, false

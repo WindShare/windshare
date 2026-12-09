@@ -23,6 +23,10 @@ func (*integrationSessionControls) RetireReplacedLane(_, _ session.LaneIdentity)
 	return false
 }
 
+func (*integrationSessionControls) RetirePeerOperation(protocolsession.Operation) bool {
+	return false
+}
+
 func (controls *integrationSessionControls) SetPeerPathControlHandler(handler func(context.Context, []byte) error) {
 	controls.mu.Lock()
 	defer controls.mu.Unlock()

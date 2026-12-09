@@ -589,33 +589,37 @@ func (client *Requests) admitCancellation(
 	return reconcileErr
 }
 
-func (client *Requests) cancelLane(call *Call) (selectedLane, error) {
-	preferred := call.currentLane()
-	selected, err := client.runtime.lanes.selectLane(&preferred)
-	if err == nil || errors.Is(err, session.ErrRuntimeClosed) {
-		return selected, err
-	}
-	return client.runtime.lanes.selectLane(nil)
-}
-
 func (client *Requests) enqueueBestEffortCancel(call *Call, message protocolsession.Message) {
 	// CANCEL is a preemptive termination signal; never route it through
 	// continuationLane, which would replay an already-cancelled original request
 	// onto a replacement lane and overwrite call.lane for post-mortem tracing.
-	for attempt := range 2 {
-		selected, laneErr := client.cancelLane(call)
-		if laneErr != nil {
+	preferred := call.currentLane()
+	if selected, err := client.runtime.lanes.selectLane(&preferred); err == nil {
+		enqueueErr := selected.writer.EnqueueControl(message, nil)
+		if enqueueErr == nil || client.runtime.Stopping() {
 			return
 		}
-		err := selected.writer.EnqueueControl(message, nil)
-		if err == nil {
-			return
-		}
-		if attempt == 0 && !client.runtime.Stopping() && errors.Is(err, protocolsession.ErrWriterStopped) {
+		if errors.Is(enqueueErr, protocolsession.ErrWriterStopped) {
 			client.runtime.lanes.markSelectedClosing(selected)
+		} else if !errors.Is(enqueueErr, protocolsession.ErrControlQueueFull) {
+			return
+		}
+	} else if errors.Is(err, session.ErrRuntimeClosed) {
+		return
+	}
+	// When the originating lane is stopped or backpressured, fall back across
+	// remaining usable lanes without blocking or poisoning a backpressured lane.
+	for _, fallback := range client.runtime.lanes.snapshot() {
+		if fallback.identity == preferred || fallback.writer == nil {
 			continue
 		}
-		return
+		enqueueErr := fallback.writer.EnqueueControl(message, nil)
+		if enqueueErr == nil || client.runtime.Stopping() {
+			return
+		}
+		if errors.Is(enqueueErr, protocolsession.ErrWriterStopped) {
+			client.runtime.lanes.markSelectedClosing(fallback)
+		}
 	}
 }
 

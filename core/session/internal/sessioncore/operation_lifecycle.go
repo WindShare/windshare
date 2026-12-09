@@ -466,6 +466,31 @@ func (table *operationTable) CancelOperation(id protocolsession.OperationID) (bo
 	return true, nil
 }
 
+// RetireOwnedOperation idempotently releases an active slot owned by this exact
+// table and matching requestKind without emitting wire traffic. Out-of-band
+// settlement (such as peer lane admission) calls this on attempt exit so a lost
+// best-effort receiver CANCEL cannot pin MaxActive slots indefinitely.
+func (table *operationTable) RetireOwnedOperation(
+	op protocolsession.Operation,
+	requestKind protocolsession.MessageKind,
+) bool {
+	if !table.owns(op) {
+		return false
+	}
+	id := op.ID()
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	if table.terminal.Load() {
+		return false
+	}
+	active := table.active[id]
+	if active == nil || active.requestKind != requestKind {
+		return false
+	}
+	table.cancelRecordLocked(active)
+	return true
+}
+
 func (table *operationTable) cancelRecordLocked(active *operationRecord) {
 	if active == nil || table.active[active.id] != active {
 		return

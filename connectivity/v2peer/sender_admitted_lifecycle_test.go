@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/framechannel"
 	coreSession "github.com/windshare/windshare/core/session"
 	p "github.com/windshare/windshare/core/session/protocolsession"
+	sendersession "github.com/windshare/windshare/core/session/sendersession"
 	transportwebrtc "github.com/windshare/windshare/transport/webrtc"
 )
 
@@ -450,4 +451,233 @@ func TestSenderDirectPathRecoveryProductionNativeWiringWhilePreviousLaneStillOpe
 		t.Fatalf("close recovery admitted direct lane: %v", err)
 	}
 	handler.Close()
+}
+
+type rejectedSettlementPeerSession struct {
+	*testPeerSession
+}
+
+func (session *rejectedSettlementPeerSession) AdmitPeerChannel(
+	_ context.Context,
+	channel p.FrameChannel,
+	control sendersession.PeerAdmissionControl,
+) (sendersession.PeerAdmissionResult, error) {
+	observed := channel
+	if owner, ok := channel.(*ownedPeerDataChannel); ok {
+		observed = owner.PeerDataChannel
+	}
+	session.admissions <- observed
+	session.ownedAdmissions <- channel
+	grantOperation := testOperationID(253)
+	if !control.BeginAuthenticatedSettlement(grantOperation, session.lane) {
+		_ = channel.Close()
+		return sendersession.PeerAdmissionResult{
+			Disposition:      sendersession.PeerAdmissionSilentClose,
+			ResponseDelivery: sendersession.PeerResponseNotAttempted,
+			LaneAttachment:   sendersession.PeerLaneAttachmentNotAttempted,
+		}, context.Canceled
+	}
+	rejection := p.LaneRejection{Code: p.LaneRejectAdmissionLimited}
+	_ = channel.Close()
+	return sendersession.PeerAdmissionResult{
+		SettlementBegan:  true,
+		GrantOperationID: grantOperation,
+		Lane:             session.lane,
+		Disposition:      sendersession.PeerAdmissionRejected,
+		Rejection:        rejection,
+		ResponseDelivery: sendersession.PeerResponseDelivered,
+		LaneAttachment:   sendersession.PeerLaneAttachmentNotAttempted,
+	}, &coreSession.LaneRejectedError{Rejection: rejection}
+}
+
+type orderedFailRetirePeerSession struct {
+	*testPeerSession
+	mu     sync.Mutex
+	events []string
+}
+
+func (session *orderedFailRetirePeerSession) FailPeerOperation(
+	ctx context.Context,
+	op p.Operation,
+	code uint16,
+	message string,
+) error {
+	session.mu.Lock()
+	session.events = append(session.events, "fail")
+	session.mu.Unlock()
+	return session.testPeerSession.FailPeerOperation(ctx, op, code, message)
+}
+
+func (session *orderedFailRetirePeerSession) RetirePeerOperation(op p.Operation) bool {
+	session.mu.Lock()
+	session.events = append(session.events, "retire")
+	session.mu.Unlock()
+	return session.testPeerSession.RetirePeerOperation(op)
+}
+
+func TestSenderAttemptRetiresPeerOperationAcrossTerminalOutcomes(t *testing.T) {
+	t.Run("admitted without receiver cancel", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := newTestPeerConnection()
+			channel := newTestPeerChannel()
+			factory := mustTestFactory(t, Config{
+				PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
+					return peer, nil
+				}),
+				DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+					return channel, nil
+				}),
+			})
+			session := newTestPeerSession(91)
+			handler, ctx, cancel, runDone := startSenderTestRuntime(t, factory, session)
+			defer stopSenderTestRuntime(t, cancel, runDone)
+
+			op, _ := sendSenderTestOffer(t, handler, ctx, 92)
+			receiveTest(t, peer.remote)
+			receiveTest(t, session.controls)
+
+			peer.emitDataChannel(&pion.DataChannel{})
+			receiveTest(t, session.admissions)
+			owner := receiveTest(t, session.ownedAdmissions)
+			defer owner.Close()
+
+			assertPeerState(t, func() bool {
+				handler.mu.Lock()
+				defer handler.mu.Unlock()
+				return handler.attempts[op.ID()] == nil && len(handler.inFlight) == 0
+			})
+			select {
+			case failure := <-session.failures:
+				t.Fatalf("admitted attempt sent FailPeerOperation: %+v", failure)
+			default:
+			}
+			session.retiredMu.Lock()
+			retired := append([]p.OperationID(nil), session.retiredOps...)
+			session.retiredMu.Unlock()
+			if len(retired) != 1 || retired[0] != op.ID() {
+				t.Fatalf("retired peer operations = %v, want [%v]", retired, op.ID())
+			}
+		})
+	})
+
+	t.Run("post-settlement lane rejection skips wire error and retires slot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := newTestPeerConnection()
+			channel := newTestPeerChannel()
+			factory := mustTestFactory(t, Config{
+				PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
+					return peer, nil
+				}),
+				DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+					return channel, nil
+				}),
+			})
+			base := newTestPeerSession(93)
+			session := &rejectedSettlementPeerSession{testPeerSession: base}
+			handler, ctx, cancel, runDone := startSenderTestRuntime(t, factory, session)
+			defer stopSenderTestRuntime(t, cancel, runDone)
+
+			op, _ := sendSenderTestOffer(t, handler, ctx, 94)
+			receiveTest(t, peer.remote)
+			receiveTest(t, base.controls)
+
+			peer.emitDataChannel(&pion.DataChannel{})
+			receiveTest(t, base.admissions)
+			receiveTest(t, base.ownedAdmissions)
+
+			assertPeerState(t, func() bool {
+				handler.mu.Lock()
+				defer handler.mu.Unlock()
+				return handler.attempts[op.ID()] == nil && len(handler.inFlight) == 0
+			})
+			select {
+			case failure := <-base.failures:
+				t.Fatalf("post-settlement rejection sent FailPeerOperation: %+v", failure)
+			default:
+			}
+			base.retiredMu.Lock()
+			retired := append([]p.OperationID(nil), base.retiredOps...)
+			base.retiredMu.Unlock()
+			if len(retired) != 1 || retired[0] != op.ID() {
+				t.Fatalf("retired peer operations = %v, want [%v]", retired, op.ID())
+			}
+		})
+	})
+
+	t.Run("pre-settlement failure delivers FailPeerOperation strictly before RetirePeerOperation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			peer := newTestPeerConnection()
+			channel := &testPeerChannel{
+				receive: make(chan framechannel.Frame),
+				opened:  make(chan struct{}),
+				done:    make(chan struct{}),
+			}
+			channel.state.Store(uint32(framechannel.Open))
+			factory := mustTestFactory(t, Config{
+				NegotiationBudget: time.Minute,
+				PeerConnections: PeerConnectionFactoryFunc(func(pion.Configuration) (PeerConnection, error) {
+					return peer, nil
+				}),
+				DataChannels: DataChannelAdapterFunc(func(*pion.DataChannel) (PeerDataChannel, error) {
+					return channel, nil
+				}),
+			})
+			base := newTestPeerSession(95)
+			session := &orderedFailRetirePeerSession{testPeerSession: base}
+			handler, ctx, cancel, runDone := startSenderTestRuntime(t, factory, session)
+			defer stopSenderTestRuntime(t, cancel, runDone)
+
+			op, _ := sendSenderTestOffer(t, handler, ctx, 96)
+			receiveTest(t, peer.remote)
+			receiveTest(t, base.controls)
+
+			peer.emitDataChannel(&pion.DataChannel{})
+			synctest.Wait()
+			channel.Fail(transportwebrtc.ErrRemoteClosed)
+
+			failure := receiveTest(t, base.failures)
+			if failure.operation != op.ID() {
+				t.Fatalf("failure operation = %v, want %v", failure.operation, op.ID())
+			}
+			assertPeerState(t, func() bool {
+				handler.mu.Lock()
+				defer handler.mu.Unlock()
+				return handler.attempts[op.ID()] == nil && len(handler.inFlight) == 0
+			})
+			session.mu.Lock()
+			got := append([]string(nil), session.events...)
+			session.mu.Unlock()
+			if len(got) != 2 || got[0] != "fail" || got[1] != "retire" {
+				t.Fatalf("terminal order = %v, want [fail retire]", got)
+			}
+		})
+	})
+
+	t.Run("rejected unstarted offer fails strictly before retiring", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			factory := mustTestFactory(t, Config{})
+			base := newTestPeerSession(97)
+			session := &orderedFailRetirePeerSession{testPeerSession: base}
+			handler, ctx, cancel, runDone := startSenderTestRuntime(t, factory, session)
+			defer stopSenderTestRuntime(t, cancel, runDone)
+
+			op := testPeerOperation(testOperationID(98))
+			if err := handler.HandleMessage(
+				ctx, op, testMessage(t, p.MessagePeerOffer, op.ID(), []byte{0xa0}),
+			); err != nil {
+				t.Fatalf("handle malformed peer offer: %v", err)
+			}
+			failure := receiveTest(t, base.failures)
+			if failure.operation != op.ID() {
+				t.Fatalf("failure operation = %v, want %v", failure.operation, op.ID())
+			}
+			synctest.Wait()
+			session.mu.Lock()
+			got := append([]string(nil), session.events...)
+			session.mu.Unlock()
+			if len(got) != 2 || got[0] != "fail" || got[1] != "retire" {
+				t.Fatalf("rejectOperation order = %v, want [fail retire]", got)
+			}
+		})
+	})
 }

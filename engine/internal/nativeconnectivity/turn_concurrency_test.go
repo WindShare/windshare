@@ -199,6 +199,7 @@ func (bridge *sameEngineTURNBridge) ProtocolSessionID() protocolsession.Protocol
 func (bridge *sameEngineTURNBridge) SetPeerPathControlHandler(func(context.Context, []byte) error) {}
 func (bridge *sameEngineTURNBridge) SendPeerPathControl(context.Context, []byte) error             { return nil }
 func (bridge *sameEngineTURNBridge) RetireReplacedLane(_, _ session.LaneIdentity) bool             { return false }
+func (bridge *sameEngineTURNBridge) RetirePeerOperation(protocolsession.Operation) bool            { return false }
 
 func (bridge *sameEngineTURNBridge) SetTURNControlHandler(handler func(context.Context, []byte) error) {
 	bridge.mu.Lock()

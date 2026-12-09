@@ -89,6 +89,10 @@ type PeerSession interface {
 		[]byte,
 	) (protocolsession.OperationDisposition, error)
 	FailPeerOperation(context.Context, protocolsession.Operation, uint16, string) error
+	// RetirePeerOperation idempotently releases this session's active core slot
+	// for an owned peer_offer once its sender attempt exits without a final wire
+	// OperationError.
+	RetirePeerOperation(protocolsession.Operation) bool
 	AdmitPeerChannel(
 		context.Context,
 		protocolsession.FrameChannel,
@@ -217,6 +221,13 @@ func (peer senderPeerSession) AdmitPeerChannel(
 
 func (peer senderPeerSession) RetireReplacedLane(previous, successor session.LaneIdentity) bool {
 	return peer.runtime != nil && peer.runtime.core.RetireLaneIfCovered(previous, &successor)
+}
+
+func (peer senderPeerSession) RetirePeerOperation(op protocolsession.Operation) bool {
+	if peer.runtime == nil || peer.runtime.core == nil {
+		return false
+	}
+	return peer.runtime.core.RetireOwnedOperation(op, protocolsession.MessagePeerOffer)
 }
 
 func (peer senderPeerSession) FailPeerOperation(

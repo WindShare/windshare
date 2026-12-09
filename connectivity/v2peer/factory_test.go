@@ -45,6 +45,9 @@ type testPeerSession struct {
 	lane              session.LaneIdentity
 	admitErr          error
 	retireReplacement func(session.LaneIdentity, session.LaneIdentity) bool
+	retiredMu         sync.Mutex
+	retiredOps        []protocolsession.OperationID
+	onRetireOperation func(protocolsession.Operation) bool
 
 	sessionControlMu   sync.Mutex
 	pathControlHandler func(context.Context, []byte) error
@@ -153,6 +156,13 @@ func (session *testPeerSession) FailPeerOperation(
 ) error {
 	session.failures <- capturedFailure{operation: op.ID(), code: code, message: message}
 	return nil
+}
+func (session *testPeerSession) RetirePeerOperation(op protocolsession.Operation) bool {
+	session.retiredMu.Lock()
+	session.retiredOps = append(session.retiredOps, op.ID())
+	hook := session.onRetireOperation
+	session.retiredMu.Unlock()
+	return hook != nil && hook(op)
 }
 func (session *testPeerSession) AdmitPeerChannel(
 	_ context.Context,

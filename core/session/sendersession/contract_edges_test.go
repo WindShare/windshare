@@ -145,6 +145,9 @@ func TestSenderPeerSessionRejectsMissingAuthorityAndExposesExactIdentity(t *test
 	); !errors.Is(err, session.ErrRuntimeConfig) {
 		t.Fatalf("empty peer failure error = %v", err)
 	}
+	if empty.RetirePeerOperation(protocolsession.Operation{}) {
+		t.Fatal("empty peer authority retired zero operation")
+	}
 	if _, err := (PeerHandlerFactoryFunc(nil)).NewSenderPeerHandler(empty); !errors.Is(err, session.ErrRuntimeConfig) {
 		t.Fatalf("nil peer handler factory error = %v", err)
 	}
