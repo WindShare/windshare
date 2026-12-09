@@ -648,6 +648,184 @@ fn persistent_attention_beats_runtime_cleanup_and_surfaces_alongside_output_clea
 }
 
 #[test]
+fn source_guidance_outranks_runtime_cleanup_without_duplicating_covered_errors() {
+    let runtime_teardown = Failure::new("receive_teardown_failed", "socket close");
+
+    // Cleanly paused partial-drift folder with concurrent Runtime teardown must
+    // surface SourceDrift first and keep Runtime teardown as a secondary note.
+    let mut paused_drift = sample_transfer("dl-paused-drift", ReceiveTransferState::Paused);
+    paused_drift.has_source_drift = true;
+    paused_drift.cleanup_error = Some(runtime_teardown.clone());
+    paused_drift.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert_eq!(
+        transfer_primary_notice(&paused_drift),
+        Some(TransferNotice::SourceDrift)
+    );
+    assert_eq!(
+        transfer_secondary_notice(&paused_drift),
+        Some(TransferNotice::SecondaryCleanupError(
+            &runtime_teardown,
+            ReceiveCleanupScope::Runtime
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&paused_drift),
+        vec![
+            TransferNotice::SourceDrift,
+            TransferNotice::SecondaryCleanupError(&runtime_teardown, ReceiveCleanupScope::Runtime),
+        ]
+    );
+
+    // Exhausted SourceChanged with concurrent Runtime teardown must keep
+    // link-exhaustion guidance ahead of non-blocking teardown in every surface.
+    let mut exhausted_runtime = sample_transfer("dl-exhausted-rt", ReceiveTransferState::Partial);
+    exhausted_runtime.has_source_drift = true;
+    exhausted_runtime.continuation = ReceiveContinuation::SourceChanged;
+    exhausted_runtime.cleanup_error = Some(runtime_teardown.clone());
+    exhausted_runtime.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert_eq!(
+        transfer_primary_notice(&exhausted_runtime),
+        Some(TransferNotice::SourceChanged)
+    );
+    assert_eq!(
+        transfer_secondary_notice(&exhausted_runtime),
+        Some(TransferNotice::SecondaryCleanupError(
+            &runtime_teardown,
+            ReceiveCleanupScope::Runtime
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&exhausted_runtime),
+        vec![
+            TransferNotice::SourceChanged,
+            TransferNotice::SecondaryCleanupError(&runtime_teardown, ReceiveCleanupScope::Runtime),
+        ]
+    );
+
+    // Non-paused partial source drift already carrying a `source_changed`
+    // primary error must never emit a duplicate SourceDrift hint.
+    let mut source_changed_err = Failure::new("receive_failed", "source changed");
+    source_changed_err.engine_code = Some("source_changed".into());
+    let mut partial_drift = sample_transfer("dl-partial-drift", ReceiveTransferState::Partial);
+    partial_drift.has_source_drift = true;
+    partial_drift.error = Some(source_changed_err.clone());
+    assert_eq!(
+        transfer_primary_notice(&partial_drift),
+        Some(TransferNotice::PrimaryError(&source_changed_err))
+    );
+    assert_eq!(transfer_secondary_notice(&partial_drift), None);
+    assert_eq!(
+        transfer_details_notices(&partial_drift),
+        vec![TransferNotice::PrimaryError(&source_changed_err)]
+    );
+
+    partial_drift.cleanup_error = Some(runtime_teardown.clone());
+    partial_drift.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert_eq!(
+        transfer_secondary_notice(&partial_drift),
+        Some(TransferNotice::SecondaryCleanupError(
+            &runtime_teardown,
+            ReceiveCleanupScope::Runtime
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&partial_drift),
+        vec![
+            TransferNotice::PrimaryError(&source_changed_err),
+            TransferNotice::SecondaryCleanupError(&runtime_teardown, ReceiveCleanupScope::Runtime),
+        ]
+    );
+
+    // ShareStopped keeps SourceDrift when no error is present, but suppresses
+    // redundant SourceDrift when an explicit share_stopped primary error exists.
+    let mut stopped_drift = sample_transfer("dl-stopped-drift", ReceiveTransferState::Partial);
+    stopped_drift.continuation = ReceiveContinuation::ShareStopped;
+    stopped_drift.has_source_drift = true;
+    stopped_drift.cleanup_error = Some(runtime_teardown.clone());
+    stopped_drift.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    assert_eq!(
+        transfer_details_notices(&stopped_drift),
+        vec![
+            TransferNotice::SourceDrift,
+            TransferNotice::SecondaryCleanupError(&runtime_teardown, ReceiveCleanupScope::Runtime),
+        ]
+    );
+
+    let mut share_stopped_err = Failure::new("share_stopped", "share ended");
+    share_stopped_err.engine_code = Some("share_stopped".into());
+    stopped_drift.error = Some(share_stopped_err.clone());
+    stopped_drift.cleanup_error = None;
+    stopped_drift.cleanup_scope = None;
+    assert_eq!(transfer_secondary_notice(&stopped_drift), None);
+    assert_eq!(
+        transfer_details_notices(&stopped_drift),
+        vec![TransferNotice::PrimaryError(&share_stopped_err)]
+    );
+}
+
+#[test]
+fn four_way_notices_preserve_strict_priority_without_overflow() {
+    let mut disk_full = Failure::new("receive_failed", "no space");
+    disk_full.engine_code = Some("output_no_space".into());
+    let mut cleanup_timeout = Failure::new("receive_cleanup_failed", "context deadline exceeded");
+    cleanup_timeout.engine_code = Some("deadline".into());
+    let runtime_teardown = Failure::new("receive_teardown_failed", "socket close");
+
+    let mut quad_output = sample_transfer("dl-quad-out", ReceiveTransferState::Failed);
+    quad_output.error = Some(disk_full.clone());
+    quad_output.cleanup_error = Some(cleanup_timeout.clone());
+    quad_output.cleanup_scope = Some(ReceiveCleanupScope::Output);
+    quad_output.attention = ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN.into();
+    quad_output.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(
+        transfer_primary_notice(&quad_output),
+        Some(TransferNotice::PrimaryError(&disk_full))
+    );
+    assert_eq!(
+        transfer_secondary_notice(&quad_output),
+        Some(TransferNotice::SecondaryCleanupError(
+            &cleanup_timeout,
+            ReceiveCleanupScope::Output
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&quad_output),
+        vec![
+            TransferNotice::PrimaryError(&disk_full),
+            TransferNotice::SecondaryCleanupError(&cleanup_timeout, ReceiveCleanupScope::Output),
+            TransferNotice::Attention(ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN),
+            TransferNotice::SourceChanged,
+        ]
+    );
+
+    let mut quad_runtime = sample_transfer("dl-quad-rt", ReceiveTransferState::Failed);
+    quad_runtime.error = Some(disk_full.clone());
+    quad_runtime.cleanup_error = Some(runtime_teardown.clone());
+    quad_runtime.cleanup_scope = Some(ReceiveCleanupScope::Runtime);
+    quad_runtime.attention = ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN.into();
+    quad_runtime.continuation = ReceiveContinuation::SourceChanged;
+    assert_eq!(
+        transfer_primary_notice(&quad_runtime),
+        Some(TransferNotice::PrimaryError(&disk_full))
+    );
+    assert_eq!(
+        transfer_secondary_notice(&quad_runtime),
+        Some(TransferNotice::Attention(
+            ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN
+        ))
+    );
+    assert_eq!(
+        transfer_details_notices(&quad_runtime),
+        vec![
+            TransferNotice::PrimaryError(&disk_full),
+            TransferNotice::Attention(ReceiveTransfer::ATTENTION_DESTINATION_OWNERSHIP_UNKNOWN),
+            TransferNotice::SourceChanged,
+            TransferNotice::SecondaryCleanupError(&runtime_teardown, ReceiveCleanupScope::Runtime),
+        ]
+    );
+}
+
+#[test]
 fn transfer_details_expansion_gates_and_prunes_stale_ids() {
     let mut failed = sample_transfer("dl-failed", ReceiveTransferState::Failed);
     failed.error = Some(Failure::new("receive_failed", "connection dropped"));

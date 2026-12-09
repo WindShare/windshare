@@ -9,7 +9,11 @@ use windshare_host::{
 use windshare_ui::Tone;
 
 const CODE_RECEIVE_NEEDS_NEW_LINK: &str = "receive_needs_new_link";
+const CODE_SHARE_STOPPED: &str = "share_stopped";
 const ENGINE_CODE_OUTPUT_NEEDS_ATTENTION: &str = "output_needs_attention";
+const ENGINE_CODE_SOURCE_CHANGED: &str = "source_changed";
+const ENGINE_CODE_SHARE_STOPPED: &str = "share_stopped";
+const MAX_ORDERED_NOTICES: usize = 4;
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
@@ -390,15 +394,20 @@ pub enum TransferNotice<'a> {
     SourceDrift,
 }
 
-/// Orders concrete transfer faults from highest operational urgency to lowest
-/// without heap allocation:
-/// `PrimaryError` > `CleanupError(Output)` > uncovered `Attention` > `CleanupError(Runtime)`.
+/// Orders all uncovered transfer notices from highest operational urgency to
+/// lowest without heap allocation:
+/// `PrimaryError` > `CleanupError(Output)` > uncovered `Attention` >
+/// uncovered `SourceChanged`/`SourceDrift` > `CleanupError(Runtime)`.
 ///
 /// Primary, secondary, and expanded detail views all project from this single
-/// ordering so compact drawerless surfaces and expanded rows never diverge or
-/// mask blocking on-disk attention behind non-blocking runtime teardown notes.
-fn ordered_fault_notices(transfer: &ReceiveTransfer) -> ([Option<TransferNotice<'_>>; 3], usize) {
-    let mut notices = [None; 3];
+/// ordering so compact drawerless surfaces and expanded rows never diverge,
+/// never duplicate semantically covered errors, and never mask blocking
+/// on-disk attention or actionable source-change guidance behind non-blocking
+/// runtime teardown notes.
+fn ordered_notices(
+    transfer: &ReceiveTransfer,
+) -> ([Option<TransferNotice<'_>>; MAX_ORDERED_NOTICES], usize) {
+    let mut notices = [None; MAX_ORDERED_NOTICES];
     let mut len = 0;
 
     if let Some(error) = transfer.error.as_ref() {
@@ -421,6 +430,11 @@ fn ordered_fault_notices(transfer: &ReceiveTransfer) -> ([Option<TransferNotice<
         len += 1;
     }
 
+    if let Some(source_notice) = uncovered_source_notice(transfer) {
+        notices[len] = Some(source_notice);
+        len += 1;
+    }
+
     if let Some((cleanup_error, ReceiveCleanupScope::Runtime)) = cleanup {
         notices[len] = Some(if len == 0 {
             TransferNotice::CleanupError(cleanup_error, ReceiveCleanupScope::Runtime)
@@ -437,42 +451,41 @@ fn ordered_fault_notices(transfer: &ReceiveTransfer) -> ([Option<TransferNotice<
 // attention is active, so UI selects projected errors and attention directly
 // without code guessing.
 pub fn transfer_primary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
-    let (faults, _) = ordered_fault_notices(transfer);
-    if let Some(primary) = faults[0] {
-        return Some(primary);
-    }
-    if transfer.continuation == ReceiveContinuation::SourceChanged {
-        return Some(TransferNotice::SourceChanged);
-    }
-    transfer
-        .has_source_drift
-        .then_some(TransferNotice::SourceDrift)
+    ordered_notices(transfer).0[0]
 }
 
-/// Surfaces the second highest-priority fault notice alongside the primary
-/// notice so surfaces without a details drawer (single-file inline view,
-/// Explorer dock, and collapsed Transfers rows) never hide why resume or retry
-/// actions were disabled.
+/// Surfaces the second highest-priority notice alongside the primary notice so
+/// surfaces without a details drawer (single-file inline view, Explorer dock,
+/// and collapsed Transfers rows) never hide why resume or retry actions were
+/// disabled or drop actionable source guidance behind runtime teardown notes.
 pub fn transfer_secondary_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
-    let (faults, _) = ordered_fault_notices(transfer);
-    faults[1]
+    ordered_notices(transfer).0[1]
 }
 
-// Expanded details preserve all concrete faults plus link-exhaustion guidance
+// Expanded details preserve all concrete faults and actionable source guidance
 // via semantic deduplication rather than comparing rendered localized strings.
 pub fn transfer_details_notices(transfer: &ReceiveTransfer) -> Vec<TransferNotice<'_>> {
-    let (faults, len) = ordered_fault_notices(transfer);
-    let mut notices: Vec<TransferNotice<'_>> = faults[..len].iter().flatten().copied().collect();
-    let source_changed_covered = transfer
-        .error
-        .as_ref()
-        .is_some_and(error_covers_source_changed);
-    if transfer.continuation == ReceiveContinuation::SourceChanged && !source_changed_covered {
-        notices.push(TransferNotice::SourceChanged);
-    } else if notices.is_empty() && transfer.has_source_drift {
-        notices.push(TransferNotice::SourceDrift);
+    let (notices, len) = ordered_notices(transfer);
+    notices[..len].iter().flatten().copied().collect()
+}
+
+fn uncovered_source_notice(transfer: &ReceiveTransfer) -> Option<TransferNotice<'_>> {
+    if transfer.continuation == ReceiveContinuation::SourceChanged {
+        return (!transfer
+            .error
+            .as_ref()
+            .is_some_and(error_covers_source_changed))
+        .then_some(TransferNotice::SourceChanged);
     }
-    notices
+    if !transfer.has_source_drift {
+        return None;
+    }
+    let covered = transfer.error.as_ref().is_some_and(|err| {
+        error_covers_source_drift(err)
+            || (transfer.continuation == ReceiveContinuation::ShareStopped
+                && error_is_share_stopped(err))
+    });
+    (!covered).then_some(TransferNotice::SourceDrift)
 }
 
 fn is_generic_attention_covered_by(transfer: &ReceiveTransfer, failure: &Failure) -> bool {
@@ -506,4 +519,14 @@ fn is_attention_covered(transfer: &ReceiveTransfer) -> bool {
 
 fn error_covers_source_changed(error: &Failure) -> bool {
     error.code == CODE_RECEIVE_NEEDS_NEW_LINK
+}
+
+fn error_covers_source_drift(error: &Failure) -> bool {
+    error_covers_source_changed(error)
+        || error.engine_code.as_deref() == Some(ENGINE_CODE_SOURCE_CHANGED)
+}
+
+fn error_is_share_stopped(error: &Failure) -> bool {
+    error.code == CODE_SHARE_STOPPED
+        || error.engine_code.as_deref() == Some(ENGINE_CODE_SHARE_STOPPED)
 }
