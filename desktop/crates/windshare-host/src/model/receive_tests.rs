@@ -1,7 +1,7 @@
 use super::{
     ReceiveBreadcrumb, ReceiveCleanupScope, ReceiveContinuation, ReceiveEntry, ReceiveEntryKind,
-    ReceivePageError, ReceiveRecoveryIntent, ReceiveSession, ReceiveSessionState, ReceiveTransfer,
-    ReceiveTransferKind, ReceiveTransferState,
+    ReceiveItemFailure, ReceivePageError, ReceiveRecoveryIntent, ReceiveSession,
+    ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind, ReceiveTransferState,
 };
 use crate::Failure;
 
@@ -151,7 +151,7 @@ fn reusable_progress_protects_resumable_transfers_and_skips_uncontinuable_ones()
 }
 
 #[test]
-fn redownload_confirmation_protects_reusable_progress_while_keeping_conflicts_one_click() {
+fn redownload_confirmation_protects_reusable_progress_including_mixed_conflicts() {
     // Pure in-memory inspection (e.g. Authority.Close failed before disk scan verifies health):
     // RestartReusableBytes is zeroed while completed_bytes still reflects staged disk progress.
     let mut mem_inspected = sample_transfer(ReceiveTransferState::Failed, None);
@@ -174,7 +174,61 @@ fn redownload_confirmation_protects_reusable_progress_while_keeping_conflicts_on
     );
     assert!(mixed_drift.should_confirm_redownload());
 
-    // Conflicted or invalid checkpoints stay one-click even when prior bytes were recorded.
+    // Mixed checkpoint conflict: one conflicted file alongside sibling files with
+    // reusable staged .part data must confirm before discarding the entire task,
+    // while keeping RedownloadOrRetry recovery ordering intact.
+    for code in [
+        "checkpoint_revision_conflict",
+        "checkpoint_invalid",
+        "checkpoint_failed",
+    ] {
+        let mut err = Failure::new("receive_failed", code);
+        err.engine_code = Some(code.into());
+        let mut mixed_staged = sample_transfer(ReceiveTransferState::Partial, Some(err));
+        mixed_staged.kind = ReceiveTransferKind::Directory;
+        mixed_staged.can_resume = true;
+        mixed_staged.can_redownload = true;
+        mixed_staged.can_discard = true;
+        mixed_staged.restart_reusable_bytes = 40_000_000_000;
+        mixed_staged.completed_bytes = 40_000_000_000;
+        assert_eq!(
+            mixed_staged.recovery_intent(),
+            ReceiveRecoveryIntent::RedownloadOrRetry
+        );
+        assert!(
+            mixed_staged.should_confirm_redownload(),
+            "mixed checkpoint conflict {code} with reusable staged data must confirm"
+        );
+    }
+
+    // Mixed checkpoint conflict via item_failures with published files (delivery
+    // manifest, zero staged bytes) also confirms consistently with Discard.
+    for kind in ["revision-conflict", "checkpoint-invalid"] {
+        let mut mixed_manifest = sample_transfer(ReceiveTransferState::Partial, None);
+        mixed_manifest.kind = ReceiveTransferKind::Directory;
+        mixed_manifest.can_resume = true;
+        mixed_manifest.can_redownload = true;
+        mixed_manifest.can_discard = true;
+        mixed_manifest.published_files = 50;
+        mixed_manifest.published_bytes = 50_000;
+        mixed_manifest.completed_bytes = 50_000;
+        mixed_manifest.restart_reusable_bytes = 0;
+        mixed_manifest.item_failures.push(ReceiveItemFailure {
+            path: "changed.bin".into(),
+            kind: kind.into(),
+        });
+        assert_eq!(
+            mixed_manifest.recovery_intent(),
+            ReceiveRecoveryIntent::RedownloadOrRetry
+        );
+        assert!(
+            mixed_manifest.should_confirm_redownload(),
+            "mixed item conflict {kind} with delivery manifest must confirm"
+        );
+    }
+
+    // Purely conflicted checkpoints (conflicted files withdraw reusable/completed bytes)
+    // and missing retained outputs stay one-click.
     for code in [
         "checkpoint_revision_conflict",
         "checkpoint_invalid",
@@ -186,10 +240,13 @@ fn redownload_confirmation_protects_reusable_progress_while_keeping_conflicts_on
         let mut conflicted = sample_transfer(ReceiveTransferState::Failed, Some(err));
         conflicted.can_resume = false;
         conflicted.can_redownload = true;
-        conflicted.can_discard = true;
+        conflicted.can_discard = code != "retained_output_missing";
+        conflicted.completed_bytes = 0;
+        conflicted.restart_reusable_bytes = 0;
+        conflicted.published_files = 0;
         assert!(
             !conflicted.should_confirm_redownload(),
-            "checkpoint conflict {code} should remain one-click"
+            "pure checkpoint conflict {code} with zero reusable data should remain one-click"
         );
     }
 

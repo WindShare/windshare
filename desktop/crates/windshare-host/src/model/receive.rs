@@ -452,11 +452,17 @@ impl ReceiveTransfer {
                 || self.published_files > 0)
     }
 
-    /// True when redownloading would discard reusable on-disk progress that has
-    /// not been invalidated by a checkpoint conflict. Conflicted checkpoints and
-    /// zero-progress failures stay one-click.
+    /// True when redownloading would discard reusable on-disk progress
+    /// (non-conflicted staged `.part` bytes or a resumable delivery manifest).
+    ///
+    /// Mirrors `has_reusable_progress()` instead of exempting
+    /// `has_checkpoint_conflict()`: host redownload discards the entire
+    /// operation checkpoint, so one conflicted file must not suppress
+    /// confirmation for sibling files that still hold reusable progress. Purely
+    /// conflicted and zero-progress failures already report zero reusable bytes
+    /// and published files, keeping them one-click.
     pub fn should_confirm_redownload(&self) -> bool {
-        self.has_reusable_progress() && !self.has_checkpoint_conflict()
+        self.has_reusable_progress()
     }
 
     /// Pairs any cleanup failure with its effective scope, failing closed as

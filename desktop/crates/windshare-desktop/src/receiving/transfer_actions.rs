@@ -7,9 +7,7 @@ use crate::{
 };
 use gpui::{Context, PromptButton, PromptLevel, Window};
 use std::path::Path;
-use windshare_host::{
-    ReceiveDownloadInput, ReceiveSelection, ReceiveTransfer, ReceiveTransferKind,
-};
+use windshare_host::{ReceiveDownloadInput, ReceiveSelection, ReceiveTransferKind};
 use windshare_ui::Icon;
 
 #[derive(Clone, Copy)]
@@ -17,6 +15,14 @@ enum RedownloadAfterConfirm {
     Standard,
     ExplorerEntry,
     InlinePreview,
+}
+
+#[derive(Clone, Copy)]
+struct RedownloadConfirmContext {
+    restart_reusable_bytes: u64,
+    completed_bytes: u64,
+    published_files: u64,
+    has_checkpoint_conflict: bool,
 }
 
 impl Desktop {
@@ -226,16 +232,26 @@ impl Desktop {
         }
     }
 
-    fn should_confirm_native_redownload(&self, operation_id: &str, cx: &Context<Self>) -> bool {
+    fn redownload_confirm_context(
+        &self,
+        operation_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<RedownloadConfirmContext> {
         let Runtime::Native(session) = &self.runtime else {
-            return false;
+            return None;
         };
         session
             .model(cx)
             .receives
             .iter()
             .find(|transfer| transfer.operation_id == operation_id)
-            .is_some_and(ReceiveTransfer::should_confirm_redownload)
+            .filter(|transfer| transfer.should_confirm_redownload())
+            .map(|transfer| RedownloadConfirmContext {
+                restart_reusable_bytes: transfer.restart_reusable_bytes,
+                completed_bytes: transfer.completed_bytes,
+                published_files: transfer.published_files,
+                has_checkpoint_conflict: transfer.has_checkpoint_conflict(),
+            })
     }
 
     fn execute_redownload_native_receive(
@@ -267,13 +283,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.should_confirm_native_redownload(operation_id, cx) {
+        let Some(confirm) = self.redownload_confirm_context(operation_id, cx) else {
             self.execute_redownload_native_receive(operation_id, after, window, cx);
             return;
-        }
+        };
         tracing::info!(
             event = "desktop.receive_redownload_confirm_prompted",
             operation_id = %operation_id,
+            restart_reusable_bytes = confirm.restart_reusable_bytes,
+            completed_bytes = confirm.completed_bytes,
+            published_files = confirm.published_files,
+            has_checkpoint_conflict = confirm.has_checkpoint_conflict,
         );
         let op_id = operation_id.to_owned();
         Self::confirm_receive_warning(
