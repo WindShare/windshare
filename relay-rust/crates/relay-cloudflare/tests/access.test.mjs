@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
@@ -7,9 +10,40 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Miniflare, Log, LogLevel, convertV4MiniflareOptions } from 'miniflare';
 
+const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
+const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 const origin = 'https://localhost';
 const password = 'local-access-integration-password';
+const GO_CLIENT_PACKAGE = './relay-rust/tests/_goclient';
+const GO_CLIENT_BUILD_TIMEOUT_MS = 180_000;
+const GO_CLIENT_RUN_TIMEOUT_MS = 45_000;
+const GO_CLIENT_TEST_TIMEOUT_MS = GO_CLIENT_BUILD_TIMEOUT_MS + GO_CLIENT_RUN_TIMEOUT_MS + 15_000;
+const GO_CLIENT_MAX_BUFFER_BYTES = 128 * 1024;
+
+function localGoEnv() {
+  return { ...process.env, GOTOOLCHAIN: 'local', GOWORK: 'off' };
+}
+
+// Compile _goclient outside the runtime timeout so cold module downloads and
+// uncached Go builds cannot falsely trip the protocol scenario's 45s liveness cap.
+async function buildGoClient() {
+  const directory = await mkdtemp(join(tmpdir(), 'windshare-goclient-'));
+  const binary = join(directory, process.platform === 'win32' ? 'goclient.exe' : 'goclient');
+  const cleanup = () => rm(directory, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    await execFileAsync('go', ['build', '-o', binary, GO_CLIENT_PACKAGE], {
+      cwd: repositoryRoot,
+      env: localGoEnv(),
+      timeout: GO_CLIENT_BUILD_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    return { binary, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+}
 const encode = bytes => Buffer.from(bytes).toString('base64url');
 const digest = value => encode(createHash('sha256').update(value).digest());
 const claimant = () => {
@@ -277,7 +311,9 @@ test('pending enrollments remain discoverable past 1001 installed receipts', asy
   assert.deepEqual((await afterApprove.json()).enrollments, []);
 });
 
-test('production Go protocol clients observe revocation, managed TURN contract and durable administrative termination', { timeout: 60_000 }, async () => {
+test('production Go protocol clients observe revocation, managed TURN contract and durable administrative termination', { timeout: GO_CLIENT_TEST_TIMEOUT_MS }, async t => {
+  const client = await buildGoClient();
+  t.after(client.cleanup);
   let upstream = 0;
   const provider = async request => {
     assert.equal(request.url, 'https://rtc.live.cloudflare.com/v1/turn/keys/fixture/credentials/generate-ice-servers');
@@ -292,20 +328,20 @@ test('production Go protocol clients observe revocation, managed TURN contract a
     }, { status: 201 });
   };
   const mf = new Miniflare(options(password, origin, 'https://127.0.0.1', false, provider));
-  try {
-    const address = await mf.ready;
-    const relayOrigin = address.origin;
-    const consoleAddress = new URL(relayOrigin);
-    consoleAddress.hostname = 'localhost';
-    await mf.setOptions({ ...options(password, consoleAddress.origin, relayOrigin, false, provider), port: Number(address.port) });
-    const { stdout } = await promisify(execFile)('go', ['run', './relay-rust/tests/_goclient',
-      '-endpoint', relayOrigin + '/v2/ws', '-access-console', consoleAddress.origin], {
-      cwd: fileURLToPath(new URL('../../../../', import.meta.url)), timeout: 45_000, windowsHide: true,
-      env: { ...process.env, WINDSHARE_OWNER_PASSWORD: password }, maxBuffer: 128 * 1024,
-    });
-    assert.match(stdout, /PASS:/);
-    assert.equal(upstream, 1, 'only the active fallback escalation may mint upstream TURN credentials');
-  } finally { await mf.dispose(); }
+  t.after(() => mf.dispose());
+  const address = await mf.ready;
+  const relayOrigin = address.origin;
+  const consoleAddress = new URL(relayOrigin);
+  consoleAddress.hostname = 'localhost';
+  await mf.setOptions({ ...options(password, consoleAddress.origin, relayOrigin, false, provider), port: Number(address.port) });
+  const { stdout } = await execFileAsync(client.binary, [
+    '-endpoint', relayOrigin + '/v2/ws', '-access-console', consoleAddress.origin,
+  ], {
+    cwd: repositoryRoot, timeout: GO_CLIENT_RUN_TIMEOUT_MS, windowsHide: true,
+    env: { ...process.env, WINDSHARE_OWNER_PASSWORD: password }, maxBuffer: GO_CLIENT_MAX_BUFFER_BYTES,
+  });
+  assert.match(stdout, /PASS:/);
+  assert.equal(upstream, 1, 'only the active fallback escalation may mint upstream TURN credentials');
 });
 
 test('failed termination batches preserve retry responsibility without starving later targets', { timeout: 30_000 }, async () => {
