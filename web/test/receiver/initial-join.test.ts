@@ -248,8 +248,10 @@ describe('initial receiver waiting', () => {
       const relayRecovery = new RelayRecovery(candidates, clock)
       const dial = vi.fn(async (relayBase: string) => `connected:${relayBase}`)
       const close = async () => undefined
+      const transitions: string[] = []
       task = runInitialJoin({
         clock, control, signal: lifetime.signal, relayRecovery, close,
+        observe: event => transitions.push(event.transition),
         connect: attempt => relayRecovery.race(attempt.signal, dial, close, { explicit: attempt.explicitRetry }),
       })
 
@@ -262,6 +264,7 @@ describe('initial receiver waiting', () => {
       await vi.advanceTimersByTimeAsync(0)
       await expect(task).resolves.toBe('connected:https://jp1.example')
       expect(directoryCalls).toBe(2)
+      expect(transitions).not.toContain('retry_requested')
 
       // Online events must still honor mandatory relay RetryAfter cooldowns.
       const cooledConnect = vi.fn()
@@ -670,4 +673,42 @@ it('pauses immediately with active cooldown when client backoff outlives the ini
   })
   expect(states[pausedIndex + 2]).toEqual({ kind: 'connecting', mode: 'continuous' })
   expect(clock.now()).toBe(28_300)
+})
+
+it('reports distinct sleep outcomes for elapsed timers, passive wakes, and explicit retries', async () => {
+  vi.useFakeTimers()
+  const control = new InitialJoinControl()
+  const lifetime = new AbortController()
+
+  const elapsed = control.sleep(systemReconnectClock, 1_000, lifetime.signal)
+  await vi.advanceTimersByTimeAsync(1_000)
+  await expect(elapsed).resolves.toBe('elapsed')
+  expect(control.consumeExplicit()).toBe(false)
+
+  const woken = control.sleep(systemReconnectClock, 10_000, lifetime.signal)
+  control.wake()
+  // A retry after the waiter has already been released must not reclassify the wake.
+  control.request('retry')
+  await expect(woken).resolves.toBe('wake')
+  expect(control.consumeExplicit()).toBe(false)
+
+  const retried = control.sleep(systemReconnectClock, 10_000, lifetime.signal)
+  control.request('retry')
+  control.wake()
+  await expect(retried).resolves.toBe('retry')
+  expect(control.consumeExplicit()).toBe(true)
+
+  // An unconsumed wait() choice must not bleed into a subsequent elapsed sleep().
+  const choice = control.wait(lifetime.signal, () => { control.request('continue') })
+  await expect(choice).resolves.toBe('continue')
+  const afterWait = control.sleep(systemReconnectClock, 500, lifetime.signal)
+  await vi.advanceTimersByTimeAsync(500)
+  await expect(afterWait).resolves.toBe('elapsed')
+  expect(control.consumeExplicit()).toBe(true)
+
+  const aborted = control.sleep(systemReconnectClock, 10_000, lifetime.signal)
+  const expectedAbort = expect(aborted).rejects.toMatchObject({ name: 'AbortError' })
+  lifetime.abort()
+  await expectedAbort
+  expect(vi.getTimerCount()).toBe(0)
 })

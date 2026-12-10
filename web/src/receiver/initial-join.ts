@@ -28,6 +28,7 @@ export type InitialJoinState =
       readonly reason: InitialJoinReason
       readonly cooldownUntil?: number
     }
+export type InitialJoinSleepOutcome = 'retry' | 'wake' | 'elapsed'
 type JoinChoice = 'retry' | 'continue'
 
 interface JoinFailure {
@@ -54,6 +55,7 @@ export class InitialJoinControl {
   #choose: ((choice: JoinChoice) => void) | undefined
   readonly #wake = new RecoveryWake()
   #explicit = false
+  #sleepOutcome: Exclude<InitialJoinSleepOutcome, 'elapsed'> | undefined
 
   request(choice: JoinChoice): void {
     if (this.#choose !== undefined) {
@@ -64,11 +66,14 @@ export class InitialJoinControl {
     // overrides a server cooldown, or extends the initial join window.
     if (choice === 'retry' && this.#wake.request()) {
       this.#explicit = true
+      this.#sleepOutcome = 'retry'
     }
   }
 
   wake(): void {
-    this.#wake.request()
+    if (this.#wake.request()) {
+      this.#sleepOutcome = 'wake'
+    }
   }
 
   consumeExplicit(): boolean {
@@ -77,9 +82,15 @@ export class InitialJoinControl {
     return explicit
   }
 
-  async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<boolean> {
-    await this.#wake.sleep(clock, milliseconds, signal)
-    return this.#explicit
+  async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<InitialJoinSleepOutcome> {
+    // Track this sleep's wake source separately from #explicit so a prior wait() choice cannot bleed into sleep().
+    this.#sleepOutcome = undefined
+    try {
+      await this.#wake.sleep(clock, milliseconds, signal)
+      return this.#sleepOutcome ?? 'elapsed'
+    } finally {
+      this.#sleepOutcome = undefined
+    }
   }
 
   async wait(
@@ -289,7 +300,7 @@ class InitialJoinRecovery<T> {
     const remaining = Math.max(0, nextAttemptAt - this.#clock.now())
     if (remaining <= 0) return
     if (control === undefined) await this.#wake.sleep(this.#clock, remaining, signal)
-    else if (await control.sleep(this.#clock, remaining, signal)) {
+    else if (await control.sleep(this.#clock, remaining, signal) === 'retry') {
       this.#observe({ transition: 'retry_requested' })
     }
   }
