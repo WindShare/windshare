@@ -1,6 +1,6 @@
 use super::{
     ACTIVATION_TOKEN_ENV, InstanceOwner, Scope,
-    process::{kill_pid, spawn_orphan},
+    process::spawn_orphan,
     socket::{Connection, Listener},
 };
 use crate::{
@@ -107,7 +107,7 @@ pub(super) fn from_shell_in_scope(
     let listener = Listener::bind(&scope.dispatch_socket(&endpoint)?)?;
     // Double-fork detaches the dispatcher from Nautilus so it leaves neither zombie
     // children nor a 30-second reaper thread inside the file manager extension.
-    let child_pid = spawn_orphan(
+    let child = spawn_orphan(
         executable,
         &["--dispatch", &endpoint],
         &[ACTIVATION_TOKEN_ENV],
@@ -118,7 +118,7 @@ pub(super) fn from_shell_in_scope(
             .accept_until(deadline)?
             .ok_or_else(|| anyhow::anyhow!("Timed out waiting for WindShare dispatcher"))?;
         anyhow::ensure!(
-            connection.peer.pid == child_pid,
+            connection.peer.pid == child.pid(),
             "Unexpected dispatcher process"
         );
         connection.send(&envelope, deadline)?;
@@ -128,7 +128,18 @@ pub(super) fn from_shell_in_scope(
         Ok(())
     })();
     if result.is_err() {
-        kill_pid(child_pid);
+        match child.terminate() {
+            Ok(signaled) => tracing::debug!(
+                event = "activation.dispatcher_cleanup",
+                pid = child.pid(),
+                signaled
+            ),
+            Err(error) => tracing::warn!(
+                event = "activation.dispatcher_cleanup_failed",
+                pid = child.pid(),
+                %error
+            ),
+        }
     }
     result
 }
