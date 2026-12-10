@@ -28,11 +28,11 @@ import {
 } from './bundle.mjs';
 import {
   consoleConfig,
-  deploymentConfig,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
   RELAY_ONLY_DEPLOYMENT,
+  relayConfig,
   validateReleaseVersion,
 } from './configuration.mjs';
 import { STATE_BINDING } from './deployment.mjs';
@@ -199,7 +199,7 @@ export async function smokeExtractedBundle(
   const cases = [
     {
       label: FULL_DEPLOYMENT,
-      config: deploymentConfig(host, syntheticInputs, FULL_DEPLOYMENT, syntheticState, {
+      config: relayConfig(host, syntheticInputs, FULL_DEPLOYMENT, syntheticState, {
         prebuilt: true,
         main: paths.relayEntry,
         assetsDirectory: paths.webDistDir,
@@ -207,7 +207,7 @@ export async function smokeExtractedBundle(
     },
     {
       label: RELAY_ONLY_DEPLOYMENT,
-      config: deploymentConfig(host, syntheticInputs, RELAY_ONLY_DEPLOYMENT, syntheticState, {
+      config: relayConfig(host, syntheticInputs, RELAY_ONLY_DEPLOYMENT, syntheticState, {
         prebuilt: true,
         main: paths.relayEntry,
       }),

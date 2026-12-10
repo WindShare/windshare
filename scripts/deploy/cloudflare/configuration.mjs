@@ -53,7 +53,7 @@ export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
     webArtifact: mode === FRONTEND_DEPLOYMENT ? webArtifact : '',
   };
 }
-export function deploymentConfig(
+export function relayConfig(
   host,
   inputs,
   mode = FULL_DEPLOYMENT,
@@ -61,7 +61,11 @@ export function deploymentConfig(
   { prebuilt = false, main = RELAY_ENTRY, assetsDirectory = FRONTEND_DIRECTORY } = {},
 ) {
   validateMode(mode);
-  if (mode === FRONTEND_DEPLOYMENT) return frontendConfig(inputs, assetsDirectory);
+  // Relay Worker configs inherit host Durable Objects and migrations;
+  // frontend-only deployments have distinct inputs and must use frontendConfig().
+  if (mode === FRONTEND_DEPLOYMENT) {
+    throw new Error('Frontend deployments must use frontendConfig() instead of relayConfig().');
+  }
   const config = {
     ...host, main, name: inputs.workerName, account_id: inputs.accountId,
     workers_dev: inputs.route.kind === 'workers-dev', preview_urls: false,

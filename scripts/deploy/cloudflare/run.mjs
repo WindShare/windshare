@@ -16,12 +16,12 @@ import { directoryRevision } from './directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
 import {
   consoleConfig,
-  deploymentConfig,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
   managedTURNEnabled,
   readDeploymentMode,
+  relayConfig,
   resolveDeploymentMetadata,
   validateMainDeployInputs,
 } from './configuration.mjs';
@@ -187,7 +187,7 @@ async function main() {
       }
       await publish(
         plan,
-        deploymentConfig(
+        relayConfig(
           host,
           inputs,
           mode,

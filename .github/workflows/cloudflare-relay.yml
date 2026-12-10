@@ -31,6 +31,8 @@ on:
       - scripts/deploy/cloudflare/**
       - '!scripts/deploy/cloudflare/**/*.test.mjs'
       - '!scripts/deploy/cloudflare/bundle-package.mjs'
+      - '!scripts/deploy/cloudflare/release-downloads.mjs'
+      - '!scripts/deploy/cloudflare/release-fetch.mjs'
       - '!scripts/deploy/cloudflare/smoke.mjs'
       - deploy/network/**
       - '!deploy/network/**/*.md'

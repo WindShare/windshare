@@ -117,6 +117,8 @@ assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/depl
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/release-fetch.mjs fetch'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate-main'
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/bundle-package.mjs'"
+assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-downloads.mjs'"
+assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-fetch.mjs'"
 assert_contains .github/workflows/cloudflare-relay.yml 'WINDSHARE_CLOUDFLARE_BUNDLE:'
 assert_contains .github/workflows/cloudflare-relay.yml 'attestations: read'
 assert_not_contains .github/workflows/cloudflare-relay.yml '$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs'
