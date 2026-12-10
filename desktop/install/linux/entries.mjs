@@ -3,6 +3,8 @@ import { join } from 'node:path';
 
 const CHANNELS = new Set(['development', 'release']);
 const ARCHITECTURES = new Set(['x64', 'arm64']);
+// Must match the raster sizes rendered by `windshare-shell/examples/package_assets.rs`.
+export const LINUX_ICON_SIZES = ['16x16', '24x24', '32x32', '48x48', '128x128', '256x256'];
 
 export const EXEC_DESKTOP_PLACEHOLDER = '@WINDSHARE_EXEC@';
 export const EXEC_SHELL_PLACEHOLDER = '@WINDSHARE_EXEC_SH@';
@@ -168,6 +170,7 @@ export async function writeLinuxMeta(directory, id) {
     `ACTION_LABEL_ZH=${quoteShellArg(id.actionLabelZh)}`,
     `THUNAR_UNIQUE_ID=${quoteShellArg(id.thunarUniqueId)}`,
     `MULTIARCH=${quoteShellArg(id.multiarch)}`,
+    `ICON_SIZES=(${LINUX_ICON_SIZES.map(quoteShellArg).join(' ')})`,
     '',
   ].join('\n');
   await writeFile(join(directory, 'install-meta.sh'), envLines);

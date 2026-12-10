@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -12,12 +12,14 @@ import { FALLBACK_DEB_DEPENDS, parseShlibDeps } from './install/linux/build-deb.
 import {
   EXEC_DESKTOP_PLACEHOLDER,
   EXEC_SHELL_PLACEHOLDER,
+  LINUX_ICON_SIZES,
   desktopEntry,
   dolphinServiceMenu,
   linuxIdentity,
   nautilusScript,
   nemoAction,
   writeDesktopIntegrationFiles,
+  writeLinuxMeta,
   writeLinuxTemplates,
 } from './install/linux/entries.mjs';
 
@@ -143,6 +145,11 @@ test('Linux channel identities and file manager integration entries stay isolate
 
   const stage = await mkdtemp(join(tmpdir(), 'windshare-linux-entries-'));
   try {
+    await writeLinuxMeta(stage, rel);
+    const meta = await readFile(join(stage, 'install-meta.sh'), 'utf8');
+    assert.deepEqual(LINUX_ICON_SIZES, ['16x16', '24x24', '32x32', '48x48', '128x128', '256x256']);
+    assert.match(meta, /^ICON_SIZES=\('16x16' '24x24' '32x32' '48x48' '128x128' '256x256'\)$/mu);
+
     await writeLinuxTemplates(stage, rel);
     const appTemplate = await readFile(join(stage, 'templates', 'app.desktop.in'), 'utf8');
     const kf5Template = await readFile(join(stage, 'templates', 'dolphin-kf5.desktop.in'), 'utf8');
@@ -263,6 +270,130 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
     ], { env, encoding: 'utf8' });
     assert.notEqual(run.status, 0);
     assert.equal(await readFile(brokenUca, 'utf8'), brokenContent);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and install KDE Plasma 5 & 6 menus', async t => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux installer execution requires Linux POSIX permissions');
+    return;
+  }
+  const id = linuxIdentity({ channel: 'release', version: '1.2.3' });
+  const root = await mkdtemp(join(tmpdir(), 'windshare-linux-install-'));
+  try {
+    const staging = join(root, 'staging');
+    await writeLinuxMeta(staging, id);
+    await writeLinuxTemplates(staging, id);
+    for (const script of ['install.sh', 'uninstall.sh', 'thunar-uca.py']) {
+      const dst = join(staging, script);
+      await copyFile(join(desktopDir, 'install', 'linux', script), dst);
+      await chmod(dst, 0o755);
+    }
+    for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
+      await writeFile(join(staging, file), `fixture:${file}\n`);
+    }
+    for (const size of LINUX_ICON_SIZES) {
+      const dir = join(staging, 'icons', 'hicolor', size, 'apps');
+      await mkdir(dir, { recursive: true });
+      const iconPath = join(dir, `${id.appId}.png`);
+      await writeFile(iconPath, `png:${size}`);
+      await chmod(iconPath, 0o600);
+    }
+    const scalableDir = join(staging, 'icons', 'hicolor', 'scalable', 'apps');
+    await mkdir(scalableDir, { recursive: true });
+    const svgPath = join(scalableDir, `${id.appId}.svg`);
+    await writeFile(svgPath, '<svg/>');
+    await chmod(svgPath, 0o600);
+
+    // System mode: install only WindShare's 7 icons with 0644 and leave unrelated hicolor directories untouched.
+    const destdir = join(root, 'destdir');
+    const unrelatedDir = join(destdir, 'usr', 'share', 'icons', 'hicolor', 'unrelated');
+    const existingAppsDir = join(destdir, 'usr', 'share', 'icons', 'hicolor', '16x16', 'apps');
+    await mkdir(unrelatedDir, { recursive: true });
+    await mkdir(existingAppsDir, { recursive: true });
+    const unrelatedIcon = join(existingAppsDir, 'other-app.png');
+    await writeFile(unrelatedIcon, 'other');
+    await chmod(unrelatedIcon, 0o600);
+    await chmod(unrelatedDir, 0o750);
+    await chmod(existingAppsDir, 0o700);
+
+    let run = spawnSync('bash', [join(staging, 'install.sh'), '--system'], {
+      env: { ...process.env, DESTDIR: destdir },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal((await stat(unrelatedDir)).mode & 0o777, 0o750);
+    assert.equal((await stat(existingAppsDir)).mode & 0o777, 0o700);
+    assert.equal((await stat(unrelatedIcon)).mode & 0o777, 0o600);
+
+    for (const size of LINUX_ICON_SIZES) {
+      const installedIcon = join(destdir, 'usr', 'share', 'icons', 'hicolor', size, 'apps', `${id.appId}.png`);
+      assert.equal((await stat(installedIcon)).mode & 0o777, 0o644);
+    }
+    assert.equal(
+      (await stat(join(destdir, 'usr', 'share', 'icons', 'hicolor', 'scalable', 'apps', `${id.appId}.svg`))).mode & 0o777,
+      0o644,
+    );
+
+    const sysKf6 = join(destdir, 'usr', 'share', 'kio', 'servicemenus', id.serviceMenuName);
+    const sysKf5 = join(destdir, 'usr', 'share', 'kservices5', 'ServiceMenus', id.serviceMenuName);
+    assert.equal((await stat(sysKf6)).mode & 0o777, 0o644);
+    assert.equal((await stat(sysKf5)).mode & 0o777, 0o644);
+    assert.match(await readFile(sysKf6, 'utf8'), /^Exec=\/usr\/lib\/windshare\/windshare --file-manager-share %F$/mu);
+
+    run = spawnSync('bash', [join(destdir, 'usr', 'lib', id.installSubdir, 'uninstall.sh'), '--system'], {
+      env: { ...process.env, DESTDIR: destdir },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(sysKf6), false);
+    assert.equal(existsSync(sysKf5), false);
+    assert.equal(existsSync(join(destdir, 'usr', 'share', 'icons', 'hicolor', '256x256', 'apps', `${id.appId}.png`)), false);
+    assert.equal(existsSync(unrelatedIcon), true);
+
+    // User mode: create both Plasma 6 and Plasma 5 menus even when ~/.local/share/kservices5/ServiceMenus does not exist,
+    // and mark user-owned KDE service menus executable so KDesktopFile::isAuthorizedDesktopFile trusts them.
+    const home = join(root, 'home');
+    const xdgData = join(root, 'xdg-data');
+    const xdgConfig = join(root, 'xdg-config');
+    await mkdir(home, { recursive: true });
+    await mkdir(xdgData, { recursive: true });
+    await mkdir(xdgConfig, { recursive: true });
+
+    run = spawnSync('bash', [join(staging, 'install.sh'), '--user'], {
+      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+
+    const userKf6 = join(xdgData, 'kio', 'servicemenus', id.serviceMenuName);
+    const userKf5 = join(xdgData, 'kservices5', 'ServiceMenus', id.serviceMenuName);
+    assert.equal((await stat(userKf6)).mode & 0o777, 0o755);
+    assert.equal((await stat(userKf5)).mode & 0o777, 0o755);
+    assert.match(await readFile(userKf5, 'utf8'), /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
+    assert.equal((await stat(join(xdgData, 'applications', `${id.appId}.desktop`))).mode & 0o777, 0o644);
+    assert.equal((await stat(join(xdgData, 'nemo', 'actions', id.nemoActionName))).mode & 0o777, 0o644);
+    for (const size of LINUX_ICON_SIZES) {
+      assert.equal(
+        (await stat(join(xdgData, 'icons', 'hicolor', size, 'apps', `${id.appId}.png`))).mode & 0o777,
+        0o644,
+      );
+    }
+    assert.equal(
+      (await stat(join(xdgData, 'icons', 'hicolor', 'scalable', 'apps', `${id.appId}.svg`))).mode & 0o777,
+      0o644,
+    );
+
+    run = spawnSync('bash', [join(home, '.local', 'lib', 'windshare', id.channel, 'uninstall.sh'), '--user'], {
+      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(userKf6), false);
+    assert.equal(existsSync(userKf5), false);
+    assert.equal(existsSync(join(xdgData, 'icons', 'hicolor', 'scalable', 'apps', `${id.appId}.svg`)), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -112,7 +112,11 @@ write_entries() {
   local exec_quoted
   exec_quoted="$(quote_desktop "$exe_path")"
 
-  mkdir -p "$share_dir/applications" "$share_dir/kio/servicemenus" "$share_dir/nemo/actions"
+  mkdir -p \
+    "$share_dir/applications" \
+    "$share_dir/kio/servicemenus" \
+    "$share_dir/kservices5/ServiceMenus" \
+    "$share_dir/nemo/actions"
   render_template \
     "$SCRIPT_DIR/templates/app.desktop.in" \
     "@WINDSHARE_EXEC@" \
@@ -120,22 +124,28 @@ write_entries() {
     "$share_dir/applications/${APP_ID}.desktop" \
     0644
 
+  # KDE's KDesktopFile::isAuthorizedDesktopFile requires user-owned
+  # kio/servicemenus entries to be executable; root-owned system entries do not.
+  local service_menu_mode=0644
+  if [[ "$MODE" == "user" ]]; then
+    service_menu_mode=0755
+  fi
   render_template \
     "$SCRIPT_DIR/templates/dolphin-kf6.desktop.in" \
     "@WINDSHARE_EXEC@" \
     "$exec_quoted" \
     "$share_dir/kio/servicemenus/${SERVICE_MENU_NAME}" \
-    0644
+    "$service_menu_mode"
 
-  if [[ "$MODE" == "system" || -d "$share_dir/kservices5/ServiceMenus" ]]; then
-    mkdir -p "$share_dir/kservices5/ServiceMenus"
-    render_template \
-      "$SCRIPT_DIR/templates/dolphin-kf5.desktop.in" \
-      "@WINDSHARE_EXEC@" \
-      "$exec_quoted" \
-      "$share_dir/kservices5/ServiceMenus/${SERVICE_MENU_NAME}" \
-      0644
-  fi
+  # Write the Plasma 5 menu unconditionally: clean Plasma 5 accounts do not
+  # pre-create ~/.local/share/kservices5/ServiceMenus, and KF5 >= 5.85 / KF6
+  # deduplicate matching basenames against kio/servicemenus.
+  render_template \
+    "$SCRIPT_DIR/templates/dolphin-kf5.desktop.in" \
+    "@WINDSHARE_EXEC@" \
+    "$exec_quoted" \
+    "$share_dir/kservices5/ServiceMenus/${SERVICE_MENU_NAME}" \
+    "$service_menu_mode"
 
   render_template \
     "$SCRIPT_DIR/templates/nemo.nemo_action.in" \
@@ -143,6 +153,21 @@ write_entries() {
     "$exec_quoted" \
     "$share_dir/nemo/actions/${NEMO_ACTION_NAME}" \
     0644
+}
+
+install_icons() {
+  local icons_root="$1"
+  # Install only WindShare's known hicolor assets so system installs never mutate
+  # permissions across unrelated entries under /usr/share/icons/hicolor.
+  local size
+  for size in "${ICON_SIZES[@]}"; do
+    install -D -m 0644 \
+      "$SCRIPT_DIR/icons/hicolor/${size}/apps/${APP_ID}.png" \
+      "${icons_root}/hicolor/${size}/apps/${APP_ID}.png"
+  done
+  install -D -m 0644 \
+    "$SCRIPT_DIR/icons/hicolor/scalable/apps/${APP_ID}.svg" \
+    "${icons_root}/hicolor/scalable/apps/${APP_ID}.svg"
 }
 
 warn_shadowing_user_install() {
@@ -167,7 +192,10 @@ warn_shadowing_user_install() {
   fi
 }
 
+SYSTEM_ROOT=""
 if [[ "$MODE" == "system" ]]; then
+  SYSTEM_ROOT="${DESTDIR:-}"
+  SYSTEM_ROOT="${SYSTEM_ROOT%/}"
   APP_DIR="/usr/lib/${INSTALL_SUBDIR}"
   BIN_DIR="/usr/bin"
   SHARE_DIR="/usr/share"
@@ -177,41 +205,44 @@ else
   SHARE_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
 fi
 
-mkdir -p "$APP_DIR" "$BIN_DIR" "$SHARE_DIR/icons"
-install -m 0755 "$SCRIPT_DIR/windshare" "$APP_DIR/windshare"
-install -m 0755 "$SCRIPT_DIR/libwindshare_host.so" "$APP_DIR/libwindshare_host.so"
-install -m 0755 "$SCRIPT_DIR/libwindshare_shell.so" "$APP_DIR/libwindshare_shell.so"
-install -m 0644 "$SCRIPT_DIR/LICENSE" "$APP_DIR/LICENSE"
-install -m 0644 "$SCRIPT_DIR/README.txt" "$APP_DIR/README.txt"
-install -m 0644 "$SCRIPT_DIR/install-meta.sh" "$APP_DIR/install-meta.sh"
-install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$APP_DIR/uninstall.sh"
-install -m 0755 "$SCRIPT_DIR/thunar-uca.py" "$APP_DIR/thunar-uca.py"
+TARGET_APP_DIR="${SYSTEM_ROOT}${APP_DIR}"
+TARGET_BIN_DIR="${SYSTEM_ROOT}${BIN_DIR}"
+TARGET_SHARE_DIR="${SYSTEM_ROOT}${SHARE_DIR}"
 
-ln -sfn "$APP_DIR/windshare" "$BIN_DIR/${BIN_NAME}"
-cp -R "$SCRIPT_DIR/icons/hicolor" "$SHARE_DIR/icons/"
-if [[ "$MODE" == "system" ]]; then
-  find "$SHARE_DIR/icons/hicolor" -type d -exec chmod 0755 {} +
-  find "$SHARE_DIR/icons/hicolor" -type f -name "${APP_ID}.*" -exec chmod 0644 {} +
-fi
-write_entries "$SHARE_DIR" "$APP_DIR/windshare"
+mkdir -p "$TARGET_APP_DIR" "$TARGET_BIN_DIR"
+install -m 0755 "$SCRIPT_DIR/windshare" "$TARGET_APP_DIR/windshare"
+install -m 0755 "$SCRIPT_DIR/libwindshare_host.so" "$TARGET_APP_DIR/libwindshare_host.so"
+install -m 0755 "$SCRIPT_DIR/libwindshare_shell.so" "$TARGET_APP_DIR/libwindshare_shell.so"
+install -m 0644 "$SCRIPT_DIR/LICENSE" "$TARGET_APP_DIR/LICENSE"
+install -m 0644 "$SCRIPT_DIR/README.txt" "$TARGET_APP_DIR/README.txt"
+install -m 0644 "$SCRIPT_DIR/install-meta.sh" "$TARGET_APP_DIR/install-meta.sh"
+install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$TARGET_APP_DIR/uninstall.sh"
+install -m 0755 "$SCRIPT_DIR/thunar-uca.py" "$TARGET_APP_DIR/thunar-uca.py"
+
+ln -sfn "$APP_DIR/windshare" "$TARGET_BIN_DIR/${BIN_NAME}"
+install_icons "$TARGET_SHARE_DIR/icons"
+write_entries "$TARGET_SHARE_DIR" "$APP_DIR/windshare"
 
 NAUTILUS_EXT_DIR="$(detect_nautilus_ext_dir)"
 if [[ "$MODE" == "system" ]]; then
-  mkdir -p "$NAUTILUS_EXT_DIR"
-  ln -sfn "$APP_DIR/libwindshare_shell.so" "$NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
-  echo "Installed native GNOME Nautilus extension: $NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
+  TARGET_NAUTILUS_EXT_DIR="${SYSTEM_ROOT}${NAUTILUS_EXT_DIR}"
+  mkdir -p "$TARGET_NAUTILUS_EXT_DIR"
+  ln -sfn "$APP_DIR/libwindshare_shell.so" "$TARGET_NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
+  echo "Installed native GNOME Nautilus extension: ${TARGET_NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}"
   echo "If GNOME Files (Nautilus) is already running, run 'nautilus -q' to load the new context menu."
-  warn_shadowing_user_install
+  if [[ -z "$SYSTEM_ROOT" ]]; then
+    warn_shadowing_user_install
+  fi
 else
   # Skip the Nautilus script fallback if the matching channel's native system
   # extension is already installed, avoiding duplicate context menu entries.
   if [[ ! -e "$NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}" ]]; then
-    mkdir -p "$SHARE_DIR/nautilus/scripts"
+    mkdir -p "$TARGET_SHARE_DIR/nautilus/scripts"
     render_template \
       "$SCRIPT_DIR/templates/nautilus-script.sh.in" \
       "@WINDSHARE_EXEC_SH@" \
       "$(quote_shell "$APP_DIR/windshare")" \
-      "$SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}" \
+      "$TARGET_SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}" \
       0755
     echo "Installed user Nautilus script fallback (Scripts submenu)."
     echo "For top-level GNOME Nautilus menus, uninstall this user install first (${APP_DIR}/uninstall.sh --user), then run 'sudo ./install.sh --system' or install the .deb."
@@ -223,16 +254,18 @@ else
     case "$(preferred_locale)" in
       zh*|ZH*) LABEL="$ACTION_LABEL_ZH" ;;
     esac
-    python3 "$APP_DIR/thunar-uca.py" install "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" "$LABEL" "$APP_ID" "$APP_DIR/windshare"
+    python3 "$TARGET_APP_DIR/thunar-uca.py" install "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" "$LABEL" "$APP_ID" "$APP_DIR/windshare"
   fi
 fi
 
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database -q "$SHARE_DIR/applications" || true
-fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -q -t -f "$SHARE_DIR/icons/hicolor" || true
+if [[ -z "$SYSTEM_ROOT" ]]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "$TARGET_SHARE_DIR/applications" || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$TARGET_SHARE_DIR/icons/hicolor" || true
+  fi
 fi
 
-echo "WindShare (${CHANNEL}) installed to ${APP_DIR}."
+echo "WindShare (${CHANNEL}) installed to ${TARGET_APP_DIR}."
 echo "Remove with: ${APP_DIR}/uninstall.sh --${MODE}"

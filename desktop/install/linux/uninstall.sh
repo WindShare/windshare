@@ -42,7 +42,10 @@ detect_nautilus_ext_dir() {
   printf '\n'
 }
 
+SYSTEM_ROOT=""
 if [[ "$MODE" == "system" ]]; then
+  SYSTEM_ROOT="${DESTDIR:-}"
+  SYSTEM_ROOT="${SYSTEM_ROOT%/}"
   APP_DIR="/usr/lib/${INSTALL_SUBDIR}"
   BIN_DIR="/usr/bin"
   SHARE_DIR="/usr/share"
@@ -52,46 +55,52 @@ else
   SHARE_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
 fi
 
-rm -f "$BIN_DIR/${BIN_NAME}"
-rm -f "$SHARE_DIR/applications/${APP_ID}.desktop"
-rm -f "$SHARE_DIR/kio/servicemenus/${SERVICE_MENU_NAME}"
-rm -f "$SHARE_DIR/kservices5/ServiceMenus/${SERVICE_MENU_NAME}"
-rm -f "$SHARE_DIR/nemo/actions/${NEMO_ACTION_NAME}"
-rm -f "$SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}"
+TARGET_APP_DIR="${SYSTEM_ROOT}${APP_DIR}"
+TARGET_BIN_DIR="${SYSTEM_ROOT}${BIN_DIR}"
+TARGET_SHARE_DIR="${SYSTEM_ROOT}${SHARE_DIR}"
 
-for size in 16x16 24x24 32x32 48x48 128x128 256x256; do
-  rm -f "$SHARE_DIR/icons/hicolor/${size}/apps/${APP_ID}.png"
+rm -f "$TARGET_BIN_DIR/${BIN_NAME}"
+rm -f "$TARGET_SHARE_DIR/applications/${APP_ID}.desktop"
+rm -f "$TARGET_SHARE_DIR/kio/servicemenus/${SERVICE_MENU_NAME}"
+rm -f "$TARGET_SHARE_DIR/kservices5/ServiceMenus/${SERVICE_MENU_NAME}"
+rm -f "$TARGET_SHARE_DIR/nemo/actions/${NEMO_ACTION_NAME}"
+rm -f "$TARGET_SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}"
+
+for size in "${ICON_SIZES[@]}"; do
+  rm -f "$TARGET_SHARE_DIR/icons/hicolor/${size}/apps/${APP_ID}.png"
 done
-rm -f "$SHARE_DIR/icons/hicolor/scalable/apps/${APP_ID}.svg"
+rm -f "$TARGET_SHARE_DIR/icons/hicolor/scalable/apps/${APP_ID}.svg"
 
 if [[ "$MODE" == "system" ]]; then
   PKG_NAUTILUS_DIR="$(detect_nautilus_ext_dir)"
   if [[ -n "$PKG_NAUTILUS_DIR" ]]; then
-    rm -f "${PKG_NAUTILUS_DIR}/${NAUTILUS_LIB_NAME}"
+    rm -f "${SYSTEM_ROOT}${PKG_NAUTILUS_DIR}/${NAUTILUS_LIB_NAME}"
   fi
   for candidate in \
     "/usr/lib/${MULTIARCH}/nautilus/extensions-4/${NAUTILUS_LIB_NAME}" \
     "/usr/lib64/nautilus/extensions-4/${NAUTILUS_LIB_NAME}" \
     "/usr/lib/nautilus/extensions-4/${NAUTILUS_LIB_NAME}"; do
-    rm -f "$candidate"
+    rm -f "${SYSTEM_ROOT}${candidate}"
   done
   echo "If GNOME Files (Nautilus) is running, run 'nautilus -q' to unload the removed extension."
 else
   THUNAR_UCA="${XDG_CONFIG_HOME:-${HOME}/.config}/Thunar/uca.xml"
-  if command -v python3 >/dev/null 2>&1 && [[ -f "$APP_DIR/thunar-uca.py" ]]; then
-    python3 "$APP_DIR/thunar-uca.py" remove "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" || true
+  if command -v python3 >/dev/null 2>&1 && [[ -f "$TARGET_APP_DIR/thunar-uca.py" ]]; then
+    python3 "$TARGET_APP_DIR/thunar-uca.py" remove "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" || true
   fi
   # Reset channel-scoped SuperShare state on user uninstall (matching Windows uninstall.ps1)
   # while preserving roaming sharing settings under ~/.config/windshare.
-  rm -f "${SHARE_DIR}/windshare/desktop/${CHANNEL}/supershare"
+  rm -f "${TARGET_SHARE_DIR}/windshare/desktop/${CHANNEL}/supershare"
 fi
 
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database -q "$SHARE_DIR/applications" || true
-fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -q -t -f "$SHARE_DIR/icons/hicolor" || true
+if [[ -z "$SYSTEM_ROOT" ]]; then
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "$TARGET_SHARE_DIR/applications" || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$TARGET_SHARE_DIR/icons/hicolor" || true
+  fi
 fi
 
-rm -rf "$APP_DIR"
+rm -rf "$TARGET_APP_DIR"
 echo "WindShare (${CHANNEL}) removed. Saved configuration under ~/.config/windshare was kept."
