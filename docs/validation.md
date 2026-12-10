@@ -126,7 +126,7 @@ CI calls the reusable [native output workflow](../.github/workflows/native-outpu
 
 ## Weekly CI
 
-[Weekly Product Stability](../.github/workflows/weekly.yml) runs every Sunday at 04:23 UTC and can also be started manually. It contains:
+[Weekly Product Stability](../.github/workflows/weekly.yml) runs every Sunday at 04:23 UTC in `WindShare/windshare` (forks skip scheduled runs unless `WINDSHARE_CI_ENABLED=true`, so enabling Actions for self-hosting avoids weekly multi-OS runs) and can also be started manually. It contains:
 
 - Linux and Windows integration tests;
 - named long-running Go E2E and catalog tests;

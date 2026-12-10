@@ -54,6 +54,9 @@ jobs:
   console:
     # Standalone main pushes run on upstream or forks opting into push CI; other forks
     # skip standalone runs when syncing and verify via PRs, manual dispatches, or main deploys.
+    # Intentionally decoupled from CLOUDFLARE_AUTO_DEPLOY_MAIN and CLOUDFLARE_DEPLOYMENT_MODE
+    # so WINDSHARE_CI_ENABLED=true keeps verifying non-deploy paths (Go wire contracts, tests,
+    # bundle packaging) and frontend-mode forks instead of silently skipping them.
     if: &verify-relay >-
       inputs.caller_managed == true ||
       github.event_name != 'push' ||

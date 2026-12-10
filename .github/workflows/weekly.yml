@@ -21,6 +21,13 @@ env:
 jobs:
   integration-linux:
     name: Integration stability (Linux)
+    # Self-hosting forks enable Actions to deploy private relays and should not run the
+    # heavy multi-OS weekly cron matrix; manual dispatches always run, and forks can opt
+    # into scheduled runs with WINDSHARE_CI_ENABLED=true.
+    if: &weekly-run >-
+      github.event_name != 'schedule' ||
+      github.repository == 'WindShare/windshare' ||
+      vars.WINDSHARE_CI_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -46,6 +53,7 @@ jobs:
 
   integration-windows:
     name: Integration stability (Windows)
+    if: *weekly-run
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -66,6 +74,7 @@ jobs:
 
   named-go-long:
     name: Named process and catalog long suites (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -88,6 +97,7 @@ jobs:
 
   durable-output:
     name: Durable output runtime (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -104,6 +114,7 @@ jobs:
 
   durable-output-windows:
     name: Durable output runtime (Windows)
+    if: *weekly-run
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -120,6 +131,7 @@ jobs:
 
   browser-progressive:
     name: Progressive catalog browser scenario (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -154,6 +166,7 @@ jobs:
 
   browser-network:
     name: Direct and parallel TURN routes (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -194,6 +207,7 @@ jobs:
 
   cloudflare-managed-turn:
     name: Managed TURN Worker browser route (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -247,6 +261,7 @@ jobs:
 
   browser-interop:
     name: D1/D2 browser-Pion interop (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -277,6 +292,7 @@ jobs:
 
   cross-browser:
     name: Firefox and WebKit product routes (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -319,6 +335,7 @@ jobs:
 
   windows-browser:
     name: Browser and process smoke (Windows)
+    if: *weekly-run
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -355,6 +372,7 @@ jobs:
 
   native-output-linux:
     name: Loop-ext4 output certification (Linux)
+    if: *weekly-run
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -391,6 +409,7 @@ jobs:
 
   native-output-windows:
     name: Standard-user NTFS output certification (Windows)
+    if: *weekly-run
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
