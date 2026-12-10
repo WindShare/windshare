@@ -25,6 +25,7 @@ import {
   verifyPrebuiltArtifacts,
   WEB_DIST_RELATIVE,
 } from './bundle.mjs';
+import { isolatedChildEnv } from './child-env.mjs';
 import { packageCloudflareBundle } from './package.mjs';
 import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT, SOURCE_BUILD } from '../configuration.mjs';
 
@@ -139,7 +140,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     const cliVerify = spawnSync(
       process.execPath,
       [bundlePackageScript, 'verify', '--archive', packaged.archivePath, '--version', 'v0.1.10', '--commit', validCommit],
-      { encoding: 'utf8', windowsHide: true },
+      { encoding: 'utf8', windowsHide: true, env: isolatedChildEnv() },
     );
     assert.equal(cliVerify.status, 0, `package.mjs verify failed: ${cliVerify.stderr}`);
     const verifyPayload = JSON.parse(cliVerify.stdout);
@@ -149,6 +150,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     const badCommand = spawnSync(process.execPath, [bundlePackageScript, 'unknown'], {
       encoding: 'utf8',
       windowsHide: true,
+      env: isolatedChildEnv(),
     });
     assert.equal(badCommand.status, 1);
     assert.match(badCommand.stderr, /Usage: package\.mjs/);
@@ -156,7 +158,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     const missingOut = spawnSync(
       process.execPath,
       [bundlePackageScript, 'package', '--version', 'v0.1.10', '--commit', validCommit],
-      { encoding: 'utf8', windowsHide: true },
+      { encoding: 'utf8', windowsHide: true, env: isolatedChildEnv() },
     );
     assert.equal(missingOut.status, 1);
     assert.match(missingOut.stderr, /Missing required --out/);
@@ -185,6 +187,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'smoke.mjs')));
     await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'release/package.mjs')));
     await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'release/fetch.mjs')));
+    await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'release/child-env.mjs')));
     // .gitignore inside build/ is excluded while dotfiles inside web/dist/ (.well-known) are preserved.
     await assert.rejects(readFile(join(bundleHostDir, 'build/.gitignore')));
     assert.equal(await readFile(join(bundleWebDistDir, '.well-known/windshare-network'), 'utf8'), '{"payload":"x"}\n');
@@ -194,16 +197,12 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     await verifyPrebuiltArtifacts(bundleDir, RELAY_ONLY_DEPLOYMENT);
     await verifyPrebuiltArtifacts(bundleDir, FRONTEND_DEPLOYMENT);
 
-    const validateBaseEnv = {
-      ...process.env,
+    const validateBaseEnv = isolatedChildEnv({
       CLOUDFLARE_API_TOKEN: 'cf-token-value',
       CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
       CLOUDFLARE_WORKER_NAME: 'bundle-validate',
       WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
-    };
-    delete validateBaseEnv.WINDSHARE_WEB_ARTIFACT;
-    delete validateBaseEnv.WINDSHARE_RELEASE_VERSION;
-    delete validateBaseEnv.GITHUB_OUTPUT;
+    });
 
     // Source checkout without the namespaced bundle manifest returns null and
     // stays in source mode even when an unrelated root manifest.json is present.

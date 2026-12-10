@@ -29,6 +29,7 @@ import {
   verifyPrebuiltArtifacts,
   WEB_DIST_RELATIVE,
 } from './bundle.mjs';
+import { isolatedChildEnv } from './child-env.mjs';
 import {
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
@@ -166,13 +167,12 @@ export async function smokeExtractedBundle(bundleDir) {
   };
 
   // Clear PATH so neither validation nor Wrangler can shell out to worker-build, cargo, or pnpm.
-  const isolatedEnv = {
-    ...process.env,
+  const isolatedEnv = isolatedChildEnv({
     CI: 'true',
     PATH: '',
     WRANGLER_SEND_METRICS: 'false',
     WRANGLER_WRITE_LOGS: 'false',
-  };
+  });
   const validateBaseEnv = {
     ...isolatedEnv,
     CLOUDFLARE_API_TOKEN: 'cf-smoke-token',
@@ -180,19 +180,6 @@ export async function smokeExtractedBundle(bundleDir) {
     CLOUDFLARE_WORKER_NAME: syntheticInputs.workerName,
     WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
   };
-  for (const key of [
-    'WINDSHARE_WEB_ARTIFACT',
-    'WINDSHARE_RELEASE_VERSION',
-    'CLOUDFLARE_RELAY_DOMAIN',
-    'CLOUDFLARE_FRONTEND_DOMAIN',
-    'CLOUDFLARE_FRONTEND_SAAS_HOST',
-    'CLOUDFLARE_CONSOLE_DOMAIN',
-    'CLOUDFLARE_ZONE_ID',
-    'CLOUDFLARE_TURN_ENABLED',
-    'GITHUB_OUTPUT',
-  ]) {
-    delete validateBaseEnv[key];
-  }
   for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
     const check = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
       cwd: root,
@@ -203,6 +190,20 @@ export async function smokeExtractedBundle(bundleDir) {
     });
     if (check.error || check.status !== 0) {
       throw new Error(`Bundle run.mjs --validate failed for ${mode}: ${check.stderr || check.stdout || check.error?.message}`);
+    }
+    let event;
+    try {
+      event = JSON.parse(check.stdout.trim());
+    } catch {
+      throw new Error(`Bundle run.mjs --validate returned non-JSON output for ${mode}: ${check.stdout.trim()}`);
+    }
+    if (
+      event.event !== 'deployment_inputs_validated' ||
+      event.build !== bundleConfig.PREBUILT_BUILD ||
+      event.version !== manifest.version ||
+      event.mode !== mode
+    ) {
+      throw new Error(`Bundle run.mjs --validate returned unexpected metadata for ${mode}: ${check.stdout.trim()}`);
     }
   }
 

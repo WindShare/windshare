@@ -14,6 +14,7 @@ import {
   sha256File,
   WEB_DIST_RELATIVE,
 } from './bundle.mjs';
+import { isolatedChildEnv } from './child-env.mjs';
 import { packageCloudflareBundle } from './package.mjs';
 import {
   attestationCommandEnv,
@@ -86,6 +87,7 @@ test('fetch.mjs CLI enforces the fetch subcommand, --out requirement, and strict
     ], {
       encoding: 'utf8',
       windowsHide: true,
+      env: isolatedChildEnv(),
     });
     assert.equal(unknownFlag.status, 1);
     assert.equal(JSON.parse(unknownFlag.stderr).event, 'release_bundle_fetch_failed');
@@ -93,6 +95,7 @@ test('fetch.mjs CLI enforces the fetch subcommand, --out requirement, and strict
     const missingOut = spawnSync(process.execPath, [releaseFetchScript, 'fetch'], {
       encoding: 'utf8',
       windowsHide: true,
+      env: isolatedChildEnv(),
     });
     assert.equal(missingOut.status, 1);
     assert.match(missingOut.stderr, /Missing required --out directory/);
@@ -100,6 +103,7 @@ test('fetch.mjs CLI enforces the fetch subcommand, --out requirement, and strict
     const unexpectedSubcommand = spawnSync(process.execPath, [releaseFetchScript, 'unknown'], {
       encoding: 'utf8',
       windowsHide: true,
+      env: isolatedChildEnv(),
     });
     assert.equal(unexpectedSubcommand.status, 1);
     assert.match(unexpectedSubcommand.stderr, /Usage: fetch\.mjs fetch \[--repo <owner\/repo>\] \[--version <vX\.Y\.Z>\] \[--out <dir>\]/);

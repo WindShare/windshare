@@ -12,6 +12,7 @@ import {
   SOURCE_BUILD,
 } from './configuration.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
+import { isolatedChildEnv } from './release/child-env.mjs';
 
 const runScript = join(dirname(fileURLToPath(import.meta.url)), 'run.mjs');
 const baseEnv = {
@@ -22,25 +23,7 @@ const baseEnv = {
 };
 
 function cleanChildEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of [
-    'WINDSHARE_WEB_ARTIFACT',
-    'WINDSHARE_RELEASE_VERSION',
-    'CLOUDFLARE_DEPLOYMENT_MODE',
-    'CLOUDFLARE_RELAY_DOMAIN',
-    'CLOUDFLARE_FRONTEND_DOMAIN',
-    'CLOUDFLARE_FRONTEND_SAAS_HOST',
-    'CLOUDFLARE_CONSOLE_DOMAIN',
-    'CLOUDFLARE_ZONE_ID',
-    'CLOUDFLARE_TURN_ENABLED',
-    'CLOUDFLARE_AUTO_DEPLOY_MAIN',
-    'INPUT_VERSION',
-    'GITHUB_ACTIONS',
-    'GITHUB_OUTPUT',
-  ]) {
-    delete env[key];
-  }
-  return { ...env, ...baseEnv, ...overrides };
+  return isolatedChildEnv({ ...baseEnv, ...overrides });
 }
 
 test('validateDeploymentInputs enforces mode, TURN, and token rules without reading workflow release inputs', () => {
