@@ -59,7 +59,9 @@ detect_nautilus_ext_dir() {
 }
 
 quote_desktop() {
-  local value="$1"
+  # Escape `%` unconditionally so desktop launchers and file managers never expand
+  # field codes inside executable paths, whether quoted or unquoted.
+  local value="${1//%/%%}"
   if [[ "$value" =~ [[:space:]\"\'\\\`\$\<\>\~\|\&\;\*\?\#\(\)] ]]; then
     value="${value//\\/\\\\}"
     value="${value//\"/\\\"}"

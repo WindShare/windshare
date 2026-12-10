@@ -56,7 +56,7 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
         Err(E_NOTIMPL.into())
     }
     fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
-        Ok(GUID::from_u128(crate::command_clsid()))
+        Ok(GUID::from_u128(super::command_clsid()))
     }
     fn GetState(&self, items: Ref<IShellItemArray>, _: BOOL) -> windows::core::Result<u32> {
         Ok(if items.is_some() {

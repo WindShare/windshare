@@ -18,6 +18,7 @@ import {
   linuxIdentity,
   nautilusScript,
   nemoAction,
+  quoteDesktopArg,
   writeDesktopIntegrationFiles,
   writeLinuxMeta,
   writeLinuxTemplates,
@@ -116,6 +117,10 @@ test('Linux channel identities and file manager integration entries stay isolate
   assert.throws(() => linuxIdentity({ channel: 'release' }));
   assert.throws(() => linuxIdentity({ version: 'bad version' }));
 
+  assert.equal(quoteDesktopArg('/usr/lib/windshare/windshare'), '/usr/lib/windshare/windshare');
+  assert.equal(quoteDesktopArg('/opt/100%dev/windshare'), '/opt/100%%dev/windshare');
+  assert.equal(quoteDesktopArg('/opt/Wind 100% Share/windshare'), '"/opt/Wind 100%% Share/windshare"');
+
   const exe = '/opt/Wind Share/windshare';
   const entry = desktopEntry(rel, exe);
   assert.match(entry, /^StartupNotify=true$/mu);
@@ -127,6 +132,10 @@ test('Linux channel identities and file manager integration entries stay isolate
   assert.match(dolphinKf6, /^X-KDE-Priority=TopLevel$/mu);
   assert.doesNotMatch(dolphinKf6, /^X-KDE-ServiceTypes=/mu);
   assert.match(dolphinKf6, /^Exec="\/opt\/Wind Share\/windshare" --file-manager-share %F$/mu);
+  assert.match(
+    dolphinServiceMenu(rel, '/opt/100%dev/windshare'),
+    /^Exec=\/opt\/100%%dev\/windshare --file-manager-share %F$/mu,
+  );
 
   const dolphinKf5 = dolphinServiceMenu(rel, exe, { plasma5: true });
   assert.match(dolphinKf5, /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
@@ -355,7 +364,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
 
     // User mode: create both Plasma 6 and Plasma 5 menus even when ~/.local/share/kservices5/ServiceMenus does not exist,
     // and mark user-owned KDE service menus executable so KDesktopFile::isAuthorizedDesktopFile trusts them.
-    const home = join(root, 'home');
+    const home = join(root, 'home 100%dev');
     const xdgData = join(root, 'xdg-data');
     const xdgConfig = join(root, 'xdg-config');
     await mkdir(home, { recursive: true });
@@ -370,10 +379,14 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
 
     const userKf6 = join(xdgData, 'kio', 'servicemenus', id.serviceMenuName);
     const userKf5 = join(xdgData, 'kservices5', 'ServiceMenus', id.serviceMenuName);
+    const userDesktop = join(xdgData, 'applications', `${id.appId}.desktop`);
+    const escapedUserExe = `"${join(home, '.local', 'lib', 'windshare', id.channel, 'windshare').replaceAll('%', '%%')}"`;
     assert.equal((await stat(userKf6)).mode & 0o777, 0o755);
     assert.equal((await stat(userKf5)).mode & 0o777, 0o755);
+    assert.ok((await readFile(userDesktop, 'utf8')).includes(`Exec=${escapedUserExe}\n`));
+    assert.ok((await readFile(userKf6, 'utf8')).includes(`Exec=${escapedUserExe} --file-manager-share %F\n`));
     assert.match(await readFile(userKf5, 'utf8'), /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
-    assert.equal((await stat(join(xdgData, 'applications', `${id.appId}.desktop`))).mode & 0o777, 0o644);
+    assert.equal((await stat(userDesktop)).mode & 0o777, 0o644);
     assert.equal((await stat(join(xdgData, 'nemo', 'actions', id.nemoActionName))).mode & 0o777, 0o644);
     for (const size of LINUX_ICON_SIZES) {
       assert.equal(

@@ -73,7 +73,7 @@ pub unsafe extern "system" fn DllGetClassObject(
     // SAFETY: COM's entry contract supplies valid pointers, null-checked above.
     unsafe {
         *object = std::ptr::null_mut();
-        if *class != GUID::from_u128(crate::command_clsid()) {
+        if *class != GUID::from_u128(super::command_clsid()) {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
         let factory: IClassFactory = Factory {

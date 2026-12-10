@@ -1,5 +1,6 @@
 mod channel;
-pub mod dispatch;
+#[cfg(any(windows, target_os = "linux", test))]
+mod dispatch;
 mod intent;
 pub mod launch;
 #[cfg(target_os = "linux")]
@@ -8,12 +9,12 @@ mod platform;
 pub mod protocol;
 #[cfg(any(windows, target_os = "linux", test))]
 mod server;
+#[cfg(any(windows, target_os = "linux", test))]
 mod transport;
 #[cfg(windows)]
 pub mod windows;
 
 pub use channel::InstallChannel;
-pub use dispatch::DISPATCH_TIMEOUT;
 pub use intent::{EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
 #[cfg(feature = "window")]
 pub use platform::present_window;

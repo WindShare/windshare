@@ -8,8 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
 // Cap owner spawns so a broken executable or race loop can never turn into a
 // 30-second process/notification storm. Two attempts allow one clean retry when
@@ -19,7 +19,7 @@ const MAX_OWNER_LAUNCHES: u32 = 2;
 /// Reconnects preserve the intent and the application session that might own it.
 /// # Errors
 /// Returns an explicit failure if acceptance cannot be confirmed before the deadline.
-pub(crate) fn deliver<T: Transport>(
+pub fn deliver<T: Transport>(
     transport: &T,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
@@ -35,7 +35,7 @@ pub(crate) fn deliver<T: Transport>(
     )
 }
 
-pub(crate) fn deliver_with_options<T: Transport>(
+fn deliver_with_options<T: Transport>(
     transport: &T,
     activation: &Activation,
     mut activation_token: Option<ActivationToken>,
@@ -244,7 +244,7 @@ fn format_delivery_error(
     }
 }
 
-pub(crate) const fn activation_source(activation: &Activation) -> Option<EntrySource> {
+pub const fn activation_source(activation: &Activation) -> Option<EntrySource> {
     match activation {
         Activation::ShowWindow => None,
         Activation::ShareSelection(intent) => Some(intent.source),
