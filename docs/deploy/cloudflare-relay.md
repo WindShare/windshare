@@ -28,7 +28,7 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
    | Secret | `WINDSHARE_OWNER_PASSWORD` | Console password, at least 16 characters |
    | Secret | `CLOUDFLARE_WORKER_NAME` | Stable lowercase name, at most 55 characters |
-   | Variable, optional | `CLOUDFLARE_AUTO_DEPLOY_MAIN` | Set to `true` to automatically build and deploy `main` source changes on push/sync (leave unset for manual release deploys) |
+   | Variable, optional | `CLOUDFLARE_AUTO_DEPLOY_MAIN` | Set to `true` to automatically build and deploy `main` source changes on push/sync |
    | Variable, optional | `CLOUDFLARE_DEPLOYMENT_MODE` | `full` (default), `relay-only`, or `frontend` |
    | Variable, optional | `CLOUDFLARE_TURN_ENABLED` | `true` (default) or `false`; manages Cloudflare TURN for `full` and `relay-only` |
    | Secret, optional pair | `CLOUDFLARE_RELAY_DOMAIN` | Relay hostname, e.g. `share.example.com` |
@@ -36,15 +36,15 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret, optional | `CLOUDFLARE_CONSOLE_DOMAIN` | Console hostname in the same zone; defaults to `console.<relay-hostname>` |
 
 3. Enable Actions, open **Deploy private relay**, and click **Run workflow**.
-   By default it deploys the latest published release without building in Actions
-   (leave `version` empty for latest, enter `vX.Y.Z` to pin or roll back, or choose
-   `source=main` to build your fork's `main` branch instead).
+   It deploys the latest published release without building in Actions (leave `version`
+   empty for latest, or enter `vX.Y.Z` to pin or roll back). To build and deploy from
+   your fork's `main` branch instead, run **Deploy private relay (main source)**.
    Manual deployment works with automatic updates disabled. Find the addresses in the
    Cloudflare dashboard under the Worker's **Domains & Routes**. For workers.dev,
    the workflow creates `<name>-console`, bound to the relay Worker.
    Custom domains route both hostnames to one Worker with managed DNS/TLS.
-4. [Install WindShare](../installation.md) from the matching release (or rebuild from `main` when
-   deploying `source=main`), then use your relay address:
+4. [Install WindShare](../installation.md) from the matching release (or build from `main`
+   when using **Deploy private relay (main source)**), then use your relay address:
 
    ```sh
    wind relay onboard https://<relay-address>
@@ -65,18 +65,19 @@ their onboarding output. Receiver links never contain access keys; receivers nee
 ## Updates and access management
 
 Run **Deploy private relay** manually at any time to deploy or upgrade to the latest published
-release without syncing your fork, pin or roll back with `version`, or build your fork's `main`
-branch with `source=main`.
-To automatically build and deploy relay or frontend source changes whenever `main` is pushed or
-synced, set `CLOUDFLARE_AUTO_DEPLOY_MAIN=true`. While it is `true`, manual runs with default
-`source=release` and an empty `version` fail fast to prevent accidental downgrades—select
-`source=main` to redeploy after secret/variable changes, enter an explicit `version` (`vX.Y.Z`) to
-pin or roll back, or unset `CLOUDFLARE_AUTO_DEPLOY_MAIN` to deploy latest releases. Forks publishing
-their own releases with `release.yml` can override the release source with
-`CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker name and both hostnames
-stable. Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and permanent STOP state.
-Failed uploads can be retried with the same settings. Unmanaged names or changed storage bindings
-fail explicitly instead of replacing another deployment.
+release without syncing your fork, or enter `version` (`vX.Y.Z`) to pin or roll back. Forks
+publishing their own releases with `release.yml` can override the release source with
+`CLOUDFLARE_RELEASE_REPO`.
+
+To build and deploy from your fork's `main` branch—for example, to test unreleased changes or
+maintain fork customizations—run **Deploy private relay (main source)** manually, or set
+`CLOUDFLARE_AUTO_DEPLOY_MAIN=true` to deploy relay or frontend source changes automatically on
+push/sync to `main`.
+
+Keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
+`ACCESS` SQLite namespaces and permanent STOP state. Failed uploads can be retried with the
+same settings. Unmanaged names or changed storage bindings fail explicitly instead of replacing
+another deployment.
 
 Changing `WINDSHARE_OWNER_PASSWORD` and redeploying signs administrators out while keeping
 client credentials valid. Revoke individual credentials in the console to block new shares.

@@ -32,14 +32,7 @@ import {
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const releaseFetchScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release/fetch.mjs');
-const runScript = join(repositoryRoot, 'scripts/deploy/cloudflare/run.mjs');
 const validCommit = 'abcdef0123456789abcdef0123456789abcdef01';
-const baseEnv = {
-  CLOUDFLARE_API_TOKEN: 'cf-token-value',
-  CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
-  CLOUDFLARE_WORKER_NAME: 'my-relay',
-  WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
-};
 
 function releasePayload(version, assets) {
   return {
@@ -79,127 +72,32 @@ test('validateReleaseRepo checks owner/repo format and defaults to official repo
   assert.throws(() => validateReleaseRepo('not-a-repo'), /CLOUDFLARE_RELEASE_REPO/);
 });
 
-test('CLI preflight converges on run.mjs --validate while release/fetch.mjs stays strictly fetch-only', async () => {
-  const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-preflight-test-'));
+test('fetch.mjs CLI enforces the fetch subcommand, --out requirement, and strict flags', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-fetch-cli-test-'));
   try {
-    const unpinnedOutputPath = join(workDir, 'unpinned-github-output');
-    const validUnpinned = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: {
-        ...process.env,
-        ...baseEnv,
-        GITHUB_ACTIONS: 'true',
-        GITHUB_OUTPUT: unpinnedOutputPath,
-        CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
-        INPUT_VERSION: '   ',
-      },
-    });
-    assert.equal(validUnpinned.status, 0, validUnpinned.stderr);
-    const unpinnedLines = validUnpinned.stdout.trim().split(/\r?\n/);
-    assert.ok(unpinnedLines.some(line => line === `::add-mask::${baseEnv.WINDSHARE_OWNER_PASSWORD}`));
-    assert.ok(unpinnedLines.some(line => line === `::add-mask::${baseEnv.CLOUDFLARE_WORKER_NAME}`));
-    const unpinnedLog = JSON.parse(unpinnedLines.at(-1));
-    assert.equal(unpinnedLog.event, 'deployment_inputs_validated');
-    assert.equal(unpinnedLog.mode, 'full');
-    assert.equal(Object.hasOwn(unpinnedLog, 'source'), false);
-    assert.equal(Object.hasOwn(unpinnedLog, 'build'), false);
-    assert.equal(Object.hasOwn(unpinnedLog, 'version'), false);
-    assert.equal(await readFile(unpinnedOutputPath, 'utf8'), 'mode=full\n');
-
-    const pinnedOutputPath = join(workDir, 'pinned-github-output');
-    const validPinned = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: {
-        ...process.env,
-        ...baseEnv,
-        GITHUB_OUTPUT: pinnedOutputPath,
-        CLOUDFLARE_DEPLOYMENT_MODE: 'relay-only',
-        CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
-        INPUT_VERSION: ' v0.1.10 ',
-      },
-    });
-    assert.equal(validPinned.status, 0, validPinned.stderr);
-    const pinnedLog = JSON.parse(validPinned.stdout.trim());
-    assert.equal(pinnedLog.event, 'deployment_inputs_validated');
-    assert.equal(pinnedLog.mode, 'relay-only');
-    assert.equal(pinnedLog.version, 'v0.1.10');
-    assert.equal(Object.hasOwn(pinnedLog, 'source'), false);
-    assert.equal(Object.hasOwn(pinnedLog, 'build'), false);
-    assert.equal(await readFile(pinnedOutputPath, 'utf8'), 'mode=relay-only\n');
-
-    const invalidVersion = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v01.0.0' },
-    });
-    assert.equal(invalidVersion.status, 1);
-    assert.equal(JSON.parse(invalidVersion.stderr).event, 'deployment_inputs_invalid');
-    assert.match(invalidVersion.stderr, /Invalid release version/);
-
-    const missingToken = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: '' },
-    });
-    assert.equal(missingToken.status, 1);
-    assert.equal(JSON.parse(missingToken.stderr).event, 'deployment_inputs_invalid');
-    assert.match(missingToken.stderr, /CLOUDFLARE_API_TOKEN/);
-
-    // Real deploy execution ignores INPUT_VERSION (validates credentials/inputs without reading workflow_dispatch version).
-    const deployIgnoresInputVersion = spawnSync(process.execPath, [runScript], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: 'v01.0.0' },
-    });
-    assert.equal(deployIgnoresInputVersion.status, 1);
-    const deployError = JSON.parse(deployIgnoresInputVersion.stderr);
-    assert.equal(deployError.event, 'deployment_failed');
-    assert.match(deployError.message, /CLOUDFLARE_API_TOKEN/);
-
-    const removedSourceFlag = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv },
-    });
-    assert.equal(removedSourceFlag.status, 1);
-    assert.equal(JSON.parse(removedSourceFlag.stderr).event, 'deployment_inputs_invalid');
-
-    const sourceWithoutValidate = spawnSync(process.execPath, [runScript, '--source', 'main'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv },
-    });
-    assert.equal(sourceWithoutValidate.status, 1);
-    assert.equal(JSON.parse(sourceWithoutValidate.stderr).event, 'deployment_failed');
-
-    for (const retiredFlag of ['--validate-main', '--validate-only']) {
-      const retired = spawnSync(process.execPath, [runScript, retiredFlag], {
-        encoding: 'utf8',
-        windowsHide: true,
-        env: { ...process.env, ...baseEnv },
-      });
-      assert.equal(retired.status, 1);
-    }
-
-    const retiredFetchFlag = spawnSync(process.execPath, [
+    const unknownFlag = spawnSync(process.execPath, [
       releaseFetchScript,
       'fetch',
-      '--validate-inputs',
+      '--unknown-flag',
       '--out',
       join(workDir, 'unused'),
     ], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv },
     });
-    assert.equal(retiredFetchFlag.status, 1);
+    assert.equal(unknownFlag.status, 1);
+    assert.equal(JSON.parse(unknownFlag.stderr).event, 'release_bundle_fetch_failed');
 
-    const unexpectedSubcommand = spawnSync(process.execPath, [releaseFetchScript, 'validate-main'], {
+    const missingOut = spawnSync(process.execPath, [releaseFetchScript, 'fetch'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv },
+    });
+    assert.equal(missingOut.status, 1);
+    assert.match(missingOut.stderr, /Missing required --out directory/);
+
+    const unexpectedSubcommand = spawnSync(process.execPath, [releaseFetchScript, 'unknown'], {
+      encoding: 'utf8',
+      windowsHide: true,
     });
     assert.equal(unexpectedSubcommand.status, 1);
     assert.match(unexpectedSubcommand.stderr, /Usage: fetch\.mjs fetch \[--repo <owner\/repo>\] \[--version <vX\.Y\.Z>\] \[--out <dir>\]/);
