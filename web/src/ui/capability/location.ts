@@ -1,4 +1,7 @@
-import { hasSuite02ShareIdPathSegment } from '../../crypto/suite02-format'
+import {
+  hasSuite02ShareIdPathSegment,
+  isValidSuite02CapabilityKeyFormat,
+} from '../../crypto/suite02-format'
 import { isDonatePathname } from '../donate/route'
 import { isPortalFragment } from '../portal/navigation'
 
@@ -39,6 +42,38 @@ export function isShareRouteUrl(href: string): boolean {
   } catch {
     return false
   }
+}
+
+function tryParseUrl(input: string): URL | null {
+  try {
+    return new URL(input)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Fast, crypto-free syntax check for interactive form submissions so typos and
+ * incomplete pastes fail inline before loading the receiver runtime. Matches
+ * in-app handoff classification: full http(s) URLs with a share fragment proceed
+ * to runtime verification (preserving `?trace=1` diagnostic links), while bare
+ * inputs must match Suite-02 capability key syntax.
+ */
+export function isValidCapabilitySubmission(input: string): boolean {
+  const trimmed = input.trim()
+  if (trimmed.length === 0 || trimmed.includes('\\')) return false
+  const parsed = tryParseUrl(trimmed)
+  if (parsed !== null) {
+    return (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      parsed.host.length > 0 &&
+      capabilityUrlRejection(parsed) === null
+    )
+  }
+  if (trimmed.includes('://')) return false
+  const normalizedKey = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
+  if (normalizedKey.length === 0 || isPortalFragment(`#${normalizedKey}`)) return false
+  return isValidSuite02CapabilityKeyFormat(normalizedKey)
 }
 
 export function inspectLocation(href: string): BrowserLocationCapture {

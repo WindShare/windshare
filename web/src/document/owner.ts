@@ -1,5 +1,9 @@
 import type { ComponentType } from 'react'
-import { isShareRouteUrl, type CapturedLocation } from '../ui/capability/location'
+import {
+  isShareRouteUrl,
+  isValidCapabilitySubmission,
+  type CapturedLocation,
+} from '../ui/capability/location'
 import type { KeySubmissionOutcome } from '../ui/portal/commands'
 import {
   classifyShareHandoffInput,
@@ -104,6 +108,11 @@ export class DocumentOwner {
     if (this.#state.kind === 'disposed') return 'ignored'
     const trimmed = input.trim()
     if (trimmed.length === 0) return 'invalid'
+    // Reject syntactically invalid form submissions before loading receiver runtime so
+    // typos stay editable in place; address-bar openLocation still enters the failure view.
+    if ((this.#options.inAppBrowser ?? null) === null && !isValidCapabilitySubmission(trimmed)) {
+      return 'invalid'
+    }
     return this.#openLocation({ capabilityInput: trimmed, pageUrl: this.#options.pageUrl })
   }
 
@@ -191,7 +200,7 @@ export class DocumentOwner {
       return 'accepted'
     }
     // Keep full share-link opens synchronous (zero initial portal flash) and only
-    // derive `/<shareId>` asynchronously when a bare key is submitted from ReceiveForm.
+    // derive `/<shareId>` asynchronously when a bare key is submitted.
     this.#pendingHandoffId = intent.id
     return this.#resolveBareKeyHandoff(browser, intent, classified.bareKeyInput, location.pageUrl)
   }
@@ -322,9 +331,7 @@ export class DocumentOwner {
   }
 
   #idleView(): 'portal' | 'share-recovery' {
-    return (this.#options.inAppBrowser ?? null) === null && this.#isShareRoute
-      ? 'share-recovery'
-      : 'portal'
+    return this.#isShareRoute ? 'share-recovery' : 'portal'
   }
 
   #publish(): void {

@@ -175,6 +175,20 @@ export function cancelledReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverS
   })
 }
 
+export function dismissedJoinFailureSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
+  return Object.freeze({
+    ...snapshot,
+    ...EMPTY_BROWSE_SNAPSHOT,
+    phase: 'awaiting-key',
+    connection: { kind: 'idle' as const },
+    pathActivity: { lanes: [] },
+    status: 'enter-key',
+    error: null,
+    taskDisplay: null,
+    progress: EMPTY_PROGRESS,
+  })
+}
+
 export function resolveStartAdmission(
   previous: StartAdmission,
   reason: ReceiveBlockReason | null,

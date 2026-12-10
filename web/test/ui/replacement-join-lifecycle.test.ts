@@ -462,4 +462,59 @@ describe('ReceiverController replacement join lifecycle', () => {
 
     await controller.dispose()
   })
+
+  it('dismisses a terminal initial-join failure cleanly and stays a no-op while browsing a committed share', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(71)
+    const linkB = await makeShareLink(72)
+    let failInitialJoin = true
+    const committedShare = makeMultiPageShare(72).share
+    let joinCalls = 0
+    const gateway = {
+      join: async (input: string) => {
+        joinCalls += 1
+        if (input === linkA && failInitialJoin) {
+          throw new RelayReceiverError('denied', {
+            relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 },
+          })
+        }
+        if (input === linkB) throw new Error('replacement failed')
+        return committedShare
+      },
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'failed' && s.error !== null)
+    expect(controller.getSnapshot().connection).toEqual({ kind: 'unavailable', reason: 'access-denied' })
+    expect(controller.presentation.surface.getSnapshot()).toBe(true)
+
+    controller.dismissJoinFailure()
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: 'awaiting-key',
+      status: 'enter-key',
+      connection: { kind: 'idle' },
+      share: null,
+      error: null,
+      reportUrl: null,
+    })
+    expect(controller.presentation.surface.getSnapshot()).toBe(false)
+
+    // Dismissing cleared navigation deduplication and terminal access-denied state, so retrying opens cleanly.
+    failInitialJoin = false
+    controller.openLocation({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
+    expect(joinCalls).toBe(2)
+
+    // A failed replacement restores the committed share with an error banner; dismissJoinFailure must not clear it.
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'browsing' && s.error !== null)
+    controller.dismissJoinFailure()
+    expect(controller.getSnapshot().phase).toBe('browsing')
+    expect(controller.getSnapshot().share).not.toBeNull()
+    expect(controller.getSnapshot().error).not.toBeNull()
+    expect(controller.presentation.surface.getSnapshot()).toBe(true)
+
+    await controller.dispose()
+  })
 })

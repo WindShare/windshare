@@ -92,6 +92,7 @@ class GalleryController {
 
   recordExperienceIntent = (action: string) => { this.intents.push(action) }
   submitKey = () => { this.intents.push('submit-key'); return 'accepted' as const }
+  dismissJoinFailure = () => { this.intents.push('dismiss-join-failure') }
 
   toggleSelection = (id: string) => {
     this.intents.push('toggle:' + id)

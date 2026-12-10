@@ -95,6 +95,29 @@ test('clicking the header logo while connecting from the portal returns home wit
   await expect(page.locator('.connecting-card')).toHaveCount(0)
 })
 
+test('share recovery keeps invalid input inline and terminal join failure returns cleanly to recovery', async ({ page }) => {
+  await openApplication(page, EMPTY_SHARE_PATH)
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+
+  const input = page.locator('#share-recovery-key')
+  await input.fill('typo-not-a-valid-key')
+  await page.locator('.share-recovery-submit').click()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(input).toHaveValue('typo-not-a-valid-key')
+  await expect(input).toHaveAttribute('aria-invalid', 'true')
+  await expect(page.locator('#share-recovery-feedback')).toHaveAttribute('role', 'alert')
+
+  // Direct address-bar navigation with invalid credentials renders the centered failure card, not legacy .share-hero.
+  expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
+  await expect(page.locator('.connecting-failure-card')).toBeVisible()
+  await expect(page.locator('.share-hero')).toHaveCount(0)
+  await expect(page.locator('.share-error')).toHaveCount(0)
+
+  await page.locator('.connecting-failure-card .primary-action').click()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.connecting-failure-card')).toHaveCount(0)
+})
+
 test.describe('in-app browser handoff lifecycle', () => {
   test.use({ userAgent: WECHAT_USER_AGENT })
 
@@ -109,5 +132,24 @@ test.describe('in-app browser handoff lifecycle', () => {
       window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
     })
     expect(await page.evaluate(() => performance.getEntriesByName('windshare:startup:0:handoff').length)).toBe(1)
+  })
+
+  test('bare share route renders share recovery, preserves invalid input, and hands off valid keys', async ({ page }) => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(15), new Uint8Array(16).fill(17))
+    await openApplication(page, `/${key.shareId}`)
+    await expect(page.locator('.share-recovery-surface')).toBeVisible()
+    await expect(page.locator('.portal-root')).toHaveCount(0)
+
+    const input = page.locator('#share-recovery-key')
+    await input.fill('invalid-wechat-key')
+    await page.locator('.share-recovery-submit').click()
+    await expect(input).toHaveValue('invalid-wechat-key')
+    await expect(input).toHaveAttribute('aria-invalid', 'true')
+    await expect(page.locator('#share-recovery-feedback')).toHaveAttribute('role', 'alert')
+
+    await input.fill(key.encoded)
+    await page.locator('.share-recovery-submit').click()
+    await expect(page.locator('.open-browser-page')).toBeVisible()
+    expect(new URL(page.url()).hash).toBe(`#${key.encoded}`)
   })
 })

@@ -229,6 +229,10 @@ export class ReceiverController {
     this.#joins.cancel()
   }
 
+  dismissJoinFailure(): void {
+    this.#joins.dismissFailure()
+  }
+
   recordExperienceIntent(action: string): void {
     this.#experienceTrace.intent(action, this.#snapshot)
   }

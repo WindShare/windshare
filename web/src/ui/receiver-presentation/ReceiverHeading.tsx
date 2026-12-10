@@ -1,13 +1,14 @@
 import { FailureNotice } from '../controls/FailureNotice'
 import { shellCopy } from '../locales/shell'
 import { receiverCopy } from '../locales/receiver'
-import { useCopy, usePreferences } from '../preferences/use-preferences'
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
+import { usePreferences } from '../preferences/use-preferences'
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import type { ReceiverController } from '../controller'
 import { initialJoinStatus, receiverStatus, shareConnectionLabel } from '../experience/share-presentation'
 import { ConnectionDetails } from '../experience/ConnectionDetails'
 import { ConnectionRecovery } from '../connection/ConnectionRecovery'
 import { InitialJoinCard } from '../connection/InitialJoinCard'
+import { InitialJoinFailureCard } from '../connection/InitialJoinFailureCard'
 import { connectedChannelCount } from '../connection/path-presentation'
 import { DetailSheet } from '../controls/DetailSheet'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
@@ -37,10 +38,12 @@ export function ReceiverHeading({ controller, actions }: {
   const join = snapshot.connection.kind === 'idle' ? snapshot.connection.join : undefined
   const joinSessionId = snapshot.connection.kind === 'idle' ? snapshot.connection.joinSessionId : undefined
   const isInitialJoining = share === null && snapshot.phase === 'joining'
+  const isInitialJoinFailure = share === null && snapshot.phase === 'failed' && snapshot.error !== null
+  const isFocusedStage = isInitialJoining || isInitialJoinFailure
   useEffect(() => {
     if (!isInitialJoining) resetConnectingMotion()
   }, [isInitialJoining])
-  const title = share?.name ?? (snapshot.phase === 'awaiting-key' ? shell.openYourShare : shell.sharedFiles)
+  const title = share?.name ?? shell.sharedFiles
   const replacementNotice = share !== null && (
     snapshot.status === 'replacement-selected' ||
     (typeof snapshot.status === 'object' && snapshot.status !== null)
@@ -48,7 +51,7 @@ export function ReceiverHeading({ controller, actions }: {
     ? receiverStatus(snapshot.status, t)
     : null
   return <>
-    {!isInitialJoining && <div className="share-hero">
+    {!isFocusedStage && <div className="share-hero">
       <div className="share-heading">
         <h1 title={title}>{title}</h1>
         <div className="share-metadata">
@@ -65,8 +68,7 @@ export function ReceiverHeading({ controller, actions }: {
       {actions}
     </div>}
     {replacementNotice !== null && <p className="share-status-notice" role="status">{replacementNotice}</p>}
-    {snapshot.error !== null && <div className="share-error" role="alert"><FailureNotice failure={snapshot.error} context="action" /><DiagnosticsEntry label={t.exportDiagnostics} /></div>}
-    {snapshot.phase === 'awaiting-key' && <KeyForm controller={controller} />}
+    {!isInitialJoinFailure && snapshot.error !== null && <div className="share-error" role="alert"><FailureNotice failure={snapshot.error} context="action" /><DiagnosticsEntry label={t.exportDiagnostics} /></div>}
     {isInitialJoining && <InitialJoinCard
       key={joinSessionId}
       status={join ? initialJoinStatus(join, t) : receiverStatus(snapshot.status, t)}
@@ -74,30 +76,13 @@ export function ReceiverHeading({ controller, actions }: {
       controller={controller}
       onOpenDetails={openDetails}
     />}
+    {isInitialJoinFailure && <InitialJoinFailureCard
+      failure={snapshot.error}
+      onEnterAnotherLink={() => controller.dismissJoinFailure()}
+    />}
     {snapshot.connection.kind === 'reconnecting' && <ConnectionRecovery activity={snapshot.connection.activity} retry={() => controller.requestReconnect()} />}
     {details && <DetailSheet title={t.encryptionAndConnection} onClose={closeDetails} returnFocus={invoker}>
       <ConnectionDetails status={label} path={snapshot.pathActivity} />
     </DetailSheet>}
   </>
-}
-
-function KeyForm({ controller }: { readonly controller: ReceiverController }) {
-  const t = useCopy(receiverCopy).connection
-  const submit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const input = event.currentTarget.elements.namedItem('capability-key')
-    if (!(input instanceof HTMLInputElement)) return
-    const key = input.value
-    input.value = ''
-    controller.submitKey(key)
-  }
-  return <form className="key-form" onSubmit={submit}>
-    <label htmlFor="capability-key">{t.shareKey}</label>
-    <p id="key-help">{t.pasteKey}</p>
-    <div className="key-entry">
-      <input id="capability-key" name="capability-key" type="password"
-        autoComplete="off" spellCheck={false} aria-describedby="key-help" required autoFocus />
-      <button className="primary-action" type="submit">{t.openShare}</button>
-    </div>
-  </form>
 }

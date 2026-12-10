@@ -483,6 +483,73 @@ describe('share recovery routing', () => {
     await owner.dispose()
     await portalOwner.dispose()
   })
+
+  it('routes bare Suite-02 share URLs to share-recovery in restricted in-app browsers too', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(3), new Uint8Array(16).fill(4))
+    const browser = { app: 'wechat', platform: 'ios' } as const
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const load = vi.fn(() => Promise.resolve(() => runtime()))
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      inAppBrowser: browser,
+      prepareHandoffUrl: () => true,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+    expect(await owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+
+    expect(await owner.submitKey(key.encoded)).toBe('accepted')
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: { browser, shareUrl: `${sharePageUrl}#${key.encoded}`, canUseMenuHandoff: true },
+    })
+    expect(load).not.toHaveBeenCalled()
+    await owner.dispose()
+  })
+
+  it('rejects syntactically invalid form submissions before loading receiver runtime on normal browsers', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(5), new Uint8Array(16).fill(6))
+    const loaded = runtime()
+    const load = vi.fn(() => Promise.resolve(() => loaded))
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    for (const invalidInput of [
+      '',
+      '   ',
+      'not-a-valid-key',
+      '#cli',
+      'https://receiver.test/',
+      'https://receiver.test/#features',
+      `https://receiver.test/${key.shareId}`,
+      `https://receiver.test/donate#${key.encoded}`,
+      `https://receiver.test\\${key.shareId}#${key.encoded}`,
+      'https://[bad',
+      'ftp://receiver.test/AbCdEfGhIjKlMnOp#' + key.encoded,
+    ]) {
+      expect(owner.submitKey(invalidInput)).toBe('invalid')
+    }
+    expect(load).not.toHaveBeenCalled()
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+
+    expect(owner.submitKey(`#${key.encoded}`)).toBe('accepted')
+    await vi.waitFor(() => expect(owner.getSnapshot().view).toBe('receiver'))
+    expect(load).toHaveBeenCalledTimes(1)
+    expect(loaded.openLocation).toHaveBeenCalledExactlyOnceWith({
+      capabilityInput: `#${key.encoded}`,
+      pageUrl: sharePageUrl,
+    })
+    await owner.dispose()
+  })
 })
 
 function countHandoffs(events: readonly unknown[]): number {

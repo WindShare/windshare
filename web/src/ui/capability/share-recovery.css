@@ -76,6 +76,15 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--receiver-accent) 14%, transparent);
 }
 
+.share-recovery-input-row[data-invalid="true"] {
+  border-color: var(--receiver-error);
+}
+
+.share-recovery-input-row[data-invalid="true"]:focus-within {
+  border-color: var(--receiver-error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--receiver-error) 16%, transparent);
+}
+
 .share-recovery-input-row > .receiver-icon {
   width: 16px;
   height: 16px;
@@ -90,6 +99,10 @@
   background: transparent;
   color: var(--receiver-ink);
   font-size: 0.9375rem;
+  outline: none;
+}
+
+.receiver-shell .share-recovery-input-row input:focus-visible {
   outline: none;
 }
 
@@ -118,6 +131,14 @@
 
 .share-recovery-feedback[data-state="pasted"] {
   color: var(--receiver-accent);
+}
+
+.share-recovery-feedback[data-state="empty"],
+.share-recovery-feedback[data-state="unavailable"],
+.share-recovery-feedback[data-state="invalid"],
+.share-recovery-feedback[data-state="failed"],
+.share-recovery-feedback[data-state="requiresFullLink"] {
+  color: var(--receiver-error);
 }
 
 .share-recovery-submit {

@@ -28,6 +28,8 @@ export function FocusedStage({
 export function FocusedStatusCard({
   variant,
   tone,
+  cardClassName,
+  cardRole,
   activeMotion = false,
   motionDelayMs = 0,
   preventPullRefresh = false,
@@ -43,6 +45,8 @@ export function FocusedStatusCard({
 }: {
   readonly variant: 'connecting' | 'status'
   readonly tone: FocusedCardTone
+  readonly cardClassName?: string
+  readonly cardRole?: 'alert'
   readonly activeMotion?: boolean
   readonly motionDelayMs?: number
   readonly preventPullRefresh?: boolean
@@ -56,7 +60,8 @@ export function FocusedStatusCard({
   readonly actionsLayout?: 'pair' | 'triple'
   readonly footer?: ReactNode
 }) {
-  const cardClass = variant === 'connecting' ? 'focused-card connecting-card' : 'focused-card'
+  const baseClass = variant === 'connecting' ? 'focused-card connecting-card' : 'focused-card'
+  const cardClass = cardClassName === undefined ? baseClass : `${baseClass} ${cardClassName}`
   const cardStyle = activeMotion && motionDelayMs !== 0
     ? ({ '--connecting-motion-delay': `${motionDelayMs}ms` } as CSSProperties)
     : undefined
@@ -64,6 +69,7 @@ export function FocusedStatusCard({
   return <FocusedStage ariaLabel={title} preventPullRefresh={preventPullRefresh}>
     <div
       className={cardClass}
+      role={cardRole}
       data-tone={tone}
       data-motion={activeMotion ? 'active' : 'calm'}
       style={cardStyle}
@@ -73,10 +79,12 @@ export function FocusedStatusCard({
         <ReceiverIcon name={icon} />
       </div>
       {/* Keep native heading semantics on <h1> while status or fresh alert text announces cleanly. */}
-      {alertSubtitle ? (
+      {cardRole === 'alert' || alertSubtitle ? (
         <div key={statusKey} className="focused-card-status">
           <h1 className="focused-card-title">{title}</h1>
-          {subtitle !== null && <p className="focused-card-subtitle" role="alert">{subtitle}</p>}
+          {subtitle !== null && (
+            <p className="focused-card-subtitle" role={alertSubtitle ? 'alert' : undefined}>{subtitle}</p>
+          )}
         </div>
       ) : (
         <div key={statusKey} className="focused-card-status" role="status">

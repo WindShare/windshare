@@ -14,6 +14,7 @@ import type { ReceiveCoordinator } from '../../application/receive/coordinator'
 import { InitialJoinControl } from '../../receiver/initial-join'
 import {
   cancelledReceiverSnapshot,
+  dismissedJoinFailureSnapshot,
   joiningReceiverSnapshot,
   type SuspendedShareBrowse,
 } from '../controller-state'
@@ -135,6 +136,30 @@ export class ShareJoinCoordinator {
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
     this.#options.publish(cancelledReceiverSnapshot(this.#options.snapshot()))
+  }
+
+  /**
+   * Leave a terminal initial-join failure and return to awaiting-key so DocumentOwner
+   * drops the receiver surface back to share-recovery or the portal key form.
+   */
+  dismissFailure(): void {
+    if (this.#options.isDisposed()) return
+    const snapshot = this.#options.snapshot()
+    if (snapshot.share !== null || snapshot.phase !== 'failed') return
+    this.#capabilityNavigation.clear()
+    this.#suspendedBrowse = undefined
+    const previous = this.#options.currentJoinedShare()
+    if (previous !== undefined) {
+      this.#options.setJoinedShare(undefined)
+      this.#options.joinedObservation.close()
+      previous.close().catch(() => undefined)
+    }
+    this.#options.shareReport.clear()
+    this.#options.browse.clearCatalog()
+    this.#options.draftScope.reset()
+    this.#options.receive.observeConnection(null)
+    this.#options.recordIntent('dismiss-join-failure')
+    this.#options.publish(dismissedJoinFailureSnapshot(snapshot))
   }
 
   dispose(): void {
