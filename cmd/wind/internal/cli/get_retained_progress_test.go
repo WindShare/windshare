@@ -10,7 +10,7 @@ import (
 )
 
 // retainedProgressFixture mirrors a second Ctrl-C pause: one small file was
-// delivered by an earlier run and a large file keeps a 16.0 MiB partial.
+// delivered by an earlier run and a large file keeps a 16.0 MB partial.
 func retainedProgressFixture() transfer.JobResult {
 	return transfer.JobResult{Progress: transfer.ReceiveProgressSnapshot{
 		Discovery:                transfer.DiscoveryComplete,
@@ -39,7 +39,7 @@ func TestReceiveRecoveryReportsRetainedProgressInSummaryUnits(t *testing.T) {
 			Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
 		}, receiveReportContext{outputDirectory: "out"})
 		assertContainsAndExcludes(t, stderr.String(),
-			[]string{"Saved partials: 16.0 MiB. Previously delivered: 1 file (2 B)."},
+			[]string{"Saved partials: 16.0 MB. Previously delivered: 1 file (2 B)."},
 			[]string{"16777216", "1 files", "bytes"})
 	})
 
@@ -50,7 +50,7 @@ func TestReceiveRecoveryReportsRetainedProgressInSummaryUnits(t *testing.T) {
 			Recovery: engine.ReceiveRecoveryOutcome{Retention: engine.ReceiveRetentionCheckpoints, Reason: engine.ReceiveRecoveryTransferFailure},
 		}, receiveReportContext{outputDirectory: "out"})
 		assertContainsAndExcludes(t, stderr.String(),
-			[]string{"Saved partials: 16.0 MiB."},
+			[]string{"Saved partials: 16.0 MB."},
 			[]string{"Previously delivered", "16777216", "bytes"})
 	})
 
@@ -80,7 +80,7 @@ func TestReceivePausePromptReportsRetainedProgressInSummaryUnits(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertContainsAndExcludes(t, stderr.String(),
-			[]string{"Download paused: The operation timed out. Saved partials: 16.0 MiB. Previously delivered: 1 file (2 B)."},
+			[]string{"Download paused: The operation timed out. Saved partials: 16.0 MB. Previously delivered: 1 file (2 B)."},
 			[]string{"16777216", "1 files", "bytes"})
 	})
 
@@ -96,7 +96,7 @@ func TestReceivePausePromptReportsRetainedProgressInSummaryUnits(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertContainsAndExcludes(t, stderr.String(),
-			[]string{"Download paused: The operation timed out. Saved partials: 16.0 MiB."},
+			[]string{"Download paused: The operation timed out. Saved partials: 16.0 MB."},
 			[]string{"Previously delivered", "16777216", "bytes"})
 	})
 

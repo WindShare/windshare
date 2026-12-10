@@ -195,7 +195,10 @@ func formatDiscoveryMilestone(snapshot transfer.ReceiveProgressSnapshot, symbols
 	switch snapshot.Discovery {
 	case transfer.DiscoveryComplete:
 		return statusLine(symbols.Discovery,
-			"Discovery complete: "+formatFiles(snapshot.DiscoveredFiles)+symbols.Separator+FormatBytes(snapshot.DiscoveredBytes),
+			"Discovery complete: "+
+				countedNoun(snapshot.DiscoveredFiles, snapshot.CountersExact, "file", "files")+
+				symbols.Separator+
+				formatCounterBytes(snapshot.DiscoveredBytes, snapshot.CountersExact),
 			terminalcanvas.StyleDefault)
 	case transfer.DiscoveryFailed:
 		return statusLine(symbols.Failure, "Discovery failed.", terminalcanvas.StyleError)

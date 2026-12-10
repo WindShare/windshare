@@ -76,7 +76,7 @@ func TestProgressTruthEligibility(t *testing.T) {
 	text := lineText(FormatProgress(open, false, ProgressMetrics{
 		RateBytesPerSecond: 2_400_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{Unicode: true}))
-	for _, want := range []string{"Discovering", "14 files", "7.8 MiB ready", "2.3 MiB/s"} {
+	for _, want := range []string{"Discovering", "14 files", "7.8 MB ready", "2.3 MB/s"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("open progress %q missing %q", text, want)
 		}
@@ -95,7 +95,7 @@ func TestProgressTruthEligibility(t *testing.T) {
 	text = lineText(FormatProgress(complete, false, ProgressMetrics{
 		RateBytesPerSecond: 14_800_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{}))
-	for _, want := range []string{"78%", "27/34 files", "106.0 MiB/135.9 MiB", "14.1 MiB/s", "3s left"} {
+	for _, want := range []string{"78%", "27/34 files", "106.0 MB/135.9 MB", "14.1 MB/s", "3s left"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("complete progress %q missing %q", text, want)
 		}
@@ -111,7 +111,7 @@ func TestProgressTruthEligibility(t *testing.T) {
 	text = lineText(FormatProgress(blocked, false, ProgressMetrics{
 		RateBytesPerSecond: 14_800_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{}))
-	if !strings.Contains(text, "14.1 MiB/s") || strings.Contains(text, "left") {
+	if !strings.Contains(text, "14.1 MB/s") || strings.Contains(text, "left") {
 		t.Errorf("non-success outcome ETA eligibility is wrong: %q", text)
 	}
 }
@@ -133,14 +133,14 @@ func TestProgressFinalizingAndInexactSemantics(t *testing.T) {
 	}
 
 	inexact := transfer.ReceiveProgressSnapshot{
-		DiscoveredFiles: 5, DiscoveredBytes: 10_000, PublishedFiles: 2,
-		PublishedBytes: 4_000, VerifiedBytes: 4_000, NewlyVerifiedBytes: 4_000,
+		DiscoveredFiles: 5, DiscoveredBytes: 2 * binaryGiga, PublishedFiles: 2,
+		PublishedBytes: 1_500_000_000, VerifiedBytes: 1_500_000_000, NewlyVerifiedBytes: 1_500_000_000,
 		Discovery: transfer.DiscoveryComplete, CountersExact: false,
 	}
 	text = lineText(FormatProgress(inexact, false, ProgressMetrics{
 		RateBytesPerSecond: 1_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{Unicode: false}))
-	if strings.Contains(text, "%") || strings.Contains(text, "left") || !strings.Contains(text, ">=") {
+	if strings.Contains(text, "%") || strings.Contains(text, "left") || !strings.Contains(text, ">=1.39 GB completed") {
 		t.Fatalf("inexact progress = %q", text)
 	}
 	if strings.Contains(text, "/s") {
@@ -148,6 +148,37 @@ func TestProgressFinalizingAndInexactSemantics(t *testing.T) {
 	}
 	if strings.Contains(text, "Finalizing") {
 		t.Fatalf("inexact progress entered finalization: %q", text)
+	}
+
+	nearFull := transfer.ReceiveProgressSnapshot{
+		DiscoveredFiles: 1, DiscoveredBytes: 2 * binaryGiga,
+		VerifiedBytes: 2*binaryGiga - 5*binaryMega, NewlyVerifiedBytes: 2*binaryGiga - 5*binaryMega,
+		Discovery: transfer.DiscoveryComplete, CountersExact: true,
+	}
+	text = lineText(FormatProgress(nearFull, false, ProgressMetrics{}, ProgressLayout{}))
+	if !strings.Contains(text, "99%") || !strings.Contains(text, "1.99 GB/2.00 GB") {
+		t.Fatalf("near-full progress rounded numerator up prematurely: %q", text)
+	}
+
+	finalizingNearFull := transfer.ReceiveProgressSnapshot{
+		DiscoveredFiles: 2, DiscoveredBytes: 2 * binaryGiga,
+		PublishedFiles: 1, PublishedBytes: 2*binaryGiga - 5*binaryMega,
+		VerifiedBytes: 2 * binaryGiga, NewlyVerifiedBytes: 2 * binaryGiga,
+		FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1},
+		Discovery:    transfer.DiscoveryComplete, CountersExact: true,
+	}
+	text = lineText(FormatProgress(finalizingNearFull, false, ProgressMetrics{}, ProgressLayout{}))
+	if !strings.Contains(text, "Finalizing") || !strings.Contains(text, "1.99 GB/2.00 GB published") {
+		t.Fatalf("finalizing progress rounded numerator up prematurely: %q", text)
+	}
+
+	openNearBoundary := transfer.ReceiveProgressSnapshot{
+		DiscoveredFiles: 1, DiscoveredBytes: binaryMega - 1,
+		Discovery: transfer.DiscoveryOpen, CountersExact: true,
+	}
+	text = lineText(FormatProgress(openNearBoundary, false, ProgressMetrics{}, ProgressLayout{}))
+	if !strings.Contains(text, "1023.9 KB ready") {
+		t.Fatalf("open discovery rounded unbounded total up: %q", text)
 	}
 }
 
@@ -255,7 +286,7 @@ func TestProgressWidthDegradesInSemanticOrder(t *testing.T) {
 	minimum.secondary = ""
 	line = FormatProgress(snapshot, false, metrics, ProgressLayout{Columns: composeProgressLine(minimum).DisplayCells(nil)})
 	text = lineText(line)
-	if strings.Contains(text, "files") || !strings.Contains(text, "50%") || !strings.Contains(text, "47.7 MiB/95.4 MiB") {
+	if strings.Contains(text, "files") || !strings.Contains(text, "50%") || !strings.Contains(text, "47.6 MB/95.4 MB") {
 		t.Fatalf("secondary degradation = %q", text)
 	}
 }

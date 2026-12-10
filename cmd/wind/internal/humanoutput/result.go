@@ -211,7 +211,12 @@ func counterPrefix(exact bool) string {
 }
 
 func formatCounterBytes(value uint64, exact bool) string {
-	return counterPrefix(exact) + FormatBytes(value)
+	if !exact {
+		// Lower-bound (>=) displays must truncate downward so the stated bound
+		// never exceeds the actual confirmed byte count.
+		return counterPrefix(false) + formatBytesFloor(value)
+	}
+	return FormatBytes(value)
 }
 
 func countedNoun(count uint64, exact bool, singular, plural string) string {
@@ -318,7 +323,10 @@ func FormatRetainedProgress(progress transfer.ReceiveProgressSnapshot) (string, 
 	if !progress.Discovery.Valid() {
 		return "", false
 	}
-	line := "Saved partials: " + formatCounterBytes(progress.RestartReusableBytes, progress.CountersExact) + "."
+	// Persisted partial ranges represent unfinished resume progress and truncate
+	// downward (matching desktop and web) so incomplete files never round up to
+	// their full size.
+	line := "Saved partials: " + counterPrefix(progress.CountersExact) + formatBytesFloor(progress.RestartReusableBytes) + "."
 	// PreviouslyPublished* counters are monotonically incremented only for
 	// earlier-run deliveries, so omitting the clause when both are zero avoids
 	// contradicting current-run downloads on a first pause or printing ">=0".

@@ -40,12 +40,12 @@ type byteUnit struct {
 }
 
 var promotingByteUnits = [...]byteUnit{
-	{divisor: binaryKilo, suffix: "KiB", decimals: oneDecimal},
-	{divisor: binaryMega, suffix: "MiB", decimals: oneDecimal},
-	{divisor: binaryGiga, suffix: "GiB", decimals: twoDecimals},
+	{divisor: binaryKilo, suffix: "KB", decimals: oneDecimal},
+	{divisor: binaryMega, suffix: "MB", decimals: oneDecimal},
+	{divisor: binaryGiga, suffix: "GB", decimals: twoDecimals},
 }
 
-var largestByteUnit = byteUnit{divisor: binaryTera, suffix: "TiB", decimals: twoDecimals}
+var largestByteUnit = byteUnit{divisor: binaryTera, suffix: "TB", decimals: twoDecimals}
 
 func roundByteUnit(value uint64, unit byteUnit) (whole, frac uint64) {
 	scale := unit.decimals.scale()
@@ -59,31 +59,98 @@ func roundByteUnit(value uint64, unit byteUnit) (whole, frac uint64) {
 	return whole, frac
 }
 
-func formatByteUnit(whole, frac uint64, unit byteUnit) string {
+func floorByteUnit(value uint64, unit byteUnit) (whole, frac uint64) {
+	scale := unit.decimals.scale()
+	whole = value / unit.divisor
+	// Remainder is strictly below 2^40, so rem*100 never overflows uint64.
+	frac = ((value % unit.divisor) * scale) / unit.divisor
+	return whole, frac
+}
+
+func selectFloorByteUnit(value uint64) (whole, frac uint64, unit byteUnit) {
+	for _, candidate := range promotingByteUnits {
+		// Truncation never rounds up to 1024 in the current unit, so raw value
+		// thresholds select the target unit directly.
+		if value < candidate.divisor*binaryKilo {
+			whole, frac = floorByteUnit(value, candidate)
+			return whole, frac, candidate
+		}
+	}
+	whole, frac = floorByteUnit(value, largestByteUnit)
+	return whole, frac, largestByteUnit
+}
+
+func formatByteFraction(frac uint64, decimals byteDecimals) string {
 	fracText := strconv.FormatUint(frac, 10)
-	if unit.decimals == twoDecimals && frac < 10 {
-		fracText = "0" + fracText
+	if decimals == twoDecimals && frac < 10 {
+		return "0" + fracText
+	}
+	return fracText
+}
+
+func formatByteUnit(whole, frac uint64, unit byteUnit) string {
+	return strconv.FormatUint(whole, 10) + "." + formatByteFraction(frac, unit.decimals) + " " + unit.suffix
+}
+
+func formatCompactByteUnit(whole, frac uint64, unit byteUnit) string {
+	fracText := strings.TrimRight(formatByteFraction(frac, unit.decimals), "0")
+	if fracText == "" {
+		return strconv.FormatUint(whole, 10) + " " + unit.suffix
 	}
 	return strconv.FormatUint(whole, 10) + "." + fracText + " " + unit.suffix
 }
 
-// FormatBytes uses IEC binary units (B, KiB, MiB, GiB, TiB) matching desktop,
-// web, and consoles, promoting values whose rounded display reaches 1024 to the
-// next unit without converting large counters through float64.
+// FormatBytes formats consumer-facing byte sizes on a binary 1024 base using
+// intuitive B/KB/MB/GB/TB labels (matching desktop, web, Windows Explorer, and
+// binary daily allowances; operator consoles and low-level limit errors retain
+// IEC KiB/MiB/GiB labels). Values whose rounded display reaches 1024 promote to
+// the next unit without converting large counters through float64.
 func FormatBytes(value uint64) string {
 	if value < binaryKilo {
 		return strconv.FormatUint(value, 10) + " B"
 	}
 	for _, unit := range promotingByteUnits {
 		whole, frac := roundByteUnit(value, unit)
-		// Rounding can reach the next unit's threshold (1023.95 KiB); showing
-		// "1024.0 KiB" would contradict the "1.0 MiB" that 1,048,576 B reports.
+		// Rounding can reach the next unit's threshold (1023.95 KB); showing
+		// "1024.0 KB" would contradict the "1.0 MB" that 1,048,576 B reports.
 		if whole < binaryKilo {
 			return formatByteUnit(whole, frac, unit)
 		}
 	}
 	whole, frac := roundByteUnit(value, largestByteUnit)
 	return formatByteUnit(whole, frac, largestByteUnit)
+}
+
+// formatBytesFloor truncates downward to fixed decimals so lower-bound (>=) and
+// unfinished progress displays never overstate confirmed bytes.
+func formatBytesFloor(value uint64) string {
+	if value < binaryKilo {
+		return strconv.FormatUint(value, 10) + " B"
+	}
+	whole, frac, unit := selectFloorByteUnit(value)
+	return formatByteUnit(whole, frac, unit)
+}
+
+// FormatBytesCompactFloor truncates downward and trims insignificant trailing
+// fractional zeros for static balances so full binary quotas read cleanly
+// (e.g. "10 GB") while any consumption conservatively drops below full ("9.99 GB").
+func FormatBytesCompactFloor(value uint64) string {
+	if value < binaryKilo {
+		return strconv.FormatUint(value, 10) + " B"
+	}
+	whole, frac, unit := selectFloorByteUnit(value)
+	return formatCompactByteUnit(whole, frac, unit)
+}
+
+// formatByteProgress formats a "current/total" progress ratio. Unfinished
+// numerators truncate downward so exact-unit totals do not prematurely report
+// full, while completed ratios use FormatBytes on both sides to prevent a
+// boundary mismatch such as "1023.9 KB/1.0 MB".
+func formatByteProgress(current, total uint64) string {
+	if current < total {
+		return formatBytesFloor(current) + "/" + FormatBytes(total)
+	}
+	return FormatBytes(current) + "/" + FormatBytes(total)
 }
 
 func FormatRate(bytesPerSecond uint64) string {

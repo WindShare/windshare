@@ -28,7 +28,37 @@ func TestDescribeAllowance(t *testing.T) {
 				RemainingPrioritySeconds: 600,
 				ResetAt:                  resetAt,
 			},
-			want: "10.00 GiB relay data left · 10m of congestion priority left" + resetSuffix,
+			want: "10 GB relay data left · 10m of congestion priority left" + resetSuffix,
+		},
+		{
+			name: "available slightly consumed truncates below full quota",
+			snapshot: account.Snapshot{
+				State:                    account.Ready,
+				Allowance:                serviceauthority.AllowanceAvailable,
+				RemainingBytes:           (10 << 30) - 1,
+				RemainingPrioritySeconds: 600,
+			},
+			want: "9.99 GB relay data left · 10m of congestion priority left",
+		},
+		{
+			name: "available fractional gigabytes trim trailing zero",
+			snapshot: account.Snapshot{
+				State:                    account.Ready,
+				Allowance:                serviceauthority.AllowanceAvailable,
+				RemainingBytes:           (9 << 30) + (1 << 29),
+				RemainingPrioritySeconds: 600,
+			},
+			want: "9.5 GB relay data left · 10m of congestion priority left",
+		},
+		{
+			name: "available two-decimal gigabytes preserve precision",
+			snapshot: account.Snapshot{
+				State:                    account.Ready,
+				Allowance:                serviceauthority.AllowanceAvailable,
+				RemainingBytes:           (9 << 30) + ((45 * (1 << 30)) / 100) + 1,
+				RemainingPrioritySeconds: 600,
+			},
+			want: "9.45 GB relay data left · 10m of congestion priority left",
 		},
 		{
 			name: "available mixed minutes and seconds without reset",
@@ -38,7 +68,7 @@ func TestDescribeAllowance(t *testing.T) {
 				RemainingBytes:           5 << 30,
 				RemainingPrioritySeconds: 605,
 			},
-			want: "5.00 GiB relay data left · 10m 5s of congestion priority left",
+			want: "5 GB relay data left · 10m 5s of congestion priority left",
 		},
 		{
 			name: "priority spent with reset",
@@ -48,7 +78,7 @@ func TestDescribeAllowance(t *testing.T) {
 				RemainingBytes: 5 << 30,
 				ResetAt:        resetAt,
 			},
-			want: "5.00 GiB relay data left · 0s of congestion priority left · standard priority" + resetSuffix,
+			want: "5 GB relay data left · 0s of congestion priority left · standard priority" + resetSuffix,
 		},
 		{
 			name: "spent with reset",
