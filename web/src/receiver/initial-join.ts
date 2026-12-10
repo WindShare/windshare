@@ -260,17 +260,16 @@ class InitialJoinRecovery<T> {
       error, reason, waitReason,
       ...(cooldownUntil !== undefined && { cooldownUntil }),
     }
-    // If a mandatory cooldown outlives the initial window, pausing immediately
-    // avoids sleeping with no further automatic attempt ahead.
-    if (!this.#continuous && cooldownUntil !== undefined && cooldownUntil >= this.#deadline) {
+    const delay = this.#continuous ? waitingReconnectBackoff() : defaultReconnectBackoff(this.#attempt - 1)
+    const wait = Math.max(required, delay)
+    const nextAttemptAt = now + wait
+    // If the next scheduled retry (mandatory cooldown or backoff) outlives the initial
+    // window, pausing immediately avoids sleeping or advertising a retry countdown
+    // with no automatic attempt ahead.
+    if (!this.#continuous && nextAttemptAt >= this.#deadline) {
       this.#deadline = now
       return
     }
-    const delay = this.#continuous ? waitingReconnectBackoff() : defaultReconnectBackoff(this.#attempt - 1)
-    const backoff = this.#continuous ? delay : Math.max(0, Math.min(delay, this.#deadline - now))
-    const wait = Math.max(required, backoff)
-    if (wait <= 0) return
-    const nextAttemptAt = now + wait
     this.#publish({
       kind: 'waiting',
       mode: this.#mode(),

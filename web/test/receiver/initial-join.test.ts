@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BandwidthWaitError } from '../../src/contracts/capacity'
 import { InitialJoinControl, InitialJoinUnavailableError, runInitialJoin, type InitialJoinState } from '../../src/receiver/initial-join'
+import type { RecoveryObservation } from '../../src/receiver/recovery-observation'
 import { resolveLinkRelays } from '../../src/application/network/resolve'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { MemoryDirectoryCache } from '../../src/network/directory-cache'
@@ -586,4 +588,86 @@ it('preserves cooldownUntil consistently across paused and continued waiting wit
   await expect(task).resolves.toBe('connected-after-continue')
   expect(states.at(-1)).toEqual({ kind: 'connecting', mode: 'continuous' })
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('pauses immediately when the next backoff outlives the initial window instead of advertising a fake retry countdown', async () => {
+  const clock = advancingClock()
+  const control = new InitialJoinControl()
+  const controller = new AbortController()
+  const states: InitialJoinState[] = []
+  const observations: RecoveryObservation[] = []
+  let pausedAt: number | undefined
+  const reason = new DOMException('Inspect paused state', 'AbortError')
+  const task = runInitialJoin({
+    signal: controller.signal,
+    clock,
+    control,
+    close: async () => undefined,
+    connect: async () => { throw unavailable() },
+    onState: state => {
+      states.push(state)
+      if (state.kind === 'paused') {
+        pausedAt = clock.now()
+        controller.abort(reason)
+      }
+    },
+    observe: observation => observations.push(observation),
+  })
+  await expect(task).rejects.toBe(reason)
+  expect(pausedAt).toBe(26_300)
+  expect(states.at(-2)).toEqual({ kind: 'connecting', mode: 'initial' })
+  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'unreachable' })
+  for (let index = 0; index < states.length; index += 1) {
+    const state = states[index]!
+    if (state.kind !== 'waiting') continue
+    expect(state.nextAttemptAt).toBeLessThan(30_000)
+    expect(states[index + 1]).toEqual({ kind: 'connecting', mode: 'initial' })
+  }
+  expect(observations.at(-2)).toMatchObject({ transition: 'attempt_failed', attempt: 11, phase: 'initial' })
+  expect(observations.at(-1)).toMatchObject({ transition: 'waiting', attempt: 11, phase: 'initial' })
+  expect(observations.at(-1)?.waitReason).toBeUndefined()
+  expect(observations.at(-1)?.delayMilliseconds).toBeUndefined()
+})
+
+it('pauses immediately with active cooldown when client backoff outlives the initial window even if cooldown ends earlier', async () => {
+  const clock = advancingClock()
+  const control = new InitialJoinControl()
+  const states: InitialJoinState[] = []
+  let pausedAt: number | undefined
+  let attempts = 0
+  const result = await runInitialJoin({
+    signal: new AbortController().signal,
+    clock,
+    control,
+    close: async () => undefined,
+    connect: async () => {
+      attempts += 1
+      if (attempts <= 10) throw unavailable()
+      if (attempts === 11) throw new BandwidthWaitError(2_000, new Error('busy'))
+      return 'connected-after-cooldown'
+    },
+    onState: state => {
+      states.push(state)
+      if (state.kind === 'paused') {
+        pausedAt = clock.now()
+        control.request('continue')
+      }
+    },
+  })
+  expect(result).toBe('connected-after-cooldown')
+  expect(pausedAt).toBe(26_300)
+  const pausedIndex = states.findIndex(state => state.kind === 'paused')
+  expect(pausedIndex).toBeGreaterThan(0)
+  expect(states[pausedIndex - 1]).toEqual({ kind: 'connecting', mode: 'initial' })
+  expect(states[pausedIndex]).toEqual({ kind: 'paused', reason: 'bandwidth', cooldownUntil: 28_300 })
+  expect(states[pausedIndex + 1]).toEqual({
+    kind: 'waiting',
+    mode: 'continuous',
+    reason: 'bandwidth',
+    nextAttemptAt: 28_300,
+    delayMilliseconds: 2_000,
+    cooldownUntil: 28_300,
+  })
+  expect(states[pausedIndex + 2]).toEqual({ kind: 'connecting', mode: 'continuous' })
+  expect(clock.now()).toBe(28_300)
 })
