@@ -110,7 +110,8 @@ export function ReceiverApp({
     })
   }
   return <AppShell
-    className={`receiver-content-${kind}`}
+    className={`receiver-shell receiver-content-${kind}`}
+    bodyClassName="share-workspace"
     leadingActions={<ReportLink source={controller.presentation.report} />}
     trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={onDownloadsOpenChange} />}
   >

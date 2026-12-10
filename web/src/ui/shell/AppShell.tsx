@@ -8,32 +8,35 @@ import './shell-frame.css'
 
 export function AppShell({
   className,
+  bodyClassName,
   leadingActions,
   trailingActions,
   children,
 }: {
   readonly className?: string
+  readonly bodyClassName?: string
   readonly leadingActions?: ReactNode
   readonly trailingActions?: ReactNode
   readonly children?: ReactNode
 }) {
   const t = useCopy(shellCopy)
-  const shellClass = className ? `receiver-shell ${className}` : 'receiver-shell'
+  const shellClass = className ? `app-shell ${className}` : 'app-shell'
+  const bodyClass = bodyClassName ? `app-shell-body ${bodyClassName}` : 'app-shell-body'
   return <main className={shellClass}>
-    <header className="receiver-header">
-      <div className="receiver-header-inner">
+    <header className="app-shell-header">
+      <div className="app-shell-header-inner">
         <a className="brand" href="/" aria-label={t.home}>
           <WindShareMark size={32} />
           <span>WindShare</span>
         </a>
-        <div className="receiver-header-actions">
+        <div className="app-shell-actions">
           {leadingActions}
-          <LanguageSelect className="receiver-language" />
+          <LanguageSelect className="app-shell-language" />
           <AppearanceToggle />
           {trailingActions}
         </div>
       </div>
     </header>
-    <div className="share-workspace">{children}</div>
+    <div className={bodyClass}>{children}</div>
   </main>
 }

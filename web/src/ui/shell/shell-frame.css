@@ -1,4 +1,4 @@
-.receiver-shell {
+.app-shell {
   min-height: 100vh;
   min-height: 100dvh;
   background: var(--receiver-page);
@@ -6,8 +6,8 @@
   isolation: isolate;
 }
 
-/* Full-bleed frosted sticky masthead aligned to the workspace column */
-.receiver-header {
+/* Full-bleed frosted sticky masthead aligned to the content column */
+.app-shell-header {
   position: sticky;
   top: 0;
   z-index: 20;
@@ -15,7 +15,7 @@
   backdrop-filter: blur(14px) saturate(140%);
   border-bottom: 1px solid var(--receiver-rule-soft);
 }
-.receiver-header-inner {
+.app-shell-header-inner {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -27,7 +27,7 @@
   min-height: 58px;
   padding: 8px var(--receiver-gutter);
 }
-.receiver-shell .brand {
+.app-shell .brand {
   display: inline-flex;
   align-items: center;
   gap: 9px;
@@ -40,7 +40,7 @@
   max-width: 100%;
   overflow-wrap: anywhere;
 }
-.receiver-header-actions {
+.app-shell-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -49,7 +49,7 @@
   max-width: 100%;
   margin-left: auto;
 }
-.receiver-language {
+.app-shell-language {
   max-width: 100%;
   min-height: 36px;
   padding: 4px 6px;
@@ -61,25 +61,10 @@
   font-size: .875rem;
   cursor: pointer;
 }
-.receiver-language:hover { background-color: var(--receiver-wash); color: var(--receiver-ink); }
-.receiver-language:focus-visible { outline: 2px solid var(--receiver-accent); outline-offset: 2px; }
-.receiver-language option { background: var(--receiver-paper); color: var(--receiver-ink); }
-.share-report-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  color: var(--receiver-muted);
-  font-size: .875rem;
-  font-weight: 500;
-  padding: 6px 11px;
-  border-radius: var(--receiver-radius-control);
-  text-decoration: none;
-  white-space: nowrap;
-  transition: color 150ms ease, background-color 150ms ease;
-}
-.share-report-link:hover { color: var(--receiver-ink); background: var(--receiver-wash); }
-.share-report-link:focus-visible { outline: 2px solid var(--receiver-accent); outline-offset: 2px; border-radius: var(--receiver-radius-control); }
-.receiver-shell .appearance-toggle {
+.app-shell-language:hover { background-color: var(--receiver-wash); color: var(--receiver-ink); }
+.app-shell-language:focus-visible { outline: 2px solid var(--receiver-accent); outline-offset: 2px; }
+.app-shell-language option { background: var(--receiver-paper); color: var(--receiver-ink); }
+.app-shell .appearance-toggle {
   width: 36px;
   min-width: 36px;
   min-height: 36px;
@@ -90,12 +75,12 @@
   box-shadow: none;
   color: var(--receiver-muted);
 }
-.receiver-shell .appearance-toggle:hover:not(:disabled) {
+.app-shell .appearance-toggle:hover:not(:disabled) {
   color: var(--receiver-ink);
   background: var(--receiver-wash);
   border-color: transparent;
 }
-.receiver-shell .downloads-entry {
+.app-shell .downloads-entry {
   min-height: 36px;
   max-width: 100%;
   flex-wrap: wrap;
@@ -109,19 +94,19 @@
   font-weight: 500;
   box-shadow: var(--receiver-control-shadow);
 }
-.receiver-shell .downloads-entry:hover:not(:disabled) {
+.app-shell .downloads-entry:hover:not(:disabled) {
   background: var(--receiver-hover);
   border-color: var(--receiver-rule-strong);
   color: var(--receiver-ink);
 }
-.receiver-shell .attention-count {
+.app-shell .attention-count {
   background: var(--receiver-warning-wash);
   color: var(--receiver-warning);
   border: 1px solid var(--receiver-warning-rule);
 }
 
-/* Single-axis edge-aligned workspace */
-.share-workspace {
+/* Single-axis edge-aligned page column */
+.app-shell-body {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -132,20 +117,20 @@
 }
 
 @media (max-width: 650px) {
-  .receiver-header-inner { min-height: 54px; padding-block: 7px; gap: 8px 12px; }
-  .share-workspace { padding-top: 16px; padding-bottom: 24px; gap: 12px; }
+  .app-shell-header-inner { min-height: 54px; padding-block: 7px; gap: 8px 12px; }
+  .app-shell-body { padding-top: 16px; padding-bottom: 24px; gap: 12px; }
 }
 @media (max-width: 480px) {
-  .receiver-shell { --receiver-gutter: 14px; }
-  .receiver-header-inner { gap: 8px; }
-  .receiver-shell .brand { font-size: 1rem; gap: 8px; }
-  .receiver-shell .brand .windshare-mark { width: 28px; height: 28px; }
-  .receiver-header-actions { gap: 6px; }
-  .receiver-shell .appearance-toggle { width: 36px; min-width: 36px; min-height: 36px; }
-  .receiver-shell .downloads-entry { min-height: 36px; padding: 6px 11px; font-size: .875rem; gap: 6px; }
+  .app-shell { --receiver-gutter: 14px; }
+  .app-shell-header-inner { gap: 8px; }
+  .app-shell .brand { font-size: 1rem; gap: 8px; }
+  .app-shell .brand .windshare-mark { width: 28px; height: 28px; }
+  .app-shell-actions { gap: 6px; }
+  .app-shell .appearance-toggle { width: 36px; min-width: 36px; min-height: 36px; }
+  .app-shell .downloads-entry { min-height: 36px; padding: 6px 11px; font-size: .875rem; gap: 6px; }
 }
 @media (pointer: coarse) {
-  .receiver-shell .downloads-entry,
-  .receiver-shell .appearance-toggle,
-  .receiver-language { min-height: 44px; }
+  .app-shell .downloads-entry,
+  .app-shell .appearance-toggle,
+  .app-shell-language { min-height: 44px; }
 }

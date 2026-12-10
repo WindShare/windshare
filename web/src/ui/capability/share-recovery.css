@@ -102,7 +102,7 @@
   outline: none;
 }
 
-.receiver-shell .share-recovery-input-row input:focus-visible {
+.app-shell .share-recovery-input-row input:focus-visible {
   outline: none;
 }
 
@@ -110,7 +110,7 @@
   color: var(--receiver-subtle);
 }
 
-.receiver-shell .share-recovery-paste {
+.app-shell .share-recovery-paste {
   min-height: 34px;
   padding: 5px 11px;
   border-radius: 7px;

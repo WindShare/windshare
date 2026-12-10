@@ -295,12 +295,12 @@ body:has([data-prevent-pull-refresh="true"]) {
   min-width: 132px;
 }
 
-.receiver-shell .connecting-secondary-action {
+.app-shell .connecting-secondary-action {
   min-height: 44px;
   padding: 10px 18px;
 }
 
-.receiver-shell .connecting-cancel-quiet {
+.app-shell .connecting-cancel-quiet {
   min-width: auto;
   min-height: 44px;
   padding: 10px 14px;
@@ -320,8 +320,8 @@ body:has([data-prevent-pull-refresh="true"]) {
   font-size: 0.8125rem;
 }
 
-.receiver-shell .focused-card-footer button,
-.receiver-shell .focused-card-footer a {
+.app-shell .focused-card-footer button,
+.app-shell .focused-card-footer a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -337,8 +337,8 @@ body:has([data-prevent-pull-refresh="true"]) {
   text-decoration: none;
 }
 
-.receiver-shell .focused-card-footer button:hover:not(:disabled),
-.receiver-shell .focused-card-footer a:hover {
+.app-shell .focused-card-footer button:hover:not(:disabled),
+.app-shell .focused-card-footer a:hover {
   background: var(--receiver-wash);
   border-color: transparent;
   color: var(--receiver-ink);

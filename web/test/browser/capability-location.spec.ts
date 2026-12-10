@@ -90,7 +90,7 @@ test('clicking the header logo while connecting from the portal returns home wit
   await page.locator('.portal-key-form button[type="submit"]').click()
   await expect(page.locator('.connecting-card')).toBeVisible()
 
-  await page.locator('.receiver-header a.brand').click()
+  await page.locator('.app-shell-header a.brand').click()
   await expect(page.locator('.portal-root')).toBeVisible()
   await expect(page.locator('.connecting-card')).toHaveCount(0)
 })
