@@ -83,8 +83,11 @@ export function InitialJoinCard({
       <div className="connecting-emblem" aria-hidden="true">
         <ReceiverIcon name={model.icon} />
       </div>
-      <h1 className="connecting-card-title" role="status">{model.title}</h1>
-      {model.subtitle !== null && <p className="connecting-card-subtitle">{model.subtitle}</p>}
+      {/* Live status wraps heading and subtitle so <h1> keeps its native heading role while transitions announce as one unit. */}
+      <div className="connecting-card-status" role="status">
+        <h1 className="connecting-card-title">{model.title}</h1>
+        {model.subtitle !== null && <p className="connecting-card-subtitle">{model.subtitle}</p>}
+      </div>
       {model.countdown !== null && (
         <p className="connecting-card-countdown" role="timer" aria-live="off">
           <ReceiverIcon name="clock" />

@@ -69,12 +69,13 @@ function OpeningView({ owner, snapshot }: { readonly owner: DocumentOwner; reado
           <div className="connecting-emblem" aria-hidden="true">
             <ReceiverIcon name={failed ? 'alert' : 'connection'} />
           </div>
-          <h1 className="connecting-card-title" role={failed ? 'alert' : 'status'}>
+          <h1 className="connecting-card-title">
             {t.openingShare}
           </h1>
-          <p className="connecting-card-subtitle">
-            {failed ? t.openFailed : t.openingNote}
-          </p>
+          {/* Remount across status/alert so assistive technologies announce a fresh alert instead of an in-place role swap. */}
+          {failed
+            ? <p key="alert" className="connecting-card-subtitle" role="alert">{t.openFailed}</p>
+            : <p key="status" className="connecting-card-subtitle" role="status">{t.openingNote}</p>}
           {failed && <div className="connecting-card-actions">
             <button className="primary-action" type="button" onClick={() => owner.retry()}>
               <ReceiverIcon name="refresh" />
