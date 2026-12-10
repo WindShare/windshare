@@ -55,7 +55,7 @@ function downloads(snapshot: ReceiverSnapshot, composition: TaskComposition) {
   return Object.freeze({ retained: snapshot.retained, history: composition.history,
     activeId: composition.current?.operationId ?? null, attention: composition.current?.attention ?? false })
 }
-export type ReceiverViewStage = 'joining' | 'join-failed' | 'workspace'
+export type ReceiverViewStage = 'idle' | 'joining' | 'join-failed' | 'workspace'
 
 function shareScope(snapshot: ReceiverSnapshot, visitId: number) {
   return Object.freeze({
@@ -65,9 +65,10 @@ function shareScope(snapshot: ReceiverSnapshot, visitId: number) {
   })
 }
 function receiverViewStage(snapshot: ReceiverSnapshot): ReceiverViewStage {
-  if (snapshot.share === null && snapshot.phase === 'joining') return 'joining'
-  if (snapshot.share === null && snapshot.phase === 'failed' && snapshot.error !== null) return 'join-failed'
-  return 'workspace'
+  if (snapshot.share !== null || snapshot.phase === 'browsing') return 'workspace'
+  if (snapshot.phase === 'joining') return 'joining'
+  if (snapshot.phase === 'failed' && snapshot.error !== null) return 'join-failed'
+  return 'idle'
 }
 export type TaskSnapshot = ReturnType<typeof task>
 export type ShareScopeSnapshot = ReturnType<typeof shareScope>
@@ -97,8 +98,11 @@ export class ReceiverProjections {
     const composition = this.#composer.compose(snapshot, admission, activeAdmission)
     this.task = new PresentationRegion({ ...task(snapshot), ...composition })
     this.downloads = new PresentationRegion(downloads(snapshot, composition))
-    this.surface = new PresentationRegion(this.#receiving(snapshot))
-    this.viewStage = new PresentationRegion(receiverViewStage(snapshot))
+    const stage = receiverViewStage(snapshot)
+    // Derive the narrow boolean surface region from viewStage so DocumentOwner
+    // stays decoupled from internal receiver stages and shares one truth source.
+    this.surface = new PresentationRegion(stage !== 'idle')
+    this.viewStage = new PresentationRegion(stage)
     this.shareScope = new PresentationRegion(shareScope(snapshot, this.#shareVisitId))
     this.report = new PresentationRegion(snapshot.reportUrl)
   }
@@ -108,8 +112,9 @@ export class ReceiverProjections {
     const composition = this.#composer.compose(snapshot, this.#admission, this.#activeAdmission)
     this.task.stage({ ...task(snapshot), ...composition })
     this.downloads.stage(downloads(snapshot, composition))
-    this.surface.stage(this.#receiving(snapshot))
-    this.viewStage.stage(receiverViewStage(snapshot))
+    const stage = receiverViewStage(snapshot)
+    this.surface.stage(stage !== 'idle')
+    this.viewStage.stage(stage)
     const nextShareInstance = snapshot.share?.shareInstance ?? null
     if (nextShareInstance !== this.#lastShareInstance) {
       this.#lastShareInstance = nextShareInstance
@@ -136,9 +141,5 @@ export class ReceiverProjections {
   }
   close(): void {
     this.browsing.clear(); this.connection.clear(); this.task.clear(); this.surface.clear(); this.viewStage.clear(); this.shareScope.clear(); this.downloads.clear(); this.report.clear()
-  }
-  #receiving(snapshot: ReceiverSnapshot): boolean {
-    return snapshot.share !== null ||
-      snapshot.phase === 'joining' || snapshot.phase === 'browsing' || (snapshot.phase === 'failed' && snapshot.error !== null)
   }
 }

@@ -423,6 +423,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(cancelled.pageCount).toBe(0)
     expect(cancelled.omittedCount).toBe(0n)
     expect(controller.presentation.task.getSnapshot().hasContent).toBe(false)
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('idle')
     expect(controller.presentation.surface.getSnapshot()).toBe(false)
 
     await controller.dispose()
@@ -517,6 +518,10 @@ describe('ReceiverController replacement join lifecycle', () => {
 
     await controller.dispose()
   })
+})
+
+describe('ReceiverController viewStage and surface projections', () => {
+  afterEach(() => vi.restoreAllMocks())
 
   it('isolates viewStage notifications to coarse stage transitions without firing on join ticks or path activity', async () => {
     const windowPort = stubPortableOutput()
@@ -549,15 +554,22 @@ describe('ReceiverController replacement join lifecycle', () => {
     } as unknown as BrowserReceiverGateway
 
     const controller = new ReceiverController(gateway, { windowPort })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('idle')
+    expect(controller.presentation.surface.getSnapshot()).toBe(false)
     const observedStages: string[] = []
-    const unsubscribe = controller.presentation.viewStage.subscribe(() => {
+    const observedSurface: boolean[] = []
+    const unsubscribeStage = controller.presentation.viewStage.subscribe(() => {
       observedStages.push(controller.presentation.viewStage.getSnapshot())
+    })
+    const unsubscribeSurface = controller.presentation.surface.subscribe(() => {
+      observedSurface.push(controller.presentation.surface.getSnapshot())
     })
 
     controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
     await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
     expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
     expect(observedStages).toEqual(['joining'])
+    expect(observedSurface).toEqual([true])
 
     // Join-state countdown/wait updates stay inside the connection region and must not re-fire viewStage.
     firstJoinState?.({
@@ -569,19 +581,24 @@ describe('ReceiverController replacement join lifecycle', () => {
       cooldownUntil: Date.now() + 1_000,
     })
     expect(observedStages).toEqual(['joining'])
+    expect(observedSurface).toEqual([true])
 
     firstJoinGate!.reject(new Error('sender offline'))
     await waitForController(controller, s => s.phase === 'failed' && s.error !== null)
     expect(controller.presentation.viewStage.getSnapshot()).toBe('join-failed')
     expect(observedStages).toEqual(['joining', 'join-failed'])
+    expect(observedSurface).toEqual([true])
 
     controller.dismissJoinFailure()
-    expect(controller.presentation.viewStage.getSnapshot()).toBe('workspace')
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('idle')
     expect(controller.presentation.surface.getSnapshot()).toBe(false)
+    expect(observedStages).toEqual(['joining', 'join-failed', 'idle'])
+    expect(observedSurface).toEqual([true, false])
 
     controller.openLocation({ capabilityInput: linkA, pageUrl: PAGE_URL })
     await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
     expect(controller.presentation.viewStage.getSnapshot()).toBe('workspace')
+    expect(observedSurface).toEqual([true, false, true])
     const notificationsBeforeActivity = observedStages.length
 
     // High-frequency pathActivity updates and selection edits must not notify viewStage subscribers.
@@ -589,13 +606,16 @@ describe('ReceiverController replacement join lifecycle', () => {
     emitPathActivity?.({ lanes: [{ laneId: 1, laneEpoch: 1, route: 'direct', recentContent: false }] })
     controller.toggleSelection(baseShare.folderEntry.idText)
     expect(observedStages).toHaveLength(notificationsBeforeActivity)
+    expect(observedSurface).toEqual([true, false, true])
 
     // Replacement join transitions workspace -> joining -> workspace on failure rollback.
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
     await waitForController(controller, s => s.phase === 'browsing' && s.error !== null)
     expect(observedStages.slice(notificationsBeforeActivity)).toEqual(['joining', 'workspace'])
+    expect(observedSurface).toEqual([true, false, true])
 
-    unsubscribe()
+    unsubscribeStage()
+    unsubscribeSurface()
     await controller.dispose()
   })
 })

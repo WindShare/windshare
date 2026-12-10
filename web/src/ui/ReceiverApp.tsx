@@ -107,6 +107,7 @@ export function ReceiverApp({
       return { visitId, keys: next }
     })
   }
+  if (viewStage === 'idle') return null
   return <AppShell
     className={`receiver-shell receiver-content-${kind}`}
     bodyClassName="share-workspace"
