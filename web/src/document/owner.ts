@@ -31,6 +31,7 @@ export interface DocumentRuntime {
     readonly entryDescription: string
   }>
   readonly surface: { subscribe(listener: () => void): () => void; getSnapshot(): boolean }
+  /** Activates `surface` synchronously on an idle runtime so opening hands off directly to receiver. */
   openLocation(location: CapturedLocation): void
   refreshDownloads(): Promise<void>
   dispose(): Promise<void>

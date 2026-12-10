@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { BrowserReceiverGateway } from '../../src/application/browser-share/gateway'
 import { CryptoError } from '../../src/crypto/errors'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { syncHandoffLocation } from '../../src/document/in-app-browser'
 import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
 import { inspectLocation, observeExternalHandoffLocation } from '../../src/ui/capability/location'
+import { ReceiverController } from '../../src/ui/controller'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -728,6 +730,67 @@ describe('share recovery routing', () => {
       pageUrl: sharePageUrl,
     })
     await owner.dispose()
+  })
+
+  it('hands off opening directly to receiver without publishing an intermediate idle view when ReceiverController surface starts false', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(9), new Uint8Array(16).fill(10))
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const shareLink = `${sharePageUrl}#${key.encoded}`
+    const scenarios = [
+      {
+        label: 'direct share route',
+        pageUrl: sharePageUrl,
+        initialView: 'share-recovery' as const,
+        open: (owner: DocumentOwner) => owner.openLocation({ capabilityInput: shareLink, pageUrl: sharePageUrl }),
+      },
+      {
+        label: 'portal submission',
+        pageUrl: 'https://receiver.test/',
+        initialView: 'portal' as const,
+        open: (owner: DocumentOwner) => { expect(owner.submitKey(shareLink)).toBe('accepted') },
+      },
+    ] as const
+
+    for (const scenario of scenarios) {
+      const load = deferred<() => DocumentRuntime>()
+      const gateway = {
+        join: vi.fn((_input, _pageUrl, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })),
+      } as unknown as BrowserReceiverGateway
+      const owner = new DocumentOwner({
+        pageUrl: scenario.pageUrl,
+        load: () => load.promise,
+        acceptDiagnostics: vi.fn(),
+        record: vi.fn(),
+      })
+      const observedViews: string[] = []
+      const stop = owner.subscribe(() => observedViews.push(owner.getSnapshot().view))
+
+      expect(owner.getSnapshot().view, scenario.label).toBe(scenario.initialView)
+      scenario.open(owner)
+      expect(observedViews, scenario.label).toEqual(['opening'])
+
+      load.resolve(() => {
+        const controller = new ReceiverController(gateway)
+        controller.initialize({ capabilityInput: null, pageUrl: scenario.pageUrl })
+        expect(controller.presentation.surface.getSnapshot(), scenario.label).toBe(false)
+        return {
+          View: () => null,
+          Downloads: () => null,
+          surface: controller.presentation.surface,
+          openLocation: captured => controller.openLocation(captured),
+          refreshDownloads: () => controller.refreshDownloads(),
+          dispose: () => controller.dispose(),
+        }
+      })
+
+      await vi.waitFor(() => expect(owner.getSnapshot().view, scenario.label).toBe('receiver'))
+      expect(observedViews, scenario.label).toEqual(['opening', 'receiver'])
+
+      stop()
+      await owner.dispose()
+    }
   })
 })
 

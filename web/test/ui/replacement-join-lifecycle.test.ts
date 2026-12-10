@@ -21,6 +21,7 @@ import {
   entry as photoEntry,
   identity,
   identityText,
+  turn,
   waitForController,
 } from './v2-preview-fixture'
 
@@ -428,6 +429,77 @@ describe('ReceiverController replacement join lifecycle', () => {
 
     await controller.dispose()
   })
+
+  it('publishes joining before awaiting async preview teardown and still gates dial and cancellation cleanly', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(55)
+    const linkB = await makeShareLink(56)
+    const linkC = await makeShareLink(57)
+    const closeGates: ReturnType<typeof deferred<void>>[] = []
+    const basePhoto = makeSinglePhotoShare(55)
+    const previewBase = diagnosticImageJoined()
+    const previewSpy = vi.fn(async () => {
+      const session = await previewBase.preview()
+      const gate = deferred<void>()
+      closeGates.push(gate)
+      return {
+        ...session,
+        close: () => gate.promise,
+      }
+    })
+    const photoShare = {
+      ...basePhoto.share,
+      automaticPhotoPreview: previewSpy,
+      preview: previewSpy,
+    } as unknown as JoinedBrowserShare
+    const joinedInputs: string[] = []
+    const gateway = {
+      join: vi.fn(async (input: string, _pageUrl: string, signal?: AbortSignal) => {
+        joinedInputs.push(input)
+        if (input === linkA) return photoShare
+        return await new Promise<JoinedBrowserShare>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(
+      controller,
+      s => s.share?.kind === 'photo' && s.preview.state === 'image' && s.output.offers?.kind === 'ready',
+    )
+    expect(closeGates).toHaveLength(1)
+
+    // Replacement join B enters joining and clears preview while preview close is still pending,
+    // without starting gateway.join(B) yet.
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    const joiningB = await waitForController(controller, s => s.phase === 'joining')
+    expect(joiningB.preview.state).toBe('idle')
+    expect(joinedInputs).toEqual([linkA])
+
+    // Cancelling during pending preview close restores share A and prevents stale dial B.
+    controller.cancelJoin()
+    await waitForController(
+      controller,
+      s => s.phase === 'browsing' && s.share?.kind === 'photo' && s.preview.state === 'image',
+    )
+    closeGates[0]!.resolve(undefined)
+    await turn()
+    expect(joinedInputs).toEqual([linkA])
+    expect(closeGates).toHaveLength(2)
+
+    // A non-cancelled replacement join C also enters joining immediately, then dials after close settles.
+    controller.openLocation({ capabilityInput: linkC, pageUrl: PAGE_URL })
+    const joiningC = await waitForController(controller, s => s.phase === 'joining')
+    expect(joiningC.preview.state).toBe('idle')
+    expect(joinedInputs).toEqual([linkA])
+
+    closeGates[1]!.resolve(undefined)
+    await vi.waitFor(() => expect(joinedInputs).toEqual([linkA, linkC]))
+
+    await controller.dispose()
+  })
 })
 
 describe('ReceiverController joining stage session identity and recovery', () => {
@@ -456,7 +528,9 @@ describe('ReceiverController joining stage session identity and recovery', () =>
 
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
     await waitForController(controller, s =>
-      s.connection.kind === 'idle'
+      s.phase === 'joining'
+      && s.connection.kind === 'idle'
+      && s.connection.join !== undefined
       && s.joinSessionId !== firstSessionId)
     const secondSessionId = controller.getSnapshot().joinSessionId
     expect(secondSessionId).toBeGreaterThan(firstSessionId)
@@ -610,6 +684,8 @@ describe('ReceiverController joining stage session identity and recovery', () =>
     // Dismissing cleared navigation deduplication and terminal access-denied state, so retrying opens cleanly.
     failInitialJoin = false
     controller.openLocation({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.surface.getSnapshot()).toBe(true)
     await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
     expect(joinCalls).toBe(2)
 
@@ -672,6 +748,12 @@ describe('ReceiverController viewStage and surface projections', () => {
     })
 
     controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    // Entering joining must publish synchronously on an idle controller so DocumentOwner
+    // transitions opening -> receiver atomically without an intermediate idle snapshot.
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.surface.getSnapshot()).toBe(true)
+    expect(observedStages).toEqual(['joining'])
+    expect(observedSurface).toEqual([true])
     await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
     expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
     expect(observedStages).toEqual(['joining'])
@@ -703,6 +785,8 @@ describe('ReceiverController viewStage and surface projections', () => {
     expect(observedSurface).toEqual([true, false])
 
     controller.openLocation({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.surface.getSnapshot()).toBe(true)
     await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
     expect(controller.presentation.viewStage.getSnapshot()).toBe('workspace')
     expect(observedSurface).toEqual([true, false, true])

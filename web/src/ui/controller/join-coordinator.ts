@@ -197,11 +197,15 @@ export class ShareJoinCoordinator {
       lease.activate()
       if (previous === undefined) this.#options.receive.observeConnection(null)
       this.#options.receive.suspendForNewShare()
-      await this.#options.previews.close()
-      navigation.signal.throwIfAborted()
+      const closingPreview = this.#options.previews.close()
+      // Publish joining synchronously before awaiting preview teardown so DocumentOwner
+      // hands off opening -> receiver without an idle intermediate snapshot and replacement
+      // joins immediately clear any synchronously revoked preview URL.
+      this.#options.joinedObservation.suspendForJoin()
       const joinSessionId = ++this.#joinSessionId
       this.#options.publish(joiningReceiverSnapshot(this.#options.snapshot(), joinSessionId))
-      this.#options.joinedObservation.suspendForJoin()
+      await closingPreview
+      navigation.signal.throwIfAborted()
       const activeNavigation = navigation
       const recovery = new InitialJoinControl()
       this.#joinRecovery = recovery
