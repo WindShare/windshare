@@ -551,7 +551,8 @@ jobs:
         run: git show "$RELEASE_SHA:deploy/network/windshare-network.json" > "$RUNNER_TEMP/verified-release/windshare-network.json"
       # Attest local archives before creating the tag or release so a transient
       # attestation failure cannot leave a public release without provenance.
-      - name: Attest build provenance for published archives
+      - id: attest
+        name: Attest build provenance for published archives
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
@@ -560,6 +561,20 @@ jobs:
             ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz
             ${{ runner.temp }}/publish-assets/SHA256SUMS
+      # Stage the Sigstore bundle outside SHA256SUMS (which is itself attested)
+      # before creating the immutable tag so forks verify release provenance from
+      # the Release asset without cross-repo Attestations API rate limits.
+      - name: Stage release provenance attestation asset
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          ASSET_ROOT: ${{ runner.temp }}/verified-release
+          ATTESTATION_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$ATTESTATION_BUNDLE_PATH"
+          attestation_asset="$ASSET_ROOT/windshare-release-$RELEASE_VERSION.attestation.json"
+          cp -- "$ATTESTATION_BUNDLE_PATH" "$attestation_asset"
+          jq -e 'type == "object" and (.mediaType | type == "string")' "$attestation_asset" >/dev/null
       - name: Create immutable root release tag
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
@@ -580,11 +595,14 @@ jobs:
             assets+=("$PUBLISH_ROOT/$filename")
           done < "$PUBLISH_ROOT/SHA256SUMS"
           assets+=("$PUBLISH_ROOT/SHA256SUMS")
+          attestation_asset="$ASSET_ROOT/windshare-release-$RELEASE_VERSION.attestation.json"
+          test -s "$attestation_asset"
+          assets+=("$attestation_asset")
           if [[ -f "$ASSET_ROOT/windshare-network.json" ]]; then
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, and a unified SHA256SUMS manifest. Follow docs/installation.md for installation.' \
+            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
             "${assets[@]}"
 
   homebrew-tap:

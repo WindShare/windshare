@@ -18,7 +18,6 @@ import { parseChecksumsFile } from './downloads.mjs';
 export const DEFAULT_RELEASE_REPO = 'WindShare/windshare';
 export const DEFAULT_RELEASE_SOURCE_REF = 'refs/heads/main';
 export const RELEASE_SIGNER_WORKFLOW_PATH = '.github/workflows/release.yml';
-export const SLSA_PROVENANCE_PREDICATE_TYPE = 'https://slsa.dev/provenance/v1';
 export const GITHUB_API_BASE = 'https://api.github.com';
 
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -34,6 +33,11 @@ const MAX_ATTESTATIONS_BYTES = 4 * 1024 * 1024;
 const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME = 'SHA256SUMS';
 const USER_AGENT = 'windshare-cloudflare-deploy';
+
+export function releaseAttestationAssetName(version) {
+  validateReleaseVersion(version);
+  return `windshare-release-${version}.attestation.json`;
+}
 
 export function validateReleaseRepo(repo) {
   const value = (repo ?? '').trim() || DEFAULT_RELEASE_REPO;
@@ -89,19 +93,27 @@ export async function resolveReleaseAssets({ releaseRepo, requestedVersion = nul
 
   const assets = Array.isArray(release.assets) ? release.assets : [];
   const archiveName = bundleArchiveName(version);
+  const attestationName = releaseAttestationAssetName(version);
   const checksumsAsset = assets.find(asset => asset?.name === CHECKSUMS_ASSET_NAME);
   const archiveAsset = assets.find(asset => asset?.name === archiveName);
-  if (!checksumsAsset || !archiveAsset) {
+  const attestationAsset = assets.find(asset => asset?.name === attestationName);
+  const missing = [];
+  if (!archiveAsset) missing.push(archiveName);
+  if (!checksumsAsset) missing.push(CHECKSUMS_ASSET_NAME);
+  if (!attestationAsset) missing.push(attestationName);
+  if (missing.length > 0) {
     throw new Error(
-      `Release ${version} in ${repo} does not include ${archiveName} and ${CHECKSUMS_ASSET_NAME}. ` +
-      'Run Deploy private relay (main source) until a release with the Cloudflare bundle is published.',
+      `Release ${version} in ${repo} does not include required asset(s): ${missing.join(', ')}. ` +
+      'Run Deploy private relay (main source) until a release with the Cloudflare bundle and provenance attestation is published.',
     );
   }
   return {
     version,
     archiveName,
+    attestationName,
     archiveAsset: { name: archiveAsset.name, url: archiveAsset.url, browserDownloadUrl: archiveAsset.browser_download_url },
     checksumsAsset: { name: checksumsAsset.name, url: checksumsAsset.url, browserDownloadUrl: checksumsAsset.browser_download_url },
+    attestationAsset: { name: attestationAsset.name, url: attestationAsset.url, browserDownloadUrl: attestationAsset.browser_download_url },
     releaseUrl: release.html_url ?? '',
   };
 }
@@ -165,9 +177,25 @@ async function readBoundedBytes(response, maxBytes, label) {
   return merged;
 }
 
+export function parseReleaseAttestationBundle(rawBytes, assetName = 'release attestation') {
+  let text;
+  let parsed;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Invalid Sigstore attestation bundle JSON in ${assetName}.`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid Sigstore attestation bundle JSON in ${assetName}.`);
+  }
+  return text;
+}
+
 export async function downloadReleaseAsset(asset, { token = '', maxBytes, fetchImpl = fetch }) {
-  // Use the GitHub API asset endpoint when a token is provided so private release
-  // mirrors work too, then drop Authorization before following any redirect to CDN.
+  // Prefer the authenticated GitHub API asset endpoint when a token is available
+  // (uses authenticated rate limits and supports same-repo GitHub Enterprise Cloud
+  // private releases), and always drop Authorization before following redirects to CDN.
   let currentUrl = token && asset.url ? asset.url : asset.browserDownloadUrl;
   let sendAuth = Boolean(token && asset.url);
 
@@ -198,57 +226,10 @@ export async function downloadReleaseAsset(asset, { token = '', maxBytes, fetchI
   throw new Error(`Too many redirects while downloading ${asset.name}.`);
 }
 
-export async function fetchReleaseAttestationBundles({
-  releaseRepo,
-  sha256,
-  token = '',
-  fetchImpl = fetch,
-}) {
-  const repo = validateReleaseRepo(releaseRepo);
-  const endpoint = `${GITHUB_API_BASE}/repos/${repo}/attestations/sha256:${encodeURIComponent(sha256)}` +
-    `?predicate_type=${encodeURIComponent(SLSA_PROVENANCE_PREDICATE_TYPE)}`;
-  const request = authToken => fetchImpl(endpoint, {
-    headers: githubApiHeaders(authToken),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    redirect: 'error',
-  });
-
-  let response = await request(token);
-  // A fork's GITHUB_TOKEN is scoped to the fork repository and can receive
-  // 401/403/404 when reading another public repository's attestations; retry
-  // once without Authorization while cryptographic Sigstore verification still
-  // binds the bundle to the repository, signer workflow, and runner identity.
-  if (token && [401, 403, 404].includes(response.status)) {
-    await response.body?.cancel();
-    response = await request('');
-  }
-  if (response.status === 404) {
-    await response.body?.cancel();
-    throw new Error(`No GitHub build provenance attestation was found for sha256:${sha256} in ${repo}.`);
-  }
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`Failed to fetch GitHub build provenance attestations from ${repo} (HTTP ${response.status}).`);
-  }
-  const raw = await readBoundedBytes(response, MAX_ATTESTATIONS_BYTES, 'release attestations');
-  let payload;
-  try {
-    payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
-  } catch {
-    throw new Error(`Invalid GitHub attestation response JSON from ${repo}.`);
-  }
-  const bundles = Array.isArray(payload?.attestations)
-    ? payload.attestations.map(entry => entry?.bundle).filter(bundle => bundle && typeof bundle === 'object')
-    : [];
-  if (bundles.length === 0) {
-    throw new Error(`No GitHub build provenance attestation was found for sha256:${sha256} in ${repo}.`);
-  }
-  return bundles;
-}
-
 export function attestationCommandEnv(baseEnv = process.env) {
-  // Offline bundle verification uses Sigstore's public-good trusted root and
-  // needs neither Cloudflare secrets nor GitHub API tokens.
+  // Local bundle verification checks signatures against Sigstore and GitHub
+  // public TUF trusted roots without querying api.github.com or needing
+  // Cloudflare secrets or GitHub API tokens.
   const env = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
@@ -305,26 +286,6 @@ export function verifyReleaseAttestation({
   return { repo, signerWorkflow };
 }
 
-async function verifyDownloadedReleaseAttestation({
-  archivePath,
-  attestationPath,
-  releaseRepo,
-  sha256,
-  token = '',
-  fetchImpl = fetch,
-  spawnImpl = spawnSync,
-}) {
-  const bundles = await fetchReleaseAttestationBundles({ releaseRepo, sha256, token, fetchImpl });
-  const jsonl = bundles.map(bundle => JSON.stringify(bundle)).join('\n') + '\n';
-  await writeFile(attestationPath, jsonl, 'utf8');
-  return verifyReleaseAttestation({
-    archivePath,
-    bundlePath: attestationPath,
-    releaseRepo,
-    spawnImpl,
-  });
-}
-
 export async function fetchAndExtractReleaseBundle({
   releaseRepo = DEFAULT_RELEASE_REPO,
   requestedVersion = null,
@@ -332,7 +293,7 @@ export async function fetchAndExtractReleaseBundle({
   token = '',
   fetchImpl = fetch,
   spawnImpl = spawnSync,
-  verifyAttestation = verifyDownloadedReleaseAttestation,
+  verifyAttestation = verifyReleaseAttestation,
 }) {
   if (!outDir || typeof outDir !== 'string' || !outDir.trim()) {
     throw new Error('Missing required output directory.');
@@ -362,19 +323,23 @@ export async function fetchAndExtractReleaseBundle({
   if (actualSha256 !== expectedSha256) {
     throw new Error(`SHA-256 mismatch for ${release.archiveName}: expected ${expectedSha256}, got ${actualSha256}.`);
   }
+  const attestationBytes = await downloadReleaseAsset(release.attestationAsset, {
+    token,
+    maxBytes: MAX_ATTESTATIONS_BYTES,
+    fetchImpl,
+  });
+  const attestationJson = parseReleaseAttestationBundle(attestationBytes, release.attestationName);
 
   await mkdir(outDir, { recursive: true });
   const archivePath = join(outDir, release.archiveName);
-  const attestationPath = join(outDir, `${release.archiveName}.attestation.jsonl`);
+  const attestationPath = join(outDir, release.attestationName);
   await writeFile(archivePath, archiveBytes);
+  await writeFile(attestationPath, attestationJson, 'utf8');
   try {
     const attestation = await verifyAttestation({
       archivePath,
-      attestationPath,
+      bundlePath: attestationPath,
       releaseRepo: repo,
-      sha256: actualSha256,
-      token,
-      fetchImpl,
       spawnImpl,
     });
     const { bundleDir, manifest, lockSha256 } = await extractVerifiedBundle({
@@ -388,6 +353,7 @@ export async function fetchAndExtractReleaseBundle({
       revision: manifest.revision,
       sha256: actualSha256,
       lockSha256,
+      attestationAsset: release.attestationName,
       signerWorkflow: attestation.signerWorkflow,
     };
   } finally {
@@ -457,6 +423,7 @@ if (isDirectEntrypoint()) {
       revision: fetched.revision,
       sha256: fetched.sha256,
       lockSha256: fetched.lockSha256,
+      attestationAsset: fetched.attestationAsset,
       signerWorkflow: fetched.signerWorkflow,
     }));
   } catch (error) {

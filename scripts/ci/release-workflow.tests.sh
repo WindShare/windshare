@@ -153,7 +153,7 @@ awk '
   END { exit !(seen_fetch && !found_secret) }
 ' "$cloudflare_relay" ||
   fail "$cloudflare_relay fetch step must exist and must not receive repository secrets"
-assert_contains "$cloudflare_relay" 'attestations: read'
+assert_not_contains "$cloudflare_relay" 'attestations: read'
 assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
 assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
@@ -182,8 +182,13 @@ for cf_test_runner in \
 done
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
+assert_contains "$workflow" 'id: attest'
 assert_contains "$workflow" 'actions/attest-build-provenance@v4'
-assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'gh release create "$RELEASE_VERSION" --verify-tag'
+assert_contains "$workflow" 'ATTESTATION_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}'
+assert_contains "$workflow" 'windshare-release-$RELEASE_VERSION.attestation.json'
+assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'Stage release provenance attestation asset'
+assert_precedes "$workflow" 'Stage release provenance attestation asset' 'bash scripts/ci/release-ref.sh publish'
+assert_precedes "$workflow" 'Stage release provenance attestation asset' 'gh release create "$RELEASE_VERSION" --verify-tag'
 assert_contains "$workflow" './scripts/ci/_homebrewformula'
 assert_contains "$workflow" 'HOMEBREW_TAP_REPO'
 assert_contains "$official_network" 'WIND_OFFICIAL_DOWNLOADS: "true"'
