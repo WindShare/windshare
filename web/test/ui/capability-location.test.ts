@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+import { encodeBase64Url } from '../../src/crypto/bytes'
+import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import {
   captureLocation,
+  classifyCapabilitySubmission,
   inspectLocation,
+  isShareRouteUrl,
   observeExternalHandoffLocation,
   observeLocation,
 } from '../../src/ui/capability/location'
@@ -181,6 +185,119 @@ describe('document capability intake', () => {
     port.location.href = 'https://receiver.invalid/s/share#after-close'
     port.dispatchEvent(pageTransitionEvent('pageshow', true))
     expect(accepted).toHaveBeenCalledTimes(2)
+  })
+
+  it('recognizes explicit bare share routes without misclassifying 16-character trailing-slash subpaths', () => {
+    expect(isShareRouteUrl('https://receiver.invalid/AbCdEfGhIjKlMnOp')).toBe(true)
+    expect(isShareRouteUrl('https://receiver.invalid/app/AbCdEfGhIjKlMnOp?n=cn1')).toBe(true)
+    expect(isShareRouteUrl('https://receiver.invalid/windshare-portal/')).toBe(false)
+    expect(isShareRouteUrl('https://receiver.invalid/my-windshare-app/')).toBe(false)
+    expect(isShareRouteUrl('https://receiver.invalid/AbCdEfGhIjKlMnOp/')).toBe(false)
+    expect(isShareRouteUrl('https://receiver.invalid/')).toBe(false)
+    expect(isShareRouteUrl('https://receiver.invalid/donate')).toBe(false)
+    expect(isShareRouteUrl('not-a-url')).toBe(false)
+  })
+
+  it('classifies interactive form submissions strictly using crypto-free Suite-02 syntax', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(4), new Uint8Array(16).fill(8))
+    const wrongSuiteKey = encodeBase64Url(Uint8Array.from([0x01, ...new Uint8Array(32).fill(9)]))
+    const fullLink = `https://other.test/s/${key.shareId}?r=https%3A%2F%2Fr1.test#${key.encoded}`
+    const wrappedKey = `${key.encoded.slice(0, 20)}\t${key.encoded.slice(20)}`
+
+    expect(classifyCapabilitySubmission(`  ${fullLink}  `)).toEqual({
+      kind: 'direct-url',
+      shareUrl: fullLink,
+    })
+    expect(classifyCapabilitySubmission(`  HTTPS://OTHER.TEST:443/app/${key.shareId}/?trace=1#${key.encoded}  `)).toEqual({
+      kind: 'direct-url',
+      shareUrl: `https://other.test/app/${key.shareId}/?trace=1#${key.encoded}`,
+    })
+    expect(classifyCapabilitySubmission(
+      `\u0000https://other.test/app/${key.shareId.slice(0, 8)}\r\n${key.shareId.slice(8)}/.#${wrappedKey}\u001f`,
+    )).toEqual({
+      kind: 'direct-url',
+      shareUrl: `https://other.test/app/${key.shareId}/#${key.encoded}`,
+    })
+    expect(classifyCapabilitySubmission(`  ${key.encoded}  `)).toEqual({
+      kind: 'bare-key',
+      bareKeyInput: key.encoded,
+    })
+    expect(classifyCapabilitySubmission(` # ${key.encoded} `)).toEqual({
+      kind: 'bare-key',
+      bareKeyInput: `# ${key.encoded}`,
+    })
+    expect(classifyCapabilitySubmission(`\ufeff${key.encoded}\u3000`)).toEqual({
+      kind: 'bare-key',
+      bareKeyInput: key.encoded,
+    })
+
+    expect(classifyCapabilitySubmission('')).toEqual({ kind: 'invalid', reason: 'empty-fragment' })
+    expect(classifyCapabilitySubmission('#')).toEqual({ kind: 'invalid', reason: 'empty-fragment' })
+    expect(classifyCapabilitySubmission('  #   ')).toEqual({ kind: 'invalid', reason: 'empty-fragment' })
+    expect(classifyCapabilitySubmission('#cli')).toEqual({ kind: 'invalid', reason: 'portal-fragment' })
+    expect(classifyCapabilitySubmission('not-a-valid-key')).toEqual({ kind: 'invalid', reason: 'malformed-key' })
+    expect(classifyCapabilitySubmission('bare\\key')).toEqual({ kind: 'invalid', reason: 'malformed-key' })
+    expect(classifyCapabilitySubmission(wrongSuiteKey)).toEqual({ kind: 'invalid', reason: 'malformed-key' })
+    expect(classifyCapabilitySubmission(`https://other.test/${key.shareId}#${key.encoded.slice(0, -2)}`)).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-key',
+    })
+    expect(classifyCapabilitySubmission(`https://other.test/${key.shareId}#${wrongSuiteKey}`)).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-key',
+    })
+    expect(classifyCapabilitySubmission('https://github.com/WindShare/windshare#readme')).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-share-id',
+    })
+    expect(classifyCapabilitySubmission(`https://other.test/#${key.encoded}`)).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-share-id',
+    })
+    expect(classifyCapabilitySubmission(`https://other.test/s/abc#${key.encoded}`)).toEqual({
+      kind: 'invalid',
+      reason: 'malformed-share-id',
+    })
+    expect(classifyCapabilitySubmission(`https://windshare.test\\${key.shareId}#${key.encoded}`)).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyCapabilitySubmission(`https://windshare.test/${key.shareId}\\#${key.encoded}`)).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyCapabilitySubmission('https://windshare.test/donate')).toEqual({
+      kind: 'invalid',
+      reason: 'donate-route',
+    })
+    expect(classifyCapabilitySubmission(`https://windshare.test/donate/#${key.encoded}`)).toEqual({
+      kind: 'invalid',
+      reason: 'donate-route',
+    })
+    expect(classifyCapabilitySubmission('https://windshare.test/')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyCapabilitySubmission('https://windshare.test/#')).toEqual({
+      kind: 'invalid',
+      reason: 'empty-fragment',
+    })
+    expect(classifyCapabilitySubmission('https://windshare.test/#features')).toEqual({
+      kind: 'invalid',
+      reason: 'portal-fragment',
+    })
+    expect(classifyCapabilitySubmission('javascript:alert(1)')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyCapabilitySubmission(`ftp://files.test/${key.shareId}#${key.encoded}`)).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
+    expect(classifyCapabilitySubmission('https://[invalid-host#key')).toEqual({
+      kind: 'invalid',
+      reason: 'invalid-url',
+    })
   })
 })
 

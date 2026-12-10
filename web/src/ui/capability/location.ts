@@ -1,4 +1,5 @@
 import {
+  hasExplicitSuite02ShareIdPath,
   hasSuite02ShareIdPathSegment,
   isValidSuite02CapabilityKeyFormat,
 } from '../../crypto/suite02-format'
@@ -26,6 +27,18 @@ type LocationEventsPort = LocationPort & Pick<Window, 'addEventListener' | 'remo
 
 export type CapabilityUrlRejection = 'donate-route' | 'empty-fragment' | 'portal-fragment'
 
+export type CapabilityUrlEnvelopeRejection = CapabilityUrlRejection | 'invalid-url'
+
+export type CapabilitySubmissionRejection =
+  | CapabilityUrlEnvelopeRejection
+  | 'malformed-share-id'
+  | 'malformed-key'
+
+export type CapabilitySubmissionClassification =
+  | Readonly<{ readonly kind: 'direct-url'; readonly shareUrl: string }>
+  | Readonly<{ readonly kind: 'bare-key'; readonly bareKeyInput: string }>
+  | Readonly<{ readonly kind: 'invalid'; readonly reason: CapabilitySubmissionRejection }>
+
 /** Single source of truth separating share-capability URLs from reserved routes and portal anchors. */
 export function capabilityUrlRejection(url: URL): CapabilityUrlRejection | null {
   if (isDonatePathname(url.pathname)) return 'donate-route'
@@ -34,11 +47,32 @@ export function capabilityUrlRejection(url: URL): CapabilityUrlRejection | null 
   return null
 }
 
-/** True when `href` addresses a share ID route (e.g. a split-key bare link or post-erase reload). */
+/**
+ * Validate the URL envelope shared across address-bar handoff, location sync, and
+ * interactive form submissions without enforcing Suite-02 route/key syntax.
+ */
+export function validateCapabilityUrlEnvelope(
+  url: URL,
+  rawInput: string,
+): CapabilityUrlEnvelopeRejection | null {
+  // Match parseSuite02CapabilityLink and Go core/link: WHATWG URL repairs authority/path
+  // backslashes into '/', whereas net/url does not. Rejecting '\' keeps URL identity unified.
+  if (rawInput.includes('\\')) return 'invalid-url'
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.host.length === 0) {
+    return 'invalid-url'
+  }
+  return capabilityUrlRejection(url)
+}
+
+/**
+ * True when `href` addresses an explicit bare share ID route (split-key bare link or
+ * post-erase reload). Canonical share URLs never carry a trailing slash, so 16-character
+ * subpath deployments (e.g. `/windshare-portal/`) remain on the portal.
+ */
 export function isShareRouteUrl(href: string): boolean {
   try {
     const url = new URL(href)
-    return !isDonatePathname(url.pathname) && hasSuite02ShareIdPathSegment(url.pathname)
+    return !isDonatePathname(url.pathname) && hasExplicitSuite02ShareIdPath(url.pathname)
   } catch {
     return false
   }
@@ -53,27 +87,41 @@ function tryParseUrl(input: string): URL | null {
 }
 
 /**
- * Fast, crypto-free syntax check for interactive form submissions so typos and
- * incomplete pastes fail inline before loading the receiver runtime. Matches
- * in-app handoff classification: full http(s) URLs with a share fragment proceed
- * to runtime verification (preserving `?trace=1` diagnostic links), while bare
- * inputs must match Suite-02 capability key syntax.
+ * Fast, crypto-free Suite-02 syntax classifier shared by normal-browser and in-app
+ * interactive submission forms so typos, truncated links, and unrelated `#anchor` URLs
+ * fail inline before loading receiver runtime or entering external-browser handoff.
  */
-export function isValidCapabilitySubmission(input: string): boolean {
+export function classifyCapabilitySubmission(input: string): CapabilitySubmissionClassification {
   const trimmed = input.trim()
-  if (trimmed.length === 0 || trimmed.includes('\\')) return false
+  if (trimmed.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
+
   const parsed = tryParseUrl(trimmed)
   if (parsed !== null) {
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      parsed.host.length > 0 &&
-      capabilityUrlRejection(parsed) === null
-    )
+    const envelopeRejection = validateCapabilityUrlEnvelope(parsed, trimmed)
+    if (envelopeRejection !== null) {
+      return Object.freeze({ kind: 'invalid', reason: envelopeRejection })
+    }
+    if (!hasSuite02ShareIdPathSegment(parsed.pathname)) {
+      return Object.freeze({ kind: 'invalid', reason: 'malformed-share-id' })
+    }
+    if (!isValidSuite02CapabilityKeyFormat(parsed.hash.slice(1))) {
+      return Object.freeze({ kind: 'invalid', reason: 'malformed-key' })
+    }
+    return Object.freeze({ kind: 'direct-url', shareUrl: parsed.href })
   }
-  if (trimmed.includes('://')) return false
+
+  // Malformed URL-like inputs (e.g. "https://[bad") must not fall through as bare capability keys.
+  if (trimmed.includes('://')) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
+
   const normalizedKey = trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
-  if (normalizedKey.length === 0 || isPortalFragment(`#${normalizedKey}`)) return false
-  return isValidSuite02CapabilityKeyFormat(normalizedKey)
+  if (normalizedKey.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
+  if (isPortalFragment(`#${normalizedKey}`)) {
+    return Object.freeze({ kind: 'invalid', reason: 'portal-fragment' })
+  }
+  if (!isValidSuite02CapabilityKeyFormat(normalizedKey)) {
+    return Object.freeze({ kind: 'invalid', reason: 'malformed-key' })
+  }
+  return Object.freeze({ kind: 'bare-key', bareKeyInput: trimmed })
 }
 
 export function inspectLocation(href: string): BrowserLocationCapture {

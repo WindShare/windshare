@@ -96,16 +96,28 @@ test('clicking the header logo while connecting from the portal returns home wit
 })
 
 test('share recovery keeps invalid input inline and terminal join failure returns cleanly to recovery', async ({ page }) => {
+  // A 16-character subpath with a trailing slash stays on the portal instead of entering recovery.
+  await openApplication(page, '/windshare-portal/')
+  await expect(page.locator('.portal-root')).toBeVisible()
+  await expect(page.locator('.share-recovery-surface')).toHaveCount(0)
+
   await openApplication(page, EMPTY_SHARE_PATH)
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
 
   const input = page.locator('#share-recovery-key')
-  await input.fill('typo-not-a-valid-key')
-  await page.locator('.share-recovery-submit').click()
-  await expect(page.locator('.share-recovery-surface')).toBeVisible()
-  await expect(input).toHaveValue('typo-not-a-valid-key')
-  await expect(input).toHaveAttribute('aria-invalid', 'true')
-  await expect(page.locator('#share-recovery-feedback')).toHaveAttribute('role', 'alert')
+  const truncatedUrl = new URL(`${EMPTY_SHARE_PATH}#truncated-key`, page.url()).href
+  for (const invalidInput of [
+    'typo-not-a-valid-key',
+    truncatedUrl,
+    'https://github.com/WindShare/windshare#readme',
+  ]) {
+    await input.fill(invalidInput)
+    await page.locator('.share-recovery-submit').click()
+    await expect(page.locator('.share-recovery-surface')).toBeVisible()
+    await expect(input).toHaveValue(invalidInput)
+    await expect(input).toHaveAttribute('aria-invalid', 'true')
+    await expect(page.locator('#share-recovery-feedback')).toHaveAttribute('role', 'alert')
+  }
 
   // Direct address-bar navigation with invalid credentials renders the centered failure card, not legacy .share-hero.
   expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
@@ -167,11 +179,15 @@ test.describe('in-app browser handoff lifecycle', () => {
     await expect(page.locator('.portal-root')).toHaveCount(0)
 
     const input = page.locator('#share-recovery-key')
-    await input.fill('invalid-wechat-key')
-    await page.locator('.share-recovery-submit').click()
-    await expect(input).toHaveValue('invalid-wechat-key')
-    await expect(input).toHaveAttribute('aria-invalid', 'true')
-    await expect(page.locator('#share-recovery-feedback')).toHaveAttribute('role', 'alert')
+    const truncatedUrl = new URL(`/${key.shareId}#${key.encoded.slice(0, -2)}`, page.url()).href
+    for (const invalidInput of ['invalid-wechat-key', truncatedUrl]) {
+      await input.fill(invalidInput)
+      await page.locator('.share-recovery-submit').click()
+      await expect(input).toHaveValue(invalidInput)
+      await expect(input).toHaveAttribute('aria-invalid', 'true')
+      await expect(page.locator('#share-recovery-feedback')).toHaveAttribute('role', 'alert')
+      await expect(page.locator('.open-browser-page')).toHaveCount(0)
+    }
 
     await input.fill(key.encoded)
     await page.locator('.share-recovery-submit').click()

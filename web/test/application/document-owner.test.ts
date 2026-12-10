@@ -78,7 +78,9 @@ describe('document runtime ownership', () => {
     owner.openLocation(location('another'))
     expect(create).not.toHaveBeenCalled()
   })
+})
 
+describe('in-app browser handoff ownership', () => {
   it('short-circuits share links in restricted in-app browsers without loading receiver runtime', async () => {
     const load = vi.fn(() => Promise.resolve(() => runtime()))
     const acceptDiagnostics = vi.fn()
@@ -122,10 +124,12 @@ describe('document runtime ownership', () => {
     expect(countHandoffs(events)).toBe(handoffCountBefore)
 
     // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
-    expect(owner.submitKey('https://other.test/s/xyz#cross-secret')).toBe('accepted')
+    const crossKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(14), new Uint8Array(16).fill(15))
+    const crossUrl = `https://other.test/s/${crossKey.shareId}#${crossKey.encoded}`
+    expect(owner.submitKey(crossUrl)).toBe('accepted')
     expect(owner.getSnapshot().handoff).toEqual({
       browser,
-      shareUrl: 'https://other.test/s/xyz#cross-secret',
+      shareUrl: crossUrl,
       canUseMenuHandoff: false,
     })
     expect(countHandoffs(events)).toBe(handoffCountBefore + 1)
@@ -176,17 +180,21 @@ describe('document runtime ownership', () => {
     owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/?n=cn1' })
     expect(owner.getSnapshot().view).toBe('portal')
 
-    // Donate URLs, fragmentless URLs, portal anchors, backslash URLs, and bare '#' are rejected
-    // synchronously without touching window.location or entering handoff.
+    // Donate URLs, fragmentless URLs, portal anchors, backslash URLs, unrelated #anchor URLs,
+    // truncated share URLs, and malformed bare keys are all rejected synchronously without
+    // touching window.location, loading crypto chunks, or entering handoff.
     prepareHandoffUrl.mockClear()
     expect(owner.submitKey('https://receiver.test/donate')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/donate#secret-donate')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/#features')).toBe('invalid')
-    expect(owner.submitKey('https://receiver.test\\s/abc#secret-backslash')).toBe('invalid')
+    expect(owner.submitKey(`https://receiver.test\\${key.shareId}#${key.encoded}`)).toBe('invalid')
+    expect(owner.submitKey('https://github.com/WindShare/windshare#readme')).toBe('invalid')
+    expect(owner.submitKey(`https://receiver.test/#${key.encoded}`)).toBe('invalid')
+    expect(owner.submitKey(`https://receiver.test/${key.shareId}#${key.encoded.slice(0, -2)}`)).toBe('invalid')
     expect(owner.submitKey('#')).toBe('invalid')
     expect(owner.submitKey('#cli')).toBe('invalid')
-    expect(await owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitKey('not-a-valid-key')).toBe('invalid')
     expect(prepareHandoffUrl).not.toHaveBeenCalled()
     expect(owner.getSnapshot().view).toBe('portal')
     expect(owner.getSnapshot().handoff).toBeNull()
@@ -204,10 +212,14 @@ describe('document runtime ownership', () => {
     }))
     expect(events).toContainEqual(expect.objectContaining({
       transition: 'handoff-rejected',
+      handoffRejection: 'malformed-share-id',
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff-rejected',
       handoffRejection: 'malformed-key',
     }))
     expect(JSON.stringify(events)).not.toContain('secret-donate')
-    expect(JSON.stringify(events)).not.toContain('secret-backslash')
+    expect(JSON.stringify(events)).not.toContain(key.encoded.slice(0, -2))
     expect(JSON.stringify(events)).not.toContain('not-a-valid-key')
     await owner.dispose()
 
@@ -364,7 +376,12 @@ describe('document runtime ownership', () => {
     const stopPortal = observeExternalHandoffLocation(portalPort, captured => portalOwner.openLocation(captured))
     portalOwner.openLocation(inspectLocation(portalPort.location.href))
 
-    portalOwner.submitKey('https://other.test/s/xyz#cross-secret')
+    const crossKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(18), new Uint8Array(16).fill(19))
+    const crossUrl = `https://other.test/s/${crossKey.shareId}#${crossKey.encoded}`
+    const bareKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(20), new Uint8Array(16).fill(21))
+    const bareUrl = `https://receiver.test/${bareKey.shareId}#${bareKey.encoded}`
+
+    portalOwner.submitKey(crossUrl)
     expect(portalPort.location.href).toBe('https://receiver.test/')
     portalPort.dispatchEvent(pageTransition('pageshow', false))
     portalPort.dispatchEvent(pageTransition('pagehide', true))
@@ -373,18 +390,18 @@ describe('document runtime ownership', () => {
       view: 'open-in-browser',
       handoff: {
         browser,
-        shareUrl: 'https://other.test/s/xyz#cross-secret',
+        shareUrl: crossUrl,
         canUseMenuHandoff: false,
       },
     })
     expect(countHandoffs(portalEvents)).toBe(1)
 
     // In-flight bare-key derivation must not be cancelled by a late non-persisted pageshow.
-    portalOwner.submitKey('bare-key-input')
+    portalOwner.submitKey(bareKey.encoded)
     portalPort.dispatchEvent(pageTransition('pageshow', false))
-    pendingBare.resolve('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input')
-    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.shareUrl).toBe('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input'))
-    expect(portalPort.location.href).toBe('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input')
+    pendingBare.resolve(bareUrl)
+    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.shareUrl).toBe(bareUrl))
+    expect(portalPort.location.href).toBe(bareUrl)
     expect(countHandoffs(portalEvents)).toBe(2)
 
     // Bfcache restore on the replaceState-updated URL does not duplicate telemetry.
@@ -399,11 +416,14 @@ describe('document runtime ownership', () => {
     expect(portalOwner.getSnapshot().handoff).toBeNull()
 
     // Non-canonical direct links normalize into handoff.shareUrl so location re-inspection stays idempotent.
-    expect(portalOwner.submitKey('HTTPS://RECEIVER.TEST:443/s/ab\r\nc#wrapped-secret')).toBe('accepted')
-    expect(portalPort.location.href).toBe('https://receiver.test/s/abc#wrapped-secret')
+    const wrappedKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(23), new Uint8Array(16).fill(24))
+    const normalizedWrappedUrl = `https://receiver.test/s/${wrappedKey.shareId}#${wrappedKey.encoded}`
+    const wrappedInput = `HTTPS://RECEIVER.TEST:443/s/${wrappedKey.shareId.slice(0, 8)}\r\n${wrappedKey.shareId.slice(8)}#${wrappedKey.encoded}`
+    expect(portalOwner.submitKey(wrappedInput)).toBe('accepted')
+    expect(portalPort.location.href).toBe(normalizedWrappedUrl)
     expect(portalOwner.getSnapshot().handoff).toEqual({
       browser,
-      shareUrl: 'https://receiver.test/s/abc#wrapped-secret',
+      shareUrl: normalizedWrappedUrl,
       canUseMenuHandoff: true,
     })
     const handoffCountAfterNormalized = countHandoffs(portalEvents)
@@ -588,7 +608,9 @@ describe('share recovery routing', () => {
     })
 
     expect(owner.getSnapshot().view).toBe('share-recovery')
-    expect(await owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitKey(`${sharePageUrl}#truncated`)).toBe('invalid')
+    expect(owner.submitKey('https://github.com/WindShare/windshare#readme')).toBe('invalid')
     expect(owner.getSnapshot().view).toBe('share-recovery')
 
     expect(await owner.submitKey(key.encoded)).toBe('accepted')
@@ -600,15 +622,67 @@ describe('share recovery routing', () => {
     await owner.dispose()
   })
 
+  it('keeps trailing-slash 16-character subpath homepages on the portal and preserves address-bar handoff for truncated in-app links', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(8), new Uint8Array(16).fill(9))
+    const browser = { app: 'wechat', platform: 'ios' } as const
+    const load = vi.fn(() => Promise.resolve(() => runtime()))
+
+    for (const subpathHome of [
+      'https://receiver.test/windshare-portal/',
+      'https://receiver.test/my-windshare-app/',
+    ]) {
+      const normalOwner = new DocumentOwner({
+        pageUrl: subpathHome,
+        load,
+        acceptDiagnostics: vi.fn(),
+        record: vi.fn(),
+      })
+      expect(normalOwner.getSnapshot().view, subpathHome).toBe('portal')
+      await normalOwner.dispose()
+
+      const inAppOwner = new DocumentOwner({
+        pageUrl: subpathHome,
+        inAppBrowser: browser,
+        prepareHandoffUrl: () => true,
+        load,
+        acceptDiagnostics: vi.fn(),
+        record: vi.fn(),
+      })
+      expect(inAppOwner.getSnapshot().view, subpathHome).toBe('portal')
+      await inAppOwner.dispose()
+    }
+
+    // Opening a truncated share URL directly in WeChat/QQ must still hand off to the
+    // external browser rather than silently falling back to share-recovery without an error.
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const truncatedLink = `${sharePageUrl}#${key.encoded.slice(0, -4)}`
+    const truncatedOwner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      inAppBrowser: browser,
+      prepareHandoffUrl: () => true,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    truncatedOwner.openLocation({ capabilityInput: truncatedLink, pageUrl: sharePageUrl })
+    expect(truncatedOwner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: { browser, shareUrl: truncatedLink, canUseMenuHandoff: true },
+    })
+    expect(load).not.toHaveBeenCalled()
+    await truncatedOwner.dispose()
+  })
+
   it('rejects syntactically invalid form submissions before loading receiver runtime on normal browsers', async () => {
     const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(5), new Uint8Array(16).fill(6))
     const loaded = runtime()
     const load = vi.fn(() => Promise.resolve(() => loaded))
+    const acceptDiagnostics = vi.fn()
     const sharePageUrl = `https://receiver.test/${key.shareId}`
     const owner = new DocumentOwner({
       pageUrl: sharePageUrl,
       load,
-      acceptDiagnostics: vi.fn(),
+      acceptDiagnostics,
       record: vi.fn(),
     })
 
@@ -620,20 +694,36 @@ describe('share recovery routing', () => {
       'https://receiver.test/',
       'https://receiver.test/#features',
       `https://receiver.test/${key.shareId}`,
+      `https://receiver.test/${key.shareId}#${key.encoded.slice(0, -2)}`,
+      `https://receiver.test/${key.shareId}?trace=1#invalid-key`,
+      'https://github.com/WindShare/windshare#readme',
+      `https://receiver.test/#${key.encoded}`,
       `https://receiver.test/donate#${key.encoded}`,
       `https://receiver.test\\${key.shareId}#${key.encoded}`,
       'https://[bad',
       'ftp://receiver.test/AbCdEfGhIjKlMnOp#' + key.encoded,
     ]) {
-      expect(owner.submitKey(invalidInput)).toBe('invalid')
+      expect(owner.submitKey(invalidInput), invalidInput).toBe('invalid')
     }
     expect(load).not.toHaveBeenCalled()
+    expect(acceptDiagnostics).not.toHaveBeenCalled()
     expect(owner.getSnapshot().view).toBe('share-recovery')
 
-    expect(owner.submitKey(`#${key.encoded}`)).toBe('accepted')
+    const diagnosticLink = `https://receiver.test/AAAAAAAAAAAAAAAA?trace=1#${key.encoded}`
+    expect(owner.submitKey(diagnosticLink)).toBe('accepted')
     await vi.waitFor(() => expect(owner.getSnapshot().view).toBe('receiver'))
     expect(load).toHaveBeenCalledTimes(1)
+    expect(acceptDiagnostics).toHaveBeenCalledWith({
+      capabilityInput: diagnosticLink,
+      pageUrl: sharePageUrl,
+    })
     expect(loaded.openLocation).toHaveBeenCalledExactlyOnceWith({
+      capabilityInput: diagnosticLink,
+      pageUrl: sharePageUrl,
+    })
+
+    expect(owner.submitKey(`#${key.encoded}`)).toBe('accepted')
+    expect(loaded.openLocation).toHaveBeenLastCalledWith({
       capabilityInput: `#${key.encoded}`,
       pageUrl: sharePageUrl,
     })

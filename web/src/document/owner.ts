@@ -1,12 +1,13 @@
 import type { ComponentType } from 'react'
 import {
+  classifyCapabilitySubmission,
   isShareRouteUrl,
-  isValidCapabilitySubmission,
+  type CapabilitySubmissionClassification,
   type CapturedLocation,
 } from '../ui/capability/location'
 import type { KeySubmissionOutcome } from '../ui/portal/commands'
 import {
-  classifyShareHandoffInput,
+  classifyShareHandoffLocation,
   resolveBareKeyShareHandoff,
   type BareKeyHandoffUrlBuilder,
   type ExternalBrowserHandoff,
@@ -106,36 +107,44 @@ export class DocumentOwner {
   readonly getSnapshot = (): DocumentSnapshot => this.#snapshot
 
   openLocation(location: CapturedLocation): void {
-    void this.#openLocation(location)
+    if (this.#state.kind === 'disposed') return
+    const inAppBrowser = this.#options.inAppBrowser ?? null
+    if (inAppBrowser !== null) {
+      this.#openInAppLocation(inAppBrowser, location)
+      return
+    }
+    this.#openNormalLocation(location)
   }
 
   submitKey(input: string): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
     if (this.#state.kind === 'disposed') return 'ignored'
     const trimmed = input.trim()
     if (trimmed.length === 0) return 'invalid'
-    // Reject syntactically invalid form submissions before loading receiver runtime so
-    // typos stay editable in place; address-bar openLocation still enters the failure view.
-    if ((this.#options.inAppBrowser ?? null) === null && !isValidCapabilitySubmission(trimmed)) {
-      return 'invalid'
-    }
-    return this.#openLocation({ capabilityInput: trimmed, pageUrl: this.#options.pageUrl })
-  }
-
-  #openLocation(location: CapturedLocation): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
-    if (this.#state.kind === 'disposed') return 'ignored'
+    // Interactive form submissions share one strict Suite-02 syntax gate across normal and
+    // in-app browsers so typos, truncated links, and unrelated `#anchor` URLs stay editable
+    // in place without loading receiver runtime or bouncing to an external browser.
+    const classified = classifyCapabilitySubmission(trimmed)
     const inAppBrowser = this.#options.inAppBrowser ?? null
     if (inAppBrowser !== null) {
-      return this.#openInAppHandoff(inAppBrowser, location)
+      return this.#submitInAppKey(inAppBrowser, trimmed, classified)
     }
+    if (classified.kind === 'invalid') return 'invalid'
+    const capabilityInput = classified.kind === 'direct-url'
+      ? classified.shareUrl
+      : classified.bareKeyInput
+    this.#openNormalLocation({ capabilityInput, pageUrl: this.#options.pageUrl })
+    return 'accepted'
+  }
+
+  #openNormalLocation(location: CapturedLocation): void {
     this.#options.acceptDiagnostics(location)
-    if (location.capabilityInput === null) return 'ignored'
+    if (location.capabilityInput === null) return
     const intent = Object.freeze({ id: ++this.#intentId, location })
     if (this.#state.kind === 'ready') this.#state.runtime.openLocation(location)
     else if (this.#state.kind === 'loading') {
       this.#state = { ...this.#state, intent }
       this.#publish()
     } else this.#start(intent)
-    return 'accepted'
   }
 
   readonly setDownloadsOpen = (open: boolean): void => {
@@ -181,10 +190,7 @@ export class DocumentOwner {
     }
   }
 
-  #openInAppHandoff(
-    browser: InAppBrowser,
-    location: CapturedLocation,
-  ): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
+  #openInAppLocation(browser: InAppBrowser, location: CapturedLocation): void {
     if (location.capabilityInput === null) {
       // Cancel any in-flight bare-key derivation without advancing the share intent counter.
       this.#pendingHandoffId = null
@@ -192,10 +198,30 @@ export class DocumentOwner {
         this.#state = { kind: 'unloaded' }
         this.#publish()
       }
-      return 'ignored'
+      return
     }
     const intent = Object.freeze({ id: ++this.#intentId, location })
-    const classified = classifyShareHandoffInput(location.capabilityInput)
+    // Address-bar links keep envelope-only handoff so truncated/corrupted share URLs still
+    // reach the external browser's explicit failure card instead of silently dropping to idle.
+    const classified = classifyShareHandoffLocation(location.capabilityInput)
+    if (classified.kind === 'invalid') {
+      this.#pendingHandoffId = null
+      this.#record('handoff-rejected', intent, { handoffRejection: classified.reason })
+      return
+    }
+    this.#pendingHandoffId = null
+    this.#commitInAppHandoff(browser, intent, classified.shareUrl, 'direct-url')
+  }
+
+  #submitInAppKey(
+    browser: InAppBrowser,
+    trimmedInput: string,
+    classified: CapabilitySubmissionClassification,
+  ): KeySubmissionOutcome | Promise<KeySubmissionOutcome> {
+    const intent = Object.freeze({
+      id: ++this.#intentId,
+      location: { capabilityInput: trimmedInput, pageUrl: this.#options.pageUrl },
+    })
     if (classified.kind === 'invalid') {
       this.#pendingHandoffId = null
       this.#record('handoff-rejected', intent, { handoffRejection: classified.reason })
@@ -209,7 +235,7 @@ export class DocumentOwner {
     // Keep full share-link opens synchronous (zero initial portal flash) and only
     // derive `/<shareId>` asynchronously when a bare key is submitted.
     this.#pendingHandoffId = intent.id
-    return this.#resolveBareKeyHandoff(browser, intent, classified.bareKeyInput, location.pageUrl)
+    return this.#resolveBareKeyHandoff(browser, intent, classified.bareKeyInput, this.#options.pageUrl)
   }
 
   async #resolveBareKeyHandoff(
