@@ -427,4 +427,39 @@ describe('ReceiverController replacement join lifecycle', () => {
 
     await controller.dispose()
   })
+
+  it('advances joinSessionId when a new share link supersedes an active initial join', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(61)
+    const linkB = await makeShareLink(62)
+    const pendingJoins: ReturnType<typeof deferred<JoinedBrowserShare>>[] = []
+    const gateway = {
+      join: vi.fn((_input, _pageUrl, _signal, recovery) => {
+        const gate = deferred<JoinedBrowserShare>()
+        pendingJoins.push(gate)
+        recovery?.onState?.({ kind: 'connecting', mode: 'initial' })
+        return gate.promise
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
+    const firstConnection = controller.getSnapshot().connection
+    expect(firstConnection.kind).toBe('idle')
+    const firstSessionId = firstConnection.kind === 'idle' ? firstConnection.joinSessionId : undefined
+    expect(firstSessionId).toBeGreaterThan(0)
+
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    await waitForController(controller, s =>
+      s.connection.kind === 'idle'
+      && s.connection.joinSessionId !== undefined
+      && s.connection.joinSessionId !== firstSessionId)
+    const secondConnection = controller.getSnapshot().connection
+    const secondSessionId = secondConnection.kind === 'idle' ? secondConnection.joinSessionId : undefined
+    expect(secondSessionId).toBeGreaterThan(firstSessionId!)
+    expect(pendingJoins).toHaveLength(2)
+
+    await controller.dispose()
+  })
 })

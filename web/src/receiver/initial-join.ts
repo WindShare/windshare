@@ -6,40 +6,44 @@ import { RecoveryWake } from './recovery-wake'
 import type { RecoveryObservation } from './recovery-observation'
 
 const INITIAL_JOIN_WINDOW_MILLISECONDS = 30_000
-const VISIBLE_RETRY_WAIT_MILLISECONDS = 1_000
 
-type JoinPauseReason = 'unreachable' | 'bandwidth'
+export type InitialJoinMode = 'initial' | 'continuous'
+export type InitialJoinReason = 'unreachable' | 'bandwidth'
 export type InitialJoinState =
-  | { readonly kind: 'connecting'; readonly attempt: number }
+  | {
+      readonly kind: 'connecting'
+      readonly mode: InitialJoinMode
+      readonly congestion?: 'bandwidth'
+    }
   | {
       readonly kind: 'waiting'
-      readonly reason: 'sender' | 'bandwidth' | 'retrying'
-      readonly attempt: number
-      readonly retryAt?: number
+      readonly mode: InitialJoinMode
+      readonly reason: InitialJoinReason
+      readonly nextAttemptAt: number
+      readonly delayMilliseconds: number
       readonly cooldownUntil?: number
     }
   | {
       readonly kind: 'paused'
-      readonly reason: JoinPauseReason
-      readonly attempt: number
-      readonly retryAt?: number
+      readonly reason: InitialJoinReason
+      readonly cooldownUntil?: number
     }
 type JoinChoice = 'retry' | 'continue'
 
 interface JoinFailure {
   readonly error: unknown
-  readonly reason: JoinPauseReason
-  readonly retryAt?: number
+  readonly reason: InitialJoinReason
+  readonly cooldownUntil?: number
   readonly waitReason?: RecoveryObservation['waitReason']
 }
 
 const UNAVAILABLE_MESSAGES = {
   bandwidth: 'The connection timed out while waiting for relay bandwidth.',
   unreachable: 'The sender is temporarily unreachable. Retry or continue waiting; the link may still be valid.',
-} satisfies Record<JoinPauseReason, string>
+} satisfies Record<InitialJoinReason, string>
 
 export class InitialJoinUnavailableError extends Error {
-  constructor(cause: unknown, reason: JoinPauseReason) {
+  constructor(cause: unknown, reason: InitialJoinReason) {
     super(UNAVAILABLE_MESSAGES[reason], { cause })
     this.name = 'InitialJoinUnavailableError'
   }
@@ -150,10 +154,7 @@ class InitialJoinRecovery<T> {
       while (true) {
         this.#options.signal.throwIfAborted()
         await this.#ensureWindow()
-        const nextAttempt = this.#attempt + 1
-        this.#publish(this.#continuous
-          ? { kind: 'waiting', reason: 'sender', attempt: nextAttempt }
-          : { kind: 'connecting', attempt: nextAttempt })
+        this.#publish({ kind: 'connecting', mode: this.#mode() })
         try { return await this.#connect() } catch (error) { await this.#recover(error) }
       }
     } finally {
@@ -161,13 +162,17 @@ class InitialJoinRecovery<T> {
     }
   }
 
+  #mode(): InitialJoinMode {
+    return this.#continuous ? 'continuous' : 'initial'
+  }
+
   async #ensureWindow(): Promise<void> {
     if (this.#continuous || this.#clock.now() < this.#deadline) return
     const failure = this.#failure
     const reason = failure?.reason ?? 'unreachable'
-    const retryAt = failure?.retryAt
+    const cooldownUntil = failure?.cooldownUntil
     if (this.#options.control === undefined) throw new InitialJoinUnavailableError(failure?.error, reason)
-    const remaining = retryAt === undefined ? 0 : Math.max(0, retryAt - this.#clock.now())
+    const remaining = cooldownUntil === undefined ? 0 : Math.max(0, cooldownUntil - this.#clock.now())
     let waitReason: RecoveryObservation['waitReason']
     if (reason !== 'unreachable') waitReason = reason
     else if (remaining > 0) waitReason = failure?.waitReason
@@ -179,17 +184,17 @@ class InitialJoinRecovery<T> {
     const choice = await this.#options.control.wait(
       this.#options.signal,
       () => {
-        const activeRetryAt = retryAt !== undefined && retryAt > this.#clock.now() ? retryAt : undefined
+        const activeCooldown = cooldownUntil !== undefined && cooldownUntil > this.#clock.now()
+          ? cooldownUntil : undefined
         this.#publish({
           kind: 'paused',
           reason,
-          attempt: this.#attempt,
-          ...(activeRetryAt !== undefined && { retryAt: activeRetryAt }),
+          ...(activeCooldown !== undefined && { cooldownUntil: activeCooldown }),
         })
       },
       // A retry click cannot bypass the node's cooldown deadline;
       // continuing to wait honors the remaining cooldown before dialing automatically.
-      selected => selected === 'continue' || retryAt === undefined || this.#clock.now() >= retryAt,
+      selected => selected === 'continue' || cooldownUntil === undefined || this.#clock.now() >= cooldownUntil,
     )
     this.#continuous = choice === 'continue'
     this.#deadline = this.#clock.now() + this.#window
@@ -200,12 +205,18 @@ class InitialJoinRecovery<T> {
   }
 
   async #waitRemainingCooldown(failure: JoinFailure | undefined): Promise<void> {
-    if (failure === undefined || failure.retryAt === undefined) return
-    const { retryAt } = failure
-    const wait = Math.max(0, retryAt - this.#clock.now())
+    if (failure === undefined || failure.cooldownUntil === undefined) return
+    const { cooldownUntil } = failure
+    const wait = Math.max(0, cooldownUntil - this.#clock.now())
     if (wait <= 0) return
-    const reason = failure.reason === 'unreachable' ? 'sender' : failure.reason
-    this.#publish({ kind: 'waiting', reason, attempt: this.#attempt, retryAt, cooldownUntil: retryAt })
+    this.#publish({
+      kind: 'waiting',
+      mode: this.#mode(),
+      reason: failure.reason,
+      nextAttemptAt: cooldownUntil,
+      delayMilliseconds: wait,
+      cooldownUntil,
+    })
     this.#observe({
       transition: 'waiting', delayMilliseconds: wait, failure: failure.error,
       waitReason: failure.waitReason ?? 'server',
@@ -224,7 +235,7 @@ class InitialJoinRecovery<T> {
       connect: this.#options.connect, close: this.#options.close,
       onRelayFailure: (base, failure) => this.#options.relayRecovery?.recordFailure(base, failure),
       onBandwidthWait: milliseconds => {
-        this.#publish({ kind: 'waiting', reason: 'bandwidth', attempt: this.#attempt })
+        this.#publish({ kind: 'connecting', mode: this.#mode(), congestion: 'bandwidth' })
         this.#observe({ transition: 'waiting', waitReason: 'bandwidth', delayMilliseconds: milliseconds })
       },
     })
@@ -241,49 +252,42 @@ class InitialJoinRecovery<T> {
     }
     const now = this.#clock.now()
     const retry = latestRecoveryRetry(this.#options.relayRecovery?.nextRetry(), recoveryRetry(error, now))
-    const reason = retry?.reason === 'bandwidth' ? 'bandwidth' : 'unreachable'
+    const reason: InitialJoinReason = retry?.reason === 'bandwidth' ? 'bandwidth' : 'unreachable'
     const required = Math.max(0, (retry?.retryAt ?? now) - now)
-    const requiredUntil = required > 0 ? now + required : undefined
+    const cooldownUntil = required > 0 ? now + required : undefined
     const waitReason = retry?.reason ?? 'backoff'
     this.#failure = {
       error, reason, waitReason,
-      ...(requiredUntil !== undefined && { retryAt: requiredUntil }),
+      ...(cooldownUntil !== undefined && { cooldownUntil }),
     }
     // If a mandatory cooldown outlives the initial window, pausing immediately
     // avoids sleeping with no further automatic attempt ahead.
-    if (!this.#continuous && requiredUntil !== undefined && requiredUntil >= this.#deadline) {
+    if (!this.#continuous && cooldownUntil !== undefined && cooldownUntil >= this.#deadline) {
       this.#deadline = now
       return
     }
     const delay = this.#continuous ? waitingReconnectBackoff() : defaultReconnectBackoff(this.#attempt - 1)
     const backoff = this.#continuous ? delay : Math.max(0, Math.min(delay, this.#deadline - now))
     const wait = Math.max(required, backoff)
-    const retryAt = now + wait
-    this.#publishWaiting(reason, retryAt, wait, requiredUntil)
+    if (wait <= 0) return
+    const nextAttemptAt = now + wait
+    this.#publish({
+      kind: 'waiting',
+      mode: this.#mode(),
+      reason,
+      nextAttemptAt,
+      delayMilliseconds: wait,
+      ...(cooldownUntil !== undefined && { cooldownUntil }),
+    })
     this.#observe({ transition: 'waiting', delayMilliseconds: wait, failure: error, waitReason })
-    await this.#sleep(required, retryAt)
+    await this.#sleep(required, nextAttemptAt)
   }
 
-  #publishWaiting(reason: JoinPauseReason, retryAt: number, wait: number, cooldownUntil: number | undefined): void {
-    const cooldown = cooldownUntil === undefined ? {} : { cooldownUntil }
-    if (reason !== 'unreachable') {
-      this.#publish({ kind: 'waiting', reason, attempt: this.#attempt, retryAt, ...cooldown })
-      return
-    }
-    if (this.#continuous) {
-      this.#publish({ kind: 'waiting', reason: 'sender', attempt: this.#attempt, retryAt, ...cooldown })
-      return
-    }
-    if (wait >= VISIBLE_RETRY_WAIT_MILLISECONDS || cooldownUntil !== undefined) {
-      this.#publish({ kind: 'waiting', reason: 'retrying', attempt: this.#attempt, retryAt, ...cooldown })
-    }
-  }
-
-  async #sleep(required: number, retryAt: number): Promise<void> {
+  async #sleep(required: number, nextAttemptAt: number): Promise<void> {
     const { control, signal } = this.#options
     // A retry click or online transition cannot bypass the node's cooldown deadline.
     if (required > 0) await this.#clock.sleep(required, signal)
-    const remaining = Math.max(0, retryAt - this.#clock.now())
+    const remaining = Math.max(0, nextAttemptAt - this.#clock.now())
     if (remaining <= 0) return
     if (control === undefined) await this.#wake.sleep(this.#clock, remaining, signal)
     else if (await control.sleep(this.#clock, remaining, signal)) {

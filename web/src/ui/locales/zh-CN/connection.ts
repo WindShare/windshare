@@ -58,7 +58,6 @@ export const connection: typeof English = {
   connectingShare: '正在连接分享…',
   replacementSelected: '已选中文件。点击下载可创建独立任务，原任务已保存的文件会保留。',
   retryIn: seconds => `${seconds} 秒后自动重试。`,
-  retryAttemptIn: (attempt, seconds) => `第 ${attempt} 次尝试 · ${seconds} 秒后自动重试`,
   retryAvailableIn: seconds => `${seconds} 秒后可重试。`,
   channel: id => `通道 ${id}`,
   channelCount: count => `已连接 ${count} 个通道`,

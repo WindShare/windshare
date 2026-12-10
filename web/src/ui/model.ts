@@ -130,7 +130,11 @@ export interface StartAdmission {
 
 export interface ReceiverSnapshot {
   readonly connection: import('../receiver/connection-state').ReceiverConnectionSnapshot |
-    Readonly<{ kind: 'idle'; join?: import('../receiver/initial-join').InitialJoinState }>
+    Readonly<{
+      kind: 'idle'
+      joinSessionId?: number
+      join?: import('../receiver/initial-join').InitialJoinState
+    }>
   readonly share: ShareIdentity | null
   readonly reportUrl: string | null
   readonly browse: BrowseState

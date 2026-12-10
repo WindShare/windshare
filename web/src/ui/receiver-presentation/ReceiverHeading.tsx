@@ -34,6 +34,7 @@ export function ReceiverHeading({ controller, actions }: {
   }
   const closeDetails = () => { controller.recordExperienceIntent('close-details'); setDetails(false) }
   const join = snapshot.connection.kind === 'idle' ? snapshot.connection.join : undefined
+  const joinSessionId = snapshot.connection.kind === 'idle' ? snapshot.connection.joinSessionId : undefined
   const isInitialJoining = share === null && snapshot.phase === 'joining'
   const title = share?.name ?? (snapshot.phase === 'awaiting-key' ? shell.openYourShare : shell.sharedFiles)
   const replacementNotice = share !== null && (
@@ -63,6 +64,7 @@ export function ReceiverHeading({ controller, actions }: {
     {snapshot.error !== null && <div className="share-error" role="alert"><FailureNotice failure={snapshot.error} context="action" /><DiagnosticsEntry label={t.exportDiagnostics} /></div>}
     {snapshot.phase === 'awaiting-key' && <KeyForm controller={controller} />}
     {isInitialJoining && <InitialJoinCard
+      key={joinSessionId}
       status={join ? initialJoinStatus(join, t) : receiverStatus(snapshot.status, t)}
       join={join}
       controller={controller}

@@ -63,6 +63,7 @@ export class ShareJoinCoordinator {
   readonly #capabilityNavigation: CapabilityNavigation
   #joinNavigation: AbortController | undefined
   #joinRecovery: InitialJoinControl | undefined
+  #joinSessionId = 0
   #suspendedBrowse: SuspendedShareBrowse | undefined
 
   constructor(options: ShareJoinCoordinatorOptions) {
@@ -176,7 +177,8 @@ export class ShareJoinCoordinator {
       this.#options.receive.suspendForNewShare()
       await this.#options.previews.close()
       navigation.signal.throwIfAborted()
-      this.#options.publish(joiningReceiverSnapshot(this.#options.snapshot()))
+      const joinSessionId = ++this.#joinSessionId
+      this.#options.publish(joiningReceiverSnapshot(this.#options.snapshot(), joinSessionId))
       this.#options.joinedObservation.suspendForJoin()
       const activeNavigation = navigation
       const recovery = new InitialJoinControl()
@@ -187,7 +189,7 @@ export class ShareJoinCoordinator {
           onReport: report => this.#joinReplacementIsCurrent(activeNavigation) && this.#options.shareReport.adoptPending(report),
           onState: join => {
             if (!this.#joinReplacementIsCurrent(activeNavigation)) return
-            this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', join } })
+            this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', joinSessionId, join } })
           },
         }))
       candidate = joined

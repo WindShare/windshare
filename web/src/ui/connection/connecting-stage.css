@@ -133,11 +133,20 @@ body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
   overflow-wrap: anywhere;
 }
 
+.connecting-card-countdown-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  margin: 12px 0 0;
+}
+
 .connecting-card-countdown {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: 12px 0 0;
+  min-height: 30px;
+  margin: 0;
   padding: 4px 11px;
   border-radius: 999px;
   background: var(--receiver-stage);
@@ -145,6 +154,7 @@ body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
   color: var(--receiver-muted);
   font-size: 0.8125rem;
   font-weight: 500;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
 }
 
@@ -182,6 +192,10 @@ body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
 
 .connecting-card-actions button {
   min-width: 108px;
+}
+
+.connecting-card-actions[data-layout="pair"] button {
+  min-width: 132px;
 }
 
 .receiver-shell .connecting-secondary-action {

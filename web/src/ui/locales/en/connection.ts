@@ -56,7 +56,6 @@ export const connection = {
   connectingShare: 'Connecting to the share…',
   replacementSelected: 'File selected. Choose Download to start a separate task; files already saved from the original task are kept.',
   retryIn: (seconds: number) => `Retrying automatically in ${seconds} s.`,
-  retryAttemptIn: (attempt: number, seconds: number) => `Attempt ${attempt} · retrying in ${seconds} s`,
   retryAvailableIn: (seconds: number) => `Retry available in ${seconds} s.`,
   channel: (id: number) => `Channel ${id}`,
   channelCount: (count: number) => `${count} ${count === 1 ? 'channel' : 'channels'} connected`,

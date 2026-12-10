@@ -6,7 +6,12 @@ import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
 import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 import { useCountdownSeconds } from './countdown'
-import { presentInitialJoinCard } from './initial-join-presentation'
+import {
+  INITIAL_JOIN_CARD_ROUND,
+  presentInitialJoinCard,
+  reconcileInitialJoinCardRound,
+  type InitialJoinCardRoundState,
+} from './initial-join-presentation'
 
 const SLOW_JOIN_REVEAL_MS = 4_000
 
@@ -37,37 +42,34 @@ export function InitialJoinCard({
 }) {
   const t = useCopy(receiverCopy).connection
   const online = useSyncExternalStore(subscribeOnline, readOnline, () => true)
-  const isPaused = join?.kind === 'paused'
-  const [slowWindow, setSlowWindow] = useState({ round: 0, wasPaused: false, elapsed: false })
-  if (slowWindow.wasPaused !== isPaused) {
-    setSlowWindow({
-      round: isPaused ? slowWindow.round : slowWindow.round + 1,
-      wasPaused: isPaused,
-      elapsed: false,
-    })
+  const [roundState, setRoundState] = useState<InitialJoinCardRoundState>(() =>
+    reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, join),
+  )
+  const reconciledRound = reconcileInitialJoinCardRound(roundState, join)
+  if (reconciledRound !== roundState) {
+    setRoundState(reconciledRound)
   }
 
+  const { paused, round, slowElapsed, retryEngaged } = reconciledRound
   useEffect(() => {
-    if (isPaused) return
-    const round = slowWindow.round
+    if (paused) return
     const timer = window.setTimeout(() => {
-      setSlowWindow(current => (current.round === round ? { ...current, elapsed: true } : current))
+      setRoundState(current => (current.round === round ? { ...current, slowElapsed: true } : current))
     }, SLOW_JOIN_REVEAL_MS)
     return () => window.clearTimeout(timer)
-  }, [isPaused, slowWindow.round])
+  }, [paused, round])
 
-  const retryAt = join?.kind === 'waiting' ? join.retryAt : undefined
-  let cooldownUntil: number | undefined
-  if (join?.kind === 'paused') cooldownUntil = join.retryAt
-  else if (join?.kind === 'waiting') cooldownUntil = join.cooldownUntil
-  const retrySeconds = useCountdownSeconds(retryAt)
+  const nextAttemptAt = join?.kind === 'waiting' ? join.nextAttemptAt : undefined
+  const cooldownUntil = join?.kind === 'waiting' || join?.kind === 'paused' ? join.cooldownUntil : undefined
+  const retrySeconds = useCountdownSeconds(nextAttemptAt)
   const cooldownSeconds = useCountdownSeconds(cooldownUntil)
 
   const model = presentInitialJoinCard({
     join,
     fallbackStatus: status,
     online,
-    slowElapsed: slowWindow.elapsed,
+    slowElapsed,
+    retryEngaged,
     retrySeconds,
     cooldownSeconds,
     t,
@@ -88,11 +90,15 @@ export function InitialJoinCard({
         <h1 className="connecting-card-title">{model.title}</h1>
         {model.subtitle !== null && <p className="connecting-card-subtitle">{model.subtitle}</p>}
       </div>
-      {model.countdown !== null && (
-        <p className="connecting-card-countdown" role="timer" aria-live="off">
-          <ReceiverIcon name="clock" />
-          <span>{model.countdown}</span>
-        </p>
+      {(model.reserveCountdownSlot || model.countdown !== null) && (
+        <div className="connecting-card-countdown-slot">
+          {model.countdown !== null && (
+            <p className="connecting-card-countdown" role="timer" aria-live="off">
+              <ReceiverIcon name="clock" />
+              <span>{model.countdown}</span>
+            </p>
+          )}
+        </div>
       )}
       {model.offlineNotice !== null && (
         <p className="connecting-offline-notice" role="status">

@@ -17,31 +17,35 @@ export function shareConnectionLabel(connection: ReceiverSnapshot['connection'],
     case 'unavailable': return connection.reason === 'access-denied' ? t.relayAccessDenied : t.unavailable
     case 'idle': {
       const join = connection.join
-      if (join?.kind === 'paused' || join?.kind === 'waiting') return initialJoinHoldLabel(join, t)
+      if (join !== undefined) return initialJoinLabel(join, t)
       return phase === 'joining' ? t.connectingSender : receiverStatus(status, t)
     }
   }
 }
 
-function initialJoinHoldLabel(join: Exclude<InitialJoinState, { kind: 'connecting' }>, t: typeof receiverCopy.en.connection): string {
-  if (join.kind === 'paused') {
-    return join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable
+function initialJoinLabel(join: InitialJoinState, t: typeof receiverCopy.en.connection): string {
+  switch (join.kind) {
+    case 'paused':
+      return join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable
+    case 'waiting':
+      if (join.reason === 'bandwidth') return t.waitingBandwidth
+      return join.mode === 'continuous' ? t.waitingSender : t.connectingSender
+    case 'connecting':
+      if (join.congestion === 'bandwidth') return t.waitingBandwidth
+      return join.mode === 'continuous' ? t.waitingSender : t.connectingSender
   }
-  if (join.reason === 'bandwidth') return t.waitingBandwidth
-  if (join.reason === 'retrying') return t.connectingSender
-  return t.waitingSender
 }
 
 export function initialJoinStatus(join: InitialJoinState, t = receiverCopy.en.connection): string {
   switch (join.kind) {
-    case 'paused': return join.reason === 'bandwidth'
-      ? t.bandwidthTimeout
-      : t.unreachableStatus
+    case 'paused':
+      return join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus
     case 'waiting':
       if (join.reason === 'bandwidth') return t.bandwidthStatus
-      if (join.reason === 'retrying') return t.connectingSender
-      return t.senderStatus
-    case 'connecting': return t.connectingSender
+      return join.mode === 'continuous' ? t.senderStatus : t.connectingSender
+    case 'connecting':
+      if (join.congestion === 'bandwidth') return t.bandwidthStatus
+      return join.mode === 'continuous' ? t.senderStatus : t.connectingSender
   }
 }
 

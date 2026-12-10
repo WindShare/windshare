@@ -66,7 +66,7 @@ describe('initial receiver waiting', () => {
     })
     expect(result).toBe('authenticated-session')
     expect(states.filter(state => state.kind === 'paused')).toHaveLength(1)
-    expect(states).toContainEqual({ kind: 'waiting', reason: 'sender', attempt: 1 })
+    expect(states).toContainEqual({ kind: 'connecting', mode: 'continuous' })
   })
 
   it.each([{ bases: ['one'] }, { bases: ['one', 'two'] }])('ends the initial join immediately when $bases deny access', async ({ bases }) => {
@@ -460,10 +460,16 @@ it('releases client backoff immediately on manual retry without extending the in
     },
   })
   try {
-    // Backoffs: 100 + 200 + 400 + 800 = 1500ms, then attempt 5 enters a 1600ms visible backoff wait.
+    // Backoffs: 100 + 200 + 400 + 800 = 1500ms, then attempt 5 enters a 1600ms backoff wait.
     await vi.advanceTimersByTimeAsync(1_500)
     expect(calls).toBe(5)
-    expect(states.at(-1)).toMatchObject({ kind: 'waiting', reason: 'retrying', attempt: 5 })
+    expect(states.at(-1)).toEqual({
+      kind: 'waiting',
+      mode: 'initial',
+      reason: 'unreachable',
+      nextAttemptAt: 3_100,
+      delayMilliseconds: 1_600,
+    })
 
     control.request('retry')
     await vi.advanceTimersByTimeAsync(0)
@@ -506,7 +512,12 @@ it('releases continuous sender-waiting backoff immediately on manual retry', asy
   })
 
   await vi.advanceTimersByTimeAsync(1_000)
-  expect(states.at(-1)).toMatchObject({ kind: 'waiting', reason: 'sender', retryAt: expect.any(Number) })
+  expect(states.at(-1)).toMatchObject({
+    kind: 'waiting',
+    mode: 'continuous',
+    reason: 'unreachable',
+    nextAttemptAt: expect.any(Number),
+  })
 
   allowSuccess = true
   control.request('retry')
@@ -515,7 +526,7 @@ it('releases continuous sender-waiting backoff immediately on manual retry', asy
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it('publishes visible retrying countdown state once initial backoff reaches one second', async () => {
+it('publishes every backoff wait honestly without hiding sub-second delays in the domain layer', async () => {
   const states: InitialJoinState[] = []
   let attempts = 0
   const result = await runInitialJoin({
@@ -531,5 +542,48 @@ it('publishes visible retrying countdown state once initial backoff reaches one 
     },
   })
   expect(result).toBe('connected')
-  expect(states.some(state => state.kind === 'waiting' && state.reason === 'retrying' && state.retryAt !== undefined)).toBe(true)
+  const waits = states.filter((state): state is Extract<InitialJoinState, { kind: 'waiting' }> => state.kind === 'waiting')
+  expect(waits.map(wait => wait.delayMilliseconds)).toEqual([100, 200, 400, 800, 1_600, 3_200])
+  expect(waits.every(wait => wait.mode === 'initial' && wait.reason === 'unreachable' && wait.cooldownUntil === undefined)).toBe(true)
+})
+
+it('preserves cooldownUntil consistently across paused and continued waiting without zero-attempt states', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
+  const control = new InitialJoinControl()
+  const states: InitialJoinState[] = []
+  const connect = vi.fn()
+    .mockRejectedValueOnce(new RelayReceiverError('capacity exhausted', { relayError: {
+      code: RELAY_ERROR.admission, retryAfterMilliseconds: 40_000,
+    } }))
+    .mockResolvedValue('connected-after-continue')
+  const task = runInitialJoin({
+    clock,
+    control,
+    windowMilliseconds: 30_000,
+    signal: new AbortController().signal,
+    connect,
+    close: async () => undefined,
+    onState: state => states.push(state),
+  })
+
+  await vi.advanceTimersByTimeAsync(0)
+  expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'unreachable', cooldownUntil: 40_000 })
+
+  control.request('continue')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(states.at(-1)).toEqual({
+    kind: 'waiting',
+    mode: 'continuous',
+    reason: 'unreachable',
+    nextAttemptAt: 40_000,
+    delayMilliseconds: 40_000,
+    cooldownUntil: 40_000,
+  })
+
+  await vi.advanceTimersByTimeAsync(40_000)
+  await expect(task).resolves.toBe('connected-after-continue')
+  expect(states.at(-1)).toEqual({ kind: 'connecting', mode: 'continuous' })
+  expect(vi.getTimerCount()).toBe(0)
 })

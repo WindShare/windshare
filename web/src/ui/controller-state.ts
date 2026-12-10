@@ -144,7 +144,7 @@ export function previewSnapshot(
       })
 }
 
-export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
+export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionId?: number): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
@@ -152,7 +152,10 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSna
     status: 'connecting',
     pathActivity: { lanes: [] },
     error: null,
-    connection: { kind: 'idle' as const },
+    connection: {
+      kind: 'idle' as const,
+      ...(joinSessionId === undefined ? {} : { joinSessionId }),
+    },
     taskDisplay: null,
     progress: EMPTY_PROGRESS,
   })
