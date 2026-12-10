@@ -217,7 +217,7 @@ unsafe extern "C" fn on_activate(_item: *mut NautilusMenuItem, data: *mut c_void
         let roots = match unsafe { collect_local_paths(syms, data.cast::<GList>()) } {
             Ok(roots) => roots,
             Err(error) => {
-                windshare_activation::linux::notify::show_failure_detached(&format!(
+                windshare_activation::linux::notify::show_failure(&format!(
                     "{error:#}\nPlease select local files or folders and try again."
                 ));
                 return;
@@ -242,7 +242,7 @@ fn spawn_dispatch_worker(roots: Vec<PathBuf>, activation_token: Option<Activatio
             }
         }
         Err(error) => {
-            windshare_activation::linux::notify::show_failure_detached(&format!(
+            windshare_activation::linux::notify::show_failure(&format!(
                 "Could not start WindShare selection handoff: {error}"
             ));
         }

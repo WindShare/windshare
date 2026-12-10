@@ -1,10 +1,17 @@
-use super::{ACTIVATION_TOKEN_ENV, process::spawn_orphan};
+use super::{
+    ACTIVATION_TOKEN_ENV,
+    process::{OrphanProcess, spawn_orphan},
+};
 use std::{
+    ffi::OsStr,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
 };
+
+#[cfg(test)]
+#[path = "notify_tests.rs"]
+mod tests;
 
 const TITLE: &str = "WindShare";
 const EXECUTABLE_BIT_MASK: u32 = 0o111;
@@ -15,51 +22,64 @@ pub(super) struct DialogCommand {
     pub args: Vec<String>,
 }
 
-/// Displays a visible error on desktop sessions without a terminal, blocking until dismissed
-/// when a modal dialog helper is available.
+/// Displays a visible error on Linux desktop sessions by spawning a dialog or
+/// notification helper as a detached orphan process.
+///
+/// Returns as soon as a helper's `execve` succeeds so callers—including
+/// non-TTY parent processes and in-process file manager extensions—never block
+/// waiting for human dismissal or accumulate zombie children.
 pub fn show_failure(message: &str) {
-    if !has_graphical_session() {
-        return;
-    }
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
     let path_var = std::env::var_os("PATH");
-    for candidate in dialog_candidates(desktop.as_deref(), message) {
-        let Some(executable) = find_executable_in_path(candidate.program, path_var.as_deref())
-        else {
-            continue;
-        };
-        if Command::new(executable)
-            .args(&candidate.args)
-            .env_remove(ACTIVATION_TOKEN_ENV)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return;
-        }
-    }
+    let _ = show_failure_with(
+        message,
+        has_graphical_session(),
+        desktop.as_deref(),
+        path_var.as_deref(),
+    );
 }
 
-/// Non-blocking variant for in-process file manager extensions that must neither
-/// freeze the host UI nor leave threads or zombie children inside the file manager.
-pub fn show_failure_detached(message: &str) {
-    if !has_graphical_session() {
-        return;
+fn show_failure_with(
+    message: &str,
+    graphical_session: bool,
+    desktop_env: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> Option<OrphanProcess> {
+    if !graphical_session {
+        tracing::debug!(
+            event = "activation.notify_skipped",
+            reason = "no_graphical_session"
+        );
+        return None;
     }
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    let path_var = std::env::var_os("PATH");
-    for candidate in dialog_candidates(desktop.as_deref(), message) {
-        let Some(executable) = find_executable_in_path(candidate.program, path_var.as_deref())
-        else {
+    for candidate in dialog_candidates(desktop_env, message) {
+        let Some(executable) = find_executable_in_path(candidate.program, path_var) else {
             continue;
         };
         let args: Vec<&str> = candidate.args.iter().map(String::as_str).collect();
-        if spawn_orphan(&executable, &args, &[ACTIVATION_TOKEN_ENV]).is_ok() {
-            return;
+        match spawn_orphan(&executable, &args, &[ACTIVATION_TOKEN_ENV]) {
+            Ok(orphan) => {
+                tracing::debug!(
+                    event = "activation.notify_spawned",
+                    program = candidate.program,
+                    pid = orphan.pid()
+                );
+                return Some(orphan);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    event = "activation.notify_helper_failed",
+                    program = candidate.program,
+                    %error
+                );
+            }
         }
     }
+    tracing::debug!(
+        event = "activation.notify_unavailable",
+        desktop = desktop_env.unwrap_or("")
+    );
+    None
 }
 
 pub fn has_graphical_session() -> bool {
@@ -108,7 +128,7 @@ fn prefers_kde_dialog(desktop_env: Option<&str>) -> bool {
     })
 }
 
-fn find_executable_in_path(program: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+fn find_executable_in_path(program: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     std::env::split_paths(path_var)
         .map(|dir| dir.join(program))

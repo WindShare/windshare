@@ -145,6 +145,9 @@ pub fn present_window<W: HasWindowHandle + HasDisplayHandle>(
 }
 
 /// Displays a visible pre-window launch failure on platforms that have a native error surface.
+///
+/// On Windows this shows an in-process modal `MessageBoxW`; on Linux it spawns the
+/// desktop dialog or notification helper detached so callers do not block on dismissal.
 pub fn show_failure(message: &str) {
     #[cfg(windows)]
     crate::windows::show_failure(message);

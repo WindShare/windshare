@@ -103,7 +103,7 @@ fn is_chinese_locale(locale: &str) -> bool {
 /// Validates the selection and dispatches it to the matching desktop application.
 pub fn invoke_selection(roots: Vec<PathBuf>, activation_token: Option<ActivationToken>) {
     if let Err(error) = dispatch_selection(roots, activation_token) {
-        windshare_activation::linux::notify::show_failure_detached(&format!("{error:#}"));
+        windshare_activation::linux::notify::show_failure(&format!("{error:#}"));
     }
 }
 
