@@ -3,6 +3,8 @@ export const shell = {
   home: 'WindShare home',
   sharedFiles: 'Shared files',
   openingShare: 'Connecting to the sender…',
+  openFailedTitle: 'Could not open share',
+  openFailedDetail: 'Try again, or reopen the original sharing link.',
   openFailed: 'WindShare could not open. Try again, or reopen the original sharing link.',
   retry: 'Try again',
   cancel: 'Cancel',

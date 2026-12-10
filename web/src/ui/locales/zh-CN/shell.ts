@@ -5,6 +5,8 @@ export const shell: typeof English = {
   home: 'WindShare 首页',
   sharedFiles: '共享文件',
   openingShare: '正在连接发送方…',
+  openFailedTitle: '无法打开分享',
+  openFailedDetail: '请重试，或重新打开原分享链接。',
   openFailed: '无法打开分享。请重试，或重新打开原分享链接。',
   retry: '重试',
   cancel: '取消',

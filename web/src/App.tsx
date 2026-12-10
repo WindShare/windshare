@@ -85,8 +85,8 @@ function OpeningView({
       motionDelayMs={motionDelayMs}
       preventPullRefresh={!failed}
       icon={failed ? 'alert' : 'connection'}
-      title={t.openingShare}
-      subtitle={failed ? t.openFailed : null}
+      title={failed ? t.openFailedTitle : t.openingShare}
+      subtitle={failed ? t.openFailedDetail : null}
       alertSubtitle={failed}
       statusKey={failed ? 'alert' : 'status'}
       actionsLayout="pair"

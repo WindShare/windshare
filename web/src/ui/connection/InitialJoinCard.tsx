@@ -145,9 +145,9 @@ export function InitialJoinCard({
         <ReceiverIcon name="lock" />
         <span>{t.encrypted}</span>
       </button>
-      {model.showRefreshReassurance && <>
+      {model.refreshReassurance !== null && <>
         <span className="connecting-footer-dot" aria-hidden="true" />
-        <span className="connecting-reassurance">{t.noNeedToRefresh}</span>
+        <span className="connecting-reassurance">{model.refreshReassurance}</span>
       </>}
       {model.showDiagnostics && <>
         <span className="connecting-footer-dot" aria-hidden="true" />

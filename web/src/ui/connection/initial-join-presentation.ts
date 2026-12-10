@@ -83,7 +83,7 @@ export interface InitialJoinCardModel {
   readonly offlineNotice: string | null
   readonly reconnect: InitialJoinReconnectAction | null
   readonly showContinueWaiting: boolean
-  readonly showRefreshReassurance: boolean
+  readonly refreshReassurance: string | null
   readonly showDiagnostics: boolean
 }
 
@@ -134,7 +134,7 @@ function presentCalmConnecting(
     reserveCountdownSlot: false,
     reconnect: null,
     showContinueWaiting: false,
-    showRefreshReassurance: slowElapsed,
+    refreshReassurance: slowElapsed ? t.noNeedToRefresh : null,
     showDiagnostics: false,
   }
 }
@@ -159,7 +159,7 @@ function presentPaused(
       label: coolingDown ? t.pleaseWait : t.reconnect,
     },
     showContinueWaiting: true,
-    showRefreshReassurance: false,
+    refreshReassurance: null,
     showDiagnostics: true,
   }
 }
@@ -184,7 +184,7 @@ function presentWaiting(
       reserveCountdownSlot: true,
       reconnect: waitingReconnectAction(coolingDown, t),
       showContinueWaiting: false,
-      showRefreshReassurance: true,
+      refreshReassurance: t.retryingNoNeedToRefresh,
       showDiagnostics: false,
     }
   }
@@ -199,7 +199,7 @@ function presentWaiting(
       reserveCountdownSlot: true,
       reconnect: waitingReconnectAction(coolingDown, t),
       showContinueWaiting: false,
-      showRefreshReassurance: true,
+      refreshReassurance: t.retryingNoNeedToRefresh,
       showDiagnostics: false,
     }
   }
@@ -216,7 +216,7 @@ function presentWaiting(
     reserveCountdownSlot: true,
     reconnect: waitingReconnectAction(coolingDown, t),
     showContinueWaiting: false,
-    showRefreshReassurance: true,
+    refreshReassurance: t.retryingNoNeedToRefresh,
     showDiagnostics: false,
   }
 }
@@ -243,7 +243,7 @@ function presentConnecting(
       reserveCountdownSlot: keepRetrySlots,
       reconnect: keepRetrySlots ? probingReconnectAction(t) : null,
       showContinueWaiting: false,
-      showRefreshReassurance: true,
+      refreshReassurance: keepRetrySlots ? t.retryingNoNeedToRefresh : t.noNeedToRefresh,
       showDiagnostics: false,
     }
   }
@@ -260,7 +260,7 @@ function presentConnecting(
       reserveCountdownSlot: true,
       reconnect: probingReconnectAction(t),
       showContinueWaiting: false,
-      showRefreshReassurance: true,
+      refreshReassurance: t.retryingNoNeedToRefresh,
       showDiagnostics: false,
     }
   }
@@ -277,7 +277,7 @@ function presentConnecting(
       reserveCountdownSlot: true,
       reconnect: probingReconnectAction(t),
       showContinueWaiting: false,
-      showRefreshReassurance: true,
+      refreshReassurance: t.retryingNoNeedToRefresh,
       showDiagnostics: false,
     }
   }

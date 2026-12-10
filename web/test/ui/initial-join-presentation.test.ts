@@ -79,8 +79,8 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(probingModel.countdown).toBeNull()
     expect(waitingModel.reconnect).toEqual({ emphasis: 'secondary', disabled: false, label: t.retryNow })
     expect(probingModel.reconnect).toEqual({ emphasis: 'secondary', disabled: true, label: t.connecting })
-    expect(waitingModel.showRefreshReassurance).toBe(true)
-    expect(probingModel.showRefreshReassurance).toBe(true)
+    expect(waitingModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
+    expect(probingModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
   })
 
   it('resets slowElapsed and retryEngaged across paused -> retry and engages immediately on paused -> continue', () => {
@@ -143,6 +143,50 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(model.countdown).toBeNull()
     expect(model.reserveCountdownSlot).toBe(false)
     expect(model.reconnect).toBeNull()
+    expect(model.refreshReassurance).toBe(t.noNeedToRefresh)
+
+    const engagedModel = presentInitialJoinCard(baseInput({
+      join: { kind: 'connecting', mode: 'initial', congestion: 'bandwidth' },
+      retryEngaged: true,
+    }))
+    expect(engagedModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
+  })
+
+  it('distinguishes slow initial connection reassurance from auto-retry reassurance', () => {
+    const fast = presentInitialJoinCard(baseInput({
+      join: { kind: 'connecting', mode: 'initial' },
+      slowElapsed: false,
+      retryEngaged: false,
+    }))
+    expect(fast.refreshReassurance).toBeNull()
+
+    const slowFirstAttempt = presentInitialJoinCard(baseInput({
+      join: { kind: 'connecting', mode: 'initial' },
+      slowElapsed: true,
+      retryEngaged: false,
+    }))
+    expect(slowFirstAttempt.subtitle).toBe(t.slowConnection)
+    expect(slowFirstAttempt.refreshReassurance).toBe(t.noNeedToRefresh)
+    expect(slowFirstAttempt.refreshReassurance).not.toBe(t.retryingNoNeedToRefresh)
+
+    const slowHiddenBackoff = presentInitialJoinCard(baseInput({
+      join: {
+        kind: 'waiting',
+        mode: 'initial',
+        reason: 'unreachable',
+        nextAttemptAt: 1_500,
+        delayMilliseconds: VISIBLE_RETRY_WAIT_MILLISECONDS - 1,
+      },
+      slowElapsed: true,
+      retryEngaged: false,
+      retrySeconds: 1,
+    }))
+    expect(slowHiddenBackoff.refreshReassurance).toBe(t.noNeedToRefresh)
+
+    const paused = presentInitialJoinCard(baseInput({
+      join: { kind: 'paused', reason: 'unreachable' },
+    }))
+    expect(paused.refreshReassurance).toBeNull()
   })
 })
 
