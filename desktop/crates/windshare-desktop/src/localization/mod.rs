@@ -8,7 +8,10 @@ mod preferences;
 mod receive;
 mod view;
 
-pub use bytes::{format_bytes, format_speed};
+pub use bytes::{
+    format_bytes, format_bytes_compact_floor, format_bytes_floor, format_bytes_progress,
+    format_speed,
+};
 pub use catalog::Text;
 pub use preferences::{LanguageChoice, LanguageSettings};
 

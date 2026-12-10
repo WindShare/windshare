@@ -638,7 +638,15 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
     );
     assert_eq!(
         Language::English.selection_summary(0, 2, 0, Some(2_048)),
-        "2 files · 2.0 KiB"
+        "2 files · 2.0 KB"
+    );
+    assert_eq!(
+        Language::English.saved_bytes_label(1_048_575),
+        "1023.9 KB saved"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.resume_guide_banner("archive.bin", 1_048_575),
+        "粘贴链接以继续「archive.bin」（已保存 1023.9 KB）"
     );
     assert_eq!(
         Language::SimplifiedChinese.directory_item_count(12, false),

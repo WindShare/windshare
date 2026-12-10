@@ -198,3 +198,35 @@ fn official_authorization_wait_excludes_self_hosted_and_non_waiting_shares() {
         },
     )));
 }
+
+#[test]
+fn account_status_summary_formats_remaining_allowance_with_compact_floor() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let view_with_remaining = |remaining_bytes| {
+        let mut status = account_status(true, AccountState::Ready, Allowance::Available);
+        status.remaining_bytes = remaining_bytes;
+        AccountView {
+            status,
+            reset_local: String::new(),
+            nickname_change_local: String::new(),
+            operation: None,
+            config_failure: None,
+        }
+    };
+
+    assert_eq!(
+        account_status_summary(&view_with_remaining(10 * GIB), Language::English),
+        "Relay data left today · 10 GB"
+    );
+    assert_eq!(
+        account_status_summary(&view_with_remaining(10 * GIB - 1), Language::English),
+        "Relay data left today · 9.99 GB"
+    );
+    assert_eq!(
+        account_status_summary(
+            &view_with_remaining(19 * GIB / 2),
+            Language::SimplifiedChinese
+        ),
+        "今日剩余中转流量 · 9.5 GB"
+    );
+}

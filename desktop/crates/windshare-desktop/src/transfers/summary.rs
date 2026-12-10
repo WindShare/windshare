@@ -4,7 +4,9 @@ use super::state::{
 };
 use crate::{
     desktop::Desktop,
-    localization::{Language, Text, format_bytes, format_speed},
+    localization::{
+        Language, Text, format_bytes, format_bytes_floor, format_bytes_progress, format_speed,
+    },
     receiving::content_path_text,
 };
 use gpui::{Div, prelude::*, px};
@@ -55,10 +57,9 @@ impl Desktop {
                 );
             }
             if transfer.discovery_complete && transfer.discovered_bytes > 0 {
-                parts.push(format!(
-                    "{} / {}",
-                    format_bytes(transfer.completed_bytes),
-                    format_bytes(transfer.discovered_bytes)
+                parts.push(format_bytes_progress(
+                    transfer.completed_bytes,
+                    transfer.discovered_bytes,
                 ));
             } else if transfer.completed_bytes > 0 {
                 parts.push(locale.saved_bytes_label(transfer.completed_bytes));
@@ -85,13 +86,12 @@ impl Desktop {
                 );
             }
             if transfer.discovered_bytes > 0 {
-                parts.push(format!(
-                    "{} / {}",
-                    format_bytes(transfer.completed_bytes),
-                    format_bytes(transfer.discovered_bytes)
+                parts.push(format_bytes_progress(
+                    transfer.completed_bytes,
+                    transfer.discovered_bytes,
                 ));
             } else if transfer.completed_bytes > 0 {
-                parts.push(format_bytes(transfer.completed_bytes));
+                parts.push(format_bytes_floor(transfer.completed_bytes));
             }
         } else {
             // While directory discovery is still streaming, report only monotonically
@@ -102,7 +102,7 @@ impl Desktop {
                 );
             }
             if transfer.completed_bytes > 0 {
-                parts.push(format_bytes(transfer.completed_bytes));
+                parts.push(format_bytes_floor(transfer.completed_bytes));
             }
         }
         parts.join(" · ")

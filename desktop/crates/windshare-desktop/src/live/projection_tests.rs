@@ -170,5 +170,5 @@ fn update_share_formats_file_size_with_shared_byte_formatter() {
 
     let mut share = empty_share();
     update_share(&mut share, &operation, false, false);
-    assert_eq!(share.size.as_deref(), Some("1.0 MiB"));
+    assert_eq!(share.size.as_deref(), Some("1.0 MB"));
 }

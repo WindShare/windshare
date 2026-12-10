@@ -1,4 +1,7 @@
-use super::{Language, Text, format_bytes, format_speed, formatting::sanitize_display_text};
+use super::{
+    Language, Text, format_bytes, format_bytes_floor, format_speed,
+    formatting::sanitize_display_text,
+};
 use windshare_host::{BrowseLoading, ReceivePageError};
 
 /// Minimum discovered entries before displaying incremental scan progress;
@@ -156,7 +159,7 @@ impl Language {
     }
 
     pub fn saved_bytes_label(self, bytes: u64) -> String {
-        let formatted = format_bytes(bytes);
+        let formatted = format_bytes_floor(bytes);
         match self {
             Self::English => format!("{formatted} saved"),
             Self::SimplifiedChinese => format!("已保存 {formatted}"),
@@ -271,7 +274,7 @@ impl Language {
     pub fn resume_guide_banner(self, name: &str, saved_bytes: u64) -> String {
         let safe = sanitize_display_text(name);
         if saved_bytes > 0 {
-            let saved = format_bytes(saved_bytes);
+            let saved = format_bytes_floor(saved_bytes);
             match self {
                 Self::English => format!("Paste the link for “{safe}” ({saved} saved)"),
                 Self::SimplifiedChinese => format!("粘贴链接以继续「{safe}」（已保存 {saved}）"),

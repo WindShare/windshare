@@ -1,4 +1,4 @@
-use crate::localization::{Language, Text, language};
+use crate::localization::{Language, Text, format_bytes, language};
 use crate::{
     desktop::Desktop,
     flow_state::{LinkFeedback, RECEIVE_SAVE_MS, RECEIVED_FILES, ReceiveFlow, SampleBundle},
@@ -163,7 +163,7 @@ impl Desktop {
                                 &format!(
                                     "{} · {}",
                                     locale.files(RECEIVED_FILES.len()),
-                                    SampleBundle::Photos.size()
+                                    format_bytes(SampleBundle::Photos.size_bytes())
                                 ),
                             ))),
                     )
@@ -178,7 +178,7 @@ impl Desktop {
                     .border_t_1()
                     .border_color(theme.border())
                     .children(RECEIVED_FILES.into_iter().enumerate().map(
-                        |(index, (name, size, symbol))| {
+                        |(index, (name, size_bytes, symbol))| {
                             row()
                                 .id(("preview-rx-row", index))
                                 .gap(px(12.))
@@ -196,7 +196,7 @@ impl Desktop {
                                     34.,
                                 ))
                                 .child(theme.label(name, 15.).flex_1())
-                                .child(theme.caption(size))
+                                .child(theme.caption(format_bytes(size_bytes)))
                         },
                     )),
             )
@@ -357,7 +357,7 @@ impl Desktop {
                                     "{} · {} · {}",
                                     SampleBundle::Photos.name(),
                                     locale.files(RECEIVED_FILES.len()),
-                                    SampleBundle::Photos.size()
+                                    format_bytes(SampleBundle::Photos.size_bytes())
                                 ),
                                 16.,
                             )
