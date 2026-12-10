@@ -611,42 +611,63 @@ impl Desktop {
                 self.clear_receive_preview(window, cx);
             }
             FetchOutcome::Failed(reason) => {
-                let source_changed = reason.is_source_changed();
-                let session_source_changed =
-                    self.is_single_file_source_changed_for_session(&session_id, cx);
-                // Reconcile the WS-before-HTTP race with the same drift policy used on snapshot
-                // arrival so a stale non-drift error card never coexists with the needs-new-link banner.
-                if session_source_changed
-                    && should_clear_inline_preview_on_source_drift(
-                        origin,
-                        PreviewLoadState::Failed { source_changed },
-                        false,
-                    )
-                {
-                    tracing::info!(
-                        event = "desktop.receive_preview_cleared_on_settled_source_drift",
-                        session = std::process::id(),
-                        generation,
-                        automatic,
-                        ?reason,
-                    );
-                    self.clear_receive_preview(window, cx);
-                } else {
-                    tracing::warn!(
-                        event = "desktop.receive_preview_failed",
-                        generation,
-                        automatic,
-                        source_changed,
-                        ?reason,
-                    );
-                    if let Some(active) = self.receive_ui.active_preview_mut() {
-                        active.content = PreviewContent::Failed { reason };
-                        active.task = None;
-                    }
-                }
+                self.apply_failed_receive_preview(
+                    generation,
+                    automatic,
+                    origin,
+                    &session_id,
+                    reason,
+                    window,
+                    cx,
+                );
             }
         }
         cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_failed_receive_preview(
+        &mut self,
+        generation: u64,
+        automatic: bool,
+        origin: PreviewOrigin,
+        session_id: &str,
+        reason: PreviewFailureReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source_changed = reason.is_source_changed();
+        let session_source_changed = self.is_single_file_source_changed_for_session(session_id, cx);
+        // Reconcile the WS-before-HTTP race with the same drift policy used on snapshot
+        // arrival so a stale non-drift error card never coexists with the needs-new-link banner.
+        if session_source_changed
+            && should_clear_inline_preview_on_source_drift(
+                origin,
+                PreviewLoadState::Failed { source_changed },
+                false,
+            )
+        {
+            tracing::info!(
+                event = "desktop.receive_preview_cleared_on_settled_source_drift",
+                session = std::process::id(),
+                generation,
+                automatic,
+                ?reason,
+            );
+            self.clear_receive_preview(window, cx);
+        } else {
+            tracing::warn!(
+                event = "desktop.receive_preview_failed",
+                generation,
+                automatic,
+                source_changed,
+                ?reason,
+            );
+            if let Some(active) = self.receive_ui.active_preview_mut() {
+                active.content = PreviewContent::Failed { reason };
+                active.task = None;
+            }
+        }
     }
 
     pub(crate) fn on_receive_preview_overlay_closed(

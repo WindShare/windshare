@@ -78,19 +78,7 @@ fn connect(endpoint: &Endpoint) -> Result<WebSocket<TcpStream>> {
 
 pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<()> {
     let host = Host::start().context("start local engine host")?;
-    *shared.endpoint.lock().expect("endpoint lock") = Some(host.endpoint.clone());
-    tracing::info!(event = "desktop.host_started", session_id = %host.endpoint.session_id,
-        log_directory = %host.endpoint.log_directory);
-    shared.update(|draft| {
-        let session_id = Some(host.endpoint.session_id.clone());
-        let log_directory = (!host.endpoint.log_directory.is_empty())
-            .then(|| host.endpoint.log_directory.as_str().into());
-        if draft.read().session_id != session_id || draft.read().log_directory != log_directory {
-            let model = draft.write();
-            model.session_id = session_id;
-            model.log_directory = log_directory;
-        }
-    });
+    publish_host_endpoint(shared, &host.endpoint);
     let mut sequence = 0_u64;
     let mut pending = BTreeMap::new();
     while !shared.closing.load(Ordering::Acquire) {
@@ -113,14 +101,41 @@ pub fn run(shared: &Shared, commands: &Receiver<Command>) -> Result<()> {
             .wake
             .wait(&mut polling::Events::new(), Some(RETRY_INTERVAL))?;
     }
+    shutdown_host(shared, host)
+}
+
+fn publish_host_endpoint(shared: &Shared, endpoint: &Endpoint) {
+    *shared.endpoint.lock().expect("endpoint lock") = Some(endpoint.clone());
+    tracing::info!(
+        event = "desktop.host_started",
+        session_id = %endpoint.session_id,
+        log_directory = %endpoint.log_directory
+    );
+    shared.update(|draft| {
+        let session_id = Some(endpoint.session_id.clone());
+        let log_directory =
+            (!endpoint.log_directory.is_empty()).then(|| endpoint.log_directory.as_str().into());
+        if draft.read().session_id != session_id || draft.read().log_directory != log_directory {
+            let model = draft.write();
+            model.session_id = session_id;
+            model.log_directory = log_directory;
+        }
+    });
+}
+
+fn shutdown_host(shared: &Shared, host: Host) -> Result<()> {
     *shared.endpoint.lock().expect("endpoint lock") = None;
     shared.update(|draft| draft.set_connection(Connection::Closing));
     let session_id = host.endpoint.session_id.clone();
     let started = Instant::now();
     tracing::info!(event = "desktop.host_shutdown_started", %session_id);
     let result = host.close();
-    tracing::info!(event = "desktop.host_joined", %session_id,
-        elapsed_ms = started.elapsed().as_millis(), success = result.is_ok());
+    tracing::info!(
+        event = "desktop.host_joined",
+        %session_id,
+        elapsed_ms = started.elapsed().as_millis(),
+        success = result.is_ok()
+    );
     result
 }
 

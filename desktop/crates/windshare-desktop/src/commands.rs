@@ -44,6 +44,26 @@ impl Desktop {
         cx.notify();
     }
 
+    fn paste_into_input(
+        &mut self,
+        input: &gpui::Entity<windshare_ui::Input>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pasted = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        if let Some(text) = pasted {
+            input.update(cx, |field, cx| field.set_value(text, cx));
+        } else {
+            self.notify(Text::ClipboardEmpty, cx);
+        }
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     pub fn dispatch(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         tracing::info!(operation = "desktop.action", session = std::process::id(), action = ?action, preview = self.runtime.is_preview());
         match action {
@@ -84,35 +104,12 @@ impl Desktop {
                 }
             }
             Action::PasteLink => {
-                let pasted = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty());
-                if let Some(text) = pasted {
-                    self.link_input
-                        .update(cx, |input, cx| input.set_value(text, cx));
-                } else {
-                    self.notify(Text::ClipboardEmpty, cx);
-                }
-                let focus = self.link_input.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
+                let input = self.link_input.clone();
+                self.paste_into_input(&input, window, cx);
             }
             Action::PasteKey => {
-                let pasted = cx
-                    .read_from_clipboard()
-                    .and_then(|item| item.text())
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty());
-                if let Some(text) = pasted {
-                    self.receive_ui
-                        .key_input
-                        .update(cx, |input, cx| input.set_value(text, cx));
-                } else {
-                    self.notify(Text::ClipboardEmpty, cx);
-                }
-                let focus = self.receive_ui.key_input.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
+                let input = self.receive_ui.key_input.clone();
+                self.paste_into_input(&input, window, cx);
             }
             Action::SavePreview => self.save_preview(window, cx),
             Action::ResetReceive => {

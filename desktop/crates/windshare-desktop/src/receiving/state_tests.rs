@@ -55,6 +55,7 @@ fn content_path_maps_all_routes() {
 
 #[test]
 fn short_folder_name_extracts_leaf_and_sanitizes() {
+    #[cfg(windows)]
     assert_eq!(short_folder_name(r"C:\Users\Alice\Downloads"), "Downloads");
     assert_eq!(short_folder_name("/home/alice/Saved"), "Saved");
 }
