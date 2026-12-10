@@ -40,13 +40,12 @@ import { projectDraft, scopeSelection } from './draft/model'
 import { SelectionDraftScope } from './draft/scope'
 import { ReceiverExperienceObservability } from './experience/observability'
 import { suppressesPreviewOriginalDownload, type ReceiverSnapshot, type ShareIdentity } from './model'
-import type { KeySubmissionOutcome } from './portal/commands'
 import { ReceiveOperationTransitions } from './operation-ownership/transitions'
 import { presentReceiveOutput } from './output'
 import { PreviewController } from './preview-controller'
 
 export { formatPublicError } from '../application/browser-share/capability-lifecycle'
-export type { DiagnosticFormatter, SecurityMilestone } from '../application/browser-share/capability-lifecycle'
+export type { DiagnosticFormatter } from '../application/browser-share/capability-lifecycle'
 export { captureLocation } from './capability/location'
 export type { CapturedLocation, LocationCaptureOptions } from './capability/location'
 export type { ReceiverControllerOptions } from './controller/contracts'
@@ -71,7 +70,6 @@ export class ReceiverController {
   readonly #operationTransitions: ReceiveOperationTransitions
   readonly #draftScope = new SelectionDraftScope()
   #snapshot: ReceiverSnapshot
-  #pageUrl = ''
   #joined: JoinedBrowserShare | undefined
   #disposed = false
 
@@ -164,7 +162,6 @@ export class ReceiverController {
       setSnapshot: snapshot => { this.#snapshot = snapshot },
       publish: snapshot => this.#publish(snapshot),
       publicError: error => this.#publicError(error),
-      onPageUrl: pageUrl => { this.#pageUrl = pageUrl },
       recordIntent: action => this.recordExperienceIntent(action),
       requestReconnect: () => this.requestReconnect(),
       beginSelectionProjection: joined => this.#beginSelectionProjection(joined),
@@ -188,7 +185,6 @@ export class ReceiverController {
 
   initialize(captured: CapturedLocation): void {
     if (this.#disposed) return
-    this.#pageUrl = captured.pageUrl
     this.openLocation(captured)
   }
 
@@ -202,15 +198,6 @@ export class ReceiverController {
       // Optional presentation intent must not prevent a capability from joining.
     }
     if (captured.capabilityInput !== null) this.#joins.open(captured.capabilityInput, captured.pageUrl).catch(() => undefined)
-  }
-
-  submitKey(input: string): KeySubmissionOutcome {
-    if (this.#disposed) return 'ignored'
-    if (input.trim().length === 0) return 'invalid'
-    this.openLocation({ capabilityInput: input.trim(), pageUrl: this.#pageUrl })
-    // The form clears its password field in this same stack before join can reject.
-    this.#capabilityLifecycle.notify('key-cleared')
-    return 'accepted'
   }
 
   requestReconnect(): void {

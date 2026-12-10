@@ -496,9 +496,8 @@ describe('v2 receiver capability lifecycle', () => {
     expect(Object.isFrozen(captured)).toBe(true)
   })
 
-  it('publishes key clearing synchronously and redacts nested gateway failures before UI state', async () => {
+  it('redacts bare capability keys from nested gateway failures before publishing UI state', async () => {
     const key = 'actual-separate-key-for-this-invocation'
-    const milestones: string[] = []
     const gatewayInputs: string[] = []
     const gateway = {
       join: async (input: string) => {
@@ -509,13 +508,10 @@ describe('v2 receiver capability lifecycle', () => {
         )
       },
     } as unknown as BrowserReceiverGateway
-    const controller = new ReceiverController(gateway, {
-      onSecurityMilestone: (milestone) => milestones.push(milestone),
-    })
+    const controller = new ReceiverController(gateway)
     controller.initialize({ capabilityInput: null, pageUrl: 'https://receiver.invalid/s/share' })
 
-    controller.submitKey(key)
-    expect(milestones).toEqual(['key-cleared'])
+    controller.openLocation({ capabilityInput: key, pageUrl: 'https://receiver.invalid/s/share' })
     expect(gatewayInputs).toEqual([])
     await turns()
 

@@ -45,7 +45,6 @@ export interface ShareJoinCoordinatorOptions {
   readonly setSnapshot: (snapshot: ReceiverSnapshot) => void
   readonly publish: (snapshot: ReceiverSnapshot) => void
   readonly publicError: (error: unknown) => string
-  readonly onPageUrl: (pageUrl: string) => void
   readonly recordIntent: (action: string) => void
   readonly requestReconnect: () => void
   readonly beginSelectionProjection: (joined: JoinedBrowserShare) => void
@@ -88,7 +87,6 @@ export class ShareJoinCoordinator {
         this.#options.publish({ ...this.#options.snapshot(), error: { kind: 'blocked', reason } })
         return 'blocked'
       }
-      this.#options.onPageUrl(pageUrl)
       return await this.#joinOwned(lease, pageUrl) ? 'joined' : 'failed'
     }).then(decision => {
       if (this.#options.isDisposed()) return

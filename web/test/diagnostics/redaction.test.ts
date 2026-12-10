@@ -221,7 +221,7 @@ describe('diagnostic redaction boundaries', () => {
       joinError = new Error('join rejected', {
         cause: new Error(`rejected bare capability ${separateKey}`),
       })
-      controller.submitKey(separateKey)
+      controller.openLocation({ pageUrl: 'https://windshare.top/', capabilityInput: separateKey })
       await new Promise(resolve => setTimeout(resolve, 0))
 
       const bundle = runtime.export()

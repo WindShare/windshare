@@ -368,12 +368,13 @@ export async function mountGallery(scenario: Scenario = 'folder'): Promise<void>
   toolbar.append(label)
   document.body.replaceChildren(toolbar, container)
   root = createRoot(container)
-  const controller = active as unknown as ReceiverController
+  const gallery = active
+  const controller = gallery as unknown as ReceiverController
   function PortalSurface() {
     const [open, setOpen] = useState(false)
     const copy = usePortalCopy()
     return <PortalApp
-      controller={controller}
+      controller={gallery}
       downloads={<ReceiverDownloads
         controller={controller}
         open={open}

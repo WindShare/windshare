@@ -307,8 +307,8 @@ describe('ReceiverController share report lifecycle', () => {
     expect(controller.getSnapshot().reportUrl).toBeNull()
     expect(cancellingReport.closed).toBe(true)
 
-    // Submitting an invalid key from KeyForm must keep reportUrl null.
-    controller.submitKey('invalid-key-input')
+    // Opening an invalid capability input must keep reportUrl null.
+    controller.openLocation({ capabilityInput: 'invalid-key-input', pageUrl: PAGE_URL })
     await waitForController(controller, s => s.phase === 'failed')
     expect(controller.getSnapshot().reportUrl).toBeNull()
 

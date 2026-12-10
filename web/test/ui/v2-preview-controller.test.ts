@@ -216,7 +216,7 @@ describe('v2 preview click controller boundary', () => {
 
     controller.initialize({ capabilityInput: 'first-key', pageUrl: 'https://receiver.invalid/s/share' })
     await waitFor(() => pending.length === 1)
-    controller.submitKey('second-key')
+    controller.openLocation({ capabilityInput: 'second-key', pageUrl: 'https://receiver.invalid/s/share' })
     await waitFor(() => pending.length === 2)
     expect(pending).toHaveLength(2)
 
@@ -1033,11 +1033,11 @@ describe('preview fresh download, modal task failure routing, and shareScope vis
     const unsubScope = controller.presentation.shareScope.subscribe(() => { scopeNotifications += 1 })
     controller.toggleSelection(fileB.idText)
     expect(scopeNotifications).toBe(0)
-    controller.submitKey('share-b')
+    controller.openLocation({ capabilityInput: 'share-b', pageUrl: 'https://receiver.invalid/s/a' })
     await waitFor(() => controller.presentation.shareScope.getSnapshot().shareInstance === shareBId)
     const scopeB = controller.presentation.shareScope.getSnapshot()
     expect(scopeB.visitId).toBeGreaterThan(scopeA1.visitId)
-    controller.submitKey('share-a-again')
+    controller.openLocation({ capabilityInput: 'share-a-again', pageUrl: 'https://receiver.invalid/s/a' })
     await waitFor(() => controller.presentation.shareScope.getSnapshot().shareInstance === shareAId)
     const scopeA2 = controller.presentation.shareScope.getSnapshot()
     expect(scopeA2.visitId).toBeGreaterThan(scopeB.visitId)

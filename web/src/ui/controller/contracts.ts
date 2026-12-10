@@ -1,4 +1,4 @@
-import type { DiagnosticFormatter, SecurityMilestone } from '../../application/browser-share/capability-lifecycle'
+import type { DiagnosticFormatter } from '../../application/browser-share/capability-lifecycle'
 import type { FailureReporter } from '../../application/diagnostics/receive-trace'
 import type { ReceiverTraceEvent } from '../../application/receive/contracts'
 import type { ReceiveRuntimePorts } from '../../application/receive/coordinator'
@@ -13,7 +13,6 @@ export interface CapabilityIntakePort {
 export interface ReceiverControllerOptions extends ReceiveRuntimePorts {
   readonly capabilityIntake?: CapabilityIntakePort
   readonly diagnosticFormatter?: DiagnosticFormatter
-  readonly onSecurityMilestone?: (milestone: SecurityMilestone) => void
   readonly preferences?: PresentationPreferences
   readonly trace?: TraceSource<ReceiverTraceEvent>
   readonly recordFailure?: FailureReporter

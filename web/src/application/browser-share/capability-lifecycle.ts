@@ -5,8 +5,6 @@ import {
 } from '../../security/capability-redactor'
 import { formatDiagnosticValue } from '../../security/diagnostic-formatter'
 
-export type SecurityMilestone = 'location-cleared' | 'key-cleared'
-
 export type DiagnosticFormatter = (
   error: unknown,
   redactor: CapabilityRedactor | undefined,
@@ -14,7 +12,6 @@ export type DiagnosticFormatter = (
 
 export interface CapabilityLifecycleOptions {
   readonly diagnosticFormatter?: DiagnosticFormatter
-  readonly onSecurityMilestone?: (milestone: SecurityMilestone) => void
 }
 
 /**
@@ -31,18 +28,16 @@ export interface CapabilityJoinLease {
 }
 
 /**
- * Owns capability redactors, security milestones, and error publication for a
+ * Owns capability redactors, join leases, and error publication for a
  * receiver instance. The controller delegates this boundary so navigation and
  * transfer orchestration cannot accidentally reintroduce secret retention.
  */
 export class CapabilityInputLifecycle {
   readonly #diagnosticFormatter: DiagnosticFormatter
-  readonly #onSecurityMilestone: ((milestone: SecurityMilestone) => void) | undefined
   #redactor: CapabilityRedactor | undefined
 
   constructor(options: CapabilityLifecycleOptions = {}) {
     this.#diagnosticFormatter = options.diagnosticFormatter ?? formatPublicError
-    this.#onSecurityMilestone = options.onSecurityMilestone
   }
 
   beginJoin(input: string, pageUrl: string): CapabilityJoinLease {
@@ -63,10 +58,6 @@ export class CapabilityInputLifecycle {
 
   diagnosticError(error: unknown): unknown {
     return this.#redactor === undefined ? formatDiagnosticValue(error) : this.#redactor.value(error)
-  }
-
-  notify(milestone: SecurityMilestone): void {
-    notifySecurityMilestone(this.#onSecurityMilestone, milestone)
   }
 
   clear(): void {
@@ -162,16 +153,4 @@ function diagnosticMessageFromDetached(value: unknown): string | undefined {
     }
   }
   return undefined
-}
-
-function notifySecurityMilestone<Milestone extends SecurityMilestone>(
-  observer: ((milestone: Milestone) => void) | undefined,
-  milestone: Milestone,
-): void {
-  try {
-    observer?.(milestone)
-  } catch {
-    // Security probes are observers only; a test hook cannot own receiver
-    // lifecycle or turn a successful erase into a user-visible failure.
-  }
 }
