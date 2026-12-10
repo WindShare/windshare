@@ -134,7 +134,22 @@ for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
   assert_contains "$cf_deploy_workflow" 'cancel-in-progress: false'
   assert_contains "$cf_deploy_workflow" 'scripts/deploy/cloudflare/run.mjs --validate'
   assert_not_contains "$cf_deploy_workflow" 'inputs.source'
+  assert_contains "$cf_deploy_workflow" 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}'
+  assert_contains "$cf_deploy_workflow" 'WORKFLOW_REF: ${{ github.ref }}'
+  awk '
+    /^[[:space:]]+- name: Verify default-branch workflow authority$/ && !verify_line { verify_line = NR }
+    /^[[:space:]]+- uses: actions\/checkout@v7$/ && !checkout_line { checkout_line = NR }
+    END { exit !(verify_line && checkout_line && verify_line < checkout_line) }
+  ' "$cf_deploy_workflow" ||
+    fail "$cf_deploy_workflow must verify default-branch workflow authority before the first checkout"
 done
+awk '
+  /^  deploy-release:$/ { in_job = 1; next }
+  in_job && /^    steps:$/ { in_job = 0 }
+  in_job && /^    if:/ { found_if = 1 }
+  END { exit found_if }
+' "$cloudflare_relay" ||
+  fail "$cloudflare_relay deploy-release job must not silently skip via job-level if"
 assert_contains "$cloudflare_relay" 'workflow_dispatch:'
 assert_contains "$cloudflare_relay" 'INPUT_VERSION: ${{ inputs.version }}'
 assert_precedes "$cloudflare_relay" \
@@ -162,6 +177,20 @@ assert_contains "$cloudflare_relay_main" '.github/workflows/cloudflare-relay-mai
 assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/release/**'"
 assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/smoke.mjs'"
 assert_contains "$cloudflare_relay_main" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
+awk '
+  /^  preflight-main:$/ { in_job = 1; next }
+  in_job && /^    if:/ { in_if = 1; next }
+  in_if && /^    [a-z]/ { in_if = 0; in_job = 0 }
+  in_if { expr = expr " " $0 }
+  END {
+    gsub(/[[:space:]]+/, " ", expr)
+    sub(/^ /, "", expr)
+    sub(/ $/, "", expr)
+    expected = "github.event_name == '\''workflow_dispatch'\'' || ( github.event_name == '\''push'\'' && vars.CLOUDFLARE_AUTO_DEPLOY_MAIN == '\''true'\'' && github.ref == format('\''refs/heads/{0}'\'', github.event.repository.default_branch) )"
+    exit !(expr == expected)
+  }
+' "$cloudflare_relay_main" ||
+  fail "$cloudflare_relay_main preflight-main must allow manual dispatch to fail loudly while skipping unconfigured or non-default pushes"
 assert_contains "$cloudflare_relay_main" 'needs: preflight-main'
 assert_contains "$cloudflare_relay_main" 'needs: [preflight-main, verify]'
 assert_contains "$cloudflare_relay_main" 'caller_managed: true'
