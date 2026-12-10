@@ -113,9 +113,19 @@ assert_precedes "$workflow" 'run: worker-build --release --locked' \
   'scripts/deploy/cloudflare/release/package.mjs package'
 assert_precedes "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package' \
   'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'skip_bundle_smoke:'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'scripts/deploy/cloudflare/release/package.mjs package'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
+awk '
+  /^[[:space:]]+- name: Smoke-test prebuilt Cloudflare bundle packaging$/ { in_step = 1; next }
+  in_step && /^[[:space:]]+- / { in_step = 0 }
+  in_step && /if: inputs\.skip_bundle_smoke != true/ { saw_guard = 1 }
+  END { exit !saw_guard }
+' .github/workflows/cloudflare-relay-verify.yml ||
+  fail ".github/workflows/cloudflare-relay-verify.yml bundle smoke step must check inputs.skip_bundle_smoke != true"
+assert_contains .github/workflows/cloudflare-relay.yml 'skip_bundle_smoke: true'
+assert_contains "$ci" 'workflow_dispatch:'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source release'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source main'
 assert_precedes .github/workflows/cloudflare-relay.yml \

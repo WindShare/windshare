@@ -189,6 +189,7 @@ jobs:
     uses: ./.github/workflows/cloudflare-relay-verify.yml
     with:
       caller_managed: true
+      skip_bundle_smoke: true
 
   deploy-main:
     name: Deploy default branch source

@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches:
@@ -23,7 +24,8 @@ jobs:
   static:
     name: Static analysis
     # Forks syncing main for self-hosting should not run the full multi-OS CI matrix;
-    # pull requests always run, and forks can opt into push CI with WINDSHARE_CI_ENABLED=true.
+    # pull requests and manual dispatches always run, and forks can opt into push CI
+    # with WINDSHARE_CI_ENABLED=true.
     if: &ci-run >-
       github.event_name != 'push' ||
       github.repository == 'WindShare/windshare' ||

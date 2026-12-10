@@ -4,7 +4,12 @@ on:
   workflow_call:
     inputs:
       caller_managed:
-        description: The deployment workflow owns verification for this run.
+        description: The deployment workflow owns verification gating for this run.
+        type: boolean
+        required: false
+        default: false
+      skip_bundle_smoke:
+        description: Skip prebuilt release-bundle packaging smoke (used by source deployments).
         type: boolean
         required: false
         default: false
@@ -104,7 +109,10 @@ jobs:
       - name: Check local access and managed TURN lifecycle
         working-directory: relay-rust/crates/relay-cloudflare
         run: npm run test:access
+      # Prebuilt release-bundle packaging is only relevant to standalone CI and releases;
+      # source-based deployments opt out explicitly via skip_bundle_smoke.
       - name: Smoke-test prebuilt Cloudflare bundle packaging
+        if: inputs.skip_bundle_smoke != true
         run: |
           set -euo pipefail
           commit_sha="$(git rev-parse HEAD)"

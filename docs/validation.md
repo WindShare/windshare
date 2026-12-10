@@ -79,7 +79,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 
 ## Ordinary GitHub CI
 
-[CI](../.github/workflows/ci.yml) runs on pull requests and on `main` pushes in `WindShare/windshare` (forks skip automatic push CI unless `WINDSHARE_CI_ENABLED=true`, so syncing for self-hosting avoids unnecessary runs). A newer run cancels an older in-progress run of the same ref.
+[CI](../.github/workflows/ci.yml) runs on pull requests, manual dispatches, and `main` pushes in `WindShare/windshare` (forks skip automatic push CI unless `WINDSHARE_CI_ENABLED=true`, so syncing for self-hosting avoids unnecessary runs). A newer run cancels an older in-progress run of the same ref.
 
 | Job | Runs |
 |---|---|
@@ -103,8 +103,8 @@ pull requests and `main` pushes (upstream, or forks with `WINDSHARE_CI_ENABLED=t
 **Deploy private relay** defaults to self-contained prebuilt release bundles
 (`windshare-cloudflare-vX.Y.Z.tar.gz`) verified with SHA-256 and GitHub build provenance
 attestations on manual runs; selecting `source=main` or opting into automatic `main` pushes with
-`CLOUDFLARE_AUTO_DEPLOY_MAIN=true` runs **Private relay verification** before building and
-publishing from the fork's default branch. Frontend-only deployments skip relay verification and Rust
+`CLOUDFLARE_AUTO_DEPLOY_MAIN=true` runs **Private relay verification** (skipping release-bundle
+packaging smoke) before building and publishing from the fork's default branch. Frontend-only deployments skip relay verification and Rust
 builds. See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.
