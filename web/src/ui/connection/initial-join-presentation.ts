@@ -7,10 +7,15 @@ export interface InitialJoinCardInput {
   readonly fallbackStatus: string
   readonly online: boolean
   readonly slowElapsed: boolean
-  readonly retryingFeedback: boolean
   readonly retrySeconds: number
   readonly cooldownSeconds: number
   readonly t: typeof receiverCopy.en.connection
+}
+
+export interface InitialJoinReconnectAction {
+  readonly emphasis: 'primary' | 'secondary'
+  readonly disabled: boolean
+  readonly label: string
 }
 
 export interface InitialJoinCardModel {
@@ -20,9 +25,7 @@ export interface InitialJoinCardModel {
   readonly title: string
   readonly subtitle: string | null
   readonly countdown: string | null
-  readonly showReconnect: boolean
-  readonly reconnectDisabled: boolean
-  readonly reconnectLabel: string
+  readonly reconnect: InitialJoinReconnectAction | null
   readonly showContinueWaiting: boolean
   readonly showRefreshReassurance: boolean
   readonly showDiagnostics: boolean
@@ -41,9 +44,11 @@ function presentPaused(
     title: join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable,
     subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus,
     countdown: coolingDown ? t.retryAvailableIn(cooldownSeconds) : null,
-    showReconnect: true,
-    reconnectDisabled: coolingDown,
-    reconnectLabel: coolingDown ? t.pleaseWait : t.reconnect,
+    reconnect: {
+      emphasis: 'primary',
+      disabled: coolingDown,
+      label: coolingDown ? t.pleaseWait : t.reconnect,
+    },
     showContinueWaiting: true,
     showRefreshReassurance: false,
     showDiagnostics: true,
@@ -59,9 +64,21 @@ function formatRetryCountdown(
   return retrySeconds > 0 ? t.retryIn(retrySeconds) : t.retryShortly
 }
 
+function waitingReconnectAction(
+  retryAt: number | undefined,
+  coolingDown: boolean,
+  t: typeof receiverCopy.en.connection,
+): InitialJoinReconnectAction | null {
+  if (retryAt === undefined) return null
+  return {
+    emphasis: 'secondary',
+    disabled: coolingDown,
+    label: coolingDown ? t.pleaseWait : t.retryNow,
+  }
+}
+
 function presentBandwidthWaiting(
   join: Extract<InitialJoinState, { kind: 'waiting' }>,
-  retryingFeedback: boolean,
   retrySeconds: number,
   coolingDown: boolean,
   t: typeof receiverCopy.en.connection,
@@ -73,9 +90,7 @@ function presentBandwidthWaiting(
     title: t.waitingBandwidth,
     subtitle: t.bandwidthStatus,
     countdown: formatRetryCountdown(join.retryAt, retrySeconds, t),
-    showReconnect: join.retryAt !== undefined,
-    reconnectDisabled: coolingDown || retryingFeedback,
-    reconnectLabel: coolingDown ? t.pleaseWait : t.reconnect,
+    reconnect: waitingReconnectAction(join.retryAt, coolingDown, t),
     showContinueWaiting: false,
     showRefreshReassurance: true,
     showDiagnostics: false,
@@ -84,7 +99,6 @@ function presentBandwidthWaiting(
 
 function presentRetryingWaiting(
   join: Extract<InitialJoinState, { kind: 'waiting' }>,
-  retryingFeedback: boolean,
   retrySeconds: number,
   coolingDown: boolean,
   t: typeof receiverCopy.en.connection,
@@ -97,11 +111,9 @@ function presentRetryingWaiting(
     activeMotion: true,
     icon: 'connection',
     title: t.connectingSender,
-    subtitle: retryingFeedback ? t.reconnectingNow : null,
+    subtitle: null,
     countdown,
-    showReconnect: true,
-    reconnectDisabled: coolingDown || retryingFeedback,
-    reconnectLabel: coolingDown ? t.pleaseWait : t.reconnect,
+    reconnect: waitingReconnectAction(join.retryAt, coolingDown, t),
     showContinueWaiting: false,
     showRefreshReassurance: true,
     showDiagnostics: false,
@@ -110,49 +122,40 @@ function presentRetryingWaiting(
 
 function presentWaiting(
   join: Extract<InitialJoinState, { kind: 'waiting' }>,
-  retryingFeedback: boolean,
   retrySeconds: number,
   cooldownSeconds: number,
   t: typeof receiverCopy.en.connection,
 ): InitialJoinCardModel {
   const coolingDown = cooldownSeconds > 0
   if (join.reason === 'bandwidth') {
-    return presentBandwidthWaiting(join, retryingFeedback, retrySeconds, coolingDown, t)
+    return presentBandwidthWaiting(join, retrySeconds, coolingDown, t)
   }
   if (join.reason === 'retrying') {
-    return presentRetryingWaiting(join, retryingFeedback, retrySeconds, coolingDown, t)
+    return presentRetryingWaiting(join, retrySeconds, coolingDown, t)
   }
+  // In continuous sender-waiting mode, retryAt === undefined means a probe is
+  // currently in flight; keep the slot disabled like ConnectionRecovery so it
+  // neither shifts layout nor implies canceling the active handshake.
+  const reconnect: InitialJoinReconnectAction = join.retryAt === undefined
+    ? { emphasis: 'secondary', disabled: true, label: t.connecting }
+    : { emphasis: 'secondary', disabled: coolingDown, label: coolingDown ? t.pleaseWait : t.retryNow }
   return {
     tone: 'retrying',
     activeMotion: true,
     icon: 'connection',
     title: t.waitingSender,
-    subtitle: retryingFeedback ? t.reconnectingNow : t.senderStatus,
+    subtitle: t.senderStatus,
     countdown: formatRetryCountdown(join.retryAt, retrySeconds, t),
-    showReconnect: true,
-    reconnectDisabled: coolingDown || retryingFeedback,
-    reconnectLabel: coolingDown ? t.pleaseWait : t.reconnect,
+    reconnect,
     showContinueWaiting: false,
     showRefreshReassurance: true,
     showDiagnostics: false,
   }
 }
 
-function connectingSubtitle(
-  attempt: number,
-  slowElapsed: boolean,
-  retryingFeedback: boolean,
-  t: typeof receiverCopy.en.connection,
-): string | null {
-  if (retryingFeedback) return t.reconnectingNow
-  if (attempt >= 2) return t.retryAttempt(attempt)
-  if (slowElapsed) return t.slowConnection
-  return null
-}
-
 /** Pure projection from connection timing and online state to focused initial-join UI. */
 export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoinCardModel {
-  const { join, fallbackStatus, online, slowElapsed, retryingFeedback, retrySeconds, cooldownSeconds, t } = input
+  const { join, fallbackStatus, online, slowElapsed, retrySeconds, cooldownSeconds, t } = input
   if (!online) {
     return {
       tone: 'offline',
@@ -161,9 +164,7 @@ export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoin
       title: t.offlineTitle,
       subtitle: t.offlineStatus,
       countdown: null,
-      showReconnect: true,
-      reconnectDisabled: true,
-      reconnectLabel: t.reconnect,
+      reconnect: { emphasis: 'secondary', disabled: true, label: t.reconnect },
       showContinueWaiting: false,
       showRefreshReassurance: false,
       showDiagnostics: false,
@@ -171,22 +172,20 @@ export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoin
   }
   if (join?.kind === 'paused') return presentPaused(join, cooldownSeconds, t)
   if (join?.kind === 'waiting') {
-    return presentWaiting(join, retryingFeedback, retrySeconds, cooldownSeconds, t)
+    return presentWaiting(join, retrySeconds, cooldownSeconds, t)
   }
-  const attempt = join?.attempt ?? 1
-  const slowOrRetrying = slowElapsed || attempt >= 2 || retryingFeedback
+  // Active handshakes never expose a manual reconnect button; after the slow
+  // threshold we reassure the user without tempting them to abort progress.
   return {
-    tone: slowOrRetrying ? 'retrying' : 'connecting',
+    tone: 'connecting',
     activeMotion: true,
     icon: 'connection',
     title: join === undefined ? (fallbackStatus || t.connectingSender) : t.connectingSender,
-    subtitle: connectingSubtitle(attempt, slowElapsed, retryingFeedback, t),
+    subtitle: slowElapsed ? t.slowConnection : null,
     countdown: null,
-    showReconnect: slowOrRetrying,
-    reconnectDisabled: retryingFeedback,
-    reconnectLabel: t.reconnect,
+    reconnect: null,
     showContinueWaiting: false,
-    showRefreshReassurance: slowOrRetrying,
+    showRefreshReassurance: slowElapsed,
     showDiagnostics: false,
   }
 }

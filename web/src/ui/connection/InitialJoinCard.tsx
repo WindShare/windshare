@@ -9,7 +9,6 @@ import { useCountdownSeconds } from './countdown'
 import { presentInitialJoinCard } from './initial-join-presentation'
 
 const SLOW_JOIN_REVEAL_MS = 4_000
-const RECONNECT_FEEDBACK_MS = 1_500
 
 function subscribeOnline(listener: () => void): () => void {
   if (typeof window === 'undefined') return () => undefined
@@ -38,19 +37,24 @@ export function InitialJoinCard({
 }) {
   const t = useCopy(receiverCopy).connection
   const online = useSyncExternalStore(subscribeOnline, readOnline, () => true)
-  const [slowElapsed, setSlowElapsed] = useState(false)
-  const [retryingFeedback, setRetryingFeedback] = useState(false)
+  const isPaused = join?.kind === 'paused'
+  const [slowWindow, setSlowWindow] = useState({ round: 0, wasPaused: false, elapsed: false })
+  if (slowWindow.wasPaused !== isPaused) {
+    setSlowWindow({
+      round: isPaused ? slowWindow.round : slowWindow.round + 1,
+      wasPaused: isPaused,
+      elapsed: false,
+    })
+  }
 
   useEffect(() => {
-    const timer = window.setTimeout(() => setSlowElapsed(true), SLOW_JOIN_REVEAL_MS)
+    if (isPaused) return
+    const round = slowWindow.round
+    const timer = window.setTimeout(() => {
+      setSlowWindow(current => (current.round === round ? { ...current, elapsed: true } : current))
+    }, SLOW_JOIN_REVEAL_MS)
     return () => window.clearTimeout(timer)
-  }, [])
-
-  useEffect(() => {
-    if (!retryingFeedback) return
-    const timer = window.setTimeout(() => setRetryingFeedback(false), RECONNECT_FEEDBACK_MS)
-    return () => window.clearTimeout(timer)
-  }, [retryingFeedback])
+  }, [isPaused, slowWindow.round])
 
   const retryAt = join?.kind === 'waiting' ? join.retryAt : undefined
   let cooldownUntil: number | undefined
@@ -63,18 +67,11 @@ export function InitialJoinCard({
     join,
     fallbackStatus: status,
     online,
-    slowElapsed,
-    retryingFeedback,
+    slowElapsed: slowWindow.elapsed,
     retrySeconds,
     cooldownSeconds,
     t,
   })
-
-  const handleReconnect = () => {
-    if (model.reconnectDisabled) return
-    setRetryingFeedback(true)
-    controller.requestReconnect()
-  }
 
   return <section className="focused-stage" aria-label={model.title}>
     <div
@@ -95,18 +92,15 @@ export function InitialJoinCard({
         </p>
       )}
       <div className="connecting-card-actions" data-layout={model.showContinueWaiting ? 'triple' : 'pair'}>
-        {model.showReconnect && (
+        {model.reconnect !== null && (
           <button
             type="button"
-            className="primary-action"
-            disabled={model.reconnectDisabled}
-            onClick={handleReconnect}
+            className={model.reconnect.emphasis === 'primary' ? 'primary-action' : 'connecting-secondary-action'}
+            disabled={model.reconnect.disabled}
+            onClick={() => controller.requestReconnect()}
           >
-            <ReceiverIcon
-              name="refresh"
-              className={retryingFeedback ? 'connecting-retry-icon-spinning' : ''}
-            />
-            <span>{model.reconnectLabel}</span>
+            {!model.reconnect.disabled && <ReceiverIcon name="refresh" />}
+            <span>{model.reconnect.label}</span>
           </button>
         )}
         {model.showContinueWaiting && (

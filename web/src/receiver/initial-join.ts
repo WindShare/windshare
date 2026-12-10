@@ -26,13 +26,6 @@ export type InitialJoinState =
     }
 type JoinChoice = 'retry' | 'continue'
 
-class ManualRetryInterrupt extends Error {
-  constructor() {
-    super('Initial join attempt interrupted for explicit retry')
-    this.name = 'ManualRetryInterrupt'
-  }
-}
-
 interface JoinFailure {
   readonly error: unknown
   readonly reason: JoinPauseReason
@@ -55,25 +48,19 @@ export class InitialJoinUnavailableError extends Error {
 /** The gateway keeps its capability while this control waits for an explicit extension. */
 export class InitialJoinControl {
   #choose: ((choice: JoinChoice) => void) | undefined
-  #interruptAttempt: (() => void) | undefined
   readonly #wake = new RecoveryWake()
   #explicit = false
-  #resetWindow = false
 
   request(choice: JoinChoice): void {
     if (this.#choose !== undefined) {
       this.#choose(choice)
       return
     }
-    this.#explicit = true
-    if (choice === 'retry') {
-      this.#resetWindow = true
-      if (this.#interruptAttempt !== undefined) {
-        this.#interruptAttempt()
-        return
-      }
+    // Releasing client backoff never cancels an in-flight handshake,
+    // overrides a server cooldown, or extends the initial join window.
+    if (choice === 'retry' && this.#wake.request()) {
+      this.#explicit = true
     }
-    this.#wake.request()
   }
 
   wake(): void {
@@ -86,21 +73,9 @@ export class InitialJoinControl {
     return explicit
   }
 
-  consumeWindowReset(): boolean {
-    const reset = this.#resetWindow
-    this.#resetWindow = false
-    return reset
-  }
-
-  bindAttempt(interrupt: () => void): () => void {
-    this.#interruptAttempt = interrupt
-    return () => {
-      if (this.#interruptAttempt === interrupt) this.#interruptAttempt = undefined
-    }
-  }
-
-  sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<void> {
-    return this.#wake.sleep(clock, milliseconds, signal)
+  async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<boolean> {
+    await this.#wake.sleep(clock, milliseconds, signal)
+    return this.#explicit
   }
 
   async wait(
@@ -174,26 +149,16 @@ class InitialJoinRecovery<T> {
     try {
       while (true) {
         this.#options.signal.throwIfAborted()
-        this.#applyManualRetryWindowReset()
         await this.#ensureWindow()
         const nextAttempt = this.#attempt + 1
         this.#publish(this.#continuous
           ? { kind: 'waiting', reason: 'sender', attempt: nextAttempt }
           : { kind: 'connecting', attempt: nextAttempt })
-        try { return await this.#connect() } catch (error) {
-          if (error instanceof ManualRetryInterrupt && !this.#options.signal.aborted) continue
-          await this.#recover(error)
-        }
+        try { return await this.#connect() } catch (error) { await this.#recover(error) }
       }
     } finally {
       globalThis.removeEventListener?.('online', this.#networkAvailable)
     }
-  }
-
-  #applyManualRetryWindowReset(): void {
-    if (!this.#options.control?.consumeWindowReset()) return
-    this.#deadline = this.#clock.now() + this.#window
-    this.#observe({ transition: 'retry_requested' })
   }
 
   async #ensureWindow(): Promise<void> {
@@ -252,30 +217,19 @@ class InitialJoinRecovery<T> {
     this.#attempt += 1
     const explicitRetry = this.#options.control?.consumeExplicit() ?? false
     this.#observe({ transition: 'attempt_started' })
-    const manualInterrupt = new AbortController()
-    const attemptSignal = this.#options.control === undefined
-      ? this.#options.signal
-      : AbortSignal.any([this.#options.signal, manualInterrupt.signal])
-    const unbind = this.#options.control?.bindAttempt(() => {
-      if (!manualInterrupt.signal.aborted) manualInterrupt.abort(new ManualRetryInterrupt())
+    const connected = await runInitialJoinAttempt({
+      deadline: this.#continuous ? Infinity : this.#deadline,
+      parent: this.#options.signal, now: () => this.#clock.now(),
+      explicitRetry,
+      connect: this.#options.connect, close: this.#options.close,
+      onRelayFailure: (base, failure) => this.#options.relayRecovery?.recordFailure(base, failure),
+      onBandwidthWait: milliseconds => {
+        this.#publish({ kind: 'waiting', reason: 'bandwidth', attempt: this.#attempt })
+        this.#observe({ transition: 'waiting', waitReason: 'bandwidth', delayMilliseconds: milliseconds })
+      },
     })
-    try {
-      const connected = await runInitialJoinAttempt({
-        deadline: this.#continuous ? Infinity : this.#deadline,
-        parent: attemptSignal, now: () => this.#clock.now(),
-        explicitRetry,
-        connect: this.#options.connect, close: this.#options.close,
-        onRelayFailure: (base, failure) => this.#options.relayRecovery?.recordFailure(base, failure),
-        onBandwidthWait: milliseconds => {
-          this.#publish({ kind: 'waiting', reason: 'bandwidth', attempt: this.#attempt })
-          this.#observe({ transition: 'waiting', waitReason: 'bandwidth', delayMilliseconds: milliseconds })
-        },
-      })
-      this.#observe({ transition: 'connected' })
-      return connected
-    } finally {
-      unbind?.()
-    }
+    this.#observe({ transition: 'connected' })
+    return connected
   }
 
   async #recover(error: unknown): Promise<void> {
@@ -332,7 +286,9 @@ class InitialJoinRecovery<T> {
     const remaining = Math.max(0, retryAt - this.#clock.now())
     if (remaining <= 0) return
     if (control === undefined) await this.#wake.sleep(this.#clock, remaining, signal)
-    else await control.sleep(this.#clock, remaining, signal)
+    else if (await control.sleep(this.#clock, remaining, signal)) {
+      this.#observe({ transition: 'retry_requested' })
+    }
   }
 
   #publish(state: InitialJoinState): void {

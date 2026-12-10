@@ -167,14 +167,6 @@ body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
   padding: 10px 14px;
 }
 
-.connecting-card-actions .connecting-retry-icon-spinning {
-  animation: connecting-retry-spin 0.75s cubic-bezier(0.22, 1, 0.36, 1) infinite;
-}
-
-@keyframes connecting-retry-spin {
-  to { transform: rotate(360deg); }
-}
-
 .connecting-card-footer {
   display: flex;
   align-items: center;
