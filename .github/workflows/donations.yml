@@ -22,10 +22,11 @@ concurrency:
 jobs:
   verify:
     name: Lint, typecheck, and test donations Worker
-    # Skip automatic main push verification in forks that do not deploy the donations service.
+    # Skip automatic main push verification in forks unless they enable push CI or donations deployment.
     if: >-
       github.event_name != 'push' ||
       github.repository == 'WindShare/windshare' ||
+      vars.WINDSHARE_CI_ENABLED == 'true' ||
       vars.DONATIONS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -98,7 +98,8 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | macOS (arm64 and amd64) | Each runner builds its native CLI and relay, runs the output/recovery suites, and captures APFS evidence for CLI file/folder downloads and SIGKILL recovery. |
 
 **Private relay verification** checks the embedded console, deployment scripts and local Miniflare
-access and managed TURN contracts on relay-related pull requests and upstream `main` pushes.
+access and managed TURN contracts on relay-related pull requests and `main` pushes (upstream, or
+forks with `WINDSHARE_CI_ENABLED=true`).
 **Deploy private relay** defaults to verified prebuilt release bundles (`windshare-cloudflare-vX.Y.Z.tar.gz`)
 on manual runs; selecting `source=main` or opting into automatic `main` pushes with
 `CLOUDFLARE_AUTO_DEPLOY_MAIN=true` runs **Private relay verification** before building and
