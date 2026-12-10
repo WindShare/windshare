@@ -13,7 +13,6 @@ const t = receiverCopy.en.connection
 function baseInput(overrides: Partial<InitialJoinCardInput> = {}): InitialJoinCardInput {
   return {
     join: { kind: 'connecting', mode: 'initial' },
-    fallbackStatus: '',
     online: true,
     slowElapsed: false,
     retryEngaged: false,
@@ -180,6 +179,16 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(engagedModel.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: true, label: t.retryNow })
     expect(engagedModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
     expect(engagedModel.showDiagnostics).toBe(false)
+  })
+
+  it('keeps transitional join-absent snapshots aligned with calm initial connecting', () => {
+    const initial = presentInitialJoinCard(baseInput({ join: { kind: 'connecting', mode: 'initial' } }))
+    const pending = presentInitialJoinCard(baseInput({ join: undefined }))
+    expect(pending).toEqual(initial)
+
+    const slowInitial = presentInitialJoinCard(baseInput({ join: { kind: 'connecting', mode: 'initial' }, slowElapsed: true }))
+    const slowPending = presentInitialJoinCard(baseInput({ join: undefined, slowElapsed: true }))
+    expect(slowPending).toEqual(slowInitial)
   })
 
   it('distinguishes slow initial connection reassurance from auto-retry reassurance', () => {

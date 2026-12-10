@@ -4,7 +4,7 @@ import { InitialJoinFailureCard } from './connection/InitialJoinFailureCard'
 import type { ReceiverController } from './controller'
 import { DetailSheet } from './controls/DetailSheet'
 import { ConnectionDetails } from './experience/ConnectionDetails'
-import { initialJoinStatus, receiverStatus, shareConnectionLabel } from './experience/share-presentation'
+import { shareConnectionLabel } from './experience/share-presentation'
 import { receiverCopy } from './locales/receiver'
 import { useCopy } from './preferences/use-preferences'
 import { ReceiverBrowsing } from './receiver-presentation/ReceiverBrowsing'
@@ -23,14 +23,12 @@ function ReceiverJoiningStage({
   readonly controller: ReceiverController
   readonly onOpenDetails: (element: HTMLButtonElement) => void
 }) {
-  const t = useCopy(receiverCopy).connection
   const source = controller.presentation.connection
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   const join = snapshot.connection.kind === 'idle' ? snapshot.connection.join : undefined
   const joinSessionId = snapshot.connection.kind === 'idle' ? snapshot.connection.joinSessionId : undefined
   return <InitialJoinCard
     key={joinSessionId}
-    status={join ? initialJoinStatus(join, t) : receiverStatus(snapshot.status, t)}
     join={join}
     controller={controller}
     onOpenDetails={onOpenDetails}

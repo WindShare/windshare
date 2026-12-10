@@ -57,7 +57,6 @@ export function reconcileInitialJoinCardRound(
 
 export interface InitialJoinCardInput {
   readonly join: InitialJoinState | undefined
-  readonly fallbackStatus: string
   readonly online: boolean
   readonly slowElapsed: boolean
   readonly retryEngaged: boolean
@@ -159,14 +158,13 @@ function presentActiveConnecting(
 }
 
 function presentCalmConnecting(
-  title: string,
   slowElapsed: boolean,
   t: typeof receiverCopy.en.connection,
 ): JoinLifecyclePresentation {
   // Active handshakes before any visible retry wait never expose a manual retry
   // button; after the slow threshold we reassure the user without interrupting progress.
   return presentActiveConnecting(
-    { title, subtitle: slowElapsed ? t.slowConnection : null },
+    { title: t.connectingSender, subtitle: slowElapsed ? t.slowConnection : null },
     {
       statusPill: null,
       reconnect: null,
@@ -210,7 +208,7 @@ function presentWaiting(
   t: typeof receiverCopy.en.connection,
 ): JoinLifecyclePresentation {
   if (!isVisibleRetryWait(join) && !retryEngaged) {
-    return presentCalmConnecting(t.connectingSender, slowElapsed, t)
+    return presentCalmConnecting(slowElapsed, t)
   }
   let scenario: 'bandwidth' | 'continuous' | 'initial' = 'initial'
   if (join.reason === 'bandwidth') scenario = 'bandwidth'
@@ -224,15 +222,11 @@ function presentWaiting(
 }
 
 function presentConnecting(
-  join: Extract<InitialJoinState, { kind: 'connecting' }> | undefined,
-  fallbackStatus: string,
+  join: Extract<InitialJoinState, { kind: 'connecting' }>,
   slowElapsed: boolean,
   retryEngaged: boolean,
   t: typeof receiverCopy.en.connection,
 ): JoinLifecyclePresentation {
-  if (join === undefined) {
-    return presentCalmConnecting(fallbackStatus || t.connectingSender, slowElapsed, t)
-  }
   const keepRetrySlots = retryEngaged || join.mode === 'continuous'
   if (join.congestion === 'bandwidth') {
     return presentActiveConnecting(activeJoinSubject('bandwidth', t), {
@@ -243,7 +237,7 @@ function presentConnecting(
     })
   }
   if (!keepRetrySlots) {
-    return presentCalmConnecting(t.connectingSender, slowElapsed, t)
+    return presentCalmConnecting(slowElapsed, t)
   }
   // Keep the status pill and action slots mounted during in-flight probes so
   // the card never shifts layout or implies canceling the active handshake.
@@ -257,12 +251,13 @@ function presentConnecting(
 }
 
 function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresentation {
-  const { join, fallbackStatus, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t } = input
-  if (join?.kind === 'paused') return presentPaused(join, cooldownSeconds, t)
-  if (join?.kind === 'waiting') {
+  const { join, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t } = input
+  if (join === undefined) return presentCalmConnecting(slowElapsed, t)
+  if (join.kind === 'paused') return presentPaused(join, cooldownSeconds, t)
+  if (join.kind === 'waiting') {
     return presentWaiting(join, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t)
   }
-  return presentConnecting(join, fallbackStatus, slowElapsed, retryEngaged, t)
+  return presentConnecting(join, slowElapsed, retryEngaged, t)
 }
 
 /**

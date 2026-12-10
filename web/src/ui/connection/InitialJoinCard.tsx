@@ -96,12 +96,10 @@ function InitialJoinFooter({
 }
 
 export function InitialJoinCard({
-  status,
   join,
   controller,
   onOpenDetails,
 }: {
-  readonly status: string
   readonly join: InitialJoinState | undefined
   readonly controller: ReceiverController
   readonly onOpenDetails: (element: HTMLButtonElement) => void
@@ -133,7 +131,6 @@ export function InitialJoinCard({
 
   const model = presentInitialJoinCard({
     join,
-    fallbackStatus: status,
     online,
     slowElapsed,
     retryEngaged,

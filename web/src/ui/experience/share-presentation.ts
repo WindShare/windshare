@@ -36,19 +36,6 @@ function initialJoinLabel(join: InitialJoinState, t: typeof receiverCopy.en.conn
   }
 }
 
-export function initialJoinStatus(join: InitialJoinState, t = receiverCopy.en.connection): string {
-  switch (join.kind) {
-    case 'paused':
-      return join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus
-    case 'waiting':
-      if (join.reason === 'bandwidth') return t.bandwidthStatus
-      return join.mode === 'continuous' ? t.senderStatus : t.connectingSender
-    case 'connecting':
-      if (join.congestion === 'bandwidth') return t.bandwidthStatus
-      return join.mode === 'continuous' ? t.senderStatus : t.connectingSender
-  }
-}
-
 const RECONNECTING: TaskBlocking = Object.freeze({ kind: 'reconnecting' })
 const RELAY_BANDWIDTH: TaskBlocking = Object.freeze({ kind: 'relay-bandwidth' })
 const SHARE_ENDED: TaskBlocking = Object.freeze({ kind: 'share-ended' })
