@@ -116,6 +116,9 @@ assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'gh release cre
 assert_contains "$workflow" './scripts/ci/_homebrewformula'
 assert_contains "$workflow" 'HOMEBREW_TAP_REPO'
 assert_contains "$official_network" 'WIND_OFFICIAL_DOWNLOADS: "true"'
+assert_contains "$official_network" 'WINDSHARE_RELEASE_VERSION: ${{ inputs.version }}'
+[ "$(grep -Fc 'WIND_BUILD_REVISION: ${{ inputs.commit_sha }}' "$official_network")" -eq 2 ] ||
+  fail "$official_network must pass WIND_BUILD_REVISION to both build and cloudflare jobs"
 assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
 assert_contains "$official_network" 'test ! -e web/dist/downloads'
 assert_contains "$official_network" 'node scripts/deploy/cloudflare/release-downloads.mjs'

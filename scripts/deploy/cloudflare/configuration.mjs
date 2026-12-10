@@ -1,8 +1,10 @@
 export const FULL_DEPLOYMENT = 'full';
 export const RELAY_ONLY_DEPLOYMENT = 'relay-only';
 export const FRONTEND_DEPLOYMENT = 'frontend';
-export const SOURCE_RELEASE = 'release';
-export const SOURCE_MAIN = 'main';
+export const PREBUILT_BUILD = 'prebuilt';
+export const ARTIFACT_BUILD = 'artifact';
+export const SOURCE_BUILD = 'source';
+export const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const RELAY_ENTRY = 'entry.mjs';
 const CONSOLE_ENTRY = 'console-entry.mjs';
 const FRONTEND_ENTRY = '../../../scripts/deploy/cloudflare/frontend-entry.mjs';
@@ -12,6 +14,42 @@ function validateMode(mode) {
   return mode;
 }
 export function readDeploymentMode(env) { return validateMode(env.CLOUDFLARE_DEPLOYMENT_MODE || FULL_DEPLOYMENT); }
+export function validateReleaseVersion(version) {
+  if (typeof version !== 'string' || !RELEASE_VERSION_PATTERN.test(version)) {
+    throw new Error(`Invalid release version ${JSON.stringify(version)} (expected vX.Y.Z without leading zeroes).`);
+  }
+  return version;
+}
+// Classify deployment build origin from objective inputs (bundle manifest,
+// prebuilt frontend artifact directory, or local source checkout) rather than
+// assuming every non-bundle run comes from the `main` branch.
+export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
+  validateMode(mode);
+  const webArtifact = env.WINDSHARE_WEB_ARTIFACT?.trim() || '';
+  if (manifest && webArtifact) {
+    throw new Error('Cannot combine WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT.');
+  }
+  const envVersion = env.WINDSHARE_RELEASE_VERSION?.trim() || '';
+  if (envVersion) {
+    validateReleaseVersion(envVersion);
+    if (manifest && manifest.version !== envVersion) {
+      throw new Error(`WINDSHARE_RELEASE_VERSION (${envVersion}) does not match bundle version (${manifest.version}).`);
+    }
+  }
+  const build = manifest
+    ? PREBUILT_BUILD
+    : mode === FRONTEND_DEPLOYMENT && webArtifact
+      ? ARTIFACT_BUILD
+      : SOURCE_BUILD;
+  const version = manifest?.version ?? (envVersion || null);
+  const revision = manifest?.revision ?? (env.WIND_BUILD_REVISION?.trim() || env.GITHUB_SHA?.trim() || null);
+  return {
+    build,
+    version,
+    revision,
+    webArtifact: mode === FRONTEND_DEPLOYMENT ? webArtifact : '',
+  };
+}
 export function deploymentConfig(
   host,
   inputs,

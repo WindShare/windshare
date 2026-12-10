@@ -143,6 +143,8 @@ jobs:
           DIRECTORY_KV_ID: ${{ vars.DIRECTORY_KV_ID }}
           CLOUDFLARE_DEPLOYMENT_MODE: frontend
           WINDSHARE_WEB_ARTIFACT: official/web
+          WINDSHARE_RELEASE_VERSION: ${{ inputs.version }}
+          WIND_BUILD_REVISION: ${{ inputs.commit_sha }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}

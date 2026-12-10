@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deploymentReport, deploymentReporter } from './reporting.mjs';
+import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, PREBUILT_BUILD, SOURCE_BUILD } from './configuration.mjs';
+import { deploymentReport, deploymentReporter, frontendDeploymentSummary } from './reporting.mjs';
 
 const inputs = { workerName: 'private-relay', ownerPassword: 'private-owner-password', route: { kind: 'workers-dev' } };
 const result = {
@@ -20,6 +21,10 @@ test('Actions masks derived addresses before logging and retains only operationa
   assert.deepEqual(JSON.parse(lines.at(-1)), {
     event: 'deployment_prepared', operationId: 'run-1', mode: 'full', kind: 'update', deploymentId: 'deployment-1',
   });
+  reporter.log('deployment_started', { workerName: inputs.workerName, build: ARTIFACT_BUILD, version: 'v0.1.10', revision: 'rev-1' });
+  assert.deepEqual(JSON.parse(lines.at(-1)), {
+    event: 'deployment_started', operationId: 'run-1', mode: 'full', build: ARTIFACT_BUILD, version: 'v0.1.10', revision: 'rev-1',
+  });
   reporter.log('deployment_verified', { ...result.state, namespaceId: result.namespaceId, accessNamespaceId: result.accessNamespaceId });
   assert.equal(JSON.parse(lines.at(-1)).namespaceId, result.namespaceId);
   assert.equal(JSON.parse(lines.at(-1)).accessNamespaceId, result.accessNamespaceId);
@@ -38,15 +43,28 @@ test('custom hostnames and multiline secrets are masked before command execution
 
 test('Actions reports contain no address-bearing artifact or summary in either deployment mode', () => {
   for (const mode of ['full', 'relay-only']) {
-    const report = deploymentReport(result, { githubActions: true, mode, revision: 'revision-1', version: 'v0.1.10', source: 'release' });
+    const report = deploymentReport(result, { githubActions: true, mode, revision: 'revision-1', version: 'v0.1.10', build: PREBUILT_BUILD });
     assert.equal(report.file, null);
     assert.match(report.summary, /Version: v0\.1\.10/);
+    assert.doesNotMatch(report.summary, /Build:/);
     for (const url of [result.state.endpoint, result.state.consoleEndpoint]) {
       assert.ok(!report.summary.includes(new URL(url).hostname));
     }
   }
-  const mainReport = deploymentReport(result, { githubActions: true, mode: 'full', revision: 'revision-1', source: 'main' });
-  assert.match(mainReport.summary, /Source: main/);
+  const sourceReport = deploymentReport(result, { githubActions: true, mode: 'full', revision: 'revision-1', build: SOURCE_BUILD });
+  assert.match(sourceReport.summary, /Build: source/);
+  assert.doesNotMatch(sourceReport.summary, /Source: main/);
+});
+
+test('frontend deployment summary reports release version when provided and honest build origin otherwise', () => {
+  const releaseSummary = frontendDeploymentSummary({ mode: FRONTEND_DEPLOYMENT, version: 'v0.1.10', build: ARTIFACT_BUILD });
+  assert.equal(releaseSummary, '### Frontend deployed\n\nMode: frontend\n\nVersion: v0.1.10\n');
+
+  const artifactSummary = frontendDeploymentSummary({ mode: FRONTEND_DEPLOYMENT, build: ARTIFACT_BUILD });
+  assert.equal(artifactSummary, '### Frontend deployed\n\nMode: frontend\n\nBuild: artifact\n');
+
+  const sourceSummary = frontendDeploymentSummary({ mode: FRONTEND_DEPLOYMENT, build: SOURCE_BUILD });
+  assert.equal(sourceSummary, '### Frontend deployed\n\nMode: frontend\n\nBuild: source\n');
 });
 
 test('an explicit private output destination supports CI smoke verification without changing the public summary', () => {

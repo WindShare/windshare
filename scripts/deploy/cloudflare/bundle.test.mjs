@@ -199,6 +199,38 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
       assert.equal(check.status, 0, `run.mjs --validate-only failed for ${mode}: ${check.stderr}`);
     }
 
+    // External frontend artifact accepts explicit canonical release metadata and rejects invalid versions.
+    const officialFrontendEnv = {
+      ...validateBaseEnv,
+      CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT,
+      WINDSHARE_WEB_ARTIFACT: paths.webDistDir,
+      WINDSHARE_RELEASE_VERSION: 'v0.1.10',
+      WIND_BUILD_REVISION: validCommit,
+    };
+    delete officialFrontendEnv.WINDSHARE_CLOUDFLARE_BUNDLE;
+    const validArtifact = spawnSync(process.execPath, [runScript, '--validate-only'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: officialFrontendEnv,
+    });
+    assert.equal(validArtifact.status, 0, `run.mjs --validate-only failed for official frontend artifact: ${validArtifact.stderr}`);
+
+    const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate-only'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...officialFrontendEnv, WINDSHARE_RELEASE_VERSION: 'not-a-tag' },
+    });
+    assert.equal(invalidReleaseVersion.status, 1);
+    assert.match(invalidReleaseVersion.stderr, /Invalid release version/);
+
+    const mismatchedBundleVersion = spawnSync(process.execPath, [runScript, '--validate-only'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...validateBaseEnv, WINDSHARE_RELEASE_VERSION: 'v0.1.11' },
+    });
+    assert.equal(mismatchedBundleVersion.status, 1);
+    assert.match(mismatchedBundleVersion.stderr, /does not match bundle version/);
+
     // Combining WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT fails loudly.
     const conflicting = spawnSync(process.execPath, [runScript, '--validate-only'], {
       encoding: 'utf8',

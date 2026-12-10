@@ -1,7 +1,7 @@
 import { FULL_DEPLOYMENT } from './configuration.mjs';
 
 const PUBLIC_FIELDS = new Set([
-  'kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'version', 'source', 'attempt', 'reason',
+  'kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'version', 'build', 'source', 'attempt', 'reason',
 ]);
 const ADDRESS_FIELDS = ['endpoint', 'consoleEndpoint', 'consoleUrl', 'frontendUrl'];
 
@@ -37,10 +37,19 @@ export function deploymentReporter({ githubActions, operationId, mode, write = c
   };
 }
 
-export function deploymentReport(result, { githubActions, mode, revision, version = null, source = null, outputDirectory }) {
-  const heading = ['### Private relay deployed', '', 'Mode: ' + mode, ''];
-  if (version) heading.push('Version: ' + version, '');
-  else if (source) heading.push('Source: ' + source, '');
+function deploymentSummaryHeader(title, { mode, version = null, build = null }) {
+  const lines = [title, '', 'Mode: ' + mode, ''];
+  if (version) lines.push('Version: ' + version, '');
+  else if (build) lines.push('Build: ' + build, '');
+  return lines;
+}
+
+export function frontendDeploymentSummary({ mode, version = null, build = null }) {
+  return deploymentSummaryHeader('### Frontend deployed', { mode, version, build }).join('\n');
+}
+
+export function deploymentReport(result, { githubActions, mode, revision, version = null, build = null, outputDirectory }) {
+  const heading = deploymentSummaryHeader('### Private relay deployed', { mode, version, build });
   const frontendUrl = mode === FULL_DEPLOYMENT ? result.state.endpoint : null;
   const onboarding = 'wind relay onboard ' + result.state.endpoint;
   // A caller-owned destination is private output, independent of public CI logs.

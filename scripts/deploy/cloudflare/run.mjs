@@ -21,12 +21,11 @@ import {
   FULL_DEPLOYMENT,
   managedTURNEnabled,
   readDeploymentMode,
-  SOURCE_MAIN,
-  SOURCE_RELEASE,
+  resolveDeploymentMetadata,
 } from './configuration.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
 import { deployRelay, readInputs, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
-import { deploymentReport, deploymentReporter } from './reporting.mjs';
+import { deploymentReport, deploymentReporter, frontendDeploymentSummary } from './reporting.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const hostDirectory = join(repositoryRoot, 'relay-rust/crates/relay-cloudflare');
@@ -86,18 +85,19 @@ async function main() {
   const mode = readDeploymentMode(process.env);
   const bundle = await loadPrebuiltBundle(mode);
   const prebuilt = Boolean(bundle);
-  const sourceKind = bundle ? SOURCE_RELEASE : SOURCE_MAIN;
-  const version = bundle?.manifest.version ?? null;
-  const revision = bundle?.manifest.revision ?? process.env.WIND_BUILD_REVISION ?? process.env.GITHUB_SHA ?? null;
+  const { build, version, revision, webArtifact } = resolveDeploymentMetadata({
+    mode,
+    manifest: bundle?.manifest ?? null,
+    env: process.env,
+  });
 
   if (mode === FRONTEND_DEPLOYMENT) {
     const inputs = readFrontendInputs(process.env);
-    const directory = process.env.WINDSHARE_WEB_ARTIFACT?.trim() || '';
     if (validateOnly) return;
     const reporter = deploymentReporter({ githubActions, operationId, mode });
     reporter.protect(inputs);
-    reporter.log('deployment_started', { workerName: inputs.workerName, source: sourceKind, revision, ...(version ? { version } : {}) });
-    if (!directory && !prebuilt) {
+    reporter.log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
+    if (!webArtifact && !prebuilt) {
       command('pnpm build', [], {
         cwd: join(repositoryRoot, 'web'),
         shell: true,
@@ -106,8 +106,8 @@ async function main() {
     }
     const assets = prebuilt
       ? bundle.paths.webDistDir
-      : directory
-        ? resolve(directory)
+      : webArtifact
+        ? resolve(webArtifact)
         : join(repositoryRoot, 'web/dist');
     let bundledDirectory = null;
     try {
@@ -122,10 +122,7 @@ async function main() {
       deploy: plan => publish(plan, config),
     });
     if (githubActions && process.env.GITHUB_STEP_SUMMARY) {
-      const lines = ['### Frontend deployed', '', `Mode: ${mode}`, ''];
-      if (version) lines.push(`Version: ${version}`, '');
-      else lines.push(`Source: ${sourceKind}`, '');
-      await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'), 'utf8');
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, frontendDeploymentSummary({ mode, version, build }), 'utf8');
     }
     return;
   }
@@ -143,7 +140,7 @@ async function main() {
   });
   const log = reporter.log;
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken: process.env.CLOUDFLARE_API_TOKEN });
-  log('deployment_started', { workerName: inputs.workerName, source: sourceKind, revision, ...(version ? { version } : {}) });
+  log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
   const result = await deployRelay({
     inputs, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
     deploy: async plan => {
@@ -181,7 +178,7 @@ async function main() {
     mode,
     revision,
     version,
-    source: sourceKind,
+    build,
     outputDirectory: destination ? resolve(destination) : undefined,
   });
   if (file) {

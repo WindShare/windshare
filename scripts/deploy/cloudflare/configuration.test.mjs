@@ -3,12 +3,17 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  ARTIFACT_BUILD,
   consoleConfig,
   deploymentConfig,
   frontendConfig,
+  FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
+  PREBUILT_BUILD,
   readDeploymentMode,
   RELAY_ONLY_DEPLOYMENT,
+  resolveDeploymentMetadata,
+  SOURCE_BUILD,
 } from './configuration.mjs';
 
 const inputs = {
@@ -114,4 +119,78 @@ test('prebuilt deployment configs strip the Rust build command and accept passiv
   assert.equal(frontendWorker.main, '/bundle/frontend/frontend-entry.mjs');
   assert.equal(frontendWorker.assets.directory, '/bundle/web/dist');
   assert.deepEqual(host, original);
+});
+
+test('deployment metadata classifies prebuilt bundles, external frontend artifacts, and source builds accurately', () => {
+  const bundleSha = '1'.repeat(40);
+  const commitSha = '2'.repeat(40);
+  const workflowSha = '3'.repeat(40);
+
+  assert.deepEqual(
+    resolveDeploymentMetadata({
+      mode: FULL_DEPLOYMENT,
+      manifest: { version: 'v0.1.10', revision: bundleSha },
+      env: { GITHUB_SHA: workflowSha },
+    }),
+    { build: PREBUILT_BUILD, version: 'v0.1.10', revision: bundleSha, webArtifact: '' },
+  );
+
+  // Official frontend release deploys a prebuilt artifact with explicit release metadata.
+  assert.deepEqual(
+    resolveDeploymentMetadata({
+      mode: FRONTEND_DEPLOYMENT,
+      env: {
+        WINDSHARE_WEB_ARTIFACT: ' official/web ',
+        WINDSHARE_RELEASE_VERSION: 'v0.1.10',
+        WIND_BUILD_REVISION: commitSha,
+        GITHUB_SHA: workflowSha,
+      },
+    }),
+    { build: ARTIFACT_BUILD, version: 'v0.1.10', revision: commitSha, webArtifact: 'official/web' },
+  );
+
+  // Ad-hoc external frontend artifact without a release tag still classifies as artifact.
+  assert.deepEqual(
+    resolveDeploymentMetadata({
+      mode: FRONTEND_DEPLOYMENT,
+      env: { WINDSHARE_WEB_ARTIFACT: 'dist', WIND_BUILD_REVISION: '   ', GITHUB_SHA: workflowSha },
+    }),
+    { build: ARTIFACT_BUILD, version: null, revision: workflowSha, webArtifact: 'dist' },
+  );
+
+  // Local or branch source builds are never labeled as the main branch.
+  for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
+    assert.deepEqual(
+      resolveDeploymentMetadata({ mode, env: {} }),
+      { build: SOURCE_BUILD, version: null, revision: null, webArtifact: '' },
+    );
+  }
+  assert.deepEqual(
+    resolveDeploymentMetadata({ mode: FULL_DEPLOYMENT, env: { WINDSHARE_WEB_ARTIFACT: 'ignored-outside-frontend' } }),
+    { build: SOURCE_BUILD, version: null, revision: null, webArtifact: '' },
+  );
+
+  assert.throws(
+    () => resolveDeploymentMetadata({
+      mode: FRONTEND_DEPLOYMENT,
+      manifest: { version: 'v0.1.10', revision: bundleSha },
+      env: { WINDSHARE_WEB_ARTIFACT: 'official/web' },
+    }),
+    /Cannot combine/,
+  );
+  assert.throws(
+    () => resolveDeploymentMetadata({
+      mode: FRONTEND_DEPLOYMENT,
+      env: { WINDSHARE_RELEASE_VERSION: 'main' },
+    }),
+    /Invalid release version/,
+  );
+  assert.throws(
+    () => resolveDeploymentMetadata({
+      mode: FULL_DEPLOYMENT,
+      manifest: { version: 'v0.1.10', revision: bundleSha },
+      env: { WINDSHARE_RELEASE_VERSION: 'v0.1.11' },
+    }),
+    /does not match bundle version/,
+  );
 });

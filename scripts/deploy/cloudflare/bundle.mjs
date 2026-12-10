@@ -13,13 +13,15 @@ import {
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
   RELAY_ONLY_DEPLOYMENT,
+  RELEASE_VERSION_PATTERN,
+  validateReleaseVersion,
 } from './configuration.mjs';
 import { STATE_BINDING, validateHostConfig } from './deployment.mjs';
 
+export { RELEASE_VERSION_PATTERN, validateReleaseVersion };
 export const BUNDLE_FORMAT = 'windshare-cloudflare-bundle-v1';
 export const BUNDLE_MANIFEST_FILE = 'manifest.json';
 export const BUNDLE_VERSION_FILE = 'VERSION';
-export const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 export const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 
 const SCRIPT_DIR_RELATIVE = 'scripts/deploy/cloudflare';
@@ -83,13 +85,6 @@ export function bundlePaths(bundleDir) {
     frontendEntry: join(frontendDir, 'frontend-entry.mjs'),
     webDistDir: join(root, WEB_DIST_RELATIVE),
   };
-}
-
-export function validateReleaseVersion(version) {
-  if (typeof version !== 'string' || !RELEASE_VERSION_PATTERN.test(version)) {
-    throw new Error(`Invalid release version ${JSON.stringify(version)} (expected vX.Y.Z without leading zeroes).`);
-  }
-  return version;
 }
 
 export function validateCommitSha(commitSha) {
