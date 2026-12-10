@@ -91,6 +91,12 @@ export function InitialJoinCard({
           <span>{model.countdown}</span>
         </p>
       )}
+      {model.offlineNotice !== null && (
+        <p className="connecting-offline-notice" role="status">
+          <ReceiverIcon name="wifi-off" />
+          <span>{model.offlineNotice}</span>
+        </p>
+      )}
       <div className="connecting-card-actions" data-layout={model.showContinueWaiting ? 'triple' : 'pair'}>
         {model.reconnect !== null && (
           <button

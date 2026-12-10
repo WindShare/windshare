@@ -19,23 +19,26 @@ export interface InitialJoinReconnectAction {
 }
 
 export interface InitialJoinCardModel {
-  readonly tone: 'connecting' | 'retrying' | 'paused' | 'offline'
+  readonly tone: 'connecting' | 'retrying' | 'paused'
   readonly activeMotion: boolean
   readonly icon: ReceiverIconName
   readonly title: string
   readonly subtitle: string | null
   readonly countdown: string | null
+  readonly offlineNotice: string | null
   readonly reconnect: InitialJoinReconnectAction | null
   readonly showContinueWaiting: boolean
   readonly showRefreshReassurance: boolean
   readonly showDiagnostics: boolean
 }
 
+type JoinLifecyclePresentation = Omit<InitialJoinCardModel, 'offlineNotice'>
+
 function presentPaused(
   join: Extract<InitialJoinState, { kind: 'paused' }>,
   cooldownSeconds: number,
   t: typeof receiverCopy.en.connection,
-): InitialJoinCardModel {
+): JoinLifecyclePresentation {
   const coolingDown = cooldownSeconds > 0
   return {
     tone: 'paused',
@@ -82,7 +85,7 @@ function presentBandwidthWaiting(
   retrySeconds: number,
   coolingDown: boolean,
   t: typeof receiverCopy.en.connection,
-): InitialJoinCardModel {
+): JoinLifecyclePresentation {
   return {
     tone: 'retrying',
     activeMotion: true,
@@ -102,7 +105,7 @@ function presentRetryingWaiting(
   retrySeconds: number,
   coolingDown: boolean,
   t: typeof receiverCopy.en.connection,
-): InitialJoinCardModel {
+): JoinLifecyclePresentation {
   const countdown = retrySeconds > 0
     ? t.retryAttemptIn(join.attempt, retrySeconds)
     : t.retryShortly
@@ -125,7 +128,7 @@ function presentWaiting(
   retrySeconds: number,
   cooldownSeconds: number,
   t: typeof receiverCopy.en.connection,
-): InitialJoinCardModel {
+): JoinLifecyclePresentation {
   const coolingDown = cooldownSeconds > 0
   if (join.reason === 'bandwidth') {
     return presentBandwidthWaiting(join, retrySeconds, coolingDown, t)
@@ -153,23 +156,8 @@ function presentWaiting(
   }
 }
 
-/** Pure projection from connection timing and online state to focused initial-join UI. */
-export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoinCardModel {
-  const { join, fallbackStatus, online, slowElapsed, retrySeconds, cooldownSeconds, t } = input
-  if (!online) {
-    return {
-      tone: 'offline',
-      activeMotion: false,
-      icon: 'wifi-off',
-      title: t.offlineTitle,
-      subtitle: t.offlineStatus,
-      countdown: null,
-      reconnect: { emphasis: 'secondary', disabled: true, label: t.reconnect },
-      showContinueWaiting: false,
-      showRefreshReassurance: false,
-      showDiagnostics: false,
-    }
-  }
+function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresentation {
+  const { join, fallbackStatus, slowElapsed, retrySeconds, cooldownSeconds, t } = input
   if (join?.kind === 'paused') return presentPaused(join, cooldownSeconds, t)
   if (join?.kind === 'waiting') {
     return presentWaiting(join, retrySeconds, cooldownSeconds, t)
@@ -187,5 +175,17 @@ export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoin
     showContinueWaiting: false,
     showRefreshReassurance: slowElapsed,
     showDiagnostics: false,
+  }
+}
+
+/**
+ * Pure projection from connection timing and browser online hint to focused initial-join UI.
+ * navigator.onLine is advisory only: it never masks paused/waiting states, disables recovery
+ * controls, or promises automatic resumption past the finite initial join window.
+ */
+export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoinCardModel {
+  return {
+    ...presentJoinLifecycle(input),
+    offlineNotice: input.online ? null : input.t.offlineNotice,
   }
 }

@@ -95,8 +95,7 @@ body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
   100% { opacity: 0; transform: scale(1.42); }
 }
 
-.connecting-card[data-tone="paused"] .connecting-emblem,
-.connecting-card[data-tone="offline"] .connecting-emblem {
+.connecting-card[data-tone="paused"] .connecting-emblem {
   border-color: var(--receiver-warning-rule);
   background: var(--receiver-warning-wash);
   color: var(--receiver-warning);
@@ -140,6 +139,28 @@ body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
   font-size: 0.8125rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
+}
+
+.connecting-offline-notice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+  margin: 12px 0 0;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--receiver-warning-wash);
+  border: 1px solid var(--receiver-warning-rule);
+  color: var(--receiver-warning);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.connecting-offline-notice .receiver-icon {
+  width: 14px;
+  height: 14px;
 }
 
 .connecting-card-actions {
