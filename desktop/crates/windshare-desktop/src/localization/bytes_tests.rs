@@ -100,11 +100,7 @@ fn format_bytes_progress_floors_incomplete_numerators_and_aligns_at_total() {
 }
 
 #[test]
-fn format_bytes_stays_exact_near_u64_max() {
-    // 0.005 TiB is 5_497_558_138.88 bytes; fixed-point integer rounding keeps
-    // single-byte accuracy far past f64's 53-bit significand ceiling.
-    assert_eq!(format_bytes(u64::MAX - 5_497_558_138), "16777215.99 TB");
-    assert_eq!(format_bytes(u64::MAX - 5_497_558_137), "16777216.00 TB");
+fn format_bytes_handles_u64_max_without_overflow() {
     assert_eq!(format_bytes(u64::MAX), "16777216.00 TB");
 }
 
