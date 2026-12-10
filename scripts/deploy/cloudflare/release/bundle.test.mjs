@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import test from 'node:test';
@@ -22,26 +22,26 @@ import {
 import {
   packageCloudflareBundle,
   stripWranglerBuildSection,
-} from './bundle-package.mjs';
-import { FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT } from './configuration.mjs';
+} from './package.mjs';
+import { FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT } from '../configuration.mjs';
 
-const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const runScript = join(repositoryRoot, 'scripts/deploy/cloudflare/run.mjs');
-const bundlePackageScript = join(repositoryRoot, 'scripts/deploy/cloudflare/bundle-package.mjs');
+const bundlePackageScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release/package.mjs');
 const validCommit = '0123456789abcdef0123456789abcdef01234567';
 
 async function createSyntheticRepo(baseDir) {
-  const scriptsDst = join(baseDir, 'scripts/deploy/cloudflare');
+  const workerDst = join(baseDir, 'scripts/deploy/cloudflare/worker');
   const hostDst = join(baseDir, 'relay-rust/crates/relay-cloudflare');
   const buildDst = join(hostDst, 'build');
   const webDst = join(baseDir, 'web/dist');
-  await mkdir(scriptsDst, { recursive: true });
+  await mkdir(workerDst, { recursive: true });
   await mkdir(join(buildDst, 'worker'), { recursive: true });
   await mkdir(join(webDst, 'assets'), { recursive: true });
   await mkdir(join(webDst, '.well-known'), { recursive: true });
 
   for (const file of BUNDLE_FRONTEND_FILES) {
-    await cp(join(repositoryRoot, 'scripts/deploy/cloudflare', file), join(scriptsDst, file));
+    await cp(join(repositoryRoot, 'scripts/deploy/cloudflare/worker', file), join(workerDst, file));
   }
   for (const file of BUNDLE_RELAY_FILES) {
     await cp(join(repositoryRoot, 'relay-rust/crates/relay-cloudflare', file), join(hostDst, file));
@@ -168,7 +168,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
       [bundlePackageScript, 'verify', '--archive', packaged.archivePath, '--version', 'v0.1.10', '--commit', validCommit],
       { encoding: 'utf8', windowsHide: true },
     );
-    assert.equal(cliVerify.status, 0, `bundle-package.mjs verify failed: ${cliVerify.stderr}`);
+    assert.equal(cliVerify.status, 0, `package.mjs verify failed: ${cliVerify.stderr}`);
     assert.equal(JSON.parse(cliVerify.stdout).event, 'cloudflare_bundle_verified');
 
     const badCommand = spawnSync(process.execPath, [bundlePackageScript, 'unknown'], {
@@ -176,7 +176,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
       windowsHide: true,
     });
     assert.equal(badCommand.status, 1);
-    assert.match(badCommand.stderr, /Usage: bundle-package\.mjs/);
+    assert.match(badCommand.stderr, /Usage: package\.mjs/);
 
     const missingOut = spawnSync(
       process.execPath,
@@ -334,7 +334,13 @@ function extractModuleSpecifiers(source) {
   return specifiers;
 }
 
-async function verifyBundleImportClosure({ baseDir, entrypoints, allowlist, allowBuildImports = false }) {
+async function verifyBundleImportClosure({
+  baseDir,
+  entrypoints,
+  allowlist,
+  allowBuildImports = false,
+  allowNodeBuiltins = true,
+}) {
   const allowed = new Set(allowlist);
   const wasmRequired = new Set(BUNDLE_WASM_REQUIRED_FILES);
   const visited = new Set();
@@ -349,8 +355,8 @@ async function verifyBundleImportClosure({ baseDir, entrypoints, allowlist, allo
     for (const specifier of extractModuleSpecifiers(source)) {
       if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
         assert(
-          specifier.startsWith('node:') || specifier.startsWith('cloudflare:'),
-          `Bundle module ${current} imports non-builtin bare specifier ${specifier} without node_modules.`,
+          (allowNodeBuiltins && specifier.startsWith('node:')) || specifier.startsWith('cloudflare:'),
+          `Bundle module ${current} imports disallowed bare specifier ${specifier}.`,
         );
         continue;
       }
@@ -378,10 +384,17 @@ async function verifyBundleImportClosure({ baseDir, entrypoints, allowlist, allo
 }
 
 test('Worker bundle allowlists cover the full local import closure of relay and frontend entrypoints', async () => {
+  const workerDir = join(repositoryRoot, 'scripts/deploy/cloudflare/worker');
+  const workerProductionFiles = (await readdir(workerDir))
+    .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'))
+    .sort();
+  assert.deepEqual(workerProductionFiles, [...BUNDLE_FRONTEND_FILES].sort());
+
   const frontendVisited = await verifyBundleImportClosure({
-    baseDir: join(repositoryRoot, 'scripts/deploy/cloudflare'),
+    baseDir: workerDir,
     entrypoints: ['frontend-entry.mjs'],
     allowlist: BUNDLE_FRONTEND_FILES,
+    allowNodeBuiltins: false,
   });
   assert.deepEqual([...frontendVisited].sort(), [...BUNDLE_FRONTEND_FILES].sort());
 
@@ -393,6 +406,20 @@ test('Worker bundle allowlists cover the full local import closure of relay and 
   });
   const relayScripts = BUNDLE_RELAY_FILES.filter(file => file.endsWith('.mjs'));
   assert.deepEqual([...relayVisited].sort(), [...relayScripts].sort());
+
+  // Control-plane modules executed by main-source deploys must not statically
+  // import release/ modules, keeping push.paths exclusions truthful.
+  const deployDir = join(repositoryRoot, 'scripts/deploy/cloudflare');
+  const controlPlaneFiles = (await readdir(deployDir))
+    .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'));
+  for (const file of controlPlaneFiles) {
+    const code = (await readFile(join(deployDir, file), 'utf8')).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '');
+    assert.doesNotMatch(
+      code,
+      /^\s*(?:import\s+(?:[\w$*,\s{}]+\s+from\s*)?|export\s+(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s+from\s*)['"]\.\/release\//m,
+      `${file} must not statically import release/ modules`,
+    );
+  }
 });
 
 test('bundle import closure check rejects unlisted local modules, escapes, and bare npm imports while ignoring comments', async () => {
@@ -438,7 +465,7 @@ test('bundle import closure check rejects unlisted local modules, escapes, and b
     await writeFile(join(workDir, 'ok.mjs'), "import pkg from 'left-pad';\n", 'utf8');
     await assert.rejects(
       () => verifyBundleImportClosure({ baseDir: workDir, entrypoints: ['entry.mjs'], allowlist: ['entry.mjs', 'ok.mjs'] }),
-      /non-builtin bare specifier/,
+      /disallowed bare specifier/,
     );
   } finally {
     await rm(workDir, { recursive: true, force: true });

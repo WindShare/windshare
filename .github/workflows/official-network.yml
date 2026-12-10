@@ -105,7 +105,7 @@ jobs:
           cp -a web/dist/. official/web/
           tar -czf official-web.tar.gz -C official web
           sha256sum official-web.tar.gz > official-web.sha256
-          node scripts/deploy/cloudflare/release-downloads.mjs \
+          node scripts/deploy/cloudflare/release/downloads.mjs \
             --version "$RELEASE_VERSION" \
             --checksums "$RELEASE_STAGE/SHA256SUMS" \
             --out cloudflare-downloads

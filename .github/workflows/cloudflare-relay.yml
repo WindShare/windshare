@@ -30,9 +30,7 @@ on:
       - .github/workflows/cloudflare-relay.yml
       - scripts/deploy/cloudflare/**
       - '!scripts/deploy/cloudflare/**/*.test.mjs'
-      - '!scripts/deploy/cloudflare/bundle-package.mjs'
-      - '!scripts/deploy/cloudflare/release-downloads.mjs'
-      - '!scripts/deploy/cloudflare/release-fetch.mjs'
+      - '!scripts/deploy/cloudflare/release/**'
       - '!scripts/deploy/cloudflare/smoke.mjs'
       - deploy/network/**
       - '!deploy/network/**/*.md'
@@ -116,7 +114,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
           CLOUDFLARE_RELEASE_REPO: ${{ vars.CLOUDFLARE_RELEASE_REPO }}
         run: >-
-          node scripts/deploy/cloudflare/release-fetch.mjs fetch
+          node scripts/deploy/cloudflare/release/fetch.mjs fetch
           --out "$RUNNER_TEMP/cloudflare-bundle"
       - name: Install pinned Wrangler
         working-directory: relay-rust/crates/relay-cloudflare
@@ -207,7 +205,7 @@ jobs:
       # full and relay-only already ran these deployment and frontend Worker tests in verify.
       - name: Check deployment lifecycle
         if: env.CLOUDFLARE_DEPLOYMENT_MODE == 'frontend'
-        run: node --test scripts/deploy/cloudflare/*.test.mjs
+        run: node --test 'scripts/deploy/cloudflare/**/*.test.mjs'
       - uses: pnpm/action-setup@v6
         if: env.CLOUDFLARE_DEPLOYMENT_MODE != 'relay-only'
         with:

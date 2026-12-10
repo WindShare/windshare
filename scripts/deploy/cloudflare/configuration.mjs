@@ -1,20 +1,13 @@
-import { readInputs } from './deployment.mjs';
-import { readFrontendInputs } from './frontend.mjs';
-
 export const FULL_DEPLOYMENT = 'full';
 export const RELAY_ONLY_DEPLOYMENT = 'relay-only';
 export const FRONTEND_DEPLOYMENT = 'frontend';
-export const RELEASE_SOURCE = 'release';
-export const MAIN_SOURCE = 'main';
-export const DEPLOYMENT_SOURCES = new Set([RELEASE_SOURCE, MAIN_SOURCE]);
-export const AUTO_DEPLOY_MAIN_GUARD_REASON = 'auto_deploy_main_release_guard';
 export const PREBUILT_BUILD = 'prebuilt';
 export const ARTIFACT_BUILD = 'artifact';
 export const SOURCE_BUILD = 'source';
 export const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const RELAY_ENTRY = 'entry.mjs';
 const CONSOLE_ENTRY = 'console-entry.mjs';
-const FRONTEND_ENTRY = '../../../scripts/deploy/cloudflare/frontend-entry.mjs';
+const FRONTEND_ENTRY = '../../../scripts/deploy/cloudflare/worker/frontend-entry.mjs';
 const FRONTEND_DIRECTORY = '../../../web/dist';
 function validateMode(mode) {
   if (![FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT].includes(mode)) throw new Error('Set CLOUDFLARE_DEPLOYMENT_MODE to full, relay-only or frontend.');
@@ -116,43 +109,4 @@ export function managedTURNEnabled(env) {
   const value = env.CLOUDFLARE_TURN_ENABLED || 'true';
   if (!['true', 'false'].includes(value)) throw new Error('CLOUDFLARE_TURN_ENABLED must be true or false.');
   return value === 'true';
-}
-
-export function validateDeploymentInputs(
-  env = {},
-  { source = null, inputVersion = env.INPUT_VERSION ?? '', requireToken = true } = {},
-) {
-  if (source !== null && !DEPLOYMENT_SOURCES.has(source)) {
-    throw new Error(`Invalid deployment source ${JSON.stringify(source)} (expected ${RELEASE_SOURCE} or ${MAIN_SOURCE}).`);
-  }
-  const normalizedVersion = typeof inputVersion === 'string'
-    ? inputVersion.trim()
-    : String(inputVersion ?? '').trim();
-  if (source === MAIN_SOURCE && normalizedVersion) {
-    throw new Error('The version input is only supported when source is release.');
-  }
-  const requestedVersion = source === RELEASE_SOURCE && normalizedVersion
-    ? validateReleaseVersion(normalizedVersion)
-    : null;
-  // Forks opted into automatic main-branch pushes can easily click Run workflow
-  // with default source=release after rotating secrets or toggling mode; fail
-  // fast instead of silently downgrading to an older release bundle, while
-  // still allowing explicit version pins for intentional rollbacks.
-  if (source === RELEASE_SOURCE && !requestedVersion && env.CLOUDFLARE_AUTO_DEPLOY_MAIN === 'true') {
-    throw Object.assign(
-      new Error(
-        'CLOUDFLARE_AUTO_DEPLOY_MAIN=true automatically deploys main on push; ' +
-        'select source=main to redeploy main, specify an explicit release version (vX.Y.Z) to pin or roll back, ' +
-        'or unset CLOUDFLARE_AUTO_DEPLOY_MAIN to deploy the latest published release.',
-      ),
-      { reason: AUTO_DEPLOY_MAIN_GUARD_REASON },
-    );
-  }
-  const mode = readDeploymentMode(env);
-  const inputs = mode === FRONTEND_DEPLOYMENT ? readFrontendInputs(env) : readInputs(env);
-  const turnEnabled = mode === FRONTEND_DEPLOYMENT ? false : managedTURNEnabled(env);
-  if (requireToken && !env.CLOUDFLARE_API_TOKEN?.trim()) {
-    throw new Error('Set the CLOUDFLARE_API_TOKEN repository secret.');
-  }
-  return { mode, inputs, turnEnabled, requestedVersion };
 }

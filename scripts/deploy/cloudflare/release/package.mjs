@@ -19,7 +19,6 @@ import {
   bundleRootName,
   extractVerifiedBundle,
   readBundleManifest,
-  readValidatedHostConfig,
   runTar,
   supportsGnuTar,
   validateCommitSha,
@@ -34,15 +33,15 @@ import {
   RELAY_ONLY_DEPLOYMENT,
   relayConfig,
   validateReleaseVersion,
-} from './configuration.mjs';
-import { STATE_BINDING } from './deployment.mjs';
+} from '../configuration.mjs';
+import { readValidatedHostConfig, STATE_BINDING } from '../deployment.mjs';
 
-const SCRIPT_DIR_RELATIVE = 'scripts/deploy/cloudflare';
+const WORKER_DIR_RELATIVE = 'scripts/deploy/cloudflare/worker';
 const HOST_DIR_RELATIVE = 'relay-rust/crates/relay-cloudflare';
 const WEB_DIST_RELATIVE = 'web/dist';
 const DETERMINISTIC_MTIME = 'UTC 2026-01-01';
 const DRY_RUN_TIMEOUT_MS = 2 * 60 * 1000;
-const DEFAULT_REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const DEFAULT_REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 export function stripWranglerBuildSection(tomlText) {
   const lines = tomlText.replaceAll('\r\n', '\n').split('\n');
@@ -98,7 +97,7 @@ export async function packageCloudflareBundle({ repositoryRoot, outDir, version,
   const rootName = bundleRootName(version);
   const archiveName = bundleArchiveName(version);
 
-  const srcScriptsDir = join(repositoryRoot, SCRIPT_DIR_RELATIVE);
+  const srcWorkerDir = join(repositoryRoot, WORKER_DIR_RELATIVE);
   const srcHostDir = join(repositoryRoot, HOST_DIR_RELATIVE);
   const srcBuildDir = join(srcHostDir, 'build');
   const srcWebDistDir = join(repositoryRoot, WEB_DIST_RELATIVE);
@@ -107,7 +106,7 @@ export async function packageCloudflareBundle({ repositoryRoot, outDir, version,
     await assertRegularFile(join(srcHostDir, file), `relay:${file}`);
   }
   for (const file of BUNDLE_FRONTEND_FILES) {
-    await assertRegularFile(join(srcScriptsDir, file), `frontend:${file}`);
+    await assertRegularFile(join(srcWorkerDir, file), `frontend:${file}`);
   }
   for (const file of BUNDLE_WASM_REQUIRED_FILES) {
     await assertRegularFile(join(srcBuildDir, file), `wasm:${file}`);
@@ -128,7 +127,7 @@ export async function packageCloudflareBundle({ repositoryRoot, outDir, version,
       await copyFile(join(srcHostDir, file), join(paths.relayDir, file));
     }
     for (const file of BUNDLE_FRONTEND_FILES) {
-      await copyFile(join(srcScriptsDir, file), join(paths.frontendDir, file));
+      await copyFile(join(srcWorkerDir, file), join(paths.frontendDir, file));
     }
     await copyTreeRegularFiles(srcBuildDir, paths.wasmBuildDir, { excludeNames: new Set(['.gitignore']) });
     await copyTreeRegularFiles(srcWebDistDir, paths.webDistDir);
@@ -260,7 +259,7 @@ function isDirectEntrypoint() {
 if (isDirectEntrypoint()) {
   const [command, ...rest] = process.argv.slice(2);
   if (!['package', 'verify', 'smoke'].includes(command)) {
-    throw new Error('Usage: bundle-package.mjs <package|verify|smoke> [--version <vX.Y.Z>] [--commit <sha>] [--out <dir>] [--archive <file>] [--dir <bundle-dir>]');
+    throw new Error('Usage: package.mjs <package|verify|smoke> [--version <vX.Y.Z>] [--commit <sha>] [--out <dir>] [--archive <file>] [--dir <bundle-dir>]');
   }
   const { values: flags } = parseArgs({
     args: rest,

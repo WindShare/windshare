@@ -1,13 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import {
   FRONTEND_DEPLOYMENT,
   RELAY_ONLY_DEPLOYMENT,
   validateReleaseVersion,
-} from './configuration.mjs';
-import { validateHostConfig } from './deployment.mjs';
+} from '../configuration.mjs';
 
 export const BUNDLE_FORMAT = 'windshare-cloudflare-bundle-v1';
 export const BUNDLE_MANIFEST_FILE = 'manifest.json';
@@ -145,19 +143,6 @@ export async function verifyPrebuiltArtifacts(bundleDir, mode = null) {
   if (mode === null || mode !== RELAY_ONLY_DEPLOYMENT) {
     await assertRegularFile(join(paths.webDistDir, 'index.html'), 'web:index.html');
   }
-}
-
-export function readValidatedHostConfig({ configPath, hostDirectory, prebuilt = false }) {
-  // Load Wrangler lazily so pre-`npm ci` preflight and archive checks remain zero-dependency.
-  const require = createRequire(join(hostDirectory, 'package.json'));
-  const { experimental_readRawConfig, unstable_readConfig } = require('wrangler');
-  const source = { config: configPath };
-  validateHostConfig(unstable_readConfig(source), { prebuilt });
-  const rawConfig = experimental_readRawConfig(source).rawConfig;
-  if (prebuilt && Object.hasOwn(rawConfig, 'build')) {
-    throw new Error('Prebuilt bundle wrangler.toml cannot define a build section.');
-  }
-  return rawConfig;
 }
 
 let cachedGnuTar;

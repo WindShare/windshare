@@ -9,7 +9,7 @@ import {
   BUNDLE_FRONTEND_FILES,
   BUNDLE_RELAY_FILES,
 } from './bundle.mjs';
-import { packageCloudflareBundle } from './bundle-package.mjs';
+import { packageCloudflareBundle } from './package.mjs';
 import {
   attestationCommandEnv,
   DEFAULT_RELEASE_REPO,
@@ -22,10 +22,10 @@ import {
   resolveReleaseAssets,
   validateReleaseRepo,
   verifyReleaseAttestation,
-} from './release-fetch.mjs';
+} from './fetch.mjs';
 
-const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const releaseFetchScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release-fetch.mjs');
+const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+const releaseFetchScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release/fetch.mjs');
 const runScript = join(repositoryRoot, 'scripts/deploy/cloudflare/run.mjs');
 const validCommit = 'abcdef0123456789abcdef0123456789abcdef01';
 const baseEnv = {
@@ -67,7 +67,7 @@ test('validateReleaseRepo checks owner/repo format and defaults to official repo
   assert.throws(() => validateReleaseRepo('not-a-repo'), /CLOUDFLARE_RELEASE_REPO/);
 });
 
-test('CLI preflight converges on run.mjs --validate while release-fetch.mjs stays strictly fetch-only', async () => {
+test('CLI preflight converges on run.mjs --validate while release/fetch.mjs stays strictly fetch-only', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-preflight-test-'));
   try {
     const rejectedMainVersion = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
@@ -212,7 +212,7 @@ test('CLI preflight converges on run.mjs --validate while release-fetch.mjs stay
       env: { ...process.env, ...baseEnv },
     });
     assert.equal(unexpectedSubcommand.status, 1);
-    assert.match(unexpectedSubcommand.stderr, /Usage: release-fetch\.mjs fetch \[--repo <owner\/repo>\] \[--version <vX\.Y\.Z>\] \[--out <dir>\]/);
+    assert.match(unexpectedSubcommand.stderr, /Usage: fetch\.mjs fetch \[--repo <owner\/repo>\] \[--version <vX\.Y\.Z>\] \[--out <dir>\]/);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
@@ -374,13 +374,13 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-fetch-test-'));
   try {
     const repoDir = join(workDir, 'repo');
-    const scriptsDst = join(repoDir, 'scripts/deploy/cloudflare');
+    const workerDst = join(repoDir, 'scripts/deploy/cloudflare/worker');
     const hostDst = join(repoDir, 'relay-rust/crates/relay-cloudflare');
-    await mkdir(scriptsDst, { recursive: true });
+    await mkdir(workerDst, { recursive: true });
     await mkdir(join(hostDst, 'build'), { recursive: true });
     await mkdir(join(repoDir, 'web/dist'), { recursive: true });
     for (const file of BUNDLE_FRONTEND_FILES) {
-      await cp(join(repositoryRoot, 'scripts/deploy/cloudflare', file), join(scriptsDst, file));
+      await cp(join(repositoryRoot, 'scripts/deploy/cloudflare/worker', file), join(workerDst, file));
     }
     for (const file of BUNDLE_RELAY_FILES) {
       await cp(join(repositoryRoot, 'relay-rust/crates/relay-cloudflare', file), join(hostDst, file));

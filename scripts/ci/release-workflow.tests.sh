@@ -104,21 +104,21 @@ assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
 assert_contains "$workflow" 'SHA256SUMS-cloudflare'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
-assert_contains "$workflow" 'scripts/deploy/cloudflare/bundle-package.mjs package'
-assert_contains "$workflow" 'node scripts/deploy/cloudflare/bundle-package.mjs smoke --dir "$extracted"'
+assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'
+assert_contains "$workflow" 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
 assert_contains "$workflow" 'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
 assert_precedes "$workflow" 'run: worker-build --release --locked' \
-  'scripts/deploy/cloudflare/bundle-package.mjs package'
-assert_precedes "$workflow" 'scripts/deploy/cloudflare/bundle-package.mjs package' \
+  'scripts/deploy/cloudflare/release/package.mjs package'
+assert_precedes "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package' \
   'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
 assert_not_contains "$workflow" 'npm --prefix "$extracted/'
-assert_contains .github/workflows/cloudflare-relay-verify.yml 'scripts/deploy/cloudflare/bundle-package.mjs package'
-assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/deploy/cloudflare/bundle-package.mjs smoke --dir "$extracted"'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'scripts/deploy/cloudflare/release/package.mjs package'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source release'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source main'
 assert_precedes .github/workflows/cloudflare-relay.yml \
   'scripts/deploy/cloudflare/run.mjs --validate --source release' \
-  'scripts/deploy/cloudflare/release-fetch.mjs fetch'
+  'scripts/deploy/cloudflare/release/fetch.mjs fetch'
 assert_contains .github/workflows/cloudflare-relay.yml 'needs: preflight-main'
 assert_contains .github/workflows/cloudflare-relay.yml 'needs: [preflight-main, verify]'
 assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-inputs'
@@ -141,9 +141,16 @@ awk '
   END { exit !(saw_var && saw_cmd) }
 ' .github/workflows/cloudflare-relay.yml ||
   fail ".github/workflows/cloudflare-relay.yml deploy-release validation step must pass CLOUDFLARE_AUTO_DEPLOY_MAIN"
-assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/bundle-package.mjs'"
-assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-downloads.mjs'"
-assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-fetch.mjs'"
+assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release/**'"
+assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/smoke.mjs'"
+for cf_test_runner in \
+  "$workflow" \
+  .github/workflows/cloudflare-relay-verify.yml \
+  .github/workflows/cloudflare-relay.yml \
+  scripts/ci/linux/hygiene.sh \
+  scripts/ci/windows/hygiene.ps1; do
+  assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
+done
 assert_contains .github/workflows/cloudflare-relay.yml 'WINDSHARE_CLOUDFLARE_BUNDLE:'
 assert_contains .github/workflows/cloudflare-relay.yml 'attestations: read'
 assert_not_contains .github/workflows/cloudflare-relay.yml '$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs'
@@ -160,7 +167,7 @@ assert_contains "$official_network" 'WINDSHARE_RELEASE_VERSION: ${{ inputs.versi
   fail "$official_network must pass WIND_BUILD_REVISION to both build and cloudflare jobs"
 assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
 assert_contains "$official_network" 'test ! -e web/dist/downloads'
-assert_contains "$official_network" 'node scripts/deploy/cloudflare/release-downloads.mjs'
+assert_contains "$official_network" 'node scripts/deploy/cloudflare/release/downloads.mjs'
 assert_contains "$official_network" 'cloudflare-downloads/manifest.json'
 assert_not_contains "$official_network" 'WIND_RELEASE_DOWNLOADS_DIR'
 assert_not_contains "$official_network" 'official/downloads/latest'

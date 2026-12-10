@@ -12,8 +12,8 @@ import {
 import {
   RELEASE_VERSION_PATTERN,
   validateReleaseVersion,
-} from './configuration.mjs';
-import { parseChecksumsFile } from './release-downloads.mjs';
+} from '../configuration.mjs';
+import { parseChecksumsFile } from './downloads.mjs';
 
 export const DEFAULT_RELEASE_REPO = 'WindShare/windshare';
 export const DEFAULT_RELEASE_SOURCE_REF = 'refs/heads/main';
@@ -422,7 +422,7 @@ if (isDirectEntrypoint()) {
 
   try {
     if (command !== 'fetch') {
-      throw new Error('Usage: release-fetch.mjs fetch [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>]');
+      throw new Error('Usage: fetch.mjs fetch [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>]');
     }
     const { values: flags } = parseArgs({
       args: rest,

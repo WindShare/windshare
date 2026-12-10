@@ -6,28 +6,24 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import {
-  bundlePaths,
-  readBundleManifest,
-  readValidatedHostConfig,
-  verifyPrebuiltArtifacts,
-} from './bundle.mjs';
-import { directoryRevision } from './directory-revision.mjs';
+import { directoryRevision } from './worker/directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
 import {
   consoleConfig,
-  DEPLOYMENT_SOURCES,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
-  MAIN_SOURCE,
   relayConfig,
-  RELEASE_SOURCE,
   resolveDeploymentMetadata,
-  validateDeploymentInputs,
 } from './configuration.mjs';
 import { deployFrontend } from './frontend.mjs';
-import { deployRelay, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
+import { deployRelay, readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
+import {
+  DEPLOYMENT_SOURCES,
+  MAIN_SOURCE,
+  RELEASE_SOURCE,
+  validateDeploymentInputs,
+} from './preflight.mjs';
 import { deploymentReport, deploymentReporter, frontendDeploymentSummary } from './reporting.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -74,6 +70,9 @@ async function loadPrebuiltBundle(mode) {
   if (process.env.WINDSHARE_WEB_ARTIFACT?.trim()) {
     throw new Error('Cannot combine WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT.');
   }
+  // Load release bundle tooling only for prebuilt bundle deploys so automatic
+  // main-source runs stay decoupled from release packaging and fetch scripts.
+  const { bundlePaths, readBundleManifest, verifyPrebuiltArtifacts } = await import('./release/bundle.mjs');
   const bundleDir = resolve(rawBundleDir);
   const manifest = await readBundleManifest(bundleDir);
   if (!manifest) {
@@ -122,7 +121,10 @@ async function main() {
   const argv = process.argv.slice(2);
   if (argv.includes('--validate')) failureEvent = 'deployment_inputs_invalid';
   const { validate, source } = parseRunFlags(argv);
-  const { mode, inputs, turnEnabled, requestedVersion } = validateDeploymentInputs(process.env, { source });
+  const { mode, inputs, turnEnabled, requestedVersion } = validateDeploymentInputs(process.env, {
+    source,
+    version: process.env.INPUT_VERSION ?? '',
+  });
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
   const bundle = await loadPrebuiltBundle(mode);

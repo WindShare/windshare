@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { prepareRoute, readRoute, sameRoute, verifyRoute } from './routing.mjs';
 import { confirmConverged, PropagationPendingError } from './verification.mjs';
 
@@ -94,6 +96,18 @@ export function validateHostConfig(config, { prebuilt = false } = {}) {
   for (const name of [STATE_BINDING, SECRET_BINDING]) {
     requireValue(!Object.hasOwn(config.vars ?? {}, name), `Source configuration cannot supply ${name}.`);
   }
+}
+export function readValidatedHostConfig({ configPath, hostDirectory, prebuilt = false }) {
+  // Load Wrangler lazily so pre-`npm ci` preflight and archive checks remain zero-dependency.
+  const require = createRequire(join(hostDirectory, 'package.json'));
+  const { experimental_readRawConfig, unstable_readConfig } = require('wrangler');
+  const source = { config: configPath };
+  validateHostConfig(unstable_readConfig(source), { prebuilt });
+  const rawConfig = experimental_readRawConfig(source).rawConfig;
+  if (prebuilt && Object.hasOwn(rawConfig, 'build')) {
+    throw new Error('Prebuilt bundle wrangler.toml cannot define a build section.');
+  }
+  return rawConfig;
 }
 function verifyConsole(settings, state) {
   requireValue(JSON.stringify(stateFrom(settings)) === JSON.stringify(state), 'Companion console belongs to another deployment.');

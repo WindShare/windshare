@@ -1,8 +1,8 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { RELEASE_VERSION_PATTERN } from '../configuration.mjs';
 
-const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const SAFE_ASSET_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/;
 const CHECKSUM_LINE_PATTERN = /^([0-9a-fA-F]{64})\s+\*?(.+)$/;
 
@@ -80,7 +80,7 @@ function parseCliArgs(argv) {
     }
   }
   if (!args.version || !args.checksums || !args.out) {
-    throw new Error('Usage: release-downloads.mjs --version <vX.Y.Z> --checksums <SHA256SUMS> --out <dir>');
+    throw new Error('Usage: downloads.mjs --version <vX.Y.Z> --checksums <SHA256SUMS> --out <dir>');
   }
   return args;
 }
