@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, PREBUILT_BUILD, SOURCE_BUILD } from './configuration.mjs';
-import { deploymentReport, deploymentReporter, frontendDeploymentSummary } from './reporting.mjs';
+import {
+  deploymentReport,
+  deploymentReporter,
+  frontendDeploymentSummary,
+  writeGithubOutputs,
+} from './reporting.mjs';
 
 const inputs = { workerName: 'private-relay', ownerPassword: 'private-owner-password', route: { kind: 'workers-dev' } };
 const result = {
@@ -21,7 +29,7 @@ test('Actions masks derived addresses before logging and retains only operationa
   assert.deepEqual(JSON.parse(lines.at(-1)), {
     event: 'deployment_prepared', operationId: 'run-1', mode: 'full', kind: 'update', deploymentId: 'deployment-1',
   });
-  reporter.log('deployment_started', { workerName: inputs.workerName, build: ARTIFACT_BUILD, version: 'v0.1.10', revision: 'rev-1' });
+  reporter.log('deployment_started', { workerName: inputs.workerName, build: ARTIFACT_BUILD, source: 'release', version: 'v0.1.10', revision: 'rev-1' });
   assert.deepEqual(JSON.parse(lines.at(-1)), {
     event: 'deployment_started', operationId: 'run-1', mode: 'full', build: ARTIFACT_BUILD, version: 'v0.1.10', revision: 'rev-1',
   });
@@ -89,5 +97,27 @@ test('local deployment retains addresses for onboarding and smoke tests', () => 
     assert.equal(report.file.data.consoleUrl, result.state.consoleEndpoint);
     assert.equal(report.file.data.frontendUrl, mode === 'full' ? result.state.endpoint : null);
     assert.ok(report.summary.includes(report.file.data.onboarding));
+  }
+});
+
+test('writeGithubOutputs appends single-line key/value pairs and rejects multiline injection', async () => {
+  await writeGithubOutputs({ mode: 'full' }, { outputPath: '' });
+
+  const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-reporting-test-'));
+  try {
+    const outputPath = join(workDir, 'github-output');
+    await writeGithubOutputs({ mode: 'full', version: 'v0.1.10' }, { outputPath });
+    assert.equal(await readFile(outputPath, 'utf8'), 'mode=full\nversion=v0.1.10\n');
+
+    await assert.rejects(
+      () => writeGithubOutputs({ mode: 'full\nevil=1' }, { outputPath }),
+      /Invalid multiline GitHub output value/,
+    );
+    await assert.rejects(
+      () => writeGithubOutputs({ 'bad=key': 'full' }, { outputPath }),
+      /Invalid GitHub output key/,
+    );
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 });

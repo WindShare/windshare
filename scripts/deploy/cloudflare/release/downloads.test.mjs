@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { buildDownloadsManifest, writeCloudflareDownloadsMetadata } from './downloads.mjs';
+import { buildDownloadsManifest, parseCliArgs, writeCloudflareDownloadsMetadata } from './downloads.mjs';
 
 test('release downloads metadata generator filters client packages from SHA256SUMS', async () => {
   const sha = 'a'.repeat(64);
@@ -41,4 +41,15 @@ test('release downloads metadata generator filters client packages from SHA256SU
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('downloads CLI argument parsing supports standard flags and rejects missing or unknown arguments', () => {
+  assert.deepEqual(
+    parseCliArgs(['--version', 'v0.1.9', '--checksums=SHA256SUMS', '--out', 'cloudflare-downloads']),
+    { version: 'v0.1.9', checksums: 'SHA256SUMS', out: 'cloudflare-downloads' },
+  );
+  assert.throws(() => parseCliArgs(['--version', 'v0.1.9']), /Usage: downloads\.mjs/);
+  assert.throws(() => parseCliArgs(['--version', 'v0.1.9', '--checksums', 'SHA256SUMS', '--out', '   ']), /Usage: downloads\.mjs/);
+  assert.throws(() => parseCliArgs(['--unknown', 'value']), /Unknown option/);
+  assert.throws(() => parseCliArgs(['positional']), /Unexpected argument/);
 });

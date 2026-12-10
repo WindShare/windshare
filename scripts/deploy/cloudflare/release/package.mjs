@@ -183,7 +183,6 @@ export async function smokeExtractedBundle(bundleDir) {
   for (const key of [
     'WINDSHARE_WEB_ARTIFACT',
     'WINDSHARE_RELEASE_VERSION',
-    'CLOUDFLARE_AUTO_DEPLOY_MAIN',
     'CLOUDFLARE_RELAY_DOMAIN',
     'CLOUDFLARE_FRONTEND_DOMAIN',
     'CLOUDFLARE_FRONTEND_SAAS_HOST',

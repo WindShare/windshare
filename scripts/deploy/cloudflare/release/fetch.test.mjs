@@ -82,119 +82,89 @@ test('validateReleaseRepo checks owner/repo format and defaults to official repo
 test('CLI preflight converges on run.mjs --validate while release/fetch.mjs stays strictly fetch-only', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-preflight-test-'));
   try {
-    const rejectedMainVersion = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v0.1.10' },
-    });
-    assert.equal(rejectedMainVersion.status, 1);
-    assert.equal(JSON.parse(rejectedMainVersion.stderr).event, 'deployment_inputs_invalid');
-    assert.match(rejectedMainVersion.stderr, /only supported when source is release/);
-
-    const mainOutputPath = join(workDir, 'main-github-output');
-    const validMain = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
+    const unpinnedOutputPath = join(workDir, 'unpinned-github-output');
+    const validUnpinned = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: {
         ...process.env,
         ...baseEnv,
         GITHUB_ACTIONS: 'true',
-        GITHUB_OUTPUT: mainOutputPath,
+        GITHUB_OUTPUT: unpinnedOutputPath,
+        CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
         INPUT_VERSION: '   ',
       },
     });
-    assert.equal(validMain.status, 0, validMain.stderr);
-    const mainLines = validMain.stdout.trim().split(/\r?\n/);
-    assert.ok(mainLines.some(line => line === `::add-mask::${baseEnv.WINDSHARE_OWNER_PASSWORD}`));
-    assert.ok(mainLines.some(line => line === `::add-mask::${baseEnv.CLOUDFLARE_WORKER_NAME}`));
-    const mainLog = JSON.parse(mainLines.at(-1));
-    assert.equal(mainLog.event, 'deployment_inputs_validated');
-    assert.equal(mainLog.source, 'main');
-    assert.equal(mainLog.mode, 'full');
-    assert.equal(await readFile(mainOutputPath, 'utf8'), 'mode=full\n');
+    assert.equal(validUnpinned.status, 0, validUnpinned.stderr);
+    const unpinnedLines = validUnpinned.stdout.trim().split(/\r?\n/);
+    assert.ok(unpinnedLines.some(line => line === `::add-mask::${baseEnv.WINDSHARE_OWNER_PASSWORD}`));
+    assert.ok(unpinnedLines.some(line => line === `::add-mask::${baseEnv.CLOUDFLARE_WORKER_NAME}`));
+    const unpinnedLog = JSON.parse(unpinnedLines.at(-1));
+    assert.equal(unpinnedLog.event, 'deployment_inputs_validated');
+    assert.equal(unpinnedLog.mode, 'full');
+    assert.equal(Object.hasOwn(unpinnedLog, 'source'), false);
+    assert.equal(Object.hasOwn(unpinnedLog, 'build'), false);
+    assert.equal(Object.hasOwn(unpinnedLog, 'version'), false);
+    assert.equal(await readFile(unpinnedOutputPath, 'utf8'), 'mode=full\n');
 
-    const releaseOutputPath = join(workDir, 'release-github-output');
-    const validRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+    const pinnedOutputPath = join(workDir, 'pinned-github-output');
+    const validPinned = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: {
         ...process.env,
         ...baseEnv,
-        GITHUB_OUTPUT: releaseOutputPath,
+        GITHUB_OUTPUT: pinnedOutputPath,
         CLOUDFLARE_DEPLOYMENT_MODE: 'relay-only',
-        INPUT_VERSION: 'v0.1.10',
+        CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
+        INPUT_VERSION: ' v0.1.10 ',
       },
     });
-    assert.equal(validRelease.status, 0, validRelease.stderr);
-    const releaseLog = JSON.parse(validRelease.stdout.trim());
-    assert.equal(releaseLog.event, 'deployment_inputs_validated');
-    assert.equal(releaseLog.source, 'release');
-    assert.equal(releaseLog.mode, 'relay-only');
-    assert.equal(releaseLog.version, 'v0.1.10');
-    assert.equal(await readFile(releaseOutputPath, 'utf8'), 'mode=relay-only\n');
+    assert.equal(validPinned.status, 0, validPinned.stderr);
+    const pinnedLog = JSON.parse(validPinned.stdout.trim());
+    assert.equal(pinnedLog.event, 'deployment_inputs_validated');
+    assert.equal(pinnedLog.mode, 'relay-only');
+    assert.equal(pinnedLog.version, 'v0.1.10');
+    assert.equal(Object.hasOwn(pinnedLog, 'source'), false);
+    assert.equal(Object.hasOwn(pinnedLog, 'build'), false);
+    assert.equal(await readFile(pinnedOutputPath, 'utf8'), 'mode=relay-only\n');
 
-    const validSourcelessRelease = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: 'v0.1.10' },
-    });
-    assert.equal(validSourcelessRelease.status, 0, validSourcelessRelease.stderr);
-    assert.equal(JSON.parse(validSourcelessRelease.stdout.trim()).version, 'v0.1.10');
-
-    const invalidSourcelessVersion = spawnSync(process.execPath, [runScript, '--validate'], {
+    const invalidVersion = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v01.0.0' },
     });
-    assert.equal(invalidSourcelessVersion.status, 1);
-    assert.equal(JSON.parse(invalidSourcelessVersion.stderr).event, 'deployment_inputs_invalid');
-    assert.match(invalidSourcelessVersion.stderr, /Invalid release version/);
+    assert.equal(invalidVersion.status, 1);
+    assert.equal(JSON.parse(invalidVersion.stderr).event, 'deployment_inputs_invalid');
+    assert.match(invalidVersion.stderr, /Invalid release version/);
 
-    const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+    const missingToken = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v01.0.0' },
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: '' },
     });
-    assert.equal(invalidReleaseVersion.status, 1);
-    assert.equal(JSON.parse(invalidReleaseVersion.stderr).event, 'deployment_inputs_invalid');
-    assert.match(invalidReleaseVersion.stderr, /Invalid release version/);
+    assert.equal(missingToken.status, 1);
+    assert.equal(JSON.parse(missingToken.stderr).event, 'deployment_inputs_invalid');
+    assert.match(missingToken.stderr, /CLOUDFLARE_API_TOKEN/);
 
-    const guardedAutoMainRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+    // Real deploy execution ignores INPUT_VERSION (validates credentials/inputs without reading workflow_dispatch version).
+    const deployIgnoresInputVersion = spawnSync(process.execPath, [runScript], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: '' },
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: 'v01.0.0' },
     });
-    assert.equal(guardedAutoMainRelease.status, 1);
-    const guardedError = JSON.parse(guardedAutoMainRelease.stderr);
-    assert.equal(guardedError.event, 'deployment_inputs_invalid');
-    assert.equal(guardedError.reason, 'auto_deploy_main_release_guard');
-    assert.match(guardedError.message, /source=main/);
+    assert.equal(deployIgnoresInputVersion.status, 1);
+    const deployError = JSON.parse(deployIgnoresInputVersion.stderr);
+    assert.equal(deployError.event, 'deployment_failed');
+    assert.match(deployError.message, /CLOUDFLARE_API_TOKEN/);
 
-    const pinnedAutoMainRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+    const removedSourceFlag = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: 'v0.1.10' },
+      env: { ...process.env, ...baseEnv },
     });
-    assert.equal(pinnedAutoMainRelease.status, 0, pinnedAutoMainRelease.stderr);
-    const pinnedAutoMainLog = JSON.parse(pinnedAutoMainRelease.stdout.trim());
-    assert.equal(pinnedAutoMainLog.event, 'deployment_inputs_validated');
-    assert.equal(pinnedAutoMainLog.version, 'v0.1.10');
-
-    const explicitAutoMain = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: '' },
-    });
-    assert.equal(explicitAutoMain.status, 0, explicitAutoMain.stderr);
-
-    const missingTokenRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '' },
-    });
-    assert.equal(missingTokenRelease.status, 1);
-    assert.equal(JSON.parse(missingTokenRelease.stderr).event, 'deployment_inputs_invalid');
-    assert.match(missingTokenRelease.stderr, /CLOUDFLARE_API_TOKEN/);
+    assert.equal(removedSourceFlag.status, 1);
+    assert.equal(JSON.parse(removedSourceFlag.stderr).event, 'deployment_inputs_invalid');
 
     const sourceWithoutValidate = spawnSync(process.execPath, [runScript, '--source', 'main'], {
       encoding: 'utf8',
@@ -202,16 +172,7 @@ test('CLI preflight converges on run.mjs --validate while release/fetch.mjs stay
       env: { ...process.env, ...baseEnv },
     });
     assert.equal(sourceWithoutValidate.status, 1);
-    assert.match(sourceWithoutValidate.stderr, /only supported with --validate/);
-
-    const invalidSource = spawnSync(process.execPath, [runScript, '--validate', '--source', 'invalid'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv },
-    });
-    assert.equal(invalidSource.status, 1);
-    assert.equal(JSON.parse(invalidSource.stderr).event, 'deployment_inputs_invalid');
-    assert.match(invalidSource.stderr, /Invalid --source/);
+    assert.equal(JSON.parse(sourceWithoutValidate.stderr).event, 'deployment_failed');
 
     for (const retiredFlag of ['--validate-main', '--validate-only']) {
       const retired = spawnSync(process.execPath, [runScript, retiredFlag], {

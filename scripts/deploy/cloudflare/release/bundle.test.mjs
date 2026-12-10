@@ -26,7 +26,7 @@ import {
   WEB_DIST_RELATIVE,
 } from './bundle.mjs';
 import { packageCloudflareBundle } from './package.mjs';
-import { FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT } from '../configuration.mjs';
+import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT } from '../configuration.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const runScript = join(repositoryRoot, BUNDLE_ENTRYPOINT_SCRIPT);
@@ -206,6 +206,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     };
     delete validateBaseEnv.WINDSHARE_WEB_ARTIFACT;
     delete validateBaseEnv.WINDSHARE_RELEASE_VERSION;
+    delete validateBaseEnv.INPUT_VERSION;
     delete validateBaseEnv.GITHUB_OUTPUT;
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
       const check = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
@@ -244,6 +245,10 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
       env: officialFrontendEnv,
     });
     assert.equal(validArtifact.status, 0, `run.mjs --validate failed for official frontend artifact: ${validArtifact.stderr}`);
+    const artifactEvent = JSON.parse(validArtifact.stdout.trim());
+    assert.equal(artifactEvent.event, 'deployment_inputs_validated');
+    assert.equal(artifactEvent.build, ARTIFACT_BUILD);
+    assert.equal(artifactEvent.version, 'v0.1.10');
 
     const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',

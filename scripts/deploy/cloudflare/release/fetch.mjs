@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -13,6 +13,7 @@ import {
   RELEASE_VERSION_PATTERN,
   validateReleaseVersion,
 } from '../configuration.mjs';
+import { writeGithubOutputs } from '../reporting.mjs';
 import { parseChecksumsFile } from './downloads.mjs';
 
 export const DEFAULT_RELEASE_REPO = 'WindShare/windshare';
@@ -360,17 +361,6 @@ export async function fetchAndExtractReleaseBundle({
     await rm(archivePath, { force: true });
     await rm(attestationPath, { force: true });
   }
-}
-
-async function writeGithubOutputs(values) {
-  const outputPath = process.env.GITHUB_OUTPUT;
-  if (!outputPath) return;
-  const lines = Object.entries(values).map(([key, value]) => {
-    const text = String(value);
-    if (/[\r\n]/.test(text)) throw new Error(`Invalid multiline GitHub output value for ${key}.`);
-    return `${key}=${text}\n`;
-  }).join('');
-  await appendFile(outputPath, lines, 'utf8');
 }
 
 function isDirectEntrypoint() {

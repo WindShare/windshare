@@ -15,16 +15,17 @@ import {
   FULL_DEPLOYMENT,
   relayConfig,
   resolveDeploymentMetadata,
+  SOURCE_BUILD,
 } from './configuration.mjs';
 import { deployFrontend } from './frontend.mjs';
 import { deployRelay, readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
+import { validateDeploymentInputs } from './preflight.mjs';
 import {
-  DEPLOYMENT_SOURCES,
-  MAIN_SOURCE,
-  RELEASE_SOURCE,
-  validateDeploymentInputs,
-} from './preflight.mjs';
-import { deploymentReport, deploymentReporter, frontendDeploymentSummary } from './reporting.mjs';
+  deploymentReport,
+  deploymentReporter,
+  frontendDeploymentSummary,
+  writeGithubOutputs,
+} from './reporting.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const hostDirectory = join(repositoryRoot, 'relay-rust/crates/relay-cloudflare');
@@ -81,48 +82,25 @@ async function loadPrebuiltBundle(mode) {
   return manifest;
 }
 
-async function writeGithubOutputs(values) {
-  const outputPath = process.env.GITHUB_OUTPUT;
-  if (!outputPath) return;
-  const lines = Object.entries(values).map(([key, value]) => {
-    const text = String(value);
-    if (/[\r\n]/.test(text)) throw new Error(`Invalid multiline GitHub output value for ${key}.`);
-    return `${key}=${text}\n`;
-  }).join('');
-  await appendFile(outputPath, lines, 'utf8');
-}
-
 function parseRunFlags(argv) {
   const { values } = parseArgs({
     args: argv,
     options: {
       validate: { type: 'boolean', default: false },
-      source: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
   });
-  if (values.source !== undefined && !values.validate) {
-    throw new Error('--source is only supported with --validate.');
-  }
-  if (values.source !== undefined && !DEPLOYMENT_SOURCES.has(values.source)) {
-    throw new Error(`Invalid --source ${JSON.stringify(values.source)} (expected ${RELEASE_SOURCE} or ${MAIN_SOURCE}).`);
-  }
-  return {
-    validate: values.validate,
-    source: values.source ?? null,
-  };
+  return { validate: values.validate };
 }
 
-let failureEvent = 'deployment_failed';
+const argv = process.argv.slice(2);
+const failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' : 'deployment_failed';
 
 async function main() {
-  const argv = process.argv.slice(2);
-  if (argv.includes('--validate')) failureEvent = 'deployment_inputs_invalid';
-  const { validate, source } = parseRunFlags(argv);
+  const { validate } = parseRunFlags(argv);
   const { mode, inputs, turnEnabled, requestedVersion } = validateDeploymentInputs(process.env, {
-    source,
-    version: process.env.INPUT_VERSION ?? '',
+    version: validate ? (process.env.INPUT_VERSION ?? '') : '',
   });
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
@@ -136,8 +114,10 @@ async function main() {
   if (validate) {
     await writeGithubOutputs({ mode });
     const loggedVersion = version ?? requestedVersion;
+    // Preflight inside a plain checkout runs before release bundles are fetched,
+    // so only emit `build` when validating a concrete prebuilt bundle or artifact.
     reporter.log('deployment_inputs_validated', {
-      ...(source ? { source } : { build }),
+      ...(build !== SOURCE_BUILD ? { build } : {}),
       ...(loggedVersion ? { version: loggedVersion } : {}),
     });
     return;
