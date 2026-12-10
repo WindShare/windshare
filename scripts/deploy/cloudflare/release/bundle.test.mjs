@@ -206,13 +206,12 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     };
     delete validateBaseEnv.WINDSHARE_WEB_ARTIFACT;
     delete validateBaseEnv.WINDSHARE_RELEASE_VERSION;
-    delete validateBaseEnv.INPUT_VERSION;
     delete validateBaseEnv.GITHUB_OUTPUT;
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
       const check = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
         encoding: 'utf8',
         windowsHide: true,
-        env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: mode },
+        env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: mode, INPUT_VERSION: 'v01.0.0' },
       });
       assert.equal(check.status, 0, `bundle run.mjs --validate failed for ${mode}: ${check.stderr}`);
       const event = JSON.parse(check.stdout.trim());

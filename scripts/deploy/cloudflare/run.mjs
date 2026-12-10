@@ -15,7 +15,6 @@ import {
   FULL_DEPLOYMENT,
   relayConfig,
   resolveDeploymentMetadata,
-  SOURCE_BUILD,
 } from './configuration.mjs';
 import { deployFrontend } from './frontend.mjs';
 import { deployRelay, readValidatedHostConfig, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
@@ -99,9 +98,7 @@ const failureEvent = argv.includes('--validate') ? 'deployment_inputs_invalid' :
 
 async function main() {
   const { validate } = parseRunFlags(argv);
-  const { mode, inputs, turnEnabled, requestedVersion } = validateDeploymentInputs(process.env, {
-    version: validate ? (process.env.INPUT_VERSION ?? '') : '',
-  });
+  const { mode, inputs, turnEnabled } = validateDeploymentInputs(process.env);
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
   const manifest = await loadPrebuiltBundle(mode);
@@ -113,12 +110,9 @@ async function main() {
   });
   if (validate) {
     await writeGithubOutputs({ mode });
-    const loggedVersion = version ?? requestedVersion;
-    // Preflight inside a plain checkout runs before release bundles are fetched,
-    // so only emit `build` when validating a concrete prebuilt bundle or artifact.
     reporter.log('deployment_inputs_validated', {
-      ...(build !== SOURCE_BUILD ? { build } : {}),
-      ...(loggedVersion ? { version: loggedVersion } : {}),
+      build,
+      ...(version ? { version } : {}),
     });
     return;
   }

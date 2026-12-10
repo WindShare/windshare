@@ -18,8 +18,9 @@ export const HOST_DIR_RELATIVE = 'relay-rust/crates/relay-cloudflare';
 export const WEB_DIST_RELATIVE = 'web/dist';
 
 // Outer fork-to-bundle ABI: a fork's workflow only depends on the entrypoint
-// script and pinned Wrangler lockfile inside an SLSA-attested bundle, so
-// internal module reorganizations never require forks to sync before upgrading.
+// script (`run.mjs` and `run.mjs --validate`) and pinned Wrangler lockfile
+// inside an SLSA-attested bundle, so internal module reorganizations and
+// validation rule updates never require forks to sync before upgrading.
 export const BUNDLE_ENTRYPOINT_SCRIPT = `${SCRIPT_DIR_RELATIVE}/run.mjs`;
 export const BUNDLE_HOST_PACKAGE_JSON = `${HOST_DIR_RELATIVE}/package.json`;
 export const BUNDLE_HOST_LOCKFILE = `${HOST_DIR_RELATIVE}/package-lock.json`;

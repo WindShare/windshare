@@ -132,7 +132,6 @@ assert_contains "$cloudflare_relay_main" 'name: Deploy private relay (main sourc
 for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
   assert_contains "$cf_deploy_workflow" 'group: cloudflare-relay'
   assert_contains "$cf_deploy_workflow" 'cancel-in-progress: false'
-  assert_contains "$cf_deploy_workflow" 'scripts/deploy/cloudflare/run.mjs --validate'
   assert_not_contains "$cf_deploy_workflow" 'inputs.source'
   assert_contains "$cf_deploy_workflow" 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}'
   assert_contains "$cf_deploy_workflow" 'WORKFLOW_REF: ${{ github.ref }}'
@@ -151,10 +150,17 @@ awk '
 ' "$cloudflare_relay" ||
   fail "$cloudflare_relay deploy-release job must not silently skip via job-level if"
 assert_contains "$cloudflare_relay" 'workflow_dispatch:'
-assert_contains "$cloudflare_relay" 'INPUT_VERSION: ${{ inputs.version }}'
+[ "$(grep -Fc 'INPUT_VERSION: ${{ inputs.version }}' "$cloudflare_relay")" -eq 1 ] ||
+  fail "$cloudflare_relay must pass INPUT_VERSION only to fetch"
+assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate'
+assert_not_contains "$cloudflare_relay" 'node scripts/deploy/cloudflare/run.mjs --validate'
 assert_precedes "$cloudflare_relay" \
-  'scripts/deploy/cloudflare/run.mjs --validate' \
-  'scripts/deploy/cloudflare/release/fetch.mjs fetch'
+  'scripts/deploy/cloudflare/release/fetch.mjs fetch' \
+  'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate'
+assert_precedes "$cloudflare_relay" \
+  'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate' \
+  'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
+assert_contains "$cloudflare_relay_main" 'node scripts/deploy/cloudflare/run.mjs --validate'
 assert_not_contains "$cloudflare_relay" 'push:'
 assert_not_contains "$cloudflare_relay" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
 assert_not_contains "$cloudflare_relay" 'preflight-main'

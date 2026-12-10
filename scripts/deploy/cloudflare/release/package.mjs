@@ -189,7 +189,6 @@ export async function smokeExtractedBundle(bundleDir) {
     'CLOUDFLARE_CONSOLE_DOMAIN',
     'CLOUDFLARE_ZONE_ID',
     'CLOUDFLARE_TURN_ENABLED',
-    'INPUT_VERSION',
     'GITHUB_OUTPUT',
   ]) {
     delete validateBaseEnv[key];

@@ -9,6 +9,7 @@ import {
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
   RELAY_ONLY_DEPLOYMENT,
+  SOURCE_BUILD,
 } from './configuration.mjs';
 import { validateDeploymentInputs } from './preflight.mjs';
 
@@ -20,12 +21,38 @@ const baseEnv = {
   WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
 };
 
-test('validateDeploymentInputs enforces mode, TURN, token, and optional release version rules', () => {
-  // Domain validation relies on the explicit version option rather than GitHub Actions INPUT_VERSION.
-  const full = validateDeploymentInputs({ ...baseEnv, INPUT_VERSION: 'v01.0.0' });
+function cleanChildEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const key of [
+    'WINDSHARE_WEB_ARTIFACT',
+    'WINDSHARE_RELEASE_VERSION',
+    'CLOUDFLARE_DEPLOYMENT_MODE',
+    'CLOUDFLARE_RELAY_DOMAIN',
+    'CLOUDFLARE_FRONTEND_DOMAIN',
+    'CLOUDFLARE_FRONTEND_SAAS_HOST',
+    'CLOUDFLARE_CONSOLE_DOMAIN',
+    'CLOUDFLARE_ZONE_ID',
+    'CLOUDFLARE_TURN_ENABLED',
+    'CLOUDFLARE_AUTO_DEPLOY_MAIN',
+    'INPUT_VERSION',
+    'GITHUB_ACTIONS',
+    'GITHUB_OUTPUT',
+  ]) {
+    delete env[key];
+  }
+  return { ...env, ...baseEnv, ...overrides };
+}
+
+test('validateDeploymentInputs enforces mode, TURN, and token rules without reading workflow release inputs', () => {
+  // Release version selection belongs to release/fetch.mjs, not deployment input preflight.
+  const full = validateDeploymentInputs({
+    ...baseEnv,
+    INPUT_VERSION: 'v01.0.0',
+    CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
+  });
   assert.equal(full.mode, FULL_DEPLOYMENT);
   assert.equal(full.turnEnabled, true);
-  assert.equal(full.requestedVersion, null);
+  assert.equal(Object.hasOwn(full, 'requestedVersion'), false);
 
   assert.equal(
     validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: RELAY_ONLY_DEPLOYMENT }).mode,
@@ -47,99 +74,66 @@ test('validateDeploymentInputs enforces mode, TURN, token, and optional release 
   assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_API_TOKEN: '' }), /CLOUDFLARE_API_TOKEN/);
   assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: 'invalid' }), /CLOUDFLARE_DEPLOYMENT_MODE/);
   assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_TURN_ENABLED: 'maybe' }), /CLOUDFLARE_TURN_ENABLED/);
-
-  assert.equal(validateDeploymentInputs(baseEnv, { version: '' }).requestedVersion, null);
-  assert.equal(validateDeploymentInputs(baseEnv, { version: '   ' }).requestedVersion, null);
-  assert.equal(validateDeploymentInputs(baseEnv, { version: ' v0.1.10 ' }).requestedVersion, 'v0.1.10');
-  assert.throws(
-    () => validateDeploymentInputs(baseEnv, { version: 'v01.0.0' }),
-    /Invalid release version/,
-  );
-
-  // Automatic main-source push settings must not interfere with manual release validation.
-  assert.equal(
-    validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' }, { version: '' }).requestedVersion,
-    null,
-  );
-  assert.equal(
-    validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' }, { version: 'v0.1.10' }).requestedVersion,
-    'v0.1.10',
-  );
 });
 
-test('run.mjs --validate validates preflight inputs, masks secrets, writes GITHUB_OUTPUT, and enforces strict flags', async () => {
+test('run.mjs --validate validates preflight inputs, emits build metadata, masks secrets, writes GITHUB_OUTPUT, and enforces strict flags', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-preflight-test-'));
   try {
-    const unpinnedOutputPath = join(workDir, 'unpinned-github-output');
-    const validUnpinned = spawnSync(process.execPath, [runScript, '--validate'], {
+    const fullOutputPath = join(workDir, 'full-github-output');
+    const validFull = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: {
-        ...process.env,
-        ...baseEnv,
+      env: cleanChildEnv({
         GITHUB_ACTIONS: 'true',
-        GITHUB_OUTPUT: unpinnedOutputPath,
+        GITHUB_OUTPUT: fullOutputPath,
         CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
-        INPUT_VERSION: '   ',
-      },
+        INPUT_VERSION: 'v01.0.0',
+      }),
     });
-    assert.equal(validUnpinned.status, 0, validUnpinned.stderr);
-    const unpinnedLines = validUnpinned.stdout.trim().split(/\r?\n/);
-    assert.ok(unpinnedLines.some(line => line === `::add-mask::${baseEnv.WINDSHARE_OWNER_PASSWORD}`));
-    assert.ok(unpinnedLines.some(line => line === `::add-mask::${baseEnv.CLOUDFLARE_WORKER_NAME}`));
-    const unpinnedLog = JSON.parse(unpinnedLines.at(-1));
-    assert.equal(unpinnedLog.event, 'deployment_inputs_validated');
-    assert.equal(unpinnedLog.mode, 'full');
-    assert.equal(Object.hasOwn(unpinnedLog, 'source'), false);
-    assert.equal(Object.hasOwn(unpinnedLog, 'build'), false);
-    assert.equal(Object.hasOwn(unpinnedLog, 'version'), false);
-    assert.equal(await readFile(unpinnedOutputPath, 'utf8'), 'mode=full\n');
+    assert.equal(validFull.status, 0, validFull.stderr);
+    const fullLines = validFull.stdout.trim().split(/\r?\n/);
+    assert.ok(fullLines.some(line => line === `::add-mask::${baseEnv.WINDSHARE_OWNER_PASSWORD}`));
+    assert.ok(fullLines.some(line => line === `::add-mask::${baseEnv.CLOUDFLARE_WORKER_NAME}`));
+    const fullLog = JSON.parse(fullLines.at(-1));
+    assert.equal(fullLog.event, 'deployment_inputs_validated');
+    assert.equal(fullLog.mode, FULL_DEPLOYMENT);
+    assert.equal(fullLog.build, SOURCE_BUILD);
+    assert.equal(Object.hasOwn(fullLog, 'source'), false);
+    assert.equal(Object.hasOwn(fullLog, 'version'), false);
+    assert.equal(await readFile(fullOutputPath, 'utf8'), 'mode=full\n');
 
-    const pinnedOutputPath = join(workDir, 'pinned-github-output');
-    const validPinned = spawnSync(process.execPath, [runScript, '--validate'], {
+    const relayOnlyOutputPath = join(workDir, 'relay-only-github-output');
+    const validRelayOnly = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: {
-        ...process.env,
-        ...baseEnv,
-        GITHUB_OUTPUT: pinnedOutputPath,
-        CLOUDFLARE_DEPLOYMENT_MODE: 'relay-only',
-        CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true',
+      env: cleanChildEnv({
+        GITHUB_OUTPUT: relayOnlyOutputPath,
+        CLOUDFLARE_DEPLOYMENT_MODE: RELAY_ONLY_DEPLOYMENT,
         INPUT_VERSION: ' v0.1.10 ',
-      },
+      }),
     });
-    assert.equal(validPinned.status, 0, validPinned.stderr);
-    const pinnedLog = JSON.parse(validPinned.stdout.trim());
-    assert.equal(pinnedLog.event, 'deployment_inputs_validated');
-    assert.equal(pinnedLog.mode, 'relay-only');
-    assert.equal(pinnedLog.version, 'v0.1.10');
-    assert.equal(Object.hasOwn(pinnedLog, 'source'), false);
-    assert.equal(Object.hasOwn(pinnedLog, 'build'), false);
-    assert.equal(await readFile(pinnedOutputPath, 'utf8'), 'mode=relay-only\n');
-
-    const invalidVersion = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v01.0.0' },
-    });
-    assert.equal(invalidVersion.status, 1);
-    assert.equal(JSON.parse(invalidVersion.stderr).event, 'deployment_inputs_invalid');
-    assert.match(invalidVersion.stderr, /Invalid release version/);
+    assert.equal(validRelayOnly.status, 0, validRelayOnly.stderr);
+    const relayOnlyLog = JSON.parse(validRelayOnly.stdout.trim());
+    assert.equal(relayOnlyLog.event, 'deployment_inputs_validated');
+    assert.equal(relayOnlyLog.mode, RELAY_ONLY_DEPLOYMENT);
+    assert.equal(relayOnlyLog.build, SOURCE_BUILD);
+    assert.equal(Object.hasOwn(relayOnlyLog, 'source'), false);
+    assert.equal(Object.hasOwn(relayOnlyLog, 'version'), false);
+    assert.equal(await readFile(relayOnlyOutputPath, 'utf8'), 'mode=relay-only\n');
 
     const missingToken = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: '' },
+      env: cleanChildEnv({ CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: 'v01.0.0' }),
     });
     assert.equal(missingToken.status, 1);
     assert.equal(JSON.parse(missingToken.stderr).event, 'deployment_inputs_invalid');
     assert.match(missingToken.stderr, /CLOUDFLARE_API_TOKEN/);
 
-    // Real deploy execution ignores INPUT_VERSION (validates credentials/inputs without reading workflow_dispatch version).
     const deployIgnoresInputVersion = spawnSync(process.execPath, [runScript], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: 'v01.0.0' },
+      env: cleanChildEnv({ CLOUDFLARE_API_TOKEN: '', INPUT_VERSION: 'v01.0.0' }),
     });
     assert.equal(deployIgnoresInputVersion.status, 1);
     const deployError = JSON.parse(deployIgnoresInputVersion.stderr);
@@ -149,7 +143,7 @@ test('run.mjs --validate validates preflight inputs, masks secrets, writes GITHU
     const unknownValidateFlag = spawnSync(process.execPath, [runScript, '--validate', '--unknown-flag'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv },
+      env: cleanChildEnv(),
     });
     assert.equal(unknownValidateFlag.status, 1);
     assert.equal(JSON.parse(unknownValidateFlag.stderr).event, 'deployment_inputs_invalid');
@@ -157,7 +151,7 @@ test('run.mjs --validate validates preflight inputs, masks secrets, writes GITHU
     const unknownRunFlag = spawnSync(process.execPath, [runScript, '--unknown-flag'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...process.env, ...baseEnv },
+      env: cleanChildEnv(),
     });
     assert.equal(unknownRunFlag.status, 1);
     assert.equal(JSON.parse(unknownRunFlag.stderr).event, 'deployment_failed');
