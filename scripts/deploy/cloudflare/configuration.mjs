@@ -26,8 +26,15 @@ export function validateReleaseVersion(version) {
 export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
   validateMode(mode);
   const webArtifact = env.WINDSHARE_WEB_ARTIFACT?.trim() || '';
-  if (manifest && webArtifact) {
-    throw new Error('Cannot combine a prebuilt release bundle with WINDSHARE_WEB_ARTIFACT.');
+  if (webArtifact) {
+    // Reject per-invocation frontend artifact overrides outside frontend mode regardless
+    // of build origin so source and prebuilt deployments never silently discard them.
+    if (mode !== FRONTEND_DEPLOYMENT) {
+      throw new Error(`WINDSHARE_WEB_ARTIFACT is only supported when CLOUDFLARE_DEPLOYMENT_MODE=${FRONTEND_DEPLOYMENT}.`);
+    }
+    if (manifest) {
+      throw new Error('Cannot combine a prebuilt release bundle with WINDSHARE_WEB_ARTIFACT.');
+    }
   }
   const envVersion = env.WINDSHARE_RELEASE_VERSION?.trim() || '';
   if (envVersion) {
@@ -38,7 +45,7 @@ export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
   }
   const build = manifest
     ? PREBUILT_BUILD
-    : mode === FRONTEND_DEPLOYMENT && webArtifact
+    : webArtifact
       ? ARTIFACT_BUILD
       : SOURCE_BUILD;
   const version = manifest?.version ?? (envVersion || null);
@@ -47,7 +54,7 @@ export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
     build,
     version,
     revision,
-    webArtifact: mode === FRONTEND_DEPLOYMENT ? webArtifact : '',
+    webArtifact,
   };
 }
 export function relayConfig(host, inputs, mode = FULL_DEPLOYMENT, state, { prebuilt = false } = {}) {

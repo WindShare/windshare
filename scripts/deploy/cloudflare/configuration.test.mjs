@@ -158,11 +158,23 @@ test('deployment metadata classifies prebuilt bundles, external frontend artifac
       resolveDeploymentMetadata({ mode, env: {} }),
       { build: SOURCE_BUILD, version: null, revision: null, webArtifact: '' },
     );
+    assert.deepEqual(
+      resolveDeploymentMetadata({ mode, env: { WINDSHARE_WEB_ARTIFACT: '   ' } }),
+      { build: SOURCE_BUILD, version: null, revision: null, webArtifact: '' },
+    );
   }
-  assert.deepEqual(
-    resolveDeploymentMetadata({ mode: FULL_DEPLOYMENT, env: { WINDSHARE_WEB_ARTIFACT: 'ignored-outside-frontend' } }),
-    { build: SOURCE_BUILD, version: null, revision: null, webArtifact: '' },
-  );
+  for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT]) {
+    for (const manifest of [null, { version: 'v0.1.10', revision: bundleSha }]) {
+      assert.throws(
+        () => resolveDeploymentMetadata({
+          mode,
+          manifest,
+          env: { WINDSHARE_WEB_ARTIFACT: 'official/web' },
+        }),
+        /WINDSHARE_WEB_ARTIFACT is only supported when CLOUDFLARE_DEPLOYMENT_MODE=frontend/,
+      );
+    }
+  }
 
   assert.throws(
     () => resolveDeploymentMetadata({

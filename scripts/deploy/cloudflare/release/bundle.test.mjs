@@ -274,6 +274,19 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     assert.equal(conflicting.status, 1);
     assert.match(conflicting.stderr, /Cannot combine/);
 
+    // WINDSHARE_WEB_ARTIFACT outside frontend mode fails identically for source and prebuilt deploys.
+    for (const [label, script] of [['source', runScript], ['bundle', bundleRunScript]]) {
+      const nonFrontendArtifact = spawnSync(process.execPath, [script, '--validate'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: FULL_DEPLOYMENT, WINDSHARE_WEB_ARTIFACT: bundleWebDistDir },
+      });
+      assert.equal(nonFrontendArtifact.status, 1, `${label} run.mjs --validate should reject WINDSHARE_WEB_ARTIFACT in full mode`);
+      const errorEvent = JSON.parse(nonFrontendArtifact.stderr);
+      assert.equal(errorEvent.event, 'deployment_inputs_invalid');
+      assert.match(errorEvent.message, /WINDSHARE_WEB_ARTIFACT is only supported when CLOUDFLARE_DEPLOYMENT_MODE=frontend/);
+    }
+
     // Missing outer entrypoint fails verifyBundleEntrypoints.
     await rm(join(bundleDir, BUNDLE_HOST_LOCKFILE));
     await assert.rejects(() => verifyBundleEntrypoints(bundleDir), /Missing required bundle file.*package-lock\.json/);
