@@ -5,6 +5,8 @@ import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
 import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
+import { readConnectingMotionDelayMs, resetConnectingMotion } from '../shell/connecting-motion'
+import { FocusedStatusCard } from '../shell/FocusedStage'
 import { useCountdownSeconds } from './countdown'
 import {
   INITIAL_JOIN_CARD_ROUND,
@@ -42,6 +44,7 @@ export function InitialJoinCard({
 }) {
   const t = useCopy(receiverCopy).connection
   const online = useSyncExternalStore(subscribeOnline, readOnline, () => true)
+  const [motionDelayMs] = useState(() => readConnectingMotionDelayMs())
   const [roundState, setRoundState] = useState<InitialJoinCardRoundState>(() =>
     reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, join),
   )
@@ -75,21 +78,21 @@ export function InitialJoinCard({
     t,
   })
 
-  return <section className="focused-stage" aria-label={model.title}>
-    <div
-      className="connecting-card"
-      data-tone={model.tone}
-      data-motion={model.activeMotion ? 'active' : 'calm'}
-    >
-      {model.activeMotion && <div className="connecting-beam" aria-hidden="true" />}
-      <div className="connecting-emblem" aria-hidden="true">
-        <ReceiverIcon name={model.icon} />
-      </div>
-      {/* Live status wraps heading and subtitle so <h1> keeps its native heading role while transitions announce as one unit. */}
-      <div className="connecting-card-status" role="status">
-        <h1 className="connecting-card-title">{model.title}</h1>
-        {model.subtitle !== null && <p className="connecting-card-subtitle">{model.subtitle}</p>}
-      </div>
+  const handleCancel = () => {
+    resetConnectingMotion()
+    controller.cancelJoin()
+  }
+
+  return <FocusedStatusCard
+    variant="connecting"
+    tone={model.tone}
+    activeMotion={model.activeMotion}
+    motionDelayMs={motionDelayMs}
+    preventPullRefresh
+    icon={model.icon}
+    title={model.title}
+    subtitle={model.subtitle}
+    body={<>
       {(model.reserveCountdownSlot || model.countdown !== null) && (
         <div className="connecting-card-countdown-slot">
           {model.countdown !== null && (
@@ -106,49 +109,50 @@ export function InitialJoinCard({
           <span>{model.offlineNotice}</span>
         </p>
       )}
-      <div className="connecting-card-actions" data-layout={model.showContinueWaiting ? 'triple' : 'pair'}>
-        {model.reconnect !== null && (
-          <button
-            type="button"
-            className={model.reconnect.emphasis === 'primary' ? 'primary-action' : 'connecting-secondary-action'}
-            disabled={model.reconnect.disabled}
-            onClick={() => controller.requestReconnect()}
-          >
-            {!model.reconnect.disabled && <ReceiverIcon name="refresh" />}
-            <span>{model.reconnect.label}</span>
-          </button>
-        )}
-        {model.showContinueWaiting && (
-          <button type="button" className="connecting-secondary-action" onClick={() => controller.continueJoinWaiting()}>
-            {t.continueWaiting}
-          </button>
-        )}
+    </>}
+    actionsLayout={model.showContinueWaiting ? 'triple' : 'pair'}
+    actions={<>
+      {model.reconnect !== null && (
         <button
           type="button"
-          className={model.showContinueWaiting ? 'quiet-action connecting-cancel-quiet' : 'connecting-secondary-action'}
-          onClick={() => controller.cancelJoin()}
+          className={model.reconnect.emphasis === 'primary' ? 'primary-action' : 'connecting-secondary-action'}
+          disabled={model.reconnect.disabled}
+          onClick={() => controller.requestReconnect()}
         >
-          {t.cancel}
+          {!model.reconnect.disabled && <ReceiverIcon name="refresh" />}
+          <span>{model.reconnect.label}</span>
         </button>
-      </div>
-      <div className="connecting-card-footer">
-        <button
-          className="connecting-encryption-pill"
-          type="button"
-          onClick={event => onOpenDetails(event.currentTarget)}
-        >
-          <ReceiverIcon name="lock" />
-          <span>{t.encrypted}</span>
+      )}
+      {model.showContinueWaiting && (
+        <button type="button" className="connecting-secondary-action" onClick={() => controller.continueJoinWaiting()}>
+          {t.continueWaiting}
         </button>
-        {model.showRefreshReassurance && <>
-          <span className="connecting-footer-dot" aria-hidden="true" />
-          <span className="connecting-reassurance">{t.noNeedToRefresh}</span>
-        </>}
-        {model.showDiagnostics && <>
-          <span className="connecting-footer-dot" aria-hidden="true" />
-          <DiagnosticsEntry label={t.exportDiagnostics} />
-        </>}
-      </div>
-    </div>
-  </section>
+      )}
+      <button
+        type="button"
+        className={model.showContinueWaiting ? 'quiet-action connecting-cancel-quiet' : 'connecting-secondary-action'}
+        onClick={handleCancel}
+      >
+        {t.cancel}
+      </button>
+    </>}
+    footer={<>
+      <button
+        className="connecting-encryption-pill"
+        type="button"
+        onClick={event => onOpenDetails(event.currentTarget)}
+      >
+        <ReceiverIcon name="lock" />
+        <span>{t.encrypted}</span>
+      </button>
+      {model.showRefreshReassurance && <>
+        <span className="connecting-footer-dot" aria-hidden="true" />
+        <span className="connecting-reassurance">{t.noNeedToRefresh}</span>
+      </>}
+      {model.showDiagnostics && <>
+        <span className="connecting-footer-dot" aria-hidden="true" />
+        <DiagnosticsEntry label={t.exportDiagnostics} />
+      </>}
+    </>}
+  />
 }

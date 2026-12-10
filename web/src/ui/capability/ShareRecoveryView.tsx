@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { WindShareMark } from '../brand/WindShareMark'
 import { shellCopy } from '../locales/shell'
 import type { PortalCommands } from '../portal/commands'
-import { AppearanceToggle } from '../preferences/AppearanceToggle'
-import { LanguageSelect } from '../preferences/LanguageSelect'
 import { useCopy } from '../preferences/use-preferences'
 import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
+import { AppShell } from '../shell/AppShell'
+import { FocusedStage } from '../shell/FocusedStage'
+import './share-recovery.css'
 
 type ClipboardFeedback = 'idle' | 'reading' | 'pasted' | 'empty' | 'unavailable'
 
@@ -53,89 +53,74 @@ export function ShareRecoveryView({
 
   const feedbackText = clipboardFeedbackText(clipboardState, t)
 
-  return <main className="receiver-shell receiver-content-pending share-recovery-surface">
-    <header className="receiver-header">
-      <div className="receiver-header-inner">
-        <a className="brand" href="/" aria-label={t.home}>
-          <WindShareMark size={32} />
-          <span>WindShare</span>
-        </a>
-        <div className="receiver-header-actions">
-          <LanguageSelect className="receiver-language" />
-          <AppearanceToggle />
-          {downloads}
+  return <AppShell className="share-recovery-surface" trailingActions={downloads}>
+    <FocusedStage ariaLabelledBy="share-recovery-title">
+      <div className="share-recovery-card">
+        <div className="share-recovery-head">
+          <div className="focused-emblem" aria-hidden="true">
+            <ReceiverIcon name="lock" />
+          </div>
+          <h1 id="share-recovery-title">{t.recoveryTitle}</h1>
+          <p>{t.recoveryDescription}</p>
+        </div>
+        <form className="share-recovery-form" onSubmit={handleSubmit}>
+          <label className="share-recovery-label" htmlFor="share-recovery-key">
+            {t.recoveryInputLabel}
+          </label>
+          <div className="share-recovery-input-row">
+            <ReceiverIcon name="link" />
+            <input
+              ref={inputRef}
+              id="share-recovery-key"
+              name="capability-key"
+              type="text"
+              value={value}
+              placeholder={t.recoveryPlaceholder}
+              autoComplete="off"
+              autoCapitalize="off"
+              autoCorrect="off"
+              spellCheck={false}
+              required
+              onChange={event => {
+                pasteTokenRef.current += 1
+                setValue(event.target.value)
+                setClipboardState('idle')
+              }}
+            />
+            <button
+              type="button"
+              className="share-recovery-paste"
+              disabled={clipboardState === 'reading'}
+              onClick={() => { void handlePaste() }}
+            >
+              <ReceiverIcon name={clipboardState === 'pasted' ? 'check' : 'clipboard'} />
+              <span>{clipboardState === 'reading' ? t.recoveryReading : t.recoveryPaste}</span>
+            </button>
+          </div>
+          <p className="share-recovery-feedback" role="status" data-state={clipboardState}>
+            {feedbackText}
+          </p>
+          <button
+            className="primary-action share-recovery-submit"
+            type="submit"
+            disabled={value.trim().length === 0}
+          >
+            {t.recoveryOpen}
+          </button>
+        </form>
+        <div className="share-recovery-footer">
+          <a className="share-recovery-home" href="/">
+            <ReceiverIcon name="arrow-left" />
+            <span>{t.recoveryBackHome}</span>
+          </a>
+          <span className="privacy-badge">
+            <ReceiverIcon name="lock" />
+            <span>{t.recoveryEncrypted}</span>
+          </span>
         </div>
       </div>
-    </header>
-    <div className="share-workspace">
-      <section className="focused-stage" aria-labelledby="share-recovery-title">
-        <div className="share-recovery-card">
-          <div className="share-recovery-head">
-            <div className="connecting-emblem" aria-hidden="true">
-              <ReceiverIcon name="lock" />
-            </div>
-            <h1 id="share-recovery-title">{t.recoveryTitle}</h1>
-            <p>{t.recoveryDescription}</p>
-          </div>
-          <form className="share-recovery-form" onSubmit={handleSubmit}>
-            <label className="share-recovery-label" htmlFor="share-recovery-key">
-              {t.recoveryInputLabel}
-            </label>
-            <div className="share-recovery-input-row">
-              <ReceiverIcon name="link" />
-              <input
-                ref={inputRef}
-                id="share-recovery-key"
-                name="capability-key"
-                type="text"
-                value={value}
-                placeholder={t.recoveryPlaceholder}
-                autoComplete="off"
-                autoCapitalize="off"
-                autoCorrect="off"
-                spellCheck={false}
-                required
-                onChange={event => {
-                  pasteTokenRef.current += 1
-                  setValue(event.target.value)
-                  setClipboardState('idle')
-                }}
-              />
-              <button
-                type="button"
-                className="share-recovery-paste"
-                disabled={clipboardState === 'reading'}
-                onClick={() => { void handlePaste() }}
-              >
-                <ReceiverIcon name={clipboardState === 'pasted' ? 'check' : 'clipboard'} />
-                <span>{clipboardState === 'reading' ? t.recoveryReading : t.recoveryPaste}</span>
-              </button>
-            </div>
-            <p className="share-recovery-feedback" role="status" data-state={clipboardState}>
-              {feedbackText}
-            </p>
-            <button
-              className="primary-action share-recovery-submit"
-              type="submit"
-              disabled={value.trim().length === 0}
-            >
-              {t.recoveryOpen}
-            </button>
-          </form>
-          <div className="share-recovery-footer">
-            <a className="share-recovery-home" href="/">
-              <ReceiverIcon name="arrow-left" />
-              <span>{t.recoveryBackHome}</span>
-            </a>
-            <span className="share-recovery-privacy">
-              <ReceiverIcon name="lock" />
-              <span>{t.recoveryEncrypted}</span>
-            </span>
-          </div>
-        </div>
-      </section>
-    </div>
-  </main>
+    </FocusedStage>
+  </AppShell>
 }
 
 function clipboardFeedbackText(

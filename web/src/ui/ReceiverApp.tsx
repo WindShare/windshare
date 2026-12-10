@@ -1,19 +1,14 @@
-import { LanguageSelect } from './preferences/LanguageSelect'
-import { AppearanceToggle } from './preferences/AppearanceToggle'
-import { shellCopy } from './locales/shell'
 import { useState, useSyncExternalStore } from 'react'
 import type { ReceiverController } from './controller'
-import { WindShareMark } from './brand/WindShareMark'
-import { useCopy } from './preferences/use-preferences'
 import { ReceiverHeading } from './receiver-presentation/ReceiverHeading'
 import { ReceiverBrowsing } from './receiver-presentation/ReceiverBrowsing'
 import { ReportLink } from './receiver-presentation/ReportLink'
 import { ReceiverActivity, ReceiverDownloads, ReceiverPrimarySaving } from './receiver-presentation/ReceiverTasks'
+import { AppShell } from './shell/AppShell'
 
 const EMPTY_DISMISSED_TASKS: ReadonlySet<string> = new Set()
 
 export function ReceiverApp({ controller }: { readonly controller: ReceiverController }) {
-  const t = useCopy(shellCopy)
   const source = controller.presentation.shareScope
   const { kind, visitId } = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   const [downloadsOpen, setDownloadsOpen] = useState(false)
@@ -38,27 +33,18 @@ export function ReceiverApp({ controller }: { readonly controller: ReceiverContr
       return { visitId, keys: next }
     })
   }
-  return <main className={`receiver-shell receiver-content-${kind}`}>
-    <header className="receiver-header">
-      <div className="receiver-header-inner">
-        <a className="brand" href="/" aria-label={t.home}><WindShareMark size={32} /><span>WindShare</span></a>
-        <div className="receiver-header-actions">
-          <ReportLink source={controller.presentation.report} />
-          <LanguageSelect className="receiver-language" />
-          <AppearanceToggle />
-          <ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={handleDownloadsOpenChange} />
-        </div>
-      </div>
-    </header>
-    <div className="share-workspace">
-      <ReceiverHeading controller={controller} actions={<ReceiverPrimarySaving controller={controller} dismissedTaskKeys={dismissedTaskKeys} />} />
-      <ReceiverActivity
-        controller={controller}
-        openDownloads={() => handleDownloadsOpenChange(true)}
-        dismissedTaskKeys={dismissedTaskKeys}
-        onDismissTask={dismissTask}
-      />
-      <ReceiverBrowsing controller={controller} />
-    </div>
-  </main>
+  return <AppShell
+    className={`receiver-content-${kind}`}
+    leadingActions={<ReportLink source={controller.presentation.report} />}
+    trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={handleDownloadsOpenChange} />}
+  >
+    <ReceiverHeading controller={controller} actions={<ReceiverPrimarySaving controller={controller} dismissedTaskKeys={dismissedTaskKeys} />} />
+    <ReceiverActivity
+      controller={controller}
+      openDownloads={() => handleDownloadsOpenChange(true)}
+      dismissedTaskKeys={dismissedTaskKeys}
+      onDismissTask={dismissTask}
+    />
+    <ReceiverBrowsing controller={controller} />
+  </AppShell>
 }

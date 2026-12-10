@@ -139,6 +139,19 @@ export class DocumentOwner {
     if (this.#state.kind === 'failed') this.#start(this.#state.intent)
   }
 
+  cancelOpening(): void {
+    if (this.#state.kind !== 'loading' && this.#state.kind !== 'failed') return
+    if (this.#state.intent === null) return
+    if (this.#state.kind === 'loading' && this.#downloadsOpen) {
+      this.#state = { ...this.#state, intent: null }
+    } else {
+      // Advance the ownership token so any in-flight runtime load settles as stale.
+      this.#attempt += 1
+      this.#state = { kind: 'unloaded' }
+    }
+    this.#publish()
+  }
+
   async dispose(): Promise<void> {
     const previous = this.#state
     if (previous.kind === 'disposed') return

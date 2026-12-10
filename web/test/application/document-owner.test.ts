@@ -437,6 +437,52 @@ describe('share recovery routing', () => {
     expect(JSON.stringify(events)).not.toContain('super-secret-capability')
     await owner.dispose()
   })
+
+  it('cancels opening while loading or failed without letting stale loads open the share', async () => {
+    const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
+    const firstLoad = deferred<() => DocumentRuntime>()
+    const firstRuntime = runtime()
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: () => firstLoad.promise,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    owner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
+    expect(owner.getSnapshot().view).toBe('opening')
+
+    owner.cancelOpening()
+    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', loading: false, failed: false })
+
+    firstLoad.resolve(() => firstRuntime)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(firstRuntime.openLocation).not.toHaveBeenCalled()
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+
+    // Keep in-flight downloads loading alive when opening is cancelled while the downloads sheet is open.
+    const secondLoad = deferred<() => DocumentRuntime>()
+    const secondRuntime = runtime()
+    const portalOwner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      load: () => secondLoad.promise,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    portalOwner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: 'https://receiver.test/' })
+    portalOwner.setDownloadsOpen(true)
+    portalOwner.cancelOpening()
+    expect(portalOwner.getSnapshot()).toMatchObject({ view: 'portal', loading: true, downloadsOpen: true })
+
+    secondLoad.resolve(() => secondRuntime)
+    await vi.waitFor(() => expect(portalOwner.getSnapshot().runtime).toBe(secondRuntime))
+    expect(secondRuntime.openLocation).not.toHaveBeenCalled()
+    expect(secondRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+
+    await owner.dispose()
+    await portalOwner.dispose()
+  })
 })
 
 function countHandoffs(events: readonly unknown[]): number {

@@ -2,20 +2,14 @@ import { useEffect, useRef, useState } from 'react'
 import type { ExternalBrowserHandoff } from '../../document/in-app-browser'
 import { WindShareMark } from '../brand/WindShareMark'
 import { shellCopy } from '../locales/shell'
+import { AppearanceToggle } from '../preferences/AppearanceToggle'
 import { LanguageSelect } from '../preferences/LanguageSelect'
-import type { Appearance } from '../preferences/model'
-import { useCopy, usePreferences } from '../preferences/use-preferences'
+import { useCopy } from '../preferences/use-preferences'
 import { copyShareUrl } from './clipboard'
 import { openInBrowserCopy } from './locales'
 import './open-in-browser.css'
 
 const COPY_FEEDBACK_MS = 2400
-const APPEARANCE_ORDER: readonly Appearance[] = ['system', 'light', 'dark']
-const APPEARANCE_LABELS = {
-  system: 'appearanceSystem',
-  light: 'appearanceLight',
-  dark: 'appearanceDark',
-} as const satisfies Record<Appearance, keyof typeof shellCopy.en>
 
 type CopyStatus = 'idle' | 'copied' | 'failed'
 
@@ -58,23 +52,9 @@ function CornerArrowIcon() {
   </svg>
 }
 
-const APPEARANCE_PATHS: Record<Appearance, string> = {
-  light: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm0-6v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',
-  dark: 'M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z',
-  system: 'M4 4h16a1 1 0 0 1 1 1v11H3V5a1 1 0 0 1 1-1Zm4 16h8m-4-4v4',
-}
-
-function AppearanceIcon({ appearance }: { readonly appearance: Appearance }) {
-  return <svg width="16" height="16" viewBox="0 0 24 24" fill="none"
-    stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={APPEARANCE_PATHS[appearance]} />
-  </svg>
-}
-
 function FooterControls() {
-  const { language, appearance, update } = usePreferences()
-  const next = APPEARANCE_ORDER[(APPEARANCE_ORDER.indexOf(appearance) + 1) % APPEARANCE_ORDER.length] ?? 'system'
-  const appearanceLabel = shellCopy[language][APPEARANCE_LABELS[appearance]]
+  // Keep footer controls styled by open-in-browser.css explicit light/dark tokens so
+  // older Android WeChat XWeb and iOS WKWebView never depend on CSS light-dark().
   return <footer className="open-browser-footer">
     <div className="open-browser-controls">
       <label className="open-browser-lang-wrap">
@@ -84,10 +64,7 @@ function FooterControls() {
           <path d="m6 9 6 6 6-6" />
         </svg>
       </label>
-      <button type="button" className="open-browser-theme-btn" aria-label={appearanceLabel} title={appearanceLabel}
-        onClick={() => update({ appearance: next })}>
-        <AppearanceIcon appearance={appearance} />
-      </button>
+      <AppearanceToggle className="open-browser-theme-btn" />
     </div>
   </footer>
 }

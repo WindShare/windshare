@@ -10,13 +10,13 @@ const APPEARANCE_META = {
   dark: { icon: 'moon', label: 'appearanceDark' },
 } as const satisfies Record<Appearance, { icon: ReceiverIconName; label: keyof typeof shellCopy.en }>
 
-export function AppearanceToggle() {
+export function AppearanceToggle({ className = 'appearance-toggle' }: { readonly className?: string }) {
   const { language, appearance, update } = usePreferences()
   const next = APPEARANCE_ORDER[(APPEARANCE_ORDER.indexOf(appearance) + 1) % APPEARANCE_ORDER.length] ?? 'system'
   const meta = APPEARANCE_META[appearance]
   const label = shellCopy[language][meta.label]
   return <button
-    className="appearance-toggle"
+    className={className}
     type="button"
     aria-label={label}
     title={label}

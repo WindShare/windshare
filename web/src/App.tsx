@@ -1,6 +1,4 @@
-import { lazy, Suspense, useRef, useSyncExternalStore } from 'react'
-import { WindShareMark } from './ui/brand/WindShareMark'
-import { ShareRecoveryView } from './ui/capability/ShareRecoveryView'
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { DetailSheet } from './ui/controls/DetailSheet'
 import { RouteErrorBoundary } from './ui/controls/RouteErrorBoundary'
 import { isDonatePathname } from './ui/donate/route'
@@ -9,14 +7,17 @@ import { OpenInBrowserView } from './ui/open-in-browser/OpenInBrowserView'
 import { PortalApp } from './ui/portal/PortalApp'
 import { PortalIcon } from './ui/portal/PortalIcon'
 import { usePortalCopy } from './ui/portal/locales/use-portal-copy'
-import { AppearanceToggle } from './ui/preferences/AppearanceToggle'
-import { LanguageSelect } from './ui/preferences/LanguageSelect'
 import { useCopy } from './ui/preferences/use-preferences'
 import { ReceiverIcon } from './ui/receiver-presentation/ReceiverIcon'
+import { AppShell } from './ui/shell/AppShell'
+import { beginConnectingMotion, resetConnectingMotion } from './ui/shell/connecting-motion'
+import { FocusedStatusCard } from './ui/shell/FocusedStage'
 import type { DocumentOwner, DocumentSnapshot } from './document/owner'
-import './document/document.css'
 
 const DonatePage = lazy(() => import('./ui/donate/DonatePage'))
+const ShareRecoveryView = lazy(() => import('./ui/capability/ShareRecoveryView').then(module => ({
+  default: module.ShareRecoveryView,
+})))
 
 export default function App({ owner }: { readonly owner: DocumentOwner }) {
   const snapshot = useSyncExternalStore(owner.subscribe, owner.getSnapshot, owner.getSnapshot)
@@ -32,103 +33,112 @@ export default function App({ owner }: { readonly owner: DocumentOwner }) {
     return <OpenInBrowserView handoff={snapshot.handoff} />
   }
   if (snapshot.view === 'receiver' && snapshot.runtime !== null) return <snapshot.runtime.View />
-  if (snapshot.view === 'opening') return <OpeningView owner={owner} snapshot={snapshot} />
-  if (snapshot.view === 'share-recovery') {
-    return <ShareRecoveryView
-      controller={owner}
-      downloads={<DocumentDownloads owner={owner} snapshot={snapshot} />}
+  if (snapshot.view === 'opening') {
+    return <OpeningView
+      owner={owner}
+      snapshot={snapshot}
+      downloads={<DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />}
     />
+  }
+  if (snapshot.view === 'share-recovery') {
+    const downloads = <DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />
+    return <RouteErrorBoundary
+      fallback={<ShareRecoveryLoadFallback />}
+      onError={error => console.error({ event: 'share_recovery_route_load_failed', error })}
+    >
+      <Suspense fallback={<AppShell className="share-recovery-surface" trailingActions={downloads} />}>
+        <ShareRecoveryView controller={owner} downloads={downloads} />
+      </Suspense>
+    </RouteErrorBoundary>
   }
   return <PortalApp controller={owner} downloads={<DocumentDownloads owner={owner} snapshot={snapshot} />} />
 }
 
-function OpeningView({ owner, snapshot }: { readonly owner: DocumentOwner; readonly snapshot: DocumentSnapshot }) {
+function OpeningView({
+  owner,
+  snapshot,
+  downloads,
+}: {
+  readonly owner: DocumentOwner
+  readonly snapshot: DocumentSnapshot
+  readonly downloads: ReactNode
+}) {
   const t = useCopy(shellCopy)
   const failed = snapshot.failed
-  return <main className="receiver-shell receiver-content-pending">
-    <header className="receiver-header">
-      <div className="receiver-header-inner">
-        <a className="brand" href="/" aria-label={t.home}>
-          <WindShareMark size={32} />
-          <span>WindShare</span>
-        </a>
-        <div className="receiver-header-actions">
-          <LanguageSelect className="receiver-language" />
-          <AppearanceToggle />
-        </div>
-      </div>
-    </header>
-    <div className="share-workspace">
-      <section className="focused-stage" aria-label={t.openingShare}>
-        <div
-          className="connecting-card"
-          data-tone={failed ? 'error' : 'connecting'}
-          data-motion={failed ? 'calm' : 'active'}
-        >
-          {!failed && <div className="connecting-beam" aria-hidden="true" />}
-          <div className="connecting-emblem" aria-hidden="true">
-            <ReceiverIcon name={failed ? 'alert' : 'connection'} />
-          </div>
-          <h1 className="connecting-card-title">
-            {t.openingShare}
-          </h1>
-          {/* Remount across status/alert so assistive technologies announce a fresh alert instead of an in-place role swap. */}
-          {failed
-            ? <p key="alert" className="connecting-card-subtitle" role="alert">{t.openFailed}</p>
-            : <p key="status" className="connecting-card-subtitle" role="status">{t.openingNote}</p>}
-          {failed && <div className="connecting-card-actions">
-            <button className="primary-action" type="button" onClick={() => owner.retry()}>
-              <ReceiverIcon name="refresh" />
-              <span>{t.retry}</span>
-            </button>
-          </div>}
-          <div className="connecting-card-footer">
-            <span className="share-recovery-privacy">
-              <ReceiverIcon name="lock" />
-              <span>{t.recoveryEncrypted}</span>
-            </span>
-          </div>
-        </div>
-      </section>
-    </div>
-  </main>
+  const [motionDelayMs] = useState(() => (failed ? 0 : beginConnectingMotion()))
+
+  useEffect(() => {
+    if (failed) resetConnectingMotion()
+    else beginConnectingMotion()
+  }, [failed])
+
+  const handleCancel = () => {
+    resetConnectingMotion()
+    owner.cancelOpening()
+  }
+
+  return <AppShell trailingActions={downloads}>
+    <FocusedStatusCard
+      variant="connecting"
+      tone={failed ? 'error' : 'connecting'}
+      activeMotion={!failed}
+      motionDelayMs={motionDelayMs}
+      preventPullRefresh={!failed}
+      icon={failed ? 'alert' : 'connection'}
+      title={t.openingShare}
+      subtitle={failed ? t.openFailed : null}
+      alertSubtitle={failed}
+      statusKey={failed ? 'alert' : 'status'}
+      actionsLayout="pair"
+      actions={failed ? <>
+        <button className="primary-action" type="button" onClick={() => owner.retry()}>
+          <ReceiverIcon name="refresh" />
+          <span>{t.retry}</span>
+        </button>
+        <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
+          {t.cancel}
+        </button>
+      </> : (
+        <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
+          {t.cancel}
+        </button>
+      )}
+      footer={<span className="privacy-badge">
+        <ReceiverIcon name="lock" />
+        <span>{t.encrypted}</span>
+      </span>}
+    />
+  </AppShell>
+}
+
+function RouteLoadFallback({ title, message }: { readonly title: string; readonly message: string }) {
+  const t = useCopy(shellCopy)
+  // Reloading fetches fresh HTML and asset hashes so both transient chunk errors
+  // and post-deploy stale chunk URLs recover without hitting React.lazy's rejected cache.
+  return <AppShell>
+    <FocusedStatusCard
+      variant="status"
+      tone="error"
+      icon="alert"
+      title={title}
+      subtitle={message}
+      alertSubtitle
+      actions={<button className="primary-action" type="button" onClick={() => window.location.reload()}>
+        <ReceiverIcon name="refresh" />
+        <span>{t.reload}</span>
+      </button>}
+    />
+  </AppShell>
 }
 
 function DonateLoadFallback() {
   const t = useCopy(shellCopy)
-  // Reloading fetches fresh HTML and asset hashes so both transient chunk errors
-  // and post-deploy stale chunk URLs recover without hitting React.lazy's rejected cache.
-  return <main className="receiver-shell receiver-content-pending">
-    <header className="receiver-header">
-      <div className="receiver-header-inner">
-        <a className="brand" href="/" aria-label={t.home}>
-          <WindShareMark size={32} />
-          <span>WindShare</span>
-        </a>
-        <div className="receiver-header-actions">
-          <LanguageSelect className="receiver-language" />
-          <AppearanceToggle />
-        </div>
-      </div>
-    </header>
-    <div className="share-workspace">
-      <section className="focused-stage" aria-label={t.donateTitle}>
-        <div className="connecting-card" data-tone="error" data-motion="calm">
-          <div className="connecting-emblem" aria-hidden="true">
-            <ReceiverIcon name="alert" />
-          </div>
-          <h1 className="connecting-card-title">{t.donateTitle}</h1>
-          <p className="connecting-card-subtitle" role="alert">{t.donateLoadFailed}</p>
-          <div className="connecting-card-actions">
-            <button className="primary-action" type="button" onClick={() => window.location.reload()}>
-              <ReceiverIcon name="refresh" />
-              <span>{t.reload}</span>
-            </button>
-          </div>
-        </div>
-      </section>
-    </div>
-  </main>
+  return <RouteLoadFallback title={t.donateTitle} message={t.donateLoadFailed} />
+}
+
+function ShareRecoveryLoadFallback() {
+  const t = useCopy(shellCopy)
+  return <RouteLoadFallback title={t.recoveryTitle} message={t.recoveryLoadFailed} />
 }
 
 function StartupStatus({ owner, snapshot }: { readonly owner: DocumentOwner; readonly snapshot: DocumentSnapshot }) {
@@ -139,7 +149,15 @@ function StartupStatus({ owner, snapshot }: { readonly owner: DocumentOwner; rea
   </div> : <p role="status">{t.loading}</p>
 }
 
-function DocumentDownloads({ owner, snapshot }: { readonly owner: DocumentOwner; readonly snapshot: DocumentSnapshot }) {
+function DocumentDownloads({
+  owner,
+  snapshot,
+  iconVariant = 'portal',
+}: {
+  readonly owner: DocumentOwner
+  readonly snapshot: DocumentSnapshot
+  readonly iconVariant?: 'portal' | 'shell'
+}) {
   const shell = useCopy(shellCopy)
   const t = usePortalCopy()
   const invoker = useRef<HTMLButtonElement>(null)
@@ -147,7 +165,7 @@ function DocumentDownloads({ owner, snapshot }: { readonly owner: DocumentOwner;
     entryLabel={t.downloads} entryDescription={t.downloadsDescription} />
   return <>
     <button ref={invoker} className="downloads-entry" type="button" onClick={() => owner.setDownloadsOpen(true)}>
-      <PortalIcon name="download" />{t.downloads}
+      {iconVariant === 'shell' ? <ReceiverIcon name="download" /> : <PortalIcon name="download" />}{t.downloads}
     </button>
     {snapshot.downloadsOpen && <DetailSheet title={t.downloads} onClose={() => owner.setDownloadsOpen(false)}
       returnFocus={invoker} returnLabel={shell.closeDownloads}>

@@ -2,7 +2,7 @@ import { FailureNotice } from '../controls/FailureNotice'
 import { shellCopy } from '../locales/shell'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy, usePreferences } from '../preferences/use-preferences'
-import { useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
 import type { ReceiverController } from '../controller'
 import { initialJoinStatus, receiverStatus, shareConnectionLabel } from '../experience/share-presentation'
 import { ConnectionDetails } from '../experience/ConnectionDetails'
@@ -12,6 +12,7 @@ import { connectedChannelCount } from '../connection/path-presentation'
 import { DetailSheet } from '../controls/DetailSheet'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { ReceiverIcon } from './ReceiverIcon'
+import { resetConnectingMotion } from '../shell/connecting-motion'
 
 export function ReceiverHeading({ controller, actions }: {
   readonly controller: ReceiverController
@@ -36,6 +37,9 @@ export function ReceiverHeading({ controller, actions }: {
   const join = snapshot.connection.kind === 'idle' ? snapshot.connection.join : undefined
   const joinSessionId = snapshot.connection.kind === 'idle' ? snapshot.connection.joinSessionId : undefined
   const isInitialJoining = share === null && snapshot.phase === 'joining'
+  useEffect(() => {
+    if (!isInitialJoining) resetConnectingMotion()
+  }, [isInitialJoining])
   const title = share?.name ?? (snapshot.phase === 'awaiting-key' ? shell.openYourShare : shell.sharedFiles)
   const replacementNotice = share !== null && (
     snapshot.status === 'replacement-selected' ||
