@@ -28,7 +28,6 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
    | Secret | `WINDSHARE_OWNER_PASSWORD` | Console password, at least 16 characters |
    | Secret | `CLOUDFLARE_WORKER_NAME` | Stable lowercase name, at most 55 characters |
-   | Variable, optional | `CLOUDFLARE_AUTO_DEPLOY_MAIN` | Set to `true` to automatically build and deploy `main` source changes on push/sync |
    | Variable, optional | `CLOUDFLARE_DEPLOYMENT_MODE` | `full` (default), `relay-only`, or `frontend` |
    | Variable, optional | `CLOUDFLARE_TURN_ENABLED` | `true` (default) or `false`; manages Cloudflare TURN for `full` and `relay-only` |
    | Secret, optional pair | `CLOUDFLARE_RELAY_DOMAIN` | Relay hostname, e.g. `share.example.com` |
@@ -39,10 +38,10 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    It deploys the latest published release without building in Actions (leave `version`
    empty for latest, or enter `vX.Y.Z` to pin or roll back). To build and deploy from
    your fork's `main` branch instead, run **Deploy private relay (main source)**.
-   Manual deployment works with automatic updates disabled. Find the addresses in the
-   Cloudflare dashboard under the Worker's **Domains & Routes**. For workers.dev,
-   the workflow creates `<name>-console`, bound to the relay Worker.
-   Custom domains route both hostnames to one Worker with managed DNS/TLS.
+   Find the addresses in the Cloudflare dashboard under the Worker's
+   **Domains & Routes**. For workers.dev, the workflow creates `<name>-console`,
+   bound to the relay Worker. Custom domains route both hostnames to one Worker with
+   managed DNS/TLS.
 4. [Install WindShare](../installation.md) from the matching release (or build from `main`
    when using **Deploy private relay (main source)**), then use your relay address:
 
@@ -71,8 +70,8 @@ publishing their own releases with `release.yml` can override the release source
 
 To build and deploy from your fork's `main` branch—for example, to test unreleased changes or
 maintain fork customizations—run **Deploy private relay (main source)** manually, or set
-`CLOUDFLARE_AUTO_DEPLOY_MAIN=true` to deploy relay or frontend source changes automatically on
-push/sync to `main`.
+the Actions variable `CLOUDFLARE_AUTO_DEPLOY_MAIN` to `true` to deploy relay or frontend
+source changes automatically on push/sync to `main`.
 
 Keep the account, Worker name and both hostnames stable. Updates preserve the `SHARES` and
 `ACCESS` SQLite namespaces and permanent STOP state. Failed uploads can be retried with the

@@ -48,7 +48,7 @@
 其余选项：
 
 - **客户端 IP 地址过滤（Client IP Address Filtering）**：留空。GitHub Actions 在云端运行，填写你电脑的 IP 会挡住它。
-- **TTL（有效期）**：首次使用可保留默认值；如果设置到期时间，到期前需要更换 GitHub 中的 Token，才能继续自动部署。
+- **TTL（有效期）**：首次使用可保留默认值；如果设置到期时间，到期前需要更换 GitHub 中的 Token，才能继续部署或升级。
 
 ## 4. 创建并复制 Token
 
@@ -86,7 +86,9 @@
 
 按[部署指南](cloudflare-relay.md#first-deployment)补齐仓库密钥。默认同时部署前端和中转。只需中转时，将仓库变量 `CLOUDFLARE_DEPLOYMENT_MODE` 设为 `relay-only`。
 
-首次部署或升级稳定版时，打开 **Actions → Deploy private relay → Run workflow**，直接点击 **Run workflow** 即可部署最新预构建版本（无需同步 Fork；也可在 `version` 填入 `vX.Y.Z` 固定或回滚版本）。如需从仓库 `main` 分支源码构建或定制部署，可手动运行 **Deploy private relay (main source)**；若希望推送或同步 `main` 时自动触发该源码部署，可将可选仓库变量 `CLOUDFLARE_AUTO_DEPLOY_MAIN` 设为 `true`。
+首次部署或升级稳定版时，打开 **Actions → Deploy private relay → Run workflow**，直接点击 **Run workflow** 即可部署最新预构建版本（无需同步 Fork；也可在 `version` 填入 `vX.Y.Z` 固定或回滚版本）。
+
+如需从 `main` 分支源码构建或开启推送自动部署，参见[部署指南的更新与源码定制说明](cloudflare-relay.md#updates-and-access-management)。
 
 ## 遇到问题时
 
@@ -96,4 +98,4 @@
 | 部署提示权限不足或 HTTP 401 / 403 | 检查 Token 是否复制完整、是否过期，以及权限和账户范围是否按上文设置；自定义域名还要检查区域范围。 |
 | 关掉页面后找不到 Token | 重新创建一个；在 GitHub 的同名 Secret 旁点击编辑按钮，粘贴新值并保存。 |
 
-Cloudflare Token 用于部署，和 WindShare 分享时使用的注册凭据是两回事。更换这个 GitHub Secret 不会更换中转的注册凭据，也不需要重新导入客户端配置；日常推送更新不需要重新创建 Token。
+Cloudflare Token 用于部署，和 WindShare 分享时使用的注册凭据是两回事。更换这个 GitHub Secret 不会更换中转的注册凭据，也不需要重新导入客户端配置；日常重新部署或升级不需要重新创建 Token。
