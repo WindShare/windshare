@@ -10,7 +10,6 @@ import { readBundleManifest, verifyPrebuiltArtifacts } from './bundle.mjs';
 import { directoryRevision } from './directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
 import {
-  buildReleaseRecord,
   consoleConfig,
   deploymentConfig,
   frontendConfig,
@@ -18,7 +17,6 @@ import {
   FULL_DEPLOYMENT,
   managedTURNEnabled,
   readDeploymentMode,
-  RELEASE_BINDING,
   SOURCE_MAIN,
   SOURCE_RELEASE,
 } from './configuration.mjs';
@@ -42,12 +40,9 @@ function command(program, args, options = {}) {
   if (result.error || result.status !== 0) throw new Error(program + ' failed (exit ' + (result.status ?? 'unavailable') + ').');
 }
 
-async function publish(plan, config, { ownerPassword, releaseRecord } = {}) {
+async function publish(plan, config, ownerPassword) {
   const configPath = join(hostDirectory, 'wrangler.actions-' + randomUUID() + '.json');
   const args = ['deploy', '--config', configPath, '--keep-vars', '--var', STATE_BINDING + ':' + JSON.stringify(plan.state)];
-  if (releaseRecord) {
-    args.push('--var', RELEASE_BINDING + ':' + JSON.stringify(releaseRecord));
-  }
   let secretDirectory;
   try {
     await writeFile(configPath, JSON.stringify(config), { flag: 'wx' });
@@ -75,7 +70,6 @@ async function main() {
   const sourceKind = bundle ? SOURCE_RELEASE : SOURCE_MAIN;
   const version = bundle?.version ?? null;
   const revision = bundle?.revision ?? process.env.WIND_BUILD_REVISION ?? process.env.GITHUB_SHA ?? null;
-  const releaseRecord = buildReleaseRecord({ source: sourceKind, version, revision, mode });
 
   if (mode === FRONTEND_DEPLOYMENT) {
     const inputs = readFrontendInputs(process.env);
@@ -103,7 +97,7 @@ async function main() {
       inputs,
       cloudflare: cloudflareClient({ ...inputs, apiToken: process.env.CLOUDFLARE_API_TOKEN }),
       log: reporter.log,
-      deploy: plan => publish(plan, config, { releaseRecord }),
+      deploy: plan => publish(plan, config),
     });
     if (githubActions && process.env.GITHUB_STEP_SUMMARY) {
       const lines = ['### Frontend deployed', '', `Mode: ${mode}`, ''];
@@ -142,7 +136,7 @@ async function main() {
       await publish(
         plan,
         deploymentConfig(host, inputs, mode, plan.state, { prebuilt }),
-        { ownerPassword: inputs.ownerPassword, releaseRecord },
+        inputs.ownerPassword,
       );
     },
     deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state)),

@@ -7,15 +7,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildReleaseRecord,
   consoleConfig,
   deploymentConfig,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
-  RELEASE_BINDING,
   RELAY_ONLY_DEPLOYMENT,
-  SOURCE_RELEASE,
 } from './configuration.mjs';
 import { STATE_BINDING, validateHostConfig } from './deployment.mjs';
 
@@ -359,32 +356,24 @@ export async function smokeExtractedBundle(bundleDir) {
     {
       label: FULL_DEPLOYMENT,
       config: deploymentConfig(host, syntheticInputs, FULL_DEPLOYMENT, syntheticState, { prebuilt: true }),
-      mode: FULL_DEPLOYMENT,
     },
     {
       label: RELAY_ONLY_DEPLOYMENT,
       config: deploymentConfig(host, syntheticInputs, RELAY_ONLY_DEPLOYMENT, syntheticState, { prebuilt: true }),
-      mode: RELAY_ONLY_DEPLOYMENT,
     },
     {
       label: 'console',
       config: consoleConfig(host, syntheticInputs, syntheticState),
-      mode: null,
     },
     {
       label: FRONTEND_DEPLOYMENT,
       config: { ...frontendConfig(syntheticInputs), vars: { BUNDLED_DIRECTORY_REVISION: 'null' } },
-      mode: FRONTEND_DEPLOYMENT,
     },
   ];
 
   for (const item of cases) {
     const configPath = join(hostDir, `wrangler.bundle-smoke-${randomUUID()}.json`);
     const args = ['deploy', '--dry-run', '--config', configPath, '--var', `${STATE_BINDING}:${JSON.stringify(syntheticState)}`];
-    if (item.mode) {
-      const release = buildReleaseRecord({ source: SOURCE_RELEASE, version: manifest.version, revision: manifest.revision, mode: item.mode });
-      args.push('--var', `${RELEASE_BINDING}:${JSON.stringify(release)}`);
-    }
     try {
       await writeFile(configPath, JSON.stringify(item.config), { flag: 'wx' });
       const result = spawnSync(process.execPath, [wranglerBin, ...args], {

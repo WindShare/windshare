@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
@@ -10,25 +11,23 @@ import {
   packageCloudflareBundle,
 } from './bundle.mjs';
 import {
-  buildReleaseRecord,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
-  RELEASE_BINDING,
   RELAY_ONLY_DEPLOYMENT,
-  SOURCE_MAIN,
-  SOURCE_RELEASE,
 } from './configuration.mjs';
 import {
   DEFAULT_RELEASE_REPO,
   downloadReleaseAsset,
   fetchAndExtractReleaseBundle,
   parseBundleChecksum,
-  planDeployment,
-  resolveDeployIntent,
   resolveReleaseAssets,
+  validateDeploymentInputs,
+  validateMainDeployInputs,
+  validateReleaseRepo,
 } from './release-bundle.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const releaseBundleScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release-bundle.mjs');
 const validCommit = 'abcdef0123456789abcdef0123456789abcdef01';
 const baseEnv = {
   CLOUDFLARE_API_TOKEN: 'cf-token-value',
@@ -63,39 +62,74 @@ function standardAssets(version) {
   ];
 }
 
-test('resolveDeployIntent defaults to release for both manual and automatic runs and rejects invalid combinations', () => {
-  assert.deepEqual(resolveDeployIntent({ eventName: 'workflow_dispatch', env: {} }), {
-    mode: FULL_DEPLOYMENT,
-    source: SOURCE_RELEASE,
-    requestedVersion: null,
-    releaseRepo: DEFAULT_RELEASE_REPO,
-  });
-  // Manual dispatch honors its explicit source choice even if CLOUDFLARE_DEPLOY_CHANNEL=main is set.
+test('validateReleaseRepo and validateDeploymentInputs check repo format, modes, TURN, and secrets', () => {
+  assert.equal(validateReleaseRepo(''), DEFAULT_RELEASE_REPO);
+  assert.equal(validateReleaseRepo('custom-org/windshare-fork'), 'custom-org/windshare-fork');
+  assert.throws(() => validateReleaseRepo('not-a-repo'), /CLOUDFLARE_RELEASE_REPO/);
+
+  assert.equal(validateDeploymentInputs(baseEnv).mode, FULL_DEPLOYMENT);
   assert.equal(
-    resolveDeployIntent({
-      eventName: 'workflow_dispatch',
-      inputSource: 'release',
-      env: { CLOUDFLARE_DEPLOY_CHANNEL: 'main' },
-    }).source,
-    SOURCE_RELEASE,
+    validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: RELAY_ONLY_DEPLOYMENT }).mode,
+    RELAY_ONLY_DEPLOYMENT,
   );
   assert.equal(
-    resolveDeployIntent({ eventName: 'push', env: { CLOUDFLARE_DEPLOY_CHANNEL: 'main' } }).source,
-    SOURCE_MAIN,
-  );
-  assert.equal(
-    resolveDeployIntent({ eventName: 'workflow_dispatch', inputSource: 'release', inputVersion: 'v0.1.10', env: {} }).requestedVersion,
-    'v0.1.10',
-  );
-  assert.equal(
-    resolveDeployIntent({ eventName: 'push', env: { CLOUDFLARE_RELEASE_REPO: 'custom-org/windshare-fork' } }).releaseRepo,
-    'custom-org/windshare-fork',
+    validateDeploymentInputs({
+      CLOUDFLARE_API_TOKEN: 'cf-token',
+      CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
+      CLOUDFLARE_WORKER_NAME: 'fe',
+      CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT,
+    }).mode,
+    FRONTEND_DEPLOYMENT,
   );
 
-  assert.throws(() => resolveDeployIntent({ eventName: 'workflow_dispatch', inputSource: 'main', inputVersion: 'v0.1.10', env: {} }), /only supported when source is release/);
-  assert.throws(() => resolveDeployIntent({ eventName: 'workflow_dispatch', inputSource: 'release', inputVersion: 'v01.0.0', env: {} }), /Invalid release version/);
-  assert.throws(() => resolveDeployIntent({ eventName: 'push', env: { CLOUDFLARE_DEPLOY_CHANNEL: 'nightly' } }), /release or main/);
-  assert.throws(() => resolveDeployIntent({ eventName: 'push', env: { CLOUDFLARE_RELEASE_REPO: 'not-a-repo' } }), /CLOUDFLARE_RELEASE_REPO/);
+  assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_API_TOKEN: '' }), /CLOUDFLARE_API_TOKEN/);
+  assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: 'invalid' }), /CLOUDFLARE_DEPLOYMENT_MODE/);
+  assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_TURN_ENABLED: 'maybe' }), /CLOUDFLARE_TURN_ENABLED/);
+});
+
+test('validateMainDeployInputs rejects any non-empty version (including whitespace) before main deployment', () => {
+  assert.equal(validateMainDeployInputs({ inputVersion: '', env: baseEnv }).mode, FULL_DEPLOYMENT);
+  assert.throws(
+    () => validateMainDeployInputs({ inputVersion: 'v0.1.10', env: baseEnv }),
+    /only supported when source is release/,
+  );
+  // Whitespace-only inputVersion triggers the workflow's `inputs.version != ''` verify-skip guard,
+  // so validation must reject it strictly rather than trimming it to empty.
+  assert.throws(
+    () => validateMainDeployInputs({ inputVersion: '   ', env: baseEnv }),
+    /only supported when source is release/,
+  );
+});
+
+test('CLI subcommands validate-main and fetch --validate-inputs fail fast before network requests', () => {
+  const rejectedVersion = spawnSync(process.execPath, [releaseBundleScript, 'validate-main'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v0.1.10' },
+  });
+  assert.equal(rejectedVersion.status, 1);
+  assert.match(rejectedVersion.stderr, /only supported when source is release/);
+
+  const validMain = spawnSync(process.execPath, [releaseBundleScript, 'validate-main'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...baseEnv, INPUT_VERSION: '' },
+  });
+  assert.equal(validMain.status, 0, validMain.stderr);
+
+  const missingTokenFetch = spawnSync(process.execPath, [
+    releaseBundleScript,
+    'fetch',
+    '--validate-inputs',
+    '--out',
+    join(tmpdir(), 'windshare-cf-unused'),
+  ], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '' },
+  });
+  assert.equal(missingTokenFetch.status, 1);
+  assert.match(missingTokenFetch.stderr, /CLOUDFLARE_API_TOKEN/);
 });
 
 test('resolveReleaseAssets requires both the Cloudflare bundle and SHA256SUMS and rejects drafts or prereleases', async () => {
@@ -156,72 +190,7 @@ test('downloadReleaseAsset drops Authorization on redirects and rejects untruste
   );
 });
 
-test('planDeployment skips automatic push when latest release and mode are already live, but always runs manual dispatch', async () => {
-  const fetchRelease = async () => new Response(JSON.stringify(releasePayload('v0.1.10', standardAssets('v0.1.10'))), { status: 200 });
-  const deployedRecord = buildReleaseRecord({
-    source: SOURCE_RELEASE,
-    version: 'v0.1.10',
-    revision: validCommit,
-    mode: FULL_DEPLOYMENT,
-  });
-  let settingsCalls = 0;
-  const createClient = () => ({
-    settings: async () => {
-      settingsCalls += 1;
-      return { bindings: [{ name: RELEASE_BINDING, type: 'plain_text', text: JSON.stringify(deployedRecord) }] };
-    },
-  });
-
-  const skipped = await planDeployment({
-    eventName: 'push',
-    env: baseEnv,
-    fetchImpl: fetchRelease,
-    createCloudflareClient: createClient,
-  });
-  assert.equal(skipped.shouldDeploy, false);
-  assert.equal(skipped.version, 'v0.1.10');
-  assert.equal(skipped.reason, 'already_deployed');
-  assert.equal(settingsCalls, 1);
-
-  // Mode change on automatic push must deploy even for the same release tag.
-  const modeChanged = await planDeployment({
-    eventName: 'push',
-    env: { ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: RELAY_ONLY_DEPLOYMENT },
-    fetchImpl: fetchRelease,
-    createCloudflareClient: createClient,
-  });
-  assert.equal(modeChanged.shouldDeploy, true);
-  assert.equal(modeChanged.mode, RELAY_ONLY_DEPLOYMENT);
-
-  // Manual dispatch never skips even if the Worker is already running the same version.
-  const manual = await planDeployment({
-    eventName: 'workflow_dispatch',
-    inputSource: 'release',
-    env: baseEnv,
-    fetchImpl: fetchRelease,
-    createCloudflareClient: () => assert.fail('manual dispatch should not query settings to skip'),
-  });
-  assert.equal(manual.shouldDeploy, true);
-  assert.equal(manual.reason, 'manual_dispatch');
-
-  // Main channel skips GitHub Release resolution altogether.
-  const mainPlan = await planDeployment({
-    eventName: 'workflow_dispatch',
-    inputSource: 'main',
-    env: { CLOUDFLARE_API_TOKEN: 'cf-token', CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32), CLOUDFLARE_WORKER_NAME: 'fe', CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT },
-    fetchImpl: () => assert.fail('main source should not query GitHub releases'),
-  });
-  assert.equal(mainPlan.source, SOURCE_MAIN);
-  assert.equal(mainPlan.shouldDeploy, true);
-
-  // Missing Cloudflare API token fails fast in planDeployment.
-  await assert.rejects(
-    () => planDeployment({ eventName: 'workflow_dispatch', inputSource: 'main', env: { ...baseEnv, CLOUDFLARE_API_TOKEN: '' } }),
-    /CLOUDFLARE_API_TOKEN/,
-  );
-});
-
-test('fetchAndExtractReleaseBundle verifies SHA-256 against SHA256SUMS and rejects tampered archives', async () => {
+test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verifies SHA-256, and rejects tampering', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-fetch-test-'));
   try {
     const repoDir = join(workDir, 'repo');
@@ -247,12 +216,13 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 against SHA256SUMS and rejec
       version: 'v0.1.10',
       commitSha: validCommit,
     });
-    const archiveBytes = await (await import('node:fs/promises')).readFile(packaged.archivePath);
+    const archiveBytes = await readFile(packaged.archivePath);
     const checksumsText = `${packaged.sha256}  ${packaged.archiveName}\n`;
     assert.equal(parseBundleChecksum(checksumsText, packaged.archiveName), packaged.sha256);
 
-    const makeFetch = ({ tamperArchive = false } = {}) => async url => {
-      if (url.endsWith('/releases/tags/v0.1.10')) {
+    const makeFetch = ({ tamperArchive = false, metadataCalls = [] } = {}) => async url => {
+      if (url.endsWith('/releases/latest') || url.endsWith('/releases/tags/v0.1.10')) {
+        metadataCalls.push(url);
         return new Response(JSON.stringify(releasePayload('v0.1.10', standardAssets('v0.1.10'))), { status: 200 });
       }
       if (url.endsWith('/SHA256SUMS') || url.endsWith('/assets/10')) {
@@ -265,20 +235,47 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 against SHA256SUMS and rejec
       return new Response('unexpected url ' + url, { status: 404 });
     };
 
-    const fetched = await fetchAndExtractReleaseBundle({
+    // Omitting requestedVersion resolves /releases/latest in a single metadata request.
+    const latestCalls = [];
+    const latestFetched = await fetchAndExtractReleaseBundle({
       releaseRepo: DEFAULT_RELEASE_REPO,
-      version: 'v0.1.10',
-      outDir: join(workDir, 'extracted'),
-      fetchImpl: makeFetch(),
+      requestedVersion: null,
+      outDir: join(workDir, 'extracted-latest'),
+      fetchImpl: makeFetch({ metadataCalls: latestCalls }),
     });
-    assert.equal(fetched.version, 'v0.1.10');
-    assert.equal(fetched.revision, validCommit);
-    assert.equal(fetched.sha256, packaged.sha256);
+    assert.equal(latestCalls.length, 1);
+    assert.match(latestCalls[0], /\/releases\/latest$/);
+    assert.equal(latestFetched.version, 'v0.1.10');
+    assert.equal(latestFetched.revision, validCommit);
+    assert.equal(latestFetched.sha256, packaged.sha256);
+
+    // Pinning requestedVersion resolves /releases/tags/<version> in a single metadata request.
+    const pinnedCalls = [];
+    const pinnedFetched = await fetchAndExtractReleaseBundle({
+      releaseRepo: DEFAULT_RELEASE_REPO,
+      requestedVersion: 'v0.1.10',
+      outDir: join(workDir, 'extracted-pinned'),
+      fetchImpl: makeFetch({ metadataCalls: pinnedCalls }),
+    });
+    assert.equal(pinnedCalls.length, 1);
+    assert.match(pinnedCalls[0], /\/releases\/tags\/v0\.1\.10$/);
+    assert.equal(pinnedFetched.version, 'v0.1.10');
+
+    // Invalid version format fails before any HTTP request.
+    await assert.rejects(
+      () => fetchAndExtractReleaseBundle({
+        releaseRepo: DEFAULT_RELEASE_REPO,
+        requestedVersion: 'v01.0.0',
+        outDir: join(workDir, 'invalid-version'),
+        fetchImpl: () => assert.fail('should reject invalid version before fetching'),
+      }),
+      /Invalid release version/,
+    );
 
     await assert.rejects(
       () => fetchAndExtractReleaseBundle({
         releaseRepo: DEFAULT_RELEASE_REPO,
-        version: 'v0.1.10',
+        requestedVersion: 'v0.1.10',
         outDir: join(workDir, 'tampered'),
         fetchImpl: makeFetch({ tamperArchive: true }),
       }),

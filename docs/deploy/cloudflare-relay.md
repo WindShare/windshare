@@ -28,8 +28,7 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
    | Secret | `WINDSHARE_OWNER_PASSWORD` | Console password, at least 16 characters |
    | Secret | `CLOUDFLARE_WORKER_NAME` | Stable lowercase name, at most 55 characters |
-   | Variable, optional | `CLOUDFLARE_RELAY_ENABLED` | Set to `true` for automatic deployment when syncing `main` |
-   | Variable, optional | `CLOUDFLARE_DEPLOY_CHANNEL` | `release` (default, latest published release) or `main` (default branch source) for automatic updates |
+   | Variable, optional | `CLOUDFLARE_AUTO_DEPLOY_MAIN` | Set to `true` to automatically build and deploy `main` source changes on push/sync (leave unset for manual release deploys) |
    | Variable, optional | `CLOUDFLARE_DEPLOYMENT_MODE` | `full` (default), `relay-only`, or `frontend` |
    | Variable, optional | `CLOUDFLARE_TURN_ENABLED` | `true` (default) or `false`; manages Cloudflare TURN for `full` and `relay-only` |
    | Secret, optional pair | `CLOUDFLARE_RELAY_DOMAIN` | Relay hostname, e.g. `share.example.com` |
@@ -65,15 +64,14 @@ their onboarding output. Receiver links never contain access keys; receivers nee
 
 ## Updates and access management
 
-Run **Deploy private relay** manually at any time to upgrade to the latest published release (no fork
-sync required) or deploy `main`. With `CLOUDFLARE_RELAY_ENABLED=true`, syncing relay or frontend
-changes to the fork's `main` branch checks `CLOUDFLARE_DEPLOY_CHANNEL` (`release` by default) and
-skips redeployment when the Worker is already running that release and mode; set
-`CLOUDFLARE_DEPLOY_CHANNEL=main` to deploy every synced `main` change. Forks publishing their own
-releases can override the release source with `CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker
-name and both hostnames stable. Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and
-permanent STOP state. Failed uploads can be retried with the same settings. Unmanaged names or
-changed storage bindings fail explicitly instead of replacing another deployment.
+Run **Deploy private relay** manually at any time to deploy or upgrade to the latest published
+release (no fork sync required), pin/roll back with `version`, or build `main` with `source=main`.
+To automatically build and deploy relay or frontend source changes whenever `main` is pushed or
+synced, set `CLOUDFLARE_AUTO_DEPLOY_MAIN=true`. Forks publishing their own releases can override
+the release source with `CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker name and both hostnames
+stable. Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and permanent STOP state.
+Failed uploads can be retried with the same settings. Unmanaged names or changed storage bindings
+fail explicitly instead of replacing another deployment.
 
 Changing `WINDSHARE_OWNER_PASSWORD` and redeploying signs administrators out while keeping
 client credentials valid. Revoke individual credentials in the console to block new shares.

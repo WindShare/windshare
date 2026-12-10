@@ -86,7 +86,7 @@
 
 按[部署指南](cloudflare-relay.md#first-deployment)补齐仓库密钥。默认同时部署前端和中转。只需中转时，将仓库变量 `CLOUDFLARE_DEPLOYMENT_MODE` 设为 `relay-only`。
 
-首次部署或升级版本时，打开 **Actions → Deploy private relay → Run workflow**，保持 `source` 为 `release`（默认部署最新已发布的预构建版本；也可在 `version` 填入指定 `vX.Y.Z`，或将 `source` 切换为 `main` 从默认分支源码构建），再点击 **Run workflow**。需要在同步 `main` 时自动检查更新，可将可选仓库变量 `CLOUDFLARE_RELAY_ENABLED` 设为 `true`（默认仅在新发版时更新，如需每次同步都部署 `main` 尖端，另设 `CLOUDFLARE_DEPLOY_CHANNEL` 为 `main`）。
+首次部署或升级版本时，打开 **Actions → Deploy private relay → Run workflow**，保持默认 `source=release`（直接部署最新预构建版本；也可在 `version` 填入指定 `vX.Y.Z` 固定或回滚版本，或切为 `source=main` 从默认分支源码构建），再点击 **Run workflow**。若希望在推送或同步 `main` 时自动从源码构建并部署，可将可选仓库变量 `CLOUDFLARE_AUTO_DEPLOY_MAIN` 设为 `true`（仅使用稳定发布版时无需设置）。
 
 ## 遇到问题时
 

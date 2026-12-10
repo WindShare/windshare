@@ -100,10 +100,10 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 **Private relay verification** checks the embedded console, deployment scripts and local Miniflare
 access and managed TURN contracts on relay-related pull requests and upstream `main` pushes.
 **Deploy private relay** defaults to verified prebuilt release bundles (`windshare-cloudflare-vX.Y.Z.tar.gz`)
-and skips redundant automatic redeployments when the Worker is already on that release and mode;
-selecting `source=main` (or `CLOUDFLARE_DEPLOY_CHANNEL=main`) runs **Private relay verification**
-before building and publishing from the default branch. Frontend-only deployments skip relay
-verification and Rust builds. See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
+on manual runs; selecting `source=main` or opting into automatic `main` pushes with
+`CLOUDFLARE_AUTO_DEPLOY_MAIN=true` runs **Private relay verification** before building and
+publishing from the default branch. Frontend-only deployments skip relay verification and Rust
+builds. See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.
 `make hygiene` covers first deployment, updates and failure recovery offline. Standalone Worker

@@ -3,18 +3,11 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  buildReleaseRecord,
   consoleConfig,
   deploymentConfig,
-  FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
-  isReleaseAlreadyDeployed,
   readDeploymentMode,
-  readReleaseRecord,
-  RELEASE_BINDING,
   RELAY_ONLY_DEPLOYMENT,
-  SOURCE_MAIN,
-  SOURCE_RELEASE,
 } from './configuration.mjs';
 
 const inputs = {
@@ -101,26 +94,4 @@ test('prebuilt deployment configs strip the Rust build command without mutating 
   assert.ok(full.assets);
   assert.equal(Object.hasOwn(relayOnly, 'assets'), false);
   assert.deepEqual(host, original);
-});
-
-test('release record matching detects already-deployed release versions and mode transitions', () => {
-  const record = buildReleaseRecord({
-    source: SOURCE_RELEASE,
-    version: 'v0.1.10',
-    revision: 'a'.repeat(40),
-    mode: FULL_DEPLOYMENT,
-  });
-  const settings = { bindings: [{ name: RELEASE_BINDING, type: 'plain_text', text: JSON.stringify(record) }] };
-  assert.deepEqual(readReleaseRecord(settings), record);
-  assert.equal(isReleaseAlreadyDeployed(settings, { version: 'v0.1.10', mode: FULL_DEPLOYMENT }), true);
-  assert.equal(isReleaseAlreadyDeployed(settings, { version: 'v0.1.11', mode: FULL_DEPLOYMENT }), false);
-  assert.equal(isReleaseAlreadyDeployed(settings, { version: 'v0.1.10', mode: RELAY_ONLY_DEPLOYMENT }), false);
-  assert.equal(isReleaseAlreadyDeployed(null, { version: 'v0.1.10', mode: FULL_DEPLOYMENT }), false);
-
-  const mainRecord = buildReleaseRecord({ source: SOURCE_MAIN, revision: 'b'.repeat(40), mode: FRONTEND_DEPLOYMENT });
-  const mainSettings = { bindings: [{ name: RELEASE_BINDING, type: 'plain_text', text: JSON.stringify(mainRecord) }] };
-  assert.equal(isReleaseAlreadyDeployed(mainSettings, { version: 'v0.1.10', mode: FRONTEND_DEPLOYMENT }), false);
-
-  const corruptSettings = { bindings: [{ name: RELEASE_BINDING, type: 'plain_text', text: '{broken' }] };
-  assert.equal(readReleaseRecord(corruptSettings), null);
 });

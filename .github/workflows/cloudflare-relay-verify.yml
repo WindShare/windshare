@@ -62,7 +62,7 @@ jobs:
     if: &verify-relay >-
       inputs.caller_managed == true ||
       github.event_name != 'push' ||
-      (github.repository == 'WindShare/windshare' && vars.CLOUDFLARE_RELAY_ENABLED != 'true')
+      (github.repository == 'WindShare/windshare' && vars.CLOUDFLARE_AUTO_DEPLOY_MAIN != 'true')
     uses: ./.github/workflows/console-bundle.yml
     with:
       app: relay

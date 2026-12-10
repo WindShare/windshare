@@ -10,15 +10,10 @@ import {
   sha256File,
   validateReleaseVersion,
 } from './bundle.mjs';
-import { cloudflareClient } from './cloudflare.mjs';
 import {
   FRONTEND_DEPLOYMENT,
-  isReleaseAlreadyDeployed,
   managedTURNEnabled,
   readDeploymentMode,
-  SOURCE_MAIN,
-  SOURCE_RELEASE,
-  validateDeploymentSource,
 } from './configuration.mjs';
 import { readInputs } from './deployment.mjs';
 import { readFrontendInputs } from './frontend.mjs';
@@ -39,6 +34,7 @@ const MAX_CHECKSUMS_BYTES = 1024 * 1024;
 const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME = 'SHA256SUMS';
 const USER_AGENT = 'windshare-cloudflare-deploy';
+const BOOLEAN_FLAGS = new Set(['validate-inputs']);
 
 export function validateReleaseRepo(repo) {
   const value = (repo ?? '').trim() || DEFAULT_RELEASE_REPO;
@@ -48,21 +44,23 @@ export function validateReleaseRepo(repo) {
   return value;
 }
 
-export function resolveDeployIntent({ eventName, inputSource = '', inputVersion = '', env = {} }) {
+export function validateDeploymentInputs(env = {}, { requireToken = true } = {}) {
   const mode = readDeploymentMode(env);
-  const releaseRepo = validateReleaseRepo(env.CLOUDFLARE_RELEASE_REPO);
-  const rawSource = eventName === 'workflow_dispatch'
-    ? (inputSource || SOURCE_RELEASE).trim()
-    : ((env.CLOUDFLARE_DEPLOY_CHANNEL || SOURCE_RELEASE).trim());
-  const source = validateDeploymentSource(rawSource);
-  const requestedVersion = (inputVersion ?? '').trim();
-  if (requestedVersion) {
-    if (source !== SOURCE_RELEASE) {
-      throw new Error('The version input is only supported when source is release.');
-    }
-    validateReleaseVersion(requestedVersion);
+  const inputs = mode === FRONTEND_DEPLOYMENT ? readFrontendInputs(env) : readInputs(env);
+  if (mode !== FRONTEND_DEPLOYMENT) managedTURNEnabled(env);
+  if (requireToken && !env.CLOUDFLARE_API_TOKEN?.trim()) {
+    throw new Error('Set the CLOUDFLARE_API_TOKEN repository secret.');
   }
-  return { mode, source, requestedVersion: requestedVersion || null, releaseRepo };
+  return { mode, inputs };
+}
+
+export function validateMainDeployInputs({ inputVersion = '', env = {} }) {
+  // Reject any non-empty version string (including whitespace) so this matches the
+  // workflow's `inputs.version != ''` verify-skip guard without ever bypassing verify.
+  if (typeof inputVersion === 'string' ? inputVersion.length > 0 : Boolean(inputVersion)) {
+    throw new Error('The version input is only supported when source is release.');
+  }
+  return validateDeploymentInputs(env);
 }
 
 function githubApiHeaders(token, accept = 'application/vnd.github+json') {
@@ -116,7 +114,7 @@ export async function resolveReleaseAssets({ releaseRepo, requestedVersion = nul
   if (!checksumsAsset || !archiveAsset) {
     throw new Error(
       `Release ${version} in ${repo} does not include ${archiveName} and ${CHECKSUMS_ASSET_NAME}. ` +
-      'Select source=main (or set CLOUDFLARE_DEPLOY_CHANNEL=main) until a release with the Cloudflare bundle is published.',
+      'Select source=main until a release with the Cloudflare bundle is published.',
     );
   }
   return {
@@ -220,84 +218,25 @@ export async function downloadReleaseAsset(asset, { token = '', maxBytes, fetchI
   throw new Error(`Too many redirects while downloading ${asset.name}.`);
 }
 
-export async function planDeployment({
-  eventName,
-  inputSource = '',
-  inputVersion = '',
-  env = {},
-  token = '',
-  fetchImpl = fetch,
-  createCloudflareClient = cloudflareClient,
-  reporter,
-}) {
-  const intent = resolveDeployIntent({ eventName, inputSource, inputVersion, env });
-  const inputs = intent.mode === FRONTEND_DEPLOYMENT ? readFrontendInputs(env) : readInputs(env);
-  if (intent.mode !== FRONTEND_DEPLOYMENT) managedTURNEnabled(env);
-  if (!env.CLOUDFLARE_API_TOKEN?.trim()) {
-    throw new Error('Set the CLOUDFLARE_API_TOKEN repository secret.');
-  }
-  reporter?.protect(inputs);
-
-  if (intent.source === SOURCE_MAIN) {
-    reporter?.log('deployment_planned', { source: SOURCE_MAIN, reason: 'main_source' });
-    return {
-      source: SOURCE_MAIN,
-      version: '',
-      mode: intent.mode,
-      releaseRepo: intent.releaseRepo,
-      shouldDeploy: true,
-      reason: 'main_source',
-    };
-  }
-
-  const release = await resolveReleaseAssets({
-    releaseRepo: intent.releaseRepo,
-    requestedVersion: intent.requestedVersion,
-    token,
-    fetchImpl,
-  });
-
-  if (eventName === 'push') {
-    const client = createCloudflareClient({
-      accountId: inputs.accountId,
-      workerName: inputs.workerName,
-      apiToken: env.CLOUDFLARE_API_TOKEN,
-    });
-    const settings = await client.settings();
-    if (isReleaseAlreadyDeployed(settings, { version: release.version, mode: intent.mode })) {
-      reporter?.log('release_already_deployed', { source: SOURCE_RELEASE, version: release.version, reason: 'already_deployed' });
-      return {
-        source: SOURCE_RELEASE,
-        version: release.version,
-        mode: intent.mode,
-        releaseRepo: intent.releaseRepo,
-        shouldDeploy: false,
-        reason: 'already_deployed',
-      };
-    }
-  }
-
-  const reason = eventName === 'push' ? 'release_update' : 'manual_dispatch';
-  reporter?.log('deployment_planned', { source: SOURCE_RELEASE, version: release.version, reason });
-  return {
-    source: SOURCE_RELEASE,
-    version: release.version,
-    mode: intent.mode,
-    releaseRepo: intent.releaseRepo,
-    shouldDeploy: true,
-    reason,
-  };
-}
-
 export async function fetchAndExtractReleaseBundle({
-  releaseRepo,
-  version,
+  releaseRepo = DEFAULT_RELEASE_REPO,
+  requestedVersion = null,
   outDir,
   token = '',
   fetchImpl = fetch,
 }) {
-  validateReleaseVersion(version);
-  const release = await resolveReleaseAssets({ releaseRepo, requestedVersion: version, token, fetchImpl });
+  if (!outDir || typeof outDir !== 'string' || !outDir.trim()) {
+    throw new Error('Missing required output directory.');
+  }
+  const normalizedVersion = typeof requestedVersion === 'string'
+    ? (requestedVersion.trim() || null)
+    : requestedVersion;
+  const release = await resolveReleaseAssets({
+    releaseRepo,
+    requestedVersion: normalizedVersion,
+    token,
+    fetchImpl,
+  });
   const checksumsBytes = await downloadReleaseAsset(release.checksumsAsset, {
     token,
     maxBytes: MAX_CHECKSUMS_BYTES,
@@ -352,9 +291,14 @@ function parseFlags(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const key = argv[index];
     if (!key.startsWith('--')) throw new Error(`Unexpected positional argument: ${key}`);
+    const name = key.slice(2);
+    if (BOOLEAN_FLAGS.has(name)) {
+      flags[name] = true;
+      continue;
+    }
     const value = argv[index + 1];
     if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for ${key}`);
-    flags[key.slice(2)] = value;
+    flags[name] = value;
     index += 1;
   }
   return flags;
@@ -377,42 +321,27 @@ if (isDirectEntrypoint()) {
 
   try {
     const flags = parseFlags(rest);
-    if (command === 'plan') {
-      const mode = readDeploymentMode(process.env);
-      const reporter = deploymentReporter({ githubActions, operationId, mode });
-      const plan = await planDeployment({
-        eventName: process.env.GITHUB_EVENT_NAME ?? 'workflow_dispatch',
-        inputSource: process.env.INPUT_SOURCE ?? '',
+    if (command === 'validate-main') {
+      const { mode, inputs } = validateMainDeployInputs({
         inputVersion: process.env.INPUT_VERSION ?? '',
         env: process.env,
-        token,
-        reporter,
       });
-      await writeGithubOutputs({
-        source: plan.source,
-        version: plan.version,
-        mode: plan.mode,
-        release_repo: plan.releaseRepo,
-        should_deploy: String(plan.shouldDeploy),
-      });
-      if (!plan.shouldDeploy && process.env.GITHUB_STEP_SUMMARY) {
-        const summary = [
-          '### Private relay already up to date',
-          '',
-          `Mode: ${plan.mode}`,
-          '',
-          `Version: ${plan.version}`,
-          '',
-          'Automatic deployment skipped because the Worker is already running the latest published release. Run this workflow manually to force a redeployment.',
-          '',
-        ].join('\n');
-        await appendFile(process.env.GITHUB_STEP_SUMMARY, summary, 'utf8');
-      }
+      const reporter = deploymentReporter({ githubActions, operationId, mode });
+      reporter.protect(inputs);
+      reporter.log('deployment_inputs_validated', { source: 'main' });
     } else if (command === 'fetch') {
+      if (flags['validate-inputs']) {
+        const { mode, inputs } = validateDeploymentInputs(process.env);
+        const reporter = deploymentReporter({ githubActions, operationId, mode });
+        reporter.protect(inputs);
+      }
+      if (!flags.out?.trim()) {
+        throw new Error('Missing required --out directory.');
+      }
       const fetched = await fetchAndExtractReleaseBundle({
-        releaseRepo: flags.repo || DEFAULT_RELEASE_REPO,
-        version: flags.version,
-        outDir: resolve(flags.out ?? ''),
+        releaseRepo: flags.repo ?? process.env.CLOUDFLARE_RELEASE_REPO ?? DEFAULT_RELEASE_REPO,
+        requestedVersion: flags.version ?? process.env.INPUT_VERSION ?? '',
+        outDir: resolve(flags.out),
         token,
       });
       await writeGithubOutputs({
@@ -423,16 +352,17 @@ if (isDirectEntrypoint()) {
       });
       console.log(JSON.stringify({
         event: 'cloudflare_release_bundle_ready',
+        operationId,
         version: fetched.version,
         revision: fetched.revision,
         sha256: fetched.sha256,
       }));
     } else {
-      throw new Error('Usage: release-bundle.mjs <plan|fetch> [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>]');
+      throw new Error('Usage: release-bundle.mjs <fetch|validate-main> [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>] [--validate-inputs]');
     }
   } catch (error) {
     console.error(JSON.stringify({
-      event: command === 'fetch' ? 'release_bundle_fetch_failed' : 'deployment_plan_failed',
+      event: command === 'validate-main' ? 'deployment_inputs_invalid' : 'release_bundle_fetch_failed',
       operationId,
       message: error.message,
     }));
