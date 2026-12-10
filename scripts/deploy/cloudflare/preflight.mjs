@@ -25,7 +25,7 @@ export function validateDeploymentInputs(
   if (source === MAIN_SOURCE && normalizedVersion) {
     throw new Error('The version input is only supported when source is release.');
   }
-  const requestedVersion = source === RELEASE_SOURCE && normalizedVersion
+  const requestedVersion = source !== MAIN_SOURCE && normalizedVersion
     ? validateReleaseVersion(normalizedVersion)
     : null;
   // Forks opted into automatic main-branch pushes can easily click Run workflow

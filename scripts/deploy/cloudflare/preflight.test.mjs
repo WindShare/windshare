@@ -63,6 +63,13 @@ test('validateDeploymentInputs enforces mode, TURN, token, and source-specific v
     /only supported when source is release/,
   );
 
+  assert.equal(validateDeploymentInputs(baseEnv, { version: '' }).requestedVersion, null);
+  assert.equal(validateDeploymentInputs(baseEnv, { version: ' v0.1.10 ' }).requestedVersion, 'v0.1.10');
+  assert.throws(
+    () => validateDeploymentInputs(baseEnv, { version: 'v01.0.0' }),
+    /Invalid release version/,
+  );
+
   assert.equal(validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, version: '' }).requestedVersion, null);
   assert.equal(validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, version: '   ' }).requestedVersion, null);
   assert.equal(

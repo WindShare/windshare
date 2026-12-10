@@ -126,6 +126,23 @@ test('CLI preflight converges on run.mjs --validate while release/fetch.mjs stay
     assert.equal(releaseLog.version, 'v0.1.10');
     assert.equal(await readFile(releaseOutputPath, 'utf8'), 'mode=relay-only\n');
 
+    const validSourcelessRelease = spawnSync(process.execPath, [runScript, '--validate'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: 'v0.1.10' },
+    });
+    assert.equal(validSourcelessRelease.status, 0, validSourcelessRelease.stderr);
+    assert.equal(JSON.parse(validSourcelessRelease.stdout.trim()).version, 'v0.1.10');
+
+    const invalidSourcelessVersion = spawnSync(process.execPath, [runScript, '--validate'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v01.0.0' },
+    });
+    assert.equal(invalidSourcelessVersion.status, 1);
+    assert.equal(JSON.parse(invalidSourcelessVersion.stderr).event, 'deployment_inputs_invalid');
+    assert.match(invalidSourcelessVersion.stderr, /Invalid release version/);
+
     const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
       encoding: 'utf8',
       windowsHide: true,
@@ -229,7 +246,7 @@ test('resolveReleaseAssets requires both the Cloudflare bundle and SHA256SUMS an
   ])), { status: 200 });
   await assert.rejects(
     () => resolveReleaseAssets({ releaseRepo: DEFAULT_RELEASE_REPO, fetchImpl: fetchMissingBundle }),
-    /does not include windshare-cloudflare-v0\.1\.9\.tar\.gz/,
+    /does not include windshare-cloudflare-v0\.1\.9\.tar\.gz.*Deploy private relay \(main source\)/,
   );
 
   const fetchPrerelease = async () => new Response(JSON.stringify({
@@ -238,10 +255,14 @@ test('resolveReleaseAssets requires both the Cloudflare bundle and SHA256SUMS an
   }), { status: 200 });
   await assert.rejects(
     () => resolveReleaseAssets({ releaseRepo: DEFAULT_RELEASE_REPO, fetchImpl: fetchPrerelease }),
-    /prerelease/,
+    /prerelease.*Deploy private relay \(main source\)/,
   );
 
   const fetchNotFound = async () => new Response('not found', { status: 404 });
+  await assert.rejects(
+    () => resolveReleaseAssets({ releaseRepo: DEFAULT_RELEASE_REPO, fetchImpl: fetchNotFound }),
+    /No published release was found.*Deploy private relay \(main source\)/,
+  );
   await assert.rejects(
     () => resolveReleaseAssets({ releaseRepo: DEFAULT_RELEASE_REPO, requestedVersion: 'v0.9.9', fetchImpl: fetchNotFound }),
     /v0\.9\.9 was not found/,

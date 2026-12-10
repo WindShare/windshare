@@ -67,7 +67,7 @@ export async function resolveReleaseAssets({ releaseRepo, requestedVersion = nul
   if (response.status === 404) {
     throw new Error(requestedVersion
       ? `Release ${requestedVersion} was not found in ${repo}.`
-      : `No published release was found in ${repo}. Select source=main to deploy from the default branch.`);
+      : `No published release was found in ${repo}. Run Deploy private relay (main source) to deploy from the default branch.`);
   }
   if (!response.ok) {
     throw new Error(`Failed to query GitHub release metadata from ${repo} (HTTP ${response.status}).`);
@@ -77,7 +77,7 @@ export async function resolveReleaseAssets({ releaseRepo, requestedVersion = nul
     throw new Error(`Release ${release.tag_name ?? requestedVersion ?? 'latest'} in ${repo} is a draft and cannot be deployed.`);
   }
   if (!requestedVersion && release?.prerelease === true) {
-    throw new Error(`Latest release ${release.tag_name ?? ''} in ${repo} is a prerelease; specify an explicit version or source=main.`);
+    throw new Error(`Latest release ${release.tag_name ?? ''} in ${repo} is a prerelease; specify an explicit version or run Deploy private relay (main source).`);
   }
   const version = release?.tag_name;
   if (typeof version !== 'string' || !RELEASE_VERSION_PATTERN.test(version)) {
@@ -94,7 +94,7 @@ export async function resolveReleaseAssets({ releaseRepo, requestedVersion = nul
   if (!checksumsAsset || !archiveAsset) {
     throw new Error(
       `Release ${version} in ${repo} does not include ${archiveName} and ${CHECKSUMS_ASSET_NAME}. ` +
-      'Select source=main until a release with the Cloudflare bundle is published.',
+      'Run Deploy private relay (main source) until a release with the Cloudflare bundle is published.',
     );
   }
   return {

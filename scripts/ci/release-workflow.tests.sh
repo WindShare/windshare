@@ -124,50 +124,62 @@ awk '
   END { exit !saw_guard }
 ' .github/workflows/cloudflare-relay-verify.yml ||
   fail ".github/workflows/cloudflare-relay-verify.yml bundle smoke step must check inputs.skip_bundle_smoke != true"
-assert_contains .github/workflows/cloudflare-relay.yml 'skip_bundle_smoke: true'
 assert_contains "$ci" 'workflow_dispatch:'
-assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source release'
-assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source main'
-assert_precedes .github/workflows/cloudflare-relay.yml \
-  'scripts/deploy/cloudflare/run.mjs --validate --source release' \
+cloudflare_relay=.github/workflows/cloudflare-relay.yml
+cloudflare_relay_main=.github/workflows/cloudflare-relay-main.yml
+assert_contains "$cloudflare_relay" 'name: Deploy private relay'
+assert_contains "$cloudflare_relay_main" 'name: Deploy private relay (main source)'
+for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
+  assert_contains "$cf_deploy_workflow" 'group: cloudflare-relay'
+  assert_contains "$cf_deploy_workflow" 'cancel-in-progress: false'
+  assert_contains "$cf_deploy_workflow" 'scripts/deploy/cloudflare/run.mjs --validate'
+  assert_not_contains "$cf_deploy_workflow" '--source'
+  assert_not_contains "$cf_deploy_workflow" 'inputs.source'
+  assert_not_contains "$cf_deploy_workflow" '--validate-inputs'
+  assert_not_contains "$cf_deploy_workflow" '--validate-main'
+  assert_not_contains "$cf_deploy_workflow" '--validate-only'
+done
+assert_precedes "$cloudflare_relay" \
+  'scripts/deploy/cloudflare/run.mjs --validate' \
   'scripts/deploy/cloudflare/release/fetch.mjs fetch'
-assert_contains .github/workflows/cloudflare-relay.yml 'needs: preflight-main'
-assert_contains .github/workflows/cloudflare-relay.yml 'needs: [preflight-main, verify]'
-assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-inputs'
-assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-main'
-assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-only'
+assert_not_contains "$cloudflare_relay" 'push:'
+assert_not_contains "$cloudflare_relay" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
+assert_not_contains "$cloudflare_relay" 'preflight-main'
+assert_not_contains "$cloudflare_relay" 'deploy-main'
 awk '
   /^[[:space:]]+- id: fetch$/ { seen_fetch = 1; in_fetch = 1; next }
   in_fetch && /^[[:space:]]+- / { in_fetch = 0 }
   in_fetch && /secrets\./ { found_secret = 1 }
   END { exit !(seen_fetch && !found_secret) }
-' .github/workflows/cloudflare-relay.yml ||
-  fail ".github/workflows/cloudflare-relay.yml fetch step must exist and must not receive repository secrets"
-awk '
-  /^  deploy-release:$/ { in_job = 1; next }
-  in_job && /^  [a-zA-Z0-9_-]+:$/ { in_job = 0; in_step = 0 }
-  in_job && /^[[:space:]]+- name: Validate deployment inputs$/ { in_step = 1; next }
-  in_step && /^[[:space:]]+- / { in_step = 0 }
-  in_step && /CLOUDFLARE_AUTO_DEPLOY_MAIN: \$\{\{ vars\.CLOUDFLARE_AUTO_DEPLOY_MAIN \}\}/ { saw_var = 1 }
-  in_step && /run\.mjs --validate --source release/ { saw_cmd = 1 }
-  END { exit !(saw_var && saw_cmd) }
-' .github/workflows/cloudflare-relay.yml ||
-  fail ".github/workflows/cloudflare-relay.yml deploy-release validation step must pass CLOUDFLARE_AUTO_DEPLOY_MAIN"
-assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release/**'"
-assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/smoke.mjs'"
+' "$cloudflare_relay" ||
+  fail "$cloudflare_relay fetch step must exist and must not receive repository secrets"
+assert_contains "$cloudflare_relay" 'attestations: read'
+assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
+assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
+assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
+assert_not_contains "$cloudflare_relay" 'WINDSHARE_CLOUDFLARE_BUNDLE'
+
+assert_contains "$cloudflare_relay_main" 'workflow_dispatch:'
+assert_contains "$cloudflare_relay_main" 'push:'
+assert_contains "$cloudflare_relay_main" '.github/workflows/cloudflare-relay-main.yml'
+assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/release/**'"
+assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/smoke.mjs'"
+assert_contains "$cloudflare_relay_main" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
+assert_contains "$cloudflare_relay_main" 'needs: preflight-main'
+assert_contains "$cloudflare_relay_main" 'needs: [preflight-main, verify]'
+assert_contains "$cloudflare_relay_main" 'caller_managed: true'
+assert_contains "$cloudflare_relay_main" 'skip_bundle_smoke: true'
+assert_not_contains "$cloudflare_relay_main" 'inputs.version'
+assert_not_contains "$cloudflare_relay_main" 'attestations: read'
+assert_not_contains "$cloudflare_relay_main" 'deploy-release'
 for cf_test_runner in \
   "$workflow" \
   .github/workflows/cloudflare-relay-verify.yml \
-  .github/workflows/cloudflare-relay.yml \
+  "$cloudflare_relay_main" \
   scripts/ci/linux/hygiene.sh \
   scripts/ci/windows/hygiene.ps1; do
   assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
 done
-assert_contains .github/workflows/cloudflare-relay.yml 'attestations: read'
-assert_contains .github/workflows/cloudflare-relay.yml 'steps.fetch.outputs.lock_sha256'
-assert_contains .github/workflows/cloudflare-relay.yml 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
-assert_contains .github/workflows/cloudflare-relay.yml 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
-assert_not_contains .github/workflows/cloudflare-relay.yml 'WINDSHARE_CLOUDFLARE_BUNDLE'
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
 assert_contains "$workflow" 'actions/attest-build-provenance@v4'
