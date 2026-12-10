@@ -13,14 +13,15 @@ use std::{
 
 struct FakeChannel {
     incoming: Mutex<VecDeque<Vec<u8>>>,
-    on_request: Arc<dyn Fn(Request) -> Reply + Send + Sync>,
+    on_request: Arc<dyn Fn(Request) -> Option<Reply> + Send + Sync>,
 }
 
 impl Channel for FakeChannel {
     fn send<T: Serialize>(&self, value: &T, _deadline: Instant) -> anyhow::Result<()> {
         let bytes = crate::protocol::encode(value).map_err(anyhow::Error::msg)?;
-        if let Ok(request) = crate::protocol::decode::<Request>(&bytes) {
-            let reply = (self.on_request)(request);
+        if let Ok(request) = crate::protocol::decode::<Request>(&bytes)
+            && let Some(reply) = (self.on_request)(request)
+        {
             let encoded = crate::protocol::encode(&reply).map_err(anyhow::Error::msg)?;
             self.incoming.lock().unwrap().push_back(encoded);
         }
@@ -48,6 +49,12 @@ impl OwnerProcess for FakeProcess {
     }
 }
 
+enum ActivateBehavior {
+    Accept,
+    DropAndExitOwner,
+    DropThenRestartOwner(IntentId),
+}
+
 struct FakeState {
     owner_running: bool,
     instance: IntentId,
@@ -55,6 +62,8 @@ struct FakeState {
     activate_tokens: Vec<Option<ActivationToken>>,
     spawn_outcomes: VecDeque<VecDeque<Option<ExitOutcome>>>,
     make_running_after_spawn: bool,
+    activate_behavior: ActivateBehavior,
+    activate_attempts: u32,
 }
 
 #[derive(Clone)]
@@ -70,10 +79,6 @@ impl Transport for FakeTransport {
 
     fn endpoint_label(&self) -> String {
         "fake".into()
-    }
-
-    fn retry_target(&self) -> &'static str {
-        "your file manager"
     }
 
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>> {
@@ -102,22 +107,39 @@ impl Transport for FakeTransport {
             on_request: Arc::new(move |request| match request {
                 Request::Probe => {
                     let instance = state_arc.lock().unwrap().instance;
-                    Reply::Status {
+                    Some(Reply::Status {
                         instance,
                         phase: Phase::Running,
-                    }
+                    })
                 }
                 Request::Activate {
                     instance,
                     activation_token,
                     ..
                 } => {
-                    state_arc
-                        .lock()
-                        .unwrap()
-                        .activate_tokens
-                        .push(activation_token);
-                    Reply::Accepted { instance }
+                    let mut state = state_arc.lock().unwrap();
+                    state.activate_tokens.push(activation_token);
+                    state.activate_attempts += 1;
+                    let reply = match state.activate_behavior {
+                        ActivateBehavior::Accept => Some(Reply::Accepted { instance }),
+                        ActivateBehavior::DropAndExitOwner => {
+                            state.owner_running = false;
+                            None
+                        }
+                        ActivateBehavior::DropThenRestartOwner(replacement) => {
+                            if state.activate_attempts == 1 {
+                                None
+                            } else {
+                                state.instance = replacement;
+                                Some(Reply::Status {
+                                    instance: replacement,
+                                    phase: Phase::Running,
+                                })
+                            }
+                        }
+                    };
+                    drop(state);
+                    reply
                 }
             }),
         })
@@ -140,21 +162,34 @@ impl Transport for FakeTransport {
 }
 
 fn sample_activation() -> Activation {
+    share_activation(EntrySource::FileManager)
+}
+
+fn share_activation(source: EntrySource) -> Activation {
     Activation::ShareSelection(ShareIntent::new(
-        EntrySource::FileManager,
+        source,
         vec![PathBuf::from("/tmp/example.txt")],
     ))
+}
+
+fn base_state(owner_running: bool) -> FakeState {
+    FakeState {
+        owner_running,
+        instance: IntentId::new(),
+        spawned_tokens: Vec::new(),
+        activate_tokens: Vec::new(),
+        spawn_outcomes: VecDeque::new(),
+        make_running_after_spawn: false,
+        activate_behavior: ActivateBehavior::Accept,
+        activate_attempts: 0,
+    }
 }
 
 #[test]
 fn failed_cold_start_bails_immediately_instead_of_respawning_until_timeout() {
     let state = Arc::new(Mutex::new(FakeState {
-        owner_running: false,
-        instance: IntentId::new(),
-        spawned_tokens: Vec::new(),
-        activate_tokens: Vec::new(),
         spawn_outcomes: VecDeque::from([VecDeque::from([Some(ExitOutcome::Failed(Some(1)))])]),
-        make_running_after_spawn: false,
+        ..base_state(false)
     }));
     let transport = FakeTransport {
         state: state.clone(),
@@ -175,15 +210,11 @@ fn failed_cold_start_bails_immediately_instead_of_respawning_until_timeout() {
 #[test]
 fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
     let state = Arc::new(Mutex::new(FakeState {
-        owner_running: false,
-        instance: IntentId::new(),
-        spawned_tokens: Vec::new(),
-        activate_tokens: Vec::new(),
         spawn_outcomes: VecDeque::from([
             VecDeque::from([Some(ExitOutcome::Success)]),
             VecDeque::from([Some(ExitOutcome::Success)]),
         ]),
-        make_running_after_spawn: false,
+        ..base_state(false)
     }));
     let transport = FakeTransport {
         state: state.clone(),
@@ -207,12 +238,8 @@ fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
 #[test]
 fn cold_start_hands_token_to_spawned_owner_once_without_replaying_on_activate() {
     let state = Arc::new(Mutex::new(FakeState {
-        owner_running: false,
-        instance: IntentId::new(),
-        spawned_tokens: Vec::new(),
-        activate_tokens: Vec::new(),
-        spawn_outcomes: VecDeque::new(),
         make_running_after_spawn: true,
+        ..base_state(false)
     }));
     let transport = FakeTransport {
         state: state.clone(),
@@ -234,14 +261,7 @@ fn cold_start_hands_token_to_spawned_owner_once_without_replaying_on_activate() 
 
 #[test]
 fn warm_handoff_skips_retry_backoff_and_forwards_token_on_activate() {
-    let state = Arc::new(Mutex::new(FakeState {
-        owner_running: true,
-        instance: IntentId::new(),
-        spawned_tokens: Vec::new(),
-        activate_tokens: Vec::new(),
-        spawn_outcomes: VecDeque::new(),
-        make_running_after_spawn: false,
-    }));
+    let state = Arc::new(Mutex::new(base_state(true)));
     let transport = FakeTransport {
         state: state.clone(),
     };
@@ -262,4 +282,140 @@ fn warm_handoff_skips_retry_backoff_and_forwards_token_on_activate() {
     let locked = state.lock().unwrap();
     assert_eq!(locked.spawned_tokens, vec![]);
     assert_eq!(locked.activate_tokens, vec![Some(token)]);
+}
+
+#[test]
+fn delivery_errors_match_activation_kind_and_source() {
+    assert_eq!(
+        format_delivery_error(
+            &Activation::ShowWindow,
+            DeliveryFailure::TimedOut,
+            "your file manager"
+        ),
+        "WindShare did not respond in time. Try opening it again."
+    );
+    assert_eq!(
+        format_delivery_error(
+            &Activation::ShowWindow,
+            DeliveryFailure::Restarted,
+            "Explorer"
+        ),
+        "WindShare restarted before responding. Try opening it again."
+    );
+    assert_eq!(
+        format_delivery_error(
+            &Activation::ShowWindow,
+            DeliveryFailure::Exited,
+            "your file manager"
+        ),
+        "WindShare exited before responding. Try opening it again."
+    );
+
+    let file_manager = share_activation(EntrySource::FileManager);
+    assert_eq!(
+        format_delivery_error(&file_manager, DeliveryFailure::TimedOut, "Explorer"),
+        "WindShare did not accept the selection in time. Retry from Explorer."
+    );
+    assert_eq!(
+        format_delivery_error(
+            &file_manager,
+            DeliveryFailure::Restarted,
+            "your file manager"
+        ),
+        "WindShare restarted before confirming the selection. Retry from your file manager."
+    );
+    assert_eq!(
+        format_delivery_error(&file_manager, DeliveryFailure::Exited, "your file manager"),
+        "WindShare exited before confirming the selection. Retry from your file manager."
+    );
+
+    let cli = share_activation(EntrySource::CommandLine);
+    assert_eq!(
+        format_delivery_error(&cli, DeliveryFailure::TimedOut, "your file manager"),
+        "WindShare did not accept the selection in time. Run the command again."
+    );
+    assert_eq!(
+        format_delivery_error(&cli, DeliveryFailure::Restarted, "Explorer"),
+        "WindShare restarted before confirming the selection. Run the command again."
+    );
+    assert_eq!(
+        format_delivery_error(&cli, DeliveryFailure::Exited, "your file manager"),
+        "WindShare exited before confirming the selection. Run the command again."
+    );
+
+    let share_target = share_activation(EntrySource::ShareTarget);
+    assert_eq!(
+        format_delivery_error(&share_target, DeliveryFailure::TimedOut, "Explorer"),
+        "WindShare did not accept the selection in time. Retry the share."
+    );
+    assert_eq!(
+        format_delivery_error(&share_target, DeliveryFailure::Restarted, "Explorer"),
+        "WindShare restarted before confirming the selection. Retry the share."
+    );
+    assert_eq!(
+        format_delivery_error(&share_target, DeliveryFailure::Exited, "Explorer"),
+        "WindShare exited before confirming the selection. Retry the share."
+    );
+}
+
+#[test]
+fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
+    let timeout_transport = FakeTransport {
+        state: Arc::new(Mutex::new(base_state(true))),
+    };
+    let timeout_error = deliver_with_options(
+        &timeout_transport,
+        &Activation::ShowWindow,
+        None,
+        Path::new("windshare"),
+        Duration::ZERO,
+        Duration::from_millis(1),
+    )
+    .unwrap_err();
+    assert_eq!(
+        timeout_error.to_string(),
+        "WindShare did not respond in time. Try opening it again."
+    );
+
+    let exit_transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            activate_behavior: ActivateBehavior::DropAndExitOwner,
+            ..base_state(true)
+        })),
+    };
+    let exit_error = deliver_with_options(
+        &exit_transport,
+        &share_activation(EntrySource::CommandLine),
+        None,
+        Path::new("windshare"),
+        Duration::from_secs(5),
+        Duration::from_millis(1),
+    )
+    .unwrap_err();
+    assert_eq!(
+        exit_error.to_string(),
+        "WindShare exited before confirming the selection. Run the command again."
+    );
+
+    let restart_transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            activate_behavior: ActivateBehavior::DropThenRestartOwner(IntentId::new()),
+            ..base_state(true)
+        })),
+    };
+    let restart_error = deliver_with_options(
+        &restart_transport,
+        &share_activation(EntrySource::FileManager),
+        None,
+        Path::new("windshare"),
+        Duration::from_secs(5),
+        Duration::from_millis(1),
+    )
+    .unwrap_err();
+    assert_eq!(
+        restart_error.to_string(),
+        format!(
+            "WindShare restarted before confirming the selection. Retry from {FILE_MANAGER_LABEL}."
+        )
+    );
 }

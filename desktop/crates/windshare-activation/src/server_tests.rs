@@ -99,10 +99,6 @@ impl Transport for FakeTransport {
         "fake-server".into()
     }
 
-    fn retry_target(&self) -> &'static str {
-        "test"
-    }
-
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>> {
         Ok(Some(()))
     }

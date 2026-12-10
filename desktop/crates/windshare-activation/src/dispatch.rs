@@ -1,5 +1,5 @@
 use crate::{
-    Activation, ActivationToken, IntentId, Phase, Reply, Request,
+    Activation, ActivationToken, EntrySource, IntentId, Phase, Reply, Request,
     server::{ExchangeFailure, exchange},
     transport::{ExitOutcome, OwnerProcess, Transport},
 };
@@ -49,8 +49,8 @@ pub(crate) fn deliver_with_options<T: Transport>(
     loop {
         anyhow::ensure!(
             Instant::now() < deadline,
-            "WindShare did not accept the selection in time. Retry from {}.",
-            transport.retry_target()
+            "{}",
+            delivery_error(activation, DeliveryFailure::TimedOut)
         );
         let request = state
             .instance
@@ -80,10 +80,7 @@ pub(crate) fn deliver_with_options<T: Transport>(
                 if state.instance.is_some_and(|previous| previous != current)
                     && state.may_be_accepted
                 {
-                    anyhow::bail!(
-                        "WindShare restarted before confirming the selection. Retry from {}.",
-                        transport.retry_target()
-                    );
+                    anyhow::bail!("{}", delivery_error(activation, DeliveryFailure::Restarted));
                 }
                 let discovered_running = state.instance.is_none() && phase == Phase::Running;
                 state.instance = (phase != Phase::Closing).then_some(current);
@@ -163,8 +160,8 @@ fn handle_exchange_failure<T: Transport>(
     drop(owner);
     anyhow::ensure!(
         !state.may_be_accepted,
-        "WindShare exited before confirming the selection. Retry from {}.",
-        transport.retry_target()
+        "{}",
+        delivery_error(activation, DeliveryFailure::Exited)
     );
     if let Some(process) = state.child.as_mut()
         && let Some(outcome) = process.poll_exit()?
@@ -197,7 +194,57 @@ fn handle_exchange_failure<T: Transport>(
     Ok(())
 }
 
-pub(crate) const fn activation_source(activation: &Activation) -> Option<crate::EntrySource> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeliveryFailure {
+    TimedOut,
+    Restarted,
+    Exited,
+}
+
+#[cfg(windows)]
+const FILE_MANAGER_LABEL: &str = "Explorer";
+#[cfg(not(windows))]
+const FILE_MANAGER_LABEL: &str = "your file manager";
+
+fn delivery_error(activation: &Activation, failure: DeliveryFailure) -> String {
+    format_delivery_error(activation, failure, FILE_MANAGER_LABEL)
+}
+
+fn format_delivery_error(
+    activation: &Activation,
+    failure: DeliveryFailure,
+    file_manager_label: &str,
+) -> String {
+    match activation {
+        Activation::ShowWindow => {
+            let reason = match failure {
+                DeliveryFailure::TimedOut => "WindShare did not respond in time.",
+                DeliveryFailure::Restarted => "WindShare restarted before responding.",
+                DeliveryFailure::Exited => "WindShare exited before responding.",
+            };
+            format!("{reason} Try opening it again.")
+        }
+        Activation::ShareSelection(intent) => {
+            let reason = match failure {
+                DeliveryFailure::TimedOut => "WindShare did not accept the selection in time.",
+                DeliveryFailure::Restarted => {
+                    "WindShare restarted before confirming the selection."
+                }
+                DeliveryFailure::Exited => "WindShare exited before confirming the selection.",
+            };
+            match intent.source {
+                EntrySource::FileManager => format!("{reason} Retry from {file_manager_label}."),
+                EntrySource::CommandLine => format!("{reason} Run the command again."),
+                EntrySource::ShareTarget
+                | EntrySource::Picker
+                | EntrySource::Drop
+                | EntrySource::Repeat => format!("{reason} Retry the share."),
+            }
+        }
+    }
+}
+
+pub(crate) const fn activation_source(activation: &Activation) -> Option<EntrySource> {
     match activation {
         Activation::ShowWindow => None,
         Activation::ShareSelection(intent) => Some(intent.source),

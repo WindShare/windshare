@@ -25,10 +25,6 @@ impl Transport for Scope {
         self.socket.display().to_string()
     }
 
-    fn retry_target(&self) -> &'static str {
-        "your file manager"
-    }
-
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>> {
         Self::elect(self)
     }

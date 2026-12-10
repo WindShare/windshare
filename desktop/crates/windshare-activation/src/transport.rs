@@ -53,7 +53,6 @@ pub trait Transport: Clone + Send + 'static {
     type Process: OwnerProcess;
 
     fn endpoint_label(&self) -> String;
-    fn retry_target(&self) -> &'static str;
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>>;
     fn bind_owner(&self) -> anyhow::Result<Self::Listener>;
     fn accept(&self, listener: &mut Self::Listener, deadline: Instant)

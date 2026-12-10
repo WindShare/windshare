@@ -23,10 +23,6 @@ impl Transport for Scope {
         self.pipe.clone()
     }
 
-    fn retry_target(&self) -> &'static str {
-        "Explorer"
-    }
-
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>> {
         Self::elect(self)
     }

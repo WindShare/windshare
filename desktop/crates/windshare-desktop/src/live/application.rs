@@ -96,8 +96,16 @@ impl<Owner: ShareOwner> Application<Owner> {
                 activation_token,
             } => {
                 if instance != self.instance {
+                    let message = match activation {
+                        Activation::ShowWindow => {
+                            "The application session changed. Try opening WindShare again."
+                        }
+                        Activation::ShareSelection(_) => {
+                            "The application session changed. Retry the share."
+                        }
+                    };
                     return Reply::Rejected {
-                        message: "The application session changed. Retry the share.".into(),
+                        message: message.into(),
                     };
                 }
                 self.accept_locked(&mut state, activation, activation_token)

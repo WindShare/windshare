@@ -118,7 +118,17 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
             activation: Activation::ShowWindow,
             activation_token: None,
         }),
-        Reply::Rejected { .. }
+        Reply::Rejected { message }
+            if message == "The application session changed. Try opening WindShare again."
+    ));
+    assert!(matches!(
+        app.receive(Request::Activate {
+            instance: IntentId::new(),
+            activation: Activation::ShareSelection(intent()),
+            activation_token: None,
+        }),
+        Reply::Rejected { message }
+            if message == "The application session changed. Retry the share."
     ));
 }
 
