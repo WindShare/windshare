@@ -228,3 +228,37 @@ fn runtime_scope_rejects_symlink_directories() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(Scope::in_dir(link, "test").is_err());
 }
+
+#[test]
+fn accept_and_poll_errno_classification_only_marks_unrecoverable_listener_errors_fatal() {
+    for errno in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK, libc::EOPNOTSUPP] {
+        assert!(
+            socket::is_fatal_accept_errno(errno),
+            "expected accept errno {errno} to be fatal"
+        );
+    }
+    for errno in [
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+        libc::ENOBUFS,
+        libc::ECONNABORTED,
+        libc::ECONNRESET,
+        libc::EPROTO,
+        libc::EPERM,
+        libc::EACCES,
+        9999,
+    ] {
+        assert!(
+            !socket::is_fatal_accept_errno(errno),
+            "expected accept errno {errno} to remain retryable"
+        );
+    }
+    assert!(socket::is_fatal_poll_errno(libc::EBADF));
+    for errno in [libc::ENOMEM, libc::EINVAL, libc::EMFILE, libc::ENFILE, 9999] {
+        assert!(
+            !socket::is_fatal_poll_errno(errno),
+            "expected poll errno {errno} to remain retryable"
+        );
+    }
+}

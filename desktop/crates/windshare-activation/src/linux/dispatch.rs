@@ -42,11 +42,7 @@ impl Transport for Scope {
         listener: &mut Self::Listener,
         deadline: Instant,
     ) -> AcceptOutcome<Self::Conn> {
-        match listener.accept_until(deadline) {
-            Ok(Some(connection)) => AcceptOutcome::Accepted(connection),
-            Ok(None) => AcceptOutcome::TimedOut,
-            Err(error) => AcceptOutcome::Retryable(error),
-        }
+        listener.accept_outcome(deadline)
     }
 
     fn connect_owner(&self, _allow_foreground: bool) -> anyhow::Result<Self::Conn> {

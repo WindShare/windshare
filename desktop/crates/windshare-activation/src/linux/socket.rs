@@ -1,7 +1,7 @@
 use super::scope::current_euid;
 use crate::{
     protocol::{MAX_MESSAGE_BYTES, decode, encode},
-    transport::Channel,
+    transport::{AcceptOutcome, Channel},
 };
 use anyhow::{Context as _, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -47,21 +47,78 @@ impl Listener {
         })
     }
 
-    pub fn accept_until(&self, deadline: Instant) -> anyhow::Result<Option<Connection>> {
+    pub fn accept_outcome(&self, deadline: Instant) -> AcceptOutcome<Connection> {
         loop {
             match self.listener.accept() {
-                Ok((stream, _)) => return Connection::from_accepted(stream).map(Some),
+                Ok((stream, _)) => {
+                    return match Connection::from_accepted(stream) {
+                        Ok(connection) => AcceptOutcome::Accepted(connection),
+                        // Peer setup and UID verification failures belong to the
+                        // accepted client socket; the listening socket stays healthy.
+                        Err(error) => AcceptOutcome::Retryable(error),
+                    };
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if !poll_readable(self.listener.as_raw_fd(), deadline)? {
-                        return Ok(None);
+                    match poll_readable(self.listener.as_raw_fd(), deadline) {
+                        Ok(PollOutcome::Ready) => {}
+                        Ok(PollOutcome::TimedOut) => return AcceptOutcome::TimedOut,
+                        Ok(PollOutcome::Fatal(reason)) => {
+                            return AcceptOutcome::Fatal(anyhow::anyhow!(
+                                "poll {}: {reason}",
+                                self.path.display()
+                            ));
+                        }
+                        Ok(PollOutcome::Error(reason)) => {
+                            return AcceptOutcome::Retryable(anyhow::anyhow!(
+                                "poll {}: {reason}",
+                                self.path.display()
+                            ));
+                        }
+                        Err(error) => return self.classify_poll_error(error),
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    return Err(error).with_context(|| format!("accept {}", self.path.display()));
-                }
+                Err(error) => return self.classify_accept_error(error),
             }
         }
+    }
+
+    pub fn accept_until(&self, deadline: Instant) -> anyhow::Result<Option<Connection>> {
+        match self.accept_outcome(deadline) {
+            AcceptOutcome::Accepted(connection) => Ok(Some(connection)),
+            AcceptOutcome::TimedOut => Ok(None),
+            AcceptOutcome::Retryable(error) | AcceptOutcome::Fatal(error) => Err(error),
+        }
+    }
+
+    fn classify_accept_error(&self, error: io::Error) -> AcceptOutcome<Connection> {
+        let fatal = error.raw_os_error().is_some_and(is_fatal_accept_errno);
+        let error = anyhow::Error::new(error).context(format!("accept {}", self.path.display()));
+        if fatal {
+            AcceptOutcome::Fatal(error)
+        } else {
+            AcceptOutcome::Retryable(error)
+        }
+    }
+
+    fn classify_poll_error(&self, error: io::Error) -> AcceptOutcome<Connection> {
+        let fatal = error.raw_os_error().is_some_and(is_fatal_poll_errno);
+        let error = anyhow::Error::new(error).context(format!("poll {}", self.path.display()));
+        if fatal {
+            AcceptOutcome::Fatal(error)
+        } else {
+            AcceptOutcome::Retryable(error)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw_fd(&self) -> i32 {
+        self.listener.as_raw_fd()
+    }
+
+    #[cfg(test)]
+    pub(super) const fn from_raw_for_test(listener: UnixListener, path: PathBuf) -> Self {
+        Self { listener, path }
     }
 }
 
@@ -209,7 +266,35 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     Ok(PeerCredentials { pid, uid: cred.uid })
 }
 
-fn poll_readable(fd: i32, deadline: Instant) -> io::Result<bool> {
+// Only unrecoverable structural errors on the listening descriptor are fatal.
+// Resource exhaustion (EMFILE/ENFILE/ENOMEM/ENOBUFS), peer aborts (ECONNABORTED),
+// policy denials (EPERM/EACCES), and unknown errors remain retryable so the
+// single-instance listener can recover once conditions clear.
+pub(super) const fn is_fatal_accept_errno(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP
+    )
+}
+
+// On `poll(2)`, `EBADF` means the descriptor is permanently invalid, whereas
+// `ENOMEM` and `EINVAL` (e.g. `nfds > RLIMIT_NOFILE`) reflect transient limits.
+pub(super) const fn is_fatal_poll_errno(errno: i32) -> bool {
+    errno == libc::EBADF
+}
+
+enum PollOutcome {
+    Ready,
+    TimedOut,
+    // `POLLNVAL` or `POLLHUP` on a listening Unix socket means the descriptor
+    // is invalid, closed, or shut down and can never accept connections again.
+    Fatal(&'static str),
+    // `POLLERR` without `POLLIN` is surfaced instead of looping back into
+    // `accept()` (which would busy-spin if `accept()` keeps returning EAGAIN).
+    Error(&'static str),
+}
+
+fn poll_readable(fd: i32, deadline: Instant) -> io::Result<PollOutcome> {
     let mut pollfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -219,16 +304,25 @@ fn poll_readable(fd: i32, deadline: Instant) -> io::Result<bool> {
         // Recompute remaining time on every iteration so `EINTR` from runtime
         // signals never resets the deadline.
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(false);
+            return Ok(PollOutcome::TimedOut);
         };
         let timeout_ms = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
         // SAFETY: `pollfd` is a valid single-element array for the duration of the syscall.
         let rc = unsafe { libc::poll(&raw mut pollfd, 1, timeout_ms) };
         if rc > 0 {
-            return Ok(true);
+            if pollfd.revents & libc::POLLNVAL != 0 {
+                return Ok(PollOutcome::Fatal("invalid listener descriptor (POLLNVAL)"));
+            }
+            if pollfd.revents & libc::POLLHUP != 0 {
+                return Ok(PollOutcome::Fatal("listener socket hung up (POLLHUP)"));
+            }
+            if pollfd.revents & libc::POLLERR != 0 && pollfd.revents & libc::POLLIN == 0 {
+                return Ok(PollOutcome::Error("listener socket error (POLLERR)"));
+            }
+            return Ok(PollOutcome::Ready);
         }
         if rc == 0 {
-            return Ok(false);
+            return Ok(PollOutcome::TimedOut);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

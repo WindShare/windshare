@@ -12,6 +12,9 @@ use std::{
 };
 
 const ACCEPT_POLL: Duration = Duration::from_millis(100);
+// Bound retry backoff within ACCEPT_POLL so transient accept errors (such as
+// EMFILE) cannot hot-spin CPU or flood logs without delaying recovery or exit.
+const ACCEPT_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Server {
@@ -75,7 +78,14 @@ fn run<T: Transport>(
             }
             AcceptOutcome::TimedOut => {}
             AcceptOutcome::Retryable(error) => {
-                tracing::warn!(event = "activation.accept_failed", %error);
+                tracing::warn!(
+                    event = "activation.accept_failed",
+                    backoff_ms = ACCEPT_RETRY_BACKOFF.as_millis(),
+                    %error
+                );
+                if !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(ACCEPT_RETRY_BACKOFF);
+                }
             }
             AcceptOutcome::Fatal(error) => {
                 tracing::error!(event = "activation.listener_failed", %error);
@@ -132,3 +142,7 @@ pub fn exchange<T: Transport>(
     let _ = connection.send(&(), deadline);
     Ok(reply)
 }
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

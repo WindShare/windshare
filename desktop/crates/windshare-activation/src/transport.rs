@@ -43,7 +43,6 @@ pub enum AcceptOutcome<C> {
     Accepted(C),
     TimedOut,
     Retryable(anyhow::Error),
-    #[cfg_attr(not(windows), allow(dead_code))]
     Fatal(anyhow::Error),
 }
 
