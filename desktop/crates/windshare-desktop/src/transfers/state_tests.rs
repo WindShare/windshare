@@ -874,3 +874,53 @@ fn transfer_details_expansion_gates_and_prunes_stale_ids() {
     assert_eq!(expansion.prune(&[healthy]), Some("dl-drift".into()));
     assert!(!expansion.is_expanded(&drifted));
 }
+
+#[test]
+fn transfer_progress_facts_floors_incomplete_bytes_without_misaligning_at_total() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    let mut active = sample_transfer("dl-big", ReceiveTransferState::Downloading);
+    active.discovered_bytes = 2 * GIB;
+    active.completed_bytes = 2 * GIB - 5 * MIB;
+    assert_eq!(
+        Desktop::transfer_progress_facts(&active, Language::English),
+        "1.99 GB / 2.00 GB"
+    );
+
+    // Once completed_bytes reaches discovered_bytes before transitioning to Completed,
+    // both sides use the same rounded formatter so 1 MiB - 1 B aligns as 1.0 MB / 1.0 MB.
+    let mut finalizing = sample_transfer("dl-edge", ReceiveTransferState::Downloading);
+    finalizing.discovered_bytes = MIB - 1;
+    finalizing.completed_bytes = MIB - 1;
+    assert_eq!(
+        Desktop::transfer_progress_facts(&finalizing, Language::English),
+        "1.0 MB / 1.0 MB"
+    );
+
+    // Streaming discovery and retained incomplete transfers floor completed_bytes.
+    let mut streaming = sample_transfer("dl-stream", ReceiveTransferState::Downloading);
+    streaming.discovery_complete = false;
+    streaming.completed_bytes = MIB - 1;
+    assert_eq!(
+        Desktop::transfer_progress_facts(&streaming, Language::English),
+        "1023.9 KB"
+    );
+
+    let mut retained = sample_transfer("dl-retained", ReceiveTransferState::Paused);
+    retained.retained = true;
+    retained.discovered_bytes = 2 * GIB;
+    retained.completed_bytes = 2 * GIB - 5 * MIB;
+    assert_eq!(
+        Desktop::transfer_progress_facts(&retained, Language::English),
+        "1.99 GB / 2.00 GB"
+    );
+
+    let mut completed = sample_transfer("dl-done", ReceiveTransferState::Completed);
+    completed.discovered_bytes = MIB - 1;
+    completed.completed_bytes = MIB - 1;
+    assert_eq!(
+        Desktop::transfer_progress_facts(&completed, Language::English),
+        "1.0 MB"
+    );
+}

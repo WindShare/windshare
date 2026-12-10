@@ -63,7 +63,7 @@ func TestTransferResultVocabularyAndOutcomeAuthority(t *testing.T) {
 			for _, want := range []string{
 				`Destination: out\n\x1b[31m`, "adjusted", "3 downloaded", "2 resumed", "1 paused",
 				"1 collision", "2 item-blocked", "1 failed", "1 modified-time warning",
-				"1 directory failed", "2 diagnostics omitted", ">=5.0 MB",
+				"1 directory failed", "2 diagnostics omitted", ">=4.7 MB",
 			} {
 				if !strings.Contains(output, want) {
 					t.Errorf("output %q missing %q", output, want)
@@ -365,7 +365,15 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 			progress: transfer.ReceiveProgressSnapshot{
 				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 679_477_248, CountersExact: true,
 			},
-			want:   "Saved partials: 679.5 MB.",
+			want:   "Saved partials: 648.0 MB.",
+			wantOK: true,
+		},
+		{
+			name: "exact saved partials truncate downward instead of rounding up to full size",
+			progress: transfer.ReceiveProgressSnapshot{
+				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: binaryMega - 1, CountersExact: true,
+			},
+			want:   "Saved partials: 1023.9 KB.",
 			wantOK: true,
 		},
 		{
@@ -374,7 +382,7 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 679_477_248, PreviouslyPublishedBytes: 2,
 				FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 1}, CountersExact: true,
 			},
-			want:   "Saved partials: 679.5 MB. Previously delivered: 1 file (2 B).",
+			want:   "Saved partials: 648.0 MB. Previously delivered: 1 file (2 B).",
 			wantOK: true,
 		},
 		{
@@ -392,7 +400,7 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 999, PreviouslyPublishedBytes: 8_900,
 				FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 2_002}, CountersExact: true,
 			},
-			want:   "Saved partials: 999 B. Previously delivered: 2,002 files (8.9 KB).",
+			want:   "Saved partials: 999 B. Previously delivered: 2,002 files (8.7 KB).",
 			wantOK: true,
 		},
 		{
@@ -401,7 +409,7 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 				Discovery: transfer.DiscoveryComplete, RestartReusableBytes: 1_500_000_000, PreviouslyPublishedBytes: 3_000,
 				FileOutcomes: transfer.FileOutcomeSummary{PreviouslyPublishedFiles: 3},
 			},
-			want:   "Saved partials: >=1.5 GB. Previously delivered: >=3 files (>=3.0 KB).",
+			want:   "Saved partials: >=1.39 GB. Previously delivered: >=3 files (>=2.9 KB).",
 			wantOK: true,
 		},
 		{
@@ -409,7 +417,7 @@ func TestFormatRetainedProgressMatchesSummaryUnits(t *testing.T) {
 			progress: transfer.ReceiveProgressSnapshot{
 				Discovery: transfer.DiscoveryFailed, RestartReusableBytes: 1_500_000_000,
 			},
-			want:   "Saved partials: >=1.5 GB.",
+			want:   "Saved partials: >=1.39 GB.",
 			wantOK: true,
 		},
 	}

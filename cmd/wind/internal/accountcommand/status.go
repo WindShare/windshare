@@ -54,11 +54,11 @@ func describeAllowance(value account.Snapshot) string {
 	case serviceauthority.AllowanceAvailable:
 		balance = fmt.Sprintf(
 			"%s relay data left · %s of congestion priority left",
-			humanoutput.FormatBytes(value.RemainingBytes),
+			humanoutput.FormatBytesCompactFloor(value.RemainingBytes),
 			formatPriorityDuration(value.RemainingPrioritySeconds),
 		)
 	case serviceauthority.AllowancePrioritySpent:
-		balance = humanoutput.FormatBytes(value.RemainingBytes) + " relay data left · 0s of congestion priority left · standard priority"
+		balance = humanoutput.FormatBytesCompactFloor(value.RemainingBytes) + " relay data left · 0s of congestion priority left · standard priority"
 	case serviceauthority.AllowanceSpent:
 		balance = "Daily relay data used up · lowest priority"
 	case serviceauthority.AllowanceStale:

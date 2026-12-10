@@ -2,6 +2,7 @@ use crate::{
     desktop::Desktop,
     flow_state::SampleBundle,
     live::Runtime,
+    localization::format_bytes,
     model::{Share, ShareAge, ShareSource, ShareState},
     sharing::{LinkDisclosure, SharePublication},
 };
@@ -26,7 +27,7 @@ impl Desktop {
                 source: ShareSource::Preview,
                 name: bundle.name().into(),
                 contents: bundle.contents(),
-                size: Some(bundle.size().into()),
+                size: Some(format_bytes(bundle.size_bytes())),
                 age: ShareAge::JUST_NOW,
                 tone: bundle.tone(),
                 symbol: bundle.icon(),

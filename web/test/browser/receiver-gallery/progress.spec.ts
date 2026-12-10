@@ -23,18 +23,18 @@ test('task progress counts written bytes while discovery is open and uses an exa
     await update({ receivedObjectBytes: BigInt(second) * MIB, writtenBytes: BigInt(second) * MIB, materializedBytes: BigInt(second) * MIB })
     await page.clock.runFor(1000)
   }
-  await expect(task.getByText(/(?:KiB|MiB)\/s/)).toBeVisible()
+  await expect(task.getByText(/(?:KB|MB)\/s/)).toBeVisible()
   await expect(task.getByText(/ left/)).toHaveCount(0)
   await update({ discovery: 'complete', discoveredBytes: 16n * MIB, discoveredFiles: 20 })
   await page.clock.runFor(1000)
   await expect(task.getByRole('progressbar')).toHaveAttribute('value', '25')
   await expect(task.getByText(/Calculating total/)).toHaveCount(0)
-  await expect(task.getByText(/4.0 MiB \/ 16.0 MiB/)).toBeVisible()
+  await expect(task.getByText(/4.0 MB \/ 16.0 MB/)).toBeVisible()
   for (let second = 5; second <= 10; second++) {
     await update({ receivedObjectBytes: BigInt(second) * MIB, writtenBytes: BigInt(second) * MIB, materializedBytes: BigInt(second) * MIB })
     await page.clock.runFor(1000)
   }
-  await expect(task.getByText(/1\.0 MiB\/s · .* left/)).toBeVisible()
+  await expect(task.getByText(/1\.0 MB\/s · .* left/)).toBeVisible()
   await task.scrollIntoViewIfNeeded()
   await capture(page, 'progress-exact')
   await page.setViewportSize({ width: 320, height: 568 })

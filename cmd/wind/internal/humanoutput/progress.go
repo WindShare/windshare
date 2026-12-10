@@ -89,16 +89,19 @@ func progressView(
 	completed := snapshot.CompletedBytes()
 	switch snapshot.Discovery {
 	case transfer.DiscoveryOpen:
+		// Open discovery reports an unbounded lower bound of work found so far.
 		return progressComponents{
 			phase:     symbols.Discovery + " Discovering" + symbols.Ellipsis,
-			primary:   exactPrefix + FormatBytes(snapshot.DiscoveredBytes) + " ready",
+			primary:   exactPrefix + formatBytesFloor(snapshot.DiscoveredBytes) + " ready",
 			secondary: exactPrefix + formatFiles(snapshot.DiscoveredFiles),
 			rate:      rate,
 		}
 	case transfer.DiscoveryFailed:
+		// Failed discovery leaves the total unknown, so completed bytes remain
+		// unfinished/unbounded progress and truncate downward.
 		return progressComponents{
 			phase:     symbols.Failure + " Discovery failed",
-			primary:   exactPrefix + FormatBytes(completed) + " completed",
+			primary:   exactPrefix + formatBytesFloor(completed) + " completed",
 			secondary: exactPrefix + formatFiles(snapshot.PublishedFiles) + " published",
 		}
 	}
@@ -106,7 +109,7 @@ func progressView(
 	if !snapshot.CountersExact {
 		return progressComponents{
 			phase:     "Transferring" + symbols.Ellipsis,
-			primary:   exactPrefix + FormatBytes(completed) + " completed",
+			primary:   exactPrefix + formatBytesFloor(completed) + " completed",
 			secondary: exactPrefix + formatFiles(snapshot.PublishedFiles) + " published",
 			rate:      rate,
 		}
@@ -131,7 +134,7 @@ func progressView(
 		(snapshot.PublishedBytes < snapshot.DiscoveredBytes || snapshot.PublishedFiles < snapshot.DiscoveredFiles) {
 		return progressComponents{
 			phase:     "Finalizing" + symbols.Ellipsis,
-			primary:   FormatBytes(snapshot.PublishedBytes) + "/" + FormatBytes(snapshot.DiscoveredBytes) + " published",
+			primary:   formatByteProgress(snapshot.PublishedBytes, snapshot.DiscoveredBytes) + " published",
 			secondary: formatCount(snapshot.PublishedFiles) + "/" + formatFiles(snapshot.DiscoveredFiles),
 		}
 	}
@@ -139,7 +142,7 @@ func progressView(
 	percent := percentage(completed, snapshot.DiscoveredBytes)
 	components := progressComponents{
 		phase:     formatCount(percent) + "%",
-		primary:   FormatBytes(completed) + "/" + FormatBytes(snapshot.DiscoveredBytes),
+		primary:   formatByteProgress(completed, snapshot.DiscoveredBytes),
 		secondary: formatCount(snapshot.PublishedFiles) + "/" + formatFiles(snapshot.DiscoveredFiles),
 		bar:       formatProgressBar(percent, unicode),
 		rate:      rate,

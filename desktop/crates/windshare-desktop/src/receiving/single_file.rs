@@ -7,7 +7,7 @@ use super::{
 use crate::{
     desktop::Desktop,
     layout::FlowLayout,
-    localization::{Language, Text, language},
+    localization::{Language, Text, format_bytes, language},
     model::{Action, Page},
     motion::reveal,
     transfers::{discard_action_tooltip, should_promote_retry_cleanup},
@@ -184,7 +184,7 @@ impl Desktop {
     ) -> Div {
         let (symbol, tone) = file_icon_for_name(&entry.name);
         let display_name = Language::safe_display_name(&entry.name);
-        let size_label = entry.size.map_or_default(Language::format_bytes);
+        let size_label = entry.size.map_or_default(format_bytes);
         let preferred_op = self
             .receive_ui
             .pending_resume

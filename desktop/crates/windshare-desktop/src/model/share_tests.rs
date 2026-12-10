@@ -24,7 +24,7 @@ fn share_with(state: ShareState) -> Share {
         },
         name: "release.tar.gz".into(),
         contents: ShareContents::Selected(1),
-        size: Some("4.2 MiB".into()),
+        size: Some("4.2 MB".into()),
         age: ShareAge::JUST_NOW,
         tone: Tone::Mint,
         symbol: Icon::File,

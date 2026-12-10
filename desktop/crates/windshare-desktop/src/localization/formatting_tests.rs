@@ -518,12 +518,7 @@ fn relative_age_handles_maximum_durations_without_overflow() {
 }
 
 #[test]
-fn byte_speed_and_eta_formatting_is_readable() {
-    assert_eq!(Language::format_bytes(0), "0 B");
-    assert_eq!(Language::format_bytes(512), "512 B");
-    assert_eq!(Language::format_bytes(1536), "1.5 KB");
-    assert_eq!(Language::format_bytes(12 * 1024 * 1024), "12.0 MB");
-    assert_eq!(Language::format_speed(2 * 1024 * 1024), "2.0 MB/s");
+fn eta_formatting_is_readable() {
     assert_eq!(Language::English.format_eta(0, 100), None);
     assert_eq!(Language::English.format_eta(100, 0), None);
     assert_eq!(
@@ -644,6 +639,14 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
     assert_eq!(
         Language::English.selection_summary(0, 2, 0, Some(2_048)),
         "2 files · 2.0 KB"
+    );
+    assert_eq!(
+        Language::English.saved_bytes_label(1_048_575),
+        "1023.9 KB saved"
+    );
+    assert_eq!(
+        Language::SimplifiedChinese.resume_guide_banner("archive.bin", 1_048_575),
+        "粘贴链接以继续「archive.bin」（已保存 1023.9 KB）"
     );
     assert_eq!(
         Language::SimplifiedChinese.directory_item_count(12, false),

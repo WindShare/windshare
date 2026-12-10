@@ -1,4 +1,5 @@
 use crate::{
+    localization::format_bytes,
     model::{Share, ShareAge, ShareContents, ShareError, ShareState},
     sharing::SharePublication,
 };
@@ -78,7 +79,7 @@ pub fn update_share(
                     Some(SelectedRoot::File { name, file_size }) => {
                         share.name.clone_from(name);
                         share.symbol = Icon::File;
-                        share.size = Some(byte_size(*file_size));
+                        share.size = Some(format_bytes(*file_size));
                     }
                     Some(SelectedRoot::Directory { name }) => {
                         share.name.clone_from(name);
@@ -163,23 +164,6 @@ pub fn update_share(
             }
         }
     }
-}
-
-pub fn byte_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const UNITS: [(u64, &str); 4] = [
-        (KIB.pow(4), "TiB"),
-        (KIB.pow(3), "GiB"),
-        (KIB.pow(2), "MiB"),
-        (KIB, "KiB"),
-    ];
-    for (unit, label) in UNITS {
-        if bytes >= unit {
-            let tenths = u128::from(bytes) * 10 / u128::from(unit);
-            return format!("{}.{:01} {label}", tenths / 10, tenths % 10);
-        }
-    }
-    format!("{bytes} B")
 }
 
 #[cfg(test)]

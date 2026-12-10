@@ -19,7 +19,8 @@ use windshare_host::{
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
-const PREVIEW_REMAINING_BYTES: u64 = 1_932_735_283;
+// Smallest byte count >= 1.8 * 1024^3 so compact floor formatting renders "1.8 GB".
+const PREVIEW_REMAINING_BYTES: u64 = 1_932_735_284;
 const PREVIEW_REMAINING_PRIORITY_SECONDS: u64 = 10 * 60;
 
 pub struct PreviewRuntime {

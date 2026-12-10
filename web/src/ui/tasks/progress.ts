@@ -1,6 +1,6 @@
 import type { Language } from '../preferences/model'
 import { receiverCopy } from '../locales/receiver'
-import { formatBytes } from '../progress-presentation'
+import { formatByteProgress, formatBytes, formatBytesFloor, formatProgressBytes } from '../progress-presentation'
 import type { TaskFacts, TaskProgressPresentation } from './model'
 
 const PERCENT_SCALE = 100n
@@ -17,11 +17,13 @@ export function presentTaskProgress(facts: TaskFacts, language: Language = 'en')
   // discovery total when re-pausing before it catches up to durable local progress.
   const coversPaused = !paused || progressCoversPausedState(progress, facts.lifecycle)
   const exact = progress.discovery === 'complete' && coversPaused
+  const knownTotal = exact ? progress.discoveredBytes : null
   const files = ` · ${t.completedFiles(completedFiles)}`
-  const details = progressDetails(facts, coversPaused, language)
+  const details = progressDetails(facts, coversPaused, knownTotal, language)
   const percentage = exact ? exactPercentage(facts, materialized) : null
-  const total = exact ? ` / ${formatBytes(progress.discoveredBytes)}` : ''
-  const amount = formatBytes(materialized) + total
+  const amount = knownTotal !== null
+    ? formatByteProgress(materialized, knownTotal)
+    : formatBytesFloor(materialized)
   const coverage = paused ? t.retainedBytes(amount) : t.receivedBytes(amount)
   const ratio = percentage === null ? '' : ` · ${percentage}%`
   return Object.freeze({
@@ -59,7 +61,7 @@ function retainedProgress(facts: TaskFacts, language: Language): TaskProgressPre
     writtenBytes: 0n,
     remainingBytes: null,
     status: null,
-    label: t.retainedBytes(formatBytes(state.retainedBytes)),
+    label: t.retainedBytes(formatBytesFloor(state.retainedBytes)),
     details: Object.freeze([t.completedRetained(state.completedFiles)]),
   })
 }
@@ -86,7 +88,12 @@ function discoveryStatus(facts: TaskFacts, language: Language): string | null {
 
 function maximum(left: bigint, right: bigint): bigint { return left > right ? left : right }
 
-function progressDetails(facts: TaskFacts, coversPaused: boolean, language: Language): string[] {
+function progressDetails(
+  facts: TaskFacts,
+  coversPaused: boolean,
+  knownTotal: bigint | null,
+  language: Language,
+): string[] {
   const t = receiverCopy[language].progress
   const progress = facts.progress
   const details: string[] = []
@@ -94,13 +101,16 @@ function progressDetails(facts: TaskFacts, coversPaused: boolean, language: Lang
     if (coversPaused) {
       details.push(progress.discovery === 'complete'
         ? t.total(progress.discoveredFiles, formatBytes(progress.discoveredBytes))
-        : t.atLeast(progress.discoveredFiles, formatBytes(progress.discoveredBytes)))
+        : t.atLeast(progress.discoveredFiles, formatBytesFloor(progress.discoveredBytes)))
     }
     const completedBytes = facts.lifecycle.kind === 'paused'
       ? facts.lifecycle.completedBytes
       : progress.completedBytes
-    details.push(t.completeBytes(formatBytes(completedBytes)))
-    details.push(t.newBytes(formatBytes(progress.writtenBytes)))
+    // Share the `formatByteProgress` boundary rule so settled full-total counters
+    // align with `t.total` while unfinished, unbounded, paused, and partial detail
+    // rows never exceed the primary progress readout or lower-bound totals.
+    details.push(t.completeBytes(formatProgressBytes(completedBytes, knownTotal)))
+    details.push(t.newBytes(formatProgressBytes(progress.writtenBytes, knownTotal)))
     if (progress.discovery === 'failed') details.push(t.failedDirectories(progress.failedDirectories))
   }
   if (facts.lifecycle.kind === 'downloading' && facts.backend !== 'portable') details.push(t.receivedHint)

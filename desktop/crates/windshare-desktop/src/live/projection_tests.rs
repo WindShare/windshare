@@ -1,8 +1,8 @@
 use super::update_share;
 use crate::model::{Share, ShareAge, ShareContents, ShareError, ShareSource, ShareState};
 use windshare_host::{
-    Completion, Failure, Operation, OperationState, Outcome, Share as HostShare,
-    ShareAuthorization, ShareState as HostState, StopReason,
+    Completion, Failure, Operation, OperationState, Outcome, SelectedRoot, Selection,
+    Share as HostShare, ShareAuthorization, ShareState as HostState, StopReason,
 };
 use windshare_ui::{Icon, Tone};
 
@@ -141,4 +141,34 @@ fn update_share_preserves_stop_vs_cancel_intent_through_background_stopping() {
         preparing_share.state,
         ShareState::Stopping { cancelled: true }
     ));
+}
+
+#[test]
+fn update_share_formats_file_size_with_shared_byte_formatter() {
+    let operation = Operation {
+        id: "op-1".into(),
+        paths: Vec::new(),
+        state: OperationState::Accepted(Box::new(HostShare {
+            operation_id: "op-1".into(),
+            created_at_ms: 1_000,
+            selection: Some(Selection {
+                count: 1,
+                root: Some(SelectedRoot::File {
+                    name: "archive.bin".into(),
+                    file_size: 1_048_575,
+                }),
+            }),
+            omissions: None,
+            state: HostState::Sharing {
+                task_id: "engine:1".into(),
+                url: "https://windshare.top/s/abc#key".into(),
+                backup_url: None,
+                relay: None,
+            },
+        })),
+    };
+
+    let mut share = empty_share();
+    update_share(&mut share, &operation, false, false);
+    assert_eq!(share.size.as_deref(), Some("1.0 MB"));
 }

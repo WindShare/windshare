@@ -8,6 +8,7 @@ import (
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 )
 
@@ -18,7 +19,7 @@ func TestSharingSubjectUsesOnlySelectedRootFacts(t *testing.T) {
 		subject SharingSubject
 		want    string
 	}{
-		{"file", SharingSubject{Kind: SharingFile, Name: "photo.jpg", FileBytes: 8_200_000}, "Sharing: photo.jpg (file, 8.2 MB)"},
+		{"file", SharingSubject{Kind: SharingFile, Name: "photo.jpg", FileBytes: 8_200_000}, "Sharing: photo.jpg (file, 7.8 MB)"},
 		{"directory", SharingSubject{Kind: SharingDirectory, Name: "photos"}, "Sharing: photos/ (directory)"},
 		{"multiple", SharingSubject{Kind: SharingMultiple, SelectedItems: 3}, "Sharing: 3 selected items"},
 	} {
@@ -27,6 +28,29 @@ func TestSharingSubjectUsesOnlySelectedRootFacts(t *testing.T) {
 				t.Fatalf("subject line = %q, want substring %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestDiscoveryMilestoneRespectsCounterExactness(t *testing.T) {
+	t.Parallel()
+	exact := lineText(formatDiscoveryMilestone(transfer.ReceiveProgressSnapshot{
+		Discovery:       transfer.DiscoveryComplete,
+		DiscoveredFiles: 2,
+		DiscoveredBytes: 1_500_000_000,
+		CountersExact:   true,
+	}, SelectSymbols(false)))
+	if !strings.Contains(exact, "Discovery complete: 2 files | 1.40 GB") {
+		t.Fatalf("exact discovery milestone = %q", exact)
+	}
+
+	inexact := lineText(formatDiscoveryMilestone(transfer.ReceiveProgressSnapshot{
+		Discovery:       transfer.DiscoveryComplete,
+		DiscoveredFiles: 2,
+		DiscoveredBytes: 1_500_000_000,
+		CountersExact:   false,
+	}, SelectSymbols(false)))
+	if !strings.Contains(inexact, "Discovery complete: >=2 files | >=1.39 GB") {
+		t.Fatalf("inexact discovery milestone = %q", inexact)
 	}
 }
 

@@ -487,35 +487,12 @@ impl Language {
         }
     }
 
-    pub fn transfer_rate(self, mbps: f32, remaining_seconds: u32) -> String {
+    pub fn transfer_rate(self, bytes_per_second: u64, remaining_seconds: u32) -> String {
+        let rate = super::format_rate(bytes_per_second);
         match self {
-            Self::English => format!("{mbps:.1} MB/s · {remaining_seconds} s left"),
-            Self::SimplifiedChinese => format!("{mbps:.1} MB/s · 剩余 {remaining_seconds} 秒"),
+            Self::English => format!("{rate} · {remaining_seconds} s left"),
+            Self::SimplifiedChinese => format!("{rate} · 剩余 {remaining_seconds} 秒"),
         }
-    }
-
-    pub fn format_bytes(bytes: u64) -> String {
-        const KIB: f64 = 1024.0;
-        const MIB: f64 = KIB * 1024.0;
-        const GIB: f64 = MIB * 1024.0;
-        const TIB: f64 = GIB * 1024.0;
-        #[allow(clippy::cast_precision_loss)]
-        let value = bytes as f64;
-        if bytes < 1024 {
-            format!("{bytes} B")
-        } else if value < MIB {
-            format!("{:.1} KB", value / KIB)
-        } else if value < GIB {
-            format!("{:.1} MB", value / MIB)
-        } else if value < TIB {
-            format!("{:.2} GB", value / GIB)
-        } else {
-            format!("{:.2} TB", value / TIB)
-        }
-    }
-
-    pub fn format_speed(bytes_per_second: u64) -> String {
-        format!("{}/s", Self::format_bytes(bytes_per_second))
     }
 
     pub fn format_eta(self, remaining_bytes: u64, bytes_per_second: u64) -> Option<String> {

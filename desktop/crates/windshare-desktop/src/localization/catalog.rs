@@ -472,7 +472,7 @@ messages! {
     HidePreview => ("Hide preview", "收起预览"),
     ExpandPreview => ("Expand", "放大查看"),
     LoadingPreview => ("Loading preview…", "正在加载预览…"),
-    PreviewTruncatedNote => ("Showing first 256 KiB · Download for full file", "仅显示前 256 KiB · 下载可查看完整文件"),
+    PreviewTruncatedNote => ("Showing first 256 KB · Download for full file", "仅显示前 256 KB · 下载可查看完整文件"),
     PreviewEmptyFile => ("This file is empty.", "此文件为空。"),
     PreviewDownloadFallbackHint => ("You can still download the original file.", "仍可直接下载原文件。"),
     PreviewUnsupportedError => ("This file format cannot be previewed here.", "暂不支持预览此文件格式。"),

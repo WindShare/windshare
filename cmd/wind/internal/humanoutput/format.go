@@ -12,47 +12,6 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-const (
-	decimalKilo = uint64(1_000)
-	decimalMega = uint64(1_000_000)
-	decimalGiga = uint64(1_000_000_000)
-)
-
-// FormatBytes uses SI decimal units because progress describes transfer bytes,
-// not filesystem allocation units.
-func FormatBytes(value uint64) string {
-	unit, suffix := uint64(1), "B"
-	switch {
-	case value >= decimalGiga:
-		unit, suffix = decimalGiga, "GB"
-	case value >= decimalMega:
-		unit, suffix = decimalMega, "MB"
-	case value >= decimalKilo:
-		unit, suffix = decimalKilo, "KB"
-	}
-	if unit == 1 {
-		return formatCount(value) + " " + suffix
-	}
-
-	whole := value / unit
-	// Round to one decimal without converting large counters through float64.
-	tenth := ((value%unit)*10 + unit/2) / unit
-	if tenth == 10 {
-		whole++
-		tenth = 0
-	}
-	// Rounding can reach the next unit's threshold (999.95 KB); showing
-	// "1000.0 KB" would contradict the "1.0 MB" that 1,000,000 B reports.
-	if whole == decimalKilo && unit < decimalGiga {
-		return FormatBytes(unit * decimalKilo)
-	}
-	return strconv.FormatUint(whole, 10) + "." + strconv.FormatUint(tenth, 10) + " " + suffix
-}
-
-func FormatRate(bytesPerSecond uint64) string {
-	return FormatBytes(bytesPerSecond) + "/s"
-}
-
 // secondTenthsPerMinute counts the 0.1s ticks FormatElapsed prints below one minute.
 const secondTenthsPerMinute = 600
 

@@ -1,4 +1,7 @@
-use super::{Language, Text, formatting::sanitize_display_text};
+use super::{
+    Language, Text, format_bytes, format_bytes_floor, format_rate,
+    formatting::sanitize_display_text,
+};
 use windshare_host::{BrowseLoading, ReceivePageError};
 
 /// Minimum discovered entries before displaying incremental scan progress;
@@ -49,7 +52,7 @@ impl Language {
             });
         }
         if let Some(bytes) = selected_file_bytes {
-            parts.push(Self::format_bytes(bytes));
+            parts.push(format_bytes(bytes));
         }
         parts.join(" · ")
     }
@@ -156,7 +159,7 @@ impl Language {
     }
 
     pub fn saved_bytes_label(self, bytes: u64) -> String {
-        let formatted = Self::format_bytes(bytes);
+        let formatted = format_bytes_floor(bytes);
         match self {
             Self::English => format!("{formatted} saved"),
             Self::SimplifiedChinese => format!("已保存 {formatted}"),
@@ -253,12 +256,12 @@ impl Language {
 
     pub fn receiving_statusbar(self, count: usize, bytes_per_second: u64) -> String {
         if bytes_per_second > 0 {
-            let speed = Self::format_speed(bytes_per_second);
+            let rate = format_rate(bytes_per_second);
             return match (self, count) {
-                (Self::English, 1) => format!("Receiving · {speed}"),
-                (Self::English, n) => format!("Receiving · {n} items · {speed}"),
-                (Self::SimplifiedChinese, 1) => format!("接收中 · {speed}"),
-                (Self::SimplifiedChinese, n) => format!("接收中 · {n} 项 · {speed}"),
+                (Self::English, 1) => format!("Receiving · {rate}"),
+                (Self::English, n) => format!("Receiving · {n} items · {rate}"),
+                (Self::SimplifiedChinese, 1) => format!("接收中 · {rate}"),
+                (Self::SimplifiedChinese, n) => format!("接收中 · {n} 项 · {rate}"),
             };
         }
         match (self, count) {
@@ -271,7 +274,7 @@ impl Language {
     pub fn resume_guide_banner(self, name: &str, saved_bytes: u64) -> String {
         let safe = sanitize_display_text(name);
         if saved_bytes > 0 {
-            let saved = Self::format_bytes(saved_bytes);
+            let saved = format_bytes_floor(saved_bytes);
             match self {
                 Self::English => format!("Paste the link for “{safe}” ({saved} saved)"),
                 Self::SimplifiedChinese => format!("粘贴链接以继续「{safe}」（已保存 {saved}）"),

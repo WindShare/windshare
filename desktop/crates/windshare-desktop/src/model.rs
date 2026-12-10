@@ -1,10 +1,13 @@
 mod share;
 pub use share::{ConfigurationRecovery, Share, ShareError, ShareSource, ShareState};
 
-use crate::localization::{Language, LanguageChoice, Text};
+use crate::localization::{Language, LanguageChoice, Text, format_byte_progress, format_bytes};
 use crate::sharing::{LinkKind, SharePublication};
 use std::time::{Duration, SystemTime};
 use windshare_ui::{Icon, Tone};
+
+const PREVIEW_MIB: u64 = 1024 * 1024;
+const PREVIEW_GIB: u64 = 1024 * PREVIEW_MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -81,11 +84,12 @@ pub enum TransferState {
 #[derive(Clone)]
 pub struct Transfer {
     pub symbol: Icon,
-    pub rate_mbps: f32,
+    pub rate_bytes_per_second: u64,
     pub remaining_seconds: u32,
     pub name: &'static str,
     pub peer: TransferPeer,
-    pub size_detail: &'static str,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
     pub progress: f32,
     pub tone: Tone,
     pub state: TransferState,
@@ -191,7 +195,7 @@ pub fn demo_shares() -> Vec<Share> {
             source: ShareSource::Preview,
             name: "品牌设计素材".into(),
             contents: ShareContents::Files(24),
-            size: Some("128 MB".into()),
+            size: Some(format_bytes(128 * PREVIEW_MIB)),
             age: ShareAge::JUST_NOW,
             tone: Tone::Lavender,
             symbol: Icon::Folder,
@@ -206,7 +210,7 @@ pub fn demo_shares() -> Vec<Share> {
             source: ShareSource::Preview,
             name: "京都的周末".into(),
             contents: ShareContents::Photos(86),
-            size: Some("1.4 GB".into()),
+            size: Some(format_bytes(14 * PREVIEW_GIB / 10)),
             age: ShareAge::Elapsed(Duration::from_mins(12)),
             tone: Tone::Peach,
             symbol: Icon::Image,
@@ -221,7 +225,7 @@ pub fn demo_shares() -> Vec<Share> {
             source: ShareSource::Preview,
             name: "周日的慢节奏".into(),
             contents: ShareContents::Tracks(12),
-            size: Some("84 MB".into()),
+            size: Some(format_bytes(84 * PREVIEW_MIB)),
             age: ShareAge::Yesterday,
             tone: Tone::Blue,
             symbol: Icon::Music,
@@ -235,10 +239,11 @@ pub fn demo_transfers() -> Vec<Transfer> {
         Transfer {
             name: "Studio assets.zip",
             symbol: Icon::File,
-            rate_mbps: 24.8,
+            rate_bytes_per_second: 26_004_685,
             remaining_seconds: 16,
             peer: TransferPeer::From("Alex"),
-            size_detail: "842 MB / 1.2 GB",
+            completed_bytes: 842 * PREVIEW_MIB,
+            total_bytes: 12 * PREVIEW_GIB / 10,
             progress: 0.68,
             tone: Tone::Mint,
             state: TransferState::Running,
@@ -246,10 +251,11 @@ pub fn demo_transfers() -> Vec<Transfer> {
         Transfer {
             name: "Moodboard collection",
             symbol: Icon::Folder,
-            rate_mbps: 12.4,
+            rate_bytes_per_second: 13_002_342,
             remaining_seconds: 13,
             peer: TransferPeer::To("Jamie"),
-            size_detail: "86 MB / 248 MB",
+            completed_bytes: 86 * PREVIEW_MIB,
+            total_bytes: 248 * PREVIEW_MIB,
             progress: 0.35,
             tone: Tone::Lavender,
             state: TransferState::Running,
@@ -257,10 +263,11 @@ pub fn demo_transfers() -> Vec<Transfer> {
         Transfer {
             name: "Summer sketches.pdf",
             symbol: Icon::File,
-            rate_mbps: 0.0,
+            rate_bytes_per_second: 0,
             remaining_seconds: 0,
             peer: TransferPeer::From("Sam"),
-            size_detail: "18 MB",
+            completed_bytes: 18 * PREVIEW_MIB,
+            total_bytes: 18 * PREVIEW_MIB,
             progress: 1.,
             tone: Tone::Peach,
             state: TransferState::Complete,
@@ -322,10 +329,19 @@ pub enum TransferPeer {
     To(&'static str),
 }
 impl Transfer {
+    fn size_detail(&self) -> String {
+        if self.state == TransferState::Complete {
+            format_bytes(self.total_bytes)
+        } else {
+            format_byte_progress(self.completed_bytes, self.total_bytes)
+        }
+    }
+
     pub fn detail(&self, language: Language) -> String {
+        let size_detail = self.size_detail();
         match self.peer {
-            TransferPeer::From(name) => language.received_from(name, self.size_detail),
-            TransferPeer::To(name) => language.sent_to(name, self.size_detail),
+            TransferPeer::From(name) => language.received_from(name, &size_detail),
+            TransferPeer::To(name) => language.sent_to(name, &size_detail),
         }
     }
 }

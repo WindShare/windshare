@@ -65,6 +65,7 @@ impl CopyFeedback {
 
 pub const RECEIVE_OPEN_MS: u64 = 1000;
 pub const RECEIVE_SAVE_MS: u64 = 2400;
+const PREVIEW_MIB: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SampleBundle {
@@ -87,10 +88,10 @@ impl SampleBundle {
             },
         }
     }
-    pub const fn size(self) -> &'static str {
+    pub const fn size_bytes(self) -> u64 {
         match self {
-            Self::Design => "32 MB",
-            Self::Photos => "24 MB",
+            Self::Design => 32 * PREVIEW_MIB,
+            Self::Photos => 24 * PREVIEW_MIB,
         }
     }
     pub const fn icon(self) -> Icon {
@@ -177,8 +178,10 @@ impl Default for ReceiveFlow {
     }
 }
 
-pub const RECEIVED_FILES: [(&str, &str, Icon); 3] = [
-    ("清晨的鸭川.jpg", "8.2 MB", Icon::Image),
-    ("街角与咖啡.jpg", "12.4 MB", Icon::Image),
-    ("京都散步手记.pdf", "3.4 MB", Icon::File),
+// Byte sizes sum to exactly SampleBundle::Photos.size_bytes() (24 MiB) and
+// format as 8.2 MB, 12.4 MB, and 3.4 MB through the shared formatter.
+pub const RECEIVED_FILES: [(&str, u64, Icon); 3] = [
+    ("清晨的鸭川.jpg", 8_598_323, Icon::Image),
+    ("街角与咖啡.jpg", 13_002_342, Icon::Image),
+    ("京都散步手记.pdf", 3_565_159, Icon::File),
 ];
