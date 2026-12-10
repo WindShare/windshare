@@ -17,7 +17,7 @@ export function ConnectionRecovery({ activity, retry }: {
   return <section className="connection-recovery" aria-label={t.connectionRecovery}>
     <div className="connection-recovery-copy">
       <p className="connection-recovery-status" role="status" id={descriptionId}>{recoveryMessage(activity, t)}</p>
-      {activity.kind === 'waiting' && <RetryCountdown key={activity.retryAt} retryAt={activity.retryAt} />}
+      {activity.kind === 'waiting' && <RetryCountdown retryAt={activity.retryAt} />}
       <p>{t.keepOpen}</p>
     </div>
     <button type="button" disabled={!canRetry} aria-describedby={descriptionId} onClick={retry}>
