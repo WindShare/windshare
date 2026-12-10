@@ -1,8 +1,8 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import type { InitialJoinState } from '../../receiver/initial-join'
 import type { ReceiverController } from '../controller'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { receiverCopy } from '../locales/receiver'
+import type { ReceiverConnection } from '../model'
 import { useCopy } from '../preferences/use-preferences'
 import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 import { readConnectingMotionDelayMs, resetConnectingMotion } from '../shell/connecting-motion'
@@ -10,6 +10,7 @@ import { FocusedStatusCard } from '../shell/FocusedStage'
 import { useCountdownSeconds } from './countdown'
 import {
   INITIAL_JOIN_CARD_ROUND,
+  joiningCountdownTargets,
   presentInitialJoinCard,
   reconcileInitialJoinCardRound,
   type InitialJoinCardRoundState,
@@ -96,11 +97,11 @@ function InitialJoinFooter({
 }
 
 export function InitialJoinCard({
-  join,
+  connection,
   controller,
   onOpenDetails,
 }: {
-  readonly join: InitialJoinState | undefined
+  readonly connection: ReceiverConnection
   readonly controller: ReceiverController
   readonly onOpenDetails: (element: HTMLButtonElement) => void
 }) {
@@ -108,29 +109,29 @@ export function InitialJoinCard({
   const online = useSyncExternalStore(subscribeOnline, readOnline, () => true)
   const [motionDelayMs] = useState(() => readConnectingMotionDelayMs())
   const [roundState, setRoundState] = useState<InitialJoinCardRoundState>(() =>
-    reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, join),
+    reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, connection),
   )
-  const reconciledRound = reconcileInitialJoinCardRound(roundState, join)
+  const reconciledRound = reconcileInitialJoinCardRound(roundState, connection)
   if (reconciledRound !== roundState) {
     setRoundState(reconciledRound)
   }
 
   const { paused, round, slowElapsed, retryEngaged } = reconciledRound
+  const calmTimerActive = (connection.kind === 'idle' || connection.kind === 'connected') && !paused && !retryEngaged
   useEffect(() => {
-    if (paused || retryEngaged) return
+    if (!calmTimerActive || slowElapsed) return
     const timer = window.setTimeout(() => {
       setRoundState(current => (current.round === round ? { ...current, slowElapsed: true } : current))
     }, SLOW_JOIN_REVEAL_MS)
     return () => window.clearTimeout(timer)
-  }, [paused, retryEngaged, round])
+  }, [calmTimerActive, round, slowElapsed])
 
-  const nextAttemptAt = join?.kind === 'waiting' ? join.nextAttemptAt : undefined
-  const cooldownUntil = join?.kind === 'waiting' || join?.kind === 'paused' ? join.cooldownUntil : undefined
+  const { nextAttemptAt, cooldownUntil } = joiningCountdownTargets(connection)
   const retrySeconds = useCountdownSeconds(nextAttemptAt)
   const cooldownSeconds = useCountdownSeconds(cooldownUntil)
 
   const model = presentInitialJoinCard({
-    join,
+    connection,
     online,
     slowElapsed,
     retryEngaged,

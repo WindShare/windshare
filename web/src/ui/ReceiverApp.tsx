@@ -25,11 +25,9 @@ function ReceiverJoiningStage({
 }) {
   const source = controller.presentation.connection
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
-  const join = snapshot.connection.kind === 'idle' ? snapshot.connection.join : undefined
-  const joinSessionId = snapshot.connection.kind === 'idle' ? snapshot.connection.joinSessionId : undefined
   return <InitialJoinCard
-    key={joinSessionId}
-    join={join}
+    key={snapshot.joinSessionId}
+    connection={snapshot.connection}
     controller={controller}
     onOpenDetails={onOpenDetails}
   />

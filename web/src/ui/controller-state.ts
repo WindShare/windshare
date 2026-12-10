@@ -150,12 +150,10 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionI
     ...EMPTY_BROWSE_SNAPSHOT,
     phase: 'joining',
     status: 'connecting',
+    joinSessionId: joinSessionId ?? snapshot.joinSessionId,
     pathActivity: { lanes: [] },
     error: null,
-    connection: {
-      kind: 'idle' as const,
-      ...(joinSessionId === undefined ? {} : { joinSessionId }),
-    },
+    connection: { kind: 'idle' as const },
     taskDisplay: null,
     progress: EMPTY_PROGRESS,
   })
@@ -225,6 +223,7 @@ export function initialReceiverSnapshot(): ReceiverSnapshot {
   return Object.freeze({
     ...EMPTY_BROWSE_SNAPSHOT,
     connection: { kind: 'idle' as const },
+    joinSessionId: 0,
     reportUrl: null,
     startAdmission: { allowed: false, reason: 'connectFirst' as const, canReleaseCurrent: false, localChoice: null },
     activeReceiveOperationId: null,

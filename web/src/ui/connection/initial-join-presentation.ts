@@ -1,5 +1,7 @@
+import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
 import type { InitialJoinState } from '../../receiver/initial-join'
 import type { receiverCopy } from '../locales/receiver'
+import type { ReceiverConnection } from '../model'
 import type { ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
 
 /** Sub-second initial backoffs resolve silently instead of flashing retry controls. */
@@ -31,12 +33,26 @@ function shouldEngageRetry(join: InitialJoinState | undefined): boolean {
   return isVisibleRetryWait(join)
 }
 
-/**
- * Reconciles per-round card presentation state across lifecycle transitions.
- * Once an initial join window reveals retry controls, `retryEngaged` latches until
- * the window pauses so alternating probe/wait cycles keep slots stable without jitter.
- */
-export function reconcileInitialJoinCardRound(
+export interface JoiningCountdownTargets {
+  readonly nextAttemptAt: number | undefined
+  readonly cooldownUntil: number | undefined
+}
+
+export function joiningCountdownTargets(connection: ReceiverConnection): JoiningCountdownTargets {
+  if (connection.kind === 'idle') {
+    const join = connection.join
+    return {
+      nextAttemptAt: join?.kind === 'waiting' ? join.nextAttemptAt : undefined,
+      cooldownUntil: join?.kind === 'waiting' || join?.kind === 'paused' ? join.cooldownUntil : undefined,
+    }
+  }
+  if (connection.kind === 'reconnecting' && connection.activity.kind === 'waiting') {
+    return { nextAttemptAt: connection.activity.retryAt, cooldownUntil: undefined }
+  }
+  return { nextAttemptAt: undefined, cooldownUntil: undefined }
+}
+
+function reconcileIdleJoinRound(
   current: InitialJoinCardRoundState,
   join: InitialJoinState | undefined,
 ): InitialJoinCardRoundState {
@@ -55,8 +71,33 @@ export function reconcileInitialJoinCardRound(
   return current
 }
 
+/**
+ * Reconciles per-round card presentation state across lifecycle transitions.
+ * Once an initial join window reveals retry controls, `retryEngaged` latches until
+ * the window pauses or connects so alternating probe/wait cycles keep slots stable without jitter.
+ */
+export function reconcileInitialJoinCardRound(
+  current: InitialJoinCardRoundState,
+  connection: ReceiverConnection,
+): InitialJoinCardRoundState {
+  if (connection.kind === 'idle') {
+    return reconcileIdleJoinRound(current, connection.join)
+  }
+  if (connection.kind === 'connected' && (current.paused || current.retryEngaged)) {
+    // Handshake succeeded after retries; clear retry latches and start a fresh calm
+    // slow-connection window while the initial root directory loads.
+    return Object.freeze({
+      round: current.round + 1,
+      paused: false,
+      slowElapsed: false,
+      retryEngaged: false,
+    })
+  }
+  return current
+}
+
 export interface InitialJoinCardInput {
-  readonly join: InitialJoinState | undefined
+  readonly connection: ReceiverConnection
   readonly online: boolean
   readonly slowElapsed: boolean
   readonly retryEngaged: boolean
@@ -250,14 +291,88 @@ function presentConnecting(
   })
 }
 
-function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresentation {
-  const { join, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t } = input
-  if (join === undefined) return presentCalmConnecting(slowElapsed, t)
-  if (join.kind === 'paused') return presentPaused(join, cooldownSeconds, t)
-  if (join.kind === 'waiting') {
-    return presentWaiting(join, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t)
+function reconnectingWaitSubject(
+  reason: Extract<ReceiverReconnectActivity, { kind: 'waiting' }>['reason'],
+  t: typeof receiverCopy.en.connection,
+): JoinSubjectCopy {
+  switch (reason) {
+    // Reuse neutral bandwidth copy rather than the download-specific recovery message.
+    case 'bandwidth': return { title: t.waitingBandwidth, subtitle: t.bandwidthStatus }
+    case 'backoff': return { title: t.reconnecting, subtitle: t.backoff }
+    case 'capacity': return { title: t.reconnecting, subtitle: t.capacity }
+    case 'server': return { title: t.reconnecting, subtitle: t.server }
   }
-  return presentConnecting(join, slowElapsed, retryEngaged, t)
+}
+
+function presentReconnecting(
+  activity: ReceiverReconnectActivity,
+  retrySeconds: number,
+  t: typeof receiverCopy.en.connection,
+): JoinLifecyclePresentation {
+  // Post-handshake reconnect loops never enter a paused state, so keep diagnostics
+  // accessible alongside the same probing/countdown slots used during initial join.
+  if (activity.kind === 'connecting') {
+    return presentActiveConnecting(
+      { title: t.reconnecting, subtitle: null },
+      {
+        statusPill: { kind: 'probing', label: t.retryingNow },
+        reconnect: probingReconnectAction(t),
+        refreshReassurance: t.retryingNoNeedToRefresh,
+        showDiagnostics: true,
+      },
+    )
+  }
+  return presentActiveConnecting(reconnectingWaitSubject(activity.reason, t), {
+    statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
+    reconnect: waitingReconnectAction(activity.reason !== 'backoff', t),
+    refreshReassurance: t.retryingNoNeedToRefresh,
+    showDiagnostics: true,
+  })
+}
+
+function presentTerminalConnection(
+  connection: Extract<ReceiverConnection, { kind: 'ended' | 'unavailable' }>,
+  t: typeof receiverCopy.en.connection,
+): JoinLifecyclePresentation {
+  let title = t.unavailable
+  if (connection.kind === 'ended') title = t.shareEnded
+  else if (connection.reason === 'access-denied') title = t.relayAccessDenied
+  return {
+    tone: 'paused',
+    activeMotion: false,
+    icon: 'alert',
+    title,
+    subtitle: null,
+    statusPill: null,
+    reconnect: null,
+    showContinueWaiting: false,
+    refreshReassurance: null,
+    showDiagnostics: true,
+  }
+}
+
+function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresentation {
+  const { connection, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t } = input
+  switch (connection.kind) {
+    case 'idle': {
+      const join = connection.join
+      if (join === undefined) return presentCalmConnecting(slowElapsed, t)
+      if (join.kind === 'paused') return presentPaused(join, cooldownSeconds, t)
+      if (join.kind === 'waiting') {
+        return presentWaiting(join, slowElapsed, retryEngaged, retrySeconds, cooldownSeconds, t)
+      }
+      return presentConnecting(join, slowElapsed, retryEngaged, t)
+    }
+    case 'connected':
+      // Keep the calm connecting heading steady across the 0-RTT handshake -> root
+      // commit transition instead of flashing an intermediate loading title.
+      return presentCalmConnecting(slowElapsed, t)
+    case 'reconnecting':
+      return presentReconnecting(connection.activity, retrySeconds, t)
+    case 'ended':
+    case 'unavailable':
+      return presentTerminalConnection(connection, t)
+  }
 }
 
 /**

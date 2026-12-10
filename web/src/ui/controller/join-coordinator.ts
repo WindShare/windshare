@@ -212,7 +212,7 @@ export class ShareJoinCoordinator {
           onReport: report => this.#joinReplacementIsCurrent(activeNavigation) && this.#options.shareReport.adoptPending(report),
           onState: join => {
             if (!this.#joinReplacementIsCurrent(activeNavigation)) return
-            this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', joinSessionId, join } })
+            this.#options.publish({ ...this.#options.snapshot(), connection: { kind: 'idle', join } })
           },
         }))
       candidate = joined

@@ -1,18 +1,25 @@
 import { describe, expect, it } from 'vitest'
+import type { InitialJoinState } from '../../src/receiver/initial-join'
 import {
   INITIAL_JOIN_CARD_ROUND,
+  joiningCountdownTargets,
   presentInitialJoinCard,
   reconcileInitialJoinCardRound,
   VISIBLE_RETRY_WAIT_MILLISECONDS,
   type InitialJoinCardInput,
 } from '../../src/ui/connection/initial-join-presentation'
 import { receiverCopy } from '../../src/ui/locales/receiver'
+import type { ReceiverConnection } from '../../src/ui/model'
 
 const t = receiverCopy.en.connection
 
+function idleConnection(join?: InitialJoinState): ReceiverConnection {
+  return join === undefined ? { kind: 'idle' } : { kind: 'idle', join }
+}
+
 function baseInput(overrides: Partial<InitialJoinCardInput> = {}): InitialJoinCardInput {
   return {
-    join: { kind: 'connecting', mode: 'initial' },
+    connection: idleConnection({ kind: 'connecting', mode: 'initial' }),
     online: true,
     slowElapsed: false,
     retryEngaged: false,
@@ -24,19 +31,57 @@ function baseInput(overrides: Partial<InitialJoinCardInput> = {}): InitialJoinCa
 }
 
 describe('presentInitialJoinCard presentation stability and state semantics', () => {
+  it('keeps the initial connecting title steady before first join state and across handshake -> root browse', () => {
+    const beforeState = presentInitialJoinCard(baseInput({ connection: idleConnection() }))
+    const handshaking = presentInitialJoinCard(baseInput({ connection: idleConnection({ kind: 'connecting', mode: 'initial' }) }))
+    const loadingRoot = presentInitialJoinCard(baseInput({ connection: { kind: 'connected' } }))
+
+    expect(beforeState.title).toBe(t.connectingSender)
+    expect(handshaking.title).toBe(t.connectingSender)
+    expect(loadingRoot.title).toBe(t.connectingSender)
+    expect(loadingRoot).toEqual(beforeState)
+
+    // Slow-connection reassurance carries smoothly across calm handshake -> root browse
+    // without flashing back to a blank card, while post-retry handshake completion clears retry latches.
+    const slowCalm = { ...INITIAL_JOIN_CARD_ROUND, slowElapsed: true }
+    expect(reconcileInitialJoinCardRound(slowCalm, { kind: 'connected' })).toBe(slowCalm)
+    const slowLoadingRoot = presentInitialJoinCard(baseInput({
+      connection: { kind: 'connected' },
+      slowElapsed: true,
+    }))
+    expect(slowLoadingRoot.subtitle).toBe(t.slowConnection)
+    expect(slowLoadingRoot.refreshReassurance).toBe(t.noNeedToRefresh)
+
+    const engaged = reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, idleConnection({
+      kind: 'waiting',
+      mode: 'initial',
+      reason: 'unreachable',
+      nextAttemptAt: 5_000,
+      delayMilliseconds: 1_600,
+    }))
+    expect(engaged.retryEngaged).toBe(true)
+    const afterConnect = reconcileInitialJoinCardRound(engaged, { kind: 'connected' })
+    expect(afterConnect).toEqual({
+      round: engaged.round + 1,
+      paused: false,
+      slowElapsed: false,
+      retryEngaged: false,
+    })
+  })
+
   it('keeps sub-second initial backoffs visually silent until the presentation threshold is met', () => {
     let round = INITIAL_JOIN_CARD_ROUND
     for (const delay of [100, 200, 400, 800, VISIBLE_RETRY_WAIT_MILLISECONDS - 1]) {
-      const join = {
-        kind: 'waiting' as const,
-        mode: 'initial' as const,
-        reason: 'unreachable' as const,
+      const connection = idleConnection({
+        kind: 'waiting',
+        mode: 'initial',
+        reason: 'unreachable',
         nextAttemptAt: 1_000 + delay,
         delayMilliseconds: delay,
-      }
-      round = reconcileInitialJoinCardRound(round, join)
+      })
+      round = reconcileInitialJoinCardRound(round, connection)
       expect(round.retryEngaged).toBe(false)
-      const model = presentInitialJoinCard(baseInput({ join, retryEngaged: round.retryEngaged, retrySeconds: 1 }))
+      const model = presentInitialJoinCard(baseInput({ connection, retryEngaged: round.retryEngaged, retrySeconds: 1 }))
       expect(model.tone).toBe('connecting')
       expect(model.statusPill).toBeNull()
       expect(model.reconnect).toBeNull()
@@ -45,27 +90,27 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
   })
 
   it('latches retry slots across wait and probe cycles with a probing pill and stable disabled retry label', () => {
-    const initialWait = {
-      kind: 'waiting' as const,
-      mode: 'initial' as const,
-      reason: 'unreachable' as const,
+    const initialWait = idleConnection({
+      kind: 'waiting',
+      mode: 'initial',
+      reason: 'unreachable',
       nextAttemptAt: 3_250,
       delayMilliseconds: 1_600,
-    }
+    })
     const engaged = reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, initialWait)
     expect(engaged.retryEngaged).toBe(true)
 
     const waitingModel = presentInitialJoinCard(baseInput({
-      join: initialWait,
+      connection: initialWait,
       slowElapsed: true,
       retryEngaged: engaged.retryEngaged,
       retrySeconds: 2,
     }))
-    const probing = { kind: 'connecting' as const, mode: 'initial' as const }
+    const probing = idleConnection({ kind: 'connecting', mode: 'initial' })
     const stillEngaged = reconcileInitialJoinCardRound(engaged, probing)
     expect(stillEngaged).toBe(engaged)
     const probingModel = presentInitialJoinCard(baseInput({
-      join: probing,
+      connection: probing,
       slowElapsed: true,
       retryEngaged: stillEngaged.retryEngaged,
     }))
@@ -86,36 +131,41 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
 
   it('resets slowElapsed and retryEngaged across paused -> retry and engages immediately on paused -> continue', () => {
     const engaged = {
-      ...reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, {
+      ...reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, idleConnection({
         kind: 'waiting',
         mode: 'initial',
         reason: 'unreachable',
         nextAttemptAt: 5_000,
         delayMilliseconds: 1_600,
-      }),
+      })),
       slowElapsed: true,
     }
-    const paused = reconcileInitialJoinCardRound(engaged, { kind: 'paused', reason: 'unreachable' })
+    const paused = reconcileInitialJoinCardRound(engaged, idleConnection({ kind: 'paused', reason: 'unreachable' }))
     expect(paused).toEqual({ round: 0, paused: true, slowElapsed: false, retryEngaged: false })
 
-    const retried = reconcileInitialJoinCardRound(paused, { kind: 'connecting', mode: 'initial' })
+    const retried = reconcileInitialJoinCardRound(paused, idleConnection({ kind: 'connecting', mode: 'initial' }))
     expect(retried).toEqual({ round: 1, paused: false, slowElapsed: false, retryEngaged: false })
 
-    const continued = reconcileInitialJoinCardRound(paused, { kind: 'connecting', mode: 'continuous' })
+    const continued = reconcileInitialJoinCardRound(paused, idleConnection({ kind: 'connecting', mode: 'continuous' }))
     expect(continued).toEqual({ round: 1, paused: false, slowElapsed: false, retryEngaged: true })
   })
 
   it('unlocks manual retry once mandatory cooldown expires while the longer backoff countdown continues', () => {
-    const join = {
-      kind: 'waiting' as const,
-      mode: 'continuous' as const,
-      reason: 'unreachable' as const,
+    const connection = idleConnection({
+      kind: 'waiting',
+      mode: 'continuous',
+      reason: 'unreachable',
       nextAttemptAt: 35_000,
       delayMilliseconds: 30_000,
       cooldownUntil: 10_000,
-    }
+    })
+    expect(joiningCountdownTargets(connection)).toEqual({
+      nextAttemptAt: 35_000,
+      cooldownUntil: 10_000,
+    })
+
     const duringCooldown = presentInitialJoinCard(baseInput({
-      join,
+      connection,
       retryEngaged: true,
       retrySeconds: 28,
       cooldownSeconds: 3,
@@ -125,7 +175,7 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(duringCooldown.showDiagnostics).toBe(true)
 
     const afterCooldown = presentInitialJoinCard(baseInput({
-      join,
+      connection,
       retryEngaged: true,
       retrySeconds: 24,
       cooldownSeconds: 0,
@@ -137,16 +187,22 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
 
   it('keeps diagnostics accessible throughout continuous waiting and probing', () => {
     const continuousWaiting = presentInitialJoinCard(baseInput({
-      join: { kind: 'waiting', mode: 'continuous', reason: 'unreachable', nextAttemptAt: 20_000, delayMilliseconds: 15_000 },
+      connection: idleConnection({
+        kind: 'waiting',
+        mode: 'continuous',
+        reason: 'unreachable',
+        nextAttemptAt: 20_000,
+        delayMilliseconds: 15_000,
+      }),
       retryEngaged: true,
       retrySeconds: 15,
     }))
     const continuousProbing = presentInitialJoinCard(baseInput({
-      join: { kind: 'connecting', mode: 'continuous' },
+      connection: idleConnection({ kind: 'connecting', mode: 'continuous' }),
       retryEngaged: true,
     }))
     const continuousBandwidth = presentInitialJoinCard(baseInput({
-      join: { kind: 'connecting', mode: 'continuous', congestion: 'bandwidth' },
+      connection: idleConnection({ kind: 'connecting', mode: 'continuous', congestion: 'bandwidth' }),
       retryEngaged: true,
     }))
 
@@ -159,7 +215,7 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
 
   it('keeps in-flight bandwidth congestion honest without exposing an interrupting retry button on the first attempt', () => {
     const model = presentInitialJoinCard(baseInput({
-      join: { kind: 'connecting', mode: 'initial', congestion: 'bandwidth' },
+      connection: idleConnection({ kind: 'connecting', mode: 'initial', congestion: 'bandwidth' }),
       retryEngaged: false,
     }))
     expect(model.tone).toBe('connecting')
@@ -171,7 +227,7 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(model.showDiagnostics).toBe(false)
 
     const engagedModel = presentInitialJoinCard(baseInput({
-      join: { kind: 'connecting', mode: 'initial', congestion: 'bandwidth' },
+      connection: idleConnection({ kind: 'connecting', mode: 'initial', congestion: 'bandwidth' }),
       retryEngaged: true,
     }))
     expect(engagedModel.tone).toBe('connecting')
@@ -182,25 +238,28 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
   })
 
   it('keeps transitional join-absent snapshots aligned with calm initial connecting', () => {
-    const initial = presentInitialJoinCard(baseInput({ join: { kind: 'connecting', mode: 'initial' } }))
-    const pending = presentInitialJoinCard(baseInput({ join: undefined }))
+    const initial = presentInitialJoinCard(baseInput({ connection: idleConnection({ kind: 'connecting', mode: 'initial' }) }))
+    const pending = presentInitialJoinCard(baseInput({ connection: idleConnection() }))
     expect(pending).toEqual(initial)
 
-    const slowInitial = presentInitialJoinCard(baseInput({ join: { kind: 'connecting', mode: 'initial' }, slowElapsed: true }))
-    const slowPending = presentInitialJoinCard(baseInput({ join: undefined, slowElapsed: true }))
+    const slowInitial = presentInitialJoinCard(baseInput({
+      connection: idleConnection({ kind: 'connecting', mode: 'initial' }),
+      slowElapsed: true,
+    }))
+    const slowPending = presentInitialJoinCard(baseInput({ connection: idleConnection(), slowElapsed: true }))
     expect(slowPending).toEqual(slowInitial)
   })
 
   it('distinguishes slow initial connection reassurance from auto-retry reassurance', () => {
     const fast = presentInitialJoinCard(baseInput({
-      join: { kind: 'connecting', mode: 'initial' },
+      connection: idleConnection({ kind: 'connecting', mode: 'initial' }),
       slowElapsed: false,
       retryEngaged: false,
     }))
     expect(fast.refreshReassurance).toBeNull()
 
     const slowFirstAttempt = presentInitialJoinCard(baseInput({
-      join: { kind: 'connecting', mode: 'initial' },
+      connection: idleConnection({ kind: 'connecting', mode: 'initial' }),
       slowElapsed: true,
       retryEngaged: false,
     }))
@@ -209,13 +268,13 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(slowFirstAttempt.refreshReassurance).not.toBe(t.retryingNoNeedToRefresh)
 
     const slowHiddenBackoff = presentInitialJoinCard(baseInput({
-      join: {
+      connection: idleConnection({
         kind: 'waiting',
         mode: 'initial',
         reason: 'unreachable',
         nextAttemptAt: 1_500,
         delayMilliseconds: VISIBLE_RETRY_WAIT_MILLISECONDS - 1,
-      },
+      }),
       slowElapsed: true,
       retryEngaged: false,
       retrySeconds: 1,
@@ -223,20 +282,118 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(slowHiddenBackoff.refreshReassurance).toBe(t.noNeedToRefresh)
 
     const paused = presentInitialJoinCard(baseInput({
-      join: { kind: 'paused', reason: 'unreachable' },
+      connection: idleConnection({ kind: 'paused', reason: 'unreachable' }),
     }))
     expect(paused.refreshReassurance).toBeNull()
+  })
+
+  it('projects post-handshake reconnect probing, countdowns, and manual retry admission during root browse', () => {
+    const probing = presentInitialJoinCard(baseInput({
+      connection: { kind: 'reconnecting', activity: { kind: 'connecting' } },
+    }))
+    expect(probing).toEqual({
+      tone: 'connecting',
+      activeMotion: true,
+      icon: 'connection',
+      title: t.reconnecting,
+      subtitle: null,
+      statusPill: { kind: 'probing', label: t.retryingNow },
+      offlineNotice: null,
+      reconnect: { emphasis: 'secondary', disabled: true, showIcon: true, label: t.retryNow },
+      showContinueWaiting: false,
+      refreshReassurance: t.retryingNoNeedToRefresh,
+      showDiagnostics: true,
+    })
+
+    const backoffConnection: ReceiverConnection = {
+      kind: 'reconnecting',
+      activity: { kind: 'waiting', reason: 'backoff', retryAt: 12_000 },
+    }
+    expect(joiningCountdownTargets(backoffConnection)).toEqual({
+      nextAttemptAt: 12_000,
+      cooldownUntil: undefined,
+    })
+    const backoff = presentInitialJoinCard(baseInput({
+      connection: backoffConnection,
+      retrySeconds: 4,
+    }))
+    expect(backoff.title).toBe(t.reconnecting)
+    expect(backoff.subtitle).toBe(t.backoff)
+    expect(backoff.statusPill).toEqual({ kind: 'countdown', label: t.retryIn(4) })
+    expect(backoff.reconnect).toEqual({ emphasis: 'secondary', disabled: false, showIcon: true, label: t.retryNow })
+    expect(backoff.showDiagnostics).toBe(true)
+
+    const bandwidth = presentInitialJoinCard(baseInput({
+      connection: { kind: 'reconnecting', activity: { kind: 'waiting', reason: 'bandwidth', retryAt: 18_000 } },
+      retrySeconds: 8,
+    }))
+    expect(bandwidth.title).toBe(t.waitingBandwidth)
+    expect(bandwidth.subtitle).toBe(t.bandwidthStatus)
+    expect(bandwidth.statusPill).toEqual({ kind: 'countdown', label: t.retryIn(8) })
+    expect(bandwidth.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: false, label: t.pleaseWait })
+
+    const server = presentInitialJoinCard(baseInput({
+      connection: { kind: 'reconnecting', activity: { kind: 'waiting', reason: 'server', retryAt: 22_000 } },
+      retrySeconds: 10,
+    }))
+    expect(server.title).toBe(t.reconnecting)
+    expect(server.subtitle).toBe(t.server)
+    expect(server.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: false, label: t.pleaseWait })
+
+    const capacity = presentInitialJoinCard(baseInput({
+      connection: { kind: 'reconnecting', activity: { kind: 'waiting', reason: 'capacity', retryAt: 25_000 } },
+      retrySeconds: 12,
+    }))
+    expect(capacity.title).toBe(t.reconnecting)
+    expect(capacity.subtitle).toBe(t.capacity)
+    expect(capacity.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: false, label: t.pleaseWait })
+  })
+
+  it('halts connecting motion if a terminal ended or unavailable connection is observed before stage transition', () => {
+    const ended = presentInitialJoinCard(baseInput({
+      connection: { kind: 'ended', reason: 'share-stopped' },
+    }))
+    expect(ended.tone).toBe('paused')
+    expect(ended.activeMotion).toBe(false)
+    expect(ended.icon).toBe('alert')
+    expect(ended.title).toBe(t.shareEnded)
+    expect(ended.reconnect).toBeNull()
+    expect(ended.showDiagnostics).toBe(true)
+
+    const accessDenied = presentInitialJoinCard(baseInput({
+      connection: { kind: 'unavailable', reason: 'access-denied' },
+    }))
+    expect(accessDenied.activeMotion).toBe(false)
+    expect(accessDenied.title).toBe(t.relayAccessDenied)
+
+    const protocolFailed = presentInitialJoinCard(baseInput({
+      connection: { kind: 'unavailable', reason: 'protocol-failed' },
+    }))
+    expect(protocolFailed.activeMotion).toBe(false)
+    expect(protocolFailed.title).toBe(t.unavailable)
   })
 })
 
 describe('presentInitialJoinCard offline hint orthogonality', () => {
   const states: readonly { readonly name: string; readonly input: Partial<InitialJoinCardInput> }[] = [
-    { name: 'initial connecting', input: { join: { kind: 'connecting', mode: 'initial' } } },
-    { name: 'slow connecting', input: { join: { kind: 'connecting', mode: 'initial' }, slowElapsed: true } },
+    { name: 'initial connecting', input: { connection: idleConnection({ kind: 'connecting', mode: 'initial' }) } },
+    { name: 'slow connecting', input: { connection: idleConnection({ kind: 'connecting', mode: 'initial' }), slowElapsed: true } },
+    { name: 'post-handshake root browse', input: { connection: { kind: 'connected' } } },
+    {
+      name: 'post-handshake reconnecting probe',
+      input: { connection: { kind: 'reconnecting', activity: { kind: 'connecting' } } },
+    },
+    {
+      name: 'post-handshake reconnecting wait',
+      input: {
+        connection: { kind: 'reconnecting', activity: { kind: 'waiting', reason: 'backoff', retryAt: 8_000 } },
+        retrySeconds: 5,
+      },
+    },
     {
       name: 'initial retry backoff',
       input: {
-        join: { kind: 'waiting', mode: 'initial', reason: 'unreachable', nextAttemptAt: 5_000, delayMilliseconds: 4_000 },
+        connection: idleConnection({ kind: 'waiting', mode: 'initial', reason: 'unreachable', nextAttemptAt: 5_000, delayMilliseconds: 4_000 }),
         retryEngaged: true,
         retrySeconds: 4,
       },
@@ -244,14 +401,14 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
     {
       name: 'bandwidth wait',
       input: {
-        join: {
+        connection: idleConnection({
           kind: 'waiting',
           mode: 'initial',
           reason: 'bandwidth',
           nextAttemptAt: 10_000,
           delayMilliseconds: 8_000,
           cooldownUntil: 10_000,
-        },
+        }),
         retryEngaged: true,
         retrySeconds: 8,
         cooldownSeconds: 8,
@@ -260,22 +417,22 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
     {
       name: 'continuous sender waiting',
       input: {
-        join: { kind: 'waiting', mode: 'continuous', reason: 'unreachable', nextAttemptAt: 20_000, delayMilliseconds: 15_000 },
+        connection: idleConnection({ kind: 'waiting', mode: 'continuous', reason: 'unreachable', nextAttemptAt: 20_000, delayMilliseconds: 15_000 }),
         retryEngaged: true,
         retrySeconds: 15,
       },
     },
     {
       name: 'continuous sender in-flight probe',
-      input: { join: { kind: 'connecting', mode: 'continuous' }, retryEngaged: true },
+      input: { connection: idleConnection({ kind: 'connecting', mode: 'continuous' }), retryEngaged: true },
     },
     {
       name: 'paused unreachable',
-      input: { join: { kind: 'paused', reason: 'unreachable' } },
+      input: { connection: idleConnection({ kind: 'paused', reason: 'unreachable' }) },
     },
     {
       name: 'paused bandwidth with cooldown',
-      input: { join: { kind: 'paused', reason: 'bandwidth', cooldownUntil: 12_000 }, cooldownSeconds: 12 },
+      input: { connection: idleConnection({ kind: 'paused', reason: 'bandwidth', cooldownUntil: 12_000 }), cooldownSeconds: 12 },
     },
   ]
 
@@ -290,7 +447,7 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
 
   it('keeps retry, continue waiting, and diagnostics actionable when paused while offline', () => {
     const paused = presentInitialJoinCard(baseInput({
-      join: { kind: 'paused', reason: 'unreachable' },
+      connection: idleConnection({ kind: 'paused', reason: 'unreachable' }),
       online: false,
     }))
 
@@ -309,7 +466,7 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
 
   it('still honors mandatory server cooldown when paused while offline', () => {
     const cooled = presentInitialJoinCard(baseInput({
-      join: { kind: 'paused', reason: 'bandwidth', cooldownUntil: 15_000 },
+      connection: idleConnection({ kind: 'paused', reason: 'bandwidth', cooldownUntil: 15_000 }),
       cooldownSeconds: 10,
       online: false,
     }))

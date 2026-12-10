@@ -56,7 +56,7 @@ export function receiverStatus(status: ReceiverSnapshot['status'], t = receiverC
   switch (status) {
     case null: return ''
     case 'enter-key': return t.enterKey
-    case 'connecting': return t.connectingShare
+    case 'connecting': return t.connectingSender
     case 'cancelled': return t.joinCancelled
     case 'stopped': return t.receiverStopped
     case 'replacement-selected': return t.replacementSelected

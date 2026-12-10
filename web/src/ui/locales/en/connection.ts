@@ -57,7 +57,6 @@ export const connection = {
   enterKey: 'Enter a share key to open.',
   joinCancelled: 'Connection waiting cancelled.',
   receiverStopped: 'The receiver stopped safely.',
-  connectingShare: 'Connecting to the share…',
   replacementSelected: 'File selected. Choose Download to start a separate task; files already saved from the original task are kept.',
   retryIn: (seconds: number) => `Retrying automatically in ${seconds} s.`,
   retryAvailableIn: (seconds: number) => `Retry available in ${seconds} s.`,

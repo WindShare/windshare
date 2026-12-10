@@ -59,7 +59,6 @@ export const connection: typeof English = {
   enterKey: '输入密钥即可打开分享。',
   joinCancelled: '已取消等待连接。',
   receiverStopped: '接收已停止。',
-  connectingShare: '正在连接分享…',
   replacementSelected: '已选中文件。点击下载可创建独立任务，原任务已保存的文件会保留。',
   retryIn: seconds => `${seconds} 秒后自动重试。`,
   retryAvailableIn: seconds => `${seconds} 秒后可重试。`,

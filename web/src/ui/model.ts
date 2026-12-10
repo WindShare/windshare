@@ -128,13 +128,16 @@ export interface StartAdmission {
   readonly localChoice: LocalChoiceAdmission | null
 }
 
-export interface ReceiverSnapshot {
-  readonly connection: import('../receiver/connection-state').ReceiverConnectionSnapshot |
-    Readonly<{
+export type ReceiverConnection =
+  | import('../receiver/connection-state').ReceiverConnectionSnapshot
+  | Readonly<{
       kind: 'idle'
-      joinSessionId?: number
       join?: import('../receiver/initial-join').InitialJoinState
     }>
+
+export interface ReceiverSnapshot {
+  readonly connection: ReceiverConnection
+  readonly joinSessionId: number
   readonly share: ShareIdentity | null
   readonly reportUrl: string | null
   readonly browse: BrowseState

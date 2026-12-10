@@ -428,6 +428,10 @@ describe('ReceiverController replacement join lifecycle', () => {
 
     await controller.dispose()
   })
+})
+
+describe('ReceiverController joining stage session identity and recovery', () => {
+  afterEach(() => vi.restoreAllMocks())
 
   it('advances joinSessionId when a new share link supersedes an active initial join', async () => {
     const windowPort = stubPortableOutput()
@@ -446,20 +450,122 @@ describe('ReceiverController replacement join lifecycle', () => {
     const controller = new ReceiverController(gateway, { windowPort })
     controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
     await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
-    const firstConnection = controller.getSnapshot().connection
-    expect(firstConnection.kind).toBe('idle')
-    const firstSessionId = firstConnection.kind === 'idle' ? firstConnection.joinSessionId : undefined
+    const firstSessionId = controller.getSnapshot().joinSessionId
     expect(firstSessionId).toBeGreaterThan(0)
+    expect(controller.presentation.connection.getSnapshot().joinSessionId).toBe(firstSessionId)
 
     controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
     await waitForController(controller, s =>
       s.connection.kind === 'idle'
-      && s.connection.joinSessionId !== undefined
-      && s.connection.joinSessionId !== firstSessionId)
-    const secondConnection = controller.getSnapshot().connection
-    const secondSessionId = secondConnection.kind === 'idle' ? secondConnection.joinSessionId : undefined
-    expect(secondSessionId).toBeGreaterThan(firstSessionId!)
+      && s.joinSessionId !== firstSessionId)
+    const secondSessionId = controller.getSnapshot().joinSessionId
+    expect(secondSessionId).toBeGreaterThan(firstSessionId)
+    expect(controller.presentation.connection.getSnapshot().joinSessionId).toBe(secondSessionId)
     expect(pendingJoins).toHaveLength(2)
+
+    await controller.dispose()
+  })
+
+  it('preserves joinSessionId and exposes reconnect recovery while initial root browse is still pending', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(63)
+    const joinGate = deferred<JoinedBrowserShare>()
+    const rootGate = deferred<BrowsePage>()
+    const rootId = identityText(163)
+    const root = makeDirectory(163, rootId, [], [rootId])
+    let emitConnection: ((snapshot: import('../../src/receiver/connection-state').ReceiverConnectionSnapshot) => void) | undefined
+    const reconnectSpy = vi.fn()
+    const firstFile: CatalogEntry = Object.freeze({
+      kind: 'file',
+      id: identity(164),
+      idText: identityText(164),
+      name: 'notes.txt',
+      expectedSize: 128n,
+    })
+    const secondFile: CatalogEntry = Object.freeze({
+      kind: 'file',
+      id: identity(165),
+      idText: identityText(165),
+      name: 'archive.zip',
+      expectedSize: 256n,
+    })
+    const uncommittedShare = {
+      descriptor: {
+        shareInstance: identity(63),
+        shareInstanceId: identityText(63),
+        syntheticRoot: identity(163),
+        syntheticRootId: rootId,
+      },
+      recoveryIdentity: 'initial.63',
+      protocolSessionId: identityText(113),
+      protocolSessionIdentity: identityText(113),
+      selection: new SelectionPolicy(true),
+      replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
+      rootDirectory: () => root,
+      page: () => rootGate.promise,
+      createBrowseSession: () => ({
+        page: () => rootGate.promise,
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }),
+      subscribeCatalogScanProgress: () => () => undefined,
+      subscribePathActivity: () => () => undefined,
+      subscribeConnection: (listener: NonNullable<typeof emitConnection>) => {
+        emitConnection = listener
+        listener({ kind: 'connected' })
+        return () => { emitConnection = undefined }
+      },
+      subscribeProtocolGeneration: () => () => undefined,
+      requestReconnect: reconnectSpy,
+      inspectSelection: async () => Object.freeze({
+        kind: 'tree' as const,
+        suggestedName: 'Shared files',
+        rootPath: Object.freeze([]),
+        knownFileCount: 2,
+        knownBytes: 384n,
+        complete: true,
+      }),
+      close: async () => undefined,
+    } as unknown as JoinedBrowserShare
+    const gateway = {
+      join: vi.fn((_input, _pageUrl, _signal, recovery) => {
+        recovery?.onState?.({ kind: 'connecting', mode: 'initial' })
+        return joinGate.promise
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
+    const sessionId = controller.presentation.connection.getSnapshot().joinSessionId
+    expect(sessionId).toBeGreaterThan(0)
+
+    joinGate.resolve(uncommittedShare)
+    await waitForController(controller, s => s.connection.kind === 'connected' && s.browse.kind === 'loading')
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.connection.getSnapshot().joinSessionId).toBe(sessionId)
+
+    const retryAt = Date.now() + 5_000
+    emitConnection?.({ kind: 'reconnecting', activity: { kind: 'waiting', reason: 'backoff', retryAt } })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.connection.getSnapshot()).toMatchObject({
+      joinSessionId: sessionId,
+      connection: { kind: 'reconnecting', activity: { kind: 'waiting', reason: 'backoff', retryAt } },
+    })
+
+    controller.requestReconnect()
+    expect(reconnectSpy).toHaveBeenCalledTimes(1)
+
+    emitConnection?.({ kind: 'connected' })
+    rootGate.resolve(Object.freeze({
+      directory: root,
+      pageIndex: 0,
+      pageCount: 1,
+      omittedCount: 0n,
+      entries: Object.freeze([firstFile, secondFile]),
+    }))
+    await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('workspace')
 
     await controller.dispose()
   })
