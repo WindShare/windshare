@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util';
 import { directoryRevision } from './worker/directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
 import {
+  BUNDLE_MANIFEST_FILE,
   consoleConfig,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
@@ -65,7 +66,7 @@ async function publish(plan, config, ownerPassword) {
 }
 
 async function loadPrebuiltBundle(mode) {
-  const manifestPath = join(repositoryRoot, 'manifest.json');
+  const manifestPath = join(repositoryRoot, BUNDLE_MANIFEST_FILE);
   try {
     await access(manifestPath);
   } catch (error) {

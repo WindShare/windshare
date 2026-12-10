@@ -3,13 +3,14 @@ import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
+  BUNDLE_MANIFEST_FILE,
   FRONTEND_DEPLOYMENT,
   RELAY_ONLY_DEPLOYMENT,
   validateReleaseVersion,
 } from '../configuration.mjs';
 
 export const BUNDLE_FORMAT = 'windshare-cloudflare-bundle-v1';
-export const BUNDLE_MANIFEST_FILE = 'manifest.json';
+export { BUNDLE_MANIFEST_FILE };
 export const BUNDLE_VERSION_FILE = 'VERSION';
 export const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 

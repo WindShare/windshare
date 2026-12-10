@@ -4,6 +4,9 @@ export const FRONTEND_DEPLOYMENT = 'frontend';
 export const PREBUILT_BUILD = 'prebuilt';
 export const ARTIFACT_BUILD = 'artifact';
 export const SOURCE_BUILD = 'source';
+// Namespaced root sentinel shared with run.mjs so source checkouts containing
+// an unrelated root manifest.json are never misclassified as release bundles.
+export const BUNDLE_MANIFEST_FILE = 'cloudflare-bundle-manifest.json';
 export const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const RELAY_ENTRY = 'entry.mjs';
 const CONSOLE_ENTRY = 'console-entry.mjs';

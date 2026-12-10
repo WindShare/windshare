@@ -26,7 +26,7 @@ import {
   WEB_DIST_RELATIVE,
 } from './bundle.mjs';
 import { packageCloudflareBundle } from './package.mjs';
-import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT } from '../configuration.mjs';
+import { ARTIFACT_BUILD, FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT, SOURCE_BUILD } from '../configuration.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const runScript = join(repositoryRoot, BUNDLE_ENTRYPOINT_SCRIPT);
@@ -62,11 +62,12 @@ async function createSyntheticRepo(baseDir) {
 }
 
 test('validateTarListing enforces archive safety without hardcoding inner bundle filenames', () => {
+  assert.equal(BUNDLE_MANIFEST_FILE, 'cloudflare-bundle-manifest.json');
   const root = 'windshare-cloudflare-v0.1.10';
   const validNames = [
     `${root}/`,
     `${root}/VERSION`,
-    `${root}/manifest.json`,
+    `${root}/${BUNDLE_MANIFEST_FILE}`,
     `${root}/scripts/deploy/cloudflare/run.mjs`,
     `${root}/scripts/deploy/cloudflare/future-helper.mjs`,
     `${root}/relay-rust/crates/relay-cloudflare/wrangler.toml`,
@@ -78,7 +79,7 @@ test('validateTarListing enforces archive safety without hardcoding inner bundle
   const validVerbose = [
     `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/`,
     `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/VERSION`,
-    `-rw-r--r-- 0/0 120 2026-01-01 00:00 ${root}/manifest.json`,
+    `-rw-r--r-- 0/0 120 2026-01-01 00:00 ${root}/${BUNDLE_MANIFEST_FILE}`,
     `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/scripts/deploy/cloudflare/run.mjs`,
     `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/scripts/deploy/cloudflare/future-helper.mjs`,
     `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/wrangler.toml`,
@@ -98,7 +99,7 @@ test('validateTarListing enforces archive safety without hardcoding inner bundle
     ['backslash path', `${root}\\evil`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}\\evil`],
     ['wrong top-level root', 'other-v0.1.10/VERSION', '-rw-r--r-- 0/0 10 2026-01-01 00:00 other-v0.1.10/VERSION'],
     ['non-directory root', `${root}`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}`],
-    ['line count mismatch', `${root}/VERSION\n${root}/manifest.json`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/VERSION`],
+    ['line count mismatch', `${root}/VERSION\n${root}/${BUNDLE_MANIFEST_FILE}`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/VERSION`],
     ['node_modules smuggled', `${root}/relay-rust/crates/relay-cloudflare/node_modules/evil/index.js`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/node_modules/evil/index.js`],
   ];
   for (const [label, names, verbose] of rejected) {
@@ -193,10 +194,6 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     await verifyPrebuiltArtifacts(bundleDir, RELAY_ONLY_DEPLOYMENT);
     await verifyPrebuiltArtifacts(bundleDir, FRONTEND_DEPLOYMENT);
 
-    // Source checkout without manifest.json returns null.
-    assert.equal(await readBundleManifest(repoDir), null);
-
-    // The extracted bundle's own run.mjs auto-detects manifest.json and validates all deployment modes.
     const validateBaseEnv = {
       ...process.env,
       CLOUDFLARE_API_TOKEN: 'cf-token-value',
@@ -207,6 +204,23 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     delete validateBaseEnv.WINDSHARE_WEB_ARTIFACT;
     delete validateBaseEnv.WINDSHARE_RELEASE_VERSION;
     delete validateBaseEnv.GITHUB_OUTPUT;
+
+    // Source checkout without the namespaced bundle manifest returns null and
+    // stays in source mode even when an unrelated root manifest.json is present.
+    assert.equal(await readBundleManifest(repoDir), null);
+    await writeFile(join(repoDir, 'manifest.json'), JSON.stringify({ name: 'unrelated-root-manifest' }) + '\n', 'utf8');
+    assert.equal(await readBundleManifest(repoDir), null);
+    const sourceCheck = spawnSync(process.execPath, [join(repoDir, BUNDLE_ENTRYPOINT_SCRIPT), '--validate'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: FULL_DEPLOYMENT },
+    });
+    assert.equal(sourceCheck.status, 0, `source run.mjs --validate failed with unrelated root manifest.json: ${sourceCheck.stderr}`);
+    const sourceEvent = JSON.parse(sourceCheck.stdout.trim());
+    assert.equal(sourceEvent.event, 'deployment_inputs_validated');
+    assert.equal(sourceEvent.build, SOURCE_BUILD);
+
+    // The extracted bundle's own run.mjs auto-detects cloudflare-bundle-manifest.json and validates all deployment modes.
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
       const check = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
         encoding: 'utf8',
@@ -295,9 +309,9 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip self-containe
     await writeFile(join(bundleDir, BUNDLE_VERSION_FILE), `v0.1.10\n${'f'.repeat(40)}\n`, 'utf8');
     await assert.rejects(() => readBundleManifest(bundleDir), /does not match/);
 
-    // Invalid manifest.json format fails loudly with a fork-sync hint.
+    // Invalid bundle manifest format fails loudly with a fork-sync hint.
     await writeFile(join(bundleDir, BUNDLE_MANIFEST_FILE), JSON.stringify({ format: 'windshare-cloudflare-bundle-v99' }), 'utf8');
-    await assert.rejects(() => readBundleManifest(bundleDir), /Unsupported.*sync your fork/);
+    await assert.rejects(() => readBundleManifest(bundleDir), /Unsupported cloudflare-bundle-manifest\.json format.*sync your fork/);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
