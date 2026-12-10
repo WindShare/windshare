@@ -47,11 +47,9 @@ fn ipc_preserves_non_utf8_unix_paths_for_explicit_host_rejection() {
 fn command_line_resolves_in_the_invoking_directory_without_scanning() {
     let cwd = root("invoker");
     let args = ["--compact", "--live-share", "资料.txt", "missing/folder"].map(OsString::from);
+    assert_eq!(launch::classify(&args), launch::LaunchKind::Interactive);
     let parsed = launch::parse(args, &cwd).unwrap();
-    assert_eq!(
-        parsed.failure_surface(),
-        launch::FailureSurface::TerminalOnly
-    );
+    assert_eq!(parsed.kind(), launch::LaunchKind::Interactive);
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact,
@@ -68,11 +66,12 @@ fn command_line_resolves_in_the_invoking_directory_without_scanning() {
 }
 
 #[test]
-fn file_manager_launch_preserves_mixed_roots_dash_names_and_graphical_surface() {
+fn file_manager_launch_preserves_mixed_roots_dash_names_and_interactive_kind() {
     let cwd = root("invoker");
-    let args = ["--file-manager-share", "-weird.txt", "folder"].map(OsString::from);
+    let args = ["--file-manager-share", "-weird.txt", "--host-check"].map(OsString::from);
+    assert_eq!(launch::classify(&args), launch::LaunchKind::Interactive);
     let parsed = launch::parse(args, &cwd).unwrap();
-    assert_eq!(parsed.failure_surface(), launch::FailureSurface::Graphical);
+    assert_eq!(parsed.kind(), launch::LaunchKind::Interactive);
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact,
@@ -84,7 +83,7 @@ fn file_manager_launch_preserves_mixed_roots_dash_names_and_graphical_surface() 
     assert_eq!(intent.source, EntrySource::FileManager);
     assert_eq!(
         intent.roots,
-        vec![cwd.join("-weird.txt"), cwd.join("folder")]
+        vec![cwd.join("-weird.txt"), cwd.join("--host-check")]
     );
 }
 
@@ -135,15 +134,69 @@ fn invalid_and_oversized_selections_are_never_truncated() {
 }
 
 #[test]
-fn empty_startup_selection_and_conflicting_modes_are_errors() {
+fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
     let cwd = root("invoker");
-    for args in [
-        vec!["--live-share"],
-        vec!["--file-manager-share"],
-        vec!["--preview", "--live-share", "file"],
-        vec!["--preview", "--file-manager-share", "file"],
-        vec!["--host-check", "file"],
+    for (args, expected_kind) in [
+        (vec!["--live-share"], launch::LaunchKind::Interactive),
+        (
+            vec!["--file-manager-share"],
+            launch::LaunchKind::Interactive,
+        ),
+        (
+            vec!["--compact", "--file-manager-share"],
+            launch::LaunchKind::Interactive,
+        ),
+        (
+            vec!["--compact", "--dispatch", "not-a-uuid"],
+            launch::LaunchKind::Interactive,
+        ),
+        (
+            vec!["--dispatch", "--host-check"],
+            launch::LaunchKind::Interactive,
+        ),
+        (
+            vec!["--preview", "--live-share", "file"],
+            launch::LaunchKind::Interactive,
+        ),
+        (
+            vec!["--preview", "--file-manager-share", "file"],
+            launch::LaunchKind::Interactive,
+        ),
+        (
+            vec!["--share-delay-ms=invalid", "--host-check"],
+            launch::LaunchKind::Interactive,
+        ),
+        (vec!["--unknown"], launch::LaunchKind::Interactive),
+        (vec!["--host-check", "file"], launch::LaunchKind::Diagnostic),
+        (
+            vec!["--compact", "--identity-check", "extra"],
+            launch::LaunchKind::Diagnostic,
+        ),
     ] {
-        assert!(launch::parse(args.into_iter().map(OsString::from), &cwd).is_err());
+        let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+        assert_eq!(launch::classify(&os_args), expected_kind);
+        let error = launch::parse(os_args, &cwd).err().expect("parse error");
+        assert_eq!(error.kind, expected_kind);
     }
+
+    for diagnostic_args in [
+        vec!["--host-check"],
+        vec!["--identity-check"],
+        vec!["--compact", "--host-check"],
+    ] {
+        let os_args: Vec<OsString> = diagnostic_args.into_iter().map(OsString::from).collect();
+        assert_eq!(launch::classify(&os_args), launch::LaunchKind::Diagnostic);
+        let parsed = launch::parse(os_args, &cwd).unwrap();
+        assert_eq!(parsed.kind(), launch::LaunchKind::Diagnostic);
+    }
+
+    let literal_flag_file = ["--live-share", "--host-check"].map(OsString::from);
+    assert_eq!(
+        launch::classify(&literal_flag_file),
+        launch::LaunchKind::Interactive
+    );
+    assert_eq!(
+        launch::parse(literal_flag_file, &cwd).unwrap().kind(),
+        launch::LaunchKind::Interactive
+    );
 }

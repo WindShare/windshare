@@ -1,6 +1,6 @@
 use crate::{Activation, EntrySource, ShareIntent};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 
@@ -20,74 +20,119 @@ pub enum Launch {
     IdentityCheck,
 }
 
-/// Distinguishes graphical entry points that must surface launch errors visibly
-/// from terminal/diagnostic commands that must never block scripts on a modal dialog.
+/// Distinguishes headless diagnostic probes (`--host-check`, `--identity-check`)
+/// from interactive application launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FailureSurface {
-    TerminalOnly,
-    Graphical,
+pub enum LaunchKind {
+    Interactive,
+    Diagnostic,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    pub kind: LaunchKind,
+}
+
+impl ParseError {
+    const fn interactive(message: String) -> Self {
+        Self {
+            message,
+            kind: LaunchKind::Interactive,
+        }
+    }
+
+    const fn diagnostic(message: String) -> Self {
+        Self {
+            message,
+            kind: LaunchKind::Diagnostic,
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
 impl Launch {
-    pub const fn failure_surface(&self) -> FailureSurface {
+    pub const fn kind(&self) -> LaunchKind {
         match self {
-            Self::HostCheck
-            | Self::IdentityCheck
-            | Self::Preview { .. }
-            | Self::Application {
-                activation:
-                    Activation::ShareSelection(ShareIntent {
-                        source: EntrySource::CommandLine,
-                        ..
-                    }),
-                ..
-            } => FailureSurface::TerminalOnly,
-            Self::Dispatch { .. } | Self::Application { .. } => FailureSurface::Graphical,
+            Self::HostCheck | Self::IdentityCheck => LaunchKind::Diagnostic,
+            Self::Application { .. } | Self::Dispatch { .. } | Self::Preview { .. } => {
+                LaunchKind::Interactive
+            }
         }
     }
 }
 
 const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
+const SHARE_DELAY_FLAG_PREFIX: &str = "--share-delay-ms=";
+
+/// Classifies leading flags before full argument parsing so platform startup
+/// hooks and pre-parse errors skip interactive handling for diagnostic probes
+/// without treating positional file paths as flags.
+pub fn classify(arguments: &[OsString]) -> LaunchKind {
+    for argument in arguments {
+        match argument.to_str() {
+            Some("--host-check" | "--identity-check") => return LaunchKind::Diagnostic,
+            Some("--compact" | "--preview") => {}
+            Some(value) if matches!(parse_share_delay(value), Some(Ok(_))) => {}
+            _ => return LaunchKind::Interactive,
+        }
+    }
+    LaunchKind::Interactive
+}
 
 /// # Errors
-/// Returns an actionable argument error without converting native paths to text.
-pub fn parse(arguments: impl IntoIterator<Item = OsString>, cwd: &Path) -> Result<Launch, String> {
+/// Returns an actionable argument error tagged with whether the caller invoked a
+/// diagnostic probe, without converting native paths to text.
+pub fn parse(
+    arguments: impl IntoIterator<Item = OsString>,
+    cwd: &Path,
+) -> Result<Launch, ParseError> {
     let mut arguments = arguments.into_iter();
     let mut compact = false;
     let mut preview = false;
     let mut delay_ms = DEFAULT_PREVIEW_DELAY_MS;
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
-            Some("--host-check") => return exclusive(arguments, Launch::HostCheck),
-            Some("--identity-check") => return exclusive(arguments, Launch::IdentityCheck),
+            Some("--host-check") => {
+                return exclusive(arguments, Launch::HostCheck).map_err(ParseError::diagnostic);
+            }
+            Some("--identity-check") => {
+                return exclusive(arguments, Launch::IdentityCheck).map_err(ParseError::diagnostic);
+            }
             Some("--dispatch") => {
                 let endpoint = arguments
                     .next()
-                    .ok_or("Missing dispatcher endpoint")?
+                    .ok_or_else(|| ParseError::interactive("Missing dispatcher endpoint".into()))?
                     .into_string()
-                    .map_err(|_| "Invalid dispatcher endpoint")?;
-                uuid::Uuid::parse_str(&endpoint).map_err(|_| "Invalid dispatcher endpoint")?;
-                return exclusive(arguments, Launch::Dispatch { endpoint });
+                    .map_err(|_| ParseError::interactive("Invalid dispatcher endpoint".into()))?;
+                uuid::Uuid::parse_str(&endpoint)
+                    .map_err(|_| ParseError::interactive("Invalid dispatcher endpoint".into()))?;
+                return exclusive(arguments, Launch::Dispatch { endpoint })
+                    .map_err(ParseError::interactive);
             }
             Some("--compact") => compact = true,
             Some("--preview") => preview = true,
             Some("--live-share") if !preview => {
-                return share_launch(arguments, cwd, EntrySource::CommandLine, compact);
+                return share_launch(arguments, cwd, EntrySource::CommandLine, compact)
+                    .map_err(ParseError::interactive);
             }
             Some("--file-manager-share") if !preview => {
-                return share_launch(arguments, cwd, EntrySource::FileManager, compact);
+                return share_launch(arguments, cwd, EntrySource::FileManager, compact)
+                    .map_err(ParseError::interactive);
             }
-            Some(value) if value.starts_with("--share-delay-ms=") => {
-                delay_ms = value["--share-delay-ms=".len()..]
-                    .parse()
-                    .map_err(|_| "--share-delay-ms requires an unsigned integer")?;
-            }
-            _ => {
-                return Err(format!(
-                    "Unsupported launch argument: {}",
-                    argument.display()
-                ));
-            }
+            Some(value) => match parse_share_delay(value) {
+                Some(Ok(parsed)) => delay_ms = parsed,
+                Some(Err(message)) => return Err(ParseError::interactive(message.into())),
+                None => return Err(unsupported_argument(argument.as_os_str())),
+            },
+            None => return Err(unsupported_argument(argument.as_os_str())),
         }
     }
     Ok(if preview {
@@ -98,6 +143,21 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>, cwd: &Path) -> Resul
             compact,
         }
     })
+}
+
+fn parse_share_delay(value: &str) -> Option<Result<u64, &'static str>> {
+    let raw = value.strip_prefix(SHARE_DELAY_FLAG_PREFIX)?;
+    Some(
+        raw.parse()
+            .map_err(|_| "--share-delay-ms requires an unsigned integer"),
+    )
+}
+
+fn unsupported_argument(argument: &OsStr) -> ParseError {
+    ParseError::interactive(format!(
+        "Unsupported launch argument: {}",
+        argument.display()
+    ))
 }
 
 fn share_launch(
