@@ -1,3 +1,4 @@
+mod bytes;
 mod catalog;
 mod config_failure;
 mod display_text;
@@ -7,6 +8,7 @@ mod preferences;
 mod receive;
 mod view;
 
+pub use bytes::{format_bytes, format_speed};
 pub use catalog::Text;
 pub use preferences::{LanguageChoice, LanguageSettings};
 

@@ -4,8 +4,7 @@ use super::{
 };
 use crate::{
     desktop::Desktop,
-    live::byte_size,
-    localization::{Language, Text, language},
+    localization::{Language, Text, format_bytes, language},
     model::{Page, SettingsSection},
     network::setting_row,
 };
@@ -466,7 +465,7 @@ impl Desktop {
                     .flex_wrap()
                     .gap(px(28.))
                     .child(metric(
-                        byte_size(view.status.remaining_bytes),
+                        format_bytes(view.status.remaining_bytes),
                         Text::AccountRemaining,
                     ))
                     .child(metric(

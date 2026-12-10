@@ -5,7 +5,7 @@ use super::{
 use crate::{
     desktop::Desktop,
     layout::FlowLayout,
-    localization::{Language, Text, language},
+    localization::{Language, Text, format_bytes, language},
 };
 use gpui::{Context, Div, ElementId, ObjectFit, SharedString, div, img, prelude::*, px};
 use std::sync::Arc;
@@ -43,7 +43,7 @@ pub(super) fn preview_meta_caption(preview: &ActiveReceivePreview) -> String {
             }
             _ => None,
         })
-        .map_or_default(Language::format_bytes);
+        .map_or_default(format_bytes);
     match &preview.content {
         PreviewContent::Image { width, height, .. } => {
             if size.is_empty() {

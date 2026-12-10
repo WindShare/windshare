@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     desktop::Desktop,
-    localization::{Language, Text, language},
+    localization::{Language, Text, format_bytes, language},
 };
 use gpui::{Div, FontWeight, Role, SharedString, Stateful, Window, div, prelude::*, px};
 use std::sync::Arc;
@@ -273,7 +273,7 @@ impl Desktop {
         let size = div().when_some(entry.size, |el, bytes| {
             el.child(
                 theme
-                    .caption(Language::format_bytes(bytes))
+                    .caption(format_bytes(bytes))
                     .font_features(tabular_figures()),
             )
         });

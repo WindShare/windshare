@@ -4,7 +4,7 @@ use super::state::{
 };
 use crate::{
     desktop::Desktop,
-    localization::{Language, Text},
+    localization::{Language, Text, format_bytes, format_speed},
     receiving::content_path_text,
 };
 use gpui::{Div, prelude::*, px};
@@ -57,8 +57,8 @@ impl Desktop {
             if transfer.discovery_complete && transfer.discovered_bytes > 0 {
                 parts.push(format!(
                     "{} / {}",
-                    Language::format_bytes(transfer.completed_bytes),
-                    Language::format_bytes(transfer.discovered_bytes)
+                    format_bytes(transfer.completed_bytes),
+                    format_bytes(transfer.discovered_bytes)
                 ));
             } else if transfer.completed_bytes > 0 {
                 parts.push(locale.saved_bytes_label(transfer.completed_bytes));
@@ -73,7 +73,7 @@ impl Desktop {
             }
             let total = transfer.discovered_bytes.max(transfer.completed_bytes);
             if total > 0 {
-                parts.push(Language::format_bytes(total));
+                parts.push(format_bytes(total));
             }
             return parts.join(" · ");
         }
@@ -87,11 +87,11 @@ impl Desktop {
             if transfer.discovered_bytes > 0 {
                 parts.push(format!(
                     "{} / {}",
-                    Language::format_bytes(transfer.completed_bytes),
-                    Language::format_bytes(transfer.discovered_bytes)
+                    format_bytes(transfer.completed_bytes),
+                    format_bytes(transfer.discovered_bytes)
                 ));
             } else if transfer.completed_bytes > 0 {
-                parts.push(Language::format_bytes(transfer.completed_bytes));
+                parts.push(format_bytes(transfer.completed_bytes));
             }
         } else {
             // While directory discovery is still streaming, report only monotonically
@@ -102,7 +102,7 @@ impl Desktop {
                 );
             }
             if transfer.completed_bytes > 0 {
-                parts.push(Language::format_bytes(transfer.completed_bytes));
+                parts.push(format_bytes(transfer.completed_bytes));
             }
         }
         parts.join(" · ")
@@ -119,7 +119,7 @@ impl Desktop {
         {
             return None;
         }
-        let mut parts = vec![Language::format_speed(transfer.bytes_per_second)];
+        let mut parts = vec![format_speed(transfer.bytes_per_second)];
         if show_eta && transfer.discovery_complete && transfer.discovered_bytes > 0 {
             let remaining = transfer
                 .discovered_bytes

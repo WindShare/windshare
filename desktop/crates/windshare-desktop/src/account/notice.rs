@@ -2,8 +2,7 @@ use super::AccountPage;
 use crate::{
     desktop::Desktop,
     flow_state::ShareFlow,
-    live::byte_size,
-    localization::{Language, Text, language},
+    localization::{Language, Text, format_bytes, language},
     model::{Action, Page, SettingsSection, Share, ShareState},
 };
 use gpui::{Div, prelude::*, px};
@@ -87,7 +86,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
                 return format!(
                     "{} · {}",
                     locale.text(Text::AccountRemaining),
-                    byte_size(value.remaining_bytes)
+                    format_bytes(value.remaining_bytes)
                 );
             }
         },
