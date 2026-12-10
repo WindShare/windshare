@@ -330,6 +330,29 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 			t.Fatalf("unsafe advertised_relay_url leaked into log record: %v", record)
 		}
 	})
+
+	t.Run("setup websocket endpoint logs advertised_relay_url", func(t *testing.T) {
+		var logs bytes.Buffer
+		store := &memoryStore{}
+		service := New(Dependencies{
+			Store: store,
+			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example"})
+			}),
+			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		_, err := service.Run(t.Context(), Request{URL: "wss://relay.example" + networkendpoint.WebSocketPath, Operation: AddProfile, Anonymous: true}, nil)
+		if err == nil || err.Error() != webSocketEndpointMessage+`; use the advertised relay_url "https://relay.example"` {
+			t.Fatalf("Run error = %v", err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Fatalf("log json: %v (%q)", err, logs.String())
+		}
+		if record["msg"] != "relay_setup_failed" || record["advertised_relay_url"] != "https://relay.example" {
+			t.Fatalf("unexpected websocket endpoint log record: %v", record)
+		}
+	})
 }
 
 func sizedRelayURL(size int) string {
@@ -375,13 +398,13 @@ func TestRelayIdentityMismatchNamesAdvertisedRelayURL(t *testing.T) {
 			name:       "websocket endpoint takes precedence",
 			entered:    "wss://relay.example" + networkendpoint.WebSocketPath,
 			advertised: "https://relay.example",
-			want:       `this is the WebSocket endpoint. Use the advertised relay_url "https://relay.example"`,
+			want:       `this is the WebSocket endpoint; use the advertised relay_url "https://relay.example"`,
 		},
 		{
 			name:       "websocket endpoint at echo length limit",
 			entered:    atLimit + networkendpoint.WebSocketPath,
 			advertised: atLimit,
-			want:       webSocketEndpointMessage + `. Use the advertised relay_url "` + atLimit + `"`,
+			want:       webSocketEndpointMessage + `; use the advertised relay_url "` + atLimit + `"`,
 		},
 		{
 			name:       "websocket endpoint omits oversized advertised URL",
@@ -423,6 +446,9 @@ func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
 		{name: "control byte", advertised: "https://relay.example/\nforged"},
 		{name: "C1 control", advertised: "https://relay.example/\u009bforged"},
 		{name: "bidi override", advertised: "https://relay.example/\u202eforged"},
+		{name: "literal double quote", advertised: `https://relay.example/a"b`},
+		{name: "backslash", advertised: `https://relay.example/a\b`},
+		{name: "private-use non-printable", advertised: "https://relay.example/\ue000"},
 		{name: "dot segment", advertised: "https://relay.example/.."},
 		{name: "oversized", advertised: sizedRelayURL(maximumAdvertisedRelayURLBytes + 1)},
 	} {
@@ -438,6 +464,35 @@ func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
 			}
 			if len(store.saved.Profiles) != 0 {
 				t.Fatalf("mismatched relay was saved: %+v", store.saved.Profiles)
+			}
+		})
+	}
+}
+
+func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		entered string
+	}{
+		{name: "embedded space", entered: "https://relay.example/my team"},
+		{name: "trailing space in path", entered: "ws://relay.example/team "},
+		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b"},
+		{name: "BOM in path", entered: "wss://relay.example/\ufeff"},
+		{name: "backslash in path", entered: `https://relay.example/a\b`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			service := New(Dependencies{
+				Store: &memoryStore{},
+				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					t.Fatalf("unexpected network discovery request for %q: %s", test.entered, req.URL)
+					return nil, nil
+				}),
+			})
+			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
+			if err == nil || err.Error() != "relay discovery requires an HTTP(S) base URL" {
+				t.Fatalf("error = %v, want base URL rejection", err)
 			}
 		})
 	}

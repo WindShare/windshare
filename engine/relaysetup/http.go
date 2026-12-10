@@ -173,7 +173,7 @@ func (failure *relayIdentityError) Error() string {
 		if failure.advertised == "" {
 			return webSocketEndpointMessage + "; use the relay base URL instead"
 		}
-		return fmt.Sprintf("%s. Use the advertised relay_url %q", webSocketEndpointMessage, failure.advertised)
+		return fmt.Sprintf("%s; use the advertised relay_url %q", webSocketEndpointMessage, failure.advertised)
 	}
 	if failure.advertised == "" {
 		return relayIdentityMismatchMessage
@@ -419,21 +419,29 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
+// discoveryBaseURL validates the raw address after ws(s) scheme normalization
+// so spaces, BOMs, or backslashes cannot be masked by url.URL.String() escaping.
 func discoveryBaseURL(address string) (*url.URL, error) {
-	parsed, err := url.Parse(address)
+	normalized := normalizeDiscoveryScheme(address)
+	parsed, err := url.Parse(normalized)
 	if err != nil {
 		return nil, errors.New("invalid relay URL")
 	}
-	switch parsed.Scheme {
-	case "wss":
-		parsed.Scheme = "https"
-	case "ws":
-		parsed.Scheme = "http"
-	}
-	if relayconfig.ValidateFrontURL(parsed.String()) != nil {
+	if relayconfig.ValidateFrontURL(normalized) != nil {
 		return nil, errors.New("relay discovery requires an HTTP(S) base URL")
 	}
 	return parsed, nil
+}
+
+func normalizeDiscoveryScheme(raw string) string {
+	switch {
+	case len(raw) >= len("wss://") && strings.EqualFold(raw[:len("wss://")], "wss://"):
+		return "https://" + raw[len("wss://"):]
+	case len(raw) >= len("ws://") && strings.EqualFold(raw[:len("ws://")], "ws://"):
+		return "http://" + raw[len("ws://"):]
+	default:
+		return raw
+	}
 }
 
 // validAdvertisedRelayURL enforces the same base-URL contract as discover() in
@@ -444,7 +452,7 @@ func validAdvertisedRelayURL(advertised string) bool {
 	if advertised == "" || len(advertised) > maximumAdvertisedRelayURLBytes || !utf8.ValidString(advertised) {
 		return false
 	}
-	if strings.ContainsFunc(advertised, isUnsafeDisplayRune) {
+	if strings.ContainsFunc(advertised, isUnsafeAdvertisedURLRune) {
 		return false
 	}
 	if _, err := discoveryBaseURL(advertised); err != nil {
@@ -454,9 +462,17 @@ func validAdvertisedRelayURL(advertised string) bool {
 	return err == nil
 }
 
-func isUnsafeDisplayRune(value rune) bool {
-	return unicode.IsSpace(value) || unicode.IsControl(value) ||
-		unicode.Is(unicode.Cf, value) || unicode.Is(unicode.Zl, value) || unicode.Is(unicode.Zp, value)
+// isUnsafeControlOrFormatRune matches control, format/bidi, and Unicode
+// line/paragraph separator runes that can forge terminal or UI display.
+func isUnsafeControlOrFormatRune(value rune) bool {
+	return unicode.IsControl(value) || unicode.Is(unicode.Cf, value) ||
+		unicode.Is(unicode.Zl, value) || unicode.Is(unicode.Zp, value)
+}
+
+// isUnsafeAdvertisedURLRune additionally rejects whitespace, non-printable
+// runes, and literal quotes so %q always echoes the advertised URL verbatim.
+func isUnsafeAdvertisedURLRune(value rune) bool {
+	return unicode.IsSpace(value) || isUnsafeControlOrFormatRune(value) || !unicode.IsPrint(value) || value == '"'
 }
 
 func sameRelay(left, right string) bool {
