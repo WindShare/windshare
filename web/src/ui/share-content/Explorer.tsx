@@ -1,3 +1,4 @@
+import { AppIcon } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { selectionSummary } from '../draft/presentation'
 import { receiverCopy } from '../locales/receiver'
@@ -12,7 +13,6 @@ import {
   type SingleFileDownloadReadiness,
   type SingleFileDownloadState,
 } from './single-file-admission'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 
 type ExplorerViewMode = 'list' | 'grid'
 type BrowseCopy = typeof receiverCopy.en.browse
@@ -74,7 +74,7 @@ function EntryBody({ row, isDirectory, showPreviewCue, t }: {
   return <>
     <span className="entry-main">
       <span className={`entry-icon-badge entry-icon-${icon}`}>
-        <ReceiverIcon name={icon} className="entry-icon" />
+        <AppIcon name={icon} className="entry-icon" />
         {display?.badge !== null && display !== null &&
           <span className="entry-ext-tag" aria-hidden="true">{display.badge}</span>}
       </span>
@@ -86,8 +86,8 @@ function EntryBody({ row, isDirectory, showPreviewCue, t }: {
     <span className="entry-metadata">{meta}</span>
     <span className={`entry-action-indicator${showPreviewCue ? ' entry-action-preview' : ''}${isDirectory ? ' entry-action-folder' : ''}`}
       aria-hidden="true">
-      {isDirectory && <><span className="entry-action-label">{t.open}</span><ReceiverIcon name="chevron-right" /></>}
-      {showPreviewCue && <><ReceiverIcon name="eye" /><span className="entry-action-label">{t.preview}</span></>}
+      {isDirectory && <><span className="entry-action-label">{t.open}</span><AppIcon name="chevron-right" /></>}
+      {showPreviewCue && <><AppIcon name="eye" /><span className="entry-action-label">{t.preview}</span></>}
     </span>
   </>
 }
@@ -135,7 +135,7 @@ function SelectionExplorerRow({ row, previewable, actions, t }: {
         <button type="button" className="entry-row-action entry-preview-action"
           aria-label={t.previewItem(row.name)} title={t.preview}
           onClick={event => actions.preview(row.id, event.currentTarget)}>
-          <ReceiverIcon name="eye" />
+          <AppIcon name="eye" />
         </button>
       ) : (
         <span className="entry-row-action-spacer" aria-hidden="true" />
@@ -178,7 +178,7 @@ function BrowseExplorerRow({ row, previewable, downloadReadiness, actions, t }: 
         aria-label={buttonMeta.ariaLabel}
         title={buttonMeta.title}
         onClick={() => actions.download(row.id)}>
-        <ReceiverIcon name={fileState.downloading ? 'clock' : 'download'} />
+        <AppIcon name={fileState.downloading ? 'clock' : 'download'} />
       </button>
     )}
   </li>
@@ -225,8 +225,8 @@ export function Explorer({
         <nav className="breadcrumbs" aria-label={t.currentDirectory}>
           {breadcrumbs.map((crumb, index) => <span key={crumb.id}>
             {index === 0
-              ? <span className="breadcrumbs-icon" aria-hidden="true"><ReceiverIcon name="folder" /></span>
-              : <span className="breadcrumb-separator" aria-hidden="true"><ReceiverIcon name="chevron-right" /></span>}
+              ? <span className="breadcrumbs-icon" aria-hidden="true"><AppIcon name="folder" /></span>
+              : <span className="breadcrumb-separator" aria-hidden="true"><AppIcon name="chevron-right" /></span>}
             <button type="button" title={crumb.name ?? t.sharedFiles} disabled={index === breadcrumbs.length - 1}
               aria-current={index === breadcrumbs.length - 1 ? 'location' : undefined}
               onClick={() => actions.openBreadcrumb(index)}>{crumb.name ?? t.sharedFiles}</button>
@@ -237,17 +237,17 @@ export function Explorer({
             <button type="button" className={viewMode === 'list' ? 'view-option-active' : ''}
               aria-label={t.listView} title={t.listView} aria-pressed={viewMode === 'list'}
               onClick={() => selectView('list')}>
-              <ReceiverIcon name="view-list" />
+              <AppIcon name="view-list" />
             </button>
             <button type="button" className={viewMode === 'grid' ? 'view-option-active' : ''}
               aria-label={t.gridView} title={t.gridView} aria-pressed={viewMode === 'grid'}
               onClick={() => selectView('grid')}>
-              <ReceiverIcon name="view-grid" />
+              <AppIcon name="view-grid" />
             </button>
           </div>
           <button className={`selection-mode-action${draft.mode === 'selection' ? ' selection-mode-active' : ''}`}
             type="button" onClick={draft.mode === 'selection' ? actions.exitSelection : actions.enterSelection}>
-            <ReceiverIcon name={draft.mode === 'selection' ? 'check' : 'select'} />
+            <AppIcon name={draft.mode === 'selection' ? 'check' : 'select'} />
             {draft.mode === 'selection' ? t.doneSelecting : t.selectItems}
           </button>
         </div>
@@ -291,9 +291,9 @@ export function Explorer({
         </ul>
       </>}
       {pageCount > 1 && <nav className="directory-pagination" aria-label={t.directoryPages}>
-        <button type="button" disabled={pageIndex === 0} onClick={() => actions.showPage(pageIndex - 1)}><ReceiverIcon name="chevron-left" />{t.previous}</button>
+        <button type="button" disabled={pageIndex === 0} onClick={() => actions.showPage(pageIndex - 1)}><AppIcon name="chevron-left" />{t.previous}</button>
         <span>{t.page(pageIndex + 1, pageCount)}</span>
-        <button type="button" disabled={pageIndex + 1 >= pageCount} onClick={() => actions.showPage(pageIndex + 1)}>{t.next}<ReceiverIcon name="chevron-right" /></button>
+        <button type="button" disabled={pageIndex + 1 >= pageCount} onClick={() => actions.showPage(pageIndex + 1)}>{t.next}<AppIcon name="chevron-right" /></button>
       </nav>}
     </div>
     {omittedCount > 0n && <p className="directory-notice directory-omitted">

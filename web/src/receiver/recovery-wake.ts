@@ -87,8 +87,12 @@ function defaultDocumentTarget(): VisibilityEventTarget | undefined {
 export class RecoveryWake {
   readonly #waiting = new Set<() => void>()
 
-  request(): void {
-    for (const wake of this.#waiting) wake()
+  request(): boolean {
+    if (this.#waiting.size === 0) return false
+    const waiters = [...this.#waiting]
+    this.#waiting.clear()
+    for (const wake of waiters) wake()
+    return true
   }
 
   async sleep(clock: ReconnectClock, milliseconds: number, signal: AbortSignal): Promise<void> {

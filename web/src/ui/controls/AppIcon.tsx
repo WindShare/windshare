@@ -28,16 +28,22 @@ const ICON_PATHS = {
   monitor: 'M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1Zm5 15h6m-3-3v3',
   'view-list': 'M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01',
   'view-grid': 'M4 5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1Zm10 0a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1ZM4 15a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1Zm10 0a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1Z',
+  refresh: 'M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6',
+  'wifi-off': 'M2 2 22 22M8.5 16.5a5 5 0 0 1 7 0M5 12.86a10 10 0 0 1 5.17-2.69M16.72 11.06A10.94 10.94 0 0 1 19 12.55M10.71 5.05A16 16 0 0 1 22.58 9M1.42 9a15.91 15.91 0 0 1 4.7-2.88M12 20h.01',
+  clipboard: 'M9 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3M9 2h6v4H9Z',
+  link: 'M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71',
+  'arrow-left': 'M19 12H5m6 6-6-6 6-6',
 } as const
 
-export type ReceiverIconName = keyof typeof ICON_PATHS
+export type AppIconName = keyof typeof ICON_PATHS
 
 /** Labels and status text remain with the control that owns their meaning. */
-export function ReceiverIcon({ name, className = '' }: {
-  readonly name: ReceiverIconName
+export function AppIcon({ name, className = '' }: {
+  readonly name: AppIconName
   readonly className?: string
 }) {
-  return <svg className={`receiver-icon ${className}`} viewBox="0 0 24 24" fill="none"
+  const iconClass = className ? `app-icon ${className}` : 'app-icon'
+  return <svg className={iconClass} viewBox="0 0 24 24" fill="none"
     stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"
     aria-hidden="true" focusable="false"><path d={ICON_PATHS[name]} /></svg>
 }

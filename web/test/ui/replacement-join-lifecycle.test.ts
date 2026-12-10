@@ -13,6 +13,7 @@ import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import * as outputContract from '../../src/output/backends/contract'
 import { RELAY_ERROR } from '../../src/transport/relay/protocol'
 import { RelayReceiverError } from '../../src/transport/relay/receiver'
+import type { ReceiverSurfaceState } from '../../src/document/owner'
 import { ReceiverController } from '../../src/ui/controller'
 import { createMockDownloadWindow } from '../output/opfs-fixture'
 import {
@@ -21,6 +22,7 @@ import {
   entry as photoEntry,
   identity,
   identityText,
+  turn,
   waitForController,
 } from './v2-preview-fixture'
 
@@ -260,7 +262,7 @@ describe('ReceiverController replacement join lifecycle', () => {
     expect(joining.selectedVisibleBytes).toBe(0n)
     expect(joining.directoryRetryable).toBe(false)
     expect(controller.presentation.task.getSnapshot().hasContent).toBe(false)
-    expect(controller.presentation.surface.getSnapshot()).toBe(true)
+    expect(controller.presentation.surface.getSnapshot()).toBe('active')
 
     // Supersede B with C while still joining; Share A's suspended state must survive.
     controller.openLocation({ capabilityInput: linkC, pageUrl: PAGE_URL })
@@ -416,15 +418,398 @@ describe('ReceiverController replacement join lifecycle', () => {
     controller.cancelJoin()
     const cancelled = controller.getSnapshot()
     expect(closed).toBe(true)
-    expect(cancelled.phase).toBe('awaiting-key')
-    expect(cancelled.status).toBe('cancelled')
+    expect(cancelled.phase).toBe('idle')
+    expect(cancelled.idleReason).toBe('cancelled')
+    expect(cancelled.replacementStatus).toBeNull()
     expect(cancelled.share).toBeNull()
     expect(cancelled.breadcrumbs).toEqual([])
     expect(cancelled.pageCount).toBe(0)
     expect(cancelled.omittedCount).toBe(0n)
     expect(controller.presentation.task.getSnapshot().hasContent).toBe(false)
-    expect(controller.presentation.surface.getSnapshot()).toBe(false)
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('idle')
+    expect(controller.presentation.surface.getSnapshot()).toBe('cancelled')
 
+    await controller.dispose()
+  })
+
+  it('publishes joining before awaiting async preview teardown and still gates dial and cancellation cleanly', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(55)
+    const linkB = await makeShareLink(56)
+    const linkC = await makeShareLink(57)
+    const closeGates: ReturnType<typeof deferred<void>>[] = []
+    const basePhoto = makeSinglePhotoShare(55)
+    const previewBase = diagnosticImageJoined()
+    const previewSpy = vi.fn(async () => {
+      const session = await previewBase.preview()
+      const gate = deferred<void>()
+      closeGates.push(gate)
+      return {
+        ...session,
+        close: () => gate.promise,
+      }
+    })
+    const photoShare = {
+      ...basePhoto.share,
+      automaticPhotoPreview: previewSpy,
+      preview: previewSpy,
+    } as unknown as JoinedBrowserShare
+    const joinedInputs: string[] = []
+    const gateway = {
+      join: vi.fn(async (input: string, _pageUrl: string, signal?: AbortSignal) => {
+        joinedInputs.push(input)
+        if (input === linkA) return photoShare
+        return await new Promise<JoinedBrowserShare>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(
+      controller,
+      s => s.share?.kind === 'photo' && s.preview.state === 'image' && s.output.offers?.kind === 'ready',
+    )
+    expect(closeGates).toHaveLength(1)
+
+    // Replacement join B enters joining and clears preview while preview close is still pending,
+    // without starting gateway.join(B) yet.
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    const joiningB = await waitForController(controller, s => s.phase === 'joining')
+    expect(joiningB.preview.state).toBe('idle')
+    expect(joinedInputs).toEqual([linkA])
+
+    // Cancelling during pending preview close restores share A and prevents stale dial B.
+    controller.cancelJoin()
+    await waitForController(
+      controller,
+      s => s.phase === 'browsing' && s.share?.kind === 'photo' && s.preview.state === 'image',
+    )
+    closeGates[0]!.resolve(undefined)
+    await turn()
+    expect(joinedInputs).toEqual([linkA])
+    expect(closeGates).toHaveLength(2)
+
+    // A non-cancelled replacement join C also enters joining immediately, then dials after close settles.
+    controller.openLocation({ capabilityInput: linkC, pageUrl: PAGE_URL })
+    const joiningC = await waitForController(controller, s => s.phase === 'joining')
+    expect(joiningC.preview.state).toBe('idle')
+    expect(joinedInputs).toEqual([linkA])
+
+    closeGates[1]!.resolve(undefined)
+    await vi.waitFor(() => expect(joinedInputs).toEqual([linkA, linkC]))
+
+    await controller.dispose()
+  })
+})
+
+describe('ReceiverController joining stage session identity and recovery', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('advances joinSessionId when a new share link supersedes an active initial join', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(61)
+    const linkB = await makeShareLink(62)
+    const pendingJoins: ReturnType<typeof deferred<JoinedBrowserShare>>[] = []
+    const gateway = {
+      join: vi.fn((_input, _pageUrl, _signal, recovery) => {
+        const gate = deferred<JoinedBrowserShare>()
+        pendingJoins.push(gate)
+        recovery?.onState?.({ kind: 'connecting', mode: 'initial' })
+        return gate.promise
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
+    const firstSessionId = controller.getSnapshot().joinSessionId
+    expect(firstSessionId).toBeGreaterThan(0)
+    expect(controller.presentation.connection.getSnapshot().joinSessionId).toBe(firstSessionId)
+
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    await waitForController(controller, s =>
+      s.phase === 'joining'
+      && s.connection.kind === 'idle'
+      && s.connection.join !== undefined
+      && s.joinSessionId !== firstSessionId)
+    const secondSessionId = controller.getSnapshot().joinSessionId
+    expect(secondSessionId).toBeGreaterThan(firstSessionId)
+    expect(controller.presentation.connection.getSnapshot().joinSessionId).toBe(secondSessionId)
+    expect(pendingJoins).toHaveLength(2)
+
+    await controller.dispose()
+  })
+
+  it('preserves joinSessionId and exposes reconnect recovery while initial root browse is still pending', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(63)
+    const joinGate = deferred<JoinedBrowserShare>()
+    const rootGate = deferred<BrowsePage>()
+    const rootId = identityText(163)
+    const root = makeDirectory(163, rootId, [], [rootId])
+    let emitConnection: ((snapshot: import('../../src/receiver/connection-state').ReceiverConnectionSnapshot) => void) | undefined
+    const reconnectSpy = vi.fn()
+    const firstFile: CatalogEntry = Object.freeze({
+      kind: 'file',
+      id: identity(164),
+      idText: identityText(164),
+      name: 'notes.txt',
+      expectedSize: 128n,
+    })
+    const secondFile: CatalogEntry = Object.freeze({
+      kind: 'file',
+      id: identity(165),
+      idText: identityText(165),
+      name: 'archive.zip',
+      expectedSize: 256n,
+    })
+    const uncommittedShare = {
+      descriptor: {
+        shareInstance: identity(63),
+        shareInstanceId: identityText(63),
+        syntheticRoot: identity(163),
+        syntheticRootId: rootId,
+      },
+      recoveryIdentity: 'initial.63',
+      protocolSessionId: identityText(113),
+      protocolSessionIdentity: identityText(113),
+      selection: new SelectionPolicy(true),
+      replaceSelection(this: { selection: SelectionPolicy }, next: SelectionPolicy) { this.selection = next },
+      rootDirectory: () => root,
+      page: () => rootGate.promise,
+      createBrowseSession: () => ({
+        page: () => rootGate.promise,
+        peekCachedPage: () => undefined,
+        cancel: () => undefined,
+      }),
+      subscribeCatalogScanProgress: () => () => undefined,
+      subscribePathActivity: () => () => undefined,
+      subscribeConnection: (listener: NonNullable<typeof emitConnection>) => {
+        emitConnection = listener
+        listener({ kind: 'connected' })
+        return () => { emitConnection = undefined }
+      },
+      subscribeProtocolGeneration: () => () => undefined,
+      requestReconnect: reconnectSpy,
+      inspectSelection: async () => Object.freeze({
+        kind: 'tree' as const,
+        suggestedName: 'Shared files',
+        rootPath: Object.freeze([]),
+        knownFileCount: 2,
+        knownBytes: 384n,
+        complete: true,
+      }),
+      close: async () => undefined,
+    } as unknown as JoinedBrowserShare
+    const gateway = {
+      join: vi.fn((_input, _pageUrl, _signal, recovery) => {
+        recovery?.onState?.({ kind: 'connecting', mode: 'initial' })
+        return joinGate.promise
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
+    const sessionId = controller.presentation.connection.getSnapshot().joinSessionId
+    expect(sessionId).toBeGreaterThan(0)
+
+    joinGate.resolve(uncommittedShare)
+    await waitForController(controller, s => s.connection.kind === 'connected' && s.browse.kind === 'loading')
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.connection.getSnapshot().joinSessionId).toBe(sessionId)
+
+    const retryAt = Date.now() + 5_000
+    emitConnection?.({ kind: 'reconnecting', activity: { kind: 'waiting', reason: 'backoff', retryAt } })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.connection.getSnapshot()).toMatchObject({
+      joinSessionId: sessionId,
+      connection: { kind: 'reconnecting', activity: { kind: 'waiting', reason: 'backoff', retryAt } },
+    })
+
+    controller.requestReconnect()
+    expect(reconnectSpy).toHaveBeenCalledTimes(1)
+
+    emitConnection?.({ kind: 'connected' })
+    rootGate.resolve(Object.freeze({
+      directory: root,
+      pageIndex: 0,
+      pageCount: 1,
+      omittedCount: 0n,
+      entries: Object.freeze([firstFile, secondFile]),
+    }))
+    await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('workspace')
+
+    await controller.dispose()
+  })
+
+  it('dismisses a terminal initial-join failure cleanly and stays a no-op while browsing a committed share', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(71)
+    const linkB = await makeShareLink(72)
+    let failInitialJoin = true
+    const committedShare = makeMultiPageShare(72).share
+    let joinCalls = 0
+    const gateway = {
+      join: async (input: string) => {
+        joinCalls += 1
+        if (input === linkA && failInitialJoin) {
+          throw new RelayReceiverError('denied', {
+            relayError: { code: RELAY_ERROR.accessDenied, retryAfterMilliseconds: 0 },
+          })
+        }
+        if (input === linkB) throw new Error('replacement failed')
+        return committedShare
+      },
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'failed' && s.error !== null)
+    expect(controller.getSnapshot().connection).toEqual({ kind: 'unavailable', reason: 'access-denied' })
+    expect(controller.presentation.surface.getSnapshot()).toBe('active')
+
+    controller.dismissJoinFailure()
+    expect(controller.getSnapshot()).toMatchObject({
+      phase: 'idle',
+      idleReason: 'enter-another',
+      replacementStatus: null,
+      connection: { kind: 'idle' },
+      share: null,
+      error: null,
+      reportUrl: null,
+    })
+    expect(controller.presentation.surface.getSnapshot()).toBe('enter-another')
+
+    // Dismissing cleared navigation deduplication and terminal access-denied state, so retrying opens cleanly.
+    failInitialJoin = false
+    controller.openLocation({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.surface.getSnapshot()).toBe('active')
+    await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
+    expect(joinCalls).toBe(2)
+
+    // A failed replacement restores the committed share with an error banner; dismissJoinFailure must not clear it.
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'browsing' && s.error !== null)
+    controller.dismissJoinFailure()
+    expect(controller.getSnapshot().phase).toBe('browsing')
+    expect(controller.getSnapshot().share).not.toBeNull()
+    expect(controller.getSnapshot().error).not.toBeNull()
+    expect(controller.presentation.surface.getSnapshot()).toBe('active')
+
+    await controller.dispose()
+  })
+})
+
+describe('ReceiverController viewStage and surface projections', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('isolates viewStage notifications to coarse stage transitions without firing on join ticks or path activity', async () => {
+    const windowPort = stubPortableOutput()
+    const linkA = await makeShareLink(81)
+    const linkB = await makeShareLink(82)
+    let emitPathActivity: ((activity: { lanes: readonly { laneId: number; laneEpoch: number; route: 'direct'; recentContent: boolean }[] }) => void) | undefined
+    const baseShare = makeMultiPageShare(81)
+    const shareA = {
+      ...baseShare.share,
+      subscribePathActivity: (listener: NonNullable<typeof emitPathActivity>) => {
+        emitPathActivity = listener
+        return () => { emitPathActivity = undefined }
+      },
+    } as unknown as JoinedBrowserShare
+    let attempt = 0
+    let firstJoinGate: ReturnType<typeof deferred<JoinedBrowserShare>> | undefined
+    let firstJoinState: ((state: { kind: 'waiting'; mode: 'initial'; reason: 'unreachable'; delayMilliseconds: number; nextAttemptAt: number; cooldownUntil: number }) => void) | undefined
+    const gateway = {
+      join: vi.fn((input: string, _pageUrl: string, _signal?: AbortSignal, options?: { onState?: (state: unknown) => void }) => {
+        attempt += 1
+        if (attempt === 1) {
+          firstJoinGate = deferred<JoinedBrowserShare>()
+          firstJoinState = state => options?.onState?.(state)
+          options?.onState?.({ kind: 'connecting', mode: 'initial' })
+          return firstJoinGate.promise
+        }
+        if (input === linkA) return Promise.resolve(shareA)
+        return Promise.reject(new Error('replacement unavailable'))
+      }),
+    } as unknown as BrowserReceiverGateway
+
+    const controller = new ReceiverController(gateway, { windowPort })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('idle')
+    expect(controller.presentation.surface.getSnapshot()).toBe('idle')
+    const observedStages: string[] = []
+    const observedSurface: ReceiverSurfaceState[] = []
+    const unsubscribeStage = controller.presentation.viewStage.subscribe(() => {
+      observedStages.push(controller.presentation.viewStage.getSnapshot())
+    })
+    const unsubscribeSurface = controller.presentation.surface.subscribe(() => {
+      observedSurface.push(controller.presentation.surface.getSnapshot())
+    })
+
+    controller.initialize({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    // Entering joining must publish synchronously on an idle controller so DocumentOwner
+    // transitions opening -> receiver atomically without an intermediate idle snapshot.
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.surface.getSnapshot()).toBe('active')
+    expect(observedStages).toEqual(['joining'])
+    expect(observedSurface).toEqual(['active'])
+    await waitForController(controller, s => s.phase === 'joining' && s.connection.kind === 'idle' && s.connection.join !== undefined)
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(observedStages).toEqual(['joining'])
+    expect(observedSurface).toEqual(['active'])
+
+    // Join-state countdown/wait updates stay inside the connection region and must not re-fire viewStage.
+    firstJoinState?.({
+      kind: 'waiting',
+      mode: 'initial',
+      reason: 'unreachable',
+      delayMilliseconds: 2_000,
+      nextAttemptAt: Date.now() + 2_000,
+      cooldownUntil: Date.now() + 1_000,
+    })
+    expect(observedStages).toEqual(['joining'])
+    expect(observedSurface).toEqual(['active'])
+
+    firstJoinGate!.reject(new Error('sender offline'))
+    await waitForController(controller, s => s.phase === 'failed' && s.error !== null)
+    expect(controller.getSnapshot().connection).toEqual({ kind: 'idle' })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('join-failed')
+    expect(observedStages).toEqual(['joining', 'join-failed'])
+    expect(observedSurface).toEqual(['active'])
+
+    controller.dismissJoinFailure()
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('idle')
+    expect(controller.presentation.surface.getSnapshot()).toBe('enter-another')
+    expect(observedStages).toEqual(['joining', 'join-failed', 'idle'])
+    expect(observedSurface).toEqual(['active', 'enter-another'])
+
+    controller.openLocation({ capabilityInput: linkA, pageUrl: PAGE_URL })
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('joining')
+    expect(controller.presentation.surface.getSnapshot()).toBe('active')
+    await waitForController(controller, s => s.phase === 'browsing' && s.share !== null)
+    expect(controller.presentation.viewStage.getSnapshot()).toBe('workspace')
+    expect(observedSurface).toEqual(['active', 'enter-another', 'active'])
+    const notificationsBeforeActivity = observedStages.length
+
+    // High-frequency pathActivity updates and selection edits must not notify viewStage subscribers.
+    emitPathActivity?.({ lanes: [{ laneId: 1, laneEpoch: 1, route: 'direct', recentContent: true }] })
+    emitPathActivity?.({ lanes: [{ laneId: 1, laneEpoch: 1, route: 'direct', recentContent: false }] })
+    controller.toggleSelection(baseShare.folderEntry.idText)
+    expect(observedStages).toHaveLength(notificationsBeforeActivity)
+    expect(observedSurface).toEqual(['active', 'enter-another', 'active'])
+
+    // Replacement join transitions workspace -> joining -> workspace on failure rollback.
+    controller.openLocation({ capabilityInput: linkB, pageUrl: PAGE_URL })
+    await waitForController(controller, s => s.phase === 'browsing' && s.error !== null)
+    expect(observedStages.slice(notificationsBeforeActivity)).toEqual(['joining', 'workspace'])
+    expect(observedSurface).toEqual(['active', 'enter-another', 'active'])
+
+    unsubscribeStage()
+    unsubscribeSurface()
     await controller.dispose()
   })
 })

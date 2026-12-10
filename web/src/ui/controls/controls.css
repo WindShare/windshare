@@ -1,5 +1,5 @@
 /* Specificity (0,1,0) overrides index.css element reset while staying easy to specialize. */
-.receiver-shell :where(button),
+.app-shell :where(button),
 .detail-sheet :where(button) {
   display: inline-flex;
   align-items: center;
@@ -23,14 +23,14 @@
     box-shadow 150ms var(--receiver-ease, ease),
     transform 120ms var(--receiver-ease, ease);
 }
-:where(.receiver-shell, .detail-sheet) button:hover:not(:disabled) {
+:where(.app-shell, .detail-sheet) button:hover:not(:disabled) {
   background: var(--receiver-hover);
   border-color: var(--receiver-rule-strong);
 }
-:where(.receiver-shell, .detail-sheet) button:active:not(:disabled) {
+:where(.app-shell, .detail-sheet) button:active:not(:disabled) {
   transform: translateY(1px);
 }
-:where(.receiver-shell, .detail-sheet) button.primary-action {
+:where(.app-shell, .detail-sheet) button.primary-action {
   min-height: 44px;
   padding: 10px 20px;
   background: var(--receiver-accent);
@@ -40,19 +40,19 @@
   font-weight: 600;
   box-shadow: 0 1px 2px var(--receiver-shadow-key);
 }
-:where(.receiver-shell, .detail-sheet) button.primary-action:hover:not(:disabled) {
+:where(.app-shell, .detail-sheet) button.primary-action:hover:not(:disabled) {
   background: var(--receiver-accent-hover);
   border-color: transparent;
 }
-:where(.receiver-shell, .detail-sheet) button.danger-action {
+:where(.app-shell, .detail-sheet) button.danger-action {
   color: var(--receiver-error);
   border-color: color-mix(in srgb, var(--receiver-error) 36%, var(--receiver-rule));
 }
-:where(.receiver-shell, .detail-sheet) button.danger-action:hover:not(:disabled) {
+:where(.app-shell, .detail-sheet) button.danger-action:hover:not(:disabled) {
   background: var(--receiver-error-wash);
   border-color: color-mix(in srgb, var(--receiver-error) 56%, transparent);
 }
-:where(.receiver-shell, .detail-sheet) button.quiet-action {
+:where(.app-shell, .detail-sheet) button.quiet-action {
   background: transparent;
   border-color: transparent;
   color: var(--receiver-muted);
@@ -60,23 +60,23 @@
   font-weight: 500;
   box-shadow: none;
 }
-:where(.receiver-shell, .detail-sheet) button.quiet-action:hover:not(:disabled) {
+:where(.app-shell, .detail-sheet) button.quiet-action:hover:not(:disabled) {
   color: var(--receiver-ink);
   background: var(--receiver-wash);
   border-color: transparent;
 }
-:where(.receiver-shell, .detail-sheet) button:disabled {
+:where(.app-shell, .detail-sheet) button:disabled {
   background: var(--receiver-disabled);
   color: var(--receiver-disabled-ink);
   border-color: transparent;
   box-shadow: none;
   cursor: default;
 }
-:where(.receiver-shell, .detail-sheet) :is(button, input, a, summary, [tabindex]):focus-visible {
+:where(.app-shell, .detail-sheet) :is(button, input, a, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--receiver-accent);
   outline-offset: 2px;
 }
-:where(.receiver-shell, .detail-sheet) input {
+:where(.app-shell, .detail-sheet) input {
   color: var(--receiver-ink);
   accent-color: var(--receiver-accent);
 }
@@ -94,7 +94,7 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
-.receiver-icon {
+.app-icon {
   display: inline-block;
   width: 17px;
   height: 17px;
@@ -102,14 +102,14 @@
   vertical-align: middle;
 }
 @media (max-width: 600px), (pointer: coarse) {
-  .receiver-shell :where(button),
+  .app-shell :where(button),
   .detail-sheet :where(button) { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  :where(.receiver-shell, .detail-sheet),
-  :where(.receiver-shell, .detail-sheet) *,
-  :where(.receiver-shell, .detail-sheet) *::before,
-  :where(.receiver-shell, .detail-sheet) *::after {
+  :where(.app-shell, .detail-sheet),
+  :where(.app-shell, .detail-sheet) *,
+  :where(.app-shell, .detail-sheet) *::before,
+  :where(.app-shell, .detail-sheet) *::after {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;

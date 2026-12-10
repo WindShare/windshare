@@ -1,6 +1,6 @@
 /*
- * Explicit light/dark custom properties avoid relying solely on CSS light-dark(),
- * which older Android WeChat XWeb (<123) and iOS WKWebView (<17.5) drop as invalid.
+ * Self-contained handoff-guide palette and chrome-free layout for in-app browsers,
+ * intentionally decoupled from AppShell and shell/theme.css.
  */
 .open-browser-page {
   --guide-bg: #f8f9f3;

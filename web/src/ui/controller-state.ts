@@ -8,7 +8,7 @@ import type { SelectionPolicy } from '../catalog/selection'
 import type { ConnectivityActivation } from '../connectivity/receiver-policy'
 import type { FilePreview, PreviewPresentation } from '../preview/preview'
 import type { BrowseDirectory, BrowsePage, JoinedBrowserShare } from '../application/browser-share/gateway'
-import type { BrowseRow, ReceiverSnapshot, SelectionDraft, ShareIdentity, StartAdmission } from './model'
+import type { BrowseRow, ReceiverIdleReason, ReceiverSnapshot, SelectionDraft, ShareIdentity, StartAdmission } from './model'
 
 export interface SuspendedShareBrowse {
   readonly joined: JoinedBrowserShare
@@ -51,6 +51,7 @@ export interface BrowsePageProjection {
   readonly snapshot: Pick<
     ReceiverSnapshot,
     | 'phase'
+    | 'idleReason'
     | 'browse'
     | 'rows'
     | 'breadcrumbs'
@@ -88,6 +89,7 @@ export function projectBrowsePage(
     entries,
     snapshot: Object.freeze({
       phase: 'browsing',
+      idleReason: null,
       browse: Object.freeze({
         kind: 'ready' as const,
         error: null,
@@ -144,12 +146,14 @@ export function previewSnapshot(
       })
 }
 
-export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
+export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionId?: number): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
     phase: 'joining',
-    status: 'connecting',
+    idleReason: null,
+    replacementStatus: null,
+    joinSessionId: joinSessionId ?? snapshot.joinSessionId,
     pathActivity: { lanes: [] },
     error: null,
     connection: { kind: 'idle' as const },
@@ -158,14 +162,18 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSna
   })
 }
 
-export function cancelledReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
+export function idleReceiverSnapshot(
+  snapshot: ReceiverSnapshot,
+  idleReason: Exclude<ReceiverIdleReason, 'initial'>,
+): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
-    phase: 'awaiting-key',
+    phase: 'idle',
+    idleReason,
     connection: { kind: 'idle' as const },
     pathActivity: { lanes: [] },
-    status: 'cancelled',
+    replacementStatus: null,
     error: null,
     taskDisplay: null,
     progress: EMPTY_PROGRESS,
@@ -208,12 +216,14 @@ export function initialReceiverSnapshot(): ReceiverSnapshot {
   return Object.freeze({
     ...EMPTY_BROWSE_SNAPSHOT,
     connection: { kind: 'idle' as const },
+    joinSessionId: 0,
     reportUrl: null,
     startAdmission: { allowed: false, reason: 'connectFirst' as const, canReleaseCurrent: false, localChoice: null },
     activeReceiveOperationId: null,
     taskDisplay: null,
-    phase: 'awaiting-key',
-    status: 'enter-key',
+    phase: 'idle',
+    idleReason: 'initial',
+    replacementStatus: null,
     pathActivity: { lanes: [] },
     error: null,
     progress: EMPTY_PROGRESS,

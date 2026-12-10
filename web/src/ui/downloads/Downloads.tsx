@@ -5,9 +5,9 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import type { ReceiverFailure } from '../model'
 import type { TaskDetailSection, TaskPresentation } from '../tasks'
 import { TaskCard, TaskDetails, type SafeNameRestoreActions, type TaskViewActions } from '../tasks/TaskView'
+import { AppIcon } from '../controls/AppIcon'
 import { DetailSheet } from '../controls/DetailSheet'
 import { FailureNotice } from '../controls/FailureNotice'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 
 export function Downloads({ tasks, actions, safeNameRestore, inventory, busy, details, entryLabel, entryDescription, onIntent, onRetry, open, onOpenChange }: {
   readonly tasks: readonly TaskPresentation[]
@@ -68,13 +68,13 @@ export function Downloads({ tasks, actions, safeNameRestore, inventory, busy, de
   return <>
     <button ref={entryButton} className="downloads-entry" type="button" aria-describedby={entryDescription === undefined ? undefined : descriptionId}
       onClick={() => { onIntent('open-downloads'); onOpenChange(true) }}>
-      <ReceiverIcon name="download" />{entryLabel ?? t.downloads}{attention > 0 && <span className="attention-count" aria-label={t.attention(attention)}>{attention}</span>}
+      <AppIcon name="download" />{entryLabel ?? t.downloads}{attention > 0 && <span className="attention-count" aria-label={t.attention(attention)}>{attention}</span>}
     </button>
     {entryDescription !== undefined && <span id={descriptionId} hidden>{entryDescription}</span>}
     {open && <DetailSheet title={selected?.objectLabel ?? t.downloads} onClose={close} returnFocus={entryButton}
       returnLabel={t.closeDownloads} className="downloads-sheet"
       navigation={selected === undefined ? undefined : <button ref={backButton} className="quiet-action downloads-back" type="button"
-        onClick={() => { onIntent('close-download-task-details'); setExpanded(null) }}><ReceiverIcon name="chevron-left" />{t.allDownloads}</button>}>
+        onClick={() => { onIntent('close-download-task-details'); setExpanded(null) }}><AppIcon name="chevron-left" />{t.allDownloads}</button>}>
       {selected !== undefined ?
         <TaskDetails
           task={selected}

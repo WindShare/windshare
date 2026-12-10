@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { BrowserReceiverGateway } from '../../src/application/browser-share/gateway'
 import { CryptoError } from '../../src/crypto/errors'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { syncHandoffLocation } from '../../src/document/in-app-browser'
-import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
+import { DocumentOwner, type DocumentRuntime, type ReceiverSurfaceState } from '../../src/document/owner'
 import { inspectLocation, observeExternalHandoffLocation } from '../../src/ui/capability/location'
+import { ReceiverController } from '../../src/ui/controller'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -11,9 +13,9 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-function runtime(): DocumentRuntime {
+function runtime(initialSurface: ReceiverSurfaceState = 'active'): DocumentRuntime {
   return { View: () => null, Downloads: () => null,
-    surface: { subscribe: () => () => undefined, getSnapshot: () => true },
+    surface: { subscribe: () => () => undefined, getSnapshot: () => initialSurface },
     openLocation: vi.fn(), refreshDownloads: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined) }
 }
 const location = (capabilityInput: string | null) => ({ capabilityInput, pageUrl: 'https://receiver.test/' })
@@ -78,7 +80,9 @@ describe('document runtime ownership', () => {
     owner.openLocation(location('another'))
     expect(create).not.toHaveBeenCalled()
   })
+})
 
+describe('in-app browser handoff ownership', () => {
   it('short-circuits share links in restricted in-app browsers without loading receiver runtime', async () => {
     const load = vi.fn(() => Promise.resolve(() => runtime()))
     const acceptDiagnostics = vi.fn()
@@ -122,10 +126,12 @@ describe('document runtime ownership', () => {
     expect(countHandoffs(events)).toBe(handoffCountBefore)
 
     // Cross-origin links submitted from the portal still gate cleanly with copy-only handoff.
-    expect(owner.submitKey('https://other.test/s/xyz#cross-secret')).toBe('accepted')
+    const crossKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(14), new Uint8Array(16).fill(15))
+    const crossUrl = `https://other.test/s/${crossKey.shareId}#${crossKey.encoded}`
+    expect(owner.submitKey(crossUrl)).toBe('accepted')
     expect(owner.getSnapshot().handoff).toEqual({
       browser,
-      shareUrl: 'https://other.test/s/xyz#cross-secret',
+      shareUrl: crossUrl,
       canUseMenuHandoff: false,
     })
     expect(countHandoffs(events)).toBe(handoffCountBefore + 1)
@@ -176,17 +182,21 @@ describe('document runtime ownership', () => {
     owner.openLocation({ capabilityInput: null, pageUrl: 'https://receiver.test/?n=cn1' })
     expect(owner.getSnapshot().view).toBe('portal')
 
-    // Donate URLs, fragmentless URLs, portal anchors, backslash URLs, and bare '#' are rejected
-    // synchronously without touching window.location or entering handoff.
+    // Donate URLs, fragmentless URLs, portal anchors, backslash URLs, unrelated #anchor URLs,
+    // truncated share URLs, and malformed bare keys are all rejected synchronously without
+    // touching window.location, loading crypto chunks, or entering handoff.
     prepareHandoffUrl.mockClear()
     expect(owner.submitKey('https://receiver.test/donate')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/donate#secret-donate')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/')).toBe('invalid')
     expect(owner.submitKey('https://receiver.test/#features')).toBe('invalid')
-    expect(owner.submitKey('https://receiver.test\\s/abc#secret-backslash')).toBe('invalid')
+    expect(owner.submitKey(`https://receiver.test\\${key.shareId}#${key.encoded}`)).toBe('invalid')
+    expect(owner.submitKey('https://github.com/WindShare/windshare#readme')).toBe('invalid')
+    expect(owner.submitKey(`https://receiver.test/#${key.encoded}`)).toBe('invalid')
+    expect(owner.submitKey(`https://receiver.test/${key.shareId}#${key.encoded.slice(0, -2)}`)).toBe('invalid')
     expect(owner.submitKey('#')).toBe('invalid')
     expect(owner.submitKey('#cli')).toBe('invalid')
-    expect(await owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitKey('not-a-valid-key')).toBe('invalid')
     expect(prepareHandoffUrl).not.toHaveBeenCalled()
     expect(owner.getSnapshot().view).toBe('portal')
     expect(owner.getSnapshot().handoff).toBeNull()
@@ -204,10 +214,14 @@ describe('document runtime ownership', () => {
     }))
     expect(events).toContainEqual(expect.objectContaining({
       transition: 'handoff-rejected',
+      handoffRejection: 'malformed-share-id',
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'handoff-rejected',
       handoffRejection: 'malformed-key',
     }))
     expect(JSON.stringify(events)).not.toContain('secret-donate')
-    expect(JSON.stringify(events)).not.toContain('secret-backslash')
+    expect(JSON.stringify(events)).not.toContain(key.encoded.slice(0, -2))
     expect(JSON.stringify(events)).not.toContain('not-a-valid-key')
     await owner.dispose()
 
@@ -364,7 +378,12 @@ describe('document runtime ownership', () => {
     const stopPortal = observeExternalHandoffLocation(portalPort, captured => portalOwner.openLocation(captured))
     portalOwner.openLocation(inspectLocation(portalPort.location.href))
 
-    portalOwner.submitKey('https://other.test/s/xyz#cross-secret')
+    const crossKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(18), new Uint8Array(16).fill(19))
+    const crossUrl = `https://other.test/s/${crossKey.shareId}#${crossKey.encoded}`
+    const bareKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(20), new Uint8Array(16).fill(21))
+    const bareUrl = `https://receiver.test/${bareKey.shareId}#${bareKey.encoded}`
+
+    portalOwner.submitKey(crossUrl)
     expect(portalPort.location.href).toBe('https://receiver.test/')
     portalPort.dispatchEvent(pageTransition('pageshow', false))
     portalPort.dispatchEvent(pageTransition('pagehide', true))
@@ -373,18 +392,18 @@ describe('document runtime ownership', () => {
       view: 'open-in-browser',
       handoff: {
         browser,
-        shareUrl: 'https://other.test/s/xyz#cross-secret',
+        shareUrl: crossUrl,
         canUseMenuHandoff: false,
       },
     })
     expect(countHandoffs(portalEvents)).toBe(1)
 
     // In-flight bare-key derivation must not be cancelled by a late non-persisted pageshow.
-    portalOwner.submitKey('bare-key-input')
+    portalOwner.submitKey(bareKey.encoded)
     portalPort.dispatchEvent(pageTransition('pageshow', false))
-    pendingBare.resolve('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input')
-    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.shareUrl).toBe('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input'))
-    expect(portalPort.location.href).toBe('https://receiver.test/AbCdEfGhIjKlMnOp#bare-key-input')
+    pendingBare.resolve(bareUrl)
+    await vi.waitFor(() => expect(portalOwner.getSnapshot().handoff?.shareUrl).toBe(bareUrl))
+    expect(portalPort.location.href).toBe(bareUrl)
     expect(countHandoffs(portalEvents)).toBe(2)
 
     // Bfcache restore on the replaceState-updated URL does not duplicate telemetry.
@@ -399,11 +418,14 @@ describe('document runtime ownership', () => {
     expect(portalOwner.getSnapshot().handoff).toBeNull()
 
     // Non-canonical direct links normalize into handoff.shareUrl so location re-inspection stays idempotent.
-    expect(portalOwner.submitKey('HTTPS://RECEIVER.TEST:443/s/ab\r\nc#wrapped-secret')).toBe('accepted')
-    expect(portalPort.location.href).toBe('https://receiver.test/s/abc#wrapped-secret')
+    const wrappedKey = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(23), new Uint8Array(16).fill(24))
+    const normalizedWrappedUrl = `https://receiver.test/s/${wrappedKey.shareId}#${wrappedKey.encoded}`
+    const wrappedInput = `HTTPS://RECEIVER.TEST:443/s/${wrappedKey.shareId.slice(0, 8)}\r\n${wrappedKey.shareId.slice(8)}#${wrappedKey.encoded}`
+    expect(portalOwner.submitKey(wrappedInput)).toBe('accepted')
+    expect(portalPort.location.href).toBe(normalizedWrappedUrl)
     expect(portalOwner.getSnapshot().handoff).toEqual({
       browser,
-      shareUrl: 'https://receiver.test/s/abc#wrapped-secret',
+      shareUrl: normalizedWrappedUrl,
       canUseMenuHandoff: true,
     })
     const handoffCountAfterNormalized = countHandoffs(portalEvents)
@@ -412,6 +434,392 @@ describe('document runtime ownership', () => {
 
     stopPortal()
     await portalOwner.dispose()
+  })
+})
+
+describe('share recovery routing', () => {
+  it('routes bare Suite-02 share URLs to share-recovery and opens submitted capabilities without leaking secrets', async () => {
+    const events: unknown[] = []
+    const loaded = runtime()
+    const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
+    const secretLink = `${sharePageUrl}#super-secret-capability`
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: () => Promise.resolve(() => loaded),
+      acceptDiagnostics: vi.fn(),
+      record: event => events.push(event),
+    })
+
+    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', recoveryReason: 'missing-key' })
+    owner.openLocation({ capabilityInput: secretLink, pageUrl: sharePageUrl })
+    await vi.waitFor(() => expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', recoveryReason: null }))
+    expect(events).toContainEqual(expect.objectContaining({
+      transition: 'ready',
+    }))
+    expect(JSON.stringify(events)).not.toContain('super-secret-capability')
+    await owner.dispose()
+  })
+
+  it('cancels opening while loading or failed without letting stale loads open the share', async () => {
+    const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
+    const firstLoad = deferred<() => DocumentRuntime>()
+    const firstRuntime = runtime()
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: () => firstLoad.promise,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    owner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
+    expect(owner.getSnapshot().view).toBe('opening')
+
+    owner.cancelOpening()
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'cancelled',
+      loading: false,
+      failed: false,
+    })
+
+    firstLoad.resolve(() => firstRuntime)
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(firstRuntime.openLocation).not.toHaveBeenCalled()
+    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', recoveryReason: 'cancelled' })
+
+    // Keep in-flight downloads loading alive when opening is cancelled while the downloads sheet is open.
+    const secondLoad = deferred<() => DocumentRuntime>()
+    const secondRuntime = runtime('idle')
+    const portalOwner = new DocumentOwner({
+      pageUrl: 'https://receiver.test/',
+      load: () => secondLoad.promise,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    portalOwner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: 'https://receiver.test/' })
+    portalOwner.setDownloadsOpen(true)
+    portalOwner.cancelOpening()
+    expect(portalOwner.getSnapshot()).toMatchObject({
+      view: 'portal',
+      recoveryReason: null,
+      loading: true,
+      downloadsOpen: true,
+    })
+
+    secondLoad.resolve(() => secondRuntime)
+    await vi.waitFor(() => expect(portalOwner.getSnapshot().runtime).toBe(secondRuntime))
+    expect(secondRuntime.openLocation).not.toHaveBeenCalled()
+    expect(secondRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+    expect(portalOwner.getSnapshot()).toMatchObject({ view: 'portal', recoveryReason: null })
+
+    // Keep the failed state actionable for an open Downloads sheet instead of stranding it in `unloaded`,
+    // and preserve the cancelled recovery reason across retrying the background Downloads load.
+    const failedRuntime = runtime('idle')
+    const failedLoad = vi.fn<() => Promise<() => DocumentRuntime>>()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(() => failedRuntime)
+    const failedOwner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: failedLoad,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    failedOwner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
+    await vi.waitFor(() => expect(failedOwner.getSnapshot()).toMatchObject({ view: 'opening', failed: true }))
+    failedOwner.setDownloadsOpen(true)
+    failedOwner.cancelOpening()
+    expect(failedOwner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'cancelled',
+      loading: false,
+      failed: true,
+      downloadsOpen: true,
+      runtime: null,
+    })
+
+    failedOwner.retry()
+    await vi.waitFor(() => expect(failedOwner.getSnapshot().runtime).toBe(failedRuntime))
+    expect(failedRuntime.openLocation).not.toHaveBeenCalled()
+    expect(failedRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+    expect(failedOwner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'cancelled',
+      loading: false,
+      failed: false,
+      downloadsOpen: true,
+    })
+
+    await owner.dispose()
+    await portalOwner.dispose()
+    await failedOwner.dispose()
+  })
+
+  it('keeps downloadsOpen and recoveryReason synchronized across opening, receiver, and share-recovery transitions', async () => {
+    const listeners = new Set<() => void>()
+    let surfaceState: ReceiverSurfaceState = 'idle'
+    const setSurfaceState = (next: ReceiverSurfaceState) => {
+      surfaceState = next
+      for (const listener of listeners) listener()
+    }
+    const controlledRuntime: DocumentRuntime = {
+      ...runtime(),
+      surface: {
+        subscribe: listener => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        getSnapshot: () => surfaceState,
+      },
+      openLocation: vi.fn(() => setSurfaceState('active')),
+    }
+    const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
+    const load = deferred<() => DocumentRuntime>()
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: () => load.promise,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    owner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
+    owner.setDownloadsOpen(true)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'opening', recoveryReason: null, downloadsOpen: true })
+
+    load.resolve(() => controlledRuntime)
+    await vi.waitFor(() => expect(owner.getSnapshot()).toMatchObject({
+      view: 'receiver',
+      recoveryReason: null,
+      downloadsOpen: true,
+    }))
+    expect(controlledRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+
+    // Closing Downloads inside the receiver updates the single document owner so returning to
+    // share-recovery does not reopen a stale Downloads sheet and carries the runtime exit reason.
+    owner.setDownloadsOpen(false)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: false })
+    setSurfaceState('cancelled')
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'cancelled',
+      downloadsOpen: false,
+    })
+
+    // Dismissing a terminal join failure maps to `enter-another` instead of the reload privacy prompt.
+    setSurfaceState('active')
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', recoveryReason: null })
+    setSurfaceState('enter-another')
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'enter-another',
+      downloadsOpen: false,
+    })
+
+    // Reopening Downloads after returning to receiver refreshes exactly once per open transition.
+    setSurfaceState('active')
+    owner.setDownloadsOpen(true)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', recoveryReason: null, downloadsOpen: true })
+    expect(controlledRuntime.refreshDownloads).toHaveBeenCalledTimes(2)
+
+    await owner.dispose()
+  })
+
+  it('routes bare Suite-02 share URLs to share-recovery in restricted in-app browsers too', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(3), new Uint8Array(16).fill(4))
+    const browser = { app: 'wechat', platform: 'ios' } as const
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const load = vi.fn(() => Promise.resolve(() => runtime()))
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      inAppBrowser: browser,
+      prepareHandoffUrl: () => true,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+    expect(owner.submitKey('not-a-valid-key')).toBe('invalid')
+    expect(owner.submitKey(`${sharePageUrl}#truncated`)).toBe('invalid')
+    expect(owner.submitKey('https://github.com/WindShare/windshare#readme')).toBe('invalid')
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+
+    expect(await owner.submitKey(key.encoded)).toBe('accepted')
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: { browser, shareUrl: `${sharePageUrl}#${key.encoded}`, canUseMenuHandoff: true },
+    })
+    expect(load).not.toHaveBeenCalled()
+    await owner.dispose()
+  })
+
+  it('keeps trailing-slash 16-character subpath homepages on the portal and preserves address-bar handoff for truncated in-app links', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(8), new Uint8Array(16).fill(9))
+    const browser = { app: 'wechat', platform: 'ios' } as const
+    const load = vi.fn(() => Promise.resolve(() => runtime()))
+
+    for (const subpathHome of [
+      'https://receiver.test/windshare-portal/',
+      'https://receiver.test/my-windshare-app/',
+    ]) {
+      const normalOwner = new DocumentOwner({
+        pageUrl: subpathHome,
+        load,
+        acceptDiagnostics: vi.fn(),
+        record: vi.fn(),
+      })
+      expect(normalOwner.getSnapshot().view, subpathHome).toBe('portal')
+      await normalOwner.dispose()
+
+      const inAppOwner = new DocumentOwner({
+        pageUrl: subpathHome,
+        inAppBrowser: browser,
+        prepareHandoffUrl: () => true,
+        load,
+        acceptDiagnostics: vi.fn(),
+        record: vi.fn(),
+      })
+      expect(inAppOwner.getSnapshot().view, subpathHome).toBe('portal')
+      await inAppOwner.dispose()
+    }
+
+    // Opening a truncated share URL directly in WeChat/QQ must still hand off to the
+    // external browser rather than silently falling back to share-recovery without an error.
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const truncatedLink = `${sharePageUrl}#${key.encoded.slice(0, -4)}`
+    const truncatedOwner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      inAppBrowser: browser,
+      prepareHandoffUrl: () => true,
+      load,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    truncatedOwner.openLocation({ capabilityInput: truncatedLink, pageUrl: sharePageUrl })
+    expect(truncatedOwner.getSnapshot()).toMatchObject({
+      view: 'open-in-browser',
+      handoff: { browser, shareUrl: truncatedLink, canUseMenuHandoff: true },
+    })
+    expect(load).not.toHaveBeenCalled()
+    await truncatedOwner.dispose()
+  })
+
+  it('rejects syntactically invalid form submissions before loading receiver runtime on normal browsers', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(5), new Uint8Array(16).fill(6))
+    const loaded = runtime()
+    const load = vi.fn(() => Promise.resolve(() => loaded))
+    const acceptDiagnostics = vi.fn()
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load,
+      acceptDiagnostics,
+      record: vi.fn(),
+    })
+
+    for (const invalidInput of [
+      '',
+      '   ',
+      'not-a-valid-key',
+      '#cli',
+      'https://receiver.test/',
+      'https://receiver.test/#features',
+      `https://receiver.test/${key.shareId}`,
+      `https://receiver.test/${key.shareId}#${key.encoded.slice(0, -2)}`,
+      `https://receiver.test/${key.shareId}?trace=1#invalid-key`,
+      'https://github.com/WindShare/windshare#readme',
+      `https://receiver.test/#${key.encoded}`,
+      `https://receiver.test/donate#${key.encoded}`,
+      `https://receiver.test\\${key.shareId}#${key.encoded}`,
+      'https://[bad',
+      'ftp://receiver.test/AbCdEfGhIjKlMnOp#' + key.encoded,
+    ]) {
+      expect(owner.submitKey(invalidInput), invalidInput).toBe('invalid')
+    }
+    expect(load).not.toHaveBeenCalled()
+    expect(acceptDiagnostics).not.toHaveBeenCalled()
+    expect(owner.getSnapshot().view).toBe('share-recovery')
+
+    const diagnosticLink = `https://receiver.test/AAAAAAAAAAAAAAAA?trace=1#${key.encoded}`
+    expect(owner.submitKey(diagnosticLink)).toBe('accepted')
+    await vi.waitFor(() => expect(owner.getSnapshot().view).toBe('receiver'))
+    expect(load).toHaveBeenCalledTimes(1)
+    expect(acceptDiagnostics).toHaveBeenCalledWith({
+      capabilityInput: diagnosticLink,
+      pageUrl: sharePageUrl,
+    })
+    expect(loaded.openLocation).toHaveBeenCalledExactlyOnceWith({
+      capabilityInput: diagnosticLink,
+      pageUrl: sharePageUrl,
+    })
+
+    expect(owner.submitKey(`#${key.encoded}`)).toBe('accepted')
+    expect(loaded.openLocation).toHaveBeenLastCalledWith({
+      capabilityInput: `#${key.encoded}`,
+      pageUrl: sharePageUrl,
+    })
+    await owner.dispose()
+  })
+
+  it('hands off opening directly to receiver without publishing an intermediate idle view when ReceiverController surface starts idle', async () => {
+    const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(9), new Uint8Array(16).fill(10))
+    const sharePageUrl = `https://receiver.test/${key.shareId}`
+    const shareLink = `${sharePageUrl}#${key.encoded}`
+    const scenarios = [
+      {
+        label: 'direct share route',
+        pageUrl: sharePageUrl,
+        initialView: 'share-recovery' as const,
+        open: (owner: DocumentOwner) => owner.openLocation({ capabilityInput: shareLink, pageUrl: sharePageUrl }),
+      },
+      {
+        label: 'portal submission',
+        pageUrl: 'https://receiver.test/',
+        initialView: 'portal' as const,
+        open: (owner: DocumentOwner) => { expect(owner.submitKey(shareLink)).toBe('accepted') },
+      },
+    ] as const
+
+    for (const scenario of scenarios) {
+      const load = deferred<() => DocumentRuntime>()
+      const gateway = {
+        join: vi.fn((_input, _pageUrl, signal?: AbortSignal) => new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })),
+      } as unknown as BrowserReceiverGateway
+      const owner = new DocumentOwner({
+        pageUrl: scenario.pageUrl,
+        load: () => load.promise,
+        acceptDiagnostics: vi.fn(),
+        record: vi.fn(),
+      })
+      const observedViews: string[] = []
+      const stop = owner.subscribe(() => observedViews.push(owner.getSnapshot().view))
+
+      expect(owner.getSnapshot().view, scenario.label).toBe(scenario.initialView)
+      scenario.open(owner)
+      expect(observedViews, scenario.label).toEqual(['opening'])
+
+      load.resolve(() => {
+        const controller = new ReceiverController(gateway)
+        controller.initialize({ capabilityInput: null, pageUrl: scenario.pageUrl })
+        expect(controller.presentation.surface.getSnapshot(), scenario.label).toBe('idle')
+        return {
+          View: () => null,
+          Downloads: () => null,
+          surface: controller.presentation.surface,
+          openLocation: captured => controller.openLocation(captured),
+          refreshDownloads: () => controller.refreshDownloads(),
+          dispose: () => controller.dispose(),
+        }
+      })
+
+      await vi.waitFor(() => expect(owner.getSnapshot().view, scenario.label).toBe('receiver'))
+      expect(observedViews, scenario.label).toEqual(['opening', 'receiver'])
+
+      stop()
+      await owner.dispose()
+    }
   })
 })
 

@@ -264,6 +264,7 @@ export class BrowserNavigationCoordinator {
     this.#options.publish({
       ...this.#options.snapshot(),
       phase: 'browsing',
+      idleReason: null,
       browse: { kind: 'failed', error: mapReceiverFailure(error, this.#options.publicError) },
       breadcrumbs: breadcrumbsFor(this.#directories),
       directoryRetryable: retryable,

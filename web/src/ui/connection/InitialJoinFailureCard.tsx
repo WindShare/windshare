@@ -1,0 +1,52 @@
+import { AppIcon } from '../controls/AppIcon'
+import { FailureNotice } from '../controls/FailureNotice'
+import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
+import { receiverCopy } from '../locales/receiver'
+import { shellCopy } from '../locales/shell'
+import type { ReceiverFailure } from '../model'
+import { useCopy } from '../preferences/use-preferences'
+import { FocusedStatusCard } from '../shell/FocusedStage'
+import { presentInitialJoinFailure } from './initial-join-presentation'
+import './initial-join.css'
+
+export function InitialJoinFailureCard({
+  failure,
+  onEnterAnotherLink,
+  isShareRoute = true,
+}: {
+  readonly failure: ReceiverFailure
+  readonly onEnterAnotherLink: () => void
+  readonly isShareRoute?: boolean
+}) {
+  const t = useCopy(receiverCopy).connection
+  const shell = useCopy(shellCopy)
+  const model = presentInitialJoinFailure(failure, t, isShareRoute)
+
+  return <FocusedStatusCard
+    variant="status"
+    tone="error"
+    cardClassName="initial-join-failure-card"
+    announcement="alert-card"
+    icon="alert"
+    title={model.title}
+    body={<div className="initial-join-failure-body">
+      <FailureNotice failure={failure} context="open" />
+    </div>}
+    actions={model.canTryAnotherLink ? (
+      <button type="button" className="primary-action" onClick={onEnterAnotherLink}>
+        <AppIcon name="link" />
+        <span>{t.enterAnotherLink}</span>
+      </button>
+    ) : undefined}
+    footer={<>
+      {model.showBackHome && <>
+        <a className="focused-footer-link" href="/">
+          <AppIcon name="arrow-left" />
+          <span>{shell.recoveryBackHome}</span>
+        </a>
+        <span className="focused-footer-dot" aria-hidden="true" />
+      </>}
+      <DiagnosticsEntry label={t.exportDiagnostics} />
+    </>}
+  />
+}

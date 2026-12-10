@@ -1,0 +1,15 @@
+export const keyInput = {
+  inputLabel: 'Share link or key',
+  inputPlaceholder: 'Paste share link or key',
+  pasteLabel: 'Paste from clipboard',
+  paste: 'Paste',
+  reading: 'Reading',
+  clipboardReading: 'Reading your clipboard…',
+  clipboardPasted: (actionLabel: string) => `Pasted — choose ${actionLabel} to continue.`,
+  clipboardEmpty: 'Your clipboard is empty. Copy a share link and try again.',
+  clipboardUnavailable: 'Clipboard access is unavailable. Paste directly into the field.',
+  invalidInput: 'Enter a valid share link or key.',
+  openingShare: 'Preparing share link…',
+  openShareFailed: 'Could not prepare the share link. Try again, or paste the full share link.',
+  openShareRequiresFullLink: 'Cannot open a bare key on this page. Paste the full share link instead.',
+}

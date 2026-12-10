@@ -1,0 +1,277 @@
+/* Suppress mobile pull-to-refresh only while an in-memory share join would be lost on reload. */
+html:has([data-prevent-pull-refresh="true"]),
+body:has([data-prevent-pull-refresh="true"]) {
+  overscroll-behavior-y: contain;
+}
+
+.focused-stage {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: clamp(320px, calc(100dvh - 168px), 680px);
+  padding: 20px 0 36px;
+}
+
+.focused-card {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  max-width: 460px;
+  padding: 36px 32px 26px;
+  background: var(--receiver-paper);
+  border: 1px solid var(--receiver-rule);
+  border-radius: 18px;
+  box-shadow: var(--receiver-card-shadow);
+  text-align: center;
+}
+
+/* Hairline traveling beam along the top edge conveys liveness without visual noise. */
+.connecting-beam {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 3px;
+  background: color-mix(in srgb, var(--receiver-accent) 16%, transparent);
+  overflow: hidden;
+}
+
+.connecting-beam::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 44%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--receiver-accent) 92%, transparent) 50%,
+    transparent
+  );
+  animation: connecting-beam-slide 1.85s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-delay: var(--connecting-motion-delay, 0ms);
+}
+
+@keyframes connecting-beam-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(350%); }
+}
+
+.focused-emblem {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  margin-bottom: 16px;
+  border-radius: 15px;
+  border: 1px solid color-mix(in srgb, var(--receiver-accent) 18%, transparent);
+  background: var(--receiver-wash);
+  color: var(--receiver-accent);
+}
+
+.focused-emblem .app-icon {
+  width: 24px;
+  height: 24px;
+  stroke-width: 1.75;
+}
+
+.connecting-card[data-motion="active"] .focused-emblem::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  border: 1.5px solid color-mix(in srgb, var(--receiver-accent) 44%, transparent);
+  animation: connecting-emblem-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  animation-delay: var(--connecting-motion-delay, 0ms);
+  pointer-events: none;
+}
+
+@keyframes connecting-emblem-pulse {
+  0% { opacity: 0.72; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1.42); }
+}
+
+.focused-card[data-tone="paused"] .focused-emblem {
+  border-color: var(--receiver-warning-rule);
+  background: var(--receiver-warning-wash);
+  color: var(--receiver-warning);
+}
+
+.focused-card[data-tone="error"] .focused-emblem {
+  border-color: color-mix(in srgb, var(--receiver-error) 28%, transparent);
+  background: var(--receiver-error-wash);
+  color: var(--receiver-error);
+}
+
+.focused-card-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+}
+
+.focused-card-title {
+  margin: 0;
+  color: var(--receiver-ink);
+  font-size: clamp(1.1875rem, 2.2vw, 1.3125rem);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.024em;
+  overflow-wrap: anywhere;
+}
+
+.focused-card-subtitle {
+  margin: 8px 0 0;
+  max-width: 36ch;
+  color: var(--receiver-muted);
+  font-size: 0.875rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.focused-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
+  margin-top: 24px;
+}
+
+.focused-card-actions button {
+  min-width: 108px;
+}
+
+.focused-card-actions[data-layout="pair"] button {
+  min-width: 132px;
+}
+
+.app-shell .focused-secondary-action {
+  min-height: 44px;
+  padding: 10px 18px;
+}
+
+.focused-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  width: 100%;
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--receiver-rule-soft);
+  color: var(--receiver-subtle);
+  font-size: 0.8125rem;
+}
+
+.focused-card-footer:empty {
+  display: none;
+}
+
+.app-shell .focused-card-footer button,
+.app-shell .focused-card-footer a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--receiver-radius-chip);
+  background: transparent;
+  box-shadow: none;
+  color: var(--receiver-muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.app-shell .focused-card-footer button:hover:not(:disabled),
+.app-shell .focused-card-footer a:hover {
+  background: var(--receiver-wash);
+  border-color: transparent;
+  color: var(--receiver-ink);
+}
+
+.focused-footer-link .app-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.focused-footer-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--receiver-rule-strong);
+  flex: none;
+}
+
+.focused-footer-dot:last-child {
+  display: none;
+}
+
+.focused-footer-links {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--receiver-muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+/* Match interactive footer pill height so OpeningView -> InitialJoinCard never shifts vertically. */
+.focused-card-footer .privacy-badge {
+  min-height: 30px;
+  padding: 4px 10px;
+}
+
+.privacy-badge .app-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--receiver-accent);
+}
+
+@media (max-width: 650px) {
+  .focused-stage {
+    min-height: calc(100dvh - 136px);
+    padding: 12px 0 28px;
+  }
+  .focused-card {
+    padding: 30px 22px 22px;
+  }
+}
+
+@media (max-width: 480px) {
+  .focused-card-actions {
+    flex-direction: column;
+  }
+  .focused-card-actions button {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .connecting-beam::after {
+    width: 100%;
+    transform: none;
+    background: color-mix(in srgb, var(--receiver-accent) 42%, transparent);
+    animation: none;
+  }
+  .connecting-card[data-motion="active"] .focused-emblem::before {
+    display: none;
+  }
+}

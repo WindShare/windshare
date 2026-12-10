@@ -1,5 +1,5 @@
+import type { AppIconName } from '../controls/AppIcon'
 import { receiverCopy } from '../locales/receiver'
-import type { ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
 
 const IMAGE_EXTENSIONS = new Set(['avif', 'bmp', 'gif', 'heic', 'heif', 'ico', 'jpeg', 'jpg', 'png', 'svg', 'tif', 'tiff', 'webp'])
 const VIDEO_EXTENSIONS = new Set(['avi', 'm4v', 'mkv', 'mov', 'mp4', 'mpeg', 'mpg', 'webm'])
@@ -11,7 +11,7 @@ const CODE_EXTENSIONS = new Set(['c', 'cc', 'cpp', 'css', 'go', 'h', 'html', 'ja
 const MAX_EXTENSION_BADGE_LENGTH = 5
 
 export interface FileDisplayInfo {
-  readonly icon: ReceiverIconName
+  readonly icon: AppIconName
   readonly typeLabel: string
   readonly badge: string | null
 }

@@ -6,7 +6,9 @@ import type {
 import type { SourceChangeScope } from '../transfer/fault'
 import type { OutputPresentationSnapshot } from './output'
 
-export type ReceiverPhase = 'awaiting-key' | 'joining' | 'browsing' | 'failed'
+export type ReceiverPhase = 'idle' | 'joining' | 'browsing' | 'failed'
+
+export type ReceiverIdleReason = 'initial' | 'cancelled' | 'enter-another'
 
 export interface BrowseRow {
   readonly id: string
@@ -83,8 +85,9 @@ export type BrowseState =
   | Readonly<{ kind: 'loading'; directoryName: string | null; discoveredEntries?: bigint; error: null }>
   | Readonly<{ kind: 'failed'; error: ReceiverFailure }>
 
-export type ReceiverStatus = 'enter-key' | 'connecting' | 'cancelled' | 'stopped' | 'replacement-selected' |
-  Readonly<{ kind: 'finding-replacement'; path: string }> | null
+export type ReplacementStatus =
+  | 'selected'
+  | Readonly<{ kind: 'finding'; path: string }>
 
 export interface SelectionDraft {
   readonly mode: 'scope' | 'selection'
@@ -128,9 +131,16 @@ export interface StartAdmission {
   readonly localChoice: LocalChoiceAdmission | null
 }
 
+export type ReceiverConnection =
+  | import('../receiver/connection-state').ReceiverConnectionSnapshot
+  | Readonly<{
+      kind: 'idle'
+      join?: import('../receiver/initial-join').InitialJoinState
+    }>
+
 export interface ReceiverSnapshot {
-  readonly connection: import('../receiver/connection-state').ReceiverConnectionSnapshot |
-    Readonly<{ kind: 'idle'; join?: import('../receiver/initial-join').InitialJoinState }>
+  readonly connection: ReceiverConnection
+  readonly joinSessionId: number
   readonly share: ShareIdentity | null
   readonly reportUrl: string | null
   readonly browse: BrowseState
@@ -140,7 +150,8 @@ export interface ReceiverSnapshot {
   readonly taskDisplay: import('../output/model/operation-display').ReceiveOperationDisplay | null
   readonly pathActivity: import('../receiver/path-activity').ReceiverPathActivitySnapshot
   readonly phase: ReceiverPhase
-  readonly status: ReceiverStatus
+  readonly idleReason: ReceiverIdleReason | null
+  readonly replacementStatus: ReplacementStatus | null
   readonly error: ReceiverFailure | null
   readonly rows: readonly BrowseRow[]
   readonly breadcrumbs: readonly Breadcrumb[]

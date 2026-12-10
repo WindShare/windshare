@@ -210,8 +210,10 @@ export async function gallerySnapshot(scenario: Scenario): Promise<GallerySnapsh
     connection: scenario === 'reconnecting'
       ? { kind: 'reconnecting', activity: { kind: 'connecting' } }
       : { kind: 'connected' },
+    joinSessionId: 0,
     phase: 'browsing',
-    status: null,
+    idleReason: null,
+    replacementStatus: null,
     error: null,
     pathActivity: {
       lanes: scenario === 'reconnecting'

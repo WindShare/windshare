@@ -20,7 +20,10 @@ describe('capability presentation intake', () => {
     })
     controller.initialize({ pageUrl: 'https://receiver.invalid/', capabilityInput: null, diagnosticsRequested: true })
     expect(start).toHaveBeenCalledTimes(1)
-    controller.submitKey('https://receiver.invalid/share?trace=1#invalid')
+    controller.openLocation({
+      pageUrl: 'https://receiver.invalid/',
+      capabilityInput: 'https://receiver.invalid/share?trace=1#invalid',
+    })
     await vi.waitFor(() => expect(observed).toEqual([2]))
     await controller.dispose()
   })
@@ -39,7 +42,10 @@ describe('capability presentation intake', () => {
       capabilityIntake: { accept() { throw new Error('presentation unavailable') } },
     })
     controller.initialize({ pageUrl: 'https://receiver.invalid/', capabilityInput: null })
-    controller.submitKey('invalid-key')
+    controller.openLocation({
+      pageUrl: 'https://receiver.invalid/',
+      capabilityInput: 'invalid-key',
+    })
     await vi.waitFor(() => expect(controller.getSnapshot().phase).toBe('failed'))
     await controller.dispose()
   })

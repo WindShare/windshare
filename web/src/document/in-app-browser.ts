@@ -3,7 +3,11 @@ import {
   hasSuite02ShareIdPathSegment,
   isValidSuite02CapabilityKeyFormat,
 } from '../crypto/suite02-format'
-import { capabilityUrlRejection, type CapabilityUrlRejection } from '../ui/capability/location'
+import {
+  validateCapabilityUrlEnvelope,
+  type CapabilitySubmissionRejection,
+  type CapabilityUrlEnvelopeRejection,
+} from '../ui/capability/location'
 import { isPortalFragment } from '../ui/portal/navigation'
 
 export type InAppBrowserApp = 'wechat' | 'qq'
@@ -59,19 +63,15 @@ export type ShareHandoffResolutionKind =
   | 'canonical-bare-key'
   | 'fallback-bare-key'
 
-export type ShareHandoffRejectionReason =
-  | CapabilityUrlRejection
-  | 'invalid-url'
-  | 'malformed-key'
+export type ShareHandoffRejectionReason = CapabilitySubmissionRejection
 
 export type ShareHandoffFailureReason =
   | 'share-id-resolution-failed'
   | 'webcrypto-unavailable'
 
-export type ShareHandoffInputClassification =
+export type ShareHandoffLocationClassification =
   | Readonly<{ readonly kind: 'direct-url'; readonly shareUrl: string }>
-  | Readonly<{ readonly kind: 'bare-key'; readonly bareKeyInput: string }>
-  | Readonly<{ readonly kind: 'invalid'; readonly reason: ShareHandoffRejectionReason }>
+  | Readonly<{ readonly kind: 'invalid'; readonly reason: CapabilityUrlEnvelopeRejection }>
 
 export type BareKeyShareHandoffResult =
   | Readonly<{
@@ -110,14 +110,6 @@ function normalizeBareKeyInput(capabilityInput: string): string {
   return trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed
 }
 
-function validateShareHandoffUrl(url: URL, rawInput: string): ShareHandoffRejectionReason | null {
-  // Match parseSuite02CapabilityLink and Go core/link: WHATWG URL repairs authority/path
-  // backslashes into '/', whereas net/url does not. Rejecting '\' keeps URL identity unified.
-  if (rawInput.includes('\\')) return 'invalid-url'
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return 'invalid-url'
-  return capabilityUrlRejection(url)
-}
-
 function cryptoErrorCode(error: unknown): string | null {
   return error instanceof Error
     && error.name === 'CryptoError'
@@ -132,24 +124,20 @@ function isMalformedCapabilityError(error: unknown): boolean {
   return code !== null && MALFORMED_CAPABILITY_ERROR_CODES.has(code)
 }
 
-export function classifyShareHandoffInput(capabilityInput: string): ShareHandoffInputClassification {
-  const trimmed = capabilityInput.trim()
+/**
+ * Classify an in-app address-bar share URL without enforcing Suite-02 syntax so
+ * truncated or corrupted links still hand off to the external browser's explicit failure view.
+ */
+export function classifyShareHandoffLocation(locationUrl: string): ShareHandoffLocationClassification {
+  const trimmed = locationUrl.trim()
   if (trimmed.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
 
   const parsed = tryParseUrl(trimmed)
-  if (parsed !== null) {
-    const rejection = validateShareHandoffUrl(parsed, trimmed)
-    if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
-    return Object.freeze({ kind: 'direct-url', shareUrl: parsed.href })
-  }
+  if (parsed === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
 
-  // Malformed URL-like inputs (e.g. "https://[bad") must not fall through as bare capability keys.
-  if (trimmed.includes('://')) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
-
-  const normalizedKey = normalizeBareKeyInput(trimmed)
-  if (normalizedKey.length === 0) return Object.freeze({ kind: 'invalid', reason: 'empty-fragment' })
-  if (isPortalFragment(`#${normalizedKey}`)) return Object.freeze({ kind: 'invalid', reason: 'portal-fragment' })
-  return Object.freeze({ kind: 'bare-key', bareKeyInput: trimmed })
+  const rejection = validateCapabilityUrlEnvelope(parsed, trimmed)
+  if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
+  return Object.freeze({ kind: 'direct-url', shareUrl: parsed.href })
 }
 
 function fallbackBareKeyHandoff(
@@ -160,7 +148,7 @@ function fallbackBareKeyHandoff(
   const resolved = tryParseUrl(pageUrl)
   if (resolved === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
   resolved.hash = normalizedKey
-  const rejection = validateShareHandoffUrl(resolved, resolved.href)
+  const rejection = validateCapabilityUrlEnvelope(resolved, resolved.href)
   if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
   if (!isValidSuite02CapabilityKeyFormat(normalizedKey)) {
     return Object.freeze({ kind: 'invalid', reason: 'malformed-key' })
@@ -199,7 +187,7 @@ export async function resolveBareKeyShareHandoff(
     const shareUrl = await buildBareKeyUrl(capabilityInput, pageUrl)
     const parsed = tryParseUrl(shareUrl)
     if (parsed === null) return Object.freeze({ kind: 'invalid', reason: 'invalid-url' })
-    const rejection = validateShareHandoffUrl(parsed, shareUrl)
+    const rejection = validateCapabilityUrlEnvelope(parsed, shareUrl)
     if (rejection !== null) return Object.freeze({ kind: 'invalid', reason: rejection })
     if (!hasSuite02ShareIdPathSegment(parsed.pathname)) {
       return Object.freeze({ kind: 'failed', reason: 'share-id-resolution-failed' })
@@ -226,7 +214,7 @@ export async function resolveBareKeyShareHandoff(
  */
 export function syncHandoffLocation(windowPort: LocationSyncPort, shareUrl: string): boolean {
   const target = tryParseUrl(shareUrl)
-  if (target === null || validateShareHandoffUrl(target, shareUrl) !== null) return false
+  if (target === null || validateCapabilityUrlEnvelope(target, shareUrl) !== null) return false
   if (windowPort.location.href === target.href) return true
   const current = tryParseUrl(windowPort.location.href)
   if (current === null || target.origin !== current.origin) return false

@@ -129,7 +129,7 @@
   font-size: .9375rem;
   font-weight: 600;
 }
-.receiver-shell .saving-heading .receiver-icon { color: var(--receiver-accent); }
+.receiver-shell .saving-heading .app-icon { color: var(--receiver-accent); }
 .receiver-shell .preparing-task p { color: var(--receiver-muted); font-size: .8125rem; line-height: 1.5; margin: 4px 0 0; }
 
 :where(.receiver-shell, .detail-sheet) :is(.saving-summary, .action-reason) {
@@ -198,7 +198,7 @@
   line-height: 1.45;
   max-width: 100%;
 }
-:where(.receiver-shell, .detail-sheet) .task-stage .receiver-icon { width: 13px; height: 13px; }
+:where(.receiver-shell, .detail-sheet) .task-stage .app-icon { width: 13px; height: 13px; }
 :where(.receiver-shell, .detail-sheet) .task-meta-line {
   display: flex;
   align-items: center;

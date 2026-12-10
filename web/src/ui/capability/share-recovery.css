@@ -1,0 +1,191 @@
+/* Share recovery / bare-link key entry card */
+.share-recovery-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  max-width: 480px;
+  padding: 32px 30px 26px;
+  background: var(--receiver-paper);
+  border: 1px solid var(--receiver-rule);
+  border-radius: 18px;
+  box-shadow: var(--receiver-card-shadow);
+  text-align: left;
+}
+
+.share-recovery-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-bottom: 22px;
+}
+
+.share-recovery-head .focused-emblem {
+  width: 46px;
+  height: 46px;
+  margin-bottom: 16px;
+  border-radius: 13px;
+}
+
+.share-recovery-head .focused-emblem .app-icon {
+  width: 21px;
+  height: 21px;
+}
+
+.share-recovery-head h1 {
+  margin: 0;
+  color: var(--receiver-ink);
+  font-size: clamp(1.25rem, 2.4vw, 1.4375rem);
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.026em;
+}
+
+.share-recovery-head p {
+  margin: 8px 0 0;
+  color: var(--receiver-muted);
+  font-size: 0.875rem;
+  line-height: 1.55;
+}
+
+.share-recovery-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.share-recovery-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--receiver-muted);
+}
+
+.share-recovery-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 12px;
+  border: 1px solid var(--receiver-rule);
+  border-radius: var(--receiver-radius-control);
+  background: var(--receiver-surface-subtle);
+  transition: border-color 150ms var(--receiver-ease), box-shadow 150ms var(--receiver-ease);
+}
+
+.share-recovery-input-row:focus-within {
+  border-color: var(--receiver-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--receiver-accent) 14%, transparent);
+}
+
+.share-recovery-input-row[data-invalid="true"] {
+  border-color: var(--receiver-error);
+}
+
+.share-recovery-input-row[data-invalid="true"]:focus-within {
+  border-color: var(--receiver-error);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--receiver-error) 16%, transparent);
+}
+
+.share-recovery-input-row > .app-icon {
+  width: 16px;
+  height: 16px;
+  color: var(--receiver-subtle);
+}
+
+.share-recovery-input-row input {
+  min-width: 0;
+  flex: 1;
+  min-height: 38px;
+  border: 0;
+  background: transparent;
+  color: var(--receiver-ink);
+  font-size: 0.9375rem;
+  outline: none;
+}
+
+.app-shell .share-recovery-input-row input:focus-visible {
+  outline: none;
+}
+
+.share-recovery-input-row input::placeholder {
+  color: var(--receiver-subtle);
+}
+
+.app-shell .share-recovery-paste {
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: 7px;
+  font-size: 0.8125rem;
+  flex: none;
+}
+
+.share-recovery-feedback {
+  margin: 0;
+  color: var(--receiver-muted);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.share-recovery-feedback:empty {
+  display: none;
+}
+
+.share-recovery-feedback[data-state="pasted"] {
+  color: var(--receiver-accent);
+}
+
+.share-recovery-feedback[data-state="empty"],
+.share-recovery-feedback[data-state="unavailable"],
+.share-recovery-feedback[data-state="invalid"],
+.share-recovery-feedback[data-state="failed"],
+.share-recovery-feedback[data-state="requiresFullLink"] {
+  color: var(--receiver-error);
+}
+
+.share-recovery-submit {
+  width: 100%;
+  margin-top: 4px;
+}
+
+.share-recovery-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: 22px;
+  padding-top: 16px;
+  border-top: 1px solid var(--receiver-rule-soft);
+  font-size: 0.8125rem;
+}
+
+.share-recovery-home {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--receiver-muted);
+  text-decoration: none;
+  font-weight: 500;
+  transition: color 140ms ease;
+}
+
+.share-recovery-home:hover {
+  color: var(--receiver-ink);
+}
+
+.share-recovery-home .app-icon {
+  width: 14px;
+  height: 14px;
+}
+
+@media (max-width: 650px) {
+  .share-recovery-card {
+    padding: 26px 20px 22px;
+  }
+}
+
+@media (max-width: 480px) {
+  /* Prevent iOS Safari viewport zoom when focusing input fields. */
+  .share-recovery-input-row input {
+    font-size: 16px;
+  }
+}

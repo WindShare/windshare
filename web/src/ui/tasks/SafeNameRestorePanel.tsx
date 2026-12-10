@@ -8,11 +8,11 @@ import type {
   SafeNameUnsupportedEntry,
 } from '../../output/model'
 import type { SafeRenamedSummary } from '../../transfer/state'
+import { AppIcon } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { receiverCopy } from '../locales/receiver'
 import type { ReceiverFailure } from '../model'
 import { useCopy } from '../preferences/use-preferences'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 import type { TaskPresentation } from './model'
 
 const COPIED_INDICATOR_MS = 2_000
@@ -198,7 +198,7 @@ function RestoreActionButtons({
   if (exported !== null) {
     return <div className="safe-name-actions">
       <button type="button" className="primary-action" onClick={() => onCopy(exported.runCommand)}>
-        {copiedCommand && <ReceiverIcon name="check" />}
+        {copiedCommand && <AppIcon name="check" />}
         {copiedCommand ? t.copied : t.copyCommand}
       </button>
       <button type="button" className="quiet-action" onClick={() => onDownloadManifest(plan)}>
@@ -210,7 +210,7 @@ function RestoreActionButtons({
     const saveLabel = platform === 'windows' ? t.saveRestoreArtifactWindows : t.saveRestoreArtifactPosix
     return <div className="safe-name-actions">
       <button type="button" className="primary-action" onClick={() => onCopy(inlineCommand)}>
-        {copiedCommand && <ReceiverIcon name="check" />}
+        {copiedCommand && <AppIcon name="check" />}
         {copiedCommand ? t.copied : t.copyRestoreCommand}
       </button>
       <button type="button" className="quiet-action" disabled={exporting || busy} onClick={onExport}>
@@ -252,7 +252,7 @@ function RestoreCommandPreview({ command }: { readonly command: string | null })
   if (command === null) return null
   return <details className="safe-name-command-preview">
     <summary className="safe-name-command-summary">
-      <ReceiverIcon name="chevron-right" className="safe-name-chevron" />
+      <AppIcon name="chevron-right" className="safe-name-chevron" />
       <span>{t.viewCommand}</span>
     </summary>
     <pre><code>{command}</code></pre>
@@ -404,7 +404,7 @@ export function SafeNameRestorePanel({ task, initialOpen = false, actions, busy 
   >
     <summary className="safe-name-summary">
       <span className="safe-name-summary-label">
-        <ReceiverIcon name="chevron-right" className="safe-name-chevron" />
+        <AppIcon name="chevron-right" className="safe-name-chevron" />
         <span>{t.adjustedNames}</span>
       </span>
       <span className="safe-name-count">{task.safeRenamed.count}</span>

@@ -143,8 +143,9 @@ function makeTransitionsHarness(input: Readonly<{
   const baseSnapshot = initialReceiverSnapshot()
   let snapshot: ReceiverSnapshot = Object.freeze({
     ...baseSnapshot,
-    phase: input.shareOpen === false ? 'awaiting-key' : 'browsing',
-    status: input.shareOpen === false ? 'enter-key' : null,
+    phase: input.shareOpen === false ? 'idle' : 'browsing',
+    idleReason: input.shareOpen === false ? 'initial' : null,
+    replacementStatus: null,
     share: input.shareOpen === false
       ? null
       : Object.freeze({
@@ -343,7 +344,7 @@ describe('source replacement admission and transitions', () => {
     expect(onSettled).toHaveBeenCalledTimes(1)
     expect(onAsyncFailure).not.toHaveBeenCalled()
     expect(harness.onActionError).not.toHaveBeenCalled()
-    expect(harness.getSnapshot().status).toBeNull()
+    expect(harness.getSnapshot().replacementStatus).toBeNull()
   })
 
   it('selects the replacement file, updates status, and invokes onPrepared on success', async () => {
@@ -393,7 +394,7 @@ describe('source replacement admission and transitions', () => {
     expect(fixture.selectOnlyFile).toHaveBeenCalledWith(staleEntry, fixture.docsDir.ancestry)
     expect(harness.loadPage).toHaveBeenCalledWith(fixture.docsDir, 0, [fixture.root, fixture.docsDir])
     expect(harness.beginProjection).toHaveBeenCalledWith(fixture.joined)
-    expect(harness.getSnapshot().status).toBe('replacement-selected')
+    expect(harness.getSnapshot().replacementStatus).toBe('selected')
     expect(onPrepared).toHaveBeenCalledTimes(1)
     expect(harness.onActionError).not.toHaveBeenCalled()
   })
@@ -418,7 +419,7 @@ describe('source replacement admission and transitions', () => {
 
     expect(localFailures).toEqual([{ kind: 'replacement-not-found', path: 'docs/stale.txt' }])
     expect(harness.onActionError).not.toHaveBeenCalled()
-    expect(harness.getSnapshot().status).toBeNull()
+    expect(harness.getSnapshot().replacementStatus).toBeNull()
 
     // Unmounted modal returns false -> falls back to global share error banner.
     const settledClosed = vi.fn()
@@ -430,7 +431,7 @@ describe('source replacement admission and transitions', () => {
 
     expect(harness.onActionError).toHaveBeenCalledTimes(1)
     expect(harness.onActionError.mock.calls[0]?.[0]).toBeInstanceOf(ReplacementFileNotFoundError)
-    expect(harness.getSnapshot().status).toBeNull()
+    expect(harness.getSnapshot().replacementStatus).toBeNull()
   })
 
   it('aborts silently on cancellation and re-checks admission after async lookup', async () => {
@@ -485,13 +486,13 @@ describe('source replacement admission and transitions', () => {
       onAsyncFailure: abortedFailure,
       onSettled: abortedSettled,
     })
-    expect(harness.getSnapshot().status).toEqual({ kind: 'finding-replacement', path: 'docs/stale.txt' })
+    expect(harness.getSnapshot().replacementStatus).toEqual({ kind: 'finding', path: 'docs/stale.txt' })
     harness.transitions.cancelPendingReplacement()
     await vi.waitFor(() => expect(abortedSettled).toHaveBeenCalledTimes(1))
 
     expect(abortedFailure).not.toHaveBeenCalled()
     expect(harness.onActionError).not.toHaveBeenCalled()
-    expect(harness.getSnapshot().status).toBeNull()
+    expect(harness.getSnapshot().replacementStatus).toBeNull()
 
     // Admission flipping to blocked mid-lookup must not clobber workspace selection.
     const midLookupMatch = deferred<BrowseEntryMatch | undefined>()
@@ -519,6 +520,6 @@ describe('source replacement admission and transitions', () => {
     expect(fixture.selectOnlyFile).not.toHaveBeenCalled()
     expect(postBlockFailures).toEqual([{ kind: 'blocked', reason: 'shareEnded' }])
     expect(harness.onActionError).not.toHaveBeenCalled()
-    expect(harness.getSnapshot().status).toBeNull()
+    expect(harness.getSnapshot().replacementStatus).toBeNull()
   })
 })

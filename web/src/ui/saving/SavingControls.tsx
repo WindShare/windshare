@@ -3,8 +3,8 @@ import { useCopy } from '../preferences/use-preferences'
 import { useRef, useState } from 'react'
 import type { SavingActionPresentation, SavingChoice, SavingOutcome } from './index'
 import type { ArtifactActivationPresentation } from '../artifact-presentation'
+import { AppIcon } from '../controls/AppIcon'
 import { DetailSheet } from '../controls/DetailSheet'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 
 function isSameChoice(left: SavingChoice | null, right: SavingChoice): boolean {
   return left !== null && left.choice.choiceId === right.choice.choiceId
@@ -49,7 +49,7 @@ function Choice({ choice, recommended, sharedDisabledReason, choose }: {
         <span className="saving-choice-summary">{choice.detail}</span>
       </span>
       <span className="saving-choice-arrow" aria-hidden="true">
-        <ReceiverIcon name="download" />
+        <AppIcon name="download" />
       </span>
     </button>
     {uniqueReason !== null && <p className="action-reason" role="status">{uniqueReason}</p>}
@@ -83,7 +83,7 @@ export function SavingControls({ model, activation, currentTaskContext, actionLa
     data-current-operation-id={deferSummary ? currentTaskContext.operationId : undefined}>
     {activation !== null ? <div className="preparing-task">
       <div className="saving-context">
-        <strong className="saving-heading" role="status"><ReceiverIcon name="clock" />{t.preparing(activation.title)}</strong>
+        <strong className="saving-heading" role="status"><AppIcon name="clock" />{t.preparing(activation.title)}</strong>
         <p>{activation.description}</p>
       </div>
       <div className="task-actions">
@@ -94,12 +94,12 @@ export function SavingControls({ model, activation, currentTaskContext, actionLa
         <div className={`saving-split-group${model.hasAlternatives ? ' saving-split-has-menu' : ''}`}>
           <button className="primary-action" type="button" disabled={isBlocked}
             onClick={() => { if (model.primary !== null) commit(model.primary) }}>
-            <ReceiverIcon name="download" />{model.primary?.label ?? actionLabel}
+            <AppIcon name="download" />{model.primary?.label ?? actionLabel}
           </button>
           {model.hasAlternatives && <button ref={alternativesButton} className="saving-alternatives-trigger" type="button"
             aria-label={t.otherWays} title={t.otherWays} aria-haspopup="dialog"
             onClick={() => { onIntent('open-saving-alternatives'); setAlternatives(true) }}>
-            <ReceiverIcon name="chevron-down" />
+            <AppIcon name="chevron-down" />
           </button>}
         </div>
         {model.retry && <button className="quiet-action" type="button" onClick={retry}>{t.retryConfirmation}</button>}

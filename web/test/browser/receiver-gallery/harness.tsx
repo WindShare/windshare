@@ -92,6 +92,7 @@ class GalleryController {
 
   recordExperienceIntent = (action: string) => { this.intents.push(action) }
   submitKey = () => { this.intents.push('submit-key'); return 'accepted' as const }
+  dismissJoinFailure = () => { this.intents.push('dismiss-join-failure') }
 
   toggleSelection = (id: string) => {
     this.intents.push('toggle:' + id)
@@ -367,12 +368,13 @@ export async function mountGallery(scenario: Scenario = 'folder'): Promise<void>
   toolbar.append(label)
   document.body.replaceChildren(toolbar, container)
   root = createRoot(container)
-  const controller = active as unknown as ReceiverController
+  const gallery = active
+  const controller = gallery as unknown as ReceiverController
   function PortalSurface() {
     const [open, setOpen] = useState(false)
     const copy = usePortalCopy()
     return <PortalApp
-      controller={controller}
+      controller={gallery}
       downloads={<ReceiverDownloads
         controller={controller}
         open={open}
@@ -382,7 +384,15 @@ export async function mountGallery(scenario: Scenario = 'folder'): Promise<void>
       />}
     />
   }
-  flushSync(() => root!.render(scenario.startsWith('portal') ? <PortalSurface /> : <ReceiverApp controller={controller} />))
+  function ReceiverSurface() {
+    const [open, setOpen] = useState(false)
+    const handleOpenChange = (next: boolean) => {
+      if (next && !open) void controller.refreshDownloads()
+      setOpen(next)
+    }
+    return <ReceiverApp controller={controller} downloadsOpen={open} onDownloadsOpenChange={handleOpenChange} />
+  }
+  flushSync(() => root!.render(scenario.startsWith('portal') ? <PortalSurface /> : <ReceiverSurface />))
 }
 
 export function holdVideoSeeks() { active!.holdVideoSeeks = true }

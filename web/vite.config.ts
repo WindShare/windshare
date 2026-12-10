@@ -17,6 +17,9 @@ const RELAY_WEBSOCKET_PATH = '/v2/ws'
 const RELAY_HEALTH_PATH = '/healthz'
 const RELAY_DISCOVERY_PATH_PATTERN = '^/\\.well-known/windshare$'
 const THIRD_PARTY_LICENSES_FILE = 'third-party-licenses.txt'
+// Keep Lightning CSS lowering `light-dark()` across Vite upgrades so legacy
+// Android WeChat XWeb (<123) and iOS WKWebView (<17.5) never drop theme tokens.
+const CSS_COMPATIBILITY_TARGET = ['chrome111', 'edge111', 'firefox114', 'safari16.4', 'ios16.4']
 
 interface PackageMetadata {
   readonly version: string
@@ -46,6 +49,7 @@ export default defineConfig(({ command, mode }) => {
     },
     plugins: [react(), networkAssets(), releaseInstallerAssets(officialDownloads, installerDownloadBase)],
     build: {
+      cssTarget: CSS_COMPATIBILITY_TARGET,
       license: { fileName: THIRD_PARTY_LICENSES_FILE },
     },
     ...(mode === LOCAL_DEVELOPMENT_MODE

@@ -6,7 +6,7 @@ import {
   parseSuite02CapabilityLink,
 } from '../../src/crypto/suite02-link'
 import {
-  classifyShareHandoffInput,
+  classifyShareHandoffLocation,
   detectInAppBrowser,
   resolveBareKeyShareHandoff,
   syncHandoffLocation,
@@ -102,100 +102,88 @@ describe('in-app browser detection', () => {
 
 describe('in-app browser handoff URLs', () => {
 
-  it('classifies direct share links, bare keys, and invalid inputs synchronously', () => {
+  it('classifies address-bar handoff URLs synchronously without silently dropping malformed share fragments', () => {
     const fullLink = 'https://other.test/s/abc?r=https%3A%2F%2Fr1.test#secret-key'
 
-    expect(classifyShareHandoffInput(`  ${fullLink}  `)).toEqual({
+    expect(classifyShareHandoffLocation(`  ${fullLink}  `)).toEqual({
       kind: 'direct-url',
       shareUrl: fullLink,
     })
-    expect(classifyShareHandoffInput('  HTTPS://OTHER.TEST:443/s/abc#secret-key  ')).toEqual({
+    expect(classifyShareHandoffLocation('  HTTPS://OTHER.TEST:443/s/abc#secret-key  ')).toEqual({
       kind: 'direct-url',
       shareUrl: 'https://other.test/s/abc#secret-key',
     })
-    expect(classifyShareHandoffInput('\u0000https://other.test/app/tVW-68OSeLBZ\r\nTpU-/.#secret\tkey\u001f')).toEqual({
+    expect(classifyShareHandoffLocation('\u0000https://other.test/app/tVW-68OSeLBZ\r\nTpU-/.#secret\tkey\u001f')).toEqual({
       kind: 'direct-url',
       shareUrl: 'https://other.test/app/tVW-68OSeLBZTpU-/#secretkey',
     })
-    expect(classifyShareHandoffInput('https://other.test#secret-key')).toEqual({
+    expect(classifyShareHandoffLocation('https://other.test#secret-key')).toEqual({
       kind: 'direct-url',
       shareUrl: 'https://other.test/#secret-key',
     })
-    expect(classifyShareHandoffInput('https://windshare.test\\AbCdEfGhIjKlMnOp#secret-key')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test\\AbCdEfGhIjKlMnOp#secret-key')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('https:\\\\windshare.test\\AbCdEfGhIjKlMnOp#secret-key')).toEqual({
+    expect(classifyShareHandoffLocation('https:\\\\windshare.test\\AbCdEfGhIjKlMnOp#secret-key')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/AbCdEfGhIjKlMnOp\\#secret-key')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/AbCdEfGhIjKlMnOp\\#secret-key')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/AbCdEfGhIjKlMnOp?r=https://r.test\\#secret-key')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/AbCdEfGhIjKlMnOp?r=https://r.test\\#secret-key')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/AbCdEfGhIjKlMnOp#secret\\bad')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/AbCdEfGhIjKlMnOp#secret\\bad')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/donate')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/donate')).toEqual({
       kind: 'invalid',
       reason: 'donate-route',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/donate/#secret-key')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/donate/#secret-key')).toEqual({
       kind: 'invalid',
       reason: 'donate-route',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/')).toEqual({
       kind: 'invalid',
       reason: 'empty-fragment',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/#')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/#')).toEqual({
       kind: 'invalid',
       reason: 'empty-fragment',
     })
-    expect(classifyShareHandoffInput('https://windshare.test/#features')).toEqual({
+    expect(classifyShareHandoffLocation('https://windshare.test/#features')).toEqual({
       kind: 'invalid',
       reason: 'portal-fragment',
     })
-    expect(classifyShareHandoffInput('https://example.com/page')).toEqual({
+    expect(classifyShareHandoffLocation('https://example.com/page')).toEqual({
       kind: 'invalid',
       reason: 'empty-fragment',
     })
-    expect(classifyShareHandoffInput('javascript:alert(1)')).toEqual({
+    expect(classifyShareHandoffLocation('javascript:alert(1)')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('ftp://files.test/share#key')).toEqual({
+    expect(classifyShareHandoffLocation('ftp://files.test/share#key')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('https://[invalid-host#key')).toEqual({
+    expect(classifyShareHandoffLocation('https://[invalid-host#key')).toEqual({
       kind: 'invalid',
       reason: 'invalid-url',
     })
-    expect(classifyShareHandoffInput('#')).toEqual({
+    expect(classifyShareHandoffLocation('')).toEqual({
       kind: 'invalid',
       reason: 'empty-fragment',
     })
-    expect(classifyShareHandoffInput('  #   ')).toEqual({
+    expect(classifyShareHandoffLocation('bare-key')).toEqual({
       kind: 'invalid',
-      reason: 'empty-fragment',
-    })
-    expect(classifyShareHandoffInput('#cli')).toEqual({
-      kind: 'invalid',
-      reason: 'portal-fragment',
-    })
-    expect(classifyShareHandoffInput('  bare-key  ')).toEqual({
-      kind: 'bare-key',
-      bareKeyInput: 'bare-key',
-    })
-    expect(classifyShareHandoffInput('bare\\key')).toEqual({
-      kind: 'bare-key',
-      bareKeyInput: 'bare\\key',
+      reason: 'invalid-url',
     })
   })
 

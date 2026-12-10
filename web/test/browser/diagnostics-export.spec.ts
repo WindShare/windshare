@@ -1,4 +1,5 @@
 import { expect, test, type Download } from '@playwright/test'
+import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { openApplication, reloadApplication } from './application/navigation'
 
 const SHARE_PATH = '/AAAAAAAAAAAAAAAA'
@@ -33,7 +34,11 @@ test('mobile diagnostic link captures startup failure, exports bundle, and stops
 
 test('pasting a diagnostic link captures the first join and keeps recording until manually stopped', async ({ page }) => {
   await openApplication(page, '/')
-  await page.getByRole('textbox').fill(new URL(TEST_LINK, page.url()).href)
+  // Use a syntactically valid Suite-02 key whose derived shareId mismatches SHARE_PATH so
+  // interactive form validation admits the link while runtime join fails deterministically offline.
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(1), new Uint8Array(16).fill(2))
+  const pastedLink = new URL(`${SHARE_PATH}?trace=1#${key.encoded}`, page.url()).href
+  await page.getByRole('textbox').fill(pastedLink)
   await page.getByRole('textbox').press('Enter')
   await expect.poll(() => page.evaluate(() => window.windshareDiagnostics.lastFailure()?.stage)).toBe('join')
   expect(await page.evaluate(() => window.windshareDiagnostics.status().enabled)).toBe(true)
