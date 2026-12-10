@@ -1,6 +1,5 @@
 use super::{
-    format_bytes, format_bytes_compact_floor, format_bytes_floor, format_bytes_progress,
-    format_speed,
+    format_byte_progress, format_bytes, format_bytes_compact_floor, format_bytes_floor, format_rate,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -84,17 +83,17 @@ fn format_bytes_compact_floor_trims_trailing_zeros_conservatively() {
 }
 
 #[test]
-fn format_bytes_progress_floors_incomplete_numerators_and_aligns_at_total() {
+fn format_byte_progress_floors_incomplete_numerators_and_aligns_at_total() {
     assert_eq!(
-        format_bytes_progress(2 * GIB - 5 * MIB, 2 * GIB),
+        format_byte_progress(2 * GIB - 5 * MIB, 2 * GIB),
         "1.99 GB / 2.00 GB"
     );
     assert_eq!(
-        format_bytes_progress(1_048_574, 1_048_575),
+        format_byte_progress(1_048_574, 1_048_575),
         "1023.9 KB / 1.0 MB"
     );
     assert_eq!(
-        format_bytes_progress(1_048_575, 1_048_575),
+        format_byte_progress(1_048_575, 1_048_575),
         "1.0 MB / 1.0 MB"
     );
 }
@@ -105,8 +104,8 @@ fn format_bytes_handles_u64_max_without_overflow() {
 }
 
 #[test]
-fn format_speed_uses_byte_formatting_with_per_second_suffix() {
-    assert_eq!(format_speed(0), "0 B/s");
-    assert_eq!(format_speed(1_048_575), "1.0 MB/s");
-    assert_eq!(format_speed(2 * MIB), "2.0 MB/s");
+fn format_rate_uses_byte_formatting_with_per_second_suffix() {
+    assert_eq!(format_rate(0), "0 B/s");
+    assert_eq!(format_rate(1_048_575), "1.0 MB/s");
+    assert_eq!(format_rate(2 * MIB), "2.0 MB/s");
 }

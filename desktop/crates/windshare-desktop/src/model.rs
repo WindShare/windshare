@@ -1,7 +1,7 @@
 mod share;
 pub use share::{ConfigurationRecovery, Share, ShareError, ShareSource, ShareState};
 
-use crate::localization::{Language, LanguageChoice, Text, format_bytes, format_bytes_progress};
+use crate::localization::{Language, LanguageChoice, Text, format_byte_progress, format_bytes};
 use crate::sharing::{LinkKind, SharePublication};
 use std::time::{Duration, SystemTime};
 use windshare_ui::{Icon, Tone};
@@ -333,7 +333,7 @@ impl Transfer {
         if self.state == TransferState::Complete {
             format_bytes(self.total_bytes)
         } else {
-            format_bytes_progress(self.completed_bytes, self.total_bytes)
+            format_byte_progress(self.completed_bytes, self.total_bytes)
         }
     }
 

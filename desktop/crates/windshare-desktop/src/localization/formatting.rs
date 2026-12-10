@@ -488,10 +488,10 @@ impl Language {
     }
 
     pub fn transfer_rate(self, bytes_per_second: u64, remaining_seconds: u32) -> String {
-        let speed = super::format_speed(bytes_per_second);
+        let rate = super::format_rate(bytes_per_second);
         match self {
-            Self::English => format!("{speed} · {remaining_seconds} s left"),
-            Self::SimplifiedChinese => format!("{speed} · 剩余 {remaining_seconds} 秒"),
+            Self::English => format!("{rate} · {remaining_seconds} s left"),
+            Self::SimplifiedChinese => format!("{rate} · 剩余 {remaining_seconds} 秒"),
         }
     }
 

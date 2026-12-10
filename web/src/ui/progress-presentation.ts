@@ -82,3 +82,7 @@ export function formatByteProgress(current: bigint, total: bigint): string {
   const formattedCurrent = current < total ? formatBytesFloor(current) : formatBytes(current)
   return `${formattedCurrent} / ${formatBytes(total)}`
 }
+
+export function formatRate(bytesPerSecond: bigint): string {
+  return `${formatBytes(bytesPerSecond)}/s`
+}

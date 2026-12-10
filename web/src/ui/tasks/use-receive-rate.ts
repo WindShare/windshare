@@ -1,7 +1,7 @@
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
 import { useEffect, useEffectEvent, useState } from 'react'
-import { formatBytes } from '../progress-presentation'
+import { formatRate } from '../progress-presentation'
 import type { TaskPresentation } from './model'
 import { TransferRateSampler, type ReceiveRate } from './receive-rate'
 
@@ -35,7 +35,7 @@ export function useReceiveRate(task: TaskPresentation): string | null {
   if (!active || sample?.identity !== identity || sample.rate === null) return null
   const rate = sample.rate
   const remaining = rate.remainingSeconds === null ? '' : ` · ${formatRemainingTime(rate.remainingSeconds, t)}`
-  return `${formatBytes(rate.bytesPerSecond)}/s${remaining}`
+  return `${formatRate(rate.bytesPerSecond)}${remaining}`
 }
 
 function formatRemainingTime(seconds: number, t: typeof receiverCopy.en.downloads): string {

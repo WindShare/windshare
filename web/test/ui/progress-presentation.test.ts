@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { formatByteProgress, formatBytes, formatBytesFloor } from '../../src/ui/progress-presentation'
+import {
+  formatByteProgress,
+  formatBytes,
+  formatBytesFloor,
+  formatRate,
+} from '../../src/ui/progress-presentation'
 
 const KIB = 1024n
 const MIB = KIB * KIB
@@ -71,5 +76,14 @@ describe('formatByteProgress', () => {
     expect(formatByteProgress(MIB - 1n, MIB)).toBe('1023.9 KB / 1.0 MB')
     expect(formatByteProgress(MIB - 1n, MIB - 1n)).toBe('1.0 MB / 1.0 MB')
     expect(formatByteProgress(1_500_000_000n, 1_500_000_000n)).toBe('1.40 GB / 1.40 GB')
+  })
+})
+
+describe('formatRate', () => {
+  it('formats byte rates with the same rounding and promotion rules as formatBytes', () => {
+    expect(formatRate(-1n)).toBe('0 B/s')
+    expect(formatRate(0n)).toBe('0 B/s')
+    expect(formatRate(MIB - 1n)).toBe('1.0 MB/s')
+    expect(formatRate(2n * MIB)).toBe('2.0 MB/s')
   })
 })

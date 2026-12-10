@@ -1,5 +1,5 @@
 use super::{
-    Language, Text, format_bytes, format_bytes_floor, format_speed,
+    Language, Text, format_bytes, format_bytes_floor, format_rate,
     formatting::sanitize_display_text,
 };
 use windshare_host::{BrowseLoading, ReceivePageError};
@@ -256,12 +256,12 @@ impl Language {
 
     pub fn receiving_statusbar(self, count: usize, bytes_per_second: u64) -> String {
         if bytes_per_second > 0 {
-            let speed = format_speed(bytes_per_second);
+            let rate = format_rate(bytes_per_second);
             return match (self, count) {
-                (Self::English, 1) => format!("Receiving · {speed}"),
-                (Self::English, n) => format!("Receiving · {n} items · {speed}"),
-                (Self::SimplifiedChinese, 1) => format!("接收中 · {speed}"),
-                (Self::SimplifiedChinese, n) => format!("接收中 · {n} 项 · {speed}"),
+                (Self::English, 1) => format!("Receiving · {rate}"),
+                (Self::English, n) => format!("Receiving · {n} items · {rate}"),
+                (Self::SimplifiedChinese, 1) => format!("接收中 · {rate}"),
+                (Self::SimplifiedChinese, n) => format!("接收中 · {n} 项 · {rate}"),
             };
         }
         match (self, count) {

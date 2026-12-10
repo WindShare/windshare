@@ -5,7 +5,7 @@ use super::state::{
 use crate::{
     desktop::Desktop,
     localization::{
-        Language, Text, format_bytes, format_bytes_floor, format_bytes_progress, format_speed,
+        Language, Text, format_byte_progress, format_bytes, format_bytes_floor, format_rate,
     },
     receiving::content_path_text,
 };
@@ -57,7 +57,7 @@ impl Desktop {
                 );
             }
             if transfer.discovery_complete && transfer.discovered_bytes > 0 {
-                parts.push(format_bytes_progress(
+                parts.push(format_byte_progress(
                     transfer.completed_bytes,
                     transfer.discovered_bytes,
                 ));
@@ -86,7 +86,7 @@ impl Desktop {
                 );
             }
             if transfer.discovered_bytes > 0 {
-                parts.push(format_bytes_progress(
+                parts.push(format_byte_progress(
                     transfer.completed_bytes,
                     transfer.discovered_bytes,
                 ));
@@ -119,7 +119,7 @@ impl Desktop {
         {
             return None;
         }
-        let mut parts = vec![format_speed(transfer.bytes_per_second)];
+        let mut parts = vec![format_rate(transfer.bytes_per_second)];
         if show_eta && transfer.discovery_complete && transfer.discovered_bytes > 0 {
             let remaining = transfer
                 .discovered_bytes

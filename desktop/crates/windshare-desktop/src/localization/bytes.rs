@@ -139,7 +139,7 @@ pub fn format_bytes_compact_floor(bytes: u64) -> String {
 /// floor truncation so rounding up near a unit boundary does not prematurely
 /// claim the denominator; once `completed >= total`, both sides use half-up
 /// rounding so values just under `1024` never misalign as `1023.9 KB / 1.0 MB`.
-pub fn format_bytes_progress(completed: u64, total: u64) -> String {
+pub fn format_byte_progress(completed: u64, total: u64) -> String {
     let left = if completed < total {
         format_bytes_floor(completed)
     } else {
@@ -148,6 +148,6 @@ pub fn format_bytes_progress(completed: u64, total: u64) -> String {
     format!("{left} / {}", format_bytes(total))
 }
 
-pub fn format_speed(bytes_per_second: u64) -> String {
+pub fn format_rate(bytes_per_second: u64) -> String {
     format!("{}/s", format_bytes(bytes_per_second))
 }
