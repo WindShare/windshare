@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { RELEASE_BINDING } from './configuration.mjs';
 import { prepareRoute, readRoute, sameRoute, verifyRoute } from './routing.mjs';
 import { confirmConverged, PropagationPendingError } from './verification.mjs';
 
@@ -88,7 +89,7 @@ export function validateHostConfig(config) {
     }
     requireValue(creations === 1, `Keep the original SQLite ${className} creation migration.`);
   }
-  for (const name of [STATE_BINDING, SECRET_BINDING]) {
+  for (const name of [STATE_BINDING, SECRET_BINDING, RELEASE_BINDING]) {
     requireValue(!Object.hasOwn(config.vars ?? {}, name), `Source configuration cannot supply ${name}.`);
   }
 }

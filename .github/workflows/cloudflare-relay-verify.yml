@@ -8,6 +8,11 @@ on:
         type: boolean
         required: false
         default: false
+      ref:
+        description: Optional exact commit SHA or ref to verify.
+        type: string
+        required: false
+        default: ''
   workflow_dispatch:
   pull_request:
     paths: &relay-inputs
@@ -47,20 +52,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: cloudflare-relay-verify-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: cloudflare-relay-verify-${{ github.workflow }}-${{ github.event.pull_request.number || inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
   console:
-    # Enabled forks skip standalone push runs: relay deployments verify via
-    # cloudflare-relay.yml, while non-deploying syncs rely on upstream/PR/manual runs.
+    # Standalone main pushes run on upstream; forks avoid duplicate CI noise when syncing
+    # and still verify via PRs, manual dispatches, or main-source deployment runs.
     if: &verify-relay >-
       inputs.caller_managed == true ||
       github.event_name != 'push' ||
-      vars.CLOUDFLARE_RELAY_ENABLED != 'true'
+      (github.repository == 'WindShare/windshare' && vars.CLOUDFLARE_RELAY_ENABLED != 'true')
     uses: ./.github/workflows/console-bundle.yml
     with:
       app: relay
+      ref: ${{ inputs.ref }}
   verify:
     name: Verify private relay Worker
     if: *verify-relay
@@ -73,7 +79,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
+      - name: Verify exact pinned checkout
+        if: inputs.ref != ''
+        env:
+          EXPECTED_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REF"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - uses: actions/setup-node@v7
         with:
           node-version: 24

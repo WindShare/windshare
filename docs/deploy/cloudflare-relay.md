@@ -28,20 +28,24 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID |
    | Secret | `WINDSHARE_OWNER_PASSWORD` | Console password, at least 16 characters |
    | Secret | `CLOUDFLARE_WORKER_NAME` | Stable lowercase name, at most 55 characters |
-   | Variable, optional | `CLOUDFLARE_RELAY_ENABLED` | Set to `true` for automatic deployment of relay or frontend changes on `main` |
+   | Variable, optional | `CLOUDFLARE_RELAY_ENABLED` | Set to `true` for automatic deployment when syncing `main` |
+   | Variable, optional | `CLOUDFLARE_DEPLOY_CHANNEL` | `release` (default, latest published release) or `main` (default branch source) for automatic updates |
    | Variable, optional | `CLOUDFLARE_DEPLOYMENT_MODE` | `full` (default), `relay-only`, or `frontend` |
    | Variable, optional | `CLOUDFLARE_TURN_ENABLED` | `true` (default) or `false`; manages Cloudflare TURN for `full` and `relay-only` |
    | Secret, optional pair | `CLOUDFLARE_RELAY_DOMAIN` | Relay hostname, e.g. `share.example.com` |
    | Secret, optional pair | `CLOUDFLARE_ZONE_ID` | That hostname's zone ID |
    | Secret, optional | `CLOUDFLARE_CONSOLE_DOMAIN` | Console hostname in the same zone; defaults to `console.<relay-hostname>` |
 
-3. Enable Actions, open **Deploy private relay**, select `main` and click **Run workflow**.
+3. Enable Actions, open **Deploy private relay**, and click **Run workflow**.
+   By default `source` is `release` (deploys the latest verified prebuilt GitHub Release bundle without
+   building Rust or Web in Actions; leave `version` empty for latest or enter `vX.Y.Z` to pin/roll back).
+   Choose `source=main` to build and deploy the default branch instead.
    Manual deployment works with automatic updates disabled. Find the addresses in the
    Cloudflare dashboard under the Worker's **Domains & Routes**. For workers.dev,
    the workflow creates `<name>-console`, bound to the relay Worker.
    Custom domains route both hostnames to one Worker with managed DNS/TLS.
-4. [Install or rebuild WindShare](../installation.md) from the deployed source revision,
-   then use your relay address:
+4. [Install WindShare](../installation.md) from the matching release (or rebuild from `main` when
+   deploying `source=main`), then use your relay address:
 
    ```sh
    wind relay onboard https://<relay-address>
@@ -61,11 +65,15 @@ their onboarding output. Receiver links never contain access keys; receivers nee
 
 ## Updates and access management
 
-With automatic updates enabled, syncing relay or frontend changes to the fork's `main`
-branch triggers deployment. Keep the account, Worker name and both hostnames stable.
-Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and permanent STOP state.
-Failed uploads can be retried with the same settings. Unmanaged names or changed storage
-bindings fail explicitly instead of replacing another deployment.
+Run **Deploy private relay** manually at any time to upgrade to the latest published release (no fork
+sync required) or deploy `main`. With `CLOUDFLARE_RELAY_ENABLED=true`, syncing relay or frontend
+changes to the fork's `main` branch checks `CLOUDFLARE_DEPLOY_CHANNEL` (`release` by default) and
+skips redeployment when the Worker is already running that release and mode; set
+`CLOUDFLARE_DEPLOY_CHANNEL=main` to deploy every synced `main` change. Forks publishing their own
+releases can override the release source with `CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker
+name and both hostnames stable. Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and
+permanent STOP state. Failed uploads can be retried with the same settings. Unmanaged names or
+changed storage bindings fail explicitly instead of replacing another deployment.
 
 Changing `WINDSHARE_OWNER_PASSWORD` and redeploying signs administrators out while keeping
 client credentials valid. Revoke individual credentials in the console to block new shares.

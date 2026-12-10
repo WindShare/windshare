@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { RELEASE_BINDING } from './configuration.mjs';
 import { ACCESS_CLASS, SHARE_CLASS, STATE_BINDING, validateHostConfig } from './deployment.mjs';
 
 const config = () => ({
@@ -39,6 +40,7 @@ test('source changes cannot replace deployment authority, routing or storage own
     host => { host.migrations.push({ tag: 'v2', new_sqlite_classes: [SHARE_CLASS] }); },
     host => { host.vars = { [STATE_BINDING]: 'replacement' }; },
     host => { host.vars = { OWNER_PASSWORD: 'replacement' }; },
+    host => { host.vars = { [RELEASE_BINDING]: 'replacement' }; },
   ]) {
     const host = config();
     mutate(host);

@@ -1,6 +1,8 @@
 import { FULL_DEPLOYMENT } from './configuration.mjs';
 
-const PUBLIC_FIELDS = new Set(['kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'attempt', 'reason']);
+const PUBLIC_FIELDS = new Set([
+  'kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'version', 'source', 'attempt', 'reason',
+]);
 const ADDRESS_FIELDS = ['endpoint', 'consoleEndpoint', 'consoleUrl', 'frontendUrl'];
 
 export function deploymentReporter({ githubActions, operationId, mode, write = console.log }) {
@@ -35,8 +37,10 @@ export function deploymentReporter({ githubActions, operationId, mode, write = c
   };
 }
 
-export function deploymentReport(result, { githubActions, mode, revision, outputDirectory }) {
+export function deploymentReport(result, { githubActions, mode, revision, version = null, source = null, outputDirectory }) {
   const heading = ['### Private relay deployed', '', 'Mode: ' + mode, ''];
+  if (version) heading.push('Version: ' + version, '');
+  else if (source) heading.push('Source: ' + source, '');
   const frontendUrl = mode === FULL_DEPLOYMENT ? result.state.endpoint : null;
   const onboarding = 'wind relay onboard ' + result.state.endpoint;
   // A caller-owned destination is private output, independent of public CI logs.

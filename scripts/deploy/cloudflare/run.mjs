@@ -6,9 +6,22 @@ import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readBundleManifest, verifyPrebuiltArtifacts } from './bundle.mjs';
 import { directoryRevision } from './directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
-import { consoleConfig, deploymentConfig, frontendConfig, FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, managedTURNEnabled, readDeploymentMode } from './configuration.mjs';
+import {
+  buildReleaseRecord,
+  consoleConfig,
+  deploymentConfig,
+  frontendConfig,
+  FRONTEND_DEPLOYMENT,
+  FULL_DEPLOYMENT,
+  managedTURNEnabled,
+  readDeploymentMode,
+  RELEASE_BINDING,
+  SOURCE_MAIN,
+  SOURCE_RELEASE,
+} from './configuration.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
 import { deployRelay, readInputs, SECRET_BINDING, STATE_BINDING, validateHostConfig } from './deployment.mjs';
 import { deploymentReport, deploymentReporter } from './reporting.mjs';
@@ -28,9 +41,13 @@ function command(program, args, options = {}) {
   });
   if (result.error || result.status !== 0) throw new Error(program + ' failed (exit ' + (result.status ?? 'unavailable') + ').');
 }
-async function publish(plan, config, ownerPassword) {
+
+async function publish(plan, config, { ownerPassword, releaseRecord } = {}) {
   const configPath = join(hostDirectory, 'wrangler.actions-' + randomUUID() + '.json');
   const args = ['deploy', '--config', configPath, '--keep-vars', '--var', STATE_BINDING + ':' + JSON.stringify(plan.state)];
+  if (releaseRecord) {
+    args.push('--var', RELEASE_BINDING + ':' + JSON.stringify(releaseRecord));
+  }
   let secretDirectory;
   try {
     await writeFile(configPath, JSON.stringify(config), { flag: 'wx' });
@@ -49,28 +66,59 @@ async function publish(plan, config, ownerPassword) {
     }
   }
 }
+
 async function main() {
+  const validateOnly = process.argv.includes('--validate-only');
   const mode = readDeploymentMode(process.env);
+  const bundle = await readBundleManifest(repositoryRoot);
+  const prebuilt = Boolean(bundle?.prebuilt);
+  const sourceKind = bundle ? SOURCE_RELEASE : SOURCE_MAIN;
+  const version = bundle?.version ?? null;
+  const revision = bundle?.revision ?? process.env.WIND_BUILD_REVISION ?? process.env.GITHUB_SHA ?? null;
+  const releaseRecord = buildReleaseRecord({ source: sourceKind, version, revision, mode });
+
   if (mode === FRONTEND_DEPLOYMENT) {
     const inputs = readFrontendInputs(process.env);
+    const directory = process.env.WINDSHARE_WEB_ARTIFACT;
+    if (prebuilt) await verifyPrebuiltArtifacts(repositoryRoot, mode, { webArtifact: directory });
+    if (validateOnly) return;
     const reporter = deploymentReporter({ githubActions, operationId, mode });
     reporter.protect(inputs);
-    const directory = process.env.WINDSHARE_WEB_ARTIFACT;
-    if (!directory) command('pnpm build', [], { cwd: join(repositoryRoot, 'web'), shell: true,
-      env: { WIND_BUILD_REVISION: process.env.GITHUB_SHA ?? process.env.WIND_BUILD_REVISION } });
+    reporter.log('deployment_started', { workerName: inputs.workerName, source: sourceKind, revision, ...(version ? { version } : {}) });
+    if (!directory && !prebuilt) {
+      command('pnpm build', [], {
+        cwd: join(repositoryRoot, 'web'),
+        shell: true,
+        env: { WIND_BUILD_REVISION: revision ?? undefined },
+      });
+    }
     const assets = directory ? resolve(directory) : join(repositoryRoot, 'web/dist');
-    let revision = null;
+    let bundledDirectory = null;
     try {
-      revision = await directoryRevision(await readFile(join(assets, '.well-known/windshare-network'), 'utf8'));
+      bundledDirectory = await directoryRevision(await readFile(join(assets, '.well-known/windshare-network'), 'utf8'));
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     const config = frontendConfig(inputs, assets);
-    config.vars = { BUNDLED_DIRECTORY_REVISION: JSON.stringify(revision) };
-    await deployFrontend({ inputs, cloudflare: cloudflareClient({ ...inputs, apiToken: process.env.CLOUDFLARE_API_TOKEN }),
-      log: reporter.log, deploy: plan => publish(plan, config) });
+    config.vars = { BUNDLED_DIRECTORY_REVISION: JSON.stringify(bundledDirectory) };
+    await deployFrontend({
+      inputs,
+      cloudflare: cloudflareClient({ ...inputs, apiToken: process.env.CLOUDFLARE_API_TOKEN }),
+      log: reporter.log,
+      deploy: plan => publish(plan, config, { releaseRecord }),
+    });
+    if (githubActions && process.env.GITHUB_STEP_SUMMARY) {
+      const lines = ['### Frontend deployed', '', `Mode: ${mode}`, ''];
+      if (version) lines.push(`Version: ${version}`, '');
+      else lines.push(`Source: ${sourceKind}`, '');
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join('\n'), 'utf8');
+    }
     return;
   }
+
   const inputs = readInputs(process.env);
   const turnEnabled = managedTURNEnabled(process.env);
+  if (prebuilt) await verifyPrebuiltArtifacts(repositoryRoot, mode);
+  if (validateOnly) return;
+
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
   const require = createRequire(join(hostDirectory, 'package.json'));
@@ -80,23 +128,36 @@ async function main() {
   const host = experimental_readRawConfig(source).rawConfig;
   const log = reporter.log;
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken: process.env.CLOUDFLARE_API_TOKEN });
-  log('deployment_started', { workerName: inputs.workerName, revision: process.env.GITHUB_SHA });
+  log('deployment_started', { workerName: inputs.workerName, source: sourceKind, revision, ...(version ? { version } : {}) });
   const result = await deployRelay({
     inputs, cloudflare: client(inputs.workerName), consoleCloudflare: client(inputs.workerName + '-console'), log,
     deploy: async plan => {
-      if (mode === FULL_DEPLOYMENT) command('pnpm build', [], {
-        cwd: join(repositoryRoot, 'web'), shell: true,
-        env: { WIND_BUILD_REVISION: process.env.GITHUB_SHA ?? process.env.WIND_BUILD_REVISION },
-      });
-      await publish(plan, deploymentConfig(host, inputs, mode, plan.state), inputs.ownerPassword);
+      if (mode === FULL_DEPLOYMENT && !prebuilt) {
+        command('pnpm build', [], {
+          cwd: join(repositoryRoot, 'web'),
+          shell: true,
+          env: { WIND_BUILD_REVISION: revision ?? undefined },
+        });
+      }
+      await publish(
+        plan,
+        deploymentConfig(host, inputs, mode, plan.state, { prebuilt }),
+        { ownerPassword: inputs.ownerPassword, releaseRecord },
+      );
     },
     deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state)),
   });
   const warning = await provisionTURN({ client: client(inputs.workerName), workerName: inputs.workerName, deploymentId: result.state.deploymentId, enabled: turnEnabled, log });
   if (warning && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, warning + '\n\n');
   const destination = process.env.WINDSHARE_DEPLOYMENT_OUTPUT || (githubActions ? undefined : join(tmpdir(), 'windshare-deployment'));
-  const { file, summary } = deploymentReport(result, { githubActions, mode, revision: process.env.GITHUB_SHA,
-    outputDirectory: destination ? resolve(destination) : undefined });
+  const { file, summary } = deploymentReport(result, {
+    githubActions,
+    mode,
+    revision,
+    version,
+    source: sourceKind,
+    outputDirectory: destination ? resolve(destination) : undefined,
+  });
   if (file) {
     await mkdir(file.directory, { recursive: true });
     await writeFile(join(file.directory, 'deployment.json'), JSON.stringify(file.data, null, 2) + '\n', { mode: 0o600 });
@@ -105,6 +166,7 @@ async function main() {
   console.log(summary);
   log('onboarding_ready', { deploymentId: result.state.deploymentId });
 }
+
 main().catch(error => {
   console.error(JSON.stringify({
     event: 'deployment_failed', operationId, message: error.message,

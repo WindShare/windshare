@@ -22,6 +22,12 @@ env:
 jobs:
   static:
     name: Static analysis
+    # Forks syncing main for self-hosting should not run the full multi-OS CI matrix;
+    # pull requests always run, and forks can opt into push CI with WINDSHARE_CI_ENABLED=true.
+    if: &ci-run >-
+      github.event_name != 'push' ||
+      github.repository == 'WindShare/windshare' ||
+      vars.WINDSHARE_CI_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -154,6 +160,7 @@ jobs:
 
   go-non-core:
     name: Non-core Go packages
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -207,6 +214,7 @@ jobs:
 
   go-core:
     name: Core Go packages and protocol vectors
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -246,6 +254,7 @@ jobs:
 
   rust:
     name: Rust relay (ubuntu-latest)
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -276,6 +285,7 @@ jobs:
 
   rust-windows:
     name: Rust relay (windows-latest)
+    if: *ci-run
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -303,6 +313,7 @@ jobs:
 
   desktop-windows:
     name: Rust desktop (windows-latest)
+    if: *ci-run
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -347,6 +358,7 @@ jobs:
 
   web:
     name: Web application
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -372,6 +384,7 @@ jobs:
 
   go-e2e:
     name: Critical Go process path
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -392,6 +405,7 @@ jobs:
 
   browser-smoke:
     name: Chromium relay smoke
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -431,6 +445,7 @@ jobs:
 
   browser-contracts:
     name: Chromium short browser contracts
+    if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -456,6 +471,7 @@ jobs:
 
   windows-native:
     name: Native Windows build, vet, and short tests
+    if: *ci-run
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -487,4 +503,5 @@ jobs:
 
   macos-native:
     name: Native macOS output and recovery
+    if: *ci-run
     uses: ./.github/workflows/native-output.yml

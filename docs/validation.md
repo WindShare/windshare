@@ -79,7 +79,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 
 ## Ordinary GitHub CI
 
-[CI](../.github/workflows/ci.yml) runs on pull requests and pushes to `main`. A newer run cancels an older in-progress run of the same ref.
+[CI](../.github/workflows/ci.yml) runs on pull requests and on `main` pushes in `WindShare/windshare` (forks skip automatic push CI unless `WINDSHARE_CI_ENABLED=true`, so syncing for self-hosting avoids unnecessary runs). A newer run cancels an older in-progress run of the same ref.
 
 | Job | Runs |
 |---|---|
@@ -98,11 +98,12 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | macOS (arm64 and amd64) | Each runner builds its native CLI and relay, runs the output/recovery suites, and captures APFS evidence for CLI file/folder downloads and SIGKILL recovery. |
 
 **Private relay verification** checks the embedded console, deployment scripts and local Miniflare
-access and managed TURN contracts on relay-related pull requests. On `main`, it runs standalone
-when automatic deployment is off. Forks with automatic updates enabled run the checks inside
-**Deploy private relay** before publishing a relay. Manual deployment is available on the default
-branch. Frontend-only deployments skip relay verification and Rust builds. See the
-[Cloudflare deployment guide](deploy/cloudflare-relay.md).
+access and managed TURN contracts on relay-related pull requests and upstream `main` pushes.
+**Deploy private relay** defaults to verified prebuilt release bundles (`windshare-cloudflare-vX.Y.Z.tar.gz`)
+and skips redundant automatic redeployments when the Worker is already on that release and mode;
+selecting `source=main` (or `CLOUDFLARE_DEPLOY_CHANNEL=main`) runs **Private relay verification**
+before building and publishing from the default branch. Frontend-only deployments skip relay
+verification and Rust builds. See the [Cloudflare deployment guide](deploy/cloudflare-relay.md).
 
 Run the local Worker contracts with `npm run test:access` in `relay-rust/crates/relay-cloudflare`.
 `make hygiene` covers first deployment, updates and failure recovery offline. Standalone Worker
@@ -140,7 +141,7 @@ CI calls the reusable [native output workflow](../.github/workflows/native-outpu
 
 Linux (ext4) and Windows (NTFS) verification jobs reconstruct the deterministic source bundle directly from commit blobs, including the pinned Pion SCTP nested module, licenses, manifest, and patch, then run the build, vet, vulnerability, test, and unprivileged native-output certification gates using precompiled test binaries. In parallel, `native-output` runs [native-output.yml](../.github/workflows/native-output.yml) pinned directly to that exact commit SHA (using the checkout and `go.mod` cached toolchain rather than reconstructing `_sourcebundle`) on `macos-15` (arm64), `macos-15-intel` (amd64), and FAT/exFAT remount fixtures, while `console-bundle` verifies embedded `console-dist/` bundles against a clean rebuild. Verification jobs cache the resolved `govulncheck` binary and Cargo test builds (via `CARGO_TARGET_DIR`), while Linux owns upstream Pion patch replay and both platforms run the full extracted module, native, integration, and E2E suites.
 
-In parallel, clean-room packaging jobs reconstruct the same source bundle: `cli-binaries` cross-compiles pure-Go (`CGO_ENABLED=0`) `wind` CLI archives for macOS (`darwin-{arm64,amd64}.tar.gz`), Linux (`linux-{amd64,arm64}.tar.gz`), and Windows (`windows-{amd64,arm64}.zip`), and `cli-macos-smoke` verifies, extracts, installs, and executes the packaged `darwin` archives on real `macos-15` and `macos-15-intel` hosts; `relay-binaries` builds standalone static-musl Linux `wsrelay` archives for both `linux-amd64` (`x86_64-unknown-linux-musl` on `ubuntu-latest`) and `linux-arm64` (`aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`), stamps each binary with the release version and commit SHA, probes `wsrelay --version`, and boots each packaged binary twice (under QEMU's baseline x86-64 CPU on amd64, natively on arm64) to verify SQLite restart and reported build identity. After comparing all packaged source bundles byte for byte against both verification digests, `publish` assembles one unified `SHA256SUMS`, renders and uploads Homebrew `Formula/wind.rb` via `_homebrewformula`, attaches GitHub build provenance attestations, creates the immutable version tag, and publishes all archives. When `HOMEBREW_TAP_REPO` and `HOMEBREW_TAP_TOKEN` are configured, `homebrew-tap` commits the rendered formula to the tap repository.
+In parallel, clean-room packaging jobs reconstruct the same source bundle: `cli-binaries` cross-compiles pure-Go (`CGO_ENABLED=0`) `wind` CLI archives for macOS (`darwin-{arm64,amd64}.tar.gz`), Linux (`linux-{amd64,arm64}.tar.gz`), and Windows (`windows-{amd64,arm64}.zip`), and `cli-macos-smoke` verifies, extracts, installs, and executes the packaged `darwin` archives on real `macos-15` and `macos-15-intel` hosts; `relay-binaries` builds standalone static-musl Linux `wsrelay` archives for both `linux-amd64` (`x86_64-unknown-linux-musl` on `ubuntu-latest`) and `linux-arm64` (`aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`), stamps each binary with the release version and commit SHA, probes `wsrelay --version`, and boots each packaged binary twice (under QEMU's baseline x86-64 CPU on amd64, natively on arm64) to verify SQLite restart and reported build identity; `cloudflare-bundle` verifies the Cloudflare deployment scripts and local Miniflare/Go `test:access` contracts, packages the self-contained `windshare-cloudflare-vX.Y.Z.tar.gz` bundle (prebuilt Wasm Worker, Web receiver assets, and deployment scripts), and dry-run smokes all deployment modes without Rust or pnpm. After comparing all packaged source bundles byte for byte against both verification digests, `publish` assembles one unified `SHA256SUMS`, renders and uploads Homebrew `Formula/wind.rb` via `_homebrewformula`, attaches GitHub build provenance attestations, creates the immutable version tag, and publishes all archives. When `HOMEBREW_TAP_REPO` and `HOMEBREW_TAP_TOKEN` are configured, `homebrew-tap` commits the rendered formula to the tap repository.
 
 Local release scripts validate and package but never publish. See [installation](installation.md) for the supported clone, source-bundle, and binary paths.
 

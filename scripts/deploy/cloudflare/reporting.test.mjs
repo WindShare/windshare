@@ -38,12 +38,15 @@ test('custom hostnames and multiline secrets are masked before command execution
 
 test('Actions reports contain no address-bearing artifact or summary in either deployment mode', () => {
   for (const mode of ['full', 'relay-only']) {
-    const report = deploymentReport(result, { githubActions: true, mode, revision: 'revision-1' });
+    const report = deploymentReport(result, { githubActions: true, mode, revision: 'revision-1', version: 'v0.1.10', source: 'release' });
     assert.equal(report.file, null);
+    assert.match(report.summary, /Version: v0\.1\.10/);
     for (const url of [result.state.endpoint, result.state.consoleEndpoint]) {
       assert.ok(!report.summary.includes(new URL(url).hostname));
     }
   }
+  const mainReport = deploymentReport(result, { githubActions: true, mode: 'full', revision: 'revision-1', source: 'main' });
+  assert.match(mainReport.summary, /Source: main/);
 });
 
 test('an explicit private output destination supports CI smoke verification without changing the public summary', () => {

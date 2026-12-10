@@ -1,13 +1,50 @@
 export const FULL_DEPLOYMENT = 'full';
 export const RELAY_ONLY_DEPLOYMENT = 'relay-only';
 export const FRONTEND_DEPLOYMENT = 'frontend';
+export const SOURCE_RELEASE = 'release';
+export const SOURCE_MAIN = 'main';
+export const RELEASE_BINDING = 'WINDSHARE_RELEASE';
+export const RELEASE_RECORD_FORMAT = 'windshare-cloudflare-release-v1';
 const FRONTEND_DIRECTORY = '../../../web/dist';
 function validateMode(mode) {
   if (![FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT].includes(mode)) throw new Error('Set CLOUDFLARE_DEPLOYMENT_MODE to full, relay-only or frontend.');
   return mode;
 }
 export function readDeploymentMode(env) { return validateMode(env.CLOUDFLARE_DEPLOYMENT_MODE || FULL_DEPLOYMENT); }
-export function deploymentConfig(host, inputs, mode = FULL_DEPLOYMENT, state) {
+export function validateDeploymentSource(source) {
+  if (![SOURCE_RELEASE, SOURCE_MAIN].includes(source)) {
+    throw new Error('Deployment source must be release or main.');
+  }
+  return source;
+}
+export function buildReleaseRecord({ source, version = null, revision = null, mode }) {
+  validateDeploymentSource(source);
+  validateMode(mode);
+  return {
+    format: RELEASE_RECORD_FORMAT,
+    source,
+    version: version || null,
+    revision: revision || null,
+    mode,
+  };
+}
+export function readReleaseRecord(settings) {
+  const binding = settings?.bindings?.find(item => item.name === RELEASE_BINDING && item.type === 'plain_text');
+  if (typeof binding?.text !== 'string') return null;
+  let parsed;
+  try { parsed = JSON.parse(binding.text); } catch { return null; }
+  if (parsed?.format !== RELEASE_RECORD_FORMAT) return null;
+  if (![SOURCE_RELEASE, SOURCE_MAIN].includes(parsed.source)) return null;
+  if (![FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT].includes(parsed.mode)) return null;
+  const version = typeof parsed.version === 'string' && parsed.version.length > 0 ? parsed.version : null;
+  const revision = typeof parsed.revision === 'string' && parsed.revision.length > 0 ? parsed.revision : null;
+  return { format: RELEASE_RECORD_FORMAT, source: parsed.source, version, revision, mode: parsed.mode };
+}
+export function isReleaseAlreadyDeployed(settings, { version, mode }) {
+  const record = readReleaseRecord(settings);
+  return record !== null && record.source === SOURCE_RELEASE && record.version === version && record.mode === mode;
+}
+export function deploymentConfig(host, inputs, mode = FULL_DEPLOYMENT, state, { prebuilt = false } = {}) {
   validateMode(mode);
   if (mode === FRONTEND_DEPLOYMENT) return frontendConfig(inputs);
   const config = {
@@ -16,6 +53,7 @@ export function deploymentConfig(host, inputs, mode = FULL_DEPLOYMENT, state) {
     routes: inputs.route.kind === 'custom-domain'
       ? [inputs.route.hostname, inputs.route.consoleHostname].map(pattern => ({ pattern, zone_id: inputs.route.zoneId, custom_domain: true })) : [],
   };
+  if (prebuilt) delete config.build;
   if (state) config.vars = { ...host.vars, RELAY_URL: state.endpoint, CONSOLE_ORIGIN: state.consoleEndpoint,
     FRONTEND_URL: mode === FULL_DEPLOYMENT ? state.endpoint : '' };
   if (mode === FULL_DEPLOYMENT) config.assets = {

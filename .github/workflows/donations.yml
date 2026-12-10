@@ -22,6 +22,11 @@ concurrency:
 jobs:
   verify:
     name: Lint, typecheck, and test donations Worker
+    # Skip automatic main push verification in forks that do not deploy the donations service.
+    if: >-
+      github.event_name != 'push' ||
+      github.repository == 'WindShare/windshare' ||
+      vars.DONATIONS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
