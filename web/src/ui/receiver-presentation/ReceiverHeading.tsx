@@ -3,12 +3,11 @@ import { shellCopy } from '../locales/shell'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy, usePreferences } from '../preferences/use-preferences'
 import { useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
-import type { InitialJoinState } from '../../receiver/initial-join'
 import type { ReceiverController } from '../controller'
 import { initialJoinStatus, receiverStatus, shareConnectionLabel } from '../experience/share-presentation'
 import { ConnectionDetails } from '../experience/ConnectionDetails'
 import { ConnectionRecovery } from '../connection/ConnectionRecovery'
-import { useCountdownSeconds } from '../connection/countdown'
+import { InitialJoinCard } from '../connection/InitialJoinCard'
 import { connectedChannelCount } from '../connection/path-presentation'
 import { DetailSheet } from '../controls/DetailSheet'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
@@ -35,7 +34,7 @@ export function ReceiverHeading({ controller, actions }: {
   }
   const closeDetails = () => { controller.recordExperienceIntent('close-details'); setDetails(false) }
   const join = snapshot.connection.kind === 'idle' ? snapshot.connection.join : undefined
-  const joinRetryAt = join?.kind === 'paused' || join?.kind === 'waiting' ? join.retryAt : undefined
+  const isInitialJoining = share === null && snapshot.phase === 'joining'
   const title = share?.name ?? (snapshot.phase === 'awaiting-key' ? shell.openYourShare : shell.sharedFiles)
   const replacementNotice = share !== null && (
     snapshot.status === 'replacement-selected' ||
@@ -44,7 +43,7 @@ export function ReceiverHeading({ controller, actions }: {
     ? receiverStatus(snapshot.status, t)
     : null
   return <>
-    <div className="share-hero">
+    {!isInitialJoining && <div className="share-hero">
       <div className="share-heading">
         <h1 title={title}>{title}</h1>
         <div className="share-metadata">
@@ -59,46 +58,21 @@ export function ReceiverHeading({ controller, actions }: {
         </div>
       </div>
       {actions}
-    </div>
+    </div>}
     {replacementNotice !== null && <p className="share-status-notice" role="status">{replacementNotice}</p>}
     {snapshot.error !== null && <div className="share-error" role="alert"><FailureNotice failure={snapshot.error} context="action" /><DiagnosticsEntry label={t.exportDiagnostics} /></div>}
     {snapshot.phase === 'awaiting-key' && <KeyForm controller={controller} />}
-    {share === null && snapshot.phase === 'joining' &&
-      <InitialJoinLoading key={joinRetryAt ?? 'none'} status={join ? initialJoinStatus(join, t) : receiverStatus(snapshot.status, t)} join={join} controller={controller} />}
+    {isInitialJoining && <InitialJoinCard
+      status={join ? initialJoinStatus(join, t) : receiverStatus(snapshot.status, t)}
+      join={join}
+      controller={controller}
+      onOpenDetails={openDetails}
+    />}
     {snapshot.connection.kind === 'reconnecting' && <ConnectionRecovery activity={snapshot.connection.activity} retry={() => controller.requestReconnect()} />}
     {details && <DetailSheet title={t.encryptionAndConnection} onClose={closeDetails} returnFocus={invoker}>
       <ConnectionDetails status={label} path={snapshot.pathActivity} />
     </DetailSheet>}
   </>
-}
-
-function InitialJoinLoading({ status, join, controller }: {
-  readonly status: string
-  readonly join: InitialJoinState | undefined
-  readonly controller: ReceiverController
-}) {
-  const t = useCopy(receiverCopy).connection
-  const retryAt = join?.kind === 'paused' || join?.kind === 'waiting' ? join.retryAt : undefined
-  const seconds = useCountdownSeconds(retryAt)
-  const coolingDown = join?.kind === 'paused' && seconds > 0
-  let countdown: string | null = null
-  if (join?.kind === 'waiting' && retryAt !== undefined) {
-    countdown = seconds > 0 ? t.retryIn(seconds) : t.retryShortly
-  } else if (coolingDown) {
-    countdown = t.retryAvailableIn(seconds)
-  }
-  return <div className="share-loading">
-    <p role="status">{status}</p>
-    {countdown !== null && <p className="connection-recovery-countdown" role="timer" aria-live="off">{countdown}</p>}
-    <div className="share-loading-actions">
-      {join?.kind === 'paused' && <>
-        <button type="button" className="primary-action" disabled={coolingDown}
-          onClick={() => controller.requestReconnect()}>{coolingDown ? t.pleaseWait : t.retryNow}</button>
-        <button type="button" onClick={() => controller.continueJoinWaiting()}>{t.continueWaiting}</button>
-      </>}
-      <button type="button" onClick={() => controller.cancelJoin()}>{t.cancel}</button>
-    </div>
-  </div>
 }
 
 function KeyForm({ controller }: { readonly controller: ReceiverController }) {

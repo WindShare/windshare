@@ -27,7 +27,9 @@ function initialJoinHoldLabel(join: Exclude<InitialJoinState, { kind: 'connectin
   if (join.kind === 'paused') {
     return join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable
   }
-  return join.reason === 'bandwidth' ? t.waitingBandwidth : t.waitingSender
+  if (join.reason === 'bandwidth') return t.waitingBandwidth
+  if (join.reason === 'retrying') return t.connectingSender
+  return t.waitingSender
 }
 
 export function initialJoinStatus(join: InitialJoinState, t = receiverCopy.en.connection): string {
@@ -35,9 +37,10 @@ export function initialJoinStatus(join: InitialJoinState, t = receiverCopy.en.co
     case 'paused': return join.reason === 'bandwidth'
       ? t.bandwidthTimeout
       : t.unreachableStatus
-    case 'waiting': return join.reason === 'bandwidth'
-      ? t.bandwidthStatus
-      : t.senderStatus
+    case 'waiting':
+      if (join.reason === 'bandwidth') return t.bandwidthStatus
+      if (join.reason === 'retrying') return t.connectingSender
+      return t.senderStatus
     case 'connecting': return t.connectingSender
   }
 }

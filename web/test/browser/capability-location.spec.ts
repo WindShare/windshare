@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test'
+import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { openApplication, reloadApplication } from './application/navigation'
 
 const EMPTY_SHARE_PATH = '/s/AAAAAAAAAAAAAAAA'
@@ -7,7 +8,7 @@ const WECHAT_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X
 
 test('same-document share navigation reaches the receiver and consumes its fragment', async ({ page }) => {
   await openApplication(page, EMPTY_SHARE_PATH)
-  await expect(page.locator('.portal-root')).toBeVisible()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
   const documentTimeOrigin = await page.evaluate(() => {
     window.windshareDiagnostics.enable()
     return performance.timeOrigin
@@ -23,7 +24,7 @@ test('same-document share navigation reaches the receiver and consumes its fragm
     .toContain('"event":"join_transition"')
 
   await reloadApplication(page)
-  await expect(page.locator('.portal-root')).toBeVisible()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
   expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
   await expect(page.locator('.share-workspace')).toBeVisible()
   await expect.poll(() => new URL(page.url()).hash).toBe('')
@@ -46,7 +47,7 @@ test('portal anchors remain navigation anchors before and after reload', async (
 
 test('a persisted page retains its location listener', async ({ page }) => {
   await openApplication(page, EMPTY_SHARE_PATH)
-  await expect(page.locator('.portal-root')).toBeVisible()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
   await page.evaluate(() => {
     window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
@@ -54,6 +55,23 @@ test('a persisted page retains its location listener', async ({ page }) => {
   expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
   await expect(page.locator('.share-workspace')).toBeVisible()
   await expect.poll(() => new URL(page.url()).hash).toBe('')
+})
+
+test('reloading while connecting resumes the share instead of dropping to the portal', async ({ page }) => {
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(7), new Uint8Array(16).fill(9))
+  await openApplication(page, `/${key.shareId}#${key.encoded}`)
+  await expect(page.locator('.connecting-card')).toBeVisible()
+  await expect.poll(() => new URL(page.url()).hash).toBe('')
+
+  await reloadApplication(page)
+  await expect(page.locator('.connecting-card')).toBeVisible()
+  await expect(page.locator('.portal-root')).toHaveCount(0)
+  await expect.poll(() => new URL(page.url()).hash).toBe('')
+
+  await page.getByRole('button', { name: /^(?:Cancel|取消)$/u }).click()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await reloadApplication(page)
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
 })
 
 test.describe('in-app browser handoff lifecycle', () => {

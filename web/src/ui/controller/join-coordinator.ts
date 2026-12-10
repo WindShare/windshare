@@ -49,6 +49,7 @@ export interface ShareJoinCoordinatorOptions {
   readonly requestReconnect: () => void
   readonly beginSelectionProjection: (joined: JoinedBrowserShare) => void
   readonly openAutomaticPhotoPreview: (joined: JoinedBrowserShare, share: ShareIdentity | null, page: BrowsePage) => void
+  readonly onJoinSettled?: ReceiverControllerOptions['onJoinSettled']
   readonly recordFailure?: ReceiverControllerOptions['recordFailure']
   readonly trace?: ReceiverControllerOptions['trace']
 }
@@ -94,6 +95,9 @@ export class ShareJoinCoordinator {
       if (decision === 'reused' && this.#options.snapshot().connection.kind === 'reconnecting') {
         this.#options.requestReconnect()
       }
+      if ((decision === 'reused' || decision === 'blocked') && !this.isJoining) {
+        this.#notifyJoinSettled(decision === 'reused' ? 'joined' : 'failed')
+      }
     }).finally(() => lease.release())
   }
 
@@ -114,6 +118,7 @@ export class ShareJoinCoordinator {
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
     this.#capabilityNavigation.clear()
+    this.#notifyJoinSettled('cancelled')
     navigation.abort(reason)
     this.#options.browse.cancel(reason)
     const previous = this.#options.currentJoinedShare()
@@ -201,6 +206,7 @@ export class ShareJoinCoordinator {
       this.#options.draftScope.reset()
       this.#joinRecovery = undefined
       joinedReplacementInstalled = true
+      this.#notifyJoinSettled('joined')
       await previous?.close().catch(() => undefined)
       if (!this.#joinReplacementIsCurrent(navigation)) return false
       this.#traceJoin('joined')
@@ -258,6 +264,7 @@ export class ShareJoinCoordinator {
     }
     this.#joinNavigation = undefined
     this.#joinRecovery = undefined
+    this.#notifyJoinSettled('failed')
     this.#reportJoinFailure(lease.diagnosticError(error))
     this.#traceJoin('failed')
     if (!joinedReplacementInstalled && previous !== undefined && this.#options.currentJoinedShare() === previous) {
@@ -316,6 +323,14 @@ export class ShareJoinCoordinator {
       this.#options.recordFailure?.({ stage: 'join', error })
     } catch {
       // Diagnostic sinks cannot affect join control flow.
+    }
+  }
+
+  #notifyJoinSettled(outcome: 'joined' | 'cancelled' | 'failed'): void {
+    try {
+      this.#options.onJoinSettled?.(outcome)
+    } catch {
+      // Tab recovery cleanup cannot interfere with join transitions.
     }
   }
 

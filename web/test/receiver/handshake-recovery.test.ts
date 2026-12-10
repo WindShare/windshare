@@ -206,7 +206,7 @@ describe('initial browser handshake under relay congestion', () => {
     channels.queued.capacityPressure.remainingMilliseconds = 15_000
 
     await vi.advanceTimersByTimeAsync(20_000)
-    expect(fixture.states.at(-1)).toEqual({ kind: 'waiting', reason: 'bandwidth' })
+    expect(fixture.states.at(-1)).toEqual({ kind: 'waiting', reason: 'bandwidth', attempt: 1 })
     expect(fixture.dial).toHaveBeenCalledTimes(2)
     expect(channels.queued.state).toBe('open')
     channels[winner].reply()
@@ -252,11 +252,11 @@ describe('initial browser handshake under relay congestion', () => {
     expect(channel.state).toBe('closed')
     const failure = fixture.observations.find(event => event.transition === 'attempt_failed')?.failure
     expect(recoveryBandwidthWait(failure)).toBe(15_000)
-    expect(fixture.states.at(-1)).toEqual({ kind: 'paused', reason: 'bandwidth', retryAt: 45_000 })
+    expect(fixture.states.at(-1)).toEqual({ kind: 'paused', reason: 'bandwidth', attempt: 1, retryAt: 45_000 })
     fixture.control.request('retry')
     await vi.advanceTimersByTimeAsync(14_999)
     expect(fixture.dial).toHaveBeenCalledTimes(1)
-    expect(fixture.states.at(-1)).toEqual({ kind: 'paused', reason: 'bandwidth', retryAt: 45_000 })
+    expect(fixture.states.at(-1)).toEqual({ kind: 'paused', reason: 'bandwidth', attempt: 1, retryAt: 45_000 })
     await vi.advanceTimersByTimeAsync(1)
     fixture.control.request('retry')
     await vi.advanceTimersByTimeAsync(0)

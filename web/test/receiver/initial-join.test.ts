@@ -66,7 +66,7 @@ describe('initial receiver waiting', () => {
     })
     expect(result).toBe('authenticated-session')
     expect(states.filter(state => state.kind === 'paused')).toHaveLength(1)
-    expect(states).toContainEqual({ kind: 'waiting', reason: 'sender' })
+    expect(states).toContainEqual({ kind: 'waiting', reason: 'sender', attempt: 1 })
   })
 
   it.each([{ bases: ['one'] }, { bases: ['one', 'two'] }])('ends the initial join immediately when $bases deny access', async ({ bases }) => {
@@ -193,7 +193,7 @@ describe('initial receiver waiting', () => {
 
         // Opening the link performs one explicit probe; automatic retries inside the 30s window stay in backoff.
         await vi.advanceTimersByTimeAsync(30_000)
-        expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'unreachable' })
+        expect(states.at(-1)).toMatchObject({ kind: 'paused', reason: 'unreachable' })
         expect(directoryCalls).toBe(2)
         expect(dial).not.toHaveBeenCalled()
 
@@ -328,7 +328,7 @@ it('does not terminate initial join when a known relay stops while another alias
     })
 
     await vi.advanceTimersByTimeAsync(30_000)
-    expect(states.at(-1)).toEqual({ kind: 'paused', reason: 'unreachable' })
+    expect(states.at(-1)).toMatchObject({ kind: 'paused', reason: 'unreachable' })
     expect(dial.mock.calls.map(([base]) => base)).toEqual(['https://stopped.example'])
 
     offline = false
@@ -357,4 +357,68 @@ it('coalesces retry requests for existing waits and releases delay timers on can
   lifetime.abort()
   await stopped
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('interrupts a hung initial join attempt on manual retry, resets the window, and closes late winners', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(0)
+  const clock = { now: () => Date.now(), sleep: systemReconnectClock.sleep }
+  const control = new InitialJoinControl()
+  const lifetime = new AbortController()
+  const states: InitialJoinState[] = []
+  const close = vi.fn(async () => undefined)
+  let resolveFirst!: (value: string) => void
+  let explicitFlags: boolean[] = []
+  let calls = 0
+  const task = runInitialJoin({
+    clock,
+    control,
+    windowMilliseconds: 10_000,
+    signal: lifetime.signal,
+    close,
+    onState: state => states.push(state),
+    connect: attempt => {
+      calls += 1
+      explicitFlags = [...explicitFlags, attempt.explicitRetry]
+      if (calls === 1) return new Promise<string>(resolve => { resolveFirst = resolve })
+      return Promise.resolve(`session-${calls}`)
+    },
+  })
+
+  await vi.advanceTimersByTimeAsync(4_000)
+  expect(calls).toBe(1)
+  expect(states).toEqual([{ kind: 'connecting', attempt: 1 }])
+
+  control.request('retry')
+  await vi.advanceTimersByTimeAsync(0)
+  await expect(task).resolves.toBe('session-2')
+  expect(explicitFlags).toEqual([false, true])
+  expect(states).toEqual([
+    { kind: 'connecting', attempt: 1 },
+    { kind: 'connecting', attempt: 2 },
+  ])
+
+  resolveFirst('stale-first')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(close).toHaveBeenCalledWith('stale-first')
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('publishes visible retrying countdown state once initial backoff reaches one second', async () => {
+  const states: InitialJoinState[] = []
+  let attempts = 0
+  const result = await runInitialJoin({
+    signal: new AbortController().signal,
+    clock: advancingClock(),
+    windowMilliseconds: 10_000,
+    close: async () => undefined,
+    onState: state => states.push(state),
+    connect: async () => {
+      attempts += 1
+      if (attempts < 7) throw unavailable()
+      return 'connected'
+    },
+  })
+  expect(result).toBe('connected')
+  expect(states.some(state => state.kind === 'waiting' && state.reason === 'retrying' && state.retryAt !== undefined)).toBe(true)
 })

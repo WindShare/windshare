@@ -3,6 +3,7 @@ import '../App.css'
 import type { DocumentRuntime } from './owner'
 import type { DocumentDiagnostics } from './diagnostics'
 import type { BrowserOutputWindow } from '../output/backends/contract'
+import type { PendingJoinStore } from '../ui/capability/pending-join'
 import { BrowserReceiverGateway } from '../application/browser-share/gateway'
 import { BuiltinNetwork } from '../application/network/builtin'
 import { networkObserver } from '../application/network/diagnostics'
@@ -21,6 +22,7 @@ export function createReceiverRuntime(
   windowPort: Window,
   diagnosticOwner: DocumentDiagnostics,
   pageUrl: string,
+  pendingJoin?: PendingJoinStore,
 ): DocumentRuntime {
   const { runtime } = diagnosticOwner
   const outputTrace = createOutputTraceSource(runtime.trace)
@@ -32,6 +34,7 @@ export function createReceiverRuntime(
   }), {
     windowPort: windowPort as unknown as BrowserOutputWindow,
     outputTrace,
+    ...(pendingJoin === undefined ? {} : { pendingJoin }),
     preferences: browserPreferences,
     trace: createReceiverTraceSource(runtime.trace),
     recordFailure: createFailureReporter(runtime),

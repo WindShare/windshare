@@ -1,5 +1,6 @@
 import type { ComponentType } from 'react'
-import type { CapturedLocation } from '../ui/capability/location'
+import { isShareRouteUrl, type CapturedLocation } from '../ui/capability/location'
+import type { PendingJoinStore } from '../ui/capability/pending-join'
 import type { KeySubmissionOutcome } from '../ui/portal/commands'
 import {
   classifyShareHandoffInput,
@@ -36,7 +37,7 @@ type RuntimeState =
   | { readonly kind: 'disposed' }
 
 export interface DocumentSnapshot {
-  readonly view: 'portal' | 'opening' | 'receiver' | 'open-in-browser'
+  readonly view: 'portal' | 'share-recovery' | 'opening' | 'receiver' | 'open-in-browser'
   readonly loading: boolean
   readonly failed: boolean
   readonly downloadsOpen: boolean
@@ -47,6 +48,7 @@ export interface DocumentSnapshot {
 export interface DocumentOwnerOptions {
   readonly pageUrl: string
   readonly inAppBrowser?: InAppBrowser | null
+  readonly pendingJoin?: PendingJoinStore
   readonly prepareHandoffUrl?: (shareUrl: string) => boolean
   readonly buildBareKeyHandoffUrl?: BareKeyHandoffUrlBuilder
   readonly load: () => Promise<() => DocumentRuntime>
@@ -55,6 +57,7 @@ export interface DocumentOwnerOptions {
     attempt: number
     intentId: number | null
     transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed'
+    restoredFromReload?: boolean
     handoffResolution?: ShareHandoffResolutionKind
     handoffRejection?: ShareHandoffRejectionReason
     handoffFailure?: ShareHandoffFailureReason
@@ -74,17 +77,22 @@ function sameHandoff(a: ExternalBrowserHandoff | null, b: ExternalBrowserHandoff
 /** One document owns loading and pending intent across React remounts and bfcache. */
 export class DocumentOwner {
   readonly #options: DocumentOwnerOptions
+  readonly #isShareRoute: boolean
   readonly #listeners = new Set<() => void>()
   #state: RuntimeState = { kind: 'unloaded' }
   #attempt = 0
   #intentId = 0
   #pendingHandoffId: number | null = null
   #downloadsOpen = false
-  #snapshot: DocumentSnapshot = Object.freeze({
-    view: 'portal', loading: false, failed: false, downloadsOpen: false, runtime: null, handoff: null,
-  })
+  #snapshot: DocumentSnapshot
 
-  constructor(options: DocumentOwnerOptions) { this.#options = options }
+  constructor(options: DocumentOwnerOptions) {
+    this.#options = options
+    this.#isShareRoute = isShareRouteUrl(options.pageUrl)
+    this.#snapshot = Object.freeze({
+      view: this.#idleView(), loading: false, failed: false, downloadsOpen: false, runtime: null, handoff: null,
+    })
+  }
   readonly subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener)
     return () => { this.#listeners.delete(listener) }
@@ -110,6 +118,7 @@ export class DocumentOwner {
     }
     this.#options.acceptDiagnostics(location)
     if (location.capabilityInput === null) return 'ignored'
+    this.#options.pendingJoin?.save(location.pageUrl, location.capabilityInput)
     const intent = Object.freeze({ id: ++this.#intentId, location })
     if (this.#state.kind === 'ready') this.#state.runtime.openLocation(location)
     else if (this.#state.kind === 'loading') {
@@ -293,6 +302,7 @@ export class DocumentOwner {
         attempt: this.#attempt,
         intentId: intent?.id ?? null,
         transition,
+        ...(intent?.location.restoredFromReload === true ? { restoredFromReload: true } : {}),
         ...(details?.handoffResolution === undefined ? {} : { handoffResolution: details.handoffResolution }),
         ...(details?.handoffRejection === undefined ? {} : { handoffRejection: details.handoffRejection }),
         ...(details?.handoffFailure === undefined ? {} : { handoffFailure: details.handoffFailure }),
@@ -303,12 +313,18 @@ export class DocumentOwner {
     }
   }
 
+  #idleView(): 'portal' | 'share-recovery' {
+    return (this.#options.inAppBrowser ?? null) === null && this.#isShareRoute
+      ? 'share-recovery'
+      : 'portal'
+  }
+
   #publish(): void {
     const state = this.#state
     if (state.kind === 'disposed') return
     const runtime = state.kind === 'ready' ? state.runtime : null
     const handoff = state.kind === 'handoff' ? state.handoff : null
-    let view: DocumentSnapshot['view'] = 'portal'
+    let view: DocumentSnapshot['view'] = this.#idleView()
     if (state.kind === 'handoff') view = 'open-in-browser'
     else if ((state.kind === 'loading' || state.kind === 'failed') && state.intent !== null) view = 'opening'
     else if (runtime?.surface.getSnapshot()) view = 'receiver'

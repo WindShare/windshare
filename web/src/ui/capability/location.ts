@@ -1,3 +1,4 @@
+import { hasSuite02ShareIdPathSegment } from '../../crypto/suite02-format'
 import { isDonatePathname } from '../donate/route'
 import { isPortalFragment } from '../portal/navigation'
 
@@ -7,6 +8,7 @@ export interface CapturedLocation {
   readonly capabilityInput: string | null
   readonly pageUrl: string
   readonly diagnosticsRequested?: boolean
+  readonly restoredFromReload?: boolean
 }
 
 export interface BrowserLocationCapture extends CapturedLocation {
@@ -28,6 +30,16 @@ export function capabilityUrlRejection(url: URL): CapabilityUrlRejection | null 
   if (url.hash.length <= 1) return 'empty-fragment'
   if (isPortalFragment(url.hash)) return 'portal-fragment'
   return null
+}
+
+/** True when `href` addresses a share ID route (e.g. a split-key bare link or post-erase reload). */
+export function isShareRouteUrl(href: string): boolean {
+  try {
+    const url = new URL(href)
+    return !isDonatePathname(url.pathname) && hasSuite02ShareIdPathSegment(url.pathname)
+  } catch {
+    return false
+  }
 }
 
 export function inspectLocation(href: string): BrowserLocationCapture {

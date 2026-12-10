@@ -1,32 +1,14 @@
 import { LanguageSelect } from './preferences/LanguageSelect'
+import { AppearanceToggle } from './preferences/AppearanceToggle'
 import { shellCopy } from './locales/shell'
 import { useState, useSyncExternalStore } from 'react'
 import type { ReceiverController } from './controller'
 import { WindShareMark } from './brand/WindShareMark'
-import { useCopy, usePreferences } from './preferences/use-preferences'
-import type { Appearance } from './preferences/model'
+import { useCopy } from './preferences/use-preferences'
 import { ReceiverHeading } from './receiver-presentation/ReceiverHeading'
 import { ReceiverBrowsing } from './receiver-presentation/ReceiverBrowsing'
-import { ReceiverIcon, type ReceiverIconName } from './receiver-presentation/ReceiverIcon'
 import { ReportLink } from './receiver-presentation/ReportLink'
 import { ReceiverActivity, ReceiverDownloads, ReceiverPrimarySaving } from './receiver-presentation/ReceiverTasks'
-
-const APPEARANCE_ORDER: readonly Appearance[] = ['system', 'light', 'dark']
-const APPEARANCE_META = {
-  system: { icon: 'monitor', label: 'appearanceSystem' },
-  light: { icon: 'sun', label: 'appearanceLight' },
-  dark: { icon: 'moon', label: 'appearanceDark' },
-} as const satisfies Record<Appearance, { icon: ReceiverIconName; label: keyof typeof shellCopy.en }>
-
-function AppearanceToggle() {
-  const { language, appearance, update } = usePreferences()
-  const next = APPEARANCE_ORDER[(APPEARANCE_ORDER.indexOf(appearance) + 1) % APPEARANCE_ORDER.length] ?? 'system'
-  const meta = APPEARANCE_META[appearance]
-  return <button className="appearance-toggle" type="button" aria-label={shellCopy[language][meta.label]} title={shellCopy[language][meta.label]}
-    onClick={() => update({ appearance: next })}>
-    <ReceiverIcon name={meta.icon} />
-  </button>
-}
 
 const EMPTY_DISMISSED_TASKS: ReadonlySet<string> = new Set()
 
