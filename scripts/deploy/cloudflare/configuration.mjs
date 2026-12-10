@@ -7,6 +7,7 @@ export const FRONTEND_DEPLOYMENT = 'frontend';
 export const RELEASE_SOURCE = 'release';
 export const MAIN_SOURCE = 'main';
 export const DEPLOYMENT_SOURCES = new Set([RELEASE_SOURCE, MAIN_SOURCE]);
+export const AUTO_DEPLOY_MAIN_GUARD_REASON = 'auto_deploy_main_release_guard';
 export const PREBUILT_BUILD = 'prebuilt';
 export const ARTIFACT_BUILD = 'artifact';
 export const SOURCE_BUILD = 'source';
@@ -133,6 +134,20 @@ export function validateDeploymentInputs(
   const requestedVersion = source === RELEASE_SOURCE && normalizedVersion
     ? validateReleaseVersion(normalizedVersion)
     : null;
+  // Forks opted into automatic main-branch pushes can easily click Run workflow
+  // with default source=release after rotating secrets or toggling mode; fail
+  // fast instead of silently downgrading to an older release bundle, while
+  // still allowing explicit version pins for intentional rollbacks.
+  if (source === RELEASE_SOURCE && !requestedVersion && env.CLOUDFLARE_AUTO_DEPLOY_MAIN === 'true') {
+    throw Object.assign(
+      new Error(
+        'CLOUDFLARE_AUTO_DEPLOY_MAIN=true automatically deploys main on push; ' +
+        'select source=main to redeploy main, specify an explicit release version (vX.Y.Z) to pin or roll back, ' +
+        'or unset CLOUDFLARE_AUTO_DEPLOY_MAIN to deploy the latest published release.',
+      ),
+      { reason: AUTO_DEPLOY_MAIN_GUARD_REASON },
+    );
+  }
   const mode = readDeploymentMode(env);
   const inputs = mode === FRONTEND_DEPLOYMENT ? readFrontendInputs(env) : readInputs(env);
   const turnEnabled = mode === FRONTEND_DEPLOYMENT ? false : managedTURNEnabled(env);

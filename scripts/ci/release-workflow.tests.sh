@@ -131,6 +131,16 @@ awk '
   END { exit !(seen_fetch && !found_secret) }
 ' .github/workflows/cloudflare-relay.yml ||
   fail ".github/workflows/cloudflare-relay.yml fetch step must exist and must not receive repository secrets"
+awk '
+  /^  deploy-release:$/ { in_job = 1; next }
+  in_job && /^  [a-zA-Z0-9_-]+:$/ { in_job = 0; in_step = 0 }
+  in_job && /^[[:space:]]+- name: Validate deployment inputs$/ { in_step = 1; next }
+  in_step && /^[[:space:]]+- / { in_step = 0 }
+  in_step && /CLOUDFLARE_AUTO_DEPLOY_MAIN: \$\{\{ vars\.CLOUDFLARE_AUTO_DEPLOY_MAIN \}\}/ { saw_var = 1 }
+  in_step && /run\.mjs --validate --source release/ { saw_cmd = 1 }
+  END { exit !(saw_var && saw_cmd) }
+' .github/workflows/cloudflare-relay.yml ||
+  fail ".github/workflows/cloudflare-relay.yml deploy-release validation step must pass CLOUDFLARE_AUTO_DEPLOY_MAIN"
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/bundle-package.mjs'"
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-downloads.mjs'"
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-fetch.mjs'"

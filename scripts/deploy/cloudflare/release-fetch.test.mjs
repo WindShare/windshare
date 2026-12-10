@@ -130,6 +130,34 @@ test('CLI preflight converges on run.mjs --validate while release-fetch.mjs stay
     assert.equal(JSON.parse(invalidReleaseVersion.stderr).event, 'deployment_inputs_invalid');
     assert.match(invalidReleaseVersion.stderr, /Invalid release version/);
 
+    const guardedAutoMainRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: '' },
+    });
+    assert.equal(guardedAutoMainRelease.status, 1);
+    const guardedError = JSON.parse(guardedAutoMainRelease.stderr);
+    assert.equal(guardedError.event, 'deployment_inputs_invalid');
+    assert.equal(guardedError.reason, 'auto_deploy_main_release_guard');
+    assert.match(guardedError.message, /source=main/);
+
+    const pinnedAutoMainRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: 'v0.1.10' },
+    });
+    assert.equal(pinnedAutoMainRelease.status, 0, pinnedAutoMainRelease.stderr);
+    const pinnedAutoMainLog = JSON.parse(pinnedAutoMainRelease.stdout.trim());
+    assert.equal(pinnedAutoMainLog.event, 'deployment_inputs_validated');
+    assert.equal(pinnedAutoMainLog.version, 'v0.1.10');
+
+    const explicitAutoMain = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true', INPUT_VERSION: '' },
+    });
+    assert.equal(explicitAutoMain.status, 0, explicitAutoMain.stderr);
+
     const missingTokenRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
       encoding: 'utf8',
       windowsHide: true,

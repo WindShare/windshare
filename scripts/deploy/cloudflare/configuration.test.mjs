@@ -4,6 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   ARTIFACT_BUILD,
+  AUTO_DEPLOY_MAIN_GUARD_REASON,
   consoleConfig,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
@@ -249,5 +250,54 @@ test('validateDeploymentInputs enforces mode, TURN, token, and source-specific v
   assert.throws(
     () => validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, inputVersion: 'v01.0.0' }),
     /Invalid release version/,
+  );
+
+  // Guard unpinned manual release deploys when CLOUDFLARE_AUTO_DEPLOY_MAIN=true,
+  // while keeping explicit version pins, source=main, and non-true settings allowed.
+  for (const emptyVersion of ['', '   ']) {
+    assert.throws(
+      () => validateDeploymentInputs(
+        { ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' },
+        { source: RELEASE_SOURCE, inputVersion: emptyVersion },
+      ),
+      error => error instanceof Error &&
+        error.reason === AUTO_DEPLOY_MAIN_GUARD_REASON &&
+        /CLOUDFLARE_AUTO_DEPLOY_MAIN=true/.test(error.message) &&
+        /source=main/.test(error.message),
+    );
+  }
+  assert.equal(
+    validateDeploymentInputs(
+      { ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' },
+      { source: RELEASE_SOURCE, inputVersion: 'v0.1.10' },
+    ).requestedVersion,
+    'v0.1.10',
+  );
+  assert.throws(
+    () => validateDeploymentInputs(
+      { ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' },
+      { source: RELEASE_SOURCE, inputVersion: 'v01.0.0' },
+    ),
+    /Invalid release version/,
+  );
+  assert.equal(
+    validateDeploymentInputs(
+      { ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' },
+      { source: MAIN_SOURCE, inputVersion: '' },
+    ).mode,
+    FULL_DEPLOYMENT,
+  );
+  assert.equal(
+    validateDeploymentInputs(
+      { ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'false' },
+      { source: RELEASE_SOURCE, inputVersion: '' },
+    ).requestedVersion,
+    null,
+  );
+  assert.equal(
+    validateDeploymentInputs(
+      { ...baseEnv, CLOUDFLARE_AUTO_DEPLOY_MAIN: 'true' },
+    ).mode,
+    FULL_DEPLOYMENT,
   );
 });

@@ -72,8 +72,12 @@ passive Worker artifacts only—Cloudflare credentials and Wrangler installation
 your fork's own committed scripts. Sync your fork before upgrading if a newer pre-v1.0 release
 updates the bundle format or deployment settings (unsupported bundle formats fail explicitly).
 To automatically build and deploy relay or frontend source changes whenever `main` is pushed or
-synced, set `CLOUDFLARE_AUTO_DEPLOY_MAIN=true`. Forks publishing their own attested releases with
-`release.yml` can override the release source with `CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker name and both hostnames
+synced, set `CLOUDFLARE_AUTO_DEPLOY_MAIN=true`. While it is `true`, manual runs with default
+`source=release` and an empty `version` fail fast to prevent accidental downgrades—select
+`source=main` to redeploy after secret/variable changes, enter an explicit `version` (`vX.Y.Z`) to
+pin or roll back, or unset `CLOUDFLARE_AUTO_DEPLOY_MAIN` to deploy latest releases. Forks publishing
+their own attested releases with `release.yml` can override the release source with
+`CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker name and both hostnames
 stable. Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and permanent STOP state.
 Failed uploads can be retried with the same settings. Unmanaged names or changed storage bindings
 fail explicitly instead of replacing another deployment.
