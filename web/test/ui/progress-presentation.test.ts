@@ -3,6 +3,7 @@ import {
   formatByteProgress,
   formatBytes,
   formatBytesFloor,
+  formatProgressBytes,
   formatRate,
 } from '../../src/ui/progress-presentation'
 
@@ -67,6 +68,16 @@ describe('formatBytesFloor', () => {
     expect(formatBytesFloor(TIB - 1n)).toBe('1023.99 GB')
     expect(formatBytesFloor(TIB)).toBe('1.00 TB')
     expect(formatBytesFloor(U64_MAX)).toBe('16777215.99 TB')
+  })
+})
+
+describe('formatProgressBytes', () => {
+  it('truncates unbounded and unfinished progress downward while rounding values that reached the known total', () => {
+    expect(formatProgressBytes(1_500_000_000n, null)).toBe('1.39 GB')
+    expect(formatProgressBytes(2n * GIB - 5n * MIB, 2n * GIB)).toBe('1.99 GB')
+    expect(formatProgressBytes(MIB - 1n, MIB)).toBe('1023.9 KB')
+    expect(formatProgressBytes(MIB - 1n, MIB - 1n)).toBe('1.0 MB')
+    expect(formatProgressBytes(1_500_000_000n, 1_500_000_000n)).toBe('1.40 GB')
   })
 })
 

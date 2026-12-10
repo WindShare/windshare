@@ -73,14 +73,22 @@ export function formatBytesFloor(bytes: bigint): string {
 }
 
 /**
- * Formats a `current / total` progress ratio. Unfinished numerators truncate
- * downward so exact-unit totals do not prematurely report full, while completed
- * ratios format both sides with `formatBytes` to prevent boundary mismatches
+ * Formats a progress byte count against an optional known exact total.
+ * Unfinished or unbounded counts truncate downward so they never overstate
+ * confirmed progress; counts that have reached the known total use
+ * `formatBytes` to align with rounded totals and avoid boundary mismatches
  * such as `1023.9 KB / 1.0 MB`.
  */
+export function formatProgressBytes(current: bigint, total: bigint | null): string {
+  return total !== null && current >= total ? formatBytes(current) : formatBytesFloor(current)
+}
+
+/**
+ * Formats a `current / total` progress ratio using `formatProgressBytes` for
+ * the numerator and `formatBytes` for the denominator.
+ */
 export function formatByteProgress(current: bigint, total: bigint): string {
-  const formattedCurrent = current < total ? formatBytesFloor(current) : formatBytes(current)
-  return `${formattedCurrent} / ${formatBytes(total)}`
+  return `${formatProgressBytes(current, total)} / ${formatBytes(total)}`
 }
 
 export function formatRate(bytesPerSecond: bigint): string {
