@@ -1,45 +1,75 @@
 import { describe, expect, it } from 'vitest'
-import { formatBytes } from '../../src/ui/progress-presentation'
+import { formatByteProgress, formatBytes, formatBytesFloor } from '../../src/ui/progress-presentation'
 
+const KIB = 1024n
+const MIB = KIB * KIB
+const GIB = MIB * KIB
+const TIB = GIB * KIB
 const U64_MAX = (1n << 64n) - 1n
 
 describe('formatBytes', () => {
-  it('renders exact bytes and IEC binary units with half-up rounding', () => {
+  it('renders exact bytes and binary KB/MB/GB/TB units with half-up rounding', () => {
     expect(formatBytes(-1n)).toBe('0 B')
     expect(formatBytes(0n)).toBe('0 B')
     expect(formatBytes(512n)).toBe('512 B')
     expect(formatBytes(1023n)).toBe('1023 B')
-    expect(formatBytes(1024n)).toBe('1.0 KiB')
-    expect(formatBytes(1280n)).toBe('1.3 KiB')
-    expect(formatBytes(1536n)).toBe('1.5 KiB')
-    expect(formatBytes(1_572_864n)).toBe('1.5 MiB')
-    expect(formatBytes(12n * 1024n * 1024n)).toBe('12.0 MiB')
-    expect(formatBytes(1_079_110_533n)).toBe('1.00 GiB')
-    expect(formatBytes(1_079_110_534n)).toBe('1.01 GiB')
-    expect(formatBytes(10n * 1024n * 1024n * 1024n)).toBe('10.00 GiB')
+    expect(formatBytes(KIB)).toBe('1.0 KB')
+    expect(formatBytes(1280n)).toBe('1.3 KB')
+    expect(formatBytes(1536n)).toBe('1.5 KB')
+    expect(formatBytes(1_572_864n)).toBe('1.5 MB')
+    expect(formatBytes(12n * MIB)).toBe('12.0 MB')
+    expect(formatBytes(1_079_110_533n)).toBe('1.00 GB')
+    expect(formatBytes(1_079_110_534n)).toBe('1.01 GB')
+    expect(formatBytes(10n * GIB)).toBe('10.00 GB')
   })
 
   it('promotes rounded values at every 1024-unit boundary', () => {
-    expect(formatBytes(1_048_523n)).toBe('1023.9 KiB')
-    expect(formatBytes(1_048_524n)).toBe('1023.9 KiB')
-    expect(formatBytes(1_048_525n)).toBe('1.0 MiB')
-    expect(formatBytes(1_048_575n)).toBe('1.0 MiB')
-    expect(formatBytes(1_048_576n)).toBe('1.0 MiB')
+    expect(formatBytes(1_048_524n)).toBe('1023.9 KB')
+    expect(formatBytes(1_048_525n)).toBe('1.0 MB')
+    expect(formatBytes(MIB - 1n)).toBe('1.0 MB')
+    expect(formatBytes(MIB)).toBe('1.0 MB')
 
-    expect(formatBytes(1_073_689_395n)).toBe('1023.9 MiB')
-    expect(formatBytes(1_073_689_396n)).toBe('1.00 GiB')
-    expect(formatBytes(1_073_741_823n)).toBe('1.00 GiB')
-    expect(formatBytes(1_073_741_824n)).toBe('1.00 GiB')
+    expect(formatBytes(1_073_689_395n)).toBe('1023.9 MB')
+    expect(formatBytes(1_073_689_396n)).toBe('1.00 GB')
+    expect(formatBytes(GIB - 1n)).toBe('1.00 GB')
+    expect(formatBytes(GIB)).toBe('1.00 GB')
 
-    expect(formatBytes(1_099_506_259_066n)).toBe('1023.99 GiB')
-    expect(formatBytes(1_099_506_259_067n)).toBe('1.00 TiB')
-    expect(formatBytes(1_099_511_627_775n)).toBe('1.00 TiB')
-    expect(formatBytes(1_099_511_627_776n)).toBe('1.00 TiB')
+    expect(formatBytes(1_099_506_259_066n)).toBe('1023.99 GB')
+    expect(formatBytes(1_099_506_259_067n)).toBe('1.00 TB')
+    expect(formatBytes(TIB - 1n)).toBe('1.00 TB')
+    expect(formatBytes(TIB)).toBe('1.00 TB')
   })
 
-  it('keeps single-byte rounding precision near u64::MAX', () => {
-    expect(formatBytes(U64_MAX - 5_497_558_138n)).toBe('16777215.99 TiB')
-    expect(formatBytes(U64_MAX - 5_497_558_137n)).toBe('16777216.00 TiB')
-    expect(formatBytes(U64_MAX)).toBe('16777216.00 TiB')
+  it('preserves BigInt precision above Number.MAX_SAFE_INTEGER', () => {
+    expect(formatBytes(U64_MAX)).toBe('16777216.00 TB')
+  })
+})
+
+describe('formatBytesFloor', () => {
+  it('truncates downward without ever exceeding the actual byte count or promoting early', () => {
+    expect(formatBytesFloor(-1n)).toBe('0 B')
+    expect(formatBytesFloor(0n)).toBe('0 B')
+    expect(formatBytesFloor(1023n)).toBe('1023 B')
+    expect(formatBytesFloor(KIB)).toBe('1.0 KB')
+    expect(formatBytesFloor(1280n)).toBe('1.2 KB')
+    expect(formatBytesFloor(1_048_525n)).toBe('1023.9 KB')
+    expect(formatBytesFloor(MIB - 1n)).toBe('1023.9 KB')
+    expect(formatBytesFloor(MIB)).toBe('1.0 MB')
+    expect(formatBytesFloor(GIB - 1n)).toBe('1023.9 MB')
+    expect(formatBytesFloor(GIB)).toBe('1.00 GB')
+    expect(formatBytesFloor(1_500_000_000n)).toBe('1.39 GB')
+    expect(formatBytesFloor(2n * GIB - 5n * MIB)).toBe('1.99 GB')
+    expect(formatBytesFloor(TIB - 1n)).toBe('1023.99 GB')
+    expect(formatBytesFloor(TIB)).toBe('1.00 TB')
+    expect(formatBytesFloor(U64_MAX)).toBe('16777215.99 TB')
+  })
+})
+
+describe('formatByteProgress', () => {
+  it('truncates unfinished numerators and aligns completed ratios at promotion boundaries', () => {
+    expect(formatByteProgress(2n * GIB - 5n * MIB, 2n * GIB)).toBe('1.99 GB / 2.00 GB')
+    expect(formatByteProgress(MIB - 1n, MIB)).toBe('1023.9 KB / 1.0 MB')
+    expect(formatByteProgress(MIB - 1n, MIB - 1n)).toBe('1.0 MB / 1.0 MB')
+    expect(formatByteProgress(1_500_000_000n, 1_500_000_000n)).toBe('1.40 GB / 1.40 GB')
   })
 })

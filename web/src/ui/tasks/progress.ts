@@ -1,6 +1,6 @@
 import type { Language } from '../preferences/model'
 import { receiverCopy } from '../locales/receiver'
-import { formatBytes } from '../progress-presentation'
+import { formatByteProgress, formatBytes, formatBytesFloor } from '../progress-presentation'
 import type { TaskFacts, TaskProgressPresentation } from './model'
 
 const PERCENT_SCALE = 100n
@@ -20,8 +20,9 @@ export function presentTaskProgress(facts: TaskFacts, language: Language = 'en')
   const files = ` · ${t.completedFiles(completedFiles)}`
   const details = progressDetails(facts, coversPaused, language)
   const percentage = exact ? exactPercentage(facts, materialized) : null
-  const total = exact ? ` / ${formatBytes(progress.discoveredBytes)}` : ''
-  const amount = formatBytes(materialized) + total
+  const amount = exact
+    ? formatByteProgress(materialized, progress.discoveredBytes)
+    : formatBytesFloor(materialized)
   const coverage = paused ? t.retainedBytes(amount) : t.receivedBytes(amount)
   const ratio = percentage === null ? '' : ` · ${percentage}%`
   return Object.freeze({
@@ -59,7 +60,7 @@ function retainedProgress(facts: TaskFacts, language: Language): TaskProgressPre
     writtenBytes: 0n,
     remainingBytes: null,
     status: null,
-    label: t.retainedBytes(formatBytes(state.retainedBytes)),
+    label: t.retainedBytes(formatBytesFloor(state.retainedBytes)),
     details: Object.freeze([t.completedRetained(state.completedFiles)]),
   })
 }
@@ -94,11 +95,13 @@ function progressDetails(facts: TaskFacts, coversPaused: boolean, language: Lang
     if (coversPaused) {
       details.push(progress.discovery === 'complete'
         ? t.total(progress.discoveredFiles, formatBytes(progress.discoveredBytes))
-        : t.atLeast(progress.discoveredFiles, formatBytes(progress.discoveredBytes)))
+        : t.atLeast(progress.discoveredFiles, formatBytesFloor(progress.discoveredBytes)))
     }
     const completedBytes = facts.lifecycle.kind === 'paused'
       ? facts.lifecycle.completedBytes
       : progress.completedBytes
+    // Completed-file and attempt-written totals remain visible on finished tasks alongside
+    // `t.total`, so they share `formatBytes` rather than truncating below the reported total.
     details.push(t.completeBytes(formatBytes(completedBytes)))
     details.push(t.newBytes(formatBytes(progress.writtenBytes)))
     if (progress.discovery === 'failed') details.push(t.failedDirectories(progress.failedDirectories))
