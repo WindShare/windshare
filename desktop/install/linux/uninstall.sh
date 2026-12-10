@@ -82,7 +82,7 @@ if [[ "$MODE" == "system" ]]; then
     "/usr/lib/nautilus/extensions-4/${NAUTILUS_LIB_NAME}"; do
     rm -f "${SYSTEM_ROOT}${candidate}"
   done
-  echo "If GNOME Files (Nautilus) is running, run 'nautilus -q' to unload the removed extension."
+  echo "If GNOME Files (Nautilus 43+) is running, run 'nautilus -q' to unload the removed extension."
 else
   THUNAR_UCA="${XDG_CONFIG_HOME:-${HOME}/.config}/Thunar/uca.xml"
   if command -v python3 >/dev/null 2>&1 && [[ -f "$TARGET_APP_DIR/thunar-uca.py" ]]; then

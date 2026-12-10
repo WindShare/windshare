@@ -134,7 +134,7 @@ export async function buildDebPackage({ staging, outputDir, id }) {
       'Recommends: zenity | kdialog | libnotify-bin',
       'Description: WindShare desktop application with file manager sharing',
       ' End-to-end encrypted instant file and folder sharing with top-level',
-      ' right-click integration for GNOME Nautilus, KDE Dolphin, and Cinnamon Nemo.',
+      ' right-click integration for GNOME Nautilus 43+, KDE Dolphin, and Cinnamon Nemo.',
       '',
     ].join('\n');
     await writeFile(join(debianDir, 'control'), control);
@@ -149,7 +149,7 @@ export async function buildDebPackage({ staging, outputDir, id }) {
       '  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true',
       'fi',
       'if [ "$1" = "configure" ]; then',
-      '  echo "WindShare installed. If GNOME Files (Nautilus) is running, run \'nautilus -q\' to load the new context menu."',
+      '  echo "WindShare installed. If GNOME Files (Nautilus 43+) is running, run \'nautilus -q\' to load the new context menu."',
       'fi',
       '',
     ].join('\n');

@@ -1,4 +1,4 @@
-//! GNOME Nautilus 4 (`libnautilus-extension-4`) native context menu extension.
+//! GNOME Files / Nautilus 43+ (`libnautilus-extension-4`) native context menu extension.
 
 mod command;
 mod ffi;

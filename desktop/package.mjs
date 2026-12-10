@@ -48,7 +48,7 @@ await writeFile(join(staging, 'README.txt'),
   'Closing asks before stopping unfinished shares, then waits for shutdown.\n' +
   'Windows 11: powershell.exe -File install.ps1 (requires a Windows-trusted signing certificate).\n' +
   'Development package: powershell.exe -File install.ps1 -DevelopmentRegistration (Developer Mode required).\n' +
-  'Linux: ./install.sh (current user) or sudo ./install.sh --system (top-level GNOME Nautilus menu), or install the .deb package.\n' +
+  'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
   'Remove with uninstall.ps1 (Windows) or uninstall.sh (Linux).\n');
 if (process.platform === 'win32') {
   if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');

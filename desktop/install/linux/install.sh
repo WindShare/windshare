@@ -228,8 +228,8 @@ if [[ "$MODE" == "system" ]]; then
   TARGET_NAUTILUS_EXT_DIR="${SYSTEM_ROOT}${NAUTILUS_EXT_DIR}"
   mkdir -p "$TARGET_NAUTILUS_EXT_DIR"
   ln -sfn "$APP_DIR/libwindshare_shell.so" "$TARGET_NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
-  echo "Installed native GNOME Nautilus extension: ${TARGET_NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}"
-  echo "If GNOME Files (Nautilus) is already running, run 'nautilus -q' to load the new context menu."
+  echo "Installed native GNOME Files (Nautilus 43+) extension: ${TARGET_NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}"
+  echo "If GNOME Files (Nautilus 43+) is already running, run 'nautilus -q' to load the new context menu."
   if [[ -z "$SYSTEM_ROOT" ]]; then
     warn_shadowing_user_install
   fi
@@ -245,7 +245,7 @@ else
       "$TARGET_SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}" \
       0755
     echo "Installed user Nautilus script fallback (Scripts submenu)."
-    echo "For top-level GNOME Nautilus menus, uninstall this user install first (${APP_DIR}/uninstall.sh --user), then run 'sudo ./install.sh --system' or install the .deb."
+    echo "For top-level GNOME Files (Nautilus 43+) menus, uninstall this user install first (${APP_DIR}/uninstall.sh --user), then run 'sudo ./install.sh --system' or install the .deb (note: system installs do not configure XFCE Thunar)."
   fi
 
   THUNAR_UCA="${XDG_CONFIG_HOME:-${HOME}/.config}/Thunar/uca.xml"

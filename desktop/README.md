@@ -20,7 +20,7 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 
 | Command | Behavior |
 |---|---|
-| `make desktop-package` | Builds a platform desktop package (`dist/desktop`): Windows signed identity package + Explorer DLL, or Linux tarball + `.deb` (when `dpkg-deb` is available) with Nautilus extension, Dolphin/Nemo/Thunar actions, icons, and installers; verifies the relocated host ([`package.mjs`](package.mjs)). |
+| `make desktop-package` | Builds a platform desktop package (`dist/desktop`): Windows signed identity package + Explorer DLL, or Linux tarball (installers + Nautilus 43+/Dolphin/Nemo/Thunar integration) and `.deb` (when `dpkg-deb` is available; system-wide Nautilus 43+/Dolphin/Nemo integration, without Thunar); verifies the relocated host ([`package.mjs`](package.mjs)). |
 | `make desktop-preview DESKTOP_CARGO_ARGS='--features motion-profile'` | Writes CPU `layout`/`prepaint`/`paint`, presentation-interval, and share-phase CSV samples (not GPU completion timing) to `windshare-motion-<pid>.csv` in the OS temp dir or `WINDSHARE_MOTION_PROFILE` ([`profiling/mod.rs`](crates/windshare-desktop/src/profiling/mod.rs)). |
 | `make desktop-check`, `make sloc` | Runs Rust formatting, Clippy, desktop/host ABI tests, build checks, and source-size limits. |
 
@@ -38,8 +38,8 @@ Installation keeps binaries, visual assets and `resources.pri` together in immut
 
 `make desktop-package` produces a tarball (`install.sh` / `uninstall.sh`) and, when `dpkg-deb` is installed, a `.deb` package.
 
-- System install (`.deb` or `sudo ./install.sh --system`): installs binaries under `/usr/lib/windshare` (or `windshare-dev`), top-level GNOME Nautilus 4 extension (`libwindshare-nautilus.so` symlinked into `nautilus/extensions-4`), KDE Dolphin top-level Service Menu (Plasma 5 & 6), Cinnamon Nemo Action, desktop entry, and `hicolor` icons. If GNOME Files (Nautilus) is already running, restart it with `nautilus -q` to pick up the extension; uninstall any prior `--user` install first so `~/.local/share` does not shadow `/usr/share`.
-- Current-user install (`./install.sh`): installs under `~/.local/lib/windshare/<channel>` with KDE Dolphin Service Menu, Cinnamon Nemo Action, XFCE Thunar Custom Action (preserving system defaults from `/etc/xdg/Thunar/uca.xml`), and a GNOME Nautilus Script fallback (under **Scripts**) when no system Nautilus extension is installed.
+- System install (`.deb` or `sudo ./install.sh --system`): installs binaries under `/usr/lib/windshare` (or `windshare-dev`), top-level GNOME Files (Nautilus 43+) extension (`libwindshare-nautilus.so` symlinked into `nautilus/extensions-4`, `libnautilus-extension-4`), KDE Dolphin top-level Service Menu (Plasma 5 & 6), Cinnamon Nemo Action, desktop entry, and `hicolor` icons; does not configure XFCE Thunar (use current-user `./install.sh` for Thunar or older Nautilus). If Nautilus 43+ is already running, restart it with `nautilus -q` to pick up the extension; uninstall any prior `--user` install first so `~/.local/share` does not shadow `/usr/share`.
+- Current-user install (`./install.sh`): installs under `~/.local/lib/windshare/<channel>` with KDE Dolphin Service Menu, Cinnamon Nemo Action, XFCE Thunar Custom Action (preserving system defaults from `/etc/xdg/Thunar/uca.xml`), and a GNOME Nautilus Script fallback (under **Scripts**, including GNOME 42 and earlier) when no system Nautilus extension is installed.
 - Remove: uninstall the `.deb` or run the installed `uninstall.sh`. Saved configuration under `~/.config/windshare` remains.
 
 ## Behavior
