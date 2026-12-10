@@ -27,7 +27,7 @@
   border-radius: 13px;
 }
 
-.share-recovery-head .focused-emblem .receiver-icon {
+.share-recovery-head .focused-emblem .app-icon {
   width: 21px;
   height: 21px;
 }
@@ -85,7 +85,7 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--receiver-error) 16%, transparent);
 }
 
-.share-recovery-input-row > .receiver-icon {
+.share-recovery-input-row > .app-icon {
   width: 16px;
   height: 16px;
   color: var(--receiver-subtle);
@@ -172,7 +172,7 @@
   color: var(--receiver-ink);
 }
 
-.share-recovery-home .receiver-icon {
+.share-recovery-home .app-icon {
   width: 14px;
   height: 14px;
 }

@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { AppIcon } from './ui/controls/AppIcon'
 import { DetailSheet } from './ui/controls/DetailSheet'
 import { RouteErrorBoundary } from './ui/controls/RouteErrorBoundary'
 import { isDonatePathname } from './ui/donate/route'
@@ -8,7 +9,6 @@ import { PortalApp } from './ui/portal/PortalApp'
 import { PortalIcon } from './ui/portal/PortalIcon'
 import { usePortalCopy } from './ui/portal/locales/use-portal-copy'
 import { useCopy } from './ui/preferences/use-preferences'
-import { ReceiverIcon } from './ui/receiver-presentation/ReceiverIcon'
 import { AppShell } from './ui/shell/AppShell'
 import { beginConnectingMotion, resetConnectingMotion } from './ui/shell/connecting-motion'
 import { FocusedStatusCard } from './ui/shell/FocusedStage'
@@ -84,7 +84,7 @@ function OpeningView({
 
   const footer = (
     <span className="privacy-badge">
-      <ReceiverIcon name="lock" />
+      <AppIcon name="lock" />
       <span>{t.encrypted}</span>
     </span>
   )
@@ -102,10 +102,10 @@ function OpeningView({
         actionsLayout="pair"
         actions={<>
           <button className="primary-action" type="button" onClick={() => owner.retry()}>
-            <ReceiverIcon name="refresh" />
+            <AppIcon name="refresh" />
             <span>{t.retry}</span>
           </button>
-          <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
+          <button className="focused-secondary-action" type="button" onClick={handleCancel}>
             {t.cancel}
           </button>
         </>}
@@ -123,7 +123,7 @@ function OpeningView({
         statusKey="status"
         actionsLayout="pair"
         actions={
-          <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
+          <button className="focused-secondary-action" type="button" onClick={handleCancel}>
             {t.cancel}
           </button>
         }
@@ -146,7 +146,7 @@ function RouteLoadFallback({ title, message }: { readonly title: string; readonl
       title={title}
       subtitle={message}
       actions={<button className="primary-action" type="button" onClick={() => window.location.reload()}>
-        <ReceiverIcon name="refresh" />
+        <AppIcon name="refresh" />
         <span>{t.reload}</span>
       </button>}
     />
@@ -187,7 +187,7 @@ function DocumentDownloads({
     entryLabel={t.downloads} entryDescription={t.downloadsDescription} />
   return <>
     <button ref={invoker} className="downloads-entry" type="button" onClick={() => owner.setDownloadsOpen(true)}>
-      {iconVariant === 'shell' ? <ReceiverIcon name="download" /> : <PortalIcon name="download" />}{t.downloads}
+      {iconVariant === 'shell' ? <AppIcon name="download" /> : <PortalIcon name="download" />}{t.downloads}
     </button>
     {snapshot.downloadsOpen && <DetailSheet title={t.downloads} onClose={() => owner.setDownloadsOpen(false)}
       returnFocus={invoker} returnLabel={shell.closeDownloads}>

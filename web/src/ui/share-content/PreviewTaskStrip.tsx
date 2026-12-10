@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReceiverController } from '../controller'
+import { AppIcon } from '../controls/AppIcon'
 import { taskActions } from '../experience/task-actions'
 import { receiverCopy } from '../locales/receiver'
 import type { ReceiverFailure } from '../model'
 import { useCopy } from '../preferences/use-preferences'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 import { useReceiveRate } from '../tasks/use-receive-rate'
 import type { TaskPresentation } from '../tasks'
 
@@ -103,7 +103,7 @@ export function PreviewTaskStrip({
   if (activation !== null) {
     return <div className="media-preview-task-strip" role="status">
       <div className="media-preview-task-head">
-        <span className="media-preview-task-name"><ReceiverIcon name="clock" />{activation.title}</span>
+        <span className="media-preview-task-name"><AppIcon name="clock" />{activation.title}</span>
         <span className="media-preview-task-status">{activation.description}</span>
       </div>
     </div>
@@ -152,7 +152,7 @@ export function PreviewTaskStrip({
       <div className="media-preview-task-head">
         <strong className="media-preview-task-name" title={task.objectLabel}>{task.objectLabel}</strong>
         <span className="media-preview-task-status">
-          <ReceiverIcon name={task.stage === 'saved' ? 'check' : 'download'} />{task.headline}
+          <AppIcon name={task.stage === 'saved' ? 'check' : 'download'} />{task.headline}
         </span>
       </div>
     </div>

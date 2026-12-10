@@ -217,7 +217,7 @@
   padding: 5px 13px;
   font-size: .8125rem;
 }
-.detail-sheet .safe-name-actions .primary-action .receiver-icon {
+.detail-sheet .safe-name-actions .primary-action .app-icon {
   width: 14px;
   height: 14px;
 }
@@ -464,7 +464,7 @@
   font-size: .875rem;
   line-height: 1.5;
 }
-.detail-sheet .connection-privacy-note .receiver-icon {
+.detail-sheet .connection-privacy-note .app-icon {
   margin-top: 2px;
   color: var(--receiver-accent);
 }

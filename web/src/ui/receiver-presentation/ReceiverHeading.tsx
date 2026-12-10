@@ -2,13 +2,13 @@ import { useSyncExternalStore, type ReactNode } from 'react'
 import { ConnectionRecovery } from '../connection/ConnectionRecovery'
 import { connectedChannelCount } from '../connection/path-presentation'
 import type { ReceiverController } from '../controller'
+import { AppIcon } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { receiverStatus, shareConnectionLabel } from '../experience/share-presentation'
 import { receiverCopy } from '../locales/receiver'
 import { shellCopy } from '../locales/shell'
 import { usePreferences } from '../preferences/use-preferences'
-import { ReceiverIcon } from './ReceiverIcon'
 
 export function ReceiverHeading({ controller, actions, onOpenDetails }: {
   readonly controller: ReceiverController
@@ -41,7 +41,7 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
             {snapshot.pathActivity.lanes.length > 0 && <span className="connection-channels">· {connectedChannelCount(snapshot.pathActivity, t)}</span>}
           </button>
           <button className="encryption-note" type="button" onClick={event => onOpenDetails(event.currentTarget)}>
-            <ReceiverIcon name="lock" />{t.encrypted}
+            <AppIcon name="lock" />{t.encrypted}
           </button>
         </div>
       </div>

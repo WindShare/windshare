@@ -1,7 +1,7 @@
 import { shellCopy } from '../locales/shell'
 import { useCopy } from '../preferences/use-preferences'
 import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
+import { AppIcon } from './AppIcon'
 
 export interface DetailSheetProps {
   readonly title: string
@@ -49,7 +49,7 @@ export function DetailSheet({ title, children, onClose, returnFocus, className =
             {subtitle !== undefined && <p className="detail-sheet-subtitle">{subtitle}</p>}
           </div>
           <button className="quiet-action detail-sheet-return" type="button" onClick={onClose} aria-label={returnLabel ?? t.backToShare} title={returnLabel ?? t.backToShare}>
-            <ReceiverIcon name="close" />
+            <AppIcon name="close" />
           </button>
         </header>
         {children}

@@ -121,13 +121,13 @@ test('share recovery keeps invalid input inline and terminal join failure return
 
   // Direct address-bar navigation with invalid credentials renders the centered failure card, not legacy .share-hero.
   expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
-  await expect(page.locator('.connecting-failure-card')).toBeVisible()
+  await expect(page.locator('.initial-join-failure-card')).toBeVisible()
   await expect(page.locator('.share-hero')).toHaveCount(0)
   await expect(page.locator('.share-error')).toHaveCount(0)
 
-  await page.locator('.connecting-failure-card .primary-action').click()
+  await page.locator('.initial-join-failure-card .primary-action').click()
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
-  await expect(page.locator('.connecting-failure-card')).toHaveCount(0)
+  await expect(page.locator('.initial-join-failure-card')).toHaveCount(0)
 })
 
 test('opening Downloads while the receiver runtime loads persists into receiver and does not reopen on return', async ({ page }) => {
@@ -149,9 +149,9 @@ test('opening Downloads while the receiver runtime loads persists into receiver 
 
   await page.locator('.detail-sheet-return').click()
   await expect(page.getByRole('dialog')).toHaveCount(0)
-  await expect(page.locator('.connecting-failure-card')).toBeVisible()
+  await expect(page.locator('.initial-join-failure-card')).toBeVisible()
 
-  await page.locator('.connecting-failure-card .primary-action').click()
+  await page.locator('.initial-join-failure-card .primary-action').click()
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)
 })

@@ -1,11 +1,12 @@
+import { AppIcon } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { receiverCopy } from '../locales/receiver'
 import { shellCopy } from '../locales/shell'
 import type { ReceiverFailure } from '../model'
 import { useCopy } from '../preferences/use-preferences'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 import { FocusedStatusCard } from '../shell/FocusedStage'
+import './initial-join.css'
 
 function failureCardTitle(
   failure: ReceiverFailure,
@@ -34,23 +35,23 @@ export function InitialJoinFailureCard({
   return <FocusedStatusCard
     variant="status"
     tone="error"
-    cardClassName="connecting-failure-card"
+    cardClassName="initial-join-failure-card"
     announcement="alert-card"
     icon="alert"
     title={failureCardTitle(failure, t)}
-    body={<div className="connecting-failure-body">
+    body={<div className="initial-join-failure-body">
       <FailureNotice failure={failure} context="open" />
     </div>}
     actions={<button type="button" className="primary-action" onClick={onEnterAnotherLink}>
-      <ReceiverIcon name="link" />
+      <AppIcon name="link" />
       <span>{t.enterAnotherLink}</span>
     </button>}
     footer={<>
       <a className="focused-footer-link" href="/">
-        <ReceiverIcon name="arrow-left" />
+        <AppIcon name="arrow-left" />
         <span>{shell.recoveryBackHome}</span>
       </a>
-      <span className="connecting-footer-dot" aria-hidden="true" />
+      <span className="focused-footer-dot" aria-hidden="true" />
       <DiagnosticsEntry label={t.exportDiagnostics} />
     </>}
   />

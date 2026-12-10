@@ -33,7 +33,7 @@
   margin-right: 5px;
   flex: none;
 }
-.receiver-shell .breadcrumbs-icon .receiver-icon { width: 16px; height: 16px; }
+.receiver-shell .breadcrumbs-icon .app-icon { width: 16px; height: 16px; }
 .receiver-shell .breadcrumbs > span { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
 .receiver-shell .breadcrumbs button {
   min-height: 34px;
@@ -65,7 +65,7 @@
   color: var(--receiver-subtle);
   padding-inline: 1px;
 }
-.receiver-shell .breadcrumb-separator .receiver-icon { width: 14px; height: 14px; }
+.receiver-shell .breadcrumb-separator .app-icon { width: 14px; height: 14px; }
 .receiver-shell .explorer-toolbar-actions {
   display: flex;
   align-items: center;
@@ -94,7 +94,7 @@
   box-shadow: none;
   color: var(--receiver-subtle);
 }
-.receiver-shell .explorer-view-toggle button .receiver-icon { width: 15px; height: 15px; }
+.receiver-shell .explorer-view-toggle button .app-icon { width: 15px; height: 15px; }
 .receiver-shell .explorer-view-toggle button:hover:not(:disabled) {
   background: transparent;
   border-color: transparent;
@@ -363,7 +363,7 @@
   color: var(--receiver-subtle);
   transition: color 140ms var(--receiver-ease), background-color 140ms var(--receiver-ease), border-color 140ms var(--receiver-ease), opacity 140ms var(--receiver-ease);
 }
-.receiver-shell .entry-row-action .receiver-icon { width: 16px; height: 16px; }
+.receiver-shell .entry-row-action .app-icon { width: 16px; height: 16px; }
 .receiver-shell .explorer-row:hover .entry-row-action:not(:disabled) { color: var(--receiver-muted); }
 .receiver-shell .entry-row-action:hover:not(:disabled),
 .receiver-shell .entry-row-action:focus-visible {
@@ -385,7 +385,7 @@
   cursor: progress;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .receiver-shell .entry-download-action[data-downloading="true"] .receiver-icon {
+  .receiver-shell .entry-download-action[data-downloading="true"] .app-icon {
     animation: receiver-download-pulse 1.5s ease-in-out infinite;
   }
   @keyframes receiver-download-pulse {
@@ -471,7 +471,7 @@
   transition: opacity 140ms ease, color 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }
 .receiver-shell .entry-action-indicator:empty { visibility: hidden; }
-.receiver-shell .entry-action-indicator .receiver-icon { width: 14px; height: 14px; }
+.receiver-shell .entry-action-indicator .app-icon { width: 14px; height: 14px; }
 .receiver-shell .explorer-row-interactive:hover .entry-action-indicator,
 .receiver-shell button.entry-trigger:focus-visible .entry-action-indicator {
   opacity: 1;
@@ -965,7 +965,7 @@
   text-align: center;
   overflow-wrap: anywhere;
 }
-:where(.receiver-shell, .detail-sheet) .preview-failure > .receiver-icon { width: 2.5rem; height: 2.5rem; color: var(--receiver-accent); }
+:where(.receiver-shell, .detail-sheet) .preview-failure > .app-icon { width: 2.5rem; height: 2.5rem; color: var(--receiver-accent); }
 :where(.receiver-shell, .detail-sheet) .preview-failure p { margin: .45rem 0; }
 :where(.receiver-shell, .detail-sheet) .preview-loading {
   display: flex;
@@ -1168,7 +1168,7 @@
   .receiver-shell .explorer-toolbar-actions { gap: 6px; }
   .receiver-shell .explorer-view-toggle { padding: 2px; }
   .receiver-shell .explorer-view-toggle button { width: 30px; min-width: 30px; min-height: 30px; }
-  .receiver-shell .explorer-view-toggle button .receiver-icon { width: 15px; height: 15px; }
+  .receiver-shell .explorer-view-toggle button .app-icon { width: 15px; height: 15px; }
   .receiver-shell .selection-mode-action { min-height: 36px; padding: 5px 10px; gap: 6px; font-size: .8125rem; }
   .receiver-shell .explorer-columns { display: none; }
   .receiver-shell .explorer-surface:not([data-view="grid"]) .explorer-row {

@@ -2,7 +2,7 @@ import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
 import type { InitialJoinState } from '../../receiver/initial-join'
 import type { receiverCopy } from '../locales/receiver'
 import type { ReceiverConnection } from '../model'
-import type { ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
+import type { AppIconName } from '../controls/AppIcon'
 
 /** Sub-second initial backoffs resolve silently instead of flashing retry controls. */
 export const VISIBLE_RETRY_WAIT_MILLISECONDS = 1_000
@@ -120,7 +120,7 @@ export interface InitialJoinReconnectAction {
 export interface InitialJoinCardModel {
   readonly tone: 'connecting' | 'paused'
   readonly activeMotion: boolean
-  readonly icon: ReceiverIconName
+  readonly icon: AppIconName
   readonly title: string
   readonly subtitle: string | null
   readonly statusPill: InitialJoinStatusPill | null

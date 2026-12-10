@@ -9,16 +9,16 @@ import type {
   TaskPresentation,
   TaskRemovalPresentation,
 } from './index'
+import { AppIcon, type AppIconName } from '../controls/AppIcon'
 import { DetailSheet } from '../controls/DetailSheet'
 import { FailureNotice } from '../controls/FailureNotice'
-import { ReceiverIcon, type ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
 import { SafeNameRestorePanel, type SafeNameRestoreActions } from './SafeNameRestorePanel'
 import { useReceiveRate } from './use-receive-rate'
 import { formatElapsedTime } from './elapsed'
 
 export type { SafeNameRestoreActions } from './SafeNameRestorePanel'
 
-const STAGE_ICONS: Readonly<Record<TaskPresentation['stage'], ReceiverIconName>> = {
+const STAGE_ICONS: Readonly<Record<TaskPresentation['stage'], AppIconName>> = {
   preparing: 'clock', downloading: 'download', waiting: 'clock', paused: 'pause',
   finishing: 'clock', 'ready-to-save': 'download', 'handed-to-browser': 'download',
   saved: 'check', 'needs-action': 'alert', cancelled: 'close', failed: 'alert',
@@ -89,7 +89,7 @@ export function TaskCard({ task, actions, onDetails, onDismiss, detailsRef, busy
         <div className="task-identity-header">
           <strong title={task.objectLabel}>{task.objectLabel}</strong>
           <span className="task-stage" role="status" aria-live="polite">
-            <ReceiverIcon name={STAGE_ICONS[task.stage]} />{task.headline}
+            <AppIcon name={STAGE_ICONS[task.stage]} />{task.headline}
           </span>
         </div>
         {hasMeta && <div className="task-meta-line">
@@ -101,10 +101,10 @@ export function TaskCard({ task, actions, onDetails, onDismiss, detailsRef, busy
       <div className="task-actions">
         {task.primaryAction !== null && <TaskActionButton action={task.primaryAction}
           perform={actions.perform} primary busy={busy} />}
-        <button ref={detailsRef} className="quiet-action" type="button" onClick={event => onDetails(event.currentTarget)}>{t.details}<ReceiverIcon name="chevron-right" /></button>
+        <button ref={detailsRef} className="quiet-action" type="button" onClick={event => onDetails(event.currentTarget)}>{t.details}<AppIcon name="chevron-right" /></button>
         {onDismiss !== undefined && <button className="quiet-action task-dismiss-action" type="button"
           aria-label={copy.browse.dismissTask} title={copy.browse.dismissTask} onClick={onDismiss}>
-          <ReceiverIcon name="close" />
+          <AppIcon name="close" />
         </button>}
       </div>
     </div>
@@ -143,7 +143,7 @@ function TaskDetailHero({ task, rate }: { readonly task: TaskPresentation; reado
   return <div className="task-detail-hero">
     <div className="task-detail-hero-head">
       <span className="task-stage" role="status">
-        <ReceiverIcon name={STAGE_ICONS[task.stage]} />{task.headline}
+        <AppIcon name={STAGE_ICONS[task.stage]} />{task.headline}
       </span>
       {headlineMetric !== null && <span className="task-detail-metric">{headlineMetric}</span>}
     </div>

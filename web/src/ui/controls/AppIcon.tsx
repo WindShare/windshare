@@ -35,14 +35,15 @@ const ICON_PATHS = {
   'arrow-left': 'M19 12H5m6 6-6-6 6-6',
 } as const
 
-export type ReceiverIconName = keyof typeof ICON_PATHS
+export type AppIconName = keyof typeof ICON_PATHS
 
 /** Labels and status text remain with the control that owns their meaning. */
-export function ReceiverIcon({ name, className = '' }: {
-  readonly name: ReceiverIconName
+export function AppIcon({ name, className = '' }: {
+  readonly name: AppIconName
   readonly className?: string
 }) {
-  return <svg className={`receiver-icon ${className}`} viewBox="0 0 24 24" fill="none"
+  const iconClass = className ? `app-icon ${className}` : 'app-icon'
+  return <svg className={iconClass} viewBox="0 0 24 24" fill="none"
     stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"
     aria-hidden="true" focusable="false"><path d={ICON_PATHS[name]} /></svg>
 }

@@ -1,9 +1,9 @@
 import { useEffect, useRef, type MouseEvent, type ReactNode, type RefObject } from 'react'
+import { AppIcon, type AppIconName } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { receiverCopy } from '../locales/receiver'
 import { useCopy } from '../preferences/use-preferences'
 import { suppressesPreviewOriginalDownload, type PreviewSnapshot, type ReceiverFailure } from '../model'
-import { ReceiverIcon, type ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
 import { VideoFrame } from './VideoFrame'
 
 export interface PreviewActions {
@@ -40,7 +40,7 @@ function previewDownloadPresentation(
   t: typeof receiverCopy.en.browse,
 ): Readonly<{
   label: string
-  icon: ReceiverIconName
+  icon: AppIconName
   disabled: boolean
   title: string
   ariaLabel: string
@@ -122,14 +122,14 @@ function PreviewModalFooter({
         <div className="media-preview-nav">
           <button ref={previousButtonRef} type="button" className="quiet-action" disabled={navigation.index <= 0}
             aria-label={t.previousItem} title={t.previousItem} onClick={handlePrevious}>
-            <ReceiverIcon name="chevron-left" />
+            <AppIcon name="chevron-left" />
             <span>{t.previousItem}</span>
           </button>
           <span className="media-preview-counter">{navigation.index + 1} / {navigation.total}</span>
           <button ref={nextButtonRef} type="button" className="quiet-action" disabled={navigation.index + 1 >= navigation.total}
             aria-label={t.nextItem} title={t.nextItem} onClick={handleNext}>
             <span>{t.nextItem}</span>
-            <ReceiverIcon name="chevron-right" />
+            <AppIcon name="chevron-right" />
           </button>
         </div>
       ) : <span />}
@@ -141,7 +141,7 @@ function PreviewModalFooter({
           data-started={download.started ? 'true' : undefined}
           data-downloading={download.downloading ? 'true' : undefined}
           onClick={download.onDownload}>
-          <ReceiverIcon name={button.icon} />
+          <AppIcon name={button.icon} />
           <span>{button.label}</span>
         </button>
       )}
@@ -224,9 +224,9 @@ export function MediaPreview({
     preview.state === 'error' && suppressesPreviewOriginalDownload(preview.failure)
 
   return <section className={`media-preview ${inline ? 'media-preview-inline' : ''}`} aria-label={t.filePreview}>
-    {preview.state === 'loading' && <p className="preview-loading" role="status"><ReceiverIcon name="image" />{t.loadingPreview}</p>}
+    {preview.state === 'loading' && <p className="preview-loading" role="status"><AppIcon name="image" />{t.loadingPreview}</p>}
     {preview.state === 'error' && <div className="preview-failure">
-      <ReceiverIcon name="file" />
+      <AppIcon name="file" />
       <div role="alert"><FailureNotice failure={preview.failure} context="preview" /></div>
       {!suppressOriginalDownload && <p>{t.downloadOriginalHint}</p>}
     </div>}
@@ -237,7 +237,7 @@ export function MediaPreview({
     {preview.state === 'video' && <VideoFrame key={preview.fileId} preview={preview} actions={actions} />}
     {inline && <div className="media-preview-footer">
       {preview.state === 'image' && <span className="preview-dimensions">{preview.width} × {preview.height}</span>}
-      <button className="quiet-action" type="button" onClick={actions.close}><ReceiverIcon name="close" />{t.closePreview}</button>
+      <button className="quiet-action" type="button" onClick={actions.close}><AppIcon name="close" />{t.closePreview}</button>
     </div>}
     {!inline && <PreviewModalFooter
       fileName={preview.name}

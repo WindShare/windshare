@@ -1,10 +1,10 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { ReceiverController } from '../controller'
+import { AppIcon } from '../controls/AppIcon'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { receiverCopy } from '../locales/receiver'
 import type { ReceiverConnection } from '../model'
 import { useCopy } from '../preferences/use-preferences'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
 import { readConnectingMotionDelayMs, resetConnectingMotion } from '../shell/connecting-motion'
 import { FocusedStatusCard } from '../shell/FocusedStage'
 import { useCountdownSeconds } from './countdown'
@@ -16,6 +16,7 @@ import {
   type InitialJoinCardRoundState,
   type InitialJoinStatusPill,
 } from './initial-join-presentation'
+import './initial-join.css'
 
 const SLOW_JOIN_REVEAL_MS = 4_000
 
@@ -35,13 +36,13 @@ function readOnline(): boolean {
 
 function InitialJoinStatusPillView({ pill }: { readonly pill: InitialJoinStatusPill }) {
   if (pill.kind === 'countdown') {
-    return <p className="connecting-card-status-pill" data-kind="countdown" role="timer" aria-live="off">
-      <ReceiverIcon name="clock" />
+    return <p className="initial-join-status-pill" data-kind="countdown" role="timer" aria-live="off">
+      <AppIcon name="clock" />
       <span>{pill.label}</span>
     </p>
   }
-  return <p className="connecting-card-status-pill" data-kind="probing">
-    <ReceiverIcon name="refresh" />
+  return <p className="initial-join-status-pill" data-kind="probing">
+    <AppIcon name="refresh" />
     <span>{pill.label}</span>
   </p>
 }
@@ -61,11 +62,11 @@ function InitialJoinFooter({
 }) {
   const encryptionButton = (
     <button
-      className="connecting-encryption-pill"
+      className="initial-join-encryption-pill"
       type="button"
       onClick={event => onOpenDetails(event.currentTarget)}
     >
-      <ReceiverIcon name="lock" />
+      <AppIcon name="lock" />
       <span>{encryptedLabel}</span>
     </button>
   )
@@ -74,23 +75,23 @@ function InitialJoinFooter({
     // Keep interactive links on one dot-delimited row and stack reassurance underneath
     // so continuous waiting never wraps a dangling separator dot across lines.
     return <>
-      <div className="connecting-footer-links">
+      <div className="focused-footer-links">
         {encryptionButton}
-        <span className="connecting-footer-dot" aria-hidden="true" />
+        <span className="focused-footer-dot" aria-hidden="true" />
         <DiagnosticsEntry label={diagnosticsLabel} />
       </div>
-      <span className="connecting-reassurance connecting-reassurance-stacked">{refreshReassurance}</span>
+      <span className="initial-join-reassurance initial-join-reassurance-stacked">{refreshReassurance}</span>
     </>
   }
 
   return <>
     {encryptionButton}
     {refreshReassurance !== null && <>
-      <span className="connecting-footer-dot" aria-hidden="true" />
-      <span className="connecting-reassurance">{refreshReassurance}</span>
+      <span className="focused-footer-dot" aria-hidden="true" />
+      <span className="initial-join-reassurance">{refreshReassurance}</span>
     </>}
     {showDiagnostics && <>
-      <span className="connecting-footer-dot" aria-hidden="true" />
+      <span className="focused-footer-dot" aria-hidden="true" />
       <DiagnosticsEntry label={diagnosticsLabel} />
     </>}
   </>
@@ -157,8 +158,8 @@ export function InitialJoinCard({
     body={<>
       {model.statusPill !== null && <InitialJoinStatusPillView pill={model.statusPill} />}
       {model.offlineNotice !== null && (
-        <p className="connecting-offline-notice" role="status">
-          <ReceiverIcon name="wifi-off" />
+        <p className="initial-join-offline-notice" role="status">
+          <AppIcon name="wifi-off" />
           <span>{model.offlineNotice}</span>
         </p>
       )}
@@ -168,22 +169,22 @@ export function InitialJoinCard({
       {model.reconnect !== null && (
         <button
           type="button"
-          className={model.reconnect.emphasis === 'primary' ? 'primary-action' : 'connecting-secondary-action'}
+          className={model.reconnect.emphasis === 'primary' ? 'primary-action' : 'focused-secondary-action'}
           disabled={model.reconnect.disabled}
           onClick={() => controller.requestReconnect()}
         >
-          {model.reconnect.showIcon && <ReceiverIcon name="refresh" />}
+          {model.reconnect.showIcon && <AppIcon name="refresh" />}
           <span>{model.reconnect.label}</span>
         </button>
       )}
       {model.showContinueWaiting && (
-        <button type="button" className="connecting-secondary-action" onClick={() => controller.continueJoinWaiting()}>
+        <button type="button" className="focused-secondary-action" onClick={() => controller.continueJoinWaiting()}>
           {t.continueWaiting}
         </button>
       )}
       <button
         type="button"
-        className={model.showContinueWaiting ? 'quiet-action connecting-cancel-quiet' : 'connecting-secondary-action'}
+        className={model.showContinueWaiting ? 'quiet-action initial-join-cancel' : 'focused-secondary-action'}
         onClick={handleCancel}
       >
         {t.cancel}

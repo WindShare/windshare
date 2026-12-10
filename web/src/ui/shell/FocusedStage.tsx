@@ -1,5 +1,5 @@
 import { useId, type CSSProperties, type ReactNode } from 'react'
-import { ReceiverIcon, type ReceiverIconName } from '../receiver-presentation/ReceiverIcon'
+import { AppIcon, type AppIconName } from '../controls/AppIcon'
 import './focused-stage.css'
 
 export type FocusedCardTone = 'connecting' | 'paused' | 'error'
@@ -14,7 +14,7 @@ export type FocusedCardAnnouncement = 'status' | 'alert-subtitle' | 'alert-card'
 
 interface FocusedStatusCardBaseProps {
   readonly cardClassName?: string
-  readonly icon: ReceiverIconName
+  readonly icon: AppIconName
   readonly title: string
   readonly subtitle?: string | null
   readonly statusKey?: string
@@ -95,7 +95,7 @@ export function FocusedStatusCard(props: FocusedStatusCardProps) {
     >
       {activeMotion && <div className="connecting-beam" aria-hidden="true" />}
       <div className="focused-emblem" aria-hidden="true">
-        <ReceiverIcon name={icon} />
+        <AppIcon name={icon} />
       </div>
       {/* Keep native heading semantics on <h1> while status or fresh alert text announces cleanly. */}
       <div key={statusKey} className="focused-card-status" role={statusRole}>

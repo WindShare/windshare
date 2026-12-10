@@ -6,7 +6,7 @@ import { formatBytes } from '../progress-presentation'
 import { Explorer } from './Explorer'
 import { fileDisplayInfo } from './file-presentation'
 import { MediaPreview, type PreviewActions } from './MediaPreview'
-import { ReceiverIcon } from '../receiver-presentation/ReceiverIcon'
+import { AppIcon } from '../controls/AppIcon'
 
 function SingleFile({ share, preview, actions, openPreview }: {
   readonly share: Exclude<ShareIdentity, { kind: 'browser' }>
@@ -24,7 +24,7 @@ function SingleFile({ share, preview, actions, openPreview }: {
       <div className="single-file-card">
         <div className="single-file-hero">
           <div className={`single-file-emblem entry-icon-${display.icon}`}>
-            <ReceiverIcon name={display.icon} className="single-file-emblem-icon" />
+            <AppIcon name={display.icon} className="single-file-emblem-icon" />
           </div>
           <div className="single-file-summary">
             <div className="single-file-meta-row">
@@ -61,11 +61,11 @@ function SingleFile({ share, preview, actions, openPreview }: {
       </div>
       {preview.state === 'idle' ? <div className="single-file-placeholder">
         <div className={`single-file-emblem entry-icon-${display.icon}`}>
-          <ReceiverIcon name={display.icon} className="single-file-emblem-icon" />
+          <AppIcon name={display.icon} className="single-file-emblem-icon" />
         </div>
         <button type="button" className="preview-trigger-action"
           onClick={event => openPreview(share.file.id, event.currentTarget)}>
-          <ReceiverIcon name={share.kind === 'video' ? 'play' : 'eye'} />
+          <AppIcon name={share.kind === 'video' ? 'play' : 'eye'} />
           {share.kind === 'video' ? t.previewFrame : t.preview}
         </button>
       </div> : <MediaPreview preview={preview} actions={actions} inline />}
