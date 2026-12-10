@@ -45,6 +45,13 @@ export function validateReleaseRepo(repo) {
   if (!GITHUB_REPO_PATTERN.test(value)) {
     throw new Error(`CLOUDFLARE_RELEASE_REPO must match <owner>/<repo> (got: ${value}).`);
   }
+  // GitHub repository paths are case-insensitive, while gh's --signer-workflow
+  // SAN regex and DEFAULT_RELEASE_REPO checks are case-sensitive. Canonicalize
+  // any casing of the official repo at the boundary so official attestations
+  // verify against WindShare/windshare and always pin --source-ref.
+  if (value.toLowerCase() === DEFAULT_RELEASE_REPO.toLowerCase()) {
+    return DEFAULT_RELEASE_REPO;
+  }
   return value;
 }
 

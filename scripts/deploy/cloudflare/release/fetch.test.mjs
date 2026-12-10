@@ -66,9 +66,11 @@ function standardAssets(version) {
   ];
 }
 
-test('validateReleaseRepo checks owner/repo format and defaults to official repo', () => {
+test('validateReleaseRepo checks owner/repo format, canonicalizes official repo casing, and preserves custom fork casing', () => {
   assert.equal(validateReleaseRepo(''), DEFAULT_RELEASE_REPO);
-  assert.equal(validateReleaseRepo('custom-org/windshare-fork'), 'custom-org/windshare-fork');
+  assert.equal(validateReleaseRepo('windshare/windshare'), DEFAULT_RELEASE_REPO);
+  assert.equal(validateReleaseRepo('  WINDSHARE/WindShare  '), DEFAULT_RELEASE_REPO);
+  assert.equal(validateReleaseRepo('Custom-Org/WindShare-Fork'), 'Custom-Org/WindShare-Fork');
   assert.throws(() => validateReleaseRepo('not-a-repo'), /CLOUDFLARE_RELEASE_REPO/);
 });
 
@@ -238,6 +240,17 @@ test('verifyReleaseAttestation scrubs secrets from child env and enforces repo, 
   ]);
   assert.deepEqual(calls[0].env, { PATH: '/usr/bin' });
 
+  const lowerOfficial = verifyReleaseAttestation({
+    archivePath: '/tmp/bundle.tar.gz',
+    bundlePath: '/tmp/windshare-release-v0.1.10.attestation.json',
+    releaseRepo: 'windshare/windshare',
+    spawnImpl: fakeSpawn,
+    env: { PATH: '/usr/bin' },
+  });
+  assert.equal(lowerOfficial.repo, DEFAULT_RELEASE_REPO);
+  assert.equal(lowerOfficial.signerWorkflow, `${DEFAULT_RELEASE_REPO}/${RELEASE_SIGNER_WORKFLOW_PATH}`);
+  assert.deepEqual(calls[1].args, calls[0].args);
+
   const customFork = verifyReleaseAttestation({
     archivePath: '/tmp/bundle.tar.gz',
     bundlePath: '/tmp/windshare-release-v0.1.10.attestation.json',
@@ -246,7 +259,7 @@ test('verifyReleaseAttestation scrubs secrets from child env and enforces repo, 
     env: { PATH: '/usr/bin' },
   });
   assert.equal(customFork.signerWorkflow, `alice/windshare/${RELEASE_SIGNER_WORKFLOW_PATH}`);
-  assert.equal(calls[1].args.includes('--source-ref'), false);
+  assert.equal(calls[2].args.includes('--source-ref'), false);
 
   assert.throws(
     () => verifyReleaseAttestation({
