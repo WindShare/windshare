@@ -18,7 +18,7 @@ func TestSharingSubjectUsesOnlySelectedRootFacts(t *testing.T) {
 		subject SharingSubject
 		want    string
 	}{
-		{"file", SharingSubject{Kind: SharingFile, Name: "photo.jpg", FileBytes: 8_200_000}, "Sharing: photo.jpg (file, 8.2 MB)"},
+		{"file", SharingSubject{Kind: SharingFile, Name: "photo.jpg", FileBytes: 8_200_000}, "Sharing: photo.jpg (file, 7.8 MiB)"},
 		{"directory", SharingSubject{Kind: SharingDirectory, Name: "photos"}, "Sharing: photos/ (directory)"},
 		{"multiple", SharingSubject{Kind: SharingMultiple, SelectedItems: 3}, "Sharing: 3 selected items"},
 	} {

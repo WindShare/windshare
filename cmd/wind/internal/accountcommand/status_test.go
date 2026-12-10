@@ -24,31 +24,31 @@ func TestDescribeAllowance(t *testing.T) {
 			snapshot: account.Snapshot{
 				State:                    account.Ready,
 				Allowance:                serviceauthority.AllowanceAvailable,
-				RemainingBytes:           10_000_000_000,
+				RemainingBytes:           10 << 30,
 				RemainingPrioritySeconds: 600,
 				ResetAt:                  resetAt,
 			},
-			want: "10.0 GB relay data left · 10m of congestion priority left" + resetSuffix,
+			want: "10.00 GiB relay data left · 10m of congestion priority left" + resetSuffix,
 		},
 		{
 			name: "available mixed minutes and seconds without reset",
 			snapshot: account.Snapshot{
 				State:                    account.Ready,
 				Allowance:                serviceauthority.AllowanceAvailable,
-				RemainingBytes:           5_000_000_000,
+				RemainingBytes:           5 << 30,
 				RemainingPrioritySeconds: 605,
 			},
-			want: "5.0 GB relay data left · 10m 5s of congestion priority left",
+			want: "5.00 GiB relay data left · 10m 5s of congestion priority left",
 		},
 		{
 			name: "priority spent with reset",
 			snapshot: account.Snapshot{
 				State:          account.Ready,
 				Allowance:      serviceauthority.AllowancePrioritySpent,
-				RemainingBytes: 5_000_000_000,
+				RemainingBytes: 5 << 30,
 				ResetAt:        resetAt,
 			},
-			want: "5.0 GB relay data left · 0s of congestion priority left · standard priority" + resetSuffix,
+			want: "5.00 GiB relay data left · 0s of congestion priority left · standard priority" + resetSuffix,
 		},
 		{
 			name: "spent with reset",

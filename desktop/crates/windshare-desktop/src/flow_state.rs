@@ -89,8 +89,8 @@ impl SampleBundle {
     }
     pub const fn size(self) -> &'static str {
         match self {
-            Self::Design => "32 MB",
-            Self::Photos => "24 MB",
+            Self::Design => "32 MiB",
+            Self::Photos => "24 MiB",
         }
     }
     pub const fn icon(self) -> Icon {
@@ -178,7 +178,7 @@ impl Default for ReceiveFlow {
 }
 
 pub const RECEIVED_FILES: [(&str, &str, Icon); 3] = [
-    ("清晨的鸭川.jpg", "8.2 MB", Icon::Image),
-    ("街角与咖啡.jpg", "12.4 MB", Icon::Image),
-    ("京都散步手记.pdf", "3.4 MB", Icon::File),
+    ("清晨的鸭川.jpg", "8.2 MiB", Icon::Image),
+    ("街角与咖啡.jpg", "12.4 MiB", Icon::Image),
+    ("京都散步手记.pdf", "3.4 MiB", Icon::File),
 ];

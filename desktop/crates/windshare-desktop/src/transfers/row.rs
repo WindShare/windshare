@@ -485,7 +485,7 @@ impl Desktop {
                                 self.preview_transfer_details && !paused && !complete,
                                 |el| {
                                     el.child(theme.caption(locale.transfer_rate(
-                                        transfer.rate_mbps,
+                                        transfer.rate_bytes_per_second,
                                         transfer.remaining_seconds,
                                     )))
                                 },

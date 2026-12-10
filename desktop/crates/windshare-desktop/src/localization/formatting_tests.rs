@@ -638,7 +638,7 @@ fn receive_selection_and_loading_formatters_render_en_and_zh() {
     );
     assert_eq!(
         Language::English.selection_summary(0, 2, 0, Some(2_048)),
-        "2 files · 2.0 KB"
+        "2 files · 2.0 KiB"
     );
     assert_eq!(
         Language::SimplifiedChinese.directory_item_count(12, false),

@@ -76,7 +76,7 @@ func TestProgressTruthEligibility(t *testing.T) {
 	text := lineText(FormatProgress(open, false, ProgressMetrics{
 		RateBytesPerSecond: 2_400_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{Unicode: true}))
-	for _, want := range []string{"Discovering", "14 files", "8.2 MB ready", "2.4 MB/s"} {
+	for _, want := range []string{"Discovering", "14 files", "7.8 MiB ready", "2.3 MiB/s"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("open progress %q missing %q", text, want)
 		}
@@ -95,7 +95,7 @@ func TestProgressTruthEligibility(t *testing.T) {
 	text = lineText(FormatProgress(complete, false, ProgressMetrics{
 		RateBytesPerSecond: 14_800_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{}))
-	for _, want := range []string{"78%", "27/34 files", "111.2 MB/142.5 MB", "14.8 MB/s", "3s left"} {
+	for _, want := range []string{"78%", "27/34 files", "106.0 MiB/135.9 MiB", "14.1 MiB/s", "3s left"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("complete progress %q missing %q", text, want)
 		}
@@ -111,7 +111,7 @@ func TestProgressTruthEligibility(t *testing.T) {
 	text = lineText(FormatProgress(blocked, false, ProgressMetrics{
 		RateBytesPerSecond: 14_800_000, RateValid: true, RateStable: true,
 	}, ProgressLayout{}))
-	if !strings.Contains(text, "14.8 MB/s") || strings.Contains(text, "left") {
+	if !strings.Contains(text, "14.1 MiB/s") || strings.Contains(text, "left") {
 		t.Errorf("non-success outcome ETA eligibility is wrong: %q", text)
 	}
 }
@@ -255,7 +255,7 @@ func TestProgressWidthDegradesInSemanticOrder(t *testing.T) {
 	minimum.secondary = ""
 	line = FormatProgress(snapshot, false, metrics, ProgressLayout{Columns: composeProgressLine(minimum).DisplayCells(nil)})
 	text = lineText(line)
-	if strings.Contains(text, "files") || !strings.Contains(text, "50%") || !strings.Contains(text, "50.0 MB/100.0 MB") {
+	if strings.Contains(text, "files") || !strings.Contains(text, "50%") || !strings.Contains(text, "47.7 MiB/95.4 MiB") {
 		t.Fatalf("secondary degradation = %q", text)
 	}
 }

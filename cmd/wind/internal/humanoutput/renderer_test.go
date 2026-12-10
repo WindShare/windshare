@@ -228,7 +228,7 @@ func TestRendererRateUsesInjectedClockWithoutWaiting(t *testing.T) {
 		harness.clock.now = harness.clock.now.Add(time.Second)
 	}
 	output := harness.buffer.String()
-	if !strings.Contains(output, "1.0 MB/s") || !strings.Contains(output, "8s left") {
+	if !strings.Contains(output, "976.6 KiB/s") || !strings.Contains(output, "8s left") {
 		t.Fatalf("clocked output = %q", output)
 	}
 }

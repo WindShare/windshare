@@ -9,18 +9,26 @@ import (
 	"github.com/windshare/windshare/engine"
 )
 
-func TestFormatBytesUsesDecimalUnitsWithoutFloatLoss(t *testing.T) {
+func TestFormatBytesUsesIECBinaryUnitsWithoutFloatLoss(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		value uint64
 		want  string
 	}{
-		{0, "0 B"}, {999, "999 B"}, {1_000, "1.0 KB"}, {1_249, "1.2 KB"},
-		{1_250, "1.3 KB"}, {8_200_000, "8.2 MB"}, {142_500_000, "142.5 MB"},
-		{1_999_999_999, "2.0 GB"}, {math.MaxUint64, "18446744073.7 GB"},
-		{999_949, "999.9 KB"}, {999_950, "1.0 MB"}, {999_999, "1.0 MB"},
-		{999_949_999, "999.9 MB"}, {999_950_000, "1.0 GB"}, {999_999_999, "1.0 GB"},
-		{999_999_999_999, "1000.0 GB"},
+		{0, "0 B"}, {512, "512 B"}, {1_023, "1023 B"},
+		{1_024, "1.0 KiB"}, {1_280, "1.3 KiB"}, {1_536, "1.5 KiB"},
+		{1_572_864, "1.5 MiB"}, {12 * binaryMega, "12.0 MiB"},
+		{1_079_110_533, "1.00 GiB"}, {1_079_110_534, "1.01 GiB"},
+		{10 * binaryGiga, "10.00 GiB"},
+		{1_048_523, "1023.9 KiB"}, {1_048_524, "1023.9 KiB"},
+		{1_048_525, "1.0 MiB"}, {1_048_575, "1.0 MiB"}, {1_048_576, "1.0 MiB"},
+		{1_073_689_395, "1023.9 MiB"}, {1_073_689_396, "1.00 GiB"},
+		{1_073_741_823, "1.00 GiB"}, {1_073_741_824, "1.00 GiB"},
+		{1_099_506_259_066, "1023.99 GiB"}, {1_099_506_259_067, "1.00 TiB"},
+		{1_099_511_627_775, "1.00 TiB"}, {1_099_511_627_776, "1.00 TiB"},
+		{math.MaxUint64 - 5_497_558_138, "16777215.99 TiB"},
+		{math.MaxUint64 - 5_497_558_137, "16777216.00 TiB"},
+		{math.MaxUint64, "16777216.00 TiB"},
 	}
 	for _, test := range tests {
 		if got := FormatBytes(test.value); got != test.want {
@@ -31,8 +39,8 @@ func TestFormatBytesUsesDecimalUnitsWithoutFloatLoss(t *testing.T) {
 
 func TestFormatRateRollsOverLikeBytes(t *testing.T) {
 	t.Parallel()
-	if got := FormatRate(999_960); got != "1.0 MB/s" {
-		t.Errorf("FormatRate(999960) = %q, want %q", got, "1.0 MB/s")
+	if got := FormatRate(1_048_575); got != "1.0 MiB/s" {
+		t.Errorf("FormatRate(1048575) = %q, want %q", got, "1.0 MiB/s")
 	}
 }
 

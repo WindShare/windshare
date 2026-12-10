@@ -2,7 +2,6 @@
 #[path = "bytes_tests.rs"]
 mod tests;
 
-const BYTES_PER_KIB: u64 = 1024;
 const KIB: u128 = 1024;
 
 #[derive(Clone, Copy)]
@@ -35,21 +34,21 @@ struct ByteUnit {
 
 const PROMOTING_UNITS: [ByteUnit; 3] = [
     ByteUnit {
-        suffix: "KB",
+        suffix: "KiB",
         decimals: Decimals::One,
     },
     ByteUnit {
-        suffix: "MB",
+        suffix: "MiB",
         decimals: Decimals::One,
     },
     ByteUnit {
-        suffix: "GB",
+        suffix: "GiB",
         decimals: Decimals::Two,
     },
 ];
 
 const LARGEST_UNIT: ByteUnit = ByteUnit {
-    suffix: "TB",
+    suffix: "TiB",
     decimals: Decimals::Two,
 };
 
@@ -68,19 +67,19 @@ fn format_scaled(rounded: u128, unit: ByteUnit) -> String {
     format!("{whole}.{frac:0width$} {}", unit.suffix)
 }
 
-/// Formats a byte count using base-1024 units (`B`, `KB`, `MB`, `GB`, `TB`),
-/// matching Windows Explorer labels while promoting values whose rounded
-/// display would reach 1024 to the next unit.
+/// Formats a byte count using IEC binary units (`B`, `KiB`, `MiB`, `GiB`,
+/// `TiB`), promoting values whose rounded display would reach 1024 to the next
+/// unit.
 pub fn format_bytes(bytes: u64) -> String {
-    if bytes < BYTES_PER_KIB {
+    let total = u128::from(bytes);
+    if total < KIB {
         return format!("{bytes} B");
     }
-    let total = u128::from(bytes);
     let mut divisor = KIB;
     for unit in PROMOTING_UNITS {
         let rounded = round_scaled(total, divisor, unit.decimals);
         // Promote whenever rounding reaches 1024 in the current unit so values
-        // just under a boundary render as "1.0 MB" instead of "1024.0 KB".
+        // just under a boundary render as "1.0 MiB" instead of "1024.0 KiB".
         if rounded < KIB * unit.decimals.scale() {
             return format_scaled(rounded, unit);
         }

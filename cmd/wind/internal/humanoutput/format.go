@@ -13,40 +13,77 @@ import (
 )
 
 const (
-	decimalKilo = uint64(1_000)
-	decimalMega = uint64(1_000_000)
-	decimalGiga = uint64(1_000_000_000)
+	binaryKilo = uint64(1) << 10
+	binaryMega = uint64(1) << 20
+	binaryGiga = uint64(1) << 30
+	binaryTera = uint64(1) << 40
 )
 
-// FormatBytes uses SI decimal units because progress describes transfer bytes,
-// not filesystem allocation units.
-func FormatBytes(value uint64) string {
-	unit, suffix := uint64(1), "B"
-	switch {
-	case value >= decimalGiga:
-		unit, suffix = decimalGiga, "GB"
-	case value >= decimalMega:
-		unit, suffix = decimalMega, "MB"
-	case value >= decimalKilo:
-		unit, suffix = decimalKilo, "KB"
-	}
-	if unit == 1 {
-		return formatCount(value) + " " + suffix
-	}
+type byteDecimals uint8
 
-	whole := value / unit
-	// Round to one decimal without converting large counters through float64.
-	tenth := ((value%unit)*10 + unit/2) / unit
-	if tenth == 10 {
+const (
+	oneDecimal  byteDecimals = 1
+	twoDecimals byteDecimals = 2
+)
+
+func (d byteDecimals) scale() uint64 {
+	if d == twoDecimals {
+		return 100
+	}
+	return 10
+}
+
+type byteUnit struct {
+	divisor  uint64
+	suffix   string
+	decimals byteDecimals
+}
+
+var promotingByteUnits = [...]byteUnit{
+	{divisor: binaryKilo, suffix: "KiB", decimals: oneDecimal},
+	{divisor: binaryMega, suffix: "MiB", decimals: oneDecimal},
+	{divisor: binaryGiga, suffix: "GiB", decimals: twoDecimals},
+}
+
+var largestByteUnit = byteUnit{divisor: binaryTera, suffix: "TiB", decimals: twoDecimals}
+
+func roundByteUnit(value uint64, unit byteUnit) (whole, frac uint64) {
+	scale := unit.decimals.scale()
+	whole = value / unit.divisor
+	// Remainder is strictly below 2^40, so rem*100 + divisor/2 never overflows uint64.
+	frac = ((value%unit.divisor)*scale + unit.divisor/2) / unit.divisor
+	if frac == scale {
 		whole++
-		tenth = 0
+		frac = 0
 	}
-	// Rounding can reach the next unit's threshold (999.95 KB); showing
-	// "1000.0 KB" would contradict the "1.0 MB" that 1,000,000 B reports.
-	if whole == decimalKilo && unit < decimalGiga {
-		return FormatBytes(unit * decimalKilo)
+	return whole, frac
+}
+
+func formatByteUnit(whole, frac uint64, unit byteUnit) string {
+	fracText := strconv.FormatUint(frac, 10)
+	if unit.decimals == twoDecimals && frac < 10 {
+		fracText = "0" + fracText
 	}
-	return strconv.FormatUint(whole, 10) + "." + strconv.FormatUint(tenth, 10) + " " + suffix
+	return strconv.FormatUint(whole, 10) + "." + fracText + " " + unit.suffix
+}
+
+// FormatBytes uses IEC binary units (B, KiB, MiB, GiB, TiB) matching desktop,
+// web, and consoles, promoting values whose rounded display reaches 1024 to the
+// next unit without converting large counters through float64.
+func FormatBytes(value uint64) string {
+	if value < binaryKilo {
+		return strconv.FormatUint(value, 10) + " B"
+	}
+	for _, unit := range promotingByteUnits {
+		whole, frac := roundByteUnit(value, unit)
+		// Rounding can reach the next unit's threshold (1023.95 KiB); showing
+		// "1024.0 KiB" would contradict the "1.0 MiB" that 1,048,576 B reports.
+		if whole < binaryKilo {
+			return formatByteUnit(whole, frac, unit)
+		}
+	}
+	whole, frac := roundByteUnit(value, largestByteUnit)
+	return formatByteUnit(whole, frac, largestByteUnit)
 }
 
 func FormatRate(bytesPerSecond uint64) string {
