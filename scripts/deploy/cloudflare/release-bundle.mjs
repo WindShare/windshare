@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { appendFile, mkdir, rm, writeFile } from 'node:fs/promises';
@@ -7,7 +8,6 @@ import {
   bundleArchiveName,
   extractVerifiedBundle,
   RELEASE_VERSION_PATTERN,
-  sha256File,
   validateReleaseVersion,
 } from './bundle.mjs';
 import {
@@ -21,6 +21,9 @@ import { parseChecksumsFile } from './release-downloads.mjs';
 import { deploymentReporter } from './reporting.mjs';
 
 export const DEFAULT_RELEASE_REPO = 'WindShare/windshare';
+export const DEFAULT_RELEASE_SOURCE_REF = 'refs/heads/main';
+export const RELEASE_SIGNER_WORKFLOW_PATH = '.github/workflows/release.yml';
+export const SLSA_PROVENANCE_PREDICATE_TYPE = 'https://slsa.dev/provenance/v1';
 export const GITHUB_API_BASE = 'https://api.github.com';
 
 const GITHUB_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -29,8 +32,10 @@ function isAllowedDownloadHost(hostname) {
 }
 const REQUEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
+const ATTESTATION_TIMEOUT_MS = 60_000;
 const MAX_REDIRECTS = 5;
 const MAX_CHECKSUMS_BYTES = 1024 * 1024;
+const MAX_ATTESTATIONS_BYTES = 4 * 1024 * 1024;
 const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 const CHECKSUMS_ASSET_NAME = 'SHA256SUMS';
 const USER_AGENT = 'windshare-cloudflare-deploy';
@@ -218,21 +223,151 @@ export async function downloadReleaseAsset(asset, { token = '', maxBytes, fetchI
   throw new Error(`Too many redirects while downloading ${asset.name}.`);
 }
 
+export async function fetchReleaseAttestationBundles({
+  releaseRepo,
+  sha256,
+  token = '',
+  fetchImpl = fetch,
+}) {
+  const repo = validateReleaseRepo(releaseRepo);
+  const endpoint = `${GITHUB_API_BASE}/repos/${repo}/attestations/sha256:${encodeURIComponent(sha256)}` +
+    `?predicate_type=${encodeURIComponent(SLSA_PROVENANCE_PREDICATE_TYPE)}`;
+  const request = authToken => fetchImpl(endpoint, {
+    headers: githubApiHeaders(authToken),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    redirect: 'error',
+  });
+
+  let response = await request(token);
+  // A fork's GITHUB_TOKEN is scoped to the fork repository and can receive
+  // 401/403/404 when reading another public repository's attestations; retry
+  // once without Authorization while cryptographic Sigstore verification still
+  // binds the bundle to the repository, signer workflow, and runner identity.
+  if (token && [401, 403, 404].includes(response.status)) {
+    await response.body?.cancel();
+    response = await request('');
+  }
+  if (response.status === 404) {
+    await response.body?.cancel();
+    throw new Error(`No GitHub build provenance attestation was found for sha256:${sha256} in ${repo}.`);
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Failed to fetch GitHub build provenance attestations from ${repo} (HTTP ${response.status}).`);
+  }
+  const raw = await readBoundedBytes(response, MAX_ATTESTATIONS_BYTES, 'release attestations');
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  } catch {
+    throw new Error(`Invalid GitHub attestation response JSON from ${repo}.`);
+  }
+  const bundles = Array.isArray(payload?.attestations)
+    ? payload.attestations.map(entry => entry?.bundle).filter(bundle => bundle && typeof bundle === 'object')
+    : [];
+  if (bundles.length === 0) {
+    throw new Error(`No GitHub build provenance attestation was found for sha256:${sha256} in ${repo}.`);
+  }
+  return bundles;
+}
+
+export function attestationCommandEnv(baseEnv = process.env) {
+  // Offline bundle verification uses Sigstore's public-good trusted root and
+  // needs neither Cloudflare secrets nor GitHub API tokens.
+  const env = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (
+      upper.startsWith('CLOUDFLARE_') ||
+      upper.startsWith('WINDSHARE_') ||
+      upper === 'GH_TOKEN' ||
+      upper === 'GITHUB_TOKEN'
+    ) {
+      continue;
+    }
+    env[key] = value;
+  }
+  return env;
+}
+
+export function verifyReleaseAttestation({
+  archivePath,
+  bundlePath,
+  releaseRepo,
+  spawnImpl = spawnSync,
+  env = process.env,
+}) {
+  const repo = validateReleaseRepo(releaseRepo);
+  const signerWorkflow = `${repo}/${RELEASE_SIGNER_WORKFLOW_PATH}`;
+  const args = [
+    'attestation',
+    'verify',
+    archivePath,
+    '--bundle',
+    bundlePath,
+    '--repo',
+    repo,
+    '--signer-workflow',
+    signerWorkflow,
+    '--deny-self-hosted-runners',
+  ];
+  if (repo === DEFAULT_RELEASE_REPO) {
+    args.push('--source-ref', DEFAULT_RELEASE_SOURCE_REF);
+  }
+  const result = spawnImpl('gh', args, {
+    encoding: 'utf8',
+    timeout: ATTESTATION_TIMEOUT_MS,
+    windowsHide: true,
+    env: attestationCommandEnv(env),
+  });
+  if (result.error || result.status !== 0) {
+    const detail = result.error?.message || result.stderr?.trim() || result.stdout?.trim() || `exit ${result.status ?? 'unavailable'}`;
+    throw new Error(
+      `GitHub build provenance attestation verification failed for ${archivePath} (${signerWorkflow}): ${detail}`,
+    );
+  }
+  return { repo, signerWorkflow };
+}
+
+async function verifyDownloadedReleaseAttestation({
+  archivePath,
+  attestationPath,
+  releaseRepo,
+  sha256,
+  token = '',
+  fetchImpl = fetch,
+  spawnImpl = spawnSync,
+}) {
+  const bundles = await fetchReleaseAttestationBundles({ releaseRepo, sha256, token, fetchImpl });
+  const jsonl = bundles.map(bundle => JSON.stringify(bundle)).join('\n') + '\n';
+  await writeFile(attestationPath, jsonl, 'utf8');
+  return verifyReleaseAttestation({
+    archivePath,
+    bundlePath: attestationPath,
+    releaseRepo,
+    spawnImpl,
+  });
+}
+
 export async function fetchAndExtractReleaseBundle({
   releaseRepo = DEFAULT_RELEASE_REPO,
   requestedVersion = null,
   outDir,
   token = '',
   fetchImpl = fetch,
+  spawnImpl = spawnSync,
+  verifyAttestation = verifyDownloadedReleaseAttestation,
 }) {
   if (!outDir || typeof outDir !== 'string' || !outDir.trim()) {
     throw new Error('Missing required output directory.');
   }
+  const repo = validateReleaseRepo(releaseRepo);
   const normalizedVersion = typeof requestedVersion === 'string'
     ? (requestedVersion.trim() || null)
     : requestedVersion;
   const release = await resolveReleaseAssets({
-    releaseRepo,
+    releaseRepo: repo,
     requestedVersion: normalizedVersion,
     token,
     fetchImpl,
@@ -255,23 +390,33 @@ export async function fetchAndExtractReleaseBundle({
 
   await mkdir(outDir, { recursive: true });
   const archivePath = join(outDir, release.archiveName);
+  const attestationPath = join(outDir, `${release.archiveName}.attestation.jsonl`);
   await writeFile(archivePath, archiveBytes);
   try {
+    const attestation = await verifyAttestation({
+      archivePath,
+      attestationPath,
+      releaseRepo: repo,
+      sha256: actualSha256,
+      token,
+      fetchImpl,
+      spawnImpl,
+    });
     const { bundleDir, manifest } = await extractVerifiedBundle({
       archivePath,
       expectedVersion: release.version,
       destinationDir: outDir,
     });
-    const lockSha256 = await sha256File(join(bundleDir, 'relay-rust/crates/relay-cloudflare/package-lock.json'));
     return {
       bundleDir,
       version: manifest.version,
       revision: manifest.revision,
       sha256: actualSha256,
-      lockSha256,
+      signerWorkflow: attestation.signerWorkflow,
     };
   } finally {
     await rm(archivePath, { force: true });
+    await rm(attestationPath, { force: true });
   }
 }
 
@@ -348,7 +493,6 @@ if (isDirectEntrypoint()) {
         bundle_dir: fetched.bundleDir,
         version: fetched.version,
         revision: fetched.revision,
-        lock_sha256: fetched.lockSha256,
       });
       console.log(JSON.stringify({
         event: 'cloudflare_release_bundle_ready',
@@ -356,6 +500,7 @@ if (isDirectEntrypoint()) {
         version: fetched.version,
         revision: fetched.revision,
         sha256: fetched.sha256,
+        signerWorkflow: fetched.signerWorkflow,
       }));
     } else {
       throw new Error('Usage: release-bundle.mjs <fetch|validate-main> [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>] [--validate-inputs]');

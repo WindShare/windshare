@@ -45,3 +45,15 @@ test('source changes cannot replace deployment authority, routing or storage own
     assert.throws(() => validateHostConfig(host));
   }
 });
+
+test('prebuilt host config validation rejects build commands while allowing Wrangler default watch_dir', () => {
+  validateHostConfig({ ...config(), build: { watch_dir: './src' } }, { prebuilt: true });
+  assert.throws(
+    () => validateHostConfig({ ...config(), build: { command: 'worker-build --release' } }, { prebuilt: true }),
+    /cannot define a build command/,
+  );
+  assert.throws(
+    () => validateHostConfig({ ...config(), build: { cwd: '..' } }, { prebuilt: true }),
+    /cannot define a build command/,
+  );
+});

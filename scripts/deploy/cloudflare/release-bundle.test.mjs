@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  BUNDLE_HOST_FILES,
-  BUNDLE_RUNTIME_SCRIPTS,
+  BUNDLE_FRONTEND_FILES,
+  BUNDLE_RELAY_FILES,
   packageCloudflareBundle,
 } from './bundle.mjs';
 import {
@@ -16,14 +16,19 @@ import {
   RELAY_ONLY_DEPLOYMENT,
 } from './configuration.mjs';
 import {
+  attestationCommandEnv,
   DEFAULT_RELEASE_REPO,
+  DEFAULT_RELEASE_SOURCE_REF,
   downloadReleaseAsset,
   fetchAndExtractReleaseBundle,
+  fetchReleaseAttestationBundles,
   parseBundleChecksum,
+  RELEASE_SIGNER_WORKFLOW_PATH,
   resolveReleaseAssets,
   validateDeploymentInputs,
   validateMainDeployInputs,
   validateReleaseRepo,
+  verifyReleaseAttestation,
 } from './release-bundle.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -190,7 +195,101 @@ test('downloadReleaseAsset drops Authorization on redirects and rejects untruste
   );
 });
 
-test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verifies SHA-256, and rejects tampering', async () => {
+test('fetchReleaseAttestationBundles falls back to unauthenticated public read on cross-repo 403 and rejects missing attestations', async () => {
+  const seenAuth = [];
+  const sampleBundle = { mediaType: 'application/vnd.dev.sigstore.bundle+json;version=0.2', dsseEnvelope: {} };
+  const fetchFallback = async (_url, init) => {
+    seenAuth.push(init.headers.Authorization ?? null);
+    if (init.headers.Authorization) {
+      return new Response('Resource not accessible by integration', { status: 403 });
+    }
+    return new Response(JSON.stringify({ attestations: [{ bundle: sampleBundle }] }), { status: 200 });
+  };
+
+  const bundles = await fetchReleaseAttestationBundles({
+    releaseRepo: DEFAULT_RELEASE_REPO,
+    sha256: 'a'.repeat(64),
+    token: 'ghs_fork_scoped_token',
+    fetchImpl: fetchFallback,
+  });
+  assert.deepEqual(seenAuth, ['Bearer ghs_fork_scoped_token', null]);
+  assert.deepEqual(bundles, [sampleBundle]);
+
+  await assert.rejects(
+    () => fetchReleaseAttestationBundles({
+      releaseRepo: DEFAULT_RELEASE_REPO,
+      sha256: 'b'.repeat(64),
+      fetchImpl: async () => new Response(JSON.stringify({ attestations: [] }), { status: 200 }),
+    }),
+    /No GitHub build provenance attestation/,
+  );
+});
+
+test('verifyReleaseAttestation scrubs secrets from child env and enforces repo, workflow, ref, and runner policy', () => {
+  const scrubbed = attestationCommandEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/runner',
+    CLOUDFLARE_API_TOKEN: 'secret-token',
+    WINDSHARE_OWNER_PASSWORD: 'secret-password',
+    GH_TOKEN: 'ghs_token',
+    GITHUB_TOKEN: 'ghs_token',
+  });
+  assert.deepEqual(scrubbed, { PATH: '/usr/bin', HOME: '/home/runner' });
+
+  const calls = [];
+  const fakeSpawn = (program, args, options) => {
+    calls.push({ program, args, env: options.env });
+    return { status: 0, stdout: 'Verified\n', stderr: '' };
+  };
+
+  const official = verifyReleaseAttestation({
+    archivePath: '/tmp/bundle.tar.gz',
+    bundlePath: '/tmp/bundle.tar.gz.attestation.jsonl',
+    releaseRepo: DEFAULT_RELEASE_REPO,
+    spawnImpl: fakeSpawn,
+    env: { PATH: '/usr/bin', CLOUDFLARE_API_TOKEN: 'secret', GH_TOKEN: 'token' },
+  });
+  assert.equal(official.signerWorkflow, `${DEFAULT_RELEASE_REPO}/${RELEASE_SIGNER_WORKFLOW_PATH}`);
+  assert.equal(calls[0].program, 'gh');
+  assert.deepEqual(calls[0].args, [
+    'attestation',
+    'verify',
+    '/tmp/bundle.tar.gz',
+    '--bundle',
+    '/tmp/bundle.tar.gz.attestation.jsonl',
+    '--repo',
+    DEFAULT_RELEASE_REPO,
+    '--signer-workflow',
+    `${DEFAULT_RELEASE_REPO}/${RELEASE_SIGNER_WORKFLOW_PATH}`,
+    '--deny-self-hosted-runners',
+    '--source-ref',
+    DEFAULT_RELEASE_SOURCE_REF,
+  ]);
+  assert.deepEqual(calls[0].env, { PATH: '/usr/bin' });
+
+  const customFork = verifyReleaseAttestation({
+    archivePath: '/tmp/bundle.tar.gz',
+    bundlePath: '/tmp/bundle.tar.gz.attestation.jsonl',
+    releaseRepo: 'alice/windshare',
+    spawnImpl: fakeSpawn,
+    env: { PATH: '/usr/bin' },
+  });
+  assert.equal(customFork.signerWorkflow, `alice/windshare/${RELEASE_SIGNER_WORKFLOW_PATH}`);
+  assert.equal(calls[1].args.includes('--source-ref'), false);
+
+  assert.throws(
+    () => verifyReleaseAttestation({
+      archivePath: '/tmp/bundle.tar.gz',
+      bundlePath: '/tmp/bundle.tar.gz.attestation.jsonl',
+      releaseRepo: DEFAULT_RELEASE_REPO,
+      spawnImpl: () => ({ status: 1, stdout: '', stderr: 'signature mismatch' }),
+      env: { PATH: '/usr/bin' },
+    }),
+    /attestation verification failed.*signature mismatch/,
+  );
+});
+
+test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation before extracting', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-fetch-test-'));
   try {
     const repoDir = join(workDir, 'repo');
@@ -199,10 +298,10 @@ test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verif
     await mkdir(scriptsDst, { recursive: true });
     await mkdir(join(hostDst, 'build'), { recursive: true });
     await mkdir(join(repoDir, 'web/dist'), { recursive: true });
-    for (const script of BUNDLE_RUNTIME_SCRIPTS) {
-      await cp(join(repositoryRoot, 'scripts/deploy/cloudflare', script), join(scriptsDst, script));
+    for (const file of BUNDLE_FRONTEND_FILES) {
+      await cp(join(repositoryRoot, 'scripts/deploy/cloudflare', file), join(scriptsDst, file));
     }
-    for (const file of BUNDLE_HOST_FILES) {
+    for (const file of BUNDLE_RELAY_FILES) {
       await cp(join(repositoryRoot, 'relay-rust/crates/relay-cloudflare', file), join(hostDst, file));
     }
     await writeFile(join(hostDst, 'build/index.js'), 'export default class {}\n', 'utf8');
@@ -220,7 +319,8 @@ test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verif
     const checksumsText = `${packaged.sha256}  ${packaged.archiveName}\n`;
     assert.equal(parseBundleChecksum(checksumsText, packaged.archiveName), packaged.sha256);
 
-    const makeFetch = ({ tamperArchive = false, metadataCalls = [] } = {}) => async url => {
+    const sampleAttestation = { mediaType: 'application/vnd.dev.sigstore.bundle+json;version=0.2', dsseEnvelope: {} };
+    const makeFetch = ({ tamperArchive = false, omitAttestation = false, metadataCalls = [] } = {}) => async url => {
       if (url.endsWith('/releases/latest') || url.endsWith('/releases/tags/v0.1.10')) {
         metadataCalls.push(url);
         return new Response(JSON.stringify(releasePayload('v0.1.10', standardAssets('v0.1.10'))), { status: 200 });
@@ -232,22 +332,38 @@ test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verif
         const payload = tamperArchive ? Buffer.concat([archiveBytes, Buffer.from('x')]) : archiveBytes;
         return new Response(payload, { status: 200 });
       }
+      if (url.includes(`/attestations/sha256:${packaged.sha256}`)) {
+        if (omitAttestation) return new Response(JSON.stringify({ attestations: [] }), { status: 200 });
+        return new Response(JSON.stringify({ attestations: [{ bundle: sampleAttestation }] }), { status: 200 });
+      }
       return new Response('unexpected url ' + url, { status: 404 });
     };
 
-    // Omitting requestedVersion resolves /releases/latest in a single metadata request.
+    const verifiedSpawn = (program, args) => {
+      assert.equal(program, 'gh');
+      assert.equal(args[0], 'attestation');
+      assert.equal(args[1], 'verify');
+      return { status: 0, stdout: 'Verified\n', stderr: '' };
+    };
+
+    // Omitting requestedVersion resolves /releases/latest in a single metadata request and verifies attestation.
     const latestCalls = [];
+    const latestOut = join(workDir, 'extracted-latest');
     const latestFetched = await fetchAndExtractReleaseBundle({
       releaseRepo: DEFAULT_RELEASE_REPO,
       requestedVersion: null,
-      outDir: join(workDir, 'extracted-latest'),
+      outDir: latestOut,
       fetchImpl: makeFetch({ metadataCalls: latestCalls }),
+      spawnImpl: verifiedSpawn,
     });
     assert.equal(latestCalls.length, 1);
     assert.match(latestCalls[0], /\/releases\/latest$/);
     assert.equal(latestFetched.version, 'v0.1.10');
     assert.equal(latestFetched.revision, validCommit);
     assert.equal(latestFetched.sha256, packaged.sha256);
+    assert.equal(latestFetched.signerWorkflow, `${DEFAULT_RELEASE_REPO}/${RELEASE_SIGNER_WORKFLOW_PATH}`);
+    // Temporary archive and attestation bundle files must be cleaned up.
+    assert.deepEqual(await readdir(latestOut), ['windshare-cloudflare-v0.1.10']);
 
     // Pinning requestedVersion resolves /releases/tags/<version> in a single metadata request.
     const pinnedCalls = [];
@@ -256,6 +372,7 @@ test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verif
       requestedVersion: 'v0.1.10',
       outDir: join(workDir, 'extracted-pinned'),
       fetchImpl: makeFetch({ metadataCalls: pinnedCalls }),
+      spawnImpl: verifiedSpawn,
     });
     assert.equal(pinnedCalls.length, 1);
     assert.match(pinnedCalls[0], /\/releases\/tags\/v0\.1\.10$/);
@@ -272,15 +389,45 @@ test('fetchAndExtractReleaseBundle resolves latest or pinned release once, verif
       /Invalid release version/,
     );
 
+    // SHA-256 mismatch aborts before attestation lookup or extraction.
     await assert.rejects(
       () => fetchAndExtractReleaseBundle({
         releaseRepo: DEFAULT_RELEASE_REPO,
         requestedVersion: 'v0.1.10',
         outDir: join(workDir, 'tampered'),
         fetchImpl: makeFetch({ tamperArchive: true }),
+        spawnImpl: () => assert.fail('should reject SHA-256 mismatch before verifying attestation'),
       }),
       /SHA-256 mismatch/,
     );
+
+    // Missing attestation aborts before extracting the archive and leaves outDir clean.
+    const unattestedOut = join(workDir, 'unattested');
+    await assert.rejects(
+      () => fetchAndExtractReleaseBundle({
+        releaseRepo: DEFAULT_RELEASE_REPO,
+        requestedVersion: 'v0.1.10',
+        outDir: unattestedOut,
+        fetchImpl: makeFetch({ omitAttestation: true }),
+        spawnImpl: () => assert.fail('should fail when no attestation exists'),
+      }),
+      /No GitHub build provenance attestation/,
+    );
+    assert.deepEqual(await readdir(unattestedOut), []);
+
+    // Rejected attestation signature aborts before extracting the archive and cleans up temp files.
+    const badSigOut = join(workDir, 'bad-signature');
+    await assert.rejects(
+      () => fetchAndExtractReleaseBundle({
+        releaseRepo: DEFAULT_RELEASE_REPO,
+        requestedVersion: 'v0.1.10',
+        outDir: badSigOut,
+        fetchImpl: makeFetch(),
+        spawnImpl: () => ({ status: 1, stdout: '', stderr: 'invalid sigstore signature' }),
+      }),
+      /invalid sigstore signature/,
+    );
+    assert.deepEqual(await readdir(badSigOut), []);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

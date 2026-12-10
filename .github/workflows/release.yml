@@ -433,8 +433,10 @@ jobs:
           tar -xzf "$WINDSHARE_RELEASE_ASSETS/windshare-cloudflare-$RELEASE_VERSION.tar.gz" -C "$smoke_dir"
           extracted="$smoke_dir/windshare-cloudflare-$RELEASE_VERSION"
           cmp -s "$extracted/VERSION" <(printf '%s\n%s\n' "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA")
-          npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci
-          node "$extracted/scripts/deploy/cloudflare/bundle.mjs" smoke --dir "$extracted"
+          test ! -e "$extracted/scripts"
+          test ! -e "$extracted/relay/package.json"
+          test ! -e "$extracted/relay/package-lock.json"
+          node scripts/deploy/cloudflare/bundle.mjs smoke --dir "$extracted"
       - uses: actions/upload-artifact@v7
         with:
           name: release-cloudflare

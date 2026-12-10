@@ -3,10 +3,14 @@ import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readBundleManifest, verifyPrebuiltArtifacts } from './bundle.mjs';
+import {
+  bundlePaths,
+  readBundleManifest,
+  readValidatedHostConfig,
+  verifyPrebuiltArtifacts,
+} from './bundle.mjs';
 import { directoryRevision } from './directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
 import {
@@ -21,7 +25,7 @@ import {
   SOURCE_RELEASE,
 } from './configuration.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
-import { deployRelay, readInputs, SECRET_BINDING, STATE_BINDING, validateHostConfig } from './deployment.mjs';
+import { deployRelay, readInputs, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { deploymentReport, deploymentReporter } from './reporting.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -62,19 +66,33 @@ async function publish(plan, config, ownerPassword) {
   }
 }
 
+async function loadPrebuiltBundle(mode) {
+  const rawBundleDir = process.env.WINDSHARE_CLOUDFLARE_BUNDLE?.trim() || '';
+  if (!rawBundleDir) return null;
+  if (process.env.WINDSHARE_WEB_ARTIFACT?.trim()) {
+    throw new Error('Cannot combine WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT.');
+  }
+  const bundleDir = resolve(rawBundleDir);
+  const manifest = await readBundleManifest(bundleDir);
+  if (!manifest) {
+    throw new Error(`WINDSHARE_CLOUDFLARE_BUNDLE directory is missing manifest.json: ${bundleDir}`);
+  }
+  await verifyPrebuiltArtifacts(bundleDir, mode);
+  return { manifest, paths: bundlePaths(bundleDir) };
+}
+
 async function main() {
   const validateOnly = process.argv.includes('--validate-only');
   const mode = readDeploymentMode(process.env);
-  const bundle = await readBundleManifest(repositoryRoot);
-  const prebuilt = Boolean(bundle?.prebuilt);
+  const bundle = await loadPrebuiltBundle(mode);
+  const prebuilt = Boolean(bundle);
   const sourceKind = bundle ? SOURCE_RELEASE : SOURCE_MAIN;
-  const version = bundle?.version ?? null;
-  const revision = bundle?.revision ?? process.env.WIND_BUILD_REVISION ?? process.env.GITHUB_SHA ?? null;
+  const version = bundle?.manifest.version ?? null;
+  const revision = bundle?.manifest.revision ?? process.env.WIND_BUILD_REVISION ?? process.env.GITHUB_SHA ?? null;
 
   if (mode === FRONTEND_DEPLOYMENT) {
     const inputs = readFrontendInputs(process.env);
-    const directory = process.env.WINDSHARE_WEB_ARTIFACT;
-    if (prebuilt) await verifyPrebuiltArtifacts(repositoryRoot, mode, { webArtifact: directory });
+    const directory = process.env.WINDSHARE_WEB_ARTIFACT?.trim() || '';
     if (validateOnly) return;
     const reporter = deploymentReporter({ githubActions, operationId, mode });
     reporter.protect(inputs);
@@ -86,12 +104,16 @@ async function main() {
         env: { WIND_BUILD_REVISION: revision ?? undefined },
       });
     }
-    const assets = directory ? resolve(directory) : join(repositoryRoot, 'web/dist');
+    const assets = prebuilt
+      ? bundle.paths.webDistDir
+      : directory
+        ? resolve(directory)
+        : join(repositoryRoot, 'web/dist');
     let bundledDirectory = null;
     try {
       bundledDirectory = await directoryRevision(await readFile(join(assets, '.well-known/windshare-network'), 'utf8'));
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const config = frontendConfig(inputs, assets);
+    const config = frontendConfig(inputs, assets, prebuilt ? { main: bundle.paths.frontendEntry } : {});
     config.vars = { BUNDLED_DIRECTORY_REVISION: JSON.stringify(bundledDirectory) };
     await deployFrontend({
       inputs,
@@ -110,16 +132,15 @@ async function main() {
 
   const inputs = readInputs(process.env);
   const turnEnabled = managedTURNEnabled(process.env);
-  if (prebuilt) await verifyPrebuiltArtifacts(repositoryRoot, mode);
   if (validateOnly) return;
 
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
-  const require = createRequire(join(hostDirectory, 'package.json'));
-  const { experimental_readRawConfig, unstable_readConfig } = require('wrangler');
-  const source = { config: join(hostDirectory, 'wrangler.toml') };
-  validateHostConfig(unstable_readConfig(source));
-  const host = experimental_readRawConfig(source).rawConfig;
+  const host = readValidatedHostConfig({
+    configPath: prebuilt ? bundle.paths.wranglerConfig : join(hostDirectory, 'wrangler.toml'),
+    hostDirectory,
+    prebuilt,
+  });
   const log = reporter.log;
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken: process.env.CLOUDFLARE_API_TOKEN });
   log('deployment_started', { workerName: inputs.workerName, source: sourceKind, revision, ...(version ? { version } : {}) });
@@ -135,11 +156,22 @@ async function main() {
       }
       await publish(
         plan,
-        deploymentConfig(host, inputs, mode, plan.state, { prebuilt }),
+        deploymentConfig(
+          host,
+          inputs,
+          mode,
+          plan.state,
+          prebuilt
+            ? { prebuilt: true, main: bundle.paths.relayEntry, assetsDirectory: bundle.paths.webDistDir }
+            : {},
+        ),
         inputs.ownerPassword,
       );
     },
-    deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state)),
+    deployConsole: plan => publish(
+      plan,
+      consoleConfig(host, inputs, plan.state, prebuilt ? { main: bundle.paths.consoleEntry } : {}),
+    ),
   });
   const warning = await provisionTURN({ client: client(inputs.workerName), workerName: inputs.workerName, deploymentId: result.state.deploymentId, enabled: turnEnabled, log });
   if (warning && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, warning + '\n\n');
