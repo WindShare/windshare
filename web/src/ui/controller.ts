@@ -58,7 +58,6 @@ export class ReceiverController {
   readonly #receive: ReceiveCoordinator
   readonly #capabilityLifecycle: CapabilityInputLifecycle
   readonly #capabilityIntake: ReceiverControllerOptions['capabilityIntake']
-  readonly #pendingJoin: ReceiverControllerOptions['pendingJoin']
   readonly #preferences: ReceiverControllerOptions['preferences']
   readonly #listeners = new Set<() => void>()
   readonly #experienceTrace: ReceiverExperienceObservability
@@ -84,7 +83,6 @@ export class ReceiverController {
     this.#experienceTrace = new ReceiverExperienceObservability(options.trace)
     this.#capabilityLifecycle = new CapabilityInputLifecycle(options)
     this.#capabilityIntake = options.capabilityIntake
-    this.#pendingJoin = options.pendingJoin
     this.#receive = new ReceiveCoordinator({
       windowPort: (options.windowPort ?? globalThis) as ReceiveCoordinatorOptions['windowPort'],
       ...(options.databaseName === undefined ? {} : { databaseName: options.databaseName }),
@@ -171,10 +169,6 @@ export class ReceiverController {
       requestReconnect: () => this.requestReconnect(),
       beginSelectionProjection: joined => this.#beginSelectionProjection(joined),
       openAutomaticPhotoPreview: (joined, share, page) => this.#openAutomaticPhotoPreview(joined, share, page),
-      onJoinSettled: outcome => {
-        this.#pendingJoin?.clear()
-        options.onJoinSettled?.(outcome)
-      },
       ...(options.recordFailure === undefined ? {} : { recordFailure: options.recordFailure }),
       ...(options.trace === undefined ? {} : { trace: options.trace }),
     })
@@ -207,10 +201,7 @@ export class ReceiverController {
     try { this.#capabilityIntake?.accept(captured) } catch {
       // Optional presentation intent must not prevent a capability from joining.
     }
-    if (captured.capabilityInput !== null) {
-      this.#pendingJoin?.save(captured.pageUrl, captured.capabilityInput)
-      this.#joins.open(captured.capabilityInput, captured.pageUrl).catch(() => undefined)
-    }
+    if (captured.capabilityInput !== null) this.#joins.open(captured.capabilityInput, captured.pageUrl).catch(() => undefined)
   }
 
   submitKey(input: string): KeySubmissionOutcome {

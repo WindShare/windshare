@@ -415,32 +415,24 @@ describe('document runtime ownership', () => {
   })
 })
 
-describe('share recovery and pending-join persistence', () => {
-  it('routes bare Suite-02 share URLs to share-recovery and saves pending joins without leaking secrets', async () => {
-    const saved: Array<{ pageUrl: string; capabilityInput: string }> = []
+describe('share recovery routing', () => {
+  it('routes bare Suite-02 share URLs to share-recovery and opens submitted capabilities without leaking secrets', async () => {
     const events: unknown[] = []
     const loaded = runtime()
     const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
     const secretLink = `${sharePageUrl}#super-secret-capability`
     const owner = new DocumentOwner({
       pageUrl: sharePageUrl,
-      pendingJoin: {
-        save: (pageUrl, capabilityInput) => { saved.push({ pageUrl, capabilityInput }) },
-        restore: () => null,
-        clear: () => undefined,
-      },
       load: () => Promise.resolve(() => loaded),
       acceptDiagnostics: vi.fn(),
       record: event => events.push(event),
     })
 
     expect(owner.getSnapshot().view).toBe('share-recovery')
-    owner.openLocation({ capabilityInput: secretLink, pageUrl: sharePageUrl, restoredFromReload: true })
-    expect(saved).toEqual([{ pageUrl: sharePageUrl, capabilityInput: secretLink }])
+    owner.openLocation({ capabilityInput: secretLink, pageUrl: sharePageUrl })
     await vi.waitFor(() => expect(owner.getSnapshot().view).toBe('receiver'))
     expect(events).toContainEqual(expect.objectContaining({
       transition: 'ready',
-      restoredFromReload: true,
     }))
     expect(JSON.stringify(events)).not.toContain('super-secret-capability')
     await owner.dispose()

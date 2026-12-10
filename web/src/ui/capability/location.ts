@@ -8,7 +8,6 @@ export interface CapturedLocation {
   readonly capabilityInput: string | null
   readonly pageUrl: string
   readonly diagnosticsRequested?: boolean
-  readonly restoredFromReload?: boolean
 }
 
 export interface BrowserLocationCapture extends CapturedLocation {

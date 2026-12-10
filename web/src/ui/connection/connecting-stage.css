@@ -1,4 +1,6 @@
-/* Shared focused stage for opening, connecting, and share-key recovery views. */
+/* Suppress mobile pull-to-refresh on the document viewport while a share is actively connecting. */
+html:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
+body:has(.receiver-shell.receiver-content-pending:not(.share-recovery-surface)),
 .receiver-shell.receiver-content-pending {
   overscroll-behavior-y: contain;
 }

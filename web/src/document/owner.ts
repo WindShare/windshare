@@ -1,6 +1,5 @@
 import type { ComponentType } from 'react'
 import { isShareRouteUrl, type CapturedLocation } from '../ui/capability/location'
-import type { PendingJoinStore } from '../ui/capability/pending-join'
 import type { KeySubmissionOutcome } from '../ui/portal/commands'
 import {
   classifyShareHandoffInput,
@@ -48,7 +47,6 @@ export interface DocumentSnapshot {
 export interface DocumentOwnerOptions {
   readonly pageUrl: string
   readonly inAppBrowser?: InAppBrowser | null
-  readonly pendingJoin?: PendingJoinStore
   readonly prepareHandoffUrl?: (shareUrl: string) => boolean
   readonly buildBareKeyHandoffUrl?: BareKeyHandoffUrlBuilder
   readonly load: () => Promise<() => DocumentRuntime>
@@ -57,7 +55,6 @@ export interface DocumentOwnerOptions {
     attempt: number
     intentId: number | null
     transition: 'handoff' | 'handoff-rejected' | 'handoff-failed' | 'loading' | 'ready' | 'failed' | 'disposed'
-    restoredFromReload?: boolean
     handoffResolution?: ShareHandoffResolutionKind
     handoffRejection?: ShareHandoffRejectionReason
     handoffFailure?: ShareHandoffFailureReason
@@ -118,7 +115,6 @@ export class DocumentOwner {
     }
     this.#options.acceptDiagnostics(location)
     if (location.capabilityInput === null) return 'ignored'
-    this.#options.pendingJoin?.save(location.pageUrl, location.capabilityInput)
     const intent = Object.freeze({ id: ++this.#intentId, location })
     if (this.#state.kind === 'ready') this.#state.runtime.openLocation(location)
     else if (this.#state.kind === 'loading') {
@@ -302,7 +298,6 @@ export class DocumentOwner {
         attempt: this.#attempt,
         intentId: intent?.id ?? null,
         transition,
-        ...(intent?.location.restoredFromReload === true ? { restoredFromReload: true } : {}),
         ...(details?.handoffResolution === undefined ? {} : { handoffResolution: details.handoffResolution }),
         ...(details?.handoffRejection === undefined ? {} : { handoffRejection: details.handoffRejection }),
         ...(details?.handoffFailure === undefined ? {} : { handoffFailure: details.handoffFailure }),

@@ -6,7 +6,6 @@ import {
   observeExternalHandoffLocation,
   observeLocation,
 } from './ui/capability/location'
-import { createPendingJoinStore } from './ui/capability/pending-join'
 import { initializeBrowserPreferences } from './ui/preferences/browser'
 import { BrowserCapabilityIntake } from './ui/capability/intake'
 import { createDocumentDiagnostics } from './document/diagnostics'
@@ -22,27 +21,15 @@ const inAppBrowser = detectInAppBrowser(window.navigator.userAgent)
 const initial = inAppBrowser === null
   ? captureLocation(window)
   : inspectLocation(window.location.href)
-const pendingJoin = inAppBrowser === null
-  ? createPendingJoinStore(() => window.sessionStorage)
-  : undefined
-const startupLocation = initial.capabilityInput === null && pendingJoin !== undefined
-  ? (() => {
-      const restored = pendingJoin.restore(initial.pageUrl)
-      return restored === null
-        ? initial
-        : Object.freeze({ ...initial, capabilityInput: restored, restoredFromReload: true })
-    })()
-  : initial
 initializeBrowserPreferences()
 const diagnostics = createDocumentDiagnostics(window, initial.pageUrl)
 const intake = new BrowserCapabilityIntake(() => diagnostics.runtime.enableFromLink())
 const owner = new DocumentOwner({
   pageUrl: initial.pageUrl,
   inAppBrowser,
-  ...(pendingJoin === undefined ? {} : { pendingJoin }),
   prepareHandoffUrl: shareUrl => syncHandoffLocation(window, shareUrl),
   load: () => import('./document/receiver-runtime').then(module => () =>
-    module.createReceiverRuntime(window, diagnostics, initial.pageUrl, pendingJoin)),
+    module.createReceiverRuntime(window, diagnostics, initial.pageUrl)),
   acceptDiagnostics: location => intake.accept(location),
   record: event => {
     performance.mark(`windshare:startup:${event.attempt}:${event.transition}`)
@@ -79,7 +66,7 @@ const owner = new DocumentOwner({
 const stopLocation = inAppBrowser === null
   ? observeLocation(window, location => owner.openLocation(location))
   : observeExternalHandoffLocation(window, location => owner.openLocation(location))
-owner.openLocation(startupLocation)
+owner.openLocation(initial)
 window.addEventListener('pagehide', event => {
   if (event.persisted) return
   stopLocation()

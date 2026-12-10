@@ -57,21 +57,42 @@ test('a persisted page retains its location listener', async ({ page }) => {
   await expect.poll(() => new URL(page.url()).hash).toBe('')
 })
 
-test('reloading while connecting resumes the share instead of dropping to the portal', async ({ page }) => {
+test('reloading while connecting keeps secrets out of storage, preserves stopped trace, and enters share recovery', async ({ page }) => {
   const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(7), new Uint8Array(16).fill(9))
-  await openApplication(page, `/${key.shareId}#${key.encoded}`)
+  await openApplication(page, `/${key.shareId}?trace=1#${key.encoded}`)
   await expect(page.locator('.connecting-card')).toBeVisible()
   await expect.poll(() => new URL(page.url()).hash).toBe('')
+  await expect.poll(() => new URL(page.url()).search).toBe('')
 
+  const storedEntries = await page.evaluate(() => {
+    const dump = (storage: Storage) => Array.from({ length: storage.length }, (_, index) => {
+      const storageKey = storage.key(index)
+      return storageKey === null ? '' : `${storageKey}=${storage.getItem(storageKey) ?? ''}`
+    })
+    return [...dump(window.sessionStorage), ...dump(window.localStorage)].join('\n')
+  })
+  expect(storedEntries).not.toContain(key.encoded)
+
+  await page.evaluate(() => window.windshareDiagnostics.disable())
   await reloadApplication(page)
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.connecting-card')).toHaveCount(0)
+  expect(await page.evaluate(() => window.windshareDiagnostics.status().enabled)).toBe(false)
+})
+
+test('clicking the header logo while connecting from the portal returns home without looping', async ({ page }) => {
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(11), new Uint8Array(16).fill(13))
+  await openApplication(page, '/')
+  await expect(page.locator('.portal-root')).toBeVisible()
+
+  const shareUrl = new URL(`/${key.shareId}#${key.encoded}`, page.url()).href
+  await page.locator('#portal-share-key').fill(shareUrl)
+  await page.locator('.portal-key-form button[type="submit"]').click()
   await expect(page.locator('.connecting-card')).toBeVisible()
-  await expect(page.locator('.portal-root')).toHaveCount(0)
-  await expect.poll(() => new URL(page.url()).hash).toBe('')
 
-  await page.getByRole('button', { name: /^(?:Cancel|取消)$/u }).click()
-  await expect(page.locator('.share-recovery-surface')).toBeVisible()
-  await reloadApplication(page)
-  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await page.locator('.receiver-header a.brand').click()
+  await expect(page.locator('.portal-root')).toBeVisible()
+  await expect(page.locator('.connecting-card')).toHaveCount(0)
 })
 
 test.describe('in-app browser handoff lifecycle', () => {
