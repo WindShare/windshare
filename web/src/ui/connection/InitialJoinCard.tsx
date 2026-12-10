@@ -1,11 +1,11 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import type { ReceiverController } from '../controller'
 import { AppIcon } from '../controls/AppIcon'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
 import { receiverCopy } from '../locales/receiver'
 import type { ReceiverConnection } from '../model'
 import { useCopy } from '../preferences/use-preferences'
-import { readConnectingMotionDelayMs, resetConnectingMotion } from '../shell/connecting-motion'
+import { ConnectingMotionContext } from '../shell/connecting-motion'
 import { FocusedStatusCard } from '../shell/FocusedStage'
 import { useCountdownSeconds } from './countdown'
 import {
@@ -108,7 +108,8 @@ export function InitialJoinCard({
 }) {
   const t = useCopy(receiverCopy).connection
   const online = useSyncExternalStore(subscribeOnline, readOnline, () => true)
-  const [motionDelayMs] = useState(() => readConnectingMotionDelayMs())
+  const connectingMotion = useContext(ConnectingMotionContext)
+  const [motionDelayMs] = useState(() => connectingMotion?.readDelayMs() ?? 0)
   const [roundState, setRoundState] = useState<InitialJoinCardRoundState>(() =>
     reconcileInitialJoinCardRound(INITIAL_JOIN_CARD_ROUND, connection),
   )
@@ -140,11 +141,6 @@ export function InitialJoinCard({
     cooldownSeconds,
     t,
   })
-
-  const handleCancel = () => {
-    resetConnectingMotion()
-    controller.cancelJoin()
-  }
 
   return <FocusedStatusCard
     variant="connecting"
@@ -185,7 +181,7 @@ export function InitialJoinCard({
       <button
         type="button"
         className={model.showContinueWaiting ? 'quiet-action initial-join-cancel' : 'focused-secondary-action'}
-        onClick={handleCancel}
+        onClick={() => controller.cancelJoin()}
       >
         {t.cancel}
       </button>

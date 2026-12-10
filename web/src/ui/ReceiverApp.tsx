@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
+import { useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import { InitialJoinCard } from './connection/InitialJoinCard'
 import { InitialJoinFailureCard } from './connection/InitialJoinFailureCard'
 import type { ReceiverController } from './controller'
@@ -12,7 +12,6 @@ import { ReceiverHeading } from './receiver-presentation/ReceiverHeading'
 import { ReceiverActivity, ReceiverDownloads, ReceiverPrimarySaving } from './receiver-presentation/ReceiverTasks'
 import { ReportLink } from './receiver-presentation/ReportLink'
 import { AppShell } from './shell/AppShell'
-import { resetConnectingMotion } from './shell/connecting-motion'
 
 const EMPTY_DISMISSED_TASKS: ReadonlySet<string> = new Set()
 
@@ -85,9 +84,6 @@ export function ReceiverApp({
     controller.recordExperienceIntent('close-details')
     setDetailsOpen(false)
   }
-  useEffect(() => {
-    if (viewStage !== 'joining') resetConnectingMotion()
-  }, [viewStage])
   // Scope dismissals to each monotonic share visit so A -> B -> A resets immediately with zero effect flash.
   const [dismissedState, setDismissedState] = useState<Readonly<{
     visitId: number

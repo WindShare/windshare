@@ -10,7 +10,11 @@ import { PortalIcon } from './ui/portal/PortalIcon'
 import { usePortalCopy } from './ui/portal/locales/use-portal-copy'
 import { useCopy } from './ui/preferences/use-preferences'
 import { AppShell } from './ui/shell/AppShell'
-import { beginConnectingMotion, resetConnectingMotion } from './ui/shell/connecting-motion'
+import {
+  ConnectingMotionContext,
+  createConnectingMotionHandoff,
+  type ConnectingMotionHandoff,
+} from './ui/shell/connecting-motion'
 import { FocusedStatusCard } from './ui/shell/FocusedStage'
 import type { DocumentOwner, DocumentSnapshot } from './document/owner'
 
@@ -19,9 +23,13 @@ const ShareRecoveryView = lazy(() => import('./ui/capability/ShareRecoveryView')
   default: module.ShareRecoveryView,
 })))
 
-export default function App({ owner }: { readonly owner: DocumentOwner }) {
-  const snapshot = useSyncExternalStore(owner.subscribe, owner.getSnapshot, owner.getSnapshot)
-  if (typeof window !== 'undefined' && isDonatePathname(window.location.pathname)) {
+function renderDocumentView(
+  owner: DocumentOwner,
+  snapshot: DocumentSnapshot,
+  connectingMotion: ConnectingMotionHandoff,
+  isDonateRoute: boolean,
+): ReactNode {
+  if (isDonateRoute) {
     return <RouteErrorBoundary
       fallback={<DonateLoadFallback />}
       onError={error => console.error({ event: 'donate_route_load_failed', error })}
@@ -42,6 +50,7 @@ export default function App({ owner }: { readonly owner: DocumentOwner }) {
     return <OpeningView
       owner={owner}
       snapshot={snapshot}
+      connectingMotion={connectingMotion}
       downloads={<DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />}
     />
   }
@@ -59,28 +68,70 @@ export default function App({ owner }: { readonly owner: DocumentOwner }) {
   return <PortalApp controller={owner} downloads={<DocumentDownloads owner={owner} snapshot={snapshot} />} />
 }
 
+export default function App({ owner }: { readonly owner: DocumentOwner }) {
+  const snapshot = useSyncExternalStore(owner.subscribe, owner.getSnapshot, owner.getSnapshot)
+  const [connectingMotion] = useState(() => createConnectingMotionHandoff())
+  const isDonateRoute = typeof window !== 'undefined' && isDonatePathname(window.location.pathname)
+  const activeOpening = !isDonateRoute && snapshot.view === 'opening' && !snapshot.failed
+
+  useEffect(() => {
+    // Clear the handoff after commit whenever leaving active opening so InitialJoinCard
+    // reads the phase during its mount render (including StrictMode double-renders) first.
+    if (!activeOpening) connectingMotion.reset()
+  }, [activeOpening, connectingMotion])
+
+  return <ConnectingMotionContext value={connectingMotion}>
+    {renderDocumentView(owner, snapshot, connectingMotion, isDonateRoute)}
+  </ConnectingMotionContext>
+}
+
+function OpeningConnectingCard({
+  connectingMotion,
+  title,
+  cancelLabel,
+  footer,
+  onCancel,
+}: {
+  readonly connectingMotion: ConnectingMotionHandoff
+  readonly title: string
+  readonly cancelLabel: string
+  readonly footer: ReactNode
+  readonly onCancel: () => void
+}) {
+  const [motionDelayMs] = useState(() => connectingMotion.begin())
+
+  return <FocusedStatusCard
+    variant="connecting"
+    tone="connecting"
+    activeMotion
+    motionDelayMs={motionDelayMs}
+    preventPullRefresh
+    icon="connection"
+    title={title}
+    statusKey="status"
+    actionsLayout="pair"
+    actions={
+      <button className="focused-secondary-action" type="button" onClick={onCancel}>
+        {cancelLabel}
+      </button>
+    }
+    footer={footer}
+  />
+}
+
 function OpeningView({
   owner,
   snapshot,
+  connectingMotion,
   downloads,
 }: {
   readonly owner: DocumentOwner
   readonly snapshot: DocumentSnapshot
+  readonly connectingMotion: ConnectingMotionHandoff
   readonly downloads: ReactNode
 }) {
   const t = useCopy(shellCopy)
   const failed = snapshot.failed
-  const [motionDelayMs] = useState(() => (failed ? 0 : beginConnectingMotion()))
-
-  useEffect(() => {
-    if (failed) resetConnectingMotion()
-    else beginConnectingMotion()
-  }, [failed])
-
-  const handleCancel = () => {
-    resetConnectingMotion()
-    owner.cancelOpening()
-  }
 
   const footer = (
     <span className="privacy-badge">
@@ -105,29 +156,19 @@ function OpeningView({
             <AppIcon name="refresh" />
             <span>{t.retry}</span>
           </button>
-          <button className="focused-secondary-action" type="button" onClick={handleCancel}>
+          <button className="focused-secondary-action" type="button" onClick={() => owner.cancelOpening()}>
             {t.cancel}
           </button>
         </>}
         footer={footer}
       />
     ) : (
-      <FocusedStatusCard
-        variant="connecting"
-        tone="connecting"
-        activeMotion
-        motionDelayMs={motionDelayMs}
-        preventPullRefresh
-        icon="connection"
+      <OpeningConnectingCard
+        connectingMotion={connectingMotion}
         title={t.openingShare}
-        statusKey="status"
-        actionsLayout="pair"
-        actions={
-          <button className="focused-secondary-action" type="button" onClick={handleCancel}>
-            {t.cancel}
-          </button>
-        }
+        cancelLabel={t.cancel}
         footer={footer}
+        onCancel={() => owner.cancelOpening()}
       />
     )}
   </AppShell>
