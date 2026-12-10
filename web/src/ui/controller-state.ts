@@ -8,7 +8,7 @@ import type { SelectionPolicy } from '../catalog/selection'
 import type { ConnectivityActivation } from '../connectivity/receiver-policy'
 import type { FilePreview, PreviewPresentation } from '../preview/preview'
 import type { BrowseDirectory, BrowsePage, JoinedBrowserShare } from '../application/browser-share/gateway'
-import type { BrowseRow, ReceiverSnapshot, SelectionDraft, ShareIdentity, StartAdmission } from './model'
+import type { BrowseRow, ReceiverIdleReason, ReceiverSnapshot, SelectionDraft, ShareIdentity, StartAdmission } from './model'
 
 export interface SuspendedShareBrowse {
   readonly joined: JoinedBrowserShare
@@ -51,6 +51,7 @@ export interface BrowsePageProjection {
   readonly snapshot: Pick<
     ReceiverSnapshot,
     | 'phase'
+    | 'idleReason'
     | 'browse'
     | 'rows'
     | 'breadcrumbs'
@@ -88,6 +89,7 @@ export function projectBrowsePage(
     entries,
     snapshot: Object.freeze({
       phase: 'browsing',
+      idleReason: null,
       browse: Object.freeze({
         kind: 'ready' as const,
         error: null,
@@ -149,6 +151,7 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionI
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
     phase: 'joining',
+    idleReason: null,
     replacementStatus: null,
     joinSessionId: joinSessionId ?? snapshot.joinSessionId,
     pathActivity: { lanes: [] },
@@ -159,11 +162,15 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionI
   })
 }
 
-export function idleReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
+export function idleReceiverSnapshot(
+  snapshot: ReceiverSnapshot,
+  idleReason: Exclude<ReceiverIdleReason, 'initial'>,
+): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
     phase: 'idle',
+    idleReason,
     connection: { kind: 'idle' as const },
     pathActivity: { lanes: [] },
     replacementStatus: null,
@@ -215,6 +222,7 @@ export function initialReceiverSnapshot(): ReceiverSnapshot {
     activeReceiveOperationId: null,
     taskDisplay: null,
     phase: 'idle',
+    idleReason: 'initial',
     replacementStatus: null,
     pathActivity: { lanes: [] },
     error: null,

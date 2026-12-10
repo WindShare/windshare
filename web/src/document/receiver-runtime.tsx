@@ -13,6 +13,7 @@ import {
   createProtocolTraceSource,
   createReceiverTraceSource,
 } from '../application/diagnostics/receive-trace'
+import { isShareRouteUrl } from '../ui/capability/location'
 import { ReceiverController } from '../ui/controller'
 import { ReceiverApp } from '../ui/ReceiverApp'
 import { ReceiverDownloads } from '../ui/receiver-presentation/ReceiverTasks'
@@ -37,12 +38,13 @@ export function createReceiverRuntime(
     recordFailure: createFailureReporter(runtime),
   })
   controller.initialize({ capabilityInput: null, pageUrl })
+  const isShareRoute = isShareRouteUrl(pageUrl)
   return {
     surface: controller.presentation.surface,
     openLocation: captured => controller.openLocation(captured),
     refreshDownloads: () => controller.refreshDownloads(),
     View: function ReceiverSurface(props) {
-      return <ReceiverApp controller={controller} {...props} />
+      return <ReceiverApp controller={controller} isShareRoute={isShareRoute} {...props} />
     },
     Downloads: function RuntimeDownloads(props) {
       return <ReceiverDownloads controller={controller} {...props} />

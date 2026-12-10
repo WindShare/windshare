@@ -8,6 +8,8 @@ import type { OutputPresentationSnapshot } from './output'
 
 export type ReceiverPhase = 'idle' | 'joining' | 'browsing' | 'failed'
 
+export type ReceiverIdleReason = 'initial' | 'cancelled' | 'enter-another'
+
 export interface BrowseRow {
   readonly id: string
   readonly kind: 'directory' | 'file'
@@ -148,6 +150,7 @@ export interface ReceiverSnapshot {
   readonly taskDisplay: import('../output/model/operation-display').ReceiveOperationDisplay | null
   readonly pathActivity: import('../receiver/path-activity').ReceiverPathActivitySnapshot
   readonly phase: ReceiverPhase
+  readonly idleReason: ReceiverIdleReason | null
   readonly replacementStatus: ReplacementStatus | null
   readonly error: ReceiverFailure | null
   readonly rows: readonly BrowseRow[]

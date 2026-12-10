@@ -32,13 +32,20 @@ function ReceiverJoiningStage({
   />
 }
 
-function ReceiverJoinFailureStage({ controller }: { readonly controller: ReceiverController }) {
+function ReceiverJoinFailureStage({
+  controller,
+  isShareRoute,
+}: {
+  readonly controller: ReceiverController
+  readonly isShareRoute: boolean
+}) {
   const source = controller.presentation.connection
   const { error } = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   if (error === null) return null
   return <InitialJoinFailureCard
     failure={error}
     onEnterAnotherLink={() => controller.dismissJoinFailure()}
+    isShareRoute={isShareRoute}
   />
 }
 
@@ -64,10 +71,12 @@ export function ReceiverApp({
   controller,
   downloadsOpen,
   onDownloadsOpenChange,
+  isShareRoute = true,
 }: {
   readonly controller: ReceiverController
   readonly downloadsOpen: boolean
   readonly onDownloadsOpenChange: (open: boolean) => void
+  readonly isShareRoute?: boolean
 }) {
   const scopeSource = controller.presentation.shareScope
   const stageSource = controller.presentation.viewStage
@@ -115,7 +124,7 @@ export function ReceiverApp({
     trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={onDownloadsOpenChange} />}
   >
     {viewStage === 'joining' && <ReceiverJoiningStage controller={controller} onOpenDetails={openDetails} />}
-    {viewStage === 'join-failed' && <ReceiverJoinFailureStage controller={controller} />}
+    {viewStage === 'join-failed' && <ReceiverJoinFailureStage controller={controller} isShareRoute={isShareRoute} />}
     {viewStage === 'workspace' && <>
       <ReceiverHeading
         controller={controller}

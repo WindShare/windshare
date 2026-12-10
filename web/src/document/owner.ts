@@ -17,6 +17,10 @@ import {
   type ShareHandoffResolutionKind,
 } from './in-app-browser'
 
+export type ShareRecoveryReason = 'missing-key' | 'cancelled' | 'enter-another'
+
+export type ReceiverSurfaceState = 'active' | 'idle' | 'cancelled' | 'enter-another'
+
 export interface DocumentRuntimeViewProps {
   readonly downloadsOpen: boolean
   readonly onDownloadsOpenChange: (open: boolean) => void
@@ -30,7 +34,7 @@ export interface DocumentRuntime {
     readonly entryLabel: string
     readonly entryDescription: string
   }>
-  readonly surface: { subscribe(listener: () => void): () => void; getSnapshot(): boolean }
+  readonly surface: { subscribe(listener: () => void): () => void; getSnapshot(): ReceiverSurfaceState }
   /** Activates `surface` synchronously on an idle runtime so opening hands off directly to receiver. */
   openLocation(location: CapturedLocation): void
   refreshDownloads(): Promise<void>
@@ -39,15 +43,32 @@ export interface DocumentRuntime {
 
 interface OpenIntent { readonly id: number; readonly location: CapturedLocation }
 type RuntimeState =
-  | { readonly kind: 'unloaded' }
+  | { readonly kind: 'unloaded'; readonly recoveryReason: ShareRecoveryReason }
   | { readonly kind: 'handoff'; readonly handoff: ExternalBrowserHandoff }
-  | { readonly kind: 'loading'; readonly attempt: number; readonly work: Promise<void>; readonly intent: OpenIntent | null }
-  | { readonly kind: 'ready'; readonly runtime: DocumentRuntime; readonly stop: () => void }
-  | { readonly kind: 'failed'; readonly attempt: number; readonly intent: OpenIntent | null }
+  | {
+      readonly kind: 'loading'
+      readonly attempt: number
+      readonly work: Promise<void>
+      readonly intent: OpenIntent | null
+      readonly recoveryReason: ShareRecoveryReason
+    }
+  | {
+      readonly kind: 'ready'
+      readonly runtime: DocumentRuntime
+      readonly stop: () => void
+      readonly fallbackReason: ShareRecoveryReason
+    }
+  | {
+      readonly kind: 'failed'
+      readonly attempt: number
+      readonly intent: OpenIntent | null
+      readonly recoveryReason: ShareRecoveryReason
+    }
   | { readonly kind: 'disposed' }
 
 export interface DocumentSnapshot {
   readonly view: 'portal' | 'share-recovery' | 'opening' | 'receiver' | 'open-in-browser'
+  readonly recoveryReason: ShareRecoveryReason | null
   readonly loading: boolean
   readonly failed: boolean
   readonly downloadsOpen: boolean
@@ -82,12 +103,22 @@ function sameHandoff(a: ExternalBrowserHandoff | null, b: ExternalBrowserHandoff
     && a.browser.platform === b.browser.platform
 }
 
+function sameSnapshot(left: DocumentSnapshot, right: DocumentSnapshot): boolean {
+  return left.view === right.view
+    && left.recoveryReason === right.recoveryReason
+    && left.loading === right.loading
+    && left.failed === right.failed
+    && left.downloadsOpen === right.downloadsOpen
+    && left.runtime === right.runtime
+    && sameHandoff(left.handoff, right.handoff)
+}
+
 /** One document owns loading and pending intent across React remounts and bfcache. */
 export class DocumentOwner {
   readonly #options: DocumentOwnerOptions
   readonly #isShareRoute: boolean
   readonly #listeners = new Set<() => void>()
-  #state: RuntimeState = { kind: 'unloaded' }
+  #state: RuntimeState = { kind: 'unloaded', recoveryReason: 'missing-key' }
   #attempt = 0
   #intentId = 0
   #pendingHandoffId: number | null = null
@@ -97,8 +128,15 @@ export class DocumentOwner {
   constructor(options: DocumentOwnerOptions) {
     this.#options = options
     this.#isShareRoute = isShareRouteUrl(options.pageUrl)
+    const { view, recoveryReason } = this.#idleProjection('missing-key')
     this.#snapshot = Object.freeze({
-      view: this.#idleView(), loading: false, failed: false, downloadsOpen: false, runtime: null, handoff: null,
+      view,
+      recoveryReason,
+      loading: false,
+      failed: false,
+      downloadsOpen: false,
+      runtime: null,
+      handoff: null,
     })
   }
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -145,7 +183,7 @@ export class DocumentOwner {
     else if (this.#state.kind === 'loading') {
       this.#state = { ...this.#state, intent }
       this.#publish()
-    } else this.#start(intent)
+    } else this.#start(intent, 'missing-key')
   }
 
   readonly setDownloadsOpen = (open: boolean): void => {
@@ -154,13 +192,13 @@ export class DocumentOwner {
     this.#downloadsOpen = open
     if (opening) {
       if (this.#state.kind === 'ready') void this.#state.runtime.refreshDownloads()
-      else if (this.#state.kind === 'unloaded') this.#start(null)
+      else if (this.#state.kind === 'unloaded') this.#start(null, this.#state.recoveryReason)
     }
     this.#publish()
   }
 
   retry(): void {
-    if (this.#state.kind === 'failed') this.#start(this.#state.intent)
+    if (this.#state.kind === 'failed') this.#start(this.#state.intent, this.#state.recoveryReason)
   }
 
   cancelOpening(): void {
@@ -169,11 +207,11 @@ export class DocumentOwner {
     if (this.#downloadsOpen) {
       // Preserve the active loading or failed runtime state for the open Downloads sheet;
       // dropping to `unloaded` while `#downloadsOpen` is true would strand it on "Loading...".
-      this.#state = { ...this.#state, intent: null }
+      this.#state = { ...this.#state, intent: null, recoveryReason: 'cancelled' }
     } else {
       // Advance the ownership token so any in-flight runtime load settles as stale.
       this.#attempt += 1
-      this.#state = { kind: 'unloaded' }
+      this.#state = { kind: 'unloaded', recoveryReason: 'cancelled' }
     }
     this.#publish()
   }
@@ -196,7 +234,7 @@ export class DocumentOwner {
       // Cancel any in-flight bare-key derivation without advancing the share intent counter.
       this.#pendingHandoffId = null
       if (this.#state.kind === 'handoff') {
-        this.#state = { kind: 'unloaded' }
+        this.#state = { kind: 'unloaded', recoveryReason: 'missing-key' }
         this.#publish()
       }
       return
@@ -302,7 +340,7 @@ export class DocumentOwner {
     this.#publish()
   }
 
-  #start(intent: OpenIntent | null): void {
+  #start(intent: OpenIntent | null, recoveryReason: ShareRecoveryReason): void {
     const attempt = ++this.#attempt
     // Install the ownership token before invoking fallible or reentrant loaders.
     const work = Promise.resolve().then(() => this.#options.load()).then(create => {
@@ -318,7 +356,9 @@ export class DocumentOwner {
       try {
         stop = runtime.surface.subscribe(() => this.#publish())
         if (current.intent !== null) runtime.openLocation(current.intent.location)
-        this.#state = { kind: 'ready', runtime, stop }
+        // Carry the idle recovery reason across background Downloads-only loads until a
+        // runtime join transition explicitly overrides it.
+        this.#state = { kind: 'ready', runtime, stop, fallbackReason: current.recoveryReason }
       } catch (error) {
         stop()
         void runtime.dispose().catch(() => undefined)
@@ -330,11 +370,16 @@ export class DocumentOwner {
     }).catch((error: unknown) => {
       const pending = this.#state
       if (pending.kind !== 'loading' || pending.attempt !== attempt) return
-      this.#state = { kind: 'failed', attempt, intent: pending.intent }
+      this.#state = {
+        kind: 'failed',
+        attempt,
+        intent: pending.intent,
+        recoveryReason: pending.recoveryReason,
+      }
       this.#record('failed', pending.intent, { error })
       this.#publish()
     })
-    this.#state = { kind: 'loading', attempt, work, intent }
+    this.#state = { kind: 'loading', attempt, work, intent, recoveryReason }
     this.#record('loading', intent)
     this.#publish()
   }
@@ -364,31 +409,44 @@ export class DocumentOwner {
     }
   }
 
-  #idleView(): 'portal' | 'share-recovery' {
-    return this.#isShareRoute ? 'share-recovery' : 'portal'
+  #idleProjection(reason: ShareRecoveryReason): Readonly<{
+    readonly view: 'portal' | 'share-recovery'
+    readonly recoveryReason: ShareRecoveryReason | null
+  }> {
+    if (!this.#isShareRoute) return { view: 'portal', recoveryReason: null }
+    return { view: 'share-recovery', recoveryReason: reason }
+  }
+
+  #projectView(state: Exclude<RuntimeState, { kind: 'disposed' }>): Readonly<{
+    readonly view: DocumentSnapshot['view']
+    readonly recoveryReason: ShareRecoveryReason | null
+  }> {
+    if (state.kind === 'handoff') return { view: 'open-in-browser', recoveryReason: null }
+    if ((state.kind === 'loading' || state.kind === 'failed') && state.intent !== null) {
+      return { view: 'opening', recoveryReason: null }
+    }
+    if (state.kind === 'ready') {
+      const surface = state.runtime.surface.getSnapshot()
+      if (surface === 'active') return { view: 'receiver', recoveryReason: null }
+      return this.#idleProjection(surface === 'idle' ? state.fallbackReason : surface)
+    }
+    return this.#idleProjection(state.recoveryReason)
   }
 
   #publish(): void {
     const state = this.#state
     if (state.kind === 'disposed') return
-    const runtime = state.kind === 'ready' ? state.runtime : null
-    const handoff = state.kind === 'handoff' ? state.handoff : null
-    let view: DocumentSnapshot['view'] = this.#idleView()
-    if (state.kind === 'handoff') view = 'open-in-browser'
-    else if ((state.kind === 'loading' || state.kind === 'failed') && state.intent !== null) view = 'opening'
-    else if (runtime?.surface.getSnapshot()) view = 'receiver'
+    const { view, recoveryReason } = this.#projectView(state)
     const next: DocumentSnapshot = Object.freeze({
-      view, loading: state.kind === 'loading', failed: state.kind === 'failed',
-      downloadsOpen: this.#downloadsOpen, runtime, handoff,
+      view,
+      recoveryReason,
+      loading: state.kind === 'loading',
+      failed: state.kind === 'failed',
+      downloadsOpen: this.#downloadsOpen,
+      runtime: state.kind === 'ready' ? state.runtime : null,
+      handoff: state.kind === 'handoff' ? state.handoff : null,
     })
-    if (
-      next.view === this.#snapshot.view
-      && next.loading === this.#snapshot.loading
-      && next.failed === this.#snapshot.failed
-      && next.downloadsOpen === this.#snapshot.downloadsOpen
-      && next.runtime === this.#snapshot.runtime
-      && sameHandoff(next.handoff, this.#snapshot.handoff)
-    ) return
+    if (sameSnapshot(next, this.#snapshot)) return
     this.#snapshot = next
     for (const listener of this.#listeners) listener()
   }

@@ -3,7 +3,7 @@ import type { BrowserReceiverGateway } from '../../src/application/browser-share
 import { CryptoError } from '../../src/crypto/errors'
 import { encodeSuite02CapabilityKey } from '../../src/crypto/suite02-link'
 import { syncHandoffLocation } from '../../src/document/in-app-browser'
-import { DocumentOwner, type DocumentRuntime } from '../../src/document/owner'
+import { DocumentOwner, type DocumentRuntime, type ReceiverSurfaceState } from '../../src/document/owner'
 import { inspectLocation, observeExternalHandoffLocation } from '../../src/ui/capability/location'
 import { ReceiverController } from '../../src/ui/controller'
 
@@ -13,9 +13,9 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-function runtime(): DocumentRuntime {
+function runtime(initialSurface: ReceiverSurfaceState = 'active'): DocumentRuntime {
   return { View: () => null, Downloads: () => null,
-    surface: { subscribe: () => () => undefined, getSnapshot: () => true },
+    surface: { subscribe: () => () => undefined, getSnapshot: () => initialSurface },
     openLocation: vi.fn(), refreshDownloads: vi.fn(async () => undefined), dispose: vi.fn(async () => undefined) }
 }
 const location = (capabilityInput: string | null) => ({ capabilityInput, pageUrl: 'https://receiver.test/' })
@@ -450,9 +450,9 @@ describe('share recovery routing', () => {
       record: event => events.push(event),
     })
 
-    expect(owner.getSnapshot().view).toBe('share-recovery')
+    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', recoveryReason: 'missing-key' })
     owner.openLocation({ capabilityInput: secretLink, pageUrl: sharePageUrl })
-    await vi.waitFor(() => expect(owner.getSnapshot().view).toBe('receiver'))
+    await vi.waitFor(() => expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', recoveryReason: null }))
     expect(events).toContainEqual(expect.objectContaining({
       transition: 'ready',
     }))
@@ -475,17 +475,22 @@ describe('share recovery routing', () => {
     expect(owner.getSnapshot().view).toBe('opening')
 
     owner.cancelOpening()
-    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', loading: false, failed: false })
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'cancelled',
+      loading: false,
+      failed: false,
+    })
 
     firstLoad.resolve(() => firstRuntime)
     await Promise.resolve()
     await Promise.resolve()
     expect(firstRuntime.openLocation).not.toHaveBeenCalled()
-    expect(owner.getSnapshot().view).toBe('share-recovery')
+    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', recoveryReason: 'cancelled' })
 
     // Keep in-flight downloads loading alive when opening is cancelled while the downloads sheet is open.
     const secondLoad = deferred<() => DocumentRuntime>()
-    const secondRuntime = runtime()
+    const secondRuntime = runtime('idle')
     const portalOwner = new DocumentOwner({
       pageUrl: 'https://receiver.test/',
       load: () => secondLoad.promise,
@@ -495,18 +500,22 @@ describe('share recovery routing', () => {
     portalOwner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: 'https://receiver.test/' })
     portalOwner.setDownloadsOpen(true)
     portalOwner.cancelOpening()
-    expect(portalOwner.getSnapshot()).toMatchObject({ view: 'portal', loading: true, downloadsOpen: true })
+    expect(portalOwner.getSnapshot()).toMatchObject({
+      view: 'portal',
+      recoveryReason: null,
+      loading: true,
+      downloadsOpen: true,
+    })
 
     secondLoad.resolve(() => secondRuntime)
     await vi.waitFor(() => expect(portalOwner.getSnapshot().runtime).toBe(secondRuntime))
     expect(secondRuntime.openLocation).not.toHaveBeenCalled()
     expect(secondRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+    expect(portalOwner.getSnapshot()).toMatchObject({ view: 'portal', recoveryReason: null })
 
-    // Keep the failed state actionable for an open Downloads sheet instead of stranding it in `unloaded`.
-    const failedRuntime: DocumentRuntime = {
-      ...runtime(),
-      surface: { subscribe: () => () => undefined, getSnapshot: () => false },
-    }
+    // Keep the failed state actionable for an open Downloads sheet instead of stranding it in `unloaded`,
+    // and preserve the cancelled recovery reason across retrying the background Downloads load.
+    const failedRuntime = runtime('idle')
     const failedLoad = vi.fn<() => Promise<() => DocumentRuntime>>()
       .mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce(() => failedRuntime)
@@ -522,6 +531,7 @@ describe('share recovery routing', () => {
     failedOwner.cancelOpening()
     expect(failedOwner.getSnapshot()).toMatchObject({
       view: 'share-recovery',
+      recoveryReason: 'cancelled',
       loading: false,
       failed: true,
       downloadsOpen: true,
@@ -534,6 +544,7 @@ describe('share recovery routing', () => {
     expect(failedRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
     expect(failedOwner.getSnapshot()).toMatchObject({
       view: 'share-recovery',
+      recoveryReason: 'cancelled',
       loading: false,
       failed: false,
       downloadsOpen: true,
@@ -544,11 +555,11 @@ describe('share recovery routing', () => {
     await failedOwner.dispose()
   })
 
-  it('keeps downloadsOpen synchronized across opening, receiver, and share-recovery transitions', async () => {
+  it('keeps downloadsOpen and recoveryReason synchronized across opening, receiver, and share-recovery transitions', async () => {
     const listeners = new Set<() => void>()
-    let receiving = false
-    const setReceiving = (next: boolean) => {
-      receiving = next
+    let surfaceState: ReceiverSurfaceState = 'idle'
+    const setSurfaceState = (next: ReceiverSurfaceState) => {
+      surfaceState = next
       for (const listener of listeners) listener()
     }
     const controlledRuntime: DocumentRuntime = {
@@ -558,9 +569,9 @@ describe('share recovery routing', () => {
           listeners.add(listener)
           return () => { listeners.delete(listener) }
         },
-        getSnapshot: () => receiving,
+        getSnapshot: () => surfaceState,
       },
-      openLocation: vi.fn(() => setReceiving(true)),
+      openLocation: vi.fn(() => setSurfaceState('active')),
     }
     const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
     const load = deferred<() => DocumentRuntime>()
@@ -573,23 +584,41 @@ describe('share recovery routing', () => {
 
     owner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
     owner.setDownloadsOpen(true)
-    expect(owner.getSnapshot()).toMatchObject({ view: 'opening', downloadsOpen: true })
+    expect(owner.getSnapshot()).toMatchObject({ view: 'opening', recoveryReason: null, downloadsOpen: true })
 
     load.resolve(() => controlledRuntime)
-    await vi.waitFor(() => expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: true }))
+    await vi.waitFor(() => expect(owner.getSnapshot()).toMatchObject({
+      view: 'receiver',
+      recoveryReason: null,
+      downloadsOpen: true,
+    }))
     expect(controlledRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
 
     // Closing Downloads inside the receiver updates the single document owner so returning to
-    // share-recovery does not reopen a stale Downloads sheet.
+    // share-recovery does not reopen a stale Downloads sheet and carries the runtime exit reason.
     owner.setDownloadsOpen(false)
     expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: false })
-    setReceiving(false)
-    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', downloadsOpen: false })
+    setSurfaceState('cancelled')
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'cancelled',
+      downloadsOpen: false,
+    })
+
+    // Dismissing a terminal join failure maps to `enter-another` instead of the reload privacy prompt.
+    setSurfaceState('active')
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', recoveryReason: null })
+    setSurfaceState('enter-another')
+    expect(owner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      recoveryReason: 'enter-another',
+      downloadsOpen: false,
+    })
 
     // Reopening Downloads after returning to receiver refreshes exactly once per open transition.
-    setReceiving(true)
+    setSurfaceState('active')
     owner.setDownloadsOpen(true)
-    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: true })
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', recoveryReason: null, downloadsOpen: true })
     expect(controlledRuntime.refreshDownloads).toHaveBeenCalledTimes(2)
 
     await owner.dispose()
@@ -732,7 +761,7 @@ describe('share recovery routing', () => {
     await owner.dispose()
   })
 
-  it('hands off opening directly to receiver without publishing an intermediate idle view when ReceiverController surface starts false', async () => {
+  it('hands off opening directly to receiver without publishing an intermediate idle view when ReceiverController surface starts idle', async () => {
     const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(9), new Uint8Array(16).fill(10))
     const sharePageUrl = `https://receiver.test/${key.shareId}`
     const shareLink = `${sharePageUrl}#${key.encoded}`
@@ -774,7 +803,7 @@ describe('share recovery routing', () => {
       load.resolve(() => {
         const controller = new ReceiverController(gateway)
         controller.initialize({ capabilityInput: null, pageUrl: scenario.pageUrl })
-        expect(controller.presentation.surface.getSnapshot(), scenario.label).toBe(false)
+        expect(controller.presentation.surface.getSnapshot(), scenario.label).toBe('idle')
         return {
           View: () => null,
           Downloads: () => null,

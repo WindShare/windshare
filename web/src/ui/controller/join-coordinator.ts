@@ -132,7 +132,7 @@ export class ShareJoinCoordinator {
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
-    this.#options.publish(idleReceiverSnapshot(this.#options.snapshot()))
+    this.#options.publish(idleReceiverSnapshot(this.#options.snapshot(), 'cancelled'))
   }
 
   /**
@@ -156,7 +156,7 @@ export class ShareJoinCoordinator {
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
     this.#options.recordIntent('dismiss-join-failure')
-    this.#options.publish(idleReceiverSnapshot(snapshot))
+    this.#options.publish(idleReceiverSnapshot(snapshot, 'enter-another'))
   }
 
   dispose(): void {
@@ -313,6 +313,7 @@ export class ShareJoinCoordinator {
       ...this.#options.snapshot(),
       share: suspended.share,
       draft,
+      idleReason: null,
       replacementStatus: null,
       error,
     }))
@@ -335,6 +336,7 @@ export class ShareJoinCoordinator {
     this.#options.publish({
       ...this.#options.snapshot(),
       phase: 'failed',
+      idleReason: null,
       replacementStatus: null,
       connection,
       error: failure,

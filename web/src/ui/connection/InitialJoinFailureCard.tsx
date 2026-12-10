@@ -12,13 +12,15 @@ import './initial-join.css'
 export function InitialJoinFailureCard({
   failure,
   onEnterAnotherLink,
+  isShareRoute = true,
 }: {
   readonly failure: ReceiverFailure
   readonly onEnterAnotherLink: () => void
+  readonly isShareRoute?: boolean
 }) {
   const t = useCopy(receiverCopy).connection
   const shell = useCopy(shellCopy)
-  const model = presentInitialJoinFailure(failure, t)
+  const model = presentInitialJoinFailure(failure, t, isShareRoute)
 
   return <FocusedStatusCard
     variant="status"
@@ -37,11 +39,13 @@ export function InitialJoinFailureCard({
       </button>
     ) : undefined}
     footer={<>
-      <a className="focused-footer-link" href="/">
-        <AppIcon name="arrow-left" />
-        <span>{shell.recoveryBackHome}</span>
-      </a>
-      <span className="focused-footer-dot" aria-hidden="true" />
+      {model.showBackHome && <>
+        <a className="focused-footer-link" href="/">
+          <AppIcon name="arrow-left" />
+          <span>{shell.recoveryBackHome}</span>
+        </a>
+        <span className="focused-footer-dot" aria-hidden="true" />
+      </>}
       <DiagnosticsEntry label={t.exportDiagnostics} />
     </>}
   />

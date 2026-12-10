@@ -54,14 +54,14 @@ function renderDocumentView(
       downloads={<DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />}
     />
   }
-  if (snapshot.view === 'share-recovery') {
+  if (snapshot.view === 'share-recovery' && snapshot.recoveryReason !== null) {
     const downloads = <DocumentDownloads owner={owner} snapshot={snapshot} iconVariant="shell" />
     return <RouteErrorBoundary
       fallback={<ShareRecoveryLoadFallback />}
       onError={error => console.error({ event: 'share_recovery_route_load_failed', error })}
     >
       <Suspense fallback={<AppShell className="share-recovery-surface" trailingActions={downloads} />}>
-        <ShareRecoveryView controller={owner} downloads={downloads} />
+        <ShareRecoveryView controller={owner} downloads={downloads} reason={snapshot.recoveryReason} />
       </Suspense>
     </RouteErrorBoundary>
   }

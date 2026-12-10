@@ -1,4 +1,5 @@
 import { useRef, type ReactNode } from 'react'
+import type { ShareRecoveryReason } from '../../document/owner'
 import { AppIcon } from '../controls/AppIcon'
 import { keyInputCopy } from '../locales/key-input'
 import { shellCopy } from '../locales/shell'
@@ -9,15 +10,32 @@ import { FocusedStage } from '../shell/FocusedStage'
 import { formatKeyFormFeedback, useKeySubmissionForm } from './use-key-submission-form'
 import './share-recovery.css'
 
+function recoveryHeading(
+  reason: ShareRecoveryReason,
+  t: typeof shellCopy.en,
+): Readonly<{ readonly title: string; readonly description: string }> {
+  switch (reason) {
+    case 'cancelled':
+      return { title: t.recoveryCancelledTitle, description: t.recoveryCancelledDescription }
+    case 'enter-another':
+      return { title: t.recoveryEnterAnotherTitle, description: t.recoveryEnterAnotherDescription }
+    case 'missing-key':
+      return { title: t.recoveryTitle, description: t.recoveryDescription }
+  }
+}
+
 export function ShareRecoveryView({
   controller,
   downloads,
+  reason = 'missing-key',
 }: {
   readonly controller: PortalCommands
   readonly downloads: ReactNode
+  readonly reason?: ShareRecoveryReason
 }) {
   const t = useCopy(shellCopy)
   const keyCopy = useCopy(keyInputCopy)
+  const heading = recoveryHeading(reason, t)
   const inputRef = useRef<HTMLInputElement>(null)
   const form = useKeySubmissionForm(controller, inputRef)
   const feedbackText = formatKeyFormFeedback(form.feedbackStatus, keyCopy, {
@@ -26,13 +44,13 @@ export function ShareRecoveryView({
 
   return <AppShell className="share-recovery-surface" trailingActions={downloads}>
     <FocusedStage ariaLabelledBy="share-recovery-title">
-      <div className="share-recovery-card">
+      <div className="share-recovery-card" data-reason={reason}>
         <div className="share-recovery-head">
           <div className="focused-emblem" aria-hidden="true">
             <AppIcon name="lock" />
           </div>
-          <h1 id="share-recovery-title">{t.recoveryTitle}</h1>
-          <p>{t.recoveryDescription}</p>
+          <h1 id="share-recovery-title">{heading.title}</h1>
+          <p>{heading.description}</p>
         </div>
         <form className="share-recovery-form" onSubmit={form.handleSubmit}>
           <label className="share-recovery-label" htmlFor="share-recovery-key">

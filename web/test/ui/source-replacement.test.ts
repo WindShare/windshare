@@ -144,6 +144,7 @@ function makeTransitionsHarness(input: Readonly<{
   let snapshot: ReceiverSnapshot = Object.freeze({
     ...baseSnapshot,
     phase: input.shareOpen === false ? 'idle' : 'browsing',
+    idleReason: input.shareOpen === false ? 'initial' : null,
     replacementStatus: null,
     share: input.shareOpen === false
       ? null

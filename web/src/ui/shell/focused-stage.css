@@ -171,6 +171,10 @@ body:has([data-prevent-pull-refresh="true"]) {
   font-size: 0.8125rem;
 }
 
+.focused-card-footer:empty {
+  display: none;
+}
+
 .app-shell .focused-card-footer button,
 .app-shell .focused-card-footer a {
   display: inline-flex;

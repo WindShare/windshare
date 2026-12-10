@@ -492,19 +492,31 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
 })
 
 describe('presentInitialJoinFailure recovery action eligibility', () => {
-  it('suppresses entering another link for environment-level secureContext failures', () => {
-    const model = presentInitialJoinFailure(
+  it('suppresses entering another link for environment-level secureContext failures while keeping back-home navigation', () => {
+    const shareRouteModel = presentInitialJoinFailure(
       { kind: 'secureContext', detail: 'WebCrypto is not available in this runtime' },
       t,
+      true,
+    )
+    const portalRouteModel = presentInitialJoinFailure(
+      { kind: 'secureContext', detail: 'WebCrypto is not available in this runtime' },
+      t,
+      false,
     )
 
-    expect(model).toEqual({
+    expect(shareRouteModel).toEqual({
       title: t.secureContextTitle,
       canTryAnotherLink: false,
+      showBackHome: true,
+    })
+    expect(portalRouteModel).toEqual({
+      title: t.secureContextTitle,
+      canTryAnotherLink: false,
+      showBackHome: true,
     })
   })
 
-  it('keeps entering another link available for share-scoped initial join failures', () => {
+  it('keeps entering another link available for share-scoped initial join failures and hides duplicate back-home on portal', () => {
     const shareScoped: readonly { readonly failure: ReceiverFailure; readonly title: string }[] = [
       { failure: { kind: 'invalidLink', detail: 'bad key' }, title: t.invalidLinkTitle },
       { failure: { kind: 'relayAccessDenied', detail: 'denied' }, title: t.relayAccessDenied },
@@ -514,9 +526,15 @@ describe('presentInitialJoinFailure recovery action eligibility', () => {
     ]
 
     for (const { failure, title } of shareScoped) {
-      expect(presentInitialJoinFailure(failure, t)).toEqual({
+      expect(presentInitialJoinFailure(failure, t, true)).toEqual({
         title,
         canTryAnotherLink: true,
+        showBackHome: true,
+      })
+      expect(presentInitialJoinFailure(failure, t, false)).toEqual({
+        title,
+        canTryAnotherLink: true,
+        showBackHome: false,
       })
     }
   })

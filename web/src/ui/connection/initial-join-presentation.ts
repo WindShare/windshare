@@ -397,18 +397,13 @@ export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoin
 export interface InitialJoinFailureModel {
   readonly title: string
   readonly canTryAnotherLink: boolean
+  readonly showBackHome: boolean
 }
 
-/**
- * Pure projection for terminal initial-join failures.
- * Missing WebCrypto (`secureContext`) is an environment-level failure of the
- * current document origin, so entering another link or key in this tab will
- * fail identically and must not be offered as a recovery CTA.
- */
-export function presentInitialJoinFailure(
+function initialJoinFailureCopy(
   failure: ReceiverFailure,
   t: typeof receiverCopy.en.connection,
-): InitialJoinFailureModel {
+): Readonly<{ readonly title: string; readonly canTryAnotherLink: boolean }> {
   if (typeof failure === 'string') {
     return { title: t.openFailureTitle, canTryAnotherLink: true }
   }
@@ -423,5 +418,27 @@ export function presentInitialJoinFailure(
       return { title: t.browserCatalogLimitTitle, canTryAnotherLink: true }
     default:
       return { title: t.openFailureTitle, canTryAnotherLink: true }
+  }
+}
+
+/**
+ * Pure projection for terminal initial-join failures.
+ * Missing WebCrypto (`secureContext`) is an environment-level failure of the
+ * current document origin, so entering another link or key in this tab will
+ * fail identically and must not be offered as a recovery CTA.
+ * On the portal route (`/`), dismissing a recoverable failure already SPA-returns
+ * home, so the separate full-navigation home link is kept only on share routes or
+ * when no primary return CTA is offered.
+ */
+export function presentInitialJoinFailure(
+  failure: ReceiverFailure,
+  t: typeof receiverCopy.en.connection,
+  isShareRoute = true,
+): InitialJoinFailureModel {
+  const { title, canTryAnotherLink } = initialJoinFailureCopy(failure, t)
+  return {
+    title,
+    canTryAnotherLink,
+    showBackHome: isShareRoute || !canTryAnotherLink,
   }
 }

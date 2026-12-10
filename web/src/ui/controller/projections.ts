@@ -1,3 +1,4 @@
+import type { ReceiverSurfaceState } from '../../document/owner'
 import type { ReceiverSnapshot } from '../model'
 import { TaskComposer, type RetainedAdmission, type ActiveAdmission, type TaskComposition } from '../experience/task-composition'
 
@@ -70,6 +71,14 @@ function receiverViewStage(snapshot: ReceiverSnapshot): ReceiverViewStage {
   if (snapshot.phase === 'failed' && snapshot.error !== null) return 'join-failed'
   return 'idle'
 }
+function receiverSurfaceState(
+  stage: ReceiverViewStage,
+  idleReason: ReceiverSnapshot['idleReason'],
+): ReceiverSurfaceState {
+  if (stage !== 'idle') return 'active'
+  if (idleReason === 'cancelled' || idleReason === 'enter-another') return idleReason
+  return 'idle'
+}
 export type TaskSnapshot = ReturnType<typeof task>
 export type ShareScopeSnapshot = ReturnType<typeof shareScope>
 
@@ -79,7 +88,7 @@ export class ReceiverProjections {
   readonly connection: PresentationRegion<ReturnType<typeof connection>>
   readonly task: PresentationRegion<TaskSnapshot & TaskComposition>
   readonly downloads: PresentationRegion<ReturnType<typeof downloads>>
-  readonly surface: PresentationRegion<boolean>
+  readonly surface: PresentationRegion<ReceiverSurfaceState>
   readonly viewStage: PresentationRegion<ReceiverViewStage>
   readonly shareScope: PresentationRegion<ShareScopeSnapshot>
   readonly report: PresentationRegion<string | null>
@@ -99,9 +108,9 @@ export class ReceiverProjections {
     this.task = new PresentationRegion({ ...task(snapshot), ...composition })
     this.downloads = new PresentationRegion(downloads(snapshot, composition))
     const stage = receiverViewStage(snapshot)
-    // Derive the narrow boolean surface region from viewStage so DocumentOwner
-    // stays decoupled from internal receiver stages and shares one truth source.
-    this.surface = new PresentationRegion(stage !== 'idle')
+    // Derive the narrow surface region from viewStage + idleReason so DocumentOwner
+    // stays decoupled from internal receiver stages while preserving exit semantics.
+    this.surface = new PresentationRegion(receiverSurfaceState(stage, snapshot.idleReason))
     this.viewStage = new PresentationRegion(stage)
     this.shareScope = new PresentationRegion(shareScope(snapshot, this.#shareVisitId))
     this.report = new PresentationRegion(snapshot.reportUrl)
@@ -113,7 +122,7 @@ export class ReceiverProjections {
     this.task.stage({ ...task(snapshot), ...composition })
     this.downloads.stage(downloads(snapshot, composition))
     const stage = receiverViewStage(snapshot)
-    this.surface.stage(stage !== 'idle')
+    this.surface.stage(receiverSurfaceState(stage, snapshot.idleReason))
     this.viewStage.stage(stage)
     const nextShareInstance = snapshot.share?.shareInstance ?? null
     if (nextShareInstance !== this.#lastShareInstance) {

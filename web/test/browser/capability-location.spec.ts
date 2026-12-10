@@ -9,6 +9,7 @@ const WECHAT_USER_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X
 test('same-document share navigation reaches the receiver and consumes its fragment', async ({ page }) => {
   await openApplication(page, EMPTY_SHARE_PATH)
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.share-recovery-card')).toHaveAttribute('data-reason', 'missing-key')
   const documentTimeOrigin = await page.evaluate(() => {
     window.windshareDiagnostics.enable()
     return performance.timeOrigin
@@ -48,6 +49,7 @@ test('portal anchors remain navigation anchors before and after reload', async (
 test('a persisted page retains its location listener', async ({ page }) => {
   await openApplication(page, EMPTY_SHARE_PATH)
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.share-recovery-card')).toHaveAttribute('data-reason', 'missing-key')
   await page.evaluate(() => {
     window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))
     window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
@@ -103,6 +105,7 @@ test('share recovery keeps invalid input inline and terminal join failure return
 
   await openApplication(page, EMPTY_SHARE_PATH)
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.share-recovery-card')).toHaveAttribute('data-reason', 'missing-key')
 
   const input = page.locator('#share-recovery-key')
   const truncatedUrl = new URL(`${EMPTY_SHARE_PATH}#truncated-key`, page.url()).href
@@ -122,11 +125,46 @@ test('share recovery keeps invalid input inline and terminal join failure return
   // Direct address-bar navigation with invalid credentials renders the centered failure card, not legacy .share-hero.
   expect(await openApplication(page, INVALID_SHARE_LINK)).toBeNull()
   await expect(page.locator('.initial-join-failure-card')).toBeVisible()
+  await expect(page.locator('.initial-join-failure-card .focused-footer-link')).toBeVisible()
   await expect(page.locator('.share-hero')).toHaveCount(0)
   await expect(page.locator('.share-error')).toHaveCount(0)
 
   await page.locator('.initial-join-failure-card .primary-action').click()
   await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.share-recovery-card')).toHaveAttribute('data-reason', 'enter-another')
+  await expect(page.locator('.initial-join-failure-card')).toHaveCount(0)
+})
+
+test('cancelling initial connection on a share route distinguishes cancelled recovery from reload recovery', async ({ page }) => {
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(19), new Uint8Array(16).fill(21))
+  await openApplication(page, `/${key.shareId}#${key.encoded}`)
+  await expect(page.locator('.initial-join-encryption-pill')).toBeVisible()
+
+  await page.locator('.connecting-card .focused-card-actions button').last().click()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.share-recovery-card')).toHaveAttribute('data-reason', 'cancelled')
+
+  await reloadApplication(page)
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.locator('.share-recovery-card')).toHaveAttribute('data-reason', 'missing-key')
+})
+
+test('portal join failure returns to the portal without a redundant back-home footer link', async ({ page }) => {
+  const key = await encodeSuite02CapabilityKey(new Uint8Array(16).fill(23), new Uint8Array(16).fill(29))
+  await openApplication(page, '/')
+  await expect(page.locator('.portal-root')).toBeVisible()
+
+  // A syntactically valid Suite-02 link whose path share ID mismatches its key passes inline syntax
+  // validation and triggers terminal invalid-link failure inside the receiver runtime.
+  const mismatchedUrl = new URL(`/AAAAAAAAAAAAAAAA#${key.encoded}`, page.url()).href
+  await page.locator('#portal-share-key').fill(mismatchedUrl)
+  await page.locator('.portal-key-form button[type="submit"]').click()
+
+  await expect(page.locator('.initial-join-failure-card')).toBeVisible()
+  await expect(page.locator('.initial-join-failure-card .focused-footer-link')).toHaveCount(0)
+
+  await page.locator('.initial-join-failure-card .primary-action').click()
+  await expect(page.locator('.portal-root')).toBeVisible()
   await expect(page.locator('.initial-join-failure-card')).toHaveCount(0)
 })
 
