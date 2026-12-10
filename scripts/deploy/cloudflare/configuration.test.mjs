@@ -8,14 +8,15 @@ import {
   frontendConfig,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
+  MAIN_SOURCE,
   PREBUILT_BUILD,
   readDeploymentMode,
   RELAY_ONLY_DEPLOYMENT,
   relayConfig,
+  RELEASE_SOURCE,
   resolveDeploymentMetadata,
   SOURCE_BUILD,
   validateDeploymentInputs,
-  validateMainDeployInputs,
 } from './configuration.mjs';
 
 const inputs = {
@@ -198,41 +199,55 @@ test('deployment metadata classifies prebuilt bundles, external frontend artifac
   );
 });
 
-test('validateDeploymentInputs and validateMainDeployInputs enforce mode, TURN, token, and strict version guards', () => {
+test('validateDeploymentInputs enforces mode, TURN, token, and source-specific version rules', () => {
   const baseEnv = {
     CLOUDFLARE_API_TOKEN: 'cf-token-value',
     CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
     CLOUDFLARE_WORKER_NAME: 'my-relay',
     WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
   };
-  assert.equal(validateDeploymentInputs(baseEnv).mode, FULL_DEPLOYMENT);
+  const full = validateDeploymentInputs({ ...baseEnv, INPUT_VERSION: 'ignored-without-source' });
+  assert.equal(full.mode, FULL_DEPLOYMENT);
+  assert.equal(full.turnEnabled, true);
+  assert.equal(full.requestedVersion, null);
+
   assert.equal(
     validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: RELAY_ONLY_DEPLOYMENT }).mode,
     RELAY_ONLY_DEPLOYMENT,
   );
-  assert.equal(
-    validateDeploymentInputs({
-      CLOUDFLARE_API_TOKEN: 'cf-token',
-      CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
-      CLOUDFLARE_WORKER_NAME: 'fe',
-      CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT,
-    }).mode,
-    FRONTEND_DEPLOYMENT,
-  );
+  const frontend = validateDeploymentInputs({
+    CLOUDFLARE_API_TOKEN: 'cf-token',
+    CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
+    CLOUDFLARE_WORKER_NAME: 'fe',
+    CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT,
+  });
+  assert.equal(frontend.mode, FRONTEND_DEPLOYMENT);
+  assert.equal(frontend.turnEnabled, false);
 
   assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_API_TOKEN: '' }), /CLOUDFLARE_API_TOKEN/);
   assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: 'invalid' }), /CLOUDFLARE_DEPLOYMENT_MODE/);
   assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_TURN_ENABLED: 'maybe' }), /CLOUDFLARE_TURN_ENABLED/);
+  assert.throws(() => validateDeploymentInputs(baseEnv, { source: 'staging' }), /Invalid deployment source/);
 
-  assert.equal(validateMainDeployInputs({ inputVersion: '', env: baseEnv }).mode, FULL_DEPLOYMENT);
+  assert.equal(validateDeploymentInputs(baseEnv, { source: MAIN_SOURCE, inputVersion: '' }).mode, FULL_DEPLOYMENT);
+  assert.equal(validateDeploymentInputs(baseEnv, { source: MAIN_SOURCE, inputVersion: '   ' }).requestedVersion, null);
   assert.throws(
-    () => validateMainDeployInputs({ inputVersion: 'v0.1.10', env: baseEnv }),
+    () => validateDeploymentInputs(baseEnv, { source: MAIN_SOURCE, inputVersion: 'v0.1.10' }),
     /only supported when source is release/,
   );
-  // Whitespace-only inputVersion triggers the workflow's `inputs.version != ''` verify-skip guard,
-  // so validation must reject it strictly rather than trimming it to empty.
   assert.throws(
-    () => validateMainDeployInputs({ inputVersion: '   ', env: baseEnv }),
+    () => validateDeploymentInputs(baseEnv, { source: MAIN_SOURCE, inputVersion: ' v0.1.10 ' }),
     /only supported when source is release/,
+  );
+
+  assert.equal(validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, inputVersion: '' }).requestedVersion, null);
+  assert.equal(validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, inputVersion: '   ' }).requestedVersion, null);
+  assert.equal(
+    validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, inputVersion: ' v0.1.10 ' }).requestedVersion,
+    'v0.1.10',
+  );
+  assert.throws(
+    () => validateDeploymentInputs(baseEnv, { source: RELEASE_SOURCE, inputVersion: 'v01.0.0' }),
+    /Invalid release version/,
   );
 });

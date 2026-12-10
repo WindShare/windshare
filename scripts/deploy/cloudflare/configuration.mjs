@@ -4,6 +4,9 @@ import { readFrontendInputs } from './frontend.mjs';
 export const FULL_DEPLOYMENT = 'full';
 export const RELAY_ONLY_DEPLOYMENT = 'relay-only';
 export const FRONTEND_DEPLOYMENT = 'frontend';
+export const RELEASE_SOURCE = 'release';
+export const MAIN_SOURCE = 'main';
+export const DEPLOYMENT_SOURCES = new Set([RELEASE_SOURCE, MAIN_SOURCE]);
 export const PREBUILT_BUILD = 'prebuilt';
 export const ARTIFACT_BUILD = 'artifact';
 export const SOURCE_BUILD = 'source';
@@ -114,21 +117,27 @@ export function managedTURNEnabled(env) {
   return value === 'true';
 }
 
-export function validateDeploymentInputs(env = {}, { requireToken = true } = {}) {
+export function validateDeploymentInputs(
+  env = {},
+  { source = null, inputVersion = env.INPUT_VERSION ?? '', requireToken = true } = {},
+) {
+  if (source !== null && !DEPLOYMENT_SOURCES.has(source)) {
+    throw new Error(`Invalid deployment source ${JSON.stringify(source)} (expected ${RELEASE_SOURCE} or ${MAIN_SOURCE}).`);
+  }
+  const normalizedVersion = typeof inputVersion === 'string'
+    ? inputVersion.trim()
+    : String(inputVersion ?? '').trim();
+  if (source === MAIN_SOURCE && normalizedVersion) {
+    throw new Error('The version input is only supported when source is release.');
+  }
+  const requestedVersion = source === RELEASE_SOURCE && normalizedVersion
+    ? validateReleaseVersion(normalizedVersion)
+    : null;
   const mode = readDeploymentMode(env);
   const inputs = mode === FRONTEND_DEPLOYMENT ? readFrontendInputs(env) : readInputs(env);
-  if (mode !== FRONTEND_DEPLOYMENT) managedTURNEnabled(env);
+  const turnEnabled = mode === FRONTEND_DEPLOYMENT ? false : managedTURNEnabled(env);
   if (requireToken && !env.CLOUDFLARE_API_TOKEN?.trim()) {
     throw new Error('Set the CLOUDFLARE_API_TOKEN repository secret.');
   }
-  return { mode, inputs };
-}
-
-export function validateMainDeployInputs({ inputVersion = '', env = {} }) {
-  // Reject any non-empty version string (including whitespace) so this matches the
-  // workflow's `inputs.version != ''` verify-skip guard without ever bypassing verify.
-  if (typeof inputVersion === 'string' ? inputVersion.length > 0 : Boolean(inputVersion)) {
-    throw new Error('The version input is only supported when source is release.');
-  }
-  return validateDeploymentInputs(env);
+  return { mode, inputs, turnEnabled, requestedVersion };
 }

@@ -114,8 +114,23 @@ assert_precedes "$workflow" 'scripts/deploy/cloudflare/bundle-package.mjs packag
 assert_not_contains "$workflow" 'npm --prefix "$extracted/'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'scripts/deploy/cloudflare/bundle-package.mjs package'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/deploy/cloudflare/bundle-package.mjs smoke --dir "$extracted"'
-assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/release-fetch.mjs fetch'
-assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate-main'
+assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source release'
+assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source main'
+assert_precedes .github/workflows/cloudflare-relay.yml \
+  'scripts/deploy/cloudflare/run.mjs --validate --source release' \
+  'scripts/deploy/cloudflare/release-fetch.mjs fetch'
+assert_contains .github/workflows/cloudflare-relay.yml 'needs: preflight-main'
+assert_contains .github/workflows/cloudflare-relay.yml 'needs: [preflight-main, verify]'
+assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-inputs'
+assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-main'
+assert_not_contains .github/workflows/cloudflare-relay.yml '--validate-only'
+awk '
+  /^[[:space:]]+- id: fetch$/ { seen_fetch = 1; in_fetch = 1; next }
+  in_fetch && /^[[:space:]]+- / { in_fetch = 0 }
+  in_fetch && /secrets\./ { found_secret = 1 }
+  END { exit !(seen_fetch && !found_secret) }
+' .github/workflows/cloudflare-relay.yml ||
+  fail ".github/workflows/cloudflare-relay.yml fetch step must exist and must not receive repository secrets"
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/bundle-package.mjs'"
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-downloads.mjs'"
 assert_contains .github/workflows/cloudflare-relay.yml "'!scripts/deploy/cloudflare/release-fetch.mjs'"

@@ -67,61 +67,127 @@ test('validateReleaseRepo checks owner/repo format and defaults to official repo
   assert.throws(() => validateReleaseRepo('not-a-repo'), /CLOUDFLARE_RELEASE_REPO/);
 });
 
-test('CLI preflight via run.mjs --validate-main and release-fetch.mjs fetch --validate-inputs fails fast', () => {
-  const rejectedVersion = spawnSync(process.execPath, [runScript, '--validate-main'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v0.1.10' },
-  });
-  assert.equal(rejectedVersion.status, 1);
-  assert.equal(JSON.parse(rejectedVersion.stderr).event, 'deployment_inputs_invalid');
-  assert.match(rejectedVersion.stderr, /only supported when source is release/);
+test('CLI preflight converges on run.mjs --validate while release-fetch.mjs stays strictly fetch-only', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-preflight-test-'));
+  try {
+    const rejectedMainVersion = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v0.1.10' },
+    });
+    assert.equal(rejectedMainVersion.status, 1);
+    assert.equal(JSON.parse(rejectedMainVersion.stderr).event, 'deployment_inputs_invalid');
+    assert.match(rejectedMainVersion.stderr, /only supported when source is release/);
 
-  const rejectedWhitespaceVersion = spawnSync(process.execPath, [runScript, '--validate-main'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    env: { ...process.env, ...baseEnv, INPUT_VERSION: '   ' },
-  });
-  assert.equal(rejectedWhitespaceVersion.status, 1);
-  assert.equal(JSON.parse(rejectedWhitespaceVersion.stderr).event, 'deployment_inputs_invalid');
+    const mainOutputPath = join(workDir, 'main-github-output');
+    const validMain = spawnSync(process.execPath, [runScript, '--validate', '--source', 'main'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...baseEnv,
+        GITHUB_ACTIONS: 'true',
+        GITHUB_OUTPUT: mainOutputPath,
+        INPUT_VERSION: '   ',
+      },
+    });
+    assert.equal(validMain.status, 0, validMain.stderr);
+    const mainLines = validMain.stdout.trim().split(/\r?\n/);
+    assert.ok(mainLines.some(line => line === `::add-mask::${baseEnv.WINDSHARE_OWNER_PASSWORD}`));
+    assert.ok(mainLines.some(line => line === `::add-mask::${baseEnv.CLOUDFLARE_WORKER_NAME}`));
+    const mainLog = JSON.parse(mainLines.at(-1));
+    assert.equal(mainLog.event, 'deployment_inputs_validated');
+    assert.equal(mainLog.source, 'main');
+    assert.equal(mainLog.mode, 'full');
+    assert.equal(await readFile(mainOutputPath, 'utf8'), 'mode=full\n');
 
-  const conflictingFlags = spawnSync(process.execPath, [runScript, '--validate-main', '--validate-only'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    env: { ...process.env, ...baseEnv, INPUT_VERSION: '' },
-  });
-  assert.equal(conflictingFlags.status, 1);
-  assert.match(conflictingFlags.stderr, /Cannot combine/);
+    const releaseOutputPath = join(workDir, 'release-github-output');
+    const validRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...baseEnv,
+        GITHUB_OUTPUT: releaseOutputPath,
+        CLOUDFLARE_DEPLOYMENT_MODE: 'relay-only',
+        INPUT_VERSION: 'v0.1.10',
+      },
+    });
+    assert.equal(validRelease.status, 0, validRelease.stderr);
+    const releaseLog = JSON.parse(validRelease.stdout.trim());
+    assert.equal(releaseLog.event, 'deployment_inputs_validated');
+    assert.equal(releaseLog.source, 'release');
+    assert.equal(releaseLog.mode, 'relay-only');
+    assert.equal(releaseLog.version, 'v0.1.10');
+    assert.equal(await readFile(releaseOutputPath, 'utf8'), 'mode=relay-only\n');
 
-  const validMain = spawnSync(process.execPath, [runScript, '--validate-main'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    env: { ...process.env, ...baseEnv, INPUT_VERSION: '' },
-  });
-  assert.equal(validMain.status, 0, validMain.stderr);
-  assert.equal(JSON.parse(validMain.stdout).event, 'deployment_inputs_validated');
+    const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v01.0.0' },
+    });
+    assert.equal(invalidReleaseVersion.status, 1);
+    assert.equal(JSON.parse(invalidReleaseVersion.stderr).event, 'deployment_inputs_invalid');
+    assert.match(invalidReleaseVersion.stderr, /Invalid release version/);
 
-  const missingTokenFetch = spawnSync(process.execPath, [
-    releaseFetchScript,
-    'fetch',
-    '--validate-inputs',
-    '--out',
-    join(tmpdir(), 'windshare-cf-unused'),
-  ], {
-    encoding: 'utf8',
-    windowsHide: true,
-    env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '' },
-  });
-  assert.equal(missingTokenFetch.status, 1);
-  assert.match(missingTokenFetch.stderr, /CLOUDFLARE_API_TOKEN/);
+    const missingTokenRelease = spawnSync(process.execPath, [runScript, '--validate', '--source', 'release'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv, CLOUDFLARE_API_TOKEN: '' },
+    });
+    assert.equal(missingTokenRelease.status, 1);
+    assert.equal(JSON.parse(missingTokenRelease.stderr).event, 'deployment_inputs_invalid');
+    assert.match(missingTokenRelease.stderr, /CLOUDFLARE_API_TOKEN/);
 
-  const unexpectedSubcommand = spawnSync(process.execPath, [releaseFetchScript, 'validate-main'], {
-    encoding: 'utf8',
-    windowsHide: true,
-    env: { ...process.env, ...baseEnv },
-  });
-  assert.equal(unexpectedSubcommand.status, 1);
-  assert.match(unexpectedSubcommand.stderr, /Usage: release-fetch\.mjs fetch/);
+    const sourceWithoutValidate = spawnSync(process.execPath, [runScript, '--source', 'main'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv },
+    });
+    assert.equal(sourceWithoutValidate.status, 1);
+    assert.match(sourceWithoutValidate.stderr, /only supported with --validate/);
+
+    const invalidSource = spawnSync(process.execPath, [runScript, '--validate', '--source', 'invalid'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv },
+    });
+    assert.equal(invalidSource.status, 1);
+    assert.equal(JSON.parse(invalidSource.stderr).event, 'deployment_inputs_invalid');
+    assert.match(invalidSource.stderr, /Invalid --source/);
+
+    for (const retiredFlag of ['--validate-main', '--validate-only']) {
+      const retired = spawnSync(process.execPath, [runScript, retiredFlag], {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: { ...process.env, ...baseEnv },
+      });
+      assert.equal(retired.status, 1);
+    }
+
+    const retiredFetchFlag = spawnSync(process.execPath, [
+      releaseFetchScript,
+      'fetch',
+      '--validate-inputs',
+      '--out',
+      join(workDir, 'unused'),
+    ], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv },
+    });
+    assert.equal(retiredFetchFlag.status, 1);
+
+    const unexpectedSubcommand = spawnSync(process.execPath, [releaseFetchScript, 'validate-main'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, ...baseEnv },
+    });
+    assert.equal(unexpectedSubcommand.status, 1);
+    assert.match(unexpectedSubcommand.stderr, /Usage: release-fetch\.mjs fetch \[--repo <owner\/repo>\] \[--version <vX\.Y\.Z>\] \[--out <dir>\]/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 });
 
 test('resolveReleaseAssets requires both the Cloudflare bundle and SHA256SUMS and rejects drafts or prereleases', async () => {

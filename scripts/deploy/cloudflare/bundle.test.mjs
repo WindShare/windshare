@@ -223,19 +223,29 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     const validateBaseEnv = {
       ...process.env,
       WINDSHARE_CLOUDFLARE_BUNDLE: bundleDir,
+      CLOUDFLARE_API_TOKEN: 'cf-token-value',
       CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
       CLOUDFLARE_WORKER_NAME: 'bundle-validate',
       WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
     };
     delete validateBaseEnv.WINDSHARE_WEB_ARTIFACT;
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
-      const check = spawnSync(process.execPath, [runScript, '--validate-only'], {
+      const check = spawnSync(process.execPath, [runScript, '--validate'], {
         encoding: 'utf8',
         windowsHide: true,
         env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: mode },
       });
-      assert.equal(check.status, 0, `run.mjs --validate-only failed for ${mode}: ${check.stderr}`);
+      assert.equal(check.status, 0, `run.mjs --validate failed for ${mode}: ${check.stderr}`);
     }
+
+    const missingToken = spawnSync(process.execPath, [runScript, '--validate'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...validateBaseEnv, CLOUDFLARE_API_TOKEN: '' },
+    });
+    assert.equal(missingToken.status, 1);
+    assert.equal(JSON.parse(missingToken.stderr).event, 'deployment_inputs_invalid');
+    assert.match(missingToken.stderr, /CLOUDFLARE_API_TOKEN/);
 
     // External frontend artifact accepts explicit canonical release metadata and rejects invalid versions.
     const officialFrontendEnv = {
@@ -246,14 +256,14 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
       WIND_BUILD_REVISION: validCommit,
     };
     delete officialFrontendEnv.WINDSHARE_CLOUDFLARE_BUNDLE;
-    const validArtifact = spawnSync(process.execPath, [runScript, '--validate-only'], {
+    const validArtifact = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: officialFrontendEnv,
     });
-    assert.equal(validArtifact.status, 0, `run.mjs --validate-only failed for official frontend artifact: ${validArtifact.stderr}`);
+    assert.equal(validArtifact.status, 0, `run.mjs --validate failed for official frontend artifact: ${validArtifact.stderr}`);
 
-    const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate-only'], {
+    const invalidReleaseVersion = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...officialFrontendEnv, WINDSHARE_RELEASE_VERSION: 'not-a-tag' },
@@ -261,7 +271,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.equal(invalidReleaseVersion.status, 1);
     assert.match(invalidReleaseVersion.stderr, /Invalid release version/);
 
-    const mismatchedBundleVersion = spawnSync(process.execPath, [runScript, '--validate-only'], {
+    const mismatchedBundleVersion = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...validateBaseEnv, WINDSHARE_RELEASE_VERSION: 'v0.1.11' },
@@ -270,7 +280,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.match(mismatchedBundleVersion.stderr, /does not match bundle version/);
 
     // Combining WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT fails loudly.
-    const conflicting = spawnSync(process.execPath, [runScript, '--validate-only'], {
+    const conflicting = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT, WINDSHARE_WEB_ARTIFACT: paths.webDistDir },
@@ -279,7 +289,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.match(conflicting.stderr, /Cannot combine/);
 
     // Missing manifest.json under WINDSHARE_CLOUDFLARE_BUNDLE fails loudly.
-    const missingManifest = spawnSync(process.execPath, [runScript, '--validate-only'], {
+    const missingManifest = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...validateBaseEnv, WINDSHARE_CLOUDFLARE_BUNDLE: repoDir },

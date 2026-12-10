@@ -11,11 +11,9 @@ import {
 } from './bundle.mjs';
 import {
   RELEASE_VERSION_PATTERN,
-  validateDeploymentInputs,
   validateReleaseVersion,
 } from './configuration.mjs';
 import { parseChecksumsFile } from './release-downloads.mjs';
-import { deploymentReporter } from './reporting.mjs';
 
 export const DEFAULT_RELEASE_REPO = 'WindShare/windshare';
 export const DEFAULT_RELEASE_SOURCE_REF = 'refs/heads/main';
@@ -419,13 +417,12 @@ function isDirectEntrypoint() {
 
 if (isDirectEntrypoint()) {
   const [command, ...rest] = process.argv.slice(2);
-  const githubActions = process.env.GITHUB_ACTIONS === 'true';
   const operationId = process.env.GITHUB_RUN_ID ?? 'local';
   const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '';
 
   try {
     if (command !== 'fetch') {
-      throw new Error('Usage: release-fetch.mjs fetch [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>] [--validate-inputs]');
+      throw new Error('Usage: release-fetch.mjs fetch [--repo <owner/repo>] [--version <vX.Y.Z>] [--out <dir>]');
     }
     const { values: flags } = parseArgs({
       args: rest,
@@ -433,16 +430,10 @@ if (isDirectEntrypoint()) {
         repo: { type: 'string' },
         version: { type: 'string' },
         out: { type: 'string' },
-        'validate-inputs': { type: 'boolean', default: false },
       },
       strict: true,
       allowPositionals: false,
     });
-    if (flags['validate-inputs']) {
-      const { mode, inputs } = validateDeploymentInputs(process.env);
-      const reporter = deploymentReporter({ githubActions, operationId, mode });
-      reporter.protect(inputs);
-    }
     if (!flags.out?.trim()) {
       throw new Error('Missing required --out directory.');
     }

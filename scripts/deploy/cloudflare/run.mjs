@@ -16,17 +16,18 @@ import { directoryRevision } from './directory-revision.mjs';
 import { cloudflareClient } from './cloudflare.mjs';
 import {
   consoleConfig,
+  DEPLOYMENT_SOURCES,
   frontendConfig,
   FRONTEND_DEPLOYMENT,
   FULL_DEPLOYMENT,
-  managedTURNEnabled,
-  readDeploymentMode,
+  MAIN_SOURCE,
   relayConfig,
+  RELEASE_SOURCE,
   resolveDeploymentMetadata,
-  validateMainDeployInputs,
+  validateDeploymentInputs,
 } from './configuration.mjs';
-import { deployFrontend, readFrontendInputs } from './frontend.mjs';
-import { deployRelay, readInputs, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
+import { deployFrontend } from './frontend.mjs';
+import { deployRelay, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
 import { deploymentReport, deploymentReporter, frontendDeploymentSummary } from './reporting.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -82,41 +83,48 @@ async function loadPrebuiltBundle(mode) {
   return { manifest, paths: bundlePaths(bundleDir) };
 }
 
+async function writeGithubOutputs(values) {
+  const outputPath = process.env.GITHUB_OUTPUT;
+  if (!outputPath) return;
+  const lines = Object.entries(values).map(([key, value]) => {
+    const text = String(value);
+    if (/[\r\n]/.test(text)) throw new Error(`Invalid multiline GitHub output value for ${key}.`);
+    return `${key}=${text}\n`;
+  }).join('');
+  await appendFile(outputPath, lines, 'utf8');
+}
+
 function parseRunFlags(argv) {
   const { values } = parseArgs({
     args: argv,
     options: {
-      'validate-only': { type: 'boolean', default: false },
-      'validate-main': { type: 'boolean', default: false },
+      validate: { type: 'boolean', default: false },
+      source: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
   });
-  if (values['validate-only'] && values['validate-main']) {
-    throw new Error('Cannot combine --validate-only and --validate-main.');
+  if (values.source !== undefined && !values.validate) {
+    throw new Error('--source is only supported with --validate.');
+  }
+  if (values.source !== undefined && !DEPLOYMENT_SOURCES.has(values.source)) {
+    throw new Error(`Invalid --source ${JSON.stringify(values.source)} (expected ${RELEASE_SOURCE} or ${MAIN_SOURCE}).`);
   }
   return {
-    validateOnly: values['validate-only'],
-    validateMain: values['validate-main'],
+    validate: values.validate,
+    source: values.source ?? null,
   };
 }
 
 let failureEvent = 'deployment_failed';
 
 async function main() {
-  const { validateOnly, validateMain } = parseRunFlags(process.argv.slice(2));
-  if (validateMain) {
-    failureEvent = 'deployment_inputs_invalid';
-    const { mode, inputs } = validateMainDeployInputs({
-      inputVersion: process.env.INPUT_VERSION ?? '',
-      env: process.env,
-    });
-    const reporter = deploymentReporter({ githubActions, operationId, mode });
-    reporter.protect(inputs);
-    reporter.log('deployment_inputs_validated', { source: 'main' });
-    return;
-  }
-  const mode = readDeploymentMode(process.env);
+  const argv = process.argv.slice(2);
+  if (argv.includes('--validate')) failureEvent = 'deployment_inputs_invalid';
+  const { validate, source } = parseRunFlags(argv);
+  const { mode, inputs, turnEnabled, requestedVersion } = validateDeploymentInputs(process.env, { source });
+  const reporter = deploymentReporter({ githubActions, operationId, mode });
+  reporter.protect(inputs);
   const bundle = await loadPrebuiltBundle(mode);
   const prebuilt = Boolean(bundle);
   const { build, version, revision, webArtifact } = resolveDeploymentMetadata({
@@ -124,12 +132,17 @@ async function main() {
     manifest: bundle?.manifest ?? null,
     env: process.env,
   });
+  if (validate) {
+    await writeGithubOutputs({ mode });
+    const loggedVersion = version ?? requestedVersion;
+    reporter.log('deployment_inputs_validated', {
+      ...(source ? { source } : { build }),
+      ...(loggedVersion ? { version: loggedVersion } : {}),
+    });
+    return;
+  }
 
   if (mode === FRONTEND_DEPLOYMENT) {
-    const inputs = readFrontendInputs(process.env);
-    if (validateOnly) return;
-    const reporter = deploymentReporter({ githubActions, operationId, mode });
-    reporter.protect(inputs);
     reporter.log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
     if (!webArtifact && !prebuilt) {
       command('pnpm build', [], {
@@ -161,12 +174,6 @@ async function main() {
     return;
   }
 
-  const inputs = readInputs(process.env);
-  const turnEnabled = managedTURNEnabled(process.env);
-  if (validateOnly) return;
-
-  const reporter = deploymentReporter({ githubActions, operationId, mode });
-  reporter.protect(inputs);
   const host = readValidatedHostConfig({
     configPath: prebuilt ? bundle.paths.wranglerConfig : join(hostDirectory, 'wrangler.toml'),
     hostDirectory,
