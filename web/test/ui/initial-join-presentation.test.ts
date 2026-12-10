@@ -4,12 +4,13 @@ import {
   INITIAL_JOIN_CARD_ROUND,
   joiningCountdownTargets,
   presentInitialJoinCard,
+  presentInitialJoinFailure,
   reconcileInitialJoinCardRound,
   VISIBLE_RETRY_WAIT_MILLISECONDS,
   type InitialJoinCardInput,
 } from '../../src/ui/connection/initial-join-presentation'
 import { receiverCopy } from '../../src/ui/locales/receiver'
-import type { ReceiverConnection } from '../../src/ui/model'
+import type { ReceiverConnection, ReceiverFailure } from '../../src/ui/model'
 
 const t = receiverCopy.en.connection
 
@@ -482,5 +483,36 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
     expect(cooled.showDiagnostics).toBe(true)
     expect(cooled.statusPill).toEqual({ kind: 'countdown', label: t.retryAvailableIn(10) })
     expect(cooled.offlineNotice).toBe(t.offlineNotice)
+  })
+})
+
+describe('presentInitialJoinFailure recovery action eligibility', () => {
+  it('suppresses entering another link for environment-level secureContext failures', () => {
+    const model = presentInitialJoinFailure(
+      { kind: 'secureContext', detail: 'WebCrypto is not available in this runtime' },
+      t,
+    )
+
+    expect(model).toEqual({
+      title: t.secureContextTitle,
+      canTryAnotherLink: false,
+    })
+  })
+
+  it('keeps entering another link available for share-scoped initial join failures', () => {
+    const shareScoped: readonly { readonly failure: ReceiverFailure; readonly title: string }[] = [
+      { failure: { kind: 'invalidLink', detail: 'bad key' }, title: t.invalidLinkTitle },
+      { failure: { kind: 'relayAccessDenied', detail: 'denied' }, title: t.relayAccessDenied },
+      { failure: { kind: 'browserCatalogLimit', detail: 'too many entries' }, title: t.browserCatalogLimitTitle },
+      { failure: { kind: 'open', detail: 'unexpected error' }, title: t.openFailureTitle },
+      { failure: 'raw failure', title: t.openFailureTitle },
+    ]
+
+    for (const { failure, title } of shareScoped) {
+      expect(presentInitialJoinFailure(failure, t)).toEqual({
+        title,
+        canTryAnotherLink: true,
+      })
+    }
   })
 })

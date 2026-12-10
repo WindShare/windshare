@@ -6,21 +6,8 @@ import { shellCopy } from '../locales/shell'
 import type { ReceiverFailure } from '../model'
 import { useCopy } from '../preferences/use-preferences'
 import { FocusedStatusCard } from '../shell/FocusedStage'
+import { presentInitialJoinFailure } from './initial-join-presentation'
 import './initial-join.css'
-
-function failureCardTitle(
-  failure: ReceiverFailure,
-  t: typeof receiverCopy.en.connection,
-): string {
-  if (typeof failure === 'string') return t.openFailureTitle
-  switch (failure.kind) {
-    case 'invalidLink': return t.invalidLinkTitle
-    case 'relayAccessDenied': return t.relayAccessDenied
-    case 'secureContext': return t.secureContextTitle
-    case 'browserCatalogLimit': return t.browserCatalogLimitTitle
-    default: return t.openFailureTitle
-  }
-}
 
 export function InitialJoinFailureCard({
   failure,
@@ -31,6 +18,7 @@ export function InitialJoinFailureCard({
 }) {
   const t = useCopy(receiverCopy).connection
   const shell = useCopy(shellCopy)
+  const model = presentInitialJoinFailure(failure, t)
 
   return <FocusedStatusCard
     variant="status"
@@ -38,14 +26,16 @@ export function InitialJoinFailureCard({
     cardClassName="initial-join-failure-card"
     announcement="alert-card"
     icon="alert"
-    title={failureCardTitle(failure, t)}
+    title={model.title}
     body={<div className="initial-join-failure-body">
       <FailureNotice failure={failure} context="open" />
     </div>}
-    actions={<button type="button" className="primary-action" onClick={onEnterAnotherLink}>
-      <AppIcon name="link" />
-      <span>{t.enterAnotherLink}</span>
-    </button>}
+    actions={model.canTryAnotherLink ? (
+      <button type="button" className="primary-action" onClick={onEnterAnotherLink}>
+        <AppIcon name="link" />
+        <span>{t.enterAnotherLink}</span>
+      </button>
+    ) : undefined}
     footer={<>
       <a className="focused-footer-link" href="/">
         <AppIcon name="arrow-left" />

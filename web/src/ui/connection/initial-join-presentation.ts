@@ -1,7 +1,7 @@
 import type { ReceiverReconnectActivity } from '../../receiver/connection-state'
 import type { InitialJoinState } from '../../receiver/initial-join'
 import type { receiverCopy } from '../locales/receiver'
-import type { ReceiverConnection } from '../model'
+import type { ReceiverConnection, ReceiverFailure } from '../model'
 import type { AppIconName } from '../controls/AppIcon'
 
 /** Sub-second initial backoffs resolve silently instead of flashing retry controls. */
@@ -384,5 +384,37 @@ export function presentInitialJoinCard(input: InitialJoinCardInput): InitialJoin
   return {
     ...presentJoinLifecycle(input),
     offlineNotice: input.online ? null : input.t.offlineNotice,
+  }
+}
+
+export interface InitialJoinFailureModel {
+  readonly title: string
+  readonly canTryAnotherLink: boolean
+}
+
+/**
+ * Pure projection for terminal initial-join failures.
+ * Missing WebCrypto (`secureContext`) is an environment-level failure of the
+ * current document origin, so entering another link or key in this tab will
+ * fail identically and must not be offered as a recovery CTA.
+ */
+export function presentInitialJoinFailure(
+  failure: ReceiverFailure,
+  t: typeof receiverCopy.en.connection,
+): InitialJoinFailureModel {
+  if (typeof failure === 'string') {
+    return { title: t.openFailureTitle, canTryAnotherLink: true }
+  }
+  switch (failure.kind) {
+    case 'invalidLink':
+      return { title: t.invalidLinkTitle, canTryAnotherLink: true }
+    case 'relayAccessDenied':
+      return { title: t.relayAccessDenied, canTryAnotherLink: true }
+    case 'secureContext':
+      return { title: t.secureContextTitle, canTryAnotherLink: false }
+    case 'browserCatalogLimit':
+      return { title: t.browserCatalogLimitTitle, canTryAnotherLink: true }
+    default:
+      return { title: t.openFailureTitle, canTryAnotherLink: true }
   }
 }
