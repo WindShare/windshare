@@ -108,7 +108,6 @@ function OpeningConnectingCard({
     preventPullRefresh
     icon="connection"
     title={title}
-    statusKey="status"
     actionsLayout="pair"
     actions={
       <button className="focused-secondary-action" type="button" onClick={onCancel}>
@@ -149,7 +148,6 @@ function OpeningView({
         icon="alert"
         title={t.openFailedTitle}
         subtitle={t.openFailedDetail}
-        statusKey="alert"
         actionsLayout="pair"
         actions={<>
           <button className="primary-action" type="button" onClick={() => owner.retry()}>

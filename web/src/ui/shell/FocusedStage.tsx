@@ -17,7 +17,6 @@ interface FocusedStatusCardBaseProps {
   readonly icon: AppIconName
   readonly title: string
   readonly subtitle?: string | null
-  readonly statusKey?: string
   readonly body?: ReactNode
   readonly actions?: ReactNode
   readonly actionsLayout?: 'pair' | 'triple'
@@ -66,7 +65,6 @@ export function FocusedStatusCard(props: FocusedStatusCardProps) {
     icon,
     title,
     subtitle = null,
-    statusKey,
     body,
     actions,
     actionsLayout,
@@ -98,7 +96,7 @@ export function FocusedStatusCard(props: FocusedStatusCardProps) {
         <AppIcon name={icon} />
       </div>
       {/* Keep native heading semantics on <h1> while status or fresh alert text announces cleanly. */}
-      <div key={statusKey} className="focused-card-status" role={statusRole}>
+      <div className="focused-card-status" role={statusRole}>
         <h1 id={titleId} className="focused-card-title">{title}</h1>
         {subtitle !== null && (
           <p className="focused-card-subtitle" role={subtitleRole}>{subtitle}</p>

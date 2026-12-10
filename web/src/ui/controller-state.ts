@@ -149,7 +149,7 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionI
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
     phase: 'joining',
-    status: 'connecting',
+    replacementStatus: null,
     joinSessionId: joinSessionId ?? snapshot.joinSessionId,
     pathActivity: { lanes: [] },
     error: null,
@@ -159,28 +159,14 @@ export function joiningReceiverSnapshot(snapshot: ReceiverSnapshot, joinSessionI
   })
 }
 
-export function cancelledReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
+export function idleReceiverSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
   return Object.freeze({
     ...snapshot,
     ...EMPTY_BROWSE_SNAPSHOT,
-    phase: 'awaiting-key',
+    phase: 'idle',
     connection: { kind: 'idle' as const },
     pathActivity: { lanes: [] },
-    status: 'cancelled',
-    error: null,
-    taskDisplay: null,
-    progress: EMPTY_PROGRESS,
-  })
-}
-
-export function dismissedJoinFailureSnapshot(snapshot: ReceiverSnapshot): ReceiverSnapshot {
-  return Object.freeze({
-    ...snapshot,
-    ...EMPTY_BROWSE_SNAPSHOT,
-    phase: 'awaiting-key',
-    connection: { kind: 'idle' as const },
-    pathActivity: { lanes: [] },
-    status: 'enter-key',
+    replacementStatus: null,
     error: null,
     taskDisplay: null,
     progress: EMPTY_PROGRESS,
@@ -228,8 +214,8 @@ export function initialReceiverSnapshot(): ReceiverSnapshot {
     startAdmission: { allowed: false, reason: 'connectFirst' as const, canReleaseCurrent: false, localChoice: null },
     activeReceiveOperationId: null,
     taskDisplay: null,
-    phase: 'awaiting-key',
-    status: 'enter-key',
+    phase: 'idle',
+    replacementStatus: null,
     pathActivity: { lanes: [] },
     error: null,
     progress: EMPTY_PROGRESS,

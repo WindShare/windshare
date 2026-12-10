@@ -301,9 +301,9 @@ describe('ReceiverController share report lifecycle', () => {
     await waitForController(controller, s => s.phase === 'joining' && s.reportUrl === 'https://authority.example/report#share=CANCELLED')
     expect(offlineReport.closed).toBe(true)
 
-    // Cancelling returns to awaiting-key with no ghost report button.
+    // Cancelling returns to idle with no ghost report button.
     controller.cancelJoin()
-    expect(controller.getSnapshot().phase).toBe('awaiting-key')
+    expect(controller.getSnapshot().phase).toBe('idle')
     expect(controller.getSnapshot().reportUrl).toBeNull()
     expect(cancellingReport.closed).toBe(true)
 

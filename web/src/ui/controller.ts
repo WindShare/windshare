@@ -505,7 +505,7 @@ export class ReceiverController {
       this.#snapshot.draft.mode,
       this.#snapshot.share,
     )
-    this.#snapshot = Object.freeze({ ...this.#snapshot, share, draft, status: null })
+    this.#snapshot = Object.freeze({ ...this.#snapshot, share, draft, replacementStatus: null })
     if (transition !== 'page-updated') this.#beginSelectionProjection(joined)
     this.#openAutomaticPhotoPreview(joined, share, page)
     if (!(share?.kind === 'browser' && share.singleFolder && page.directory.idText === joined.descriptor.syntheticRootId)) {
@@ -519,7 +519,7 @@ export class ReceiverController {
     if (directory === undefined) return
     this.#snapshot = Object.freeze({
       ...this.#snapshot,
-      ...(this.#snapshot.status === 'replacement-selected' ? { status: null } : {}),
+      ...(this.#snapshot.replacementStatus === 'selected' ? { replacementStatus: null } : {}),
       draft: projectDraft(this.#snapshot.draft.mode, directory, joined.selection, this.#snapshot.share),
     })
     this.#browse.publishPage(page)
@@ -527,8 +527,8 @@ export class ReceiverController {
   }
 
   #clearReplacementSelectedStatus(): void {
-    if (this.#snapshot.status === 'replacement-selected') {
-      this.#publish({ ...this.#snapshot, status: null })
+    if (this.#snapshot.replacementStatus === 'selected') {
+      this.#publish({ ...this.#snapshot, replacementStatus: null })
     }
   }
 

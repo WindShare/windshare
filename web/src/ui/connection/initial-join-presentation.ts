@@ -120,6 +120,7 @@ export interface InitialJoinReconnectAction {
 export interface InitialJoinCardModel {
   readonly tone: 'connecting' | 'paused'
   readonly activeMotion: boolean
+  readonly preventPullRefresh: boolean
   readonly icon: AppIconName
   readonly title: string
   readonly subtitle: string | null
@@ -187,6 +188,7 @@ function presentActiveConnecting(
   return {
     tone: 'connecting',
     activeMotion: true,
+    preventPullRefresh: true,
     icon: 'connection',
     title: subject.title,
     subtitle: subject.subtitle,
@@ -224,6 +226,9 @@ function presentPaused(
   return {
     tone: 'paused',
     activeMotion: false,
+    // Keep pull-to-refresh suppressed while paused so reloading does not discard
+    // the in-memory share key needed by Reconnect and Continue waiting.
+    preventPullRefresh: true,
     icon: 'alert',
     title: join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable,
     subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus,
@@ -340,6 +345,8 @@ function presentTerminalConnection(
   return {
     tone: 'paused',
     activeMotion: false,
+    // Terminal connection states have no recoverable in-memory join left to protect.
+    preventPullRefresh: false,
     icon: 'alert',
     title,
     subtitle: null,

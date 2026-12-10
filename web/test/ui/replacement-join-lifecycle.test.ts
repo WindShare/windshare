@@ -416,8 +416,8 @@ describe('ReceiverController replacement join lifecycle', () => {
     controller.cancelJoin()
     const cancelled = controller.getSnapshot()
     expect(closed).toBe(true)
-    expect(cancelled.phase).toBe('awaiting-key')
-    expect(cancelled.status).toBe('cancelled')
+    expect(cancelled.phase).toBe('idle')
+    expect(cancelled.replacementStatus).toBeNull()
     expect(cancelled.share).toBeNull()
     expect(cancelled.breadcrumbs).toEqual([])
     expect(cancelled.pageCount).toBe(0)
@@ -598,8 +598,8 @@ describe('ReceiverController joining stage session identity and recovery', () =>
 
     controller.dismissJoinFailure()
     expect(controller.getSnapshot()).toMatchObject({
-      phase: 'awaiting-key',
-      status: 'enter-key',
+      phase: 'idle',
+      replacementStatus: null,
       connection: { kind: 'idle' },
       share: null,
       error: null,
@@ -691,6 +691,7 @@ describe('ReceiverController viewStage and surface projections', () => {
 
     firstJoinGate!.reject(new Error('sender offline'))
     await waitForController(controller, s => s.phase === 'failed' && s.error !== null)
+    expect(controller.getSnapshot().connection).toEqual({ kind: 'idle' })
     expect(controller.presentation.viewStage.getSnapshot()).toBe('join-failed')
     expect(observedStages).toEqual(['joining', 'join-failed'])
     expect(observedSurface).toEqual([true])

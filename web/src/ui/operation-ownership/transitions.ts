@@ -122,8 +122,8 @@ export class ReceiveOperationTransitions {
 
   #clearFindingStatus(): void {
     const current = this.#options.snapshot()
-    if (typeof current.status === 'object' && current.status?.kind === 'finding-replacement') {
-      this.#options.publish({ ...current, status: null })
+    if (typeof current.replacementStatus === 'object' && current.replacementStatus?.kind === 'finding') {
+      this.#options.publish({ ...current, replacementStatus: null })
     }
   }
 
@@ -144,7 +144,7 @@ export class ReceiveOperationTransitions {
       this.#options.publish({
         ...this.#options.snapshot(),
         error: null,
-        status: { kind: 'finding-replacement', path: failure.path.join('/') },
+        replacementStatus: { kind: 'finding', path: failure.path.join('/') },
       })
       const found = await findReplacementFile(joined, task, failure, abort.signal)
       if (!this.#isReplacementCurrent(joined, abort)) return
@@ -175,7 +175,7 @@ export class ReceiveOperationTransitions {
       this.#options.publish({
         ...this.#options.snapshot(),
         error: null,
-        status: 'replacement-selected',
+        replacementStatus: 'selected',
       })
       this.#options.beginProjection(joined)
       callbacks?.onPrepared?.()

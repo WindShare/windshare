@@ -13,8 +13,7 @@ import { terminalConnectionBlock } from '../../application/receive/admission'
 import type { ReceiveCoordinator } from '../../application/receive/coordinator'
 import { InitialJoinControl } from '../../receiver/initial-join'
 import {
-  cancelledReceiverSnapshot,
-  dismissedJoinFailureSnapshot,
+  idleReceiverSnapshot,
   joiningReceiverSnapshot,
   type SuspendedShareBrowse,
 } from '../controller-state'
@@ -133,11 +132,11 @@ export class ShareJoinCoordinator {
     this.#options.browse.clearCatalog()
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
-    this.#options.publish(cancelledReceiverSnapshot(this.#options.snapshot()))
+    this.#options.publish(idleReceiverSnapshot(this.#options.snapshot()))
   }
 
   /**
-   * Leave a terminal initial-join failure and return to awaiting-key so DocumentOwner
+   * Leave a terminal initial-join failure and return to idle so DocumentOwner
    * drops the receiver surface back to share-recovery or the portal key form.
    */
   dismissFailure(): void {
@@ -157,7 +156,7 @@ export class ShareJoinCoordinator {
     this.#options.draftScope.reset()
     this.#options.receive.observeConnection(null)
     this.#options.recordIntent('dismiss-join-failure')
-    this.#options.publish(dismissedJoinFailureSnapshot(snapshot))
+    this.#options.publish(idleReceiverSnapshot(snapshot))
   }
 
   dispose(): void {
@@ -310,7 +309,7 @@ export class ShareJoinCoordinator {
       ...this.#options.snapshot(),
       share: suspended.share,
       draft,
-      status: null,
+      replacementStatus: null,
       error,
     }))
     this.#options.browse.publishPage(page)
@@ -326,11 +325,13 @@ export class ShareJoinCoordinator {
     if (this.#options.currentJoinedShare() === undefined && typeof failure !== 'string' && failure.kind === 'relayAccessDenied') {
       connection = { kind: 'unavailable', reason: 'access-denied' }
       this.#options.receive.observeConnection(terminalConnectionBlock(connection))
+    } else if (this.#options.currentJoinedShare() === undefined && connection.kind === 'idle' && connection.join !== undefined) {
+      connection = { kind: 'idle' }
     }
     this.#options.publish({
       ...this.#options.snapshot(),
       phase: 'failed',
-      status: 'stopped',
+      replacementStatus: null,
       connection,
       error: failure,
     })

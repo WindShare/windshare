@@ -295,6 +295,7 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(probing).toEqual({
       tone: 'connecting',
       activeMotion: true,
+      preventPullRefresh: true,
       icon: 'connection',
       title: t.reconnecting,
       subtitle: null,
@@ -350,12 +351,13 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
     expect(capacity.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: false, label: t.pleaseWait })
   })
 
-  it('halts connecting motion if a terminal ended or unavailable connection is observed before stage transition', () => {
+  it('halts connecting motion and releases pull-to-refresh on terminal ended or unavailable connections', () => {
     const ended = presentInitialJoinCard(baseInput({
       connection: { kind: 'ended', reason: 'share-stopped' },
     }))
     expect(ended.tone).toBe('paused')
     expect(ended.activeMotion).toBe(false)
+    expect(ended.preventPullRefresh).toBe(false)
     expect(ended.icon).toBe('alert')
     expect(ended.title).toBe(t.shareEnded)
     expect(ended.reconnect).toBeNull()
@@ -365,12 +367,14 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
       connection: { kind: 'unavailable', reason: 'access-denied' },
     }))
     expect(accessDenied.activeMotion).toBe(false)
+    expect(accessDenied.preventPullRefresh).toBe(false)
     expect(accessDenied.title).toBe(t.relayAccessDenied)
 
     const protocolFailed = presentInitialJoinCard(baseInput({
       connection: { kind: 'unavailable', reason: 'protocol-failed' },
     }))
     expect(protocolFailed.activeMotion).toBe(false)
+    expect(protocolFailed.preventPullRefresh).toBe(false)
     expect(protocolFailed.title).toBe(t.unavailable)
   })
 })
@@ -454,6 +458,7 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
 
     expect(paused.tone).toBe('paused')
     expect(paused.activeMotion).toBe(false)
+    expect(paused.preventPullRefresh).toBe(true)
     expect(paused.reconnect).toEqual({
       emphasis: 'primary',
       disabled: false,

@@ -54,7 +54,7 @@ function ReceiverConnectionDetailsSheet({
   const t = useCopy(receiverCopy).connection
   const source = controller.presentation.connection
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
-  const label = shareConnectionLabel(snapshot.connection, snapshot.phase, snapshot.status, t)
+  const label = shareConnectionLabel(snapshot.connection, snapshot.phase, t)
   return <DetailSheet title={t.encryptionAndConnection} onClose={onClose} returnFocus={returnFocus}>
     <ConnectionDetails status={label} path={snapshot.pathActivity} />
   </DetailSheet>
@@ -75,6 +75,12 @@ export function ReceiverApp({
   const viewStage = useSyncExternalStore(stageSource.subscribe, stageSource.getSnapshot, stageSource.getSnapshot)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const detailsInvoker = useRef<HTMLButtonElement>(null)
+  const canShowDetails = viewStage === 'joining' || viewStage === 'workspace'
+  // Dismiss the connection details sheet immediately when leaving active connection stages
+  // (e.g. joining -> join-failed) so no stale sheet lingers or ghost-reopens on a later link.
+  if (detailsOpen && !canShowDetails) {
+    setDetailsOpen(false)
+  }
   const openDetails = (element: HTMLButtonElement) => {
     detailsInvoker.current = element
     controller.recordExperienceIntent('open-connection-details')
@@ -124,7 +130,7 @@ export function ReceiverApp({
       />
       <ReceiverBrowsing controller={controller} />
     </>}
-    {detailsOpen && <ReceiverConnectionDetailsSheet
+    {canShowDetails && detailsOpen && <ReceiverConnectionDetailsSheet
       controller={controller}
       returnFocus={detailsInvoker}
       onClose={closeDetails}

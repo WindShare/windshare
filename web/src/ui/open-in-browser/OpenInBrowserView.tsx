@@ -53,8 +53,8 @@ function CornerArrowIcon() {
 }
 
 function FooterControls() {
-  // Keep footer controls styled by open-in-browser.css explicit light/dark tokens so
-  // older Android WeChat XWeb and iOS WKWebView never depend on CSS light-dark().
+  // Keep footer controls styled by open-in-browser.css so the in-app handoff guide
+  // retains its own chrome-free layout and palette decoupled from AppShell and shell/theme.css.
   return <footer className="open-browser-footer">
     <div className="open-browser-controls">
       <label className="open-browser-lang-wrap">

@@ -1,6 +1,6 @@
 import { receiverCopy } from '../locales/receiver'
 import type { InitialJoinState } from '../../receiver/initial-join'
-import type { ReceiverSnapshot } from '../model'
+import type { ReceiverSnapshot, ReplacementStatus } from '../model'
 import type { TaskBlocking } from '../tasks'
 
 export function downloadScopeLabel(share: ReceiverSnapshot['share'], draft: ReceiverSnapshot['draft'], t = receiverCopy.en.saving): string {
@@ -9,7 +9,7 @@ export function downloadScopeLabel(share: ReceiverSnapshot['share'], draft: Rece
   return draft.scope === 'current-folder' ? t.downloadFolder : t.downloadAll
 }
 
-export function shareConnectionLabel(connection: ReceiverSnapshot['connection'], phase: ReceiverSnapshot['phase'], status: ReceiverSnapshot['status'], t = receiverCopy.en.connection): string {
+export function shareConnectionLabel(connection: ReceiverSnapshot['connection'], phase: ReceiverSnapshot['phase'], t = receiverCopy.en.connection): string {
   switch (connection.kind) {
     case 'connected': return t.senderConnected
     case 'reconnecting': return connection.activity.kind === 'waiting' ? t.waitingReconnect : t.reconnecting
@@ -18,7 +18,7 @@ export function shareConnectionLabel(connection: ReceiverSnapshot['connection'],
     case 'idle': {
       const join = connection.join
       if (join !== undefined) return initialJoinLabel(join, t)
-      return phase === 'joining' ? t.connectingSender : receiverStatus(status, t)
+      return phase === 'joining' ? t.connectingSender : ''
     }
   }
 }
@@ -52,14 +52,6 @@ export function taskConnectionBlocking(connection: ReceiverSnapshot['connection'
   return null
 }
 
-export function receiverStatus(status: ReceiverSnapshot['status'], t = receiverCopy.en.connection): string {
-  switch (status) {
-    case null: return ''
-    case 'enter-key': return t.enterKey
-    case 'connecting': return t.connectingSender
-    case 'cancelled': return t.joinCancelled
-    case 'stopped': return t.receiverStopped
-    case 'replacement-selected': return t.replacementSelected
-    default: return t.findingReplacement(status.path)
-  }
+export function replacementStatusLabel(status: ReplacementStatus, t = receiverCopy.en.connection): string {
+  return status === 'selected' ? t.replacementSelected : t.findingReplacement(status.path)
 }

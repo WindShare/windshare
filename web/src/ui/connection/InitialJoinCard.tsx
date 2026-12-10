@@ -147,7 +147,7 @@ export function InitialJoinCard({
     tone={model.tone}
     activeMotion={model.activeMotion}
     motionDelayMs={motionDelayMs}
-    preventPullRefresh
+    preventPullRefresh={model.preventPullRefresh}
     icon={model.icon}
     title={model.title}
     subtitle={model.subtitle}

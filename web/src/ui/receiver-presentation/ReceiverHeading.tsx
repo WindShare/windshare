@@ -5,7 +5,7 @@ import type { ReceiverController } from '../controller'
 import { AppIcon } from '../controls/AppIcon'
 import { FailureNotice } from '../controls/FailureNotice'
 import { DiagnosticsEntry } from '../diagnostics/DiagnosticsEntry'
-import { receiverStatus, shareConnectionLabel } from '../experience/share-presentation'
+import { replacementStatusLabel, shareConnectionLabel } from '../experience/share-presentation'
 import { receiverCopy } from '../locales/receiver'
 import { shellCopy } from '../locales/shell'
 import { usePreferences } from '../preferences/use-preferences'
@@ -22,13 +22,10 @@ export function ReceiverHeading({ controller, actions, onOpenDetails }: {
   const browsing = controller.presentation.browsing
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
   const { share } = useSyncExternalStore(browsing.subscribe, browsing.getSnapshot, browsing.getSnapshot)
-  const label = shareConnectionLabel(snapshot.connection, snapshot.phase, snapshot.status, t)
+  const label = shareConnectionLabel(snapshot.connection, snapshot.phase, t)
   const title = share?.name ?? shell.sharedFiles
-  const replacementNotice = share !== null && (
-    snapshot.status === 'replacement-selected' ||
-    (typeof snapshot.status === 'object' && snapshot.status !== null)
-  )
-    ? receiverStatus(snapshot.status, t)
+  const replacementNotice = share !== null && snapshot.replacementStatus !== null
+    ? replacementStatusLabel(snapshot.replacementStatus, t)
     : null
   return <>
     <div className="share-hero">
