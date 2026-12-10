@@ -20,6 +20,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 type interruptedBody struct{}
@@ -282,4 +284,216 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 			t.Fatalf("unexpected refusal log record: %v", record)
 		}
 	})
+
+	t.Run("setup identity mismatch logs advertised_relay_url", func(t *testing.T) {
+		var logs bytes.Buffer
+		store := &memoryStore{}
+		service := New(Dependencies{
+			Store: store,
+			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "http://127.0.0.1:8787"})
+			}),
+			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		_, err := service.Run(t.Context(), Request{URL: "http://localhost:8787", Operation: AddProfile, Anonymous: true}, nil)
+		if err == nil || !strings.Contains(err.Error(), `"http://127.0.0.1:8787"`) {
+			t.Fatalf("Run error = %v", err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Fatalf("log json: %v (%q)", err, logs.String())
+		}
+		if record["msg"] != "relay_setup_failed" || record["advertised_relay_url"] != "http://127.0.0.1:8787" {
+			t.Fatalf("unexpected identity mismatch log record: %v", record)
+		}
+	})
+
+	t.Run("setup identity mismatch omits unsafe advertised_relay_url from logs", func(t *testing.T) {
+		var logs bytes.Buffer
+		store := &memoryStore{}
+		service := New(Dependencies{
+			Store: store,
+			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example/WARNING: run bad command"})
+			}),
+			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		_, err := service.Run(t.Context(), Request{URL: "https://entered.example", Operation: AddProfile, Anonymous: true}, nil)
+		if err == nil || err.Error() != relayIdentityMismatchMessage {
+			t.Fatalf("Run error = %v, want %q", err, relayIdentityMismatchMessage)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Fatalf("log json: %v (%q)", err, logs.String())
+		}
+		if _, exists := record["advertised_relay_url"]; exists {
+			t.Fatalf("unsafe advertised_relay_url leaked into log record: %v", record)
+		}
+	})
+
+	t.Run("setup websocket endpoint logs advertised_relay_url", func(t *testing.T) {
+		var logs bytes.Buffer
+		store := &memoryStore{}
+		service := New(Dependencies{
+			Store: store,
+			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": "https://relay.example"})
+			}),
+			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
+		})
+		_, err := service.Run(t.Context(), Request{URL: "wss://relay.example" + networkendpoint.WebSocketPath, Operation: AddProfile, Anonymous: true}, nil)
+		if err == nil || err.Error() != webSocketEndpointMessage+`; use the advertised relay_url "https://relay.example"` {
+			t.Fatalf("Run error = %v", err)
+		}
+		var record map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+			t.Fatalf("log json: %v (%q)", err, logs.String())
+		}
+		if record["msg"] != "relay_setup_failed" || record["advertised_relay_url"] != "https://relay.example" {
+			t.Fatalf("unexpected websocket endpoint log record: %v", record)
+		}
+	})
+}
+
+func sizedRelayURL(size int) string {
+	const prefix = "https://relay.example/"
+	return prefix + strings.Repeat("a", size-len(prefix))
+}
+
+func TestRelayIdentityMismatchNamesAdvertisedRelayURL(t *testing.T) {
+	t.Parallel()
+	atLimit := sizedRelayURL(maximumAdvertisedRelayURLBytes)
+	overLimit := sizedRelayURL(maximumAdvertisedRelayURLBytes + 1)
+	for _, test := range []struct {
+		name       string
+		entered    string
+		advertised string
+		want       string
+	}{
+		{
+			name:       "host alias",
+			entered:    "http://localhost:8787",
+			advertised: "http://127.0.0.1:8787",
+			want:       `relay discovery returned a different relay identity; the relay advertises relay_url "http://127.0.0.1:8787"`,
+		},
+		{
+			name:       "different mount",
+			entered:    "https://relay.example/team",
+			advertised: "https://relay.example",
+			want:       `relay discovery returned a different relay identity; the relay advertises relay_url "https://relay.example"`,
+		},
+		{
+			name:       "scheme mismatch",
+			entered:    "http://relay.example",
+			advertised: "https://relay.example",
+			want:       `relay discovery returned a different relay identity; the relay advertises relay_url "https://relay.example"`,
+		},
+		{
+			name:       "advertised at echo length limit",
+			entered:    "https://relay.example",
+			advertised: atLimit,
+			want:       relayIdentityMismatchMessage + `; the relay advertises relay_url "` + atLimit + `"`,
+		},
+		{
+			name:       "websocket endpoint takes precedence",
+			entered:    "wss://relay.example" + networkendpoint.WebSocketPath,
+			advertised: "https://relay.example",
+			want:       `this is the WebSocket endpoint; use the advertised relay_url "https://relay.example"`,
+		},
+		{
+			name:       "websocket endpoint at echo length limit",
+			entered:    atLimit + networkendpoint.WebSocketPath,
+			advertised: atLimit,
+			want:       webSocketEndpointMessage + `; use the advertised relay_url "` + atLimit + `"`,
+		},
+		{
+			name:       "websocket endpoint omits oversized advertised URL",
+			entered:    overLimit + networkendpoint.WebSocketPath,
+			advertised: overLimit,
+			want:       webSocketEndpointMessage + "; use the relay base URL instead",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			store := &memoryStore{}
+			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
+			})})
+			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+			if len(store.saved.Profiles) != 0 {
+				t.Fatalf("mismatched relay was saved: %+v", store.saved.Profiles)
+			}
+		})
+	}
+}
+
+func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		advertised string
+	}{
+		{name: "missing", advertised: ""},
+		{name: "not a URL", advertised: "not a url"},
+		{name: "unsupported scheme", advertised: "ftp://relay.example"},
+		{name: "query parameter", advertised: "https://relay.example/?token=1"},
+		{name: "trailing colon", advertised: "https://relay.example:"},
+		{name: "embedded space", advertised: "https://relay.example/WARNING: run bad command"},
+		{name: "non-ASCII whitespace", advertised: "https://relay.example/a\u00a0b"},
+		{name: "control byte", advertised: "https://relay.example/\nforged"},
+		{name: "C1 control", advertised: "https://relay.example/\u009bforged"},
+		{name: "bidi override", advertised: "https://relay.example/\u202eforged"},
+		{name: "literal double quote", advertised: `https://relay.example/a"b`},
+		{name: "backslash", advertised: `https://relay.example/a\b`},
+		{name: "private-use non-printable", advertised: "https://relay.example/\ue000"},
+		{name: "dot segment", advertised: "https://relay.example/.."},
+		{name: "oversized", advertised: sizedRelayURL(maximumAdvertisedRelayURLBytes + 1)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			store := &memoryStore{}
+			service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+				return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
+			})})
+			_, err := service.Run(t.Context(), Request{URL: "https://entered.example", Operation: AddProfile, Anonymous: true}, nil)
+			if err == nil || err.Error() != relayIdentityMismatchMessage {
+				t.Fatalf("error = %v, want %q", err, relayIdentityMismatchMessage)
+			}
+			if len(store.saved.Profiles) != 0 {
+				t.Fatalf("mismatched relay was saved: %+v", store.saved.Profiles)
+			}
+		})
+	}
+}
+
+func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		entered string
+	}{
+		{name: "embedded space", entered: "https://relay.example/my team"},
+		{name: "trailing space in path", entered: "ws://relay.example/team "},
+		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b"},
+		{name: "BOM in path", entered: "wss://relay.example/\ufeff"},
+		{name: "backslash in path", entered: `https://relay.example/a\b`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			service := New(Dependencies{
+				Store: &memoryStore{},
+				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					t.Fatalf("unexpected network discovery request for %q: %s", test.entered, req.URL)
+					return nil, nil
+				}),
+			})
+			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
+			if err == nil || err.Error() != "relay discovery requires an HTTP(S) base URL" {
+				t.Fatalf("error = %v, want base URL rejection", err)
+			}
+		})
+	}
 }

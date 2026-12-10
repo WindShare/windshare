@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/url"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -166,9 +165,7 @@ func validUserCode(code string) bool {
 	if code == "" || len(code) > maximumUserCodeBytes || !utf8.ValidString(code) || strings.TrimSpace(code) != code {
 		return false
 	}
-	return !strings.ContainsFunc(code, func(r rune) bool {
-		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r)
-	})
+	return !strings.ContainsFunc(code, isUnsafeControlOrFormatRune)
 }
 
 // validEnrollment checks the console origin binding, user code safety, and
