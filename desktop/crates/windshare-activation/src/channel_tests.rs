@@ -18,6 +18,18 @@ fn unset_and_known_install_channels_resolve_strictly() {
     assert_eq!(InstallChannel::Release.as_str(), RELEASE);
     assert_eq!(InstallChannel::Development.to_string(), DEVELOPMENT);
     assert_eq!(InstallChannel::Release.to_string(), RELEASE);
+    assert_eq!(
+        InstallChannel::Development.desktop_app_id(),
+        "top.ourworld.WindShare.Development"
+    );
+    assert_eq!(
+        InstallChannel::Release.desktop_app_id(),
+        "top.ourworld.WindShare"
+    );
+    assert_ne!(
+        InstallChannel::Development.desktop_app_id(),
+        InstallChannel::Release.desktop_app_id()
+    );
 }
 
 #[test]

@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Prevent Bash 5.2+ from expanding '&' in template replacements when $HOME contains '&'.
+shopt -u patsub_replacement 2>/dev/null || true
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/install-meta.sh"
+
+MODE="auto"
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --user) MODE="user" ;;
+    --system) MODE="system" ;;
+    -h|--help)
+      echo "Usage: $0 [--user | --system]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+  shift
+done
+
+if [[ "$MODE" == "auto" ]]; then
+  if [[ "$(id -u)" -eq 0 ]]; then
+    MODE="system"
+  else
+    MODE="user"
+  fi
+fi
+
+# System installs must remain world-readable even under restrictive root umasks.
+if [[ "$MODE" == "system" ]]; then
+  umask 022
+fi
+
+detect_nautilus_ext_dir() {
+  if command -v pkg-config >/dev/null 2>&1; then
+    local pc_dir
+    pc_dir="$(pkg-config --variable=extensiondir libnautilus-extension-4 2>/dev/null || true)"
+    if [[ -n "$pc_dir" ]]; then
+      printf '%s\n' "$pc_dir"
+      return
+    fi
+  fi
+  for candidate in \
+    "/usr/lib/${MULTIARCH}/nautilus/extensions-4" \
+    "/usr/lib64/nautilus/extensions-4" \
+    "/usr/lib/nautilus/extensions-4"; do
+    if [[ -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+  printf '/usr/lib/%s/nautilus/extensions-4\n' "$MULTIARCH"
+}
+
+quote_desktop() {
+  local value="$1"
+  if [[ "$value" =~ [[:space:]\"\'\\\`\$\<\>\~\|\&\;\*\?\#\(\)] ]]; then
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    value="${value//\$/\\\$}"
+    value="${value//\`/\\\`}"
+    printf '"%s"' "$value"
+  else
+    printf '%s' "$value"
+  fi
+}
+
+quote_shell() {
+  local value="$1"
+  printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
+render_template() {
+  local template_path="$1"
+  local placeholder="$2"
+  local replacement="$3"
+  local destination="$4"
+  local mode="$5"
+  local content
+  content="$(<"$template_path")"
+  printf '%s\n' "${content//"$placeholder"/$replacement}" > "$destination"
+  chmod "$mode" "$destination"
+}
+
+preferred_locale() {
+  local primary="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+  case "$primary" in
+    C|POSIX|C.*)
+      printf '%s\n' "$primary"
+      return
+      ;;
+  esac
+  if [[ -n "${LANGUAGE:-}" ]]; then
+    local first="${LANGUAGE%%:*}"
+    if [[ -n "$first" ]]; then
+      printf '%s\n' "$first"
+      return
+    fi
+  fi
+  printf '%s\n' "$primary"
+}
+
+write_entries() {
+  local share_dir="$1"
+  local exe_path="$2"
+  local exec_quoted
+  exec_quoted="$(quote_desktop "$exe_path")"
+
+  mkdir -p "$share_dir/applications" "$share_dir/kio/servicemenus" "$share_dir/nemo/actions"
+  render_template \
+    "$SCRIPT_DIR/templates/app.desktop.in" \
+    "@WINDSHARE_EXEC@" \
+    "$exec_quoted" \
+    "$share_dir/applications/${APP_ID}.desktop" \
+    0644
+
+  render_template \
+    "$SCRIPT_DIR/templates/dolphin-kf6.desktop.in" \
+    "@WINDSHARE_EXEC@" \
+    "$exec_quoted" \
+    "$share_dir/kio/servicemenus/${SERVICE_MENU_NAME}" \
+    0644
+
+  if [[ "$MODE" == "system" || -d "$share_dir/kservices5/ServiceMenus" ]]; then
+    mkdir -p "$share_dir/kservices5/ServiceMenus"
+    render_template \
+      "$SCRIPT_DIR/templates/dolphin-kf5.desktop.in" \
+      "@WINDSHARE_EXEC@" \
+      "$exec_quoted" \
+      "$share_dir/kservices5/ServiceMenus/${SERVICE_MENU_NAME}" \
+      0644
+  fi
+
+  render_template \
+    "$SCRIPT_DIR/templates/nemo.nemo_action.in" \
+    "@WINDSHARE_EXEC@" \
+    "$exec_quoted" \
+    "$share_dir/nemo/actions/${NEMO_ACTION_NAME}" \
+    0644
+}
+
+warn_shadowing_user_install() {
+  local user_home=""
+  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+    if command -v getent >/dev/null 2>&1; then
+      user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+    fi
+    if [[ -z "$user_home" ]]; then
+      user_home="$(eval echo "~${SUDO_USER}" 2>/dev/null || true)"
+    fi
+  fi
+  if [[ -z "$user_home" || ! -d "$user_home" ]]; then
+    return
+  fi
+  local user_app_dir="${user_home}/.local/lib/windshare/${CHANNEL}"
+  local user_desktop="${user_home}/.local/share/applications/${APP_ID}.desktop"
+  local user_script="${user_home}/.local/share/nautilus/scripts/${SCRIPT_NAME}"
+  if [[ -d "$user_app_dir" || -f "$user_desktop" || -f "$user_script" ]]; then
+    echo "Warning: a current-user WindShare (${CHANNEL}) installation exists for ${SUDO_USER} and will shadow the system install." >&2
+    echo "Run '${user_app_dir}/uninstall.sh --user' (as ${SUDO_USER}) to remove duplicate menus and stale desktop entries." >&2
+  fi
+}
+
+if [[ "$MODE" == "system" ]]; then
+  APP_DIR="/usr/lib/${INSTALL_SUBDIR}"
+  BIN_DIR="/usr/bin"
+  SHARE_DIR="/usr/share"
+else
+  APP_DIR="${HOME}/.local/lib/windshare/${CHANNEL}"
+  BIN_DIR="${HOME}/.local/bin"
+  SHARE_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}"
+fi
+
+mkdir -p "$APP_DIR" "$BIN_DIR" "$SHARE_DIR/icons"
+install -m 0755 "$SCRIPT_DIR/windshare" "$APP_DIR/windshare"
+install -m 0755 "$SCRIPT_DIR/libwindshare_host.so" "$APP_DIR/libwindshare_host.so"
+install -m 0755 "$SCRIPT_DIR/libwindshare_shell.so" "$APP_DIR/libwindshare_shell.so"
+install -m 0644 "$SCRIPT_DIR/LICENSE" "$APP_DIR/LICENSE"
+install -m 0644 "$SCRIPT_DIR/README.txt" "$APP_DIR/README.txt"
+install -m 0644 "$SCRIPT_DIR/install-meta.sh" "$APP_DIR/install-meta.sh"
+install -m 0755 "$SCRIPT_DIR/uninstall.sh" "$APP_DIR/uninstall.sh"
+install -m 0755 "$SCRIPT_DIR/thunar-uca.py" "$APP_DIR/thunar-uca.py"
+
+ln -sfn "$APP_DIR/windshare" "$BIN_DIR/${BIN_NAME}"
+cp -R "$SCRIPT_DIR/icons/hicolor" "$SHARE_DIR/icons/"
+if [[ "$MODE" == "system" ]]; then
+  find "$SHARE_DIR/icons/hicolor" -type d -exec chmod 0755 {} +
+  find "$SHARE_DIR/icons/hicolor" -type f -name "${APP_ID}.*" -exec chmod 0644 {} +
+fi
+write_entries "$SHARE_DIR" "$APP_DIR/windshare"
+
+NAUTILUS_EXT_DIR="$(detect_nautilus_ext_dir)"
+if [[ "$MODE" == "system" ]]; then
+  mkdir -p "$NAUTILUS_EXT_DIR"
+  ln -sfn "$APP_DIR/libwindshare_shell.so" "$NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
+  echo "Installed native GNOME Nautilus extension: $NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}"
+  echo "If GNOME Files (Nautilus) is already running, run 'nautilus -q' to load the new context menu."
+  warn_shadowing_user_install
+else
+  # Skip the Nautilus script fallback if the matching channel's native system
+  # extension is already installed, avoiding duplicate context menu entries.
+  if [[ ! -e "$NAUTILUS_EXT_DIR/${NAUTILUS_LIB_NAME}" ]]; then
+    mkdir -p "$SHARE_DIR/nautilus/scripts"
+    render_template \
+      "$SCRIPT_DIR/templates/nautilus-script.sh.in" \
+      "@WINDSHARE_EXEC_SH@" \
+      "$(quote_shell "$APP_DIR/windshare")" \
+      "$SHARE_DIR/nautilus/scripts/${SCRIPT_NAME}" \
+      0755
+    echo "Installed user Nautilus script fallback (Scripts submenu)."
+    echo "For top-level GNOME Nautilus menus, uninstall this user install first (${APP_DIR}/uninstall.sh --user), then run 'sudo ./install.sh --system' or install the .deb."
+  fi
+
+  THUNAR_UCA="${XDG_CONFIG_HOME:-${HOME}/.config}/Thunar/uca.xml"
+  if command -v python3 >/dev/null 2>&1 && { command -v thunar >/dev/null 2>&1 || [[ -f "$THUNAR_UCA" ]]; }; then
+    LABEL="$ACTION_LABEL_EN"
+    case "$(preferred_locale)" in
+      zh*|ZH*) LABEL="$ACTION_LABEL_ZH" ;;
+    esac
+    python3 "$APP_DIR/thunar-uca.py" install "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" "$LABEL" "$APP_ID" "$APP_DIR/windshare"
+  fi
+fi
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q "$SHARE_DIR/applications" || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f "$SHARE_DIR/icons/hicolor" || true
+fi
+
+echo "WindShare (${CHANNEL}) installed to ${APP_DIR}."
+echo "Remove with: ${APP_DIR}/uninstall.sh --${MODE}"

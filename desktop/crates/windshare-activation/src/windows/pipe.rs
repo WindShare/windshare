@@ -229,3 +229,13 @@ impl Pipe {
         Ok(transferred as usize)
     }
 }
+
+impl crate::transport::Channel for Pipe {
+    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
+        Self::send(self, value, deadline)
+    }
+
+    fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
+        Self::receive(self, deadline)
+    }
+}

@@ -1,0 +1,134 @@
+use crate::{
+    Reply, Request,
+    transport::{AcceptOutcome, Channel, Transport},
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+const ACCEPT_POLL: Duration = Duration::from_millis(100);
+pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct Server {
+    closing: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Starts the background single-instance listener for the active platform scope.
+    /// # Errors
+    /// Returns listener binding or worker thread creation errors before accepting connections.
+    pub fn start_transport<T: Transport>(
+        transport: T,
+        receive: impl Fn(Request) -> Reply + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        let listener = transport.bind_owner()?;
+        Self::spawn_with_listener(transport, listener, receive)
+    }
+
+    pub fn spawn_with_listener<T: Transport>(
+        transport: T,
+        mut listener: T::Listener,
+        receive: impl Fn(Request) -> Reply + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        let closing = Arc::new(AtomicBool::new(false));
+        let stop = closing.clone();
+        let worker = std::thread::Builder::new()
+            .name("windshare-activation".into())
+            .spawn(move || run(&transport, &mut listener, &stop, &receive))?;
+        Ok(Self {
+            closing,
+            worker: Some(worker),
+        })
+    }
+}
+
+fn run<T: Transport>(
+    transport: &T,
+    listener: &mut T::Listener,
+    stop: &AtomicBool,
+    receive: &impl Fn(Request) -> Reply,
+) {
+    let endpoint = transport.endpoint_label();
+    let span = tracing::info_span!(
+        "activation.listener",
+        session = std::process::id(),
+        endpoint = %endpoint
+    );
+    let _entered = span.enter();
+    while !stop.load(Ordering::Acquire) {
+        match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
+            AcceptOutcome::Accepted(connection) => {
+                let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+                if let Err(error) = serve(&connection, deadline, receive) {
+                    tracing::warn!(event = "activation.connection_failed", %error);
+                }
+                if let Err(error) = transport.after_serve(listener, connection) {
+                    tracing::error!(event = "activation.listener_failed", %error);
+                    break;
+                }
+            }
+            AcceptOutcome::TimedOut => {}
+            AcceptOutcome::Retryable(error) => {
+                tracing::warn!(event = "activation.accept_failed", %error);
+            }
+            AcceptOutcome::Fatal(error) => {
+                tracing::error!(event = "activation.listener_failed", %error);
+                break;
+            }
+        }
+    }
+}
+
+fn serve<C: Channel>(
+    connection: &C,
+    deadline: Instant,
+    receive: &impl Fn(Request) -> Reply,
+) -> anyhow::Result<()> {
+    let request = connection.receive(deadline)?;
+    connection.send(&receive(request), deadline)?;
+    // Wait within this exchange's deadline so closing the server side cannot
+    // race the client's read of the acceptance reply.
+    let _: () = connection.receive(deadline)?;
+    Ok(())
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ExchangeFailure {
+    NotConnected(anyhow::Error),
+    DeliveryUncertain(anyhow::Error),
+}
+
+pub fn exchange<T: Transport>(
+    transport: &T,
+    request: &Request,
+    deadline: Instant,
+) -> Result<Reply, ExchangeFailure> {
+    let allow_foreground = matches!(request, Request::Activate { .. });
+    let connection = transport
+        .connect_owner(allow_foreground)
+        .map_err(ExchangeFailure::NotConnected)?;
+    let deadline = deadline.min(Instant::now() + EXCHANGE_TIMEOUT);
+    connection
+        .send(request, deadline)
+        .map_err(ExchangeFailure::DeliveryUncertain)?;
+    let reply = connection
+        .receive(deadline)
+        .map_err(ExchangeFailure::DeliveryUncertain)?;
+    let _ = connection.send(&(), deadline);
+    Ok(reply)
+}

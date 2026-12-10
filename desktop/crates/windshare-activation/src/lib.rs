@@ -1,14 +1,26 @@
-//! Native entry points carry intent; only the application owns shares.
 mod channel;
+pub mod dispatch;
 mod intent;
 pub mod launch;
+#[cfg(target_os = "linux")]
+pub mod linux;
+mod platform;
 pub mod protocol;
+#[cfg(any(windows, target_os = "linux", test))]
+mod server;
+mod transport;
 #[cfg(windows)]
 pub mod windows;
 
 pub use channel::InstallChannel;
+pub use dispatch::DISPATCH_TIMEOUT;
 pub use intent::{EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
-pub use protocol::{Activation, Phase, Reply, Request};
+#[cfg(feature = "window")]
+pub use platform::present_window;
+pub use platform::{
+    InstanceOwner, Scope, Server, deliver, receive_dispatch, show_failure, startup_activation_token,
+};
+pub use protocol::{Activation, ActivationToken, DispatchEnvelope, Phase, Reply, Request};
 
 #[cfg(test)]
 #[path = "intent_tests.rs"]

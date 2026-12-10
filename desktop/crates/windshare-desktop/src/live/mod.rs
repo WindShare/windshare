@@ -23,32 +23,30 @@ pub enum RunError {
 }
 
 pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
-    #[cfg(windows)]
-    let scope = windshare_activation::windows::Scope::current()
+    let scope = windshare_activation::Scope::current()
         .map_err(|error| RunError::Launch(error.to_string()))?;
-    #[cfg(windows)]
     let Some(_owner) = scope
         .elect()
         .map_err(|error| RunError::Launch(error.to_string()))?
     else {
-        return windshare_activation::windows::dispatch::deliver(
+        return windshare_activation::deliver(
             &scope,
             &activation,
+            windshare_activation::startup_activation_token(),
             &std::env::current_exe().map_err(|error| RunError::Launch(error.to_string()))?,
         )
         .map_err(|error| RunError::Launch(error.to_string()));
     };
     let application = application::Application::new();
-    #[cfg(windows)]
     let _server = {
         let receiver = application.clone();
-        windshare_activation::windows::Server::start(scope, move |request| {
-            receiver.receive(request)
-        })
-        .map_err(|error| RunError::Launch(error.to_string()))?
+        windshare_activation::Server::start(scope, move |request| receiver.receive(request))
+            .map_err(|error| RunError::Launch(error.to_string()))?
     };
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
     application.start(controller.clone());
+    // Cold-start Wayland `XDG_ACTIVATION_TOKEN` is consumed directly by GPUI on
+    // initial window creation; only warm handoffs carry a token via IPC.
     application.submit(activation).map_err(RunError::Launch)?;
     let application_controller = controller.clone();
     let event_application = application.clone();
@@ -82,7 +80,11 @@ pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(820.), px(620.))),
-                app_id: Some("windshare.desktop".into()),
+                app_id: Some(
+                    windshare_activation::InstallChannel::current()
+                        .desktop_app_id()
+                        .into(),
+                ),
                 ..Default::default()
             };
             cx.open_window(options, |window, cx| {

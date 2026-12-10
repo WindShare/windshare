@@ -29,7 +29,7 @@ impl ShareOwner for Owner {
 }
 fn intent() -> ShareIntent {
     ShareIntent::new(
-        EntrySource::Explorer,
+        EntrySource::FileManager,
         vec![std::env::temp_dir().join("fixture")],
     )
 }
@@ -37,6 +37,7 @@ fn request(app: &Application<Owner>, intent: ShareIntent) -> Request {
     Request::Activate {
         instance: app.instance,
         activation: Activation::ShareSelection(intent),
+        activation_token: None,
     }
 }
 
@@ -115,9 +116,48 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
         app.receive(Request::Activate {
             instance: IntentId::new(),
             activation: Activation::ShowWindow,
+            activation_token: None,
         }),
         Reply::Rejected { .. }
     ));
+}
+
+#[test]
+fn activation_token_is_retained_until_drained_and_replaced_by_newer_activation() {
+    let app = Application::new();
+    let owner = Owner::default();
+    app.start(owner);
+    let first = intent();
+    let second = intent();
+    assert!(matches!(
+        app.receive(Request::Activate {
+            instance: app.instance,
+            activation: Activation::ShareSelection(first.clone()),
+            activation_token: ActivationToken::parse("tok-1"),
+        }),
+        Reply::Accepted { .. }
+    ));
+    assert!(matches!(
+        app.receive(Request::Activate {
+            instance: app.instance,
+            activation: Activation::ShareSelection(second.clone()),
+            activation_token: ActivationToken::parse("tok-2"),
+        }),
+        Reply::Accepted { .. }
+    ));
+    let batch = app.drain_pending();
+    assert_eq!(
+        batch.items,
+        vec![
+            Presentation::Share(first.id.to_string()),
+            Presentation::Share(second.id.to_string()),
+        ]
+    );
+    assert_eq!(
+        batch.activation_token.as_ref().map(ActivationToken::as_str),
+        Some("tok-2")
+    );
+    assert_eq!(app.drain_pending().activation_token, None);
 }
 
 #[test]

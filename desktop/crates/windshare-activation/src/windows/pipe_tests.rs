@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Activation, InstallChannel, IntentId, Phase, Reply, Request};
+use crate::{Activation, InstallChannel, IntentId, Phase, Reply, Request, Server};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -52,6 +52,7 @@ fn pipe_exchanges_bound_session_identity_and_preserve_retried_intent() {
         Request::Activate {
             instance: target,
             activation,
+            ..
         } => {
             assert_eq!(target, instance);
             capture.lock().unwrap().push(activation);
@@ -61,18 +62,23 @@ fn pipe_exchanges_bound_session_identity_and_preserve_retried_intent() {
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     assert!(
-        matches!(server::exchange(&scope, &Request::Probe, deadline).unwrap(), Reply::Status { instance: id, .. } if id == instance)
+        matches!(crate::server::exchange(&scope, &Request::Probe, deadline).unwrap(), Reply::Status { instance: id, .. } if id == instance)
     );
     // Reconnection may land in the brief listener replacement interval.
     let activation = Activation::ShareSelection(crate::ShareIntent::new(
-        crate::EntrySource::Explorer,
+        crate::EntrySource::FileManager,
         vec![std::env::current_dir().unwrap().join("原生.txt")],
     ));
     for _ in 0..2 {
         let scope = scope.clone();
         let activation = activation.clone();
         std::thread::spawn(move || {
-            dispatch::deliver(&scope, &activation, std::path::Path::new("must-not-launch"))
+            crate::deliver(
+                &scope,
+                &activation,
+                None,
+                std::path::Path::new("must-not-launch"),
+            )
         })
         .join()
         .unwrap()
@@ -96,7 +102,7 @@ fn accept_timeouts_preserve_the_listener_for_a_later_client() {
         );
     }
     let client = pipe::Pipe::connect(&scope.pipe).unwrap();
-    let deadline = Instant::now() + server::EXCHANGE_TIMEOUT;
+    let deadline = Instant::now() + crate::server::EXCHANGE_TIMEOUT;
     server.accept(deadline).unwrap();
     client.send(&Request::Probe, deadline).unwrap();
     assert!(matches!(server.receive(deadline).unwrap(), Request::Probe));

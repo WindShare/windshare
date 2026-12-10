@@ -1,7 +1,7 @@
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(windows)]
-mod command;
-#[cfg(windows)]
-mod factory;
+mod windows;
 
 use windshare_activation::InstallChannel;
 

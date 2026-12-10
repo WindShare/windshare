@@ -1,21 +1,34 @@
-import { copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop } from './build.mjs';
 import { identity, writeIdentity } from './install/identity.mjs';
+import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
+import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
 
 const desktop = dirname(fileURLToPath(import.meta.url));
 const root = dirname(desktop);
 const profile = process.argv[2] ?? 'release';
 if (!['debug', 'release'].includes(profile)) throw new Error('Expected debug or release profile');
 const cargo = process.argv.length > 3 ? process.argv.slice(3) : ['rustup', 'run', 'stable', 'cargo'];
-const configuration = identity({
-  channel: process.env.WINDSHARE_INSTALL_CHANNEL ?? 'development',
-  publisher: process.env.WINDSHARE_PACKAGE_PUBLISHER,
-  version: process.env.WINDSHARE_PACKAGE_VERSION,
-  architecture: process.arch === 'arm64' ? 'arm64' : 'x64',
-});
+const channel = process.env.WINDSHARE_INSTALL_CHANNEL ?? 'development';
+const architecture = process.arch === 'arm64' ? 'arm64' : 'x64';
+const windowsConfig = process.platform === 'win32'
+  ? identity({
+    channel,
+    publisher: process.env.WINDSHARE_PACKAGE_PUBLISHER,
+    version: process.env.WINDSHARE_PACKAGE_VERSION,
+    architecture,
+  })
+  : null;
+const linuxConfig = process.platform === 'linux'
+  ? linuxIdentity({
+    channel,
+    version: process.env.WINDSHARE_PACKAGE_VERSION,
+    architecture,
+  })
+  : null;
 const artifacts = await buildDesktop([
   ...cargo, 'build', '--workspace', '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
   '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
@@ -35,11 +48,12 @@ await writeFile(join(staging, 'README.txt'),
   'Closing asks before stopping unfinished shares, then waits for shutdown.\n' +
   'Windows 11: powershell.exe -File install.ps1 (requires a Windows-trusted signing certificate).\n' +
   'Development package: powershell.exe -File install.ps1 -DevelopmentRegistration (Developer Mode required).\n' +
-  'Remove with the installed uninstall.ps1. Updates/removal wait for app and shell release.\n');
+  'Linux: ./install.sh (current user) or sudo ./install.sh --system (top-level GNOME Nautilus menu), or install the .deb package.\n' +
+  'Remove with uninstall.ps1 (Windows) or uninstall.sh (Linux).\n');
 if (process.platform === 'win32') {
   if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
   const identityDirectory = join(staging, 'identity');
-  await writeIdentity(identityDirectory, configuration);
+  await writeIdentity(identityDirectory, windowsConfig);
   const assetDirectory = join(staging, 'Assets');
   const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
     '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--', assetDirectory], { stdio: 'inherit' });
@@ -52,6 +66,21 @@ if (process.platform === 'win32') {
     '-File', join(desktop, 'install', 'build-identity.ps1'), '-Directory', staging], { stdio: 'inherit' });
   if (identityBuild.error || identityBuild.status !== 0) throw identityBuild.error ?? new Error('Identity package build failed');
 }
+if (process.platform === 'linux') {
+  if (!artifacts.shell) throw new Error('Cargo did not report the Linux Nautilus shell extension');
+  const iconDirectory = join(staging, 'icons');
+  const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
+    '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
+    '--linux', linuxConfig.appId, iconDirectory], { stdio: 'inherit' });
+  if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
+  await writeLinuxMeta(staging, linuxConfig);
+  await writeLinuxTemplates(staging, linuxConfig);
+  for (const script of ['install.sh', 'uninstall.sh', 'thunar-uca.py']) {
+    const destination = join(staging, script);
+    await copyFile(join(desktop, 'install', 'linux', script), destination);
+    await chmod(destination, 0o755);
+  }
+}
 const check = spawnSync(join(staging, executable), ['--host-check'], { cwd: staging, timeout: 60_000 });
 if (check.error || check.status !== 0) throw check.error ?? new Error('Packaged host check failed');
 const archive = join(output, `windshare-${process.platform}-${process.arch}-${profile}.tar.gz`);
@@ -60,4 +89,11 @@ if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive
 const { createHash } = await import('node:crypto');
 const hash = createHash('sha256').update(await readFile(archive)).digest('hex');
 await writeFile(archive + '.sha256', hash + '\n');
-console.log(JSON.stringify({ directory: staging, archive, sha256: hash }));
+let deb = null;
+let debSha256 = null;
+if (process.platform === 'linux' && hasDpkgDeb()) {
+  deb = await buildDebPackage({ staging, outputDir: output, id: linuxConfig });
+  debSha256 = createHash('sha256').update(await readFile(deb)).digest('hex');
+  await writeFile(deb + '.sha256', debSha256 + '\n');
+}
+console.log(JSON.stringify({ directory: staging, archive, sha256: hash, ...(deb ? { deb, debSha256 } : {}) }));

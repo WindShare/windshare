@@ -8,15 +8,34 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+window = [
+  "dep:raw-window-handle",
+  "dep:wayland-backend",
+  "dep:wayland-client",
+  "dep:wayland-protocols",
+]
+
 [dependencies]
-async-channel = "2.5.0"
+raw-window-handle = { version = "0.6.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing.workspace = true
 anyhow.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+wayland-backend = { version = "0.3.15", features = ["client_system", "dlopen"], optional = true }
+wayland-client = { version = "0.31.11", optional = true }
+wayland-protocols = { version = "0.32.9", features = ["client", "staging"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile.workspace = true
+
 [target.'cfg(windows)'.dependencies]
+async-channel = "2.5.0"
 windows-core = "0.62.2"
 windows-future = "0.3.2"
 

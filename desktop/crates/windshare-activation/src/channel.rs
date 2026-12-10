@@ -35,6 +35,14 @@ impl InstallChannel {
         }
     }
 
+    /// XDG / Wayland application ID matching the installed `.desktop` basename.
+    pub const fn desktop_app_id(self) -> &'static str {
+        match self {
+            Self::Development => "top.ourworld.WindShare.Development",
+            Self::Release => "top.ourworld.WindShare",
+        }
+    }
+
     const fn from_env(raw: Option<&str>) -> Result<Self, &'static str> {
         match raw {
             None => Ok(Self::Development),

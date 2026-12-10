@@ -1,0 +1,216 @@
+use crate::{
+    Activation, ActivationToken, IntentId, Phase, Reply, Request,
+    server::{ExchangeFailure, exchange},
+    transport::{ExitOutcome, OwnerProcess, Transport},
+};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+pub const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_INTERVAL: Duration = Duration::from_millis(75);
+// Cap owner spawns so a broken executable or race loop can never turn into a
+// 30-second process/notification storm. Two attempts allow one clean retry when
+// a concurrent cold launcher wins election and exits before we connect.
+const MAX_OWNER_LAUNCHES: u32 = 2;
+
+/// Reconnects preserve the intent and the application session that might own it.
+/// # Errors
+/// Returns an explicit failure if acceptance cannot be confirmed before the deadline.
+pub(crate) fn deliver<T: Transport>(
+    transport: &T,
+    activation: &Activation,
+    activation_token: Option<ActivationToken>,
+    executable: &Path,
+) -> anyhow::Result<()> {
+    deliver_with_options(
+        transport,
+        activation,
+        activation_token,
+        executable,
+        DISPATCH_TIMEOUT,
+        RETRY_INTERVAL,
+    )
+}
+
+pub(crate) fn deliver_with_options<T: Transport>(
+    transport: &T,
+    activation: &Activation,
+    mut activation_token: Option<ActivationToken>,
+    executable: &Path,
+    timeout: Duration,
+    retry_interval: Duration,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut state = DeliveryState::<T::Process>::default();
+    loop {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "WindShare did not accept the selection in time. Retry from {}.",
+            transport.retry_target()
+        );
+        let request = state
+            .instance
+            .map_or(Request::Probe, |instance| Request::Activate {
+                instance,
+                activation: activation.clone(),
+                activation_token: activation_token.clone(),
+            });
+        match exchange(transport, &request, deadline) {
+            Ok(Reply::Accepted { instance: accepted }) => {
+                anyhow::ensure!(
+                    state.instance == Some(accepted),
+                    "Unexpected application session"
+                );
+                tracing::info!(
+                    event = "activation.application_accepted",
+                    instance = %accepted,
+                    intent = ?activation_id(activation),
+                    elapsed_ms = started.elapsed().as_millis()
+                );
+                return Ok(());
+            }
+            Ok(Reply::Status {
+                instance: current,
+                phase,
+            }) => {
+                if state.instance.is_some_and(|previous| previous != current)
+                    && state.may_be_accepted
+                {
+                    anyhow::bail!(
+                        "WindShare restarted before confirming the selection. Retry from {}.",
+                        transport.retry_target()
+                    );
+                }
+                let discovered_running = state.instance.is_none() && phase == Phase::Running;
+                state.instance = (phase != Phase::Closing).then_some(current);
+                if discovered_running {
+                    // Send Activate immediately once Probe confirms a live owner
+                    // rather than paying a retry backoff on every warm handoff.
+                    continue;
+                }
+            }
+            Ok(Reply::Closing) => {
+                state.instance = None;
+                state.may_be_accepted = false;
+            }
+            Ok(Reply::Starting) => {
+                state.may_be_accepted = false;
+            }
+            Ok(Reply::Rejected { message }) => anyhow::bail!("{message}"),
+            Err(failure) => {
+                handle_exchange_failure(
+                    transport,
+                    activation,
+                    &mut activation_token,
+                    executable,
+                    &request,
+                    failure,
+                    &mut state,
+                )?;
+            }
+        }
+        std::thread::sleep(retry_interval);
+    }
+}
+
+struct DeliveryState<P> {
+    instance: Option<IntentId>,
+    child: Option<P>,
+    launches: u32,
+    may_be_accepted: bool,
+}
+
+impl<P> Default for DeliveryState<P> {
+    fn default() -> Self {
+        Self {
+            instance: None,
+            child: None,
+            launches: 0,
+            may_be_accepted: false,
+        }
+    }
+}
+
+fn handle_exchange_failure<T: Transport>(
+    transport: &T,
+    activation: &Activation,
+    activation_token: &mut Option<ActivationToken>,
+    executable: &Path,
+    request: &Request,
+    failure: ExchangeFailure,
+    state: &mut DeliveryState<T::Process>,
+) -> anyhow::Result<()> {
+    let error = match failure {
+        ExchangeFailure::NotConnected(error) => error,
+        ExchangeFailure::DeliveryUncertain(error) => {
+            state.may_be_accepted |= matches!(request, Request::Activate { .. });
+            error
+        }
+    };
+    tracing::debug!(
+        event = "activation.reconnecting",
+        %error,
+        may_be_accepted = state.may_be_accepted,
+        instance = ?state.instance
+    );
+    let Some(owner) = transport.elect()? else {
+        return Ok(());
+    };
+    drop(owner);
+    anyhow::ensure!(
+        !state.may_be_accepted,
+        "WindShare exited before confirming the selection. Retry from {}.",
+        transport.retry_target()
+    );
+    if let Some(process) = state.child.as_mut()
+        && let Some(outcome) = process.poll_exit()?
+    {
+        state.child = None;
+        if let ExitOutcome::Failed(_) = outcome {
+            anyhow::bail!(
+                "WindShare exited before starting ({outcome}). Check the desktop log and retry."
+            );
+        }
+    }
+    if state.child.is_none() {
+        anyhow::ensure!(
+            state.launches < MAX_OWNER_LAUNCHES,
+            "WindShare exited repeatedly before becoming ready. Check the desktop log and retry."
+        );
+        // Wayland xdg-activation tokens are single-use: hand the token to the
+        // cold-started owner's environment (consumed by GPUI on initial window
+        // creation) and clear it so Activate does not replay a spent token.
+        let spawn_token = activation_token.take();
+        state.child = Some(transport.spawn_owner(executable, spawn_token.as_ref())?);
+        state.launches += 1;
+        tracing::info!(
+            event = "activation.owner_launched",
+            intent = ?activation_id(activation),
+            attempt = state.launches
+        );
+    }
+    state.instance = None;
+    Ok(())
+}
+
+pub(crate) const fn activation_source(activation: &Activation) -> Option<crate::EntrySource> {
+    match activation {
+        Activation::ShowWindow => None,
+        Activation::ShareSelection(intent) => Some(intent.source),
+    }
+}
+
+const fn activation_id(activation: &Activation) -> Option<IntentId> {
+    match activation {
+        Activation::ShowWindow => None,
+        Activation::ShareSelection(intent) => Some(intent.id),
+    }
+}
+
+#[cfg(test)]
+#[path = "dispatch_tests.rs"]
+mod tests;

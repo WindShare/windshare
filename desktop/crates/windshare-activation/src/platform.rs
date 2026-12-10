@@ -1,0 +1,155 @@
+use crate::{Activation, ActivationToken, Reply, Request};
+#[cfg(feature = "window")]
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::path::Path;
+
+#[cfg(windows)]
+pub type Scope = crate::windows::Scope;
+#[cfg(target_os = "linux")]
+pub type Scope = crate::linux::Scope;
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Clone, Debug)]
+pub struct Scope;
+
+#[cfg(windows)]
+pub type InstanceOwner = crate::windows::InstanceOwner;
+#[cfg(target_os = "linux")]
+pub type InstanceOwner = crate::linux::InstanceOwner;
+#[cfg(not(any(windows, target_os = "linux")))]
+pub struct InstanceOwner;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl Scope {
+    /// # Errors
+    /// Always succeeds on platforms without single-instance IPC coordination.
+    pub fn current() -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    /// # Errors
+    /// Always elects the current process on platforms without single-instance IPC coordination.
+    pub fn elect(&self) -> anyhow::Result<Option<InstanceOwner>> {
+        Ok(Some(InstanceOwner))
+    }
+}
+
+pub struct Server {
+    #[cfg(any(windows, target_os = "linux"))]
+    _inner: crate::server::Server,
+}
+
+impl Server {
+    /// Starts the single-instance activation listener for the active platform.
+    /// # Errors
+    /// Returns listener binding or worker startup errors.
+    pub fn start(
+        scope: Scope,
+        receive: impl Fn(Request) -> Reply + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            Ok(Self {
+                _inner: crate::server::Server::start_transport(scope, receive)?,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (scope, receive);
+            Ok(Self {})
+        }
+    }
+}
+
+/// Captures a startup foreground activation token supplied by the desktop environment.
+// On Linux this reads `std::env::var`; keep a uniform non-const signature across platforms.
+#[allow(clippy::missing_const_for_fn)]
+pub fn startup_activation_token() -> Option<ActivationToken> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::env_activation_token()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Delivers an activation to the single running application instance, launching one if needed.
+/// # Errors
+/// Returns an explicit failure if acceptance cannot be confirmed before the deadline.
+pub fn deliver(
+    scope: &Scope,
+    activation: &Activation,
+    activation_token: Option<ActivationToken>,
+    executable: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        crate::dispatch::deliver(scope, activation, activation_token, executable)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (scope, activation, activation_token, executable);
+        anyhow::bail!("Single-instance delivery is not supported on this platform")
+    }
+}
+
+/// Receives a `--dispatch <endpoint>` shell handoff and delivers it to the application instance.
+/// # Errors
+/// Returns handoff receipt or application delivery failures.
+pub fn receive_dispatch(endpoint: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::windows::dispatch::receive(endpoint)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::dispatch::receive(endpoint)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = endpoint;
+        anyhow::bail!("Native file-manager dispatch is not supported on this platform")
+    }
+}
+
+/// Presents the application's native window using platform-specific foreground APIs.
+///
+/// Returns `true` when the platform handled presentation and callers should skip
+/// issuing a competing fallback activation request.
+#[cfg(feature = "window")]
+pub fn present_window<W: HasWindowHandle + HasDisplayHandle>(
+    window: &W,
+    activation_token: Option<&ActivationToken>,
+) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = activation_token;
+        if let Ok(raw_window_handle::RawWindowHandle::Win32(handle)) =
+            window.window_handle().map(|handle| handle.as_raw())
+        {
+            crate::windows::window::present(handle.hwnd.get());
+            return true;
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::window::present(window, activation_token)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (window, activation_token);
+        false
+    }
+}
+
+/// Displays a visible pre-window launch failure on platforms that have a native error surface.
+pub fn show_failure(message: &str) {
+    #[cfg(windows)]
+    crate::windows::show_failure(message);
+    #[cfg(target_os = "linux")]
+    crate::linux::notify::show_failure(message);
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = message;
+}

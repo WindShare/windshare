@@ -7,12 +7,12 @@ fn root(name: &str) -> PathBuf {
 
 #[test]
 fn deliberate_actions_have_distinct_ids_and_retries_preserve_native_paths() {
-    let selection = ShareIntent::new(EntrySource::Explorer, vec![root("资料"), root("folder")]);
+    let selection = ShareIntent::new(EntrySource::FileManager, vec![root("资料"), root("folder")]);
     let retry: ShareIntent = protocol::decode(&protocol::encode(&selection).unwrap()).unwrap();
     assert_eq!(selection, retry);
     assert_ne!(
         selection.id,
-        ShareIntent::new(EntrySource::Explorer, selection.roots.clone()).id
+        ShareIntent::new(EntrySource::FileManager, selection.roots.clone()).id
     );
     let preserved = ShareIntent::with_id(selection.id, EntrySource::ShareTarget, selection.roots);
     assert_eq!(preserved.id, selection.id);
@@ -24,7 +24,19 @@ fn deliberate_actions_have_distinct_ids_and_retries_preserve_native_paths() {
 fn ipc_preserves_unpaired_utf16_for_explicit_host_rejection() {
     use std::os::windows::ffi::OsStringExt;
     let path = root("native").join(OsString::from_wide(&[0xd800]));
-    let intent = ShareIntent::new(EntrySource::Explorer, vec![path]);
+    let intent = ShareIntent::new(EntrySource::FileManager, vec![path]);
+    assert_eq!(
+        protocol::decode::<ShareIntent>(&protocol::encode(&intent).unwrap()).unwrap(),
+        intent
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_preserves_non_utf8_unix_paths_for_explicit_host_rejection() {
+    use std::os::unix::ffi::OsStringExt;
+    let path = root("native").join(OsString::from_vec(vec![b'f', 0xff, b'o']));
+    let intent = ShareIntent::new(EntrySource::FileManager, vec![path]);
     assert_eq!(
         protocol::decode::<ShareIntent>(&protocol::encode(&intent).unwrap()).unwrap(),
         intent
@@ -35,18 +47,69 @@ fn ipc_preserves_unpaired_utf16_for_explicit_host_rejection() {
 fn command_line_resolves_in_the_invoking_directory_without_scanning() {
     let cwd = root("invoker");
     let args = ["--compact", "--live-share", "资料.txt", "missing/folder"].map(OsString::from);
+    let parsed = launch::parse(args, &cwd).unwrap();
+    assert_eq!(
+        parsed.failure_surface(),
+        launch::FailureSurface::TerminalOnly
+    );
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact,
-    } = launch::parse(args, &cwd).unwrap()
+    } = parsed
     else {
         panic!("share launch");
     };
     assert!(compact);
+    assert_eq!(intent.source, EntrySource::CommandLine);
     assert_eq!(
         intent.roots,
         vec![cwd.join("资料.txt"), cwd.join("missing/folder")]
     );
+}
+
+#[test]
+fn file_manager_launch_preserves_mixed_roots_dash_names_and_graphical_surface() {
+    let cwd = root("invoker");
+    let args = ["--file-manager-share", "-weird.txt", "folder"].map(OsString::from);
+    let parsed = launch::parse(args, &cwd).unwrap();
+    assert_eq!(parsed.failure_surface(), launch::FailureSurface::Graphical);
+    let launch::Launch::Application {
+        activation: Activation::ShareSelection(intent),
+        compact,
+    } = parsed
+    else {
+        panic!("file manager launch");
+    };
+    assert!(!compact);
+    assert_eq!(intent.source, EntrySource::FileManager);
+    assert_eq!(
+        intent.roots,
+        vec![cwd.join("-weird.txt"), cwd.join("folder")]
+    );
+}
+
+#[test]
+fn activation_token_rejects_empty_control_and_oversized_values_including_wire_decode() {
+    let valid = ActivationToken::parse("xdg-token-123").unwrap();
+    assert_eq!(valid.as_str(), "xdg-token-123");
+    assert_eq!(ActivationToken::parse(""), None);
+    assert_eq!(ActivationToken::parse("bad\ntoken"), None);
+    assert_eq!(ActivationToken::parse("bad\0token"), None);
+    assert_eq!(
+        ActivationToken::parse("a".repeat(protocol::MAX_ACTIVATION_TOKEN_BYTES + 1)),
+        None
+    );
+
+    let envelope = DispatchEnvelope {
+        activation: Activation::ShowWindow,
+        activation_token: Some(valid),
+    };
+    assert_eq!(
+        protocol::decode::<DispatchEnvelope>(&protocol::encode(&envelope).unwrap()).unwrap(),
+        envelope
+    );
+    let malformed = br#"{"activation":{"kind":"show_window"},"activation_token":"bad\ntoken"}"#;
+    assert!(protocol::decode::<DispatchEnvelope>(malformed).is_err());
 }
 
 #[test]
@@ -62,7 +125,7 @@ fn invalid_and_oversized_selections_are_never_truncated() {
             .is_err()
     );
     let mut intent = ShareIntent::new(
-        EntrySource::Explorer,
+        EntrySource::FileManager,
         vec![root("file"); MAX_SELECTED_ROOTS],
     );
     assert!(intent.validate().is_ok());
@@ -76,7 +139,9 @@ fn empty_startup_selection_and_conflicting_modes_are_errors() {
     let cwd = root("invoker");
     for args in [
         vec!["--live-share"],
+        vec!["--file-manager-share"],
         vec!["--preview", "--live-share", "file"],
+        vec!["--preview", "--file-manager-share", "file"],
         vec!["--host-check", "file"],
     ] {
         assert!(launch::parse(args.into_iter().map(OsString::from), &cwd).is_err());

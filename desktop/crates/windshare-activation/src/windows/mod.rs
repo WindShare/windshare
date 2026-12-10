@@ -7,7 +7,9 @@ mod picker_events;
 mod pipe;
 mod provenance;
 mod security;
-mod server;
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod server_tests;
 pub mod share_target;
 #[cfg(test)]
 #[path = "pipe_tests.rs"]
@@ -15,7 +17,6 @@ mod tests;
 pub mod window;
 
 pub use instance::{InstanceOwner, Scope};
-pub use server::Server;
 
 /// # Errors
 /// Fails if this executable has not acquired the registered package identity.

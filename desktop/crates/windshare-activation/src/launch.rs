@@ -20,6 +20,33 @@ pub enum Launch {
     IdentityCheck,
 }
 
+/// Distinguishes graphical entry points that must surface launch errors visibly
+/// from terminal/diagnostic commands that must never block scripts on a modal dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureSurface {
+    TerminalOnly,
+    Graphical,
+}
+
+impl Launch {
+    pub const fn failure_surface(&self) -> FailureSurface {
+        match self {
+            Self::HostCheck
+            | Self::IdentityCheck
+            | Self::Preview { .. }
+            | Self::Application {
+                activation:
+                    Activation::ShareSelection(ShareIntent {
+                        source: EntrySource::CommandLine,
+                        ..
+                    }),
+                ..
+            } => FailureSurface::TerminalOnly,
+            Self::Dispatch { .. } | Self::Application { .. } => FailureSurface::Graphical,
+        }
+    }
+}
+
 const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
 
 /// # Errors
@@ -45,15 +72,10 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>, cwd: &Path) -> Resul
             Some("--compact") => compact = true,
             Some("--preview") => preview = true,
             Some("--live-share") if !preview => {
-                let roots = arguments
-                    .map(|path| absolute(PathBuf::from(path), cwd))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let intent = ShareIntent::new(EntrySource::CommandLine, roots);
-                intent.validate()?;
-                return Ok(Launch::Application {
-                    activation: Activation::ShareSelection(intent),
-                    compact,
-                });
+                return share_launch(arguments, cwd, EntrySource::CommandLine, compact);
+            }
+            Some("--file-manager-share") if !preview => {
+                return share_launch(arguments, cwd, EntrySource::FileManager, compact);
             }
             Some(value) if value.starts_with("--share-delay-ms=") => {
                 delay_ms = value["--share-delay-ms=".len()..]
@@ -75,6 +97,23 @@ pub fn parse(arguments: impl IntoIterator<Item = OsString>, cwd: &Path) -> Resul
             activation: Activation::ShowWindow,
             compact,
         }
+    })
+}
+
+fn share_launch(
+    arguments: impl Iterator<Item = OsString>,
+    cwd: &Path,
+    source: EntrySource,
+    compact: bool,
+) -> Result<Launch, String> {
+    let roots = arguments
+        .map(|path| absolute(PathBuf::from(path), cwd))
+        .collect::<Result<Vec<_>, _>>()?;
+    let intent = ShareIntent::new(source, roots);
+    intent.validate()?;
+    Ok(Launch::Application {
+        activation: Activation::ShareSelection(intent),
+        compact,
     })
 }
 

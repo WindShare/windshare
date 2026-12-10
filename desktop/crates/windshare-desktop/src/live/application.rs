@@ -3,7 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use windshare_activation::{
-    Activation, IntentId, Phase, Reply, Request, ShareIntent, protocol::PRESENTATION_CAPACITY,
+    Activation, ActivationToken, IntentId, Phase, Reply, Request, ShareIntent,
+    protocol::PRESENTATION_CAPACITY,
 };
 use windshare_host::Controller;
 
@@ -36,6 +37,7 @@ enum Lifetime<Owner> {
 struct State<Owner> {
     lifetime: Lifetime<Owner>,
     pending: VecDeque<Presentation>,
+    activation_token: Option<ActivationToken>,
     presented: HashSet<IntentId>,
     generation: u64,
 }
@@ -46,6 +48,12 @@ pub enum Presentation {
     Share(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPresentations {
+    pub items: Vec<Presentation>,
+    pub activation_token: Option<ActivationToken>,
+}
+
 impl<Owner: ShareOwner> Application<Owner> {
     pub fn new() -> Self {
         let (wake, updates) = async_channel::bounded(1);
@@ -54,6 +62,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             state: Arc::new(Mutex::new(State {
                 lifetime: Lifetime::Starting,
                 pending: VecDeque::new(),
+                activation_token: None,
                 presented: HashSet::new(),
                 generation: 0,
             })),
@@ -84,20 +93,21 @@ impl<Owner: ShareOwner> Application<Owner> {
             Request::Activate {
                 instance,
                 activation,
+                activation_token,
             } => {
                 if instance != self.instance {
                     return Reply::Rejected {
                         message: "The application session changed. Retry the share.".into(),
                     };
                 }
-                self.accept_locked(&mut state, activation)
+                self.accept_locked(&mut state, activation, activation_token)
             }
         }
     }
 
     pub fn submit(&self, activation: Activation) -> Result<(), String> {
         let mut state = self.state.lock().expect("activation state");
-        match self.accept_locked(&mut state, activation) {
+        match self.accept_locked(&mut state, activation, None) {
             Reply::Accepted { .. } => Ok(()),
             Reply::Rejected { message } => Err(message),
             Reply::Starting => Err("WindShare is starting".into()),
@@ -105,7 +115,12 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
     }
 
-    fn accept_locked(&self, state: &mut State<Owner>, activation: Activation) -> Reply {
+    fn accept_locked(
+        &self,
+        state: &mut State<Owner>,
+        activation: Activation,
+        activation_token: Option<ActivationToken>,
+    ) -> Reply {
         let controller = match &state.lifetime {
             Lifetime::Starting => return Reply::Starting,
             Lifetime::Closing => return Reply::Closing,
@@ -135,8 +150,14 @@ impl<Owner: ShareOwner> Application<Owner> {
                 state.generation += 1;
             }
         }
+        let has_token = activation_token.is_some();
+        if let Some(token) = activation_token {
+            state.activation_token = Some(token);
+        }
         if !already_queued {
             state.pending.push_back(presentation);
+        }
+        if !already_queued || has_token {
             let _ = self.wake.try_send(());
         }
         Reply::Accepted {
@@ -144,13 +165,17 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
     }
 
+    pub fn drain_pending(&self) -> PendingPresentations {
+        let mut state = self.state.lock().expect("activation state");
+        PendingPresentations {
+            items: state.pending.drain(..).collect(),
+            activation_token: state.activation_token.take(),
+        }
+    }
+
+    #[cfg(test)]
     pub fn drain(&self) -> Vec<Presentation> {
-        self.state
-            .lock()
-            .expect("activation state")
-            .pending
-            .drain(..)
-            .collect()
+        self.drain_pending().items
     }
 
     pub async fn changed(&self) {

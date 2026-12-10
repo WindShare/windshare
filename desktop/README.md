@@ -20,7 +20,7 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 
 | Command | Behavior |
 |---|---|
-| `make desktop-package` | Builds a signed Windows identity package, Explorer DLL, executable, Go library, icons and current-user installer under `dist/desktop`; verifies the relocated host ([`package.mjs`](package.mjs)). |
+| `make desktop-package` | Builds a platform desktop package (`dist/desktop`): Windows signed identity package + Explorer DLL, or Linux tarball + `.deb` (when `dpkg-deb` is available) with Nautilus extension, Dolphin/Nemo/Thunar actions, icons, and installers; verifies the relocated host ([`package.mjs`](package.mjs)). |
 | `make desktop-preview DESKTOP_CARGO_ARGS='--features motion-profile'` | Writes CPU `layout`/`prepaint`/`paint`, presentation-interval, and share-phase CSV samples (not GPU completion timing) to `windshare-motion-<pid>.csv` in the OS temp dir or `WINDSHARE_MOTION_PROFILE` ([`profiling/mod.rs`](crates/windshare-desktop/src/profiling/mod.rs)). |
 | `make desktop-check`, `make sloc` | Runs Rust formatting, Clippy, desktop/host ABI tests, build checks, and source-size limits. |
 
@@ -34,9 +34,17 @@ Windows 11 packaging requires the Windows SDK tools (`mt`, `makepri`, `makeappx`
 
 Installation keeps binaries, visual assets and `resources.pri` together in immutable version directories under `%LOCALAPPDATA%/Programs/WindShare/<channel>`. Development and release have distinct package, COM and instance identities. Official network provisioning remains a separate [release dependency](../deploy/network/README.md).
 
+## Linux installation
+
+`make desktop-package` produces a tarball (`install.sh` / `uninstall.sh`) and, when `dpkg-deb` is installed, a `.deb` package.
+
+- System install (`.deb` or `sudo ./install.sh --system`): installs binaries under `/usr/lib/windshare` (or `windshare-dev`), top-level GNOME Nautilus 4 extension (`libwindshare-nautilus.so` symlinked into `nautilus/extensions-4`), KDE Dolphin top-level Service Menu (Plasma 5 & 6), Cinnamon Nemo Action, desktop entry, and `hicolor` icons. If GNOME Files (Nautilus) is already running, restart it with `nautilus -q` to pick up the extension; uninstall any prior `--user` install first so `~/.local/share` does not shadow `/usr/share`.
+- Current-user install (`./install.sh`): installs under `~/.local/lib/windshare/<channel>` with KDE Dolphin Service Menu, Cinnamon Nemo Action, XFCE Thunar Custom Action (preserving system defaults from `/etc/xdg/Thunar/uca.xml`), and a GNOME Nautilus Script fallback (under **Scripts**) when no system Nautilus extension is installed.
+- Remove: uninstall the `.deb` or run the installed `uninstall.sh`. Saved configuration under `~/.config/windshare` remains.
+
 ## Behavior
 
-- **Windows entry points**: Explorer's **Share with WindShare** submits the entire file/folder selection to one application instance. Windows Share accepts independently reopenable local files and folders outside temporary and app-sandbox cache locations; virtual streams, offline cloud placeholders, and temporary sources require saving locally first. A new share restores the window, dismisses pending pickers/quit prompts, and keeps previous tasks running.
+- **Native file-manager entry points**: Windows Explorer (**Share with WindShare**) and Windows Share Target, plus Linux GNOME Nautilus, KDE Dolphin, Cinnamon Nemo, and XFCE Thunar, all submit the complete file/folder selection to one session-scoped application instance (via Named Pipe on Windows or `flock` + `SO_PEERCRED` Unix domain socket on Linux, forwarding `XDG_ACTIVATION_TOKEN` for Wayland foregrounding). A new share restores the window, dismisses quit prompts (and cancels open pickers on Windows, or supersedes their result on Linux), and keeps previous tasks running.
 - **Sharing**: Native pickers and drag-and-drop submit mixed files and folders as one share without scanning descendants or copying sources; the UI displays selected-root names, types, and known file sizes while directory totals remain unknown. The home spirit floats and responds to the pointer and clicks. Shares use the Whirl entrance by default; Preferences also offers the original Paper entrance. Each run keeps its selected entrance while waiting for relay admission; the system's reduced-motion preference skips decorative transitions. `My shares` provides search, filter, and grid/list views, retaining preparing, live, and finished tasks across navigation and control reconnects; `Stop sharing` ends a share permanently, and `Share again` starts a new task from the retained selection.
 - **Sharing network**: Preferences shows the current relay selection and official relay account. Automatic selection supplements enabled custom relays with the built-in network. Choose **Custom relays only** to limit sharing to your selection. From **Choose relays**, add a relay or change the receiver website. Account-enabled services offer **Sign in to this service**. Match the device code in your browser to authorize this relay. Node owners can still pair through the management console. A blocked share can retry with saved settings.
 - **Official relay account**: First use sets up the account on this device. Set a username and password to use its allowance on another device, or sign in to an existing account for new shares. In **View account**, set a nickname once every 30 days or verify a new email address.
@@ -51,8 +59,8 @@ Installation keeps binaries, visual assets and `resources.pri` together in immut
 |---|---|
 | [`crates/windshare-desktop`](crates/windshare-desktop/) | GPUI shell, pages, `live/` engine bridge, animations, localization, preferences, logging, and profiling (`motion-profile`) |
 | [`crates/windshare-host`](crates/windshare-host/) | C ABI loader (loads the sibling Go library), reconnecting loopback WebSocket client, and coalesced task model waking GPUI on changes |
-| [`crates/windshare-activation`](crates/windshare-activation/) | Native share intents, session-scoped instance election/IPC, cancellable picker and Windows Share acquisition |
-| [`crates/windshare-shell`](crates/windshare-shell/) | Explorer COM command capturing complete selections and handing off to the dispatcher |
+| [`crates/windshare-activation`](crates/windshare-activation/) | Native share intents, session-scoped instance election/IPC (Windows Named Pipe and Linux Unix domain socket + Wayland `xdg-activation-v1`), cancellable Windows picker and Windows Share acquisition |
+| [`crates/windshare-shell`](crates/windshare-shell/) | Native file-manager shell extensions (Windows Explorer COM command and Linux `libnautilus-extension-4` menu provider) capturing complete selections and handing off to the dispatcher |
 | [`crates/windshare-ui`](crates/windshare-ui/) | Owned tokens, primitives, native IME input, QR rendering, and Manrope font ([OFL](crates/windshare-ui/assets/fonts/OFL.txt)); Windows Chinese text uses Microsoft YaHei UI |
 | [`cmd/windshare-host`](../cmd/windshare-host/), [`host/desktop`](../host/desktop/) | Go `c-shared` lifecycle ABI, engine ownership, and control server pushing coalesced snapshots (with active-work refresh fallback) |
 

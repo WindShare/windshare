@@ -105,7 +105,7 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
         }
         roots.push(root);
     }
-    let intent = ShareIntent::new(EntrySource::Explorer, roots);
+    let intent = ShareIntent::new(EntrySource::FileManager, roots);
     intent.validate().map_err(anyhow::Error::msg)?;
     windshare_activation::windows::dispatch::from_shell(
         &module_path()?.with_file_name("windshare.exe"),

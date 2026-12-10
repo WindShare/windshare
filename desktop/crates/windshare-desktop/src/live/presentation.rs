@@ -30,24 +30,22 @@ impl Desktop {
         let Runtime::Native(session) = &mut self.runtime else {
             return;
         };
-        let pending = session.application.drain();
-        for presentation in pending {
+        let pending = session.application.drain_pending();
+        if pending.items.is_empty() && pending.activation_token.is_none() {
+            return;
+        }
+        for presentation in pending.items {
             if let Presentation::Share(id) = presentation {
                 self.present_native_operation(&id, window, cx);
             }
-            #[cfg(windows)]
-            window.defer(cx, |window, _| {
-                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Ok(RawWindowHandle::Win32(handle)) =
-                    HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
-                {
-                    windshare_activation::windows::window::present(handle.hwnd.get());
-                }
-            });
-            #[cfg(not(windows))]
-            window.activate_window();
-            cx.activate(true);
         }
+        let token = pending.activation_token;
+        window.defer(cx, move |window, _| {
+            if !windshare_activation::present_window(window, token.as_ref()) {
+                window.activate_window();
+            }
+        });
+        cx.activate(true);
     }
 
     pub(super) fn present_native_operation(

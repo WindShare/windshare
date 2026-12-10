@@ -6,22 +6,36 @@ use std::{
 const PACKAGE_LOGO_SIZES: [u16; 3] = [44, 50, 150];
 const APP_ICON_SIZES: [u16; 14] = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
 const SHELL_ICON_SIZES: [u16; 15] = [16, 20, 24, 28, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
+const LINUX_SYMBOL_SIZES: [u16; 3] = [16, 24, 32];
+const LINUX_LOGO_SIZES: [u16; 3] = [48, 128, 256];
 const APP_ICON_FORMS: [&str; 3] = ["", "_altform-unplated", "_altform-lightunplated"];
 const ICO_MAX_SIDE: u16 = 256;
 const ICO_HEADER_BYTES: u32 = 6;
 const ICO_ENTRY_BYTES: u32 = 16;
 
+const SPIRIT_MARK_SVG: &[u8] = include_bytes!("../../windshare-desktop/assets/spirit-mark.svg");
+const SPIRIT_SYMBOL_SVG: &[u8] = include_bytes!("../../windshare-desktop/assets/spirit-symbol.svg");
+
 fn main() -> anyhow::Result<()> {
-    let directory = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .ok_or_else(|| anyhow::anyhow!("Expected asset output directory"))?,
-    );
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().ok_or_else(|| {
+        anyhow::anyhow!("Expected asset output directory or --linux <app_id> <dir>")
+    })?;
+    if first == "--linux" {
+        let app_id = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Expected Linux app_id after --linux"))?;
+        let directory = PathBuf::from(
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("Expected output directory after Linux app_id"))?,
+        );
+        return write_linux_icons(&directory, &app_id);
+    }
+    let directory = PathBuf::from(first);
     std::fs::create_dir_all(&directory)?;
-    let tree = resvg::usvg::Tree::from_data(
-        include_bytes!("../../windshare-desktop/assets/spirit-mark.svg"),
-        &resvg::usvg::Options::default(),
-    )?;
+    let tree = resvg::usvg::Tree::from_data(SPIRIT_MARK_SVG, &resvg::usvg::Options::default())?;
     for side in PACKAGE_LOGO_SIZES {
         std::fs::write(
             directory.join(format!("logo-{side}.png")),
@@ -41,11 +55,30 @@ fn main() -> anyhow::Result<()> {
     }
     // Explorer needs the same simple silhouette at every DPI, independently of
     // the larger mascot artwork used by Start and the taskbar.
-    let symbol = resvg::usvg::Tree::from_data(
-        include_bytes!("../../windshare-desktop/assets/spirit-symbol.svg"),
-        &resvg::usvg::Options::default(),
-    )?;
+    let symbol = resvg::usvg::Tree::from_data(SPIRIT_SYMBOL_SVG, &resvg::usvg::Options::default())?;
     write_icon(&directory.join("windshare.ico"), &symbol)?;
+    Ok(())
+}
+
+fn write_linux_icons(directory: &Path, app_id: &str) -> anyhow::Result<()> {
+    let mark = resvg::usvg::Tree::from_data(SPIRIT_MARK_SVG, &resvg::usvg::Options::default())?;
+    let symbol = resvg::usvg::Tree::from_data(SPIRIT_SYMBOL_SVG, &resvg::usvg::Options::default())?;
+    for side in LINUX_SYMBOL_SIZES {
+        let dir = directory.join(format!("hicolor/{side}x{side}/apps"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join(format!("{app_id}.png")),
+            render_png(&symbol, side)?,
+        )?;
+    }
+    for side in LINUX_LOGO_SIZES {
+        let dir = directory.join(format!("hicolor/{side}x{side}/apps"));
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(format!("{app_id}.png")), render_png(&mark, side)?)?;
+    }
+    let scalable = directory.join("hicolor/scalable/apps");
+    std::fs::create_dir_all(&scalable)?;
+    std::fs::write(scalable.join(format!("{app_id}.svg")), SPIRIT_MARK_SVG)?;
     Ok(())
 }
 

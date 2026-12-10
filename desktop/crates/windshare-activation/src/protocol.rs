@@ -1,10 +1,47 @@
 use crate::{IntentId, ShareIntent};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 // Native path units cost more than UTF-8 on the wire. Host request validation
 // separately enforces its 256 KiB JSON envelope before any engine submission.
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ACTIVATION_TOKEN_BYTES: usize = 512;
 pub const PRESENTATION_CAPACITY: usize = 32;
+
+/// Validated Wayland/compositor foreground activation token (`XDG_ACTIVATION_TOKEN`).
+///
+/// Enforces non-empty, bounded, control-character-free invariants at construction and
+/// deserialization so malformed tokens never cross IPC or reach compositor calls.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct ActivationToken(String);
+
+impl ActivationToken {
+    pub fn parse(raw: impl Into<String>) -> Option<Self> {
+        let token = raw.into();
+        if Self::is_valid(&token) {
+            Some(Self(token))
+        } else {
+            None
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn is_valid(token: &str) -> bool {
+        !token.is_empty()
+            && token.len() <= MAX_ACTIVATION_TOKEN_BYTES
+            && !token.chars().any(char::is_control)
+    }
+}
+
+impl<'de> Deserialize<'de> for ActivationToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).ok_or_else(|| serde::de::Error::custom("invalid activation token"))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(
@@ -16,6 +53,15 @@ pub const PRESENTATION_CAPACITY: usize = 32;
 pub enum Activation {
     ShowWindow,
     ShareSelection(ShareIntent),
+}
+
+/// Payload exchanged between a short-lived shell handoff (`--dispatch`) and its invoker.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchEnvelope {
+    pub activation: Activation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activation_token: Option<ActivationToken>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -33,6 +79,8 @@ pub enum Request {
     Activate {
         instance: IntentId,
         activation: Activation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activation_token: Option<ActivationToken>,
     },
 }
 
