@@ -14,16 +14,20 @@ import {
   BUNDLE_WASM_REQUIRED_FILES,
   bundlePaths,
   extractVerifiedBundle,
-  packageCloudflareBundle,
   readBundleManifest,
-  stripWranglerBuildSection,
+  supportsGnuTar,
   validateTarListing,
   verifyPrebuiltArtifacts,
 } from './bundle.mjs';
+import {
+  packageCloudflareBundle,
+  stripWranglerBuildSection,
+} from './bundle-package.mjs';
 import { FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT } from './configuration.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const runScript = join(repositoryRoot, 'scripts/deploy/cloudflare/run.mjs');
+const bundlePackageScript = join(repositoryRoot, 'scripts/deploy/cloudflare/bundle-package.mjs');
 const validCommit = '0123456789abcdef0123456789abcdef01234567';
 
 async function createSyntheticRepo(baseDir) {
@@ -148,6 +152,39 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.match(packaged.sha256, /^[0-9a-f]{64}$/);
     const sums = await readFile(packaged.checksumsPath, 'utf8');
     assert.equal(sums, `${packaged.sha256}  windshare-cloudflare-v0.1.10.tar.gz\n`);
+
+    if (supportsGnuTar()) {
+      const repacked = await packageCloudflareBundle({
+        repositoryRoot: repoDir,
+        outDir: join(workDir, 'out-repacked'),
+        version: 'v0.1.10',
+        commitSha: validCommit,
+      });
+      assert.equal(repacked.sha256, packaged.sha256, 'GNU tar + GZIP=-n should produce byte-identical archives');
+    }
+
+    const cliVerify = spawnSync(
+      process.execPath,
+      [bundlePackageScript, 'verify', '--archive', packaged.archivePath, '--version', 'v0.1.10', '--commit', validCommit],
+      { encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(cliVerify.status, 0, `bundle-package.mjs verify failed: ${cliVerify.stderr}`);
+    assert.equal(JSON.parse(cliVerify.stdout).event, 'cloudflare_bundle_verified');
+
+    const badCommand = spawnSync(process.execPath, [bundlePackageScript, 'unknown'], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(badCommand.status, 1);
+    assert.match(badCommand.stderr, /Usage: bundle-package\.mjs/);
+
+    const missingOut = spawnSync(
+      process.execPath,
+      [bundlePackageScript, 'package', '--version', 'v0.1.10', '--commit', validCommit],
+      { encoding: 'utf8', windowsHide: true },
+    );
+    assert.equal(missingOut.status, 1);
+    assert.match(missingOut.stderr, /Missing required --out/);
 
     const { bundleDir, manifest } = await extractVerifiedBundle({
       archivePath: packaged.archivePath,

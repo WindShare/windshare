@@ -30,6 +30,7 @@ on:
       - .github/workflows/cloudflare-relay.yml
       - scripts/deploy/cloudflare/**
       - '!scripts/deploy/cloudflare/**/*.test.mjs'
+      - '!scripts/deploy/cloudflare/bundle-package.mjs'
       - '!scripts/deploy/cloudflare/smoke.mjs'
       - deploy/network/**
       - '!deploy/network/**/*.md'
@@ -108,7 +109,7 @@ jobs:
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
         run: >-
-          node scripts/deploy/cloudflare/release-bundle.mjs fetch
+          node scripts/deploy/cloudflare/release-fetch.mjs fetch
           --validate-inputs
           --out "$RUNNER_TEMP/cloudflare-bundle"
       - name: Install pinned Wrangler
@@ -197,7 +198,7 @@ jobs:
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
-        run: node scripts/deploy/cloudflare/release-bundle.mjs validate-main
+        run: node scripts/deploy/cloudflare/run.mjs --validate-main
       # full and relay-only already ran these deployment and frontend Worker tests in verify.
       - name: Check deployment lifecycle
         if: env.CLOUDFLARE_DEPLOYMENT_MODE == 'frontend'

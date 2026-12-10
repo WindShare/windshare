@@ -120,12 +120,12 @@ jobs:
             printf '<!doctype html><title>smoke</title>\n' > web/dist/index.html
             created_web_dist=1
           fi
-          node scripts/deploy/cloudflare/bundle.mjs package \
+          node scripts/deploy/cloudflare/bundle-package.mjs package \
             --version v0.0.0 \
             --commit "$commit_sha" \
             --out "$smoke_root/out"
           (cd "$smoke_root/out" && sha256sum -c SHA256SUMS-cloudflare)
-          node scripts/deploy/cloudflare/bundle.mjs verify \
+          node scripts/deploy/cloudflare/bundle-package.mjs verify \
             --archive "$smoke_root/out/windshare-cloudflare-v0.0.0.tar.gz" \
             --version v0.0.0 \
             --commit "$commit_sha"
@@ -135,4 +135,4 @@ jobs:
           test ! -e "$extracted/scripts"
           test ! -e "$extracted/relay/package.json"
           test ! -e "$extracted/relay/package-lock.json"
-          node scripts/deploy/cloudflare/bundle.mjs smoke --dir "$extracted"
+          node scripts/deploy/cloudflare/bundle-package.mjs smoke --dir "$extracted"

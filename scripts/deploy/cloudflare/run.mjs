@@ -5,6 +5,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import {
   bundlePaths,
   readBundleManifest,
@@ -22,6 +23,7 @@ import {
   managedTURNEnabled,
   readDeploymentMode,
   resolveDeploymentMetadata,
+  validateMainDeployInputs,
 } from './configuration.mjs';
 import { deployFrontend, readFrontendInputs } from './frontend.mjs';
 import { deployRelay, readInputs, SECRET_BINDING, STATE_BINDING } from './deployment.mjs';
@@ -80,8 +82,40 @@ async function loadPrebuiltBundle(mode) {
   return { manifest, paths: bundlePaths(bundleDir) };
 }
 
+function parseRunFlags(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      'validate-only': { type: 'boolean', default: false },
+      'validate-main': { type: 'boolean', default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  if (values['validate-only'] && values['validate-main']) {
+    throw new Error('Cannot combine --validate-only and --validate-main.');
+  }
+  return {
+    validateOnly: values['validate-only'],
+    validateMain: values['validate-main'],
+  };
+}
+
+let failureEvent = 'deployment_failed';
+
 async function main() {
-  const validateOnly = process.argv.includes('--validate-only');
+  const { validateOnly, validateMain } = parseRunFlags(process.argv.slice(2));
+  if (validateMain) {
+    failureEvent = 'deployment_inputs_invalid';
+    const { mode, inputs } = validateMainDeployInputs({
+      inputVersion: process.env.INPUT_VERSION ?? '',
+      env: process.env,
+    });
+    const reporter = deploymentReporter({ githubActions, operationId, mode });
+    reporter.protect(inputs);
+    reporter.log('deployment_inputs_validated', { source: 'main' });
+    return;
+  }
   const mode = readDeploymentMode(process.env);
   const bundle = await loadPrebuiltBundle(mode);
   const prebuilt = Boolean(bundle);
@@ -192,7 +226,7 @@ async function main() {
 
 main().catch(error => {
   console.error(JSON.stringify({
-    event: 'deployment_failed', operationId, message: error.message,
+    event: failureEvent, operationId, message: error.message,
     ...(error.reason ? { reason: error.reason } : {}),
   }));
   process.exitCode = 1;

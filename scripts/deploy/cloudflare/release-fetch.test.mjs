@@ -8,13 +8,8 @@ import { fileURLToPath } from 'node:url';
 import {
   BUNDLE_FRONTEND_FILES,
   BUNDLE_RELAY_FILES,
-  packageCloudflareBundle,
 } from './bundle.mjs';
-import {
-  FRONTEND_DEPLOYMENT,
-  FULL_DEPLOYMENT,
-  RELAY_ONLY_DEPLOYMENT,
-} from './configuration.mjs';
+import { packageCloudflareBundle } from './bundle-package.mjs';
 import {
   attestationCommandEnv,
   DEFAULT_RELEASE_REPO,
@@ -25,14 +20,13 @@ import {
   parseBundleChecksum,
   RELEASE_SIGNER_WORKFLOW_PATH,
   resolveReleaseAssets,
-  validateDeploymentInputs,
-  validateMainDeployInputs,
   validateReleaseRepo,
   verifyReleaseAttestation,
-} from './release-bundle.mjs';
+} from './release-fetch.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-const releaseBundleScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release-bundle.mjs');
+const releaseFetchScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release-fetch.mjs');
+const runScript = join(repositoryRoot, 'scripts/deploy/cloudflare/run.mjs');
 const validCommit = 'abcdef0123456789abcdef0123456789abcdef01';
 const baseEnv = {
   CLOUDFLARE_API_TOKEN: 'cf-token-value',
@@ -67,63 +61,48 @@ function standardAssets(version) {
   ];
 }
 
-test('validateReleaseRepo and validateDeploymentInputs check repo format, modes, TURN, and secrets', () => {
+test('validateReleaseRepo checks owner/repo format and defaults to official repo', () => {
   assert.equal(validateReleaseRepo(''), DEFAULT_RELEASE_REPO);
   assert.equal(validateReleaseRepo('custom-org/windshare-fork'), 'custom-org/windshare-fork');
   assert.throws(() => validateReleaseRepo('not-a-repo'), /CLOUDFLARE_RELEASE_REPO/);
-
-  assert.equal(validateDeploymentInputs(baseEnv).mode, FULL_DEPLOYMENT);
-  assert.equal(
-    validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: RELAY_ONLY_DEPLOYMENT }).mode,
-    RELAY_ONLY_DEPLOYMENT,
-  );
-  assert.equal(
-    validateDeploymentInputs({
-      CLOUDFLARE_API_TOKEN: 'cf-token',
-      CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
-      CLOUDFLARE_WORKER_NAME: 'fe',
-      CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT,
-    }).mode,
-    FRONTEND_DEPLOYMENT,
-  );
-
-  assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_API_TOKEN: '' }), /CLOUDFLARE_API_TOKEN/);
-  assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_DEPLOYMENT_MODE: 'invalid' }), /CLOUDFLARE_DEPLOYMENT_MODE/);
-  assert.throws(() => validateDeploymentInputs({ ...baseEnv, CLOUDFLARE_TURN_ENABLED: 'maybe' }), /CLOUDFLARE_TURN_ENABLED/);
 });
 
-test('validateMainDeployInputs rejects any non-empty version (including whitespace) before main deployment', () => {
-  assert.equal(validateMainDeployInputs({ inputVersion: '', env: baseEnv }).mode, FULL_DEPLOYMENT);
-  assert.throws(
-    () => validateMainDeployInputs({ inputVersion: 'v0.1.10', env: baseEnv }),
-    /only supported when source is release/,
-  );
-  // Whitespace-only inputVersion triggers the workflow's `inputs.version != ''` verify-skip guard,
-  // so validation must reject it strictly rather than trimming it to empty.
-  assert.throws(
-    () => validateMainDeployInputs({ inputVersion: '   ', env: baseEnv }),
-    /only supported when source is release/,
-  );
-});
-
-test('CLI subcommands validate-main and fetch --validate-inputs fail fast before network requests', () => {
-  const rejectedVersion = spawnSync(process.execPath, [releaseBundleScript, 'validate-main'], {
+test('CLI preflight via run.mjs --validate-main and release-fetch.mjs fetch --validate-inputs fails fast', () => {
+  const rejectedVersion = spawnSync(process.execPath, [runScript, '--validate-main'], {
     encoding: 'utf8',
     windowsHide: true,
     env: { ...process.env, ...baseEnv, INPUT_VERSION: 'v0.1.10' },
   });
   assert.equal(rejectedVersion.status, 1);
+  assert.equal(JSON.parse(rejectedVersion.stderr).event, 'deployment_inputs_invalid');
   assert.match(rejectedVersion.stderr, /only supported when source is release/);
 
-  const validMain = spawnSync(process.execPath, [releaseBundleScript, 'validate-main'], {
+  const rejectedWhitespaceVersion = spawnSync(process.execPath, [runScript, '--validate-main'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...baseEnv, INPUT_VERSION: '   ' },
+  });
+  assert.equal(rejectedWhitespaceVersion.status, 1);
+  assert.equal(JSON.parse(rejectedWhitespaceVersion.stderr).event, 'deployment_inputs_invalid');
+
+  const conflictingFlags = spawnSync(process.execPath, [runScript, '--validate-main', '--validate-only'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...baseEnv, INPUT_VERSION: '' },
+  });
+  assert.equal(conflictingFlags.status, 1);
+  assert.match(conflictingFlags.stderr, /Cannot combine/);
+
+  const validMain = spawnSync(process.execPath, [runScript, '--validate-main'], {
     encoding: 'utf8',
     windowsHide: true,
     env: { ...process.env, ...baseEnv, INPUT_VERSION: '' },
   });
   assert.equal(validMain.status, 0, validMain.stderr);
+  assert.equal(JSON.parse(validMain.stdout).event, 'deployment_inputs_validated');
 
   const missingTokenFetch = spawnSync(process.execPath, [
-    releaseBundleScript,
+    releaseFetchScript,
     'fetch',
     '--validate-inputs',
     '--out',
@@ -135,6 +114,14 @@ test('CLI subcommands validate-main and fetch --validate-inputs fail fast before
   });
   assert.equal(missingTokenFetch.status, 1);
   assert.match(missingTokenFetch.stderr, /CLOUDFLARE_API_TOKEN/);
+
+  const unexpectedSubcommand = spawnSync(process.execPath, [releaseFetchScript, 'validate-main'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...baseEnv },
+  });
+  assert.equal(unexpectedSubcommand.status, 1);
+  assert.match(unexpectedSubcommand.stderr, /Usage: release-fetch\.mjs fetch/);
 });
 
 test('resolveReleaseAssets requires both the Cloudflare bundle and SHA256SUMS and rejects drafts or prereleases', async () => {

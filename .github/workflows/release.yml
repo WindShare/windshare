@@ -402,7 +402,7 @@ jobs:
           RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
           WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
         run: >-
-          node scripts/deploy/cloudflare/bundle.mjs package
+          node scripts/deploy/cloudflare/bundle-package.mjs package
           --version "$RELEASE_VERSION"
           --commit "$RELEASE_COMMIT_SHA"
           --out "$WINDSHARE_RELEASE_ASSETS"
@@ -429,7 +429,7 @@ jobs:
           test ! -e "$extracted/scripts"
           test ! -e "$extracted/relay/package.json"
           test ! -e "$extracted/relay/package-lock.json"
-          node scripts/deploy/cloudflare/bundle.mjs smoke --dir "$extracted"
+          node scripts/deploy/cloudflare/bundle-package.mjs smoke --dir "$extracted"
       - name: Verify Cloudflare deployment scripts and Worker contracts
         run: |
           set -euo pipefail

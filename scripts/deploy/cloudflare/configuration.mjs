@@ -1,3 +1,6 @@
+import { readInputs } from './deployment.mjs';
+import { readFrontendInputs } from './frontend.mjs';
+
 export const FULL_DEPLOYMENT = 'full';
 export const RELAY_ONLY_DEPLOYMENT = 'relay-only';
 export const FRONTEND_DEPLOYMENT = 'frontend';
@@ -105,4 +108,23 @@ export function managedTURNEnabled(env) {
   const value = env.CLOUDFLARE_TURN_ENABLED || 'true';
   if (!['true', 'false'].includes(value)) throw new Error('CLOUDFLARE_TURN_ENABLED must be true or false.');
   return value === 'true';
+}
+
+export function validateDeploymentInputs(env = {}, { requireToken = true } = {}) {
+  const mode = readDeploymentMode(env);
+  const inputs = mode === FRONTEND_DEPLOYMENT ? readFrontendInputs(env) : readInputs(env);
+  if (mode !== FRONTEND_DEPLOYMENT) managedTURNEnabled(env);
+  if (requireToken && !env.CLOUDFLARE_API_TOKEN?.trim()) {
+    throw new Error('Set the CLOUDFLARE_API_TOKEN repository secret.');
+  }
+  return { mode, inputs };
+}
+
+export function validateMainDeployInputs({ inputVersion = '', env = {} }) {
+  // Reject any non-empty version string (including whitespace) so this matches the
+  // workflow's `inputs.version != ''` verify-skip guard without ever bypassing verify.
+  if (typeof inputVersion === 'string' ? inputVersion.length > 0 : Boolean(inputVersion)) {
+    throw new Error('The version input is only supported when source is release.');
+  }
+  return validateDeploymentInputs(env);
 }
