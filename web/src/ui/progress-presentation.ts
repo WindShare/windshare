@@ -1,6 +1,7 @@
 const BINARY_KILO = 1024n
 
 type Decimals = 1 | 2
+type ByteRounding = 'half-up' | 'floor'
 
 interface ByteUnit {
   readonly suffix: string
@@ -19,13 +20,11 @@ function decimalScale(decimals: Decimals): bigint {
   return decimals === 1 ? 10n : 100n
 }
 
-function roundScaled(bytes: bigint, divisor: bigint, decimals: Decimals): bigint {
+function scaleBytes(bytes: bigint, divisor: bigint, decimals: Decimals, rounding: ByteRounding): bigint {
   const scale = decimalScale(decimals)
-  return (bytes * scale + divisor / 2n) / divisor
-}
-
-function floorScaled(bytes: bigint, divisor: bigint, decimals: Decimals): bigint {
-  const scale = decimalScale(decimals)
+  if (rounding === 'half-up') {
+    return (bytes * scale + divisor / 2n) / divisor
+  }
   return (bytes * scale) / divisor
 }
 
@@ -36,6 +35,24 @@ function formatScaled(scaled: bigint, unit: ByteUnit): string {
   return `${whole}.${frac} ${unit.suffix}`
 }
 
+function formatBytesWith(bytes: bigint, rounding: ByteRounding): string {
+  const total = bytes < 0n ? 0n : bytes
+  if (total < BINARY_KILO) return `${total} B`
+  let divisor = BINARY_KILO
+  for (const unit of PROMOTING_UNITS) {
+    const scaled = scaleBytes(total, divisor, unit.decimals, rounding)
+    // Under half-up, promote whenever rounding reaches 1024 so values just under
+    // a boundary render as "1.0 MB" instead of "1024.0 KB". Under floor, integer
+    // truncation guarantees floor(total * scale / divisor) < 1024 * scale iff
+    // total < divisor * 1024, so values never promote early.
+    if (scaled < BINARY_KILO * decimalScale(unit.decimals)) {
+      return formatScaled(scaled, unit)
+    }
+    divisor *= BINARY_KILO
+  }
+  return formatScaled(scaleBytes(total, divisor, LARGEST_UNIT.decimals, rounding), LARGEST_UNIT)
+}
+
 /**
  * Formats consumer-facing byte sizes on a binary 1024 base using familiar
  * `B`, `KB`, `MB`, `GB`, `TB` labels (matching desktop, CLI, and Windows
@@ -43,17 +60,7 @@ function formatScaled(scaled: bigint, unit: ByteUnit): string {
  * Values whose rounded display reaches 1024 promote to the next unit.
  */
 export function formatBytes(bytes: bigint): string {
-  const total = bytes < 0n ? 0n : bytes
-  if (total < BINARY_KILO) return `${total} B`
-  let divisor = BINARY_KILO
-  for (const unit of PROMOTING_UNITS) {
-    const rounded = roundScaled(total, divisor, unit.decimals)
-    if (rounded < BINARY_KILO * decimalScale(unit.decimals)) {
-      return formatScaled(rounded, unit)
-    }
-    divisor *= BINARY_KILO
-  }
-  return formatScaled(roundScaled(total, divisor, LARGEST_UNIT.decimals), LARGEST_UNIT)
+  return formatBytesWith(bytes, 'half-up')
 }
 
 /**
@@ -62,19 +69,7 @@ export function formatBytes(bytes: bigint): string {
  * resumable counts never overstate confirmed bytes.
  */
 export function formatBytesFloor(bytes: bigint): string {
-  const total = bytes < 0n ? 0n : bytes
-  if (total < BINARY_KILO) return `${total} B`
-  let divisor = BINARY_KILO
-  for (const unit of PROMOTING_UNITS) {
-    // Truncation never rounds up to 1024 in the current unit, so raw value
-    // thresholds select the target unit directly.
-    const nextDivisor = divisor * BINARY_KILO
-    if (total < nextDivisor) {
-      return formatScaled(floorScaled(total, divisor, unit.decimals), unit)
-    }
-    divisor = nextDivisor
-  }
-  return formatScaled(floorScaled(total, divisor, LARGEST_UNIT.decimals), LARGEST_UNIT)
+  return formatBytesWith(bytes, 'floor')
 }
 
 /**
