@@ -1,7 +1,7 @@
 import { provisionTURN } from './turn.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,21 +65,20 @@ async function publish(plan, config, ownerPassword) {
 }
 
 async function loadPrebuiltBundle(mode) {
-  const rawBundleDir = process.env.WINDSHARE_CLOUDFLARE_BUNDLE?.trim() || '';
-  if (!rawBundleDir) return null;
-  if (process.env.WINDSHARE_WEB_ARTIFACT?.trim()) {
-    throw new Error('Cannot combine WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT.');
+  const manifestPath = join(repositoryRoot, 'manifest.json');
+  try {
+    await access(manifestPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
   }
-  // Load release bundle tooling only for prebuilt bundle deploys so automatic
-  // main-source runs stay decoupled from release packaging and fetch scripts.
-  const { bundlePaths, readBundleManifest, verifyPrebuiltArtifacts } = await import('./release/bundle.mjs');
-  const bundleDir = resolve(rawBundleDir);
-  const manifest = await readBundleManifest(bundleDir);
-  if (!manifest) {
-    throw new Error(`WINDSHARE_CLOUDFLARE_BUNDLE directory is missing manifest.json: ${bundleDir}`);
-  }
-  await verifyPrebuiltArtifacts(bundleDir, mode);
-  return { manifest, paths: bundlePaths(bundleDir) };
+  // Load release bundle verification only inside an extracted bundle so
+  // main-source runs stay decoupled from scripts/deploy/cloudflare/release/.
+  const { readBundleManifest, verifyPrebuiltArtifacts } = await import('./release/bundle.mjs');
+  const manifest = await readBundleManifest(repositoryRoot);
+  if (!manifest) return null;
+  await verifyPrebuiltArtifacts(repositoryRoot, mode);
+  return manifest;
 }
 
 async function writeGithubOutputs(values) {
@@ -127,11 +126,11 @@ async function main() {
   });
   const reporter = deploymentReporter({ githubActions, operationId, mode });
   reporter.protect(inputs);
-  const bundle = await loadPrebuiltBundle(mode);
-  const prebuilt = Boolean(bundle);
+  const manifest = await loadPrebuiltBundle(mode);
+  const prebuilt = Boolean(manifest);
   const { build, version, revision, webArtifact } = resolveDeploymentMetadata({
     mode,
-    manifest: bundle?.manifest ?? null,
+    manifest,
     env: process.env,
   });
   if (validate) {
@@ -153,16 +152,12 @@ async function main() {
         env: { WIND_BUILD_REVISION: revision ?? undefined },
       });
     }
-    const assets = prebuilt
-      ? bundle.paths.webDistDir
-      : webArtifact
-        ? resolve(webArtifact)
-        : join(repositoryRoot, 'web/dist');
+    const assets = webArtifact ? resolve(webArtifact) : join(repositoryRoot, 'web/dist');
     let bundledDirectory = null;
     try {
       bundledDirectory = await directoryRevision(await readFile(join(assets, '.well-known/windshare-network'), 'utf8'));
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    const config = frontendConfig(inputs, assets, prebuilt ? { main: bundle.paths.frontendEntry } : {});
+    const config = frontendConfig(inputs, assets);
     config.vars = { BUNDLED_DIRECTORY_REVISION: JSON.stringify(bundledDirectory) };
     await deployFrontend({
       inputs,
@@ -176,11 +171,7 @@ async function main() {
     return;
   }
 
-  const host = readValidatedHostConfig({
-    configPath: prebuilt ? bundle.paths.wranglerConfig : join(hostDirectory, 'wrangler.toml'),
-    hostDirectory,
-    prebuilt,
-  });
+  const host = readValidatedHostConfig(hostDirectory);
   const log = reporter.log;
   const client = workerName => cloudflareClient({ accountId: inputs.accountId, workerName, apiToken: process.env.CLOUDFLARE_API_TOKEN });
   log('deployment_started', { workerName: inputs.workerName, build, revision, ...(version ? { version } : {}) });
@@ -196,22 +187,11 @@ async function main() {
       }
       await publish(
         plan,
-        relayConfig(
-          host,
-          inputs,
-          mode,
-          plan.state,
-          prebuilt
-            ? { prebuilt: true, main: bundle.paths.relayEntry, assetsDirectory: bundle.paths.webDistDir }
-            : {},
-        ),
+        relayConfig(host, inputs, mode, plan.state, { prebuilt }),
         inputs.ownerPassword,
       );
     },
-    deployConsole: plan => publish(
-      plan,
-      consoleConfig(host, inputs, plan.state, prebuilt ? { main: bundle.paths.consoleEntry } : {}),
-    ),
+    deployConsole: plan => publish(plan, consoleConfig(host, inputs, plan.state)),
   });
   const warning = await provisionTURN({ client: client(inputs.workerName), workerName: inputs.workerName, deploymentId: result.state.deploymentId, enabled: turnEnabled, log });
   if (warning && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, warning + '\n\n');

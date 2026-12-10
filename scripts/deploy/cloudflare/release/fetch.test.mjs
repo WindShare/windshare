@@ -6,8 +6,13 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  BUNDLE_FRONTEND_FILES,
-  BUNDLE_RELAY_FILES,
+  BUNDLE_HOST_FILES,
+  BUNDLE_HOST_LOCKFILE,
+  BUNDLE_RUNTIME_SCRIPTS,
+  HOST_DIR_RELATIVE,
+  SCRIPT_DIR_RELATIVE,
+  sha256File,
+  WEB_DIST_RELATIVE,
 } from './bundle.mjs';
 import { packageCloudflareBundle } from './package.mjs';
 import {
@@ -374,21 +379,25 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-fetch-test-'));
   try {
     const repoDir = join(workDir, 'repo');
-    const workerDst = join(repoDir, 'scripts/deploy/cloudflare/worker');
-    const hostDst = join(repoDir, 'relay-rust/crates/relay-cloudflare');
-    await mkdir(workerDst, { recursive: true });
+    const scriptDst = join(repoDir, SCRIPT_DIR_RELATIVE);
+    const hostDst = join(repoDir, HOST_DIR_RELATIVE);
+    const webDst = join(repoDir, WEB_DIST_RELATIVE);
+    await mkdir(scriptDst, { recursive: true });
     await mkdir(join(hostDst, 'build'), { recursive: true });
-    await mkdir(join(repoDir, 'web/dist'), { recursive: true });
-    for (const file of BUNDLE_FRONTEND_FILES) {
-      await cp(join(repositoryRoot, 'scripts/deploy/cloudflare/worker', file), join(workerDst, file));
+    await mkdir(webDst, { recursive: true });
+    for (const file of BUNDLE_RUNTIME_SCRIPTS) {
+      const dst = join(scriptDst, file);
+      await mkdir(dirname(dst), { recursive: true });
+      await cp(join(repositoryRoot, SCRIPT_DIR_RELATIVE, file), dst);
     }
-    for (const file of BUNDLE_RELAY_FILES) {
-      await cp(join(repositoryRoot, 'relay-rust/crates/relay-cloudflare', file), join(hostDst, file));
+    for (const file of BUNDLE_HOST_FILES) {
+      await cp(join(repositoryRoot, HOST_DIR_RELATIVE, file), join(hostDst, file));
     }
     await writeFile(join(hostDst, 'build/index.js'), 'export default class {}\n', 'utf8');
     await writeFile(join(hostDst, 'build/index_bg.wasm'), Buffer.from([0x00, 0x61, 0x73, 0x6d]), 'binary');
     await writeFile(join(hostDst, 'build/package.json'), '{"type":"module"}\n', 'utf8');
-    await writeFile(join(repoDir, 'web/dist/index.html'), '<!doctype html>\n', 'utf8');
+    await writeFile(join(webDst, 'index.html'), '<!doctype html>\n', 'utf8');
+    const expectedLockSha = await sha256File(join(repoDir, BUNDLE_HOST_LOCKFILE));
 
     const packaged = await packageCloudflareBundle({
       repositoryRoot: repoDir,
@@ -442,6 +451,7 @@ test('fetchAndExtractReleaseBundle verifies SHA-256 and provenance attestation b
     assert.equal(latestFetched.version, 'v0.1.10');
     assert.equal(latestFetched.revision, validCommit);
     assert.equal(latestFetched.sha256, packaged.sha256);
+    assert.equal(latestFetched.lockSha256, expectedLockSha);
     assert.equal(latestFetched.signerWorkflow, `${DEFAULT_RELEASE_REPO}/${RELEASE_SIGNER_WORKFLOW_PATH}`);
     // Temporary archive and attestation bundle files must be cleaned up.
     assert.deepEqual(await readdir(latestOut), ['windshare-cloudflare-v0.1.10']);

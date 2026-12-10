@@ -73,12 +73,9 @@ export function readDeployment(settings, inputs, endpoint) {
   };
   return { state, namespaceId: namespace(SHARE_BINDING, SHARE_CLASS), accessNamespaceId: namespace(ACCESS_BINDING, ACCESS_CLASS) };
 }
-export function validateHostConfig(config, { prebuilt = false } = {}) {
+export function validateHostConfig(config) {
   requireValue(config.workers_dev === true && config.preview_urls === false && !config.route && !(config.routes?.length),
     'Source routing must remain generic; repository Secrets select the deployment route.');
-  if (prebuilt) {
-    requireValue(!config.build?.command && !config.build?.cwd, 'Prebuilt bundle configuration cannot define a build command.');
-  }
   for (const [name, className] of [[SHARE_BINDING, SHARE_CLASS], [ACCESS_BINDING, ACCESS_CLASS]]) {
     const items = config.durable_objects?.bindings?.filter(item => item.name === name) ?? [];
     requireValue(items.length === 1 && items[0].class_name === className && !items[0].script_name && !items[0].environment,
@@ -97,17 +94,13 @@ export function validateHostConfig(config, { prebuilt = false } = {}) {
     requireValue(!Object.hasOwn(config.vars ?? {}, name), `Source configuration cannot supply ${name}.`);
   }
 }
-export function readValidatedHostConfig({ configPath, hostDirectory, prebuilt = false }) {
+export function readValidatedHostConfig(hostDirectory) {
   // Load Wrangler lazily so pre-`npm ci` preflight and archive checks remain zero-dependency.
   const require = createRequire(join(hostDirectory, 'package.json'));
   const { experimental_readRawConfig, unstable_readConfig } = require('wrangler');
-  const source = { config: configPath };
-  validateHostConfig(unstable_readConfig(source), { prebuilt });
-  const rawConfig = experimental_readRawConfig(source).rawConfig;
-  if (prebuilt && Object.hasOwn(rawConfig, 'build')) {
-    throw new Error('Prebuilt bundle wrangler.toml cannot define a build section.');
-  }
-  return rawConfig;
+  const source = { config: join(hostDirectory, 'wrangler.toml') };
+  validateHostConfig(unstable_readConfig(source));
+  return experimental_readRawConfig(source).rawConfig;
 }
 function verifyConsole(settings, state) {
   requireValue(JSON.stringify(stateFrom(settings)) === JSON.stringify(state), 'Companion console belongs to another deployment.');

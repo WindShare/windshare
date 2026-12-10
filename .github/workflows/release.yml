@@ -421,14 +421,16 @@ jobs:
         run: |
           set -euo pipefail
           (cd "$WINDSHARE_RELEASE_ASSETS" && sha256sum -c SHA256SUMS-cloudflare)
+          node scripts/deploy/cloudflare/release/package.mjs verify \
+            --archive "$WINDSHARE_RELEASE_ASSETS/windshare-cloudflare-$RELEASE_VERSION.tar.gz" \
+            --version "$RELEASE_VERSION" \
+            --commit "$RELEASE_COMMIT_SHA"
           smoke_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-cf-smoke.XXXXXXXX")"
           trap 'rm -rf -- "$smoke_dir"' EXIT
           tar -xzf "$WINDSHARE_RELEASE_ASSETS/windshare-cloudflare-$RELEASE_VERSION.tar.gz" -C "$smoke_dir"
           extracted="$smoke_dir/windshare-cloudflare-$RELEASE_VERSION"
           cmp -s "$extracted/VERSION" <(printf '%s\n%s\n' "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA")
-          test ! -e "$extracted/scripts"
-          test ! -e "$extracted/relay/package.json"
-          test ! -e "$extracted/relay/package-lock.json"
+          npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci
           node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"
       - name: Verify Cloudflare deployment scripts and Worker contracts
         run: |

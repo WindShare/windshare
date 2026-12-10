@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import {
   FRONTEND_DEPLOYMENT,
   RELAY_ONLY_DEPLOYMENT,
@@ -12,26 +13,42 @@ export const BUNDLE_MANIFEST_FILE = 'manifest.json';
 export const BUNDLE_VERSION_FILE = 'VERSION';
 export const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 
-const WEB_DIST_RELATIVE = 'web/dist';
-const BUNDLE_RELAY_DIR = 'relay';
-const BUNDLE_FRONTEND_DIR = 'frontend';
-const BUNDLE_WEB_DIR = 'web';
-const TAR_TIMEOUT_MS = 2 * 60 * 1000;
-const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+export const SCRIPT_DIR_RELATIVE = 'scripts/deploy/cloudflare';
+export const HOST_DIR_RELATIVE = 'relay-rust/crates/relay-cloudflare';
+export const WEB_DIST_RELATIVE = 'web/dist';
 
-// Release bundles carry passive Cloudflare Worker payloads only. Deployer
-// scripts and package-lock.json stay in the fork so Admin secrets never flow
-// into remotely downloaded code or npm lifecycle scripts.
-export const BUNDLE_RELAY_FILES = Object.freeze([
-  'wrangler.toml',
-  'entry.mjs',
-  'console-entry.mjs',
+// Outer fork-to-bundle ABI: a fork's workflow only depends on the entrypoint
+// script and pinned Wrangler lockfile inside an SLSA-attested bundle, so
+// internal module reorganizations never require forks to sync before upgrading.
+export const BUNDLE_ENTRYPOINT_SCRIPT = `${SCRIPT_DIR_RELATIVE}/run.mjs`;
+export const BUNDLE_HOST_PACKAGE_JSON = `${HOST_DIR_RELATIVE}/package.json`;
+export const BUNDLE_HOST_LOCKFILE = `${HOST_DIR_RELATIVE}/package-lock.json`;
+
+// Same-version runtime payload packaged into each self-contained release bundle
+// so Worker code, wrangler.toml, deployer scripts, and Wrangler evolve atomically.
+export const BUNDLE_RUNTIME_SCRIPTS = Object.freeze([
+  'cloudflare.mjs',
+  'configuration.mjs',
+  'deployment.mjs',
+  'frontend.mjs',
+  'preflight.mjs',
+  'reporting.mjs',
+  'routing.mjs',
+  'run.mjs',
+  'turn.mjs',
+  'verification.mjs',
+  'release/bundle.mjs',
+  'worker/directory-mirror.mjs',
+  'worker/directory-revision.mjs',
+  'worker/frontend-entry.mjs',
 ]);
 
-export const BUNDLE_FRONTEND_FILES = Object.freeze([
-  'frontend-entry.mjs',
-  'directory-mirror.mjs',
-  'directory-revision.mjs',
+export const BUNDLE_HOST_FILES = Object.freeze([
+  'wrangler.toml',
+  'package.json',
+  'package-lock.json',
+  'entry.mjs',
+  'console-entry.mjs',
 ]);
 
 export const BUNDLE_WASM_REQUIRED_FILES = Object.freeze([
@@ -40,9 +57,9 @@ export const BUNDLE_WASM_REQUIRED_FILES = Object.freeze([
   'package.json',
 ]);
 
-const RELAY_FILE_SET = new Set(BUNDLE_RELAY_FILES);
-const FRONTEND_FILE_SET = new Set(BUNDLE_FRONTEND_FILES);
-const FORBIDDEN_ARCHIVE_SEGMENTS = new Set(['node_modules', 'package-lock.json']);
+const TAR_TIMEOUT_MS = 2 * 60 * 1000;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const FORBIDDEN_ARCHIVE_SEGMENTS = new Set(['node_modules']);
 
 export function bundleRootName(version) {
   validateReleaseVersion(version);
@@ -51,23 +68,6 @@ export function bundleRootName(version) {
 
 export function bundleArchiveName(version) {
   return `${bundleRootName(version)}.tar.gz`;
-}
-
-export function bundlePaths(bundleDir) {
-  const root = resolve(bundleDir);
-  const relayDir = join(root, BUNDLE_RELAY_DIR);
-  const frontendDir = join(root, BUNDLE_FRONTEND_DIR);
-  return {
-    root,
-    relayDir,
-    wranglerConfig: join(relayDir, 'wrangler.toml'),
-    relayEntry: join(relayDir, 'entry.mjs'),
-    consoleEntry: join(relayDir, 'console-entry.mjs'),
-    wasmBuildDir: join(relayDir, 'build'),
-    frontendDir,
-    frontendEntry: join(frontendDir, 'frontend-entry.mjs'),
-    webDistDir: join(root, WEB_DIST_RELATIVE),
-  };
 }
 
 export function validateCommitSha(commitSha) {
@@ -88,6 +88,11 @@ export async function assertRegularFile(filePath, label) {
   if (info.isSymbolicLink() || !info.isFile()) {
     throw new Error(`Bundle entry must be a regular file (${label}): ${filePath}`);
   }
+}
+
+export async function sha256File(filePath) {
+  const bytes = await readFile(filePath);
+  return createHash('sha256').update(bytes).digest('hex');
 }
 
 export async function readBundleManifest(bundleDir) {
@@ -125,23 +130,31 @@ export async function readBundleManifest(bundleDir) {
   };
 }
 
+export async function verifyBundleEntrypoints(bundleDir) {
+  await assertRegularFile(join(bundleDir, BUNDLE_ENTRYPOINT_SCRIPT), 'entrypoint:run.mjs');
+  await assertRegularFile(join(bundleDir, BUNDLE_HOST_PACKAGE_JSON), 'host:package.json');
+  await assertRegularFile(join(bundleDir, BUNDLE_HOST_LOCKFILE), 'host:package-lock.json');
+}
+
 export async function verifyPrebuiltArtifacts(bundleDir, mode = null) {
-  const paths = bundlePaths(bundleDir);
+  const scriptDir = join(bundleDir, SCRIPT_DIR_RELATIVE);
+  for (const file of BUNDLE_RUNTIME_SCRIPTS) {
+    await assertRegularFile(join(scriptDir, file), `script:${file}`);
+  }
+  const hostDir = join(bundleDir, HOST_DIR_RELATIVE);
   if (mode === null || mode !== FRONTEND_DEPLOYMENT) {
-    for (const file of BUNDLE_RELAY_FILES) {
-      await assertRegularFile(join(paths.relayDir, file), `relay:${file}`);
+    for (const file of BUNDLE_HOST_FILES) {
+      await assertRegularFile(join(hostDir, file), `host:${file}`);
     }
     for (const file of BUNDLE_WASM_REQUIRED_FILES) {
-      await assertRegularFile(join(paths.wasmBuildDir, file), `wasm:${file}`);
+      await assertRegularFile(join(hostDir, 'build', file), `wasm:${file}`);
     }
-  }
-  if (mode === null || mode === FRONTEND_DEPLOYMENT) {
-    for (const file of BUNDLE_FRONTEND_FILES) {
-      await assertRegularFile(join(paths.frontendDir, file), `frontend:${file}`);
-    }
+  } else {
+    await assertRegularFile(join(hostDir, 'package.json'), 'host:package.json');
+    await assertRegularFile(join(hostDir, 'package-lock.json'), 'host:package-lock.json');
   }
   if (mode === null || mode !== RELAY_ONLY_DEPLOYMENT) {
-    await assertRegularFile(join(paths.webDistDir, 'index.html'), 'web:index.html');
+    await assertRegularFile(join(bundleDir, WEB_DIST_RELATIVE, 'index.html'), 'web:index.html');
   }
 }
 
@@ -166,55 +179,6 @@ export function runTar(args, options = {}) {
     throw new Error(`tar ${args[0] ?? ''} failed: ${detail}`);
   }
   return result.stdout ?? '';
-}
-
-function validatePassiveArchiveEntry(segments, typeChar, rawName) {
-  if (segments.length === 1) {
-    if (typeChar !== 'd') throw new Error(`Expected archive root directory for ${rawName}`);
-    return;
-  }
-  if (segments.some(segment => FORBIDDEN_ARCHIVE_SEGMENTS.has(segment))) {
-    throw new Error(`Forbidden entry inside passive Cloudflare bundle: ${rawName}`);
-  }
-  const section = segments[1];
-  if (section === BUNDLE_VERSION_FILE || section === BUNDLE_MANIFEST_FILE) {
-    if (segments.length !== 2 || typeChar !== '-') {
-      throw new Error(`Unexpected metadata entry in passive Cloudflare bundle: ${rawName}`);
-    }
-    return;
-  }
-  if (section === BUNDLE_RELAY_DIR) {
-    if (segments.length === 2) {
-      if (typeChar !== 'd') throw new Error(`Expected directory for ${rawName}`);
-      return;
-    }
-    if (segments[2] === 'build') {
-      if (segments.length === 3 && typeChar !== 'd') throw new Error(`Expected directory for ${rawName}`);
-      return;
-    }
-    if (segments.length === 3 && RELAY_FILE_SET.has(segments[2]) && typeChar === '-') return;
-    throw new Error(`Unexpected relay entry in passive Cloudflare bundle: ${rawName}`);
-  }
-  if (section === BUNDLE_FRONTEND_DIR) {
-    if (segments.length === 2) {
-      if (typeChar !== 'd') throw new Error(`Expected directory for ${rawName}`);
-      return;
-    }
-    if (segments.length === 3 && FRONTEND_FILE_SET.has(segments[2]) && typeChar === '-') return;
-    throw new Error(`Unexpected frontend entry in passive Cloudflare bundle: ${rawName}`);
-  }
-  if (section === BUNDLE_WEB_DIR) {
-    if (segments.length === 2) {
-      if (typeChar !== 'd') throw new Error(`Expected directory for ${rawName}`);
-      return;
-    }
-    if (segments[2] === 'dist') {
-      if (segments.length === 3 && typeChar !== 'd') throw new Error(`Expected directory for ${rawName}`);
-      return;
-    }
-    throw new Error(`Unexpected web entry in passive Cloudflare bundle: ${rawName}`);
-  }
-  throw new Error(`Unexpected top-level entry in passive Cloudflare bundle: ${rawName}`);
 }
 
 export function validateTarListing(namesOutput, verboseOutput, expectedRoot) {
@@ -245,7 +209,12 @@ export function validateTarListing(namesOutput, verboseOutput, expectedRoot) {
     if (segments[0] !== expectedRoot) {
       throw new Error(`Archive entry escaped expected root ${expectedRoot}: ${rawName}`);
     }
-    validatePassiveArchiveEntry(segments, typeChar, rawName);
+    if (segments.length === 1 && typeChar !== 'd') {
+      throw new Error(`Expected archive root directory for ${rawName}`);
+    }
+    if (segments.some(segment => FORBIDDEN_ARCHIVE_SEGMENTS.has(segment))) {
+      throw new Error(`Forbidden entry inside Cloudflare bundle: ${rawName}`);
+    }
   }
   return names;
 }
@@ -270,6 +239,7 @@ export async function extractVerifiedBundle({ archivePath, expectedVersion, expe
   if (expectedRevision && manifest.revision !== expectedRevision) {
     throw new Error(`Bundle revision mismatch: expected ${expectedRevision}, got ${manifest.revision}.`);
   }
-  await verifyPrebuiltArtifacts(bundleDir);
-  return { bundleDir, manifest };
+  await verifyBundleEntrypoints(bundleDir);
+  const lockSha256 = await sha256File(join(bundleDir, BUNDLE_HOST_LOCKFILE));
+  return { bundleDir, manifest, lockSha256 };
 }

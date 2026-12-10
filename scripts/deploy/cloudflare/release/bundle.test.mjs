@@ -6,45 +6,50 @@ import { dirname, join, posix, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  BUNDLE_ENTRYPOINT_SCRIPT,
   BUNDLE_FORMAT,
-  BUNDLE_FRONTEND_FILES,
+  BUNDLE_HOST_FILES,
+  BUNDLE_HOST_LOCKFILE,
   BUNDLE_MANIFEST_FILE,
-  BUNDLE_RELAY_FILES,
+  BUNDLE_RUNTIME_SCRIPTS,
   BUNDLE_VERSION_FILE,
   BUNDLE_WASM_REQUIRED_FILES,
-  bundlePaths,
   extractVerifiedBundle,
+  HOST_DIR_RELATIVE,
   readBundleManifest,
+  SCRIPT_DIR_RELATIVE,
+  sha256File,
   supportsGnuTar,
   validateTarListing,
+  verifyBundleEntrypoints,
   verifyPrebuiltArtifacts,
+  WEB_DIST_RELATIVE,
 } from './bundle.mjs';
-import {
-  packageCloudflareBundle,
-  stripWranglerBuildSection,
-} from './package.mjs';
-import { FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT } from '../configuration.mjs';
+import { packageCloudflareBundle } from './package.mjs';
+import { FRONTEND_DEPLOYMENT, FULL_DEPLOYMENT, PREBUILT_BUILD, RELAY_ONLY_DEPLOYMENT } from '../configuration.mjs';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
-const runScript = join(repositoryRoot, 'scripts/deploy/cloudflare/run.mjs');
+const runScript = join(repositoryRoot, BUNDLE_ENTRYPOINT_SCRIPT);
 const bundlePackageScript = join(repositoryRoot, 'scripts/deploy/cloudflare/release/package.mjs');
 const validCommit = '0123456789abcdef0123456789abcdef01234567';
 
 async function createSyntheticRepo(baseDir) {
-  const workerDst = join(baseDir, 'scripts/deploy/cloudflare/worker');
-  const hostDst = join(baseDir, 'relay-rust/crates/relay-cloudflare');
+  const scriptDst = join(baseDir, SCRIPT_DIR_RELATIVE);
+  const hostDst = join(baseDir, HOST_DIR_RELATIVE);
   const buildDst = join(hostDst, 'build');
-  const webDst = join(baseDir, 'web/dist');
-  await mkdir(workerDst, { recursive: true });
+  const webDst = join(baseDir, WEB_DIST_RELATIVE);
+  await mkdir(scriptDst, { recursive: true });
   await mkdir(join(buildDst, 'worker'), { recursive: true });
   await mkdir(join(webDst, 'assets'), { recursive: true });
   await mkdir(join(webDst, '.well-known'), { recursive: true });
 
-  for (const file of BUNDLE_FRONTEND_FILES) {
-    await cp(join(repositoryRoot, 'scripts/deploy/cloudflare/worker', file), join(workerDst, file));
+  for (const file of BUNDLE_RUNTIME_SCRIPTS) {
+    const dst = join(scriptDst, file);
+    await mkdir(dirname(dst), { recursive: true });
+    await cp(join(repositoryRoot, SCRIPT_DIR_RELATIVE, file), dst);
   }
-  for (const file of BUNDLE_RELAY_FILES) {
-    await cp(join(repositoryRoot, 'relay-rust/crates/relay-cloudflare', file), join(hostDst, file));
+  for (const file of BUNDLE_HOST_FILES) {
+    await cp(join(repositoryRoot, HOST_DIR_RELATIVE, file), join(hostDst, file));
   }
   await writeFile(join(buildDst, '.gitignore'), '*\n', 'utf8');
   await writeFile(join(buildDst, 'index.js'), 'export default class {}\n', 'utf8');
@@ -56,85 +61,52 @@ async function createSyntheticRepo(baseDir) {
   await writeFile(join(webDst, '.well-known/windshare-network'), '{"payload":"x"}\n', 'utf8');
 }
 
-test('stripWranglerBuildSection removes [build] tables while retaining migrations and bindings', () => {
-  const source = [
-    'name = "windshare-relay-cloudflare"',
-    'main = "entry.mjs"',
-    '',
-    '[build]',
-    'command = "worker-build --release --locked"',
-    '',
-    '[build.upload]',
-    'format = "modules"',
-    '',
-    '[[migrations]]',
-    'tag = "v1"',
-    'new_sqlite_classes = ["ShareRelayObject"]',
-    '',
-  ].join('\n');
-  const stripped = stripWranglerBuildSection(source);
-  assert.doesNotMatch(stripped, /\[build/);
-  assert.doesNotMatch(stripped, /worker-build/);
-  assert.match(stripped, /\[\[migrations\]\]/);
-  assert.match(stripped, /ShareRelayObject/);
-  assert.throws(() => stripWranglerBuildSection('build = { command = "echo bad" }\n'), /inline build/);
-});
-
-test('validateTarListing enforces passive bundle allowlist and rejects links, traversal, and deployer files', () => {
+test('validateTarListing enforces archive safety without hardcoding inner bundle filenames', () => {
   const root = 'windshare-cloudflare-v0.1.10';
   const validNames = [
     `${root}/`,
     `${root}/VERSION`,
     `${root}/manifest.json`,
-    `${root}/relay/`,
-    `${root}/relay/wrangler.toml`,
-    `${root}/relay/entry.mjs`,
-    `${root}/relay/build/`,
-    `${root}/relay/build/index.js`,
-    `${root}/frontend/`,
-    `${root}/frontend/frontend-entry.mjs`,
-    `${root}/web/`,
-    `${root}/web/dist/`,
+    `${root}/scripts/deploy/cloudflare/run.mjs`,
+    `${root}/scripts/deploy/cloudflare/future-helper.mjs`,
+    `${root}/relay-rust/crates/relay-cloudflare/wrangler.toml`,
+    `${root}/relay-rust/crates/relay-cloudflare/package.json`,
+    `${root}/relay-rust/crates/relay-cloudflare/package-lock.json`,
+    `${root}/relay-rust/crates/relay-cloudflare/build/index.js`,
     `${root}/web/dist/.well-known/windshare-network`,
   ].join('\n');
   const validVerbose = [
     `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/`,
     `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/VERSION`,
     `-rw-r--r-- 0/0 120 2026-01-01 00:00 ${root}/manifest.json`,
-    `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/relay/`,
-    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay/wrangler.toml`,
-    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay/entry.mjs`,
-    `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/relay/build/`,
-    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay/build/index.js`,
-    `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/frontend/`,
-    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/frontend/frontend-entry.mjs`,
-    `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/web/`,
-    `drwxr-xr-x 0/0 0 2026-01-01 00:00 ${root}/web/dist/`,
+    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/scripts/deploy/cloudflare/run.mjs`,
+    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/scripts/deploy/cloudflare/future-helper.mjs`,
+    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/wrangler.toml`,
+    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/package.json`,
+    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/package-lock.json`,
+    `-rw-r--r-- 0/0 50 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/build/index.js`,
     `-rw-r--r-- 0/0 16 2026-01-01 00:00 ${root}/web/dist/.well-known/windshare-network`,
   ].join('\n');
-  assert.equal(validateTarListing(validNames, validVerbose, root).length, 13);
+  assert.equal(validateTarListing(validNames, validVerbose, root).length, 10);
 
   const rejected = [
     ['empty archive', '', ''],
-    ['symlink entry', `${root}/relay/link`, `lrwxrwxrwx 0/0 0 2026-01-01 00:00 ${root}/relay/link -> /etc/passwd`],
-    ['hardlink entry', `${root}/relay/hard`, `hrw-r--r-- 0/0 0 2026-01-01 00:00 ${root}/relay/hard link to ${root}/VERSION`],
+    ['symlink entry', `${root}/relay-rust/link`, `lrwxrwxrwx 0/0 0 2026-01-01 00:00 ${root}/relay-rust/link -> /etc/passwd`],
+    ['hardlink entry', `${root}/relay-rust/hard`, `hrw-r--r-- 0/0 0 2026-01-01 00:00 ${root}/relay-rust/hard link to ${root}/VERSION`],
     ['absolute path', '/etc/passwd', '-rw-r--r-- 0/0 10 2026-01-01 00:00 /etc/passwd'],
     ['parent traversal', `${root}/../escape`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/../escape`],
     ['backslash path', `${root}\\evil`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}\\evil`],
     ['wrong top-level root', 'other-v0.1.10/VERSION', '-rw-r--r-- 0/0 10 2026-01-01 00:00 other-v0.1.10/VERSION'],
+    ['non-directory root', `${root}`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}`],
     ['line count mismatch', `${root}/VERSION\n${root}/manifest.json`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/VERSION`],
-    ['deployer scripts smuggled', `${root}/scripts/deploy/cloudflare/run.mjs`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/scripts/deploy/cloudflare/run.mjs`],
-    ['host package.json smuggled', `${root}/relay/package.json`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/relay/package.json`],
-    ['lockfile smuggled', `${root}/relay/package-lock.json`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/relay/package-lock.json`],
-    ['node_modules smuggled', `${root}/relay/build/node_modules/evil/index.js`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/relay/build/node_modules/evil/index.js`],
-    ['unexpected frontend script', `${root}/frontend/run.mjs`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/frontend/run.mjs`],
+    ['node_modules smuggled', `${root}/relay-rust/crates/relay-cloudflare/node_modules/evil/index.js`, `-rw-r--r-- 0/0 10 2026-01-01 00:00 ${root}/relay-rust/crates/relay-cloudflare/node_modules/evil/index.js`],
   ];
   for (const [label, names, verbose] of rejected) {
     assert.throws(() => validateTarListing(names, verbose, root), label);
   }
 });
 
-test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artifacts and validate via repo run.mjs', async () => {
+test('packageCloudflareBundle and extractVerifiedBundle round-trip self-contained bundles and validate via bundle run.mjs', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-bundle-test-'));
   try {
     const repoDir = join(workDir, 'repo');
@@ -169,7 +141,9 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
       { encoding: 'utf8', windowsHide: true },
     );
     assert.equal(cliVerify.status, 0, `package.mjs verify failed: ${cliVerify.stderr}`);
-    assert.equal(JSON.parse(cliVerify.stdout).event, 'cloudflare_bundle_verified');
+    const verifyPayload = JSON.parse(cliVerify.stdout);
+    assert.equal(verifyPayload.event, 'cloudflare_bundle_verified');
+    assert.match(verifyPayload.lockSha256, /^[0-9a-f]{64}$/);
 
     const badCommand = spawnSync(process.execPath, [bundlePackageScript, 'unknown'], {
       encoding: 'utf8',
@@ -186,7 +160,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.equal(missingOut.status, 1);
     assert.match(missingOut.stderr, /Missing required --out/);
 
-    const { bundleDir, manifest } = await extractVerifiedBundle({
+    const { bundleDir, manifest, lockSha256 } = await extractVerifiedBundle({
       archivePath: packaged.archivePath,
       expectedVersion: 'v0.1.10',
       expectedRevision: validCommit,
@@ -197,19 +171,22 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
       version: 'v0.1.10',
       revision: validCommit,
     });
+    const expectedLockSha = await sha256File(join(repoDir, BUNDLE_HOST_LOCKFILE));
+    assert.equal(lockSha256, expectedLockSha);
+    assert.equal(verifyPayload.lockSha256, expectedLockSha);
 
-    const paths = bundlePaths(bundleDir);
-    // Deployer scripts and host npm manifests must never be packaged.
-    await assert.rejects(readFile(join(bundleDir, 'scripts/deploy/cloudflare/run.mjs')));
-    await assert.rejects(readFile(join(paths.relayDir, 'package.json')));
-    await assert.rejects(readFile(join(paths.relayDir, 'package-lock.json')));
-    // Packaged wrangler.toml must have [build] stripped.
-    const packagedWrangler = await readFile(paths.wranglerConfig, 'utf8');
-    assert.doesNotMatch(packagedWrangler, /\[build\]/);
-    assert.doesNotMatch(packagedWrangler, /worker-build/);
+    const bundleRunScript = join(bundleDir, BUNDLE_ENTRYPOINT_SCRIPT);
+    const bundleHostDir = join(bundleDir, HOST_DIR_RELATIVE);
+    const bundleWebDistDir = join(bundleDir, WEB_DIST_RELATIVE);
+
+    // Self-contained bundle ships runtime scripts and lockfile, but omits packaging/fetch/test files.
+    await verifyBundleEntrypoints(bundleDir);
+    await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'smoke.mjs')));
+    await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'release/package.mjs')));
+    await assert.rejects(readFile(join(bundleDir, SCRIPT_DIR_RELATIVE, 'release/fetch.mjs')));
     // .gitignore inside build/ is excluded while dotfiles inside web/dist/ (.well-known) are preserved.
-    await assert.rejects(readFile(join(paths.wasmBuildDir, '.gitignore')));
-    assert.equal(await readFile(join(paths.webDistDir, '.well-known/windshare-network'), 'utf8'), '{"payload":"x"}\n');
+    await assert.rejects(readFile(join(bundleHostDir, 'build/.gitignore')));
+    assert.equal(await readFile(join(bundleWebDistDir, '.well-known/windshare-network'), 'utf8'), '{"payload":"x"}\n');
 
     await verifyPrebuiltArtifacts(bundleDir);
     await verifyPrebuiltArtifacts(bundleDir, FULL_DEPLOYMENT);
@@ -219,26 +196,32 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     // Source checkout without manifest.json returns null.
     assert.equal(await readBundleManifest(repoDir), null);
 
-    // Repository run.mjs consumes the passive bundle via WINDSHARE_CLOUDFLARE_BUNDLE in all modes.
+    // The extracted bundle's own run.mjs auto-detects manifest.json and validates all deployment modes.
     const validateBaseEnv = {
       ...process.env,
-      WINDSHARE_CLOUDFLARE_BUNDLE: bundleDir,
       CLOUDFLARE_API_TOKEN: 'cf-token-value',
       CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32),
       CLOUDFLARE_WORKER_NAME: 'bundle-validate',
       WINDSHARE_OWNER_PASSWORD: 'owner-password-minimum-16',
     };
     delete validateBaseEnv.WINDSHARE_WEB_ARTIFACT;
+    delete validateBaseEnv.WINDSHARE_RELEASE_VERSION;
+    delete validateBaseEnv.GITHUB_OUTPUT;
     for (const mode of [FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT]) {
-      const check = spawnSync(process.execPath, [runScript, '--validate'], {
+      const check = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
         encoding: 'utf8',
         windowsHide: true,
         env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: mode },
       });
-      assert.equal(check.status, 0, `run.mjs --validate failed for ${mode}: ${check.stderr}`);
+      assert.equal(check.status, 0, `bundle run.mjs --validate failed for ${mode}: ${check.stderr}`);
+      const event = JSON.parse(check.stdout.trim());
+      assert.equal(event.event, 'deployment_inputs_validated');
+      assert.equal(event.build, PREBUILT_BUILD);
+      assert.equal(event.version, 'v0.1.10');
+      assert.equal(event.mode, mode);
     }
 
-    const missingToken = spawnSync(process.execPath, [runScript, '--validate'], {
+    const missingToken = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...validateBaseEnv, CLOUDFLARE_API_TOKEN: '' },
@@ -251,11 +234,10 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     const officialFrontendEnv = {
       ...validateBaseEnv,
       CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT,
-      WINDSHARE_WEB_ARTIFACT: paths.webDistDir,
+      WINDSHARE_WEB_ARTIFACT: bundleWebDistDir,
       WINDSHARE_RELEASE_VERSION: 'v0.1.10',
       WIND_BUILD_REVISION: validCommit,
     };
-    delete officialFrontendEnv.WINDSHARE_CLOUDFLARE_BUNDLE;
     const validArtifact = spawnSync(process.execPath, [runScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
@@ -271,7 +253,7 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.equal(invalidReleaseVersion.status, 1);
     assert.match(invalidReleaseVersion.stderr, /Invalid release version/);
 
-    const mismatchedBundleVersion = spawnSync(process.execPath, [runScript, '--validate'], {
+    const mismatchedBundleVersion = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
       env: { ...validateBaseEnv, WINDSHARE_RELEASE_VERSION: 'v0.1.11' },
@@ -279,23 +261,18 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     assert.equal(mismatchedBundleVersion.status, 1);
     assert.match(mismatchedBundleVersion.stderr, /does not match bundle version/);
 
-    // Combining WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT fails loudly.
-    const conflicting = spawnSync(process.execPath, [runScript, '--validate'], {
+    // Combining a prebuilt bundle and WINDSHARE_WEB_ARTIFACT fails loudly.
+    const conflicting = spawnSync(process.execPath, [bundleRunScript, '--validate'], {
       encoding: 'utf8',
       windowsHide: true,
-      env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT, WINDSHARE_WEB_ARTIFACT: paths.webDistDir },
+      env: { ...validateBaseEnv, CLOUDFLARE_DEPLOYMENT_MODE: FRONTEND_DEPLOYMENT, WINDSHARE_WEB_ARTIFACT: bundleWebDistDir },
     });
     assert.equal(conflicting.status, 1);
     assert.match(conflicting.stderr, /Cannot combine/);
 
-    // Missing manifest.json under WINDSHARE_CLOUDFLARE_BUNDLE fails loudly.
-    const missingManifest = spawnSync(process.execPath, [runScript, '--validate'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      env: { ...validateBaseEnv, WINDSHARE_CLOUDFLARE_BUNDLE: repoDir },
-    });
-    assert.equal(missingManifest.status, 1);
-    assert.match(missingManifest.stderr, /missing manifest\.json/);
+    // Missing outer entrypoint fails verifyBundleEntrypoints.
+    await rm(join(bundleDir, BUNDLE_HOST_LOCKFILE));
+    await assert.rejects(() => verifyBundleEntrypoints(bundleDir), /Missing required bundle file.*package-lock\.json/);
 
     // Tampered VERSION fails manifest verification.
     await writeFile(join(bundleDir, BUNDLE_VERSION_FILE), `v0.1.10\n${'f'.repeat(40)}\n`, 'utf8');
@@ -383,33 +360,43 @@ async function verifyBundleImportClosure({
   return visited;
 }
 
-test('Worker bundle allowlists cover the full local import closure of relay and frontend entrypoints', async () => {
-  const workerDir = join(repositoryRoot, 'scripts/deploy/cloudflare/worker');
+test('Self-contained bundle file lists cover the full local import closure of deployer and Worker entrypoints', async () => {
+  const deployDir = join(repositoryRoot, SCRIPT_DIR_RELATIVE);
+  const workerDir = join(deployDir, 'worker');
   const workerProductionFiles = (await readdir(workerDir))
     .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'))
+    .map(name => `worker/${name}`)
     .sort();
-  assert.deepEqual(workerProductionFiles, [...BUNDLE_FRONTEND_FILES].sort());
+  const bundledWorkerFiles = BUNDLE_RUNTIME_SCRIPTS.filter(file => file.startsWith('worker/')).sort();
+  assert.deepEqual(workerProductionFiles, bundledWorkerFiles);
+
+  const runtimeVisited = await verifyBundleImportClosure({
+    baseDir: deployDir,
+    entrypoints: ['run.mjs', 'worker/frontend-entry.mjs'],
+    allowlist: BUNDLE_RUNTIME_SCRIPTS,
+    allowNodeBuiltins: true,
+  });
+  assert.deepEqual([...runtimeVisited].sort(), [...BUNDLE_RUNTIME_SCRIPTS].sort());
 
   const frontendVisited = await verifyBundleImportClosure({
-    baseDir: workerDir,
-    entrypoints: ['frontend-entry.mjs'],
-    allowlist: BUNDLE_FRONTEND_FILES,
+    baseDir: deployDir,
+    entrypoints: ['worker/frontend-entry.mjs'],
+    allowlist: bundledWorkerFiles,
     allowNodeBuiltins: false,
   });
-  assert.deepEqual([...frontendVisited].sort(), [...BUNDLE_FRONTEND_FILES].sort());
+  assert.deepEqual([...frontendVisited].sort(), bundledWorkerFiles);
 
   const relayVisited = await verifyBundleImportClosure({
-    baseDir: join(repositoryRoot, 'relay-rust/crates/relay-cloudflare'),
+    baseDir: join(repositoryRoot, HOST_DIR_RELATIVE),
     entrypoints: ['entry.mjs', 'console-entry.mjs'],
-    allowlist: BUNDLE_RELAY_FILES,
+    allowlist: BUNDLE_HOST_FILES,
     allowBuildImports: true,
   });
-  const relayScripts = BUNDLE_RELAY_FILES.filter(file => file.endsWith('.mjs'));
+  const relayScripts = BUNDLE_HOST_FILES.filter(file => file.endsWith('.mjs'));
   assert.deepEqual([...relayVisited].sort(), [...relayScripts].sort());
 
   // Control-plane modules executed by main-source deploys must not statically
   // import release/ modules, keeping push.paths exclusions truthful.
-  const deployDir = join(repositoryRoot, 'scripts/deploy/cloudflare');
   const controlPlaneFiles = (await readdir(deployDir))
     .filter(name => name.endsWith('.mjs') && !name.endsWith('.test.mjs'));
   for (const file of controlPlaneFiles) {

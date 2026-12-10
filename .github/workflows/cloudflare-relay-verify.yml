@@ -135,7 +135,5 @@ jobs:
           mkdir -p "$smoke_root/extract"
           tar -xzf "$smoke_root/out/windshare-cloudflare-v0.0.0.tar.gz" -C "$smoke_root/extract"
           extracted="$smoke_root/extract/windshare-cloudflare-v0.0.0"
-          test ! -e "$extracted/scripts"
-          test ! -e "$extracted/relay/package.json"
-          test ! -e "$extracted/relay/package-lock.json"
+          npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci
           node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"

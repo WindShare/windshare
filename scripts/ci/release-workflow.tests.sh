@@ -105,14 +105,16 @@ assert_contains "$workflow" 'SHA256SUMS-cloudflare'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
 assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'
+assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs verify'
+assert_contains "$workflow" 'npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci'
 assert_contains "$workflow" 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
 assert_contains "$workflow" 'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
 assert_precedes "$workflow" 'run: worker-build --release --locked' \
   'scripts/deploy/cloudflare/release/package.mjs package'
 assert_precedes "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package' \
   'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
-assert_not_contains "$workflow" 'npm --prefix "$extracted/'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'scripts/deploy/cloudflare/release/package.mjs package'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci'
 assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source release'
 assert_contains .github/workflows/cloudflare-relay.yml 'scripts/deploy/cloudflare/run.mjs --validate --source main'
@@ -151,10 +153,11 @@ for cf_test_runner in \
   scripts/ci/windows/hygiene.ps1; do
   assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
 done
-assert_contains .github/workflows/cloudflare-relay.yml 'WINDSHARE_CLOUDFLARE_BUNDLE:'
 assert_contains .github/workflows/cloudflare-relay.yml 'attestations: read'
-assert_not_contains .github/workflows/cloudflare-relay.yml '$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs'
-assert_not_contains .github/workflows/cloudflare-relay.yml 'npm --prefix "$BUNDLE_DIR/'
+assert_contains .github/workflows/cloudflare-relay.yml 'steps.fetch.outputs.lock_sha256'
+assert_contains .github/workflows/cloudflare-relay.yml 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
+assert_contains .github/workflows/cloudflare-relay.yml 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
+assert_not_contains .github/workflows/cloudflare-relay.yml 'WINDSHARE_CLOUDFLARE_BUNDLE'
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
 assert_contains "$workflow" 'actions/attest-build-provenance@v4'

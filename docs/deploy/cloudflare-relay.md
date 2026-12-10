@@ -36,11 +36,9 @@ one build to Cloudflare and mainland hosts. The steps below cover private relays
    | Secret, optional | `CLOUDFLARE_CONSOLE_DOMAIN` | Console hostname in the same zone; defaults to `console.<relay-hostname>` |
 
 3. Enable Actions, open **Deploy private relay**, and click **Run workflow**.
-   By default `source` is `release` (downloads the latest prebuilt Cloudflare Worker artifact bundle
-   from GitHub Releases, verifies both its SHA-256 digest and GitHub build provenance attestation,
-   and deploys it with this fork's own deployment scripts and pinned Wrangler—no Rust or Web build
-   in Actions; leave `version` empty for latest or enter `vX.Y.Z` to pin/roll back).
-   Choose `source=main` to build and deploy the default branch instead.
+   By default it deploys the latest published release without building in Actions
+   (leave `version` empty for latest, enter `vX.Y.Z` to pin or roll back, or choose
+   `source=main` to build your fork's `main` branch instead).
    Manual deployment works with automatic updates disabled. Find the addresses in the
    Cloudflare dashboard under the Worker's **Domains & Routes**. For workers.dev,
    the workflow creates `<name>-console`, bound to the relay Worker.
@@ -67,16 +65,14 @@ their onboarding output. Receiver links never contain access keys; receivers nee
 ## Updates and access management
 
 Run **Deploy private relay** manually at any time to deploy or upgrade to the latest published
-release, pin/roll back with `version`, or build `main` with `source=main`. Release bundles contain
-passive Worker artifacts only—Cloudflare credentials and Wrangler installation always stay inside
-your fork's own committed scripts. Sync your fork before upgrading if a newer pre-v1.0 release
-updates the bundle format or deployment settings (unsupported bundle formats fail explicitly).
+release without syncing your fork, pin or roll back with `version`, or build your fork's `main`
+branch with `source=main`.
 To automatically build and deploy relay or frontend source changes whenever `main` is pushed or
 synced, set `CLOUDFLARE_AUTO_DEPLOY_MAIN=true`. While it is `true`, manual runs with default
 `source=release` and an empty `version` fail fast to prevent accidental downgrades—select
 `source=main` to redeploy after secret/variable changes, enter an explicit `version` (`vX.Y.Z`) to
 pin or roll back, or unset `CLOUDFLARE_AUTO_DEPLOY_MAIN` to deploy latest releases. Forks publishing
-their own attested releases with `release.yml` can override the release source with
+their own releases with `release.yml` can override the release source with
 `CLOUDFLARE_RELEASE_REPO`. Keep the account, Worker name and both hostnames
 stable. Updates preserve the `SHARES` and `ACCESS` SQLite namespaces and permanent STOP state.
 Failed uploads can be retried with the same settings. Unmanaged names or changed storage bindings

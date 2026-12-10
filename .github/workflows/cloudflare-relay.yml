@@ -91,8 +91,6 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: relay-rust/crates/relay-cloudflare/package-lock.json
       - name: Validate deployment inputs
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -116,12 +114,27 @@ jobs:
         run: >-
           node scripts/deploy/cloudflare/release/fetch.mjs fetch
           --out "$RUNNER_TEMP/cloudflare-bundle"
-      - name: Install pinned Wrangler
-        working-directory: relay-rust/crates/relay-cloudflare
-        run: npm ci
+      - id: wrangler-npm-cache
+        name: Restore Wrangler npm cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.npm
+          key: cloudflare-release-npm-${{ runner.os }}-${{ steps.fetch.outputs.lock_sha256 }}
+          restore-keys: |
+            cloudflare-release-npm-${{ runner.os }}-
+      - name: Install pinned Wrangler from release bundle
+        env:
+          BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
+        run: npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci
+      - name: Save Wrangler npm cache
+        if: steps.wrangler-npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.npm
+          key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
       - name: Deploy verified release bundle
         env:
-          WINDSHARE_CLOUDFLARE_BUNDLE: ${{ steps.fetch.outputs.bundle_dir }}
+          BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
@@ -131,7 +144,7 @@ jobs:
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
-        run: node scripts/deploy/cloudflare/run.mjs
+        run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"
 
   preflight-main:
     name: Validate main deployment inputs

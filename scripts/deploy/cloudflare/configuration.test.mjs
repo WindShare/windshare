@@ -93,33 +93,25 @@ test('companion console binds the relay Worker service instead of bypassing the 
   assert.equal(Object.hasOwn(config, 'durable_objects'), false);
 });
 
-test('prebuilt deployment configs strip the Rust build command and accept passive bundle entry paths', () => {
+test('prebuilt deployment configs strip the Rust build command while preserving repo-relative entrypoints', () => {
   const original = structuredClone(host);
-  const full = relayConfig(host, inputs, FULL_DEPLOYMENT, undefined, {
-    prebuilt: true,
-    main: '/bundle/relay/entry.mjs',
-    assetsDirectory: '/bundle/web/dist',
-  });
-  const relayOnly = relayConfig(host, inputs, RELAY_ONLY_DEPLOYMENT, undefined, {
-    prebuilt: true,
-    main: '/bundle/relay/entry.mjs',
-  });
+  const full = relayConfig(host, inputs, FULL_DEPLOYMENT, undefined, { prebuilt: true });
+  const relayOnly = relayConfig(host, inputs, RELAY_ONLY_DEPLOYMENT, undefined, { prebuilt: true });
   const consoleWorker = consoleConfig(
     { ...host, compatibility_date: '2026-10-17' },
     { ...inputs, route: { kind: 'workers-dev' } },
     { consoleEndpoint: 'https://private-relay-console.owner.workers.dev' },
-    { main: '/bundle/relay/console-entry.mjs' },
   );
-  const frontendWorker = frontendConfig(inputs, '/bundle/web/dist', { main: '/bundle/frontend/frontend-entry.mjs' });
+  const frontendWorker = frontendConfig(inputs);
   assert.equal(Object.hasOwn(full, 'build'), false);
-  assert.equal(full.main, '/bundle/relay/entry.mjs');
-  assert.equal(full.assets.directory, '/bundle/web/dist');
+  assert.equal(full.main, 'entry.mjs');
+  assert.equal(full.assets.directory, '../../../web/dist');
   assert.equal(Object.hasOwn(relayOnly, 'build'), false);
-  assert.equal(relayOnly.main, '/bundle/relay/entry.mjs');
+  assert.equal(relayOnly.main, 'entry.mjs');
   assert.equal(Object.hasOwn(relayOnly, 'assets'), false);
-  assert.equal(consoleWorker.main, '/bundle/relay/console-entry.mjs');
-  assert.equal(frontendWorker.main, '/bundle/frontend/frontend-entry.mjs');
-  assert.equal(frontendWorker.assets.directory, '/bundle/web/dist');
+  assert.equal(consoleWorker.main, 'console-entry.mjs');
+  assert.equal(frontendWorker.main, '../../../scripts/deploy/cloudflare/worker/frontend-entry.mjs');
+  assert.equal(frontendWorker.assets.directory, '../../../web/dist');
   assert.deepEqual(host, original);
 });
 

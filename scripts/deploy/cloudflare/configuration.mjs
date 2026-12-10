@@ -27,7 +27,7 @@ export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
   validateMode(mode);
   const webArtifact = env.WINDSHARE_WEB_ARTIFACT?.trim() || '';
   if (manifest && webArtifact) {
-    throw new Error('Cannot combine WINDSHARE_CLOUDFLARE_BUNDLE and WINDSHARE_WEB_ARTIFACT.');
+    throw new Error('Cannot combine a prebuilt release bundle with WINDSHARE_WEB_ARTIFACT.');
   }
   const envVersion = env.WINDSHARE_RELEASE_VERSION?.trim() || '';
   if (envVersion) {
@@ -50,13 +50,7 @@ export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
     webArtifact: mode === FRONTEND_DEPLOYMENT ? webArtifact : '',
   };
 }
-export function relayConfig(
-  host,
-  inputs,
-  mode = FULL_DEPLOYMENT,
-  state,
-  { prebuilt = false, main = RELAY_ENTRY, assetsDirectory = FRONTEND_DIRECTORY } = {},
-) {
+export function relayConfig(host, inputs, mode = FULL_DEPLOYMENT, state, { prebuilt = false } = {}) {
   validateMode(mode);
   // Relay Worker configs inherit host Durable Objects and migrations;
   // frontend-only deployments have distinct inputs and must use frontendConfig().
@@ -64,7 +58,7 @@ export function relayConfig(
     throw new Error('Frontend deployments must use frontendConfig() instead of relayConfig().');
   }
   const config = {
-    ...host, main, name: inputs.workerName, account_id: inputs.accountId,
+    ...host, main: RELAY_ENTRY, name: inputs.workerName, account_id: inputs.accountId,
     workers_dev: inputs.route.kind === 'workers-dev', preview_urls: false,
     routes: inputs.route.kind === 'custom-domain'
       ? [inputs.route.hostname, inputs.route.consoleHostname].map(pattern => ({ pattern, zone_id: inputs.route.zoneId, custom_domain: true })) : [],
@@ -73,16 +67,16 @@ export function relayConfig(
   if (state) config.vars = { ...host.vars, RELAY_URL: state.endpoint, CONSOLE_ORIGIN: state.consoleEndpoint,
     FRONTEND_URL: mode === FULL_DEPLOYMENT ? state.endpoint : '' };
   if (mode === FULL_DEPLOYMENT) config.assets = {
-    directory: assetsDirectory, binding: 'ASSETS', not_found_handling: 'single-page-application', run_worker_first: true,
+    directory: FRONTEND_DIRECTORY, binding: 'ASSETS', not_found_handling: 'single-page-application', run_worker_first: true,
   };
   else delete config.assets;
   return config;
 }
-export function frontendConfig(inputs, directory = FRONTEND_DIRECTORY, { main = FRONTEND_ENTRY } = {}) {
+export function frontendConfig(inputs, directory = FRONTEND_DIRECTORY) {
   // An assets deployment must never inherit relay migrations, bindings or its Wasm build.
   return {
     name: inputs.workerName, account_id: inputs.accountId,
-    main, compatibility_date: '2026-11-01',
+    main: FRONTEND_ENTRY, compatibility_date: '2026-11-01',
     workers_dev: inputs.route.kind === 'workers-dev', preview_urls: false,
     routes: inputs.route.kind === 'custom-domain'
       ? [{ pattern: inputs.route.hostname, zone_id: inputs.route.zoneId, custom_domain: true },
@@ -95,9 +89,9 @@ export function frontendConfig(inputs, directory = FRONTEND_DIRECTORY, { main = 
     observability: { enabled: true },
   };
 }
-export function consoleConfig(host, inputs, state, { main = CONSOLE_ENTRY } = {}) {
+export function consoleConfig(host, inputs, state) {
   return {
-    name: inputs.workerName + '-console', account_id: inputs.accountId, main,
+    name: inputs.workerName + '-console', account_id: inputs.accountId, main: CONSOLE_ENTRY,
     compatibility_date: host.compatibility_date, workers_dev: true, preview_urls: false,
     vars: { CONSOLE_ORIGIN: state.consoleEndpoint },
     services: [{ binding: 'RELAY', service: inputs.workerName }],
