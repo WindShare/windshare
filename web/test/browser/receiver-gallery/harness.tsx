@@ -383,7 +383,15 @@ export async function mountGallery(scenario: Scenario = 'folder'): Promise<void>
       />}
     />
   }
-  flushSync(() => root!.render(scenario.startsWith('portal') ? <PortalSurface /> : <ReceiverApp controller={controller} />))
+  function ReceiverSurface() {
+    const [open, setOpen] = useState(false)
+    const handleOpenChange = (next: boolean) => {
+      if (next && !open) void controller.refreshDownloads()
+      setOpen(next)
+    }
+    return <ReceiverApp controller={controller} downloadsOpen={open} onDownloadsOpenChange={handleOpenChange} />
+  }
+  flushSync(() => root!.render(scenario.startsWith('portal') ? <PortalSurface /> : <ReceiverSurface />))
 }
 
 export function holdVideoSeeks() { active!.holdVideoSeeks = true }

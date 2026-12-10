@@ -32,7 +32,12 @@ export default function App({ owner }: { readonly owner: DocumentOwner }) {
   if (snapshot.view === 'open-in-browser' && snapshot.handoff !== null) {
     return <OpenInBrowserView handoff={snapshot.handoff} />
   }
-  if (snapshot.view === 'receiver' && snapshot.runtime !== null) return <snapshot.runtime.View />
+  if (snapshot.view === 'receiver' && snapshot.runtime !== null) {
+    return <snapshot.runtime.View
+      downloadsOpen={snapshot.downloadsOpen}
+      onDownloadsOpenChange={owner.setDownloadsOpen}
+    />
+  }
   if (snapshot.view === 'opening') {
     return <OpeningView
       owner={owner}

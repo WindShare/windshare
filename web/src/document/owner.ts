@@ -16,8 +16,13 @@ import {
   type ShareHandoffResolutionKind,
 } from './in-app-browser'
 
+export interface DocumentRuntimeViewProps {
+  readonly downloadsOpen: boolean
+  readonly onDownloadsOpenChange: (open: boolean) => void
+}
+
 export interface DocumentRuntime {
-  readonly View: ComponentType
+  readonly View: ComponentType<DocumentRuntimeViewProps>
   readonly Downloads: ComponentType<{
     readonly open: boolean
     readonly onOpenChange: (open: boolean) => void
@@ -151,7 +156,9 @@ export class DocumentOwner {
   cancelOpening(): void {
     if (this.#state.kind !== 'loading' && this.#state.kind !== 'failed') return
     if (this.#state.intent === null) return
-    if (this.#state.kind === 'loading' && this.#downloadsOpen) {
+    if (this.#downloadsOpen) {
+      // Preserve the active loading or failed runtime state for the open Downloads sheet;
+      // dropping to `unloaded` while `#downloadsOpen` is true would strand it on "Loading...".
       this.#state = { ...this.#state, intent: null }
     } else {
       // Advance the ownership token so any in-flight runtime load settles as stale.

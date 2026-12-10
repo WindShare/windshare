@@ -480,8 +480,97 @@ describe('share recovery routing', () => {
     expect(secondRuntime.openLocation).not.toHaveBeenCalled()
     expect(secondRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
 
+    // Keep the failed state actionable for an open Downloads sheet instead of stranding it in `unloaded`.
+    const failedRuntime: DocumentRuntime = {
+      ...runtime(),
+      surface: { subscribe: () => () => undefined, getSnapshot: () => false },
+    }
+    const failedLoad = vi.fn<() => Promise<() => DocumentRuntime>>()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(() => failedRuntime)
+    const failedOwner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: failedLoad,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+    failedOwner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
+    await vi.waitFor(() => expect(failedOwner.getSnapshot()).toMatchObject({ view: 'opening', failed: true }))
+    failedOwner.setDownloadsOpen(true)
+    failedOwner.cancelOpening()
+    expect(failedOwner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      loading: false,
+      failed: true,
+      downloadsOpen: true,
+      runtime: null,
+    })
+
+    failedOwner.retry()
+    await vi.waitFor(() => expect(failedOwner.getSnapshot().runtime).toBe(failedRuntime))
+    expect(failedRuntime.openLocation).not.toHaveBeenCalled()
+    expect(failedRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+    expect(failedOwner.getSnapshot()).toMatchObject({
+      view: 'share-recovery',
+      loading: false,
+      failed: false,
+      downloadsOpen: true,
+    })
+
     await owner.dispose()
     await portalOwner.dispose()
+    await failedOwner.dispose()
+  })
+
+  it('keeps downloadsOpen synchronized across opening, receiver, and share-recovery transitions', async () => {
+    const listeners = new Set<() => void>()
+    let receiving = false
+    const setReceiving = (next: boolean) => {
+      receiving = next
+      for (const listener of listeners) listener()
+    }
+    const controlledRuntime: DocumentRuntime = {
+      ...runtime(),
+      surface: {
+        subscribe: listener => {
+          listeners.add(listener)
+          return () => { listeners.delete(listener) }
+        },
+        getSnapshot: () => receiving,
+      },
+      openLocation: vi.fn(() => setReceiving(true)),
+    }
+    const sharePageUrl = 'https://receiver.test/AbCdEfGhIjKlMnOp'
+    const load = deferred<() => DocumentRuntime>()
+    const owner = new DocumentOwner({
+      pageUrl: sharePageUrl,
+      load: () => load.promise,
+      acceptDiagnostics: vi.fn(),
+      record: vi.fn(),
+    })
+
+    owner.openLocation({ capabilityInput: `${sharePageUrl}#secret`, pageUrl: sharePageUrl })
+    owner.setDownloadsOpen(true)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'opening', downloadsOpen: true })
+
+    load.resolve(() => controlledRuntime)
+    await vi.waitFor(() => expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: true }))
+    expect(controlledRuntime.refreshDownloads).toHaveBeenCalledTimes(1)
+
+    // Closing Downloads inside the receiver updates the single document owner so returning to
+    // share-recovery does not reopen a stale Downloads sheet.
+    owner.setDownloadsOpen(false)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: false })
+    setReceiving(false)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'share-recovery', downloadsOpen: false })
+
+    // Reopening Downloads after returning to receiver refreshes exactly once per open transition.
+    setReceiving(true)
+    owner.setDownloadsOpen(true)
+    expect(owner.getSnapshot()).toMatchObject({ view: 'receiver', downloadsOpen: true })
+    expect(controlledRuntime.refreshDownloads).toHaveBeenCalledTimes(2)
+
+    await owner.dispose()
   })
 
   it('routes bare Suite-02 share URLs to share-recovery in restricted in-app browsers too', async () => {

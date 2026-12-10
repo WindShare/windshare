@@ -41,7 +41,9 @@ export function createReceiverRuntime(
     surface: controller.presentation.surface,
     openLocation: captured => controller.openLocation(captured),
     refreshDownloads: () => controller.refreshDownloads(),
-    View: function ReceiverSurface() { return <ReceiverApp controller={controller} /> },
+    View: function ReceiverSurface(props) {
+      return <ReceiverApp controller={controller} {...props} />
+    },
     Downloads: function RuntimeDownloads(props) {
       return <ReceiverDownloads controller={controller} {...props} />
     },

@@ -8,14 +8,17 @@ import { AppShell } from './shell/AppShell'
 
 const EMPTY_DISMISSED_TASKS: ReadonlySet<string> = new Set()
 
-export function ReceiverApp({ controller }: { readonly controller: ReceiverController }) {
+export function ReceiverApp({
+  controller,
+  downloadsOpen,
+  onDownloadsOpenChange,
+}: {
+  readonly controller: ReceiverController
+  readonly downloadsOpen: boolean
+  readonly onDownloadsOpenChange: (open: boolean) => void
+}) {
   const source = controller.presentation.shareScope
   const { kind, visitId } = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot)
-  const [downloadsOpen, setDownloadsOpen] = useState(false)
-  const handleDownloadsOpenChange = (open: boolean) => {
-    if (open && !downloadsOpen) void controller.refreshDownloads()
-    setDownloadsOpen(open)
-  }
   // Scope dismissals to each monotonic share visit so A -> B -> A resets immediately with zero effect flash.
   const [dismissedState, setDismissedState] = useState<Readonly<{
     visitId: number
@@ -36,12 +39,12 @@ export function ReceiverApp({ controller }: { readonly controller: ReceiverContr
   return <AppShell
     className={`receiver-content-${kind}`}
     leadingActions={<ReportLink source={controller.presentation.report} />}
-    trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={handleDownloadsOpenChange} />}
+    trailingActions={<ReceiverDownloads controller={controller} open={downloadsOpen} onOpenChange={onDownloadsOpenChange} />}
   >
     <ReceiverHeading controller={controller} actions={<ReceiverPrimarySaving controller={controller} dismissedTaskKeys={dismissedTaskKeys} />} />
     <ReceiverActivity
       controller={controller}
-      openDownloads={() => handleDownloadsOpenChange(true)}
+      openDownloads={() => onDownloadsOpenChange(true)}
       dismissedTaskKeys={dismissedTaskKeys}
       onDismissTask={dismissTask}
     />

@@ -118,6 +118,32 @@ test('share recovery keeps invalid input inline and terminal join failure return
   await expect(page.locator('.connecting-failure-card')).toHaveCount(0)
 })
 
+test('opening Downloads while the receiver runtime loads persists into receiver and does not reopen on return', async ({ page }) => {
+  let releaseRuntime!: () => void
+  const runtimeHeld = new Promise<void>(resolve => { releaseRuntime = resolve })
+  await page.route('**/src/document/receiver-runtime.tsx*', async route => {
+    await runtimeHeld
+    await route.continue()
+  })
+
+  await openApplication(page, INVALID_SHARE_LINK)
+  await expect(page.locator('.connecting-card')).toBeVisible()
+
+  await page.locator('.downloads-entry').click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+
+  releaseRuntime()
+  await expect(page.locator('.downloads-sheet')).toBeVisible()
+
+  await page.locator('.detail-sheet-return').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.locator('.connecting-failure-card')).toBeVisible()
+
+  await page.locator('.connecting-failure-card .primary-action').click()
+  await expect(page.locator('.share-recovery-surface')).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+})
+
 test.describe('in-app browser handoff lifecycle', () => {
   test.use({ userAgent: WECHAT_USER_AGENT })
 
