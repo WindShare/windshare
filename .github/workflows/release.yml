@@ -370,10 +370,6 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -394,22 +390,12 @@ jobs:
           test ! -e web/dist/get-wind.sh
       - name: Install Rust Wasm toolchain
         run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: relay-rust -> .target
-          cache-bin: false
-          shared-key: relay-cloudflare-wasm
-          save-if: false
-          cmd-format: rustup run stable {0}
       - uses: ./.github/actions/setup-worker-build
-      - name: Install pinned Wrangler
+      # Build the shipped Wasm Worker cleanly without shared Cargo caches and
+      # package the archive before verification tests execute repository code.
+      - name: Build Cloudflare relay Wasm Worker
         working-directory: relay-rust/crates/relay-cloudflare
-        run: npm ci
-      - name: Verify Cloudflare deployment scripts and Worker contracts
-        run: |
-          set -euo pipefail
-          node --test scripts/deploy/cloudflare/*.test.mjs
-          npm --prefix relay-rust/crates/relay-cloudflare run test:access
+        run: worker-build --release --locked
       - name: Package prebuilt Cloudflare relay bundle
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
@@ -420,6 +406,13 @@ jobs:
           --version "$RELEASE_VERSION"
           --commit "$RELEASE_COMMIT_SHA"
           --out "$WINDSHARE_RELEASE_ASSETS"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install pinned Wrangler
+        working-directory: relay-rust/crates/relay-cloudflare
+        run: npm ci
       - name: Smoke-test extracted Cloudflare bundle without Rust or pnpm
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
@@ -437,6 +430,11 @@ jobs:
           test ! -e "$extracted/relay/package.json"
           test ! -e "$extracted/relay/package-lock.json"
           node scripts/deploy/cloudflare/bundle.mjs smoke --dir "$extracted"
+      - name: Verify Cloudflare deployment scripts and Worker contracts
+        run: |
+          set -euo pipefail
+          node --test scripts/deploy/cloudflare/*.test.mjs
+          node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: release-cloudflare

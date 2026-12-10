@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,6 +11,7 @@ import {
   BUNDLE_MANIFEST_FILE,
   BUNDLE_RELAY_FILES,
   BUNDLE_VERSION_FILE,
+  BUNDLE_WASM_REQUIRED_FILES,
   bundlePaths,
   extractVerifiedBundle,
   packageCloudflareBundle,
@@ -256,6 +257,142 @@ test('packageCloudflareBundle and extractVerifiedBundle round-trip passive artif
     // Invalid manifest.json format fails loudly with a fork-sync hint.
     await writeFile(join(bundleDir, BUNDLE_MANIFEST_FILE), JSON.stringify({ format: 'windshare-cloudflare-bundle-v99' }), 'utf8');
     await assert.rejects(() => readBundleManifest(bundleDir), /Unsupported.*sync your fork/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+const QUOTED_SPECIFIER = String.raw`(?:'([^'\\]+)'|"([^"\\]+)")`;
+const MODULE_SPECIFIER_PATTERN = new RegExp(
+  [
+    String.raw`\/\*[\s\S]*?\*\/`,
+    String.raw`\/\/[^\n]*`,
+    String.raw`'(?:\\.|[^'\\])*'`,
+    String.raw`"(?:\\.|[^"\\])*"`,
+    String.raw`\`(?:\\.|[^\`\\])*\``,
+    String.raw`\bimport\s+(?:type\s+)?[\w$*,\s{}]+\s+from\s*${QUOTED_SPECIFIER}`,
+    String.raw`\bimport\s*${QUOTED_SPECIFIER}`,
+    String.raw`\bexport\s+(?:type\s+)?(?:\*(?:\s+as\s+[\w$]+)?|\{[\w$,\s]*\})\s+from\s*${QUOTED_SPECIFIER}`,
+    String.raw`\bimport\s*\(\s*${QUOTED_SPECIFIER}\s*\)`,
+  ].join('|'),
+  'g',
+);
+
+function extractModuleSpecifiers(source) {
+  const specifiers = [];
+  for (const match of source.matchAll(MODULE_SPECIFIER_PATTERN)) {
+    const specifier = match.slice(1).find(Boolean);
+    if (specifier) specifiers.push(specifier);
+  }
+  return specifiers;
+}
+
+async function verifyBundleImportClosure({ baseDir, entrypoints, allowlist, allowBuildImports = false }) {
+  const allowed = new Set(allowlist);
+  const wasmRequired = new Set(BUNDLE_WASM_REQUIRED_FILES);
+  const visited = new Set();
+  const queue = [...entrypoints];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (visited.has(current)) continue;
+    assert(allowed.has(current), `Entrypoint ${current} is missing from bundle allowlist.`);
+    visited.add(current);
+    const source = await readFile(join(baseDir, current), 'utf8');
+    for (const specifier of extractModuleSpecifiers(source)) {
+      if (!specifier.startsWith('./') && !specifier.startsWith('../')) {
+        assert(
+          specifier.startsWith('node:') || specifier.startsWith('cloudflare:'),
+          `Bundle module ${current} imports non-builtin bare specifier ${specifier} without node_modules.`,
+        );
+        continue;
+      }
+      const resolved = posix.normalize(posix.join(posix.dirname(current), specifier));
+      assert(
+        resolved !== '..' && !resolved.startsWith('../') && !posix.isAbsolute(resolved),
+        `Bundle module ${current} escapes bundle root via ${specifier}.`,
+      );
+      if (allowBuildImports && resolved.startsWith('build/')) {
+        const buildEntry = resolved.slice('build/'.length);
+        assert(
+          wasmRequired.has(buildEntry),
+          `Relay module ${current} imports unverified Wasm build artifact ${resolved}.`,
+        );
+        continue;
+      }
+      assert(
+        allowed.has(resolved),
+        `Bundle module ${current} imports ${specifier} (${resolved}), which is missing from the bundle allowlist.`,
+      );
+      queue.push(resolved);
+    }
+  }
+  return visited;
+}
+
+test('Worker bundle allowlists cover the full local import closure of relay and frontend entrypoints', async () => {
+  const frontendVisited = await verifyBundleImportClosure({
+    baseDir: join(repositoryRoot, 'scripts/deploy/cloudflare'),
+    entrypoints: ['frontend-entry.mjs'],
+    allowlist: BUNDLE_FRONTEND_FILES,
+  });
+  assert.deepEqual([...frontendVisited].sort(), [...BUNDLE_FRONTEND_FILES].sort());
+
+  const relayVisited = await verifyBundleImportClosure({
+    baseDir: join(repositoryRoot, 'relay-rust/crates/relay-cloudflare'),
+    entrypoints: ['entry.mjs', 'console-entry.mjs'],
+    allowlist: BUNDLE_RELAY_FILES,
+    allowBuildImports: true,
+  });
+  const relayScripts = BUNDLE_RELAY_FILES.filter(file => file.endsWith('.mjs'));
+  assert.deepEqual([...relayVisited].sort(), [...relayScripts].sort());
+});
+
+test('bundle import closure check rejects unlisted local modules, escapes, and bare npm imports while ignoring comments', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'windshare-cf-closure-test-'));
+  try {
+    await writeFile(
+      join(workDir, 'entry.mjs'),
+      [
+        "// import ignored from './commented.mjs';",
+        "/* export * from './block-commented.mjs'; */",
+        "const text = \"import fake from './string.mjs'\";",
+        "import { ok } from './ok.mjs';",
+        'export default ok;',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(join(workDir, 'ok.mjs'), 'export const ok = 1;\n', 'utf8');
+    const clean = await verifyBundleImportClosure({
+      baseDir: workDir,
+      entrypoints: ['entry.mjs'],
+      allowlist: ['entry.mjs', 'ok.mjs'],
+    });
+    assert.deepEqual([...clean].sort(), ['entry.mjs', 'ok.mjs']);
+
+    await writeFile(join(workDir, 'ok.mjs'), "export { extra } from './missing.mjs';\n", 'utf8');
+    await assert.rejects(
+      () => verifyBundleImportClosure({ baseDir: workDir, entrypoints: ['entry.mjs'], allowlist: ['entry.mjs', 'ok.mjs'] }),
+      /missing from the bundle allowlist/,
+    );
+
+    await writeFile(join(workDir, 'ok.mjs'), "export const load = () => import('./lazy-missing.mjs');\n", 'utf8');
+    await assert.rejects(
+      () => verifyBundleImportClosure({ baseDir: workDir, entrypoints: ['entry.mjs'], allowlist: ['entry.mjs', 'ok.mjs'] }),
+      /missing from the bundle allowlist/,
+    );
+
+    await writeFile(join(workDir, 'ok.mjs'), "import '../outside.mjs';\n", 'utf8');
+    await assert.rejects(
+      () => verifyBundleImportClosure({ baseDir: workDir, entrypoints: ['entry.mjs'], allowlist: ['entry.mjs', 'ok.mjs'] }),
+      /escapes bundle root/,
+    );
+
+    await writeFile(join(workDir, 'ok.mjs'), "import pkg from 'left-pad';\n", 'utf8');
+    await assert.rejects(
+      () => verifyBundleImportClosure({ baseDir: workDir, entrypoints: ['entry.mjs'], allowlist: ['entry.mjs', 'ok.mjs'] }),
+      /non-builtin bare specifier/,
+    );
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

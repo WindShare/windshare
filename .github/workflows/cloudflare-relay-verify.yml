@@ -101,3 +101,38 @@ jobs:
       - name: Check local access and managed TURN lifecycle
         working-directory: relay-rust/crates/relay-cloudflare
         run: npm run test:access
+      - name: Smoke-test prebuilt Cloudflare bundle packaging
+        run: |
+          set -euo pipefail
+          commit_sha="$(git rev-parse HEAD)"
+          smoke_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-cf-bundle-smoke.XXXXXXXX")"
+          created_web_dist=0
+          cleanup() {
+            rm -rf -- "$smoke_root"
+            if [[ "$created_web_dist" -eq 1 ]]; then
+              rm -rf -- web/dist
+            fi
+          }
+          trap cleanup EXIT
+          # Reuse the compiled Wasm Worker without running pnpm web build (already covered by CI's web job).
+          if [[ ! -e web/dist ]]; then
+            mkdir -p web/dist
+            printf '<!doctype html><title>smoke</title>\n' > web/dist/index.html
+            created_web_dist=1
+          fi
+          node scripts/deploy/cloudflare/bundle.mjs package \
+            --version v0.0.0 \
+            --commit "$commit_sha" \
+            --out "$smoke_root/out"
+          (cd "$smoke_root/out" && sha256sum -c SHA256SUMS-cloudflare)
+          node scripts/deploy/cloudflare/bundle.mjs verify \
+            --archive "$smoke_root/out/windshare-cloudflare-v0.0.0.tar.gz" \
+            --version v0.0.0 \
+            --commit "$commit_sha"
+          mkdir -p "$smoke_root/extract"
+          tar -xzf "$smoke_root/out/windshare-cloudflare-v0.0.0.tar.gz" -C "$smoke_root/extract"
+          extracted="$smoke_root/extract/windshare-cloudflare-v0.0.0"
+          test ! -e "$extracted/scripts"
+          test ! -e "$extracted/relay/package.json"
+          test ! -e "$extracted/relay/package-lock.json"
+          node scripts/deploy/cloudflare/bundle.mjs smoke --dir "$extracted"
