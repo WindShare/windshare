@@ -42,7 +42,7 @@ echo "-- Go diagnostic session contracts"
 node --test scripts/ci/gopls/*.test.mjs
 
 echo "-- Cloudflare deployment lifecycle"
-node --test scripts/deploy/cloudflare/*.test.mjs
+node --test 'scripts/deploy/cloudflare/**/*.test.mjs'
 
 echo "-- Official wsrelay upgrade helper"
 bash scripts/deploy/network/install-wsrelay.tests.sh

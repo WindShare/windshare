@@ -1,8 +1,10 @@
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { RELEASE_VERSION_PATTERN } from '../configuration.mjs';
 
-const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const SAFE_ASSET_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/;
 const CHECKSUM_LINE_PATTERN = /^([0-9a-fA-F]{64})\s+\*?(.+)$/;
 
@@ -61,32 +63,36 @@ export async function writeCloudflareDownloadsMetadata({ version, checksumsPath,
   return manifest;
 }
 
-function parseCliArgs(argv) {
-  const args = { version: '', checksums: '', out: '' };
-  for (let index = 0; index < argv.length; index += 1) {
-    const flag = argv[index];
-    const value = argv[index + 1];
-    if (flag === '--version' && value) {
-      args.version = value;
-      index += 1;
-    } else if (flag === '--checksums' && value) {
-      args.checksums = value;
-      index += 1;
-    } else if (flag === '--out' && value) {
-      args.out = value;
-      index += 1;
-    } else {
-      throw new Error(`Unexpected argument: ${flag}`);
-    }
+export function parseCliArgs(argv) {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      version: { type: 'string' },
+      checksums: { type: 'string' },
+      out: { type: 'string' },
+    },
+    strict: true,
+    allowPositionals: false,
+  });
+  const version = values.version?.trim() ?? '';
+  const checksums = values.checksums ?? '';
+  const out = values.out ?? '';
+  if (!version || !checksums.trim() || !out.trim()) {
+    throw new Error('Usage: downloads.mjs --version <vX.Y.Z> --checksums <SHA256SUMS> --out <dir>');
   }
-  if (!args.version || !args.checksums || !args.out) {
-    throw new Error('Usage: release-downloads.mjs --version <vX.Y.Z> --checksums <SHA256SUMS> --out <dir>');
-  }
-  return args;
+  return { version, checksums, out };
 }
 
-const isEntrypoint = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntrypoint) {
+function isDirectEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectEntrypoint()) {
   const parsed = parseCliArgs(process.argv.slice(2));
   const manifest = await writeCloudflareDownloadsMetadata({
     version: parsed.version,

@@ -55,11 +55,18 @@ concurrency:
 
 jobs:
   console:
+    # Skip automatic main push verification in forks unless they enable push CI or network authority deployment.
+    if: &authority-run >-
+      github.event_name != 'push' ||
+      github.repository == 'WindShare/windshare' ||
+      vars.WINDSHARE_CI_ENABLED == 'true' ||
+      vars.NETWORK_AUTHORITY_ENABLED == 'true'
     uses: ./.github/workflows/console-bundle.yml
     with:
       app: network
   verify:
     name: Verify authority Worker
+    if: *authority-run
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:

@@ -1,6 +1,9 @@
+import { appendFile } from 'node:fs/promises';
 import { FULL_DEPLOYMENT } from './configuration.mjs';
 
-const PUBLIC_FIELDS = new Set(['kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'attempt', 'reason']);
+const PUBLIC_FIELDS = new Set([
+  'kind', 'deploymentId', 'namespaceId', 'accessNamespaceId', 'revision', 'version', 'build', 'attempt', 'reason',
+]);
 const ADDRESS_FIELDS = ['endpoint', 'consoleEndpoint', 'consoleUrl', 'frontendUrl'];
 
 export function deploymentReporter({ githubActions, operationId, mode, write = console.log }) {
@@ -35,8 +38,19 @@ export function deploymentReporter({ githubActions, operationId, mode, write = c
   };
 }
 
-export function deploymentReport(result, { githubActions, mode, revision, outputDirectory }) {
-  const heading = ['### Private relay deployed', '', 'Mode: ' + mode, ''];
+function deploymentSummaryHeader(title, { mode, version = null, build = null }) {
+  const lines = [title, '', 'Mode: ' + mode, ''];
+  if (version) lines.push('Version: ' + version, '');
+  else if (build) lines.push('Build: ' + build, '');
+  return lines;
+}
+
+export function frontendDeploymentSummary({ mode, version = null, build = null }) {
+  return deploymentSummaryHeader('### Frontend deployed', { mode, version, build }).join('\n');
+}
+
+export function deploymentReport(result, { githubActions, mode, revision, version = null, build = null, outputDirectory }) {
+  const heading = deploymentSummaryHeader('### Private relay deployed', { mode, version, build });
   const frontendUrl = mode === FULL_DEPLOYMENT ? result.state.endpoint : null;
   const onboarding = 'wind relay onboard ' + result.state.endpoint;
   // A caller-owned destination is private output, independent of public CI logs.
@@ -68,4 +82,15 @@ export function deploymentReport(result, { githubActions, mode, revision, output
       'Updates preserve relay identity, enrolled credentials and share storage. Changing the owner password signs administrators out.', '',
     ].join('\n'),
   };
+}
+
+export async function writeGithubOutputs(values, { outputPath = process.env.GITHUB_OUTPUT } = {}) {
+  if (!outputPath) return;
+  const lines = Object.entries(values).map(([key, value]) => {
+    if (!key || /[\r\n=]/.test(key)) throw new Error(`Invalid GitHub output key ${JSON.stringify(key)}.`);
+    const text = String(value);
+    if (/[\r\n]/.test(text)) throw new Error(`Invalid multiline GitHub output value for ${key}.`);
+    return `${key}=${text}\n`;
+  }).join('');
+  await appendFile(outputPath, lines, 'utf8');
 }

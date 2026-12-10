@@ -347,6 +347,102 @@ jobs:
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
+  cloudflare-bundle:
+    name: Prebuilt Cloudflare relay bundle
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: release-cloudflare-bundle-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        env:
+          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: relay-rust/crates/relay-cloudflare/package-lock.json
+      - uses: pnpm/action-setup@v6
+        with:
+          version: latest
+      - name: Install frozen Web dependencies
+        run: pnpm -C web install --frozen-lockfile
+      - name: Build self-hosted Web receiver bundle
+        env:
+          WIND_BUILD_REVISION: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          pnpm -C web build
+          test -f web/dist/index.html
+          test ! -e web/dist/get-wind.sh
+      - name: Install Rust Wasm toolchain
+        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - uses: ./.github/actions/setup-worker-build
+      # Build the shipped Wasm Worker cleanly without shared Cargo caches and
+      # package the archive before verification tests execute repository code.
+      - name: Build Cloudflare relay Wasm Worker
+        working-directory: relay-rust/crates/relay-cloudflare
+        run: worker-build --release --locked
+      - name: Package prebuilt Cloudflare relay bundle
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: >-
+          node scripts/deploy/cloudflare/release/package.mjs package
+          --version "$RELEASE_VERSION"
+          --commit "$RELEASE_COMMIT_SHA"
+          --out "$WINDSHARE_RELEASE_ASSETS"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Install pinned Wrangler
+        working-directory: relay-rust/crates/relay-cloudflare
+        run: npm ci
+      - name: Smoke-test extracted Cloudflare bundle without Rust or pnpm
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          (cd "$WINDSHARE_RELEASE_ASSETS" && sha256sum -c SHA256SUMS-cloudflare)
+          node scripts/deploy/cloudflare/release/package.mjs verify \
+            --archive "$WINDSHARE_RELEASE_ASSETS/windshare-cloudflare-$RELEASE_VERSION.tar.gz" \
+            --version "$RELEASE_VERSION" \
+            --commit "$RELEASE_COMMIT_SHA"
+          smoke_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-cf-smoke.XXXXXXXX")"
+          trap 'rm -rf -- "$smoke_dir"' EXIT
+          tar -xzf "$WINDSHARE_RELEASE_ASSETS/windshare-cloudflare-$RELEASE_VERSION.tar.gz" -C "$smoke_dir"
+          extracted="$smoke_dir/windshare-cloudflare-$RELEASE_VERSION"
+          cmp -s "$extracted/VERSION" <(printf '%s\n%s\n' "$RELEASE_VERSION" "$RELEASE_COMMIT_SHA")
+          npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci
+          node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"
+      - name: Verify Cloudflare deployment scripts and Worker contracts
+        run: |
+          set -euo pipefail
+          node --test 'scripts/deploy/cloudflare/**/*.test.mjs'
+          node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-cloudflare
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
   publish:
     name: Publish immutable tag and verified artifacts
     needs:
@@ -358,6 +454,7 @@ jobs:
       - cli-binaries
       - cli-macos-smoke
       - relay-binaries
+      - cloudflare-bundle
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -402,6 +499,7 @@ jobs:
           (cd "$ASSET_ROOT/release-cli" && sha256sum -c SHA256SUMS-cli)
           (cd "$ASSET_ROOT/release-relay-linux-amd64" && sha256sum -c SHA256SUMS-relay-linux-amd64)
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
+          (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
           test "$packaged_sha" = "$LINUX_VERIFY_SHA"
           test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"
@@ -417,6 +515,7 @@ jobs:
           )
           relay_amd64="wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz"
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
+          cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
 
           mkdir -p "$PUBLISH_ROOT"
           for name in "${cli_assets[@]}"; do
@@ -424,11 +523,12 @@ jobs:
           done
           cp -- "$ASSET_ROOT/release-relay-linux-amd64/$relay_amd64" "$PUBLISH_ROOT/$relay_amd64"
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
+          cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
 
           (
             cd "$PUBLISH_ROOT"
             mapfile -t sorted_assets < <(
-              printf '%s\n' "${cli_assets[@]}" "$relay_amd64" "$relay_arm64" | LC_ALL=C sort
+              printf '%s\n' "${cli_assets[@]}" "$relay_amd64" "$relay_arm64" "$cloudflare_bundle" | LC_ALL=C sort
             )
             sha256sum "${sorted_assets[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
@@ -451,14 +551,30 @@ jobs:
         run: git show "$RELEASE_SHA:deploy/network/windshare-network.json" > "$RUNNER_TEMP/verified-release/windshare-network.json"
       # Attest local archives before creating the tag or release so a transient
       # attestation failure cannot leave a public release without provenance.
-      - name: Attest build provenance for published archives
+      - id: attest
+        name: Attest build provenance for published archives
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
             ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
+            ${{ runner.temp }}/publish-assets/windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz
             ${{ runner.temp }}/publish-assets/SHA256SUMS
+      # Stage the Sigstore bundle outside SHA256SUMS (which is itself attested)
+      # before creating the immutable tag so forks verify release provenance from
+      # the Release asset without cross-repo Attestations API rate limits.
+      - name: Stage release provenance attestation asset
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          ASSET_ROOT: ${{ runner.temp }}/verified-release
+          ATTESTATION_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$ATTESTATION_BUNDLE_PATH"
+          attestation_asset="$ASSET_ROOT/windshare-release-$RELEASE_VERSION.attestation.json"
+          cp -- "$ATTESTATION_BUNDLE_PATH" "$attestation_asset"
+          jq -e 'type == "object" and (.mediaType | type == "string")' "$attestation_asset" >/dev/null
       - name: Create immutable root release tag
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
@@ -479,11 +595,14 @@ jobs:
             assets+=("$PUBLISH_ROOT/$filename")
           done < "$PUBLISH_ROOT/SHA256SUMS"
           assets+=("$PUBLISH_ROOT/SHA256SUMS")
+          attestation_asset="$ASSET_ROOT/windshare-release-$RELEASE_VERSION.attestation.json"
+          test -s "$attestation_asset"
+          assets+=("$attestation_asset")
           if [[ -f "$ASSET_ROOT/windshare-network.json" ]]; then
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the complete source bundle with pinned Pion dependencies, and a unified SHA256SUMS manifest. Follow docs/installation.md for installation.' \
+            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
             "${assets[@]}"
 
   homebrew-tap:

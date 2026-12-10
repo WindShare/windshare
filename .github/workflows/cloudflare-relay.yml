@@ -1,139 +1,71 @@
 # Forks use repository Actions settings so credentials and mode switches share one scope.
-# Manual dispatch deploys from the default branch. CLOUDFLARE_RELAY_ENABLED opts into
-# automatic updates; upstream leaves it unset so main runs standalone relay verification.
+# Manual workflow_dispatch deploys a published, verified GitHub Release bundle (latest by default,
+# or an explicit vX.Y.Z tag to pin or roll back). Use Deploy private relay (main source) to build
+# and deploy from the fork's default branch instead.
 name: Deploy private relay
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    # Only changes affecting deployed artifacts trigger automatic updates; Go contracts,
-    # tests, and CI tooling (e.g. setup-worker-build) are verified upstream and on PRs.
-    paths:
-      - .github/workflows/cloudflare-relay.yml
-      - scripts/deploy/cloudflare/**
-      - '!scripts/deploy/cloudflare/**/*.test.mjs'
-      - '!scripts/deploy/cloudflare/smoke.mjs'
-      - deploy/network/**
-      - '!deploy/network/**/*.md'
-      - relay-rust/Cargo.*
-      - relay-rust/rust-toolchain.toml
-      - relay-rust/.cargo/**
-      - consoles/relay/**
-      - consoles/ui/**
-      - consoles/build/**
-      - '!consoles/build/**/*.test.mjs'
-      - consoles/vite.config.mjs
-      - consoles/tsconfig.json
-      - consoles/package.json
-      - consoles/pnpm-lock.yaml
-      - relay-rust/console/**
-      - relay-rust/crates/relay-core/**
-      - relay-rust/crates/relay-access/**
-      - relay-rust/crates/relay-cloudflare/**
-      - '!relay-rust/**/tests/**'
-      - '!relay-rust/**/*_tests.rs'
-      - '!relay-rust/**/*.md'
-      - web/build/**
-      - web/src/**
-      - web/public/**
-      - web/index.html
-      - web/package.json
-      - web/pnpm-lock.yaml
-      - web/tsconfig*.json
-      - web/vite.config.ts
+    inputs:
+      version:
+        description: Optional release tag (vX.Y.Z) to pin or roll back; leave empty for latest
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
-# Keep manual and automatic uploads serialized through post-deploy verification.
+# Share the repository-scoped deployment lock with Deploy private relay (main source) so release
+# and main-source uploads stay mutually exclusive through post-deploy verification.
 concurrency:
   group: cloudflare-relay
   cancel-in-progress: false
 
 jobs:
-  verify:
-    if: >-
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      (github.event_name == 'workflow_dispatch' || vars.CLOUDFLARE_RELAY_ENABLED == 'true') &&
-      vars.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend'
-    uses: ./.github/workflows/cloudflare-relay-verify.yml
-    with:
-      caller_managed: true
-
-  deploy:
-    needs: verify
-    if: >-
-      !cancelled() &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
-      (github.event_name == 'workflow_dispatch' || vars.CLOUDFLARE_RELAY_ENABLED == 'true') &&
-      (
-        (vars.CLOUDFLARE_DEPLOYMENT_MODE == 'frontend' && needs.verify.result == 'skipped') ||
-        (vars.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend' && needs.verify.result == 'success')
-      )
+  deploy-release:
+    name: Deploy published release bundle
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     env:
-      RUSTUP_TOOLCHAIN: stable
       CLOUDFLARE_TURN_ENABLED: ${{ vars.CLOUDFLARE_TURN_ENABLED }}
       CLOUDFLARE_DEPLOYMENT_MODE: ${{ vars.CLOUDFLARE_DEPLOYMENT_MODE || 'full' }}
     steps:
+      # Fail loudly instead of silently skipping via job-level `if`, so manual dispatch
+      # from a tag or side branch stops with an actionable error before checkout or fetch.
+      - name: Verify default-branch workflow authority
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEFAULT_BRANCH" ]]; then
+            echo "DEFAULT_BRANCH is empty; cannot verify workflow ref authority" >&2
+            exit 1
+          fi
+          expected_ref="refs/heads/$DEFAULT_BRANCH"
+          if [[ "$WORKFLOW_REF" != "$expected_ref" ]]; then
+            echo "Deploy private relay must run from $expected_ref (got ${WORKFLOW_REF:-<empty>}). To pin or roll back a release, run from $DEFAULT_BRANCH and set the version input." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: relay-rust/crates/relay-cloudflare/package-lock.json
+      - id: fetch
+        name: Download and verify release bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+          CLOUDFLARE_RELEASE_REPO: ${{ vars.CLOUDFLARE_RELEASE_REPO }}
+        run: >-
+          node scripts/deploy/cloudflare/release/fetch.mjs fetch
+          --out "$RUNNER_TEMP/cloudflare-bundle"
       - name: Validate deployment inputs
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
-          CLOUDFLARE_RELAY_DOMAIN: ${{ secrets.CLOUDFLARE_RELAY_DOMAIN }}
-          CLOUDFLARE_FRONTEND_DOMAIN: ${{ secrets.CLOUDFLARE_FRONTEND_DOMAIN }}
-          CLOUDFLARE_FRONTEND_SAAS_HOST: ${{ secrets.CLOUDFLARE_FRONTEND_SAAS_HOST }}
-          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
-          WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
-          CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
-        run: |
-          node --input-type=module -e "
-            import { readDeploymentMode } from './scripts/deploy/cloudflare/configuration.mjs';
-            import { readInputs } from './scripts/deploy/cloudflare/deployment.mjs';
-            import { readFrontendInputs } from './scripts/deploy/cloudflare/frontend.mjs';
-            const mode = readDeploymentMode(process.env);
-            (mode === 'frontend' ? readFrontendInputs : readInputs)(process.env);
-          "
-      # full and relay-only already ran these deployment and frontend Worker tests in verify.
-      - name: Check deployment lifecycle
-        if: env.CLOUDFLARE_DEPLOYMENT_MODE == 'frontend'
-        run: node --test scripts/deploy/cloudflare/*.test.mjs
-      - uses: pnpm/action-setup@v6
-        if: env.CLOUDFLARE_DEPLOYMENT_MODE != 'relay-only'
-        with:
-          version: latest
-      - name: Install frozen Web dependencies
-        if: env.CLOUDFLARE_DEPLOYMENT_MODE != 'relay-only'
-        run: pnpm -C web install --frozen-lockfile
-      - name: Install Rust Wasm toolchain
-        if: env.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend'
-        run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        if: env.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend'
-        with:
-          workspaces: relay-rust -> .target
-          cache-bin: false
-          shared-key: relay-cloudflare-wasm
-          save-if: false
-          cmd-format: rustup run stable {0}
-      - uses: ./.github/actions/setup-worker-build
-        if: env.CLOUDFLARE_DEPLOYMENT_MODE != 'frontend'
-      - name: Install pinned Wrangler
-        working-directory: relay-rust/crates/relay-cloudflare
-        run: npm ci
-      - name: Deploy selected service mode
-        env:
+          BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
@@ -143,4 +75,35 @@ jobs:
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
           CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
-        run: node scripts/deploy/cloudflare/run.mjs
+        run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate
+      - id: wrangler-npm-cache
+        name: Restore Wrangler npm cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.npm
+          key: cloudflare-release-npm-${{ runner.os }}-${{ steps.fetch.outputs.lock_sha256 }}
+          restore-keys: |
+            cloudflare-release-npm-${{ runner.os }}-
+      - name: Install pinned Wrangler from release bundle
+        env:
+          BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
+        run: npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci
+      - name: Save Wrangler npm cache
+        if: steps.wrangler-npm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.npm
+          key: ${{ steps.wrangler-npm-cache.outputs.cache-primary-key }}
+      - name: Deploy verified release bundle
+        env:
+          BUNDLE_DIR: ${{ steps.fetch.outputs.bundle_dir }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_WORKER_NAME: ${{ secrets.CLOUDFLARE_WORKER_NAME }}
+          CLOUDFLARE_RELAY_DOMAIN: ${{ secrets.CLOUDFLARE_RELAY_DOMAIN }}
+          CLOUDFLARE_FRONTEND_DOMAIN: ${{ secrets.CLOUDFLARE_FRONTEND_DOMAIN }}
+          CLOUDFLARE_FRONTEND_SAAS_HOST: ${{ secrets.CLOUDFLARE_FRONTEND_SAAS_HOST }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          WINDSHARE_OWNER_PASSWORD: ${{ secrets.WINDSHARE_OWNER_PASSWORD }}
+          CLOUDFLARE_CONSOLE_DOMAIN: ${{ secrets.CLOUDFLARE_CONSOLE_DOMAIN }}
+        run: node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"

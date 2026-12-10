@@ -4,7 +4,12 @@ on:
   workflow_call:
     inputs:
       caller_managed:
-        description: The deployment workflow owns verification for this run.
+        description: The deployment workflow owns verification gating for this run.
+        type: boolean
+        required: false
+        default: false
+      skip_bundle_smoke:
+        description: Skip prebuilt release-bundle packaging smoke (used by source deployments).
         type: boolean
         required: false
         default: false
@@ -52,12 +57,16 @@ concurrency:
 
 jobs:
   console:
-    # Enabled forks skip standalone push runs: relay deployments verify via
-    # cloudflare-relay.yml, while non-deploying syncs rely on upstream/PR/manual runs.
+    # Standalone main pushes run on upstream or forks opting into push CI; other forks
+    # skip standalone runs when syncing and verify via PRs, manual dispatches, or main deploys.
+    # Intentionally decoupled from CLOUDFLARE_AUTO_DEPLOY_MAIN and CLOUDFLARE_DEPLOYMENT_MODE
+    # so WINDSHARE_CI_ENABLED=true keeps verifying non-deploy paths (Go wire contracts, tests,
+    # bundle packaging) and frontend-mode forks instead of silently skipping them.
     if: &verify-relay >-
       inputs.caller_managed == true ||
       github.event_name != 'push' ||
-      vars.CLOUDFLARE_RELAY_ENABLED != 'true'
+      github.repository == 'WindShare/windshare' ||
+      vars.WINDSHARE_CI_ENABLED == 'true'
     uses: ./.github/workflows/console-bundle.yml
     with:
       app: relay
@@ -80,7 +89,7 @@ jobs:
           cache: npm
           cache-dependency-path: relay-rust/crates/relay-cloudflare/package-lock.json
       - name: Check deployment lifecycle
-        run: node --test scripts/deploy/cloudflare/*.test.mjs
+        run: node --test 'scripts/deploy/cloudflare/**/*.test.mjs'
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -100,3 +109,39 @@ jobs:
       - name: Check local access and managed TURN lifecycle
         working-directory: relay-rust/crates/relay-cloudflare
         run: npm run test:access
+      # Prebuilt release-bundle packaging is only relevant to standalone CI and releases;
+      # source-based deployments opt out explicitly via skip_bundle_smoke.
+      - name: Smoke-test prebuilt Cloudflare bundle packaging
+        if: inputs.skip_bundle_smoke != true
+        run: |
+          set -euo pipefail
+          commit_sha="$(git rev-parse HEAD)"
+          smoke_root="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-cf-bundle-smoke.XXXXXXXX")"
+          created_web_dist=0
+          cleanup() {
+            rm -rf -- "$smoke_root"
+            if [[ "$created_web_dist" -eq 1 ]]; then
+              rm -rf -- web/dist
+            fi
+          }
+          trap cleanup EXIT
+          # Reuse the compiled Wasm Worker without running pnpm web build (already covered by CI's web job).
+          if [[ ! -e web/dist ]]; then
+            mkdir -p web/dist
+            printf '<!doctype html><title>smoke</title>\n' > web/dist/index.html
+            created_web_dist=1
+          fi
+          node scripts/deploy/cloudflare/release/package.mjs package \
+            --version v0.0.0 \
+            --commit "$commit_sha" \
+            --out "$smoke_root/out"
+          (cd "$smoke_root/out" && sha256sum -c SHA256SUMS-cloudflare)
+          node scripts/deploy/cloudflare/release/package.mjs verify \
+            --archive "$smoke_root/out/windshare-cloudflare-v0.0.0.tar.gz" \
+            --version v0.0.0 \
+            --commit "$commit_sha"
+          mkdir -p "$smoke_root/extract"
+          tar -xzf "$smoke_root/out/windshare-cloudflare-v0.0.0.tar.gz" -C "$smoke_root/extract"
+          extracted="$smoke_root/extract/windshare-cloudflare-v0.0.0"
+          npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci
+          node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"

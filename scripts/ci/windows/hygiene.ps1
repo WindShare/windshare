@@ -55,7 +55,7 @@ Invoke-Step 'Pinned Pion source and patch reproduction' { go run ./scripts/ci/_p
 # module; the release gate only notices after the module is extracted.
 Invoke-Step 'Committed module graph is tidy' { go mod tidy -diff }
 Invoke-Step 'Go diagnostic session contracts' { node --test scripts/ci/gopls/*.test.mjs }
-Invoke-Step 'Cloudflare deployment lifecycle' { node --test scripts/deploy/cloudflare/*.test.mjs }
+Invoke-Step 'Cloudflare deployment lifecycle' { node --test 'scripts/deploy/cloudflare/**/*.test.mjs' }
 Invoke-Step 'Frozen Unicode Go tables' { node scripts/unicode15/generate-go.mjs --check }
 Invoke-Step 'Core production dependency boundary tests' { go test ./scripts/ci/_coreboundary }
 Invoke-Step 'Core production dependency boundary' { go run ./scripts/ci/_coreboundary }

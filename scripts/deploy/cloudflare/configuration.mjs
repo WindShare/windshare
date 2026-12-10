@@ -1,21 +1,79 @@
 export const FULL_DEPLOYMENT = 'full';
 export const RELAY_ONLY_DEPLOYMENT = 'relay-only';
 export const FRONTEND_DEPLOYMENT = 'frontend';
+export const PREBUILT_BUILD = 'prebuilt';
+export const ARTIFACT_BUILD = 'artifact';
+export const SOURCE_BUILD = 'source';
+// Namespaced root sentinel shared with run.mjs so source checkouts containing
+// an unrelated root manifest.json are never misclassified as release bundles.
+export const BUNDLE_MANIFEST_FILE = 'cloudflare-bundle-manifest.json';
+export const RELEASE_VERSION_PATTERN = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+const RELAY_ENTRY = 'entry.mjs';
+const CONSOLE_ENTRY = 'console-entry.mjs';
+const FRONTEND_ENTRY = '../../../scripts/deploy/cloudflare/worker/frontend-entry.mjs';
 const FRONTEND_DIRECTORY = '../../../web/dist';
 function validateMode(mode) {
   if (![FULL_DEPLOYMENT, RELAY_ONLY_DEPLOYMENT, FRONTEND_DEPLOYMENT].includes(mode)) throw new Error('Set CLOUDFLARE_DEPLOYMENT_MODE to full, relay-only or frontend.');
   return mode;
 }
 export function readDeploymentMode(env) { return validateMode(env.CLOUDFLARE_DEPLOYMENT_MODE || FULL_DEPLOYMENT); }
-export function deploymentConfig(host, inputs, mode = FULL_DEPLOYMENT, state) {
+export function validateReleaseVersion(version) {
+  if (typeof version !== 'string' || !RELEASE_VERSION_PATTERN.test(version)) {
+    throw new Error(`Invalid release version ${JSON.stringify(version)} (expected vX.Y.Z without leading zeroes).`);
+  }
+  return version;
+}
+// Classify deployment build origin from objective inputs (bundle manifest,
+// prebuilt frontend artifact directory, or local source checkout) rather than
+// assuming every non-bundle run comes from the `main` branch.
+export function resolveDeploymentMetadata({ mode, manifest = null, env = {} }) {
   validateMode(mode);
-  if (mode === FRONTEND_DEPLOYMENT) return frontendConfig(inputs);
+  const webArtifact = env.WINDSHARE_WEB_ARTIFACT?.trim() || '';
+  if (webArtifact) {
+    // Reject per-invocation frontend artifact overrides outside frontend mode regardless
+    // of build origin so source and prebuilt deployments never silently discard them.
+    if (mode !== FRONTEND_DEPLOYMENT) {
+      throw new Error(`WINDSHARE_WEB_ARTIFACT is only supported when CLOUDFLARE_DEPLOYMENT_MODE=${FRONTEND_DEPLOYMENT}.`);
+    }
+    if (manifest) {
+      throw new Error('Cannot combine a prebuilt release bundle with WINDSHARE_WEB_ARTIFACT.');
+    }
+  }
+  const envVersion = env.WINDSHARE_RELEASE_VERSION?.trim() || '';
+  if (envVersion) {
+    validateReleaseVersion(envVersion);
+    if (manifest && manifest.version !== envVersion) {
+      throw new Error(`WINDSHARE_RELEASE_VERSION (${envVersion}) does not match bundle version (${manifest.version}).`);
+    }
+  }
+  const build = manifest
+    ? PREBUILT_BUILD
+    : webArtifact
+      ? ARTIFACT_BUILD
+      : SOURCE_BUILD;
+  const version = manifest?.version ?? (envVersion || null);
+  const revision = manifest?.revision ?? (env.WIND_BUILD_REVISION?.trim() || env.GITHUB_SHA?.trim() || null);
+  return {
+    build,
+    version,
+    revision,
+    webArtifact,
+  };
+}
+export function relayConfig(host, inputs, mode = FULL_DEPLOYMENT, state, { prebuilt = false } = {}) {
+  validateMode(mode);
+  // Relay Worker configs inherit host Durable Objects and migrations;
+  // frontend-only deployments have distinct inputs and must use frontendConfig().
+  if (mode === FRONTEND_DEPLOYMENT) {
+    throw new Error('Frontend deployments must use frontendConfig() instead of relayConfig().');
+  }
   const config = {
-    ...host, main: 'entry.mjs', name: inputs.workerName, account_id: inputs.accountId,
+    ...host, main: RELAY_ENTRY, name: inputs.workerName, account_id: inputs.accountId,
     workers_dev: inputs.route.kind === 'workers-dev', preview_urls: false,
     routes: inputs.route.kind === 'custom-domain'
       ? [inputs.route.hostname, inputs.route.consoleHostname].map(pattern => ({ pattern, zone_id: inputs.route.zoneId, custom_domain: true })) : [],
   };
+  if (prebuilt) delete config.build;
   if (state) config.vars = { ...host.vars, RELAY_URL: state.endpoint, CONSOLE_ORIGIN: state.consoleEndpoint,
     FRONTEND_URL: mode === FULL_DEPLOYMENT ? state.endpoint : '' };
   if (mode === FULL_DEPLOYMENT) config.assets = {
@@ -28,7 +86,7 @@ export function frontendConfig(inputs, directory = FRONTEND_DIRECTORY) {
   // An assets deployment must never inherit relay migrations, bindings or its Wasm build.
   return {
     name: inputs.workerName, account_id: inputs.accountId,
-    main: '../../../scripts/deploy/cloudflare/frontend-entry.mjs', compatibility_date: '2026-11-01',
+    main: FRONTEND_ENTRY, compatibility_date: '2026-11-01',
     workers_dev: inputs.route.kind === 'workers-dev', preview_urls: false,
     routes: inputs.route.kind === 'custom-domain'
       ? [{ pattern: inputs.route.hostname, zone_id: inputs.route.zoneId, custom_domain: true },
@@ -43,7 +101,7 @@ export function frontendConfig(inputs, directory = FRONTEND_DIRECTORY) {
 }
 export function consoleConfig(host, inputs, state) {
   return {
-    name: inputs.workerName + '-console', account_id: inputs.accountId, main: 'console-entry.mjs',
+    name: inputs.workerName + '-console', account_id: inputs.accountId, main: CONSOLE_ENTRY,
     compatibility_date: host.compatibility_date, workers_dev: true, preview_urls: false,
     vars: { CONSOLE_ORIGIN: state.consoleEndpoint },
     services: [{ binding: 'RELAY', service: inputs.workerName }],

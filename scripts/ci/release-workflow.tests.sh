@@ -79,11 +79,13 @@ assert_contains "$workflow" 'group: release-windows-${{ needs.release.outputs.ve
 assert_contains "$workflow" 'group: release-cli-binaries-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-cli-macos-smoke-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-relay-binaries-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-cloudflare-bundle-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-publish-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-homebrew'
 assert_not_contains "$workflow" 'group: release-homebrew-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" '- cli-binaries'
 assert_contains "$workflow" '- relay-binaries'
+assert_contains "$workflow" '- cloudflare-bundle'
 assert_contains "$workflow" 'runner: macos-15'
 assert_contains "$workflow" 'runner: macos-15-intel'
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
@@ -98,15 +100,137 @@ assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-amd64.zip'
 assert_contains "$workflow" 'windshare-$RELEASE_VERSION-windows-arm64.zip'
 assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz'
 assert_contains "$workflow" 'wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
+assert_contains "$workflow" 'SHA256SUMS-cloudflare'
+assert_contains "$workflow" 'run: worker-build --release --locked'
+assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
+assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'
+assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs verify'
+assert_contains "$workflow" 'npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci'
+assert_contains "$workflow" 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
+assert_contains "$workflow" 'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
+assert_precedes "$workflow" 'run: worker-build --release --locked' \
+  'scripts/deploy/cloudflare/release/package.mjs package'
+assert_precedes "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package' \
+  'node --test relay-rust/crates/relay-cloudflare/tests/access.test.mjs'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'skip_bundle_smoke:'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'scripts/deploy/cloudflare/release/package.mjs package'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'npm --prefix "$extracted/relay-rust/crates/relay-cloudflare" ci'
+assert_contains .github/workflows/cloudflare-relay-verify.yml 'node scripts/deploy/cloudflare/release/package.mjs smoke --dir "$extracted"'
+awk '
+  /^[[:space:]]+- name: Smoke-test prebuilt Cloudflare bundle packaging$/ { in_step = 1; next }
+  in_step && /^[[:space:]]+- / { in_step = 0 }
+  in_step && /if: inputs\.skip_bundle_smoke != true/ { saw_guard = 1 }
+  END { exit !saw_guard }
+' .github/workflows/cloudflare-relay-verify.yml ||
+  fail ".github/workflows/cloudflare-relay-verify.yml bundle smoke step must check inputs.skip_bundle_smoke != true"
+assert_contains "$ci" 'workflow_dispatch:'
+cloudflare_relay=.github/workflows/cloudflare-relay.yml
+cloudflare_relay_main=.github/workflows/cloudflare-relay-main.yml
+assert_contains "$cloudflare_relay" 'name: Deploy private relay'
+assert_contains "$cloudflare_relay_main" 'name: Deploy private relay (main source)'
+for cf_deploy_workflow in "$cloudflare_relay" "$cloudflare_relay_main"; do
+  assert_contains "$cf_deploy_workflow" 'group: cloudflare-relay'
+  assert_contains "$cf_deploy_workflow" 'cancel-in-progress: false'
+  assert_not_contains "$cf_deploy_workflow" 'inputs.source'
+  assert_contains "$cf_deploy_workflow" 'DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}'
+  assert_contains "$cf_deploy_workflow" 'WORKFLOW_REF: ${{ github.ref }}'
+  awk '
+    /^[[:space:]]+- name: Verify default-branch workflow authority$/ && !verify_line { verify_line = NR }
+    /^[[:space:]]+- uses: actions\/checkout@v7$/ && !checkout_line { checkout_line = NR }
+    END { exit !(verify_line && checkout_line && verify_line < checkout_line) }
+  ' "$cf_deploy_workflow" ||
+    fail "$cf_deploy_workflow must verify default-branch workflow authority before the first checkout"
+done
+awk '
+  /^  deploy-release:$/ { in_job = 1; next }
+  in_job && /^    steps:$/ { in_job = 0 }
+  in_job && /^    if:/ { found_if = 1 }
+  END { exit found_if }
+' "$cloudflare_relay" ||
+  fail "$cloudflare_relay deploy-release job must not silently skip via job-level if"
+assert_contains "$cloudflare_relay" 'workflow_dispatch:'
+[ "$(grep -Fc 'INPUT_VERSION: ${{ inputs.version }}' "$cloudflare_relay")" -eq 1 ] ||
+  fail "$cloudflare_relay must pass INPUT_VERSION only to fetch"
+assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate'
+assert_not_contains "$cloudflare_relay" 'node scripts/deploy/cloudflare/run.mjs --validate'
+assert_precedes "$cloudflare_relay" \
+  'scripts/deploy/cloudflare/release/fetch.mjs fetch' \
+  'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate'
+assert_precedes "$cloudflare_relay" \
+  'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs" --validate' \
+  'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
+assert_contains "$cloudflare_relay_main" 'node scripts/deploy/cloudflare/run.mjs --validate'
+assert_not_contains "$cloudflare_relay" 'push:'
+assert_not_contains "$cloudflare_relay" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
+assert_not_contains "$cloudflare_relay" 'preflight-main'
+assert_not_contains "$cloudflare_relay" 'deploy-main'
+awk '
+  /^[[:space:]]+- id: fetch$/ { seen_fetch = 1; in_fetch = 1; next }
+  in_fetch && /^[[:space:]]+- / { in_fetch = 0 }
+  in_fetch && /secrets\./ { found_secret = 1 }
+  END { exit !(seen_fetch && !found_secret) }
+' "$cloudflare_relay" ||
+  fail "$cloudflare_relay fetch step must exist and must not receive repository secrets"
+assert_not_contains "$cloudflare_relay" 'attestations: read'
+assert_contains "$cloudflare_relay" 'steps.fetch.outputs.lock_sha256'
+assert_contains "$cloudflare_relay" 'npm --prefix "$BUNDLE_DIR/relay-rust/crates/relay-cloudflare" ci'
+assert_contains "$cloudflare_relay" 'node "$BUNDLE_DIR/scripts/deploy/cloudflare/run.mjs"'
+
+assert_contains "$cloudflare_relay_main" 'workflow_dispatch:'
+assert_contains "$cloudflare_relay_main" 'push:'
+assert_contains "$cloudflare_relay_main" '.github/workflows/cloudflare-relay-main.yml'
+assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/release/**'"
+assert_contains "$cloudflare_relay_main" "'!scripts/deploy/cloudflare/smoke.mjs'"
+assert_contains "$cloudflare_relay_main" 'CLOUDFLARE_AUTO_DEPLOY_MAIN'
+awk '
+  /^  preflight-main:$/ { in_job = 1; next }
+  in_job && /^    if:/ { in_if = 1; next }
+  in_if && /^    [a-z]/ { in_if = 0; in_job = 0 }
+  in_if { expr = expr " " $0 }
+  END {
+    gsub(/[[:space:]]+/, " ", expr)
+    sub(/^ /, "", expr)
+    sub(/ $/, "", expr)
+    expected = "github.event_name == '\''workflow_dispatch'\'' || ( github.event_name == '\''push'\'' && vars.CLOUDFLARE_AUTO_DEPLOY_MAIN == '\''true'\'' && github.ref == format('\''refs/heads/{0}'\'', github.event.repository.default_branch) )"
+    exit !(expr == expected)
+  }
+' "$cloudflare_relay_main" ||
+  fail "$cloudflare_relay_main preflight-main must allow manual dispatch to fail loudly while skipping unconfigured or non-default pushes"
+assert_contains "$cloudflare_relay_main" 'needs: preflight-main'
+assert_contains "$cloudflare_relay_main" 'needs: [preflight-main, verify]'
+assert_contains "$cloudflare_relay_main" 'caller_managed: true'
+assert_contains "$cloudflare_relay_main" 'skip_bundle_smoke: true'
+assert_not_contains "$cloudflare_relay_main" 'inputs.version'
+assert_not_contains "$cloudflare_relay_main" 'attestations: read'
+assert_not_contains "$cloudflare_relay_main" 'deploy-release'
+for cf_test_runner in \
+  "$workflow" \
+  .github/workflows/cloudflare-relay-verify.yml \
+  "$cloudflare_relay_main" \
+  scripts/ci/linux/hygiene.sh \
+  scripts/ci/windows/hygiene.ps1; do
+  assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
+done
+assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
+assert_contains "$workflow" 'id: attest'
 assert_contains "$workflow" 'actions/attest-build-provenance@v4'
-assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'gh release create "$RELEASE_VERSION" --verify-tag'
+assert_contains "$workflow" 'ATTESTATION_BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}'
+assert_contains "$workflow" 'windshare-release-$RELEASE_VERSION.attestation.json'
+assert_contains "$workflow" 'assets+=("$attestation_asset")'
+assert_precedes "$workflow" 'actions/attest-build-provenance@v4' 'Stage release provenance attestation asset'
+assert_precedes "$workflow" 'Stage release provenance attestation asset' 'bash scripts/ci/release-ref.sh publish'
+assert_precedes "$workflow" 'Stage release provenance attestation asset' 'gh release create "$RELEASE_VERSION" --verify-tag'
 assert_contains "$workflow" './scripts/ci/_homebrewformula'
 assert_contains "$workflow" 'HOMEBREW_TAP_REPO'
 assert_contains "$official_network" 'WIND_OFFICIAL_DOWNLOADS: "true"'
+assert_contains "$official_network" 'WINDSHARE_RELEASE_VERSION: ${{ inputs.version }}'
+[ "$(grep -Fc 'WIND_BUILD_REVISION: ${{ inputs.commit_sha }}' "$official_network")" -eq 2 ] ||
+  fail "$official_network must pass WIND_BUILD_REVISION to both build and cloudflare jobs"
 assert_contains "$official_network" 'test -f web/dist/get-wind.sh'
 assert_contains "$official_network" 'test ! -e web/dist/downloads'
-assert_contains "$official_network" 'node scripts/deploy/cloudflare/release-downloads.mjs'
+assert_contains "$official_network" 'node scripts/deploy/cloudflare/release/downloads.mjs'
 assert_contains "$official_network" 'cloudflare-downloads/manifest.json'
 assert_not_contains "$official_network" 'WIND_RELEASE_DOWNLOADS_DIR'
 assert_not_contains "$official_network" 'official/downloads/latest'
