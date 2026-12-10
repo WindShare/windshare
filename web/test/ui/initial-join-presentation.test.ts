@@ -39,13 +39,13 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
       expect(round.retryEngaged).toBe(false)
       const model = presentInitialJoinCard(baseInput({ join, retryEngaged: round.retryEngaged, retrySeconds: 1 }))
       expect(model.tone).toBe('connecting')
-      expect(model.countdown).toBeNull()
-      expect(model.reserveCountdownSlot).toBe(false)
+      expect(model.statusPill).toBeNull()
       expect(model.reconnect).toBeNull()
+      expect(model.showDiagnostics).toBe(false)
     }
   })
 
-  it('latches retry slots across alternating wait and probe cycles without shifting subtitle, action, or footer', () => {
+  it('latches retry slots across wait and probe cycles with a probing pill and stable disabled retry label', () => {
     const initialWait = {
       kind: 'waiting' as const,
       mode: 'initial' as const,
@@ -71,16 +71,18 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
       retryEngaged: stillEngaged.retryEngaged,
     }))
 
+    expect(waitingModel.tone).toBe('connecting')
+    expect(probingModel.tone).toBe('connecting')
     expect(waitingModel.subtitle).toBeNull()
     expect(probingModel.subtitle).toBeNull()
-    expect(waitingModel.reserveCountdownSlot).toBe(true)
-    expect(probingModel.reserveCountdownSlot).toBe(true)
-    expect(waitingModel.countdown).not.toBeNull()
-    expect(probingModel.countdown).toBeNull()
-    expect(waitingModel.reconnect).toEqual({ emphasis: 'secondary', disabled: false, label: t.retryNow })
-    expect(probingModel.reconnect).toEqual({ emphasis: 'secondary', disabled: true, label: t.connecting })
+    expect(waitingModel.statusPill).toEqual({ kind: 'countdown', label: t.retryIn(2) })
+    expect(probingModel.statusPill).toEqual({ kind: 'probing', label: t.retryingNow })
+    expect(waitingModel.reconnect).toEqual({ emphasis: 'secondary', disabled: false, showIcon: true, label: t.retryNow })
+    expect(probingModel.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: true, label: t.retryNow })
     expect(waitingModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
     expect(probingModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
+    expect(waitingModel.showDiagnostics).toBe(false)
+    expect(probingModel.showDiagnostics).toBe(false)
   })
 
   it('resets slowElapsed and retryEngaged across paused -> retry and engages immediately on paused -> continue', () => {
@@ -119,8 +121,9 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
       retrySeconds: 28,
       cooldownSeconds: 3,
     }))
-    expect(duringCooldown.countdown).toBe(t.retryIn(28))
-    expect(duringCooldown.reconnect).toEqual({ emphasis: 'secondary', disabled: true, label: t.pleaseWait })
+    expect(duringCooldown.statusPill).toEqual({ kind: 'countdown', label: t.retryIn(28) })
+    expect(duringCooldown.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: false, label: t.pleaseWait })
+    expect(duringCooldown.showDiagnostics).toBe(true)
 
     const afterCooldown = presentInitialJoinCard(baseInput({
       join,
@@ -128,8 +131,31 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
       retrySeconds: 24,
       cooldownSeconds: 0,
     }))
-    expect(afterCooldown.countdown).toBe(t.retryIn(24))
-    expect(afterCooldown.reconnect).toEqual({ emphasis: 'secondary', disabled: false, label: t.retryNow })
+    expect(afterCooldown.statusPill).toEqual({ kind: 'countdown', label: t.retryIn(24) })
+    expect(afterCooldown.reconnect).toEqual({ emphasis: 'secondary', disabled: false, showIcon: true, label: t.retryNow })
+    expect(afterCooldown.showDiagnostics).toBe(true)
+  })
+
+  it('keeps diagnostics accessible throughout continuous waiting and probing', () => {
+    const continuousWaiting = presentInitialJoinCard(baseInput({
+      join: { kind: 'waiting', mode: 'continuous', reason: 'unreachable', nextAttemptAt: 20_000, delayMilliseconds: 15_000 },
+      retryEngaged: true,
+      retrySeconds: 15,
+    }))
+    const continuousProbing = presentInitialJoinCard(baseInput({
+      join: { kind: 'connecting', mode: 'continuous' },
+      retryEngaged: true,
+    }))
+    const continuousBandwidth = presentInitialJoinCard(baseInput({
+      join: { kind: 'connecting', mode: 'continuous', congestion: 'bandwidth' },
+      retryEngaged: true,
+    }))
+
+    expect(continuousWaiting.showDiagnostics).toBe(true)
+    expect(continuousProbing.showDiagnostics).toBe(true)
+    expect(continuousProbing.statusPill).toEqual({ kind: 'probing', label: t.retryingNow })
+    expect(continuousBandwidth.showDiagnostics).toBe(true)
+    expect(continuousBandwidth.statusPill).toEqual({ kind: 'probing', label: t.retryingNow })
   })
 
   it('keeps in-flight bandwidth congestion honest without exposing an interrupting retry button on the first attempt', () => {
@@ -137,19 +163,23 @@ describe('presentInitialJoinCard presentation stability and state semantics', ()
       join: { kind: 'connecting', mode: 'initial', congestion: 'bandwidth' },
       retryEngaged: false,
     }))
-    expect(model.tone).toBe('retrying')
+    expect(model.tone).toBe('connecting')
     expect(model.title).toBe(t.waitingBandwidth)
     expect(model.subtitle).toBe(t.bandwidthStatus)
-    expect(model.countdown).toBeNull()
-    expect(model.reserveCountdownSlot).toBe(false)
+    expect(model.statusPill).toBeNull()
     expect(model.reconnect).toBeNull()
     expect(model.refreshReassurance).toBe(t.noNeedToRefresh)
+    expect(model.showDiagnostics).toBe(false)
 
     const engagedModel = presentInitialJoinCard(baseInput({
       join: { kind: 'connecting', mode: 'initial', congestion: 'bandwidth' },
       retryEngaged: true,
     }))
+    expect(engagedModel.tone).toBe('connecting')
+    expect(engagedModel.statusPill).toEqual({ kind: 'probing', label: t.retryingNow })
+    expect(engagedModel.reconnect).toEqual({ emphasis: 'secondary', disabled: true, showIcon: true, label: t.retryNow })
     expect(engagedModel.refreshReassurance).toBe(t.retryingNoNeedToRefresh)
+    expect(engagedModel.showDiagnostics).toBe(false)
   })
 
   it('distinguishes slow initial connection reassurance from auto-retry reassurance', () => {
@@ -260,6 +290,7 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
     expect(paused.reconnect).toEqual({
       emphasis: 'primary',
       disabled: false,
+      showIcon: true,
       label: t.reconnect,
     })
     expect(paused.showContinueWaiting).toBe(true)
@@ -278,11 +309,12 @@ describe('presentInitialJoinCard offline hint orthogonality', () => {
     expect(cooled.reconnect).toEqual({
       emphasis: 'primary',
       disabled: true,
+      showIcon: false,
       label: t.pleaseWait,
     })
     expect(cooled.showContinueWaiting).toBe(true)
     expect(cooled.showDiagnostics).toBe(true)
-    expect(cooled.countdown).not.toBeNull()
+    expect(cooled.statusPill).toEqual({ kind: 'countdown', label: t.retryAvailableIn(10) })
     expect(cooled.offlineNotice).toBe(t.offlineNotice)
   })
 })

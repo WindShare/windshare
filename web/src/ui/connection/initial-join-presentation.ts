@@ -66,20 +66,24 @@ export interface InitialJoinCardInput {
   readonly t: typeof receiverCopy.en.connection
 }
 
+export type InitialJoinStatusPill =
+  | { readonly kind: 'countdown'; readonly label: string }
+  | { readonly kind: 'probing'; readonly label: string }
+
 export interface InitialJoinReconnectAction {
   readonly emphasis: 'primary' | 'secondary'
   readonly disabled: boolean
+  readonly showIcon: boolean
   readonly label: string
 }
 
 export interface InitialJoinCardModel {
-  readonly tone: 'connecting' | 'retrying' | 'paused'
+  readonly tone: 'connecting' | 'paused'
   readonly activeMotion: boolean
   readonly icon: ReceiverIconName
   readonly title: string
   readonly subtitle: string | null
-  readonly countdown: string | null
-  readonly reserveCountdownSlot: boolean
+  readonly statusPill: InitialJoinStatusPill | null
   readonly offlineNotice: string | null
   readonly reconnect: InitialJoinReconnectAction | null
   readonly showContinueWaiting: boolean
@@ -88,6 +92,7 @@ export interface InitialJoinCardModel {
 }
 
 type JoinLifecyclePresentation = Omit<InitialJoinCardModel, 'offlineNotice'>
+type JoinSubjectCopy = Readonly<{ title: string; subtitle: string | null }>
 
 function formatRetryCountdown(
   retrySeconds: number,
@@ -103,6 +108,7 @@ function waitingReconnectAction(
   return {
     emphasis: 'secondary',
     disabled: coolingDown,
+    showIcon: !coolingDown,
     label: coolingDown ? t.pleaseWait : t.retryNow,
   }
 }
@@ -110,10 +116,45 @@ function waitingReconnectAction(
 function probingReconnectAction(
   t: typeof receiverCopy.en.connection,
 ): InitialJoinReconnectAction {
+  // Keep the retry button's action label and icon stable while disabled so
+  // status lives in the probing pill rather than repeating the heading.
   return {
     emphasis: 'secondary',
     disabled: true,
-    label: t.connecting,
+    showIcon: true,
+    label: t.retryNow,
+  }
+}
+
+function activeJoinSubject(
+  scenario: 'bandwidth' | 'continuous' | 'initial',
+  t: typeof receiverCopy.en.connection,
+): JoinSubjectCopy {
+  if (scenario === 'bandwidth') return { title: t.waitingBandwidth, subtitle: t.bandwidthStatus }
+  if (scenario === 'continuous') return { title: t.waitingSender, subtitle: t.senderStatus }
+  return { title: t.connectingSender, subtitle: null }
+}
+
+function presentActiveConnecting(
+  subject: JoinSubjectCopy,
+  options: Readonly<{
+    statusPill: InitialJoinStatusPill | null
+    reconnect: InitialJoinReconnectAction | null
+    refreshReassurance: string | null
+    showDiagnostics: boolean
+  }>,
+): JoinLifecyclePresentation {
+  return {
+    tone: 'connecting',
+    activeMotion: true,
+    icon: 'connection',
+    title: subject.title,
+    subtitle: subject.subtitle,
+    statusPill: options.statusPill,
+    reconnect: options.reconnect,
+    showContinueWaiting: false,
+    refreshReassurance: options.refreshReassurance,
+    showDiagnostics: options.showDiagnostics,
   }
 }
 
@@ -124,19 +165,15 @@ function presentCalmConnecting(
 ): JoinLifecyclePresentation {
   // Active handshakes before any visible retry wait never expose a manual retry
   // button; after the slow threshold we reassure the user without interrupting progress.
-  return {
-    tone: 'connecting',
-    activeMotion: true,
-    icon: 'connection',
-    title,
-    subtitle: slowElapsed ? t.slowConnection : null,
-    countdown: null,
-    reserveCountdownSlot: false,
-    reconnect: null,
-    showContinueWaiting: false,
-    refreshReassurance: slowElapsed ? t.noNeedToRefresh : null,
-    showDiagnostics: false,
-  }
+  return presentActiveConnecting(
+    { title, subtitle: slowElapsed ? t.slowConnection : null },
+    {
+      statusPill: null,
+      reconnect: null,
+      refreshReassurance: slowElapsed ? t.noNeedToRefresh : null,
+      showDiagnostics: false,
+    },
+  )
 }
 
 function presentPaused(
@@ -151,11 +188,11 @@ function presentPaused(
     icon: 'alert',
     title: join.reason === 'bandwidth' ? t.relayUnavailable : t.senderUnreachable,
     subtitle: join.reason === 'bandwidth' ? t.bandwidthTimeout : t.unreachableStatus,
-    countdown: coolingDown ? t.retryAvailableIn(cooldownSeconds) : null,
-    reserveCountdownSlot: false,
+    statusPill: coolingDown ? { kind: 'countdown', label: t.retryAvailableIn(cooldownSeconds) } : null,
     reconnect: {
       emphasis: 'primary',
       disabled: coolingDown,
+      showIcon: !coolingDown,
       label: coolingDown ? t.pleaseWait : t.reconnect,
     },
     showContinueWaiting: true,
@@ -172,53 +209,18 @@ function presentWaiting(
   cooldownSeconds: number,
   t: typeof receiverCopy.en.connection,
 ): JoinLifecyclePresentation {
-  const coolingDown = cooldownSeconds > 0
-  if (join.reason === 'bandwidth') {
-    return {
-      tone: 'retrying',
-      activeMotion: true,
-      icon: 'connection',
-      title: t.waitingBandwidth,
-      subtitle: t.bandwidthStatus,
-      countdown: formatRetryCountdown(retrySeconds, t),
-      reserveCountdownSlot: true,
-      reconnect: waitingReconnectAction(coolingDown, t),
-      showContinueWaiting: false,
-      refreshReassurance: t.retryingNoNeedToRefresh,
-      showDiagnostics: false,
-    }
-  }
-  if (join.mode === 'continuous') {
-    return {
-      tone: 'retrying',
-      activeMotion: true,
-      icon: 'connection',
-      title: t.waitingSender,
-      subtitle: t.senderStatus,
-      countdown: formatRetryCountdown(retrySeconds, t),
-      reserveCountdownSlot: true,
-      reconnect: waitingReconnectAction(coolingDown, t),
-      showContinueWaiting: false,
-      refreshReassurance: t.retryingNoNeedToRefresh,
-      showDiagnostics: false,
-    }
-  }
   if (!isVisibleRetryWait(join) && !retryEngaged) {
     return presentCalmConnecting(t.connectingSender, slowElapsed, t)
   }
-  return {
-    tone: 'retrying',
-    activeMotion: true,
-    icon: 'connection',
-    title: t.connectingSender,
-    subtitle: null,
-    countdown: formatRetryCountdown(retrySeconds, t),
-    reserveCountdownSlot: true,
-    reconnect: waitingReconnectAction(coolingDown, t),
-    showContinueWaiting: false,
+  let scenario: 'bandwidth' | 'continuous' | 'initial' = 'initial'
+  if (join.reason === 'bandwidth') scenario = 'bandwidth'
+  else if (join.mode === 'continuous') scenario = 'continuous'
+  return presentActiveConnecting(activeJoinSubject(scenario, t), {
+    statusPill: { kind: 'countdown', label: formatRetryCountdown(retrySeconds, t) },
+    reconnect: waitingReconnectAction(cooldownSeconds > 0, t),
     refreshReassurance: t.retryingNoNeedToRefresh,
-    showDiagnostics: false,
-  }
+    showDiagnostics: join.mode === 'continuous',
+  })
 }
 
 function presentConnecting(
@@ -233,55 +235,25 @@ function presentConnecting(
   }
   const keepRetrySlots = retryEngaged || join.mode === 'continuous'
   if (join.congestion === 'bandwidth') {
-    return {
-      tone: 'retrying',
-      activeMotion: true,
-      icon: 'connection',
-      title: t.waitingBandwidth,
-      subtitle: t.bandwidthStatus,
-      countdown: null,
-      reserveCountdownSlot: keepRetrySlots,
+    return presentActiveConnecting(activeJoinSubject('bandwidth', t), {
+      statusPill: keepRetrySlots ? { kind: 'probing', label: t.retryingNow } : null,
       reconnect: keepRetrySlots ? probingReconnectAction(t) : null,
-      showContinueWaiting: false,
       refreshReassurance: keepRetrySlots ? t.retryingNoNeedToRefresh : t.noNeedToRefresh,
-      showDiagnostics: false,
-    }
+      showDiagnostics: join.mode === 'continuous',
+    })
   }
-  if (join.mode === 'continuous') {
-    // Keep the countdown and action slots mounted during in-flight probes so
-    // the card never shifts layout or implies canceling the active handshake.
-    return {
-      tone: 'retrying',
-      activeMotion: true,
-      icon: 'connection',
-      title: t.waitingSender,
-      subtitle: t.senderStatus,
-      countdown: null,
-      reserveCountdownSlot: true,
-      reconnect: probingReconnectAction(t),
-      showContinueWaiting: false,
-      refreshReassurance: t.retryingNoNeedToRefresh,
-      showDiagnostics: false,
-    }
+  if (!keepRetrySlots) {
+    return presentCalmConnecting(t.connectingSender, slowElapsed, t)
   }
-  if (retryEngaged) {
-    // Preserve engaged retry slots across subsequent probes to prevent the
-    // card from collapsing and expanding on every backoff cycle.
-    return {
-      tone: 'retrying',
-      activeMotion: true,
-      icon: 'connection',
-      title: t.connectingSender,
-      subtitle: null,
-      countdown: null,
-      reserveCountdownSlot: true,
-      reconnect: probingReconnectAction(t),
-      showContinueWaiting: false,
-      refreshReassurance: t.retryingNoNeedToRefresh,
-      showDiagnostics: false,
-    }
-  }
-  return presentCalmConnecting(t.connectingSender, slowElapsed, t)
+  // Keep the status pill and action slots mounted during in-flight probes so
+  // the card never shifts layout or implies canceling the active handshake.
+  const scenario = join.mode === 'continuous' ? 'continuous' : 'initial'
+  return presentActiveConnecting(activeJoinSubject(scenario, t), {
+    statusPill: { kind: 'probing', label: t.retryingNow },
+    reconnect: probingReconnectAction(t),
+    refreshReassurance: t.retryingNoNeedToRefresh,
+    showDiagnostics: join.mode === 'continuous',
+  })
 }
 
 function presentJoinLifecycle(input: InitialJoinCardInput): JoinLifecyclePresentation {

@@ -10,6 +10,7 @@ export const connection: typeof English = {
   openFailureTitle: '无法打开分享',
   enterAnotherLink: '输入其他链接或密钥',
   retryShortly: '即将重试…',
+  retryingNow: '正在重新尝试…',
   pleaseWait: '请稍候',
   retryNow: '立即重试',
   reconnect: '重新连接',

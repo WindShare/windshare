@@ -35,7 +35,7 @@ export function InitialJoinFailureCard({
     variant="status"
     tone="error"
     cardClassName="connecting-failure-card"
-    cardRole="alert"
+    announcement="alert-card"
     icon="alert"
     title={failureCardTitle(failure, t)}
     body={<div className="connecting-failure-body">

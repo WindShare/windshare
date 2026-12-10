@@ -82,37 +82,54 @@ function OpeningView({
     owner.cancelOpening()
   }
 
+  const footer = (
+    <span className="privacy-badge">
+      <ReceiverIcon name="lock" />
+      <span>{t.encrypted}</span>
+    </span>
+  )
+
   return <AppShell trailingActions={downloads}>
-    <FocusedStatusCard
-      variant="connecting"
-      tone={failed ? 'error' : 'connecting'}
-      activeMotion={!failed}
-      motionDelayMs={motionDelayMs}
-      preventPullRefresh={!failed}
-      icon={failed ? 'alert' : 'connection'}
-      title={failed ? t.openFailedTitle : t.openingShare}
-      subtitle={failed ? t.openFailedDetail : null}
-      alertSubtitle={failed}
-      statusKey={failed ? 'alert' : 'status'}
-      actionsLayout="pair"
-      actions={failed ? <>
-        <button className="primary-action" type="button" onClick={() => owner.retry()}>
-          <ReceiverIcon name="refresh" />
-          <span>{t.retry}</span>
-        </button>
-        <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
-          {t.cancel}
-        </button>
-      </> : (
-        <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
-          {t.cancel}
-        </button>
-      )}
-      footer={<span className="privacy-badge">
-        <ReceiverIcon name="lock" />
-        <span>{t.encrypted}</span>
-      </span>}
-    />
+    {failed ? (
+      <FocusedStatusCard
+        variant="status"
+        tone="error"
+        announcement="alert-subtitle"
+        icon="alert"
+        title={t.openFailedTitle}
+        subtitle={t.openFailedDetail}
+        statusKey="alert"
+        actionsLayout="pair"
+        actions={<>
+          <button className="primary-action" type="button" onClick={() => owner.retry()}>
+            <ReceiverIcon name="refresh" />
+            <span>{t.retry}</span>
+          </button>
+          <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
+            {t.cancel}
+          </button>
+        </>}
+        footer={footer}
+      />
+    ) : (
+      <FocusedStatusCard
+        variant="connecting"
+        tone="connecting"
+        activeMotion
+        motionDelayMs={motionDelayMs}
+        preventPullRefresh
+        icon="connection"
+        title={t.openingShare}
+        statusKey="status"
+        actionsLayout="pair"
+        actions={
+          <button className="connecting-secondary-action" type="button" onClick={handleCancel}>
+            {t.cancel}
+          </button>
+        }
+        footer={footer}
+      />
+    )}
   </AppShell>
 }
 
@@ -124,10 +141,10 @@ function RouteLoadFallback({ title, message }: { readonly title: string; readonl
     <FocusedStatusCard
       variant="status"
       tone="error"
+      announcement="alert-subtitle"
       icon="alert"
       title={title}
       subtitle={message}
-      alertSubtitle
       actions={<button className="primary-action" type="button" onClick={() => window.location.reload()}>
         <ReceiverIcon name="refresh" />
         <span>{t.reload}</span>

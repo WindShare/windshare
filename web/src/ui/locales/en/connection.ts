@@ -8,6 +8,7 @@ export const connection = {
   openFailureTitle: 'Could not open share',
   enterAnotherLink: 'Try another link or key',
   retryShortly: 'Retrying shortly…',
+  retryingNow: 'Retrying now…',
   pleaseWait: 'Please wait',
   retryNow: 'Retry now',
   reconnect: 'Reconnect',

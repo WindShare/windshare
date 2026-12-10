@@ -13,6 +13,7 @@ import {
   presentInitialJoinCard,
   reconcileInitialJoinCardRound,
   type InitialJoinCardRoundState,
+  type InitialJoinStatusPill,
 } from './initial-join-presentation'
 
 const SLOW_JOIN_REVEAL_MS = 4_000
@@ -29,6 +30,69 @@ function subscribeOnline(listener: () => void): () => void {
 
 function readOnline(): boolean {
   return typeof navigator === 'undefined' ? true : navigator.onLine
+}
+
+function InitialJoinStatusPillView({ pill }: { readonly pill: InitialJoinStatusPill }) {
+  if (pill.kind === 'countdown') {
+    return <p className="connecting-card-status-pill" data-kind="countdown" role="timer" aria-live="off">
+      <ReceiverIcon name="clock" />
+      <span>{pill.label}</span>
+    </p>
+  }
+  return <p className="connecting-card-status-pill" data-kind="probing">
+    <ReceiverIcon name="refresh" />
+    <span>{pill.label}</span>
+  </p>
+}
+
+function InitialJoinFooter({
+  encryptedLabel,
+  diagnosticsLabel,
+  refreshReassurance,
+  showDiagnostics,
+  onOpenDetails,
+}: {
+  readonly encryptedLabel: string
+  readonly diagnosticsLabel: string
+  readonly refreshReassurance: string | null
+  readonly showDiagnostics: boolean
+  readonly onOpenDetails: (element: HTMLButtonElement) => void
+}) {
+  const encryptionButton = (
+    <button
+      className="connecting-encryption-pill"
+      type="button"
+      onClick={event => onOpenDetails(event.currentTarget)}
+    >
+      <ReceiverIcon name="lock" />
+      <span>{encryptedLabel}</span>
+    </button>
+  )
+
+  if (showDiagnostics && refreshReassurance !== null) {
+    // Keep interactive links on one dot-delimited row and stack reassurance underneath
+    // so continuous waiting never wraps a dangling separator dot across lines.
+    return <>
+      <div className="connecting-footer-links">
+        {encryptionButton}
+        <span className="connecting-footer-dot" aria-hidden="true" />
+        <DiagnosticsEntry label={diagnosticsLabel} />
+      </div>
+      <span className="connecting-reassurance connecting-reassurance-stacked">{refreshReassurance}</span>
+    </>
+  }
+
+  return <>
+    {encryptionButton}
+    {refreshReassurance !== null && <>
+      <span className="connecting-footer-dot" aria-hidden="true" />
+      <span className="connecting-reassurance">{refreshReassurance}</span>
+    </>}
+    {showDiagnostics && <>
+      <span className="connecting-footer-dot" aria-hidden="true" />
+      <DiagnosticsEntry label={diagnosticsLabel} />
+    </>}
+  </>
 }
 
 export function InitialJoinCard({
@@ -55,12 +119,12 @@ export function InitialJoinCard({
 
   const { paused, round, slowElapsed, retryEngaged } = reconciledRound
   useEffect(() => {
-    if (paused) return
+    if (paused || retryEngaged) return
     const timer = window.setTimeout(() => {
       setRoundState(current => (current.round === round ? { ...current, slowElapsed: true } : current))
     }, SLOW_JOIN_REVEAL_MS)
     return () => window.clearTimeout(timer)
-  }, [paused, round])
+  }, [paused, retryEngaged, round])
 
   const nextAttemptAt = join?.kind === 'waiting' ? join.nextAttemptAt : undefined
   const cooldownUntil = join?.kind === 'waiting' || join?.kind === 'paused' ? join.cooldownUntil : undefined
@@ -93,16 +157,7 @@ export function InitialJoinCard({
     title={model.title}
     subtitle={model.subtitle}
     body={<>
-      {(model.reserveCountdownSlot || model.countdown !== null) && (
-        <div className="connecting-card-countdown-slot">
-          {model.countdown !== null && (
-            <p className="connecting-card-countdown" role="timer" aria-live="off">
-              <ReceiverIcon name="clock" />
-              <span>{model.countdown}</span>
-            </p>
-          )}
-        </div>
-      )}
+      {model.statusPill !== null && <InitialJoinStatusPillView pill={model.statusPill} />}
       {model.offlineNotice !== null && (
         <p className="connecting-offline-notice" role="status">
           <ReceiverIcon name="wifi-off" />
@@ -119,7 +174,7 @@ export function InitialJoinCard({
           disabled={model.reconnect.disabled}
           onClick={() => controller.requestReconnect()}
         >
-          {!model.reconnect.disabled && <ReceiverIcon name="refresh" />}
+          {model.reconnect.showIcon && <ReceiverIcon name="refresh" />}
           <span>{model.reconnect.label}</span>
         </button>
       )}
@@ -136,23 +191,12 @@ export function InitialJoinCard({
         {t.cancel}
       </button>
     </>}
-    footer={<>
-      <button
-        className="connecting-encryption-pill"
-        type="button"
-        onClick={event => onOpenDetails(event.currentTarget)}
-      >
-        <ReceiverIcon name="lock" />
-        <span>{t.encrypted}</span>
-      </button>
-      {model.refreshReassurance !== null && <>
-        <span className="connecting-footer-dot" aria-hidden="true" />
-        <span className="connecting-reassurance">{model.refreshReassurance}</span>
-      </>}
-      {model.showDiagnostics && <>
-        <span className="connecting-footer-dot" aria-hidden="true" />
-        <DiagnosticsEntry label={t.exportDiagnostics} />
-      </>}
-    </>}
+    footer={<InitialJoinFooter
+      encryptedLabel={t.encrypted}
+      diagnosticsLabel={t.exportDiagnostics}
+      refreshReassurance={model.refreshReassurance}
+      showDiagnostics={model.showDiagnostics}
+      onOpenDetails={onOpenDetails}
+    />}
   />
 }
