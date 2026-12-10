@@ -495,23 +495,29 @@ impl Language {
     }
 
     pub fn format_bytes(bytes: u64) -> String {
-        const KIB: f64 = 1024.0;
-        const MIB: f64 = KIB * 1024.0;
-        const GIB: f64 = MIB * 1024.0;
-        const TIB: f64 = GIB * 1024.0;
-        #[allow(clippy::cast_precision_loss)]
-        let value = bytes as f64;
+        // Each entry is (suffix, decimals shown, promote_at). `promote_at` is
+        // 1024 minus half of the last displayed decimal, i.e. the smallest value
+        // that `{:.N}` rounds up to 1024; it must stay in sync with the decimals
+        // (1 decimal => 0.05, 2 decimals => 0.005). Bytes are integers, so no value
+        // lands exactly on a threshold and the comparison is unambiguous.
+        const PROMOTING_UNITS: [(&str, usize, f64); 3] = [
+            ("KB", 1, 1024.0 - 0.05),
+            ("MB", 1, 1024.0 - 0.05),
+            ("GB", 2, 1024.0 - 0.005),
+        ];
         if bytes < 1024 {
-            format!("{bytes} B")
-        } else if value < MIB {
-            format!("{:.1} KB", value / KIB)
-        } else if value < GIB {
-            format!("{:.1} MB", value / MIB)
-        } else if value < TIB {
-            format!("{:.2} GB", value / GIB)
-        } else {
-            format!("{:.2} TB", value / TIB)
+            return format!("{bytes} B");
         }
+        #[allow(clippy::cast_precision_loss)]
+        let mut value = bytes as f64 / 1024.0;
+        // 1,048,575 B is "1.0 MB", not "1024.0 KB".
+        for (suffix, precision, promote_at) in PROMOTING_UNITS {
+            if value < promote_at {
+                return format!("{value:.precision$} {suffix}");
+            }
+            value /= 1024.0;
+        }
+        format!("{value:.2} TB")
     }
 
     pub fn format_speed(bytes_per_second: u64) -> String {

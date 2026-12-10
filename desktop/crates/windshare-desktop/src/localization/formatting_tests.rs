@@ -518,6 +518,29 @@ fn relative_age_handles_maximum_durations_without_overflow() {
 }
 
 #[test]
+fn byte_formatting_promotes_to_the_next_unit_when_rounding_reaches_it() {
+    // Rounding to the displayed precision must not print a value that equals the
+    // next unit ("1024.0 KB" for one byte under 1 MiB).
+    assert_eq!(Language::format_bytes(1024), "1.0 KB");
+    assert_eq!(Language::format_bytes(1536), "1.5 KB");
+    assert_eq!(Language::format_bytes(1_572_864), "1.5 MB");
+    assert_eq!(Language::format_bytes(1_048_523), "1023.9 KB");
+    assert_eq!(Language::format_bytes(1_048_524), "1023.9 KB");
+    assert_eq!(Language::format_bytes(1_048_525), "1.0 MB");
+    assert_eq!(Language::format_bytes(1_048_575), "1.0 MB");
+    assert_eq!(Language::format_bytes(1_048_576), "1.0 MB");
+    assert_eq!(Language::format_bytes(1_073_689_395), "1023.9 MB");
+    assert_eq!(Language::format_bytes(1_073_689_396), "1.00 GB");
+    assert_eq!(Language::format_bytes(1_073_741_823), "1.00 GB");
+    assert_eq!(Language::format_bytes(1_099_506_259_066), "1023.99 GB");
+    assert_eq!(Language::format_bytes(1_099_506_259_067), "1.00 TB");
+    assert_eq!(Language::format_bytes(1_099_511_627_775), "1.00 TB");
+    assert_eq!(Language::format_bytes(1_099_511_627_776), "1.00 TB");
+    assert_eq!(Language::format_bytes(u64::MAX), "16777216.00 TB");
+    assert_eq!(Language::format_speed(1_048_575), "1.0 MB/s");
+}
+
+#[test]
 fn byte_speed_and_eta_formatting_is_readable() {
     assert_eq!(Language::format_bytes(0), "0 B");
     assert_eq!(Language::format_bytes(512), "512 B");
