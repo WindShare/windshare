@@ -15,8 +15,10 @@ resvg = { version = "0.46", default-features = false }
 workspace = true
 
 [dependencies]
-windshare-activation = { path = "../windshare-activation" }
 anyhow.workspace = true
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+windshare-activation = { path = "../windshare-activation" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

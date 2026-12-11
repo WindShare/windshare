@@ -604,4 +604,20 @@ fn handoff_exchange_accepts_valid_envelope_and_propagates_post_connect_rejection
         DispatchAck::Accepted => panic!("malformed envelope must be rejected"),
     }
     assert!(receiver.join().unwrap().is_err());
+
+    // Case 5: Broken peer channel surfaces a Transport error with cause details.
+    let (host_ch, child_ch) = MemoryChannel::pair();
+    drop(child_ch);
+    match send_handoff(&host_ch, &valid, deadline) {
+        Err(HandoffSendError::Transport(error)) => {
+            assert!(
+                error.to_string().contains("closed"),
+                "unexpected transport error: {error:#}"
+            );
+        }
+        other => panic!(
+            "expected transport error, got {:?}",
+            other.err().map(|_| "err")
+        ),
+    }
 }

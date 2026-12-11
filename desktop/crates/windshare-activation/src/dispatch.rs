@@ -6,7 +6,7 @@ use crate::{
 };
 #[cfg(any(windows, target_os = "linux", test))]
 use crate::{DispatchAck, DispatchEnvelope, transport::Channel};
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 use std::{
     io,
     process::{Child, ExitStatus},
@@ -17,11 +17,11 @@ use std::{
 };
 
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 pub const REJECT_REAP_GRACE: Duration = Duration::from_millis(250);
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
 // Cap owner spawns so a broken executable or race loop can never turn into a
@@ -357,7 +357,7 @@ where
 /// Polls a direct child process until it exits or `deadline` elapses.
 /// # Errors
 /// Returns OS errors from `Child::try_wait`.
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn wait_child_exit_until(
     child: &mut Child,
     deadline: Instant,

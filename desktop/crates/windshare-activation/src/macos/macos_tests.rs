@@ -25,22 +25,23 @@ fn isolated_scope() -> (tempfile::TempDir, Scope) {
 #[test]
 fn scopes_isolate_channels_and_reject_symlinks_and_overlong_socket_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let dev = Scope::in_dir(
+    let development = Scope::in_dir(
         dir.path().to_path_buf(),
         InstallChannel::Development.as_str(),
     )
     .unwrap();
-    let rel = Scope::in_dir(dir.path().to_path_buf(), InstallChannel::Release.as_str()).unwrap();
-    assert_ne!(dev.socket, rel.socket);
+    let release =
+        Scope::in_dir(dir.path().to_path_buf(), InstallChannel::Release.as_str()).unwrap();
+    assert_ne!(development.socket, release.socket);
 
-    let _dev_owner = dev.elect().unwrap().expect("development owner");
-    let _rel_owner = rel.elect().unwrap().expect("release owner");
-    assert!(dev.elect().unwrap().is_none());
+    let _dev_owner = development.elect().unwrap().expect("development owner");
+    let _rel_owner = release.elect().unwrap().expect("release owner");
+    assert!(development.elect().unwrap().is_none());
 
-    let real = dir.path().join("real");
+    let target_dir = dir.path().join("real");
     let link = dir.path().join("link");
-    std::fs::create_dir(&real).unwrap();
-    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::fs::create_dir(&target_dir).unwrap();
+    std::os::unix::fs::symlink(&target_dir, &link).unwrap();
     assert!(Scope::in_dir(link, "test").is_err());
 
     let overlong = dir.path().join("a".repeat(120));
@@ -90,11 +91,10 @@ fn single_instance_socket_exchange_verifies_peer_and_preserves_native_paths() {
         EntrySource::CommandLine,
         vec![PathBuf::from("/tmp/资料.txt"), non_utf8],
     ));
-    let scope_copy = scope.clone();
     let expected = activation.clone();
     std::thread::spawn(move || {
         crate::deliver(
-            &scope_copy,
+            &scope,
             &expected,
             None,
             std::path::Path::new("must-not-launch"),

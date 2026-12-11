@@ -112,12 +112,12 @@ impl Listener {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(target_os = "linux", test))]
     pub fn raw_fd(&self) -> i32 {
         self.listener.as_raw_fd()
     }
 
-    #[cfg(test)]
+    #[cfg(all(target_os = "linux", test))]
     pub const fn from_raw_for_test(listener: UnixListener, path: PathBuf) -> Self {
         Self { listener, path }
     }
