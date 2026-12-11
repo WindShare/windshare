@@ -407,18 +407,43 @@ func (renderer *Renderer) RenderTraceIncomplete(writerFailed bool) {
 	renderer.insert(statusLine(symbols.Warning, "Warning: Trace is incomplete."+reason, terminalcanvas.StyleWarning))
 }
 
-func (renderer *Renderer) RenderTraceOpenFailure(exists bool) {
+// TraceOpenFailure classifies why a user-requested trace could not be opened.
+// Only owner-safe categories are carried so renderers never echo provider text
+// or the requested path.
+type TraceOpenFailure uint8
+
+const (
+	// TraceOpenFailed is any failure without a more specific owner-safe category.
+	TraceOpenFailed TraceOpenFailure = iota
+	// TraceOpenExists means the exact --trace path already exists.
+	TraceOpenExists
+	// TraceOpenDirectoryUnavailable means the --trace-dir directory could not be created or written.
+	TraceOpenDirectoryUnavailable
+	// TraceOpenFileUnavailable means the --trace file could not be created.
+	TraceOpenFileUnavailable
+)
+
+func (failure TraceOpenFailure) message() string {
+	switch failure {
+	case TraceOpenExists:
+		return "The trace path already exists; prior evidence was preserved and command/output state was untouched. Choose a new --trace path, use --trace-dir, or omit tracing."
+	case TraceOpenDirectoryUnavailable:
+		return "The trace directory could not be created or written; command/output state was untouched. Check the --trace-dir path and its permissions, or omit tracing."
+	case TraceOpenFileUnavailable:
+		return "The trace file could not be created; command/output state was untouched. Check the --trace path, parent directory, and permissions, or omit tracing."
+	default:
+		return "The trace could not be opened; command/output state was untouched. Retry or omit tracing."
+	}
+}
+
+func (renderer *Renderer) RenderTraceOpenFailure(failure TraceOpenFailure) {
 	if renderer == nil {
 		return
 	}
 	renderer.mu.Lock()
 	defer renderer.mu.Unlock()
-	message := "The trace is incomplete."
-	if exists {
-		message = "The trace path already exists; prior evidence was preserved and command/output state was untouched. Choose a new --trace path, use --trace-dir, or omit tracing."
-	}
 	symbols := SelectSymbols(renderer.capabilities.Snapshot().Unicode)
-	renderer.finish(statusLine(symbols.Failure, "Error: "+message, terminalcanvas.StyleError))
+	renderer.finish(statusLine(symbols.Failure, "Error: "+failure.message(), terminalcanvas.StyleError))
 }
 
 // CommandKind distinguishes CLI command contracts when rendering terminal

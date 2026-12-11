@@ -4,13 +4,11 @@ import (
 	"errors"
 	"strconv"
 	"sync"
-	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/downloadmetrics"
 	"github.com/windshare/windshare/core/liveshare"
-	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/internal/diaglog"
 	"github.com/windshare/windshare/internal/platformsetup"
@@ -147,7 +145,7 @@ func (a *App) openCommandTrace(
 	}
 	target, targetErr := options.traceTarget()
 	if targetErr != nil {
-		renderer.RenderTraceOpenFailure(false)
+		renderer.RenderTraceOpenFailure(humanoutput.TraceOpenFailed)
 		return nil, errUserTraceOpen
 	}
 	recorder, err := opener(target, command, diaglog.RunOptions{Now: terminal.clock.Now})
@@ -160,12 +158,31 @@ func (a *App) openCommandTrace(
 	if recorder != nil {
 		recorder.CloseRun()
 	}
-	exists := errors.Is(err, diaglog.ErrTraceExists)
-	renderer.RenderTraceOpenFailure(exists)
-	if exists {
-		return nil, errors.Join(errUserTraceOpen, diaglog.ErrTraceExists)
-	}
+	failure := traceOpenFailure(err, options.trace.mode)
+	renderer.RenderTraceOpenFailure(failure)
 	return nil, errUserTraceOpen
+}
+
+// traceOpenFailure maps recorder-open errors to owner-safe categories so
+// renderers never echo provider text or paths. In --trace-dir mode, creating a
+// run file inside an existing unwritable or full directory raises
+// ErrTraceFileUnavailable, so directory mode projects it to the --trace-dir
+// category rather than giving misleading --trace guidance. Non-owner-fixable
+// sentinels (ErrTraceNameUnavailable, ErrRunIDUnavailable) stay generic.
+func traceOpenFailure(err error, mode observationTraceMode) humanoutput.TraceOpenFailure {
+	switch {
+	case errors.Is(err, diaglog.ErrTraceExists):
+		return humanoutput.TraceOpenExists
+	case errors.Is(err, diaglog.ErrTraceDirectoryUnavailable):
+		return humanoutput.TraceOpenDirectoryUnavailable
+	case errors.Is(err, diaglog.ErrTraceFileUnavailable):
+		if mode == observationTraceDirectory {
+			return humanoutput.TraceOpenDirectoryUnavailable
+		}
+		return humanoutput.TraceOpenFileUnavailable
+	default:
+		return humanoutput.TraceOpenFailed
+	}
 }
 
 func openNativeUserTrace(
@@ -598,166 +615,3 @@ func exitCodeForClass(class engine.FailureClass) int {
 		return ExitFailure
 	}
 }
-
-type sharingSubjectPayload struct {
-	SubjectKind   string `json:"subject_kind"`
-	SelectedItems string `json:"selected_items"`
-	FileBytes     string `json:"file_bytes,omitempty"`
-}
-
-func sharingSubjectTracePayload(subject humanoutput.SharingSubject) sharingSubjectPayload {
-	switch subject.Kind {
-	case humanoutput.SharingFile:
-		return sharingSubjectPayload{
-			SubjectKind:   "file",
-			SelectedItems: "1",
-			FileBytes:     strconv.FormatUint(subject.FileBytes, 10),
-		}
-	case humanoutput.SharingDirectory:
-		return sharingSubjectPayload{
-			SubjectKind:   "directory",
-			SelectedItems: "1",
-		}
-	default:
-		return sharingSubjectPayload{
-			SubjectKind:   "multiple",
-			SelectedItems: strconv.FormatUint(subject.SelectedItems, 10),
-		}
-	}
-}
-
-type networkSetupTracePayload struct {
-	Decision             string `json:"decision"`
-	Executable           string `json:"executable,omitempty"`
-	ConfiguredExecutable string `json:"configured_executable,omitempty"`
-	Error                string `json:"error,omitempty"`
-	SuggestSetup         bool   `json:"suggest_setup"`
-}
-
-type commandFailedTracePayload struct {
-	ExitCode       int                `json:"exit_code"`
-	Failure        diagnostics.Value  `json:"failure"`
-	CleanupFailure *diagnostics.Value `json:"cleanup_failure,omitempty"`
-}
-
-type sharingStoppedTracePayload struct {
-	Publication     string             `json:"publication"`
-	ExitCode        int                `json:"exit_code"`
-	ResultElapsedMS string             `json:"result_elapsed_ms"`
-	StoppedCleanly  bool               `json:"stopped_cleanly"`
-	Failure         *diagnostics.Value `json:"failure,omitempty"`
-	CleanupFailure  *diagnostics.Value `json:"cleanup_failure,omitempty"`
-}
-
-type downloadConnectivityTracePayload struct {
-	DownloadID            string   `json:"download_id"`
-	FirstDirectElapsedMS  *string  `json:"first_direct_elapsed_ms"`
-	DirectBytes           string   `json:"direct_bytes"`
-	ApplicationRelayBytes string   `json:"application_relay_bytes"`
-	TURNBytes             string   `json:"turn_bytes"`
-	UnknownBytes          string   `json:"unknown_bytes"`
-	DirectFraction        *float64 `json:"direct_fraction"`
-	FallbackStallMS       string   `json:"fallback_stall_ms"`
-	Incomplete            bool     `json:"incomplete"`
-	Final                 bool     `json:"final"`
-}
-
-func buildDownloadConnectivityPayload(m downloadmetrics.Snapshot) *downloadConnectivityTracePayload {
-	summary := &downloadConnectivityTracePayload{
-		DownloadID:            m.DownloadID,
-		DirectBytes:           strconv.FormatUint(m.DirectBytes, 10),
-		ApplicationRelayBytes: strconv.FormatUint(m.ApplicationRelayBytes, 10), TURNBytes: strconv.FormatUint(m.TURNBytes, 10),
-		UnknownBytes:    strconv.FormatUint(m.UnknownBytes, 10),
-		DirectFraction:  m.DirectFraction,
-		FallbackStallMS: strconv.FormatInt(max(m.FallbackStall.Milliseconds(), 0), 10),
-		Incomplete:      m.Incomplete,
-		Final:           m.Final,
-	}
-	if m.FirstDirectElapsed != nil {
-		value := strconv.FormatInt(max(m.FirstDirectElapsed.Milliseconds(), 0), 10)
-		summary.FirstDirectElapsedMS = &value
-	}
-	return summary
-}
-
-type transferSettledTracePayload struct {
-	SourceOmittedEntries string                            `json:"source_omitted_entries"`
-	DownloadConnectivity *downloadConnectivityTracePayload `json:"download_connectivity,omitempty"`
-	ResultStatus         string                            `json:"result_status"`
-	ExitCode             int                               `json:"exit_code"`
-	Drift                string                            `json:"drift"`
-	ResultElapsedMS      string                            `json:"result_elapsed_ms"`
-	DestinationAdjusted  bool                              `json:"destination_adjusted"`
-	NameAdjustments      string                            `json:"name_adjustments,omitempty"`
-	FileOutcomes         map[string]string                 `json:"file_outcomes"`
-	DirectoryFailures    string                            `json:"directory_failures"`
-	OmittedDiagnostics   string                            `json:"omitted_diagnostics"`
-	PublishedBytes       string                            `json:"published_bytes"`
-	CountersExact        bool                              `json:"counters_exact"`
-	Failure              *diagnostics.Value                `json:"failure,omitempty"`
-	CleanupFailure       *diagnostics.Value                `json:"cleanup_failure,omitempty"`
-}
-
-func fileOutcomesTracePayload(f transfer.FileOutcomeSummary) map[string]string {
-	return map[string]string{
-		"downloaded_files":           strconv.FormatUint(f.DownloadedFiles, 10),
-		"resumed_files":              strconv.FormatUint(f.ResumedFiles, 10),
-		"previously_published_files": strconv.FormatUint(f.PreviouslyPublishedFiles, 10),
-		"paused_files":               strconv.FormatUint(f.PausedFiles, 10),
-		"collision_files":            strconv.FormatUint(f.CollisionFiles, 10),
-		"item_blocked_files":         strconv.FormatUint(f.ItemBlockedFiles, 10),
-		"failed_files":               strconv.FormatUint(f.FailedFiles, 10),
-		"modified_time_warnings":     strconv.FormatUint(f.ModifiedTimeWarnings, 10),
-	}
-}
-
-// Presentation and engine adapters draw their timers and timestamps from the
-// same command clock so an injected clock can drive a whole command.
-type commandClock interface {
-	Now() time.Time
-	NewTimer(time.Duration) commandTimer
-	NewTicker(time.Duration) commandTicker
-}
-
-type commandTimer interface {
-	C() <-chan time.Time
-	Stop() bool
-}
-
-type commandTicker interface {
-	C() <-chan time.Time
-	Stop()
-}
-
-type systemCommandClock struct {
-	now func() time.Time
-}
-
-func newSystemCommandClock(now func() time.Time) systemCommandClock {
-	if now == nil {
-		now = time.Now
-	}
-	return systemCommandClock{now: now}
-}
-
-func (clock systemCommandClock) Now() time.Time {
-	return clock.now()
-}
-
-func (systemCommandClock) NewTimer(delay time.Duration) commandTimer {
-	return systemCommandTimer{timer: time.NewTimer(delay)}
-}
-
-func (systemCommandClock) NewTicker(interval time.Duration) commandTicker {
-	return systemCommandTicker{ticker: time.NewTicker(interval)}
-}
-
-type systemCommandTimer struct{ timer *time.Timer }
-
-func (timer systemCommandTimer) C() <-chan time.Time { return timer.timer.C }
-func (timer systemCommandTimer) Stop() bool          { return timer.timer.Stop() }
-
-type systemCommandTicker struct{ ticker *time.Ticker }
-
-func (ticker systemCommandTicker) C() <-chan time.Time { return ticker.ticker.C }
-func (ticker systemCommandTicker) Stop()               { ticker.ticker.Stop() }
