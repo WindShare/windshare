@@ -518,20 +518,22 @@ try {
         'windshare_shell.dll',
         'wind.exe',
         'windshare.ico',
-        'windshare-app.ico',
         'LICENSE',
         'NOTICE',
         'THIRD_PARTY_LICENSES\pion-sctp-LICENSE',
         'THIRD_PARTY_LICENSES\manrope-OFL.txt',
         'README.txt',
-        'unins000.exe',
-        'identity\identity.json'
+        'unins000.exe'
     )
     foreach ($rel in $requiredFiles) {
         $full = Join-Path $installDir $rel
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
             throw "Missing installed file: $full"
         }
+    }
+    # windshare-app.ico is only a build-time SetupIconFile input; windshare.exe embeds its own PE icon.
+    if (Test-Path -LiteralPath (Join-Path $installDir 'windshare-app.ico')) {
+        throw "Unexpected build-time windshare-app.ico installed in $installDir"
     }
 
     $windshareExe = Join-Path $installDir 'windshare.exe'
@@ -573,11 +575,12 @@ try {
         throw "Unexpected wind.exe --version output: '$actualWindVersion'"
     }
 
-    $metadata = Get-Content -LiteralPath (Join-Path $installDir 'identity\identity.json') -Raw | ConvertFrom-Json
-    if ($metadata.channel -cne $Channel) {
-        throw "Unexpected installed identity channel: $($metadata.channel) (expected $Channel)"
-    }
-    if ($metadata.registrationMode -ceq 'classic') {
+    if ($RegistrationMode -ceq 'classic') {
+        foreach ($forbidden in @('identity', 'Assets', 'resources.pri', 'identity.msix', 'register-identity.ps1')) {
+            if (Test-Path -LiteralPath (Join-Path $installDir $forbidden)) {
+                throw "Unexpected non-classic artifact installed in classic mode: $forbidden"
+            }
+        }
         $inproc = Get-ItemProperty -LiteralPath $inprocKey
         $expectedDll = Join-Path $installDir 'windshare_shell.dll'
         if ($inproc.'(default)' -ine $expectedDll) {
@@ -602,18 +605,54 @@ try {
             -ExpectedIconPath (Join-Path $installDir 'windshare.ico') `
             -ExpectedClsid $expectedClsid `
             -FixtureDir $fixtureDir
-    } elseif ($metadata.registrationMode -ceq 'sparse-msix') {
-        foreach ($msixFile in @('identity.msix', 'resources.pri', 'register-identity.ps1')) {
+    } elseif ($RegistrationMode -ceq 'sparse-msix') {
+        foreach ($msixFile in @('identity\identity.json', 'resources.pri', 'register-identity.ps1')) {
             if (-not (Test-Path -LiteralPath (Join-Path $installDir $msixFile) -PathType Leaf)) {
                 throw "Missing sparse-msix installed file: $msixFile"
             }
+        }
+        if (Test-Path -LiteralPath (Join-Path $installDir 'identity\windshare.manifest')) {
+            throw 'Unexpected build-time identity\windshare.manifest installed in sparse-msix mode'
+        }
+        $assetsDirInstalled = Join-Path $installDir 'Assets'
+        $assetPngs = @(Get-ChildItem -LiteralPath $assetsDirInstalled -Filter '*.png' -File -ErrorAction SilentlyContinue)
+        if ($assetPngs.Count -eq 0) {
+            throw "Missing visual PNG assets under $assetsDirInstalled"
+        }
+        $assetIcos = @(Get-ChildItem -LiteralPath $assetsDirInstalled -Filter '*.ico' -File -ErrorAction SilentlyContinue)
+        if ($assetIcos.Count -gt 0) {
+            throw "Unexpected duplicate .ico files under ${assetsDirInstalled}: $($assetIcos.Name -join ', ')"
+        }
+        $metadata = Get-Content -LiteralPath (Join-Path $installDir 'identity\identity.json') -Raw | ConvertFrom-Json
+        if ($metadata.channel -cne $Channel) {
+            throw "Unexpected installed identity channel: $($metadata.channel) (expected $Channel)"
+        }
+        if ($metadata.registrationMode -cne 'sparse-msix') {
+            throw "Unexpected installed registrationMode: $($metadata.registrationMode) (expected sparse-msix)"
+        }
+        if ($metadata.sparsePackageMode -ceq 'signed-msix') {
+            if (-not (Test-Path -LiteralPath (Join-Path $installDir 'identity.msix') -PathType Leaf)) {
+                throw 'Missing identity.msix in signed-msix install'
+            }
+            if (Test-Path -LiteralPath (Join-Path $installDir 'identity\AppxManifest.xml')) {
+                throw 'Unexpected loose identity\AppxManifest.xml in signed-msix install'
+            }
+        } elseif ($metadata.sparsePackageMode -ceq 'development-manifest') {
+            if (-not (Test-Path -LiteralPath (Join-Path $installDir 'identity\AppxManifest.xml') -PathType Leaf)) {
+                throw 'Missing identity\AppxManifest.xml in development-manifest install'
+            }
+            if (Test-Path -LiteralPath (Join-Path $installDir 'identity.msix')) {
+                throw 'Unexpected identity.msix in development-manifest install'
+            }
+        } else {
+            throw "Unsupported installed sparsePackageMode: $($metadata.sparsePackageMode)"
         }
         $idCheck = Start-Process -FilePath $windshareExe -ArgumentList @('--identity-check') -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
         if ($idCheck.ExitCode -ne 0) {
             throw "Installed sparse-msix windshare.exe --identity-check exited with code $($idCheck.ExitCode)"
         }
     } else {
-        throw "Unsupported installed registrationMode: $($metadata.registrationMode)"
+        throw "Unsupported registrationMode: $RegistrationMode"
     }
 
     # Verify installer-owned PATH lifecycle: selecting addtopath adds and records ownership,
@@ -723,14 +762,14 @@ try {
     }
     Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'uninstall registry cleanup'
     Wait-Until { (Get-UserPathMatchCount $installDir) -eq 0 } 15 'installer-managed user PATH cleanup'
-    if ($metadata.registrationMode -ceq 'classic') {
+    if ($RegistrationMode -ceq 'classic') {
         foreach ($regKey in @($clsidKey, $allFsVerbKey)) {
             Wait-Until { -not (Test-Path -LiteralPath $regKey) } 15 "registry cleanup ($regKey)"
         }
     }
     Stop-LockHelper $dllLockHelper
     $dllLockHelper = $null
-    Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$($metadata.registrationMode)"
+    Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$RegistrationMode"
 } finally {
     Stop-LockHelper $exeLockHelper
     Stop-LockHelper $dllLockHelper

@@ -3,7 +3,6 @@ param(
     [string]$SigningThumbprint = $env:WINDSHARE_SIGNING_THUMBPRINT
 )
 $ErrorActionPreference = 'Stop'
-Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
 $metadata = Get-Content -LiteralPath (Join-Path $Directory 'identity/identity.json') -Raw | ConvertFrom-Json
 if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.registrationMode -notin @('classic', 'sparse-msix'))) {
@@ -58,6 +57,10 @@ if ($registrationMode -eq 'classic') {
     Write-Output "event=windows_identity_prepared mode=classic channel=$($metadata.channel)"
     return
 }
+if (-not ($metadata.PSObject.Properties['sparsePackageMode']) -or ($metadata.sparsePackageMode -notin @('signed-msix', 'development-manifest'))) {
+    throw "Invalid or missing sparsePackageMode in identity.json: $($metadata.sparsePackageMode)"
+}
+$sparsePackageMode = [string]$metadata.sparsePackageMode
 # Sparse packages resolve visual resources from the external content root, not the
 # identity manifest directory. The index must live beside the executable and Assets.
 $identityDirectory = Join-Path $Directory 'identity'
@@ -84,27 +87,39 @@ try {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
     }
 }
-$developmentCertificate = $null
-try {
-    if (!$SigningThumbprint) {
-        if ($metadata.channel -ne 'development') { throw 'Release packaging requires WINDSHARE_SIGNING_THUMBPRINT' }
-        $developmentCertificate = New-SelfSignedCertificate -Type Custom -Subject $metadata.publisher -KeyUsage DigitalSignature -KeyExportPolicy NonExportable -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddYears(1) -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3')
-        $SigningThumbprint = $developmentCertificate.Thumbprint
-        Export-Certificate -Cert $developmentCertificate -FilePath (Join-Path $Directory 'development.cer') | Out-Null
+if ($sparsePackageMode -eq 'development-manifest') {
+    if ($metadata.channel -ne 'development') {
+        throw 'Development manifest packaging is only allowed for the development channel'
     }
-    $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint"
-    if ($certificate.Subject -ne $metadata.publisher) { throw 'Signing certificate does not match the package publisher' }
-    $binariesToSign = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
-    if (Test-Path -LiteralPath (Join-Path $Directory 'wind.exe') -PathType Leaf) {
-        $binariesToSign += 'wind.exe'
+    if ($SigningThumbprint) {
+        throw 'Unsigned development sparse-msix packaging does not accept WINDSHARE_SIGNING_THUMBPRINT'
     }
-    foreach ($binary in $binariesToSign) {
-        Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory $binary))
-    }
-    # External binaries are intentionally absent from the identity package.
-    Invoke-Sdk 'makeappx.exe' @('pack', '/o', '/nv', '/d', (Join-Path $Directory 'identity'), '/p', (Join-Path $Directory 'identity.msix'))
-    Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory 'identity.msix'))
-    Write-Output "event=windows_identity_prepared mode=sparse-msix channel=$($metadata.channel)"
-} finally {
-    if ($developmentCertificate) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($developmentCertificate.Thumbprint)" }
+    # Loose-manifest Developer Mode registration (Add-AppxPackage -Register AppxManifest.xml)
+    # neither consumes identity.msix nor trusts ephemeral self-signed signatures.
+    Write-Output "event=windows_identity_prepared mode=sparse-msix sparse_mode=development-manifest channel=$($metadata.channel)"
+    return
 }
+if (!$SigningThumbprint) {
+    throw 'Signed sparse-msix packaging requires WINDSHARE_SIGNING_THUMBPRINT'
+}
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
+$certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint"
+if ($certificate.Subject -ne $metadata.publisher) { throw 'Signing certificate does not match the package publisher' }
+$binariesToSign = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
+if (Test-Path -LiteralPath (Join-Path $Directory 'wind.exe') -PathType Leaf) {
+    $binariesToSign += 'wind.exe'
+}
+foreach ($binary in $binariesToSign) {
+    Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory $binary))
+}
+$msixStage = Join-Path $Directory ("msix-stage-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $msixStage -Force | Out-Null
+try {
+    Copy-Item -LiteralPath (Join-Path $identityDirectory 'AppxManifest.xml') -Destination (Join-Path $msixStage 'AppxManifest.xml')
+    # External binaries and build manifests are intentionally absent from the identity package.
+    Invoke-Sdk 'makeappx.exe' @('pack', '/o', '/nv', '/d', $msixStage, '/p', (Join-Path $Directory 'identity.msix'))
+} finally {
+    if (Test-Path -LiteralPath $msixStage) { Remove-Item -LiteralPath $msixStage -Recurse -Force }
+}
+Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory 'identity.msix'))
+Write-Output "event=windows_identity_prepared mode=sparse-msix sparse_mode=signed-msix channel=$($metadata.channel)"

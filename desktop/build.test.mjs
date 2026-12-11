@@ -42,11 +42,24 @@ const desktopDir = dirname(fileURLToPath(import.meta.url));
 
 test('development and release installations have distinct identities', async () => {
   const development = identity({ registrationMode: 'sparse-msix', version: '0.1.0.1' });
+  const signedDevelopment = identity({
+    channel: 'development',
+    registrationMode: 'sparse-msix',
+    sparsePackageMode: 'signed-msix',
+    publisher: 'CN=Dev Test Cert',
+    version: '0.1.0.1',
+  });
   const devDefault = identity({ version: '0.1.0.1' });
   const release = identity({ channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
   const classicRelease = identity({ channel: 'release', registrationMode: 'classic', version: '1.0.0.0' });
   assert.equal(devDefault.registrationMode, 'classic');
+  assert.equal(devDefault.sparsePackageMode, null);
   assert.equal(devDefault.publisher, null);
+  assert.equal(development.sparsePackageMode, 'development-manifest');
+  assert.equal(signedDevelopment.sparsePackageMode, 'signed-msix');
+  assert.equal(signedDevelopment.publisher, 'CN=Dev Test Cert');
+  assert.equal(release.sparsePackageMode, 'signed-msix');
+  assert.equal(classicRelease.sparsePackageMode, null);
   assert.notEqual(development.name, release.name);
   assert.notEqual(development.clsid, release.clsid);
   assert.notEqual(development.publisher, release.publisher);
@@ -75,6 +88,11 @@ test('development and release installations have distinct identities', async () 
     { channel: 'release', registrationMode: 'sparse-msix', version: '1.0.0.0' },
     { channel: 'release', registrationMode: 'classic' },
     { channel: 'release', registrationMode: 'classic', version: '1.0.0.0', publisher: 'CN=Unexpected' },
+    { registrationMode: 'classic', sparsePackageMode: 'development-manifest', version: '0.1.0.1' },
+    { channel: 'release', registrationMode: 'sparse-msix', sparsePackageMode: 'development-manifest', version: '1.0.0.0' },
+    { channel: 'development', registrationMode: 'sparse-msix', sparsePackageMode: 'signed-msix', version: '0.1.0.1' },
+    { channel: 'development', registrationMode: 'sparse-msix', publisher: 'CN=Unexpected', version: '0.1.0.1' },
+    { channel: 'development', registrationMode: 'sparse-msix', sparsePackageMode: 'unknown', version: '0.1.0.1' },
     { registrationMode: 'unknown' },
     { version: '1.0.65536.0' },
     { architecture: 'ia32' },
@@ -123,8 +141,18 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     registrationMode: 'sparse-msix',
   });
   assert.equal(devSparse.config.registrationMode, 'sparse-msix');
+  assert.equal(devSparse.config.sparsePackageMode, 'development-manifest');
   assert.equal(devSparse.config.installSubdir, 'WindShare Dev');
   assert.equal(devSparse.explicitVersion, false);
+  const signedDevSparse = resolveWindowsPackagingPlan({
+    channel: 'development',
+    registrationMode: 'sparse-msix',
+    signingThumbprint: '0123456789ABCDEF',
+    publisher: 'CN=WindShare CI Test',
+  });
+  assert.equal(signedDevSparse.config.sparsePackageMode, 'signed-msix');
+  assert.equal(signedDevSparse.config.publisher, 'CN=WindShare CI Test');
+  assert.equal(signedDevSparse.signingThumbprint, '0123456789ABCDEF');
   assert.equal(
     windowsInstallerFilename({
       releaseVersion: null,
@@ -221,6 +249,8 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit }, /requires both/u],
     [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234' }, /requires both/u],
     [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, publisher: 'CN=WindShare' }, /requires both/u],
+    [{ channel: 'development', registrationMode: 'sparse-msix', signingThumbprint: 'ABCDEF1234' }, /requires both/u],
+    [{ channel: 'development', registrationMode: 'sparse-msix', publisher: 'CN=WindShare Dev' }, /requires both/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234' }, /does not accept/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, packageVersion: '9.9.9.0' }, /Conflicting/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: 'not-a-sha' }, /40-character/u],
@@ -282,6 +312,9 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /if CurUninstallStep = usUninstall then[\s\S]*ManagedUserPathDir := LoadManagedUserPathDir;/u);
   assert.match(classicIss, /else if CurUninstallStep = usPostUninstall then[\s\S]*RemoveManagedUserPath;/u);
   assert.match(classicIss, /RegWriteExpandStringValue/u);
+  assert.match(classicIss, /^SetupIconFile=C:\\stage\\windshare-app\.ico$/mu);
+  assert.doesNotMatch(classicIss, /Source:.*windshare-app\.ico/u);
+  assert.doesNotMatch(classicIss, /DestDir: "\{app\}\\identity"/u);
   assert.doesNotMatch(classicIss, /identity\.msix/u);
   assert.doesNotMatch(classicIss, /register-identity\.ps1/u);
 
@@ -313,6 +346,7 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     publisher: 'CN=WindShare Foundation',
   });
   assert.equal(signedRelease.config.registrationMode, 'sparse-msix');
+  assert.equal(signedRelease.config.sparsePackageMode, 'signed-msix');
   const signedIss = renderInnoScript({
     config: signedRelease.config,
     stagingDir: 'C:\\stage',
@@ -320,7 +354,13 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     outputBaseName: 'windshare-desktop-v0.4.0-windows-amd64',
     displayVersion: signedRelease.displayVersion,
   });
-  assert.match(signedIss, /identity\.msix/u);
+  assert.match(signedIss, /Source: "C:\\stage\\identity\.msix"; DestDir: "\{app\}"/u);
+  assert.match(signedIss, /Source: "C:\\stage\\identity\\identity\.json"; DestDir: "\{app\}\\identity"/u);
+  assert.match(signedIss, /Source: "C:\\stage\\Assets\\\*\.png"; DestDir: "\{app\}\\Assets"/u);
+  assert.doesNotMatch(signedIss, /Source:.*windshare-app\.ico/u);
+  assert.doesNotMatch(signedIss, /Source:.*identity\\\*/u);
+  assert.doesNotMatch(signedIss, /Source:.*AppxManifest\.xml/u);
+  assert.doesNotMatch(signedIss, /Source:.*Assets\\\*"/u);
   assert.match(signedIss, /resources\.pri/u);
   assert.match(signedIss, /register-identity\.ps1/u);
   assert.match(signedIss, /Description: "Register File Explorer context menu and Windows Share"/u);
@@ -353,6 +393,8 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(signedIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}"; Flags: dontcreatekey deletekey/u);
   assert.match(signedIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
   assert.doesNotMatch(signedIss, /-DevelopmentRegistration/u);
+  assert.match(signedIss, /trusted code-signing certificate/u);
+  assert.doesNotMatch(signedIss, /Developer Mode/u);
 
   const devSparseIss = renderInnoScript({
     config: devSparse.config,
@@ -362,6 +404,24 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     displayVersion: devSparse.displayVersion,
   });
   assert.match(devSparseIss, /-DevelopmentRegistration/u);
+  assert.match(devSparseIss, /Developer Mode enabled/u);
+  assert.doesNotMatch(devSparseIss, /trusted code-signing certificate/u);
+  assert.match(devSparseIss, /Source: "C:\\stage\\identity\\AppxManifest\.xml"; DestDir: "\{app\}\\identity"/u);
+  assert.match(devSparseIss, /Source: "C:\\stage\\identity\\identity\.json"; DestDir: "\{app\}\\identity"/u);
+  assert.match(devSparseIss, /Source: "C:\\stage\\Assets\\\*\.png"; DestDir: "\{app\}\\Assets"/u);
+  assert.doesNotMatch(devSparseIss, /identity\.msix/u);
+  assert.doesNotMatch(devSparseIss, /Source:.*windshare-app\.ico/u);
+
+  const signedDevSparseIss = renderInnoScript({
+    config: signedDevSparse.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-windows-amd64-debug-sparse-msix',
+    displayVersion: signedDevSparse.displayVersion,
+  });
+  assert.doesNotMatch(signedDevSparseIss, /-DevelopmentRegistration/u);
+  assert.match(signedDevSparseIss, /Source: "C:\\stage\\identity\.msix"; DestDir: "\{app\}"/u);
+  assert.doesNotMatch(signedDevSparseIss, /Source:.*AppxManifest\.xml/u);
   assert.doesNotMatch(classicIss, /Check: not IsRegistrationFailed/u);
 
   const sdkStage = await mkdtemp(join(tmpdir(), 'windshare-win-sdk-'));

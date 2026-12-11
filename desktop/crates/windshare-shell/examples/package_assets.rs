@@ -16,12 +16,12 @@ const SPIRIT_SYMBOL_SVG: &[u8] = include_bytes!("../../windshare-desktop/assets/
 
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let first = args.next().ok_or_else(|| {
+    let mode = args.next().ok_or_else(|| {
         anyhow::anyhow!(
-            "Expected asset output directory, --icons-only <dir>, or --linux <app_id> <dir>"
+            "Expected --windows-classic <icon_dir>, --windows-sparse <icon_dir> <assets_dir>, or --linux <app_id> <dir>"
         )
     })?;
-    if first == "--linux" {
+    if mode == "--linux" {
         let app_id = args
             .next()
             .and_then(|value| value.into_string().ok())
@@ -33,22 +33,36 @@ fn main() -> anyhow::Result<()> {
         );
         return write_linux_icons(&directory, &app_id);
     }
-    let (icons_only, directory) = if first == "--icons-only" {
-        let directory = PathBuf::from(
-            args.next()
-                .ok_or_else(|| anyhow::anyhow!("Expected output directory after --icons-only"))?,
-        );
-        (true, directory)
+    let (icon_dir, assets_dir) = if mode == "--windows-classic" {
+        let icon_dir =
+            PathBuf::from(args.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected icon directory after --windows-classic")
+            })?);
+        (icon_dir, None)
+    } else if mode == "--windows-sparse" {
+        let icon_dir =
+            PathBuf::from(args.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected icon directory after --windows-sparse")
+            })?);
+        let assets_dir =
+            PathBuf::from(args.next().ok_or_else(|| {
+                anyhow::anyhow!("Expected assets directory after icon directory")
+            })?);
+        (icon_dir, Some(assets_dir))
     } else {
-        (false, PathBuf::from(first))
+        anyhow::bail!(
+            "Unknown package_assets mode {}; expected --windows-classic, --windows-sparse, or --linux",
+            mode.display()
+        );
     };
-    std::fs::create_dir_all(&directory)?;
+    std::fs::create_dir_all(&icon_dir)?;
     let tree = resvg::usvg::Tree::from_data(SPIRIT_MARK_SVG, &resvg::usvg::Options::default())?;
     let symbol = resvg::usvg::Tree::from_data(SPIRIT_SYMBOL_SVG, &resvg::usvg::Options::default())?;
-    if !icons_only {
+    if let Some(assets_dir) = assets_dir {
+        std::fs::create_dir_all(&assets_dir)?;
         for side in PACKAGE_LOGO_SIZES {
             std::fs::write(
-                directory.join(format!("logo-{side}.png")),
+                assets_dir.join(format!("logo-{side}.png")),
                 render_png(&tree, side)?,
             )?;
         }
@@ -58,7 +72,7 @@ fn main() -> anyhow::Result<()> {
             let png = render_png(&tree, side)?;
             for form in APP_ICON_FORMS {
                 std::fs::write(
-                    directory.join(format!("logo-44.targetsize-{side}{form}.png")),
+                    assets_dir.join(format!("logo-44.targetsize-{side}{form}.png")),
                     &png,
                 )?;
             }
@@ -66,9 +80,9 @@ fn main() -> anyhow::Result<()> {
     }
     // Explorer needs the same simple silhouette at every DPI, independently of
     // the larger mascot artwork used by Start and the taskbar.
-    write_icon(&directory.join("windshare.ico"), &symbol)?;
-    // Installer and shortcut icons combine the crisp small silhouette with the full mascot at >=40px.
-    write_app_icon(&directory.join("windshare-app.ico"), &symbol, &tree)?;
+    write_icon(&icon_dir.join("windshare.ico"), &symbol)?;
+    // Installer icon combines the crisp small silhouette with the full mascot at >=40px.
+    write_app_icon(&icon_dir.join("windshare-app.ico"), &symbol, &tree)?;
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 import {
   WINDOWS_REGISTRATION_MODES,
+  WINDOWS_SPARSE_PACKAGE_MODES,
   identity,
   releaseVersionToWindowsVersion,
   resolveFourPartWindowsVersion,
@@ -72,8 +73,13 @@ export function windowsInstallerFilename({
  *   `wind.exe --version` always report one unified identity. Unstamped release-channel
  *   or development builds can still pin a four-part version via `WINDSHARE_PACKAGE_VERSION`.
  * - Development builds default to `classic` (works on Windows 10/11 without Developer
- *   Mode or temporary certificates) and allow explicit `sparse-msix` when testing
- *   Windows 11 package identity and Windows Share Target integration.
+ *   Mode or certificates) and allow explicit `sparse-msix` when testing Windows 11
+ *   package identity and Windows Share Target integration:
+ *   - without signing credentials: `development-manifest` (loose `AppxManifest.xml`
+ *     registration under Developer Mode, no temporary cert or `identity.msix`).
+ *   - with paired `WINDSHARE_SIGNING_THUMBPRINT` + `WINDSHARE_PACKAGE_PUBLISHER`:
+ *     `signed-msix` (signs binaries, `identity.msix`, and setup `.exe`, and registers
+ *     `identity.msix` directly on the development channel).
  */
 export function resolveWindowsPackagingPlan({
   channel = 'development',
@@ -126,11 +132,21 @@ export function resolveWindowsPackagingPlan({
       'Classic unsigned packaging does not accept WINDSHARE_PACKAGE_PUBLISHER or WINDSHARE_SIGNING_THUMBPRINT',
     );
   }
-  if (channel === 'release' && resolvedMode === 'sparse-msix' && (!trimmedThumbprint || !trimmedPublisher)) {
+  const hasSigningPair = Boolean(trimmedThumbprint && trimmedPublisher);
+  const hasPartialSigning = Boolean(trimmedThumbprint) !== Boolean(trimmedPublisher);
+  if (channel === 'release' && resolvedMode === 'sparse-msix' && !hasSigningPair) {
     throw new Error(
       'Signed sparse-msix release packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER',
     );
   }
+  if (resolvedMode === 'sparse-msix' && hasPartialSigning) {
+    throw new Error(
+      'Signed sparse-msix packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER',
+    );
+  }
+  const sparsePackageMode = resolvedMode === 'sparse-msix'
+    ? (hasSigningPair ? 'signed-msix' : 'development-manifest')
+    : undefined;
 
   if (trimmedRelease && !trimmedCommit) {
     throw new Error(
@@ -155,10 +171,11 @@ export function resolveWindowsPackagingPlan({
 
   const config = identity({
     channel,
-    publisher: resolvedMode === 'sparse-msix' ? (trimmedPublisher ?? undefined) : undefined,
+    publisher: sparsePackageMode === 'signed-msix' ? trimmedPublisher : undefined,
     version: derivedVersion ?? undefined,
     architecture,
     registrationMode: resolvedMode,
+    sparsePackageMode,
   });
 
   const releaseStamp = trimmedRelease
@@ -229,7 +246,11 @@ export function renderInnoScript({
   const escapedStaging = escapeInnoString(stagingDir, 'stagingDir');
   const escapedOutput = escapeInnoString(outputDir, 'outputDir');
   const isSparseMsix = config.registrationMode === 'sparse-msix';
-  const isDevelopment = config.channel === 'development';
+  if (isSparseMsix && !WINDOWS_SPARSE_PACKAGE_MODES.includes(config.sparsePackageMode)) {
+    throw new Error(`Unsupported Windows sparse package mode "${config.sparsePackageMode}"`);
+  }
+  const isSignedSparseMsix = isSparseMsix && config.sparsePackageMode === 'signed-msix';
+  const useDevelopmentRegistration = isSparseMsix && config.sparsePackageMode === 'development-manifest';
 
   const tasks = [
     `Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked`,
@@ -249,12 +270,10 @@ export function renderInnoScript({
     // locked DLL aside on NTFS before installing the replacement without touching Explorer.
     `Source: "${escapedStaging}\\windshare_shell.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: MoveAsideLockedShellDll`,
     `Source: "${escapedStaging}\\windshare.ico"; DestDir: "{app}"; Flags: ignoreversion`,
-    `Source: "${escapedStaging}\\windshare-app.ico"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\LICENSE"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\NOTICE"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\THIRD_PARTY_LICENSES\\*"; DestDir: "{app}\\THIRD_PARTY_LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     `Source: "${escapedStaging}\\README.txt"; DestDir: "{app}"; Flags: ignoreversion`,
-    `Source: "${escapedStaging}\\identity\\*"; DestDir: "{app}\\identity"; Flags: ignoreversion recursesubdirs createallsubdirs`,
   ];
   if (includeCli) {
     files.push(`Source: "${escapedStaging}\\wind.exe"; DestDir: "{app}"; Flags: ignoreversion`);
@@ -262,10 +281,15 @@ export function renderInnoScript({
   if (isSparseMsix) {
     files.push(
       `Source: "${escapedStaging}\\resources.pri"; DestDir: "{app}"; Flags: ignoreversion`,
-      `Source: "${escapedStaging}\\identity.msix"; DestDir: "{app}"; Flags: ignoreversion`,
       `Source: "${escapedStaging}\\register-identity.ps1"; DestDir: "{app}"; Flags: ignoreversion`,
-      `Source: "${escapedStaging}\\Assets\\*"; DestDir: "{app}\\Assets"; Flags: ignoreversion recursesubdirs createallsubdirs`,
+      `Source: "${escapedStaging}\\identity\\identity.json"; DestDir: "{app}\\identity"; Flags: ignoreversion`,
+      `Source: "${escapedStaging}\\Assets\\*.png"; DestDir: "{app}\\Assets"; Flags: ignoreversion`,
     );
+    if (isSignedSparseMsix) {
+      files.push(`Source: "${escapedStaging}\\identity.msix"; DestDir: "{app}"; Flags: ignoreversion`);
+    } else {
+      files.push(`Source: "${escapedStaging}\\identity\\AppxManifest.xml"; DestDir: "{app}\\identity"; Flags: ignoreversion`);
+    }
   }
 
   // Register classic verbs under AllFilesystemObjects so single files, folders, and mixed
@@ -298,7 +322,7 @@ export function renderInnoScript({
 
   const codeSection = renderInnoCodeSection({
     isSparseMsix,
-    isDevelopment,
+    useDevelopmentRegistration,
     includeCli,
     innoAppId,
     packageName,

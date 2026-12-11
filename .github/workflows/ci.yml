@@ -364,13 +364,43 @@ jobs:
             -RegistrationMode classic `
             -Profile debug `
             -Arch amd64
-      - name: Package Windows development sparse-msix installer
+      - name: Package Windows development sparse-msix installers (manifest and signed)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'sparse-msix'
           node desktop/package.mjs debug
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Exercise the signed sparse-msix packaging pipeline (makeappx + signtool on binaries,
+          # identity.msix, and setup .exe) in an isolated temp dir without uploading an untrusted cert build.
+          $signedOut = Join-Path ([IO.Path]::GetTempPath()) ('windshare-ci-signed-' + [Guid]::NewGuid().ToString('N'))
+          $ciPublisher = 'CN=WindShare CI Test'
+          $ciCert = $null
+          try {
+            $ciCert = New-SelfSignedCertificate -Type Custom -Subject $ciPublisher `
+              -KeyUsage DigitalSignature -KeyExportPolicy NonExportable `
+              -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddHours(2) `
+              -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3')
+            $env:WINDSHARE_DESKTOP_OUT = $signedOut
+            $env:WINDSHARE_PACKAGE_PUBLISHER = $ciPublisher
+            $env:WINDSHARE_SIGNING_THUMBPRINT = $ciCert.Thumbprint
+            node desktop/package.mjs debug
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signedExe = Join-Path $signedOut 'windshare-desktop-windows-amd64-debug-sparse-msix.exe'
+            $sig = Get-AuthenticodeSignature -LiteralPath $signedExe
+            if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint) {
+              throw "Expected signed sparse-msix installer signed by $($ciCert.Thumbprint), got $($sig.Status) / $($sig.SignerCertificate.Thumbprint)"
+            }
+          } finally {
+            Remove-Item Env:WINDSHARE_DESKTOP_OUT, Env:WINDSHARE_PACKAGE_PUBLISHER, Env:WINDSHARE_SIGNING_THUMBPRINT -ErrorAction SilentlyContinue
+            if ($ciCert) {
+              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($ciCert.Thumbprint)" -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $signedOut) {
+              Remove-Item -LiteralPath $signedOut -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows

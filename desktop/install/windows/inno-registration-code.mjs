@@ -4,7 +4,7 @@ export function escapePascalString(value, label, assertInnoSafe) {
 
 export function renderRegistrationHelpers({
   isSparseMsix,
-  isDevelopment,
+  useDevelopmentRegistration,
   packageName,
   clsid,
   verbKey,
@@ -13,7 +13,10 @@ export function renderRegistrationHelpers({
   const escapedPackageName = escapePascalString(packageName, 'packageName', assertInnoSafe);
   const escapedClsid = escapePascalString(clsid, 'clsid', assertInnoSafe);
   const escapedVerbKey = escapePascalString(verbKey, 'verbKey', assertInnoSafe);
-  const devFlag = isDevelopment ? ' -DevelopmentRegistration' : '';
+  const devFlag = useDevelopmentRegistration ? ' -DevelopmentRegistration' : '';
+  const registrationRequirement = useDevelopmentRegistration
+    ? 'Development Sparse Package registration requires Windows 11 (build 22000+) with Developer Mode enabled.'
+    : 'Sparse Package registration requires Windows 11 (build 22000+) and a trusted code-signing certificate.';
 
   const sharedSparseProbe = `
 function HasInstalledSparsePackage(const PackageName: String): Boolean;
@@ -104,7 +107,7 @@ begin
   Result := RunIdentityScript(
     '${devFlag}',
     'Windows shell registration',
-    'Sparse Package registration requires Windows 11 (build 22000+) and a trusted certificate (or Developer Mode for development builds). ' + SPARSE_REGISTRATION_RECOVERY_NOTE,
+    '${registrationRequirement} ' + SPARSE_REGISTRATION_RECOVERY_NOTE,
     ErrorMessage
   );
   if (not Result) and (Pos(SPARSE_REGISTRATION_RECOVERY_NOTE, ErrorMessage) = 0) then

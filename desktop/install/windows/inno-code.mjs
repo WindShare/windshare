@@ -243,7 +243,7 @@ end;
 
 export function renderInnoCodeSection({
   isSparseMsix,
-  isDevelopment,
+  useDevelopmentRegistration,
   includeCli,
   innoAppId,
   packageName,
@@ -254,7 +254,7 @@ export function renderInnoCodeSection({
   const escapedPackageName = escapePascalString(packageName, 'packageName', assertInnoSafe);
   const registrationHelpers = renderRegistrationHelpers({
     isSparseMsix,
-    isDevelopment,
+    useDevelopmentRegistration,
     packageName,
     clsid,
     verbKey,

@@ -2,6 +2,7 @@ import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export const WINDOWS_REGISTRATION_MODES = Object.freeze(['sparse-msix', 'classic']);
+export const WINDOWS_SPARSE_PACKAGE_MODES = Object.freeze(['signed-msix', 'development-manifest']);
 
 const CANONICAL_RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 const WINDOWS_FOUR_PART_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
@@ -50,6 +51,7 @@ export function identity({
   version,
   architecture = 'x64',
   registrationMode = 'classic',
+  sparsePackageMode,
 } = {}) {
   if (!['development', 'release'].includes(channel)) throw new Error('Unknown installation channel');
   if (!['x64', 'arm64'].includes(architecture)) throw new Error('Unsupported Explorer architecture');
@@ -59,13 +61,27 @@ export function identity({
   if (registrationMode === 'classic' && publisher) {
     throw new Error('Classic unsigned packaging does not accept a signing publisher');
   }
-  if (channel === 'release') {
-    if (!version) {
-      throw new Error('Release packaging requires an explicit package version');
+  if (registrationMode === 'classic' && sparsePackageMode) {
+    throw new Error('Classic unsigned packaging does not accept a sparse package mode');
+  }
+  let resolvedSparsePackageMode = null;
+  if (registrationMode === 'sparse-msix') {
+    resolvedSparsePackageMode = sparsePackageMode ?? (channel === 'release' ? 'signed-msix' : 'development-manifest');
+    if (!WINDOWS_SPARSE_PACKAGE_MODES.includes(resolvedSparsePackageMode)) {
+      throw new Error(`Unsupported Windows sparse package mode "${resolvedSparsePackageMode}"`);
     }
-    if (registrationMode === 'sparse-msix' && !publisher) {
-      throw new Error('Signed release packaging requires an explicit signing publisher and package version');
+    if (channel === 'release' && resolvedSparsePackageMode !== 'signed-msix') {
+      throw new Error('Release sparse-msix packaging requires signed-msix mode');
     }
+    if (resolvedSparsePackageMode === 'signed-msix' && !publisher) {
+      throw new Error('Signed sparse-msix packaging requires an explicit signing publisher');
+    }
+    if (resolvedSparsePackageMode === 'development-manifest' && publisher) {
+      throw new Error('Unsigned development sparse-msix packaging does not accept a signing publisher');
+    }
+  }
+  if (channel === 'release' && !version) {
+    throw new Error('Release packaging requires an explicit package version');
   }
   if (!version) {
     const now = new Date();
@@ -74,12 +90,13 @@ export function identity({
   }
   validateWindowsFourPartVersion(version);
   const resolvedPublisher = registrationMode === 'sparse-msix'
-    ? (publisher ?? 'CN=WindShare Development')
+    ? (resolvedSparsePackageMode === 'signed-msix' ? publisher : 'CN=WindShare Development')
     : null;
   const isRelease = channel === 'release';
   return {
     channel,
     registrationMode,
+    sparsePackageMode: resolvedSparsePackageMode,
     version,
     architecture,
     goArch: architecture === 'arm64' ? 'arm64' : 'amd64',

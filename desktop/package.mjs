@@ -246,24 +246,30 @@ async function packageDesktop(plan) {
       const identityDirectory = join(staging, 'identity');
       await writeIdentity(identityDirectory, windowsConfig);
       const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';
-      const iconOutputDir = isSparseMsix ? join(staging, 'Assets') : staging;
       const assetArgs = [
         ...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-        ...(isSparseMsix ? [iconOutputDir] : ['--icons-only', iconOutputDir]),
+        ...(isSparseMsix
+          ? ['--windows-sparse', staging, join(staging, 'Assets')]
+          : ['--windows-classic', staging]),
       ];
       const assets = spawnSync(cargo[0], assetArgs, { stdio: 'inherit' });
       if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Icon rendering failed');
       if (isSparseMsix) {
-        await copyFile(join(iconOutputDir, 'windshare.ico'), join(staging, 'windshare.ico'));
-        await copyFile(join(iconOutputDir, 'windshare-app.ico'), join(staging, 'windshare-app.ico'));
         await copyFile(
           join(desktop, 'install', 'windows', 'register-identity.ps1'),
           join(staging, 'register-identity.ps1'),
         );
       }
-      const identityBuild = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', join(desktop, 'install', 'build-identity.ps1'), '-Directory', staging], { stdio: 'inherit' });
+      const identityBuildArgs = [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', join(desktop, 'install', 'build-identity.ps1'),
+        '-Directory', staging,
+      ];
+      if (windowsPlan.signingThumbprint) {
+        identityBuildArgs.push('-SigningThumbprint', windowsPlan.signingThumbprint);
+      }
+      const identityBuild = spawnSync('powershell.exe', identityBuildArgs, { stdio: 'inherit' });
       if (identityBuild.error || identityBuild.status !== 0) throw identityBuild.error ?? new Error('Identity package build failed');
     }
 
@@ -329,7 +335,12 @@ async function packageDesktop(plan) {
 
   console.log(JSON.stringify({
     ...(archive ? { archive, sha256: hash } : {}),
-    ...(installer ? { installer, installerSha256, registrationMode: windowsConfig.registrationMode } : {}),
+    ...(installer ? {
+      installer,
+      installerSha256,
+      registrationMode: windowsConfig.registrationMode,
+      ...(windowsConfig.sparsePackageMode ? { sparsePackageMode: windowsConfig.sparsePackageMode } : {}),
+    } : {}),
     ...(deb ? { deb, debSha256 } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
   }));

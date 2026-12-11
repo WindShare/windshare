@@ -23,6 +23,14 @@ if ($osBuild -lt 22000) {
 if ($DevelopmentRegistration -and $metadata.channel -ne 'development') {
     throw 'Development registration cannot be used for a release package'
 }
+if ($metadata.PSObject.Properties['sparsePackageMode'] -and $metadata.sparsePackageMode) {
+    if ($DevelopmentRegistration -and $metadata.sparsePackageMode -ne 'development-manifest') {
+        throw "Development registration cannot be used for sparsePackageMode=$($metadata.sparsePackageMode)"
+    }
+    if ((-not $DevelopmentRegistration) -and $metadata.sparsePackageMode -ne 'signed-msix') {
+        throw "Signed MSIX registration cannot be used for sparsePackageMode=$($metadata.sparsePackageMode)"
+    }
+}
 if ($DevelopmentRegistration) {
     Add-AppxPackage -Register (Join-Path $InstallDir 'identity\AppxManifest.xml') -ExternalLocation $InstallDir -ForceUpdateFromAnyVersion
 } else {
