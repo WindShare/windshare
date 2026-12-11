@@ -271,6 +271,41 @@ func TestInterruptedRelaySetupHintMatchesWhatWasSaved(t *testing.T) {
 	}
 }
 
+// The share status line names a relay by host:port, so users naturally retype
+// that spelling. It cannot match a saved URL, and "relay is not saved" would
+// wrongly suggest the relay is missing from the list.
+func TestRelayPreferenceEditsRejectNonURLAddressesAsInvalidRelayURL(t *testing.T) {
+	const saved = "http://127.0.0.1:8484"
+	for _, action := range []string{"enable", "disable", "remove"} {
+		for _, address := range []string{"127.0.0.1:8484", "relay.example"} {
+			t.Run(action+" "+address, func(t *testing.T) {
+				store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+				initial := relayconfig.Config{
+					Profiles:     []relayprofile.Candidate{{PublicURL: saved}},
+					ActiveRelays: []string{saved},
+				}
+				if err := store.Save(initial); err != nil {
+					t.Fatal(err)
+				}
+				var stdout, stderr bytes.Buffer
+				app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
+					Store: relaysetup.FileStore{Settings: store},
+				}}}
+				t.Cleanup(app.closeTerminalOutput)
+				code := app.Run(t.Context(), []string{"relay", action, address})
+				want := "relay " + action + ": invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL"
+				if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), want) {
+					t.Fatalf("exit=%d stdout=%q stderr=%q, want ExitUsage and prefix %q", code, stdout.String(), stderr.String(), want)
+				}
+				after, err := store.Load()
+				if err != nil || len(after.Profiles) != 1 || !slices.Equal(after.ActiveRelays, []string{saved}) {
+					t.Fatalf("saved config changed: %+v err=%v", after, err)
+				}
+			})
+		}
+	}
+}
+
 func TestRelayRemoveDeletesSavedProfileAndRejectsUnknownRelay(t *testing.T) {
 	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 	initial := relayconfig.Config{

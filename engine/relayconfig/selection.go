@@ -98,7 +98,8 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 
 // validateRelayAddress normalizes a relay URL and rejects reserved share_id
 // query parameters under ErrRelayURL so single-address failures share one
-// taxonomy across SelectRelays, Config.Validate, and ReplaceIdentity.
+// taxonomy across SelectRelays, Config.Validate, ReplaceIdentity, SetEnabled,
+// and RemoveRelay.
 func validateRelayAddress(address string) (v2.RelayEndpoint, error) {
 	endpoint, err := v2.NormalizeRelayEndpoint(address)
 	if err != nil {
