@@ -66,6 +66,7 @@ export function resolveDesktopPackagingPlan({
   const windowsPlan = platform === 'win32'
     ? resolveWindowsPackagingPlan({
       channel,
+      profile,
       registrationMode: env.WINDSHARE_WINDOWS_REGISTRATION_MODE,
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
       releaseCommit: env.WINDSHARE_RELEASE_COMMIT,
@@ -128,11 +129,11 @@ async function sha256File(filePath) {
 function buildBundledWindCli(stagingDir, plan) {
   const destination = join(stagingDir, 'wind.exe');
   const args = ['build', '-trimpath', '-buildvcs=false'];
-  const stamped = Boolean(plan.releaseVersion && plan.releaseCommit);
-  if (stamped) {
+  const stamp = plan.releaseStamp;
+  if (stamp) {
     const ldflags = [
-      `-X ${WIND_BUILD_INFO_PACKAGE}.release=${plan.releaseVersion}`,
-      `-X ${WIND_BUILD_INFO_PACKAGE}.commit=${plan.releaseCommit}`,
+      `-X ${WIND_BUILD_INFO_PACKAGE}.release=${stamp.version}`,
+      `-X ${WIND_BUILD_INFO_PACKAGE}.commit=${stamp.commit}`,
       `-X ${WIND_BUILD_INFO_PACKAGE}.dirty=false`,
     ].join(' ');
     args.push('-ldflags', ldflags);
@@ -145,7 +146,7 @@ function buildBundledWindCli(stagingDir, plan) {
     CGO_ENABLED: '0',
     GOOS: 'windows',
     GOARCH: plan.config.goArch,
-    ...(stamped ? { GOENV: 'off', GOFLAGS: '' } : {}),
+    ...(stamp ? { GOENV: 'off', GOFLAGS: '' } : {}),
   };
   const build = spawnSync('go', args, { cwd: root, env, stdio: 'inherit' });
   if (build.error || build.status !== 0) {
@@ -155,11 +156,11 @@ function buildBundledWindCli(stagingDir, plan) {
   if (versionProbe.error || versionProbe.status !== 0) {
     throw versionProbe.error ?? new Error(`Bundled wind --version failed: ${versionProbe.stderr}`);
   }
-  if (stamped) {
+  if (stamp) {
     if (versionProbe.stderr.length !== 0) {
       throw new Error(`Bundled wind --version wrote unexpected stderr: ${versionProbe.stderr}`);
     }
-    const expected = `wind ${plan.releaseVersion} (${plan.releaseCommit})`;
+    const expected = `wind ${stamp.version} (${stamp.commit})`;
     if (versionProbe.stdout.trim() !== expected) {
       throw new Error(`Bundled wind version = "${versionProbe.stdout.trim()}", want "${expected}"`);
     }
@@ -297,9 +298,9 @@ async function packageDesktop(plan) {
         staging,
         outputDir: outDir,
         config: windowsConfig,
-        releaseVersion: windowsPlan.releaseVersion,
+        releaseVersion: windowsPlan.releaseStamp?.version ?? null,
         displayVersion: windowsPlan.displayVersion,
-        profile,
+        profile: windowsPlan.profile,
         signingThumbprint: windowsPlan.signingThumbprint,
         includeCli: true,
         isccPath,

@@ -31,19 +31,28 @@ impl WindowsVersion {
 
 /// Resolves the four-part Win32 PE version from packaging environment variables or `CARGO_PKG_VERSION`.
 ///
-/// Rejects conflicting `WINDSHARE_PACKAGE_VERSION` and `WINDSHARE_RELEASE_VERSION` inputs so PE
-/// metadata can never silently drift from the release version stamped on the installer and CLI.
+/// Restricts `WINDSHARE_RELEASE_VERSION` to the `release` channel and rejects conflicting
+/// `WINDSHARE_PACKAGE_VERSION` and `WINDSHARE_RELEASE_VERSION` inputs so PE metadata cannot
+/// drift from the release version stamped on the installer and bundled CLI.
 pub fn resolve_windows_version(
+    channel: &str,
     package_version: Option<&str>,
     release_version: Option<&str>,
     cargo_pkg_version: &str,
 ) -> Result<WindowsVersion, String> {
+    let resolved_channel = resolve_install_channel(Some(channel))?;
+    let trimmed_release = non_empty(release_version);
+    if resolved_channel != "release" && trimmed_release.is_some() {
+        return Err(
+            "WINDSHARE_RELEASE_VERSION requires WINDSHARE_INSTALL_CHANNEL=\"release\" \
+             (use WINDSHARE_PACKAGE_VERSION to pin a development build version)"
+                .to_string(),
+        );
+    }
     let parsed_package = non_empty(package_version)
         .map(parse_four_part_version)
         .transpose()?;
-    let parsed_release = non_empty(release_version)
-        .map(parse_release_version)
-        .transpose()?;
+    let parsed_release = trimmed_release.map(parse_release_version).transpose()?;
     match (parsed_package, parsed_release) {
         (Some(pkg), Some(rel)) if pkg != rel => Err(format!(
             "conflicting WINDSHARE_PACKAGE_VERSION ({}) and WINDSHARE_RELEASE_VERSION ({})",

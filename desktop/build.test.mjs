@@ -137,8 +137,32 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     'windshare-desktop-release-windows-amd64-release-classic.exe',
   );
 
+  for (const [options, expectedVersion, expectedProfile] of [
+    [{ channel: 'development', packageVersion: '0.3.2.0' }, '0.3.2.0', 'release'],
+    [{ channel: 'release', profile: 'release', registrationMode: 'classic', packageVersion: '0.3.2.0' }, '0.3.2.0', 'release'],
+    [{ channel: 'release', profile: 'debug', registrationMode: 'classic', packageVersion: '0.3.2.0' }, '0.3.2.0', 'debug'],
+  ]) {
+    const plan = resolveWindowsPackagingPlan(options);
+    assert.equal(plan.config.version, expectedVersion);
+    assert.equal(plan.displayVersion, expectedVersion);
+    assert.equal(plan.profile, expectedProfile);
+    assert.equal(plan.explicitVersion, true);
+    assert.equal(plan.releaseStamp, null);
+  }
+  assert.equal(
+    windowsInstallerFilename({
+      releaseVersion: null,
+      goArch: 'amd64',
+      profile: 'debug',
+      channel: 'release',
+      registrationMode: 'classic',
+    }),
+    'windshare-desktop-release-windows-amd64-debug-classic.exe',
+  );
+
   const unsignedRelease = resolveWindowsPackagingPlan({
     channel: 'release',
+    profile: 'release',
     registrationMode: 'classic',
     releaseVersion: 'v0.3.2',
     releaseCommit: commit,
@@ -148,8 +172,15 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.equal(unsignedRelease.config.version, '0.3.2.0');
   assert.equal(unsignedRelease.displayVersion, '0.3.2');
   assert.equal(unsignedRelease.explicitVersion, true);
+  assert.deepEqual(unsignedRelease.releaseStamp, { version: 'v0.3.2', commit });
   assert.equal(
-    windowsInstallerFilename({ releaseVersion: 'v0.3.2', goArch: unsignedRelease.config.goArch, profile: 'release' }),
+    windowsInstallerFilename({
+      releaseVersion: unsignedRelease.releaseStamp.version,
+      goArch: unsignedRelease.config.goArch,
+      profile: unsignedRelease.profile,
+      channel: unsignedRelease.config.channel,
+      registrationMode: unsignedRelease.config.registrationMode,
+    }),
     'windshare-desktop-v0.3.2-windows-amd64.exe',
   );
   assert.equal(
@@ -157,46 +188,35 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     'windshare-desktop-windows-amd64-debug.exe',
   );
 
-  // Release packaging must require an explicit registration mode and never silently downgrade.
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    releaseVersion: 'v0.3.2',
-  }), /explicit WINDSHARE_WINDOWS_REGISTRATION_MODE/u);
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'sparse-msix',
-    releaseVersion: 'v0.3.2',
-  }), /requires both/u);
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'sparse-msix',
-    releaseVersion: 'v0.3.2',
-    signingThumbprint: 'ABCDEF1234',
-  }), /requires both/u);
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'sparse-msix',
-    releaseVersion: 'v0.3.2',
-    publisher: 'CN=WindShare',
-  }), /requires both/u);
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'classic',
-    releaseVersion: 'v0.3.2',
-    signingThumbprint: 'ABCDEF1234',
-  }), /does not accept/u);
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'classic',
-    releaseVersion: 'v0.3.2',
-    packageVersion: '9.9.9.0',
-  }), /Conflicting/u);
-  assert.throws(() => resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'classic',
-    releaseVersion: 'v0.3.2',
-    releaseCommit: 'not-a-sha',
-  }), /40-character/u);
+  // Official versioned filenames must never be produced for development or debug builds,
+  // and filename validation must still check channel/profile/mode when releaseVersion is set.
+  for (const [args, pattern] of [
+    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'release', channel: 'development' }, /requires channel "release"/u],
+    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'debug', channel: 'release' }, /requires Cargo "release" profile/u],
+    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'invalid', channel: 'release' }, /Unsupported desktop profile/u],
+    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'release', channel: 'release', registrationMode: 'unknown' }, /Unsupported Windows registration mode/u],
+  ]) {
+    assert.throws(() => windowsInstallerFilename(args), pattern);
+  }
+
+  // Enforce orthogonal channel/registration/release-stamp invariants without silent downgrades.
+  for (const [options, pattern] of [
+    [{ channel: 'development', releaseVersion: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [{ channel: 'development', releaseVersion: 'v0.3.2', releaseCommit: commit }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [{ channel: 'development', releaseCommit: commit }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2' }, /requires WINDSHARE_RELEASE_COMMIT/u],
+    [{ channel: 'release', registrationMode: 'classic', packageVersion: '0.3.2.0', releaseCommit: commit }, /requires WINDSHARE_RELEASE_VERSION/u],
+    [{ channel: 'release', profile: 'debug', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit }, /requires the "release" profile/u],
+    [{ channel: 'release', releaseVersion: 'v0.3.2', releaseCommit: commit }, /explicit WINDSHARE_WINDOWS_REGISTRATION_MODE/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit }, /requires both/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234' }, /requires both/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, publisher: 'CN=WindShare' }, /requires both/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234' }, /does not accept/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, packageVersion: '9.9.9.0' }, /Conflicting/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: 'not-a-sha' }, /40-character/u],
+  ]) {
+    assert.throws(() => resolveWindowsPackagingPlan(options), pattern);
+  }
 
   const classicIss = renderInnoScript({
     config: unsignedRelease.config,
@@ -1133,4 +1153,33 @@ test('desktop packaging planner defaults to installer-only on Windows and fails 
     env: { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' },
     findInnoCompilerFn: () => iscc,
   }), /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u);
+
+  const commit = 'b'.repeat(40);
+  const winRelease = resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release'],
+    env: {
+      WINDSHARE_INSTALL_CHANNEL: 'release',
+      WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic',
+      WINDSHARE_RELEASE_VERSION: 'v0.3.2',
+      WINDSHARE_RELEASE_COMMIT: commit,
+    },
+    findInnoCompilerFn: () => iscc,
+  });
+  assert.deepEqual(winRelease.windowsPlan.releaseStamp, { version: 'v0.3.2', commit });
+
+  for (const [argv, env, pattern] of [
+    [['release'], { WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires WINDSHARE_RELEASE_COMMIT/u],
+    [['debug'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_RELEASE_COMMIT: commit }, /requires the "release" profile/u],
+  ]) {
+    assert.throws(() => resolveDesktopPackagingPlan({
+      platform: 'win32',
+      arch: 'x64',
+      argv,
+      env,
+      findInnoCompilerFn: () => iscc,
+    }), pattern);
+  }
 });

@@ -18,6 +18,12 @@ if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
 $expectedFileVersion = $null
 $expectedWindVersion = $null
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    if ($Channel -cne 'release') {
+        throw '-Version is only valid when -Channel is release'
+    }
+    if ($Profile -cne 'release') {
+        throw '-Version requires -Profile release'
+    }
     if ($Version -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
         $expectedFileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
     } else {
@@ -29,6 +35,9 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
     $installerName = "windshare-desktop-$Version-windows-$Arch.exe"
     $expectedWindVersion = "wind $Version ($CommitSHA)"
 } else {
+    if (-not [string]::IsNullOrWhiteSpace($CommitSHA)) {
+        throw '-CommitSHA requires -Version'
+    }
     if ($Channel -ceq 'release') {
         throw 'Release smoke verification requires -Version and -CommitSHA'
     }

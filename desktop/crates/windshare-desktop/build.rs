@@ -33,18 +33,19 @@ mod windows_resources {
         println!("cargo:rerun-if-changed=assets/spirit-mark.svg");
         println!("cargo:rerun-if-changed=assets/spirit-symbol.svg");
 
+        let raw_channel = env::var("WINDSHARE_INSTALL_CHANNEL").ok();
+        let channel = resolve_install_channel(raw_channel.as_deref())
+            .unwrap_or_else(|error| panic!("{error}"));
         let package_version = env::var("WINDSHARE_PACKAGE_VERSION").ok();
         let release_version = env::var("WINDSHARE_RELEASE_VERSION").ok();
         let cargo_pkg_version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
         let version = resolve_windows_version(
+            channel,
             package_version.as_deref(),
             release_version.as_deref(),
             &cargo_pkg_version,
         )
         .unwrap_or_else(|error| panic!("Invalid Windows desktop version metadata: {error}"));
-        let raw_channel = env::var("WINDSHARE_INSTALL_CHANNEL").ok();
-        let channel = resolve_install_channel(raw_channel.as_deref())
-            .unwrap_or_else(|error| panic!("{error}"));
 
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
         let ico_bytes = render_app_ico().expect("render Windows application icon");

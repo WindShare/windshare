@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[test]
 fn resolves_windows_version_and_rejects_conflicts() {
     assert_eq!(
-        resolve_windows_version(Some("1.2.3.4"), None, "0.1.0"),
+        resolve_windows_version("development", Some("1.2.3.4"), None, "0.1.0"),
         Ok(WindowsVersion {
             major: 1,
             minor: 2,
@@ -17,7 +17,16 @@ fn resolves_windows_version_and_rejects_conflicts() {
         })
     );
     assert_eq!(
-        resolve_windows_version(Some("0.2.15.0"), Some("v0.2.15"), "0.1.0"),
+        resolve_windows_version("release", Some("1.2.3.4"), None, "0.1.0"),
+        Ok(WindowsVersion {
+            major: 1,
+            minor: 2,
+            patch: 3,
+            build: 4,
+        })
+    );
+    assert_eq!(
+        resolve_windows_version("release", Some("0.2.15.0"), Some("v0.2.15"), "0.1.0"),
         Ok(WindowsVersion {
             major: 0,
             minor: 2,
@@ -26,7 +35,7 @@ fn resolves_windows_version_and_rejects_conflicts() {
         })
     );
     assert_eq!(
-        resolve_windows_version(None, Some("v0.2.15"), "0.1.0"),
+        resolve_windows_version("release", None, Some("v0.2.15"), "0.1.0"),
         Ok(WindowsVersion {
             major: 0,
             minor: 2,
@@ -35,7 +44,7 @@ fn resolves_windows_version_and_rejects_conflicts() {
         })
     );
     assert_eq!(
-        resolve_windows_version(Some("  "), Some(""), "0.1.0"),
+        resolve_windows_version("development", Some("  "), Some(""), "0.1.0"),
         Ok(WindowsVersion {
             major: 0,
             minor: 1,
@@ -44,13 +53,16 @@ fn resolves_windows_version_and_rejects_conflicts() {
         })
     );
     for invalid in [
-        resolve_windows_version(Some("1.2.3.4"), Some("v9.9.9"), "0.1.0"),
-        resolve_windows_version(Some("1.2.3"), None, "0.1.0"),
-        resolve_windows_version(Some("1.2.65536.0"), None, "0.1.0"),
-        resolve_windows_version(Some("01.2.3.4"), None, "0.1.0"),
-        resolve_windows_version(None, Some("1.2.3"), "0.1.0"),
-        resolve_windows_version(None, Some("v01.2.3"), "0.1.0"),
-        resolve_windows_version(None, Some("v1.2.3.4"), "0.1.0"),
+        resolve_windows_version("development", None, Some("v0.2.15"), "0.1.0"),
+        resolve_windows_version("development", Some("0.2.15.0"), Some("v0.2.15"), "0.1.0"),
+        resolve_windows_version("staging", Some("1.2.3.4"), None, "0.1.0"),
+        resolve_windows_version("release", Some("1.2.3.4"), Some("v9.9.9"), "0.1.0"),
+        resolve_windows_version("release", Some("1.2.3"), None, "0.1.0"),
+        resolve_windows_version("release", Some("1.2.65536.0"), None, "0.1.0"),
+        resolve_windows_version("release", Some("01.2.3.4"), None, "0.1.0"),
+        resolve_windows_version("release", None, Some("1.2.3"), "0.1.0"),
+        resolve_windows_version("release", None, Some("v01.2.3"), "0.1.0"),
+        resolve_windows_version("release", None, Some("v1.2.3.4"), "0.1.0"),
     ] {
         assert!(invalid.is_err(), "expected error, got {invalid:?}");
     }
