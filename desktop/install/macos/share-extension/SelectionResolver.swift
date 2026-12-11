@@ -48,7 +48,7 @@ struct SelectionResolver {
         if let host = url.host, !host.isEmpty, host.caseInsensitiveCompare("localhost") != .orderedSame {
             return nil
         }
-        let resolved = url.filePathURL ?? url
+        let resolved = (url as NSURL).filePathURL ?? url
         guard resolved.isFileURL else {
             return nil
         }

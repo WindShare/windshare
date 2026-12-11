@@ -20,6 +20,13 @@ func runTests() throws {
     try FileManager.default.createDirectory(at: sampleDir, withIntermediateDirectories: true)
 
     expect(SelectionResolver.decodeFileURL(from: sampleFile)?.path == sampleFile.path, "decode URL")
+    if let fileRef = (sampleFile as NSURL).fileReferenceURL() {
+        let decodedRef = SelectionResolver.decodeFileURL(from: fileRef)
+        expect(
+            decodedRef?.resolvingSymlinksInPath().path == sampleFile.resolvingSymlinksInPath().path,
+            "decode file reference URL"
+        )
+    }
     expect(
         SelectionResolver.decodeFileURL(from: sampleFile.dataRepresentation)?.path == sampleFile.path,
         "decode Data"
@@ -91,10 +98,15 @@ func runTests() throws {
     )
 }
 
-do {
-    try runTests()
-    print("SelectionResolverTests: PASS")
-} catch {
-    fputs("FAIL: \(error)\n", stderr)
-    exit(1)
+@main
+struct SelectionResolverTestMain {
+    static func main() {
+        do {
+            try runTests()
+            print("SelectionResolverTests: PASS")
+        } catch {
+            fputs("FAIL: \(error)\n", stderr)
+            exit(1)
+        }
+    }
 }

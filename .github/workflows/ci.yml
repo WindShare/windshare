@@ -388,7 +388,7 @@ jobs:
         run: |
           set -euo pipefail
           test_bin="$RUNNER_TEMP/windshare-share-ext-tests"
-          xcrun -sdk macosx swiftc \
+          xcrun -sdk macosx swiftc -parse-as-library \
             desktop/install/macos/share-extension/SelectionResolver.swift \
             desktop/install/macos/share-extension/SelectionResolverTests.swift \
             -o "$test_bin"
