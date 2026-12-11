@@ -123,9 +123,10 @@ export async function writeWindowsManifests(directory, configuration) {
   );
   await mkdir(directory, { recursive: true });
   if (configuration.registrationMode === 'sparse-msix') {
-    // Inno Setup exclusively owns Start Menu shortcuts and Installed Apps uninstallation across
-    // both registration modes; the Sparse Package stays hidden (AppListEntry="none") as a pure
-    // Windows 11 identity and shell-integration sidecar.
+    // Inno Setup owns Start Menu shortcuts and full product uninstallation across both modes.
+    // AppListEntry="none" suppresses the Sparse Package from the Start Menu All Apps list so it
+    // acts as a Windows 11 identity and shell-integration sidecar; Windows Settings Installed
+    // apps and package tools (winget, Get-AppxPackage) may still list it depending on OS build.
     await writeFile(join(directory, 'AppxManifest.xml'), `<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
