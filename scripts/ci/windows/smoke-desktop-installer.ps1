@@ -475,7 +475,18 @@ $installed = $false
 $dllLockHelper = $null
 $exeLockHelper = $null
 $hadPreExistingUserPathValue = (Get-RawUserPathState).Exists
-$tempStaleBefore = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+$tempStaleDirs = @(
+    (Join-Path $env:LOCALAPPDATA 'Temp'),
+    [IO.Path]::GetTempPath()
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+    ForEach-Object {
+        $full = [IO.Path]::GetFullPath($_)
+        if ($full.Length -gt 3) { $full.TrimEnd('\') } else { $full }
+    } |
+    Select-Object -Unique
+$tempStaleBefore = @(foreach ($dir in $tempStaleDirs) {
+    Get-ChildItem -LiteralPath $dir -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+})
 
 try {
     # Pre-seed $installDir into user PATH to verify unchecking addtopath never removes
@@ -707,6 +718,9 @@ try {
     # Inno Setup's uninstaller copies itself to %TEMP% and finishes cleanup asynchronously after exit.
     Wait-Until { -not (Test-Path -LiteralPath $windshareExe) } 30 'windshare.exe removal'
     Wait-Until { -not (Test-Path -LiteralPath $installDir) } 30 'install directory removal'
+    if (@(Get-ChildItem -LiteralPath $smokeRoot -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue).Count -ne 0) {
+        throw "Uninstall unexpectedly wrote stale shell DLL into install parent directory: $smokeRoot"
+    }
     Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'uninstall registry cleanup'
     Wait-Until { (Get-UserPathMatchCount $installDir) -eq 0 } 15 'installer-managed user PATH cleanup'
     if ($metadata.registrationMode -ceq 'classic') {
@@ -731,7 +745,9 @@ try {
         }
     }
     Remove-SmokeUserPathEntry -Dir $installDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
-    $tempStaleAfter = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+    $tempStaleAfter = @(foreach ($dir in $tempStaleDirs) {
+        Get-ChildItem -LiteralPath $dir -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+    })
     foreach ($stale in $tempStaleAfter) {
         if ($stale -notin $tempStaleBefore) {
             Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue

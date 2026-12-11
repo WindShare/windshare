@@ -438,40 +438,79 @@ begin
   end;
 end;
 
+procedure AddUniqueDir(var Dirs: TArrayOfString; const Candidate: String);
+var
+  Normalized: String;
+  I, Count: Integer;
+begin
+  Normalized := RemoveBackslashUnlessRoot(Trim(Candidate));
+  if Normalized = '' then
+    Exit;
+  Count := GetArrayLength(Dirs);
+  for I := 0 to Count - 1 do
+  begin
+    if CompareText(Dirs[I], Normalized) = 0 then
+      Exit;
+  end;
+  SetArrayLength(Dirs, Count + 1);
+  Dirs[Count] := Normalized;
+end;
+
+procedure CollectOsTempDirs(var Dirs: TArrayOfString);
+begin
+  SetArrayLength(Dirs, 0);
+  AddUniqueDir(Dirs, ExpandConstant('{localappdata}\\Temp'));
+  AddUniqueDir(Dirs, GetEnv('TEMP'));
+  AddUniqueDir(Dirs, GetEnv('TMP'));
+end;
+
+function TryEvacuateToTempDir(const TargetPath, AppDir, TempDir: String): Boolean;
+var
+  NormalizedAppDir: String;
+begin
+  Result := False;
+  if (TempDir = '') or (not DirExists(TempDir)) then
+    Exit;
+  NormalizedAppDir := RemoveBackslashUnlessRoot(Trim(AppDir));
+  // Never evacuate into {app} itself or a subdirectory of {app}.
+  if (CompareText(TempDir, NormalizedAppDir) = 0) or
+    (Pos(Lowercase(AddBackslash(NormalizedAppDir)), Lowercase(AddBackslash(TempDir))) = 1) then
+    Exit;
+  if not SameVolume(AppDir, TempDir) then
+    Exit;
+  Result := MoveAsideFile(TargetPath, AddBackslash(TempDir) + 'windshare-shell-stale');
+end;
+
 procedure EvacuateFileForUninstall(const TargetPath, AppDir: String);
 var
-  LocalTempDir, ParentDir: String;
+  TempDirs: TArrayOfString;
+  I: Integer;
 begin
   if not FileExists(TargetPath) then
     Exit;
   if DeleteFile(TargetPath) then
     Exit;
-  LocalTempDir := ExpandConstant('{localappdata}\\Temp');
-  if SameVolume(AppDir, LocalTempDir) and DirExists(LocalTempDir) then
+  // Only evacuate locked shell DLLs into OS-managed temp directories on the same volume.
+  // Never fall back to AppDir's parent directory (which can be a drive root like D:\\)
+  // because uninstall will not run again to clean it up; leaving a single locked DLL
+  // inside {app} lets Inno Setup show its standard residual-files notice cleanly.
+  CollectOsTempDirs(TempDirs);
+  for I := 0 to GetArrayLength(TempDirs) - 1 do
   begin
-    if MoveAsideFile(TargetPath, AddBackslash(LocalTempDir) + 'windshare-shell-stale') then
+    if TryEvacuateToTempDir(TargetPath, AppDir, TempDirs[I]) then
       Exit;
   end;
-  // RenameFile cannot cross volumes; when installed on another drive (e.g. D:\\Apps\\WindShare),
-  // evacuate into the same-volume parent directory so {app} can still be deleted cleanly.
-  ParentDir := ExtractFileDir(RemoveBackslashUnlessRoot(AppDir));
-  if (ParentDir <> '') and (CompareText(ParentDir, RemoveBackslashUnlessRoot(AppDir)) <> 0) and DirExists(ParentDir) then
-  begin
-    if MoveAsideFile(TargetPath, AddBackslash(ParentDir) + 'windshare-shell-stale') then
-      Exit;
-  end;
-  Log('Warning: could not evacuate locked file ' + TargetPath + ' during uninstall.');
+  Log('Warning: could not evacuate locked file ' + TargetPath + ' to a same-volume OS temp directory; leaving it inside ' + AppDir + '.');
 end;
 
-procedure SweepEvacuatedStaleDlls(const AppDir: String);
+procedure SweepEvacuatedStaleDlls;
 var
-  LocalTempDir, ParentDir: String;
+  TempDirs: TArrayOfString;
+  I: Integer;
 begin
-  LocalTempDir := ExpandConstant('{localappdata}\\Temp');
-  DeleteUnlockedMatches(LocalTempDir, 'windshare-shell-stale.*.old');
-  ParentDir := ExtractFileDir(RemoveBackslashUnlessRoot(AppDir));
-  if (ParentDir <> '') and (CompareText(ParentDir, RemoveBackslashUnlessRoot(AppDir)) <> 0) then
-    DeleteUnlockedMatches(ParentDir, 'windshare-shell-stale.*.old');
+  CollectOsTempDirs(TempDirs);
+  for I := 0 to GetArrayLength(TempDirs) - 1 do
+    DeleteUnlockedMatches(TempDirs[I], 'windshare-shell-stale.*.old');
 end;
 
 procedure SweepStaleShellDlls(const AppDir: String; const EvacuateLocked: Boolean);
@@ -479,7 +518,7 @@ var
   FindRec: TFindRec;
   FilePath: String;
 begin
-  SweepEvacuatedStaleDlls(AppDir);
+  SweepEvacuatedStaleDlls;
   if FindFirst(AddBackslash(AppDir) + 'windshare_shell.dll.*.old', FindRec) then
   begin
     try

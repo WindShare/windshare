@@ -252,6 +252,13 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /windshare_shell\.dll.*BeforeInstall: MoveAsideLockedShellDll/u);
   assert.match(classicIss, /EvacuateLockedShellDllForUninstall/u);
   assert.match(classicIss, /function SameVolume\(/u);
+  assert.match(classicIss, /procedure CollectOsTempDirs\(/u);
+  assert.match(classicIss, /AddUniqueDir\(Dirs, ExpandConstant\('\{localappdata\}\\Temp'\)\);/u);
+  assert.match(classicIss, /AddUniqueDir\(Dirs, GetEnv\('TEMP'\)\);/u);
+  assert.match(classicIss, /AddUniqueDir\(Dirs, GetEnv\('TMP'\)\);/u);
+  assert.match(classicIss, /function TryEvacuateToTempDir\(/u);
+  // Cross-volume uninstall must never evacuate locked DLLs into {app}'s parent directory (e.g. D:\).
+  assert.doesNotMatch(classicIss, /ParentDir|ExtractFileDir\(RemoveBackslashUnlessRoot\(AppDir\)\)/u);
   assert.match(classicIss, /function InitializeUninstall\(\): Boolean;/u);
   assert.match(classicIss, /IsFileInUse\(AddBackslash\(AppDir\) \+ 'wind\.exe'\)/u);
   assert.match(classicIss, /FILE_SHARE_READ_FLAG or FILE_SHARE_DELETE_FLAG/u);
