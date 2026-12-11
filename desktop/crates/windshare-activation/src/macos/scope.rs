@@ -39,17 +39,16 @@ impl Scope {
     /// Fails when a private user-owned runtime directory cannot be created or verified.
     pub fn current() -> anyhow::Result<Self> {
         let channel = crate::InstallChannel::current();
-        Self::resolve(channel, std::env::temp_dir())
+        Self::resolve(channel, &std::env::temp_dir())
     }
 
     pub(super) fn resolve(
         channel: crate::InstallChannel,
-        preferred_temp_dir: PathBuf,
+        preferred_temp_dir: &Path,
     ) -> anyhow::Result<Self> {
         let namespace = channel.as_str();
         let uid = current_euid();
-        if preferred_temp_dir.is_absolute() && verify_private_dir(&preferred_temp_dir, uid).is_ok()
-        {
+        if preferred_temp_dir.is_absolute() && verify_private_dir(preferred_temp_dir, uid).is_ok() {
             let candidate = preferred_temp_dir.join("windshare");
             if ensure_socket_path_fits(
                 &candidate.join(format!("{namespace}.sock")),

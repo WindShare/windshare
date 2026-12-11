@@ -53,7 +53,7 @@ fn scope_resolve_falls_back_when_preferred_temp_dir_exceeds_sun_path_limit() {
     let dir = tempfile::tempdir().unwrap();
     let long_temp = dir.path().join("t".repeat(110));
     std::fs::create_dir_all(&long_temp).unwrap();
-    let scope = Scope::resolve(InstallChannel::Development, long_temp).unwrap();
+    let scope = Scope::resolve(InstallChannel::Development, &long_temp).unwrap();
     assert!(
         scope.socket.starts_with("/private/tmp/windshare-runtime-"),
         "expected /private/tmp fallback, got {}",

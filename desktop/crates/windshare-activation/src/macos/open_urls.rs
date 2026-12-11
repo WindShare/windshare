@@ -8,7 +8,7 @@ use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 /// # Errors
 /// Returns an actionable user-facing error if the selection is empty, contains
 /// non-local or malformed URLs, exceeds [`crate::MAX_SELECTED_ROOTS`], or
-/// references an evicted iCloud / FileProvider placeholder.
+/// references an evicted iCloud / `FileProvider` placeholder.
 pub fn parse_open_urls(urls: &[String]) -> Result<Vec<PathBuf>, String> {
     if urls.is_empty() {
         return Err(EMPTY_SELECTION_ERROR.into());

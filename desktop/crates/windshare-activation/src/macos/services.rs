@@ -29,7 +29,7 @@ define_class!(
         /// Objective-C Services target matching `NSMessage = shareSelection` in `Info.plist`.
         ///
         /// # Safety
-        /// Invoked by AppKit on the main thread with a valid `NSPasteboard` and optional
+        /// Invoked by `AppKit` on the main thread with a valid `NSPasteboard` and optional
         /// autoreleased `NSString **` out-parameter.
         #[unsafe(method(shareSelection:userData:error:))]
         unsafe fn share_selection(
@@ -91,7 +91,7 @@ impl Drop for ServicesRegistration {
 
 /// Registers the macOS Services provider (`NSMessage = shareSelection`) on `NSApplication`.
 ///
-/// Returns `None` if invoked off the AppKit main thread.
+/// Returns `None` if invoked off the `AppKit` main thread.
 pub fn install<F>(handler: F) -> Option<ServicesRegistration>
 where
     F: Fn(Vec<PathBuf>) -> Result<(), String> + 'static,
@@ -111,7 +111,7 @@ where
     })
 }
 
-/// Extracts and validates local filesystem paths from an AppKit Services `NSPasteboard`.
+/// Extracts and validates local filesystem paths from an `AppKit` Services `NSPasteboard`.
 ///
 /// Resolves `file:///.file/id=...` file-reference URLs via `NSURL::filePathURL` before
 /// reading raw POSIX path bytes via `fileSystemRepresentation`.
@@ -131,7 +131,7 @@ pub(crate) fn extract_pasteboard_file_paths(
     // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit static constant.
     let file_url_type = unsafe { NSPasteboardTypeFileURL };
     let mut roots = Vec::with_capacity(items.count());
-    for item in items.iter() {
+    for item in &items {
         let Some(raw_url) = item.stringForType(file_url_type) else {
             return Err(NON_LOCAL_ERROR.into());
         };

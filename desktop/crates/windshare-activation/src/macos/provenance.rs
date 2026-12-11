@@ -14,7 +14,7 @@ use std::{
 /// Validates macOS file/folder paths before admitting them into a `ShareIntent`.
 ///
 /// Rejects empty or oversized selections, non-absolute or traversal paths, and
-/// evicted iCloud / FileProvider placeholders (`*.icloud` stubs or `SF_DATALESS`
+/// evicted iCloud / `FileProvider` placeholders (`*.icloud` stubs or `SF_DATALESS`
 /// files) without hydrating them on demand.
 ///
 /// # Errors
