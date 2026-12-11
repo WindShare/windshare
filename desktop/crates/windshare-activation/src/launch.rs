@@ -120,7 +120,7 @@ const FILE_MANAGER_NON_LOCAL_ERROR: &str = "One or more selected items are not l
 /// background threads (such as async logging). Malformed `--dispatch` invocations
 /// stay on [`StartupMode::Standard`] so they receive normal logged error reporting.
 pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
-    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    let arguments = filter_platform_args(arguments);
     if let Some((first, rest)) = arguments.split_first()
         && first == "--dispatch"
     {
@@ -134,6 +134,39 @@ pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
     StartupMode::Standard(StandardArgs {
         state: StandardArgsState::Arguments(arguments),
     })
+}
+
+fn filter_platform_args(arguments: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    #[cfg(target_os = "macos")]
+    {
+        strip_macos_psn_args(arguments)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        arguments.into_iter().collect()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn strip_macos_psn_args(arguments: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut filtered = Vec::new();
+    let mut passthrough_paths = false;
+    for argument in arguments {
+        if passthrough_paths {
+            filtered.push(argument);
+            continue;
+        }
+        if let Some(text) = argument.to_str() {
+            if crate::macos_urls::is_macos_psn_arg(text) {
+                continue;
+            }
+            if matches!(text, "--live-share" | "--file-manager-share") {
+                passthrough_paths = true;
+            }
+        }
+        filtered.push(argument);
+    }
+    filtered
 }
 
 /// Extracts the `--dispatch <endpoint>` identifier when `arguments` strictly match

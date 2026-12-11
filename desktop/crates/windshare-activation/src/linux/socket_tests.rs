@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Activation, ActivationToken, DispatchAck, EntrySource, ForegroundPresentation, InstallChannel,
-    IntentId, Phase, Reply, Request, Server, ShareIntent,
+    IntentId, Phase, Reply, Request, Server, ShareIntent, unix::socket,
 };
 use std::{
     ffi::{OsStr, OsString},

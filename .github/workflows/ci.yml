@@ -358,6 +358,86 @@ jobs:
             dist/desktop/*.tar.gz
             dist/desktop/*.sha256
 
+  desktop-macos:
+    name: Rust desktop (macos-15)
+    if: *ci-run
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install stable Rust and desktop validation components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          cache-bin: false
+          cmd-format: rustup run stable {0}
+      - name: Check desktop formatting, Clippy, and native build
+        run: make desktop-check
+      - name: Test macOS Share Extension selection resolver
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_bin="$RUNNER_TEMP/windshare-share-ext-tests"
+          xcrun -sdk macosx swiftc \
+            desktop/install/macos/share-extension/SelectionResolver.swift \
+            desktop/install/macos/share-extension/SelectionResolverTests.swift \
+            -o "$test_bin"
+          "$test_bin"
+      - name: Package and verify macOS .app bundle and Share Extension
+        run: node desktop/package.mjs debug
+      - name: Verify extracted macOS archive, installer, and PlugInKit registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/desktop/windshare-darwin-*-debug.tar.gz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          (cd dist/desktop && shasum -a 256 -c "$(basename "$archive").sha256")
+          work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-macos-desktop.XXXXXXXX")"
+          appex="$work_dir/WindShare Dev.app/Contents/PlugIns/WindShareShareExtension.appex"
+          cleanup() {
+            if [[ -d "$appex" ]]; then
+              pluginkit -r "$appex" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work_dir"
+          }
+          trap cleanup EXIT
+          tar -xzf "$archive" -C "$work_dir"
+          app_bundle="$work_dir/WindShare Dev.app"
+          test -d "$app_bundle"
+          test -x "$app_bundle/Contents/MacOS/windshare"
+          test -f "$app_bundle/Contents/Frameworks/libwindshare_host.dylib"
+          test -x "$appex/Contents/MacOS/WindShareShareExtension"
+          codesign --verify --deep --strict --verbose=4 "$app_bundle"
+          "$app_bundle/Contents/MacOS/windshare" --host-check
+          DESTDIR="$work_dir/destdir" bash "$work_dir/install.sh" --system
+          test -x "$work_dir/destdir/Applications/WindShare Dev.app/Contents/MacOS/windshare"
+          test -L "$work_dir/destdir/usr/local/bin/windshare-dev"
+          DESTDIR="$work_dir/destdir" bash "$work_dir/uninstall.sh" --system
+          test ! -e "$work_dir/destdir/Applications/WindShare Dev.app"
+          test ! -e "$work_dir/destdir/usr/local/bin/windshare-dev"
+          lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+          "$lsregister" -f "$app_bundle"
+          pluginkit -a "$appex"
+          pluginkit -m -v -i top.ourworld.WindShare.Development.ShareExtension | grep -Fq "top.ourworld.WindShare.Development.ShareExtension"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windshare-desktop-macos
+          path: |
+            dist/desktop/*.tar.gz
+            dist/desktop/*.sha256
+
   web:
     name: Web application
     if: *ci-run

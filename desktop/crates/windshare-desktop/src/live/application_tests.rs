@@ -67,6 +67,7 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
         app.drain_pending(),
         PendingPresentations {
             shares: vec![intent.id.to_string()],
+            error: None,
             foreground: Some(ForegroundRequest::Focus),
         }
     );
@@ -94,6 +95,7 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
         app.drain_pending(),
         PendingPresentations {
             shares: Vec::new(),
+            error: None,
             foreground: Some(ForegroundRequest::WithToken(retry_token)),
         }
     );
@@ -197,6 +199,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
         app.drain_pending(),
         PendingPresentations {
             shares: vec![initial.id.to_string(), cold_ipc.id.to_string()],
+            error: None,
             foreground: None,
         }
     );
@@ -250,6 +253,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
                 tok1_share.id.to_string(),
                 local_share.id.to_string(),
             ],
+            error: None,
             foreground: Some(ForegroundRequest::WithToken(tok1)),
         }
     );
@@ -275,6 +279,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
         app.drain_pending(),
         PendingPresentations {
             shares: vec![tok2_share.id.to_string()],
+            error: None,
             foreground: Some(ForegroundRequest::WithToken(tok2)),
         }
     );
@@ -303,4 +308,45 @@ fn concurrent_shutdown_and_admission_have_one_order() {
             usize::from(accepted)
         );
     }
+}
+
+#[test]
+fn in_process_external_activations_and_errors_request_foreground_and_clear_stale_errors() {
+    let app = Application::new();
+    let owner = Owner::default();
+    app.start(owner);
+
+    app.record_external_error("Not a local file".into());
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: Vec::new(),
+            error: Some("Not a local file".into()),
+            foreground: Some(ForegroundRequest::Focus),
+        }
+    );
+
+    // A newer valid external share supersedes any queued external error.
+    app.record_external_error("Stale error".into());
+    let share = intent();
+    app.submit_external(Activation::ShareSelection(share.clone()))
+        .unwrap();
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![share.id.to_string()],
+            error: None,
+            foreground: Some(ForegroundRequest::Focus),
+        }
+    );
+
+    app.submit_external(Activation::ShowWindow).unwrap();
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: Vec::new(),
+            error: None,
+            foreground: Some(ForegroundRequest::Focus),
+        }
+    );
 }

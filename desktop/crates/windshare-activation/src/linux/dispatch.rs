@@ -1,7 +1,4 @@
-use super::{
-    ACTIVATION_TOKEN_ENV, InstanceOwner, Scope, process,
-    socket::{Connection, Listener},
-};
+use super::{ACTIVATION_TOKEN_ENV, InstanceOwner, Scope, process};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
     dispatch::{
@@ -9,6 +6,7 @@ use crate::{
         wait_child_exit_until,
     },
     transport::{AcceptOutcome, Transport},
+    unix::socket::{Connection, Listener},
 };
 use std::{
     io,

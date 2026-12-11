@@ -1,18 +1,9 @@
-use anyhow::{Context as _, ensure};
-use std::{
-    ffi::OsStr,
-    fs::{self, DirBuilder, File, OpenOptions},
-    io,
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
-    },
-    path::{Path, PathBuf},
+use crate::unix::scope::{
+    InstanceOwner, current_euid, ensure_private_directory, ensure_socket_path_fits,
+    try_lock_exclusive, verify_private_dir,
 };
+use std::{ffi::OsStr, path::PathBuf};
 
-const DIR_MODE: u32 = 0o700;
-const LOCK_MODE: u32 = 0o600;
-const GROUP_AND_OTHER_MASK: u32 = 0o077;
 // Linux `sockaddr_un.sun_path` holds 108 bytes including the NUL terminator.
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 const NO_GRAPHICAL_SESSION_MESSAGE: &str = "WindShare desktop requires a graphical session (WAYLAND_DISPLAY or DISPLAY is not set). Use the wind CLI for terminal sharing.";
@@ -68,7 +59,7 @@ impl Scope {
     pub(super) fn in_dir(directory: PathBuf, namespace: &str) -> anyhow::Result<Self> {
         ensure_private_directory(&directory)?;
         let socket = directory.join(format!("{namespace}.sock"));
-        ensure_socket_path_fits(&socket)?;
+        ensure_socket_path_fits(&socket, MAX_UNIX_SOCKET_PATH_BYTES)?;
         let lock = directory.join(format!("{namespace}.lock"));
         Ok(Self {
             directory,
@@ -84,7 +75,7 @@ impl Scope {
         let path = self
             .directory
             .join(format!("{}.d.{}.sock", self.namespace, endpoint.simple()));
-        ensure_socket_path_fits(&path)?;
+        ensure_socket_path_fits(&path, MAX_UNIX_SOCKET_PATH_BYTES)?;
         Ok(path)
     }
 
@@ -92,33 +83,8 @@ impl Scope {
     /// # Errors
     /// Returns filesystem or OS locking failures other than contention.
     pub fn elect(&self) -> anyhow::Result<Option<InstanceOwner>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(LOCK_MODE)
-            .open(&self.lock)
-            .with_context(|| format!("open instance lock {}", self.lock.display()))?;
-        // SAFETY: `file` owns a live descriptor; `LOCK_EX | LOCK_NB` never blocks.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(Some(InstanceOwner { _lock: file }));
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::WouldBlock {
-            return Ok(None);
-        }
-        Err(error).with_context(|| format!("lock instance file {}", self.lock.display()))
+        try_lock_exclusive(&self.lock)
     }
-}
-
-/// Holds the open `flock` descriptor for the lifetime of the primary application.
-///
-/// The lock file is deliberately never unlinked while owned: unlinking an `flock`ed
-/// inode allows a contending process to create and lock a separate inode.
-pub struct InstanceOwner {
-    _lock: File,
 }
 
 fn ensure_graphical_session(
@@ -136,11 +102,6 @@ fn ensure_graphical_session(
     Err(anyhow::Error::msg(NO_GRAPHICAL_SESSION_MESSAGE))
 }
 
-pub(super) fn current_euid() -> u32 {
-    // SAFETY: `geteuid` has no arguments and cannot fail.
-    unsafe { libc::geteuid() }
-}
-
 fn resolve_runtime_dir() -> anyhow::Result<PathBuf> {
     let uid = current_euid();
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
@@ -156,70 +117,4 @@ fn resolve_runtime_dir() -> anyhow::Result<PathBuf> {
     let fallback = std::env::temp_dir().join(format!("windshare-runtime-{uid}"));
     ensure_private_directory(&fallback)?;
     Ok(fallback)
-}
-
-fn ensure_private_directory(path: &Path) -> anyhow::Result<()> {
-    let uid = current_euid();
-    match DirBuilder::new().mode(DIR_MODE).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let metadata = fs::symlink_metadata(path)
-                .with_context(|| format!("inspect runtime directory {}", path.display()))?;
-            ensure!(
-                !metadata.file_type().is_symlink() && metadata.is_dir(),
-                "runtime path {} is not a real directory",
-                path.display()
-            );
-            ensure!(
-                metadata.uid() == uid,
-                "runtime directory {} is not owned by current user",
-                path.display()
-            );
-            if metadata.mode() & GROUP_AND_OTHER_MASK != 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
-                    .with_context(|| format!("restrict runtime directory {}", path.display()))?;
-            }
-        }
-        Err(error) => {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(DIR_MODE)
-                .create(path)
-                .with_context(|| {
-                    format!("create runtime directory {} ({error})", path.display())
-                })?;
-        }
-    }
-    verify_private_dir(path, uid)
-}
-
-fn verify_private_dir(path: &Path, expected_uid: u32) -> anyhow::Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("inspect runtime directory {}", path.display()))?;
-    ensure!(
-        !metadata.file_type().is_symlink() && metadata.is_dir(),
-        "runtime path {} is not a real directory",
-        path.display()
-    );
-    ensure!(
-        metadata.uid() == expected_uid,
-        "runtime directory {} is not owned by current user",
-        path.display()
-    );
-    ensure!(
-        metadata.mode() & GROUP_AND_OTHER_MASK == 0,
-        "runtime directory {} must not be accessible to other users",
-        path.display()
-    );
-    Ok(())
-}
-
-fn ensure_socket_path_fits(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    ensure!(
-        path.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
-        "local activation socket path exceeds Linux sun_path limit: {}",
-        path.display()
-    );
-    Ok(())
 }

@@ -406,3 +406,22 @@ fn dispatch_endpoint_and_startup_inspect_split_valid_dispatch_only() {
         } if intent.roots == vec![cwd.join("--dispatch"), cwd.join(&valid_id)]
     ));
 }
+
+#[test]
+fn macos_psn_filtering_strips_launch_flags_without_dropping_positional_paths() {
+    let stripped = launch::strip_macos_psn_args(
+        ["-psn_0_123456", "--compact", "-psn_1_2"].map(OsString::from),
+    );
+    assert_eq!(stripped, vec![OsString::from("--compact")]);
+
+    let preserved_paths = launch::strip_macos_psn_args(
+        ["-psn_0_99", "--live-share", "-psn_0_file"].map(OsString::from),
+    );
+    assert_eq!(
+        preserved_paths,
+        vec![
+            OsString::from("--live-share"),
+            OsString::from("-psn_0_file")
+        ]
+    );
+}

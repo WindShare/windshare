@@ -29,6 +29,18 @@ import {
   writeLinuxMeta,
   writeLinuxTemplates,
 } from './install/linux/entries.mjs';
+import {
+  MACOS_SERVICE_SELECTOR,
+  MACOS_SHARE_EXTENSION_ACTIVATION_RULE,
+  MACOS_SHARE_EXTENSION_PRINCIPAL_CLASS,
+  appInfoPlist,
+  infoPlistStrings,
+  macosIdentity,
+  servicesMenuStrings,
+  shareExtensionEntitlements,
+  shareExtensionInfoPlist,
+  writeMacosMeta,
+} from './install/macos/entries.mjs';
 
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 
@@ -789,6 +801,123 @@ test('Nautilus script ignores positional args when Nautilus supplies only non-lo
       (await readFile(invokedLog, 'utf8')).trim().split('\n'),
       ['--file-manager-share', '/tmp/manual.txt'],
     );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('macOS channel identities, Info.plists, entitlements, and localized strings stay isolated and valid', async () => {
+  const dev = macosIdentity({ version: '0.1.0' });
+  const rel = macosIdentity({ channel: 'release', version: 'v1.2.3', architecture: 'x64' });
+  assert.equal(rel.version, '1.2.3');
+  assert.equal(rel.bundleVersion, '1.2.3');
+  assert.notEqual(dev.bundleId, rel.bundleId);
+  assert.notEqual(dev.shareExtensionBundleId, rel.shareExtensionBundleId);
+  assert.notEqual(dev.appName, rel.appName);
+  assert.notEqual(dev.bundleName, rel.bundleName);
+  assert.notEqual(dev.binName, rel.binName);
+  assert.equal(dev.swiftTarget, 'arm64-apple-macos13.0');
+  assert.equal(rel.swiftTarget, 'x86_64-apple-macos13.0');
+  assert.ok(rel.shareExtensionBundleId.startsWith(`${rel.bundleId}.`));
+  assert.ok(dev.shareExtensionBundleId.startsWith(`${dev.bundleId}.`));
+
+  for (const invalid of [
+    { channel: 'unknown' },
+    { channel: 'release' },
+    { architecture: 'ia32' },
+    { version: '1.2-beta' },
+  ]) {
+    assert.throws(() => macosIdentity(invalid));
+  }
+
+  const appPlist = appInfoPlist(rel);
+  assert.ok(appPlist.includes(`<string>${rel.bundleId}</string>`));
+  assert.ok(appPlist.includes('<key>CFBundleDocumentTypes</key>'));
+  assert.ok(appPlist.includes('<string>Alternate</string>'));
+  assert.ok(appPlist.includes('<string>public.item</string>'));
+  assert.ok(appPlist.includes('<string>public.folder</string>'));
+  assert.ok(appPlist.includes('<key>NSServices</key>'));
+  assert.ok(appPlist.includes(`<string>${MACOS_SERVICE_SELECTOR}</string>`));
+  assert.ok(appPlist.includes(`<string>${rel.bundleName}</string>`));
+  assert.ok(appPlist.includes('<string>public.file-url</string>'));
+  assert.ok(!appPlist.includes('CFBundleURLTypes'));
+
+  const extPlist = shareExtensionInfoPlist(rel);
+  assert.ok(extPlist.includes(`<string>${rel.shareExtensionBundleId}</string>`));
+  assert.ok(extPlist.includes('<string>XPC!</string>'));
+  assert.ok(extPlist.includes('<string>com.apple.share-services</string>'));
+  assert.ok(extPlist.includes(`<string>${MACOS_SHARE_EXTENSION_PRINCIPAL_CLASS}</string>`));
+  assert.ok(extPlist.includes(`<string>${rel.bundleId}</string>`));
+  assert.ok(extPlist.includes(MACOS_SHARE_EXTENSION_ACTIVATION_RULE.replaceAll('"', '&quot;').replaceAll('>', '&gt;')));
+
+  const entitlements = shareExtensionEntitlements();
+  assert.ok(entitlements.includes('<key>com.apple.security.app-sandbox</key>'));
+  assert.ok(entitlements.includes('<true/>'));
+  assert.ok(!entitlements.includes('application-groups'));
+
+  assert.ok(infoPlistStrings(rel, 'en').includes('"CFBundleDisplayName" = "WindShare";'));
+  assert.ok(servicesMenuStrings(rel, 'zh-Hans').includes('"Share with WindShare" = "用 WindShare 分享";'));
+
+  const root = await mkdtemp(join(tmpdir(), 'windshare-macos-meta-'));
+  try {
+    await writeMacosMeta(root, dev);
+    const meta = await readFile(join(root, 'install-meta.sh'), 'utf8');
+    assert.ok(meta.includes(`BUNDLE_ID='${dev.bundleId}'`));
+    assert.ok(meta.includes(`APP_NAME='${dev.appName}'`));
+    assert.ok(meta.includes(`BIN_NAME='${dev.binName}'`));
+    if (process.platform === 'darwin') {
+      const appPlistPath = join(root, 'App-Info.plist');
+      const extPlistPath = join(root, 'Ext-Info.plist');
+      const entPath = join(root, 'Ext.entitlements');
+      const stringsPath = join(root, 'ServicesMenu.strings');
+      await writeFile(appPlistPath, appPlist);
+      await writeFile(extPlistPath, extPlist);
+      await writeFile(entPath, entitlements);
+      await writeFile(stringsPath, servicesMenuStrings(rel, 'zh-Hans'));
+      for (const file of [appPlistPath, extPlistPath, entPath, stringsPath]) {
+        const lint = spawnSync('plutil', ['-lint', '-s', file], { encoding: 'utf8' });
+        assert.equal(lint.status, 0, lint.stderr || lint.stdout);
+      }
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('macOS install.sh and uninstall.sh manage app bundles and CLI symlinks in an isolated DESTDIR', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'windshare-macos-install-'));
+  try {
+    const id = macosIdentity({ channel: 'development', version: '0.1.0', architecture: 'arm64' });
+    const staging = join(root, 'staging');
+    const appDir = join(staging, id.appName);
+    await mkdir(join(appDir, 'Contents', 'MacOS'), { recursive: true });
+    await writeFile(join(appDir, 'Contents', 'MacOS', 'windshare'), '#!/bin/sh\nexit 0\n');
+    await chmod(join(appDir, 'Contents', 'MacOS', 'windshare'), 0o755);
+    await writeMacosMeta(staging, id);
+    for (const script of ['install.sh', 'uninstall.sh']) {
+      const dest = join(staging, script);
+      await copyFile(join(desktopDir, 'install', 'macos', script), dest);
+      await chmod(dest, 0o755);
+    }
+
+    const destdir = join(root, 'destdir');
+    const installRes = spawnSync('bash', [join(staging, 'install.sh'), '--system'], {
+      env: { ...process.env, DESTDIR: destdir },
+      encoding: 'utf8',
+    });
+    assert.equal(installRes.status, 0, installRes.stderr);
+    assert.ok(existsSync(join(destdir, 'Applications', id.appName, 'Contents', 'MacOS', 'windshare')));
+    assert.ok(existsSync(join(destdir, 'usr', 'local', 'bin', id.binName)));
+
+    const uninstallRes = spawnSync('bash', [join(staging, 'uninstall.sh'), '--system'], {
+      env: { ...process.env, DESTDIR: destdir },
+      encoding: 'utf8',
+    });
+    assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
+    assert.equal(existsSync(join(destdir, 'Applications', id.appName)), false);
+    assert.equal(existsSync(join(destdir, 'usr', 'local', 'bin', id.binName)), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

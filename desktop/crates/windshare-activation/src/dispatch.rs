@@ -1,19 +1,27 @@
 use crate::{
-    Activation, ActivationToken, DispatchAck, DispatchEnvelope, EntrySource,
-    ForegroundPresentation, IntentId, Phase, Reply, Request,
+    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, Phase, Reply,
+    Request,
     server::{ExchangeFailure, exchange},
-    transport::{Channel, ExitOutcome, OwnerProcess, Transport},
+    transport::{ExitOutcome, OwnerProcess, Transport},
 };
+#[cfg(any(windows, target_os = "linux", test))]
+use crate::{DispatchAck, DispatchEnvelope, transport::Channel};
+#[cfg(any(windows, target_os = "linux", test))]
 use std::{
     io,
-    path::Path,
     process::{Child, ExitStatus},
+};
+use std::{
+    path::Path,
     time::{Duration, Instant},
 };
 
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(any(windows, target_os = "linux", test))]
 pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(windows, target_os = "linux", test))]
 pub const REJECT_REAP_GRACE: Duration = Duration::from_millis(250);
+#[cfg(any(windows, target_os = "linux", test))]
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
 // Cap owner spawns so a broken executable or race loop can never turn into a
@@ -213,7 +221,9 @@ enum DeliveryFailure {
 
 #[cfg(windows)]
 const FILE_MANAGER_LABEL: &str = "Explorer";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const FILE_MANAGER_LABEL: &str = "Finder";
+#[cfg(not(any(windows, target_os = "macos")))]
 const FILE_MANAGER_LABEL: &str = "your file manager";
 
 fn delivery_error(activation: &Activation, failure: DeliveryFailure) -> String {
@@ -261,6 +271,7 @@ const fn activation_id(activation: &Activation) -> Option<IntentId> {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 pub enum HandoffSendError {
     /// Dispatcher cooperatively rejected the handoff and is exiting cleanly.
     Rejected(String),
@@ -272,6 +283,7 @@ pub enum HandoffSendError {
 /// # Errors
 /// Distinguishes a cooperative [`DispatchAck::Rejected`] from transport failures so
 /// callers can let a cleanly exiting dispatcher flush diagnostics before reaping it.
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn send_handoff<C: Channel>(
     channel: &C,
     envelope: &DispatchEnvelope,
@@ -303,6 +315,7 @@ pub fn send_handoff<C: Channel>(
 /// manager can surface the concrete failure instead of a generic socket EOF.
 /// # Errors
 /// Returns envelope decode, validation, `before_ack`, or acknowledgment I/O failures.
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn receive_handoff<C: Channel, F>(
     channel: &C,
     deadline: Instant,
@@ -324,6 +337,7 @@ where
     Ok(envelope)
 }
 
+#[cfg(any(windows, target_os = "linux", test))]
 fn receive_and_prepare<C: Channel, F>(
     channel: &C,
     deadline: Instant,
@@ -343,6 +357,7 @@ where
 /// Polls a direct child process until it exits or `deadline` elapses.
 /// # Errors
 /// Returns OS errors from `Child::try_wait`.
+#[cfg(any(windows, target_os = "linux", test))]
 pub fn wait_child_exit_until(
     child: &mut Child,
     deadline: Instant,

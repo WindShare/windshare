@@ -139,18 +139,24 @@ fn run_owner(
     }
     let application_controller = controller.clone();
     let event_application = application.clone();
-    apply_startup_activation_token(
+    let app = apply_startup_activation_token(
         gpui_platform::application()
             .with_assets(crate::DesktopAssets)
             .with_quit_mode(gpui::QuitMode::LastWindowClosed),
         activation_token,
-    )
-    .run(move |cx| {
+    );
+    #[cfg(target_os = "macos")]
+    register_macos_app_callbacks(&app, &application);
+    app.run(move |cx| {
         windshare_ui::init(cx);
         crate::preferences::init(cx);
         crate::artwork::Artwork::preload();
+        #[cfg(target_os = "macos")]
+        let mut macos_services = install_macos_services(&event_application);
         let quit_application = event_application.clone();
         cx.on_app_quit(move |_| {
+            #[cfg(target_os = "macos")]
+            drop(macos_services.take());
             // OS quit paths also seal admission. Joining belongs after the event
             // loop so network cleanup cannot exhaust GPUI's short quit budget.
             quit_application.begin_shutdown();
@@ -204,4 +210,51 @@ fn run_owner(
     // Keep process ownership until cleanup settles, without keeping a window open.
     application.begin_shutdown();
     controller.join().map_err(RunError::Shutdown)
+}
+
+#[cfg(target_os = "macos")]
+fn register_macos_app_callbacks(app: &gpui::Application, application: &application::Application) {
+    let open_application = application.clone();
+    app.on_open_urls(move |urls| {
+        match windshare_activation::macos::parse_open_urls(&urls).and_then(|roots| {
+            let intent = windshare_activation::ShareIntent::new(
+                windshare_activation::EntrySource::FileManager,
+                roots,
+            );
+            open_application.submit_external(Activation::ShareSelection(intent))
+        }) {
+            Ok(()) => {
+                tracing::info!(
+                    event = "activation.macos_open_urls_accepted",
+                    count = urls.len()
+                );
+            }
+            Err(message) => {
+                tracing::warn!(
+                    event = "activation.macos_open_urls_rejected",
+                    count = urls.len(),
+                    reason = %message
+                );
+                open_application.record_external_error(message);
+            }
+        }
+    });
+    let reopen_application = application.clone();
+    app.on_reopen(move |_cx| {
+        let _ = reopen_application.submit_external(Activation::ShowWindow);
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_services(
+    application: &application::Application,
+) -> Option<windshare_activation::macos::services::ServicesRegistration> {
+    let services_application = application.clone();
+    windshare_activation::macos::services::install(move |roots| {
+        let intent = windshare_activation::ShareIntent::new(
+            windshare_activation::EntrySource::FileManager,
+            roots,
+        );
+        services_application.submit_external(Activation::ShareSelection(intent))
+    })
 }

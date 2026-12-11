@@ -83,6 +83,7 @@ impl Listener {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub fn accept_until(&self, deadline: Instant) -> anyhow::Result<Option<Connection>> {
         match self.accept_outcome(deadline) {
             AcceptOutcome::Accepted(connection) => Ok(Some(connection)),
@@ -112,12 +113,12 @@ impl Listener {
     }
 
     #[cfg(test)]
-    pub(super) fn raw_fd(&self) -> i32 {
+    pub fn raw_fd(&self) -> i32 {
         self.listener.as_raw_fd()
     }
 
     #[cfg(test)]
-    pub(super) const fn from_raw_for_test(listener: UnixListener, path: PathBuf) -> Self {
+    pub const fn from_raw_for_test(listener: UnixListener, path: PathBuf) -> Self {
         Self { listener, path }
     }
 }
@@ -130,6 +131,7 @@ impl Drop for Listener {
 
 pub struct Connection {
     stream: UnixStream,
+    #[cfg(any(target_os = "linux", test))]
     pub peer: PeerCredentials,
 }
 
@@ -144,7 +146,16 @@ impl Connection {
                 "activation socket belongs to another user",
             ));
         }
-        Ok(Self { stream, peer })
+        tracing::debug!(
+            event = "activation.unix_connected",
+            peer_pid = peer.pid,
+            peer_uid = peer.uid
+        );
+        Ok(Self {
+            stream,
+            #[cfg(any(target_os = "linux", test))]
+            peer,
+        })
     }
 
     fn from_accepted(stream: UnixStream) -> anyhow::Result<Self> {
@@ -155,7 +166,16 @@ impl Connection {
             "rejected activation client from uid {}",
             peer.uid
         );
-        Ok(Self { stream, peer })
+        tracing::debug!(
+            event = "activation.unix_accepted",
+            peer_pid = peer.pid,
+            peer_uid = peer.uid
+        );
+        Ok(Self {
+            stream,
+            #[cfg(any(target_os = "linux", test))]
+            peer,
+        })
     }
 
     pub fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
@@ -236,6 +256,7 @@ fn remove_stale_socket(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     let mut cred = libc::ucred {
         pid: 0,
@@ -266,11 +287,45 @@ fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
     Ok(PeerCredentials { pid, uid: cred.uid })
 }
 
+#[cfg(target_os = "macos")]
+fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: `uid` and `gid` are valid writable out-parameters for `getpeereid`.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &raw mut uid, &raw mut gid) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::pid_t>())
+        .expect("pid_t size fits socklen_t");
+    // SAFETY: `pid` and `len` are valid writable buffers matching `LOCAL_PEERPID`.
+    let pid_rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if pid_rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let pid = u32::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "peer credentials reported a negative pid",
+        )
+    })?;
+    Ok(PeerCredentials { pid, uid })
+}
+
 // Only unrecoverable structural errors on the listening descriptor are fatal.
 // Resource exhaustion (EMFILE/ENFILE/ENOMEM/ENOBUFS), peer aborts (ECONNABORTED),
 // policy denials (EPERM/EACCES), and unknown errors remain retryable so the
 // single-instance listener can recover once conditions clear.
-pub(super) const fn is_fatal_accept_errno(errno: i32) -> bool {
+pub const fn is_fatal_accept_errno(errno: i32) -> bool {
     matches!(
         errno,
         libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP
@@ -279,7 +334,7 @@ pub(super) const fn is_fatal_accept_errno(errno: i32) -> bool {
 
 // On `poll(2)`, `EBADF` means the descriptor is permanently invalid, whereas
 // `ENOMEM` and `EINVAL` (e.g. `nfds > RLIMIT_NOFILE`) reflect transient limits.
-pub(super) const fn is_fatal_poll_errno(errno: i32) -> bool {
+pub const fn is_fatal_poll_errno(errno: i32) -> bool {
     errno == libc::EBADF
 }
 

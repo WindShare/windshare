@@ -115,15 +115,8 @@ impl Drop for Buffer {
 
 fn library_path() -> Result<PathBuf> {
     // Tests use their own build output; relocated applications only trust the
-    // packaged sibling, independently of the working directory or search path.
-    let directory = if cfg!(test) {
-        PathBuf::from(env!("OUT_DIR"))
-    } else {
-        std::env::current_exe()?
-            .parent()
-            .context("executable directory")?
-            .to_path_buf()
-    };
+    // packaged sibling (or `Contents/Frameworks` inside a macOS `.app` bundle),
+    // independently of the working directory or search path.
     let name = if cfg!(target_os = "windows") {
         "windshare_host.dll"
     } else if cfg!(target_os = "macos") {
@@ -131,5 +124,33 @@ fn library_path() -> Result<PathBuf> {
     } else {
         "libwindshare_host.so"
     };
-    Ok(directory.join(name))
+    if cfg!(test) {
+        return Ok(PathBuf::from(env!("OUT_DIR")).join(name));
+    }
+    let executable = std::env::current_exe()?;
+    resolve_library_path(&executable, cfg!(target_os = "macos"), name, |candidate| {
+        candidate.is_file()
+    })
+}
+
+fn resolve_library_path(
+    executable: &std::path::Path,
+    is_macos: bool,
+    library_name: &str,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Result<PathBuf> {
+    let directory = executable.parent().context("executable directory")?;
+    if is_macos
+        && directory.file_name() == Some(std::ffi::OsStr::new("MacOS"))
+        && let Some(contents) = directory.parent()
+        && contents.file_name() == Some(std::ffi::OsStr::new("Contents"))
+    {
+        // Apple bundle sealing (`codesign --strict` / notarization) expects embedded
+        // dylibs under `Contents/Frameworks` rather than `Contents/MacOS`.
+        let framework_library = contents.join("Frameworks").join(library_name);
+        if exists(&framework_library) {
+            return Ok(framework_library);
+        }
+    }
+    Ok(directory.join(library_name))
 }
