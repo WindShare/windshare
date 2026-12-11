@@ -110,10 +110,252 @@ end;
 `;
 }
 
+function renderPathHelpers({ innoAppId, assertInnoSafe }) {
+  const escapedInnoAppId = escapePascalString(innoAppId, 'innoAppId', assertInnoSafe);
+  return `
+const
+  USER_ENV_SUBKEY = 'Environment';
+  USER_PATH_VALUE_NAME = 'Path';
+  UNINSTALL_REG_SUBKEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{${escapedInnoAppId}}_is1';
+  MANAGED_PATH_VALUE_NAME = 'WindShareManagedPathDir';
+
+var
+  ManagedUserPathDir: String;
+
+function ExpandEnvironmentStringsW(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
+  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+
+function ExpandEnvPath(const Value: String): String;
+var
+  Buffer: String;
+  Needed: DWORD;
+begin
+  Result := Value;
+  if Pos('%', Value) = 0 then
+    Exit;
+  SetLength(Buffer, 4096);
+  Needed := ExpandEnvironmentStringsW(Value, Buffer, Length(Buffer));
+  if (Needed > 1) and (Needed <= Length(Buffer)) then
+    Result := Copy(Buffer, 1, Needed - 1);
+end;
+
+function NormalizePathEntry(const Value: String): String;
+var
+  S: String;
+begin
+  S := Trim(Value);
+  if (Length(S) >= 2) and (S[1] = '"') and (S[Length(S)] = '"') then
+    S := Copy(S, 2, Length(S) - 2);
+  S := Trim(ExpandEnvPath(S));
+  while (Length(S) > 3) and (S[Length(S)] = '\\') do
+    Delete(S, Length(S), 1);
+  Result := Lowercase(S);
+end;
+
+function LoadManagedUserPathDir: String;
+var
+  Recorded: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, MANAGED_PATH_VALUE_NAME, Recorded) then
+    Result := Trim(Recorded);
+end;
+
+procedure SaveManagedUserPathDir(const Dir: String);
+begin
+  if Trim(Dir) = '' then
+    RegDeleteValue(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, MANAGED_PATH_VALUE_NAME)
+  else if not RegWriteStringValue(HKEY_CURRENT_USER, UNINSTALL_REG_SUBKEY, MANAGED_PATH_VALUE_NAME, Dir) then
+    Log('Warning: could not record installer-managed user PATH entry ' + Dir + '.');
+end;
+
+function UserPathContainsDir(const Dir: String): Boolean;
+var
+  CurrentPath, Remaining, Entry, NormalizedTarget: String;
+  SepPos: Integer;
+begin
+  Result := False;
+  NormalizedTarget := NormalizePathEntry(Dir);
+  if NormalizedTarget = '' then
+    Exit;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, USER_ENV_SUBKEY, USER_PATH_VALUE_NAME, CurrentPath) then
+    Exit;
+  Remaining := CurrentPath;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+    if NormalizePathEntry(Entry) = NormalizedTarget then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function AddDirToUserPath(const Dir: String; var Added: Boolean): Boolean;
+var
+  CurrentPath, NormalizedTarget, NewPath: String;
+begin
+  Added := False;
+  Result := True;
+  NormalizedTarget := NormalizePathEntry(Dir);
+  if NormalizedTarget = '' then
+    Exit;
+  if UserPathContainsDir(Dir) then
+    Exit;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, USER_ENV_SUBKEY, USER_PATH_VALUE_NAME, CurrentPath) then
+    CurrentPath := '';
+  if CurrentPath = '' then
+    NewPath := Dir
+  else if CurrentPath[Length(CurrentPath)] = ';' then
+    NewPath := CurrentPath + Dir
+  else
+    NewPath := CurrentPath + ';' + Dir;
+  // Preserve REG_EXPAND_SZ so %USERPROFILE% and similar references in user PATH keep expanding.
+  Result := RegWriteExpandStringValue(HKEY_CURRENT_USER, USER_ENV_SUBKEY, USER_PATH_VALUE_NAME, NewPath);
+  Added := Result;
+end;
+
+function RemoveDirFromUserPath(const Dir: String): Boolean;
+var
+  CurrentPath, Remaining, Entry, NormalizedTarget, Rebuilt: String;
+  SepPos: Integer;
+  Changed: Boolean;
+begin
+  Result := True;
+  NormalizedTarget := NormalizePathEntry(Dir);
+  if NormalizedTarget = '' then
+    Exit;
+  if not RegQueryStringValue(HKEY_CURRENT_USER, USER_ENV_SUBKEY, USER_PATH_VALUE_NAME, CurrentPath) then
+    Exit;
+  Remaining := CurrentPath;
+  Rebuilt := '';
+  Changed := False;
+  while Remaining <> '' do
+  begin
+    SepPos := Pos(';', Remaining);
+    if SepPos > 0 then
+    begin
+      Entry := Copy(Remaining, 1, SepPos - 1);
+      Delete(Remaining, 1, SepPos);
+    end
+    else
+    begin
+      Entry := Remaining;
+      Remaining := '';
+    end;
+    if Trim(Entry) = '' then
+      Continue;
+    if NormalizePathEntry(Entry) = NormalizedTarget then
+    begin
+      Changed := True;
+      Continue;
+    end;
+    if Rebuilt = '' then
+      Rebuilt := Entry
+    else
+      Rebuilt := Rebuilt + ';' + Entry;
+  end;
+  if Changed then
+    Result := RegWriteExpandStringValue(HKEY_CURRENT_USER, USER_ENV_SUBKEY, USER_PATH_VALUE_NAME, Rebuilt);
+end;
+
+procedure ReconcileUserPath(const AppDir: String; const AddToPath: Boolean);
+var
+  NormalizedAppDir, NormalizedManagedDir: String;
+  Added: Boolean;
+begin
+  NormalizedAppDir := NormalizePathEntry(AppDir);
+  NormalizedManagedDir := NormalizePathEntry(ManagedUserPathDir);
+
+  if not AddToPath then
+  begin
+    if ManagedUserPathDir <> '' then
+    begin
+      if RemoveDirFromUserPath(ManagedUserPathDir) then
+      begin
+        Log('Removed installer-managed user PATH entry: ' + ManagedUserPathDir);
+        ManagedUserPathDir := '';
+      end
+      else
+        Log('Warning: could not remove installer-managed user PATH entry: ' + ManagedUserPathDir);
+    end
+    else
+      Log('Skipping user PATH removal because no installer-managed entry is recorded.');
+    SaveManagedUserPathDir(ManagedUserPathDir);
+    Exit;
+  end;
+
+  if (ManagedUserPathDir <> '') and (NormalizedManagedDir <> NormalizedAppDir) then
+  begin
+    if not RemoveDirFromUserPath(ManagedUserPathDir) then
+    begin
+      Log('Warning: could not remove previous installer-managed user PATH entry: ' + ManagedUserPathDir);
+      SaveManagedUserPathDir(ManagedUserPathDir);
+      Exit;
+    end;
+    Log('Removed previous installer-managed user PATH entry after directory change: ' + ManagedUserPathDir);
+    ManagedUserPathDir := '';
+    NormalizedManagedDir := '';
+  end;
+
+  if not AddDirToUserPath(AppDir, Added) then
+  begin
+    Log('Warning: could not add ' + AppDir + ' to user PATH.');
+    SaveManagedUserPathDir(ManagedUserPathDir);
+    Exit;
+  end;
+
+  if Added then
+  begin
+    ManagedUserPathDir := AppDir;
+    Log('Added installer-managed user PATH entry: ' + AppDir);
+  end
+  else if (ManagedUserPathDir <> '') and (NormalizedManagedDir = NormalizedAppDir) then
+  begin
+    ManagedUserPathDir := AppDir;
+    Log('Preserved existing installer-managed user PATH entry: ' + AppDir);
+  end
+  else
+  begin
+    // Leave pre-existing entries unmanaged so unchecking addtopath or uninstalling never
+    // removes a PATH entry created manually or by the standalone wind CLI installer.
+    Log('User PATH already contains ' + AppDir + '; leaving existing entry unmanaged.');
+  end;
+
+  SaveManagedUserPathDir(ManagedUserPathDir);
+end;
+
+procedure RemoveManagedUserPath;
+begin
+  if ManagedUserPathDir = '' then
+  begin
+    Log('No installer-managed user PATH entry recorded; leaving user PATH unchanged during uninstall.');
+    Exit;
+  end;
+  if RemoveDirFromUserPath(ManagedUserPathDir) then
+    Log('Removed installer-managed user PATH entry during uninstall: ' + ManagedUserPathDir)
+  else
+    Log('Warning: could not remove installer-managed user PATH entry during uninstall: ' + ManagedUserPathDir);
+end;
+`;
+}
+
 export function renderInnoCodeSection({
   isSparseMsix,
   isDevelopment,
   includeCli,
+  innoAppId,
   packageName,
   clsid,
   verbKey,
@@ -127,6 +369,9 @@ export function renderInnoCodeSection({
     verbKey,
     assertInnoSafe,
   });
+  const pathHelpers = includeCli
+    ? renderPathHelpers({ innoAppId, assertInnoSafe })
+    : '';
 
   const postInstallRegistration = isSparseMsix
     ? `    if WizardIsTaskSelected('contextmenu') then
@@ -159,16 +404,29 @@ export function renderInnoCodeSection({
     : `    RemoveClassicContextMenu;
 `;
 
+  const preInstallStep = includeCli
+    ? `  if CurStep = ssInstall then
+    // Snapshot prior PATH ownership before Setup updates the Uninstall registry key.
+    ManagedUserPathDir := LoadManagedUserPathDir
+  else if CurStep = ssPostInstall then`
+    : `  if CurStep = ssPostInstall then`;
+
   const postInstallPathUpdate = includeCli
-    ? `    if WizardIsTaskSelected('addtopath') then
-      AddDirToUserPath(ExpandConstant('{app}'))
-    else
-      RemoveDirFromUserPath(ExpandConstant('{app}'));
+    ? `    ReconcileUserPath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
 `
     : '';
 
-  const postUninstallPathUpdate = includeCli
-    ? `    RemoveDirFromUserPath(ExpandConstant('{app}'));
+  const uninstallPathSnapshot = includeCli
+    ? `    // Read PATH ownership before Inno Setup deletes its Uninstall registry key.
+    ManagedUserPathDir := LoadManagedUserPathDir;
+`
+    : '';
+
+  const postUninstallStep = includeCli
+    ? `  else if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveManagedUserPath;
+  end;
 `
     : '';
 
@@ -198,9 +456,6 @@ const
   FILE_ATTRIBUTE_NORMAL_FLAG = $80;
   ERROR_SHARING_VIOLATION_CODE = 32;
   INVALID_HANDLE = -1;
-
-function ExpandEnvironmentStringsW(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
-  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
 
 function CreateFileW(
   lpFileName: String;
@@ -244,114 +499,7 @@ function HasRunningAppFiles(const AppDir: String): Boolean;
 begin
 ${runningFilesCheck}
 end;
-
-function ExpandEnvPath(const Value: String): String;
-var
-  Buffer: String;
-  Needed: DWORD;
-begin
-  Result := Value;
-  if Pos('%', Value) = 0 then
-    Exit;
-  SetLength(Buffer, 4096);
-  Needed := ExpandEnvironmentStringsW(Value, Buffer, Length(Buffer));
-  if (Needed > 1) and (Needed <= Length(Buffer)) then
-    Result := Copy(Buffer, 1, Needed - 1);
-end;
-
-function NormalizePathEntry(const Value: String): String;
-var
-  S: String;
-begin
-  S := Trim(Value);
-  if (Length(S) >= 2) and (S[1] = '"') and (S[Length(S)] = '"') then
-    S := Copy(S, 2, Length(S) - 2);
-  S := Trim(ExpandEnvPath(S));
-  while (Length(S) > 3) and (S[Length(S)] = '\\') do
-    Delete(S, Length(S), 1);
-  Result := Lowercase(S);
-end;
-
-procedure AddDirToUserPath(const Dir: String);
-var
-  CurrentPath, Remaining, Entry, NormalizedTarget, NewPath: String;
-  SepPos: Integer;
-begin
-  NormalizedTarget := NormalizePathEntry(Dir);
-  if NormalizedTarget = '' then
-    Exit;
-  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', CurrentPath) then
-    CurrentPath := '';
-  Remaining := CurrentPath;
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-    if NormalizePathEntry(Entry) = NormalizedTarget then
-      Exit;
-  end;
-  if CurrentPath = '' then
-    NewPath := Dir
-  else if CurrentPath[Length(CurrentPath)] = ';' then
-    NewPath := CurrentPath + Dir
-  else
-    NewPath := CurrentPath + ';' + Dir;
-  // Preserve REG_EXPAND_SZ so %USERPROFILE% and similar references in user PATH keep expanding.
-  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
-end;
-
-procedure RemoveDirFromUserPath(const Dir: String);
-var
-  CurrentPath, Remaining, Entry, NormalizedTarget, Rebuilt: String;
-  SepPos: Integer;
-  Changed: Boolean;
-begin
-  NormalizedTarget := NormalizePathEntry(Dir);
-  if NormalizedTarget = '' then
-    Exit;
-  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', CurrentPath) then
-    Exit;
-  Remaining := CurrentPath;
-  Rebuilt := '';
-  Changed := False;
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-    if Trim(Entry) = '' then
-      Continue;
-    if NormalizePathEntry(Entry) = NormalizedTarget then
-    begin
-      Changed := True;
-      Continue;
-    end;
-    if Rebuilt = '' then
-      Rebuilt := Entry
-    else
-      Rebuilt := Rebuilt + ';' + Entry;
-  end;
-  if Changed then
-    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Rebuilt);
-end;
-
+${pathHelpers}
 function SameVolume(const PathA, PathB: String): Boolean;
 begin
   Result := (ExtractFileDrive(PathA) <> '') and
@@ -510,7 +658,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 ${stepVars}begin
-  if CurStep = ssPostInstall then
+${preInstallStep}
   begin
 ${postInstallRegistration}${postInstallPathUpdate}  end;
 end;
@@ -519,11 +667,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 ${stepVars}begin
   if CurUninstallStep = usUninstall then
   begin
-${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
-  end
-  else if CurUninstallStep = usPostUninstall then
-  begin
-${postUninstallPathUpdate}  end;
-end;
+${uninstallPathSnapshot}${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
+  end${postUninstallStep ? `\n${postUninstallStep}` : ';\n'}end;
 `;
 }

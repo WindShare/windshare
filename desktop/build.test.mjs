@@ -255,10 +255,37 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share.*ExplorerCommandHandler.*\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}/u);
   assert.match(classicIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share.*MultiSelectModel.*Player/u);
   assert.match(classicIss, /RemoveStaleSparsePackageIfPresent/u);
-  assert.match(classicIss, /RemoveDirFromUserPath\(ExpandConstant\('\{app\}'\)\)/u);
+  // PATH cleanup must be ownership-scoped so unchecking addtopath or uninstalling never
+  // removes a pre-existing user or standalone-CLI PATH entry.
+  assert.doesNotMatch(classicIss, /RemoveDirFromUserPath\(ExpandConstant\('\{app\}'\)\)/u);
+  assert.match(classicIss, /UNINSTALL_REG_SUBKEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B\}_is1';/u);
+  assert.match(classicIss, /MANAGED_PATH_VALUE_NAME = 'WindShareManagedPathDir';/u);
+  assert.match(classicIss, /if CurStep = ssInstall then[\s\S]*ManagedUserPathDir := LoadManagedUserPathDir/u);
+  assert.match(classicIss, /ReconcileUserPath\(ExpandConstant\('\{app\}'\), WizardIsTaskSelected\('addtopath'\)\);/u);
+  assert.match(classicIss, /if CurUninstallStep = usUninstall then[\s\S]*ManagedUserPathDir := LoadManagedUserPathDir;/u);
+  assert.match(classicIss, /else if CurUninstallStep = usPostUninstall then[\s\S]*RemoveManagedUserPath;/u);
   assert.match(classicIss, /RegWriteExpandStringValue/u);
   assert.doesNotMatch(classicIss, /identity\.msix/u);
   assert.doesNotMatch(classicIss, /register-identity\.ps1/u);
+
+  const devClassicIss = renderInnoScript({
+    config: devDefault.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-windows-amd64-debug',
+    displayVersion: devDefault.displayVersion,
+  });
+  assert.match(devClassicIss, /UNINSTALL_REG_SUBKEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\\{9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2\}_is1';/u);
+
+  const noCliIss = renderInnoScript({
+    config: unsignedRelease.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-v0.3.2-windows-amd64',
+    displayVersion: unsignedRelease.displayVersion,
+    includeCli: false,
+  });
+  assert.doesNotMatch(noCliIss, /addtopath|ReconcileUserPath|RemoveManagedUserPath/u);
 
   const signedRelease = resolveWindowsPackagingPlan({
     channel: 'release',
