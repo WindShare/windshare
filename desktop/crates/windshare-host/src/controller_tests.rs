@@ -25,7 +25,7 @@ fn controller() -> (Controller, mpsc::Receiver<Command>) {
 
 fn intent(name: &str) -> ShareIntent {
     ShareIntent::new(
-        EntrySource::Explorer,
+        EntrySource::FileManager,
         vec![std::env::current_dir().unwrap().join(name)],
     )
 }
@@ -109,7 +109,10 @@ fn unsupported_native_paths_remain_visible_without_unicode_replacement() {
         .unwrap()
         .join(OsString::from_wide(&[0xd800]));
     controller
-        .create(ShareIntent::new(EntrySource::Explorer, vec![path.clone()]))
+        .create(ShareIntent::new(
+            EntrySource::FileManager,
+            vec![path.clone()],
+        ))
         .unwrap();
     let model = controller.model();
     let operation = &model.operations[0];

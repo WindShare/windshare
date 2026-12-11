@@ -1,5 +1,5 @@
 use super::{
-    Scope, dispatch,
+    Scope,
     provenance::{AcquisitionContext, Provenance, SAVE_LOCALLY},
 };
 use crate::{Activation, EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
@@ -89,9 +89,10 @@ fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyho
     operation.ReportDataRetrieved()?;
     tracing::info!(event = "activation.system_data_retrieved", intent_id = %intent.id, count,
         elapsed_ms = started.elapsed().as_millis());
-    dispatch::deliver(
+    crate::dispatch::deliver(
         &Scope::current()?,
         &Activation::ShareSelection(intent.clone()),
+        None,
         &std::env::current_exe()?,
     )?;
     operation.ReportCompleted()?;

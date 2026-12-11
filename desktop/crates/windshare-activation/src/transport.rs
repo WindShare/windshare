@@ -1,0 +1,76 @@
+use crate::{ActivationToken, ForegroundPresentation};
+use serde::{Serialize, de::DeserializeOwned};
+use std::{path::Path, process::Child, time::Instant};
+
+pub trait Channel {
+    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()>;
+    fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitOutcome {
+    Success,
+    Failed(Option<i32>),
+}
+
+impl std::fmt::Display for ExitOutcome {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Success => formatter.write_str("0"),
+            Self::Failed(Some(code)) => write!(formatter, "exit code {code}"),
+            Self::Failed(None) => formatter.write_str("terminated by signal"),
+        }
+    }
+}
+
+pub trait OwnerProcess {
+    fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>>;
+}
+
+impl OwnerProcess for Child {
+    fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
+        Ok(self.try_wait()?.map(|status| {
+            if status.success() {
+                ExitOutcome::Success
+            } else {
+                ExitOutcome::Failed(status.code())
+            }
+        }))
+    }
+}
+
+pub enum AcceptOutcome<C> {
+    Accepted(C),
+    TimedOut,
+    Retryable(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+pub trait Transport: Clone + Send + 'static {
+    type Owner;
+    type Listener: Send + 'static;
+    type Conn: Channel;
+    type Process: OwnerProcess;
+
+    fn endpoint_label(&self) -> String;
+    fn elect(&self) -> anyhow::Result<Option<Self::Owner>>;
+    fn bind_owner(&self) -> anyhow::Result<Self::Listener>;
+    fn accept(&self, listener: &mut Self::Listener, deadline: Instant)
+    -> AcceptOutcome<Self::Conn>;
+    fn after_serve(
+        &self,
+        _listener: &mut Self::Listener,
+        _connection: Self::Conn,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn connect_owner(&self, allow_foreground: bool) -> anyhow::Result<Self::Conn>;
+    fn spawn_owner(
+        &self,
+        executable: &Path,
+        activation_token: Option<&ActivationToken>,
+    ) -> anyhow::Result<Self::Process>;
+    /// Foreground behavior for the follow-up `Activate` request after this
+    /// transport spawns a fresh owner process.
+    fn foreground_after_spawn(&self) -> ForegroundPresentation;
+}

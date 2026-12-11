@@ -1,6 +1,6 @@
 use super::{
     Runtime,
-    application::{Application, Presentation},
+    application::{Application, ForegroundRequest},
     session::QuitState,
 };
 use crate::{
@@ -11,7 +11,44 @@ use crate::{
 };
 use gpui::{Context, Window};
 use std::time::{Instant, SystemTime};
+use windshare_activation::{ActivationToken, PresentAction, PresentTrigger};
 use windshare_ui::{Icon, Tone};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FallbackPresentation {
+    ColdStart,
+    InAppRecovery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DeferredPresentation {
+    ColdStart,
+    External(Option<ActivationToken>),
+    InAppRecovery,
+}
+
+impl DeferredPresentation {
+    const fn as_trigger(&self) -> PresentTrigger<'_> {
+        match self {
+            Self::ColdStart => PresentTrigger::ColdStart,
+            Self::External(token) => PresentTrigger::External(token.as_ref()),
+            Self::InAppRecovery => PresentTrigger::InAppRecovery,
+        }
+    }
+}
+
+pub(super) fn resolve_presentation(
+    external: Option<ForegroundRequest>,
+    fallback: Option<FallbackPresentation>,
+) -> Option<DeferredPresentation> {
+    if let Some(foreground) = external {
+        return Some(DeferredPresentation::External(foreground.into_token()));
+    }
+    fallback.map(|fallback| match fallback {
+        FallbackPresentation::ColdStart => DeferredPresentation::ColdStart,
+        FallbackPresentation::InAppRecovery => DeferredPresentation::InAppRecovery,
+    })
+}
 
 impl Desktop {
     pub fn observe_activations(application: Application, window: &Window, cx: &Context<Self>) {
@@ -26,28 +63,54 @@ impl Desktop {
         .detach();
     }
 
-    pub fn consume_activations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drains queued shares and external foreground requests.
+    pub(super) fn consume_activations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.consume_activations_inner(None, window, cx);
+    }
+
+    /// Drains queued shares and presents the window using any queued external foreground
+    /// request, or `fallback` when no external request was queued.
+    pub(super) fn consume_activations_or_present(
+        &mut self,
+        fallback: FallbackPresentation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.consume_activations_inner(Some(fallback), window, cx);
+    }
+
+    fn consume_activations_inner(
+        &mut self,
+        fallback: Option<FallbackPresentation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Runtime::Native(session) = &mut self.runtime else {
             return;
         };
-        let pending = session.application.drain();
-        for presentation in pending {
-            if let Presentation::Share(id) = presentation {
-                self.present_native_operation(&id, window, cx);
-            }
-            #[cfg(windows)]
-            window.defer(cx, |window, _| {
-                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                if let Ok(RawWindowHandle::Win32(handle)) =
-                    HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
-                {
-                    windshare_activation::windows::window::present(handle.hwnd.get());
-                }
-            });
-            #[cfg(not(windows))]
-            window.activate_window();
-            cx.activate(true);
+        let pending = session.application.drain_pending();
+        for operation_id in pending.shares {
+            self.present_native_operation(&operation_id, window, cx);
         }
+        let Some(target) = resolve_presentation(pending.foreground, fallback) else {
+            return;
+        };
+        window.defer(cx, move |window, cx| {
+            let is_foreground = Self::window_is_foreground(window);
+            match windshare_activation::present_window(window, target.as_trigger(), is_foreground) {
+                PresentAction::Handled => {}
+                PresentAction::FallbackActivate => {
+                    window.activate_window();
+                    // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
+                    // treat `App::activate` as a no-op.
+                    cx.activate(true);
+                }
+            }
+        });
+    }
+
+    fn window_is_foreground(window: &Window) -> bool {
+        window.is_visible() && window.is_window_active()
     }
 
     pub(super) fn present_native_operation(

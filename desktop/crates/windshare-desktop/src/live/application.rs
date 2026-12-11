@@ -3,7 +3,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 use windshare_activation::{
-    Activation, IntentId, Phase, Reply, Request, ShareIntent, protocol::PRESENTATION_CAPACITY,
+    Activation, ActivationToken, ForegroundPresentation, IntentId, Phase, Reply, Request,
+    ShareIntent, protocol::PRESENTATION_CAPACITY,
 };
 use windshare_host::Controller;
 
@@ -35,15 +36,52 @@ enum Lifetime<Owner> {
 }
 struct State<Owner> {
     lifetime: Lifetime<Owner>,
-    pending: VecDeque<Presentation>,
+    pending_shares: VecDeque<String>,
+    foreground: Option<ForegroundRequest>,
     presented: HashSet<IntentId>,
     generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Presentation {
-    ShowWindow,
-    Share(String),
+pub enum ForegroundRequest {
+    Focus,
+    WithToken(ActivationToken),
+}
+
+impl ForegroundRequest {
+    fn from_presentation(presentation: ForegroundPresentation) -> Option<Self> {
+        match presentation {
+            ForegroundPresentation::AlreadyHandled => None,
+            ForegroundPresentation::Focus => Some(Self::Focus),
+            ForegroundPresentation::WithToken(token) => Some(Self::WithToken(token)),
+        }
+    }
+
+    pub fn into_token(self) -> Option<ActivationToken> {
+        match self {
+            Self::Focus => None,
+            Self::WithToken(token) => Some(token),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingPresentations {
+    pub shares: Vec<String>,
+    pub foreground: Option<ForegroundRequest>,
+}
+
+fn merge_foreground(
+    current: &mut Option<ForegroundRequest>,
+    incoming: Option<ForegroundRequest>,
+) -> bool {
+    match (current.as_ref(), incoming) {
+        (_, None) | (Some(_), Some(ForegroundRequest::Focus)) => false,
+        (None, Some(request)) | (Some(_), Some(request @ ForegroundRequest::WithToken(_))) => {
+            *current = Some(request);
+            true
+        }
+    }
 }
 
 impl<Owner: ShareOwner> Application<Owner> {
@@ -53,7 +91,8 @@ impl<Owner: ShareOwner> Application<Owner> {
             instance: IntentId::new(),
             state: Arc::new(Mutex::new(State {
                 lifetime: Lifetime::Starting,
-                pending: VecDeque::new(),
+                pending_shares: VecDeque::new(),
+                foreground: None,
                 presented: HashSet::new(),
                 generation: 0,
             })),
@@ -84,20 +123,29 @@ impl<Owner: ShareOwner> Application<Owner> {
             Request::Activate {
                 instance,
                 activation,
+                foreground,
             } => {
                 if instance != self.instance {
+                    let message = match activation {
+                        Activation::ShowWindow => {
+                            "The application session changed. Try opening WindShare again."
+                        }
+                        Activation::ShareSelection(_) => {
+                            "The application session changed. Retry the share."
+                        }
+                    };
                     return Reply::Rejected {
-                        message: "The application session changed. Retry the share.".into(),
+                        message: message.into(),
                     };
                 }
-                self.accept_locked(&mut state, activation)
+                self.accept_external_locked(&mut state, activation, foreground)
             }
         }
     }
 
-    pub fn submit(&self, activation: Activation) -> Result<(), String> {
+    pub fn submit_share(&self, intent: ShareIntent) -> Result<(), String> {
         let mut state = self.state.lock().expect("activation state");
-        match self.accept_locked(&mut state, activation) {
+        match self.admit_share_locked(&mut state, intent, None, "in_process") {
             Reply::Accepted { .. } => Ok(()),
             Reply::Rejected { message } => Err(message),
             Reply::Starting => Err("WindShare is starting".into()),
@@ -105,38 +153,87 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
     }
 
-    fn accept_locked(&self, state: &mut State<Owner>, activation: Activation) -> Reply {
+    fn accept_external_locked(
+        &self,
+        state: &mut State<Owner>,
+        activation: Activation,
+        foreground: ForegroundPresentation,
+    ) -> Reply {
+        let foreground_mode = foreground.mode_label();
+        let incoming_foreground = ForegroundRequest::from_presentation(foreground);
+        match activation {
+            Activation::ShowWindow => {
+                match &state.lifetime {
+                    Lifetime::Starting => return Reply::Starting,
+                    Lifetime::Closing => return Reply::Closing,
+                    Lifetime::Running(_) => {}
+                }
+                tracing::info!(
+                    event = "activation.accepting_window",
+                    instance = %self.instance,
+                    foreground = foreground_mode
+                );
+                if merge_foreground(&mut state.foreground, incoming_foreground) {
+                    let _ = self.wake.try_send(());
+                }
+                Reply::Accepted {
+                    instance: self.instance,
+                }
+            }
+            Activation::ShareSelection(intent) => {
+                self.admit_share_locked(state, intent, incoming_foreground, foreground_mode)
+            }
+        }
+    }
+
+    fn admit_share_locked(
+        &self,
+        state: &mut State<Owner>,
+        intent: ShareIntent,
+        incoming_foreground: Option<ForegroundRequest>,
+        foreground_mode: &'static str,
+    ) -> Reply {
         let controller = match &state.lifetime {
             Lifetime::Starting => return Reply::Starting,
             Lifetime::Closing => return Reply::Closing,
             Lifetime::Running(controller) => controller,
         };
-        let presentation = match &activation {
-            Activation::ShowWindow => Presentation::ShowWindow,
-            Activation::ShareSelection(intent) => Presentation::Share(intent.id.to_string()),
-        };
-        let duplicate = matches!(&activation, Activation::ShareSelection(intent) if state.presented.contains(&intent.id));
-        let already_queued = duplicate || state.pending.contains(&presentation);
-        if !already_queued && state.pending.len() >= PRESENTATION_CAPACITY {
+        let id = intent.id;
+        let duplicate = state.presented.contains(&id);
+        if !duplicate && state.pending_shares.len() >= PRESENTATION_CAPACITY {
             return Reply::Rejected {
                 message: "WindShare is handling too many requests. Try again shortly.".into(),
             };
         }
-        if let Activation::ShareSelection(intent) = activation {
-            let id = intent.id;
-            tracing::info!(event = "activation.accepting", instance = %self.instance,
-                intent_id = %id, source = ?intent.source, count = intent.roots.len(), duplicate);
-            // The owner verifies the selection even for a retry, so reusing an ID
-            // cannot conceal different content. Only new ownership invalidates UI callbacks.
-            if let Err(message) = controller.create(intent) {
-                return Reply::Rejected { message };
-            }
-            if state.presented.insert(id) {
-                state.generation += 1;
-            }
+        tracing::info!(
+            event = "activation.accepting",
+            instance = %self.instance,
+            intent_id = %id,
+            source = ?intent.source,
+            count = intent.roots.len(),
+            duplicate,
+            foreground = foreground_mode
+        );
+        // The owner verifies the selection even for a retry, so reusing an ID
+        // cannot conceal different content. Only new ownership invalidates UI callbacks.
+        if let Err(message) = controller.create(intent) {
+            return Reply::Rejected { message };
         }
-        if !already_queued {
-            state.pending.push_back(presentation);
+        if state.presented.insert(id) {
+            state.generation += 1;
+        }
+        // Silent retries of an already-presented intent must not re-pop the window
+        // unless the caller supplied a fresh compositor token that needs consuming.
+        let foreground_for_merge = if duplicate {
+            incoming_foreground.filter(|request| matches!(request, ForegroundRequest::WithToken(_)))
+        } else {
+            incoming_foreground
+        };
+        let foreground_updated = merge_foreground(&mut state.foreground, foreground_for_merge);
+        if !duplicate {
+            state.pending_shares.push_back(id.to_string());
+        }
+        if !duplicate || foreground_updated {
             let _ = self.wake.try_send(());
         }
         Reply::Accepted {
@@ -144,13 +241,12 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
     }
 
-    pub fn drain(&self) -> Vec<Presentation> {
-        self.state
-            .lock()
-            .expect("activation state")
-            .pending
-            .drain(..)
-            .collect()
+    pub fn drain_pending(&self) -> PendingPresentations {
+        let mut state = self.state.lock().expect("activation state");
+        PendingPresentations {
+            shares: state.pending_shares.drain(..).collect(),
+            foreground: state.foreground.take(),
+        }
     }
 
     pub async fn changed(&self) {

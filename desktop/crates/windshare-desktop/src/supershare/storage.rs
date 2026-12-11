@@ -68,31 +68,7 @@ impl Storage {
     }
 
     pub fn load(&self, now: SystemTime) -> Option<Activation> {
-        let path = match self {
-            Self::Ephemeral => return None,
-            Self::Unavailable => {
-                tracing::warn!(
-                    event = "supershare.storage_load_failed",
-                    session = std::process::id(),
-                    reason = UNAVAILABLE_REASON,
-                );
-                return None;
-            }
-            Self::File(path) => path.as_path(),
-        };
-        let raw = match fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(
-                    event = "supershare.storage_load_failed",
-                    session = std::process::id(),
-                    ?path,
-                    %error,
-                );
-                return None;
-            }
-        };
+        let (path, raw) = self.read_raw()?;
         let Some(activation) = parse_activation(&raw) else {
             tracing::warn!(
                 event = "supershare.storage_corrupt",
@@ -118,6 +94,34 @@ impl Storage {
             ?path,
         );
         Some(activation)
+    }
+
+    fn read_raw(&self) -> Option<(&Path, String)> {
+        let path = match self {
+            Self::Ephemeral => return None,
+            Self::Unavailable => {
+                tracing::warn!(
+                    event = "supershare.storage_load_failed",
+                    session = std::process::id(),
+                    reason = UNAVAILABLE_REASON,
+                );
+                return None;
+            }
+            Self::File(path) => path.as_path(),
+        };
+        match fs::read_to_string(path) {
+            Ok(raw) => Some((path, raw)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                tracing::warn!(
+                    event = "supershare.storage_load_failed",
+                    session = std::process::id(),
+                    ?path,
+                    %error,
+                );
+                None
+            }
+        }
     }
 
     pub fn save(&self, activation: Activation) {

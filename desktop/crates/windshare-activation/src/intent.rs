@@ -31,7 +31,7 @@ impl std::fmt::Display for IntentId {
 #[serde(rename_all = "snake_case")]
 pub enum EntrySource {
     CommandLine,
-    Explorer,
+    FileManager,
     ShareTarget,
     Picker,
     Drop,

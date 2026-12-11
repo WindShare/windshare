@@ -6476,10 +6476,16 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "libc",
+ "raw-window-handle",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "uuid",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-future 0.3.2",
@@ -6526,7 +6532,9 @@ name = "windshare-shell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "resvg",
+ "tempfile",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windshare-activation",

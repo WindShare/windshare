@@ -1,4 +1,4 @@
-use super::Runtime;
+use super::{Runtime, presentation::FallbackPresentation};
 use crate::{
     desktop::Desktop,
     localization::{Text, language},
@@ -7,7 +7,7 @@ use crate::{
 use gpui::PathPromptOptions;
 use gpui::{Context, Window};
 use std::path::PathBuf;
-use windshare_activation::{Activation, EntrySource, ShareIntent};
+use windshare_activation::{EntrySource, ShareIntent};
 
 #[cfg(windows)]
 pub type NativePickerHandle = windshare_activation::windows::picker::Picker;
@@ -263,54 +263,78 @@ impl Desktop {
         cx.spawn_in(window, async move |view, cx| {
             let result = selection.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if !this.picker.finish(token) {
-                    tracing::debug!(
-                        event = "desktop.selection_stale_ignored",
-                        picker_token = token.as_u64(),
-                        epoch
-                    );
-                    return;
-                }
-                let Runtime::Native(session) = &mut this.runtime else {
-                    return;
-                };
-                if !share_selection_still_current(
-                    epoch,
-                    session.interaction_epoch,
-                    generation,
-                    session.application.generation(),
-                ) {
-                    tracing::debug!(
-                        event = "desktop.selection_superseded_ignored",
-                        picker_token = token.as_u64(),
-                        epoch,
-                        current_epoch = session.interaction_epoch,
-                        generation,
-                        current_generation = session.application.generation()
-                    );
-                    return;
-                }
-                match result {
-                    Ok(Some(paths)) if !paths.is_empty() => {
-                        this.submit_native_share(paths, EntrySource::Picker, window, cx);
-                    }
-                    Ok(_) => tracing::info!(
-                        event = "desktop.selection_cancelled",
-                        picker_token = token.as_u64()
-                    ),
-                    Err(error) => {
-                        tracing::warn!(
-                            event = "desktop.selection_failed",
-                            picker_token = token.as_u64(),
-                            %error
-                        );
-                        session.error = Some(error);
-                    }
-                }
-                cx.notify();
+                this.finish_native_selection(token, epoch, generation, result, window, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_native_selection(
+        &mut self,
+        token: PickerToken,
+        epoch: u64,
+        generation: u64,
+        result: PickerResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.picker.finish(token) {
+            tracing::debug!(
+                event = "desktop.selection_stale_ignored",
+                picker_token = token.as_u64(),
+                epoch
+            );
+            return;
+        }
+        let Runtime::Native(session) = &mut self.runtime else {
+            return;
+        };
+        if !share_selection_still_current(
+            epoch,
+            session.interaction_epoch,
+            generation,
+            session.application.generation(),
+        ) {
+            tracing::debug!(
+                event = "desktop.selection_superseded_ignored",
+                picker_token = token.as_u64(),
+                epoch,
+                current_epoch = session.interaction_epoch,
+                generation,
+                current_generation = session.application.generation()
+            );
+            return;
+        }
+        self.apply_native_selection_result(token, result, window, cx);
+        cx.notify();
+    }
+
+    fn apply_native_selection_result(
+        &mut self,
+        token: PickerToken,
+        result: PickerResult,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Some(paths)) if !paths.is_empty() => {
+                self.submit_native_share(paths, EntrySource::Picker, window, cx);
+            }
+            Ok(_) => tracing::info!(
+                event = "desktop.selection_cancelled",
+                picker_token = token.as_u64()
+            ),
+            Err(error) => {
+                tracing::warn!(
+                    event = "desktop.selection_failed",
+                    picker_token = token.as_u64(),
+                    %error
+                );
+                if let Runtime::Native(session) = &mut self.runtime {
+                    session.error = Some(error);
+                }
+            }
+        }
     }
 
     pub fn choose_save_directory(&mut self, window: &Window, cx: &Context<Self>) {
@@ -339,62 +363,81 @@ impl Desktop {
         cx.spawn_in(window, async move |view, cx| {
             let result = selection.await;
             let _ = view.update_in(cx, |this, _, cx| {
-                if !this.picker.finish(token) {
-                    tracing::debug!(
-                        event = "desktop.save_directory_picker_stale_ignored",
-                        picker_token = token.as_u64(),
-                        ?epoch
-                    );
-                    return;
-                }
-                if let Runtime::Native(session) = &mut this.runtime {
-                    // Interaction epoch guards against preemption that superseded the
-                    // modal dialog; unlike `choose_native`, an unrelated incoming share
-                    // generation does not discard a folder choice confirmed before
-                    // preemption cancelled the dialog.
-                    if !save_directory_still_current(epoch, session.interaction_epoch) {
-                        tracing::debug!(
-                            event = "desktop.save_directory_picker_superseded_ignored",
-                            picker_token = token.as_u64(),
-                            ?epoch,
-                            current_epoch = session.interaction_epoch
-                        );
-                        return;
-                    }
-                    if let Err(error) = &result {
-                        session.error = Some(error.clone());
-                    }
-                }
-                match result {
-                    Ok(Some(paths)) => {
-                        if let Some(folder) = paths.into_iter().next() {
-                            match crate::preferences::select_download_directory(&folder, cx) {
-                                Ok(()) => this.refresh_retained_receives(cx),
-                                Err(error) => {
-                                    tracing::warn!(
-                                        event = "desktop.save_directory_picker_rejected",
-                                        picker_token = token.as_u64(),
-                                        %error,
-                                    );
-                                    this.report_download_directory_error(error, cx);
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => tracing::info!(
-                        event = "desktop.save_directory_picker_cancelled",
-                        picker_token = token.as_u64()
-                    ),
-                    Err(error) => tracing::warn!(
-                        event = "desktop.save_directory_picker_failed",
-                        picker_token = token.as_u64(),
-                        %error
-                    ),
-                }
-                cx.notify();
+                this.finish_save_directory_selection(token, epoch, result, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_save_directory_selection(
+        &mut self,
+        token: PickerToken,
+        epoch: Option<u64>,
+        result: PickerResult,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.picker.finish(token) {
+            tracing::debug!(
+                event = "desktop.save_directory_picker_stale_ignored",
+                picker_token = token.as_u64(),
+                ?epoch
+            );
+            return;
+        }
+        if let Runtime::Native(session) = &mut self.runtime {
+            // Interaction epoch guards against preemption that superseded the
+            // modal dialog; unlike `choose_native`, an unrelated incoming share
+            // generation does not discard a folder choice confirmed before
+            // preemption cancelled the dialog.
+            if !save_directory_still_current(epoch, session.interaction_epoch) {
+                tracing::debug!(
+                    event = "desktop.save_directory_picker_superseded_ignored",
+                    picker_token = token.as_u64(),
+                    ?epoch,
+                    current_epoch = session.interaction_epoch
+                );
+                return;
+            }
+            if let Err(error) = &result {
+                session.error = Some(error.clone());
+            }
+        }
+        self.apply_save_directory_result(token, result, cx);
+        cx.notify();
+    }
+
+    fn apply_save_directory_result(
+        &mut self,
+        token: PickerToken,
+        result: PickerResult,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Some(paths)) => {
+                if let Some(folder) = paths.into_iter().next() {
+                    match crate::preferences::select_download_directory(&folder, cx) {
+                        Ok(()) => self.refresh_retained_receives(cx),
+                        Err(error) => {
+                            tracing::warn!(
+                                event = "desktop.save_directory_picker_rejected",
+                                picker_token = token.as_u64(),
+                                %error,
+                            );
+                            self.report_download_directory_error(error, cx);
+                        }
+                    }
+                }
+            }
+            Ok(None) => tracing::info!(
+                event = "desktop.save_directory_picker_cancelled",
+                picker_token = token.as_u64()
+            ),
+            Err(error) => tracing::warn!(
+                event = "desktop.save_directory_picker_failed",
+                picker_token = token.as_u64(),
+                %error
+            ),
+        }
     }
 
     pub fn submit_native_share(
@@ -411,15 +454,12 @@ impl Desktop {
             return;
         };
         let intent = ShareIntent::new(source, paths);
-        if let Err(error) = session
-            .application
-            .submit(Activation::ShareSelection(intent))
-        {
+        if let Err(error) = session.application.submit_share(intent) {
             session.error = Some(error);
             cx.notify();
             return;
         }
-        self.consume_activations(window, cx);
+        self.consume_activations_or_present(FallbackPresentation::InAppRecovery, window, cx);
     }
 
     pub fn repeat_native_share(

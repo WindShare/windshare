@@ -19,7 +19,8 @@ export function desktopArtifacts(messages) {
     message.reason === 'build-script-executed' && message.package_id === host?.package_id)?.out_dir;
   if (!executable || !output) throw new Error('Cargo did not report the desktop and native host artifacts');
   const shell = artifacts.find(message => message.target.name === 'windshare_shell' &&
-    message.target.kind.includes('cdylib'))?.filenames?.find(path => path.endsWith('.dll'));
+    message.target.kind.includes('cdylib'))?.filenames?.find(path =>
+    path.endsWith('.dll') || path.endsWith('.so'));
   return { executable, hostDirectory: output, ...(shell ? { shell } : {}) };
 }
 

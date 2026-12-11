@@ -5,10 +5,11 @@ const RELEASE: &str = "release";
 const INVALID_CHANNEL_MESSAGE: &str =
     "WINDSHARE_INSTALL_CHANNEL must be \"development\" or \"release\" when set";
 
-/// Installation channel compiled into the desktop binaries, IPC scope, and Explorer shell.
+/// Installation channel compiled into the desktop binaries, IPC scope, and shell extensions.
 ///
-/// Mirrors the `development | release` contract enforced by `desktop/install/identity.mjs`
-/// and `desktop/install/lifetime.ps1` so direct Cargo builds cannot diverge from packaged installs.
+/// Mirrors the `development | release` contract enforced by `desktop/install/identity.mjs`,
+/// `desktop/install/lifetime.ps1`, and `desktop/install/linux/entries.mjs` so direct Cargo
+/// builds cannot diverge from packaged Windows or Linux installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InstallChannel {
     Development,
@@ -18,7 +19,7 @@ pub enum InstallChannel {
 impl InstallChannel {
     // Evaluate unconditionally at compile time so an empty or unknown
     // WINDSHARE_INSTALL_CHANNEL fails every build target rather than baking
-    // inconsistent paths, IPC scopes, or COM CLSIDs into binaries.
+    // inconsistent paths, IPC scopes, desktop app IDs, or COM CLSIDs into binaries.
     const CURRENT: Self = match Self::from_env(option_env!("WINDSHARE_INSTALL_CHANNEL")) {
         Ok(channel) => channel,
         Err(message) => panic!("{}", message),
@@ -32,6 +33,14 @@ impl InstallChannel {
         match self {
             Self::Development => DEVELOPMENT,
             Self::Release => RELEASE,
+        }
+    }
+
+    /// XDG / Wayland application ID matching the installed `.desktop` basename.
+    pub const fn desktop_app_id(self) -> &'static str {
+        match self {
+            Self::Development => "top.ourworld.WindShare.Development",
+            Self::Release => "top.ourworld.WindShare",
         }
     }
 
