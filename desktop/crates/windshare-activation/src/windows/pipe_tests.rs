@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Activation, InstallChannel, IntentId, Phase, Reply, Request, Server};
+use crate::{Activation, DispatchAck, InstallChannel, IntentId, Phase, Reply, Request, Server};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -144,8 +144,8 @@ fn dispatch_receive_transfers_envelope_for_in_place_cold_start_election() {
         let deadline = Instant::now() + Duration::from_secs(2);
         server_pipe.accept(deadline).unwrap();
         server_pipe.send(&sender_envelope, deadline).unwrap();
-        let received: bool = server_pipe.receive(deadline).unwrap();
-        assert!(received);
+        let ack: DispatchAck = server_pipe.receive(deadline).unwrap();
+        assert_eq!(ack, DispatchAck::Accepted);
         server_pipe.send(&(), deadline).unwrap();
     });
 
@@ -160,7 +160,7 @@ fn dispatch_receive_transfers_envelope_for_in_place_cold_start_election() {
 }
 
 #[test]
-fn dispatch_receive_rejects_invalid_selection_without_acknowledging() {
+fn dispatch_receive_rejects_invalid_selection_with_explicit_error() {
     let scope = isolated_scope();
     let endpoint = uuid::Uuid::new_v4().to_string();
     let server_pipe =
@@ -176,8 +176,16 @@ fn dispatch_receive_rejects_invalid_selection_without_acknowledging() {
         let deadline = Instant::now() + Duration::from_secs(2);
         server_pipe.accept(deadline).unwrap();
         server_pipe.send(&invalid, deadline).unwrap();
-        let ack: anyhow::Result<bool> = server_pipe.receive(deadline);
-        assert!(ack.is_err(), "invalid selection must not be acknowledged");
+        let ack: DispatchAck = server_pipe.receive(deadline).unwrap();
+        match ack {
+            DispatchAck::Rejected(message) => {
+                assert!(
+                    message.contains("absolute"),
+                    "expected validation reason in rejection, got: {message}"
+                );
+            }
+            DispatchAck::Accepted => panic!("invalid selection must not be accepted"),
+        }
     });
 
     assert!(dispatch::receive_in_scope(&scope, &endpoint).is_err());

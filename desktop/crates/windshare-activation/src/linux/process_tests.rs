@@ -1,6 +1,6 @@
 use super::{detach_current_process, parse_proc_thread_count};
 use crate::{
-    Activation, ActivationToken, DispatchEnvelope, EntrySource, ShareIntent,
+    Activation, ActivationToken, DispatchAck, DispatchEnvelope, EntrySource, ShareIntent,
     linux::{
         Scope,
         dispatch::{
@@ -152,11 +152,11 @@ fn from_shell_in_scope_terminates_and_reaps_hanging_dispatcher_on_timeout() {
 }
 
 #[test]
-fn receive_and_detach_does_not_ack_when_detach_fails_and_skips_detach_on_invalid_selection() {
+fn receive_and_detach_sends_explicit_rejection_when_detach_or_validation_fails() {
     let dir = tempfile::tempdir().unwrap();
     let scope = Scope::in_dir(dir.path().to_path_buf(), "detachfail").unwrap();
 
-    // Case 1: Detach fails -> receiver never sends `true` so host cleanly observes EOF.
+    // Case 1: Detach fails -> receiver returns concrete detach reason via DispatchAck::Rejected.
     let endpoint = uuid::Uuid::new_v4().to_string();
     let listener = Listener::bind(&scope.dispatch_socket(&endpoint).unwrap()).unwrap();
     let envelope = DispatchEnvelope {
@@ -172,15 +172,20 @@ fn receive_and_detach_does_not_ack_when_detach_fails_and_skips_detach_on_invalid
     let deadline = Instant::now() + FAST_FAILURE_BUDGET;
     let conn = listener.accept_until(deadline).unwrap().unwrap();
     conn.send(&envelope, deadline).unwrap();
-    let ack: anyhow::Result<bool> = conn.receive(deadline);
-    assert!(
-        ack.is_err(),
-        "host must not receive ack when self-detach fails"
-    );
+    let ack: DispatchAck = conn.receive(deadline).unwrap();
+    match ack {
+        DispatchAck::Rejected(message) => {
+            assert!(
+                message.contains("simulated fork failure"),
+                "expected detach reason in rejection, got: {message}"
+            );
+        }
+        DispatchAck::Accepted => panic!("host must not receive Accepted when self-detach fails"),
+    }
     let recv_err = receiver.join().unwrap().unwrap_err();
     assert!(recv_err.to_string().contains("simulated fork failure"));
 
-    // Case 2: Invalid selection -> validation fails before detach is ever attempted.
+    // Case 2: Invalid selection -> validation fails with explicit rejection before detach runs.
     let endpoint_invalid = uuid::Uuid::new_v4().to_string();
     let listener_invalid =
         Listener::bind(&scope.dispatch_socket(&endpoint_invalid).unwrap()).unwrap();
@@ -202,8 +207,16 @@ fn receive_and_detach_does_not_ack_when_detach_fails_and_skips_detach_on_invalid
     let deadline = Instant::now() + FAST_FAILURE_BUDGET;
     let conn = listener_invalid.accept_until(deadline).unwrap().unwrap();
     conn.send(&invalid_envelope, deadline).unwrap();
-    let ack: anyhow::Result<bool> = conn.receive(deadline);
-    assert!(ack.is_err());
+    let ack: DispatchAck = conn.receive(deadline).unwrap();
+    match ack {
+        DispatchAck::Rejected(message) => {
+            assert!(
+                message.contains("absolute"),
+                "expected validation reason in rejection, got: {message}"
+            );
+        }
+        DispatchAck::Accepted => panic!("invalid selection must not be accepted"),
+    }
     assert!(receiver.join().unwrap().is_err());
     assert!(
         !detach_called.load(Ordering::Acquire),

@@ -34,6 +34,7 @@ mod linux {
     const REPORT_ENV: &str = "WINDSHARE_TEST_SELF_DETACH_REPORT";
     const FORCE_PGRP_LEADER_ENV: &str = "WINDSHARE_TEST_FORCE_PGRP_LEADER";
     const COLD_START_OWNER_ENV: &str = "WINDSHARE_TEST_COLD_START_OWNER";
+    const FORCE_MULTITHREADED_ENV: &str = "WINDSHARE_TEST_FORCE_MULTITHREADED";
     const RUNTIME_DIR_MODE: u32 = 0o700;
     const FAST_HANDOFF_BUDGET: Duration = Duration::from_secs(2);
     const DELIVERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -44,6 +45,7 @@ mod linux {
         WarmNormal,
         WarmPgrpLeader,
         ColdInPlaceOwner,
+        MultithreadedReject,
     }
 
     impl DriverMode {
@@ -52,6 +54,7 @@ mod linux {
                 Self::WarmNormal => "normal",
                 Self::WarmPgrpLeader => "pgrp-leader",
                 Self::ColdInPlaceOwner => "cold-in-place",
+                Self::MultithreadedReject => "multithreaded-reject",
             }
         }
 
@@ -60,6 +63,7 @@ mod linux {
                 "normal" => Self::WarmNormal,
                 "pgrp-leader" => Self::WarmPgrpLeader,
                 "cold-in-place" => Self::ColdInPlaceOwner,
+                "multithreaded-reject" => Self::MultithreadedReject,
                 other => panic!("unexpected driver mode: {other}"),
             }
         }
@@ -81,16 +85,38 @@ mod linux {
             println!("from_shell_detaches_single_threaded_child: test");
             println!("from_shell_detaches_when_child_is_process_group_leader: test");
             println!("from_shell_detaches_and_claims_owner_in_place_on_cold_start: test");
+            println!(
+                "from_shell_surfaces_real_detach_rejection_from_multithreaded_dispatcher: test"
+            );
             return;
         }
         run_case(DriverMode::WarmNormal);
         run_case(DriverMode::WarmPgrpLeader);
         run_case(DriverMode::ColdInPlaceOwner);
+        run_case(DriverMode::MultithreadedReject);
     }
 
     fn run_dispatch_child(endpoint: &str) {
         let report_path = PathBuf::from(std::env::var_os(REPORT_ENV).expect("report path env"));
         let parent_pid = std::process::id();
+        if std::env::var_os(FORCE_MULTITHREADED_ENV).is_some() {
+            write_report(&report_path, &format!("parent_pid={parent_pid}\n"));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (stop_tx, stop_rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                let _ = stop_rx.recv();
+            });
+            ready_rx.recv().unwrap();
+            let error = windshare_activation::receive_dispatch(endpoint).unwrap_err();
+            let _ = stop_tx.send(());
+            worker.join().unwrap();
+            assert!(
+                error.to_string().contains("background threads"),
+                "expected multithreaded refusal, got: {error:#}"
+            );
+            std::process::exit(1);
+        }
         if std::env::var_os(FORCE_PGRP_LEADER_ENV).is_some() {
             // Make this direct child a process group leader so the pre-fork `setsid()`
             // returns `EPERM` and exercises the post-fork `setsid()` fallback.
@@ -99,8 +125,7 @@ mod linux {
             assert_eq!(rc, 0, "setpgid failed: {}", io::Error::last_os_error());
         }
 
-        let handoff =
-            linux_activation::dispatch::receive_and_detach(endpoint).expect("receive_and_detach");
+        let handoff = windshare_activation::receive_dispatch(endpoint).expect("receive_dispatch");
 
         let report = build_child_report(parent_pid, &handoff);
         if std::env::var_os(COLD_START_OWNER_ENV).is_some() {
@@ -208,6 +233,11 @@ mod linux {
         } else {
             command.env_remove(COLD_START_OWNER_ENV);
         }
+        if mode == DriverMode::MultithreadedReject {
+            command.env(FORCE_MULTITHREADED_ENV, "1");
+        } else {
+            command.env_remove(FORCE_MULTITHREADED_ENV);
+        }
         let status = command.status().unwrap();
         assert!(
             status.success(),
@@ -286,7 +316,8 @@ mod linux {
         let shared_root = PathBuf::from(std::env::var_os("WINDSHARE_TEST_SHARED_ROOT").unwrap());
 
         let scope = Scope::current().unwrap();
-        let warm_server = (mode != DriverMode::ColdInPlaceOwner).then(|| start_warm_server(&scope));
+        let warm_server = matches!(mode, DriverMode::WarmNormal | DriverMode::WarmPgrpLeader)
+            .then(|| start_warm_server(&scope));
         let expected_activation = Activation::ShareSelection(ShareIntent::new(
             EntrySource::FileManager,
             vec![shared_root],
@@ -295,17 +326,35 @@ mod linux {
         let (_, caller_session_id) = read_proc_parent_and_session(std::process::id());
 
         let started = Instant::now();
-        linux_activation::dispatch::from_shell(
+        let handoff_result = linux_activation::dispatch::from_shell(
             &std::env::current_exe().unwrap(),
             &expected_activation,
             Some(expected_token.clone()),
-        )
-        .unwrap();
+        );
         assert!(
             started.elapsed() < FAST_HANDOFF_BUDGET,
             "from_shell took too long: {:?}",
             started.elapsed()
         );
+
+        if mode == DriverMode::MultithreadedReject {
+            let error = handoff_result.unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("cannot self-detach after background threads started"),
+                "expected concrete detach rejection from dispatcher, got: {message}"
+            );
+            let report = wait_for_file(&report_path, DELIVERY_TIMEOUT);
+            let parent_pid: u32 = report
+                .trim()
+                .strip_prefix("parent_pid=")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_not_direct_child(parent_pid);
+            return;
+        }
+        handoff_result.unwrap();
 
         let report = wait_for_file(&report_path, DELIVERY_TIMEOUT);
         assert_detached_report(&report, mode, caller_session_id, &expected_token);

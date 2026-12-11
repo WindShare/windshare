@@ -4,7 +4,10 @@ use super::{
 };
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
-    dispatch::RECEIPT_TIMEOUT,
+    dispatch::{
+        HandoffSendError, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, receive_handoff, send_handoff,
+        wait_child_exit_until,
+    },
     transport::{AcceptOutcome, Transport},
 };
 use std::{
@@ -16,8 +19,6 @@ use std::{
 };
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(25);
-const REAP_POLL_INTERVAL: Duration = Duration::from_millis(2);
-const MIN_REAP_GRACE: Duration = Duration::from_millis(250);
 
 impl Transport for Scope {
     type Owner = InstanceOwner;
@@ -137,24 +138,38 @@ pub(super) fn from_shell_in_scope_with_timeout(
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + timeout;
-    let result = (|| {
-        let connection = accept_from_child(&listener, &mut child, deadline)?;
-        anyhow::ensure!(
-            connection.peer.pid == child.id(),
-            "Unexpected dispatcher process"
-        );
-        connection.send(&envelope, deadline)?;
-        let received: bool = connection.receive(deadline)?;
-        anyhow::ensure!(received, "Dispatcher rejected the selection");
-        connection.send(&(), deadline)?;
-        Ok(())
+    let result = (|| -> Result<(), HandoffSendError> {
+        let connection = accept_from_child(&listener, &mut child, deadline)
+            .map_err(HandoffSendError::Transport)?;
+        if connection.peer.pid != child.id() {
+            return Err(HandoffSendError::Transport(anyhow::anyhow!(
+                "Unexpected dispatcher process"
+            )));
+        }
+        send_handoff(&connection, &envelope, deadline)
     })();
-    if result.is_ok() {
-        reap_detached_parent(&mut child, deadline);
-    } else {
-        terminate_direct_child(&mut child);
+    match result {
+        Ok(()) => {
+            reap_direct_child(
+                &mut child,
+                deadline.max(Instant::now() + REJECT_REAP_GRACE),
+                ReapMode::DetachedParent,
+            );
+            Ok(())
+        }
+        Err(HandoffSendError::Rejected(message)) => {
+            reap_direct_child(
+                &mut child,
+                Instant::now() + REJECT_REAP_GRACE,
+                ReapMode::Rejected,
+            );
+            Err(anyhow::anyhow!("{message}"))
+        }
+        Err(HandoffSendError::Transport(error)) => {
+            terminate_direct_child(&mut child);
+            Err(error)
+        }
     }
-    result
 }
 
 /// Receives a `--dispatch <endpoint>` shell handoff and detaches into a background
@@ -191,17 +206,13 @@ where
 {
     let connection = Connection::connect(&scope.dispatch_socket(endpoint)?)?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
-    let envelope: DispatchEnvelope = connection.receive(deadline)?;
-    if let Activation::ShareSelection(intent) = &envelope.activation {
-        intent.validate().map_err(anyhow::Error::msg)?;
-    }
-    // Self-detach before confirming receipt so `true` is sent only once the
+    // Self-detach before confirming receipt so `Accepted` is sent only once the
     // detached background child owns delivery and the direct parent has exited `0`.
     // Linux captures `SO_PEERCRED` at `connect()` time, so the host's peer PID
     // verification already bound to the direct child.
-    detach()?;
-    connection.send(&true, deadline)?;
-    let _: () = connection.receive(deadline)?;
+    let envelope = receive_handoff(&connection, deadline, || {
+        detach().map_err(anyhow::Error::from)
+    })?;
     drop(connection);
     Ok(envelope)
 }
@@ -226,37 +237,49 @@ fn accept_from_child(
     }
 }
 
-fn reap_detached_parent(child: &mut Child, deadline: Instant) {
-    let pid = child.id();
-    let reap_deadline = deadline.max(Instant::now() + MIN_REAP_GRACE);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                tracing::debug!(
-                    event = "activation.dispatcher_parent_reaped",
-                    pid,
-                    success = status.success()
-                );
-                return;
-            }
-            Ok(None) => {
-                let Some(remaining) = reap_deadline.checked_duration_since(Instant::now()) else {
-                    break;
-                };
-                std::thread::sleep(remaining.min(REAP_POLL_INTERVAL));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    event = "activation.dispatcher_parent_reap_failed",
-                    pid,
-                    %error
-                );
-                return;
-            }
+#[derive(Clone, Copy)]
+enum ReapMode {
+    DetachedParent,
+    Rejected,
+}
+
+impl ReapMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::DetachedParent => "detached_parent",
+            Self::Rejected => "rejected",
         }
     }
-    tracing::warn!(event = "activation.dispatcher_parent_reap_timeout", pid);
-    terminate_direct_child(child);
+}
+
+fn reap_direct_child(child: &mut Child, reap_deadline: Instant, mode: ReapMode) {
+    let pid = child.id();
+    match wait_child_exit_until(child, reap_deadline) {
+        Ok(Some(status)) => {
+            tracing::debug!(
+                event = "activation.dispatcher_child_reaped",
+                mode = mode.label(),
+                pid,
+                success = status.success()
+            );
+        }
+        Ok(None) => {
+            tracing::warn!(
+                event = "activation.dispatcher_child_reap_timeout",
+                mode = mode.label(),
+                pid
+            );
+            terminate_direct_child(child);
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "activation.dispatcher_child_reap_failed",
+                mode = mode.label(),
+                pid,
+                %error
+            );
+        }
+    }
 }
 
 fn terminate_direct_child(child: &mut Child) {

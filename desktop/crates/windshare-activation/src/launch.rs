@@ -9,15 +9,39 @@ pub enum Launch {
         activation: Activation,
         compact: bool,
     },
-    Dispatch {
-        endpoint: String,
-    },
     Preview {
         compact: bool,
         delay_ms: u64,
     },
     HostCheck,
     IdentityCheck,
+}
+
+/// Pre-logging startup classification separating valid `--dispatch <endpoint>`
+/// shell handoffs from standard command-line or OS-activated launches.
+pub enum StartupMode {
+    Dispatch { endpoint: String },
+    Standard(StandardArgs),
+}
+
+/// Command-line arguments verified not to select a valid `--dispatch <endpoint>`
+/// shell handoff, ready for post-logging classification and full parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandardArgs {
+    arguments: Vec<OsString>,
+}
+
+impl StandardArgs {
+    pub fn kind(&self) -> LaunchKind {
+        classify(&self.arguments)
+    }
+
+    /// # Errors
+    /// Returns an actionable argument error tagged with whether the caller invoked a
+    /// diagnostic probe, without converting native paths to text.
+    pub fn parse(self, cwd: &Path) -> Result<Launch, ParseError> {
+        parse_standard(self.arguments, cwd)
+    }
 }
 
 /// Distinguishes headless diagnostic probes (`--host-check`, `--identity-check`)
@@ -62,9 +86,7 @@ impl Launch {
     pub const fn kind(&self) -> LaunchKind {
         match self {
             Self::HostCheck | Self::IdentityCheck => LaunchKind::Diagnostic,
-            Self::Application { .. } | Self::Dispatch { .. } | Self::Preview { .. } => {
-                LaunchKind::UserFacing
-            }
+            Self::Application { .. } | Self::Preview { .. } => LaunchKind::UserFacing,
         }
     }
 }
@@ -72,10 +94,41 @@ impl Launch {
 const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
 const SHARE_DELAY_FLAG_PREFIX: &str = "--share-delay-ms=";
 
+/// Inspects raw arguments without touching the filesystem or current directory.
+///
+/// Valid `--dispatch <endpoint>` invocations are split out up front so callers
+/// can complete single-threaded pre-handoff work before starting background
+/// threads (such as async logging). Malformed `--dispatch` invocations stay on
+/// [`StartupMode::Standard`] so they receive normal logged error reporting.
+pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
+    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    dispatch_endpoint(&arguments).map_or_else(
+        || StartupMode::Standard(StandardArgs { arguments }),
+        |endpoint| StartupMode::Dispatch { endpoint },
+    )
+}
+
+/// Extracts the `--dispatch <endpoint>` identifier when `arguments` select
+/// shell handoff mode, without touching the filesystem or current directory.
+pub fn dispatch_endpoint(arguments: &[OsString]) -> Option<String> {
+    let mut iter = arguments.iter();
+    while let Some(argument) = iter.next() {
+        match argument.to_str() {
+            Some("--compact" | "--preview") => {}
+            Some(value) if matches!(parse_share_delay(value), Some(Ok(_))) => {}
+            Some("--dispatch") => {
+                return parse_dispatch_args(iter.map(OsString::as_os_str)).ok();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Classifies leading flags before full argument parsing so platform startup
 /// hooks and pre-parse errors skip user-facing handling for diagnostic probes
 /// without treating positional file paths as flags.
-pub fn classify(arguments: &[OsString]) -> LaunchKind {
+fn classify(arguments: &[OsString]) -> LaunchKind {
     for argument in arguments {
         match argument.to_str() {
             Some("--host-check" | "--identity-check") => return LaunchKind::Diagnostic,
@@ -87,22 +140,25 @@ pub fn classify(arguments: &[OsString]) -> LaunchKind {
     LaunchKind::UserFacing
 }
 
-/// Extracts the `--dispatch <endpoint>` identifier when `arguments` select
-/// shell handoff mode, without touching the filesystem or current directory.
-pub fn dispatch_endpoint(arguments: &[OsString]) -> Option<String> {
-    if !arguments.iter().any(|arg| arg == "--dispatch") {
-        return None;
+fn parse_dispatch_args<'a>(
+    mut arguments: impl Iterator<Item = &'a OsStr>,
+) -> Result<String, ParseError> {
+    let endpoint = arguments
+        .next()
+        .ok_or_else(|| ParseError::user_facing("Missing dispatcher endpoint".into()))?
+        .to_str()
+        .ok_or_else(|| ParseError::user_facing("Invalid dispatcher endpoint".into()))?;
+    uuid::Uuid::parse_str(endpoint)
+        .map_err(|_| ParseError::user_facing("Invalid dispatcher endpoint".into()))?;
+    if arguments.next().is_some() {
+        return Err(ParseError::user_facing(
+            "Unexpected arguments after the launch mode".into(),
+        ));
     }
-    match parse(arguments.iter().cloned(), Path::new("/")) {
-        Ok(Launch::Dispatch { endpoint }) => Some(endpoint),
-        _ => None,
-    }
+    Ok(endpoint.to_owned())
 }
 
-/// # Errors
-/// Returns an actionable argument error tagged with whether the caller invoked a
-/// diagnostic probe, without converting native paths to text.
-pub fn parse(
+fn parse_standard(
     arguments: impl IntoIterator<Item = OsString>,
     cwd: &Path,
 ) -> Result<Launch, ParseError> {
@@ -119,15 +175,16 @@ pub fn parse(
                 return exclusive(arguments, Launch::IdentityCheck).map_err(ParseError::diagnostic);
             }
             Some("--dispatch") => {
-                let endpoint = arguments
-                    .next()
-                    .ok_or_else(|| ParseError::user_facing("Missing dispatcher endpoint".into()))?
-                    .into_string()
-                    .map_err(|_| ParseError::user_facing("Invalid dispatcher endpoint".into()))?;
-                uuid::Uuid::parse_str(&endpoint)
-                    .map_err(|_| ParseError::user_facing("Invalid dispatcher endpoint".into()))?;
-                return exclusive(arguments, Launch::Dispatch { endpoint })
-                    .map_err(ParseError::user_facing);
+                let remaining: Vec<OsString> = arguments.collect();
+                match parse_dispatch_args(remaining.iter().map(OsString::as_os_str)) {
+                    Err(error) => return Err(error),
+                    Ok(_) => {
+                        return Err(ParseError::user_facing(
+                            "Shell dispatch handoff must be intercepted before standard launch parsing"
+                                .into(),
+                        ));
+                    }
+                }
             }
             Some("--compact") => compact = true,
             Some("--preview") => preview = true,

@@ -1,7 +1,10 @@
 use super::{InstanceOwner, Scope, pipe::Pipe};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
-    dispatch::RECEIPT_TIMEOUT,
+    dispatch::{
+        HandoffSendError, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, receive_handoff, send_handoff,
+        wait_child_exit_until,
+    },
     transport::{AcceptOutcome, Transport},
 };
 use std::{
@@ -121,28 +124,40 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
-    let result = (|| {
-        pipe.accept(deadline)?;
-        anyhow::ensure!(
-            pipe.client_pid()? == child.id(),
-            "Unexpected dispatcher process"
-        );
+    let result = (|| -> Result<(), HandoffSendError> {
+        pipe.accept(deadline)
+            .map_err(|error| HandoffSendError::Transport(error.into()))?;
+        let client_pid = pipe.client_pid().map_err(HandoffSendError::Transport)?;
+        if client_pid != child.id() {
+            return Err(HandoffSendError::Transport(anyhow::anyhow!(
+                "Unexpected dispatcher process"
+            )));
+        }
         // The shell's user invocation passes foreground permission along the handoff.
         // SAFETY: the verified PID belongs to our live dispatcher process.
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id())
         };
-        pipe.send(&envelope, deadline)?;
-        let received: bool = pipe.receive(deadline)?;
-        anyhow::ensure!(received, "Dispatcher rejected the selection");
-        pipe.send(&(), deadline)?;
-        Ok(())
+        send_handoff(&pipe, &envelope, deadline)
     })();
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+    match result {
+        Ok(()) => Ok(()),
+        Err(HandoffSendError::Rejected(message)) => {
+            if !matches!(
+                wait_child_exit_until(&mut child, Instant::now() + REJECT_REAP_GRACE),
+                Ok(Some(_))
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Err(anyhow::anyhow!("{message}"))
+        }
+        Err(HandoffSendError::Transport(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
     }
-    result
 }
 
 /// Receives and acknowledges a `--dispatch <endpoint>` shell handoff from Explorer.
@@ -157,12 +172,7 @@ pub fn receive(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
 pub(super) fn receive_in_scope(scope: &Scope, endpoint: &str) -> anyhow::Result<DispatchEnvelope> {
     let pipe = Pipe::connect(&scope.dispatch_pipe(endpoint)?)?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
-    let envelope: DispatchEnvelope = pipe.receive(deadline)?;
-    if let Activation::ShareSelection(intent) = &envelope.activation {
-        intent.validate().map_err(anyhow::Error::msg)?;
-    }
-    pipe.send(&true, deadline)?;
-    let _: () = pipe.receive(deadline)?;
+    let envelope = receive_handoff(&pipe, deadline, || Ok(()))?;
     drop(pipe);
     Ok(envelope)
 }

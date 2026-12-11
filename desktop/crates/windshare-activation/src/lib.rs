@@ -23,7 +23,8 @@ pub use platform::{
     show_failure_before_exit, startup_activation_token,
 };
 pub use protocol::{
-    Activation, ActivationToken, DispatchEnvelope, ForegroundPresentation, Phase, Reply, Request,
+    Activation, ActivationToken, DispatchAck, DispatchEnvelope, ForegroundPresentation, Phase,
+    Reply, Request,
 };
 
 #[cfg(test)]

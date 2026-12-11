@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    Activation, ActivationToken, EntrySource, ForegroundPresentation, InstallChannel, IntentId,
-    Phase, Reply, Request, Server, ShareIntent,
+    Activation, ActivationToken, DispatchAck, EntrySource, ForegroundPresentation, InstallChannel,
+    IntentId, Phase, Reply, Request, Server, ShareIntent,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -253,8 +253,8 @@ fn dispatch_endpoint_transfers_envelope_and_verifies_same_user() {
         let deadline = Instant::now() + Duration::from_secs(2);
         let conn = listener.accept_until(deadline).unwrap().unwrap();
         conn.send(&sender_envelope, deadline).unwrap();
-        let received: bool = conn.receive(deadline).unwrap();
-        assert!(received);
+        let ack: DispatchAck = conn.receive(deadline).unwrap();
+        assert_eq!(ack, DispatchAck::Accepted);
         conn.send(&(), deadline).unwrap();
     });
     let actual = dispatch::receive_and_detach_with(&scope, &endpoint, || Ok(())).unwrap();

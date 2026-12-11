@@ -73,6 +73,36 @@ pub struct DispatchEnvelope {
     pub activation_token: Option<ActivationToken>,
 }
 
+/// Explicit receipt confirmation returned by a `--dispatch` process before taking
+/// ownership of a shell handoff.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "status",
+    content = "message",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum DispatchAck {
+    Accepted,
+    Rejected(String),
+}
+
+impl DispatchAck {
+    pub const DEFAULT_REJECTION: &str = "Dispatcher rejected the selection";
+
+    pub fn rejected(message: impl Into<String>) -> Self {
+        Self::Rejected(Self::normalize_rejection_message(message.into()))
+    }
+
+    pub fn normalize_rejection_message(message: String) -> String {
+        if message.trim().is_empty() {
+            Self::DEFAULT_REJECTION.to_owned()
+        } else {
+            message
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {

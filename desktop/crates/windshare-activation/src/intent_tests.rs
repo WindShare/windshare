@@ -43,12 +43,22 @@ fn ipc_preserves_non_utf8_unix_paths_for_explicit_host_rejection() {
     );
 }
 
+fn inspect_standard(args: impl IntoIterator<Item = OsString>) -> launch::StandardArgs {
+    match launch::inspect(args) {
+        launch::StartupMode::Standard(standard) => standard,
+        launch::StartupMode::Dispatch { endpoint } => {
+            panic!("expected standard launch, got dispatch {endpoint}")
+        }
+    }
+}
+
 #[test]
 fn command_line_resolves_in_the_invoking_directory_without_scanning() {
     let cwd = root("invoker");
     let args = ["--compact", "--live-share", "资料.txt", "missing/folder"].map(OsString::from);
-    assert_eq!(launch::classify(&args), launch::LaunchKind::UserFacing);
-    let parsed = launch::parse(args, &cwd).unwrap();
+    let standard = inspect_standard(args);
+    assert_eq!(standard.kind(), launch::LaunchKind::UserFacing);
+    let parsed = standard.parse(&cwd).unwrap();
     assert_eq!(parsed.kind(), launch::LaunchKind::UserFacing);
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
@@ -69,8 +79,9 @@ fn command_line_resolves_in_the_invoking_directory_without_scanning() {
 fn file_manager_launch_preserves_mixed_roots_dash_names_and_user_facing_kind() {
     let cwd = root("invoker");
     let args = ["--file-manager-share", "-weird.txt", "--host-check"].map(OsString::from);
-    assert_eq!(launch::classify(&args), launch::LaunchKind::UserFacing);
-    let parsed = launch::parse(args, &cwd).unwrap();
+    let standard = inspect_standard(args);
+    assert_eq!(standard.kind(), launch::LaunchKind::UserFacing);
+    let parsed = standard.parse(&cwd).unwrap();
     assert_eq!(parsed.kind(), launch::LaunchKind::UserFacing);
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
@@ -128,6 +139,23 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
     }
     let malformed_request = br#"{"request":"activate","instance":"00000000-0000-0000-0000-000000000000","activation":{"kind":"show_window"},"foreground":{"mode":"with_token","token":"bad\ntoken"}}"#;
     assert!(protocol::decode::<Request>(malformed_request).is_err());
+
+    for ack in [
+        DispatchAck::Accepted,
+        DispatchAck::rejected("cannot self-detach"),
+    ] {
+        assert_eq!(
+            protocol::decode::<DispatchAck>(&protocol::encode(&ack).unwrap()).unwrap(),
+            ack
+        );
+    }
+    assert_eq!(
+        DispatchAck::rejected("   "),
+        DispatchAck::Rejected(DispatchAck::DEFAULT_REJECTION.into())
+    );
+    assert!(protocol::decode::<DispatchAck>(br#"{"status":"accepted","extra":1}"#).is_err());
+    assert!(protocol::decode::<DispatchAck>(br#"{"status":"accepted","message":"x"}"#).is_err());
+    assert!(protocol::decode::<DispatchAck>(br#"{"status":"rejected"}"#).is_err());
 }
 
 #[test]
@@ -162,6 +190,7 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
             vec!["--compact", "--file-manager-share"],
             launch::LaunchKind::UserFacing,
         ),
+        (vec!["--dispatch"], launch::LaunchKind::UserFacing),
         (
             vec!["--compact", "--dispatch", "not-a-uuid"],
             launch::LaunchKind::UserFacing,
@@ -190,8 +219,9 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
         ),
     ] {
         let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-        assert_eq!(launch::classify(&os_args), expected_kind);
-        let error = launch::parse(os_args, &cwd).err().expect("parse error");
+        let standard = inspect_standard(os_args);
+        assert_eq!(standard.kind(), expected_kind);
+        let error = standard.parse(&cwd).err().expect("parse error");
         assert_eq!(error.kind, expected_kind);
     }
 
@@ -201,49 +231,76 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
         vec!["--compact", "--host-check"],
     ] {
         let os_args: Vec<OsString> = diagnostic_args.into_iter().map(OsString::from).collect();
-        assert_eq!(launch::classify(&os_args), launch::LaunchKind::Diagnostic);
-        let parsed = launch::parse(os_args, &cwd).unwrap();
+        let standard = inspect_standard(os_args);
+        assert_eq!(standard.kind(), launch::LaunchKind::Diagnostic);
+        let parsed = standard.parse(&cwd).unwrap();
         assert_eq!(parsed.kind(), launch::LaunchKind::Diagnostic);
     }
 
     let literal_flag_file = ["--live-share", "--host-check"].map(OsString::from);
+    let standard = inspect_standard(literal_flag_file);
+    assert_eq!(standard.kind(), launch::LaunchKind::UserFacing);
     assert_eq!(
-        launch::classify(&literal_flag_file),
-        launch::LaunchKind::UserFacing
-    );
-    assert_eq!(
-        launch::parse(literal_flag_file, &cwd).unwrap().kind(),
+        standard.parse(&cwd).unwrap().kind(),
         launch::LaunchKind::UserFacing
     );
 }
 
 #[test]
-fn dispatch_endpoint_matches_valid_dispatch_invocations_only() {
+fn dispatch_endpoint_and_startup_inspect_split_valid_dispatch_only() {
     let valid_id = uuid::Uuid::new_v4().to_string();
-    let direct = [OsString::from("--dispatch"), OsString::from(&valid_id)];
-    assert_eq!(
-        launch::dispatch_endpoint(&direct).as_deref(),
-        Some(valid_id.as_str())
-    );
+    let cwd = root("invoker");
 
-    let prefixed = [
-        OsString::from("--compact"),
+    for valid_args in [
+        vec!["--dispatch", valid_id.as_str()],
+        vec!["--compact", "--dispatch", valid_id.as_str()],
+        vec!["--preview", "--dispatch", valid_id.as_str()],
+        vec!["--share-delay-ms=0", "--dispatch", valid_id.as_str()],
+    ] {
+        let os_args: Vec<OsString> = valid_args.into_iter().map(OsString::from).collect();
+        assert_eq!(
+            launch::dispatch_endpoint(&os_args).as_deref(),
+            Some(valid_id.as_str())
+        );
+        assert!(matches!(
+            launch::inspect(os_args),
+            launch::StartupMode::Dispatch { endpoint } if endpoint == valid_id
+        ));
+    }
+
+    for (malformed_dispatch, expected_message) in [
+        (vec!["--dispatch"], "Missing dispatcher endpoint"),
+        (
+            vec!["--dispatch", "not-a-uuid"],
+            "Invalid dispatcher endpoint",
+        ),
+        (
+            vec!["--dispatch", valid_id.as_str(), "extra"],
+            "Unexpected arguments after the launch mode",
+        ),
+        (
+            vec!["--share-delay-ms=invalid", "--dispatch", valid_id.as_str()],
+            "--share-delay-ms requires an unsigned integer",
+        ),
+    ] {
+        let os_args: Vec<OsString> = malformed_dispatch.into_iter().map(OsString::from).collect();
+        assert_eq!(launch::dispatch_endpoint(&os_args), None);
+        let error = inspect_standard(os_args).parse(&cwd).err().unwrap();
+        assert_eq!(error.message, expected_message);
+        assert_eq!(error.kind, launch::LaunchKind::UserFacing);
+    }
+
+    let positional_dispatch = vec![
+        OsString::from("--live-share"),
         OsString::from("--dispatch"),
         OsString::from(&valid_id),
     ];
-    assert_eq!(
-        launch::dispatch_endpoint(&prefixed).as_deref(),
-        Some(valid_id.as_str())
-    );
-
-    for non_dispatch in [
-        vec![],
-        vec!["--dispatch"],
-        vec!["--dispatch", "not-a-uuid"],
-        vec!["--dispatch", valid_id.as_str(), "extra"],
-        vec!["--live-share", "--dispatch"],
-    ] {
-        let args: Vec<OsString> = non_dispatch.into_iter().map(OsString::from).collect();
-        assert_eq!(launch::dispatch_endpoint(&args), None);
-    }
+    assert_eq!(launch::dispatch_endpoint(&positional_dispatch), None);
+    assert!(matches!(
+        inspect_standard(positional_dispatch).parse(&cwd).unwrap(),
+        launch::Launch::Application {
+            activation: Activation::ShareSelection(intent),
+            ..
+        } if intent.roots == vec![cwd.join("--dispatch"), cwd.join(&valid_id)]
+    ));
 }

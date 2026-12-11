@@ -28,7 +28,7 @@ mod transfers;
 use desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use std::{ffi::OsStr, io::IsTerminal, time::Duration};
-use windshare_activation::launch::{self, Launch, LaunchKind};
+use windshare_activation::launch::{self, Launch, LaunchKind, StandardArgs, StartupMode};
 use windshare_ui::Assets as DesktopAssets;
 
 #[cfg(test)]
@@ -106,32 +106,31 @@ impl MainError {
 }
 
 fn main() -> std::process::ExitCode {
-    #[cfg(target_os = "linux")]
-    {
-        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-        if let Some(endpoint) = launch::dispatch_endpoint(&arguments) {
-            return run_linux_dispatch(&endpoint);
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match launch::inspect(arguments) {
+        StartupMode::Dispatch { endpoint } => run_dispatch(&endpoint),
+        StartupMode::Standard(arguments) => {
+            let _logs = logging::start();
+            #[cfg(feature = "motion-profile")]
+            let _capture = profiling::start();
+            match run(arguments) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => report_main_error(&error),
+            }
         }
-    }
-    let _logs = logging::start();
-    #[cfg(feature = "motion-profile")]
-    let _capture = profiling::start();
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => report_main_error(&error),
     }
 }
 
-#[cfg(target_os = "linux")]
-fn run_linux_dispatch(endpoint: &str) -> std::process::ExitCode {
-    // Self-detach while single-threaded, before `logging::start()` spawns its
-    // background writer thread. Pre-handoff failures exit without a dialog because
-    // the invoking file manager still owns error reporting until receipt succeeds.
-    let handoff = match windshare_activation::linux::dispatch::receive_and_detach(endpoint) {
-        Ok(handoff) => handoff,
-        Err(error) => return report_main_error(&MainError::PreHandoff(error.to_string())),
-    };
+fn run_dispatch(endpoint: &str) -> std::process::ExitCode {
+    // Receive the shell handoff before starting background threads (such as async
+    // logging) so Linux can safely self-detach while single-threaded and every
+    // platform shares one uniform pre-handoff lifecycle.
+    let handoff = windshare_activation::receive_dispatch(endpoint);
     let _logs = logging::start();
+    let handoff = match handoff {
+        Ok(handoff) => handoff,
+        Err(error) => return report_main_error(&MainError::PreHandoff(format!("{error:#}"))),
+    };
     #[cfg(feature = "motion-profile")]
     let _capture = profiling::start();
     match run_dispatch_handoff(handoff) {
@@ -195,12 +194,10 @@ fn report_main_error(error: &MainError) -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
 
-fn run() -> Result<(), MainError> {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let pre_parse_kind = launch::classify(&arguments);
+fn run(arguments: StandardArgs) -> Result<(), MainError> {
+    let pre_parse_kind = arguments.kind();
     #[cfg(windows)]
     if pre_parse_kind != LaunchKind::Diagnostic
-        && launch::dispatch_endpoint(&arguments).is_none()
         && windshare_activation::windows::share_target::handle_activation().map_err(|error| {
             MainError::Owned {
                 error: live::RunError::Launch(error.to_string()),
@@ -214,7 +211,7 @@ fn run() -> Result<(), MainError> {
         error: live::RunError::Launch(error.to_string()),
         kind: pre_parse_kind,
     })?;
-    let launch = launch::parse(arguments, &cwd).map_err(|error| MainError::Owned {
+    let launch = arguments.parse(&cwd).map_err(|error| MainError::Owned {
         error: live::RunError::Launch(error.message),
         kind: error.kind,
     })?;
@@ -239,25 +236,6 @@ fn run() -> Result<(), MainError> {
                 ),
                 kind,
             })
-        }
-        Launch::Dispatch { endpoint } => {
-            #[cfg(target_os = "linux")]
-            {
-                let _ = endpoint;
-                Err(MainError::Owned {
-                    error: live::RunError::Launch(
-                        "Linux --dispatch handoffs must detach before background threads start"
-                            .into(),
-                    ),
-                    kind,
-                })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let handoff = windshare_activation::receive_dispatch(&endpoint)
-                    .map_err(|error| MainError::PreHandoff(error.to_string()))?;
-                run_dispatch_handoff(handoff).map_err(|error| MainError::Owned { error, kind })
-            }
         }
         Launch::Application {
             activation,
