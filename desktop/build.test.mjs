@@ -283,7 +283,7 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /^ArchitecturesAllowed=x64compatible$/mu);
   assert.match(classicIss, /^ArchitecturesInstallIn64BitMode=x64compatible$/mu);
   assert.match(classicIss, /^ChangesAssociations=yes$/mu);
-  assert.match(classicIss, /^ChangesEnvironment=yes$/mu);
+  assert.match(classicIss, /^ChangesEnvironment=no$/mu);
   assert.match(classicIss, /^CloseApplications=no$/mu);
   assert.match(classicIss, /^CloseApplicationsFilter=windshare\.exe,wind\.exe$/mu);
   assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare$/mu);
@@ -328,7 +328,7 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /ReconcileUserPath\(ExpandConstant\('\{app\}'\), WizardIsTaskSelected\('addtopath'\)\);/u);
   assert.match(classicIss, /if CurUninstallStep = usUninstall then[\s\S]*ManagedUserPathDir := LoadManagedUserPathDir;/u);
   assert.match(classicIss, /else if CurUninstallStep = usPostUninstall then[\s\S]*RemoveUserPathOnUninstall\(ExpandConstant\('\{app\}'\)\);/u);
-  assert.match(classicIss, /procedure RemoveUserPathOnUninstall\(const AppDir: String\);[\s\S]*if RemoveDir\(AppDir\) then[\s\S]*if DirExists\(AppDir\) then[\s\S]*else if UserPathContainsDir\(AppDir\) then[\s\S]*RemoveDirFromUserPath\(AppDir\)/u);
+  assert.match(classicIss, /procedure RemoveUserPathOnUninstall\(const AppDir: String\);[\s\S]*if RemoveDir\(AppDir\) then[\s\S]*if DirExists\(AppDir\) then[\s\S]*else if UserPathContainsDir\(AppDir\) then[\s\S]*RemoveDirFromUserPath\(AppDir, Removed\)/u);
   assert.match(classicIss, /RegWriteExpandStringValue/u);
   assert.match(classicIss, /^SetupIconFile=C:\\stage\\windshare-app\.ico$/mu);
   assert.doesNotMatch(classicIss, /Source:.*windshare-app\.ico/u);

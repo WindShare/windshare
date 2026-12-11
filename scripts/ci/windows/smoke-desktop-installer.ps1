@@ -165,6 +165,187 @@ function Stop-LockHelper($Helper) {
     }
 }
 
+function Start-EnvBroadcastListener([string]$EventLogFile, [string]$ReadyFile) {
+    # Listen on a hidden top-level Win32 window (HWND_BROADCAST skips HWND_MESSAGE windows)
+    # and snapshot HKCU\Environment\Path at the instant WM_SETTINGCHANGE("Environment") arrives.
+    $listenerScript = @'
+param([string]$EventLogFile, [string]$ReadyFile)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32;
+
+public static class EnvBroadcastWatcher {
+    const uint WM_SETTINGCHANGE = 0x001A;
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WNDCLASSW {
+        public uint style;
+        public WndProcDelegate lpfnWndProc;
+        public int cbClsExtra;
+        public int cbWndExtra;
+        public IntPtr hInstance;
+        public IntPtr hIcon;
+        public IntPtr hCursor;
+        public IntPtr hbrBackground;
+        public string lpszMenuName;
+        public string lpszClassName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSG {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public int ptX;
+        public int ptY;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern ushort RegisterClassW(ref WNDCLASSW lpWndClass);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateWindowExW(
+        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+        int x, int y, int nWidth, int nHeight,
+        IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+
+    static string _logFile;
+    static WndProcDelegate _wndProc;
+
+    static string ReadRawUserPath() {
+        using (var key = Registry.CurrentUser.OpenSubKey("Environment", false)) {
+            if (key == null) return "";
+            object raw = key.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames);
+            return raw == null ? "" : raw.ToString();
+        }
+    }
+
+    static IntPtr HandleMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
+        if (msg == WM_SETTINGCHANGE && lParam != IntPtr.Zero) {
+            string section = Marshal.PtrToStringUni(lParam);
+            if (string.Equals(section, "Environment", StringComparison.OrdinalIgnoreCase)) {
+                string rawPath = ReadRawUserPath();
+                string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(rawPath));
+                File.AppendAllText(_logFile, encoded + Environment.NewLine, Encoding.ASCII);
+            }
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    public static void Run(string logFile, string readyFile) {
+        _logFile = logFile;
+        _wndProc = HandleMessage;
+        IntPtr hInstance = GetModuleHandleW(null);
+        string className = "WindShareSmokeEnvWatcher_" + Guid.NewGuid().ToString("N");
+        var wc = new WNDCLASSW {
+            lpfnWndProc = _wndProc,
+            hInstance = hInstance,
+            lpszClassName = className
+        };
+        if (RegisterClassW(ref wc) == 0) {
+            throw new InvalidOperationException("RegisterClassW failed: " + Marshal.GetLastWin32Error());
+        }
+        IntPtr hwnd = CreateWindowExW(0, className, className, 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
+        if (hwnd == IntPtr.Zero) {
+            throw new InvalidOperationException("CreateWindowExW failed: " + Marshal.GetLastWin32Error());
+        }
+        File.WriteAllText(readyFile, "ready", Encoding.ASCII);
+        MSG msg;
+        while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) {
+            TranslateMessage(ref msg);
+            DispatchMessageW(ref msg);
+        }
+    }
+}
+"@
+[EnvBroadcastWatcher]::Run($EventLogFile, $ReadyFile)
+'@
+    $scriptFile = Join-Path $env:TEMP ("windshare-env-watcher-" + [Guid]::NewGuid().ToString('N') + '.ps1')
+    Set-Content -LiteralPath $scriptFile -Value $listenerScript -Encoding utf8
+    $proc = Start-Process -FilePath $pwshPath `
+        -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', "`"$scriptFile`"", '-EventLogFile', "`"$EventLogFile`"", '-ReadyFile', "`"$ReadyFile`"") `
+        -PassThru -WindowStyle Hidden
+    Wait-Until {
+        if ($proc.HasExited) { throw "Env broadcast watcher exited prematurely with code $($proc.ExitCode)" }
+        Test-Path -LiteralPath $ReadyFile -PathType Leaf
+    } 15 'env broadcast watcher ready'
+    return [pscustomobject]@{ Process = $proc; ScriptFile = $scriptFile; ReadyFile = $ReadyFile; EventLogFile = $EventLogFile }
+}
+
+function Stop-EnvBroadcastListener($Listener) {
+    if ($null -eq $Listener) { return }
+    try {
+        if (-not $Listener.Process.HasExited) {
+            Stop-Process -Id $Listener.Process.Id -Force -ErrorAction SilentlyContinue
+            $Listener.Process.WaitForExit(5000) | Out-Null
+        }
+    } catch {}
+    foreach ($f in @($Listener.ScriptFile, $Listener.ReadyFile, $Listener.EventLogFile)) {
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-EnvBroadcastSnapshots($Listener) {
+    if ($null -eq $Listener -or -not (Test-Path -LiteralPath $Listener.EventLogFile -PathType Leaf)) {
+        return @()
+    }
+    $lines = @(Get-Content -LiteralPath $Listener.EventLogFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    return @(foreach ($line in $lines) {
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Trim()))
+    })
+}
+
+function Get-EnvBroadcastSnapshotCount($Listener) {
+    return @(Get-EnvBroadcastSnapshots $Listener).Count
+}
+
+function Test-RawPathContainsDir([string]$RawPath, [string]$Dir) {
+    if ([string]::IsNullOrEmpty($RawPath)) { return $false }
+    $target = Get-NormalizedPathEntry $Dir
+    return @($RawPath.Split(';') | Where-Object {
+        -not [string]::IsNullOrWhiteSpace($_) -and (Get-NormalizedPathEntry $_) -ceq $target
+    }).Count -gt 0
+}
+
+function Wait-EnvBroadcastWithPathState($Listener, [int]$StartIndex, [string]$Dir, [bool]$ExpectedPresent, [string]$Label) {
+    Wait-Until {
+        $snapshots = @(Get-EnvBroadcastSnapshots $Listener)
+        if ($snapshots.Count -le $StartIndex) { return $false }
+        for ($i = $StartIndex; $i -lt $snapshots.Count; $i++) {
+            if ((Test-RawPathContainsDir $snapshots[$i] $Dir) -eq $ExpectedPresent) {
+                return $true
+            }
+        }
+        return $false
+    } 15 $Label
+}
+
 function Test-ComAndShellContextMenu([string]$ExpectedIconPath, [string]$ExpectedClsid, [string]$FixtureDir) {
     # Probe both direct COM activation and real Windows Shell IContextMenu resolution in an
     # isolated child process so DLL mappings are released before later assertions.
@@ -477,6 +658,7 @@ New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'sample-folder') -Forc
 $installed = $false
 $dllLockHelper = $null
 $exeLockHelper = $null
+$envBroadcastListener = $null
 $hadPreExistingUserPathValue = (Get-RawUserPathState).Exists
 $tempStaleDirs = @(
     (Join-Path $env:LOCALAPPDATA 'Temp'),
@@ -492,6 +674,10 @@ $tempStaleBefore = @(foreach ($dir in $tempStaleDirs) {
 })
 
 try {
+    $envBroadcastListener = Start-EnvBroadcastListener `
+        -EventLogFile (Join-Path $smokeRoot 'env-broadcasts.log') `
+        -ReadyFile (Join-Path $smokeRoot 'env-watcher.ready')
+
     # Pre-seed $installDir into user PATH to verify unchecking addtopath never removes
     # a pre-existing user or standalone-CLI PATH entry.
     Add-SmokeUserPathEntry $installDir
@@ -662,6 +848,7 @@ try {
     # and later unchecking addtopath removes only the installer-managed entry.
     Write-Output 'event=desktop_smoke_path_ownership_start'
     Remove-SmokeUserPathEntry -Dir $installDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
+    $envEventsBeforeEnable = Get-EnvBroadcastSnapshotCount $envBroadcastListener
     $enablePathProc = Start-Process -FilePath $installerPath `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu,addtopath') `
         -Wait -PassThru
@@ -671,11 +858,13 @@ try {
     if ((Get-UserPathMatchCount $installDir) -ne 1) {
         throw "Enabling addtopath did not add $installDir to user PATH"
     }
+    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeEnable -Dir $installDir -ExpectedPresent $true -Label 'WM_SETTINGCHANGE("Environment") after enabling addtopath'
     $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
     if ($managedRecord -ine $installDir) {
         throw "WindShareManagedPathDir = '$managedRecord', expected '$installDir'"
     }
 
+    $envEventsBeforeDisable = Get-EnvBroadcastSnapshotCount $envBroadcastListener
     $disablePathProc = Start-Process -FilePath $installerPath `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
         -Wait -PassThru
@@ -685,6 +874,7 @@ try {
     if ((Get-UserPathMatchCount $installDir) -ne 0) {
         throw "Unchecking addtopath did not remove installer-managed user PATH entry: $installDir"
     }
+    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeDisable -Dir $installDir -ExpectedPresent $false -Label 'WM_SETTINGCHANGE("Environment") after disabling addtopath'
     $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
     if (-not [string]::IsNullOrEmpty($managedRecord)) {
         throw "WindShareManagedPathDir was not cleared after removing managed PATH: '$managedRecord'"
@@ -779,6 +969,7 @@ try {
     # Verify non-admin silent uninstall cleanly removes {app} even while Explorer still maps windshare_shell.dll.
     Write-Output 'event=desktop_smoke_locked_dll_uninstall_start'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-uninstall.ready')
+    $envEventsBeforeUninstall = Get-EnvBroadcastSnapshotCount $envBroadcastListener
     $uninstallProc = Start-Process -FilePath $uninstaller `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
         -Wait -PassThru
@@ -795,6 +986,7 @@ try {
     }
     Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'uninstall registry cleanup'
     Wait-Until { (Get-UserPathMatchCount $installDir) -eq 0 } 15 'installer-managed user PATH cleanup'
+    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeUninstall -Dir $installDir -ExpectedPresent $false -Label 'WM_SETTINGCHANGE("Environment") after uninstalling managed PATH'
     if ($RegistrationMode -ceq 'classic') {
         foreach ($regKey in @($clsidKey, $allFsVerbKey)) {
             Wait-Until { -not (Test-Path -LiteralPath $regKey) } 15 "registry cleanup ($regKey)"
@@ -820,6 +1012,7 @@ try {
     if (-not [string]::IsNullOrEmpty((Get-ManagedUserPathRecord $uninstallRegKey))) {
         throw "Pre-existing CLI dir PATH entry was unexpectedly marked installer-managed"
     }
+    $envEventsBeforeDanglingUninstall = Get-EnvBroadcastSnapshotCount $envBroadcastListener
     $danglingUninstall = Start-Process -FilePath (Join-Path $upgradedCliDir 'unins000.exe') `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
         -Wait -PassThru
@@ -829,6 +1022,7 @@ try {
     $installed = $false
     Wait-Until { -not (Test-Path -LiteralPath $upgradedCliDir) } 30 'upgraded CLI directory removal'
     Wait-Until { (Get-UserPathMatchCount $upgradedCliDir) -eq 0 } 15 'dangling user PATH pruning'
+    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeDanglingUninstall -Dir $upgradedCliDir -ExpectedPresent $false -Label 'WM_SETTINGCHANGE("Environment") after pruning dangling PATH'
 
     # Verify uninstalling from a shared pre-existing PATH directory that still holds unrelated
     # user files preserves both the directory and its pre-existing user PATH entry.
@@ -868,10 +1062,15 @@ try {
     if ((Get-UserPathMatchCount $sharedPathDir) -ne 1) {
         throw "Uninstall unexpectedly removed pre-existing user PATH entry for non-empty shared dir: $sharedPathDir"
     }
+    $sharedUninstallLogText = Get-Content -LiteralPath $sharedUninstallLog -Raw
+    if ($sharedUninstallLogText -match 'Broadcast WM_SETTINGCHANGE') {
+        throw 'Uninstall unexpectedly broadcast WM_SETTINGCHANGE when user PATH was unchanged'
+    }
     Remove-SmokeUserPathEntry -Dir $sharedPathDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
 
     Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$RegistrationMode"
 } finally {
+    Stop-EnvBroadcastListener $envBroadcastListener
     Stop-LockHelper $exeLockHelper
     Stop-LockHelper $dllLockHelper
     if ($installed) {
