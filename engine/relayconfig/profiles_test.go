@@ -1,8 +1,10 @@
 package relayconfig
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/engine/relayprofile"
@@ -141,5 +143,45 @@ func TestPreferencesHasEnabledRelayFollowsSavedSelection(t *testing.T) {
 	}
 	if err := c.RemoveRelay(address); err != nil || c.Preferences("").HasEnabledRelay() {
 		t.Fatalf("removed relay still reported enabled in preferences: %v", err)
+	}
+}
+
+func TestRelayPreferenceEditsReportUnparsableAddressesAsInvalidURLs(t *testing.T) {
+	const saved = "http://127.0.0.1:8484"
+	base, err := (Config{}).ReplaceIdentity(relayprofile.Candidate{PublicURL: saved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		address    string
+		wantDetail string
+	}{
+		{"127.0.0.1:8484", "not an accepted relay address"},
+		{"relay.example", "not an accepted relay address"},
+		{" " + saved, "whitespace"},
+		{"http://relay.0", "ends in a number"},
+	} {
+		for _, action := range []string{"enable", "disable", "remove"} {
+			c := base
+			err := (PreferenceEdit{Action: action, Value: tc.address}).Apply(&c)
+			if !errors.Is(err, ErrRelayURL) || errors.Is(err, ErrInvalidPreference) ||
+				!strings.Contains(err.Error(), tc.wantDetail) || strings.Contains(err.Error(), "not saved") {
+				t.Fatalf("%s %q: err=%v, want invalid relay URL mentioning %q", action, tc.address, err, tc.wantDetail)
+			}
+			if !IsUsageError(err) {
+				t.Fatalf("%s %q: err=%v is not a usage error", action, tc.address, err)
+			}
+			if len(c.Profiles) != 1 || !slices.Equal(c.ActiveRelays, []string{saved}) {
+				t.Fatalf("%s %q changed the config: %+v", action, tc.address, c)
+			}
+		}
+	}
+	// A well-formed address that names no saved profile still says so.
+	for _, action := range []string{"enable", "disable", "remove"} {
+		c := base
+		err := (PreferenceEdit{Action: action, Value: "https://other.example"}).Apply(&c)
+		if !errors.Is(err, ErrInvalidPreference) || errors.Is(err, ErrRelayURL) || err.Error() != "relay is not saved" {
+			t.Fatalf("%s unsaved relay: err=%v", action, err)
+		}
 	}
 }

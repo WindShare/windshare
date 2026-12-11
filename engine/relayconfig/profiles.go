@@ -145,10 +145,24 @@ func (c *Config) SetMode(mode string) error {
 	return nil
 }
 
-func (c *Config) SetEnabled(address string, enabled bool) error {
+// savedProfileIndex resolves a typed relay address to its saved profile. An
+// address that is not a relay URL can never name a saved profile, so report
+// the address problem instead of claiming that the relay is not saved.
+func (c Config) savedProfileIndex(address string) (int, error) {
+	if _, err := validateRelayAddress(address); err != nil {
+		return -1, err
+	}
 	index := c.profileIndex(address)
 	if index < 0 {
-		return preferenceError{message: "relay is not saved"}
+		return -1, preferenceError{message: "relay is not saved"}
+	}
+	return index, nil
+}
+
+func (c *Config) SetEnabled(address string, enabled bool) error {
+	index, err := c.savedProfileIndex(address)
+	if err != nil {
+		return err
 	}
 	active := c.enabledIndex(address)
 	switch {
@@ -164,9 +178,9 @@ func (c *Config) SetEnabled(address string, enabled bool) error {
 }
 
 func (c *Config) RemoveRelay(address string) error {
-	index := c.profileIndex(address)
-	if index < 0 {
-		return preferenceError{message: "relay is not saved"}
+	index, err := c.savedProfileIndex(address)
+	if err != nil {
+		return err
 	}
 	c.Profiles = slices.Delete(slices.Clone(c.Profiles), index, index+1)
 	if active := c.enabledIndex(address); active >= 0 {
