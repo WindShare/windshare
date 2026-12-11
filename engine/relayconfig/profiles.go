@@ -52,18 +52,33 @@ type preferenceError struct{ message string }
 func (err preferenceError) Error() string        { return err.message }
 func (err preferenceError) Is(target error) bool { return target == ErrInvalidPreference }
 
-func matches(a, b string) bool {
-	left, err := v2.NormalizeRelayEndpoint(a)
-	right, other := v2.NormalizeRelayEndpoint(b)
-	return err == nil && other == nil && left.DialURL == right.DialURL
+func matchesDialURL(address, dialURL string) bool {
+	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	return err == nil && endpoint.DialURL == dialURL
+}
+
+func (c Config) enabledIndexByDialURL(dialURL string) int {
+	return slices.IndexFunc(c.ActiveRelays, func(url string) bool { return matchesDialURL(url, dialURL) })
+}
+
+func (c Config) profileIndexByDialURL(dialURL string) int {
+	return slices.IndexFunc(c.Profiles, func(p relayprofile.Candidate) bool { return matchesDialURL(p.PublicURL, dialURL) })
 }
 
 func (c Config) enabledIndex(address string) int {
-	return slices.IndexFunc(c.ActiveRelays, func(url string) bool { return matches(url, address) })
+	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	if err != nil {
+		return -1
+	}
+	return c.enabledIndexByDialURL(endpoint.DialURL)
 }
 
 func (c Config) profileIndex(address string) int {
-	return slices.IndexFunc(c.Profiles, func(p relayprofile.Candidate) bool { return matches(p.PublicURL, address) })
+	endpoint, err := v2.NormalizeRelayEndpoint(address)
+	if err != nil {
+		return -1
+	}
+	return c.profileIndexByDialURL(endpoint.DialURL)
 }
 
 func (c Config) Preferences(defaultFrontend string) Preferences {
@@ -109,13 +124,14 @@ func (c Config) RefreshMetadata(p relayprofile.Candidate) (Config, error) {
 func (c Config) CommunityEnabled() bool { return c.CommunityNodes == nil || *c.CommunityNodes }
 
 func (c Config) ReplaceIdentity(p relayprofile.Candidate) (Config, error) {
-	if _, err := validateRelayAddress(p.PublicURL); err != nil {
+	endpoint, err := validateRelayAddress(p.PublicURL)
+	if err != nil {
 		return Config{}, err
 	}
 	if err := p.Validate(); err != nil {
 		return Config{}, err
 	}
-	index := c.profileIndex(p.PublicURL)
+	index := c.profileIndexByDialURL(endpoint.DialURL)
 	c.Profiles = slices.Clone(c.Profiles)
 	if index < 0 {
 		if len(c.Profiles) >= MaximumProfiles {
@@ -145,26 +161,28 @@ func (c *Config) SetMode(mode string) error {
 	return nil
 }
 
-// savedProfileIndex resolves a typed relay address to its saved profile. An
-// address that is not a relay URL can never name a saved profile, so report
-// the address problem instead of claiming that the relay is not saved.
-func (c Config) savedProfileIndex(address string) (int, error) {
-	if _, err := validateRelayAddress(address); err != nil {
-		return -1, err
+// savedProfileIndex resolves a caller-supplied relay address to its saved
+// profile and canonical dial URL. An address that is not a valid relay URL can
+// never name a saved profile, so report the address problem instead of
+// claiming that the relay is not saved.
+func (c Config) savedProfileIndex(address string) (int, string, error) {
+	endpoint, err := validateRelayAddress(address)
+	if err != nil {
+		return -1, "", err
 	}
-	index := c.profileIndex(address)
+	index := c.profileIndexByDialURL(endpoint.DialURL)
 	if index < 0 {
-		return -1, preferenceError{message: "relay is not saved"}
+		return -1, "", preferenceError{message: "relay is not saved"}
 	}
-	return index, nil
+	return index, endpoint.DialURL, nil
 }
 
 func (c *Config) SetEnabled(address string, enabled bool) error {
-	index, err := c.savedProfileIndex(address)
+	index, dialURL, err := c.savedProfileIndex(address)
 	if err != nil {
 		return err
 	}
-	active := c.enabledIndex(address)
+	active := c.enabledIndexByDialURL(dialURL)
 	switch {
 	case enabled && active < 0:
 		if len(c.ActiveRelays) >= relayprofile.MaximumEndpoints {
@@ -178,12 +196,12 @@ func (c *Config) SetEnabled(address string, enabled bool) error {
 }
 
 func (c *Config) RemoveRelay(address string) error {
-	index, err := c.savedProfileIndex(address)
+	index, dialURL, err := c.savedProfileIndex(address)
 	if err != nil {
 		return err
 	}
 	c.Profiles = slices.Delete(slices.Clone(c.Profiles), index, index+1)
-	if active := c.enabledIndex(address); active >= 0 {
+	if active := c.enabledIndexByDialURL(dialURL); active >= 0 {
 		c.ActiveRelays = slices.Delete(slices.Clone(c.ActiveRelays), active, active+1)
 	}
 	return nil
@@ -194,6 +212,9 @@ type PreferenceEdit struct {
 	Value  string `json:"value"`
 }
 
+// Apply updates c for a single interactive preference edit. Invalid URL inputs
+// return ErrRelayURL or ErrFrontURL directly; preference state and option
+// rejections return ErrInvalidPreference.
 func (e PreferenceEdit) Apply(c *Config) error {
 	switch e.Action {
 	case "community_nodes":

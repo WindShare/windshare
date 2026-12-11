@@ -160,6 +160,7 @@ func TestRelayPreferenceEditsReportUnparsableAddressesAsInvalidURLs(t *testing.T
 		{"relay.example", "not an accepted relay address"},
 		{" " + saved, "whitespace"},
 		{"http://relay.0", "ends in a number"},
+		{"https://relay.example?share_id=1", "share_id"},
 	} {
 		for _, action := range []string{"enable", "disable", "remove"} {
 			c := base
