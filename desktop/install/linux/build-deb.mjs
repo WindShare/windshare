@@ -1,7 +1,7 @@
 import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { quoteShellArg, userInstallShadowPaths, writeDesktopIntegrationFiles } from './entries.mjs';
+import { warnShadowingUserInstallSh, writeDesktopIntegrationFiles } from './entries.mjs';
 
 // Complete fallback matching `gpui-pre-linux` (Wayland + X11 + font-kit + Vulkan)
 // used when `dpkg-shlibdeps` is unavailable on the packaging host.
@@ -85,8 +85,6 @@ async function normalizeDebPermissions(root, executables) {
 }
 
 export function debPostinstScript(id) {
-  const shadow = userInstallShadowPaths(id);
-  const quotedFiles = shadow.files.map(file => `      ${quoteShellArg(file)}`).join(' \\\n');
   return [
     '#!/bin/sh',
     'set -e',
@@ -96,46 +94,7 @@ export function debPostinstScript(id) {
     'if command -v gtk-update-icon-cache >/dev/null 2>&1; then',
     '  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true',
     'fi',
-    // Read-only shadowing check for `sudo apt`/`sudo dpkg`: user-level XDG entries
-    // under `$HOME/.local/share` outrank `/usr/share` and keep stale binaries active.
-    // Never mutate `$HOME` or use `eval` inside a root maintainer script.
-    'warn_shadowing_user_install() {',
-    '  case "${SUDO_USER:-}" in',
-    '    ""|root|-*|*:*|*/*) return 0 ;;',
-    '  esac',
-    '  user_home=""',
-    '  if command -v getent >/dev/null 2>&1; then',
-    '    user_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"',
-    '  fi',
-    '  if [ -z "$user_home" ] && [ -r /etc/passwd ] && command -v awk >/dev/null 2>&1; then',
-    '    user_home="$(awk -F: \'$1 == ENVIRON["SUDO_USER"] { print $6; exit }\' /etc/passwd 2>/dev/null || true)"',
-    '  fi',
-    '  if [ -z "$user_home" ] || [ ! -d "$user_home" ]; then',
-    '    return 0',
-    '  fi',
-    '  user_home="${user_home%/}"',
-    `  user_app_dir="\${user_home}/"${quoteShellArg(shadow.appDir)}`,
-    '  shadowed=0',
-    '  if [ -d "$user_app_dir" ]; then',
-    '    shadowed=1',
-    '  else',
-    '    for rel_file in \\',
-    `${quotedFiles}; do`,
-    '      if [ -e "${user_home}/${rel_file}" ] || [ -L "${user_home}/${rel_file}" ]; then',
-    '        shadowed=1',
-    '        break',
-    '      fi',
-    '    done',
-    '  fi',
-    '  if [ "$shadowed" -eq 1 ]; then',
-    `    printf '%s\\n' "Warning: a current-user WindShare (${id.channel}) installation exists for \${SUDO_USER} and will shadow the system install." >&2`,
-    '    if [ -x "${user_app_dir}/uninstall.sh" ]; then',
-    '      printf \'%s\\n\' "Run \'${user_app_dir}/uninstall.sh --user\' (as ${SUDO_USER}) to remove duplicate menus and stale desktop entries." >&2',
-    '    else',
-    '      printf \'%s\\n\' "Remove stale WindShare entries under \'${user_home}/.local/share\' (as ${SUDO_USER}) to avoid duplicate menus or shadowed launchers." >&2',
-    '    fi',
-    '  fi',
-    '}',
+    warnShadowingUserInstallSh(id),
     'if [ "$1" = "configure" ]; then',
     '  echo "WindShare installed. If GNOME Files (Nautilus 43+) is running, run \'nautilus -q\' to load the new context menu."',
     '  warn_shadowing_user_install || true',

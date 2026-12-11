@@ -179,6 +179,132 @@ export function userInstallShadowPaths(id) {
   };
 }
 
+export function systemInstallShadowPaths(id) {
+  return {
+    appDir: `usr/lib/${id.installSubdir}`,
+    executable: `usr/lib/${id.installSubdir}/windshare`,
+    files: [
+      `usr/bin/${id.binName}`,
+      `usr/share/applications/${id.appId}.desktop`,
+      `usr/share/kio/servicemenus/${id.serviceMenuName}`,
+      `usr/share/kservices5/ServiceMenus/${id.serviceMenuName}`,
+      `usr/share/nemo/actions/${id.nemoActionName}`,
+      `usr/lib/${id.multiarch}/nautilus/extensions-4/${id.nautilusLibName}`,
+      `usr/lib64/nautilus/extensions-4/${id.nautilusLibName}`,
+      `usr/lib/nautilus/extensions-4/${id.nautilusLibName}`,
+    ],
+  };
+}
+
+// Pure POSIX `sh` shadowing check shared by `.deb` `postinst` and `install.sh --system`.
+// Runs in a subshell so helper variables never leak without relying on non-POSIX `local`,
+// and never mutates `$HOME` or uses `eval`.
+export function warnShadowingUserInstallSh(id) {
+  const shadow = userInstallShadowPaths(id);
+  const quotedFiles = shadow.files.map(file => `        ${quoteShellArg(file)}`).join(' \\\n');
+  return [
+    'warn_shadowing_user_install() {',
+    '  (',
+    '    case "${SUDO_USER:-}" in',
+    '      ""|root|-*|*:*|*/*) exit 0 ;;',
+    '    esac',
+    '    user_home=""',
+    '    if command -v getent >/dev/null 2>&1; then',
+    '      user_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"',
+    '    fi',
+    '    if [ -z "$user_home" ] && [ -r /etc/passwd ] && command -v awk >/dev/null 2>&1; then',
+    '      user_home="$(awk -F: \'$1 == ENVIRON["SUDO_USER"] { print $6; exit }\' /etc/passwd 2>/dev/null || true)"',
+    '    fi',
+    '    if [ -z "$user_home" ] || [ ! -d "$user_home" ]; then',
+    '      exit 0',
+    '    fi',
+    '    user_home="${user_home%/}"',
+    `    user_app_dir="\${user_home}/"${quoteShellArg(shadow.appDir)}`,
+    '    shadowed=0',
+    '    if [ -d "$user_app_dir" ]; then',
+    '      shadowed=1',
+    '    else',
+    '      for rel_file in \\',
+    `${quotedFiles}; do`,
+    '        if [ -e "${user_home}/${rel_file}" ] || [ -L "${user_home}/${rel_file}" ]; then',
+    '          shadowed=1',
+    '          break',
+    '        fi',
+    '      done',
+    '    fi',
+    '    if [ "$shadowed" -eq 1 ]; then',
+    `      printf '%s\\n' "Warning: a current-user WindShare (${id.channel}) installation exists for \${SUDO_USER} and will shadow the system install." >&2`,
+    '      if [ -x "${user_app_dir}/uninstall.sh" ]; then',
+    '        printf \'%s\\n\' "Run \'${user_app_dir}/uninstall.sh --user\' (as ${SUDO_USER}) to remove duplicate menus and stale desktop entries." >&2',
+    '      else',
+    '        printf \'%s\\n\' "Remove stale WindShare entries under \'${user_home}/.local/share\' (as ${SUDO_USER}) to avoid duplicate menus or shadowed launchers." >&2',
+    '      fi',
+    '    fi',
+    '  )',
+    '}',
+  ].join('\n');
+}
+
+// Pure POSIX `sh` reverse read-only check for `install.sh --user`: warns when a
+// matching-channel system install already exists and will be shadowed by user entries.
+// Optional `[system_root]` isolates tests; optional `[extra_nautilus_ext]` covers custom
+// `pkg-config` extension directories.
+export function warnShadowingSystemInstallSh(id) {
+  const userShadow = userInstallShadowPaths(id);
+  const systemShadow = systemInstallShadowPaths(id);
+  const quotedFiles = systemShadow.files.map(file => `        ${quoteShellArg(file)}`).join(' \\\n');
+  return [
+    'warn_shadowing_system_install() {',
+    '  (',
+    '    sys_root="${1:-}"',
+    '    sys_root="${sys_root%/}"',
+    '    extra_nautilus_ext="${2:-}"',
+    `    sys_app_dir="\${sys_root}/"${quoteShellArg(systemShadow.appDir)}`,
+    `    sys_exec="\${sys_root}/"${quoteShellArg(systemShadow.executable)}`,
+    '    shadowed=0',
+    '    if [ -e "$sys_exec" ] || [ -L "$sys_exec" ] || [ -x "${sys_app_dir}/uninstall.sh" ]; then',
+    '      shadowed=1',
+    '    elif [ -n "$extra_nautilus_ext" ] && { [ -e "$extra_nautilus_ext" ] || [ -L "$extra_nautilus_ext" ]; }; then',
+    '      shadowed=1',
+    '    else',
+    '      for rel_file in \\',
+    `${quotedFiles}; do`,
+    '        if [ -e "${sys_root}/${rel_file}" ] || [ -L "${sys_root}/${rel_file}" ]; then',
+    '          shadowed=1',
+    '          break',
+    '        fi',
+    '      done',
+    '    fi',
+    '    if [ "$shadowed" -eq 1 ]; then',
+    '      user_home="${HOME:-}"',
+    '      user_home="${user_home%/}"',
+    '      if [ -n "$user_home" ]; then',
+    `        user_uninstall="\${user_home}/"${quoteShellArg(`${userShadow.appDir}/uninstall.sh`)}`,
+    '      else',
+    `        user_uninstall=${quoteShellArg(`~/${userShadow.appDir}/uninstall.sh`)}`,
+    '      fi',
+    `      printf '%s\\n' "Warning: a system-wide WindShare (${id.channel}) installation exists and will be shadowed by this user install (desktop entries and file-manager menus)." >&2`,
+    '      if [ -x "${sys_app_dir}/uninstall.sh" ]; then',
+    `        printf '%s\\n' "Run 'sudo /usr/lib/${id.installSubdir}/uninstall.sh --system' (or '\${user_uninstall} --user') to avoid split binaries or shadowed menus." >&2`,
+    '      else',
+    `        printf '%s\\n' "Remove the system package (e.g. 'sudo apt remove ${id.packageName}') or run '\${user_uninstall} --user' to avoid split binaries or shadowed menus." >&2`,
+    '      fi',
+    '    fi',
+    '  )',
+    '}',
+  ].join('\n');
+}
+
+export function shadowCheckScript(id) {
+  return [
+    '# Generated by desktop/install/linux/entries.mjs (POSIX sh compatible).',
+    warnShadowingUserInstallSh(id),
+    '',
+    warnShadowingSystemInstallSh(id),
+    '',
+  ].join('\n');
+}
+
 export async function writeLinuxMeta(directory, id) {
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'identity.json'), JSON.stringify(id, null, 2) + '\n');
@@ -204,8 +330,8 @@ export async function writeLinuxMeta(directory, id) {
   await writeFile(join(directory, 'install-meta.sh'), envLines);
 }
 
-// Render templates once from `entries.mjs` so `install.sh` and `.deb` share a
-// single source of truth for desktop entries, service menus, Nemo actions, and scripts.
+// Render templates and shared POSIX helpers once from `entries.mjs` so `install.sh`
+// and `.deb` share a single source of truth for desktop entries, menus, scripts, and shadow checks.
 export async function writeLinuxTemplates(directory, id) {
   const templatesDir = join(directory, 'templates');
   await mkdir(templatesDir, { recursive: true });
@@ -228,6 +354,10 @@ export async function writeLinuxTemplates(directory, id) {
   await writeFile(
     join(templatesDir, 'nautilus-script.sh.in'),
     nautilusScript(id, EXEC_SHELL_PLACEHOLDER, { prequoted: true }),
+  );
+  await writeFile(
+    join(templatesDir, 'shadow-check.sh'),
+    shadowCheckScript(id),
   );
 }
 

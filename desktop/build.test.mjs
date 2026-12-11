@@ -20,7 +20,11 @@ import {
   nautilusScript,
   nemoAction,
   quoteDesktopArg,
+  shadowCheckScript,
+  systemInstallShadowPaths,
   userInstallShadowPaths,
+  warnShadowingSystemInstallSh,
+  warnShadowingUserInstallSh,
   writeDesktopIntegrationFiles,
   writeLinuxMeta,
   writeLinuxTemplates,
@@ -170,12 +174,14 @@ test('Linux channel identities and file manager integration entries stay isolate
     const kf5Template = await readFile(join(stage, 'templates', 'dolphin-kf5.desktop.in'), 'utf8');
     const nemoTemplate = await readFile(join(stage, 'templates', 'nemo.nemo_action.in'), 'utf8');
     const scriptTemplate = await readFile(join(stage, 'templates', 'nautilus-script.sh.in'), 'utf8');
+    const shadowTemplate = await readFile(join(stage, 'templates', 'shadow-check.sh'), 'utf8');
     assert.ok(appTemplate.includes(`Exec=${EXEC_DESKTOP_PLACEHOLDER}`));
     assert.match(kf6Template, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
     assert.match(kf5Template, /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
     assert.match(kf5Template, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
     assert.match(nemoTemplate, /^Quote=double$/mu);
     assert.ok(scriptTemplate.includes(`exec ${EXEC_SHELL_PLACEHOLDER} --file-manager-share`));
+    assert.equal(shadowTemplate, shadowCheckScript(rel));
 
     const shareDir = join(stage, 'share');
     await writeDesktopIntegrationFiles(shareDir, rel, '/usr/lib/windshare/windshare');
@@ -199,37 +205,60 @@ test('Debian shlibdeps parser and fallback cover GPUI Linux runtime libraries', 
   }
 });
 
-test('Debian postinst checks SUDO_USER shadowing safely without eval or mutating home', async () => {
+test('Unified shadow checks cover deb postinst and install.sh without eval or variable leakage', async () => {
   for (const id of [
     linuxIdentity({ channel: 'release', version: '1.2.3' }),
     linuxIdentity({ channel: 'development', version: '0.1.0' }),
   ]) {
-    const script = debPostinstScript(id);
-    assert.ok(script.startsWith('#!/bin/sh\nset -e\n'));
-    assert.doesNotMatch(script, /\beval\b/u);
-    assert.match(script, /warn_shadowing_user_install \|\| true/u);
-    const shadow = userInstallShadowPaths(id);
-    assert.ok(script.includes(`'${shadow.appDir}'`));
-    for (const relFile of shadow.files) {
-      assert.ok(script.includes(`'${relFile}'`), `missing shadowed path ${relFile}`);
+    const userWarnFn = warnShadowingUserInstallSh(id);
+    const systemWarnFn = warnShadowingSystemInstallSh(id);
+    const shadowScript = shadowCheckScript(id);
+    const postinst = debPostinstScript(id);
+
+    assert.ok(postinst.startsWith('#!/bin/sh\nset -e\n'));
+    assert.doesNotMatch(postinst, /\beval\b/u);
+    assert.doesNotMatch(shadowScript, /\beval\b/u);
+    assert.ok(postinst.includes(userWarnFn), 'postinst must reuse entries.mjs warn_shadowing_user_install');
+    assert.ok(shadowScript.includes(userWarnFn));
+    assert.ok(shadowScript.includes(systemWarnFn));
+    assert.match(postinst, /warn_shadowing_user_install \|\| true/u);
+
+    const userShadow = userInstallShadowPaths(id);
+    assert.ok(postinst.includes(`'${userShadow.appDir}'`));
+    for (const relFile of userShadow.files) {
+      assert.ok(postinst.includes(`'${relFile}'`), `missing user shadow path ${relFile}`);
+    }
+    const systemShadow = systemInstallShadowPaths(id);
+    assert.ok(systemWarnFn.includes(`'${systemShadow.appDir}'`));
+    assert.ok(systemWarnFn.includes(`'${systemShadow.executable}'`));
+    for (const relFile of systemShadow.files) {
+      assert.ok(systemWarnFn.includes(`'${relFile}'`), `missing system shadow path ${relFile}`);
     }
   }
 
-  assert.doesNotMatch(
-    await readFile(join(desktopDir, 'install', 'linux', 'install.sh'), 'utf8'),
-    /\beval\b/u,
-  );
+  const installSh = await readFile(join(desktopDir, 'install', 'linux', 'install.sh'), 'utf8');
+  assert.doesNotMatch(installSh, /\beval\b/u);
+  assert.match(installSh, /^source "\$SCRIPT_DIR\/templates\/shadow-check\.sh"$/mu);
+  assert.doesNotMatch(installSh, /^warn_shadowing_user_install\(\)/mu);
+  assert.match(installSh, /warn_shadowing_user_install \|\| true/u);
+  assert.match(installSh, /warn_shadowing_system_install "" "\$\{NAUTILUS_EXT_DIR\}\/\$\{NAUTILUS_LIB_NAME\}" \|\| true/u);
 
   if (process.platform !== 'linux') {
     return;
   }
 
-  const id = linuxIdentity({ channel: 'development', version: '0.1.0' });
-  const root = await mkdtemp(join(tmpdir(), 'windshare-deb-postinst-'));
+  const devId = linuxIdentity({ channel: 'development', version: '0.1.0' });
+  const relId = linuxIdentity({ channel: 'release', version: '1.2.3' });
+  const root = await mkdtemp(join(tmpdir(), 'windshare-shadow-check-'));
   try {
     const postinstPath = join(root, 'postinst');
-    await writeFile(postinstPath, debPostinstScript(id));
+    await writeFile(postinstPath, debPostinstScript(devId));
     await chmod(postinstPath, 0o755);
+
+    const devShadowPath = join(root, 'shadow-dev.sh');
+    const relShadowPath = join(root, 'shadow-rel.sh');
+    await writeFile(devShadowPath, shadowCheckScript(devId));
+    await writeFile(relShadowPath, shadowCheckScript(relId));
 
     const fakeBin = join(root, 'bin');
     const aliceHome = join(root, 'home', 'alice');
@@ -267,7 +296,7 @@ test('Debian postinst checks SUDO_USER shadowing safely without eval or mutating
     }
 
     // Stale user-level menu/script without uninstall.sh prints fallback cleanup guidance.
-    const staleScript = join(aliceHome, '.local', 'share', 'nautilus', 'scripts', id.scriptName);
+    const staleScript = join(aliceHome, '.local', 'share', 'nautilus', 'scripts', devId.scriptName);
     await mkdir(dirname(staleScript), { recursive: true });
     await writeFile(staleScript, '#!/bin/sh\n');
     let res = runPostinst('configure', 'alice');
@@ -281,7 +310,7 @@ test('Debian postinst checks SUDO_USER shadowing safely without eval or mutating
     assert.equal(res.stderr, '');
 
     // Full user install with executable uninstall.sh points directly to uninstall.sh --user.
-    const userAppDir = join(aliceHome, '.local', 'lib', 'windshare', id.channel);
+    const userAppDir = join(aliceHome, '.local', 'lib', 'windshare', devId.channel);
     await mkdir(userAppDir, { recursive: true });
     const uninstallPath = join(userAppDir, 'uninstall.sh');
     await writeFile(uninstallPath, '#!/bin/sh\n');
@@ -290,6 +319,92 @@ test('Debian postinst checks SUDO_USER shadowing safely without eval or mutating
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stderr, /will shadow the system install/u);
     assert.ok(res.stderr.includes(`${uninstallPath} --user`));
+
+    // Verify the shared shadow-check.sh runs cleanly under both POSIX `sh` and strict `bash`,
+    // matching postinst behavior without leaking helper variables into caller scope.
+    for (const [shell, prefix] of [
+      ['sh', 'set -eu; '],
+      ['bash', 'set -euo pipefail; '],
+    ]) {
+      const env = {
+        ...process.env,
+        HOME: aliceHome,
+        SUDO_USER: 'alice',
+        PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      };
+      const userCheck = spawnSync(shell, [
+        '-c',
+        `${prefix}. "$1"; shadowed=keep; user_home=keep; warn_shadowing_user_install; printf '%s:%s' "$shadowed" "$user_home"`,
+        '--',
+        devShadowPath,
+      ], { env, encoding: 'utf8' });
+      assert.equal(userCheck.status, 0, userCheck.stderr);
+      assert.equal(userCheck.stdout, 'keep:keep');
+      assert.match(userCheck.stderr, /will shadow the system install/u);
+      assert.ok(userCheck.stderr.includes(`${uninstallPath} --user`));
+
+      // Clean system root stays silent.
+      const sysRoot = join(root, `sys-${shell}`);
+      await mkdir(sysRoot, { recursive: true });
+      const runSysCheck = (scriptPath, extraExt = '') => spawnSync(shell, [
+        '-c',
+        `${prefix}. "$1"; shadowed=keep; sys_root=keep; warn_shadowing_system_install "$2" "$3"; printf '%s:%s' "$shadowed" "$sys_root"`,
+        '--',
+        scriptPath,
+        sysRoot,
+        extraExt,
+      ], { env, encoding: 'utf8' });
+
+      let sysRes = runSysCheck(relShadowPath);
+      assert.equal(sysRes.status, 0, sysRes.stderr);
+      assert.equal(sysRes.stdout, 'keep:keep');
+      assert.equal(sysRes.stderr, '');
+
+      // Opposite-channel system install (development) must not trigger a release warning.
+      const devSysExec = join(sysRoot, systemInstallShadowPaths(devId).executable);
+      await mkdir(dirname(devSysExec), { recursive: true });
+      await writeFile(devSysExec, '#!/bin/sh\n');
+      sysRes = runSysCheck(relShadowPath);
+      assert.equal(sysRes.status, 0, sysRes.stderr);
+      assert.equal(sysRes.stderr, '');
+
+      // Stale system desktop entry triggers reverse shadow warning with package removal hint.
+      const relSysDesktop = join(sysRoot, 'usr', 'share', 'applications', `${relId.appId}.desktop`);
+      await mkdir(dirname(relSysDesktop), { recursive: true });
+      await writeFile(relSysDesktop, '[Desktop Entry]\n');
+      sysRes = runSysCheck(relShadowPath);
+      assert.equal(sysRes.status, 0, sysRes.stderr);
+      assert.equal(sysRes.stdout, 'keep:keep');
+      assert.match(sysRes.stderr, /system-wide WindShare \(release\) installation exists and will be shadowed by this user install/u);
+      assert.ok(sysRes.stderr.includes(`sudo apt remove ${relId.packageName}`));
+      assert.ok(sysRes.stderr.includes(`${join(aliceHome, '.local', 'lib', 'windshare', relId.channel, 'uninstall.sh')} --user`));
+
+      // System tarball install with executable uninstall.sh points to `uninstall.sh --system`.
+      const relSysUninstall = join(sysRoot, systemInstallShadowPaths(relId).appDir, 'uninstall.sh');
+      await mkdir(dirname(relSysUninstall), { recursive: true });
+      await writeFile(relSysUninstall, '#!/bin/sh\n');
+      await chmod(relSysUninstall, 0o755);
+      sysRes = runSysCheck(relShadowPath);
+      assert.equal(sysRes.status, 0, sysRes.stderr);
+      assert.ok(sysRes.stderr.includes(`sudo /usr/lib/${relId.installSubdir}/uninstall.sh --system`));
+
+      // Custom pkg-config Nautilus extension path also triggers the reverse warning.
+      const customExtRoot = join(root, `clean-sys-${shell}`);
+      const customNautilusExt = join(root, `custom-nautilus-${shell}`, relId.nautilusLibName);
+      await mkdir(customExtRoot, { recursive: true });
+      await mkdir(dirname(customNautilusExt), { recursive: true });
+      await writeFile(customNautilusExt, 'elf');
+      sysRes = spawnSync(shell, [
+        '-c',
+        `${prefix}. "$1"; warn_shadowing_system_install "$2" "$3"`,
+        '--',
+        relShadowPath,
+        customExtRoot,
+        customNautilusExt,
+      ], { env, encoding: 'utf8' });
+      assert.equal(sysRes.status, 0, sysRes.stderr);
+      assert.match(sysRes.stderr, /system-wide WindShare \(release\) installation exists and will be shadowed/u);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -552,6 +667,51 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     assert.equal(existsSync(userKf6), false);
     assert.equal(existsSync(userKf5), false);
     assert.equal(existsSync(join(xdgData, 'icons', 'hicolor', 'scalable', 'apps', `${id.appId}.svg`)), false);
+
+    // Reverse shadow check in `install.sh --user`: when a matching-channel system Nautilus
+    // extension exists, skip the script fallback and warn on stderr without failing.
+    const fakePkgBin = join(root, 'fake-pkg-bin');
+    const fakeNautilusExtDir = join(root, 'fake-nautilus-ext');
+    await mkdir(fakePkgBin, { recursive: true });
+    await mkdir(fakeNautilusExtDir, { recursive: true });
+    await writeFile(join(fakeNautilusExtDir, id.nautilusLibName), 'elf');
+    const pkgConfigStub = join(fakePkgBin, 'pkg-config');
+    await writeFile(pkgConfigStub, [
+      '#!/bin/sh',
+      `printf '%s\\n' '${fakeNautilusExtDir}'`,
+      '',
+    ].join('\n'));
+    await chmod(pkgConfigStub, 0o755);
+
+    if (hasPython3) {
+      await writeFile(thunarUca, '<?xml version="1.0" encoding="UTF-8"?>\n<actions/>\n');
+    }
+    run = spawnSync('bash', [join(staging, 'install.sh'), '--user'], {
+      env: {
+        ...process.env,
+        HOME: home,
+        XDG_DATA_HOME: xdgData,
+        XDG_CONFIG_HOME: xdgConfig,
+        PATH: `${fakePkgBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(join(xdgData, 'nautilus', 'scripts', id.scriptName)), false);
+    assert.match(run.stderr, /system-wide WindShare \(release\) installation exists and will be shadowed/u);
+
+    // `uninstall.sh --user` must fall back to `$SCRIPT_DIR/thunar-uca.py` when `$TARGET_APP_DIR`
+    // is already missing or incomplete so Thunar custom actions are not left behind.
+    if (hasPython3) {
+      assert.ok((await readFile(thunarUca, 'utf8')).includes(id.thunarUniqueId));
+      await rm(join(home, '.local', 'lib', 'windshare', id.channel), { recursive: true, force: true });
+      run = spawnSync('bash', [join(staging, 'uninstall.sh'), '--user'], {
+        env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+        encoding: 'utf8',
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(existsSync(thunarUca), false);
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -85,8 +85,16 @@ if [[ "$MODE" == "system" ]]; then
   echo "If GNOME Files (Nautilus 43+) is running, run 'nautilus -q' to unload the removed extension."
 else
   THUNAR_UCA="${XDG_CONFIG_HOME:-${HOME}/.config}/Thunar/uca.xml"
-  if command -v python3 >/dev/null 2>&1 && [[ -f "$TARGET_APP_DIR/thunar-uca.py" ]]; then
-    python3 "$TARGET_APP_DIR/thunar-uca.py" remove "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" || true
+  # Fall back to the sibling helper beside uninstall.sh so a re-extracted tarball
+  # can still clean up Thunar custom actions when $TARGET_APP_DIR is incomplete.
+  THUNAR_HELPER=""
+  if [[ -f "$TARGET_APP_DIR/thunar-uca.py" ]]; then
+    THUNAR_HELPER="$TARGET_APP_DIR/thunar-uca.py"
+  elif [[ -f "$SCRIPT_DIR/thunar-uca.py" ]]; then
+    THUNAR_HELPER="$SCRIPT_DIR/thunar-uca.py"
+  fi
+  if command -v python3 >/dev/null 2>&1 && [[ -n "$THUNAR_HELPER" ]]; then
+    python3 "$THUNAR_HELPER" remove "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" || true
   fi
   # Reset channel-scoped SuperShare state on user uninstall (matching Windows uninstall.ps1)
   # while preserving roaming sharing settings under ~/.config/windshare.

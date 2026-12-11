@@ -6,6 +6,8 @@ shopt -u patsub_replacement 2>/dev/null || true
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/install-meta.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/templates/shadow-check.sh"
 
 MODE="auto"
 while [[ "$#" -gt 0 ]]; do
@@ -172,49 +174,6 @@ install_icons() {
     "${icons_root}/hicolor/scalable/apps/${APP_ID}.svg"
 }
 
-warn_shadowing_user_install() {
-  case "${SUDO_USER:-}" in
-    ""|root|-*|*:*|*/*) return 0 ;;
-  esac
-  local user_home=""
-  if command -v getent >/dev/null 2>&1; then
-    user_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
-  fi
-  if [[ -z "$user_home" && -r /etc/passwd ]] && command -v awk >/dev/null 2>&1; then
-    user_home="$(awk -F: '$1 == ENVIRON["SUDO_USER"] { print $6; exit }' /etc/passwd 2>/dev/null || true)"
-  fi
-  if [[ -z "$user_home" || ! -d "$user_home" ]]; then
-    return 0
-  fi
-  user_home="${user_home%/}"
-  local user_app_dir="${user_home}/.local/lib/windshare/${CHANNEL}"
-  local shadowed=0
-  if [[ -d "$user_app_dir" ]]; then
-    shadowed=1
-  else
-    local rel_file
-    for rel_file in \
-      ".local/share/applications/${APP_ID}.desktop" \
-      ".local/share/kio/servicemenus/${SERVICE_MENU_NAME}" \
-      ".local/share/kservices5/ServiceMenus/${SERVICE_MENU_NAME}" \
-      ".local/share/nemo/actions/${NEMO_ACTION_NAME}" \
-      ".local/share/nautilus/scripts/${SCRIPT_NAME}"; do
-      if [[ -e "${user_home}/${rel_file}" || -L "${user_home}/${rel_file}" ]]; then
-        shadowed=1
-        break
-      fi
-    done
-  fi
-  if [[ "$shadowed" -eq 1 ]]; then
-    printf '%s\n' "Warning: a current-user WindShare (${CHANNEL}) installation exists for ${SUDO_USER} and will shadow the system install." >&2
-    if [[ -x "${user_app_dir}/uninstall.sh" ]]; then
-      printf '%s\n' "Run '${user_app_dir}/uninstall.sh --user' (as ${SUDO_USER}) to remove duplicate menus and stale desktop entries." >&2
-    else
-      printf '%s\n' "Remove stale WindShare entries under '${user_home}/.local/share' (as ${SUDO_USER}) to avoid duplicate menus or shadowed launchers." >&2
-    fi
-  fi
-}
-
 SYSTEM_ROOT=""
 if [[ "$MODE" == "system" ]]; then
   SYSTEM_ROOT="${DESTDIR:-}"
@@ -254,7 +213,7 @@ if [[ "$MODE" == "system" ]]; then
   echo "Installed native GNOME Files (Nautilus 43+) extension: ${TARGET_NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}"
   echo "If GNOME Files (Nautilus 43+) is already running, run 'nautilus -q' to load the new context menu."
   if [[ -z "$SYSTEM_ROOT" ]]; then
-    warn_shadowing_user_install
+    warn_shadowing_user_install || true
   fi
 else
   # Skip the Nautilus script fallback if the matching channel's native system
@@ -283,6 +242,8 @@ else
       echo "Warning: skipped XFCE Thunar integration; check ${THUNAR_UCA} and re-run install.sh after fixing it." >&2
     fi
   fi
+
+  warn_shadowing_system_install "" "${NAUTILUS_EXT_DIR}/${NAUTILUS_LIB_NAME}" || true
 fi
 
 if [[ -z "$SYSTEM_ROOT" ]]; then
