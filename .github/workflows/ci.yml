@@ -385,7 +385,7 @@ jobs:
         run: make desktop-check
       - name: Package and verify macOS .app bundle
         run: node desktop/package.mjs debug
-      - name: Verify extracted macOS archive, Services Info.plist, and installer lifecycle
+      - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
         shell: bash
         run: |
           set -euo pipefail
@@ -412,10 +412,6 @@ jobs:
           test -f "$app_bundle/Contents/Frameworks/libwindshare_host.dylib"
           test ! -e "$app_bundle/Contents/PlugIns"
           plutil -lint -s "$app_bundle/Contents/Info.plist"
-          grep -Fq "<key>NSServices</key>" "$app_bundle/Contents/Info.plist"
-          grep -Fq "<key>CFBundleDocumentTypes</key>" "$app_bundle/Contents/Info.plist"
-          grep -Fq "<string>None</string>" "$app_bundle/Contents/Info.plist"
-          ! grep -Fq "<string>Alternate</string>" "$app_bundle/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=4 "$app_bundle"
           "$app_bundle/Contents/MacOS/windshare" --host-check
           cli_symlink="$work_dir/windshare-cli-symlink"
@@ -440,6 +436,7 @@ jobs:
           test ! -e "$installed_wrapper"
           test ! -e "$persisted_uninstall"
           "$lsregister" -f "$app_bundle"
+          swift scripts/ci/macos/verify-launch-services.swift "$app_bundle"
           "$lsregister" -u "$app_bundle"
       - uses: actions/upload-artifact@v7
         with:

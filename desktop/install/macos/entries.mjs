@@ -6,6 +6,11 @@ const ARCHITECTURES = new Set(['arm64', 'x64']);
 
 export const MACOS_MIN_SYSTEM_VERSION = '13.0';
 export const MACOS_SERVICE_SELECTOR = 'shareSelection';
+export const MACOS_DOCUMENT_TYPE_ROLE = 'Viewer';
+export const MACOS_DOCUMENT_HANDLER_RANK = 'None';
+export const MACOS_DOCUMENT_CONTENT_TYPES = Object.freeze(['public.item', 'public.folder']);
+export const MACOS_SERVICE_SEND_FILE_TYPES = Object.freeze(['public.item']);
+export const MACOS_SERVICE_SEND_TYPES = Object.freeze(['public.file-url']);
 
 export function macosIdentity({ channel = 'development', version, architecture = 'arm64' } = {}) {
   if (!CHANNELS.has(channel)) throw new Error('Unknown installation channel');
@@ -70,12 +75,24 @@ export function quoteShellArg(value) {
 }
 
 // Uses `CFBundleTypeRole = Viewer` + `LSHandlerRank = None` so Launch Services accepts
-// Dock icon drops and explicit `open -a` invocations while never selecting WindShare as a
-// fallback double-click opener or polluting Finder's "Open With" menu.
+// Dock icon drops and explicit `open -a` invocations while keeping WindShare out of
+// default double-click selection (including unclaimed extensions) and Finder's "Open With"
+// candidate list (verified against Launch Services by
+// `scripts/ci/macos/verify-launch-services.swift`). `public.folder` is declared explicitly
+// alongside `public.item` so directory drops are not dependent on abstract-base UTI handling.
 // Intentionally omits `CFBundleURLTypes` (no public URL scheme).
 // App brand names are unlocalized across channels, so `CFBundleDisplayName`, `CFBundleName`,
 // and `NSPortName` all derive from `id.bundleName` (matching the `.app` bundle stem).
 export function appInfoPlist(id) {
+  const documentContentTypeLines = MACOS_DOCUMENT_CONTENT_TYPES.map(
+    uti => `        <string>${xml(uti)}</string>`,
+  );
+  const serviceSendFileTypeLines = MACOS_SERVICE_SEND_FILE_TYPES.map(
+    uti => `        <string>${xml(uti)}</string>`,
+  );
+  const serviceSendTypeLines = MACOS_SERVICE_SEND_TYPES.map(
+    uti => `        <string>${xml(uti)}</string>`,
+  );
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -113,13 +130,12 @@ export function appInfoPlist(id) {
     '      <key>CFBundleTypeName</key>',
     '      <string>Files and Folders</string>',
     '      <key>CFBundleTypeRole</key>',
-    '      <string>Viewer</string>',
+    `      <string>${xml(MACOS_DOCUMENT_TYPE_ROLE)}</string>`,
     '      <key>LSHandlerRank</key>',
-    '      <string>None</string>',
+    `      <string>${xml(MACOS_DOCUMENT_HANDLER_RANK)}</string>`,
     '      <key>LSItemContentTypes</key>',
     '      <array>',
-    '        <string>public.item</string>',
-    '        <string>public.folder</string>',
+    ...documentContentTypeLines,
     '      </array>',
     '    </dict>',
     '  </array>',
@@ -132,18 +148,18 @@ export function appInfoPlist(id) {
     `        <string>${xml(id.actionLabelEn)}</string>`,
     '      </dict>',
     '      <key>NSMessage</key>',
-    `      <string>${MACOS_SERVICE_SELECTOR}</string>`,
+    `      <string>${xml(MACOS_SERVICE_SELECTOR)}</string>`,
     '      <key>NSPortName</key>',
     `      <string>${xml(id.bundleName)}</string>`,
     '      <key>NSRequiredContext</key>',
     '      <dict/>',
     '      <key>NSSendFileTypes</key>',
     '      <array>',
-    '        <string>public.item</string>',
+    ...serviceSendFileTypeLines,
     '      </array>',
     '      <key>NSSendTypes</key>',
     '      <array>',
-    '        <string>public.file-url</string>',
+    ...serviceSendTypeLines,
     '      </array>',
     '    </dict>',
     '  </array>',
