@@ -89,6 +89,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Rust relay (Linux) | Full `make rust` gate. |
 | Rust relay (Windows) | `cargo test -p windshare-relay-native --locked`: native unit and process integration tests, without workspace coverage or Wasm builds. |
 | Rust desktop (Windows) | `make desktop-check`, then package the executable with its Go library and verify authenticated host startup and joined shutdown from the relocated package. |
+| Rust desktop (macOS) | `make desktop-check`, package and strictly verify the signed `.app` bundle tarball (direct, symlink, and CLI wrapper `--host-check`), verify staged `install.sh`/`uninstall.sh` lifecycle, and validate the live Launch Services contract (`scripts/ci/macos/verify-launch-services.swift`). |
 | Web | Lint, build, and unit tests (Web and Consoles). |
 | Go E2E | The critical sender/relay/receiver process test. |
 | Chromium relay smoke | Relay smoke, sustained native-size block bursts, and session isolation. |
