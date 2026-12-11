@@ -6,6 +6,8 @@ use std::{
 const PACKAGE_LOGO_SIZES: [u16; 3] = [44, 50, 150];
 const APP_ICON_SIZES: [u16; 14] = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
 const SHELL_ICON_SIZES: [u16; 15] = [16, 20, 24, 28, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
+const APP_ICO_SIZES: [u16; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
+const SYMBOL_MAX_SIDE: u16 = 32;
 const LINUX_SYMBOL_SIZES: [u16; 3] = [16, 24, 32];
 const LINUX_LOGO_SIZES: [u16; 3] = [48, 128, 256];
 const APP_ICON_FORMS: [&str; 3] = ["", "_altform-unplated", "_altform-lightunplated"];
@@ -57,6 +59,8 @@ fn main() -> anyhow::Result<()> {
     // the larger mascot artwork used by Start and the taskbar.
     let symbol = resvg::usvg::Tree::from_data(SPIRIT_SYMBOL_SVG, &resvg::usvg::Options::default())?;
     write_icon(&directory.join("windshare.ico"), &symbol)?;
+    // Installer and shortcut icons combine the crisp small silhouette with the full mascot at >=40px.
+    write_app_icon(&directory.join("windshare-app.ico"), &symbol, &tree)?;
     Ok(())
 }
 
@@ -101,12 +105,35 @@ fn write_icon(path: &Path, tree: &resvg::usvg::Tree) -> anyhow::Result<()> {
         .into_iter()
         .map(|side| Ok((side, render_png(tree, side)?)))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    write_ico_frames(path, &frames)
+}
+
+fn write_app_icon(
+    path: &Path,
+    symbol: &resvg::usvg::Tree,
+    mark: &resvg::usvg::Tree,
+) -> anyhow::Result<()> {
+    let frames = APP_ICO_SIZES
+        .into_iter()
+        .map(|side| {
+            let tree = if side <= SYMBOL_MAX_SIDE {
+                symbol
+            } else {
+                mark
+            };
+            Ok((side, render_png(tree, side)?))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    write_ico_frames(path, &frames)
+}
+
+fn write_ico_frames(path: &Path, frames: &[(u16, Vec<u8>)]) -> anyhow::Result<()> {
     let count = u16::try_from(frames.len())?;
     let mut offset = ICO_HEADER_BYTES + ICO_ENTRY_BYTES * u32::from(count);
     let mut icon = std::fs::File::create(path)?;
     icon.write_all(&[0, 0, 1, 0])?;
     icon.write_all(&count.to_le_bytes())?;
-    for (side, png) in &frames {
+    for (side, png) in frames {
         // ICO encodes a 256-pixel dimension as zero in its one-byte field.
         let dimension = if *side == ICO_MAX_SIDE {
             0
@@ -120,7 +147,7 @@ fn write_icon(path: &Path, tree: &resvg::usvg::Tree) -> anyhow::Result<()> {
         offset += length;
     }
     for (_, png) in frames {
-        icon.write_all(&png)?;
+        icon.write_all(png)?;
     }
     Ok(())
 }

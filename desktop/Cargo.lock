@@ -6501,6 +6501,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "raw-window-handle",
+ "resvg",
  "serde_json",
  "sys-locale",
  "tempfile",

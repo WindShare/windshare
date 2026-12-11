@@ -20,19 +20,20 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 
 | Command | Behavior |
 |---|---|
-| `make desktop-package` | Builds a platform desktop package (`dist/desktop`): Windows signed identity package + Explorer DLL, or Linux tarball (installers + Nautilus 43+/Dolphin/Nemo/Thunar integration) and `.deb` (when `dpkg-deb` is available; system-wide Nautilus 43+/Dolphin/Nemo integration, without Thunar); verifies the relocated host ([`package.mjs`](package.mjs)). |
+| `make desktop-package` | Builds a platform desktop package (`dist/desktop`): Windows Inno Setup installer (`.exe`, when `ISCC.exe` is available) + tarball bundling `wind.exe`, Explorer DLL, and dual-mode shell integration (unsigned HKCU classic COM or signed Sparse Package), or Linux tarball (installers + Nautilus 43+/Dolphin/Nemo/Thunar integration) and `.deb` (when `dpkg-deb` is available; system-wide Nautilus 43+/Dolphin/Nemo integration, without Thunar); verifies the relocated host ([`package.mjs`](package.mjs)). |
 | `make desktop-preview DESKTOP_CARGO_ARGS='--features motion-profile'` | Writes CPU `layout`/`prepaint`/`paint`, presentation-interval, and share-phase CSV samples (not GPU completion timing) to `windshare-motion-<pid>.csv` in the OS temp dir or `WINDSHARE_MOTION_PROFILE` ([`profiling/mod.rs`](crates/windshare-desktop/src/profiling/mod.rs)). |
 | `make desktop-check`, `make sloc` | Runs Rust formatting, Clippy, desktop/host ABI tests, build checks, and source-size limits. |
 
 ## Windows installation
 
-Windows 11 packaging requires the Windows SDK tools (`mt`, `makepri`, `makeappx`, `signtool`). Ordinary builds need no signing or registration.
+Windows packaging requires the Windows SDK (`rc`, `mt`; plus `makepri`, `makeappx`, `signtool` for signed Sparse Package builds) and Inno Setup 6 (`ISCC.exe`) for `.exe` installers. Ordinary `cargo build` embeds the Windows icon and version metadata via `rc.exe` and needs no signing or registration.
 
-- Development: `make desktop-package` signs with a temporary development certificate. On a machine already in Developer Mode, run `powershell.exe -File install.ps1 -DevelopmentRegistration` from the extracted archive.
-- Release: set `WINDSHARE_INSTALL_CHANNEL=release`, `WINDSHARE_PACKAGE_PUBLISHER`, `WINDSHARE_PACKAGE_VERSION` (four components), and `WINDSHARE_SIGNING_THUMBPRINT` before packaging. The signing certificate must match the publisher and be trusted by Windows. Run `powershell.exe -File install.ps1`.
-- Remove: run the installed `uninstall.ps1`. Updates and removal wait for active app/shell ownership to end; `-WaitTimeoutSeconds` bounds the wait. Saved configuration remains.
+- **Release installer (unsigned classic mode)**: set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z` (plus `WINDSHARE_RELEASE_COMMIT=<40-char-sha>` to stamp `wind.exe`), then run `node desktop/package.mjs release`. Produces a per-user Inno Setup installer (`windshare-desktop-vX.Y.Z-windows-amd64.exe`) that installs `windshare.exe`, `wind.exe` (optionally added to user `PATH`), and per-user HKCU COM Explorer integration (**Show more options** on Windows 11, top-level on Windows 10).
+- **Release installer (signed Sparse Package mode)**: additionally set both `WINDSHARE_PACKAGE_PUBLISHER` and `WINDSHARE_SIGNING_THUMBPRINT` for a Windows-trusted code-signing certificate. The installer signs binaries + `identity.msix` + the `.exe`, clears any prior classic HKCU shell entries, and registers top-level Windows 11 Explorer and Windows Share integration.
+- **Development**: `make desktop-package` signs with a temporary development certificate. Run the generated development `.exe` (with Developer Mode enabled) or `powershell.exe -File install.ps1 -DevelopmentRegistration` from the extracted archive.
+- **Remove**: uninstall from Windows Settings (**Installed apps**) or run `uninstall.ps1` (for script-installed Sparse Packages). Saved configuration remains; channel-scoped SuperShare state is cleared.
 
-Installation keeps binaries, visual assets and `resources.pri` together in immutable version directories under `%LOCALAPPDATA%/Programs/WindShare/<channel>`. Development and release have distinct package, COM and instance identities. Official network provisioning remains a separate [release dependency](../deploy/network/README.md).
+Development and release channels use distinct Inno Setup AppIds, install directories (`%LOCALAPPDATA%\Programs\WindShare` vs `...\WindShare\Development`), COM CLSIDs, package names, and instance scopes. Official network provisioning remains a separate [release dependency](../deploy/network/README.md).
 
 ## Linux installation
 

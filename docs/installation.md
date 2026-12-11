@@ -1,5 +1,14 @@
 # Install WindShare
 
+## Windows desktop installer
+
+Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases (or the official portal downloads page), verify it against `SHA256SUMS`, and run the installer.
+
+- Installs per-user under `%LOCALAPPDATA%\Programs\WindShare` without administrator privileges.
+- Bundles both the desktop app (`windshare.exe`) and the `wind` CLI (`wind.exe`, optionally added to your user `PATH`).
+- Registers File Explorer context menu integration (**Share with WindShare**); signed releases register Windows 11 top-level Explorer + Windows Share integration via Sparse Package, while unsigned releases use per-user Explorer command registration (under **Show more options** on Windows 11).
+- Uninstall from Windows Settings (**Installed apps**); saved sharing configuration is retained.
+
 ## macOS and Linux (quick install)
 
 Download, SHA-256 verify against `SHA256SUMS`, install `wind` into `~/.local/bin`, and add it to your shell `PATH`:

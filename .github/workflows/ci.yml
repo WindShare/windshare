@@ -356,6 +356,7 @@ jobs:
           name: windshare-desktop-windows
           path: |
             dist/desktop/*.tar.gz
+            dist/desktop/*.exe
             dist/desktop/*.sha256
 
   web:

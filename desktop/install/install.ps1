@@ -24,8 +24,13 @@ if (-not (Test-Path -LiteralPath $destination)) {
     $staging = Join-Path $root ("install-" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $staging -Force | Out-Null
     try {
-        foreach ($name in @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll', 'windshare.ico', 'resources.pri', 'identity.msix', 'LICENSE', 'README.txt', 'install.ps1', 'uninstall.ps1', 'lifetime.ps1')) {
-            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $staging $name)
+        foreach ($name in @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll', 'windshare.ico', 'windshare-app.ico', 'resources.pri', 'identity.msix', 'LICENSE', 'README.txt', 'install.ps1', 'uninstall.ps1', 'lifetime.ps1')) {
+            if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name) -PathType Leaf) {
+                Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $staging $name)
+            }
+        }
+        if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'wind.exe') -PathType Leaf) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'wind.exe') -Destination (Join-Path $staging 'wind.exe')
         }
         foreach ($name in @('identity', 'Assets')) {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $staging -Recurse

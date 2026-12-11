@@ -443,6 +443,92 @@ jobs:
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
+  desktop-windows:
+    name: Windows desktop installer (amd64)
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    concurrency:
+      group: release-desktop-windows-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        shell: pwsh
+        env:
+          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          $actualSHA = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualSHA -cne $env:EXPECTED_SHA) {
+              throw "checkout resolved to $actualSHA instead of $env:EXPECTED_SHA"
+          }
+          $status = @(git status --porcelain=v1 --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) {
+              throw "release checkout is not clean: $($status -join '; ')"
+          }
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+          path-type: inherit
+      - name: Add Go C compiler to the native build path
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: 'Join-Path $env:MSYS2_LOCATION "ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Prepare Rust desktop toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Verify pinned provider source projection
+        run: go run ./scripts/ci/_piondeps
+      # Build the shipped desktop installer cleanly without shared Cargo caches
+      # before running installation smoke tests against the produced executable.
+      - name: Package Windows desktop installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}\release-assets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WINDSHARE_INSTALL_CHANNEL = 'release'
+          $env:WINDSHARE_RELEASE_VERSION = $env:RELEASE_VERSION
+          $env:WINDSHARE_RELEASE_COMMIT = $env:RELEASE_COMMIT_SHA
+          $env:WINDSHARE_DESKTOP_OUT = $env:WINDSHARE_RELEASE_ASSETS
+          $env:WINDSHARE_REQUIRE_INSTALLER = '1'
+          $env:CARGO_BUILD_JOBS = '2'
+          node desktop/package.mjs release rustup run stable cargo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test packaged Windows desktop installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}\release-assets
+        run: |
+          ./scripts/ci/windows/smoke-desktop-installer.ps1 `
+            -AssetsDir $env:WINDSHARE_RELEASE_ASSETS `
+            -Version $env:RELEASE_VERSION `
+            -CommitSHA $env:RELEASE_COMMIT_SHA `
+            -Arch amd64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-windows-amd64
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
   publish:
     name: Publish immutable tag and verified artifacts
     needs:
@@ -455,6 +541,7 @@ jobs:
       - cli-macos-smoke
       - relay-binaries
       - cloudflare-bundle
+      - desktop-windows
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -500,6 +587,7 @@ jobs:
           (cd "$ASSET_ROOT/release-relay-linux-amd64" && sha256sum -c SHA256SUMS-relay-linux-amd64)
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
+          (cd "$ASSET_ROOT/release-desktop-windows-amd64" && sha256sum -c SHA256SUMS-desktop-windows-amd64)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
           test "$packaged_sha" = "$LINUX_VERIFY_SHA"
           test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"
@@ -516,6 +604,7 @@ jobs:
           relay_amd64="wsrelay-$RELEASE_VERSION-linux-amd64.tar.gz"
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
           cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
+          desktop_windows_amd64="windshare-desktop-$RELEASE_VERSION-windows-amd64.exe"
 
           mkdir -p "$PUBLISH_ROOT"
           for name in "${cli_assets[@]}"; do
@@ -524,11 +613,12 @@ jobs:
           cp -- "$ASSET_ROOT/release-relay-linux-amd64/$relay_amd64" "$PUBLISH_ROOT/$relay_amd64"
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
           cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
+          cp -- "$ASSET_ROOT/release-desktop-windows-amd64/$desktop_windows_amd64" "$PUBLISH_ROOT/$desktop_windows_amd64"
 
           (
             cd "$PUBLISH_ROOT"
             mapfile -t sorted_assets < <(
-              printf '%s\n' "${cli_assets[@]}" "$relay_amd64" "$relay_arm64" "$cloudflare_bundle" | LC_ALL=C sort
+              printf '%s\n' "${cli_assets[@]}" "$relay_amd64" "$relay_arm64" "$cloudflare_bundle" "$desktop_windows_amd64" | LC_ALL=C sort
             )
             sha256sum "${sorted_assets[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
@@ -558,6 +648,7 @@ jobs:
           subject-path: |
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
+            ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.exe
             ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz
             ${{ runner.temp }}/publish-assets/SHA256SUMS
@@ -602,7 +693,7 @@ jobs:
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
+            --notes 'Includes the Windows desktop installer (amd64, bundling the wind CLI and Explorer integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
             "${assets[@]}"
 
   homebrew-tap:

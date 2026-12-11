@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { desktopArtifacts } from './build.mjs';
-import { identity } from './install/identity.mjs';
+import { identity, releaseVersionToWindowsVersion, writeIdentity } from './install/identity.mjs';
+import { renderInnoScript, resolveWindowsPackagingPlan, windowsInstallerFilename } from './install/windows/inno.mjs';
 import { FALLBACK_DEB_DEPENDS, debPostinstScript, parseShlibDeps } from './install/linux/build-deb.mjs';
 import {
   DOLPHIN_LOCAL_PROTOCOLS,
@@ -32,16 +33,139 @@ import {
 
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 
-test('development and release installations have distinct identities', () => {
+test('development and release installations have distinct identities', async () => {
   const development = identity({ version: '0.1.0.1' });
   const release = identity({ channel: 'release', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
+  const classicRelease = identity({ channel: 'release', registrationMode: 'classic', version: '1.0.0.0' });
   assert.notEqual(development.name, release.name);
   assert.notEqual(development.clsid, release.clsid);
   assert.notEqual(development.publisher, release.publisher);
-  for (const options of [{ channel: 'release' }, { channel: 'release', publisher: 'CN=Official Publisher' },
-    { channel: 'release', version: '1.0.0.0' }, { version: '1.0.65536.0' }, { architecture: 'ia32' }]) {
+  assert.notEqual(development.verbKey, release.verbKey);
+  assert.notEqual(development.innoAppId, release.innoAppId);
+  assert.equal(classicRelease.clsid, release.clsid);
+  assert.equal(classicRelease.innoAppId, release.innoAppId);
+  assert.equal(classicRelease.publisher, null);
+  assert.equal(classicRelease.registrationMode, 'classic');
+  assert.equal(releaseVersionToWindowsVersion('v0.2.15'), '0.2.15.0');
+  for (const badVersion of ['0.2.15', 'v01.2.3', 'v1.2.3.4', 'v1.65536.0']) {
+    assert.throws(() => releaseVersionToWindowsVersion(badVersion));
+  }
+  for (const options of [
+    { channel: 'release' },
+    { channel: 'release', publisher: 'CN=Official Publisher' },
+    { channel: 'release', version: '1.0.0.0' },
+    { channel: 'release', registrationMode: 'classic' },
+    { channel: 'release', registrationMode: 'classic', version: '1.0.0.0', publisher: 'CN=Unexpected' },
+    { registrationMode: 'unknown' },
+    { version: '1.0.65536.0' },
+    { architecture: 'ia32' },
+  ]) {
     assert.throws(() => identity(options));
   }
+
+  const stage = await mkdtemp(join(tmpdir(), 'windshare-win-identity-'));
+  try {
+    const classicDir = join(stage, 'classic');
+    await writeIdentity(classicDir, classicRelease);
+    assert.equal(existsSync(join(classicDir, 'AppxManifest.xml')), false);
+    const classicManifest = await readFile(join(classicDir, 'windshare.manifest'), 'utf8');
+    assert.doesNotMatch(classicManifest, /<msix\b/u);
+    assert.match(classicManifest, /<longPathAware[^>]*>true<\/longPathAware>/u);
+
+    const signedDir = join(stage, 'signed');
+    await writeIdentity(signedDir, release);
+    assert.equal(existsSync(join(signedDir, 'AppxManifest.xml')), true);
+    const signedManifest = await readFile(join(signedDir, 'windshare.manifest'), 'utf8');
+    assert.match(signedManifest, /<msix\b[^>]*publisher="CN=Official Publisher"/u);
+  } finally {
+    await rm(stage, { recursive: true, force: true });
+  }
+});
+
+test('Windows packaging planner and Inno Setup renderer handle unsigned classic and signed sparse-msix modes', () => {
+  const commit = 'a'.repeat(40);
+  const unsignedRelease = resolveWindowsPackagingPlan({
+    channel: 'release',
+    releaseVersion: 'v0.3.2',
+    releaseCommit: commit,
+    architecture: 'x64',
+  });
+  assert.equal(unsignedRelease.config.registrationMode, 'classic');
+  assert.equal(unsignedRelease.config.version, '0.3.2.0');
+  assert.equal(unsignedRelease.displayVersion, '0.3.2');
+  assert.equal(
+    windowsInstallerFilename({ releaseVersion: 'v0.3.2', goArch: unsignedRelease.config.goArch, profile: 'release' }),
+    'windshare-desktop-v0.3.2-windows-amd64.exe',
+  );
+  assert.equal(
+    windowsInstallerFilename({ releaseVersion: null, goArch: 'amd64', profile: 'debug' }),
+    'windshare-desktop-windows-amd64-debug.exe',
+  );
+
+  // Partial signing config must fail loudly rather than silently downgrading to unsigned.
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    releaseVersion: 'v0.3.2',
+    signingThumbprint: 'ABCDEF1234',
+  }), /requires both/u);
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    releaseVersion: 'v0.3.2',
+    publisher: 'CN=WindShare',
+  }), /requires both/u);
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    releaseVersion: 'v0.3.2',
+    releaseCommit: 'not-a-sha',
+  }), /40-character/u);
+
+  const classicIss = renderInnoScript({
+    config: unsignedRelease.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-v0.3.2-windows-amd64',
+    displayVersion: unsignedRelease.displayVersion,
+  });
+  assert.match(classicIss, /^PrivilegesRequired=lowest$/mu);
+  assert.match(classicIss, /^ArchitecturesAllowed=x64compatible$/mu);
+  assert.match(classicIss, /^ArchitecturesInstallIn64BitMode=x64compatible$/mu);
+  assert.match(classicIss, /^ChangesAssociations=yes$/mu);
+  assert.match(classicIss, /^ChangesEnvironment=yes$/mu);
+  assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare$/mu);
+  assert.match(classicIss, /^AppId=\{\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B\}$/mu);
+  assert.match(classicIss, /windshare_shell\.dll.*restartreplace uninsrestartdelete/u);
+  assert.match(classicIss, /wind\.exe/u);
+  assert.match(classicIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}\\InprocServer32/u);
+  assert.match(classicIss, /ValueName: "ThreadingModel"; ValueData: "Apartment"/u);
+  assert.match(classicIss, /Software\\Classes\\\*\\shell\\WindShare\.Share.*ExplorerCommandHandler.*\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}/u);
+  assert.match(classicIss, /Software\\Classes\\Directory\\shell\\WindShare\.Share.*MultiSelectModel.*Player/u);
+  assert.match(classicIss, /RegWriteExpandStringValue/u);
+  assert.doesNotMatch(classicIss, /identity\.msix/u);
+  assert.doesNotMatch(classicIss, /register-identity\.ps1/u);
+
+  const signedRelease = resolveWindowsPackagingPlan({
+    channel: 'release',
+    releaseVersion: 'v0.4.0',
+    releaseCommit: commit,
+    signingThumbprint: '0123456789ABCDEF',
+    publisher: 'CN=WindShare Foundation',
+  });
+  assert.equal(signedRelease.config.registrationMode, 'sparse-msix');
+  const signedIss = renderInnoScript({
+    config: signedRelease.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-v0.4.0-windows-amd64',
+    displayVersion: signedRelease.displayVersion,
+  });
+  assert.match(signedIss, /identity\.msix/u);
+  assert.match(signedIss, /resources\.pri/u);
+  assert.match(signedIss, /register-identity\.ps1/u);
+  // Upgrading from unsigned classic to signed sparse-msix must remove stale classic HKCU shell entries.
+  assert.match(signedIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}"; Flags: dontcreatekey deletekey/u);
+  assert.match(signedIss, /Software\\Classes\\\*\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
+  assert.match(signedIss, /Software\\Classes\\Directory\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
+  assert.doesNotMatch(signedIss, /-DevelopmentRegistration/u);
 });
 
 test('Explorer DLL selection follows matching Cargo artifact, excluding tests and import libraries', () => {

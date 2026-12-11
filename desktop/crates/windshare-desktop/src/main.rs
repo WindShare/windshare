@@ -32,6 +32,12 @@ use windshare_activation::launch::{self, Launch, LaunchKind, StandardArgs, Start
 use windshare_ui::Assets as DesktopAssets;
 
 #[cfg(test)]
+#[path = "../build_windows.rs"]
+mod build_windows;
+#[cfg(test)]
+#[path = "../build_windows_tests.rs"]
+mod build_windows_tests;
+#[cfg(test)]
 #[path = "main_tests.rs"]
 mod tests;
 

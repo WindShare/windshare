@@ -1,35 +1,92 @@
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-export function identity({ channel = 'development', publisher, version, architecture = 'x64' } = {}) {
+export const WINDOWS_REGISTRATION_MODES = Object.freeze(['sparse-msix', 'classic']);
+
+const CANONICAL_RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+const WINDOWS_FOUR_PART_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+const MAX_WINDOWS_VERSION_COMPONENT = 65535;
+
+export function releaseVersionToWindowsVersion(releaseVersion) {
+  if (typeof releaseVersion !== 'string') {
+    throw new Error('Release version must be a string in vX.Y.Z format');
+  }
+  const match = CANONICAL_RELEASE_VERSION_PATTERN.exec(releaseVersion.trim());
+  if (!match) {
+    throw new Error(`Invalid release version "${releaseVersion}": expected canonical vX.Y.Z`);
+  }
+  const components = match.slice(1).map(Number);
+  if (components.some(component => component > MAX_WINDOWS_VERSION_COMPONENT)) {
+    throw new Error(`Release version "${releaseVersion}" exceeds Windows 16-bit version limit (0..65535)`);
+  }
+  return `${components[0]}.${components[1]}.${components[2]}.0`;
+}
+
+export function identity({
+  channel = 'development',
+  publisher,
+  version,
+  architecture = 'x64',
+  registrationMode = 'sparse-msix',
+} = {}) {
   if (!['development', 'release'].includes(channel)) throw new Error('Unknown installation channel');
   if (!['x64', 'arm64'].includes(architecture)) throw new Error('Unsupported Explorer architecture');
-  if (channel === 'release' && (!publisher || !version)) {
-    throw new Error('Release packaging requires an explicit signing publisher and package version');
+  if (!WINDOWS_REGISTRATION_MODES.includes(registrationMode)) {
+    throw new Error(`Unsupported Windows registration mode "${registrationMode}"`);
+  }
+  if (registrationMode === 'classic' && publisher) {
+    throw new Error('Classic unsigned packaging does not accept a signing publisher');
+  }
+  if (channel === 'release') {
+    if (!version) {
+      throw new Error('Release packaging requires an explicit package version');
+    }
+    if (registrationMode === 'sparse-msix' && !publisher) {
+      throw new Error('Signed release packaging requires an explicit signing publisher and package version');
+    }
   }
   if (!version) {
     const now = new Date();
     const days = Math.floor(now.valueOf() / 86_400_000) - Math.floor(Date.UTC(2026, 0, 1) / 86_400_000);
     version = `0.1.${days}.${Math.floor((now.valueOf() % 86_400_000) / 2000)}`;
   }
-  if (!/^\d+\.\d+\.\d+\.\d+$/u.test(version) || version.split('.').some(n => Number(n) > 65535)) {
+  if (
+    !WINDOWS_FOUR_PART_VERSION_PATTERN.test(version) ||
+    version.split('.').some(n => Number(n) > MAX_WINDOWS_VERSION_COMPONENT)
+  ) {
     throw new Error('Package version must have four components in 0..65535');
   }
+  const resolvedPublisher = registrationMode === 'sparse-msix'
+    ? (publisher ?? 'CN=WindShare Development')
+    : null;
+  const isRelease = channel === 'release';
   return {
-    channel, version, architecture,
-    publisher: publisher ?? 'CN=WindShare Development',
-    name: channel === 'release' ? 'WindShare.Desktop' : 'WindShare.Desktop.Development',
+    channel,
+    registrationMode,
+    version,
+    architecture,
+    goArch: architecture === 'arm64' ? 'arm64' : 'amd64',
+    publisher: resolvedPublisher,
+    name: isRelease ? 'WindShare.Desktop' : 'WindShare.Desktop.Development',
+    displayName: isRelease ? 'WindShare' : 'WindShare (Development)',
     applicationId: 'WindShare',
-    clsid: channel === 'release' ? 'C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1' : 'E09C97A5-7670-4317-877F-D14DBF33C9AB',
+    clsid: isRelease ? 'C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1' : 'E09C97A5-7670-4317-877F-D14DBF33C9AB',
+    verbKey: isRelease ? 'WindShare.Share' : 'WindShare.Share.Development',
+    innoAppId: isRelease ? '4B8359A6-9125-42F7-B7C5-8E77492E8C0B' : '9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2',
+    installSubdir: isRelease ? 'WindShare' : 'WindShare\\Development',
+    superShareStateRelPath: `windshare\\desktop\\${channel}\\supershare`,
   };
 }
 
-const xml = value => value.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
 
 export async function writeIdentity(directory, configuration) {
-  const id = Object.fromEntries(Object.entries(configuration).map(([key, value]) => [key, xml(value)]));
+  const id = Object.fromEntries(
+    Object.entries(configuration).map(([key, value]) => [key, value === null ? '' : xml(value)]),
+  );
   await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, 'AppxManifest.xml'), `<?xml version="1.0" encoding="utf-8"?>
+  if (configuration.registrationMode === 'sparse-msix') {
+    await writeFile(join(directory, 'AppxManifest.xml'), `<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
@@ -67,6 +124,10 @@ export async function writeIdentity(directory, configuration) {
  <Capabilities><rescap:Capability Name="runFullTrust" /><rescap:Capability Name="unvirtualizedResources" /></Capabilities>
 </Package>
 `);
+  }
+  const msixLine = configuration.registrationMode === 'sparse-msix'
+    ? ` <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="${id.publisher}" packageName="${id.name}" applicationId="${id.applicationId}" />\n`
+    : '';
   await writeFile(join(directory, 'windshare.manifest'), `<?xml version="1.0" encoding="utf-8"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
  <assemblyIdentity version="${id.version}" name="WindShare.Desktop" type="win32" />
@@ -77,8 +138,7 @@ export async function writeIdentity(directory, configuration) {
   <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
   <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
  </windowsSettings></application>
- <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="${id.publisher}" packageName="${id.name}" applicationId="${id.applicationId}" />
-</assembly>
+${msixLine}</assembly>
 `);
   await writeFile(join(directory, 'identity.json'), JSON.stringify(configuration, null, 2) + '\n');
 }

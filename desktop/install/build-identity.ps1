@@ -6,6 +6,11 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
 $metadata = Get-Content -LiteralPath (Join-Path $Directory 'identity/identity.json') -Raw | ConvertFrom-Json
+$registrationMode = if ($metadata.PSObject.Properties['registrationMode'] -and $metadata.registrationMode) {
+    [string]$metadata.registrationMode
+} else {
+    'sparse-msix'
+}
 $sdkBase = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
 $sdk = Get-ChildItem -LiteralPath $sdkBase -Directory | Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
     Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
@@ -23,6 +28,10 @@ try {
     Invoke-Sdk 'mt.exe' @('-nologo', '-manifest', $baseline, (Join-Path $Directory 'identity/windshare.manifest'), "-outputresource:$(Join-Path $Directory 'windshare.exe');#1")
 } finally {
     if (Test-Path -LiteralPath $baseline) { Remove-Item -LiteralPath $baseline }
+}
+if ($registrationMode -eq 'classic') {
+    Write-Output "event=windows_identity_prepared mode=classic channel=$($metadata.channel)"
+    return
 }
 # Sparse packages resolve visual resources from the external content root, not the
 # identity manifest directory. The index must live beside the executable and Assets.
@@ -60,12 +69,17 @@ try {
     }
     $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint"
     if ($certificate.Subject -ne $metadata.publisher) { throw 'Signing certificate does not match the package publisher' }
-    foreach ($binary in @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')) {
+    $binariesToSign = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
+    if (Test-Path -LiteralPath (Join-Path $Directory 'wind.exe') -PathType Leaf) {
+        $binariesToSign += 'wind.exe'
+    }
+    foreach ($binary in $binariesToSign) {
         Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory $binary))
     }
     # External binaries are intentionally absent from the identity package.
     Invoke-Sdk 'makeappx.exe' @('pack', '/o', '/nv', '/d', (Join-Path $Directory 'identity'), '/p', (Join-Path $Directory 'identity.msix'))
     Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory 'identity.msix'))
+    Write-Output "event=windows_identity_prepared mode=sparse-msix channel=$($metadata.channel)"
 } finally {
     if ($developmentCertificate) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($developmentCertificate.Thumbprint)" }
 }
