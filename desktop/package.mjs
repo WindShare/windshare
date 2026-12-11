@@ -60,7 +60,7 @@ await writeFile(join(staging, 'README.txt'),
   'Windows 11: powershell.exe -File install.ps1 (requires a Windows-trusted signing certificate).\n' +
   'Development package: powershell.exe -File install.ps1 -DevelopmentRegistration (Developer Mode required).\n' +
   'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
-  'macOS: ./install.sh (current user ~/Applications) or sudo ./install.sh --system (/Applications) for Finder Share menu, Services, and Dock drag-and-drop.\n' +
+  'macOS: ./install.sh (current user ~/Applications) or sudo ./install.sh --system (/Applications) for Finder Services integration and CLI symlink.\n' +
   'Remove with uninstall.ps1 (Windows) or uninstall.sh (Linux / macOS).\n');
 if (process.platform === 'win32') {
   if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
@@ -99,7 +99,6 @@ if (process.platform === 'darwin') {
     staging,
     desktopDir: desktop,
     cargo,
-    profile,
     executable: artifacts.executable,
     hostLibrary: artifacts.library,
     id: macosConfig,

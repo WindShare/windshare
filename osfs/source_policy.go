@@ -15,6 +15,22 @@ import (
 
 var errSourceCloudPlaceholder = errors.New("osfs: source item is not fully available on this device")
 
+const (
+	// macOS <sys/stat.h> SF_DATALESS marks APFS / FileProvider evicted cloud placeholders.
+	darwinSFDataless       uint32 = 0x40000000
+	darwinICloudStubSuffix        = ".icloud"
+)
+
+func isDarwinICloudStubName(name string) bool {
+	return len(name) > len(darwinICloudStubSuffix)+1 &&
+		strings.HasPrefix(name, ".") &&
+		strings.HasSuffix(name, darwinICloudStubSuffix)
+}
+
+func isDarwinDatalessFlags(flags uint32) bool {
+	return flags&darwinSFDataless != 0
+}
+
 // openedSourceHandle captures the classified kind, audit metadata, object
 // identity, size, and modification time from one already-open handle so callers
 // do not repeat redundant stat/handle syscalls.

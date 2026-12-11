@@ -34,14 +34,40 @@ if [[ "$MODE" == "system" ]]; then
   umask 022
 fi
 
+run_for_gui_user() {
+  # Launch Services and Pasteboard/Services (pbs) are per-user Aqua session daemons.
+  # Under `sudo ./install.sh --system`, execute refreshes inside `$SUDO_USER`'s session.
+  if [[ "$MODE" == "system" ]]; then
+    case "${SUDO_USER:-}" in
+      ""|root|-*|*:*|*/*) ;;
+      *)
+        local target_uid
+        target_uid="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+        if [[ "$target_uid" =~ ^[0-9]+$ ]] && command -v launchctl >/dev/null 2>&1; then
+          if launchctl asuser "$target_uid" sudo -u "$SUDO_USER" -- "$@" >/dev/null 2>&1; then
+            return 0
+          fi
+        fi
+        if command -v sudo >/dev/null 2>&1; then
+          sudo -u "$SUDO_USER" -- "$@" >/dev/null 2>&1 || true
+          return 0
+        fi
+        ;;
+    esac
+  fi
+  "$@" >/dev/null 2>&1 || true
+}
+
 SYSTEM_ROOT="${DESTDIR:-}"
 SYSTEM_ROOT="${SYSTEM_ROOT%/}"
 if [[ "$MODE" == "system" ]]; then
   APP_PARENT="/Applications"
   BIN_DIR="/usr/local/bin"
+  SUPPORT_DIR="/Library/Application Support/WindShare/${CHANNEL}"
 else
   APP_PARENT="${HOME}/Applications"
   BIN_DIR="${HOME}/.local/bin"
+  SUPPORT_DIR="${HOME}/Library/Application Support/WindShare/${CHANNEL}"
 fi
 
 SOURCE_APP="${SCRIPT_DIR}/${APP_NAME}"
@@ -53,10 +79,10 @@ fi
 TARGET_APP_PARENT="${SYSTEM_ROOT}${APP_PARENT}"
 TARGET_APP="${TARGET_APP_PARENT}/${APP_NAME}"
 TARGET_BIN_DIR="${SYSTEM_ROOT}${BIN_DIR}"
+TARGET_SUPPORT_DIR="${SYSTEM_ROOT}${SUPPORT_DIR}"
 APP_EXEC="${APP_PARENT}/${APP_NAME}/Contents/MacOS/windshare"
-APPEX_PATH="${TARGET_APP}/Contents/PlugIns/${SHARE_EXTENSION_BUNDLE_NAME}"
 
-mkdir -p "$TARGET_APP_PARENT" "$TARGET_BIN_DIR"
+mkdir -p "$TARGET_APP_PARENT" "$TARGET_BIN_DIR" "$TARGET_SUPPORT_DIR"
 rm -rf -- "$TARGET_APP"
 if command -v ditto >/dev/null 2>&1; then
   ditto "$SOURCE_APP" "$TARGET_APP"
@@ -65,17 +91,16 @@ else
 fi
 
 ln -sfn "$APP_EXEC" "${TARGET_BIN_DIR}/${BIN_NAME}"
+install -m 0644 "$SCRIPT_DIR/install-meta.sh" "${TARGET_SUPPORT_DIR}/install-meta.sh"
+install -m 0755 "$SCRIPT_DIR/uninstall.sh" "${TARGET_SUPPORT_DIR}/uninstall.sh"
 
 if [[ -z "$SYSTEM_ROOT" ]]; then
   LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
   if [[ -x "$LSREGISTER" ]]; then
-    "$LSREGISTER" -f "$TARGET_APP" >/dev/null 2>&1 || true
-  fi
-  if command -v pluginkit >/dev/null 2>&1 && [[ -d "$APPEX_PATH" ]]; then
-    pluginkit -a "$APPEX_PATH" >/dev/null 2>&1 || true
+    run_for_gui_user "$LSREGISTER" -f "$TARGET_APP"
   fi
   if [[ -x "/System/Library/CoreServices/pbs" ]]; then
-    /System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
+    run_for_gui_user /System/Library/CoreServices/pbs -flush
   fi
 
   if [[ "$MODE" == "user" && -d "/Applications/${APP_NAME}" ]]; then
@@ -84,18 +109,25 @@ if [[ -z "$SYSTEM_ROOT" ]]; then
     case "${SUDO_USER:-}" in
       ""|root|-*|*:*|*/*) ;;
       *)
-        USER_HOME="$(dscl . -read "/Users/${SUDO_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
+        USER_HOME="$(dscl . -read "/Users/${SUDO_USER}" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p' || true)"
         if [[ -n "$USER_HOME" && -d "${USER_HOME}/Applications/${APP_NAME}" ]]; then
           echo "Warning: a user ${APP_NAME} exists under ${USER_HOME}/Applications and may compete with this system install." >&2
         fi
         ;;
     esac
   fi
+
+  if [[ "$MODE" == "user" && ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
+    echo "Note: CLI symlink installed at ${BIN_DIR}/${BIN_NAME}. Add ${BIN_DIR} to your PATH to run '${BIN_NAME}' from Terminal."
+  fi
 fi
 
 echo "WindShare (${CHANNEL}) installed to ${TARGET_APP}."
 echo "Finder integration:"
-echo "  - Share menu: Right-click files/folders -> Share -> WindShare (enable under System Settings -> Login Items & Extensions -> Sharing if not already active)."
 echo "  - Services menu & shortcut: Right-click files/folders -> Services -> Share with WindShare."
-echo "  - Dock / Open With: Drag files or folders onto the WindShare Dock icon."
-echo "Remove with: ${SCRIPT_DIR}/uninstall.sh --${MODE}"
+echo "  - In-app sharing: Drop files or folders into the WindShare window or pick them directly."
+if [[ "$MODE" == "system" ]]; then
+  echo "Remove with: sudo \"${SUPPORT_DIR}/uninstall.sh\" --system"
+else
+  echo "Remove with: \"${SUPPORT_DIR}/uninstall.sh\" --user"
+fi

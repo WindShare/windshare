@@ -5,28 +5,7 @@ const CHANNELS = new Set(['development', 'release']);
 const ARCHITECTURES = new Set(['arm64', 'x64']);
 
 export const MACOS_MIN_SYSTEM_VERSION = '13.0';
-export const MACOS_SHARE_EXTENSION_NAME = 'WindShareShareExtension';
-export const MACOS_SHARE_EXTENSION_PRINCIPAL_CLASS = 'WindShareShareViewController';
 export const MACOS_SERVICE_SELECTOR = 'shareSelection';
-export const MACOS_ICONSET_FILES = [
-  'icon_16x16.png',
-  'icon_16x16@2x.png',
-  'icon_32x32.png',
-  'icon_32x32@2x.png',
-  'icon_128x128.png',
-  'icon_128x128@2x.png',
-  'icon_256x256.png',
-  'icon_256x256@2x.png',
-  'icon_512x512.png',
-  'icon_512x512@2x.png',
-];
-
-// Predicate keeps the Share Extension scoped strictly to local files and folders
-// (excluding plain text and web URLs) across both single-item and multi-item Finder selections.
-export const MACOS_SHARE_EXTENSION_ACTIVATION_RULE =
-  'SUBQUERY(extensionItems, $extensionItem, ' +
-  'SUBQUERY($extensionItem.attachments, $attachment, ' +
-  'ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.file-url").@count > 0).@count > 0';
 
 export function macosIdentity({ channel = 'development', version, architecture = 'arm64' } = {}) {
   if (!CHANNELS.has(channel)) throw new Error('Unknown installation channel');
@@ -42,19 +21,13 @@ export function macosIdentity({ channel = 'development', version, architecture =
     version: shortVersion,
     bundleVersion,
     architecture,
-    swiftTarget: architecture === 'arm64'
-      ? `arm64-apple-macos${MACOS_MIN_SYSTEM_VERSION}`
-      : `x86_64-apple-macos${MACOS_MIN_SYSTEM_VERSION}`,
     bundleId,
-    shareExtensionBundleId: `${bundleId}.ShareExtension`,
     appName: release ? 'WindShare.app' : 'WindShare Dev.app',
     bundleName: release ? 'WindShare' : 'WindShare Dev',
     displayNameEn: release ? 'WindShare' : 'WindShare (Dev)',
     displayNameZh: release ? 'WindShare' : 'WindShare (Dev)',
     actionLabelEn: release ? 'Share with WindShare' : 'Share with WindShare (Dev)',
     actionLabelZh: release ? '用 WindShare 分享' : '用 WindShare 分享 (Dev)',
-    shareExtensionName: MACOS_SHARE_EXTENSION_NAME,
-    shareExtensionBundleName: `${MACOS_SHARE_EXTENSION_NAME}.appex`,
     binName: release ? 'windshare' : 'windshare-dev',
     iconFile: 'WindShare.icns',
     minSystemVersion: MACOS_MIN_SYSTEM_VERSION,
@@ -98,6 +71,9 @@ export function quoteShellArg(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
+// Intentionally omits `CFBundleDocumentTypes` (declaring `public.item` would pollute
+// every file's Finder "Open With" menu and risk turning double-clicks on unassociated
+// files into immediate network shares) and `CFBundleURLTypes` (no public URL scheme).
 export function appInfoPlist(id) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -130,22 +106,6 @@ export function appInfoPlist(id) {
     '  <true/>',
     '  <key>NSSupportsAutomaticGraphicsSwitching</key>',
     '  <true/>',
-    '  <key>CFBundleDocumentTypes</key>',
-    '  <array>',
-    '    <dict>',
-    '      <key>CFBundleTypeName</key>',
-    '      <string>Files and Folders</string>',
-    '      <key>CFBundleTypeRole</key>',
-    '      <string>Viewer</string>',
-    '      <key>LSHandlerRank</key>',
-    '      <string>Alternate</string>',
-    '      <key>LSItemContentTypes</key>',
-    '      <array>',
-    '        <string>public.item</string>',
-    '        <string>public.folder</string>',
-    '      </array>',
-    '    </dict>',
-    '  </array>',
     '  <key>NSServices</key>',
     '  <array>',
     '    <dict>',
@@ -176,66 +136,6 @@ export function appInfoPlist(id) {
   ].join('\n');
 }
 
-export function shareExtensionInfoPlist(id) {
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>CFBundleDevelopmentRegion</key>',
-    '  <string>en</string>',
-    '  <key>CFBundleDisplayName</key>',
-    `  <string>${xml(id.displayNameEn)}</string>`,
-    '  <key>CFBundleExecutable</key>',
-    `  <string>${xml(id.shareExtensionName)}</string>`,
-    '  <key>CFBundleIdentifier</key>',
-    `  <string>${xml(id.shareExtensionBundleId)}</string>`,
-    '  <key>CFBundleInfoDictionaryVersion</key>',
-    '  <string>6.0</string>',
-    '  <key>CFBundleName</key>',
-    `  <string>${xml(id.displayNameEn)}</string>`,
-    '  <key>CFBundlePackageType</key>',
-    '  <string>XPC!</string>',
-    '  <key>CFBundleShortVersionString</key>',
-    `  <string>${xml(id.version)}</string>`,
-    '  <key>CFBundleVersion</key>',
-    `  <string>${xml(id.bundleVersion)}</string>`,
-    '  <key>LSMinimumSystemVersion</key>',
-    `  <string>${xml(id.minSystemVersion)}</string>`,
-    '  <key>WindShareHostBundleIdentifier</key>',
-    `  <string>${xml(id.bundleId)}</string>`,
-    '  <key>NSExtension</key>',
-    '  <dict>',
-    '    <key>NSExtensionAttributes</key>',
-    '    <dict>',
-    '      <key>NSExtensionActivationRule</key>',
-    `      <string>${xml(MACOS_SHARE_EXTENSION_ACTIVATION_RULE)}</string>`,
-    '    </dict>',
-    '    <key>NSExtensionPointIdentifier</key>',
-    '    <string>com.apple.share-services</string>',
-    '    <key>NSExtensionPrincipalClass</key>',
-    `    <string>${MACOS_SHARE_EXTENSION_PRINCIPAL_CLASS}</string>`,
-    '  </dict>',
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
-}
-
-export function shareExtensionEntitlements() {
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>com.apple.security.app-sandbox</key>',
-    '  <true/>',
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
-}
-
 export function infoPlistStrings(id, locale) {
   const displayName = locale === 'zh-Hans' ? id.displayNameZh : id.displayNameEn;
   return [
@@ -257,9 +157,7 @@ export async function writeMacosMeta(directory, id) {
     `CHANNEL=${quoteShellArg(id.channel)}`,
     `VERSION=${quoteShellArg(id.version)}`,
     `BUNDLE_ID=${quoteShellArg(id.bundleId)}`,
-    `SHARE_EXTENSION_BUNDLE_ID=${quoteShellArg(id.shareExtensionBundleId)}`,
     `APP_NAME=${quoteShellArg(id.appName)}`,
-    `SHARE_EXTENSION_BUNDLE_NAME=${quoteShellArg(id.shareExtensionBundleName)}`,
     `BIN_NAME=${quoteShellArg(id.binName)}`,
     '',
   ].join('\n');

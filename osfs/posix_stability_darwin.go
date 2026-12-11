@@ -4,9 +4,20 @@ package osfs
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 )
+
+func classifyPlatformPOSIXCloudPlaceholder(info fs.FileInfo) (bool, sourceEntryAudit) {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok && isDarwinDatalessFlags(stat.Flags) {
+		return true, sourceEntryAudit{attributes: stat.Flags}
+	}
+	if isDarwinICloudStubName(info.Name()) {
+		return true, sourceEntryAudit{}
+	}
+	return false, sourceEntryAudit{}
+}
 
 func platformMutationToken(file *os.File) (posixMutationToken, error) {
 	information, err := file.Stat()

@@ -10,7 +10,8 @@ use crate::{
     },
 };
 use std::{
-    os::unix::process::CommandExt,
+    ffi::OsString,
+    os::unix::{ffi::OsStringExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Instant,
@@ -31,25 +32,30 @@ pub struct Scope {
 impl Scope {
     /// Resolves the `(uid, channel)` single-instance scope for the active macOS user session.
     ///
-    /// Prefers `$TMPDIR/windshare` (macOS's per-user private temporary directory under
-    /// `/var/folders/.../T`) when owned by the current user and short enough for Darwin's
-    /// 104-byte `sun_path`, falling back to a `0700` per-user directory under `/tmp`.
+    /// Queries Darwin's stable per-user temporary directory via `confstr(_CS_DARWIN_USER_TEMP_DIR)`
+    /// rather than reading `$TMPDIR` so Launch Services GUI sessions and terminal/IDE shells with
+    /// custom or unset `TMPDIR` always converge on the same lock and socket. Falls back to a
+    /// `0700` per-user directory under `/private/tmp` when unavailable or too long for `sun_path`.
     ///
     /// # Errors
     /// Fails when a private user-owned runtime directory cannot be created or verified.
     pub fn current() -> anyhow::Result<Self> {
         let channel = crate::InstallChannel::current();
-        Self::resolve(channel, &std::env::temp_dir())
+        let temp_dir = darwin_user_temp_dir();
+        Self::resolve(channel, temp_dir.as_deref())
     }
 
     pub(super) fn resolve(
         channel: crate::InstallChannel,
-        preferred_temp_dir: &Path,
+        preferred_temp_dir: Option<&Path>,
     ) -> anyhow::Result<Self> {
         let namespace = channel.as_str();
         let uid = current_euid();
-        if preferred_temp_dir.is_absolute() && verify_private_dir(preferred_temp_dir, uid).is_ok() {
-            let candidate = preferred_temp_dir.join("windshare");
+        if let Some(temp_dir) = preferred_temp_dir
+            && temp_dir.is_absolute()
+            && verify_private_dir(temp_dir, uid).is_ok()
+        {
+            let candidate = temp_dir.join("windshare");
             if ensure_socket_path_fits(
                 &candidate.join(format!("{namespace}.sock")),
                 MAX_UNIX_SOCKET_PATH_BYTES,
@@ -82,6 +88,39 @@ impl Scope {
     pub fn elect(&self) -> anyhow::Result<Option<InstanceOwner>> {
         try_lock_exclusive(&self.lock)
     }
+}
+
+pub(super) fn darwin_user_temp_dir() -> Option<PathBuf> {
+    // SAFETY: passing a null buffer with length 0 queries the required byte length
+    // including the NUL terminator without writing to memory.
+    let required =
+        unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    if required == 0 {
+        return None;
+    }
+    let mut buffer = vec![0_u8; required];
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    let written = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast::<libc::c_char>(),
+            buffer.len(),
+        )
+    };
+    if written == 0 || written > buffer.len() {
+        return None;
+    }
+    buffer.truncate(written);
+    if buffer.ends_with(b"\0") {
+        buffer.pop();
+    }
+    while buffer.len() > 1 && buffer.ends_with(b"/") {
+        buffer.pop();
+    }
+    if buffer.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(buffer)))
 }
 
 impl Transport for Scope {

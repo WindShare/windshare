@@ -383,19 +383,9 @@ jobs:
           cmd-format: rustup run stable {0}
       - name: Check desktop formatting, Clippy, and native build
         run: make desktop-check
-      - name: Test macOS Share Extension selection resolver
-        shell: bash
-        run: |
-          set -euo pipefail
-          test_bin="$RUNNER_TEMP/windshare-share-ext-tests"
-          xcrun -sdk macosx swiftc -parse-as-library \
-            desktop/install/macos/share-extension/SelectionResolver.swift \
-            desktop/install/macos/share-extension/SelectionResolverTests.swift \
-            -o "$test_bin"
-          "$test_bin"
-      - name: Package and verify macOS .app bundle and Share Extension
+      - name: Package and verify macOS .app bundle
         run: node desktop/package.mjs debug
-      - name: Verify extracted macOS archive, installer, and PlugInKit registration
+      - name: Verify extracted macOS archive, Services Info.plist, and installer lifecycle
         shell: bash
         run: |
           set -euo pipefail
@@ -407,32 +397,36 @@ jobs:
           actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
           test "$actual_sha" = "$expected_sha"
           work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-macos-desktop.XXXXXXXX")"
-          appex="$work_dir/WindShare Dev.app/Contents/PlugIns/WindShareShareExtension.appex"
+          app_bundle="$work_dir/WindShare Dev.app"
+          lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
           cleanup() {
-            if [[ -d "$appex" ]]; then
-              pluginkit -r "$appex" >/dev/null 2>&1 || true
+            if [[ -d "$app_bundle" && -x "$lsregister" ]]; then
+              "$lsregister" -u "$app_bundle" >/dev/null 2>&1 || true
             fi
             rm -rf -- "$work_dir"
           }
           trap cleanup EXIT
           tar -xzf "$archive" -C "$work_dir"
-          app_bundle="$work_dir/WindShare Dev.app"
           test -d "$app_bundle"
           test -x "$app_bundle/Contents/MacOS/windshare"
           test -f "$app_bundle/Contents/Frameworks/libwindshare_host.dylib"
-          test -x "$appex/Contents/MacOS/WindShareShareExtension"
+          test ! -e "$app_bundle/Contents/PlugIns"
+          plutil -lint -s "$app_bundle/Contents/Info.plist"
+          grep -Fq "<key>NSServices</key>" "$app_bundle/Contents/Info.plist"
+          ! grep -Fq "<key>CFBundleDocumentTypes</key>" "$app_bundle/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=4 "$app_bundle"
           "$app_bundle/Contents/MacOS/windshare" --host-check
           DESTDIR="$work_dir/destdir" bash "$work_dir/install.sh" --system
           test -x "$work_dir/destdir/Applications/WindShare Dev.app/Contents/MacOS/windshare"
           test -L "$work_dir/destdir/usr/local/bin/windshare-dev"
-          DESTDIR="$work_dir/destdir" bash "$work_dir/uninstall.sh" --system
+          persisted_uninstall="$work_dir/destdir/Library/Application Support/WindShare/development/uninstall.sh"
+          test -x "$persisted_uninstall"
+          DESTDIR="$work_dir/destdir" bash "$persisted_uninstall" --system
           test ! -e "$work_dir/destdir/Applications/WindShare Dev.app"
           test ! -e "$work_dir/destdir/usr/local/bin/windshare-dev"
-          lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+          test ! -e "$persisted_uninstall"
           "$lsregister" -f "$app_bundle"
-          pluginkit -a "$appex"
-          pluginkit -m -v -i top.ourworld.WindShare.Development.ShareExtension | grep -Fq "top.ourworld.WindShare.Development.ShareExtension"
+          "$lsregister" -u "$app_bundle"
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-macos

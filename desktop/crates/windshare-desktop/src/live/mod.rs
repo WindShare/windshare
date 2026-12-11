@@ -47,15 +47,57 @@ pub fn run_in_scope(
         activation,
         activation_token,
         Scope::elect,
-        |scope, activation, token| {
-            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-            windshare_activation::deliver(scope, activation, token, &executable)
-                .map_err(|error| error.to_string())
-        },
+        forward_to_existing_owner,
         |scope, owner, activation, token| {
             run_owner(scope, owner, activation, token.as_ref(), compact)
         },
     )
+}
+
+fn forward_to_existing_owner(
+    scope: &Scope,
+    activation: &Activation,
+    token: Option<ActivationToken>,
+) -> Result<(), String> {
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    if should_relay_macos_service(activation, &executable) {
+        let relay_scope = scope.clone();
+        let relay_executable = executable.clone();
+        if windshare_activation::macos::services::relay_pending_service(
+            MACOS_SERVICE_RELAY_TIMEOUT,
+            move |roots| {
+                let intent = windshare_activation::ShareIntent::new(
+                    windshare_activation::EntrySource::FileManager,
+                    roots,
+                );
+                windshare_activation::deliver(
+                    &relay_scope,
+                    &Activation::ShareSelection(intent),
+                    None,
+                    &relay_executable,
+                )
+                .map_err(|error| error.to_string())
+            },
+        ) == windshare_activation::macos::services::ServiceRelayOutcome::Handled
+        {
+            return Ok(());
+        }
+    }
+    windshare_activation::deliver(scope, activation, token, &executable)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_SERVICE_RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[cfg(target_os = "macos")]
+fn should_relay_macos_service(activation: &Activation, executable: &std::path::Path) -> bool {
+    use std::io::IsTerminal;
+
+    matches!(activation, Activation::ShowWindow)
+        && !std::io::stderr().is_terminal()
+        && windshare_activation::macos::services::is_app_bundle_executable(executable)
 }
 
 fn run_or_forward<S, Owner, ElectErr, ForwardErr, Elect, Forward, RunOwner>(
@@ -146,7 +188,7 @@ fn run_owner(
         activation_token,
     );
     #[cfg(target_os = "macos")]
-    register_macos_app_callbacks(&app, &application);
+    register_macos_reopen(&app, &application);
     app.run(move |cx| {
         windshare_ui::init(cx);
         crate::preferences::init(cx);
@@ -213,35 +255,10 @@ fn run_owner(
 }
 
 #[cfg(target_os = "macos")]
-fn register_macos_app_callbacks(app: &gpui::Application, application: &application::Application) {
-    let open_application = application.clone();
-    app.on_open_urls(move |urls| {
-        match windshare_activation::macos::parse_open_urls(&urls).and_then(|roots| {
-            let intent = windshare_activation::ShareIntent::new(
-                windshare_activation::EntrySource::FileManager,
-                roots,
-            );
-            open_application.submit_external(Activation::ShareSelection(intent))
-        }) {
-            Ok(()) => {
-                tracing::info!(
-                    event = "activation.macos_open_urls_accepted",
-                    count = urls.len()
-                );
-            }
-            Err(message) => {
-                tracing::warn!(
-                    event = "activation.macos_open_urls_rejected",
-                    count = urls.len(),
-                    reason = %message
-                );
-                open_application.record_external_error(message);
-            }
-        }
-    });
+fn register_macos_reopen(app: &gpui::Application, application: &application::Application) {
     let reopen_application = application.clone();
     app.on_reopen(move |_cx| {
-        let _ = reopen_application.submit_external(Activation::ShowWindow);
+        let _ = reopen_application.submit_os_activation(Activation::ShowWindow);
     });
 }
 
@@ -255,6 +272,6 @@ fn install_macos_services(
             windshare_activation::EntrySource::FileManager,
             roots,
         );
-        services_application.submit_external(Activation::ShareSelection(intent))
+        services_application.submit_os_activation(Activation::ShareSelection(intent))
     })
 }

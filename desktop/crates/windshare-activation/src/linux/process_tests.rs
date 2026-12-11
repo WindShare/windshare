@@ -6,8 +6,8 @@ use crate::{
         dispatch::{
             from_shell_in_scope, from_shell_in_scope_with_timeout, receive_and_detach_with,
         },
-        socket::Listener,
     },
+    unix::socket::Listener,
 };
 use std::{
     fs, io,

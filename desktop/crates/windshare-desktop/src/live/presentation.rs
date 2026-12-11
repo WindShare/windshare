@@ -89,13 +89,6 @@ impl Desktop {
             return;
         };
         let pending = session.application.drain_pending();
-        if pending.shares.is_empty()
-            && let Some(error) = pending.error
-        {
-            session.error = Some(error);
-            self.navigate(Page::Share, window, cx);
-            cx.notify();
-        }
         for operation_id in pending.shares {
             self.present_native_operation(&operation_id, window, cx);
         }

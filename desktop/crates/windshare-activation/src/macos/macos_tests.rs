@@ -1,9 +1,7 @@
 use super::*;
 use crate::{
     Activation, EntrySource, ForegroundPresentation, InstallChannel, IntentId, Phase, Reply,
-    Request, Server, ShareIntent,
-    macos_urls::{CLOUD_PLACEHOLDER_ERROR, EMPTY_SELECTION_ERROR, NON_LOCAL_ERROR},
-    unix::socket,
+    Request, Server, ShareIntent, unix::socket,
 };
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardWriting};
@@ -11,7 +9,7 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{
     ffi::OsString,
     os::unix::ffi::OsStringExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -20,6 +18,27 @@ fn isolated_scope() -> (tempfile::TempDir, Scope) {
     let dir = tempfile::tempdir().unwrap();
     let scope = Scope::in_dir(dir.path().to_path_buf(), "test").unwrap();
     (dir, scope)
+}
+
+fn pasteboard_with_urls(urls: &[&str]) -> objc2::rc::Retained<NSPasteboard> {
+    let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+    pasteboard.clearContents();
+    // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit static constant.
+    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+    let owned: Vec<_> = urls
+        .iter()
+        .map(|raw| {
+            let item = NSPasteboardItem::new();
+            assert!(item.setString_forType(&NSString::from_str(raw), file_url_type));
+            item
+        })
+        .collect();
+    let refs: Vec<&ProtocolObject<dyn NSPasteboardWriting>> = owned
+        .iter()
+        .map(|item| ProtocolObject::from_ref(&**item))
+        .collect();
+    assert!(pasteboard.writeObjects(&NSArray::from_slice(&refs)));
+    pasteboard
 }
 
 #[test]
@@ -50,24 +69,33 @@ fn scopes_isolate_channels_and_reject_symlinks_and_overlong_socket_paths() {
 }
 
 #[test]
-fn scope_resolve_falls_back_when_preferred_temp_dir_exceeds_sun_path_limit() {
+fn scope_resolve_uses_darwin_user_temp_dir_and_falls_back_when_missing_or_overlong() {
+    let darwin_temp = scope::darwin_user_temp_dir().expect("_CS_DARWIN_USER_TEMP_DIR");
+    assert!(darwin_temp.is_absolute());
+    let current = Scope::current().unwrap();
+    assert!(
+        current.directory.starts_with(&darwin_temp)
+            || current.directory.parent() == Some(Path::new("/private/tmp")),
+        "unexpected macOS scope directory: {}",
+        current.directory.display()
+    );
+
     let dir = tempfile::tempdir().unwrap();
     let long_temp = dir.path().join("t".repeat(110));
     std::fs::create_dir_all(&long_temp).unwrap();
-    let scope = Scope::resolve(InstallChannel::Development, &long_temp).unwrap();
-    assert_eq!(
-        scope.directory.parent(),
-        Some(std::path::Path::new("/private/tmp"))
-    );
-    assert!(
-        scope
-            .directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("windshare-runtime-")),
-        "expected /private/tmp/windshare-runtime-* fallback, got {}",
-        scope.socket.display()
-    );
+    for preferred in [Some(long_temp.as_path()), None] {
+        let scope = Scope::resolve(InstallChannel::Development, preferred).unwrap();
+        assert_eq!(scope.directory.parent(), Some(Path::new("/private/tmp")));
+        assert!(
+            scope
+                .directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("windshare-runtime-")),
+            "expected /private/tmp/windshare-runtime-* fallback, got {}",
+            scope.socket.display()
+        );
+    }
 }
 
 #[test]
@@ -101,12 +129,7 @@ fn single_instance_socket_exchange_verifies_peer_and_preserves_native_paths() {
     ));
     let expected = activation.clone();
     std::thread::spawn(move || {
-        crate::deliver(
-            &scope,
-            &expected,
-            None,
-            std::path::Path::new("must-not-launch"),
-        )
+        crate::deliver(&scope, &expected, None, Path::new("must-not-launch"))
     })
     .join()
     .unwrap()
@@ -130,44 +153,7 @@ fn peer_credentials_report_current_process_pid_and_euid() {
 }
 
 #[test]
-fn parse_open_urls_accepts_real_files_and_folders_and_rejects_icloud_placeholders() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("report 1.txt");
-    let folder = dir.path().join("资料目录");
-    let icloud = dir.path().join(".evicted.pdf.icloud");
-    std::fs::write(&file, b"hello").unwrap();
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::write(&icloud, b"stub").unwrap();
-
-    let file_url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()))
-        .absoluteString()
-        .unwrap()
-        .to_string();
-    let folder_url =
-        NSURL::fileURLWithPath_isDirectory(&NSString::from_str(folder.to_str().unwrap()), true)
-            .absoluteString()
-            .unwrap()
-            .to_string();
-    let parsed = parse_open_urls(&[file_url, folder_url]).unwrap();
-    assert_eq!(parsed, vec![file, folder]);
-
-    let icloud_url = NSURL::fileURLWithPath(&NSString::from_str(icloud.to_str().unwrap()))
-        .absoluteString()
-        .unwrap()
-        .to_string();
-    assert_eq!(
-        parse_open_urls(&[icloud_url]),
-        Err(CLOUD_PLACEHOLDER_ERROR.into())
-    );
-    assert_eq!(parse_open_urls(&[]), Err(EMPTY_SELECTION_ERROR.into()));
-    assert_eq!(
-        parse_open_urls(&["https://example.com/a.txt".into()]),
-        Err(NON_LOCAL_ERROR.into())
-    );
-}
-
-#[test]
-fn services_pasteboard_resolves_standard_and_file_reference_urls() {
+fn services_pasteboard_resolves_local_and_file_reference_urls_and_rejects_unsafe_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("service item.txt");
     let folder = dir.path().join("分享目录");
@@ -184,27 +170,58 @@ fn services_pasteboard_resolves_standard_and_file_reference_urls() {
         true,
     );
 
-    let pasteboard = NSPasteboard::pasteboardWithUniqueName();
-    pasteboard.clearContents();
-    // SAFETY: `NSPasteboardTypeFileURL` is an immutable AppKit static constant.
-    let file_url_type = unsafe { NSPasteboardTypeFileURL };
-    let first = NSPasteboardItem::new();
-    assert!(first.setString_forType(&ref_url.absoluteString().unwrap(), file_url_type));
-    let second = NSPasteboardItem::new();
-    assert!(second.setString_forType(&folder_url.absoluteString().unwrap(), file_url_type));
-    let items: [&ProtocolObject<dyn NSPasteboardWriting>; 2] = [
-        ProtocolObject::from_ref(&*first),
-        ProtocolObject::from_ref(&*second),
-    ];
-    assert!(pasteboard.writeObjects(&NSArray::from_slice(&items)));
-
+    let ref_str = ref_url.absoluteString().unwrap().to_string();
+    let folder_str = folder_url.absoluteString().unwrap().to_string();
+    let pasteboard = pasteboard_with_urls(&[&ref_str, &folder_str]);
     let extracted = services::extract_pasteboard_file_paths(&pasteboard).unwrap();
     assert_eq!(extracted, vec![canonical_file, canonical_folder]);
+
+    let localhost = pasteboard_with_urls(&["file://localhost/tmp/example.txt"]);
+    assert_eq!(
+        services::extract_pasteboard_file_paths(&localhost),
+        Ok(vec![PathBuf::from("/tmp/example.txt")])
+    );
 
     let empty = NSPasteboard::pasteboardWithUniqueName();
     empty.clearContents();
     assert_eq!(
         services::extract_pasteboard_file_paths(&empty),
-        Err(EMPTY_SELECTION_ERROR.into())
+        Err(services::EMPTY_SELECTION_ERROR.into())
     );
+
+    for rejected in [
+        "https://example.com/a.txt",
+        "file://fileserver.local/share/a.txt",
+        "file:///tmp/a.txt?query=1",
+        "file:///tmp/a.txt#frag",
+        "file:///tmp/../etc/passwd",
+        "file:///tmp/%2e%2e/etc/passwd",
+        "file:///.file/id=0.0",
+    ] {
+        let pb = pasteboard_with_urls(&[rejected]);
+        assert_eq!(
+            services::extract_pasteboard_file_paths(&pb),
+            Err(services::NON_LOCAL_ERROR.into()),
+            "expected {rejected:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn app_bundle_executable_classifier_matches_only_bundled_macos_binaries() {
+    assert!(services::is_app_bundle_executable(Path::new(
+        "/Applications/WindShare.app/Contents/MacOS/windshare"
+    )));
+    assert!(services::is_app_bundle_executable(Path::new(
+        "/Users/alice/Applications/WindShare Dev.app/Contents/MacOS/windshare"
+    )));
+    assert!(!services::is_app_bundle_executable(Path::new(
+        "/target/debug/windshare"
+    )));
+    assert!(!services::is_app_bundle_executable(Path::new(
+        "/usr/local/bin/windshare"
+    )));
+    assert!(!services::is_app_bundle_executable(Path::new(
+        "/tmp/NotABundle/Contents/MacOS/windshare"
+    )));
 }

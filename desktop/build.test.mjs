@@ -31,14 +31,10 @@ import {
 } from './install/linux/entries.mjs';
 import {
   MACOS_SERVICE_SELECTOR,
-  MACOS_SHARE_EXTENSION_ACTIVATION_RULE,
-  MACOS_SHARE_EXTENSION_PRINCIPAL_CLASS,
   appInfoPlist,
   infoPlistStrings,
   macosIdentity,
   servicesMenuStrings,
-  shareExtensionEntitlements,
-  shareExtensionInfoPlist,
   writeMacosMeta,
 } from './install/macos/entries.mjs';
 
@@ -806,20 +802,15 @@ test('Nautilus script ignores positional args when Nautilus supplies only non-lo
   }
 });
 
-test('macOS channel identities, Info.plists, entitlements, and localized strings stay isolated and valid', async () => {
+test('macOS channel identities, Info.plist, and localized strings stay isolated and valid', async () => {
   const dev = macosIdentity({ version: '0.1.0' });
   const rel = macosIdentity({ channel: 'release', version: 'v1.2.3', architecture: 'x64' });
   assert.equal(rel.version, '1.2.3');
   assert.equal(rel.bundleVersion, '1.2.3');
   assert.notEqual(dev.bundleId, rel.bundleId);
-  assert.notEqual(dev.shareExtensionBundleId, rel.shareExtensionBundleId);
   assert.notEqual(dev.appName, rel.appName);
   assert.notEqual(dev.bundleName, rel.bundleName);
   assert.notEqual(dev.binName, rel.binName);
-  assert.equal(dev.swiftTarget, 'arm64-apple-macos13.0');
-  assert.equal(rel.swiftTarget, 'x86_64-apple-macos13.0');
-  assert.ok(rel.shareExtensionBundleId.startsWith(`${rel.bundleId}.`));
-  assert.ok(dev.shareExtensionBundleId.startsWith(`${dev.bundleId}.`));
 
   for (const invalid of [
     { channel: 'unknown' },
@@ -832,28 +823,13 @@ test('macOS channel identities, Info.plists, entitlements, and localized strings
 
   const appPlist = appInfoPlist(rel);
   assert.ok(appPlist.includes(`<string>${rel.bundleId}</string>`));
-  assert.ok(appPlist.includes('<key>CFBundleDocumentTypes</key>'));
-  assert.ok(appPlist.includes('<string>Alternate</string>'));
-  assert.ok(appPlist.includes('<string>public.item</string>'));
-  assert.ok(appPlist.includes('<string>public.folder</string>'));
+  assert.ok(!appPlist.includes('CFBundleDocumentTypes'));
+  assert.ok(!appPlist.includes('CFBundleURLTypes'));
   assert.ok(appPlist.includes('<key>NSServices</key>'));
   assert.ok(appPlist.includes(`<string>${MACOS_SERVICE_SELECTOR}</string>`));
   assert.ok(appPlist.includes(`<string>${rel.bundleName}</string>`));
+  assert.ok(appPlist.includes('<string>public.item</string>'));
   assert.ok(appPlist.includes('<string>public.file-url</string>'));
-  assert.ok(!appPlist.includes('CFBundleURLTypes'));
-
-  const extPlist = shareExtensionInfoPlist(rel);
-  assert.ok(extPlist.includes(`<string>${rel.shareExtensionBundleId}</string>`));
-  assert.ok(extPlist.includes('<string>XPC!</string>'));
-  assert.ok(extPlist.includes('<string>com.apple.share-services</string>'));
-  assert.ok(extPlist.includes(`<string>${MACOS_SHARE_EXTENSION_PRINCIPAL_CLASS}</string>`));
-  assert.ok(extPlist.includes(`<string>${rel.bundleId}</string>`));
-  assert.ok(extPlist.includes(MACOS_SHARE_EXTENSION_ACTIVATION_RULE.replaceAll('"', '&quot;').replaceAll('>', '&gt;')));
-
-  const entitlements = shareExtensionEntitlements();
-  assert.ok(entitlements.includes('<key>com.apple.security.app-sandbox</key>'));
-  assert.ok(entitlements.includes('<true/>'));
-  assert.ok(!entitlements.includes('application-groups'));
 
   assert.ok(infoPlistStrings(rel, 'en').includes('"CFBundleDisplayName" = "WindShare";'));
   assert.ok(servicesMenuStrings(rel, 'zh-Hans').includes('"Share with WindShare" = "用 WindShare 分享";'));
@@ -867,14 +843,10 @@ test('macOS channel identities, Info.plists, entitlements, and localized strings
     assert.ok(meta.includes(`BIN_NAME='${dev.binName}'`));
     if (process.platform === 'darwin') {
       const appPlistPath = join(root, 'App-Info.plist');
-      const extPlistPath = join(root, 'Ext-Info.plist');
-      const entPath = join(root, 'Ext.entitlements');
       const stringsPath = join(root, 'ServicesMenu.strings');
       await writeFile(appPlistPath, appPlist);
-      await writeFile(extPlistPath, extPlist);
-      await writeFile(entPath, entitlements);
       await writeFile(stringsPath, servicesMenuStrings(rel, 'zh-Hans'));
-      for (const file of [appPlistPath, extPlistPath, entPath, stringsPath]) {
+      for (const file of [appPlistPath, stringsPath]) {
         const lint = spawnSync('plutil', ['-lint', '-s', file], { encoding: 'utf8' });
         assert.equal(lint.status, 0, lint.stderr || lint.stdout);
       }
@@ -884,7 +856,7 @@ test('macOS channel identities, Info.plists, entitlements, and localized strings
   }
 });
 
-test('macOS install.sh and uninstall.sh manage app bundles and CLI symlinks in an isolated DESTDIR', {
+test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, symlink, and support dir', {
   skip: process.platform === 'win32',
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'windshare-macos-install-'));
@@ -912,13 +884,20 @@ test('macOS install.sh and uninstall.sh manage app bundles and CLI symlinks in a
     const binLink = join(destdir, 'usr', 'local', 'bin', id.binName);
     assert.equal((await lstat(binLink)).isSymbolicLink(), true);
     assert.equal(await readlink(binLink), `/Applications/${id.appName}/Contents/MacOS/windshare`);
+    const persistedSupportDir = join(destdir, 'Library', 'Application Support', 'WindShare', id.channel);
+    const persistedUninstall = join(persistedSupportDir, 'uninstall.sh');
+    assert.ok(existsSync(persistedUninstall));
+    assert.ok(existsSync(join(persistedSupportDir, 'install-meta.sh')));
 
-    const uninstallRes = spawnSync('bash', [join(staging, 'uninstall.sh'), '--system'], {
+    // Delete the staging archive directory before uninstalling to verify the persisted uninstaller works standalone.
+    await rm(staging, { recursive: true, force: true });
+    const uninstallRes = spawnSync('bash', [persistedUninstall, '--system'], {
       env: { ...process.env, DESTDIR: destdir },
       encoding: 'utf8',
     });
     assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
     assert.equal(existsSync(join(destdir, 'Applications', id.appName)), false);
+    assert.equal(existsSync(persistedSupportDir), false);
     await assert.rejects(() => lstat(binLink), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });

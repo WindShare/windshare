@@ -44,10 +44,11 @@ wayland-protocols = { version = "0.32.9", features = ["client", "staging"], opti
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-  "NSArray", "NSEnumerator", "NSObject", "NSString", "NSURL", "std",
+  "NSArray", "NSDate", "NSEnumerator", "NSObjCRuntime", "NSObject",
+  "NSRunLoop", "NSString", "NSURL", "std",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-  "NSAlert", "NSApplication", "NSPasteboard", "NSPasteboardItem",
+  "NSAlert", "NSApplication", "NSEvent", "NSPasteboard", "NSPasteboardItem",
   "NSResponder", "NSRunningApplication", "NSView", "NSWindow",
 ] }
 

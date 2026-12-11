@@ -4,9 +4,14 @@ package osfs
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"syscall"
 )
+
+func classifyPlatformPOSIXCloudPlaceholder(fs.FileInfo) (bool, sourceEntryAudit) {
+	return false, sourceEntryAudit{}
+}
 
 func platformMutationToken(file *os.File) (posixMutationToken, error) {
 	information, err := file.Stat()

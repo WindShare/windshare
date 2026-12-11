@@ -409,6 +409,13 @@ fn dispatch_endpoint_and_startup_inspect_split_valid_dispatch_only() {
 
 #[test]
 fn macos_psn_filtering_strips_launch_flags_without_dropping_positional_paths() {
+    assert!(launch::is_macos_psn_arg("-psn_0_123456"));
+    assert!(launch::is_macos_psn_arg("-psn_1"));
+    assert!(!launch::is_macos_psn_arg("-psn_"));
+    assert!(!launch::is_macos_psn_arg("-psn_0_abc"));
+    assert!(!launch::is_macos_psn_arg("--psn_0_123"));
+    assert!(!launch::is_macos_psn_arg("--compact"));
+
     let stripped = launch::strip_macos_psn_args(
         ["-psn_0_123456", "--compact", "-psn_1_2"].map(OsString::from),
     );

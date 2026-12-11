@@ -157,7 +157,7 @@ pub(crate) fn strip_macos_psn_args(arguments: impl IntoIterator<Item = OsString>
             continue;
         }
         if let Some(text) = argument.to_str() {
-            if crate::macos_urls::is_macos_psn_arg(text) {
+            if is_macos_psn_arg(text) {
                 continue;
             }
             if matches!(text, "--live-share" | "--file-manager-share") {
@@ -167,6 +167,17 @@ pub(crate) fn strip_macos_psn_args(arguments: impl IntoIterator<Item = OsString>
         filtered.push(argument);
     }
     filtered
+}
+
+/// Recognizes macOS Launch Services Process Serial Number arguments (`-psn_0_12345`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_macos_psn_arg(argument: &str) -> bool {
+    argument.strip_prefix("-psn_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'_')
+    })
 }
 
 /// Extracts the `--dispatch <endpoint>` identifier when `arguments` strictly match
