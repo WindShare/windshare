@@ -66,10 +66,16 @@ export function windowsInstallerFilename({
 /**
  * Resolves the Windows packaging plan from explicit environment configuration.
  *
- * Channel (`development` | `release`) and OS shell registration mode
- * (`classic` | `sparse-msix`) are orthogonal axes:
+ * Channel (`development` | `release`), OS shell registration mode
+ * (`classic` | `sparse-msix`), and Authenticode code signing
+ * (`WINDSHARE_SIGNING_THUMBPRINT`) are orthogonal axes:
  * - Release builds require an explicit `registrationMode` so a missing signing
- *   configuration can never silently downgrade a signed release to unsigned classic.
+ *   configuration can never silently downgrade a `sparse-msix` release to `classic`.
+ * - `classic` registers per-user HKCU COM Explorer integration (Windows 10/11) and
+ *   accepts an optional `WINDSHARE_SIGNING_THUMBPRINT` to Authenticode-sign payload
+ *   binaries and the setup `.exe`. It rejects `WINDSHARE_PACKAGE_PUBLISHER` because
+ *   package publisher identity is MSIX-only (which also catches misconfigured
+ *   `sparse-msix` release environments).
  * - Stamped release builds (`WINDSHARE_RELEASE_VERSION` + `WINDSHARE_RELEASE_COMMIT`)
  *   are restricted to `channel="release"` and `profile="release"` as an atomic pair
  *   so the installer filename, Inno metadata, `windshare.exe` PE metadata, and bundled
@@ -130,9 +136,9 @@ export function resolveWindowsPackagingPlan({
     resolvedMode = 'classic';
   }
 
-  if (resolvedMode === 'classic' && (trimmedPublisher || trimmedThumbprint)) {
+  if (resolvedMode === 'classic' && trimmedPublisher) {
     throw new Error(
-      'Classic unsigned packaging does not accept WINDSHARE_PACKAGE_PUBLISHER or WINDSHARE_SIGNING_THUMBPRINT',
+      'Classic Windows packaging does not accept WINDSHARE_PACKAGE_PUBLISHER (publisher is only used for sparse-msix package identity)',
     );
   }
   const hasSigningPair = Boolean(trimmedThumbprint && trimmedPublisher);

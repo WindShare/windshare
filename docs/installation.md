@@ -6,7 +6,7 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 
 - Installs per-user under `%LOCALAPPDATA%\Programs\WindShare` without administrator privileges (sharing the canonical CLI location so `wind.exe` upgrades in place without `PATH` shadowing).
 - Bundles both the desktop app (`windshare.exe`) and the `wind` CLI (`wind.exe`, optionally added to your user `PATH`).
-- Registers File Explorer context menu integration (**Share with WindShare**) for files, folders, and mixed selections; unsigned releases use per-user Explorer command registration (under **Show more options** on Windows 11, top-level on Windows 10), while signed Sparse Package releases register Windows 11 top-level Explorer and Windows Share integration.
+- Registers File Explorer context menu integration (**Share with WindShare**) for files, folders, and mixed selections; classic releases use per-user Explorer command registration (under **Show more options** on Windows 11, top-level on Windows 10), while signed Sparse Package releases register Windows 11 top-level Explorer and Windows Share integration.
 - Uninstall from Windows Settings (**Installed apps**); saved sharing configuration is retained.
 
 ## macOS and Linux (quick install)

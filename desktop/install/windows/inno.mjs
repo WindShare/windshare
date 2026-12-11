@@ -100,8 +100,8 @@ export function renderInnoScript({
   // file+folder multi-selections resolve one shared IExplorerCommand verb cleanly.
   const registry = isSparseMsix
     ? [
-      // Clear any classic COM shell entries left by an earlier unsigned install so
-      // upgrading to a signed Sparse Package never produces duplicate context menu items.
+      // Clear any classic COM shell entries left by an earlier classic install so
+      // upgrading to a Sparse Package never produces duplicate context menu items.
       `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}"; Flags: dontcreatekey deletekey`,
       `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
       `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,

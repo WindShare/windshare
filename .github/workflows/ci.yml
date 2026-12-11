@@ -364,7 +364,7 @@ jobs:
             -RegistrationMode classic `
             -Profile debug `
             -Arch amd64
-      - name: Package Windows development sparse-msix installers (manifest and signed)
+      - name: Package Windows development sparse-msix and signed installers
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -393,8 +393,9 @@ jobs:
           )
           Remove-Item -LiteralPath $sparseManifest -Force
 
-          # Exercise the signed sparse-msix packaging pipeline (makeappx + signtool on binaries,
-          # identity.msix, and setup .exe) in an isolated temp dir without uploading an untrusted cert build.
+          # Exercise both signed sparse-msix and signed classic packaging pipelines (signtool on
+          # binaries, identity.msix where applicable, and setup .exe) in an isolated temp dir
+          # without uploading untrusted cert builds.
           $signedOut = Join-Path ([IO.Path]::GetTempPath()) ('windshare-ci-signed-' + [Guid]::NewGuid().ToString('N'))
           $ciPublisher = 'CN=WindShare CI Test'
           $ciCert = $null
@@ -408,10 +409,20 @@ jobs:
             $env:WINDSHARE_SIGNING_THUMBPRINT = $ciCert.Thumbprint
             node desktop/package.mjs debug
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $signedExe = Join-Path $signedOut 'windshare-desktop-windows-amd64-debug-sparse-msix.exe'
-            $sig = Get-AuthenticodeSignature -LiteralPath $signedExe
-            if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint) {
-              throw "Expected signed sparse-msix installer signed by $($ciCert.Thumbprint), got $($sig.Status) / $($sig.SignerCertificate.Thumbprint)"
+            $signedSparseExe = Join-Path $signedOut 'windshare-desktop-windows-amd64-debug-sparse-msix.exe'
+            $sparseSig = Get-AuthenticodeSignature -LiteralPath $signedSparseExe
+            if (-not $sparseSig.SignerCertificate -or $sparseSig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint -or $sparseSig.Status -eq 'HashMismatch') {
+              throw "Expected signed sparse-msix installer signed by $($ciCert.Thumbprint), got $($sparseSig.Status) / $($sparseSig.SignerCertificate.Thumbprint)"
+            }
+
+            Remove-Item Env:WINDSHARE_PACKAGE_PUBLISHER -ErrorAction SilentlyContinue
+            $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
+            node desktop/package.mjs debug
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signedClassicExe = Join-Path $signedOut 'windshare-desktop-windows-amd64-debug.exe'
+            $classicSig = Get-AuthenticodeSignature -LiteralPath $signedClassicExe
+            if (-not $classicSig.SignerCertificate -or $classicSig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint -or $classicSig.Status -eq 'HashMismatch') {
+              throw "Expected signed classic installer signed by $($ciCert.Thumbprint), got $($classicSig.Status) / $($classicSig.SignerCertificate.Thumbprint)"
             }
           } finally {
             Remove-Item Env:WINDSHARE_DESKTOP_OUT, Env:WINDSHARE_PACKAGE_PUBLISHER, Env:WINDSHARE_SIGNING_THUMBPRINT -ErrorAction SilentlyContinue

@@ -3,6 +3,7 @@ param(
     [string]$SigningThumbprint = $env:WINDSHARE_SIGNING_THUMBPRINT
 )
 $ErrorActionPreference = 'Stop'
+$SigningThumbprint = if ($null -eq $SigningThumbprint) { '' } else { $SigningThumbprint.Trim() }
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
 $metadata = Get-Content -LiteralPath (Join-Path $Directory 'identity/identity.json') -Raw | ConvertFrom-Json
 if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.registrationMode -notin @('classic', 'sparse-msix'))) {
@@ -44,6 +45,20 @@ function Invoke-Sdk([string]$Tool, [string[]]$Arguments) {
     & (Join-Path $tools $Tool) @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed with exit code $LASTEXITCODE" }
 }
+function Invoke-PayloadSigning([string]$Thumbprint, [string]$ExpectedPublisher = '') {
+    Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
+    $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint"
+    if ($ExpectedPublisher -and ($certificate.Subject -ne $ExpectedPublisher)) {
+        throw 'Signing certificate does not match the package publisher'
+    }
+    $binariesToSign = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
+    if (Test-Path -LiteralPath (Join-Path $Directory 'wind.exe') -PathType Leaf) {
+        $binariesToSign += 'wind.exe'
+    }
+    foreach ($binary in $binariesToSign) {
+        Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $Thumbprint, '/s', 'My', (Join-Path $Directory $binary))
+    }
+}
 # Preserve GPUI's Common Controls, OS compatibility and heap declarations. The
 # packaging manifest augments the executable's runtime manifest; replacing it prevents Windows loading it.
 $baseline = Join-Path $Directory 'runtime.manifest'
@@ -54,7 +69,13 @@ try {
     if (Test-Path -LiteralPath $baseline) { Remove-Item -LiteralPath $baseline }
 }
 if ($registrationMode -eq 'classic') {
-    Write-Output "event=windows_payload_prepared mode=classic channel=$($metadata.channel)"
+    $signed = $false
+    if ($SigningThumbprint) {
+        # Authenticode-sign PE binaries after mt.exe embeds windshare.manifest so resource edits never invalidate signatures.
+        Invoke-PayloadSigning -Thumbprint $SigningThumbprint
+        $signed = $true
+    }
+    Write-Output "event=windows_payload_prepared mode=classic signed=$($signed.ToString().ToLowerInvariant()) channel=$($metadata.channel)"
     return
 }
 if (-not ($metadata.PSObject.Properties['sparsePackageMode']) -or ($metadata.sparsePackageMode -notin @('signed-msix', 'development-manifest'))) {
@@ -96,22 +117,16 @@ if ($sparsePackageMode -eq 'development-manifest') {
     }
     # Loose-manifest Developer Mode registration (Add-AppxPackage -Register AppxManifest.xml)
     # neither consumes identity.msix nor trusts ephemeral self-signed signatures.
-    Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=development-manifest channel=$($metadata.channel)"
+    Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=development-manifest signed=false channel=$($metadata.channel)"
     return
 }
 if (!$SigningThumbprint) {
     throw 'Signed sparse-msix packaging requires WINDSHARE_SIGNING_THUMBPRINT'
 }
-Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
-$certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$SigningThumbprint"
-if ($certificate.Subject -ne $metadata.publisher) { throw 'Signing certificate does not match the package publisher' }
-$binariesToSign = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
-if (Test-Path -LiteralPath (Join-Path $Directory 'wind.exe') -PathType Leaf) {
-    $binariesToSign += 'wind.exe'
+if ([string]::IsNullOrWhiteSpace([string]$metadata.publisher)) {
+    throw 'Signed sparse-msix packaging requires publisher in identity.json'
 }
-foreach ($binary in $binariesToSign) {
-    Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory $binary))
-}
+Invoke-PayloadSigning -Thumbprint $SigningThumbprint -ExpectedPublisher ([string]$metadata.publisher)
 $msixStage = Join-Path $Directory ("msix-stage-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $msixStage -Force | Out-Null
 try {
@@ -122,4 +137,4 @@ try {
     if (Test-Path -LiteralPath $msixStage) { Remove-Item -LiteralPath $msixStage -Recurse -Force }
 }
 Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory 'identity.msix'))
-Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=signed-msix channel=$($metadata.channel)"
+Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=signed-msix signed=true channel=$($metadata.channel)"

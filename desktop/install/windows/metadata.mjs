@@ -59,10 +59,10 @@ export function windowsPackageMetadata({
     throw new Error(`Unsupported Windows registration mode "${registrationMode}"`);
   }
   if (registrationMode === 'classic' && publisher) {
-    throw new Error('Classic unsigned packaging does not accept a signing publisher');
+    throw new Error('Classic Windows packaging does not accept an MSIX package publisher');
   }
   if (registrationMode === 'classic' && sparsePackageMode) {
-    throw new Error('Classic unsigned packaging does not accept a sparse package mode');
+    throw new Error('Classic Windows packaging does not accept a sparse package mode');
   }
   let resolvedSparsePackageMode = null;
   if (registrationMode === 'sparse-msix') {

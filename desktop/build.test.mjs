@@ -227,6 +227,17 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     'windshare-desktop-windows-amd64-debug.exe',
   );
 
+  for (const options of [
+    { channel: 'development', signingThumbprint: '0123456789ABCDEF' },
+    { channel: 'release', profile: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: '0123456789ABCDEF' },
+  ]) {
+    const signedClassic = resolveWindowsPackagingPlan(options);
+    assert.equal(signedClassic.config.registrationMode, 'classic');
+    assert.equal(signedClassic.config.sparsePackageMode, null);
+    assert.equal(signedClassic.config.publisher, null);
+    assert.equal(signedClassic.signingThumbprint, '0123456789ABCDEF');
+  }
+
   // Official versioned filenames must never be produced for development or debug builds,
   // and filename validation must still check channel/profile/mode when releaseVersion is set.
   for (const [args, pattern] of [
@@ -252,7 +263,9 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, publisher: 'CN=WindShare' }, /requires both/u],
     [{ channel: 'development', registrationMode: 'sparse-msix', signingThumbprint: 'ABCDEF1234' }, /requires both/u],
     [{ channel: 'development', registrationMode: 'sparse-msix', publisher: 'CN=WindShare Dev' }, /requires both/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234' }, /does not accept/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234', publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [{ channel: 'development', registrationMode: 'classic', publisher: 'CN=WindShare Dev' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, packageVersion: '9.9.9.0' }, /Conflicting/u],
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: 'not-a-sha' }, /40-character/u],
   ]) {
@@ -1296,14 +1309,17 @@ test('desktop packaging planner defaults to installer-only on Windows and fails 
       WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic',
       WINDSHARE_RELEASE_VERSION: 'v0.3.2',
       WINDSHARE_RELEASE_COMMIT: commit,
+      WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234',
     },
     findInnoCompilerFn: () => iscc,
   });
   assert.deepEqual(winRelease.windowsPlan.releaseStamp, { version: 'v0.3.2', commit });
+  assert.equal(winRelease.windowsPlan.signingThumbprint, 'ABCDEF1234');
 
   for (const [argv, env, pattern] of [
     [['release'], { WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
     [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires WINDSHARE_RELEASE_COMMIT/u],
+    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_RELEASE_COMMIT: commit, WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234', WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
     [['debug'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_RELEASE_COMMIT: commit }, /requires the "release" profile/u],
   ]) {
     assert.throws(() => resolveDesktopPackagingPlan({

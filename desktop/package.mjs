@@ -342,6 +342,7 @@ async function packageDesktop(plan) {
       installerSha256,
       registrationMode: windowsConfig.registrationMode,
       ...(windowsConfig.sparsePackageMode ? { sparsePackageMode: windowsConfig.sparsePackageMode } : {}),
+      signed: Boolean(windowsPlan.signingThumbprint),
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
