@@ -12,6 +12,8 @@ use std::{
 pub type GType = usize;
 pub type GTypeFlags = c_uint;
 pub type GConnectFlags = c_uint;
+pub type GPid = c_int;
+pub type GChildWatchFunc = unsafe extern "C" fn(GPid, c_int, *mut c_void);
 
 #[repr(C)]
 pub struct GTypeModule {
@@ -158,10 +160,16 @@ pub struct GtkLaunchSymbols {
     pub g_desktop_app_info_new: Option<unsafe extern "C" fn(*const c_char) -> *mut GAppInfo>,
 }
 
+pub struct ChildWatchSymbols {
+    pub child_watch_add: Option<unsafe extern "C" fn(GPid, GChildWatchFunc, *mut c_void) -> c_uint>,
+    pub source_remove: Option<unsafe extern "C" fn(c_uint) -> c_int>,
+}
+
 pub struct Symbols {
     pub gobject: GObjectSymbols,
     pub nautilus: NautilusSymbols,
     pub launch: GtkLaunchSymbols,
+    pub watch: ChildWatchSymbols,
 }
 
 // SAFETY: Every field is a plain C function pointer resolved from process-global shared libraries.
@@ -192,6 +200,7 @@ fn resolve_symbols() -> Option<Symbols> {
         gobject: resolve_gobject_symbols()?,
         nautilus: resolve_nautilus_symbols()?,
         launch: resolve_launch_symbols(),
+        watch: resolve_child_watch_symbols(),
     })
 }
 
@@ -292,6 +301,16 @@ fn resolve_launch_symbols() -> GtkLaunchSymbols {
             c"g_desktop_app_info_new",
             unsafe extern "C" fn(*const c_char) -> *mut GAppInfo
         ),
+    }
+}
+
+fn resolve_child_watch_symbols() -> ChildWatchSymbols {
+    ChildWatchSymbols {
+        child_watch_add: load_sym!(
+            c"g_child_watch_add",
+            unsafe extern "C" fn(GPid, GChildWatchFunc, *mut c_void) -> c_uint
+        ),
+        source_remove: load_sym!(c"g_source_remove", unsafe extern "C" fn(c_uint) -> c_int),
     }
 }
 

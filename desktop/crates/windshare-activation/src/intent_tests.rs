@@ -200,3 +200,34 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
         launch::LaunchKind::Interactive
     );
 }
+
+#[test]
+fn dispatch_endpoint_matches_valid_dispatch_invocations_only() {
+    let valid_id = uuid::Uuid::new_v4().to_string();
+    let direct = [OsString::from("--dispatch"), OsString::from(&valid_id)];
+    assert_eq!(
+        launch::dispatch_endpoint(&direct).as_deref(),
+        Some(valid_id.as_str())
+    );
+
+    let prefixed = [
+        OsString::from("--compact"),
+        OsString::from("--dispatch"),
+        OsString::from(&valid_id),
+    ];
+    assert_eq!(
+        launch::dispatch_endpoint(&prefixed).as_deref(),
+        Some(valid_id.as_str())
+    );
+
+    for non_dispatch in [
+        vec![],
+        vec!["--dispatch"],
+        vec!["--dispatch", "not-a-uuid"],
+        vec!["--dispatch", valid_id.as_str(), "extra"],
+        vec!["--live-share", "--dispatch"],
+    ] {
+        let args: Vec<OsString> = non_dispatch.into_iter().map(OsString::from).collect();
+        assert_eq!(launch::dispatch_endpoint(&args), None);
+    }
+}

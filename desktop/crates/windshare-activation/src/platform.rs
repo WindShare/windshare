@@ -104,7 +104,7 @@ pub fn receive_dispatch(endpoint: &str) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux::dispatch::receive(endpoint)
+        crate::linux::dispatch::receive_and_detach(endpoint)?.deliver()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -144,15 +144,18 @@ pub fn present_window<W: HasWindowHandle + HasDisplayHandle>(
     }
 }
 
-/// Displays a visible pre-window launch failure on platforms that have a native error surface.
+/// Displays a visible pre-window launch failure immediately before process exit.
 ///
-/// On Windows this shows an in-process modal `MessageBoxW`; on Linux it spawns the
-/// desktop dialog or notification helper detached so callers do not block on dismissal.
-pub fn show_failure(message: &str) {
+/// On Windows this shows an in-process modal `MessageBoxW`. On Linux it spawns a
+/// desktop dialog or notification helper without blocking or reaping, relying on
+/// imminent process exit so PID 1 / the user subreaper adopts and reaps the helper.
+/// Long-lived Linux hosts must use `linux::notify::spawn_failure_dialog` and reap
+/// the returned child explicitly.
+pub fn show_failure_before_exit(message: &str) {
     #[cfg(windows)]
     crate::windows::show_failure(message);
     #[cfg(target_os = "linux")]
-    crate::linux::notify::show_failure(message);
+    crate::linux::notify::show_failure_before_exit(message);
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = message;
 }

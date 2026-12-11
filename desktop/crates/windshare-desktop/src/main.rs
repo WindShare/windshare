@@ -78,45 +78,78 @@ const fn should_show_failure_dialog(error: &live::RunError, context: FailureDial
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+        if let Some(endpoint) = launch::dispatch_endpoint(&arguments) {
+            return run_linux_dispatch(&endpoint);
+        }
+    }
     let _logs = logging::start();
     #[cfg(feature = "motion-profile")]
     let _capture = profiling::start();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err((error, kind)) => {
-            let ci = std::env::var_os("CI");
-            let running_in_ci = is_ci_env(ci.as_deref());
-            let stderr_is_terminal = std::io::stderr().is_terminal();
-            let show_dialog = should_show_failure_dialog(
-                &error,
-                FailureDialogContext {
-                    kind,
-                    stderr_is_terminal,
-                    running_in_ci,
-                },
+        Err((error, kind)) => report_run_error(&error, kind),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_dispatch(endpoint: &str) -> std::process::ExitCode {
+    // Self-detach while single-threaded, before `logging::start()` spawns its
+    // background writer thread. Pre-handoff failures exit without a dialog because
+    // the invoking file manager still owns error reporting until receipt succeeds.
+    let handoff = match windshare_activation::linux::dispatch::receive_and_detach(endpoint) {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            eprintln!("windshare: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let _logs = logging::start();
+    #[cfg(feature = "motion-profile")]
+    let _capture = profiling::start();
+    match handoff.deliver() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => report_run_error(
+            &live::RunError::Launch(error.to_string()),
+            LaunchKind::Interactive,
+        ),
+    }
+}
+
+fn report_run_error(error: &live::RunError, kind: LaunchKind) -> std::process::ExitCode {
+    let ci = std::env::var_os("CI");
+    let running_in_ci = is_ci_env(ci.as_deref());
+    let stderr_is_terminal = std::io::stderr().is_terminal();
+    let show_dialog = should_show_failure_dialog(
+        error,
+        FailureDialogContext {
+            kind,
+            stderr_is_terminal,
+            running_in_ci,
+        },
+    );
+    match error {
+        live::RunError::Launch(message) => {
+            tracing::error!(
+                event = "desktop.launch_failed",
+                ?kind,
+                show_dialog,
+                stderr_is_terminal,
+                running_in_ci,
+                error = %message
             );
-            match &error {
-                live::RunError::Launch(message) => {
-                    tracing::error!(
-                        event = "desktop.launch_failed",
-                        ?kind,
-                        show_dialog,
-                        stderr_is_terminal,
-                        running_in_ci,
-                        error = %message
-                    );
-                    eprintln!("windshare: {message}");
-                    if show_dialog {
-                        windshare_activation::show_failure(message);
-                    }
-                }
-                live::RunError::Shutdown(message) => {
-                    tracing::error!(event = "desktop.shutdown_failed", error = %message);
-                }
+            eprintln!("windshare: {message}");
+            if show_dialog {
+                windshare_activation::show_failure_before_exit(message);
             }
-            std::process::ExitCode::FAILURE
+        }
+        live::RunError::Shutdown(message) => {
+            tracing::error!(event = "desktop.shutdown_failed", error = %message);
         }
     }
+    std::process::ExitCode::FAILURE
 }
 
 fn run() -> Result<(), (live::RunError, LaunchKind)> {
@@ -147,8 +180,22 @@ fn run() -> Result<(), (live::RunError, LaunchKind)> {
                 kind,
             ))
         }
-        Launch::Dispatch { endpoint } => windshare_activation::receive_dispatch(&endpoint)
-            .map_err(|error| (live::RunError::Launch(error.to_string()), kind)),
+        Launch::Dispatch { endpoint } => {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = endpoint;
+                Err((
+                    live::RunError::Launch(
+                        "Linux --dispatch handoffs must detach before background threads start"
+                            .into(),
+                    ),
+                    kind,
+                ))
+            }
+            #[cfg(not(target_os = "linux"))]
+            windshare_activation::receive_dispatch(&endpoint)
+                .map_err(|error| (live::RunError::Launch(error.to_string()), kind))
+        }
         Launch::Application {
             activation,
             compact,

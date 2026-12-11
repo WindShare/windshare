@@ -254,7 +254,7 @@ fn dispatch_endpoint_transfers_envelope_and_verifies_same_user() {
         assert!(received);
         conn.send(&(), deadline).unwrap();
     });
-    let actual = dispatch::receive_in_scope(&scope, &endpoint).unwrap();
+    let actual = dispatch::receive_and_detach_with(&scope, &endpoint, || Ok(())).unwrap();
     server.join().unwrap();
     assert_eq!(actual, expected);
 }

@@ -1,8 +1,9 @@
-use super::{super::process::OrphanProcess, show_failure_with};
+use super::spawn_failure_dialog_with;
 use std::{
-    fs, io,
+    fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::Child,
     time::{Duration, Instant},
 };
 
@@ -11,23 +12,24 @@ const OUTPUT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXECUTABLE_MODE: u32 = 0o755;
 
-struct TerminateOnDrop(OrphanProcess);
+struct ReapOnDrop(Child);
 
-impl Drop for TerminateOnDrop {
+impl Drop for ReapOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.terminate();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
 #[test]
-fn show_failure_returns_without_blocking_when_dialog_helper_stays_open() {
+fn spawn_failure_dialog_returns_without_blocking_when_dialog_helper_stays_open() {
     let dir = tempfile::tempdir().unwrap();
     let args_file = dir.path().join("zenity-args.txt");
     write_recording_helper(&dir.path().join("zenity"), &args_file, true);
 
     let started = Instant::now();
-    let orphan = TerminateOnDrop(
-        show_failure_with(
+    let mut dialog = ReapOnDrop(
+        spawn_failure_dialog_with(
             "-bad & <text>",
             true,
             Some("ubuntu:GNOME"),
@@ -37,10 +39,15 @@ fn show_failure_returns_without_blocking_when_dialog_helper_stays_open() {
     );
     assert!(
         started.elapsed() < FAST_RETURN_BUDGET,
-        "show_failure blocked waiting for modal helper: {:?}",
+        "spawn_failure_dialog blocked waiting for modal helper: {:?}",
         started.elapsed()
     );
-    assert_not_direct_child(orphan.0.pid());
+
+    let pid = dialog.0.id();
+    for fd in 0..=2 {
+        let target = fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+        assert_eq!(target, Path::new("/dev/null"));
+    }
 
     let recorded = wait_for_file(&args_file, OUTPUT_WAIT_TIMEOUT);
     let lines: Vec<&str> = recorded.lines().collect();
@@ -55,13 +62,13 @@ fn show_failure_returns_without_blocking_when_dialog_helper_stays_open() {
         ]
     );
     assert!(
-        orphan.0.terminate().unwrap(),
-        "detached dialog helper should still be running until dismissed or terminated"
+        dialog.0.try_wait().unwrap().is_none(),
+        "dialog helper should stay open until dismissed or terminated"
     );
 }
 
 #[test]
-fn show_failure_falls_back_to_next_helper_when_execve_fails() {
+fn spawn_failure_dialog_falls_back_to_next_helper_when_execve_fails() {
     let dir = tempfile::tempdir().unwrap();
     write_executable(
         &dir.path().join("zenity"),
@@ -71,13 +78,13 @@ fn show_failure_falls_back_to_next_helper_when_execve_fails() {
     write_recording_helper(&dir.path().join("kdialog"), &args_file, false);
 
     let started = Instant::now();
-    let orphan = show_failure_with(
+    let mut child = spawn_failure_dialog_with(
         "launch failed",
         true,
         Some("ubuntu:GNOME"),
         Some(dir.path().as_os_str()),
-    );
-    assert!(orphan.is_some(), "kdialog fallback should spawn");
+    )
+    .expect("kdialog fallback should spawn");
     assert!(
         started.elapsed() < FAST_RETURN_BUDGET,
         "fallback took too long after execve failure: {:?}",
@@ -87,34 +94,36 @@ fn show_failure_falls_back_to_next_helper_when_execve_fails() {
     let recorded = wait_for_file(&args_file, OUTPUT_WAIT_TIMEOUT);
     let lines: Vec<&str> = recorded.lines().collect();
     assert_eq!(lines, vec!["--title=WindShare", "--error=launch failed"]);
+    let status = child.wait().unwrap();
+    assert!(status.success());
 }
 
 #[test]
-fn show_failure_skips_helpers_without_graphical_session() {
+fn spawn_failure_dialog_skips_helpers_without_graphical_session() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("unexpected-run.txt");
     write_recording_helper(&dir.path().join("zenity"), &marker, false);
 
-    let orphan = show_failure_with(
+    let child = spawn_failure_dialog_with(
         "launch failed",
         false,
         Some("ubuntu:GNOME"),
         Some(dir.path().as_os_str()),
     );
-    assert!(orphan.is_none());
+    assert!(child.is_none());
     assert!(!marker.exists());
 }
 
 #[test]
-fn show_failure_returns_none_when_no_helper_exists_in_path() {
+fn spawn_failure_dialog_returns_none_when_no_helper_exists_in_path() {
     let dir = tempfile::tempdir().unwrap();
-    let orphan = show_failure_with(
+    let child = spawn_failure_dialog_with(
         "launch failed",
         true,
         Some("KDE"),
         Some(dir.path().as_os_str()),
     );
-    assert!(orphan.is_none());
+    assert!(child.is_none());
 }
 
 fn write_recording_helper(script_path: &Path, output_file: &Path, stay_open: bool) {
@@ -146,16 +155,4 @@ fn wait_for_file(path: &Path, timeout: Duration) -> String {
         std::thread::sleep(POLL_INTERVAL);
     }
     panic!("timed out waiting for {}", path.display());
-}
-
-fn assert_not_direct_child(pid: u32) {
-    let raw_pid = i32::try_from(pid).unwrap();
-    let mut status = 0_i32;
-    // SAFETY: `waitpid` with `WNOHANG` probes direct-child status without blocking.
-    let rc = unsafe { libc::waitpid(raw_pid, &raw mut status, libc::WNOHANG) };
-    assert_eq!(rc, -1, "orphan pid {pid} should not be our direct child");
-    assert_eq!(
-        io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
-    );
 }

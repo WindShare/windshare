@@ -4,14 +4,16 @@ mod command;
 mod ffi;
 
 use ffi::{
-    GCallback, GInterfaceInfo, GList, GType, GTypeInfo, GTypeModule, GTypeQuery, NautilusFileInfo,
-    NautilusMenuItem, NautilusMenuProvider, NautilusMenuProviderInterface, Symbols, symbols,
+    GCallback, GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeModule, GTypeQuery,
+    NautilusFileInfo, NautilusMenuItem, NautilusMenuProvider, NautilusMenuProviderInterface,
+    Symbols, symbols,
 };
 use std::{
-    ffi::{CStr, CString, OsString, c_int, c_void},
+    ffi::{CStr, CString, OsString, c_int, c_uint, c_void},
     os::unix::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
+    process::Child,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -23,6 +25,7 @@ use windshare_activation::{ActivationToken, InstallChannel, MAX_SELECTED_ROOTS};
 static REGISTERED_TYPE: AtomicUsize = AtomicUsize::new(0);
 static TYPE_LIST: [AtomicUsize; 1] = [AtomicUsize::new(0)];
 static DISPATCH_WORKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+static DIALOG_WATCHES: Mutex<Vec<(GPid, c_uint)>> = Mutex::new(Vec::new());
 
 /// # Safety
 /// Called by Nautilus's `GModule` loader with a live `GTypeModule` pointer.
@@ -54,6 +57,7 @@ pub unsafe extern "C" fn nautilus_module_shutdown() {
                 let _ = handle.join();
             }
         }
+        detach_dialog_watches();
     });
 }
 
@@ -217,7 +221,7 @@ unsafe extern "C" fn on_activate(_item: *mut NautilusMenuItem, data: *mut c_void
         let roots = match unsafe { collect_local_paths(syms, data.cast::<GList>()) } {
             Ok(roots) => roots,
             Err(error) => {
-                windshare_activation::linux::notify::show_failure(&format!(
+                show_failure_dialog(&format!(
                     "{error:#}\nPlease select local files or folders and try again."
                 ));
                 return;
@@ -242,9 +246,77 @@ fn spawn_dispatch_worker(roots: Vec<PathBuf>, activation_token: Option<Activatio
             }
         }
         Err(error) => {
-            windshare_activation::linux::notify::show_failure(&format!(
+            show_failure_dialog(&format!(
                 "Could not start WindShare selection handoff: {error}"
             ));
+        }
+    }
+}
+
+/// Spawns a failure dialog via `posix_spawn` and registers `GLib`'s main loop to reap
+/// the child asynchronously so Nautilus neither calls `fork()` nor accumulates zombies.
+pub(super) fn show_failure_dialog(message: &str) {
+    let Some(child) = windshare_activation::linux::notify::spawn_failure_dialog(message) else {
+        return;
+    };
+    reap_dialog_child_async(child);
+}
+
+fn reap_dialog_child_async(mut child: Child) {
+    if let Some(child_watch_add) = symbols().and_then(|syms| syms.watch.child_watch_add)
+        && let Ok(pid) = GPid::try_from(child.id())
+        && let Ok(mut watches) = DIALOG_WATCHES.lock()
+    {
+        // SAFETY: `pid` is an un-reaped direct child spawned by `Command::spawn`,
+        // `on_dialog_child_exited` matches `GChildWatchFunc`, and holding
+        // `DIALOG_WATCHES` across registration ensures the main-loop callback cannot
+        // observe `pid` before its source ID is recorded.
+        let source_id =
+            unsafe { child_watch_add(pid, on_dialog_child_exited, std::ptr::null_mut()) };
+        if source_id != 0 {
+            watches.push((pid, source_id));
+            return;
+        }
+    }
+    // Fallback when GLib child-watch symbols are unavailable (only outside Nautilus):
+    // reap in a background thread so the caller still returns without blocking or zombies.
+    let _ = std::thread::Builder::new()
+        .name("windshare-dialog-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+unsafe extern "C" fn on_dialog_child_exited(
+    pid: GPid,
+    _wait_status: c_int,
+    _user_data: *mut c_void,
+) {
+    let _ = catch_unwind(|| {
+        // GLib already reaped `pid` before invoking this one-shot callback and
+        // automatically detaches the source; `g_spawn_close_pid` is a no-op on Unix.
+        if let Ok(mut watches) = DIALOG_WATCHES.lock()
+            && let Some(index) = watches
+                .iter()
+                .position(|&(watched_pid, _)| watched_pid == pid)
+        {
+            watches.swap_remove(index);
+        }
+    });
+}
+
+fn detach_dialog_watches() {
+    let pending: Vec<c_uint> = DIALOG_WATCHES
+        .lock()
+        .map_or_default(|mut watches| watches.drain(..).map(|(_, source_id)| source_id).collect());
+    if pending.is_empty() {
+        return;
+    }
+    if let Some(source_remove) = symbols().and_then(|syms| syms.watch.source_remove) {
+        for source_id in pending {
+            // SAFETY: Each `source_id` was registered via `g_child_watch_add` and has
+            // not fired yet; detaching prevents callbacks after module shutdown.
+            unsafe { source_remove(source_id) };
         }
     }
 }

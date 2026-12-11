@@ -1,12 +1,10 @@
-use super::{
-    ACTIVATION_TOKEN_ENV,
-    process::{OrphanProcess, spawn_orphan},
-};
+use super::ACTIVATION_TOKEN_ENV;
 use std::{
     ffi::OsStr,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
 };
 
 #[cfg(test)]
@@ -22,29 +20,42 @@ pub(super) struct DialogCommand {
     pub args: Vec<String>,
 }
 
-/// Displays a visible error on Linux desktop sessions by spawning a dialog or
-/// notification helper as a detached orphan process.
+/// Spawns the first available Linux desktop dialog or notification helper without
+/// blocking on dismissal and returns the direct [`Child`] handle.
 ///
-/// Returns as soon as a helper's `execve` succeeds so callers—including
-/// non-TTY parent processes and in-process file manager extensions—never block
-/// waiting for human dismissal or accumulate zombie children.
-pub fn show_failure(message: &str) {
+/// Uses standard [`Command::spawn`] without `pre_exec` so glibc/musl execute via
+/// `posix_spawn` (avoiding `fork()` inside multithreaded hosts) and report `execve`
+/// failures immediately for fallback to the next candidate.
+///
+/// Long-lived callers (such as in-process file-manager extensions) must reap the
+/// returned [`Child`]—for example via `GLib`'s `g_child_watch_add`—to prevent zombie
+/// processes. Callers exiting immediately may drop the handle so PID 1 / the user
+/// subreaper adopts and reaps the helper.
+pub fn spawn_failure_dialog(message: &str) -> Option<Child> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
     let path_var = std::env::var_os("PATH");
-    let _ = show_failure_with(
+    spawn_failure_dialog_with(
         message,
         has_graphical_session(),
         desktop.as_deref(),
         path_var.as_deref(),
-    );
+    )
 }
 
-fn show_failure_with(
+/// Displays a visible failure dialog right before the current process exits.
+///
+/// Because the process exits immediately after this call, the spawned dialog helper
+/// is reparented to PID 1 / the user subreaper without leaving a zombie child.
+pub(crate) fn show_failure_before_exit(message: &str) {
+    let _ = spawn_failure_dialog(message);
+}
+
+fn spawn_failure_dialog_with(
     message: &str,
     graphical_session: bool,
     desktop_env: Option<&str>,
     path_var: Option<&OsStr>,
-) -> Option<OrphanProcess> {
+) -> Option<Child> {
     if !graphical_session {
         tracing::debug!(
             event = "activation.notify_skipped",
@@ -53,26 +64,8 @@ fn show_failure_with(
         return None;
     }
     for candidate in dialog_candidates(desktop_env, message) {
-        let Some(executable) = find_executable_in_path(candidate.program, path_var) else {
-            continue;
-        };
-        let args: Vec<&str> = candidate.args.iter().map(String::as_str).collect();
-        match spawn_orphan(&executable, &args, &[ACTIVATION_TOKEN_ENV]) {
-            Ok(orphan) => {
-                tracing::debug!(
-                    event = "activation.notify_spawned",
-                    program = candidate.program,
-                    pid = orphan.pid()
-                );
-                return Some(orphan);
-            }
-            Err(error) => {
-                tracing::debug!(
-                    event = "activation.notify_helper_failed",
-                    program = candidate.program,
-                    %error
-                );
-            }
+        if let Some(child) = spawn_dialog_candidate(&candidate, path_var) {
+            return Some(child);
         }
     }
     tracing::debug!(
@@ -80,6 +73,35 @@ fn show_failure_with(
         desktop = desktop_env.unwrap_or("")
     );
     None
+}
+
+fn spawn_dialog_candidate(candidate: &DialogCommand, path_var: Option<&OsStr>) -> Option<Child> {
+    let executable = find_executable_in_path(candidate.program, path_var)?;
+    match Command::new(&executable)
+        .args(&candidate.args)
+        .env_remove(ACTIVATION_TOKEN_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            tracing::debug!(
+                event = "activation.notify_spawned",
+                program = candidate.program,
+                pid = child.id()
+            );
+            Some(child)
+        }
+        Err(error) => {
+            tracing::debug!(
+                event = "activation.notify_helper_failed",
+                program = candidate.program,
+                %error
+            );
+            None
+        }
+    }
 }
 
 pub fn has_graphical_session() -> bool {

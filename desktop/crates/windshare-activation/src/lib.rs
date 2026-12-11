@@ -19,7 +19,8 @@ pub use intent::{EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
 #[cfg(feature = "window")]
 pub use platform::present_window;
 pub use platform::{
-    InstanceOwner, Scope, Server, deliver, receive_dispatch, show_failure, startup_activation_token,
+    InstanceOwner, Scope, Server, deliver, receive_dispatch, show_failure_before_exit,
+    startup_activation_token,
 };
 pub use protocol::{Activation, ActivationToken, DispatchEnvelope, Phase, Reply, Request};
 

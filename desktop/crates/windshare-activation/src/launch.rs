@@ -87,6 +87,18 @@ pub fn classify(arguments: &[OsString]) -> LaunchKind {
     LaunchKind::Interactive
 }
 
+/// Extracts the `--dispatch <endpoint>` identifier when `arguments` select
+/// shell handoff mode, without touching the filesystem or current directory.
+pub fn dispatch_endpoint(arguments: &[OsString]) -> Option<String> {
+    if !arguments.iter().any(|arg| arg == "--dispatch") {
+        return None;
+    }
+    match parse(arguments.iter().cloned(), Path::new("/")) {
+        Ok(Launch::Dispatch { endpoint }) => Some(endpoint),
+        _ => None,
+    }
+}
+
 /// # Errors
 /// Returns an actionable argument error tagged with whether the caller invoked a
 /// diagnostic probe, without converting native paths to text.

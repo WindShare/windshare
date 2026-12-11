@@ -8,6 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "linux_self_detach_tests"
+path = "src/linux/self_detach_integration_tests.rs"
+harness = false
+
 [features]
 default = []
 window = [
