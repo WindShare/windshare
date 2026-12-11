@@ -4,7 +4,7 @@ use std::{
 };
 
 #[cfg(test)]
-#[path = "macos_bundle_tests.rs"]
+#[path = "bundle_tests.rs"]
 mod tests;
 
 /// Environment flag set by the installed macOS CLI wrapper to mark an explicit

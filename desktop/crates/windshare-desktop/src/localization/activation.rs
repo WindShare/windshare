@@ -1,8 +1,6 @@
 use super::Language;
 use crate::{feedback::ErrorMessage, live::SubmissionError};
-use windshare_activation::IntentValidationError;
-#[cfg(any(target_os = "macos", test))]
-use windshare_activation::SelectionUrlError;
+use windshare_activation::{IntentValidationError, macos::SelectionUrlError};
 use windshare_host::{AdmissionError, RepeatError};
 
 #[cfg(test)]
@@ -19,7 +17,6 @@ impl Language {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub const fn selection_url_error(self, error: SelectionUrlError) -> &'static str {
         match (self, error) {
             (Self::English, SelectionUrlError::Empty) => {
@@ -110,7 +107,6 @@ impl Language {
 
     pub fn error_message(self, error: &ErrorMessage) -> String {
         match error {
-            #[cfg(any(target_os = "macos", test))]
             ErrorMessage::SelectionUrl(error) => self.selection_url_error(*error).to_owned(),
             ErrorMessage::IntentValidation(error) => {
                 self.intent_validation_error(*error).to_owned()

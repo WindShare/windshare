@@ -1,14 +1,24 @@
+pub mod bundle;
+#[cfg(target_os = "macos")]
 pub(crate) mod notify;
+#[cfg(target_os = "macos")]
 pub mod open_urls;
+#[cfg(target_os = "macos")]
 mod scope;
+#[cfg(target_os = "macos")]
 pub mod services;
-#[cfg(feature = "window")]
+mod urls;
+#[cfg(all(target_os = "macos", feature = "window"))]
 pub(crate) mod window;
 
-pub use crate::{macos_urls::SelectionUrlError, unix::scope::InstanceOwner};
+#[cfg(target_os = "macos")]
+pub use crate::unix::scope::InstanceOwner;
+#[cfg(target_os = "macos")]
 pub use open_urls::parse_open_urls;
+#[cfg(target_os = "macos")]
 pub use scope::Scope;
+pub use urls::SelectionUrlError;
 
-#[cfg(test)]
+#[cfg(all(target_os = "macos", test))]
 #[path = "macos_tests.rs"]
 mod tests;

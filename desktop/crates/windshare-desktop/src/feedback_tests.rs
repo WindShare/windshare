@@ -8,7 +8,7 @@ use crate::{
     model::{Action, Page},
 };
 use std::time::Duration;
-use windshare_activation::{IntentValidationError, SelectionUrlError};
+use windshare_activation::{IntentValidationError, macos::SelectionUrlError};
 use windshare_host::{AdmissionError, RepeatError};
 use windshare_ui::Icon;
 

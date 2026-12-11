@@ -23,7 +23,13 @@ pub enum SubmissionError {
 }
 
 impl SubmissionError {
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "logged only by macOS in-process activation handlers today"
+        )
+    )]
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Starting => "application_starting",
@@ -53,10 +59,16 @@ impl std::error::Error for SubmissionError {}
 
 /// Structured error queued from an in-process OS activation (such as macOS `openURLs`)
 /// so the desktop UI renders it using the active language preference.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(
+        dead_code,
+        reason = "constructed only by macOS in-process activation handlers today; kept cross-platform so State, PendingPresentations, and ErrorMessage share one layout"
+    )
+)]
 pub enum ActivationError {
-    SelectionUrl(windshare_activation::SelectionUrlError),
+    SelectionUrl(windshare_activation::macos::SelectionUrlError),
     Submission(SubmissionError),
 }
 
@@ -132,7 +144,6 @@ enum Lifetime<Owner> {
 struct State<Owner> {
     lifetime: Lifetime<Owner>,
     pending_shares: VecDeque<String>,
-    #[cfg(any(target_os = "macos", test))]
     pending_error: Option<ActivationError>,
     foreground: Option<ForegroundRequest>,
     presented: HashSet<IntentId>,
@@ -165,7 +176,6 @@ impl ForegroundRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingPresentations {
     pub shares: Vec<String>,
-    #[cfg(any(target_os = "macos", test))]
     pub error: Option<ActivationError>,
     pub foreground: Option<ForegroundRequest>,
 }
@@ -191,7 +201,6 @@ impl<Owner: ShareOwner> Application<Owner> {
             state: Arc::new(Mutex::new(State {
                 lifetime: Lifetime::Starting,
                 pending_shares: VecDeque::new(),
-                #[cfg(any(target_os = "macos", test))]
                 pending_error: None,
                 foreground: None,
                 presented: HashSet::new(),
@@ -253,7 +262,13 @@ impl<Owner: ShareOwner> Application<Owner> {
 
     /// Admits an OS-delivered in-process activation (such as macOS `openURLs`,
     /// Services, or Dock reopen) and requests foreground presentation.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "called only by macOS in-process OS callbacks today"
+        )
+    )]
     pub fn submit_os_activation(&self, activation: Activation) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
         self.accept_external_locked(&mut state, activation, ForegroundPresentation::Focus)
@@ -262,7 +277,13 @@ impl<Owner: ShareOwner> Application<Owner> {
 
     /// Queues an actionable error from an OS-delivered in-process activation so the
     /// shell feedback layer surfaces it without forcing a page switch.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "called only by macOS in-process OS callbacks today"
+        )
+    )]
     pub fn record_os_activation_error(&self, error: ActivationError) {
         let mut state = self.state.lock().expect("activation state");
         if !matches!(state.lifetime, Lifetime::Running(_)) {
@@ -348,10 +369,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         };
         let foreground_updated = merge_foreground(&mut state.foreground, foreground_for_merge);
         if !duplicate {
-            #[cfg(any(target_os = "macos", test))]
-            {
-                state.pending_error = None;
-            }
+            state.pending_error = None;
             state.pending_shares.push_back(id.to_string());
         }
         if !duplicate || foreground_updated {
@@ -364,7 +382,6 @@ impl<Owner: ShareOwner> Application<Owner> {
         let mut state = self.state.lock().expect("activation state");
         PendingPresentations {
             shares: state.pending_shares.drain(..).collect(),
-            #[cfg(any(target_os = "macos", test))]
             error: state.pending_error.take(),
             foreground: state.foreground.take(),
         }

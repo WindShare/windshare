@@ -330,7 +330,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     app.start(owner);
 
     let non_local =
-        ActivationError::SelectionUrl(windshare_activation::SelectionUrlError::NonLocal);
+        ActivationError::SelectionUrl(windshare_activation::macos::SelectionUrlError::NonLocal);
     app.record_os_activation_error(non_local);
     assert_eq!(
         app.drain_pending(),
@@ -363,7 +363,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     app.submit_os_activation(Activation::ShareSelection(earlier_share.clone()))
         .unwrap();
     let later_rejection =
-        ActivationError::SelectionUrl(windshare_activation::SelectionUrlError::Malformed);
+        ActivationError::SelectionUrl(windshare_activation::macos::SelectionUrlError::Malformed);
     app.record_os_activation_error(later_rejection);
     assert_eq!(
         app.drain_pending(),

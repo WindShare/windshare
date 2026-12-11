@@ -95,7 +95,6 @@ impl Desktop {
         for operation_id in pending.shares {
             self.present_native_operation(&operation_id, window, cx);
         }
-        #[cfg(any(target_os = "macos", test))]
         if let Some(error) = pending.error {
             // Surface OS activation rejections in the shell error layer so they
             // remain visible on showcase pages (such as SuperShare), scrolled

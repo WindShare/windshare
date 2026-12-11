@@ -1,7 +1,5 @@
-use crate::{
-    MAX_SELECTED_ROOTS,
-    macos_urls::{SelectionUrlError, parse_file_url_bytes},
-};
+use super::urls::{SelectionUrlError, parse_file_url_bytes};
+use crate::MAX_SELECTED_ROOTS;
 use objc2_foundation::{NSString, NSURL};
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 

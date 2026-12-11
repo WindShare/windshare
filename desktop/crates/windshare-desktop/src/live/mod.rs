@@ -7,9 +7,7 @@ mod quit;
 mod selection;
 mod session;
 
-#[cfg(any(target_os = "macos", test))]
-pub use application::ActivationError;
-pub use application::SubmissionError;
+pub use application::{ActivationError, SubmissionError};
 pub use host_store::{HostChange, HostStore, host_share_running, host_share_state};
 pub use selection::NativePickerSlot;
 pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
@@ -87,17 +85,17 @@ pub fn run_in_scope(
 fn startup_ownership(activation: &Activation, compact: bool) -> Result<StartupOwnership, RunError> {
     let raw = std::env::current_exe().map_err(|error| RunError::Launch(error.to_string()))?;
     let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
-    let cli_wrapper_launch = std::env::var_os(windshare_activation::macos_bundle::CLI_LAUNCH_ENV)
+    let cli_wrapper_launch = std::env::var_os(windshare_activation::macos::bundle::CLI_LAUNCH_ENV)
         .is_some_and(|value| !value.is_empty());
-    match windshare_activation::macos_bundle::plan_bundle_handoff(
+    match windshare_activation::macos::bundle::plan_bundle_handoff(
         &raw,
         &canonical,
         cli_wrapper_launch,
     ) {
-        windshare_activation::macos_bundle::BundleHandoffPlan::ElectInPlace => {
+        windshare_activation::macos::bundle::BundleHandoffPlan::ElectInPlace => {
             Ok(StartupOwnership::ElectInPlace)
         }
-        windshare_activation::macos_bundle::BundleHandoffPlan::DeliverToBundle {
+        windshare_activation::macos::bundle::BundleHandoffPlan::DeliverToBundle {
             bundle,
             reason,
         } => {
@@ -358,7 +356,7 @@ fn install_macos_services(
 #[cfg(any(target_os = "macos", test))]
 fn handle_macos_open_urls_result<Owner: application::ShareOwner>(
     application: &application::Application<Owner>,
-    parsed: Result<Vec<std::path::PathBuf>, windshare_activation::SelectionUrlError>,
+    parsed: Result<Vec<std::path::PathBuf>, windshare_activation::macos::SelectionUrlError>,
     url_count: usize,
 ) {
     match parsed {
@@ -417,7 +415,7 @@ fn handle_macos_service_selection<Owner: application::ShareOwner>(
 #[cfg(any(target_os = "macos", test))]
 fn format_macos_service_selection_error(
     active_language: &crate::localization::ActiveLanguage,
-    error: windshare_activation::SelectionUrlError,
+    error: windshare_activation::macos::SelectionUrlError,
 ) -> String {
     active_language.get().selection_url_error(error).to_owned()
 }

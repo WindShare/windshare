@@ -1,6 +1,6 @@
 use super::Language;
 use crate::{feedback::ErrorMessage, live::SubmissionError, localization::Text};
-use windshare_activation::{IntentValidationError, SelectionUrlError};
+use windshare_activation::{IntentValidationError, macos::SelectionUrlError};
 use windshare_host::{AdmissionError, Failure, RepeatError};
 
 #[test]

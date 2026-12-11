@@ -38,8 +38,7 @@ pub struct Toast {
 /// Actionable error payload rendered in the active desktop language on every frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ErrorMessage {
-    #[cfg(any(target_os = "macos", test))]
-    SelectionUrl(windshare_activation::SelectionUrlError),
+    SelectionUrl(windshare_activation::macos::SelectionUrlError),
     IntentValidation(windshare_activation::IntentValidationError),
     Submission(SubmissionError),
     Repeat(windshare_host::RepeatError),
@@ -51,11 +50,11 @@ impl ErrorMessage {
     fn is_empty(&self) -> bool {
         match self {
             Self::Raw(message) => message.trim().is_empty(),
-            #[cfg(any(target_os = "macos", test))]
-            Self::SelectionUrl(_) => false,
-            Self::IntentValidation(_) | Self::Submission(_) | Self::Repeat(_) | Self::Text(_) => {
-                false
-            }
+            Self::SelectionUrl(_)
+            | Self::IntentValidation(_)
+            | Self::Submission(_)
+            | Self::Repeat(_)
+            | Self::Text(_) => false,
         }
     }
 }
@@ -96,7 +95,6 @@ impl From<windshare_host::RepeatError> for ErrorMessage {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl From<crate::live::ActivationError> for ErrorMessage {
     fn from(error: crate::live::ActivationError) -> Self {
         match error {

@@ -13,7 +13,13 @@ pub use bytes::{
     format_byte_progress, format_bytes, format_bytes_compact_floor, format_bytes_floor, format_rate,
 };
 pub use catalog::Text;
-#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    expect(
+        unused_imports,
+        reason = "re-exported for macOS NSServices registration and cross-platform unit tests"
+    )
+)]
 pub use preferences::ActiveLanguage;
 pub use preferences::{LanguageChoice, LanguageSettings};
 

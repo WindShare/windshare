@@ -1,5 +1,5 @@
 #[cfg(test)]
-#[path = "macos_urls_tests.rs"]
+#[path = "urls_tests.rs"]
 mod tests;
 
 /// Categorized rejection reasons for macOS `openURLs` and `NSServices` selections.
@@ -41,7 +41,7 @@ impl std::error::Error for SelectionUrlError {}
 /// Returns [`SelectionUrlError::NonLocal`] for non-local schemes or hosts, or
 /// [`SelectionUrlError::Malformed`] for malformed, NUL-containing, or traversal URLs.
 #[cfg(any(target_os = "macos", test))]
-pub fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlError> {
+pub(super) fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlError> {
     let (scheme, rest) = raw.split_once("://").ok_or(SelectionUrlError::Malformed)?;
     if !scheme.eq_ignore_ascii_case("file") {
         return Err(SelectionUrlError::NonLocal);

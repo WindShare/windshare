@@ -9,7 +9,7 @@ use super::{
 use crate::localization::{ActiveLanguage, Language};
 use std::path::PathBuf;
 use windshare_activation::{
-    Activation, ActivationToken, EntrySource, SelectionUrlError, ShareIntent,
+    Activation, ActivationToken, EntrySource, ShareIntent, macos::SelectionUrlError,
 };
 
 fn sample_share() -> Activation {

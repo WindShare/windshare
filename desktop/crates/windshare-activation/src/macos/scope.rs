@@ -1,6 +1,6 @@
+use super::bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec};
 use crate::{
     ActivationToken, ForegroundPresentation,
-    macos_bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec},
     transport::{AcceptOutcome, ExitOutcome, OwnerProcess, Transport},
     unix::{
         scope::{

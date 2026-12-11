@@ -1,6 +1,5 @@
 use super::Language;
 use crate::preferences::{Preference, PreferenceChoice};
-#[cfg(any(target_os = "macos", test))]
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -48,12 +47,9 @@ impl PreferenceChoice for LanguageChoice {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 const LANGUAGE_ENGLISH_CODE: u8 = 0;
-#[cfg(any(target_os = "macos", test))]
 const LANGUAGE_SIMPLIFIED_CHINESE_CODE: u8 = 1;
 
-#[cfg(any(target_os = "macos", test))]
 const fn encode_language(language: Language) -> u8 {
     match language {
         Language::English => LANGUAGE_ENGLISH_CODE,
@@ -61,28 +57,28 @@ const fn encode_language(language: Language) -> u8 {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-const fn decode_language(raw: u8) -> Language {
-    match raw {
-        LANGUAGE_SIMPLIFIED_CHINESE_CODE => Language::SimplifiedChinese,
-        _ => Language::English,
-    }
-}
-
 /// Cloneable, lock-free view of the resolved desktop language for OS callbacks
 /// (such as macOS `NSServices`) that run outside GPUI's `App` context.
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Debug)]
 pub struct ActiveLanguage(Arc<AtomicU8>);
 
-#[cfg(any(target_os = "macos", test))]
 impl ActiveLanguage {
     pub fn new(language: Language) -> Self {
         Self(Arc::new(AtomicU8::new(encode_language(language))))
     }
 
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "read outside GPUI only by macOS NSServices callbacks today; kept cross-platform so LanguageSettings has one layout"
+        )
+    )]
     pub fn get(&self) -> Language {
-        decode_language(self.0.load(Ordering::Acquire))
+        match self.0.load(Ordering::Acquire) {
+            LANGUAGE_SIMPLIFIED_CHINESE_CODE => Language::SimplifiedChinese,
+            _ => Language::English,
+        }
     }
 
     fn set(&self, language: Language) {
@@ -93,21 +89,15 @@ impl ActiveLanguage {
 pub struct LanguageSettings {
     pub preference: Preference<LanguageChoice>,
     system: Language,
-    #[cfg(any(target_os = "macos", test))]
     active: ActiveLanguage,
 }
 
 impl LanguageSettings {
-    // On macOS (and tests) this allocates the shared `ActiveLanguage` atomic handle;
-    // keep a uniform non-const constructor across platforms.
-    #[allow(clippy::missing_const_for_fn)]
     pub fn new(preference: Preference<LanguageChoice>, system: Language) -> Self {
-        #[cfg(any(target_os = "macos", test))]
         let active = ActiveLanguage::new(preference.choice.resolve(system));
         Self {
             preference,
             system,
-            #[cfg(any(target_os = "macos", test))]
             active,
         }
     }
@@ -129,14 +119,19 @@ impl LanguageSettings {
         self.preference.choice.resolve(self.system)
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "consumed only by macOS NSServices registration today; kept cross-platform so LanguageSettings has one layout"
+        )
+    )]
     pub fn active(&self) -> ActiveLanguage {
         self.active.clone()
     }
 
     pub fn select(&mut self, choice: LanguageChoice) {
         self.preference.select(choice);
-        #[cfg(any(target_os = "macos", test))]
         self.active.set(self.language());
     }
 }

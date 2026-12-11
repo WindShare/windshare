@@ -1,5 +1,5 @@
-use super::open_urls::resolve_file_url;
-use crate::{MAX_SELECTED_ROOTS, macos_urls::SelectionUrlError};
+use super::{open_urls::resolve_file_url, urls::SelectionUrlError};
+use crate::MAX_SELECTED_ROOTS;
 use objc2::{ClassType, DefinedClass, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSApplication, NSPasteboard, NSPasteboardTypeFileURL};
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
