@@ -1,13 +1,9 @@
+#[path = "windows_ico.rs"]
+mod windows_ico;
+
+pub use windows_ico::{APP_ICO_SIZES, SYMBOL_MAX_SIDE, encode_ico};
+
 use std::path::{Path, PathBuf};
-
-/// Multi-DPI icon sizes embedded in `windshare.exe` and the Windows installer.
-pub const APP_ICO_SIZES: [u16; 10] = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
-/// Small frames use the simplified silhouette so eyes and contours stay sharp in taskbar/tray views.
-pub const SYMBOL_MAX_SIDE: u16 = 32;
-
-const ICO_MAX_SIDE: u16 = 256;
-const ICO_HEADER_BYTES: u32 = 6;
-const ICO_ENTRY_BYTES: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowsVersion {
@@ -34,18 +30,41 @@ impl WindowsVersion {
 }
 
 /// Resolves the four-part Win32 PE version from packaging environment variables or `CARGO_PKG_VERSION`.
+///
+/// Rejects conflicting `WINDSHARE_PACKAGE_VERSION` and `WINDSHARE_RELEASE_VERSION` inputs so PE
+/// metadata can never silently drift from the release version stamped on the installer and CLI.
 pub fn resolve_windows_version(
     package_version: Option<&str>,
     release_version: Option<&str>,
     cargo_pkg_version: &str,
 ) -> Result<WindowsVersion, String> {
-    if let Some(raw) = non_empty(package_version) {
-        return parse_four_part_version(raw);
+    let parsed_package = non_empty(package_version)
+        .map(parse_four_part_version)
+        .transpose()?;
+    let parsed_release = non_empty(release_version)
+        .map(parse_release_version)
+        .transpose()?;
+    match (parsed_package, parsed_release) {
+        (Some(pkg), Some(rel)) if pkg != rel => Err(format!(
+            "conflicting WINDSHARE_PACKAGE_VERSION ({}) and WINDSHARE_RELEASE_VERSION ({})",
+            pkg.dot_separated(),
+            rel.dot_separated()
+        )),
+        (Some(pkg), _) => Ok(pkg),
+        (None, Some(rel)) => Ok(rel),
+        (None, None) => parse_three_part_version(cargo_pkg_version),
     }
-    if let Some(raw) = non_empty(release_version) {
-        return parse_release_version(raw);
+}
+
+/// Resolves the Windows installation channel using the same strict contract as `windshare-activation`.
+pub fn resolve_install_channel(raw: Option<&str>) -> Result<&'static str, String> {
+    match raw {
+        None | Some("development") => Ok("development"),
+        Some("release") => Ok("release"),
+        Some(other) => Err(format!(
+            "WINDSHARE_INSTALL_CHANNEL must be \"development\" or \"release\" when set (got {other:?})"
+        )),
     }
-    parse_three_part_version(cargo_pkg_version)
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -112,42 +131,6 @@ fn parse_three_part_version(raw: &str) -> Result<WindowsVersion, String> {
     })
 }
 
-/// Encodes PNG frames into a standard multi-resolution `.ico` container.
-pub fn encode_ico(frames: &[(u16, Vec<u8>)]) -> Result<Vec<u8>, String> {
-    if frames.is_empty() {
-        return Err("ICO requires at least one frame".into());
-    }
-    let count = u16::try_from(frames.len()).map_err(|_| "too many ICO frames".to_owned())?;
-    let mut offset = ICO_HEADER_BYTES
-        .checked_add(ICO_ENTRY_BYTES * u32::from(count))
-        .ok_or_else(|| "ICO header offset overflow".to_owned())?;
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&[0, 0, 1, 0]);
-    bytes.extend_from_slice(&count.to_le_bytes());
-    for (side, png) in frames {
-        if *side == 0 || *side > ICO_MAX_SIDE {
-            return Err(format!("ICO side {side} is outside 1..={ICO_MAX_SIDE}"));
-        }
-        // ICO stores 256 px as zero in its one-byte width/height slots.
-        let dimension = if *side == ICO_MAX_SIDE {
-            0
-        } else {
-            u8::try_from(*side).map_err(|_| format!("ICO side {side} exceeds u8"))?
-        };
-        let length = u32::try_from(png.len()).map_err(|_| "ICO frame exceeds u32".to_owned())?;
-        bytes.extend_from_slice(&[dimension, dimension, 0, 0, 1, 0, 32, 0]);
-        bytes.extend_from_slice(&length.to_le_bytes());
-        bytes.extend_from_slice(&offset.to_le_bytes());
-        offset = offset
-            .checked_add(length)
-            .ok_or_else(|| "ICO data offset overflow".to_owned())?;
-    }
-    for (_, png) in frames {
-        bytes.extend_from_slice(png);
-    }
-    Ok(bytes)
-}
-
 fn escape_rc_string(value: &str) -> Result<String, String> {
     if value.chars().any(char::is_control) {
         return Err(format!(
@@ -172,10 +155,14 @@ pub fn render_resource_script(
     channel: &str,
 ) -> Result<String, String> {
     let escaped_icon = escape_rc_string(icon_filename)?;
-    let description = if channel == "release" {
-        "WindShare"
-    } else {
-        "WindShare (Development)"
+    let description = match channel {
+        "release" => "WindShare",
+        "development" => "WindShare (Development)",
+        other => {
+            return Err(format!(
+                "unsupported Windows installation channel {other:?} for resource script"
+            ));
+        }
     };
     let dot = version.dot_separated();
     let comma = version.comma_separated();
@@ -215,14 +202,14 @@ pub fn render_resource_script(
     ))
 }
 
-/// Maps a Cargo target architecture to its Windows SDK `bin/<version>/<arch>` directory name.
-pub fn windows_sdk_arch(cargo_arch: &str) -> Result<&'static str, String> {
-    match cargo_arch {
+/// Maps the build host architecture (`std::env::consts::ARCH`) to its Windows SDK `bin/<version>/<arch>` directory.
+pub fn windows_sdk_arch(host_arch: &str) -> Result<&'static str, String> {
+    match host_arch {
         "x86_64" => Ok("x64"),
         "aarch64" => Ok("arm64"),
         "x86" => Ok("x86"),
         other => Err(format!(
-            "unsupported Windows resource architecture {other:?}"
+            "unsupported Windows SDK host architecture {other:?}"
         )),
     }
 }
@@ -253,7 +240,7 @@ where
         .map(|(_, path)| path)
 }
 
-/// Locates `rc.exe` inside a Windows Kits `bin` directory for the target architecture.
+/// Locates `rc.exe` inside a Windows Kits `bin` directory for the host architecture.
 pub fn find_sdk_rc_in_dir(kits_bin_dir: &Path, sdk_arch: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(kits_bin_dir).ok()?;
     let mut named_paths = Vec::new();

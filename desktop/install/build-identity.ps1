@@ -6,16 +6,19 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
 $metadata = Get-Content -LiteralPath (Join-Path $Directory 'identity/identity.json') -Raw | ConvertFrom-Json
-$registrationMode = if ($metadata.PSObject.Properties['registrationMode'] -and $metadata.registrationMode) {
-    [string]$metadata.registrationMode
-} else {
-    'sparse-msix'
+if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.registrationMode -notin @('classic', 'sparse-msix'))) {
+    throw "Invalid or missing registrationMode in identity.json: $($metadata.registrationMode)"
 }
+$registrationMode = [string]$metadata.registrationMode
 $sdkBase = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
 $sdk = Get-ChildItem -LiteralPath $sdkBase -Directory | Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
     Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 if (!$sdk) { throw 'Windows SDK packaging tools are required' }
-$tools = Join-Path $sdk.FullName 'x64'
+$sdkArch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64) { 'arm64' } else { 'x64' }
+$tools = Join-Path $sdk.FullName $sdkArch
+if (-not (Test-Path -LiteralPath $tools -PathType Container)) {
+    $tools = Join-Path $sdk.FullName 'x64'
+}
 function Invoke-Sdk([string]$Tool, [string[]]$Arguments) {
     & (Join-Path $tools $Tool) @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed with exit code $LASTEXITCODE" }

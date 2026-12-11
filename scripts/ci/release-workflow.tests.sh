@@ -106,10 +106,15 @@ assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
 assert_contains "$workflow" 'SHA256SUMS-cloudflare'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-amd64.exe'
 assert_contains "$workflow" 'SHA256SUMS-desktop-windows-amd64'
+assert_contains "$workflow" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
+assert_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE = '0'"
+assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'"
 assert_contains "$workflow" 'node desktop/package.mjs release rustup run stable cargo'
 assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
 assert_precedes "$workflow" 'node desktop/package.mjs release rustup run stable cargo' \
   './scripts/ci/windows/smoke-desktop-installer.ps1'
+assert_contains "$ci" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
+assert_contains "$ci" './scripts/ci/windows/smoke-desktop-installer.ps1'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
 assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'

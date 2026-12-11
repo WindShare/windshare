@@ -5,7 +5,7 @@ mod build_windows;
 mod windows_resources {
     use super::build_windows::{
         APP_ICO_SIZES, SYMBOL_MAX_SIDE, encode_ico, find_sdk_rc_in_dir, render_resource_script,
-        resolve_windows_version, windows_sdk_arch,
+        resolve_install_channel, resolve_windows_version, windows_sdk_arch,
     };
     use std::{
         env, fs,
@@ -42,19 +42,22 @@ mod windows_resources {
             &cargo_pkg_version,
         )
         .unwrap_or_else(|error| panic!("Invalid Windows desktop version metadata: {error}"));
-        let channel =
-            env::var("WINDSHARE_INSTALL_CHANNEL").unwrap_or_else(|_| "development".to_owned());
+        let raw_channel = env::var("WINDSHARE_INSTALL_CHANNEL").ok();
+        let channel = resolve_install_channel(raw_channel.as_deref())
+            .unwrap_or_else(|error| panic!("{error}"));
 
         let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
         let ico_bytes = render_app_ico().expect("render Windows application icon");
         fs::write(out_dir.join(ICON_FILENAME), ico_bytes).expect("write windshare-app.ico");
 
-        let rc_script = render_resource_script(ICON_FILENAME, version, &channel)
+        let rc_script = render_resource_script(ICON_FILENAME, version, channel)
             .expect("render Windows resource script");
         fs::write(out_dir.join(RC_FILENAME), rc_script).expect("write windshare.rc");
 
-        let target_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
-        let sdk_arch = windows_sdk_arch(&target_arch).expect("supported Windows architecture");
+        // `rc.exe` runs on the build host and produces an architecture-independent `.res` file,
+        // so select the SDK binary directory using the host architecture (not target arch).
+        let sdk_arch = windows_sdk_arch(std::env::consts::ARCH)
+            .expect("supported Windows SDK host architecture");
         let res_path = out_dir.join(RES_FILENAME);
         compile_rc(&out_dir, &res_path, sdk_arch);
         println!("cargo:rustc-link-arg-bin=windshare={}", res_path.display());
@@ -146,9 +149,11 @@ mod windows_resources {
 }
 
 fn main() {
-    // Only embed Win32 resources when targeting Windows on a Windows host.
+    // Only embed MSVC Win32 `.res` resources when targeting Windows MSVC on a Windows host.
     #[cfg(target_os = "windows")]
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
         windows_resources::embed();
     }
 }

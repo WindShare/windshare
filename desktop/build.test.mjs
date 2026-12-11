@@ -7,7 +7,13 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { desktopArtifacts } from './build.mjs';
-import { identity, releaseVersionToWindowsVersion, writeIdentity } from './install/identity.mjs';
+import {
+  identity,
+  releaseVersionToWindowsVersion,
+  resolveFourPartWindowsVersion,
+  writeIdentity,
+} from './install/identity.mjs';
+import { selectNewestSdkTool } from './install/windows/build-installer.mjs';
 import { renderInnoScript, resolveWindowsPackagingPlan, windowsInstallerFilename } from './install/windows/inno.mjs';
 import { FALLBACK_DEB_DEPENDS, debPostinstScript, parseShlibDeps } from './install/linux/build-deb.mjs';
 import {
@@ -42,11 +48,20 @@ test('development and release installations have distinct identities', async () 
   assert.notEqual(development.publisher, release.publisher);
   assert.notEqual(development.verbKey, release.verbKey);
   assert.notEqual(development.innoAppId, release.innoAppId);
+  assert.equal(release.installSubdir, 'WindShare Desktop');
+  assert.equal(development.installSubdir, 'WindShare Desktop Dev');
+  // Release and development install directories must remain siblings (never nested) and separate from standalone CLI.
+  assert.equal(development.installSubdir.startsWith(`${release.installSubdir}\\`), false);
   assert.equal(classicRelease.clsid, release.clsid);
   assert.equal(classicRelease.innoAppId, release.innoAppId);
   assert.equal(classicRelease.publisher, null);
   assert.equal(classicRelease.registrationMode, 'classic');
   assert.equal(releaseVersionToWindowsVersion('v0.2.15'), '0.2.15.0');
+  assert.equal(resolveFourPartWindowsVersion({ packageVersion: '0.2.15.0', releaseVersion: 'v0.2.15' }), '0.2.15.0');
+  assert.throws(
+    () => resolveFourPartWindowsVersion({ packageVersion: '1.2.3.4', releaseVersion: 'v0.2.15' }),
+    /Conflicting/u,
+  );
   for (const badVersion of ['0.2.15', 'v01.2.3', 'v1.2.3.4', 'v1.65536.0']) {
     assert.throws(() => releaseVersionToWindowsVersion(badVersion));
   }
@@ -82,10 +97,33 @@ test('development and release installations have distinct identities', async () 
   }
 });
 
-test('Windows packaging planner and Inno Setup renderer handle unsigned classic and signed sparse-msix modes', () => {
+test('Windows packaging planner, SDK selector, and Inno Setup renderer keep channels and modes orthogonal', async () => {
   const commit = 'a'.repeat(40);
+  const devDefault = resolveWindowsPackagingPlan({ channel: 'development' });
+  assert.equal(devDefault.config.registrationMode, 'sparse-msix');
+  assert.equal(devDefault.explicitVersion, false);
+
+  const devClassic = resolveWindowsPackagingPlan({
+    channel: 'development',
+    registrationMode: 'classic',
+  });
+  assert.equal(devClassic.config.registrationMode, 'classic');
+  assert.equal(devClassic.config.installSubdir, 'WindShare Desktop Dev');
+  assert.equal(devClassic.explicitVersion, false);
+  assert.equal(
+    windowsInstallerFilename({
+      releaseVersion: null,
+      goArch: 'amd64',
+      profile: 'debug',
+      channel: 'development',
+      registrationMode: 'classic',
+    }),
+    'windshare-desktop-windows-amd64-debug-classic.exe',
+  );
+
   const unsignedRelease = resolveWindowsPackagingPlan({
     channel: 'release',
+    registrationMode: 'classic',
     releaseVersion: 'v0.3.2',
     releaseCommit: commit,
     architecture: 'x64',
@@ -93,6 +131,7 @@ test('Windows packaging planner and Inno Setup renderer handle unsigned classic 
   assert.equal(unsignedRelease.config.registrationMode, 'classic');
   assert.equal(unsignedRelease.config.version, '0.3.2.0');
   assert.equal(unsignedRelease.displayVersion, '0.3.2');
+  assert.equal(unsignedRelease.explicitVersion, true);
   assert.equal(
     windowsInstallerFilename({ releaseVersion: 'v0.3.2', goArch: unsignedRelease.config.goArch, profile: 'release' }),
     'windshare-desktop-v0.3.2-windows-amd64.exe',
@@ -102,19 +141,43 @@ test('Windows packaging planner and Inno Setup renderer handle unsigned classic 
     'windshare-desktop-windows-amd64-debug.exe',
   );
 
-  // Partial signing config must fail loudly rather than silently downgrading to unsigned.
+  // Release packaging must require an explicit registration mode and never silently downgrade.
   assert.throws(() => resolveWindowsPackagingPlan({
     channel: 'release',
+    releaseVersion: 'v0.3.2',
+  }), /explicit WINDSHARE_WINDOWS_REGISTRATION_MODE/u);
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    registrationMode: 'sparse-msix',
+    releaseVersion: 'v0.3.2',
+  }), /requires both/u);
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    registrationMode: 'sparse-msix',
     releaseVersion: 'v0.3.2',
     signingThumbprint: 'ABCDEF1234',
   }), /requires both/u);
   assert.throws(() => resolveWindowsPackagingPlan({
     channel: 'release',
+    registrationMode: 'sparse-msix',
     releaseVersion: 'v0.3.2',
     publisher: 'CN=WindShare',
   }), /requires both/u);
   assert.throws(() => resolveWindowsPackagingPlan({
     channel: 'release',
+    registrationMode: 'classic',
+    releaseVersion: 'v0.3.2',
+    signingThumbprint: 'ABCDEF1234',
+  }), /does not accept/u);
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    registrationMode: 'classic',
+    releaseVersion: 'v0.3.2',
+    packageVersion: '9.9.9.0',
+  }), /Conflicting/u);
+  assert.throws(() => resolveWindowsPackagingPlan({
+    channel: 'release',
+    registrationMode: 'classic',
     releaseVersion: 'v0.3.2',
     releaseCommit: 'not-a-sha',
   }), /40-character/u);
@@ -131,20 +194,35 @@ test('Windows packaging planner and Inno Setup renderer handle unsigned classic 
   assert.match(classicIss, /^ArchitecturesInstallIn64BitMode=x64compatible$/mu);
   assert.match(classicIss, /^ChangesAssociations=yes$/mu);
   assert.match(classicIss, /^ChangesEnvironment=yes$/mu);
-  assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare$/mu);
+  assert.match(classicIss, /^CloseApplications=yes$/mu);
+  assert.match(classicIss, /^CloseApplicationsFilter=windshare\.exe,wind\.exe$/mu);
+  assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare Desktop$/mu);
   assert.match(classicIss, /^AppId=\{\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B\}$/mu);
-  assert.match(classicIss, /windshare_shell\.dll.*restartreplace uninsrestartdelete/u);
+  assert.match(classicIss, /Name: "desktopicon";.*Flags: unchecked/u);
+  assert.doesNotMatch(classicIss, /^LicenseFile=/mu);
+  // Under PrivilegesRequired=lowest, restartreplace/uninsrestartdelete have no effect;
+  // locked DLL swaps must use NTFS rename-aside and never ask Restart Manager to kill Explorer.
+  assert.doesNotMatch(classicIss, /restartreplace|uninsrestartdelete/u);
+  assert.match(classicIss, /windshare_shell\.dll.*BeforeInstall: MoveAsideLockedShellDll/u);
+  assert.match(classicIss, /EvacuateLockedShellDllForUninstall/u);
+  assert.match(classicIss, /function InitializeUninstall\(\): Boolean;/u);
+  assert.match(classicIss, /ExpandEnvironmentStringsW/u);
   assert.match(classicIss, /wind\.exe/u);
+  assert.match(classicIss, /NOTICE/u);
+  assert.match(classicIss, /THIRD_PARTY_LICENSES/u);
   assert.match(classicIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}\\InprocServer32/u);
   assert.match(classicIss, /ValueName: "ThreadingModel"; ValueData: "Apartment"/u);
-  assert.match(classicIss, /Software\\Classes\\\*\\shell\\WindShare\.Share.*ExplorerCommandHandler.*\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}/u);
-  assert.match(classicIss, /Software\\Classes\\Directory\\shell\\WindShare\.Share.*MultiSelectModel.*Player/u);
+  assert.match(classicIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share.*ExplorerCommandHandler.*\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}/u);
+  assert.match(classicIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share.*MultiSelectModel.*Player/u);
+  assert.match(classicIss, /RemoveStaleSparsePackageIfPresent/u);
+  assert.match(classicIss, /RemoveDirFromUserPath\(ExpandConstant\('\{app\}'\)\)/u);
   assert.match(classicIss, /RegWriteExpandStringValue/u);
   assert.doesNotMatch(classicIss, /identity\.msix/u);
   assert.doesNotMatch(classicIss, /register-identity\.ps1/u);
 
   const signedRelease = resolveWindowsPackagingPlan({
     channel: 'release',
+    registrationMode: 'sparse-msix',
     releaseVersion: 'v0.4.0',
     releaseCommit: commit,
     signingThumbprint: '0123456789ABCDEF',
@@ -161,11 +239,32 @@ test('Windows packaging planner and Inno Setup renderer handle unsigned classic 
   assert.match(signedIss, /identity\.msix/u);
   assert.match(signedIss, /resources\.pri/u);
   assert.match(signedIss, /register-identity\.ps1/u);
+  // Sparse MSIX registration must check exit codes via Pascal Script Exec rather than silent [Run].
+  assert.match(signedIss, /procedure RunRegisterIdentity/u);
+  assert.match(signedIss, /RaiseException/u);
+  assert.doesNotMatch(signedIss, /^\[UninstallRun\]/mu);
   // Upgrading from unsigned classic to signed sparse-msix must remove stale classic HKCU shell entries.
   assert.match(signedIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}"; Flags: dontcreatekey deletekey/u);
-  assert.match(signedIss, /Software\\Classes\\\*\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
-  assert.match(signedIss, /Software\\Classes\\Directory\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
+  assert.match(signedIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
   assert.doesNotMatch(signedIss, /-DevelopmentRegistration/u);
+
+  const sdkStage = await mkdtemp(join(tmpdir(), 'windshare-win-sdk-'));
+  try {
+    const oldX64 = join(sdkStage, '10.0.19041.0', 'x64');
+    const newX64 = join(sdkStage, '10.0.26100.0', 'x64');
+    const newArm64 = join(sdkStage, '10.0.26100.0', 'arm64');
+    await mkdir(oldX64, { recursive: true });
+    await mkdir(newX64, { recursive: true });
+    await mkdir(newArm64, { recursive: true });
+    await writeFile(join(oldX64, 'signtool.exe'), 'old');
+    await writeFile(join(newX64, 'signtool.exe'), 'new-x64');
+    await writeFile(join(newArm64, 'signtool.exe'), 'new-arm64');
+    assert.equal(selectNewestSdkTool(sdkStage, 'signtool.exe', 'x64'), join(newX64, 'signtool.exe'));
+    assert.equal(selectNewestSdkTool(sdkStage, 'signtool.exe', 'arm64'), join(newArm64, 'signtool.exe'));
+    assert.equal(selectNewestSdkTool(sdkStage, 'missing.exe', 'x64'), null);
+  } finally {
+    await rm(sdkStage, { recursive: true, force: true });
+  }
 });
 
 test('Explorer DLL selection follows matching Cargo artifact, excluding tests and import libraries', () => {

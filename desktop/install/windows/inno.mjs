@@ -1,9 +1,14 @@
-import { identity, releaseVersionToWindowsVersion } from '../identity.mjs';
+import {
+  WINDOWS_REGISTRATION_MODES,
+  identity,
+  releaseVersionToWindowsVersion,
+  resolveFourPartWindowsVersion,
+} from '../identity.mjs';
 
 const CANONICAL_COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
 const INNO_OUTPUT_BASE_SAFE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/u;
 
-export function windowsInstallerFilename({ releaseVersion, goArch, profile }) {
+export function windowsInstallerFilename({ releaseVersion, goArch, profile, channel = 'development', registrationMode = null }) {
   if (!['amd64', 'arm64'].includes(goArch)) {
     throw new Error(`Unsupported Windows installer architecture "${goArch}"`);
   }
@@ -14,19 +19,26 @@ export function windowsInstallerFilename({ releaseVersion, goArch, profile }) {
   if (!['debug', 'release'].includes(profile)) {
     throw new Error(`Unsupported desktop profile "${profile}"`);
   }
-  return `windshare-desktop-windows-${goArch}-${profile}.exe`;
+  const suffixParts = [goArch, profile];
+  if (channel === 'development' && registrationMode === 'classic') {
+    suffixParts.push('classic');
+  }
+  return `windshare-desktop-windows-${suffixParts.join('-')}.exe`;
 }
 
 /**
- * Resolves the Windows packaging plan from environment configuration.
+ * Resolves the Windows packaging plan from explicit environment configuration.
  *
- * Signed release builds require both a signing thumbprint and publisher so
- * signing is never silently downgraded. Unsigned release builds fall back to
- * classic HKCU COM Explorer integration so users can install without a paid
- * code-signing certificate until free open-source signing is configured.
+ * Channel (`development` | `release`) and OS shell registration mode
+ * (`classic` | `sparse-msix`) are orthogonal axes:
+ * - Release builds require an explicit `registrationMode` so a missing signing
+ *   configuration can never silently downgrade a signed release to unsigned classic.
+ * - Development builds default to `sparse-msix` and also allow explicit `classic`
+ *   for local and PR CI verification without touching release channel state.
  */
 export function resolveWindowsPackagingPlan({
   channel = 'development',
+  registrationMode = null,
   releaseVersion = null,
   releaseCommit = null,
   packageVersion = null,
@@ -34,47 +46,62 @@ export function resolveWindowsPackagingPlan({
   signingThumbprint = null,
   publisher = null,
 } = {}) {
+  const trimmedMode = trimOrNull(registrationMode);
   const trimmedRelease = trimOrNull(releaseVersion);
   const trimmedCommit = trimOrNull(releaseCommit);
   const trimmedPackageVersion = trimOrNull(packageVersion);
   const trimmedThumbprint = trimOrNull(signingThumbprint);
   const trimmedPublisher = trimOrNull(publisher);
 
+  if (!['development', 'release'].includes(channel)) {
+    throw new Error(`Unknown installation channel "${channel}"`);
+  }
   if (trimmedCommit && !CANONICAL_COMMIT_PATTERN.test(trimmedCommit)) {
     throw new Error('WINDSHARE_RELEASE_COMMIT must be a 40-character lowercase hex SHA');
   }
-  if (trimmedRelease && !trimmedCommit) {
-    // Allow local release packaging without a commit stamp when invoked manually,
-    // while enforcing exact stamping in CI release jobs that pass both.
-  }
 
-  let registrationMode = 'sparse-msix';
-  if (channel === 'release') {
-    const hasThumbprint = Boolean(trimmedThumbprint);
-    const hasPublisher = Boolean(trimmedPublisher);
-    if (hasThumbprint !== hasPublisher) {
-      throw new Error(
-        'Signed release packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER',
-      );
+  let resolvedMode = trimmedMode;
+  if (resolvedMode !== null) {
+    if (!WINDOWS_REGISTRATION_MODES.includes(resolvedMode)) {
+      throw new Error(`Unsupported Windows registration mode "${resolvedMode}"`);
     }
-    registrationMode = hasThumbprint ? 'sparse-msix' : 'classic';
+  } else if (channel === 'release') {
+    throw new Error(
+      'Release Windows packaging requires explicit WINDSHARE_WINDOWS_REGISTRATION_MODE ("classic" or "sparse-msix")',
+    );
+  } else {
+    resolvedMode = 'sparse-msix';
   }
 
-  const derivedVersion = trimmedPackageVersion
-    ?? (trimmedRelease ? releaseVersionToWindowsVersion(trimmedRelease) : undefined);
+  if (resolvedMode === 'classic' && (trimmedPublisher || trimmedThumbprint)) {
+    throw new Error(
+      'Classic unsigned packaging does not accept WINDSHARE_PACKAGE_PUBLISHER or WINDSHARE_SIGNING_THUMBPRINT',
+    );
+  }
+  if (channel === 'release' && resolvedMode === 'sparse-msix' && (!trimmedThumbprint || !trimmedPublisher)) {
+    throw new Error(
+      'Signed sparse-msix release packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER',
+    );
+  }
+
+  const derivedVersion = resolveFourPartWindowsVersion({
+    packageVersion: trimmedPackageVersion,
+    releaseVersion: trimmedRelease,
+  });
 
   const config = identity({
     channel,
-    publisher: registrationMode === 'sparse-msix' ? (trimmedPublisher ?? undefined) : undefined,
-    version: derivedVersion,
+    publisher: resolvedMode === 'sparse-msix' ? (trimmedPublisher ?? undefined) : undefined,
+    version: derivedVersion ?? undefined,
     architecture,
-    registrationMode,
+    registrationMode: resolvedMode,
   });
 
   const displayVersion = trimmedRelease ? trimmedRelease.slice(1) : config.version;
 
   return {
     config,
+    explicitVersion: derivedVersion !== null,
     releaseVersion: trimmedRelease,
     releaseCommit: trimmedCommit,
     displayVersion,
@@ -106,6 +133,10 @@ function escapeInnoBraces(value, label) {
   return assertInnoSafe(value, label).replaceAll('{', '{{');
 }
 
+function escapePascalString(value, label) {
+  return assertInnoSafe(value, label).replaceAll("'", "''");
+}
+
 function innoArchitectures(architecture) {
   if (architecture === 'x64') return 'x64compatible';
   if (architecture === 'arm64') return 'arm64';
@@ -128,6 +159,7 @@ export function renderInnoScript({
   const clsid = assertInnoSafe(config.clsid, 'clsid');
   const clsidBraceInno = `{{${clsid}}`;
   const verbKey = assertInnoSafe(config.verbKey, 'verbKey');
+  const packageName = assertInnoSafe(config.name, 'name');
   const displayName = escapeInnoString(config.displayName, 'displayName');
   const escapedDisplayVersion = escapeInnoString(displayVersion, 'displayVersion');
   const escapedStaging = escapeInnoString(stagingDir, 'stagingDir');
@@ -136,9 +168,9 @@ export function renderInnoScript({
   const isDevelopment = config.channel === 'development';
 
   const tasks = [
-    `Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"`,
+    `Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked`,
     isSparseMsix
-      ? `Name: "contextmenu"; Description: "Register File Explorer context menu and Windows Share"; GroupDescription: "File Explorer integration:"`
+      ? `Name: "contextmenu"; Description: "Register Windows package identity, File Explorer context menu, and Windows Share"; GroupDescription: "Windows Shell integration:"`
       : `Name: "contextmenu"; Description: "Add ""Share with WindShare"" to File Explorer context menu"; GroupDescription: "File Explorer integration:"`,
   ];
   if (includeCli) {
@@ -148,12 +180,15 @@ export function renderInnoScript({
   const files = [
     `Source: "${escapedStaging}\\windshare.exe"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\windshare_host.dll"; DestDir: "{app}"; Flags: ignoreversion`,
-    // Explorer may hold windshare_shell.dll loaded in-process; restartreplace/uninsrestartdelete
-    // ensures upgrades and removals never fail when Explorer has not unloaded idle COM servers.
-    `Source: "${escapedStaging}\\windshare_shell.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete`,
+    // Explorer may hold windshare_shell.dll loaded in-process. Under PrivilegesRequired=lowest,
+    // restartreplace/uninsrestartdelete have no effect, so MoveAsideLockedShellDll renames any
+    // locked DLL aside on NTFS before installing the replacement without touching Explorer.
+    `Source: "${escapedStaging}\\windshare_shell.dll"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: MoveAsideLockedShellDll`,
     `Source: "${escapedStaging}\\windshare.ico"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\windshare-app.ico"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\LICENSE"; DestDir: "{app}"; Flags: ignoreversion`,
+    `Source: "${escapedStaging}\\NOTICE"; DestDir: "{app}"; Flags: ignoreversion`,
+    `Source: "${escapedStaging}\\THIRD_PARTY_LICENSES\\*"; DestDir: "{app}\\THIRD_PARTY_LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     `Source: "${escapedStaging}\\README.txt"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\identity\\*"; DestDir: "{app}\\identity"; Flags: ignoreversion recursesubdirs createallsubdirs`,
   ];
@@ -169,11 +204,14 @@ export function renderInnoScript({
     );
   }
 
+  // Register classic verbs under AllFilesystemObjects so single files, folders, and mixed
+  // file+folder multi-selections resolve one shared IExplorerCommand verb cleanly.
   const registry = isSparseMsix
     ? [
       // Clear any classic COM shell entries left by an earlier unsigned install so
       // upgrading to a signed Sparse Package never produces duplicate context menu items.
       `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}"; Flags: dontcreatekey deletekey`,
+      `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
       `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
       `Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
     ]
@@ -182,51 +220,106 @@ export function renderInnoScript({
       `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}\\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\\windshare_shell.dll"; Flags: uninsdeletekey; Tasks: contextmenu`,
       // Win32 COM InprocServer32 spells STA as "Apartment" (unlike MSIX AppxManifest's ThreadingModel="STA").
       `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}\\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "${clsidBraceInno}"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "${clsidBraceInno}"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Flags: uninsdeletekey; Tasks: contextmenu`,
+      `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "${clsidBraceInno}"; Flags: uninsdeletekey; Tasks: contextmenu`,
+      `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Flags: uninsdeletekey; Tasks: contextmenu`,
+      // Clear legacy split file/directory keys if present from earlier dev builds.
+      `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
+      `Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
     ];
 
-  const runEntries = [];
-  if (isSparseMsix) {
-    const devFlag = isDevelopment ? ' -DevelopmentRegistration' : '';
-    runEntries.push(
-      `Filename: "{sys}\\WindowsPowerShell\\v1.0\\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\register-identity.ps1"" -InstallDir ""{app}""${devFlag}"; StatusMsg: "Registering File Explorer and Windows Share integration..."; Flags: runhidden waituntilterminated; Tasks: contextmenu`,
-    );
-  }
-  runEntries.push(
+  const runEntries = [
     `Filename: "{app}\\windshare.exe"; Description: "{cm:LaunchProgram,${escapeInnoBraces(displayName, 'launchDisplayName')}}"; Flags: nowait postinstall skipifsilent`,
-  );
+  ];
 
-  const uninstallRun = isSparseMsix
-    ? [
-      `[UninstallRun]`,
-      `Filename: "{sys}\\WindowsPowerShell\\v1.0\\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\\register-identity.ps1"" -InstallDir ""{app}"" -Uninstall"; RunOnceId: "WindShareUnregisterIdentity"; Flags: runhidden waituntilterminated`,
-      '',
-    ].join('\n')
-    : '';
+  const devFlag = isDevelopment ? ' -DevelopmentRegistration' : '';
+  const escapedPackageNamePascal = escapePascalString(packageName, 'packageName');
+  const escapedClsidPascal = escapePascalString(clsid, 'clsid');
+  const escapedVerbKeyPascal = escapePascalString(verbKey, 'verbKey');
 
-  const classicCleanupCode = isSparseMsix
-    ? ''
+  const registrationHelpers = isSparseMsix
+    ? `
+procedure RunRegisterIdentity(const ExtraArgs: String; const ActionLabel: String);
+var
+  PowerShell, Params: String;
+  ResultCode: Integer;
+begin
+  PowerShell := ExpandConstant('{sys}\\WindowsPowerShell\\v1.0\\powershell.exe');
+  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\\register-identity.ps1') + '" -InstallDir "' + ExpandConstant('{app}') + '"' + ExtraArgs;
+  if not Exec(PowerShell, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    RaiseException(ActionLabel + ' failed: could not launch Windows PowerShell.');
+  if ResultCode <> 0 then
+    RaiseException(ActionLabel + ' failed with exit code ' + IntToStr(ResultCode) + '. Sparse Package registration requires Windows 11 (build 22000+) and a trusted certificate (or Developer Mode for development builds).');
+end;
+`
     : `
 procedure RemoveClassicContextMenu;
 begin
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\{${clsid}}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\*\\shell\\${verbKey}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\Directory\\shell\\${verbKey}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\{${escapedClsidPascal}}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\AllFilesystemObjects\\shell\\${escapedVerbKeyPascal}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\*\\shell\\${escapedVerbKeyPascal}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\Directory\\shell\\${escapedVerbKeyPascal}');
+end;
+
+function HasInstalledSparsePackage(const PackageName: String): Boolean;
+var
+  Subkeys: TArrayOfString;
+  Prefix: String;
+  I: Integer;
+begin
+  Result := False;
+  Prefix := Lowercase(PackageName + '_');
+  if not RegGetSubkeyNames(
+    HKEY_CURRENT_USER,
+    'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages',
+    Subkeys
+  ) then
+    Exit;
+  for I := 0 to GetArrayLength(Subkeys) - 1 do
+  begin
+    if Pos(Prefix, Lowercase(Subkeys[I])) = 1 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+procedure RemoveStaleSparsePackageIfPresent;
+var
+  PowerShell, Params: String;
+  ResultCode: Integer;
+begin
+  if not HasInstalledSparsePackage('${escapedPackageNamePascal}') then
+    Exit;
+  PowerShell := ExpandConstant('{sys}\\WindowsPowerShell\\v1.0\\powershell.exe');
+  Params := '-NoProfile -NonInteractive -Command "Get-AppxPackage -Name ''${escapedPackageNamePascal}'' -ErrorAction SilentlyContinue | Remove-AppxPackage"';
+  Exec(PowerShell, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 `;
 
-  const postInstallClassicGuard = isSparseMsix
-    ? ''
-    : `    if not WizardIsTaskSelected('contextmenu') then
+  const postInstallRegistration = isSparseMsix
+    ? `    if WizardIsTaskSelected('contextmenu') then
+      RunRegisterIdentity('${devFlag}', 'Windows Sparse Package registration')
+    else
+      RunRegisterIdentity(' -Uninstall', 'Windows Sparse Package unregistration');
+`
+    : `    RemoveStaleSparsePackageIfPresent;
+    if not WizardIsTaskSelected('contextmenu') then
       RemoveClassicContextMenu;
+`;
+
+  const uninstallRegistration = isSparseMsix
+    ? `    if FileExists(ExpandConstant('{app}\\register-identity.ps1')) then
+      RunRegisterIdentity(' -Uninstall', 'Windows Sparse Package unregistration');
+`
+    : `    RemoveClassicContextMenu;
 `;
 
   const postInstallPathUpdate = includeCli
     ? `    if WizardIsTaskSelected('addtopath') then
-      AddDirToUserPath(ExpandConstant('{app}'));
+      AddDirToUserPath(ExpandConstant('{app}'))
+    else
+      RemoveDirFromUserPath(ExpandConstant('{app}'));
 `
     : '';
 
@@ -258,14 +351,15 @@ OutputBaseFilename=${outputBaseName}
 SetupIconFile=${escapedStaging}\\windshare-app.ico
 UninstallDisplayIcon={app}\\windshare.exe
 UninstallDisplayName=${displayName}
-LicenseFile=${escapedStaging}\\LICENSE
 Compression=${assertInnoSafe(compression, 'compression')}
 SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
 ChangesEnvironment=yes
+; Limit Restart Manager strictly to WindShare executables so Setup never closes Explorer
+; when windshare_shell.dll is loaded in-process.
 CloseApplications=yes
-CloseApplicationsFilter=*.exe,*.dll
+CloseApplicationsFilter=windshare.exe,wind.exe
 RestartApplications=no
 ShowLanguageDialog=no
 
@@ -288,10 +382,69 @@ ${registry.join('\n')}
 [Run]
 ${runEntries.join('\n')}
 
-${uninstallRun}[UninstallDelete]
+[UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\\${assertInnoSafe(config.superShareStateRelPath, 'superShareStateRelPath')}"
 
 [Code]
+const
+  GENERIC_WRITE_ACCESS = $40000000;
+  OPEN_EXISTING_DISPOSITION = 3;
+  FILE_ATTRIBUTE_NORMAL_FLAG = $80;
+  INVALID_HANDLE = -1;
+
+function ExpandEnvironmentStringsW(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
+  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
+
+function CreateFileW(
+  lpFileName: String;
+  dwDesiredAccess: DWORD;
+  dwShareMode: DWORD;
+  lpSecurityAttributes: LongInt;
+  dwCreationDisposition: DWORD;
+  dwFlagsAndAttributes: DWORD;
+  hTemplateFile: LongInt
+): LongInt;
+  external 'CreateFileW@kernel32.dll stdcall';
+
+function CloseHandle(hObject: LongInt): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsFileInUse(const FilePath: String): Boolean;
+var
+  Handle: LongInt;
+begin
+  Result := False;
+  if not FileExists(FilePath) then
+    Exit;
+  Handle := CreateFileW(
+    FilePath,
+    GENERIC_WRITE_ACCESS,
+    0,
+    0,
+    OPEN_EXISTING_DISPOSITION,
+    FILE_ATTRIBUTE_NORMAL_FLAG,
+    0
+  );
+  if Handle = INVALID_HANDLE then
+    Result := True
+  else
+    CloseHandle(Handle);
+end;
+
+function ExpandEnvPath(const Value: String): String;
+var
+  Buffer: String;
+  Needed: DWORD;
+begin
+  Result := Value;
+  if Pos('%', Value) = 0 then
+    Exit;
+  SetLength(Buffer, 4096);
+  Needed := ExpandEnvironmentStringsW(Value, Buffer, Length(Buffer));
+  if (Needed > 1) and (Needed <= Length(Buffer)) then
+    Result := Copy(Buffer, 1, Needed - 1);
+end;
+
 function NormalizePathEntry(const Value: String): String;
 var
   S: String;
@@ -299,6 +452,7 @@ begin
   S := Trim(Value);
   if (Length(S) >= 2) and (S[1] = '"') and (S[Length(S)] = '"') then
     S := Copy(S, 2, Length(S) - 2);
+  S := Trim(ExpandEnvPath(S));
   while (Length(S) > 3) and (S[Length(S)] = '\\') do
     Delete(S, Length(S), 1);
   Result := Lowercase(S);
@@ -383,17 +537,115 @@ begin
   if Changed then
     RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Rebuilt);
 end;
-${classicCleanupCode}
+
+procedure MoveAsideFile(const TargetPath, DestBase: String);
+var
+  Attempt: Integer;
+  Candidate: String;
+begin
+  if not FileExists(TargetPath) then
+    Exit;
+  if DeleteFile(TargetPath) then
+    Exit;
+  for Attempt := 0 to 99 do
+  begin
+    Candidate := DestBase + '.' + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.' + IntToStr(Attempt) + '.old';
+    if not FileExists(Candidate) then
+    begin
+      if RenameFile(TargetPath, Candidate) then
+        Exit;
+    end;
+  end;
+end;
+
+procedure SweepStaleShellDlls(const AppDir: String; const EvacuateToTemp: Boolean);
+var
+  FindRec: TFindRec;
+  FilePath, TempBase: String;
+begin
+  TempBase := AddBackslash(ExpandConstant('{localappdata}\\Temp')) + 'windshare-shell-stale';
+  if FindFirst(AddBackslash(AppDir) + 'windshare_shell.dll.*.old', FindRec) then
+  begin
+    try
+      repeat
+        FilePath := AddBackslash(AppDir) + FindRec.Name;
+        if not DeleteFile(FilePath) then
+        begin
+          if EvacuateToTemp then
+            MoveAsideFile(FilePath, TempBase);
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure MoveAsideLockedShellDll;
+var
+  AppDir, DllPath: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  SweepStaleShellDlls(AppDir, False);
+  DllPath := AddBackslash(AppDir) + 'windshare_shell.dll';
+  MoveAsideFile(DllPath, DllPath);
+end;
+
+procedure EvacuateLockedShellDllForUninstall;
+var
+  AppDir, DllPath, TempBase: String;
+begin
+  AppDir := ExpandConstant('{app}');
+  SweepStaleShellDlls(AppDir, True);
+  DllPath := AddBackslash(AppDir) + 'windshare_shell.dll';
+  TempBase := AddBackslash(ExpandConstant('{localappdata}\\Temp')) + 'windshare-shell-stale';
+  MoveAsideFile(DllPath, TempBase);
+end;
+${registrationHelpers}
+function InitializeUninstall(): Boolean;
+var
+  AppDir: String;
+  Answer: Integer;
+begin
+  Result := True;
+  AppDir := ExpandConstant('{app}');
+  // Refuse to strip shortcuts, registry entries, or SuperShare state while WindShare
+  // is still running, so active shares are never interrupted or left half-uninstalled.
+  while IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll') do
+  begin
+    if UninstallSilent() then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Answer := SuppressibleMsgBox(
+      'WindShare is currently running. Close WindShare before uninstalling so active shares can finish cleanly.',
+      mbError,
+      MB_RETRYCANCEL,
+      IDCANCEL
+    );
+    if Answer <> IDRETRY then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-${postInstallPathUpdate}${postInstallClassicGuard}  end;
+${postInstallPathUpdate}${postInstallRegistration}  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+  begin
+${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
+  end
+  else if CurUninstallStep = usPostUninstall then
   begin
 ${postUninstallPathUpdate}  end;
 end;

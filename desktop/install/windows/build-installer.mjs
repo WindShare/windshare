@@ -1,9 +1,11 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { renderInnoScript, windowsInstallerFilename } from './inno.mjs';
+
+const WINDOWS_SDK_VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/u;
 
 export function findInnoCompiler(env = process.env) {
   const explicit = env.WINDSHARE_ISCC?.trim();
@@ -29,17 +31,38 @@ export function findInnoCompiler(env = process.env) {
   return null;
 }
 
+export function selectNewestSdkTool(sdkRoot, toolName, hostArch = process.arch) {
+  if (!sdkRoot || !existsSync(sdkRoot)) return null;
+  const preferredArch = hostArch === 'arm64' ? 'arm64' : 'x64';
+  const archCandidates = preferredArch === 'arm64' ? ['arm64', 'x64'] : ['x64'];
+  const versions = [];
+  for (const entry of readdirSync(sdkRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const match = WINDOWS_SDK_VERSION_PATTERN.exec(entry.name);
+    if (!match) continue;
+    const tuple = match.slice(1).map(Number);
+    for (const arch of archCandidates) {
+      const candidate = join(sdkRoot, entry.name, arch, toolName);
+      if (existsSync(candidate)) {
+        versions.push({ tuple, candidate });
+        break;
+      }
+    }
+  }
+  versions.sort((left, right) => {
+    for (let i = 0; i < 4; i += 1) {
+      if (left.tuple[i] !== right.tuple[i]) return right.tuple[i] - left.tuple[i];
+    }
+    return 0;
+  });
+  return versions[0]?.candidate ?? null;
+}
+
 function findSignTool(env = process.env) {
   const sdkRoot = env['ProgramFiles(x86)']
     ? join(env['ProgramFiles(x86)'], 'Windows Kits', '10', 'bin')
     : null;
-  if (!sdkRoot || !existsSync(sdkRoot)) return 'signtool.exe';
-  const lookup = spawnSync('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-Command',
-    `$sdk = Get-ChildItem -LiteralPath '${sdkRoot.replaceAll("'", "''")}' -Directory | Where-Object { $_.Name -match '^10\\.0\\.\\d+\\.0$' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1; if ($sdk) { Join-Path $sdk.FullName 'x64\\signtool.exe' }`,
-  ], { encoding: 'utf8' });
-  const resolved = lookup.stdout?.trim();
-  return resolved && existsSync(resolved) ? resolved : 'signtool.exe';
+  return selectNewestSdkTool(sdkRoot, 'signtool.exe') ?? 'signtool.exe';
 }
 
 export async function buildWindowsInstaller({
@@ -61,6 +84,8 @@ export async function buildWindowsInstaller({
     releaseVersion,
     goArch: config.goArch,
     profile,
+    channel: config.channel,
+    registrationMode: config.registrationMode,
   });
   const outputBaseName = basename(filename, '.exe');
   const compression = profile === 'debug' ? 'lzma2/fast' : 'lzma2';

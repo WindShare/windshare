@@ -2,11 +2,11 @@
 
 ## Windows desktop installer
 
-Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases (or the official portal downloads page), verify it against `SHA256SUMS`, and run the installer.
+Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
 
-- Installs per-user under `%LOCALAPPDATA%\Programs\WindShare` without administrator privileges.
+- Installs per-user under `%LOCALAPPDATA%\Programs\WindShare Desktop` without administrator privileges (kept separate from the standalone CLI install directory `%LOCALAPPDATA%\Programs\WindShare`).
 - Bundles both the desktop app (`windshare.exe`) and the `wind` CLI (`wind.exe`, optionally added to your user `PATH`).
-- Registers File Explorer context menu integration (**Share with WindShare**); signed releases register Windows 11 top-level Explorer + Windows Share integration via Sparse Package, while unsigned releases use per-user Explorer command registration (under **Show more options** on Windows 11).
+- Registers File Explorer context menu integration (**Share with WindShare**) for files, folders, and mixed selections; unsigned releases use per-user Explorer command registration (under **Show more options** on Windows 11, top-level on Windows 10), while signed Sparse Package releases register Windows 11 top-level Explorer and Windows Share integration.
 - Uninstall from Windows Settings (**Installed apps**); saved sharing configuration is retained.
 
 ## macOS and Linux (quick install)
@@ -66,7 +66,7 @@ at their original privilege level. Explicit diagnostics inspect executable-speci
 rules and active profile settings. Global rules are excluded; a present rule does
 not prove effective permission or a direct connection.
 
-The installer uses these same commands. Choices live in
+The standalone CLI installer (`scripts/install/windows/install.ps1`) uses these same commands (the desktop `.exe` installer leaves Windows Firewall unchanged; run `wind setup network` if you want inbound firewall rules configured for `wind.exe`). Choices live in
 `%LOCALAPPDATA%/WindShare/network-preference.json`. Successful setup records the
 canonical executable path; moving the executable offers setup again. Skip persists
 across paths, and cancelling UAC preserves the previous choice.

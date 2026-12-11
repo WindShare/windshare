@@ -22,6 +22,28 @@ export function releaseVersionToWindowsVersion(releaseVersion) {
   return `${components[0]}.${components[1]}.${components[2]}.0`;
 }
 
+export function validateWindowsFourPartVersion(version) {
+  if (
+    typeof version !== 'string' ||
+    !WINDOWS_FOUR_PART_VERSION_PATTERN.test(version) ||
+    version.split('.').some(n => Number(n) > MAX_WINDOWS_VERSION_COMPONENT)
+  ) {
+    throw new Error('Package version must have four components in 0..65535');
+  }
+  return version;
+}
+
+export function resolveFourPartWindowsVersion({ packageVersion = null, releaseVersion = null } = {}) {
+  const fromPackage = packageVersion ? validateWindowsFourPartVersion(packageVersion) : null;
+  const fromRelease = releaseVersion ? releaseVersionToWindowsVersion(releaseVersion) : null;
+  if (fromPackage && fromRelease && fromPackage !== fromRelease) {
+    throw new Error(
+      `Conflicting WINDSHARE_PACKAGE_VERSION (${fromPackage}) and WINDSHARE_RELEASE_VERSION (${releaseVersion} -> ${fromRelease})`,
+    );
+  }
+  return fromPackage ?? fromRelease ?? null;
+}
+
 export function identity({
   channel = 'development',
   publisher,
@@ -48,14 +70,9 @@ export function identity({
   if (!version) {
     const now = new Date();
     const days = Math.floor(now.valueOf() / 86_400_000) - Math.floor(Date.UTC(2026, 0, 1) / 86_400_000);
-    version = `0.1.${days}.${Math.floor((now.valueOf() % 86_400_000) / 2000)}`;
+    version = `0.1.${Math.max(0, days)}.${Math.floor((now.valueOf() % 86_400_000) / 2000)}`;
   }
-  if (
-    !WINDOWS_FOUR_PART_VERSION_PATTERN.test(version) ||
-    version.split('.').some(n => Number(n) > MAX_WINDOWS_VERSION_COMPONENT)
-  ) {
-    throw new Error('Package version must have four components in 0..65535');
-  }
+  validateWindowsFourPartVersion(version);
   const resolvedPublisher = registrationMode === 'sparse-msix'
     ? (publisher ?? 'CN=WindShare Development')
     : null;
@@ -73,7 +90,10 @@ export function identity({
     clsid: isRelease ? 'C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1' : 'E09C97A5-7670-4317-877F-D14DBF33C9AB',
     verbKey: isRelease ? 'WindShare.Share' : 'WindShare.Share.Development',
     innoAppId: isRelease ? '4B8359A6-9125-42F7-B7C5-8E77492E8C0B' : '9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2',
-    installSubdir: isRelease ? 'WindShare' : 'WindShare\\Development',
+    // Keep desktop release/dev sibling directories completely isolated from the standalone
+    // `wind` CLI install root (`%LOCALAPPDATA%\Programs\WindShare`) and script-installed
+    // Sparse Package directories (`%LOCALAPPDATA%\Programs\WindShare\<channel>`).
+    installSubdir: isRelease ? 'WindShare Desktop' : 'WindShare Desktop Dev',
     superShareStateRelPath: `windshare\\desktop\\${channel}\\supershare`,
   };
 }

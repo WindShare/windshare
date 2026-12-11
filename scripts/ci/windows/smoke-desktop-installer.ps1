@@ -1,8 +1,10 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$AssetsDir,
-    [Parameter(Mandatory)][string]$Version,
-    [Parameter(Mandatory)][string]$CommitSHA,
+    [string]$Version = '',
+    [string]$CommitSHA = '',
+    [ValidateSet('release', 'development')][string]$Channel = 'release',
+    [ValidateSet('debug', 'release')][string]$Profile = 'release',
     [ValidateSet('amd64', 'arm64')][string]$Arch = 'amd64'
 )
 
@@ -12,16 +14,26 @@ if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
     $PSNativeCommandUseErrorActionPreference = $false
 }
 
-if ($Version -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
-    $expectedFileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+$expectedFileVersion = $null
+$expectedWindVersion = $null
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    if ($Version -cmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+        $expectedFileVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+    } else {
+        throw "Invalid release version: $Version"
+    }
+    if ($CommitSHA -cnotmatch '^[0-9a-f]{40}$') {
+        throw "Invalid release commit SHA: $CommitSHA"
+    }
+    $installerName = "windshare-desktop-$Version-windows-$Arch.exe"
+    $expectedWindVersion = "wind $Version ($CommitSHA)"
 } else {
-    throw "Invalid release version: $Version"
-}
-if ($CommitSHA -cnotmatch '^[0-9a-f]{40}$') {
-    throw "Invalid release commit SHA: $CommitSHA"
+    if ($Channel -ceq 'release') {
+        throw 'Release smoke verification requires -Version and -CommitSHA'
+    }
+    $installerName = "windshare-desktop-windows-$Arch-$Profile-classic.exe"
 }
 
-$installerName = "windshare-desktop-$Version-windows-$Arch.exe"
 $checksumName = "SHA256SUMS-desktop-windows-$Arch"
 $resolvedAssets = (Resolve-Path -LiteralPath $AssetsDir).Path
 $installerPath = Join-Path $resolvedAssets $installerName
@@ -51,12 +63,20 @@ if ($actualHash -cne $expectedHash) {
     throw "Installer SHA-256 mismatch: expected $expectedHash, got $actualHash"
 }
 
-$releaseClsid = '{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1}'
-$clsidKey = "HKCU:\Software\Classes\CLSID\$releaseClsid"
+$isRelease = $Channel -ceq 'release'
+$expectedClsid = if ($isRelease) { '{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1}' } else { '{E09C97A5-7670-4317-877F-D14DBF33C9AB}' }
+$expectedVerbKey = if ($isRelease) { 'WindShare.Share' } else { 'WindShare.Share.Development' }
+$expectedAppId = if ($isRelease) { '{4B8359A6-9125-42F7-B7C5-8E77492E8C0B}' } else { '{9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2}' }
+$expectedDescription = if ($isRelease) { 'WindShare' } else { 'WindShare (Development)' }
+
+$clsidKey = "HKCU:\Software\Classes\CLSID\$expectedClsid"
 $inprocKey = "$clsidKey\InprocServer32"
-$fileVerbKey = 'HKCU:\Software\Classes\*\shell\WindShare.Share'
-$dirVerbKey = 'HKCU:\Software\Classes\Directory\shell\WindShare.Share'
-$uninstallRegKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B}_is1'
+$allFsVerbKey = "HKCU:\Software\Classes\AllFilesystemObjects\shell\$expectedVerbKey"
+$legacyFileVerbKey = "HKCU:\Software\Classes\*\shell\$expectedVerbKey"
+$legacyDirVerbKey = "HKCU:\Software\Classes\Directory\shell\$expectedVerbKey"
+$uninstallRegKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${expectedAppId}_is1"
+
+$pwshPath = [IO.Path]::GetFullPath((Get-Process -Id $PID).Path)
 
 function Wait-Until([scriptblock]$Condition, [int]$TimeoutSeconds, [string]$Label) {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -67,15 +87,82 @@ function Wait-Until([scriptblock]$Condition, [int]$TimeoutSeconds, [string]$Labe
     throw "Timed out waiting for: $Label"
 }
 
-function Test-ComExplorerCommand([string]$ExpectedIconPath, [string]$ExpectedClsid) {
-    # Probe COM activation in an isolated child process so Explorer/COM DLL locks
-    # are guaranteed released before silent uninstallation runs.
+function Start-LockHelper([string]$Mode, [string]$TargetPath, [string]$ReadyFile) {
+    $helperScript = @'
+param([string]$Mode, [string]$TargetPath, [string]$ReadyFile)
+$ErrorActionPreference = 'Stop'
+if ($Mode -eq 'dll') {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class NativeDllLoader {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadLibraryW(string lpLibFileName);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FreeLibrary(IntPtr hModule);
+}
+"@
+    $module = [NativeDllLoader]::LoadLibraryW($TargetPath)
+    if ($module -eq [IntPtr]::Zero) {
+        throw "LoadLibraryW failed for $TargetPath (err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    }
+    Set-Content -LiteralPath $ReadyFile -Value 'ready' -Encoding ascii
+    try {
+        while ($true) { Start-Sleep -Milliseconds 200 }
+    } finally {
+        [void][NativeDllLoader]::FreeLibrary($module)
+    }
+} elseif ($Mode -eq 'file') {
+    $stream = [IO.File]::Open($TargetPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    Set-Content -LiteralPath $ReadyFile -Value 'ready' -Encoding ascii
+    try {
+        while ($true) { Start-Sleep -Milliseconds 200 }
+    } finally {
+        $stream.Dispose()
+    }
+} else {
+    throw "Unknown lock mode: $Mode"
+}
+'@
+    $scriptFile = Join-Path $env:TEMP ("windshare-lock-helper-" + [Guid]::NewGuid().ToString('N') + '.ps1')
+    Set-Content -LiteralPath $scriptFile -Value $helperScript -Encoding utf8
+    $proc = Start-Process -FilePath $pwshPath `
+        -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', "`"$scriptFile`"", '-Mode', $Mode, '-TargetPath', "`"$TargetPath`"", '-ReadyFile', "`"$ReadyFile`"") `
+        -PassThru -WindowStyle Hidden
+    Wait-Until {
+        if ($proc.HasExited) { throw "Lock helper ($Mode) exited prematurely with code $($proc.ExitCode)" }
+        Test-Path -LiteralPath $ReadyFile -PathType Leaf
+    } 15 "lock helper ready ($Mode)"
+    return [pscustomobject]@{ Process = $proc; ScriptFile = $scriptFile; ReadyFile = $ReadyFile }
+}
+
+function Stop-LockHelper($Helper) {
+    if ($null -eq $Helper) { return }
+    try {
+        if (-not $Helper.Process.HasExited) {
+            Stop-Process -Id $Helper.Process.Id -Force -ErrorAction SilentlyContinue
+            $Helper.Process.WaitForExit(5000) | Out-Null
+        }
+    } catch {}
+    foreach ($f in @($Helper.ScriptFile, $Helper.ReadyFile)) {
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-ComAndShellContextMenu([string]$ExpectedIconPath, [string]$ExpectedClsid, [string]$FixtureDir) {
+    # Probe both direct COM activation and real Windows Shell IContextMenu resolution in an
+    # isolated child process so DLL mappings are released before later assertions.
     $probeScript = @'
-param([string]$ExpectedIcon, [string]$ExpectedClsid)
+param([string]$ExpectedIcon, [string]$ExpectedClsid, [string]$FixtureDir)
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 
 [ComImport, Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IExplorerCommandProbe {
@@ -89,8 +176,53 @@ public interface IExplorerCommandProbe {
     int EnumSubCommands(out IntPtr ppEnum);
 }
 
-public static class WindShareComProbe {
-    public static string[] Inspect(string clsidText) {
+[ComImport, Guid("000214E6-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IShellFolderProbe {
+    int ParseDisplayName(IntPtr hwnd, IntPtr pbc, [MarshalAs(UnmanagedType.LPWStr)] string pszDisplayName, out uint pchEaten, out IntPtr ppidl, ref uint pdwAttributes);
+    int EnumObjects(IntPtr hwnd, uint grfFlags, out IntPtr ppenumIDList);
+    int BindToObject(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+    int BindToStorage(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+    int CompareIDs(IntPtr lParam, IntPtr pidl1, IntPtr pidl2);
+    int CreateViewObject(IntPtr hwndOwner, ref Guid riid, out IntPtr ppv);
+    int GetAttributesOf(uint cidl, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref uint rgfInOut);
+    int GetUIObjectOf(IntPtr hwndOwner, uint cidl, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref Guid riid, IntPtr rgfReserved, out IntPtr ppv);
+    int GetDisplayNameOf(IntPtr pidl, uint uFlags, IntPtr pName);
+    int SetNameOf(IntPtr hwnd, IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string pszName, uint uFlags, out IntPtr ppidlOut);
+}
+
+[ComImport, Guid("000214E4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IContextMenuProbe {
+    int QueryContextMenu(IntPtr hmenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+    int InvokeCommand(IntPtr pici);
+    int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+}
+
+public static class WindShareShellProbe {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    static extern int SHParseDisplayName(string pszName, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+
+    [DllImport("shell32.dll")]
+    static extern int SHBindToParent(IntPtr pidl, ref Guid riid, out IntPtr ppv, out IntPtr ppidlLast);
+
+    [DllImport("shell32.dll")]
+    static extern void ILFree(IntPtr pidl);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll")]
+    static extern bool DestroyMenu(IntPtr hMenu);
+
+    [DllImport("user32.dll")]
+    static extern int GetMenuItemCount(IntPtr hMenu);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern int GetMenuStringW(IntPtr hMenu, uint uIDItem, StringBuilder lpString, int nMaxCount, uint uFlag);
+
+    const uint MF_BYPOSITION = 0x00000400;
+    const uint CMF_NORMAL = 0x00000000;
+
+    public static string[] InspectCom(string clsidText) {
         Type comType = Type.GetTypeFromCLSID(new Guid(clsidText), true);
         object instance = Activator.CreateInstance(comType);
         try {
@@ -104,32 +236,118 @@ public static class WindShareComProbe {
             Guid canonical;
             int hrGuid = cmd.GetCanonicalName(out canonical);
             if (hrGuid != 0) throw new COMException("GetCanonicalName failed", hrGuid);
-            return new[] { title, icon, canonical.ToString("B").ToUpperInvariant() };
+            uint state;
+            int hrState = cmd.GetState(IntPtr.Zero, true, out state);
+            if (hrState != 0) throw new COMException("GetState failed", hrState);
+            uint flags;
+            int hrFlags = cmd.GetFlags(out flags);
+            if (hrFlags != 0) throw new COMException("GetFlags failed", hrFlags);
+            return new[] {
+                title,
+                icon,
+                canonical.ToString("B").ToUpperInvariant(),
+                state.ToString(),
+                flags.ToString()
+            };
         } finally {
             Marshal.FinalReleaseComObject(instance);
         }
     }
+
+    public static string[] QueryShellMenuLabels(string parentDir, string[] childNames) {
+        Guid iidShellFolder = new Guid("000214E6-0000-0000-C000-000000000046");
+        Guid iidContextMenu = new Guid("000214E4-0000-0000-C000-000000000046");
+        var fullPidls = new List<IntPtr>();
+        var childPidls = new List<IntPtr>();
+        IShellFolderProbe parentFolder = null;
+        IntPtr parentFolderPtr = IntPtr.Zero;
+        IntPtr contextMenuPtr = IntPtr.Zero;
+        IntPtr hmenu = IntPtr.Zero;
+        try {
+            foreach (string name in childNames) {
+                string fullPath = Path.Combine(parentDir, name);
+                IntPtr pidl;
+                uint sfgaoOut;
+                int hrParse = SHParseDisplayName(fullPath, IntPtr.Zero, out pidl, 0, out sfgaoOut);
+                if (hrParse != 0) throw new COMException("SHParseDisplayName failed for " + fullPath, hrParse);
+                fullPidls.Add(pidl);
+
+                IntPtr folderPtr;
+                IntPtr childPidl;
+                int hrBind = SHBindToParent(pidl, ref iidShellFolder, out folderPtr, out childPidl);
+                if (hrBind != 0) throw new COMException("SHBindToParent failed for " + fullPath, hrBind);
+                if (parentFolder == null) {
+                    parentFolderPtr = folderPtr;
+                    parentFolder = (IShellFolderProbe)Marshal.GetObjectForIUnknown(folderPtr);
+                } else {
+                    Marshal.Release(folderPtr);
+                }
+                childPidls.Add(childPidl);
+            }
+            int hrUi = parentFolder.GetUIObjectOf(IntPtr.Zero, (uint)childPidls.Count, childPidls.ToArray(), ref iidContextMenu, IntPtr.Zero, out contextMenuPtr);
+            if (hrUi != 0) throw new COMException("GetUIObjectOf(IContextMenu) failed", hrUi);
+            var menu = (IContextMenuProbe)Marshal.GetObjectForIUnknown(contextMenuPtr);
+            hmenu = CreatePopupMenu();
+            if (hmenu == IntPtr.Zero) throw new InvalidOperationException("CreatePopupMenu failed");
+            int hrQuery = menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL);
+            if (hrQuery < 0) throw new COMException("QueryContextMenu failed", hrQuery);
+            int count = GetMenuItemCount(hmenu);
+            var labels = new List<string>();
+            for (uint i = 0; i < count; i++) {
+                var sb = new StringBuilder(512);
+                if (GetMenuStringW(hmenu, i, sb, sb.Capacity, MF_BYPOSITION) > 0) {
+                    labels.Add(sb.ToString().Replace("&", ""));
+                }
+            }
+            return labels.ToArray();
+        } finally {
+            if (hmenu != IntPtr.Zero) DestroyMenu(hmenu);
+            if (contextMenuPtr != IntPtr.Zero) Marshal.Release(contextMenuPtr);
+            if (parentFolderPtr != IntPtr.Zero) Marshal.Release(parentFolderPtr);
+            foreach (IntPtr pidl in fullPidls) ILFree(pidl);
+        }
+    }
 }
 "@
-$result = [WindShareComProbe]::Inspect($ExpectedClsid)
-if ($result[0] -notin @('Share with WindShare', '用 WindShare 分享')) {
-    throw "Unexpected Explorer command title: $($result[0])"
+$com = [WindShareShellProbe]::InspectCom($ExpectedClsid)
+$validTitles = @('Share with WindShare', '用 WindShare 分享')
+if ($com[0] -notin $validTitles) {
+    throw "Unexpected Explorer command title: $($com[0])"
 }
-if ($result[1] -ine $ExpectedIcon) {
-    throw "Unexpected Explorer command icon: $($result[1]) (expected $ExpectedIcon)"
+if ($com[1] -ine $ExpectedIcon) {
+    throw "Unexpected Explorer command icon: $($com[1]) (expected $ExpectedIcon)"
 }
-if ($result[2] -cne $ExpectedClsid.ToUpperInvariant()) {
-    throw "Unexpected Explorer command canonical CLSID: $($result[2])"
+if ($com[2] -cne $ExpectedClsid.ToUpperInvariant()) {
+    throw "Unexpected Explorer command canonical CLSID: $($com[2])"
 }
-Write-Output "event=desktop_com_probe_passed title=$($result[0]) clsid=$($result[2])"
+# ECS_HIDDEN = 2 when IShellItemArray is null; ECF_DEFAULT = 0.
+if ($com[3] -cne '2') {
+    throw "Unexpected Explorer command GetState(null): $($com[3]) (expected 2 / ECS_HIDDEN)"
+}
+if ($com[4] -cne '0') {
+    throw "Unexpected Explorer command GetFlags(): $($com[4]) (expected 0 / ECF_DEFAULT)"
+}
+
+# Verify Windows Shell itself resolves the AllFilesystemObjects verb for mixed file+folder
+# selections and >15-item multi-selections (MultiSelectModel=Player).
+$mixedLabels = [WindShareShellProbe]::QueryShellMenuLabels($FixtureDir, @('sample-01.txt', 'sample-folder'))
+if (-not ($mixedLabels | Where-Object { $_ -in $validTitles })) {
+    throw "Windows Shell mixed file+folder menu missing WindShare verb (labels: $($mixedLabels -join ', '))"
+}
+$multiNames = @(1..16 | ForEach-Object { "sample-$('{0:D2}' -f $_).txt" })
+$multiLabels = [WindShareShellProbe]::QueryShellMenuLabels($FixtureDir, $multiNames)
+if (-not ($multiLabels | Where-Object { $_ -in $validTitles })) {
+    throw "Windows Shell 16-file multi-selection menu missing WindShare verb (labels: $($multiLabels -join ', '))"
+}
+Write-Output "event=desktop_com_and_shell_probe_passed title=$($com[0]) clsid=$($com[2]) mixed_count=$($mixedLabels.Count) multi16_count=$($multiLabels.Count)"
 '@
     $probeFile = Join-Path $env:TEMP ("windshare-com-probe-" + [Guid]::NewGuid().ToString('N') + '.ps1')
     try {
         Set-Content -LiteralPath $probeFile -Value $probeScript -Encoding utf8
-        $pwsh = [IO.Path]::GetFullPath((Get-Process -Id $PID).Path)
-        & $pwsh -NoLogo -NoProfile -NonInteractive -File $probeFile -ExpectedIcon $ExpectedIconPath -ExpectedClsid $ExpectedClsid
+        & $pwshPath -NoLogo -NoProfile -NonInteractive -STA -File $probeFile `
+            -ExpectedIcon $ExpectedIconPath -ExpectedClsid $ExpectedClsid -FixtureDir $FixtureDir
         if ($LASTEXITCODE -ne 0) {
-            throw "COM Explorer command probe failed with exit code $LASTEXITCODE"
+            throw "COM and Windows Shell context menu probe failed with exit code $LASTEXITCODE"
         }
     } finally {
         if (Test-Path -LiteralPath $probeFile) {
@@ -139,14 +357,24 @@ Write-Output "event=desktop_com_probe_passed title=$($result[0]) clsid=$($result
 }
 
 $smokeRoot = Join-Path ([IO.Path]::GetTempPath()) ('windshare-desktop-smoke-' + [Guid]::NewGuid().ToString('N'))
-$installDir = Join-Path $smokeRoot 'app'
-New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+# Deliberately include a space in the install path to verify quoting across Inno Setup, COM, and scripts.
+$installDir = Join-Path $smokeRoot 'WindShare App'
+$fixtureDir = Join-Path $smokeRoot 'shell-fixtures'
+New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'sample-folder') -Force | Out-Null
+1..16 | ForEach-Object {
+    Set-Content -LiteralPath (Join-Path $fixtureDir ("sample-{0:D2}.txt" -f $_)) -Value "fixture $_" -Encoding ascii
+}
 
 $installed = $false
+$dllLockHelper = $null
+$exeLockHelper = $null
+$tempStaleBefore = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+
 try {
-    Write-Output "event=desktop_smoke_install_start installer=$installerName dir=$installDir"
+    Write-Output "event=desktop_smoke_install_start installer=$installerName channel=$Channel dir=$installDir"
     $installProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir", '/TASKS=contextmenu') `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
         -Wait -PassThru
     if ($installProc.ExitCode -ne 0) {
         throw "Silent install failed with exit code $($installProc.ExitCode)"
@@ -161,6 +389,9 @@ try {
         'windshare.ico',
         'windshare-app.ico',
         'LICENSE',
+        'NOTICE',
+        'THIRD_PARTY_LICENSES\pion-sctp-LICENSE',
+        'THIRD_PARTY_LICENSES\manrope-OFL.txt',
         'README.txt',
         'unins000.exe',
         'identity\identity.json'
@@ -174,11 +405,14 @@ try {
 
     $windshareExe = Join-Path $installDir 'windshare.exe'
     $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($windshareExe)
-    if ($versionInfo.FileVersion -cne $expectedFileVersion) {
+    if ($expectedFileVersion -and ($versionInfo.FileVersion -cne $expectedFileVersion)) {
         throw "windshare.exe FileVersion = '$($versionInfo.FileVersion)', expected '$expectedFileVersion'"
     }
     if ($versionInfo.ProductName -cne 'WindShare') {
         throw "windshare.exe ProductName = '$($versionInfo.ProductName)', expected 'WindShare'"
+    }
+    if ($versionInfo.FileDescription -cne $expectedDescription) {
+        throw "windshare.exe FileDescription = '$($versionInfo.FileDescription)', expected '$expectedDescription'"
     }
 
     Write-Output 'event=desktop_smoke_host_check_start'
@@ -200,14 +434,17 @@ try {
         throw "Installed wind.exe --version wrote unexpected stderr: $errText"
     }
     $actualWindVersion = (Get-Content -LiteralPath $windOut -Raw).Trim()
-    $expectedWindVersion = "wind $Version ($CommitSHA)"
-    if ($actualWindVersion -cne $expectedWindVersion) {
-        throw "Installed wind.exe --version = '$actualWindVersion', expected '$expectedWindVersion'"
+    if ($expectedWindVersion) {
+        if ($actualWindVersion -cne $expectedWindVersion) {
+            throw "Installed wind.exe --version = '$actualWindVersion', expected '$expectedWindVersion'"
+        }
+    } elseif (-not $actualWindVersion.StartsWith('wind ')) {
+        throw "Unexpected wind.exe --version output: '$actualWindVersion'"
     }
 
     $metadata = Get-Content -LiteralPath (Join-Path $installDir 'identity\identity.json') -Raw | ConvertFrom-Json
-    if ($metadata.channel -cne 'release') {
-        throw "Unexpected installed identity channel: $($metadata.channel)"
+    if ($metadata.channel -cne $Channel) {
+        throw "Unexpected installed identity channel: $($metadata.channel) (expected $Channel)"
     }
     if ($metadata.registrationMode -ceq 'classic') {
         $inproc = Get-ItemProperty -LiteralPath $inprocKey
@@ -218,38 +455,101 @@ try {
         if ($inproc.ThreadingModel -cne 'Apartment') {
             throw "CLSID ThreadingModel = '$($inproc.ThreadingModel)', expected 'Apartment'"
         }
-        foreach ($verbKey in @($fileVerbKey, $dirVerbKey)) {
-            $verb = Get-ItemProperty -LiteralPath $verbKey
-            if ($verb.ExplorerCommandHandler -ine $releaseClsid) {
-                throw "$verbKey ExplorerCommandHandler = '$($verb.ExplorerCommandHandler)', expected '$releaseClsid'"
-            }
-            if ($verb.MultiSelectModel -cne 'Player') {
-                throw "$verbKey MultiSelectModel = '$($verb.MultiSelectModel)', expected 'Player'"
+        $verb = Get-ItemProperty -LiteralPath $allFsVerbKey
+        if ($verb.ExplorerCommandHandler -ine $expectedClsid) {
+            throw "$allFsVerbKey ExplorerCommandHandler = '$($verb.ExplorerCommandHandler)', expected '$expectedClsid'"
+        }
+        if ($verb.MultiSelectModel -cne 'Player') {
+            throw "$allFsVerbKey MultiSelectModel = '$($verb.MultiSelectModel)', expected 'Player'"
+        }
+        foreach ($legacyKey in @($legacyFileVerbKey, $legacyDirVerbKey)) {
+            if (Test-Path -LiteralPath $legacyKey) {
+                throw "Unexpected legacy split shell verb key present: $legacyKey"
             }
         }
-        Test-ComExplorerCommand -ExpectedIconPath (Join-Path $installDir 'windshare.ico') -ExpectedClsid $releaseClsid
+        Test-ComAndShellContextMenu `
+            -ExpectedIconPath (Join-Path $installDir 'windshare.ico') `
+            -ExpectedClsid $expectedClsid `
+            -FixtureDir $fixtureDir
+    } elseif ($metadata.registrationMode -ceq 'sparse-msix') {
+        foreach ($msixFile in @('identity.msix', 'resources.pri', 'register-identity.ps1')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $installDir $msixFile) -PathType Leaf)) {
+                throw "Missing sparse-msix installed file: $msixFile"
+            }
+        }
+        $idCheck = Start-Process -FilePath $windshareExe -ArgumentList @('--identity-check') -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
+        if ($idCheck.ExitCode -ne 0) {
+            throw "Installed sparse-msix windshare.exe --identity-check exited with code $($idCheck.ExitCode)"
+        }
+    } else {
+        throw "Unsupported installed registrationMode: $($metadata.registrationMode)"
     }
 
-    Write-Output 'event=desktop_smoke_uninstall_start'
+    # Verify non-admin upgrade succeeds while Explorer holds windshare_shell.dll mapped via LoadLibraryW.
+    Write-Output 'event=desktop_smoke_locked_dll_upgrade_start'
+    $shellDll = Join-Path $installDir 'windshare_shell.dll'
+    $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-upgrade.ready')
+    $upgradeProc = Start-Process -FilePath $installerPath `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
+        -Wait -PassThru
+    if ($upgradeProc.ExitCode -ne 0) {
+        throw "Silent upgrade while windshare_shell.dll was locked failed with exit code $($upgradeProc.ExitCode)"
+    }
+    if (-not (Test-Path -LiteralPath $shellDll -PathType Leaf)) {
+        throw "Replacement windshare_shell.dll missing after locked-DLL upgrade"
+    }
+    $renamedOld = @(Get-ChildItem -LiteralPath $installDir -Filter 'windshare_shell.dll.*.old')
+    if ($renamedOld.Count -lt 1) {
+        throw "Expected NTFS rename-aside .old file during locked-DLL upgrade"
+    }
+    Stop-LockHelper $dllLockHelper
+    $dllLockHelper = $null
+
+    # Verify silent uninstall refuses cleanly without destroying files or registry when windshare.exe is running.
+    Write-Output 'event=desktop_smoke_running_exe_uninstall_guard_start'
+    $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $windshareExe -ReadyFile (Join-Path $smokeRoot 'exe-lock.ready')
     $uninstaller = Join-Path $installDir 'unins000.exe'
+    $blockedUninstall = Start-Process -FilePath $uninstaller `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
+        -Wait -PassThru
+    if ($blockedUninstall.ExitCode -eq 0) {
+        throw 'Silent uninstall unexpectedly succeeded while windshare.exe was in use'
+    }
+    if (-not (Test-Path -LiteralPath $windshareExe -PathType Leaf)) {
+        throw 'Aborted uninstall deleted windshare.exe while in use'
+    }
+    if (-not (Test-Path -LiteralPath $uninstallRegKey)) {
+        throw 'Aborted uninstall removed uninstall registry entry while windshare.exe was in use'
+    }
+    Stop-LockHelper $exeLockHelper
+    $exeLockHelper = $null
+
+    # Verify non-admin silent uninstall cleanly removes {app} even while Explorer still maps windshare_shell.dll.
+    Write-Output 'event=desktop_smoke_locked_dll_uninstall_start'
+    $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-uninstall.ready')
     $uninstallProc = Start-Process -FilePath $uninstaller `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
         -Wait -PassThru
     if ($uninstallProc.ExitCode -ne 0) {
-        throw "Silent uninstall failed with exit code $($uninstallProc.ExitCode)"
+        throw "Silent uninstall while windshare_shell.dll was locked failed with exit code $($uninstallProc.ExitCode)"
     }
     $installed = $false
 
     # Inno Setup's uninstaller copies itself to %TEMP% and finishes cleanup asynchronously after exit.
     Wait-Until { -not (Test-Path -LiteralPath $windshareExe) } 30 'windshare.exe removal'
+    Wait-Until { -not (Test-Path -LiteralPath $installDir) } 30 'install directory removal'
     Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'uninstall registry cleanup'
     if ($metadata.registrationMode -ceq 'classic') {
-        foreach ($regKey in @($clsidKey, $fileVerbKey, $dirVerbKey)) {
+        foreach ($regKey in @($clsidKey, $allFsVerbKey)) {
             Wait-Until { -not (Test-Path -LiteralPath $regKey) } 15 "registry cleanup ($regKey)"
         }
     }
-    Write-Output "event=desktop_smoke_passed version=$Version arch=$Arch mode=$($metadata.registrationMode)"
+    Stop-LockHelper $dllLockHelper
+    $dllLockHelper = $null
+    Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$($metadata.registrationMode)"
 } finally {
+    Stop-LockHelper $exeLockHelper
+    Stop-LockHelper $dllLockHelper
     if ($installed) {
         $uninstaller = Join-Path $installDir 'unins000.exe'
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
@@ -258,6 +558,12 @@ try {
             } catch {
                 Write-Warning "Best-effort smoke uninstall failed: $($_.Exception.Message)"
             }
+        }
+    }
+    $tempStaleAfter = @(Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'Temp') -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
+    foreach ($stale in $tempStaleAfter) {
+        if ($stale -notin $tempStaleBefore) {
+            Remove-Item -LiteralPath $stale -Force -ErrorAction SilentlyContinue
         }
     }
     if (Test-Path -LiteralPath $smokeRoot) {

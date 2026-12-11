@@ -1,19 +1,28 @@
 use super::build_windows::{
     APP_ICO_SIZES, SYMBOL_MAX_SIDE, WindowsVersion, encode_ico, find_sdk_rc_in_dir,
-    parse_sdk_version, render_resource_script, resolve_windows_version, select_newest_sdk_rc,
-    windows_sdk_arch,
+    parse_sdk_version, render_resource_script, resolve_install_channel, resolve_windows_version,
+    select_newest_sdk_rc, windows_sdk_arch,
 };
 use std::path::PathBuf;
 
 #[test]
-fn resolves_windows_version_with_strict_precedence() {
+fn resolves_windows_version_and_rejects_conflicts() {
     assert_eq!(
-        resolve_windows_version(Some("1.2.3.4"), Some("v9.9.9"), "0.1.0"),
+        resolve_windows_version(Some("1.2.3.4"), None, "0.1.0"),
         Ok(WindowsVersion {
             major: 1,
             minor: 2,
             patch: 3,
             build: 4,
+        })
+    );
+    assert_eq!(
+        resolve_windows_version(Some("0.2.15.0"), Some("v0.2.15"), "0.1.0"),
+        Ok(WindowsVersion {
+            major: 0,
+            minor: 2,
+            patch: 15,
+            build: 0,
         })
     );
     assert_eq!(
@@ -35,6 +44,7 @@ fn resolves_windows_version_with_strict_precedence() {
         })
     );
     for invalid in [
+        resolve_windows_version(Some("1.2.3.4"), Some("v9.9.9"), "0.1.0"),
         resolve_windows_version(Some("1.2.3"), None, "0.1.0"),
         resolve_windows_version(Some("1.2.65536.0"), None, "0.1.0"),
         resolve_windows_version(Some("01.2.3.4"), None, "0.1.0"),
@@ -44,6 +54,18 @@ fn resolves_windows_version_with_strict_precedence() {
     ] {
         assert!(invalid.is_err(), "expected error, got {invalid:?}");
     }
+}
+
+#[test]
+fn resolves_install_channel_strictly() {
+    assert_eq!(resolve_install_channel(None), Ok("development"));
+    assert_eq!(
+        resolve_install_channel(Some("development")),
+        Ok("development")
+    );
+    assert_eq!(resolve_install_channel(Some("release")), Ok("release"));
+    assert!(resolve_install_channel(Some("")).is_err());
+    assert!(resolve_install_channel(Some("staging")).is_err());
 }
 
 #[test]
@@ -68,6 +90,7 @@ fn renders_rc_script_with_icon_and_version_metadata() {
     assert!(dev.contains("VALUE \"FileDescription\", \"WindShare (Development)\""));
 
     assert!(render_resource_script("bad\nicon.ico", version, "release").is_err());
+    assert!(render_resource_script("windshare-app.ico", version, "staging").is_err());
 }
 
 #[test]

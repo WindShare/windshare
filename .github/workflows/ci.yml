@@ -349,8 +349,29 @@ jobs:
           cmd-format: rustup run stable {0}
       - name: Check desktop formatting, Clippy, and native build
         run: make desktop-check
-      - name: Verify relocated desktop package and native host shutdown
+      - name: Verify relocated desktop package and development sparse-msix installer
+        env:
+          WINDSHARE_REQUIRE_INSTALLER: '1'
         run: node desktop/package.mjs debug
+      - name: Package and smoke-test Windows classic installer
+        shell: pwsh
+        env:
+          CI_CLASSIC_ASSETS: ${{ runner.temp }}\desktop-classic-smoke
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WINDSHARE_INSTALL_CHANNEL = 'development'
+          $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
+          $env:WINDSHARE_DESKTOP_OUT = $env:CI_CLASSIC_ASSETS
+          $env:WINDSHARE_DESKTOP_ARCHIVE = '0'
+          $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
+          $env:WINDSHARE_REQUIRE_INSTALLER = '1'
+          node desktop/package.mjs debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/windows/smoke-desktop-installer.ps1 `
+            -AssetsDir $env:CI_CLASSIC_ASSETS `
+            -Channel development `
+            -Profile debug `
+            -Arch amd64
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows
