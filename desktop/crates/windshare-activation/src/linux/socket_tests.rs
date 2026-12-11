@@ -183,7 +183,7 @@ fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token(
                 &scope,
                 &activation,
                 token,
-                std::path::Path::new("must-not-launch"),
+                crate::OwnerLaunch::new(std::path::Path::new("must-not-launch")),
             )
         })
         .join()
@@ -305,4 +305,18 @@ fn accept_and_poll_errno_classification_only_marks_unrecoverable_listener_errors
             "expected poll errno {errno} to remain retryable"
         );
     }
+}
+
+#[test]
+fn owner_command_passes_compact_flag_only_when_requested() {
+    let executable = std::path::Path::new("/usr/lib/windshare/windshare");
+    let regular = dispatch::owner_command(crate::OwnerLaunch::new(executable), None);
+    assert_eq!(regular.get_program(), executable.as_os_str());
+    assert!(regular.get_args().next().is_none());
+
+    let compact =
+        dispatch::owner_command(crate::OwnerLaunch::new(executable).with_compact(true), None);
+    assert_eq!(compact.get_program(), executable.as_os_str());
+    let args: Vec<_> = compact.get_args().collect();
+    assert_eq!(args, vec![std::ffi::OsStr::new("--compact")]);
 }

@@ -21,7 +21,6 @@ pub const FORWARDED_ENV_VARS: &[&str] = &[
 ];
 
 const PATH_ENV_VARS: &[&str] = &["WINDSHARE_CONFIG_FILE", "WINDSHARE_MOTION_PROFILE"];
-const COMPACT_ARG: &str = "--compact";
 
 /// Why a macOS launch resolved to a Launch Services `.app` handoff instead of
 /// claiming single-instance ownership in-place.
@@ -144,7 +143,7 @@ pub fn build_owner_launch_spec(
     args.push(bundle.as_os_str().to_owned());
     if compact {
         args.push(OsString::from("--args"));
-        args.push(OsString::from(COMPACT_ARG));
+        args.push(OsString::from(crate::launch::COMPACT_FLAG));
     }
     OwnerLaunchSpec::LaunchServices { bundle, args }
 }

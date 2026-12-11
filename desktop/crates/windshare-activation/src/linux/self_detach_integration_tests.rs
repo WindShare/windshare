@@ -159,7 +159,7 @@ mod linux {
             &handoff.scope,
             &handoff.envelope.activation,
             handoff.envelope.activation_token,
-            &std::env::current_exe().unwrap(),
+            windshare_activation::OwnerLaunch::new(&std::env::current_exe().unwrap()),
         )
         .expect("deliver detached handoff");
     }
@@ -379,7 +379,7 @@ mod linux {
                 &scope,
                 &Activation::ShowWindow,
                 None,
-                Path::new("must-not-spawn"),
+                windshare_activation::OwnerLaunch::new(Path::new("must-not-spawn")),
             )
             .expect("activate in-place detached owner");
         }

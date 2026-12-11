@@ -1,12 +1,11 @@
 use super::*;
 use crate::{
-    ActivationToken, ForegroundPresentation, IntentId, Phase, Reply, Request,
+    ActivationToken, ForegroundPresentation, IntentId, OwnerLaunch, Phase, Reply, Request,
     transport::{AcceptOutcome, Channel, ExitOutcome, OwnerProcess, Transport},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -136,7 +135,7 @@ impl Transport for FakeTransport {
 
     fn spawn_owner(
         &self,
-        _executable: &Path,
+        _launch: OwnerLaunch<'_>,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
         Ok(FakeProcess)

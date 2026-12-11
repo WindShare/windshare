@@ -131,7 +131,12 @@ fn single_instance_socket_exchange_verifies_peer_and_preserves_native_paths() {
     ));
     let expected = activation.clone();
     std::thread::spawn(move || {
-        crate::deliver(&scope, &expected, None, Path::new("must-not-launch"))
+        crate::deliver(
+            &scope,
+            &expected,
+            None,
+            crate::OwnerLaunch::new(Path::new("must-not-launch")),
+        )
     })
     .join()
     .unwrap()

@@ -93,7 +93,7 @@ fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyho
         &Scope::current()?,
         &Activation::ShareSelection(intent.clone()),
         None,
-        &std::env::current_exe()?,
+        crate::OwnerLaunch::new(&std::env::current_exe()?),
     )?;
     operation.ReportCompleted()?;
     tracing::info!(event = "activation.system_share_completed", intent_id = %intent.id,

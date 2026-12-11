@@ -4,7 +4,7 @@ use super::{
     format_macos_service_selection_error, handle_macos_open_urls_result,
     handle_macos_service_selection,
     presentation::{DeferredPresentation, FallbackPresentation, resolve_presentation},
-    run_or_forward, run_with_ownership,
+    run_or_deliver, run_with_ownership,
 };
 use crate::localization::{ActiveLanguage, Language};
 use std::path::PathBuf;
@@ -26,7 +26,7 @@ fn cold_start_claims_owner_in_place_without_forwarding_and_propagates_launch_err
     let mut forwarded = false;
     let mut captured = None;
 
-    let result = run_or_forward(
+    let result = run_or_deliver(
         "scope-a",
         activation.clone(),
         Some(token.clone()),
@@ -62,7 +62,7 @@ fn warm_start_forwards_activation_and_token_without_running_owner() {
     let mut owner_started = false;
     let mut forwarded = None;
 
-    let result = run_or_forward(
+    let result = run_or_deliver(
         "scope-b",
         activation.clone(),
         Some(token.clone()),
@@ -86,7 +86,7 @@ fn warm_start_forwards_activation_and_token_without_running_owner() {
 fn election_and_forwarding_errors_surface_as_launch_errors() {
     let mut forwarded = false;
     let mut owner_started = false;
-    let elect_error = run_or_forward(
+    let elect_error = run_or_deliver(
         "scope-err",
         Activation::ShowWindow,
         None,
@@ -107,7 +107,7 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
         Err(RunError::Launch("mutex open denied".into()))
     );
 
-    let forward_error = run_or_forward(
+    let forward_error = run_or_deliver(
         "scope-warm-err",
         Activation::ShowWindow,
         None,

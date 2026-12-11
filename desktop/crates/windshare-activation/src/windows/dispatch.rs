@@ -1,6 +1,7 @@
 use super::{InstanceOwner, Scope, pipe::Pipe};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
+    OwnerLaunch,
     handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
     transport::{AcceptOutcome, Transport},
 };
@@ -88,12 +89,10 @@ impl Transport for Scope {
 
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        Ok(Command::new(executable)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?)
+        Ok(owner_command(launch).spawn()?)
     }
 
     fn foreground_after_spawn(&self) -> ForegroundPresentation {
@@ -102,6 +101,15 @@ impl Transport for Scope {
         // still presents its window upon receiving Activate.
         ForegroundPresentation::Focus
     }
+}
+
+pub(super) fn owner_command(launch: OwnerLaunch<'_>) -> Command {
+    let mut command = Command::new(launch.executable);
+    if launch.compact {
+        command.arg(crate::launch::COMPACT_FLAG);
+    }
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
 }
 
 /// Hands ownership to a `--dispatch` process before returning to Explorer.

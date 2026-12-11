@@ -14,7 +14,7 @@ pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
 
 use crate::desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use windshare_activation::{Activation, ActivationToken, InstanceOwner, Scope};
+use windshare_activation::{Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope};
 use windshare_host::Controller;
 
 #[cfg(test)]
@@ -37,10 +37,16 @@ pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
     )
 }
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupOwnership {
     ElectInPlace,
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(
+            dead_code,
+            reason = "only macOS bundle handoffs construct DeliverOnly outside tests"
+        )
+    )]
     DeliverOnly,
 }
 
@@ -50,75 +56,78 @@ pub fn run_in_scope(
     activation_token: Option<ActivationToken>,
     compact: bool,
 ) -> Result<(), RunError> {
+    let ownership = startup_ownership(&activation, compact)?;
+    run_with_ownership(
+        ownership,
+        scope,
+        activation,
+        activation_token,
+        Scope::elect,
+        |scope, activation, token| deliver_to_owner(scope, activation, token, compact),
+        |scope, owner, activation, token| {
+            run_owner(scope, owner, activation, token.as_ref(), compact)
+        },
+    )
+}
+
+// On macOS this inspects the current executable and can fail; keep one
+// uniform startup-ownership helper across platforms.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)
+)]
+fn startup_ownership(activation: &Activation, compact: bool) -> Result<StartupOwnership, RunError> {
     #[cfg(target_os = "macos")]
     {
-        let scope = scope.with_compact_launch(compact);
-        let ownership = startup_ownership(&activation, compact)?;
-        run_with_ownership(
-            ownership,
-            scope,
-            activation,
-            activation_token,
-            Scope::elect,
-            forward_to_existing_owner,
-            |scope, owner, activation, token| {
-                run_owner(scope, owner, activation, token.as_ref(), compact)
-            },
-        )
+        let raw = std::env::current_exe().map_err(|error| RunError::Launch(error.to_string()))?;
+        let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+        let cli_wrapper_launch =
+            std::env::var_os(windshare_activation::macos::bundle::CLI_LAUNCH_ENV)
+                .is_some_and(|value| !value.is_empty());
+        match windshare_activation::macos::bundle::plan_bundle_handoff(
+            &raw,
+            &canonical,
+            cli_wrapper_launch,
+        ) {
+            windshare_activation::macos::bundle::BundleHandoffPlan::ElectInPlace => {
+                Ok(StartupOwnership::ElectInPlace)
+            }
+            windshare_activation::macos::bundle::BundleHandoffPlan::DeliverToBundle {
+                bundle,
+                reason,
+            } => {
+                tracing::info!(
+                    event = "activation.macos_cli_bundle_handoff",
+                    bundle = %bundle.display(),
+                    reason = reason.as_str(),
+                    source = ?activation.source(),
+                    compact
+                );
+                Ok(StartupOwnership::DeliverOnly)
+            }
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        run_or_forward(
-            scope,
-            activation,
-            activation_token,
-            Scope::elect,
-            forward_to_existing_owner,
-            |scope, owner, activation, token| {
-                run_owner(scope, owner, activation, token.as_ref(), compact)
-            },
-        )
+        let _ = (activation, compact);
+        Ok(StartupOwnership::ElectInPlace)
     }
 }
 
-#[cfg(target_os = "macos")]
-fn startup_ownership(activation: &Activation, compact: bool) -> Result<StartupOwnership, RunError> {
-    let raw = std::env::current_exe().map_err(|error| RunError::Launch(error.to_string()))?;
-    let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
-    let cli_wrapper_launch = std::env::var_os(windshare_activation::macos::bundle::CLI_LAUNCH_ENV)
-        .is_some_and(|value| !value.is_empty());
-    match windshare_activation::macos::bundle::plan_bundle_handoff(
-        &raw,
-        &canonical,
-        cli_wrapper_launch,
-    ) {
-        windshare_activation::macos::bundle::BundleHandoffPlan::ElectInPlace => {
-            Ok(StartupOwnership::ElectInPlace)
-        }
-        windshare_activation::macos::bundle::BundleHandoffPlan::DeliverToBundle {
-            bundle,
-            reason,
-        } => {
-            tracing::info!(
-                event = "activation.macos_cli_bundle_handoff",
-                bundle = %bundle.display(),
-                reason = reason.as_str(),
-                source = ?activation.source(),
-                compact
-            );
-            Ok(StartupOwnership::DeliverOnly)
-        }
-    }
-}
-
-fn forward_to_existing_owner(
+fn deliver_to_owner(
     scope: &Scope,
     activation: &Activation,
     token: Option<ActivationToken>,
+    compact: bool,
 ) -> Result<(), String> {
     let executable = current_executable_for_handoff()?;
-    windshare_activation::deliver(scope, activation, token, &executable)
-        .map_err(|error| error.to_string())
+    windshare_activation::deliver(
+        scope,
+        activation,
+        token,
+        OwnerLaunch::new(&executable).with_compact(compact),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn current_executable_for_handoff() -> Result<std::path::PathBuf, String> {
@@ -135,50 +144,49 @@ fn current_executable_for_handoff() -> Result<std::path::PathBuf, String> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn run_with_ownership<S, Owner, ElectErr, ForwardErr, Elect, Forward, RunOwner>(
+fn run_with_ownership<S, Owner, ElectErr, DeliverErr, Elect, Deliver, RunOwner>(
     ownership: StartupOwnership,
     scope: S,
     activation: Activation,
     activation_token: Option<ActivationToken>,
     elect: Elect,
-    forward: Forward,
+    deliver: Deliver,
     run_owner: RunOwner,
 ) -> Result<(), RunError>
 where
     ElectErr: std::fmt::Display,
-    ForwardErr: std::fmt::Display,
+    DeliverErr: std::fmt::Display,
     Elect: FnOnce(&S) -> Result<Option<Owner>, ElectErr>,
-    Forward: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), ForwardErr>,
+    Deliver: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), DeliverErr>,
     RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
 {
     match ownership {
-        StartupOwnership::DeliverOnly => forward(&scope, &activation, activation_token)
+        StartupOwnership::DeliverOnly => deliver(&scope, &activation, activation_token)
             .map_err(|error| RunError::Launch(error.to_string())),
-        StartupOwnership::ElectInPlace => run_or_forward(
+        StartupOwnership::ElectInPlace => run_or_deliver(
             scope,
             activation,
             activation_token,
             elect,
-            forward,
+            deliver,
             run_owner,
         ),
     }
 }
 
-fn run_or_forward<S, Owner, ElectErr, ForwardErr, Elect, Forward, RunOwner>(
+fn run_or_deliver<S, Owner, ElectErr, DeliverErr, Elect, Deliver, RunOwner>(
     scope: S,
     activation: Activation,
     activation_token: Option<ActivationToken>,
     elect: Elect,
-    forward: Forward,
+    deliver: Deliver,
     run_owner: RunOwner,
 ) -> Result<(), RunError>
 where
     ElectErr: std::fmt::Display,
-    ForwardErr: std::fmt::Display,
+    DeliverErr: std::fmt::Display,
     Elect: FnOnce(&S) -> Result<Option<Owner>, ElectErr>,
-    Forward: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), ForwardErr>,
+    Deliver: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), DeliverErr>,
     RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
 {
     let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? else {
@@ -187,7 +195,7 @@ where
             source = ?activation.source(),
             has_token = activation_token.is_some()
         );
-        return forward(&scope, &activation, activation_token)
+        return deliver(&scope, &activation, activation_token)
             .map_err(|error| RunError::Launch(error.to_string()));
     };
     tracing::info!(

@@ -59,6 +59,7 @@ enum ActivateBehavior {
 struct FakeState {
     owner_running: bool,
     instance: IntentId,
+    spawned_launches: Vec<(PathBuf, bool)>,
     spawned_tokens: Vec<Option<ActivationToken>>,
     activate_foregrounds: Vec<ForegroundPresentation>,
     connect_allow_foreground: Vec<bool>,
@@ -168,10 +169,13 @@ impl Transport for FakeTransport {
 
     fn spawn_owner(
         &self,
-        _executable: &Path,
+        launch: OwnerLaunch<'_>,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
         let mut state = self.state.lock().unwrap();
+        state
+            .spawned_launches
+            .push((launch.executable.to_path_buf(), launch.compact));
         state.spawned_tokens.push(activation_token.cloned());
         if state.make_running_after_spawn {
             state.owner_running = true;
@@ -201,6 +205,7 @@ fn base_state(owner_running: bool) -> FakeState {
     FakeState {
         owner_running,
         instance: IntentId::new(),
+        spawned_launches: Vec::new(),
         spawned_tokens: Vec::new(),
         activate_foregrounds: Vec::new(),
         connect_allow_foreground: Vec::new(),
@@ -227,7 +232,7 @@ fn failed_cold_start_bails_immediately_instead_of_respawning_until_timeout() {
         &transport,
         &sample_activation(),
         ActivationToken::parse("tok-cold"),
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -252,7 +257,7 @@ fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
         &transport,
         &sample_activation(),
         None,
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -278,7 +283,7 @@ fn pending_async_launcher_waits_for_delayed_owner_without_double_spawning() {
         &transport,
         &sample_activation(),
         None,
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -305,7 +310,7 @@ fn cold_start_hands_token_to_spawned_owner_once_without_replaying_on_activate() 
         &transport,
         &sample_activation(),
         Some(token.clone()),
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -333,7 +338,7 @@ fn cold_start_preserves_ipc_focus_when_transport_grants_foreground_on_activate()
         &transport,
         &sample_activation(),
         None,
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -359,7 +364,7 @@ fn warm_handoff_skips_retry_backoff_and_forwards_token_on_activate() {
         &transport,
         &sample_activation(),
         Some(token.clone()),
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         // Large retry interval ensures a regression to sleeping between Probe
         // and Activate fails immediately.
@@ -459,7 +464,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
         &timeout_transport,
         &Activation::ShowWindow,
         None,
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::ZERO,
         Duration::from_millis(1),
     )
@@ -479,7 +484,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
         &exit_transport,
         &share_activation(EntrySource::CommandLine),
         None,
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -499,7 +504,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
         &restart_transport,
         &share_activation(EntrySource::FileManager),
         None,
-        Path::new("windshare"),
+        OwnerLaunch::new(Path::new("windshare")),
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -510,4 +515,30 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
             "WindShare restarted before confirming the selection. Retry from {FILE_MANAGER_LABEL}."
         )
     );
+}
+
+#[test]
+fn cold_start_forwards_owner_launch_executable_and_compact_flag() {
+    for compact in [false, true] {
+        let state = Arc::new(Mutex::new(FakeState {
+            make_running_after_spawn: true,
+            ..base_state(false)
+        }));
+        let transport = FakeTransport {
+            state: state.clone(),
+        };
+        deliver_with_options(
+            &transport,
+            &sample_activation(),
+            None,
+            OwnerLaunch::new(Path::new("/opt/windshare")).with_compact(compact),
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+        )
+        .unwrap();
+        assert_eq!(
+            state.lock().unwrap().spawned_launches,
+            vec![(PathBuf::from("/opt/windshare"), compact)]
+        );
+    }
 }

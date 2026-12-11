@@ -1,13 +1,10 @@
 use crate::{
-    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, Phase, Reply,
-    Request,
+    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, OwnerLaunch, Phase,
+    Reply, Request,
     server::{ExchangeFailure, exchange},
     transport::{ExitOutcome, OwnerProcess, Transport},
 };
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
@@ -23,13 +20,13 @@ pub fn deliver<T: Transport>(
     transport: &T,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
 ) -> anyhow::Result<()> {
     deliver_with_options(
         transport,
         activation,
         activation_token,
-        executable,
+        launch,
         DELIVERY_TIMEOUT,
         RETRY_INTERVAL,
     )
@@ -39,7 +36,7 @@ fn deliver_with_options<T: Transport>(
     transport: &T,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
@@ -105,7 +102,7 @@ fn deliver_with_options<T: Transport>(
                     transport,
                     activation,
                     &mut foreground,
-                    executable,
+                    launch,
                     &request,
                     failure,
                     &mut state,
@@ -138,7 +135,7 @@ fn handle_exchange_failure<T: Transport>(
     transport: &T,
     activation: &Activation,
     foreground: &mut ForegroundPresentation,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
     request: &Request,
     failure: ExchangeFailure,
     state: &mut DeliveryState<T::Process>,
@@ -185,13 +182,14 @@ fn handle_exchange_failure<T: Transport>(
         // creation) and transition to the transport's post-spawn foreground mode
         // so Activate neither replays a spent token nor fights initial startup.
         let spawn_token = foreground.token().cloned();
-        state.child = Some(transport.spawn_owner(executable, spawn_token.as_ref())?);
+        state.child = Some(transport.spawn_owner(launch, spawn_token.as_ref())?);
         *foreground = transport.foreground_after_spawn();
         state.launches += 1;
         tracing::info!(
             event = "activation.owner_launched",
             intent = ?activation_id(activation),
             foreground = foreground.mode_label(),
+            compact = launch.compact,
             attempt = state.launches
         );
     }

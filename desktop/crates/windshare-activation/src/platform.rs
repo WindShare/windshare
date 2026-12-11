@@ -78,6 +78,28 @@ pub fn startup_activation_token() -> Option<ActivationToken> {
     }
 }
 
+/// How [`deliver`] launches a fresh owner process when no running instance is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerLaunch<'a> {
+    pub executable: &'a Path,
+    pub compact: bool,
+}
+
+impl<'a> OwnerLaunch<'a> {
+    pub const fn new(executable: &'a Path) -> Self {
+        Self {
+            executable,
+            compact: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+}
+
 /// Delivers an activation to the single running application instance, launching one if needed.
 /// # Errors
 /// Returns an explicit failure if acceptance cannot be confirmed before the deadline.
@@ -85,15 +107,15 @@ pub fn deliver(
     scope: &Scope,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
 ) -> anyhow::Result<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        crate::delivery::deliver(scope, activation, activation_token, executable)
+        crate::delivery::deliver(scope, activation, activation_token, launch)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (scope, activation, activation_token, executable);
+        let _ = (scope, activation, activation_token, launch);
         anyhow::bail!("Single-instance delivery is not supported on this platform")
     }
 }

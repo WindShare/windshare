@@ -106,6 +106,7 @@ impl Launch {
     }
 }
 
+pub(crate) const COMPACT_FLAG: &str = "--compact";
 const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
 const SHARE_DELAY_FLAG_PREFIX: &str = "--share-delay-ms=";
 const SHARE_DELAY_PREVIEW_ONLY_ERROR: &str = "--share-delay-ms can only be used with --preview";
@@ -256,7 +257,7 @@ fn parse_standard(arguments: Vec<OsString>, cwd: &Path) -> Result<Launch, ParseE
                     "{flag} cannot be combined with other launch flags"
                 )));
             }
-            Some("--compact") => flags.compact = true,
+            Some(COMPACT_FLAG) => flags.compact = true,
             Some("--preview") => flags.preview = true,
             Some(flag @ ("--live-share" | "--file-manager-share")) => {
                 let source = if flag == "--live-share" {

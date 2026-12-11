@@ -1,6 +1,6 @@
-use crate::{ActivationToken, ForegroundPresentation};
+use crate::{ActivationToken, ForegroundPresentation, OwnerLaunch};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, process::Child, time::Instant};
+use std::{process::Child, time::Instant};
 
 pub trait Channel {
     fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()>;
@@ -67,7 +67,7 @@ pub trait Transport: Clone + Send + 'static {
     fn connect_owner(&self, allow_foreground: bool) -> anyhow::Result<Self::Conn>;
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process>;
     /// Foreground behavior for the follow-up `Activate` request after this

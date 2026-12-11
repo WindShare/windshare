@@ -1,6 +1,6 @@
 use super::bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec};
 use crate::{
-    ActivationToken, ForegroundPresentation,
+    ActivationToken, ForegroundPresentation, OwnerLaunch,
     transport::{AcceptOutcome, ExitOutcome, OwnerProcess, Transport},
     unix::{
         scope::{
@@ -23,7 +23,6 @@ use std::{
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 const FALLBACK_TMP_ROOT: &str = "/private/tmp";
 const OPEN_BINARY: &str = "/usr/bin/open";
-const COMPACT_FLAG: &str = "--compact";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
@@ -31,7 +30,6 @@ pub struct Scope {
     pub namespace: String,
     pub socket: PathBuf,
     lock: PathBuf,
-    compact_launch: bool,
 }
 
 impl Scope {
@@ -84,15 +82,7 @@ impl Scope {
             namespace: namespace.to_owned(),
             socket,
             lock,
-            compact_launch: false,
         })
-    }
-
-    /// Configures whether a cold-started owner launched by this scope opens in
-    /// compact window dimensions.
-    pub const fn with_compact_launch(mut self, compact: bool) -> Self {
-        self.compact_launch = compact;
-        self
     }
 
     /// Attempts a non-blocking exclusive instance lock for this user and installation channel.
@@ -217,13 +207,13 @@ impl Transport for Scope {
 
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
         let cwd = std::env::current_dir().ok();
         match build_owner_launch_spec(
-            executable,
-            self.compact_launch,
+            launch.executable,
+            launch.compact,
             cwd.as_deref(),
             std::env::var_os,
         ) {
@@ -231,7 +221,7 @@ impl Transport for Scope {
                 tracing::info!(
                     event = "activation.macos_spawning_bundle_via_launch_services",
                     bundle = %bundle.display(),
-                    compact = self.compact_launch
+                    compact = launch.compact
                 );
                 let mut command = Command::new(OPEN_BINARY);
                 command
@@ -254,7 +244,7 @@ impl Transport for Scope {
             } => {
                 let mut command = Command::new(executable);
                 if compact {
-                    command.arg(COMPACT_FLAG);
+                    command.arg(crate::launch::COMPACT_FLAG);
                 }
                 command
                     .env_remove(CLI_LAUNCH_ENV)

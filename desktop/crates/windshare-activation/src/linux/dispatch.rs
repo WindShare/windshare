@@ -1,6 +1,7 @@
 use super::{ACTIVATION_TOKEN_ENV, InstanceOwner, Scope, process};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
+    OwnerLaunch,
     handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
     transport::{AcceptOutcome, Transport},
     unix::socket::{Connection, Listener},
@@ -47,19 +48,10 @@ impl Transport for Scope {
 
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        let mut command = Command::new(executable);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(token) = activation_token {
-            command.env(ACTIVATION_TOKEN_ENV, token.as_str());
-        } else {
-            command.env_remove(ACTIVATION_TOKEN_ENV);
-        }
+        let mut command = owner_command(launch, activation_token);
         // SAFETY: `setsid` is async-signal-safe per POSIX and detaches the launched
         // owner from the invoking file manager's process group/session.
         unsafe {
@@ -78,6 +70,26 @@ impl Transport for Scope {
         // unprivileged `xdg_activation_v1` request right after startup.
         ForegroundPresentation::AlreadyHandled
     }
+}
+
+pub(super) fn owner_command(
+    launch: OwnerLaunch<'_>,
+    activation_token: Option<&ActivationToken>,
+) -> Command {
+    let mut command = Command::new(launch.executable);
+    if launch.compact {
+        command.arg(crate::launch::COMPACT_FLAG);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(token) = activation_token {
+        command.env(ACTIVATION_TOKEN_ENV, token.as_str());
+    } else {
+        command.env_remove(ACTIVATION_TOKEN_ENV);
+    }
+    command
 }
 
 /// Hands ownership to a `--dispatch` process whose direct child exits immediately
