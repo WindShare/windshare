@@ -98,26 +98,20 @@ export function renderInnoScript({
 
   // Register classic verbs under AllFilesystemObjects so single files, folders, and mixed
   // file+folder multi-selections resolve one shared IExplorerCommand verb cleanly.
-  const registry = isSparseMsix
-    ? [
-      // Clear any classic COM shell entries left by an earlier classic install so
-      // upgrading to a Sparse Package never produces duplicate context menu items.
-      `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}"; Flags: dontcreatekey deletekey`,
-      `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
-      `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
-      `Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
-    ]
-    : [
-      `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}"; ValueType: string; ValueName: ""; ValueData: "WindShare Explorer Command"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}\\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\\windshare_shell.dll"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      // Win32 COM InprocServer32 spells STA as "Apartment" (unlike MSIX AppxManifest's ThreadingModel="STA").
-      `Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}\\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "${clsidBraceInno}"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      `Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Flags: uninsdeletekey; Tasks: contextmenu`,
-      // Clear legacy split file/directory keys if present from earlier dev builds.
-      `Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
-      `Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`,
-    ];
+  // Sparse Package installs omit [Registry] and remove stale classic entries in ssPostInstall
+  // only after RegisterSparsePackage succeeds (or when contextmenu is explicitly unchecked).
+  const registrySection = isSparseMsix
+    ? ''
+    : `[Registry]
+Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}"; ValueType: string; ValueName: ""; ValueData: "WindShare Explorer Command"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}\\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\\windshare_shell.dll"; Flags: uninsdeletekey; Tasks: contextmenu
+; Win32 COM InprocServer32 spells STA as "Apartment" (unlike MSIX AppxManifest's ThreadingModel="STA").
+Root: HKCU; Subkey: "Software\\Classes\\CLSID\\${clsidBraceInno}\\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; ValueType: string; ValueName: "ExplorerCommandHandler"; ValueData: "${clsidBraceInno}"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\\Classes\\AllFilesystemObjects\\shell\\${verbKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Flags: uninsdeletekey; Tasks: contextmenu
+; Clear legacy split file/directory keys if present from earlier dev builds.
+Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\${verbKey}"; Flags: dontcreatekey deletekey
+Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: dontcreatekey deletekey`;
 
   const launchCheck = isSparseMsix ? '; Check: not IsRegistrationFailed' : '';
   const runEntries = [
@@ -137,14 +131,12 @@ export function renderInnoScript({
 
   const uninstallDeleteEntries = [
     `Type: filesandordirs; Name: "{localappdata}\\${assertInnoSafe(config.superShareStateRelPath, 'superShareStateRelPath')}"`,
-  ];
-  if (isSparseMsix) {
     // Development Add-AppxPackage -Register creates Windows AppX metadata under {app}\identity;
-    // remove it on uninstall so {app} can be deleted cleanly after unregistering the package.
-    uninstallDeleteEntries.push(
-      `Type: filesandordirs; Name: "{app}\\identity\\microsoft.system.package.metadata"`,
-    );
-  }
+    // keep these rules across both modes so uninstall stays clean even after sparse-msix -> classic
+    // switches or manual dev registrations.
+    `Type: filesandordirs; Name: "{app}\\identity\\microsoft.system.package.metadata"`,
+    `Type: dirifempty; Name: "{app}\\identity"`,
+  ];
 
   return `; Generated by desktop/install/windows/inno.mjs
 [Setup]
@@ -195,10 +187,7 @@ ${files.join('\n')}
 [Icons]
 Name: "{autoprograms}\\${displayName}"; Filename: "{app}\\windshare.exe"
 Name: "{autodesktop}\\${displayName}"; Filename: "{app}\\windshare.exe"; Tasks: desktopicon
-
-[Registry]
-${registry.join('\n')}
-
+${registrySection ? `\n${registrySection}\n` : ''}
 [Run]
 ${runEntries.join('\n')}
 

@@ -316,6 +316,9 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share.*ExplorerCommandHandler.*\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}/u);
   assert.match(classicIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share.*MultiSelectModel.*Player/u);
   assert.match(classicIss, /RemoveStaleSparsePackageIfPresent/u);
+  assert.match(classicIss, /Type: filesandordirs; Name: "\{app\}\\identity\\microsoft\.system\.package\.metadata"/u);
+  assert.match(classicIss, /DelTree\(MetadataDir, True, True, True\)/u);
+  assert.match(classicIss, /if CurUninstallStep = usUninstall then[\s\S]*RemoveStaleSparsePackageIfPresent;\s+RemoveClassicContextMenu;/u);
   // PATH cleanup must be ownership-scoped so unchecking addtopath or uninstalling never
   // removes a pre-existing user or standalone-CLI PATH entry.
   assert.doesNotMatch(classicIss, /RemoveDirFromUserPath\(ExpandConstant\('\{app\}'\)\)/u);
@@ -403,9 +406,13 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     signedIss.indexOf('function GetCustomSetupExitCode'),
   );
   assert.doesNotMatch(unregisterFn, /trusted certificate|Developer Mode/u);
-  // Upgrading from unsigned classic to signed sparse-msix must remove stale classic HKCU shell entries.
-  assert.match(signedIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}"; Flags: dontcreatekey deletekey/u);
-  assert.match(signedIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
+  // Sparse MSIX must not wipe classic HKCU entries in [Registry] before RegisterSparsePackage runs;
+  // it removes them only after registration succeeds, on explicit opt-out, or during uninstall.
+  assert.doesNotMatch(signedIss, /^\[Registry\]$/mu);
+  assert.match(signedIss, /procedure RemoveClassicContextMenu;[\s\S]*Software\\Classes\\CLSID\\\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}[\s\S]*Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share/u);
+  assert.match(signedIss, /if RegisterSparsePackage\(RegError\) then[\s\S]*RemoveClassicContextMenu\s+else/u);
+  assert.match(signedIss, /if not RegistrationFailed then\s+RemoveClassicContextMenu;/u);
+  assert.match(signedIss, /if not UnregisterSparsePackageForUninstall then\s+Abort;\s+RemoveClassicContextMenu;/u);
   assert.doesNotMatch(signedIss, /-DevelopmentRegistration/u);
   assert.match(signedIss, /trusted code-signing certificate/u);
   assert.doesNotMatch(signedIss, /Developer Mode/u);

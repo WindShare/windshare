@@ -18,7 +18,7 @@ export function renderRegistrationHelpers({
     ? 'Development Sparse Package registration requires Windows 11 (build 22000+) with Developer Mode enabled.'
     : 'Sparse Package registration requires Windows 11 (build 22000+) and a trusted code-signing certificate.';
 
-  const sharedSparseProbe = `
+  const sharedRegistrationHelpers = `
 function HasInstalledSparsePackage(const PackageName: String): Boolean;
 var
   Subkeys: TArrayOfString;
@@ -42,10 +42,18 @@ begin
     end;
   end;
 end;
+
+procedure RemoveClassicContextMenu;
+begin
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\{${escapedClsid}}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\AllFilesystemObjects\\shell\\${escapedVerbKey}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\*\\shell\\${escapedVerbKey}');
+  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\Directory\\shell\\${escapedVerbKey}');
+end;
 `;
 
   if (isSparseMsix) {
-    return `${sharedSparseProbe}
+    return `${sharedRegistrationHelpers}
 const
   SPARSE_REGISTRATION_RECOVERY_NOTE = 'WindShare files were installed without Windows shell integration; re-run Setup to retry registration or uninstall from Installed apps.';
   SPARSE_UNREGISTER_FAILURE_HINT = 'The WindShare Windows 11 shell integration package could not be removed automatically.';
@@ -188,18 +196,10 @@ end;
 `;
   }
 
-  return `${sharedSparseProbe}
-procedure RemoveClassicContextMenu;
-begin
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\{${escapedClsid}}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\AllFilesystemObjects\\shell\\${escapedVerbKey}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\*\\shell\\${escapedVerbKey}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\Directory\\shell\\${escapedVerbKey}');
-end;
-
+  return `${sharedRegistrationHelpers}
 procedure RemoveStaleSparsePackageIfPresent;
 var
-  PowerShell, Params: String;
+  PowerShell, Params, MetadataDir: String;
   ResultCode: Integer;
 begin
   if not HasInstalledSparsePackage('${escapedPackageName}') then
@@ -209,7 +209,14 @@ begin
   if not Exec(PowerShell, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log('Warning: could not launch Windows PowerShell to remove stale Sparse Package ${escapedPackageName}.')
   else if ResultCode <> 0 then
-    Log('Warning: removing stale Sparse Package ${escapedPackageName} exited with code ' + IntToStr(ResultCode) + '.');
+    Log('Warning: removing stale Sparse Package ${escapedPackageName} exited with code ' + IntToStr(ResultCode) + '.')
+  else
+  begin
+    // Clean up loose-manifest AppX metadata only after Remove-AppxPackage releases it.
+    MetadataDir := ExpandConstant('{app}\\identity\\microsoft.system.package.metadata');
+    if DirExists(MetadataDir) and (not DelTree(MetadataDir, True, True, True)) then
+      Log('Warning: could not remove stale AppX metadata directory ' + MetadataDir + '.');
+  end;
 end;
 `;
 }

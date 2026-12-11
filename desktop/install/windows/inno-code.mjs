@@ -267,21 +267,30 @@ export function renderInnoCodeSection({
   const postInstallRegistration = isSparseMsix
     ? `    if WizardIsTaskSelected('contextmenu') then
     begin
-      if not RegisterSparsePackage(RegError) then
+      if RegisterSparsePackage(RegError) then
+        // Clear any classic COM entries only after Sparse Package registration succeeds so a
+        // failed upgrade preserves the user's working classic context menu.
+        RemoveClassicContextMenu
+      else
       begin
         RegistrationFailed := True;
         Log(RegError);
         SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
       end;
     end
-    else if HasInstalledSparsePackage('${escapedPackageName}') then
+    else
     begin
-      if not UnregisterSparsePackage(RegError) then
+      if HasInstalledSparsePackage('${escapedPackageName}') then
       begin
-        RegistrationFailed := True;
-        Log(RegError);
-        SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
+        if not UnregisterSparsePackage(RegError) then
+        begin
+          RegistrationFailed := True;
+          Log(RegError);
+          SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
+        end;
       end;
+      if not RegistrationFailed then
+        RemoveClassicContextMenu;
     end;
 `
     : `    RemoveStaleSparsePackageIfPresent;
@@ -292,8 +301,10 @@ export function renderInnoCodeSection({
   const uninstallRegistration = isSparseMsix
     ? `    if not UnregisterSparsePackageForUninstall then
       Abort;
+    RemoveClassicContextMenu;
 `
-    : `    RemoveClassicContextMenu;
+    : `    RemoveStaleSparsePackageIfPresent;
+    RemoveClassicContextMenu;
 `;
 
   const preInstallStep = includeCli
