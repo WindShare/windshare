@@ -173,24 +173,45 @@ install_icons() {
 }
 
 warn_shadowing_user_install() {
+  case "${SUDO_USER:-}" in
+    ""|root|-*|*:*|*/*) return 0 ;;
+  esac
   local user_home=""
-  if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    if command -v getent >/dev/null 2>&1; then
-      user_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
-    fi
-    if [[ -z "$user_home" ]]; then
-      user_home="$(eval echo "~${SUDO_USER}" 2>/dev/null || true)"
-    fi
+  if command -v getent >/dev/null 2>&1; then
+    user_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+  fi
+  if [[ -z "$user_home" && -r /etc/passwd ]] && command -v awk >/dev/null 2>&1; then
+    user_home="$(awk -F: '$1 == ENVIRON["SUDO_USER"] { print $6; exit }' /etc/passwd 2>/dev/null || true)"
   fi
   if [[ -z "$user_home" || ! -d "$user_home" ]]; then
-    return
+    return 0
   fi
+  user_home="${user_home%/}"
   local user_app_dir="${user_home}/.local/lib/windshare/${CHANNEL}"
-  local user_desktop="${user_home}/.local/share/applications/${APP_ID}.desktop"
-  local user_script="${user_home}/.local/share/nautilus/scripts/${SCRIPT_NAME}"
-  if [[ -d "$user_app_dir" || -f "$user_desktop" || -f "$user_script" ]]; then
-    echo "Warning: a current-user WindShare (${CHANNEL}) installation exists for ${SUDO_USER} and will shadow the system install." >&2
-    echo "Run '${user_app_dir}/uninstall.sh --user' (as ${SUDO_USER}) to remove duplicate menus and stale desktop entries." >&2
+  local shadowed=0
+  if [[ -d "$user_app_dir" ]]; then
+    shadowed=1
+  else
+    local rel_file
+    for rel_file in \
+      ".local/share/applications/${APP_ID}.desktop" \
+      ".local/share/kio/servicemenus/${SERVICE_MENU_NAME}" \
+      ".local/share/kservices5/ServiceMenus/${SERVICE_MENU_NAME}" \
+      ".local/share/nemo/actions/${NEMO_ACTION_NAME}" \
+      ".local/share/nautilus/scripts/${SCRIPT_NAME}"; do
+      if [[ -e "${user_home}/${rel_file}" || -L "${user_home}/${rel_file}" ]]; then
+        shadowed=1
+        break
+      fi
+    done
+  fi
+  if [[ "$shadowed" -eq 1 ]]; then
+    printf '%s\n' "Warning: a current-user WindShare (${CHANNEL}) installation exists for ${SUDO_USER} and will shadow the system install." >&2
+    if [[ -x "${user_app_dir}/uninstall.sh" ]]; then
+      printf '%s\n' "Run '${user_app_dir}/uninstall.sh --user' (as ${SUDO_USER}) to remove duplicate menus and stale desktop entries." >&2
+    else
+      printf '%s\n' "Remove stale WindShare entries under '${user_home}/.local/share' (as ${SUDO_USER}) to avoid duplicate menus or shadowed launchers." >&2
+    fi
   fi
 }
 

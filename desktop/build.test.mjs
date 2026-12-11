@@ -8,8 +8,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { desktopArtifacts } from './build.mjs';
 import { identity } from './install/identity.mjs';
-import { FALLBACK_DEB_DEPENDS, parseShlibDeps } from './install/linux/build-deb.mjs';
+import { FALLBACK_DEB_DEPENDS, debPostinstScript, parseShlibDeps } from './install/linux/build-deb.mjs';
 import {
+  DOLPHIN_LOCAL_PROTOCOLS,
   EXEC_DESKTOP_PLACEHOLDER,
   EXEC_SHELL_PLACEHOLDER,
   LINUX_ICON_SIZES,
@@ -19,6 +20,7 @@ import {
   nautilusScript,
   nemoAction,
   quoteDesktopArg,
+  userInstallShadowPaths,
   writeDesktopIntegrationFiles,
   writeLinuxMeta,
   writeLinuxTemplates,
@@ -129,6 +131,8 @@ test('Linux channel identities and file manager integration entries stay isolate
 
   const dolphinKf6 = dolphinServiceMenu(rel, exe);
   assert.match(dolphinKf6, /^MimeType=all\/allfiles;inode\/directory;$/mu);
+  assert.equal(DOLPHIN_LOCAL_PROTOCOLS, 'file,recentlyused,desktop');
+  assert.match(dolphinKf6, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
   assert.match(dolphinKf6, /^X-KDE-Priority=TopLevel$/mu);
   assert.doesNotMatch(dolphinKf6, /^X-KDE-ServiceTypes=/mu);
   assert.match(dolphinKf6, /^Exec="\/opt\/Wind Share\/windshare" --file-manager-share %F$/mu);
@@ -139,6 +143,7 @@ test('Linux channel identities and file manager integration entries stay isolate
 
   const dolphinKf5 = dolphinServiceMenu(rel, exe, { plasma5: true });
   assert.match(dolphinKf5, /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
+  assert.match(dolphinKf5, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
 
   const nemo = nemoAction(rel, exe);
   assert.match(nemo, /^Selection=any$/mu);
@@ -161,11 +166,14 @@ test('Linux channel identities and file manager integration entries stay isolate
 
     await writeLinuxTemplates(stage, rel);
     const appTemplate = await readFile(join(stage, 'templates', 'app.desktop.in'), 'utf8');
+    const kf6Template = await readFile(join(stage, 'templates', 'dolphin-kf6.desktop.in'), 'utf8');
     const kf5Template = await readFile(join(stage, 'templates', 'dolphin-kf5.desktop.in'), 'utf8');
     const nemoTemplate = await readFile(join(stage, 'templates', 'nemo.nemo_action.in'), 'utf8');
     const scriptTemplate = await readFile(join(stage, 'templates', 'nautilus-script.sh.in'), 'utf8');
     assert.ok(appTemplate.includes(`Exec=${EXEC_DESKTOP_PLACEHOLDER}`));
+    assert.match(kf6Template, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
     assert.match(kf5Template, /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
+    assert.match(kf5Template, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
     assert.match(nemoTemplate, /^Quote=double$/mu);
     assert.ok(scriptTemplate.includes(`exec ${EXEC_SHELL_PLACEHOLDER} --file-manager-share`));
 
@@ -188,6 +196,102 @@ test('Debian shlibdeps parser and fallback cover GPUI Linux runtime libraries', 
   for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1', 'libfontconfig1', 'libfreetype6',
     'libxkbcommon0', 'libxkbcommon-x11-0', 'libxcb1']) {
     assert.ok(FALLBACK_DEB_DEPENDS.includes(pkg), `missing fallback dependency ${pkg}`);
+  }
+});
+
+test('Debian postinst checks SUDO_USER shadowing safely without eval or mutating home', async () => {
+  for (const id of [
+    linuxIdentity({ channel: 'release', version: '1.2.3' }),
+    linuxIdentity({ channel: 'development', version: '0.1.0' }),
+  ]) {
+    const script = debPostinstScript(id);
+    assert.ok(script.startsWith('#!/bin/sh\nset -e\n'));
+    assert.doesNotMatch(script, /\beval\b/u);
+    assert.match(script, /warn_shadowing_user_install \|\| true/u);
+    const shadow = userInstallShadowPaths(id);
+    assert.ok(script.includes(`'${shadow.appDir}'`));
+    for (const relFile of shadow.files) {
+      assert.ok(script.includes(`'${relFile}'`), `missing shadowed path ${relFile}`);
+    }
+  }
+
+  assert.doesNotMatch(
+    await readFile(join(desktopDir, 'install', 'linux', 'install.sh'), 'utf8'),
+    /\beval\b/u,
+  );
+
+  if (process.platform !== 'linux') {
+    return;
+  }
+
+  const id = linuxIdentity({ channel: 'development', version: '0.1.0' });
+  const root = await mkdtemp(join(tmpdir(), 'windshare-deb-postinst-'));
+  try {
+    const postinstPath = join(root, 'postinst');
+    await writeFile(postinstPath, debPostinstScript(id));
+    await chmod(postinstPath, 0o755);
+
+    const fakeBin = join(root, 'bin');
+    const aliceHome = join(root, 'home', 'alice');
+    await mkdir(fakeBin, { recursive: true });
+    await mkdir(aliceHome, { recursive: true });
+    for (const noop of ['update-desktop-database', 'gtk-update-icon-cache']) {
+      const noopPath = join(fakeBin, noop);
+      await writeFile(noopPath, '#!/bin/sh\nexit 0\n');
+      await chmod(noopPath, 0o755);
+    }
+    const getentStub = join(fakeBin, 'getent');
+    await writeFile(getentStub, [
+      '#!/bin/sh',
+      'if [ "$1" = "passwd" ] && [ "$2" = "alice" ]; then',
+      `  printf 'alice:x:1000:1000:Alice:%s:/bin/sh\\n' '${aliceHome}'`,
+      '  exit 0',
+      'fi',
+      'exit 2',
+      '',
+    ].join('\n'));
+    await chmod(getentStub, 0o755);
+
+    const runPostinst = (arg, sudoUser) => {
+      const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}` };
+      if (sudoUser === undefined) delete env.SUDO_USER;
+      else env.SUDO_USER = sudoUser;
+      return spawnSync('sh', [postinstPath, arg], { env, encoding: 'utf8' });
+    };
+
+    // Clean home and unsafe SUDO_USER values produce no shadowing warning.
+    for (const user of [undefined, 'root', '-alice', 'alice:bob', 'alice']) {
+      const res = runPostinst('configure', user);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stderr, '');
+    }
+
+    // Stale user-level menu/script without uninstall.sh prints fallback cleanup guidance.
+    const staleScript = join(aliceHome, '.local', 'share', 'nautilus', 'scripts', id.scriptName);
+    await mkdir(dirname(staleScript), { recursive: true });
+    await writeFile(staleScript, '#!/bin/sh\n');
+    let res = runPostinst('configure', 'alice');
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /will shadow the system install/u);
+    assert.match(res.stderr, /Remove stale WindShare entries/u);
+
+    // Non-configure maintainer phases remain silent even when shadowed.
+    res = runPostinst('abort-upgrade', 'alice');
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stderr, '');
+
+    // Full user install with executable uninstall.sh points directly to uninstall.sh --user.
+    const userAppDir = join(aliceHome, '.local', 'lib', 'windshare', id.channel);
+    await mkdir(userAppDir, { recursive: true });
+    const uninstallPath = join(userAppDir, 'uninstall.sh');
+    await writeFile(uninstallPath, '#!/bin/sh\n');
+    await chmod(uninstallPath, 0o755);
+    res = runPostinst('configure', 'alice');
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stderr, /will shadow the system install/u);
+    assert.ok(res.stderr.includes(`${uninstallPath} --user`));
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

@@ -6,6 +6,14 @@ const ARCHITECTURES = new Set(['x64', 'arm64']);
 // Must match the raster sizes rendered by `windshare-shell/examples/package_assets.rs`.
 export const LINUX_ICON_SIZES = ['16x16', '24x24', '32x32', '48x48', '128x128', '256x256'];
 
+// Restrict Dolphin's `%F` service menu to local-backed KIO schemes so remote
+// URLs (`sftp://`, `smb://`, etc.) never trigger blocking `kio-fuse` mounts or
+// `kioexec` temp copies that disappear once our single-instance handoff exits.
+// Keep `recentlyused` and `desktop` because KDE's KFileItemActions matches on
+// `item.url().scheme()` rather than `targetUrl()`, while both views resolve to
+// local `file://` targets (Dolphin Recent Files and Plasma 5 FolderView).
+export const DOLPHIN_LOCAL_PROTOCOLS = 'file,recentlyused,desktop';
+
 export const EXEC_DESKTOP_PLACEHOLDER = '@WINDSHARE_EXEC@';
 export const EXEC_SHELL_PLACEHOLDER = '@WINDSHARE_EXEC_SH@';
 
@@ -93,6 +101,7 @@ export function dolphinServiceMenu(id, executablePath, { prequoted = false, plas
     // deprecates it and discovers menus directly under `kio/servicemenus`.
     ...(plasma5 ? ['X-KDE-ServiceTypes=KonqPopupMenu/Plugin'] : []),
     'MimeType=all/allfiles;inode/directory;',
+    `X-KDE-Protocols=${DOLPHIN_LOCAL_PROTOCOLS}`,
     'Actions=ShareWithWindShare;',
     'X-KDE-Priority=TopLevel',
   ];
@@ -155,6 +164,19 @@ export function nautilusScript(_id, executablePath, { prequoted = false } = {}) 
     `exec ${exec} --file-manager-share "\${paths[@]}"`,
     '',
   ].join('\n');
+}
+
+export function userInstallShadowPaths(id) {
+  return {
+    appDir: `.local/lib/windshare/${id.channel}`,
+    files: [
+      `.local/share/applications/${id.appId}.desktop`,
+      `.local/share/kio/servicemenus/${id.serviceMenuName}`,
+      `.local/share/kservices5/ServiceMenus/${id.serviceMenuName}`,
+      `.local/share/nemo/actions/${id.nemoActionName}`,
+      `.local/share/nautilus/scripts/${id.scriptName}`,
+    ],
+  };
 }
 
 export async function writeLinuxMeta(directory, id) {
