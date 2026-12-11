@@ -510,7 +510,6 @@ jobs:
           $env:WINDSHARE_DESKTOP_OUT = $env:WINDSHARE_RELEASE_ASSETS
           $env:WINDSHARE_DESKTOP_ARCHIVE = '0'
           $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
-          $env:WINDSHARE_REQUIRE_INSTALLER = '1'
           $env:GOENV = 'off'
           $env:CARGO_BUILD_JOBS = '2'
           node desktop/package.mjs release rustup run stable cargo

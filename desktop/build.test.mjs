@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { desktopArtifacts } from './build.mjs';
+import { resolveDesktopPackagingPlan } from './package.mjs';
 import {
   identity,
   releaseVersionToWindowsVersion,
@@ -1039,4 +1040,97 @@ test('Nautilus script ignores positional args when Nautilus supplies only non-lo
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('desktop packaging planner defaults to installer-only on Windows and fails fast on missing outputs or ISCC', () => {
+  const iscc = 'C:\\Inno\\ISCC.exe';
+  const winDefault = resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['debug'],
+    env: {},
+    rootDir: 'C:\\repo',
+    findInnoCompilerFn: () => iscc,
+  });
+  assert.equal(winDefault.profile, 'debug');
+  assert.equal(winDefault.includeArchive, false);
+  assert.equal(winDefault.includeDeb, false);
+  assert.equal(winDefault.isccPath, iscc);
+  assert.equal(winDefault.windowsConfig.registrationMode, 'classic');
+
+  const winWithArchive = resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release', 'cargo'],
+    env: {
+      WINDSHARE_DESKTOP_ARCHIVE: '1',
+      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS-desktop-windows-amd64',
+    },
+    rootDir: 'C:\\repo',
+    findInnoCompilerFn: () => iscc,
+  });
+  assert.equal(winWithArchive.includeArchive, true);
+  assert.deepEqual(winWithArchive.cargo, ['cargo']);
+  assert.equal(winWithArchive.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_ARCHIVE: '1' },
+    rootDir: 'C:\\repo',
+    findInnoCompilerFn: () => null,
+  }), /ISCC\.exe.*required/u);
+
+  const linuxDebOnly = resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_ARCHIVE: '0' },
+    rootDir: '/repo',
+    hasDpkgDebFn: () => true,
+  });
+  assert.equal(linuxDebOnly.includeArchive, false);
+  assert.equal(linuxDebOnly.includeDeb, true);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_ARCHIVE: '0' },
+    rootDir: '/repo',
+    hasDpkgDebFn: () => false,
+  }), /no enabled outputs/u);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'darwin',
+    arch: 'arm64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_ARCHIVE: '0' },
+    rootDir: '/repo',
+  }), /no enabled outputs/u);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['invalid'],
+    env: {},
+    findInnoCompilerFn: () => iscc,
+  }), /debug or release/u);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_ARCHIVE: 'maybe' },
+    findInnoCompilerFn: () => iscc,
+  }), /must be a boolean/u);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' },
+    findInnoCompilerFn: () => iscc,
+  }), /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u);
 });

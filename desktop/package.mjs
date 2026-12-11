@@ -13,6 +13,10 @@ import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
 
 const WIND_BUILD_INFO_PACKAGE = 'github.com/windshare/windshare/internal/buildinfo';
 const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
+const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
+
+const desktop = dirname(fileURLToPath(import.meta.url));
+const root = dirname(desktop);
 
 function parseBooleanEnv(name, raw, defaultValue) {
   if (raw === undefined || raw === null || raw.trim() === '') return defaultValue;
@@ -31,74 +35,91 @@ function parseChecksumManifestName(raw) {
   return trimmed;
 }
 
-const desktop = dirname(fileURLToPath(import.meta.url));
-const root = dirname(desktop);
-const profile = process.argv[2] ?? 'release';
-if (!['debug', 'release'].includes(profile)) throw new Error('Expected debug or release profile');
-const cargo = process.argv.length > 3 ? process.argv.slice(3) : ['rustup', 'run', 'stable', 'cargo'];
-const channel = process.env.WINDSHARE_INSTALL_CHANNEL ?? 'development';
-const architecture = process.arch === 'arm64' ? 'arm64' : 'x64';
-const outDir = process.env.WINDSHARE_DESKTOP_OUT?.trim()
-  ? resolve(process.env.WINDSHARE_DESKTOP_OUT.trim())
-  : join(root, 'dist', 'desktop');
-const defaultIncludeArchive = process.platform !== 'win32';
-const includeArchive = parseBooleanEnv(
-  'WINDSHARE_DESKTOP_ARCHIVE',
-  process.env.WINDSHARE_DESKTOP_ARCHIVE,
-  defaultIncludeArchive,
-);
-const defaultRequireInstaller = process.platform === 'win32';
-const requireInstaller = parseBooleanEnv(
-  'WINDSHARE_REQUIRE_INSTALLER',
-  process.env.WINDSHARE_REQUIRE_INSTALLER,
-  defaultRequireInstaller,
-);
-const checksumManifestName = parseChecksumManifestName(process.env.WINDSHARE_DESKTOP_CHECKSUM_MANIFEST);
+export function resolveDesktopPackagingPlan({
+  platform = process.platform,
+  arch = process.arch,
+  argv = process.argv.slice(2),
+  env = process.env,
+  rootDir = root,
+  findInnoCompilerFn = findInnoCompiler,
+  hasDpkgDebFn = hasDpkgDeb,
+} = {}) {
+  const profile = argv[0] ?? 'release';
+  if (!['debug', 'release'].includes(profile)) {
+    throw new Error('Expected debug or release profile');
+  }
+  const cargo = argv.length > 1 ? argv.slice(1) : [...DEFAULT_CARGO_COMMAND];
+  const channel = env.WINDSHARE_INSTALL_CHANNEL ?? 'development';
+  const architecture = arch === 'arm64' ? 'arm64' : 'x64';
+  const outDir = env.WINDSHARE_DESKTOP_OUT?.trim()
+    ? resolve(env.WINDSHARE_DESKTOP_OUT.trim())
+    : join(rootDir, 'dist', 'desktop');
+  // Windows ships the Inno Setup .exe installer by default; tarballs remain opt-in on Windows
+  // and default-on for Linux/macOS where the archive is a primary installation artifact.
+  const includeArchive = parseBooleanEnv(
+    'WINDSHARE_DESKTOP_ARCHIVE',
+    env.WINDSHARE_DESKTOP_ARCHIVE,
+    platform !== 'win32',
+  );
+  const checksumManifestName = parseChecksumManifestName(env.WINDSHARE_DESKTOP_CHECKSUM_MANIFEST);
 
-const windowsPlan = process.platform === 'win32'
-  ? resolveWindowsPackagingPlan({
-    channel,
-    registrationMode: process.env.WINDSHARE_WINDOWS_REGISTRATION_MODE,
-    releaseVersion: process.env.WINDSHARE_RELEASE_VERSION,
-    releaseCommit: process.env.WINDSHARE_RELEASE_COMMIT,
-    packageVersion: process.env.WINDSHARE_PACKAGE_VERSION,
-    architecture,
-    signingThumbprint: process.env.WINDSHARE_SIGNING_THUMBPRINT,
-    publisher: process.env.WINDSHARE_PACKAGE_PUBLISHER,
-  })
-  : null;
-const windowsConfig = windowsPlan?.config ?? null;
-const linuxConfig = process.platform === 'linux'
-  ? linuxIdentity({
-    channel,
-    version: process.env.WINDSHARE_PACKAGE_VERSION,
-    architecture,
-  })
-  : null;
+  const windowsPlan = platform === 'win32'
+    ? resolveWindowsPackagingPlan({
+      channel,
+      registrationMode: env.WINDSHARE_WINDOWS_REGISTRATION_MODE,
+      releaseVersion: env.WINDSHARE_RELEASE_VERSION,
+      releaseCommit: env.WINDSHARE_RELEASE_COMMIT,
+      packageVersion: env.WINDSHARE_PACKAGE_VERSION,
+      architecture,
+      signingThumbprint: env.WINDSHARE_SIGNING_THUMBPRINT,
+      publisher: env.WINDSHARE_PACKAGE_PUBLISHER,
+    })
+    : null;
+  const linuxConfig = platform === 'linux'
+    ? linuxIdentity({
+      channel,
+      version: env.WINDSHARE_PACKAGE_VERSION,
+      architecture,
+    })
+    : null;
 
-if (windowsPlan?.explicitVersion) {
-  // Only export an explicit version to windshare-desktop's build.rs so stamped/release
-  // builds embed exact PE FileVersion/ProductVersion while unstamped dev builds keep a
-  // stable CARGO_PKG_VERSION and avoid busting Cargo's link cache every 2 seconds.
-  process.env.WINDSHARE_PACKAGE_VERSION = windowsConfig.version;
+  // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
+  // prerequisites fail immediately rather than after a full build.
+  let isccPath = null;
+  if (platform === 'win32') {
+    isccPath = findInnoCompilerFn(env);
+    if (!isccPath) {
+      throw new Error(
+        'Inno Setup compiler (ISCC.exe) is required for Windows desktop packaging (install Inno Setup 6 or set WINDSHARE_ISCC)',
+      );
+    }
+  }
+  const includeDeb = platform === 'linux' && hasDpkgDebFn();
+  if (!includeArchive && !isccPath && !includeDeb) {
+    throw new Error(
+      platform === 'linux'
+        ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
+        : 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1',
+    );
+  }
+
+  return {
+    platform,
+    arch,
+    profile,
+    cargo,
+    channel,
+    architecture,
+    outDir,
+    includeArchive,
+    includeDeb,
+    checksumManifestName,
+    windowsPlan,
+    windowsConfig: windowsPlan?.config ?? null,
+    linuxConfig,
+    isccPath,
+  };
 }
-
-const artifacts = await buildDesktop([
-  ...cargo, 'build', '--workspace', '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
-  '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
-]);
-const executable = basename(artifacts.executable);
-await mkdir(outDir, { recursive: true });
-// Always stage in the OS temp directory so clean-room checkouts and custom output dirs
-// never create leftover directories inside the repository tree.
-const staging = await mkdtemp(join(tmpdir(), 'windshare-desktop-stage-'));
-let archive = null;
-let hash = null;
-let installer = null;
-let installerSha256 = null;
-let deb = null;
-let debSha256 = null;
-const manifestEntries = [];
 
 async function sha256File(filePath) {
   return createHash('sha256').update(await readFile(filePath)).digest('hex');
@@ -146,99 +167,132 @@ function buildBundledWindCli(stagingDir, plan) {
   return destination;
 }
 
-try {
-  for (const source of [artifacts.executable, artifacts.library, ...(artifacts.shell ? [artifacts.shell] : [])]) {
-    await copyFile(source, join(staging, basename(source)));
-  }
-  await copyFile(join(root, 'LICENSE'), join(staging, 'LICENSE'));
-  await copyFile(join(root, 'NOTICE'), join(staging, 'NOTICE'));
-  const thirdPartyLicenses = join(staging, 'THIRD_PARTY_LICENSES');
-  await mkdir(thirdPartyLicenses, { recursive: true });
-  await copyFile(join(root, 'third_party', 'pion', 'sctp', 'LICENSE'), join(thirdPartyLicenses, 'pion-sctp-LICENSE'));
-  await copyFile(
-    join(desktop, 'crates', 'windshare-ui', 'assets', 'fonts', 'OFL.txt'),
-    join(thirdPartyLicenses, 'manrope-OFL.txt'),
-  );
-  await writeFile(join(staging, 'README.txt'),
-    'WindShare desktop: keep the executable and Go host library together.\n' +
-    'Run windshare to select real files and folders, or drop a selection into the window.\n' +
-    'Uses saved wind relay/frontend settings, with in-app manual setup when needed.\n' +
-    'Closing asks before stopping unfinished shares, then waits for shutdown.\n' +
-    'Windows: run the WindShare Windows installer (.exe) to install WindShare, wind CLI, and Explorer integration.\n' +
-    'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
-    'Remove via Windows Settings (Installed apps) on Windows, or uninstall.sh / apt on Linux.\n');
+async function packageDesktop(plan) {
+  const {
+    platform,
+    arch,
+    profile,
+    cargo,
+    outDir,
+    includeArchive,
+    includeDeb,
+    checksumManifestName,
+    windowsPlan,
+    windowsConfig,
+    linuxConfig,
+    isccPath,
+  } = plan;
 
-  if (process.platform === 'win32') {
-    if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
-    buildBundledWindCli(staging, windowsPlan);
-    const identityDirectory = join(staging, 'identity');
-    await writeIdentity(identityDirectory, windowsConfig);
-    const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';
-    const iconOutputDir = isSparseMsix ? join(staging, 'Assets') : staging;
-    const assetArgs = [
-      ...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
-      '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-      ...(isSparseMsix ? [iconOutputDir] : ['--icons-only', iconOutputDir]),
-    ];
-    const assets = spawnSync(cargo[0], assetArgs, { stdio: 'inherit' });
-    if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Icon rendering failed');
-    if (isSparseMsix) {
-      await copyFile(join(iconOutputDir, 'windshare.ico'), join(staging, 'windshare.ico'));
-      await copyFile(join(iconOutputDir, 'windshare-app.ico'), join(staging, 'windshare-app.ico'));
-      await copyFile(
-        join(desktop, 'install', 'windows', 'register-identity.ps1'),
-        join(staging, 'register-identity.ps1'),
-      );
-    }
-    const identityBuild = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
-      '-File', join(desktop, 'install', 'build-identity.ps1'), '-Directory', staging], { stdio: 'inherit' });
-    if (identityBuild.error || identityBuild.status !== 0) throw identityBuild.error ?? new Error('Identity package build failed');
+  if (windowsPlan?.explicitVersion) {
+    // Only export an explicit version to windshare-desktop's build.rs so stamped/release
+    // builds embed exact PE FileVersion/ProductVersion while unstamped dev builds keep a
+    // stable CARGO_PKG_VERSION and avoid busting Cargo's link cache every 2 seconds.
+    process.env.WINDSHARE_PACKAGE_VERSION = windowsConfig.version;
   }
 
-  if (process.platform === 'linux') {
-    if (!artifacts.shell) throw new Error('Cargo did not report the Linux Nautilus shell extension');
-    const iconDirectory = join(staging, 'icons');
-    const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
-      '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-      '--linux', linuxConfig.appId, iconDirectory], { stdio: 'inherit' });
-    if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
-    await writeLinuxMeta(staging, linuxConfig);
-    await writeLinuxTemplates(staging, linuxConfig);
-    for (const script of ['install.sh', 'uninstall.sh', 'thunar-uca.py']) {
-      const destination = join(staging, script);
-      await copyFile(join(desktop, 'install', 'linux', script), destination);
-      await chmod(destination, 0o755);
-    }
-  }
+  const artifacts = await buildDesktop([
+    ...cargo, 'build', '--workspace', '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
+    '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
+  ]);
+  const executable = basename(artifacts.executable);
+  await mkdir(outDir, { recursive: true });
+  // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
+  // never create leftover directories inside the repository tree.
+  const staging = await mkdtemp(join(tmpdir(), 'windshare-desktop-stage-'));
+  let archive = null;
+  let hash = null;
+  let installer = null;
+  let installerSha256 = null;
+  let deb = null;
+  let debSha256 = null;
+  const manifestEntries = [];
 
-  const check = spawnSync(join(staging, executable), ['--host-check'], { cwd: staging, timeout: 60_000 });
-  if (check.error || check.status !== 0) throw check.error ?? new Error('Packaged host check failed');
-
-  if (includeArchive) {
-    archive = join(outDir, `windshare-${process.platform}-${process.arch}-${profile}.tar.gz`);
-    const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], { stdio: 'inherit' });
-    if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
-    hash = await sha256File(archive);
-    if (!archive && !installer && !deb) {
-    throw new Error('Desktop packaging produced no output artifacts');
-  }
-
-  if (checksumManifestName) {
-      manifestEntries.push({ hash, filename: basename(archive) });
+  async function recordArtifactChecksum(filePath, filename = basename(filePath)) {
+    const digest = await sha256File(filePath);
+    if (checksumManifestName) {
+      manifestEntries.push({ hash: digest, filename });
     } else {
-      await writeFile(archive + '.sha256', hash + '\n');
+      await writeFile(filePath + '.sha256', digest + '\n');
     }
+    return digest;
   }
 
-  if (process.platform === 'win32') {
-    const iscc = findInnoCompiler();
-    const mustBuildInstaller = requireInstaller || channel === 'release' || !includeArchive;
-    if (!iscc && mustBuildInstaller) {
-      throw new Error(
-        'Inno Setup compiler (ISCC.exe) is required for Windows desktop packaging (install Inno Setup 6 or set WINDSHARE_ISCC)',
-      );
+  try {
+    for (const source of [artifacts.executable, artifacts.library, ...(artifacts.shell ? [artifacts.shell] : [])]) {
+      await copyFile(source, join(staging, basename(source)));
     }
-    if (iscc) {
+    await copyFile(join(root, 'LICENSE'), join(staging, 'LICENSE'));
+    await copyFile(join(root, 'NOTICE'), join(staging, 'NOTICE'));
+    const thirdPartyLicenses = join(staging, 'THIRD_PARTY_LICENSES');
+    await mkdir(thirdPartyLicenses, { recursive: true });
+    await copyFile(join(root, 'third_party', 'pion', 'sctp', 'LICENSE'), join(thirdPartyLicenses, 'pion-sctp-LICENSE'));
+    await copyFile(
+      join(desktop, 'crates', 'windshare-ui', 'assets', 'fonts', 'OFL.txt'),
+      join(thirdPartyLicenses, 'manrope-OFL.txt'),
+    );
+    await writeFile(join(staging, 'README.txt'),
+      'WindShare desktop: keep the executable and Go host library together.\n' +
+      'Run windshare to select real files and folders, or drop a selection into the window.\n' +
+      'Uses saved wind relay/frontend settings, with in-app manual setup when needed.\n' +
+      'Closing asks before stopping unfinished shares, then waits for shutdown.\n' +
+      'Windows: run the WindShare Windows installer (.exe) to install WindShare, wind CLI, and Explorer integration.\n' +
+      'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
+      'Remove via Windows Settings (Installed apps) on Windows, or uninstall.sh / apt on Linux.\n');
+
+    if (platform === 'win32') {
+      if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
+      buildBundledWindCli(staging, windowsPlan);
+      const identityDirectory = join(staging, 'identity');
+      await writeIdentity(identityDirectory, windowsConfig);
+      const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';
+      const iconOutputDir = isSparseMsix ? join(staging, 'Assets') : staging;
+      const assetArgs = [
+        ...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
+        '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
+        ...(isSparseMsix ? [iconOutputDir] : ['--icons-only', iconOutputDir]),
+      ];
+      const assets = spawnSync(cargo[0], assetArgs, { stdio: 'inherit' });
+      if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Icon rendering failed');
+      if (isSparseMsix) {
+        await copyFile(join(iconOutputDir, 'windshare.ico'), join(staging, 'windshare.ico'));
+        await copyFile(join(iconOutputDir, 'windshare-app.ico'), join(staging, 'windshare-app.ico'));
+        await copyFile(
+          join(desktop, 'install', 'windows', 'register-identity.ps1'),
+          join(staging, 'register-identity.ps1'),
+        );
+      }
+      const identityBuild = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', join(desktop, 'install', 'build-identity.ps1'), '-Directory', staging], { stdio: 'inherit' });
+      if (identityBuild.error || identityBuild.status !== 0) throw identityBuild.error ?? new Error('Identity package build failed');
+    }
+
+    if (platform === 'linux') {
+      if (!artifacts.shell) throw new Error('Cargo did not report the Linux Nautilus shell extension');
+      const iconDirectory = join(staging, 'icons');
+      const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
+        '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
+        '--linux', linuxConfig.appId, iconDirectory], { stdio: 'inherit' });
+      if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
+      await writeLinuxMeta(staging, linuxConfig);
+      await writeLinuxTemplates(staging, linuxConfig);
+      for (const script of ['install.sh', 'uninstall.sh', 'thunar-uca.py']) {
+        const destination = join(staging, script);
+        await copyFile(join(desktop, 'install', 'linux', script), destination);
+        await chmod(destination, 0o755);
+      }
+    }
+
+    const check = spawnSync(join(staging, executable), ['--host-check'], { cwd: staging, timeout: 60_000 });
+    if (check.error || check.status !== 0) throw check.error ?? new Error('Packaged host check failed');
+
+    if (includeArchive) {
+      archive = join(outDir, `windshare-${platform}-${arch}-${profile}.tar.gz`);
+      const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], { stdio: 'inherit' });
+      if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
+      hash = await recordArtifactChecksum(archive);
+    }
+
+    if (platform === 'win32') {
       const built = await buildWindowsInstaller({
         staging,
         outputDir: outDir,
@@ -248,55 +302,45 @@ try {
         profile,
         signingThumbprint: windowsPlan.signingThumbprint,
         includeCli: true,
-        isccPath: iscc,
+        isccPath,
       });
       installer = built.installerPath;
-      installerSha256 = await sha256File(installer);
-      if (!archive && !installer && !deb) {
-    throw new Error('Desktop packaging produced no output artifacts');
-  }
-
-  if (checksumManifestName) {
-        manifestEntries.push({ hash: installerSha256, filename: built.filename });
-      } else {
-        await writeFile(installer + '.sha256', installerSha256 + '\n');
-      }
+      installerSha256 = await recordArtifactChecksum(installer, built.filename);
     }
-  }
 
-  if (process.platform === 'linux' && hasDpkgDeb()) {
-    deb = await buildDebPackage({ staging, outputDir: outDir, id: linuxConfig });
-    debSha256 = await sha256File(deb);
+    if (includeDeb) {
+      deb = await buildDebPackage({ staging, outputDir: outDir, id: linuxConfig });
+      debSha256 = await recordArtifactChecksum(deb);
+    }
+
     if (!archive && !installer && !deb) {
-    throw new Error('Desktop packaging produced no output artifacts');
-  }
-
-  if (checksumManifestName) {
-      manifestEntries.push({ hash: debSha256, filename: basename(deb) });
-    } else {
-      await writeFile(deb + '.sha256', debSha256 + '\n');
+      throw new Error('Desktop packaging produced no output artifacts');
     }
-  }
 
-  if (!archive && !installer && !deb) {
-    throw new Error('Desktop packaging produced no output artifacts');
-  }
-
-  if (checksumManifestName) {
-    if (manifestEntries.length === 0) {
-      throw new Error(`WINDSHARE_DESKTOP_CHECKSUM_MANIFEST=${checksumManifestName} requested but no artifacts were produced`);
+    if (checksumManifestName) {
+      manifestEntries.sort((left, right) => left.filename.localeCompare(right.filename, 'en'));
+      const content = manifestEntries.map(entry => `${entry.hash}  ${entry.filename}\n`).join('');
+      await writeFile(join(outDir, checksumManifestName), content, 'utf8');
     }
-    manifestEntries.sort((left, right) => left.filename.localeCompare(right.filename, 'en'));
-    const content = manifestEntries.map(entry => `${entry.hash}  ${entry.filename}\n`).join('');
-    await writeFile(join(outDir, checksumManifestName), content, 'utf8');
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
-} finally {
-  await rm(staging, { recursive: true, force: true });
+
+  console.log(JSON.stringify({
+    ...(archive ? { archive, sha256: hash } : {}),
+    ...(installer ? { installer, installerSha256, registrationMode: windowsConfig.registrationMode } : {}),
+    ...(deb ? { deb, debSha256 } : {}),
+    ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
+  }));
 }
 
-console.log(JSON.stringify({
-  ...(archive ? { archive, sha256: hash } : {}),
-  ...(installer ? { installer, installerSha256, registrationMode: windowsConfig.registrationMode } : {}),
-  ...(deb ? { deb, debSha256 } : {}),
-  ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
-}));
+function isEntrypoint(metaUrl) {
+  if (!process.argv[1]) return false;
+  const entry = resolve(process.argv[1]);
+  const self = fileURLToPath(metaUrl);
+  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
+}
+
+if (isEntrypoint(import.meta.url)) {
+  await packageDesktop(resolveDesktopPackagingPlan());
+}
