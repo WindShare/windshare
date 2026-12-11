@@ -28,19 +28,34 @@ pub enum StartupMode {
 /// shell handoff, ready for post-logging classification and full parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandardArgs {
-    arguments: Vec<OsString>,
+    state: StandardArgsState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StandardArgsState {
+    // Leading `--dispatch` already failed validation during `inspect`; retain the
+    // error so the standard path reports it after logging without re-parsing
+    // `--dispatch` or leaving an unreachable `Ok` branch in `parse_standard`.
+    MalformedDispatch(ParseError),
+    Arguments(Vec<OsString>),
 }
 
 impl StandardArgs {
     pub fn kind(&self) -> LaunchKind {
-        classify(&self.arguments)
+        match &self.state {
+            StandardArgsState::MalformedDispatch(error) => error.kind,
+            StandardArgsState::Arguments(arguments) => classify(arguments),
+        }
     }
 
     /// # Errors
     /// Returns an actionable argument error tagged with whether the caller invoked a
     /// diagnostic probe, without converting native paths to text.
     pub fn parse(self, cwd: &Path) -> Result<Launch, ParseError> {
-        parse_standard(self.arguments, cwd)
+        match self.state {
+            StandardArgsState::MalformedDispatch(error) => Err(error),
+            StandardArgsState::Arguments(arguments) => parse_standard(arguments, cwd),
+        }
     }
 }
 
@@ -93,51 +108,65 @@ impl Launch {
 
 const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
 const SHARE_DELAY_FLAG_PREFIX: &str = "--share-delay-ms=";
+const SHARE_DELAY_PREVIEW_ONLY_ERROR: &str = "--share-delay-ms can only be used with --preview";
+const FILE_MANAGER_EMPTY_SELECTION_ERROR: &str =
+    "No local files or folders were received. Please select local files or folders and try again.";
+const FILE_MANAGER_NON_LOCAL_ERROR: &str = "One or more selected items are not local files or folders. Please select local files or folders and try again.";
 
 /// Inspects raw arguments without touching the filesystem or current directory.
 ///
-/// Valid `--dispatch <endpoint>` invocations are split out up front so callers
-/// can complete single-threaded pre-handoff work before starting background
-/// threads (such as async logging). Malformed `--dispatch` invocations stay on
-/// [`StartupMode::Standard`] so they receive normal logged error reporting.
+/// Only standalone `["--dispatch", <valid-uuid>]` invocations are split out up
+/// front so callers can complete single-threaded pre-handoff work before starting
+/// background threads (such as async logging). Malformed `--dispatch` invocations
+/// stay on [`StartupMode::Standard`] so they receive normal logged error reporting.
 pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
     let arguments: Vec<OsString> = arguments.into_iter().collect();
-    dispatch_endpoint(&arguments).map_or_else(
-        || StartupMode::Standard(StandardArgs { arguments }),
-        |endpoint| StartupMode::Dispatch { endpoint },
-    )
+    if let Some((first, rest)) = arguments.split_first()
+        && first == "--dispatch"
+    {
+        return match parse_dispatch_args(rest.iter().map(OsString::as_os_str)) {
+            Ok(endpoint) => StartupMode::Dispatch { endpoint },
+            Err(error) => StartupMode::Standard(StandardArgs {
+                state: StandardArgsState::MalformedDispatch(error),
+            }),
+        };
+    }
+    StartupMode::Standard(StandardArgs {
+        state: StandardArgsState::Arguments(arguments),
+    })
 }
 
-/// Extracts the `--dispatch <endpoint>` identifier when `arguments` select
-/// shell handoff mode, without touching the filesystem or current directory.
+/// Extracts the `--dispatch <endpoint>` identifier when `arguments` strictly match
+/// `["--dispatch", <valid-uuid>]`, without touching the filesystem or current directory.
 pub fn dispatch_endpoint(arguments: &[OsString]) -> Option<String> {
-    let mut iter = arguments.iter();
-    while let Some(argument) = iter.next() {
-        match argument.to_str() {
-            Some("--compact" | "--preview") => {}
-            Some(value) if matches!(parse_share_delay(value), Some(Ok(_))) => {}
-            Some("--dispatch") => {
-                return parse_dispatch_args(iter.map(OsString::as_os_str)).ok();
-            }
-            _ => return None,
-        }
+    let (first, rest) = arguments.split_first()?;
+    if first != "--dispatch" {
+        return None;
     }
-    None
+    parse_dispatch_args(rest.iter().map(OsString::as_os_str)).ok()
 }
 
-/// Classifies leading flags before full argument parsing so platform startup
-/// hooks and pre-parse errors skip user-facing handling for diagnostic probes
-/// without treating positional file paths as flags.
+/// Classifies standalone diagnostic probes before full argument parsing so platform
+/// startup hooks and pre-parse errors skip user-facing handling without treating
+/// positional file paths or combined UI flags as diagnostic probes.
 fn classify(arguments: &[OsString]) -> LaunchKind {
-    for argument in arguments {
-        match argument.to_str() {
-            Some("--host-check" | "--identity-check") => return LaunchKind::Diagnostic,
-            Some("--compact" | "--preview") => {}
-            Some(value) if matches!(parse_share_delay(value), Some(Ok(_))) => {}
-            _ => return LaunchKind::UserFacing,
-        }
+    if arguments
+        .first()
+        .and_then(|argument| standalone_diagnostic(argument.as_os_str()))
+        .is_some()
+    {
+        LaunchKind::Diagnostic
+    } else {
+        LaunchKind::UserFacing
     }
-    LaunchKind::UserFacing
+}
+
+fn standalone_diagnostic(argument: &OsStr) -> Option<Launch> {
+    match argument.to_str()? {
+        "--host-check" => Some(Launch::HostCheck),
+        "--identity-check" => Some(Launch::IdentityCheck),
+        _ => None,
+    }
 }
 
 fn parse_dispatch_args<'a>(
@@ -158,59 +187,68 @@ fn parse_dispatch_args<'a>(
     Ok(endpoint.to_owned())
 }
 
-fn parse_standard(
-    arguments: impl IntoIterator<Item = OsString>,
-    cwd: &Path,
-) -> Result<Launch, ParseError> {
-    let mut arguments = arguments.into_iter();
-    let mut compact = false;
-    let mut preview = false;
-    let mut delay_ms = DEFAULT_PREVIEW_DELAY_MS;
+#[derive(Default)]
+struct UiFlags {
+    compact: bool,
+    preview: bool,
+    delay_ms: Option<u64>,
+}
+
+fn parse_standard(arguments: Vec<OsString>, cwd: &Path) -> Result<Launch, ParseError> {
+    let mut arguments = arguments.into_iter().peekable();
+    if let Some(diagnostic) = arguments
+        .peek()
+        .and_then(|argument| standalone_diagnostic(argument.as_os_str()))
+    {
+        let _ = arguments.next();
+        return exclusive(arguments, diagnostic).map_err(ParseError::diagnostic);
+    }
+
+    let mut flags = UiFlags::default();
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
-            Some("--host-check") => {
-                return exclusive(arguments, Launch::HostCheck).map_err(ParseError::diagnostic);
+            Some(flag @ ("--dispatch" | "--host-check" | "--identity-check")) => {
+                return Err(ParseError::user_facing(format!(
+                    "{flag} cannot be combined with other launch flags"
+                )));
             }
-            Some("--identity-check") => {
-                return exclusive(arguments, Launch::IdentityCheck).map_err(ParseError::diagnostic);
-            }
-            Some("--dispatch") => {
-                let remaining: Vec<OsString> = arguments.collect();
-                match parse_dispatch_args(remaining.iter().map(OsString::as_os_str)) {
-                    Err(error) => return Err(error),
-                    Ok(_) => {
-                        return Err(ParseError::user_facing(
-                            "Shell dispatch handoff must be intercepted before standard launch parsing"
-                                .into(),
-                        ));
-                    }
-                }
-            }
-            Some("--compact") => compact = true,
-            Some("--preview") => preview = true,
-            Some("--live-share") if !preview => {
-                return share_launch(arguments, cwd, EntrySource::CommandLine, compact)
-                    .map_err(ParseError::user_facing);
-            }
-            Some("--file-manager-share") if !preview => {
-                return share_launch(arguments, cwd, EntrySource::FileManager, compact)
+            Some("--compact") => flags.compact = true,
+            Some("--preview") => flags.preview = true,
+            Some(flag @ ("--live-share" | "--file-manager-share")) => {
+                let source = if flag == "--live-share" {
+                    EntrySource::CommandLine
+                } else {
+                    EntrySource::FileManager
+                };
+                return share_launch(arguments, cwd, source, flag, &flags)
                     .map_err(ParseError::user_facing);
             }
             Some(value) => match parse_share_delay(value) {
-                Some(Ok(parsed)) => delay_ms = parsed,
+                Some(Ok(parsed)) => flags.delay_ms = Some(parsed),
                 Some(Err(message)) => return Err(ParseError::user_facing(message.into())),
                 None => return Err(unsupported_argument(argument.as_os_str())),
             },
             None => return Err(unsupported_argument(argument.as_os_str())),
         }
     }
-    Ok(if preview {
-        Launch::Preview { compact, delay_ms }
-    } else {
-        Launch::Application {
-            activation: Activation::ShowWindow,
-            compact,
-        }
+    finish_window_launch(&flags)
+}
+
+fn finish_window_launch(flags: &UiFlags) -> Result<Launch, ParseError> {
+    if flags.preview {
+        return Ok(Launch::Preview {
+            compact: flags.compact,
+            delay_ms: flags.delay_ms.unwrap_or(DEFAULT_PREVIEW_DELAY_MS),
+        });
+    }
+    if flags.delay_ms.is_some() {
+        return Err(ParseError::user_facing(
+            SHARE_DELAY_PREVIEW_ONLY_ERROR.into(),
+        ));
+    }
+    Ok(Launch::Application {
+        activation: Activation::ShowWindow,
+        compact: flags.compact,
     })
 }
 
@@ -233,16 +271,28 @@ fn share_launch(
     arguments: impl Iterator<Item = OsString>,
     cwd: &Path,
     source: EntrySource,
-    compact: bool,
+    flag: &str,
+    flags: &UiFlags,
 ) -> Result<Launch, String> {
+    if flags.preview {
+        return Err(format!("{flag} cannot be combined with --preview"));
+    }
+    if flags.delay_ms.is_some() {
+        return Err(SHARE_DELAY_PREVIEW_ONLY_ERROR.into());
+    }
     let roots = arguments
-        .map(|path| absolute(PathBuf::from(path), cwd))
+        .map(|path| absolute(PathBuf::from(path), cwd, source))
         .collect::<Result<Vec<_>, _>>()?;
+    // File managers using unquoted `%F` (such as Thunar) expand to zero arguments
+    // when none of the selected items resolve to a local filesystem path.
+    if roots.is_empty() && source == EntrySource::FileManager {
+        return Err(FILE_MANAGER_EMPTY_SELECTION_ERROR.into());
+    }
     let intent = ShareIntent::new(source, roots);
     intent.validate()?;
     Ok(Launch::Application {
         activation: Activation::ShareSelection(intent),
-        compact,
+        compact: flags.compact,
     })
 }
 
@@ -257,9 +307,15 @@ fn exclusive(
     }
 }
 
-fn absolute(path: PathBuf, cwd: &Path) -> Result<PathBuf, String> {
+fn absolute(path: PathBuf, cwd: &Path, source: EntrySource) -> Result<PathBuf, String> {
     if path.as_os_str().is_empty() {
-        return Err("A selected path is empty".into());
+        // Nemo actions with `Quote=double` expand non-local `%F` entries to `""`
+        // (empty arguments) rather than omitting them.
+        return Err(match source {
+            EntrySource::FileManager => FILE_MANAGER_NON_LOCAL_ERROR,
+            _ => "A selected path is empty",
+        }
+        .into());
     }
     #[cfg(windows)]
     if !path.is_absolute()

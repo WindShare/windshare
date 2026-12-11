@@ -183,39 +183,86 @@ fn invalid_and_oversized_selections_are_never_truncated() {
 #[test]
 fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
     let cwd = root("invoker");
-    for (args, expected_kind) in [
-        (vec!["--live-share"], launch::LaunchKind::UserFacing),
-        (vec!["--file-manager-share"], launch::LaunchKind::UserFacing),
+    for (args, expected_kind, expected_message) in [
         (
-            vec!["--compact", "--file-manager-share"],
+            vec!["--live-share"],
             launch::LaunchKind::UserFacing,
+            "Select at least one file or folder",
         ),
-        (vec!["--dispatch"], launch::LaunchKind::UserFacing),
+        (
+            vec!["--dispatch"],
+            launch::LaunchKind::UserFacing,
+            "Missing dispatcher endpoint",
+        ),
         (
             vec!["--compact", "--dispatch", "not-a-uuid"],
             launch::LaunchKind::UserFacing,
+            "--dispatch cannot be combined with other launch flags",
         ),
         (
             vec!["--dispatch", "--host-check"],
             launch::LaunchKind::UserFacing,
+            "Invalid dispatcher endpoint",
         ),
         (
             vec!["--preview", "--live-share", "file"],
             launch::LaunchKind::UserFacing,
+            "--live-share cannot be combined with --preview",
         ),
         (
             vec!["--preview", "--file-manager-share", "file"],
             launch::LaunchKind::UserFacing,
+            "--file-manager-share cannot be combined with --preview",
+        ),
+        (
+            vec!["--share-delay-ms=0"],
+            launch::LaunchKind::UserFacing,
+            "--share-delay-ms can only be used with --preview",
+        ),
+        (
+            vec!["--share-delay-ms=0", "--live-share", "file"],
+            launch::LaunchKind::UserFacing,
+            "--share-delay-ms can only be used with --preview",
+        ),
+        (
+            vec!["--share-delay-ms=0", "--file-manager-share", "file"],
+            launch::LaunchKind::UserFacing,
+            "--share-delay-ms can only be used with --preview",
         ),
         (
             vec!["--share-delay-ms=invalid", "--host-check"],
             launch::LaunchKind::UserFacing,
+            "--share-delay-ms requires an unsigned integer",
         ),
-        (vec!["--unknown"], launch::LaunchKind::UserFacing),
-        (vec!["--host-check", "file"], launch::LaunchKind::Diagnostic),
+        (
+            vec!["--compact", "--host-check"],
+            launch::LaunchKind::UserFacing,
+            "--host-check cannot be combined with other launch flags",
+        ),
+        (
+            vec!["--preview", "--host-check"],
+            launch::LaunchKind::UserFacing,
+            "--host-check cannot be combined with other launch flags",
+        ),
         (
             vec!["--compact", "--identity-check", "extra"],
+            launch::LaunchKind::UserFacing,
+            "--identity-check cannot be combined with other launch flags",
+        ),
+        (
+            vec!["--unknown"],
+            launch::LaunchKind::UserFacing,
+            "Unsupported launch argument: --unknown",
+        ),
+        (
+            vec!["--host-check", "file"],
             launch::LaunchKind::Diagnostic,
+            "Unexpected arguments after the launch mode",
+        ),
+        (
+            vec!["--identity-check", "extra"],
+            launch::LaunchKind::Diagnostic,
+            "Unexpected arguments after the launch mode",
         ),
     ] {
         let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
@@ -223,18 +270,33 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
         assert_eq!(standard.kind(), expected_kind);
         let error = standard.parse(&cwd).err().expect("parse error");
         assert_eq!(error.kind, expected_kind);
+        assert_eq!(error.message, expected_message);
     }
 
-    for diagnostic_args in [
-        vec!["--host-check"],
-        vec!["--identity-check"],
-        vec!["--compact", "--host-check"],
-    ] {
+    for diagnostic_args in [vec!["--host-check"], vec!["--identity-check"]] {
         let os_args: Vec<OsString> = diagnostic_args.into_iter().map(OsString::from).collect();
         let standard = inspect_standard(os_args);
         assert_eq!(standard.kind(), launch::LaunchKind::Diagnostic);
         let parsed = standard.parse(&cwd).unwrap();
         assert_eq!(parsed.kind(), launch::LaunchKind::Diagnostic);
+    }
+
+    for (preview_args, expected_compact, expected_delay_ms) in [
+        (vec!["--preview", "--share-delay-ms=250"], false, 250),
+        (
+            vec!["--share-delay-ms=250", "--compact", "--preview"],
+            true,
+            250,
+        ),
+    ] {
+        let os_args: Vec<OsString> = preview_args.into_iter().map(OsString::from).collect();
+        let standard = inspect_standard(os_args);
+        assert_eq!(standard.kind(), launch::LaunchKind::UserFacing);
+        assert!(matches!(
+            standard.parse(&cwd).unwrap(),
+            launch::Launch::Preview { compact, delay_ms }
+                if compact == expected_compact && delay_ms == expected_delay_ms
+        ));
     }
 
     let literal_flag_file = ["--live-share", "--host-check"].map(OsString::from);
@@ -247,26 +309,54 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
 }
 
 #[test]
+fn file_manager_empty_or_non_local_selections_return_actionable_errors() {
+    let cwd = root("invoker");
+    for (args, expected_message) in [
+        (
+            vec!["--file-manager-share"],
+            "No local files or folders were received. Please select local files or folders and try again.",
+        ),
+        (
+            vec!["--compact", "--file-manager-share"],
+            "No local files or folders were received. Please select local files or folders and try again.",
+        ),
+        (
+            vec!["--file-manager-share", ""],
+            "One or more selected items are not local files or folders. Please select local files or folders and try again.",
+        ),
+        (
+            vec!["--file-manager-share", "local.txt", ""],
+            "One or more selected items are not local files or folders. Please select local files or folders and try again.",
+        ),
+        (vec!["--live-share"], "Select at least one file or folder"),
+        (vec!["--live-share", ""], "A selected path is empty"),
+    ] {
+        let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+        let standard = inspect_standard(os_args);
+        assert_eq!(standard.kind(), launch::LaunchKind::UserFacing);
+        let error = standard.parse(&cwd).err().expect("selection error");
+        assert_eq!(error.kind, launch::LaunchKind::UserFacing);
+        assert_eq!(error.message, expected_message);
+    }
+}
+
+#[test]
 fn dispatch_endpoint_and_startup_inspect_split_valid_dispatch_only() {
     let valid_id = uuid::Uuid::new_v4().to_string();
     let cwd = root("invoker");
 
-    for valid_args in [
-        vec!["--dispatch", valid_id.as_str()],
-        vec!["--compact", "--dispatch", valid_id.as_str()],
-        vec!["--preview", "--dispatch", valid_id.as_str()],
-        vec!["--share-delay-ms=0", "--dispatch", valid_id.as_str()],
-    ] {
-        let os_args: Vec<OsString> = valid_args.into_iter().map(OsString::from).collect();
-        assert_eq!(
-            launch::dispatch_endpoint(&os_args).as_deref(),
-            Some(valid_id.as_str())
-        );
-        assert!(matches!(
-            launch::inspect(os_args),
-            launch::StartupMode::Dispatch { endpoint } if endpoint == valid_id
-        ));
-    }
+    let valid_args: Vec<OsString> = ["--dispatch", valid_id.as_str()]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    assert_eq!(
+        launch::dispatch_endpoint(&valid_args).as_deref(),
+        Some(valid_id.as_str())
+    );
+    assert!(matches!(
+        launch::inspect(valid_args),
+        launch::StartupMode::Dispatch { endpoint } if endpoint == valid_id
+    ));
 
     for (malformed_dispatch, expected_message) in [
         (vec!["--dispatch"], "Missing dispatcher endpoint"),
@@ -277,6 +367,18 @@ fn dispatch_endpoint_and_startup_inspect_split_valid_dispatch_only() {
         (
             vec!["--dispatch", valid_id.as_str(), "extra"],
             "Unexpected arguments after the launch mode",
+        ),
+        (
+            vec!["--compact", "--dispatch", valid_id.as_str()],
+            "--dispatch cannot be combined with other launch flags",
+        ),
+        (
+            vec!["--preview", "--dispatch", valid_id.as_str()],
+            "--dispatch cannot be combined with other launch flags",
+        ),
+        (
+            vec!["--share-delay-ms=0", "--dispatch", valid_id.as_str()],
+            "--dispatch cannot be combined with other launch flags",
         ),
         (
             vec!["--share-delay-ms=invalid", "--dispatch", valid_id.as_str()],
