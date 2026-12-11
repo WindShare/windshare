@@ -1,6 +1,8 @@
 mod channel;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
-mod dispatch;
+mod delivery;
+#[cfg(any(windows, target_os = "linux"))]
+mod handoff;
 mod intent;
 pub mod launch;
 #[cfg(target_os = "linux")]

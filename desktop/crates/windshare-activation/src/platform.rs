@@ -89,7 +89,7 @@ pub fn deliver(
 ) -> anyhow::Result<()> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        crate::dispatch::deliver(scope, activation, activation_token, executable)
+        crate::delivery::deliver(scope, activation, activation_token, executable)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {

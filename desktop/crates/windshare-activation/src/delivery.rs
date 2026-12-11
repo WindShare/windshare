@@ -4,25 +4,12 @@ use crate::{
     server::{ExchangeFailure, exchange},
     transport::{ExitOutcome, OwnerProcess, Transport},
 };
-#[cfg(any(windows, target_os = "linux", test))]
-use crate::{DispatchAck, DispatchEnvelope, transport::Channel};
-#[cfg(any(windows, target_os = "linux"))]
-use std::{
-    io,
-    process::{Child, ExitStatus},
-};
 use std::{
     path::Path,
     time::{Duration, Instant},
 };
 
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(any(windows, target_os = "linux"))]
-pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(any(windows, target_os = "linux"))]
-pub const REJECT_REAP_GRACE: Duration = Duration::from_millis(250);
-#[cfg(any(windows, target_os = "linux"))]
-const REAP_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
 // Cap owner spawns so a broken executable or race loop can never turn into a
 // 30-second process/notification storm. Two attempts allow one clean retry when
@@ -43,7 +30,7 @@ pub fn deliver<T: Transport>(
         activation,
         activation_token,
         executable,
-        DISPATCH_TIMEOUT,
+        DELIVERY_TIMEOUT,
         RETRY_INTERVAL,
     )
 }
@@ -271,108 +258,6 @@ const fn activation_id(activation: &Activation) -> Option<IntentId> {
     }
 }
 
-#[cfg(any(windows, target_os = "linux", test))]
-pub enum HandoffSendError {
-    /// Dispatcher cooperatively rejected the handoff and is exiting cleanly.
-    Rejected(String),
-    /// Transport, peer verification, or timeout failure before an explicit reply.
-    Transport(anyhow::Error),
-}
-
-/// Transfers a shell handoff envelope and waits for explicit acceptance or rejection.
-/// # Errors
-/// Distinguishes a cooperative [`DispatchAck::Rejected`] from transport failures so
-/// callers can let a cleanly exiting dispatcher flush diagnostics before reaping it.
-#[cfg(any(windows, target_os = "linux", test))]
-pub fn send_handoff<C: Channel>(
-    channel: &C,
-    envelope: &DispatchEnvelope,
-    deadline: Instant,
-) -> Result<(), HandoffSendError> {
-    channel
-        .send(envelope, deadline)
-        .map_err(HandoffSendError::Transport)?;
-    match channel
-        .receive::<DispatchAck>(deadline)
-        .map_err(HandoffSendError::Transport)?
-    {
-        DispatchAck::Accepted => channel
-            .send(&(), deadline)
-            .map_err(HandoffSendError::Transport),
-        DispatchAck::Rejected(message) => {
-            let reason = DispatchAck::normalize_rejection_message(message);
-            tracing::warn!(event = "activation.dispatcher_rejected", reason = %reason);
-            Err(HandoffSendError::Rejected(reason))
-        }
-    }
-}
-
-/// Receives and validates a shell handoff envelope, runs `before_ack` (such as
-/// Linux single-threaded self-detachment), and sends back an explicit `DispatchAck`.
-///
-/// Post-connect decoding, validation, or `before_ack` failures send a best-effort
-/// [`DispatchAck::Rejected`] before returning the original error so the invoking file
-/// manager can surface the concrete failure instead of a generic socket EOF.
-/// # Errors
-/// Returns envelope decode, validation, `before_ack`, or acknowledgment I/O failures.
-#[cfg(any(windows, target_os = "linux", test))]
-pub fn receive_handoff<C: Channel, F>(
-    channel: &C,
-    deadline: Instant,
-    before_ack: F,
-) -> anyhow::Result<DispatchEnvelope>
-where
-    F: FnOnce() -> anyhow::Result<()>,
-{
-    let envelope = match receive_and_prepare(channel, deadline, before_ack) {
-        Ok(envelope) => envelope,
-        Err(error) => {
-            // Best-effort rejection: never let a broken peer socket mask the root error.
-            let _ = channel.send(&DispatchAck::rejected(format!("{error:#}")), deadline);
-            return Err(error);
-        }
-    };
-    channel.send(&DispatchAck::Accepted, deadline)?;
-    let _: () = channel.receive(deadline)?;
-    Ok(envelope)
-}
-
-#[cfg(any(windows, target_os = "linux", test))]
-fn receive_and_prepare<C: Channel, F>(
-    channel: &C,
-    deadline: Instant,
-    before_ack: F,
-) -> anyhow::Result<DispatchEnvelope>
-where
-    F: FnOnce() -> anyhow::Result<()>,
-{
-    let envelope: DispatchEnvelope = channel.receive(deadline)?;
-    if let Activation::ShareSelection(intent) = &envelope.activation {
-        intent.validate().map_err(anyhow::Error::msg)?;
-    }
-    before_ack()?;
-    Ok(envelope)
-}
-
-/// Polls a direct child process until it exits or `deadline` elapses.
-/// # Errors
-/// Returns OS errors from `Child::try_wait`.
-#[cfg(any(windows, target_os = "linux"))]
-pub fn wait_child_exit_until(
-    child: &mut Child,
-    deadline: Instant,
-) -> io::Result<Option<ExitStatus>> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(None);
-        };
-        std::thread::sleep(remaining.min(REAP_POLL_INTERVAL));
-    }
-}
-
 #[cfg(test)]
-#[path = "dispatch_tests.rs"]
+#[path = "delivery_tests.rs"]
 mod tests;

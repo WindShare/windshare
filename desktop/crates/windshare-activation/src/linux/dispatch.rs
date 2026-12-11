@@ -1,10 +1,7 @@
 use super::{ACTIVATION_TOKEN_ENV, InstanceOwner, Scope, process};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
-    dispatch::{
-        HandoffSendError, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, receive_handoff, send_handoff,
-        wait_child_exit_until,
-    },
+    handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
     transport::{AcceptOutcome, Transport},
     unix::socket::{Connection, Listener},
 };
@@ -136,15 +133,15 @@ pub(super) fn from_shell_in_scope_with_timeout(
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + timeout;
-    let result = (|| -> Result<(), HandoffSendError> {
-        let connection = accept_from_child(&listener, &mut child, deadline)
-            .map_err(HandoffSendError::Transport)?;
+    let result = (|| -> Result<(), SendError> {
+        let connection =
+            accept_from_child(&listener, &mut child, deadline).map_err(SendError::Transport)?;
         if connection.peer.pid != child.id() {
-            return Err(HandoffSendError::Transport(anyhow::anyhow!(
+            return Err(SendError::Transport(anyhow::anyhow!(
                 "Unexpected dispatcher process"
             )));
         }
-        send_handoff(&connection, &envelope, deadline)
+        handoff::send(&connection, &envelope, deadline)
     })();
     match result {
         Ok(()) => {
@@ -155,7 +152,7 @@ pub(super) fn from_shell_in_scope_with_timeout(
             );
             Ok(())
         }
-        Err(HandoffSendError::Rejected(message)) => {
+        Err(SendError::Rejected(message)) => {
             reap_direct_child(
                 &mut child,
                 Instant::now() + REJECT_REAP_GRACE,
@@ -163,7 +160,7 @@ pub(super) fn from_shell_in_scope_with_timeout(
             );
             Err(anyhow::anyhow!("{message}"))
         }
-        Err(HandoffSendError::Transport(error)) => {
+        Err(SendError::Transport(error)) => {
             terminate_direct_child(&mut child);
             Err(error)
         }
@@ -208,7 +205,7 @@ where
     // detached background child owns delivery and the direct parent has exited `0`.
     // Linux captures `SO_PEERCRED` at `connect()` time, so the host's peer PID
     // verification already bound to the direct child.
-    let envelope = receive_handoff(&connection, deadline, || {
+    let envelope = handoff::receive(&connection, deadline, || {
         detach().map_err(anyhow::Error::from)
     })?;
     drop(connection);

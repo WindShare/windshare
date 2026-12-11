@@ -89,7 +89,7 @@ fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyho
     operation.ReportDataRetrieved()?;
     tracing::info!(event = "activation.system_data_retrieved", intent_id = %intent.id, count,
         elapsed_ms = started.elapsed().as_millis());
-    crate::dispatch::deliver(
+    crate::delivery::deliver(
         &Scope::current()?,
         &Activation::ShareSelection(intent.clone()),
         None,
