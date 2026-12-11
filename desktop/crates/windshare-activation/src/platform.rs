@@ -133,49 +133,120 @@ pub fn receive_dispatch(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
     }
 }
 
-/// Reports whether a newly opened cold-start window needs an explicit deferred
-/// native presentation after GPUI creates the window.
+/// Why the application is asking the platform to bring its main window to the foreground.
 ///
-/// On Windows, Explorer shell launches pass foreground permission via
-/// `AllowSetForegroundWindow` before the window exists and GPUI's
-/// `App::activate` is a no-op, so deferring [`present_window`] provides the
-/// `SetForegroundWindow` fallback and records `activation.window_presented`.
-/// On Linux Wayland, GPUI consumes the single-use `XDG_ACTIVATION_TOKEN`
-/// during initial window creation, so a follow-up tokenless presentation would
-/// compete with startup activation.
+/// `External(None)` and `InAppRecovery` currently share the same tokenless focus-recovery
+/// policy on every platform, but stay distinct so telemetry and future platform policies
+/// can tell external activations apart from in-app recovery.
 #[cfg(feature = "window")]
-pub const fn needs_cold_start_presentation() -> bool {
-    cfg!(windows)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentTrigger<'a> {
+    /// Initial window creation during a cold launch.
+    ColdStart,
+    /// Single-instance activation forwarded from another process, optionally carrying a
+    /// compositor-issued foreground token (such as Wayland `XDG_ACTIVATION_TOKEN`).
+    External(Option<&'a ActivationToken>),
+    /// In-app share completion (picker or drag-and-drop) whose window may have lost focus.
+    InAppRecovery,
 }
 
-/// Presents the application's native window using platform-specific foreground APIs.
-///
-/// Returns `true` when the platform handled presentation and callers should skip
-/// issuing a competing fallback activation request.
+#[cfg(feature = "window")]
+impl PresentTrigger<'_> {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ColdStart => "cold_start",
+            Self::External(Some(_)) => "external_with_token",
+            Self::External(None) => "external",
+            Self::InAppRecovery => "in_app_recovery",
+        }
+    }
+}
+
+/// Outcome returned by [`present_window`] indicating whether callers should still
+/// trigger GPUI's generic window and application activation fallback.
+#[cfg(feature = "window")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentAction {
+    /// Native presentation either completed or intentionally suppressed activation.
+    Handled,
+    /// Callers should fall back to GPUI window/application activation.
+    FallbackActivate,
+}
+
+#[cfg(feature = "window")]
+impl PresentAction {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Handled => "handled",
+            Self::FallbackActivate => "fallback_activate",
+        }
+    }
+}
+
+/// Presents the application's native window according to platform foreground policy.
 #[cfg(feature = "window")]
 pub fn present_window<W: HasWindowHandle + HasDisplayHandle>(
     window: &W,
-    activation_token: Option<&ActivationToken>,
-) -> bool {
+    trigger: PresentTrigger<'_>,
+    is_foreground: bool,
+) -> PresentAction {
     #[cfg(windows)]
     {
-        let _ = activation_token;
-        if let Ok(raw_window_handle::RawWindowHandle::Win32(handle)) =
-            window.window_handle().map(|handle| handle.as_raw())
-        {
-            crate::windows::window::present(handle.hwnd.get());
-            return true;
+        // `windows::window::present` is idempotent on already-foreground windows and avoids
+        // GPUI's asynchronous `WM_ACTIVATE` lag, so never gate it on `is_foreground` or fall
+        // back to GPUI's `activate_window()` (which injects synthetic `SendInput(VK_MENU)`).
+        let _ = is_foreground;
+        match window.window_handle().map(|handle| handle.as_raw()) {
+            Ok(raw_window_handle::RawWindowHandle::Win32(handle)) => {
+                crate::windows::window::present(handle.hwnd.get(), trigger.label());
+            }
+            Ok(other) => {
+                tracing::warn!(
+                    event = "activation.window_present_unavailable",
+                    trigger = trigger.label(),
+                    handle = ?other
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "activation.window_present_unavailable",
+                    trigger = trigger.label(),
+                    %error
+                );
+            }
         }
-        false
+        PresentAction::Handled
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux::window::present(window, activation_token)
+        crate::linux::window::present(window, trigger, is_foreground)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (window, activation_token);
-        false
+        let _ = window;
+        let action = default_present_action(trigger, is_foreground);
+        tracing::debug!(
+            event = "activation.window_present_policy",
+            platform = "default",
+            trigger = trigger.label(),
+            is_foreground,
+            action = action.label()
+        );
+        action
+    }
+}
+
+#[cfg(all(feature = "window", any(not(any(windows, target_os = "linux")), test)))]
+const fn default_present_action(trigger: PresentTrigger<'_>, is_foreground: bool) -> PresentAction {
+    match trigger {
+        PresentTrigger::ColdStart => PresentAction::FallbackActivate,
+        PresentTrigger::External(_) | PresentTrigger::InAppRecovery => {
+            if is_foreground {
+                PresentAction::Handled
+            } else {
+                PresentAction::FallbackActivate
+            }
+        }
     }
 }
 
@@ -194,3 +265,7 @@ pub fn show_failure_before_exit(message: &str) {
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = message;
 }
+
+#[cfg(all(test, feature = "window"))]
+#[path = "platform_tests.rs"]
+mod tests;

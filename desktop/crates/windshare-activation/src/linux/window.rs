@@ -1,29 +1,138 @@
 #[cfg(feature = "window")]
-use crate::ActivationToken;
+use crate::{ActivationToken, PresentAction, PresentTrigger};
 #[cfg(feature = "window")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 
-/// Activates a Wayland toplevel surface using a compositor-issued `XDG_ACTIVATION_TOKEN`.
-///
-/// Returns `true` when the token was submitted via `xdg-activation-v1`, signaling callers
-/// to avoid issuing a competing unprivileged activation request.
+#[cfg(feature = "window")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowProtocol {
+    Wayland,
+    X11,
+    Other,
+}
+
+#[cfg(feature = "window")]
+impl WindowProtocol {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Wayland => "wayland",
+            Self::X11 => "x11",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[cfg(feature = "window")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinuxPresentPlan<'a> {
+    WaylandToken(&'a ActivationToken),
+    Action(PresentAction),
+}
+
+#[cfg(feature = "window")]
+const fn window_protocol(handle: Option<RawWindowHandle>) -> WindowProtocol {
+    match handle {
+        Some(RawWindowHandle::Wayland(_)) => WindowProtocol::Wayland,
+        Some(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)) => WindowProtocol::X11,
+        _ => WindowProtocol::Other,
+    }
+}
+
+#[cfg(feature = "window")]
+const fn fallback_if_background(is_foreground: bool) -> PresentAction {
+    if is_foreground {
+        PresentAction::Handled
+    } else {
+        PresentAction::FallbackActivate
+    }
+}
+
+#[cfg(feature = "window")]
+const fn plan_present(
+    protocol: WindowProtocol,
+    trigger: PresentTrigger<'_>,
+    is_foreground: bool,
+) -> LinuxPresentPlan<'_> {
+    match (protocol, trigger) {
+        // GPUI already consumes the startup `XDG_ACTIVATION_TOKEN` when creating
+        // the initial Wayland toplevel; an extra unprivileged activation would
+        // compete with startup focus or flash the taskbar.
+        (WindowProtocol::Wayland | WindowProtocol::Other, PresentTrigger::ColdStart) => {
+            LinuxPresentPlan::Action(PresentAction::Handled)
+        }
+        // Always consume compositor-issued tokens even if already focused so
+        // Wayland desktops end their launch feedback.
+        (WindowProtocol::Wayland, PresentTrigger::External(Some(token))) => {
+            LinuxPresentPlan::WaylandToken(token)
+        }
+        // X11 maps the initial window without startup-notification focus transfer;
+        // send `_NET_ACTIVE_WINDOW` via GPUI on cold start to bring it forward.
+        (WindowProtocol::X11, PresentTrigger::ColdStart) => {
+            LinuxPresentPlan::Action(PresentAction::FallbackActivate)
+        }
+        (
+            WindowProtocol::Wayland | WindowProtocol::X11 | WindowProtocol::Other,
+            PresentTrigger::External(_) | PresentTrigger::InAppRecovery,
+        ) => LinuxPresentPlan::Action(fallback_if_background(is_foreground)),
+    }
+}
+
+#[cfg(feature = "window")]
+const fn wayland_token_outcome(activated: bool, is_foreground: bool) -> PresentAction {
+    if activated {
+        PresentAction::Handled
+    } else {
+        fallback_if_background(is_foreground)
+    }
+}
+
+/// Presents a Linux window according to whether it runs under Wayland or X11.
 #[cfg(feature = "window")]
 pub fn present<W: HasWindowHandle + HasDisplayHandle>(
     window: &W,
-    activation_token: Option<&ActivationToken>,
-) -> bool {
-    let Some(token) = activation_token else {
-        return false;
-    };
-    let Ok(RawWindowHandle::Wayland(window_handle)) =
-        window.window_handle().map(|handle| handle.as_raw())
-    else {
-        return false;
+    trigger: PresentTrigger<'_>,
+    is_foreground: bool,
+) -> PresentAction {
+    let raw_window = window.window_handle().ok().map(|handle| handle.as_raw());
+    let protocol = window_protocol(raw_window);
+    match plan_present(protocol, trigger, is_foreground) {
+        LinuxPresentPlan::Action(action) => {
+            tracing::debug!(
+                event = "activation.window_present_policy",
+                protocol = protocol.label(),
+                trigger = trigger.label(),
+                is_foreground,
+                action = action.label()
+            );
+            action
+        }
+        LinuxPresentPlan::WaylandToken(token) => {
+            present_wayland_token(window, raw_window, trigger, token, is_foreground)
+        }
+    }
+}
+
+#[cfg(feature = "window")]
+fn present_wayland_token<W: HasDisplayHandle>(
+    window: &W,
+    raw_window: Option<RawWindowHandle>,
+    trigger: PresentTrigger<'_>,
+    token: &ActivationToken,
+    is_foreground: bool,
+) -> PresentAction {
+    let Some(RawWindowHandle::Wayland(window_handle)) = raw_window else {
+        return wayland_token_outcome(false, is_foreground);
     };
     let Ok(RawDisplayHandle::Wayland(display_handle)) =
         window.display_handle().map(|handle| handle.as_raw())
     else {
-        return false;
+        tracing::warn!(
+            event = "activation.window_present_unavailable",
+            protocol = "wayland",
+            trigger = trigger.label(),
+            reason = "missing_wayland_display_handle"
+        );
+        return wayland_token_outcome(false, is_foreground);
     };
     match wayland_activate(
         display_handle.display.as_ptr(),
@@ -31,20 +140,26 @@ pub fn present<W: HasWindowHandle + HasDisplayHandle>(
         token.as_str(),
     ) {
         Ok(activated) => {
+            let action = wayland_token_outcome(activated, is_foreground);
             tracing::info!(
                 event = "activation.window_presented",
                 protocol = "wayland",
-                activated
+                trigger = trigger.label(),
+                activated,
+                action = action.label()
             );
-            activated
+            action
         }
         Err(error) => {
+            let action = wayland_token_outcome(false, is_foreground);
             tracing::warn!(
                 event = "activation.window_present_failed",
                 protocol = "wayland",
+                trigger = trigger.label(),
+                action = action.label(),
                 %error
             );
-            false
+            action
         }
     }
 }
@@ -155,3 +270,7 @@ fn wayland_activate(
         Ok(true)
     })
 }
+
+#[cfg(all(test, feature = "window"))]
+#[path = "window_tests.rs"]
+mod tests;

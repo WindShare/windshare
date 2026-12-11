@@ -184,8 +184,11 @@ fn run_owner(
                 let runtime =
                     Runtime::native(application_controller, event_application, window, cx);
                 let mut desktop = Desktop::new(window, runtime, cx);
-                let foreground = desktop.consume_activations(window, cx);
-                Desktop::present_cold_start_if_needed(foreground, window, cx);
+                desktop.consume_activations_or_present(
+                    presentation::FallbackPresentation::ColdStart,
+                    window,
+                    cx,
+                );
                 desktop
             })
         })

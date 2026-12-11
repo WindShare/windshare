@@ -1,6 +1,7 @@
 use super::{
     RunError,
-    presentation::{ForegroundDisposition, should_present_cold_start_window},
+    application::ForegroundRequest,
+    presentation::{DeferredPresentation, FallbackPresentation, resolve_presentation},
     run_or_forward,
 };
 use std::path::PathBuf;
@@ -116,25 +117,31 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
 }
 
 #[test]
-fn cold_start_presentation_runs_only_when_platform_requires_it_and_none_was_scheduled() {
-    assert!(should_present_cold_start_window(
-        ForegroundDisposition::Unchanged,
-        true,
-    ));
-    assert!(!should_present_cold_start_window(
-        ForegroundDisposition::Scheduled,
-        true,
-    ));
-    assert!(!should_present_cold_start_window(
-        ForegroundDisposition::Unchanged,
-        false,
-    ));
-    assert!(!should_present_cold_start_window(
-        ForegroundDisposition::Scheduled,
-        false,
-    ));
+fn presentation_resolution_prefers_external_requests_and_falls_back_when_absent() {
+    let token = ActivationToken::parse("tok-resolve").expect("valid token");
+
+    assert_eq!(resolve_presentation(None, None), None);
     assert_eq!(
-        windshare_activation::needs_cold_start_presentation(),
-        cfg!(windows)
+        resolve_presentation(None, Some(FallbackPresentation::ColdStart)),
+        Some(DeferredPresentation::ColdStart)
     );
+    assert_eq!(
+        resolve_presentation(None, Some(FallbackPresentation::InAppRecovery)),
+        Some(DeferredPresentation::InAppRecovery)
+    );
+
+    for fallback in [
+        None,
+        Some(FallbackPresentation::ColdStart),
+        Some(FallbackPresentation::InAppRecovery),
+    ] {
+        assert_eq!(
+            resolve_presentation(Some(ForegroundRequest::Focus), fallback),
+            Some(DeferredPresentation::External(None))
+        );
+        assert_eq!(
+            resolve_presentation(Some(ForegroundRequest::WithToken(token.clone())), fallback),
+            Some(DeferredPresentation::External(Some(token.clone())))
+        );
+    }
 }

@@ -71,12 +71,6 @@ pub struct PendingPresentations {
     pub foreground: Option<ForegroundRequest>,
 }
 
-impl PendingPresentations {
-    pub const fn is_empty(&self) -> bool {
-        self.shares.is_empty() && self.foreground.is_none()
-    }
-}
-
 fn merge_foreground(
     current: &mut Option<ForegroundRequest>,
     incoming: Option<ForegroundRequest>,
