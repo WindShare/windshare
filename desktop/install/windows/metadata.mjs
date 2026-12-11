@@ -108,8 +108,8 @@ export function windowsPackageMetadata({
     verbKey: isRelease ? 'WindShare.Share' : 'WindShare.Share.Development',
     innoAppId: isRelease ? '4B8359A6-9125-42F7-B7C5-8E77492E8C0B' : '9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2',
     // Keep release and development install directories as non-nested siblings; release shares
-    // `%LOCALAPPDATA%\Programs\WindShare` with standalone `wind` CLI so bundled `wind.exe`
-    // upgrades in place without PATH shadowing or firewall-preference drift.
+    // `%LOCALAPPDATA%\Programs\WindShare` with standalone `wind` CLI so WindShare Desktop
+    // upgrades and takes over `wind.exe` in place without PATH shadowing or firewall-preference drift.
     installSubdir: isRelease ? 'WindShare' : 'WindShare Dev',
     superShareStateRelPath: `windshare\\desktop\\${channel}\\supershare`,
   };

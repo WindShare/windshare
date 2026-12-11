@@ -319,15 +319,16 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /Type: filesandordirs; Name: "\{app\}\\identity\\microsoft\.system\.package\.metadata"/u);
   assert.match(classicIss, /DelTree\(MetadataDir, True, True, True\)/u);
   assert.match(classicIss, /if CurUninstallStep = usUninstall then[\s\S]*RemoveStaleSparsePackageIfPresent;\s+RemoveClassicContextMenu;/u);
-  // PATH cleanup must be ownership-scoped so unchecking addtopath or uninstalling never
-  // removes a pre-existing user or standalone-CLI PATH entry.
+  // PATH cleanup must be ownership-scoped on modify/shared-dir uninstall while pruning
+  // dangling entries when uninstall removes {app} completely.
   assert.doesNotMatch(classicIss, /RemoveDirFromUserPath\(ExpandConstant\('\{app\}'\)\)/u);
   assert.match(classicIss, /UNINSTALL_REG_SUBKEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B\}_is1';/u);
   assert.match(classicIss, /MANAGED_PATH_VALUE_NAME = 'WindShareManagedPathDir';/u);
   assert.match(classicIss, /if CurStep = ssInstall then[\s\S]*ManagedUserPathDir := LoadManagedUserPathDir/u);
   assert.match(classicIss, /ReconcileUserPath\(ExpandConstant\('\{app\}'\), WizardIsTaskSelected\('addtopath'\)\);/u);
   assert.match(classicIss, /if CurUninstallStep = usUninstall then[\s\S]*ManagedUserPathDir := LoadManagedUserPathDir;/u);
-  assert.match(classicIss, /else if CurUninstallStep = usPostUninstall then[\s\S]*RemoveManagedUserPath;/u);
+  assert.match(classicIss, /else if CurUninstallStep = usPostUninstall then[\s\S]*RemoveUserPathOnUninstall\(ExpandConstant\('\{app\}'\)\);/u);
+  assert.match(classicIss, /procedure RemoveUserPathOnUninstall\(const AppDir: String\);[\s\S]*if RemoveDir\(AppDir\) then[\s\S]*if DirExists\(AppDir\) then[\s\S]*else if UserPathContainsDir\(AppDir\) then[\s\S]*RemoveDirFromUserPath\(AppDir\)/u);
   assert.match(classicIss, /RegWriteExpandStringValue/u);
   assert.match(classicIss, /^SetupIconFile=C:\\stage\\windshare-app\.ico$/mu);
   assert.doesNotMatch(classicIss, /Source:.*windshare-app\.ico/u);
@@ -352,7 +353,7 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
     displayVersion: unsignedRelease.displayVersion,
     includeCli: false,
   });
-  assert.doesNotMatch(noCliIss, /addtopath|ReconcileUserPath|RemoveManagedUserPath/u);
+  assert.doesNotMatch(noCliIss, /addtopath|ReconcileUserPath|RemoveUserPathOnUninstall/u);
 
   const signedRelease = resolveWindowsPackagingPlan({
     channel: 'release',

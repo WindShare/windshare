@@ -464,6 +464,9 @@ function Get-ManagedUserPathRecord([string]$UninstallRegPath) {
 $smokeRoot = Join-Path ([IO.Path]::GetTempPath()) ('windshare-desktop-smoke-' + [Guid]::NewGuid().ToString('N'))
 # Deliberately include a space in the install path to verify quoting across Inno Setup, COM, and scripts.
 $installDir = Join-Path $smokeRoot 'WindShare App'
+$upgradedCliDir = Join-Path $smokeRoot 'Upgraded CLI'
+$sharedPathDir = Join-Path $smokeRoot 'Shared Tools'
+$activeInstallDir = $installDir
 $fixtureDir = Join-Path $smokeRoot 'shell-fixtures'
 New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'sample-folder') -Force | Out-Null
@@ -769,12 +772,80 @@ try {
     }
     Stop-LockHelper $dllLockHelper
     $dllLockHelper = $null
+
+    # Verify uninstalling after an in-place upgrade of a pre-existing CLI directory prunes the
+    # dangling user PATH entry once {app} is completely removed (no zombie PATH).
+    Write-Output 'event=desktop_smoke_dangling_path_prune_start'
+    New-Item -ItemType Directory -Path $upgradedCliDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $upgradedCliDir 'wind.exe') -Value 'prior-standalone-cli' -Encoding ascii
+    Add-SmokeUserPathEntry $upgradedCliDir
+    $activeInstallDir = $upgradedCliDir
+    $danglingInstall = Start-Process -FilePath $installerPath `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$upgradedCliDir`"", '/TASKS=addtopath') `
+        -Wait -PassThru
+    if ($danglingInstall.ExitCode -ne 0) {
+        throw "Silent install over pre-existing CLI dir failed with exit code $($danglingInstall.ExitCode)"
+    }
+    $installed = $true
+    if (-not [string]::IsNullOrEmpty((Get-ManagedUserPathRecord $uninstallRegKey))) {
+        throw "Pre-existing CLI dir PATH entry was unexpectedly marked installer-managed"
+    }
+    $danglingUninstall = Start-Process -FilePath (Join-Path $upgradedCliDir 'unins000.exe') `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
+        -Wait -PassThru
+    if ($danglingUninstall.ExitCode -ne 0) {
+        throw "Silent uninstall of upgraded CLI dir failed with exit code $($danglingUninstall.ExitCode)"
+    }
+    $installed = $false
+    Wait-Until { -not (Test-Path -LiteralPath $upgradedCliDir) } 30 'upgraded CLI directory removal'
+    Wait-Until { (Get-UserPathMatchCount $upgradedCliDir) -eq 0 } 15 'dangling user PATH pruning'
+
+    # Verify uninstalling from a shared pre-existing PATH directory that still holds unrelated
+    # user files preserves both the directory and its pre-existing user PATH entry.
+    Write-Output 'event=desktop_smoke_shared_dir_path_preserve_start'
+    New-Item -ItemType Directory -Path $sharedPathDir -Force | Out-Null
+    $unrelatedTool = Join-Path $sharedPathDir 'keep-me.txt'
+    Set-Content -LiteralPath $unrelatedTool -Value 'unrelated user file' -Encoding ascii
+    Add-SmokeUserPathEntry $sharedPathDir
+    $activeInstallDir = $sharedPathDir
+    $sharedInstall = Start-Process -FilePath $installerPath `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$sharedPathDir`"", '/TASKS=addtopath') `
+        -Wait -PassThru
+    if ($sharedInstall.ExitCode -ne 0) {
+        throw "Silent install into shared PATH dir failed with exit code $($sharedInstall.ExitCode)"
+    }
+    $installed = $true
+    $sharedUninstallLog = Join-Path $smokeRoot 'shared-uninstall.log'
+    $sharedUninstall = Start-Process -FilePath (Join-Path $sharedPathDir 'unins000.exe') `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$sharedUninstallLog`"") `
+        -Wait -PassThru
+    if ($sharedUninstall.ExitCode -ne 0) {
+        throw "Silent uninstall from shared PATH dir failed with exit code $($sharedUninstall.ExitCode)"
+    }
+    $installed = $false
+    # Wait for Inno Setup's temp uninstaller to finish usPostUninstall and close its log before
+    # asserting that the pre-existing user PATH entry was preserved.
+    Wait-Until {
+        (Test-Path -LiteralPath $sharedUninstallLog -PathType Leaf) -and
+        ((Get-Content -LiteralPath $sharedUninstallLog -Raw -ErrorAction SilentlyContinue) -match 'Log closed\.')
+    } 30 'shared dir uninstall completion'
+    Wait-Until { -not (Test-Path -LiteralPath (Join-Path $sharedPathDir 'windshare.exe')) } 30 'shared dir windshare.exe removal'
+    Wait-Until { -not (Test-Path -LiteralPath (Join-Path $sharedPathDir 'wind.exe')) } 30 'shared dir wind.exe removal'
+    Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'shared dir uninstall registry cleanup'
+    if (-not (Test-Path -LiteralPath $unrelatedTool -PathType Leaf)) {
+        throw "Uninstall unexpectedly deleted unrelated file in shared dir: $unrelatedTool"
+    }
+    if ((Get-UserPathMatchCount $sharedPathDir) -ne 1) {
+        throw "Uninstall unexpectedly removed pre-existing user PATH entry for non-empty shared dir: $sharedPathDir"
+    }
+    Remove-SmokeUserPathEntry -Dir $sharedPathDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
+
     Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$RegistrationMode"
 } finally {
     Stop-LockHelper $exeLockHelper
     Stop-LockHelper $dllLockHelper
     if ($installed) {
-        $uninstaller = Join-Path $installDir 'unins000.exe'
+        $uninstaller = Join-Path $activeInstallDir 'unins000.exe'
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
             try {
                 Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null
@@ -783,7 +854,9 @@ try {
             }
         }
     }
-    Remove-SmokeUserPathEntry -Dir $installDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
+    foreach ($pathDir in @($installDir, $upgradedCliDir, $sharedPathDir)) {
+        Remove-SmokeUserPathEntry -Dir $pathDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
+    }
     $tempStaleAfter = @(foreach ($dir in $tempStaleDirs) {
         Get-ChildItem -LiteralPath $dir -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
     })

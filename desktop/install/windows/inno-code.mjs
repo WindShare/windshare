@@ -218,25 +218,53 @@ begin
   end
   else
   begin
-    // Leave pre-existing entries unmanaged so unchecking addtopath or uninstalling never
-    // removes a PATH entry created manually or by the standalone wind CLI installer.
+    // Leave pre-existing entries unmanaged so unchecking addtopath, or uninstalling from a
+    // shared directory that still contains other files, never removes a user-maintained PATH entry.
     Log('User PATH already contains ' + AppDir + '; leaving existing entry unmanaged.');
   end;
 
   SaveManagedUserPathDir(ManagedUserPathDir);
 end;
 
-procedure RemoveManagedUserPath;
+procedure RemoveUserPathOnUninstall(const AppDir: String);
+var
+  NormalizedAppDir, NormalizedManagedDir: String;
 begin
-  if ManagedUserPathDir = '' then
+  NormalizedAppDir := NormalizePathEntry(AppDir);
+  NormalizedManagedDir := NormalizePathEntry(ManagedUserPathDir);
+
+  if ManagedUserPathDir <> '' then
   begin
-    Log('No installer-managed user PATH entry recorded; leaving user PATH unchanged during uninstall.');
-    Exit;
+    if RemoveDirFromUserPath(ManagedUserPathDir) then
+      Log('Removed installer-managed user PATH entry during uninstall: ' + ManagedUserPathDir)
+    else
+      Log('Warning: could not remove installer-managed user PATH entry during uninstall: ' + ManagedUserPathDir);
   end;
-  if RemoveDirFromUserPath(ManagedUserPathDir) then
-    Log('Removed installer-managed user PATH entry during uninstall: ' + ManagedUserPathDir)
-  else
-    Log('Warning: could not remove installer-managed user PATH entry during uninstall: ' + ManagedUserPathDir);
+
+  // Inno Setup only removes {app} automatically when Setup created it. If {app} already
+  // existed before install (for example, a standalone wind CLI directory upgraded in place
+  // by WindShare Desktop) and is now empty after uninstall, remove the empty directory and
+  // prune its dangling PATH entry. RemoveDir leaves non-empty shared directories intact.
+  if (NormalizedAppDir <> '') and DirExists(AppDir) then
+  begin
+    if RemoveDir(AppDir) then
+      Log('Removed empty pre-existing install directory during uninstall: ' + AppDir);
+  end;
+
+  if (NormalizedAppDir <> '') and (NormalizedAppDir <> NormalizedManagedDir) then
+  begin
+    if DirExists(AppDir) then
+      Log('Install directory still exists after uninstall; leaving unmanaged user PATH entry intact: ' + AppDir)
+    else if UserPathContainsDir(AppDir) then
+    begin
+      if RemoveDirFromUserPath(AppDir) then
+        Log('Removed dangling user PATH entry for removed install directory: ' + AppDir)
+      else
+        Log('Warning: could not remove dangling user PATH entry for removed install directory: ' + AppDir);
+    end
+    else
+      Log('No user PATH entry to clean up for removed install directory: ' + AppDir);
+  end;
 end;
 `;
 }
@@ -328,7 +356,7 @@ export function renderInnoCodeSection({
   const postUninstallStep = includeCli
     ? `  else if CurUninstallStep = usPostUninstall then
   begin
-    RemoveManagedUserPath;
+    RemoveUserPathOnUninstall(ExpandConstant('{app}'));
   end;
 `
     : '';
