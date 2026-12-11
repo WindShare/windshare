@@ -54,13 +54,17 @@ export function resolveDesktopPackagingPlan({
   const outDir = env.WINDSHARE_DESKTOP_OUT?.trim()
     ? resolve(env.WINDSHARE_DESKTOP_OUT.trim())
     : join(rootDir, 'dist', 'desktop');
-  // Windows ships the Inno Setup .exe installer by default; tarballs remain opt-in on Windows
-  // and default-on for Linux/macOS where the archive is a primary installation artifact.
-  const includeArchive = parseBooleanEnv(
-    'WINDSHARE_DESKTOP_ARCHIVE',
-    env.WINDSHARE_DESKTOP_ARCHIVE,
-    platform !== 'win32',
-  );
+  const trimmedArchiveEnv = env.WINDSHARE_DESKTOP_ARCHIVE?.trim() ?? '';
+  if (platform === 'win32' && trimmedArchiveEnv !== '') {
+    throw new Error(
+      'WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows (Windows desktop packaging produces only the Inno Setup .exe installer)',
+    );
+  }
+  // Windows ships only the Inno Setup .exe installer; tarballs apply to Linux and macOS
+  // (default-on, opt-out on Linux when building .deb-only packages).
+  const includeArchive = platform === 'win32'
+    ? false
+    : parseBooleanEnv('WINDSHARE_DESKTOP_ARCHIVE', trimmedArchiveEnv, true);
   const checksumManifestName = parseChecksumManifestName(env.WINDSHARE_DESKTOP_CHECKSUM_MANIFEST);
 
   const windowsPlan = platform === 'win32'
@@ -168,6 +172,27 @@ function buildBundledWindCli(stagingDir, plan) {
   return destination;
 }
 
+function buildPackageReadme(platform) {
+  const lines = [
+    'WindShare desktop: keep the executable and Go host library together.',
+    'Run windshare to select real files and folders, or drop a selection into the window.',
+    'Uses saved wind relay/frontend settings, with in-app manual setup when needed.',
+    'Closing asks before stopping unfinished shares, then waits for shutdown.',
+  ];
+  if (platform === 'win32') {
+    lines.push(
+      'Installed via the WindShare Windows installer (.exe) with windshare.exe, wind.exe CLI, and File Explorer integration.',
+      'Remove via Windows Settings (Installed apps).',
+    );
+  } else if (platform === 'linux') {
+    lines.push(
+      'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).',
+      'Remove with uninstall.sh or apt.',
+    );
+  }
+  return lines.join('\n') + '\n';
+}
+
 async function packageDesktop(plan) {
   const {
     platform,
@@ -231,14 +256,7 @@ async function packageDesktop(plan) {
       join(desktop, 'crates', 'windshare-ui', 'assets', 'fonts', 'OFL.txt'),
       join(thirdPartyLicenses, 'manrope-OFL.txt'),
     );
-    await writeFile(join(staging, 'README.txt'),
-      'WindShare desktop: keep the executable and Go host library together.\n' +
-      'Run windshare to select real files and folders, or drop a selection into the window.\n' +
-      'Uses saved wind relay/frontend settings, with in-app manual setup when needed.\n' +
-      'Closing asks before stopping unfinished shares, then waits for shutdown.\n' +
-      'Windows: run the WindShare Windows installer (.exe) to install WindShare, wind CLI, and Explorer integration.\n' +
-      'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
-      'Remove via Windows Settings (Installed apps) on Windows, or uninstall.sh / apt on Linux.\n');
+    await writeFile(join(staging, 'README.txt'), buildPackageReadme(platform));
 
     if (platform === 'win32') {
       if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');

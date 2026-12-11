@@ -107,7 +107,7 @@ assert_contains "$workflow" 'SHA256SUMS-cloudflare'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-amd64.exe'
 assert_contains "$workflow" 'SHA256SUMS-desktop-windows-amd64'
 assert_contains "$workflow" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
-assert_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE = '0'"
+assert_not_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE"
 assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'"
 assert_contains "$workflow" 'node desktop/package.mjs release rustup run stable cargo'
 assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'

@@ -1215,7 +1215,7 @@ test('Nautilus script ignores positional args when Nautilus supplies only non-lo
   }
 });
 
-test('desktop packaging planner defaults to installer-only on Windows and fails fast on missing outputs or ISCC', () => {
+test('desktop packaging planner enforces installer-only Windows packaging and fails fast on invalid outputs or missing ISCC', () => {
   const iscc = 'C:\\Inno\\ISCC.exe';
   const winDefault = resolveDesktopPackagingPlan({
     platform: 'win32',
@@ -1231,29 +1231,40 @@ test('desktop packaging planner defaults to installer-only on Windows and fails 
   assert.equal(winDefault.isccPath, iscc);
   assert.equal(winDefault.windowsConfig.registrationMode, 'classic');
 
-  const winWithArchive = resolveDesktopPackagingPlan({
+  const winWithManifest = resolveDesktopPackagingPlan({
     platform: 'win32',
     arch: 'x64',
     argv: ['release', 'cargo'],
     env: {
-      WINDSHARE_DESKTOP_ARCHIVE: '1',
+      WINDSHARE_DESKTOP_ARCHIVE: '   ',
       WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS-desktop-windows-amd64',
     },
     rootDir: 'C:\\repo',
     findInnoCompilerFn: () => iscc,
   });
-  assert.equal(winWithArchive.includeArchive, true);
-  assert.deepEqual(winWithArchive.cargo, ['cargo']);
-  assert.equal(winWithArchive.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
+  assert.equal(winWithManifest.includeArchive, false);
+  assert.deepEqual(winWithManifest.cargo, ['cargo']);
+  assert.equal(winWithManifest.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
 
   assert.throws(() => resolveDesktopPackagingPlan({
     platform: 'win32',
     arch: 'x64',
     argv: ['release'],
-    env: { WINDSHARE_DESKTOP_ARCHIVE: '1' },
+    env: {},
     rootDir: 'C:\\repo',
     findInnoCompilerFn: () => null,
   }), /ISCC\.exe.*required/u);
+
+  const linuxDefault = resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: {},
+    rootDir: '/repo',
+    hasDpkgDebFn: () => false,
+  });
+  assert.equal(linuxDefault.includeArchive, true);
+  assert.equal(linuxDefault.includeDeb, false);
 
   const linuxDebOnly = resolveDesktopPackagingPlan({
     platform: 'linux',
@@ -1266,46 +1277,20 @@ test('desktop packaging planner defaults to installer-only on Windows and fails 
   assert.equal(linuxDebOnly.includeArchive, false);
   assert.equal(linuxDebOnly.includeDeb, true);
 
-  assert.throws(() => resolveDesktopPackagingPlan({
-    platform: 'linux',
-    arch: 'x64',
-    argv: ['release'],
-    env: { WINDSHARE_DESKTOP_ARCHIVE: '0' },
-    rootDir: '/repo',
-    hasDpkgDebFn: () => false,
-  }), /no enabled outputs/u);
-
-  assert.throws(() => resolveDesktopPackagingPlan({
-    platform: 'darwin',
-    arch: 'arm64',
-    argv: ['release'],
-    env: { WINDSHARE_DESKTOP_ARCHIVE: '0' },
-    rootDir: '/repo',
-  }), /no enabled outputs/u);
-
-  assert.throws(() => resolveDesktopPackagingPlan({
-    platform: 'win32',
-    arch: 'x64',
-    argv: ['invalid'],
-    env: {},
-    findInnoCompilerFn: () => iscc,
-  }), /debug or release/u);
-
-  assert.throws(() => resolveDesktopPackagingPlan({
-    platform: 'win32',
-    arch: 'x64',
-    argv: ['release'],
-    env: { WINDSHARE_DESKTOP_ARCHIVE: 'maybe' },
-    findInnoCompilerFn: () => iscc,
-  }), /must be a boolean/u);
-
-  assert.throws(() => resolveDesktopPackagingPlan({
-    platform: 'win32',
-    arch: 'x64',
-    argv: ['release'],
-    env: { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' },
-    findInnoCompilerFn: () => iscc,
-  }), /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u);
+  for (const [platform, env, hasDpkgDebFn, pattern] of [
+    ['linux', { WINDSHARE_DESKTOP_ARCHIVE: '0' }, () => false, /no enabled outputs/u],
+    ['linux', { WINDSHARE_DESKTOP_ARCHIVE: 'maybe' }, () => true, /must be a boolean/u],
+    ['darwin', { WINDSHARE_DESKTOP_ARCHIVE: '0' }, undefined, /no enabled outputs/u],
+  ]) {
+    assert.throws(() => resolveDesktopPackagingPlan({
+      platform,
+      arch: platform === 'darwin' ? 'arm64' : 'x64',
+      argv: ['release'],
+      env,
+      rootDir: '/repo',
+      ...(hasDpkgDebFn ? { hasDpkgDebFn } : {}),
+    }), pattern);
+  }
 
   const commit = 'b'.repeat(40);
   const winRelease = resolveDesktopPackagingPlan({
@@ -1325,6 +1310,10 @@ test('desktop packaging planner defaults to installer-only on Windows and fails 
   assert.equal(winRelease.windowsPlan.signingThumbprint, 'ABCDEF1234');
 
   for (const [argv, env, pattern] of [
+    [['invalid'], {}, /debug or release/u],
+    [['release'], { WINDSHARE_DESKTOP_ARCHIVE: '1' }, /WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows/u],
+    [['release'], { WINDSHARE_DESKTOP_ARCHIVE: '0' }, /WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows/u],
+    [['release'], { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' }, /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u],
     [['release'], { WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
     [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires WINDSHARE_RELEASE_COMMIT/u],
     [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_RELEASE_COMMIT: commit, WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234', WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
