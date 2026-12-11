@@ -150,6 +150,7 @@ func rendererEvents(t *testing.T) []visibilityExpectation {
 			r.RenderShareResult(ShareResult{Published: true, StoppedCleanly: true})
 		}, false, false, true, false},
 		{"trace incomplete", func(r *Renderer) { r.RenderTraceIncomplete(true) }, false, false, true, false},
+		{"trace open failure", func(r *Renderer) { r.RenderTraceOpenFailure(TraceOpenFailed) }, false, false, true, false},
 		{"lane adopted", func(r *Renderer) {
 			r.RenderLaneAdopted(engine.LaneAdopted{Session: sessionID, Lane: lane, Transport: engine.TransportWebRTC})
 		}, false, true, false, false},
@@ -314,5 +315,74 @@ func TestRendererSerializesConcurrentEvents(t *testing.T) {
 	group.Wait()
 	if got := strings.Count(harness.buffer.String(), "\n"); got != producers {
 		t.Fatalf("rendered %d lines, want %d", got, producers)
+	}
+}
+
+func TestRenderTraceOpenFailureCategories(t *testing.T) {
+	cases := []struct {
+		name      string
+		failure   TraceOpenFailure
+		wantParts []string
+	}{
+		{
+			name:    "exists",
+			failure: TraceOpenExists,
+			wantParts: []string{
+				"trace path already exists",
+				"prior evidence was preserved and command/output state was untouched",
+				"--trace-dir",
+			},
+		},
+		{
+			name:    "directory unavailable",
+			failure: TraceOpenDirectoryUnavailable,
+			wantParts: []string{
+				"trace directory could not be created or written",
+				"command/output state was untouched",
+				"--trace-dir path and its permissions",
+			},
+		},
+		{
+			name:    "file unavailable",
+			failure: TraceOpenFileUnavailable,
+			wantParts: []string{
+				"trace file could not be created",
+				"command/output state was untouched",
+				"--trace path, parent directory, and permissions",
+			},
+		},
+		{
+			name:    "generic",
+			failure: TraceOpenFailed,
+			wantParts: []string{
+				"trace could not be opened",
+				"command/output state was untouched",
+				"Retry or omit tracing",
+			},
+		},
+		{
+			name:    "unknown category falls back to generic",
+			failure: TraceOpenFailure(255),
+			wantParts: []string{
+				"trace could not be opened",
+				"command/output state was untouched",
+				"Retry or omit tracing",
+			},
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+			harness.renderer.RenderTraceOpenFailure(test.failure)
+			output := harness.buffer.String()
+			for _, want := range test.wantParts {
+				if !strings.Contains(output, want) {
+					t.Fatalf("output=%q missing %q", output, want)
+				}
+			}
+			if strings.Contains(strings.ToLower(output), "trace is incomplete") {
+				t.Fatalf("startup trace open failure reused post-run incomplete wording: %q", output)
+			}
+		})
 	}
 }

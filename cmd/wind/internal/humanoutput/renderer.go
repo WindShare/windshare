@@ -417,7 +417,7 @@ const (
 	TraceOpenFailed TraceOpenFailure = iota
 	// TraceOpenExists means the exact --trace path already exists.
 	TraceOpenExists
-	// TraceOpenDirectoryUnavailable means the --trace-dir directory could not be created or used.
+	// TraceOpenDirectoryUnavailable means the --trace-dir directory could not be created or written.
 	TraceOpenDirectoryUnavailable
 	// TraceOpenFileUnavailable means the --trace file could not be created.
 	TraceOpenFileUnavailable
@@ -430,9 +430,9 @@ func (failure TraceOpenFailure) message() string {
 	case TraceOpenDirectoryUnavailable:
 		return "The trace directory could not be created or written; command/output state was untouched. Check the --trace-dir path and its permissions, or omit tracing."
 	case TraceOpenFileUnavailable:
-		return "The trace file could not be created; command/output state was untouched. Check that the --trace parent directory exists and is writable, or omit tracing."
+		return "The trace file could not be created; command/output state was untouched. Check the --trace path, parent directory, and permissions, or omit tracing."
 	default:
-		return "The trace is incomplete."
+		return "The trace could not be opened; command/output state was untouched. Retry or omit tracing."
 	}
 }
 
