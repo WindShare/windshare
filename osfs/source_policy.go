@@ -55,16 +55,22 @@ const (
 
 // sourceEntryAudit carries platform metadata for structured diagnostic logs on
 // cloud entries and rejected reparse points. Ordinary local files keep the zero value.
+// Windows uses attributes/reparseTag/placeholderState; Darwin uses bsdFlags (Stat_t.Flags).
 type sourceEntryAudit struct {
 	attributes       uint32
 	reparseTag       uint32
 	placeholderState uint32
+	bsdFlags         uint32
 	hydratedCloud    bool
 	hasCloudState    bool
 }
 
+func (a sourceEntryAudit) hasWindowsAudit() bool {
+	return a.hydratedCloud || a.reparseTag != 0 || a.attributes != 0 || a.hasCloudState
+}
+
 func (a sourceEntryAudit) present() bool {
-	return a.hydratedCloud || a.reparseTag != 0 || a.attributes != 0
+	return a.hasWindowsAudit() || a.bsdFlags != 0
 }
 
 func omissionForEntryKind(kind sourceEntryKind) catalog.SourceOmissionReason {

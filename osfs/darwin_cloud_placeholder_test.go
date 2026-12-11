@@ -1,6 +1,11 @@
 package osfs
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/windshare/windshare/core/catalog"
+	diag "github.com/windshare/windshare/core/diagnostics"
+)
 
 func TestDarwinCloudPlaceholderClassifiers(t *testing.T) {
 	for _, tc := range []struct {
@@ -33,5 +38,17 @@ func TestDarwinCloudPlaceholderClassifiers(t *testing.T) {
 		if got := isDarwinDatalessFlags(tc.flags); got != tc.want {
 			t.Errorf("isDarwinDatalessFlags(%#x) = %v, want %v", tc.flags, got, tc.want)
 		}
+	}
+
+	fields := diag.Fields{}
+	addPolicyAuditFields(fields, catalog.SourceOmissionCloudPlaceholder, sourceEntryAudit{bsdFlags: darwinSFDataless})
+	if fields["bsd_flags"].Text() != "0x40000000" || fields["decision"].Text() != "cloud_placeholder" {
+		t.Fatalf("darwin audit fields = %+v, want bsd_flags=0x40000000 decision=cloud_placeholder", fields)
+	}
+	if _, hasWinAttr := fields["attributes"]; hasWinAttr {
+		t.Fatalf("darwin audit fields must not emit Windows attributes: %+v", fields)
+	}
+	if _, hasWinTag := fields["reparse_tag"]; hasWinTag {
+		t.Fatalf("darwin audit fields must not emit Windows reparse_tag: %+v", fields)
 	}
 }

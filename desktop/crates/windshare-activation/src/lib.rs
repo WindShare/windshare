@@ -7,6 +7,8 @@ pub mod launch;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_urls;
 mod platform;
 pub mod protocol;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]

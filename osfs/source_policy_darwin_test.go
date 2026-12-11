@@ -31,18 +31,24 @@ func (f syntheticDarwinFileInfo) Sys() any           { return &syscall.Stat_t{Fl
 
 func TestDarwinClassifyPOSIXFileInfoDetectsDatalessFlagsAndICloudStubs(t *testing.T) {
 	datalessFile := syntheticDarwinFileInfo{name: "movie.mov", mode: 0o644, flags: darwinSFDataless}
-	if kind, audit := classifyPOSIXFileInfo(datalessFile); kind != sourceEntryCloudPlaceholder || audit.attributes != darwinSFDataless {
-		t.Fatalf("dataless file = (%v, %+v), want cloud placeholder with SF_DATALESS audit", kind, audit)
+	if kind, audit := classifyPOSIXFileInfo(datalessFile); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.attributes != 0 {
+		t.Fatalf("dataless file = (%v, %+v), want cloud placeholder with SF_DATALESS bsdFlags audit", kind, audit)
 	}
 
 	datalessDir := syntheticDarwinFileInfo{name: "CloudFolder", mode: fs.ModeDir | 0o755, flags: darwinSFDataless}
-	if kind, audit := classifyPOSIXFileInfo(datalessDir); kind != sourceEntryCloudPlaceholder || audit.attributes != darwinSFDataless {
-		t.Fatalf("dataless dir = (%v, %+v), want cloud placeholder with SF_DATALESS audit", kind, audit)
+	if kind, audit := classifyPOSIXFileInfo(datalessDir); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.attributes != 0 {
+		t.Fatalf("dataless dir = (%v, %+v), want cloud placeholder with SF_DATALESS bsdFlags audit", kind, audit)
 	}
 
 	stub := syntheticDarwinFileInfo{name: ".photo.heic.icloud", mode: 0o644}
 	if kind, _ := classifyPOSIXFileInfo(stub); kind != sourceEntryCloudPlaceholder {
 		t.Fatalf("icloud stub = %v, want cloud placeholder", kind)
+	}
+
+	// Real directories that happen to match `.name.icloud` without SF_DATALESS are not Bird file stubs.
+	realICloudNamedDir := syntheticDarwinFileInfo{name: ".backup.icloud", mode: fs.ModeDir | 0o755}
+	if kind, _ := classifyPOSIXFileInfo(realICloudNamedDir); kind != sourceEntryDirectory {
+		t.Fatalf("directory named .backup.icloud = %v, want directory", kind)
 	}
 
 	// Symlinks keep symbolic-link classification so top-level resolution inspects the target.

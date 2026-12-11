@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    Activation, EntrySource, ForegroundPresentation, InstallChannel, IntentId, Phase, Reply,
-    Request, Server, ShareIntent, unix::socket,
+    Activation, EntrySource, ForegroundPresentation, InstallChannel, IntentId, MAX_SELECTED_ROOTS,
+    Phase, Reply, Request, Server, ShareIntent, unix::socket,
 };
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardWriting};
@@ -152,11 +152,9 @@ fn peer_credentials_report_current_process_pid_and_euid() {
     assert_eq!(client.peer.pid, std::process::id());
 }
 
-#[test]
-fn services_pasteboard_resolves_local_and_file_reference_urls_and_rejects_unsafe_inputs() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("service item.txt");
-    let folder = dir.path().join("分享目录");
+fn sample_finder_urls(dir: &Path) -> (PathBuf, PathBuf, String, String) {
+    let file = dir.join("service item.txt");
+    let folder = dir.join("分享目录");
     std::fs::write(&file, b"payload").unwrap();
     std::fs::create_dir(&folder).unwrap();
 
@@ -172,9 +170,62 @@ fn services_pasteboard_resolves_local_and_file_reference_urls_and_rejects_unsafe
 
     let ref_str = ref_url.absoluteString().unwrap().to_string();
     let folder_str = folder_url.absoluteString().unwrap().to_string();
+    (canonical_file, canonical_folder, ref_str, folder_str)
+}
+
+#[test]
+fn open_urls_resolves_local_and_file_reference_urls_and_categorizes_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let (canonical_file, canonical_folder, ref_str, folder_str) = sample_finder_urls(dir.path());
+
+    assert_eq!(
+        parse_open_urls(&[ref_str, folder_str]),
+        Ok(vec![canonical_file, canonical_folder])
+    );
+    assert_eq!(parse_open_urls(&[]), Err(SelectionUrlError::Empty));
+    let too_many = vec!["file:///tmp/item.txt".to_owned(); MAX_SELECTED_ROOTS + 1];
+    assert_eq!(
+        parse_open_urls(&too_many),
+        Err(SelectionUrlError::TooManyItems)
+    );
+
+    for non_local in [
+        "https://example.com/a.txt",
+        "file://fileserver.local/share/a.txt",
+        "file:///.file/id=0.0",
+    ] {
+        assert_eq!(
+            parse_open_urls(&[non_local.to_owned()]),
+            Err(SelectionUrlError::NonLocal),
+            "expected open_urls to reject {non_local:?} as non-local"
+        );
+    }
+
+    for malformed in [
+        "file:///tmp/a.txt?query=1",
+        "file:///tmp/a.txt#frag",
+        "file:///tmp/%00null",
+        "file:///tmp/../etc/passwd",
+        "file:///tmp/%2e%2e/etc/passwd",
+    ] {
+        assert_eq!(
+            parse_open_urls(&[malformed.to_owned()]),
+            Err(SelectionUrlError::Malformed),
+            "expected open_urls to reject {malformed:?} as malformed"
+        );
+    }
+}
+
+#[test]
+fn services_pasteboard_resolves_local_and_file_reference_urls_and_categorizes_rejections() {
+    let dir = tempfile::tempdir().unwrap();
+    let (canonical_file, canonical_folder, ref_str, folder_str) = sample_finder_urls(dir.path());
+
     let pasteboard = pasteboard_with_urls(&[&ref_str, &folder_str]);
-    let extracted = services::extract_pasteboard_file_paths(&pasteboard).unwrap();
-    assert_eq!(extracted, vec![canonical_file, canonical_folder]);
+    assert_eq!(
+        services::extract_pasteboard_file_paths(&pasteboard),
+        Ok(vec![canonical_file, canonical_folder])
+    );
 
     let localhost = pasteboard_with_urls(&["file://localhost/tmp/example.txt"]);
     assert_eq!(
@@ -186,42 +237,34 @@ fn services_pasteboard_resolves_local_and_file_reference_urls_and_rejects_unsafe
     empty.clearContents();
     assert_eq!(
         services::extract_pasteboard_file_paths(&empty),
-        Err(services::EMPTY_SELECTION_ERROR.into())
+        Err(SelectionUrlError::Empty)
     );
 
-    for rejected in [
+    for non_local in [
         "https://example.com/a.txt",
         "file://fileserver.local/share/a.txt",
-        "file:///tmp/a.txt?query=1",
-        "file:///tmp/a.txt#frag",
-        "file:///tmp/../etc/passwd",
-        "file:///tmp/%2e%2e/etc/passwd",
         "file:///.file/id=0.0",
     ] {
-        let pb = pasteboard_with_urls(&[rejected]);
+        let pb = pasteboard_with_urls(&[non_local]);
         assert_eq!(
             services::extract_pasteboard_file_paths(&pb),
-            Err(services::NON_LOCAL_ERROR.into()),
-            "expected {rejected:?} to be rejected"
+            Err(SelectionUrlError::NonLocal),
+            "expected services to reject {non_local:?} as non-local"
         );
     }
-}
 
-#[test]
-fn app_bundle_executable_classifier_matches_only_bundled_macos_binaries() {
-    assert!(services::is_app_bundle_executable(Path::new(
-        "/Applications/WindShare.app/Contents/MacOS/windshare"
-    )));
-    assert!(services::is_app_bundle_executable(Path::new(
-        "/Users/alice/Applications/WindShare Dev.app/Contents/MacOS/windshare"
-    )));
-    assert!(!services::is_app_bundle_executable(Path::new(
-        "/target/debug/windshare"
-    )));
-    assert!(!services::is_app_bundle_executable(Path::new(
-        "/usr/local/bin/windshare"
-    )));
-    assert!(!services::is_app_bundle_executable(Path::new(
-        "/tmp/NotABundle/Contents/MacOS/windshare"
-    )));
+    for malformed in [
+        "file:///tmp/a.txt?query=1",
+        "file:///tmp/a.txt#frag",
+        "file:///tmp/%00null",
+        "file:///tmp/../etc/passwd",
+        "file:///tmp/%2e%2e/etc/passwd",
+    ] {
+        let pb = pasteboard_with_urls(&[malformed]);
+        assert_eq!(
+            services::extract_pasteboard_file_paths(&pb),
+            Err(SelectionUrlError::Malformed),
+            "expected services to reject {malformed:?} as malformed"
+        );
+    }
 }

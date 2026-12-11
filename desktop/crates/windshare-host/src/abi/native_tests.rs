@@ -106,4 +106,25 @@ fn macos_bundle_prefers_contents_frameworks_and_falls_back_to_sibling() {
         resolve_library_path(bundle_exe, false, "libwindshare_host.so", |_| true).unwrap(),
         Path::new("/Applications/WindShare.app/Contents/MacOS/libwindshare_host.so")
     );
+
+    let cli_symlink = Path::new("/usr/local/bin/windshare");
+    let canonical_exe = resolve_executable_path(cli_symlink, true, |path| {
+        assert_eq!(path, cli_symlink);
+        Some(bundle_exe.to_path_buf())
+    });
+    assert_eq!(
+        resolve_library_path(&canonical_exe, true, "libwindshare_host.dylib", |path| {
+            path == expected_framework
+        })
+        .unwrap(),
+        expected_framework
+    );
+    assert_eq!(
+        resolve_executable_path(cli_symlink, true, |_| None),
+        cli_symlink
+    );
+    assert_eq!(
+        resolve_executable_path(cli_symlink, false, |_| Some(bundle_exe.to_path_buf())),
+        cli_symlink
+    );
 }

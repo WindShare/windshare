@@ -128,9 +128,27 @@ fn library_path() -> Result<PathBuf> {
         return Ok(PathBuf::from(env!("OUT_DIR")).join(name));
     }
     let executable = std::env::current_exe()?;
-    resolve_library_path(&executable, cfg!(target_os = "macos"), name, |candidate| {
+    let resolved = resolve_executable_path(&executable, cfg!(target_os = "macos"), |path| {
+        std::fs::canonicalize(path).ok()
+    });
+    resolve_library_path(&resolved, cfg!(target_os = "macos"), name, |candidate| {
         candidate.is_file()
     })
+}
+
+// On macOS, `std::env::current_exe()` wraps `_NSGetExecutablePath`, which returns
+// the symlink path (for example `/usr/local/bin/windshare`) instead of the real
+// `.app/Contents/MacOS/windshare` binary. Canonicalize first so CLI symlinks find
+// `Contents/Frameworks/libwindshare_host.dylib`.
+fn resolve_executable_path(
+    executable: &std::path::Path,
+    is_macos: bool,
+    canonicalize: impl FnOnce(&std::path::Path) -> Option<PathBuf>,
+) -> PathBuf {
+    if is_macos && let Some(canonical) = canonicalize(executable) {
+        return canonical;
+    }
+    executable.to_path_buf()
 }
 
 fn resolve_library_path(

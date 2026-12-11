@@ -89,6 +89,14 @@ impl Desktop {
             return;
         };
         let pending = session.application.drain_pending();
+        if pending.shares.is_empty()
+            && let Some(error) = pending.error
+        {
+            // Surface OS activation rejections in the current workspace notice banner
+            // without overriding active page navigation (e.g. Receive or Settings).
+            session.error = Some(error);
+            cx.notify();
+        }
         for operation_id in pending.shares {
             self.present_native_operation(&operation_id, window, cx);
         }

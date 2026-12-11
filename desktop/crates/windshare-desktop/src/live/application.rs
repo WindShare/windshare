@@ -37,6 +37,7 @@ enum Lifetime<Owner> {
 struct State<Owner> {
     lifetime: Lifetime<Owner>,
     pending_shares: VecDeque<String>,
+    pending_error: Option<String>,
     foreground: Option<ForegroundRequest>,
     presented: HashSet<IntentId>,
     generation: u64,
@@ -68,6 +69,7 @@ impl ForegroundRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingPresentations {
     pub shares: Vec<String>,
+    pub error: Option<String>,
     pub foreground: Option<ForegroundRequest>,
 }
 
@@ -92,6 +94,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             state: Arc::new(Mutex::new(State {
                 lifetime: Lifetime::Starting,
                 pending_shares: VecDeque::new(),
+                pending_error: None,
                 foreground: None,
                 presented: HashSet::new(),
                 generation: 0,
@@ -153,17 +156,33 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
     }
 
-    /// Admits an OS-delivered in-process activation (such as macOS Services or
-    /// Dock reopen) and requests foreground presentation.
+    /// Admits an OS-delivered in-process activation (such as macOS `openURLs`,
+    /// Services, or Dock reopen) and requests foreground presentation.
     #[cfg(any(target_os = "macos", test))]
     pub fn submit_os_activation(&self, activation: Activation) -> Result<(), String> {
         let mut state = self.state.lock().expect("activation state");
+        let language =
+            crate::localization::Language::from_system_locale(sys_locale::get_locale().as_deref());
         match self.accept_external_locked(&mut state, activation, ForegroundPresentation::Focus) {
             Reply::Accepted { .. } => Ok(()),
             Reply::Rejected { message } => Err(message),
-            Reply::Starting => Err("WindShare is starting".into()),
-            _ => Err("WindShare is closing".into()),
+            Reply::Starting => Err(os_activation_unavailable_message(true, language).into()),
+            _ => Err(os_activation_unavailable_message(false, language).into()),
         }
+    }
+
+    /// Queues an actionable error from an OS-delivered in-process activation so the
+    /// workspace notice banner surfaces it without forcing a page switch.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn record_os_activation_error(&self, message: String) {
+        let mut state = self.state.lock().expect("activation state");
+        if !matches!(state.lifetime, Lifetime::Running(_)) {
+            return;
+        }
+        state.pending_error = Some(message);
+        let _ = merge_foreground(&mut state.foreground, Some(ForegroundRequest::Focus));
+        drop(state);
+        let _ = self.wake.try_send(());
     }
 
     fn accept_external_locked(
@@ -244,6 +263,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         };
         let foreground_updated = merge_foreground(&mut state.foreground, foreground_for_merge);
         if !duplicate {
+            state.pending_error = None;
             state.pending_shares.push_back(id.to_string());
         }
         if !duplicate || foreground_updated {
@@ -258,6 +278,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         let mut state = self.state.lock().expect("activation state");
         PendingPresentations {
             shares: state.pending_shares.drain(..).collect(),
+            error: state.pending_error.take(),
             foreground: state.foreground.take(),
         }
     }
@@ -290,6 +311,19 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
         state.lifetime = Lifetime::Closing;
         tracing::info!(event = "activation.owner_closing", instance = %self.instance);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const fn os_activation_unavailable_message(
+    starting: bool,
+    language: crate::localization::Language,
+) -> &'static str {
+    match (language, starting) {
+        (crate::localization::Language::English, true) => "WindShare is starting",
+        (crate::localization::Language::English, false) => "WindShare is closing",
+        (crate::localization::Language::SimplifiedChinese, true) => "WindShare 正在启动",
+        (crate::localization::Language::SimplifiedChinese, false) => "WindShare 正在关闭",
     }
 }
 

@@ -57,11 +57,11 @@ SYSTEM_ROOT="${SYSTEM_ROOT%/}"
 if [[ "$MODE" == "system" ]]; then
   APP_PARENT="/Applications"
   BIN_DIR="/usr/local/bin"
-  SUPPORT_DIR="/Library/Application Support/WindShare/${CHANNEL}"
+  SUPPORT_DIR="/Library/Application Support/windshare/${CHANNEL}"
 else
   APP_PARENT="${HOME}/Applications"
   BIN_DIR="${HOME}/.local/bin"
-  SUPPORT_DIR="${HOME}/Library/Application Support/WindShare/${CHANNEL}"
+  SUPPORT_DIR="${HOME}/Library/Application Support/windshare/${CHANNEL}"
 fi
 
 TARGET_APP="${SYSTEM_ROOT}${APP_PARENT}/${APP_NAME}"
@@ -86,6 +86,14 @@ fi
 rm -rf -- "$TARGET_APP"
 rm -f -- "${TARGET_SUPPORT_DIR}/install-meta.sh" "${TARGET_SUPPORT_DIR}/uninstall.sh"
 rmdir "${TARGET_SUPPORT_DIR}" 2>/dev/null || true
+if [[ "$MODE" == "user" ]]; then
+  # Reset channel-scoped SuperShare state on user uninstall (matching Windows and Linux)
+  # while preserving roaming sharing settings.
+  SUPERSHARE_DIR="${SYSTEM_ROOT}${HOME}/Library/Application Support/windshare/desktop/${CHANNEL}"
+  rm -f -- "${SUPERSHARE_DIR}/supershare"
+  rmdir "${SUPERSHARE_DIR}" 2>/dev/null || true
+  rmdir "$(dirname "${SUPERSHARE_DIR}")" 2>/dev/null || true
+fi
 rmdir "$(dirname "${TARGET_SUPPORT_DIR}")" 2>/dev/null || true
 
 if [[ -z "$SYSTEM_ROOT" && -x "/System/Library/CoreServices/pbs" ]]; then

@@ -11,9 +11,11 @@ import (
 
 func classifyPlatformPOSIXCloudPlaceholder(info fs.FileInfo) (bool, sourceEntryAudit) {
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && isDarwinDatalessFlags(stat.Flags) {
-		return true, sourceEntryAudit{attributes: stat.Flags}
+		return true, sourceEntryAudit{bsdFlags: stat.Flags}
 	}
-	if isDarwinICloudStubName(info.Name()) {
+	// Legacy iCloud Drive (bird) placeholders are regular stub files named `.name.icloud`,
+	// never real directories.
+	if info.Mode().IsRegular() && isDarwinICloudStubName(info.Name()) {
 		return true, sourceEntryAudit{}
 	}
 	return false, sourceEntryAudit{}

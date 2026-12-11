@@ -103,6 +103,19 @@ func (source *SelectedCatalogSource) traceCatalogOmission(
 	source.diagnostics.Emit(diag.New("catalog_source_omission", fields).Correlate(catalogScanCorrelation(request)))
 }
 
+func populateAuditFields(fields diag.Fields, audit sourceEntryAudit) {
+	if audit.hasWindowsAudit() {
+		fields["attributes"] = diag.Text(fmt.Sprintf("0x%08x", audit.attributes))
+		fields["reparse_tag"] = diag.Text(fmt.Sprintf("0x%08x", audit.reparseTag))
+		if audit.hasCloudState {
+			fields["placeholder_state"] = diag.Text(fmt.Sprintf("0x%08x", audit.placeholderState))
+		}
+	}
+	if audit.bsdFlags != 0 {
+		fields["bsd_flags"] = diag.Text(fmt.Sprintf("0x%08x", audit.bsdFlags))
+	}
+}
+
 func addPolicyAuditFields(fields diag.Fields, reason catalog.SourceOmissionReason, audit sourceEntryAudit) {
 	if !audit.present() {
 		return
@@ -116,12 +129,8 @@ func addPolicyAuditFields(fields diag.Fields, reason catalog.SourceOmissionReaso
 	default:
 		return
 	}
-	fields["attributes"] = diag.Text(fmt.Sprintf("0x%08x", audit.attributes))
-	fields["reparse_tag"] = diag.Text(fmt.Sprintf("0x%08x", audit.reparseTag))
 	fields["decision"] = diag.Text(decision)
-	if audit.hasCloudState {
-		fields["placeholder_state"] = diag.Text(fmt.Sprintf("0x%08x", audit.placeholderState))
-	}
+	populateAuditFields(fields, audit)
 }
 
 func (source *SelectedCatalogSource) traceSelectedRootPolicy(slot RootSlot, decision string, audit sourceEntryAudit) {
@@ -129,14 +138,10 @@ func (source *SelectedCatalogSource) traceSelectedRootPolicy(slot RootSlot, deci
 		return
 	}
 	fields := diag.Fields{
-		"root_slot":   diag.Uint(uint64(slot)),
-		"decision":    diag.Text(decision),
-		"attributes":  diag.Text(fmt.Sprintf("0x%08x", audit.attributes)),
-		"reparse_tag": diag.Text(fmt.Sprintf("0x%08x", audit.reparseTag)),
+		"root_slot": diag.Uint(uint64(slot)),
+		"decision":  diag.Text(decision),
 	}
-	if audit.hasCloudState {
-		fields["placeholder_state"] = diag.Text(fmt.Sprintf("0x%08x", audit.placeholderState))
-	}
+	populateAuditFields(fields, audit)
 	source.diagnostics.Emit(diag.New("catalog_source_policy", fields))
 }
 
@@ -149,8 +154,7 @@ func (source *SelectedCatalogSource) traceSelectedRootLink(slot RootSlot, audit 
 		"decision":  diag.Text("resolved_selected_link"),
 	}
 	if audit.present() {
-		fields["attributes"] = diag.Text(fmt.Sprintf("0x%08x", audit.attributes))
-		fields["reparse_tag"] = diag.Text(fmt.Sprintf("0x%08x", audit.reparseTag))
+		populateAuditFields(fields, audit)
 	}
 	source.diagnostics.Emit(diag.New("catalog_source_policy", fields))
 }

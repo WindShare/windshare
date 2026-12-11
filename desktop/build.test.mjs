@@ -823,12 +823,16 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
 
   const appPlist = appInfoPlist(rel);
   assert.ok(appPlist.includes(`<string>${rel.bundleId}</string>`));
-  assert.ok(!appPlist.includes('CFBundleDocumentTypes'));
+  assert.ok(appPlist.includes('<key>CFBundleDocumentTypes</key>'));
+  assert.ok(appPlist.includes('<string>Viewer</string>'));
+  assert.ok(appPlist.includes('<string>None</string>'));
+  assert.ok(!appPlist.includes('<string>Alternate</string>'));
   assert.ok(!appPlist.includes('CFBundleURLTypes'));
   assert.ok(appPlist.includes('<key>NSServices</key>'));
   assert.ok(appPlist.includes(`<string>${MACOS_SERVICE_SELECTOR}</string>`));
   assert.ok(appPlist.includes(`<string>${rel.bundleName}</string>`));
   assert.ok(appPlist.includes('<string>public.item</string>'));
+  assert.ok(appPlist.includes('<string>public.folder</string>'));
   assert.ok(appPlist.includes('<string>public.file-url</string>'));
 
   assert.ok(infoPlistStrings(rel, 'en').includes('"CFBundleDisplayName" = "WindShare";'));
@@ -884,7 +888,7 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, sym
     const binLink = join(destdir, 'usr', 'local', 'bin', id.binName);
     assert.equal((await lstat(binLink)).isSymbolicLink(), true);
     assert.equal(await readlink(binLink), `/Applications/${id.appName}/Contents/MacOS/windshare`);
-    const persistedSupportDir = join(destdir, 'Library', 'Application Support', 'WindShare', id.channel);
+    const persistedSupportDir = join(destdir, 'Library', 'Application Support', 'windshare', id.channel);
     const persistedUninstall = join(persistedSupportDir, 'uninstall.sh');
     assert.ok(existsSync(persistedUninstall));
     assert.ok(existsSync(join(persistedSupportDir, 'install-meta.sh')));
@@ -899,6 +903,38 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, sym
     assert.equal(existsSync(join(destdir, 'Applications', id.appName)), false);
     assert.equal(existsSync(persistedSupportDir), false);
     await assert.rejects(() => lstat(binLink), { code: 'ENOENT' });
+
+    // Verify --user install + uninstall also clears channel-scoped SuperShare state.
+    const fakeHome = join(root, 'home');
+    const userStaging = join(root, 'user-staging');
+    const userAppDir = join(userStaging, id.appName);
+    await mkdir(join(userAppDir, 'Contents', 'MacOS'), { recursive: true });
+    await writeFile(join(userAppDir, 'Contents', 'MacOS', 'windshare'), '#!/bin/sh\nexit 0\n');
+    await chmod(join(userAppDir, 'Contents', 'MacOS', 'windshare'), 0o755);
+    await writeMacosMeta(userStaging, id);
+    for (const script of ['install.sh', 'uninstall.sh']) {
+      const dest = join(userStaging, script);
+      await copyFile(join(desktopDir, 'install', 'macos', script), dest);
+      await chmod(dest, 0o755);
+    }
+    const userDestdir = join(root, 'user-destdir');
+    const userInstallRes = spawnSync('bash', [join(userStaging, 'install.sh'), '--user'], {
+      env: { ...process.env, HOME: fakeHome, DESTDIR: userDestdir },
+      encoding: 'utf8',
+    });
+    assert.equal(userInstallRes.status, 0, userInstallRes.stderr);
+    const supershareDir = join(userDestdir, fakeHome, 'Library', 'Application Support', 'windshare', 'desktop', id.channel);
+    const supershareFile = join(supershareDir, 'supershare');
+    await mkdir(supershareDir, { recursive: true });
+    await writeFile(supershareFile, 'state');
+    const userUninstall = join(userDestdir, fakeHome, 'Library', 'Application Support', 'windshare', id.channel, 'uninstall.sh');
+    const userUninstallRes = spawnSync('bash', [userUninstall, '--user'], {
+      env: { ...process.env, HOME: fakeHome, DESTDIR: userDestdir },
+      encoding: 'utf8',
+    });
+    assert.equal(userUninstallRes.status, 0, userUninstallRes.stderr);
+    assert.equal(existsSync(supershareFile), false);
+    assert.equal(existsSync(join(userDestdir, fakeHome, 'Applications', id.appName)), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -71,9 +71,10 @@ export function quoteShellArg(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 
-// Intentionally omits `CFBundleDocumentTypes` (declaring `public.item` would pollute
-// every file's Finder "Open With" menu and risk turning double-clicks on unassociated
-// files into immediate network shares) and `CFBundleURLTypes` (no public URL scheme).
+// Uses `CFBundleTypeRole = Viewer` + `LSHandlerRank = None` so Launch Services accepts
+// Dock icon drops and explicit `open -a` invocations while never selecting WindShare as a
+// fallback double-click opener or polluting Finder's "Open With" menu.
+// Intentionally omits `CFBundleURLTypes` (no public URL scheme).
 export function appInfoPlist(id) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -106,6 +107,22 @@ export function appInfoPlist(id) {
     '  <true/>',
     '  <key>NSSupportsAutomaticGraphicsSwitching</key>',
     '  <true/>',
+    '  <key>CFBundleDocumentTypes</key>',
+    '  <array>',
+    '    <dict>',
+    '      <key>CFBundleTypeName</key>',
+    '      <string>Files and Folders</string>',
+    '      <key>CFBundleTypeRole</key>',
+    '      <string>Viewer</string>',
+    '      <key>LSHandlerRank</key>',
+    '      <string>None</string>',
+    '      <key>LSItemContentTypes</key>',
+    '      <array>',
+    '        <string>public.item</string>',
+    '        <string>public.folder</string>',
+    '      </array>',
+    '    </dict>',
+    '  </array>',
     '  <key>NSServices</key>',
     '  <array>',
     '    <dict>',

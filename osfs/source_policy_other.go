@@ -61,6 +61,10 @@ func classifyPOSIXFileInfo(info fs.FileInfo) (sourceEntryKind, sourceEntryAudit)
 	}
 }
 
+// openRootObjectNoRecall matches the Windows helper signature. POSIX has no
+// pure-Go equivalent to Windows FILE_FLAG_OPEN_NO_RECALL, so Darwin avoids
+// hydrating evicted placeholders via pre-open Lstat classification and verifies
+// SF_DATALESS again via fstat after open to catch mid-share dehydration.
 func openRootObjectNoRecall(root *os.Root, name string) (*os.File, error) {
 	return root.Open(name)
 }

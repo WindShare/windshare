@@ -413,13 +413,18 @@ jobs:
           test ! -e "$app_bundle/Contents/PlugIns"
           plutil -lint -s "$app_bundle/Contents/Info.plist"
           grep -Fq "<key>NSServices</key>" "$app_bundle/Contents/Info.plist"
-          ! grep -Fq "<key>CFBundleDocumentTypes</key>" "$app_bundle/Contents/Info.plist"
+          grep -Fq "<key>CFBundleDocumentTypes</key>" "$app_bundle/Contents/Info.plist"
+          grep -Fq "<string>None</string>" "$app_bundle/Contents/Info.plist"
+          ! grep -Fq "<string>Alternate</string>" "$app_bundle/Contents/Info.plist"
           codesign --verify --deep --strict --verbose=4 "$app_bundle"
           "$app_bundle/Contents/MacOS/windshare" --host-check
+          cli_symlink="$work_dir/windshare-cli-symlink"
+          ln -s "$app_bundle/Contents/MacOS/windshare" "$cli_symlink"
+          "$cli_symlink" --host-check
           DESTDIR="$work_dir/destdir" bash "$work_dir/install.sh" --system
           test -x "$work_dir/destdir/Applications/WindShare Dev.app/Contents/MacOS/windshare"
           test -L "$work_dir/destdir/usr/local/bin/windshare-dev"
-          persisted_uninstall="$work_dir/destdir/Library/Application Support/WindShare/development/uninstall.sh"
+          persisted_uninstall="$work_dir/destdir/Library/Application Support/windshare/development/uninstall.sh"
           test -x "$persisted_uninstall"
           DESTDIR="$work_dir/destdir" bash "$persisted_uninstall" --system
           test ! -e "$work_dir/destdir/Applications/WindShare Dev.app"

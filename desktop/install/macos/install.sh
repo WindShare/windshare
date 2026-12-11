@@ -63,11 +63,11 @@ SYSTEM_ROOT="${SYSTEM_ROOT%/}"
 if [[ "$MODE" == "system" ]]; then
   APP_PARENT="/Applications"
   BIN_DIR="/usr/local/bin"
-  SUPPORT_DIR="/Library/Application Support/WindShare/${CHANNEL}"
+  SUPPORT_DIR="/Library/Application Support/windshare/${CHANNEL}"
 else
   APP_PARENT="${HOME}/Applications"
   BIN_DIR="${HOME}/.local/bin"
-  SUPPORT_DIR="${HOME}/Library/Application Support/WindShare/${CHANNEL}"
+  SUPPORT_DIR="${HOME}/Library/Application Support/windshare/${CHANNEL}"
 fi
 
 SOURCE_APP="${SCRIPT_DIR}/${APP_NAME}"
@@ -124,6 +124,7 @@ fi
 
 echo "WindShare (${CHANNEL}) installed to ${TARGET_APP}."
 echo "Finder integration:"
+echo "  - Dock / open -a: Drag files or folders onto the WindShare Dock icon, or run: open -a \"${APP_NAME%.app}\" <paths>"
 echo "  - Services menu & shortcut: Right-click files/folders -> Services -> Share with WindShare."
 echo "  - In-app sharing: Drop files or folders into the WindShare window or pick them directly."
 if [[ "$MODE" == "system" ]]; then
