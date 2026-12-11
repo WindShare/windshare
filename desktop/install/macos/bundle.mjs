@@ -3,7 +3,6 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   appInfoPlist,
-  infoPlistStrings,
   servicesMenuStrings,
 } from './entries.mjs';
 
@@ -81,15 +80,15 @@ export async function buildMacosAppBundle({
   await writeFile(appPlistPath, appInfoPlist(id));
   await writeFile(join(contentsDir, 'PkgInfo'), 'APPL????');
 
+  // Only Services menu labels differ by locale; omitting `InfoPlist.strings` avoids
+  // shadowing `Info.plist` bundle names with identical unlocalized strings.
   const plistFilesToLint = [appPlistPath];
   for (const locale of LOCALES) {
     const lprojDir = join(resourcesDir, `${locale}.lproj`);
     await mkdir(lprojDir, { recursive: true });
-    const infoStringsPath = join(lprojDir, 'InfoPlist.strings');
     const servicesStringsPath = join(lprojDir, 'ServicesMenu.strings');
-    await writeFile(infoStringsPath, infoPlistStrings(id, locale));
     await writeFile(servicesStringsPath, servicesMenuStrings(id, locale));
-    plistFilesToLint.push(infoStringsPath, servicesStringsPath);
+    plistFilesToLint.push(servicesStringsPath);
   }
 
   for (const plistFile of plistFilesToLint) {

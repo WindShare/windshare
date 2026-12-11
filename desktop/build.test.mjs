@@ -32,7 +32,6 @@ import {
 import {
   MACOS_SERVICE_SELECTOR,
   appInfoPlist,
-  infoPlistStrings,
   macosIdentity,
   servicesMenuStrings,
   writeMacosMeta,
@@ -811,6 +810,8 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
   assert.notEqual(dev.appName, rel.appName);
   assert.notEqual(dev.bundleName, rel.bundleName);
   assert.notEqual(dev.binName, rel.binName);
+  assert.equal(dev.appName, `${dev.bundleName}.app`);
+  assert.equal(rel.appName, `${rel.bundleName}.app`);
 
   for (const invalid of [
     { channel: 'unknown' },
@@ -821,22 +822,33 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
     assert.throws(() => macosIdentity(invalid));
   }
 
-  const appPlist = appInfoPlist(rel);
-  assert.ok(appPlist.includes(`<string>${rel.bundleId}</string>`));
-  assert.ok(appPlist.includes('<key>CFBundleDocumentTypes</key>'));
-  assert.ok(appPlist.includes('<string>Viewer</string>'));
-  assert.ok(appPlist.includes('<string>None</string>'));
-  assert.ok(!appPlist.includes('<string>Alternate</string>'));
-  assert.ok(!appPlist.includes('CFBundleURLTypes'));
-  assert.ok(appPlist.includes('<key>NSServices</key>'));
-  assert.ok(appPlist.includes(`<string>${MACOS_SERVICE_SELECTOR}</string>`));
-  assert.ok(appPlist.includes(`<string>${rel.bundleName}</string>`));
-  assert.ok(appPlist.includes('<string>public.item</string>'));
-  assert.ok(appPlist.includes('<string>public.folder</string>'));
-  assert.ok(appPlist.includes('<string>public.file-url</string>'));
+  for (const id of [dev, rel]) {
+    const plist = appInfoPlist(id);
+    assert.ok(plist.includes(`<string>${id.bundleId}</string>`));
+    assert.ok(plist.includes(`<key>CFBundleDisplayName</key>\n  <string>${id.bundleName}</string>`));
+    assert.ok(plist.includes(`<key>CFBundleName</key>\n  <string>${id.bundleName}</string>`));
+    assert.ok(plist.includes(`<key>NSPortName</key>\n      <string>${id.bundleName}</string>`));
+    assert.ok(plist.includes('<key>CFBundleDocumentTypes</key>'));
+    assert.ok(plist.includes('<string>Viewer</string>'));
+    assert.ok(plist.includes('<string>None</string>'));
+    assert.ok(!plist.includes('<string>Alternate</string>'));
+    assert.ok(!plist.includes('CFBundleURLTypes'));
+    assert.ok(plist.includes('<key>NSServices</key>'));
+    assert.ok(plist.includes(`<string>${MACOS_SERVICE_SELECTOR}</string>`));
+    assert.ok(plist.includes('<string>public.item</string>'));
+    assert.ok(plist.includes('<string>public.folder</string>'));
+    assert.ok(plist.includes('<string>public.file-url</string>'));
+  }
 
-  assert.ok(infoPlistStrings(rel, 'en').includes('"CFBundleDisplayName" = "WindShare";'));
-  assert.ok(servicesMenuStrings(rel, 'zh-Hans').includes('"Share with WindShare" = "用 WindShare 分享";'));
+  assert.equal(
+    servicesMenuStrings(rel, 'zh-Hans'),
+    '"Share with WindShare" = "用 WindShare 分享";\n',
+  );
+  assert.equal(
+    servicesMenuStrings(dev, 'zh-Hans'),
+    '"Share with WindShare (Dev)" = "用 WindShare 分享 (Dev)";\n',
+  );
+  const appPlist = appInfoPlist(rel);
 
   const root = await mkdtemp(join(tmpdir(), 'windshare-macos-meta-'));
   try {

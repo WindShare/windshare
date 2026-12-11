@@ -24,8 +24,6 @@ export function macosIdentity({ channel = 'development', version, architecture =
     bundleId,
     appName: release ? 'WindShare.app' : 'WindShare Dev.app',
     bundleName: release ? 'WindShare' : 'WindShare Dev',
-    displayNameEn: release ? 'WindShare' : 'WindShare (Dev)',
-    displayNameZh: release ? 'WindShare' : 'WindShare (Dev)',
     actionLabelEn: release ? 'Share with WindShare' : 'Share with WindShare (Dev)',
     actionLabelZh: release ? '用 WindShare 分享' : '用 WindShare 分享 (Dev)',
     binName: release ? 'windshare' : 'windshare-dev',
@@ -75,6 +73,8 @@ export function quoteShellArg(value) {
 // Dock icon drops and explicit `open -a` invocations while never selecting WindShare as a
 // fallback double-click opener or polluting Finder's "Open With" menu.
 // Intentionally omits `CFBundleURLTypes` (no public URL scheme).
+// App brand names are unlocalized across channels, so `CFBundleDisplayName`, `CFBundleName`,
+// and `NSPortName` all derive from `id.bundleName` (matching the `.app` bundle stem).
 export function appInfoPlist(id) {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -84,7 +84,7 @@ export function appInfoPlist(id) {
     '  <key>CFBundleDevelopmentRegion</key>',
     '  <string>en</string>',
     '  <key>CFBundleDisplayName</key>',
-    `  <string>${xml(id.displayNameEn)}</string>`,
+    `  <string>${xml(id.bundleName)}</string>`,
     '  <key>CFBundleExecutable</key>',
     '  <string>windshare</string>',
     '  <key>CFBundleIconFile</key>',
@@ -149,15 +149,6 @@ export function appInfoPlist(id) {
     '  </array>',
     '</dict>',
     '</plist>',
-    '',
-  ].join('\n');
-}
-
-export function infoPlistStrings(id, locale) {
-  const displayName = locale === 'zh-Hans' ? id.displayNameZh : id.displayNameEn;
-  return [
-    `"CFBundleDisplayName" = "${stringsEscape(displayName)}";`,
-    `"CFBundleName" = "${stringsEscape(displayName)}";`,
     '',
   ].join('\n');
 }
