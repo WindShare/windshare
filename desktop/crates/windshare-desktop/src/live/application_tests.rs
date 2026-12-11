@@ -8,14 +8,18 @@ struct Owner(Arc<Mutex<Owned>>);
 struct Owned {
     selections: HashMap<IntentId, Vec<PathBuf>>,
     closing: bool,
+    forced_error: Option<AdmissionError>,
 }
 impl ShareOwner for Owner {
-    fn create(&self, intent: ShareIntent) -> Result<String, String> {
+    fn create(&self, intent: ShareIntent) -> Result<String, AdmissionError> {
         let mut owned = self.0.lock().unwrap();
         assert!(!owned.closing, "admission must serialize with shutdown");
+        if let Some(error) = owned.forced_error {
+            return Err(error);
+        }
         if let Some(paths) = owned.selections.get(&intent.id) {
             if paths != &intent.roots {
-                return Err("conflict".into());
+                return Err(AdmissionError::IntentConflict);
             }
         } else {
             owned.selections.insert(intent.id, intent.roots);
@@ -327,7 +331,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
 
     let non_local =
         ActivationError::SelectionUrl(windshare_activation::SelectionUrlError::NonLocal);
-    app.record_os_activation_error(non_local.clone());
+    app.record_os_activation_error(non_local);
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
@@ -360,7 +364,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
         .unwrap();
     let later_rejection =
         ActivationError::SelectionUrl(windshare_activation::SelectionUrlError::Malformed);
-    app.record_os_activation_error(later_rejection.clone());
+    app.record_os_activation_error(later_rejection);
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
@@ -389,4 +393,47 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     // Once closing, queued OS errors are ignored rather than waking a shutting-down window.
     app.record_os_activation_error(ActivationError::Submission(SubmissionError::Closing));
     assert_eq!(app.drain_pending(), PendingPresentations::default());
+}
+
+#[test]
+fn host_admission_errors_preserve_typed_submission_and_ipc_reply_semantics() {
+    let app = Application::new();
+    let owner = Owner::default();
+    app.start(owner.clone());
+
+    owner.0.lock().unwrap().forced_error = Some(AdmissionError::Closing);
+    assert_eq!(app.submit_share(intent()), Err(SubmissionError::Closing));
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Closing
+    ));
+
+    // HostClosed must reject IPC immediately instead of replying Closing while
+    // Probe still advertises Phase::Running.
+    owner.0.lock().unwrap().forced_error = Some(AdmissionError::HostClosed);
+    assert_eq!(app.submit_share(intent()), Err(SubmissionError::HostClosed));
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Rejected { message } if message == AdmissionError::HostClosed.to_string()
+    ));
+
+    owner.0.lock().unwrap().forced_error = Some(AdmissionError::ShareLimitReached);
+    assert_eq!(
+        app.submit_share(intent()),
+        Err(SubmissionError::ShareLimitReached)
+    );
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Rejected { message } if message == AdmissionError::ShareLimitReached.to_string()
+    ));
+
+    owner.0.lock().unwrap().forced_error = Some(AdmissionError::IntentConflict);
+    assert_eq!(
+        app.submit_share(intent()),
+        Err(SubmissionError::IntentConflict)
+    );
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Rejected { message } if message == AdmissionError::IntentConflict.to_string()
+    ));
 }

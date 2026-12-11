@@ -80,7 +80,7 @@ where
 {
     let envelope: DispatchEnvelope = channel.receive(deadline)?;
     if let Activation::ShareSelection(intent) = &envelope.activation {
-        intent.validate().map_err(anyhow::Error::msg)?;
+        intent.validate()?;
     }
     before_ack()?;
     Ok(envelope)

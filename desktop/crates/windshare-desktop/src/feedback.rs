@@ -40,7 +40,9 @@ pub struct Toast {
 pub enum ErrorMessage {
     #[cfg(any(target_os = "macos", test))]
     SelectionUrl(windshare_activation::SelectionUrlError),
+    IntentValidation(windshare_activation::IntentValidationError),
     Submission(SubmissionError),
+    Repeat(windshare_host::RepeatError),
     Text(Text),
     Raw(String),
 }
@@ -48,17 +50,12 @@ pub enum ErrorMessage {
 impl ErrorMessage {
     fn is_empty(&self) -> bool {
         match self {
-            Self::Raw(message) | Self::Submission(SubmissionError::Rejected(message)) => {
-                message.trim().is_empty()
-            }
+            Self::Raw(message) => message.trim().is_empty(),
             #[cfg(any(target_os = "macos", test))]
             Self::SelectionUrl(_) => false,
-            Self::Submission(
-                SubmissionError::Starting
-                | SubmissionError::Closing
-                | SubmissionError::TooManyRequests,
-            )
-            | Self::Text(_) => false,
+            Self::IntentValidation(_) | Self::Submission(_) | Self::Repeat(_) | Self::Text(_) => {
+                false
+            }
         }
     }
 }
@@ -81,9 +78,21 @@ impl From<Text> for ErrorMessage {
     }
 }
 
+impl From<windshare_activation::IntentValidationError> for ErrorMessage {
+    fn from(error: windshare_activation::IntentValidationError) -> Self {
+        Self::IntentValidation(error)
+    }
+}
+
 impl From<SubmissionError> for ErrorMessage {
     fn from(error: SubmissionError) -> Self {
         Self::Submission(error)
+    }
+}
+
+impl From<windshare_host::RepeatError> for ErrorMessage {
+    fn from(error: windshare_host::RepeatError) -> Self {
+        Self::Repeat(error)
     }
 }
 

@@ -37,7 +37,37 @@ pub(super) struct State {
 pub struct Picker {
     state: Arc<Mutex<State>>,
 }
-pub type PickerResult = Result<Option<Vec<PathBuf>>, String>;
+/// Categorized failure from the native Windows file/folder dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickerError {
+    TooManyItems,
+    Dialog(String),
+}
+
+impl std::fmt::Display for PickerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyItems => crate::IntentValidationError::TooManyRoots.fmt(formatter),
+            Self::Dialog(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for PickerError {}
+
+impl From<windows::core::Error> for PickerError {
+    fn from(error: windows::core::Error) -> Self {
+        Self::Dialog(error.to_string())
+    }
+}
+
+impl From<anyhow::Error> for PickerError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Dialog(error.to_string())
+    }
+}
+
+pub type PickerResult = Result<Option<Vec<PathBuf>>, PickerError>;
 
 impl Picker {
     /// # Errors
@@ -55,8 +85,7 @@ impl Picker {
         std::thread::Builder::new()
             .name("windshare-picker".into())
             .spawn(move || {
-                let result =
-                    choose(owner, mode, &title, &dialog_state).map_err(|error| error.to_string());
+                let result = choose(owner, mode, &title, &dialog_state);
                 {
                     let mut state = dialog_state.lock().expect("picker state");
                     state.window = None;
@@ -91,12 +120,7 @@ impl Drop for Picker {
     }
 }
 
-fn choose(
-    owner: isize,
-    mode: PickerMode,
-    title: &str,
-    state: &Arc<Mutex<State>>,
-) -> anyhow::Result<Option<Vec<PathBuf>>> {
+fn choose(owner: isize, mode: PickerMode, title: &str, state: &Arc<Mutex<State>>) -> PickerResult {
     let _apartment =
         super::handles::Apartment::new(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED)?;
     // SAFETY: FileOpenDialog is an OS COM class; all access remains on this STA.
@@ -135,10 +159,9 @@ fn choose(
         result?;
         let items = dialog.GetResults()?;
         let count = items.GetCount()?;
-        anyhow::ensure!(
-            count as usize <= crate::MAX_SELECTED_ROOTS,
-            "Too many selected items; select their containing folder"
-        );
+        if count as usize > crate::MAX_SELECTED_ROOTS {
+            return Err(PickerError::TooManyItems);
+        }
         let mut paths = Vec::with_capacity(count as usize);
         for index in 0..count {
             let text = items.GetItemAt(index)?.GetDisplayName(SIGDN_FILESYSPATH)?;

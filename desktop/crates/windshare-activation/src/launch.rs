@@ -333,7 +333,7 @@ fn share_launch(
         return Err(FILE_MANAGER_EMPTY_SELECTION_ERROR.into());
     }
     let intent = ShareIntent::new(source, roots);
-    intent.validate()?;
+    intent.validate().map_err(|error| error.to_string())?;
     Ok(Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact: flags.compact,

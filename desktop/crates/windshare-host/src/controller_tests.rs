@@ -60,11 +60,9 @@ fn retries_find_the_owned_operation_and_conflicting_content_is_rejected() {
     assert_eq!(id, controller.create(first.clone()).unwrap());
     let mut conflict = first;
     conflict.roots = intent("different.txt").roots;
-    assert!(
-        controller
-            .create(conflict)
-            .unwrap_err()
-            .contains("different selection")
+    assert_eq!(
+        controller.create(conflict),
+        Err(AdmissionError::IntentConflict)
     );
     assert_eq!(controller.model().operations.len(), 1);
     assert!(receiver.try_recv().is_ok());
@@ -122,15 +120,79 @@ fn unsupported_native_paths_remain_visible_without_unicode_replacement() {
 }
 
 #[test]
+fn selection_exceeding_max_roots_uses_canonical_selection_too_large_code() {
+    let (controller, receiver) = controller();
+    let root_dir = std::env::current_dir().unwrap();
+    let paths = vec![root_dir.join("a"); windshare_activation::MAX_SELECTED_ROOTS + 1];
+    let id = controller
+        .create(ShareIntent::new(EntrySource::Drop, paths))
+        .unwrap();
+    let model = controller.model();
+    assert_eq!(model.operations[0].id, id);
+    assert_eq!(
+        model.operations[0].failure().unwrap().code,
+        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
+    );
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
 fn committed_shutdown_rejects_new_work_and_retries() {
     let (controller, receiver) = controller();
     let first = intent("file");
-    controller.create(first.clone()).unwrap();
+    let first_id = controller.create(first.clone()).unwrap();
     receiver.try_recv().unwrap();
     controller.begin_shutdown();
-    assert!(controller.create(first).is_err());
-    assert!(controller.create(intent("later")).is_err());
+    assert_eq!(controller.create(first), Err(AdmissionError::Closing));
+    assert_eq!(
+        controller.create(intent("later")),
+        Err(AdmissionError::Closing)
+    );
+    assert_eq!(
+        controller.repeat(&first_id),
+        Err(RepeatError::Admission(AdmissionError::Closing))
+    );
     assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn closed_host_missing_source_and_share_limit_return_typed_admission_errors() {
+    let (closed_controller, receiver) = controller();
+    let existing = closed_controller.create(intent("first")).unwrap();
+    receiver.try_recv().unwrap();
+    assert_eq!(
+        closed_controller.repeat("missing-operation"),
+        Err(RepeatError::SourceNotFound)
+    );
+
+    closed_controller.shared.update(|draft| {
+        draft.set_connection(Connection::Closed(Err("host exited".into())));
+    });
+    assert_eq!(
+        closed_controller.create(intent("after-host-closed")),
+        Err(AdmissionError::HostClosed)
+    );
+    assert_eq!(
+        closed_controller.repeat(&existing),
+        Err(RepeatError::Admission(AdmissionError::HostClosed))
+    );
+
+    let (full_controller, full_receiver) = controller();
+    for index in 0..MAXIMUM_OPERATIONS {
+        full_controller
+            .create(intent(&format!("op-{index}")))
+            .unwrap();
+        let _ = full_receiver.try_recv();
+    }
+    assert_eq!(
+        full_controller.create(intent("overflow")),
+        Err(AdmissionError::ShareLimitReached)
+    );
+    let retained_id = full_controller.model().operations[0].id.clone();
+    assert_eq!(
+        full_controller.repeat(&retained_id),
+        Err(RepeatError::Admission(AdmissionError::ShareLimitReached))
+    );
 }
 
 #[test]

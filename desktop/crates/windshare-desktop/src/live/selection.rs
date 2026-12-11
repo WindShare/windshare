@@ -8,6 +8,8 @@ use crate::{
 use gpui::PathPromptOptions;
 use gpui::{Context, Window};
 use std::path::PathBuf;
+#[cfg(windows)]
+use windshare_activation::IntentValidationError;
 use windshare_activation::{EntrySource, ShareIntent};
 
 #[cfg(windows)]
@@ -16,7 +18,15 @@ pub type NativePickerHandle = windshare_activation::windows::picker::Picker;
 pub type NativePickerHandle = ();
 
 pub type NativePickerSlot = PickerSlot<NativePickerHandle>;
-type PickerResult = Result<Option<Vec<PathBuf>>, String>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PickerFailure {
+    #[cfg(windows)]
+    TooManyItems,
+    Message(String),
+}
+
+type PickerResult = Result<Option<Vec<PathBuf>>, PickerFailure>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickerToken(u64);
@@ -139,7 +149,7 @@ fn open_platform_picker(
     String,
 > {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windshare_activation::windows::picker::{Picker, PickerMode};
+    use windshare_activation::windows::picker::{Picker, PickerError, PickerMode};
 
     let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
@@ -153,11 +163,12 @@ fn open_platform_picker(
     let (picker, receiver) =
         Picker::start(owner, mode, title).map_err(|error| error.to_string())?;
     Ok((picker, async move {
-        receiver
-            .recv()
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(std::convert::identity)
+        match receiver.recv().await {
+            Ok(Ok(paths)) => Ok(paths),
+            Ok(Err(PickerError::TooManyItems)) => Err(PickerFailure::TooManyItems),
+            Ok(Err(PickerError::Dialog(message))) => Err(PickerFailure::Message(message)),
+            Err(error) => Err(PickerFailure::Message(error.to_string())),
+        }
     }))
 }
 
@@ -200,8 +211,8 @@ fn open_platform_picker(
     Ok(((), async move {
         selection
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|value| value.map_err(|error| error.to_string()))
+            .map_err(|error| PickerFailure::Message(error.to_string()))
+            .and_then(|value| value.map_err(|error| PickerFailure::Message(error.to_string())))
     }))
 }
 
@@ -327,7 +338,21 @@ impl Desktop {
                 event = "desktop.selection_cancelled",
                 picker_token = token.as_u64()
             ),
-            Err(error) => {
+            #[cfg(windows)]
+            Err(PickerFailure::TooManyItems) => {
+                tracing::warn!(
+                    event = "desktop.selection_rejected",
+                    picker_token = token.as_u64(),
+                    reason = IntentValidationError::TooManyRoots.reason()
+                );
+                self.report_error(
+                    ErrorScope::Share,
+                    "share_picker",
+                    IntentValidationError::TooManyRoots,
+                    cx,
+                );
+            }
+            Err(PickerFailure::Message(error)) => {
                 tracing::warn!(
                     event = "desktop.selection_failed",
                     picker_token = token.as_u64(),
@@ -441,7 +466,21 @@ impl Desktop {
                 event = "desktop.save_directory_picker_cancelled",
                 picker_token = token.as_u64()
             ),
-            Err(error) => {
+            #[cfg(windows)]
+            Err(PickerFailure::TooManyItems) => {
+                tracing::warn!(
+                    event = "desktop.save_directory_picker_rejected",
+                    picker_token = token.as_u64(),
+                    reason = IntentValidationError::TooManyRoots.reason()
+                );
+                self.report_error(
+                    ErrorScope::DownloadDirectory,
+                    "save_directory_picker",
+                    IntentValidationError::TooManyRoots,
+                    cx,
+                );
+            }
+            Err(PickerFailure::Message(error)) => {
                 tracing::warn!(
                     event = "desktop.save_directory_picker_failed",
                     picker_token = token.as_u64(),
@@ -464,16 +503,29 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() {
+        if paths.is_empty() || !matches!(self.runtime, Runtime::Native(_)) {
+            return;
+        }
+        let intent = ShareIntent::new(source, paths);
+        // Validate in-app selections before admission so oversized drops/picks surface
+        // the same localized shell alert as Dock openURLs instead of switching pages
+        // to a non-retryable failed share card.
+        if let Err(error) = intent.validate() {
+            tracing::warn!(
+                event = "desktop.share_selection_rejected",
+                session = std::process::id(),
+                ?source,
+                count = intent.roots.len(),
+                reason = error.reason()
+            );
+            self.report_error(ErrorScope::Share, "share_selection", error, cx);
             return;
         }
         let submitted = {
             let Runtime::Native(session) = &self.runtime else {
                 return;
             };
-            session
-                .application
-                .submit_share(ShareIntent::new(source, paths))
+            session.application.submit_share(intent)
         };
         if let Err(error) = submitted {
             self.report_error(ErrorScope::Share, "share_submission", error, cx);

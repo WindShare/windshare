@@ -160,15 +160,13 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
 
 #[test]
 fn invalid_and_oversized_selections_are_never_truncated() {
-    assert!(
-        ShareIntent::new(EntrySource::Drop, vec![])
-            .validate()
-            .is_err()
+    assert_eq!(
+        ShareIntent::new(EntrySource::Drop, vec![]).validate(),
+        Err(IntentValidationError::Empty)
     );
-    assert!(
-        ShareIntent::new(EntrySource::Drop, vec![PathBuf::from("relative")])
-            .validate()
-            .is_err()
+    assert_eq!(
+        ShareIntent::new(EntrySource::Drop, vec![PathBuf::from("relative")]).validate(),
+        Err(IntentValidationError::RelativePath)
     );
     let mut intent = ShareIntent::new(
         EntrySource::FileManager,
@@ -176,7 +174,7 @@ fn invalid_and_oversized_selections_are_never_truncated() {
     );
     assert!(intent.validate().is_ok());
     intent.roots.push(root("extra"));
-    assert!(intent.validate().is_err());
+    assert_eq!(intent.validate(), Err(IntentValidationError::TooManyRoots));
     assert!(protocol::decode::<Activation>(&vec![0; protocol::MAX_MESSAGE_BYTES + 1]).is_err());
 }
 

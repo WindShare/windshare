@@ -1,10 +1,10 @@
 use super::Language;
 use crate::{feedback::ErrorMessage, live::SubmissionError, localization::Text};
-use windshare_activation::SelectionUrlError;
-use windshare_host::Failure;
+use windshare_activation::{IntentValidationError, SelectionUrlError};
+use windshare_host::{AdmissionError, Failure, RepeatError};
 
 #[test]
-fn selection_url_errors_localize_for_english_and_simplified_chinese() {
+fn selection_url_and_intent_validation_errors_localize_and_share_canonical_too_large_copy() {
     for error in [
         SelectionUrlError::Empty,
         SelectionUrlError::TooManyItems,
@@ -18,30 +18,59 @@ fn selection_url_errors_localize_for_english_and_simplified_chinese() {
         assert_ne!(en, zh);
     }
 
-    // TooManyItems must share the single canonical selection-too-large copy with host failures.
+    for error in [
+        IntentValidationError::Empty,
+        IntentValidationError::TooManyRoots,
+        IntentValidationError::RelativePath,
+    ] {
+        let en = Language::English.intent_validation_error(error);
+        let zh = Language::SimplifiedChinese.intent_validation_error(error);
+        assert_ne!(en, "");
+        assert_ne!(zh, "");
+        assert_ne!(en, zh);
+        assert_eq!(
+            Language::English.error_message(&ErrorMessage::IntentValidation(error)),
+            en
+        );
+        assert_eq!(
+            Language::SimplifiedChinese.error_message(&ErrorMessage::IntentValidation(error)),
+            zh
+        );
+    }
+
+    // Dock openURLs, window drops, pickers, and host oversized failures must all
+    // render the single canonical selection-too-large message.
     let host_too_large = Failure::new(Failure::CODE_SHARE_SELECTION_TOO_LARGE, "raw");
     for language in [Language::English, Language::SimplifiedChinese] {
+        let canonical = language.failure_message(&host_too_large);
         assert_eq!(
             language.selection_url_error(SelectionUrlError::TooManyItems),
-            language.failure_message(&host_too_large),
+            canonical
+        );
+        assert_eq!(
+            language.intent_validation_error(IntentValidationError::TooManyRoots),
+            canonical
         );
     }
 }
 
 #[test]
-fn submission_and_error_messages_localize_and_preserve_raw_rejections() {
+fn admission_repeat_and_submission_errors_localize_for_english_and_simplified_chinese() {
     for error in [
         SubmissionError::Starting,
         SubmissionError::Closing,
         SubmissionError::TooManyRequests,
+        SubmissionError::HostClosed,
+        SubmissionError::IntentConflict,
+        SubmissionError::ShareLimitReached,
     ] {
-        let en = Language::English.submission_error(&error);
-        let zh = Language::SimplifiedChinese.submission_error(&error);
+        let en = Language::English.submission_error(error);
+        let zh = Language::SimplifiedChinese.submission_error(error);
         assert_ne!(en, "");
         assert_ne!(zh, "");
         assert_ne!(en, zh);
         assert_eq!(
-            Language::English.error_message(&ErrorMessage::Submission(error.clone())),
+            Language::English.error_message(&ErrorMessage::Submission(error)),
             en
         );
         assert_eq!(
@@ -50,15 +79,27 @@ fn submission_and_error_messages_localize_and_preserve_raw_rejections() {
         );
     }
 
-    let rejected = SubmissionError::Rejected("Share limit reached".into());
-    assert_eq!(
-        Language::English.submission_error(&rejected),
-        "Share limit reached"
-    );
-    assert_eq!(
-        Language::SimplifiedChinese.submission_error(&rejected),
-        "Share limit reached"
-    );
+    for error in [
+        RepeatError::SourceNotFound,
+        RepeatError::Admission(AdmissionError::Closing),
+        RepeatError::Admission(AdmissionError::HostClosed),
+        RepeatError::Admission(AdmissionError::IntentConflict),
+        RepeatError::Admission(AdmissionError::ShareLimitReached),
+    ] {
+        let en = Language::English.repeat_error(error);
+        let zh = Language::SimplifiedChinese.repeat_error(error);
+        assert_ne!(en, "");
+        assert_ne!(zh, "");
+        assert_ne!(en, zh);
+        assert_eq!(
+            Language::English.error_message(&ErrorMessage::Repeat(error)),
+            en
+        );
+        assert_eq!(
+            Language::SimplifiedChinese.error_message(&ErrorMessage::Repeat(error)),
+            zh
+        );
+    }
 
     let text_error = ErrorMessage::Text(Text::DownloadFolderInvalidPath);
     assert_ne!(

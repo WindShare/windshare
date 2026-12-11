@@ -83,7 +83,7 @@ fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyho
         roots.push(provenance.acquire(&items.GetAt(index)?, deadline, context)?);
     }
     let intent = ShareIntent::with_id(intent_id, EntrySource::ShareTarget, roots);
-    intent.validate().map_err(anyhow::Error::msg)?;
+    intent.validate()?;
     // Every source is independently owned by the user's filesystem. No stream,
     // broker lease, temporary copy, or source-process object remains necessary.
     operation.ReportDataRetrieved()?;

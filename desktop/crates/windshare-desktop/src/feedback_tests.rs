@@ -8,7 +8,8 @@ use crate::{
     model::{Action, Page},
 };
 use std::time::Duration;
-use windshare_activation::SelectionUrlError;
+use windshare_activation::{IntentValidationError, SelectionUrlError};
+use windshare_host::{AdmissionError, RepeatError};
 use windshare_ui::Icon;
 
 #[test]
@@ -53,7 +54,7 @@ fn error_alert_coexists_with_toast_and_guards_stale_dismissal() {
 
     assert_eq!(feedback.show_error(ErrorScope::Share, "   "), None);
     assert_eq!(
-        feedback.show_error(ErrorScope::Share, SubmissionError::Rejected("  ".into())),
+        feedback.show_error(ErrorScope::Share, ErrorMessage::Raw("  ".into())),
         None
     );
     assert!(feedback.is_empty());
@@ -233,7 +234,23 @@ fn typed_error_alerts_render_in_active_language() {
         ),
         (
             ErrorScope::Share,
+            ErrorMessage::from(IntentValidationError::TooManyRoots),
+        ),
+        (
+            ErrorScope::Share,
             ErrorMessage::from(SubmissionError::TooManyRequests),
+        ),
+        (
+            ErrorScope::Share,
+            ErrorMessage::from(SubmissionError::ShareLimitReached),
+        ),
+        (
+            ErrorScope::Share,
+            ErrorMessage::from(RepeatError::SourceNotFound),
+        ),
+        (
+            ErrorScope::Share,
+            ErrorMessage::from(RepeatError::Admission(AdmissionError::HostClosed)),
         ),
         (
             ErrorScope::DownloadDirectory,

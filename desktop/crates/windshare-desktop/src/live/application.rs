@@ -6,28 +6,32 @@ use windshare_activation::{
     Activation, ActivationToken, ForegroundPresentation, IntentId, Phase, Reply, Request,
     ShareIntent, protocol::PRESENTATION_CAPACITY,
 };
-use windshare_host::Controller;
+use windshare_host::{AdmissionError, Controller};
 
 const TOO_MANY_REQUESTS_MESSAGE: &str =
     "WindShare is handling too many requests. Try again shortly.";
 
 /// Structured admission rejection for in-process share and OS activation submissions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmissionError {
     Starting,
     Closing,
     TooManyRequests,
-    Rejected(String),
+    HostClosed,
+    IntentConflict,
+    ShareLimitReached,
 }
 
 impl SubmissionError {
     #[cfg(any(target_os = "macos", test))]
-    pub const fn reason(&self) -> &'static str {
+    pub const fn reason(self) -> &'static str {
         match self {
             Self::Starting => "application_starting",
             Self::Closing => "application_closing",
             Self::TooManyRequests => "too_many_requests",
-            Self::Rejected(_) => "application_rejected",
+            Self::HostClosed => "host_closed",
+            Self::IntentConflict => "intent_conflict",
+            Self::ShareLimitReached => "share_limit_reached",
         }
     }
 }
@@ -36,9 +40,11 @@ impl std::fmt::Display for SubmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Starting => formatter.write_str("WindShare is starting"),
-            Self::Closing => formatter.write_str("WindShare is closing"),
+            Self::Closing => AdmissionError::Closing.fmt(formatter),
             Self::TooManyRequests => formatter.write_str(TOO_MANY_REQUESTS_MESSAGE),
-            Self::Rejected(message) => formatter.write_str(message),
+            Self::HostClosed => AdmissionError::HostClosed.fmt(formatter),
+            Self::IntentConflict => AdmissionError::IntentConflict.fmt(formatter),
+            Self::ShareLimitReached => AdmissionError::ShareLimitReached.fmt(formatter),
         }
     }
 }
@@ -48,7 +54,7 @@ impl std::error::Error for SubmissionError {}
 /// Structured error queued from an in-process OS activation (such as macOS `openURLs`)
 /// so the desktop UI renders it using the active language preference.
 #[cfg(any(target_os = "macos", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationError {
     SelectionUrl(windshare_activation::SelectionUrlError),
     Submission(SubmissionError),
@@ -59,7 +65,7 @@ enum AdmitOutcome {
     Starting,
     Closing,
     TooManyRequests,
-    Rejected(String),
+    Rejected(AdmissionError),
 }
 
 impl AdmitOutcome {
@@ -67,31 +73,42 @@ impl AdmitOutcome {
         match self {
             Self::Accepted => Reply::Accepted { instance },
             Self::Starting => Reply::Starting,
-            Self::Closing => Reply::Closing,
+            Self::Closing | Self::Rejected(AdmissionError::Closing) => Reply::Closing,
             Self::TooManyRequests => Reply::Rejected {
                 message: TOO_MANY_REQUESTS_MESSAGE.into(),
             },
-            Self::Rejected(message) => Reply::Rejected { message },
+            // HostClosed must reject immediately rather than returning Reply::Closing:
+            // the window stays open with Lifetime::Running, so Reply::Closing would
+            // trap external IPC delivery in a 30-second Probe/Activate retry loop.
+            Self::Rejected(error) => Reply::Rejected {
+                message: error.to_string(),
+            },
         }
     }
 
-    fn into_submission_result(self) -> Result<(), SubmissionError> {
+    const fn into_submission_result(self) -> Result<(), SubmissionError> {
         match self {
             Self::Accepted => Ok(()),
             Self::Starting => Err(SubmissionError::Starting),
-            Self::Closing => Err(SubmissionError::Closing),
+            Self::Closing | Self::Rejected(AdmissionError::Closing) => {
+                Err(SubmissionError::Closing)
+            }
             Self::TooManyRequests => Err(SubmissionError::TooManyRequests),
-            Self::Rejected(message) => Err(SubmissionError::Rejected(message)),
+            Self::Rejected(AdmissionError::HostClosed) => Err(SubmissionError::HostClosed),
+            Self::Rejected(AdmissionError::IntentConflict) => Err(SubmissionError::IntentConflict),
+            Self::Rejected(AdmissionError::ShareLimitReached) => {
+                Err(SubmissionError::ShareLimitReached)
+            }
         }
     }
 }
 
 pub trait ShareOwner: Clone {
-    fn create(&self, intent: ShareIntent) -> Result<String, String>;
+    fn create(&self, intent: ShareIntent) -> Result<String, AdmissionError>;
     fn begin_shutdown(&self);
 }
 impl ShareOwner for Controller {
-    fn create(&self, intent: ShareIntent) -> Result<String, String> {
+    fn create(&self, intent: ShareIntent) -> Result<String, AdmissionError> {
         self.create(intent)
     }
     fn begin_shutdown(&self) {

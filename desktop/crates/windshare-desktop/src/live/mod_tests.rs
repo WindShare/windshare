@@ -206,7 +206,7 @@ fn presentation_resolution_prefers_external_requests_and_falls_back_when_absent(
 struct StubOwner;
 
 impl ShareOwner for StubOwner {
-    fn create(&self, intent: ShareIntent) -> Result<String, String> {
+    fn create(&self, intent: ShareIntent) -> Result<String, windshare_host::AdmissionError> {
         Ok(intent.id.to_string())
     }
 
@@ -230,11 +230,15 @@ fn macos_open_urls_queues_typed_errors_and_services_follow_active_language() {
 
     assert_eq!(
         handle_macos_service_selection(&app, &active_en, vec![PathBuf::from("/tmp/a.txt")]),
-        Err(Language::English.submission_error(&SubmissionError::Starting))
+        Err(Language::English
+            .submission_error(SubmissionError::Starting)
+            .to_owned())
     );
     assert_eq!(
         handle_macos_service_selection(&app, &active_zh, vec![PathBuf::from("/tmp/a.txt")]),
-        Err(Language::SimplifiedChinese.submission_error(&SubmissionError::Starting))
+        Err(Language::SimplifiedChinese
+            .submission_error(SubmissionError::Starting)
+            .to_owned())
     );
 
     app.start(StubOwner);
@@ -249,6 +253,8 @@ fn macos_open_urls_queues_typed_errors_and_services_follow_active_language() {
     app.begin_shutdown();
     assert_eq!(
         handle_macos_service_selection(&app, &active_zh, vec![PathBuf::from("/tmp/a.txt")]),
-        Err(Language::SimplifiedChinese.submission_error(&SubmissionError::Closing))
+        Err(Language::SimplifiedChinese
+            .submission_error(SubmissionError::Closing)
+            .to_owned())
     );
 }

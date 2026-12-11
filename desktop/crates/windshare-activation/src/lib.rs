@@ -24,7 +24,7 @@ mod unix;
 pub mod windows;
 
 pub use channel::InstallChannel;
-pub use intent::{EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
+pub use intent::{EntrySource, IntentId, IntentValidationError, MAX_SELECTED_ROOTS, ShareIntent};
 pub use macos_urls::SelectionUrlError;
 pub use platform::{
     DispatchHandoff, InstanceOwner, Scope, Server, deliver, receive_dispatch,

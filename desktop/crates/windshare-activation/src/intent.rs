@@ -47,6 +47,37 @@ pub struct ShareIntent {
     pub roots: Vec<PathBuf>,
 }
 
+/// Categorized validation error for a [`ShareIntent`]'s selected paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentValidationError {
+    Empty,
+    TooManyRoots,
+    RelativePath,
+}
+
+impl IntentValidationError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "empty_selection",
+            Self::TooManyRoots => "too_many_items",
+            Self::RelativePath => "relative_path",
+        }
+    }
+}
+
+impl std::fmt::Display for IntentValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("Select at least one file or folder"),
+            Self::TooManyRoots => formatter
+                .write_str("Too many selected paths; share their containing folder instead"),
+            Self::RelativePath => formatter.write_str("Selected paths must be absolute"),
+        }
+    }
+}
+
+impl std::error::Error for IntentValidationError {}
+
 impl ShareIntent {
     pub fn new(source: EntrySource, roots: Vec<PathBuf>) -> Self {
         Self::with_id(IntentId::new(), source, roots)
@@ -57,16 +88,16 @@ impl ShareIntent {
     }
 
     /// # Errors
-    /// Rejects an empty, excessive, relative, or empty-path selection.
-    pub fn validate(&self) -> Result<(), String> {
+    /// Rejects an empty, excessive, or relative-path selection.
+    pub fn validate(&self) -> Result<(), IntentValidationError> {
         if self.roots.is_empty() {
-            return Err("Select at least one file or folder".into());
+            return Err(IntentValidationError::Empty);
         }
         if self.roots.len() > MAX_SELECTED_ROOTS {
-            return Err("Too many selected paths; share their containing folder instead".into());
+            return Err(IntentValidationError::TooManyRoots);
         }
         if self.roots.iter().any(|path| !path.is_absolute()) {
-            return Err("Selected paths must be absolute".into());
+            return Err(IntentValidationError::RelativePath);
         }
         Ok(())
     }

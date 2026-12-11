@@ -411,7 +411,7 @@ fn handle_macos_service_selection<Owner: application::ShareOwner>(
     );
     application
         .submit_os_activation(Activation::ShareSelection(intent))
-        .map_err(|error| active_language.get().submission_error(&error))
+        .map_err(|error| active_language.get().submission_error(error).to_owned())
 }
 
 #[cfg(any(target_os = "macos", test))]
