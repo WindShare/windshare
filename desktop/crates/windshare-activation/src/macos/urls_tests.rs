@@ -32,7 +32,14 @@ fn file_url_decoder_distinguishes_non_local_and_malformed_inputs() {
     for non_local in [
         "https://example.com/file.txt",
         "windshare://share/123",
+        "mailto:alice@example.com",
+        "data:text/plain;base64,SGVsbG8=",
+        "tel:+1-555-0100",
+        "custom+scheme-1.0:payload",
         "file://fileserver.local/share/file.txt",
+        "file://fileserver.local",
+        "file://fileserver.local?query=1",
+        "file://fileserver.local#frag",
     ] {
         assert_eq!(
             parse_file_url_bytes(non_local),
@@ -44,7 +51,17 @@ fn file_url_decoder_distinguishes_non_local_and_malformed_inputs() {
     for malformed in [
         "",
         "/Users/alice/file.txt",
+        "/Users/alice/foo:bar.txt",
+        "://example.com/file.txt",
+        "123://example.com/file.txt",
+        "bad scheme:payload",
+        "file:",
+        "file:/Users/alice/file.txt",
         "file://",
+        "file://localhost",
+        "file://?query=1",
+        "file://#frag",
+        "file://localhost?query=1",
         "file:///Users/alice/file?query=1",
         "file:///Users/alice/file#frag",
         "file:///Users/alice/%00null",
@@ -68,6 +85,7 @@ fn selection_url_errors_expose_distinct_diagnostic_reasons() {
         SelectionUrlError::Empty,
         SelectionUrlError::TooManyItems,
         SelectionUrlError::NonLocal,
+        SelectionUrlError::Unresolvable,
         SelectionUrlError::Malformed,
     ];
     let mut reasons = std::collections::HashSet::new();

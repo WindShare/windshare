@@ -143,7 +143,7 @@ where
 ///
 /// # Errors
 /// Returns a categorized [`SelectionUrlError`] when the pasteboard is empty, exceeds
-/// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local or malformed file URL.
+/// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local, unresolvable, or malformed file URL.
 pub(super) fn extract_pasteboard_file_paths(
     pasteboard: &NSPasteboard,
 ) -> Result<Vec<PathBuf>, SelectionUrlError> {

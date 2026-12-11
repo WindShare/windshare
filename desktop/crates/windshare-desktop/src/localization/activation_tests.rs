@@ -9,6 +9,7 @@ fn selection_url_and_intent_validation_errors_localize_and_share_canonical_too_l
         SelectionUrlError::Empty,
         SelectionUrlError::TooManyItems,
         SelectionUrlError::NonLocal,
+        SelectionUrlError::Unresolvable,
         SelectionUrlError::Malformed,
     ] {
         let en = Language::English.selection_url_error(error);

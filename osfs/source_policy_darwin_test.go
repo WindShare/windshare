@@ -31,18 +31,18 @@ func (f syntheticDarwinFileInfo) Sys() any           { return &syscall.Stat_t{Fl
 
 func TestDarwinClassifyPOSIXFileInfoDetectsDatalessFlagsAndICloudStubs(t *testing.T) {
 	datalessFile := syntheticDarwinFileInfo{name: "movie.mov", mode: 0o644, flags: darwinSFDataless}
-	if kind, audit := classifyPOSIXFileInfo(datalessFile); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.attributes != 0 {
+	if kind, audit := classifyPOSIXFileInfo(datalessFile); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.icloudStub || audit.attributes != 0 {
 		t.Fatalf("dataless file = (%v, %+v), want cloud placeholder with SF_DATALESS bsdFlags audit", kind, audit)
 	}
 
 	datalessDir := syntheticDarwinFileInfo{name: "CloudFolder", mode: fs.ModeDir | 0o755, flags: darwinSFDataless}
-	if kind, audit := classifyPOSIXFileInfo(datalessDir); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.attributes != 0 {
+	if kind, audit := classifyPOSIXFileInfo(datalessDir); kind != sourceEntryCloudPlaceholder || audit.bsdFlags != darwinSFDataless || audit.icloudStub || audit.attributes != 0 {
 		t.Fatalf("dataless dir = (%v, %+v), want cloud placeholder with SF_DATALESS bsdFlags audit", kind, audit)
 	}
 
 	stub := syntheticDarwinFileInfo{name: ".photo.heic.icloud", mode: 0o644}
-	if kind, _ := classifyPOSIXFileInfo(stub); kind != sourceEntryCloudPlaceholder {
-		t.Fatalf("icloud stub = %v, want cloud placeholder", kind)
+	if kind, audit := classifyPOSIXFileInfo(stub); kind != sourceEntryCloudPlaceholder || !audit.icloudStub || audit.bsdFlags != 0 || audit.hasWindowsAudit() {
+		t.Fatalf("icloud stub = (%v, %+v), want cloud placeholder with icloudStub audit", kind, audit)
 	}
 
 	// Real directories that happen to match `.name.icloud` without SF_DATALESS are not Bird file stubs.
@@ -75,9 +75,14 @@ func TestDarwinSelectedRootAndSymlinkRejectICloudStubAsCloudPlaceholder(t *testi
 	}
 
 	for _, selectedPath := range []string{stub, link} {
+		stream, err := diag.NewStream(16, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		source, err := NewSelectedFileSource(context.Background(), SelectedCatalogSourceConfig{
-			Paths: []string{selectedPath}, SyntheticRoot: catalog.DirectoryID{1},
+			Paths: []string{selectedPath}, SyntheticRoot: catalog.DirectoryID{1}, Diagnostics: stream.Sink(),
 		})
+		stream.Close()
 		if source != nil || !errors.Is(err, errSourceCloudPlaceholder) {
 			t.Fatalf("selected %q = (%v, %v), want errSourceCloudPlaceholder", selectedPath, source, err)
 		}
@@ -85,6 +90,17 @@ func TestDarwinSelectedRootAndSymlinkRejectICloudStubAsCloudPlaceholder(t *testi
 		srcErr, srcOK := errors.AsType[*catalog.SourceError](err)
 		if !selOK || selErr.Label != selectedPath || !srcOK || srcErr.Failure != catalog.SourceFailureCloudPlaceholder {
 			t.Fatalf("selected %q classification = (%+v, %+v)", selectedPath, selErr, srcErr)
+		}
+		foundPolicy := false
+		for record := range stream.Records() {
+			if record.Name() == "catalog_source_policy" &&
+				record.Payload().Get("decision").Text() == "cloud_placeholder" &&
+				record.Payload().Get("icloud_stub").Bool() {
+				foundPolicy = true
+			}
+		}
+		if !foundPolicy {
+			t.Fatalf("selected %q expected catalog_source_policy with decision=cloud_placeholder and icloud_stub=true", selectedPath)
 		}
 	}
 }
@@ -127,11 +143,13 @@ func TestDarwinScanDirectoryOmitsICloudStubChildrenAsCloudPlaceholder(t *testing
 	for record := range stream.Records() {
 		if record.Name() == "catalog_source_omission" &&
 			record.Payload().Get("relative_path").Text() == ".evicted.pdf.icloud" &&
-			record.Payload().Get("reason").Text() == string(catalog.SourceOmissionCloudPlaceholder) {
+			record.Payload().Get("reason").Text() == string(catalog.SourceOmissionCloudPlaceholder) &&
+			record.Payload().Get("decision").Text() == "cloud_placeholder" &&
+			record.Payload().Get("icloud_stub").Bool() {
 			foundCloudOmission = true
 		}
 	}
 	if !foundCloudOmission {
-		t.Fatal("expected catalog_source_omission with reason=cloud_placeholder for .evicted.pdf.icloud")
+		t.Fatal("expected catalog_source_omission with reason=cloud_placeholder, decision=cloud_placeholder, and icloud_stub=true for .evicted.pdf.icloud")
 	}
 }

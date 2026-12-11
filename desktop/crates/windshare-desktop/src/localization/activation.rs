@@ -32,6 +32,12 @@ impl Language {
             (Self::SimplifiedChinese, SelectionUrlError::NonLocal) => {
                 "所选项目中包含非本地文件或文件夹。请选择本地文件或文件夹后重试。"
             }
+            (Self::English, SelectionUrlError::Unresolvable) => {
+                "One or more selected files or folders could not be located. Please select local files or folders and try again."
+            }
+            (Self::SimplifiedChinese, SelectionUrlError::Unresolvable) => {
+                "无法定位所选文件或文件夹。请选择本地文件或文件夹后重试。"
+            }
             (_, SelectionUrlError::Malformed) => self.invalid_selection_paths_text(),
         }
     }

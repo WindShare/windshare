@@ -45,10 +45,54 @@ func TestDarwinCloudPlaceholderClassifiers(t *testing.T) {
 	if fields["bsd_flags"].Text() != "0x40000000" || fields["decision"].Text() != "cloud_placeholder" {
 		t.Fatalf("darwin audit fields = %+v, want bsd_flags=0x40000000 decision=cloud_placeholder", fields)
 	}
+	if fields["icloud_stub"].Present() {
+		t.Fatalf("dataless audit fields must not emit icloud_stub: %+v", fields)
+	}
 	if _, hasWinAttr := fields["attributes"]; hasWinAttr {
 		t.Fatalf("darwin audit fields must not emit Windows attributes: %+v", fields)
 	}
 	if _, hasWinTag := fields["reparse_tag"]; hasWinTag {
 		t.Fatalf("darwin audit fields must not emit Windows reparse_tag: %+v", fields)
+	}
+
+	stubFields := diag.Fields{}
+	addPolicyAuditFields(stubFields, catalog.SourceOmissionCloudPlaceholder, sourceEntryAudit{icloudStub: true})
+	if stubFields["decision"].Text() != "cloud_placeholder" || !stubFields["icloud_stub"].Bool() {
+		t.Fatalf("icloud stub audit fields = %+v, want decision=cloud_placeholder icloud_stub=true", stubFields)
+	}
+	if stubFields["bsd_flags"].Present() || stubFields["attributes"].Present() || stubFields["reparse_tag"].Present() {
+		t.Fatalf("icloud stub audit fields must not emit bsd_flags or Windows fields: %+v", stubFields)
+	}
+
+	stream, err := diag.NewStream(8, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &SelectedCatalogSource{diagnostics: stream.Sink()}
+	source.traceSelectedRootPolicy(0, "cloud_placeholder", sourceEntryAudit{})
+	source.traceSelectedRootPolicy(1, "cloud_placeholder", sourceEntryAudit{bsdFlags: darwinSFDataless})
+	source.traceSelectedRootPolicy(2, "cloud_placeholder", sourceEntryAudit{icloudStub: true})
+	stream.Close()
+
+	var policyRecords []diag.Record
+	for record := range stream.Records() {
+		if record.Name() == "catalog_source_policy" {
+			policyRecords = append(policyRecords, record)
+		}
+	}
+	if len(policyRecords) != 2 {
+		t.Fatalf("catalog_source_policy record count = %d, want 2 (dataless and icloud stub)", len(policyRecords))
+	}
+	if policyRecords[0].Payload().Get("root_slot").Uint() != 1 ||
+		policyRecords[0].Payload().Get("decision").Text() != "cloud_placeholder" ||
+		policyRecords[0].Payload().Get("bsd_flags").Text() != "0x40000000" ||
+		policyRecords[0].Payload().Get("icloud_stub").Present() {
+		t.Fatalf("dataless policy record = %+v", policyRecords[0])
+	}
+	if policyRecords[1].Payload().Get("root_slot").Uint() != 2 ||
+		policyRecords[1].Payload().Get("decision").Text() != "cloud_placeholder" ||
+		!policyRecords[1].Payload().Get("icloud_stub").Bool() ||
+		policyRecords[1].Payload().Get("bsd_flags").Present() {
+		t.Fatalf("icloud stub policy record = %+v", policyRecords[1])
 	}
 }

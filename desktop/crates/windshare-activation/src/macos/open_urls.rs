@@ -9,7 +9,7 @@ use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 ///
 /// # Errors
 /// Returns a categorized [`SelectionUrlError`] when the selection is empty, exceeds
-/// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local or malformed URL.
+/// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local, unresolvable, or malformed URL.
 pub fn parse_open_urls(urls: &[String]) -> Result<Vec<PathBuf>, SelectionUrlError> {
     if urls.is_empty() {
         return Err(SelectionUrlError::Empty);
@@ -49,9 +49,11 @@ fn resolve_file_reference_url(url: &NSURL) -> Result<PathBuf, SelectionUrlError>
     if url.query().is_some() || url.fragment().is_some() {
         return Err(SelectionUrlError::Malformed);
     }
-    let path_url = url.filePathURL().ok_or(SelectionUrlError::NonLocal)?;
+    // Local `file:///.file/id=...` URLs fail `filePathURL()` when the target has been
+    // deleted, unmounted, or holds an invalid file ID; keep that distinct from remote items.
+    let path_url = url.filePathURL().ok_or(SelectionUrlError::Unresolvable)?;
     if !path_url.isFileURL() || path_url.isFileReferenceURL() {
-        return Err(SelectionUrlError::NonLocal);
+        return Err(SelectionUrlError::Unresolvable);
     }
     let resolved = path_url
         .absoluteString()

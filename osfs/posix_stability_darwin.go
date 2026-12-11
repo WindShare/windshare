@@ -16,7 +16,7 @@ func classifyPlatformPOSIXCloudPlaceholder(info fs.FileInfo) (bool, sourceEntryA
 	// Legacy iCloud Drive (bird) placeholders are regular stub files named `.name.icloud`,
 	// never real directories.
 	if info.Mode().IsRegular() && isDarwinICloudStubName(info.Name()) {
-		return true, sourceEntryAudit{}
+		return true, sourceEntryAudit{icloudStub: true}
 	}
 	return false, sourceEntryAudit{}
 }

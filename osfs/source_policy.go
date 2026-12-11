@@ -55,7 +55,9 @@ const (
 
 // sourceEntryAudit carries platform metadata for structured diagnostic logs on
 // cloud entries and rejected reparse points. Ordinary local files keep the zero value.
-// Windows uses attributes/reparseTag/placeholderState; Darwin uses bsdFlags (Stat_t.Flags).
+// Windows uses attributes/reparseTag/placeholderState; Darwin uses bsdFlags
+// (Stat_t.Flags) for APFS/FileProvider dataless placeholders and icloudStub for
+// legacy iCloud Drive (.name.icloud) stub files.
 type sourceEntryAudit struct {
 	attributes       uint32
 	reparseTag       uint32
@@ -63,6 +65,7 @@ type sourceEntryAudit struct {
 	bsdFlags         uint32
 	hydratedCloud    bool
 	hasCloudState    bool
+	icloudStub       bool
 }
 
 func (a sourceEntryAudit) hasWindowsAudit() bool {
@@ -70,7 +73,7 @@ func (a sourceEntryAudit) hasWindowsAudit() bool {
 }
 
 func (a sourceEntryAudit) present() bool {
-	return a.hasWindowsAudit() || a.bsdFlags != 0
+	return a.hasWindowsAudit() || a.bsdFlags != 0 || a.icloudStub
 }
 
 func omissionForEntryKind(kind sourceEntryKind) catalog.SourceOmissionReason {

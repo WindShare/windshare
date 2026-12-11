@@ -8,6 +8,7 @@ pub enum SelectionUrlError {
     Empty,
     TooManyItems,
     NonLocal,
+    Unresolvable,
     Malformed,
 }
 
@@ -17,6 +18,7 @@ impl SelectionUrlError {
             Self::Empty => "empty_selection",
             Self::TooManyItems => "too_many_items",
             Self::NonLocal => "non_local_item",
+            Self::Unresolvable => "unresolvable_file_reference",
             Self::Malformed => "malformed_file_url",
         }
     }
@@ -33,26 +35,36 @@ impl std::error::Error for SelectionUrlError {}
 /// Decodes a macOS `file://` URL into raw POSIX path bytes without lossy UTF-8 conversion.
 ///
 /// Accepts empty (`file:///...`) and `localhost` (`file://localhost/...`) authorities,
-/// rejects non-`file://` schemes, remote hosts, query/fragment components, invalid
-/// percent escapes, `%00` NUL bytes, and parent-directory (`..`) traversal segments, and
-/// trims trailing slashes on non-root paths so folders match picker and CLI selections.
+/// rejects non-`file` schemes (with or without `//`), remote hosts (with or without a
+/// trailing slash), query/fragment components, invalid percent escapes, `%00` NUL bytes,
+/// and parent-directory (`..`) traversal segments, and trims trailing slashes on non-root
+/// paths so folders match picker and CLI selections.
 ///
 /// # Errors
 /// Returns [`SelectionUrlError::NonLocal`] for non-local schemes or hosts, or
 /// [`SelectionUrlError::Malformed`] for malformed, NUL-containing, or traversal URLs.
 #[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlError> {
-    let (scheme, rest) = raw.split_once("://").ok_or(SelectionUrlError::Malformed)?;
+    let (scheme, after_scheme) = raw.split_once(':').ok_or(SelectionUrlError::Malformed)?;
+    if !is_valid_uri_scheme(scheme) {
+        return Err(SelectionUrlError::Malformed);
+    }
     if !scheme.eq_ignore_ascii_case("file") {
         return Err(SelectionUrlError::NonLocal);
     }
-    let path_start = rest.find('/').ok_or(SelectionUrlError::Malformed)?;
-    let authority = &rest[..path_start];
+    let rest = after_scheme
+        .strip_prefix("//")
+        .ok_or(SelectionUrlError::Malformed)?;
+    // RFC 3986 terminates authority at the first `/`, `?`, `#`, or end of string so
+    // bare remote hosts (`file://host`) classify as NonLocal without misclassifying
+    // `file://?query` or `file://#frag` as having a remote host.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
     if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
         return Err(SelectionUrlError::NonLocal);
     }
-    let raw_path = &rest[path_start..];
-    if raw_path.contains(['?', '#']) {
+    let raw_path = &rest[authority_end..];
+    if !raw_path.starts_with('/') || raw_path.contains(['?', '#']) {
         return Err(SelectionUrlError::Malformed);
     }
     let mut decoded =
@@ -70,6 +82,16 @@ pub(super) fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlErr
         return Err(SelectionUrlError::Malformed);
     }
     Ok(decoded)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_uri_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
 #[cfg(any(target_os = "macos", test))]

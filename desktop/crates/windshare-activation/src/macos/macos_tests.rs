@@ -198,8 +198,9 @@ fn open_urls_resolves_local_and_file_reference_urls_and_categorizes_rejections()
 
     for non_local in [
         "https://example.com/a.txt",
+        "mailto:alice@example.com",
         "file://fileserver.local/share/a.txt",
-        "file:///.file/id=0.0",
+        "file://fileserver.local",
     ] {
         assert_eq!(
             parse_open_urls(&[non_local.to_owned()]),
@@ -207,6 +208,12 @@ fn open_urls_resolves_local_and_file_reference_urls_and_categorizes_rejections()
             "expected open_urls to reject {non_local:?} as non-local"
         );
     }
+
+    assert_eq!(
+        parse_open_urls(&["file:///.file/id=0.0".to_owned()]),
+        Err(SelectionUrlError::Unresolvable),
+        "expected open_urls to reject unresolvable local file reference distinctly from non-local"
+    );
 
     for malformed in [
         "file:///tmp/a.txt?query=1",
@@ -249,8 +256,9 @@ fn services_pasteboard_resolves_local_and_file_reference_urls_and_categorizes_re
 
     for non_local in [
         "https://example.com/a.txt",
+        "mailto:alice@example.com",
         "file://fileserver.local/share/a.txt",
-        "file:///.file/id=0.0",
+        "file://fileserver.local",
     ] {
         let pb = pasteboard_with_urls(&[non_local]);
         assert_eq!(
@@ -259,6 +267,13 @@ fn services_pasteboard_resolves_local_and_file_reference_urls_and_categorizes_re
             "expected services to reject {non_local:?} as non-local"
         );
     }
+
+    let unresolvable = pasteboard_with_urls(&["file:///.file/id=0.0"]);
+    assert_eq!(
+        services::extract_pasteboard_file_paths(&unresolvable),
+        Err(SelectionUrlError::Unresolvable),
+        "expected services to reject unresolvable local file reference distinctly from non-local"
+    );
 
     for malformed in [
         "file:///tmp/a.txt?query=1",

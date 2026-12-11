@@ -114,6 +114,9 @@ func populateAuditFields(fields diag.Fields, audit sourceEntryAudit) {
 	if audit.bsdFlags != 0 {
 		fields["bsd_flags"] = diag.Text(fmt.Sprintf("0x%08x", audit.bsdFlags))
 	}
+	if audit.icloudStub {
+		fields["icloud_stub"] = diag.Bool(true)
+	}
 }
 
 func addPolicyAuditFields(fields diag.Fields, reason catalog.SourceOmissionReason, audit sourceEntryAudit) {
