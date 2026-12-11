@@ -61,6 +61,45 @@ test('Sparse MSIX PrepareToInstall validates Windows 11 prerequisites before che
     sparseIss,
     /function PrepareToInstall\(var NeedsRestart: Boolean\): String;[\s\S]*ValidateSparsePackagePrerequisites[\s\S]*WaitForRunningAppFiles\(/u,
   );
+  assert.match(sparseIss, /function IsWindows11OrNewer: Boolean;/u);
+  assert.match(
+    sparseIss,
+    /function ValidateSparsePackagePrerequisites: String;[\s\S]*if not IsWindows11OrNewer then/u,
+  );
+  assert.doesNotMatch(sparseIss, /CLASSIC_WIN11_CONTEXT_MENU_HINT|ShowClassicWin11ContextMenuHint|procedure CurPageChanged\(/u);
+});
+
+test('Classic installer surfaces Windows 11 context-menu hint on wpFinished only when interactive and task-selected', () => {
+  const classicPlan = resolveWindowsPackagingPlan({
+    channel: 'release',
+    registrationMode: 'classic',
+    releaseVersion: 'v0.3.2',
+    releaseCommit: TEST_COMMIT,
+  });
+  const classicIss = renderInnoScript({
+    config: classicPlan.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-v0.3.2-windows-amd64',
+    displayVersion: classicPlan.displayVersion,
+  });
+
+  assert.equal((classicIss.match(/procedure CurPageChanged\(/gu) ?? []).length, 1);
+  assert.match(classicIss, /WINDOWS_11_MIN_MAJOR = 10;/u);
+  assert.match(classicIss, /WINDOWS_11_MIN_BUILD = 22000;/u);
+  assert.match(classicIss, /function IsWindows11OrNewer: Boolean;/u);
+  assert.match(
+    classicIss,
+    /CLASSIC_WIN11_CONTEXT_MENU_HINT = 'On Windows 11, find "Share with WindShare" under "Show more options" \(or Shift\+Right-click\)\.';/u,
+  );
+  assert.match(
+    classicIss,
+    /procedure ShowClassicWin11ContextMenuHint;[\s\S]*if WizardSilent\(\) or \(not IsWindows11OrNewer\) or \(not WizardIsTaskSelected\('contextmenu'\)\) then\s+Exit;[\s\S]*WizardForm\.FinishedLabel\.AdjustHeight;[\s\S]*WizardForm\.RunList\.Top := WizardForm\.RunList\.Top \+ Delta;/u,
+  );
+  assert.match(
+    classicIss,
+    /procedure CurPageChanged\(CurPageID: Integer\);[\s\S]*if CurPageID = wpFinished then\s+ShowClassicWin11ContextMenuHint;/u,
+  );
 });
 
 test('Inno Setup owns WM_SETTINGCHANGE("Environment") broadcasts uniformly across install and uninstall', () => {

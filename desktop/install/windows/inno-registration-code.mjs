@@ -1,3 +1,6 @@
+const CLASSIC_WIN11_CONTEXT_MENU_HINT =
+  'On Windows 11, find "Share with WindShare" under "Show more options" (or Shift+Right-click).';
+
 export function escapePascalString(value, label, assertInnoSafe) {
   return assertInnoSafe(value, label).replaceAll("'", "''");
 }
@@ -13,12 +16,30 @@ export function renderRegistrationHelpers({
   const escapedPackageName = escapePascalString(packageName, 'packageName', assertInnoSafe);
   const escapedClsid = escapePascalString(clsid, 'clsid', assertInnoSafe);
   const escapedVerbKey = escapePascalString(verbKey, 'verbKey', assertInnoSafe);
+  const escapedClassicWin11Hint = escapePascalString(
+    CLASSIC_WIN11_CONTEXT_MENU_HINT,
+    'classicWin11ContextMenuHint',
+    assertInnoSafe,
+  );
   const devFlag = useDevelopmentRegistration ? ' -DevelopmentRegistration' : '';
   const registrationRequirement = useDevelopmentRegistration
     ? 'Development Sparse Package registration requires Windows 11 (build 22000+) with Developer Mode enabled.'
     : 'Sparse Package registration requires Windows 11 (build 22000+) and a trusted code-signing certificate.';
 
   const sharedRegistrationHelpers = `
+const
+  WINDOWS_11_MIN_MAJOR = 10;
+  WINDOWS_11_MIN_BUILD = 22000;
+
+function IsWindows11OrNewer: Boolean;
+var
+  WinVer: TWindowsVersion;
+begin
+  GetWindowsVersionEx(WinVer);
+  Result := (WinVer.Major > WINDOWS_11_MIN_MAJOR) or
+    ((WinVer.Major = WINDOWS_11_MIN_MAJOR) and (WinVer.Build >= WINDOWS_11_MIN_BUILD));
+end;
+
 function HasInstalledSparsePackage(const PackageName: String): Boolean;
 var
   Subkeys: TArrayOfString;
@@ -74,14 +95,11 @@ begin
 end;
 
 function ValidateSparsePackagePrerequisites: String;
-var
-  WinVer: TWindowsVersion;
 begin
   Result := '';
   if not WizardIsTaskSelected('contextmenu') then
     Exit;
-  GetWindowsVersionEx(WinVer);
-  if (WinVer.Major < 10) or ((WinVer.Major = 10) and (WinVer.Build < 22000)) then
+  if not IsWindows11OrNewer then
   begin
     Result := 'Windows Sparse Package shell integration requires Windows 11 (build 22000 or newer). ' +
       'Uncheck File Explorer integration or use the classic Windows installer.';
@@ -197,6 +215,44 @@ end;
   }
 
   return `${sharedRegistrationHelpers}
+const
+  CLASSIC_WIN11_CONTEXT_MENU_HINT = '${escapedClassicWin11Hint}';
+
+procedure ShowClassicWin11ContextMenuHint;
+var
+  Caption, ClickFinish: String;
+  Delta: Integer;
+begin
+  if WizardSilent() or (not IsWindows11OrNewer) or (not WizardIsTaskSelected('contextmenu')) then
+    Exit;
+  Caption := WizardForm.FinishedLabel.Caption;
+  if Pos(CLASSIC_WIN11_CONTEXT_MENU_HINT, Caption) > 0 then
+    Exit;
+  ClickFinish := SetupMessage(msgClickFinish);
+  // Insert before "Click Finish to exit Setup." so Inno's trailing newline above RunList stays intact.
+  if (ClickFinish <> '') and (Pos(ClickFinish, Caption) > 0) then
+    StringChangeEx(Caption, ClickFinish, CLASSIC_WIN11_CONTEXT_MENU_HINT + #13#10#13#10 + ClickFinish, True)
+  else
+    Caption := TrimRight(Caption) + #13#10#13#10 + CLASSIC_WIN11_CONTEXT_MENU_HINT + #13#10;
+  WizardForm.FinishedLabel.Caption := Caption;
+  Delta := WizardForm.FinishedLabel.AdjustHeight;
+  if Delta <> 0 then
+  begin
+    WizardForm.RunList.Top := WizardForm.RunList.Top + Delta;
+    if WizardForm.RunList.Height > Delta then
+      WizardForm.RunList.Height := WizardForm.RunList.Height - Delta;
+  end;
+  Log('Displayed Windows 11 classic context menu hint on completion page.');
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  // Classic HKCU Explorer verbs sit in Windows 11's "Show more options" submenu; surface a
+  // brief completion-page note so users find the entry immediately without extra dialogs.
+  if CurPageID = wpFinished then
+    ShowClassicWin11ContextMenuHint;
+end;
+
 procedure RemoveStaleSparsePackageIfPresent;
 var
   PowerShell, Params, MetadataDir: String;
