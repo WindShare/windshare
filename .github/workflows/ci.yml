@@ -421,14 +421,23 @@ jobs:
           cli_symlink="$work_dir/windshare-cli-symlink"
           ln -s "$app_bundle/Contents/MacOS/windshare" "$cli_symlink"
           "$cli_symlink" --host-check
+          cli_wrapper="$work_dir/windshare-cli-wrapper"
+          printf '#!/bin/sh\nexport WINDSHARE_MACOS_CLI_LAUNCH=1\nexec "%s" "$@"\n' "$app_bundle/Contents/MacOS/windshare" > "$cli_wrapper"
+          chmod 0755 "$cli_wrapper"
+          "$cli_wrapper" --host-check
           DESTDIR="$work_dir/destdir" bash "$work_dir/install.sh" --system
           test -x "$work_dir/destdir/Applications/WindShare Dev.app/Contents/MacOS/windshare"
-          test -L "$work_dir/destdir/usr/local/bin/windshare-dev"
+          installed_wrapper="$work_dir/destdir/usr/local/bin/windshare-dev"
+          test -f "$installed_wrapper"
+          test ! -L "$installed_wrapper"
+          test -x "$installed_wrapper"
+          grep -Fqx "# windshare-macos-cli-wrapper" "$installed_wrapper"
+          grep -Fqx "export WINDSHARE_MACOS_CLI_LAUNCH=1" "$installed_wrapper"
           persisted_uninstall="$work_dir/destdir/Library/Application Support/windshare/development/uninstall.sh"
           test -x "$persisted_uninstall"
           DESTDIR="$work_dir/destdir" bash "$persisted_uninstall" --system
           test ! -e "$work_dir/destdir/Applications/WindShare Dev.app"
-          test ! -e "$work_dir/destdir/usr/local/bin/windshare-dev"
+          test ! -e "$installed_wrapper"
           test ! -e "$persisted_uninstall"
           "$lsregister" -f "$app_bundle"
           "$lsregister" -u "$app_bundle"

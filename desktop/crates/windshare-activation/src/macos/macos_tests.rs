@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     Activation, EntrySource, ForegroundPresentation, InstallChannel, IntentId, MAX_SELECTED_ROOTS,
-    Phase, Reply, Request, Server, ShareIntent, unix::socket,
+    Phase, Reply, Request, Server, ShareIntent,
+    transport::{ExitOutcome, OwnerProcess},
+    unix::socket,
 };
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardWriting};
@@ -267,4 +269,50 @@ fn services_pasteboard_resolves_local_and_file_reference_urls_and_categorizes_re
             "expected services to reject {malformed:?} as malformed"
         );
     }
+}
+
+#[test]
+fn launch_services_owner_handle_treats_launcher_success_as_pending_and_failure_as_fatal() {
+    let mut accepted = scope::OwnerHandle::LaunchServices {
+        launcher: Some(std::process::Command::new("/usr/bin/true").spawn().unwrap()),
+        bundle: PathBuf::from("/Applications/WindShare.app"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert_eq!(accepted.poll_exit().unwrap(), None);
+        if matches!(
+            accepted,
+            scope::OwnerHandle::LaunchServices { launcher: None, .. }
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for /usr/bin/true"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Subsequent polls stay pending while the launched `.app` binds its activation socket.
+    assert_eq!(accepted.poll_exit().unwrap(), None);
+
+    let mut failed = scope::OwnerHandle::LaunchServices {
+        launcher: Some(
+            std::process::Command::new("/usr/bin/false")
+                .spawn()
+                .unwrap(),
+        ),
+        bundle: PathBuf::from("/Applications/WindShare.app"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let outcome = loop {
+        if let Some(outcome) = failed.poll_exit().unwrap() {
+            break outcome;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for /usr/bin/false"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(outcome, ExitOutcome::Failed(Some(1)));
 }

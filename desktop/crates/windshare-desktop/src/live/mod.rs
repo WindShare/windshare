@@ -39,22 +39,78 @@ pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
     )
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupOwnership {
+    ElectInPlace,
+    DeliverOnly,
+}
+
 pub fn run_in_scope(
     scope: Scope,
     activation: Activation,
     activation_token: Option<ActivationToken>,
     compact: bool,
 ) -> Result<(), RunError> {
-    run_or_forward(
-        scope,
-        activation,
-        activation_token,
-        Scope::elect,
-        forward_to_existing_owner,
-        |scope, owner, activation, token| {
-            run_owner(scope, owner, activation, token.as_ref(), compact)
-        },
-    )
+    #[cfg(target_os = "macos")]
+    {
+        let scope = scope.with_compact_launch(compact);
+        let ownership = startup_ownership(&activation, compact)?;
+        run_with_ownership(
+            ownership,
+            scope,
+            activation,
+            activation_token,
+            Scope::elect,
+            forward_to_existing_owner,
+            |scope, owner, activation, token| {
+                run_owner(scope, owner, activation, token.as_ref(), compact)
+            },
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_or_forward(
+            scope,
+            activation,
+            activation_token,
+            Scope::elect,
+            forward_to_existing_owner,
+            |scope, owner, activation, token| {
+                run_owner(scope, owner, activation, token.as_ref(), compact)
+            },
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn startup_ownership(activation: &Activation, compact: bool) -> Result<StartupOwnership, RunError> {
+    let raw = std::env::current_exe().map_err(|error| RunError::Launch(error.to_string()))?;
+    let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+    let cli_wrapper_launch = std::env::var_os(windshare_activation::macos_bundle::CLI_LAUNCH_ENV)
+        .is_some_and(|value| !value.is_empty());
+    match windshare_activation::macos_bundle::plan_bundle_handoff(
+        &raw,
+        &canonical,
+        cli_wrapper_launch,
+    ) {
+        windshare_activation::macos_bundle::BundleHandoffPlan::ElectInPlace => {
+            Ok(StartupOwnership::ElectInPlace)
+        }
+        windshare_activation::macos_bundle::BundleHandoffPlan::DeliverToBundle {
+            bundle,
+            reason,
+        } => {
+            tracing::info!(
+                event = "activation.macos_cli_bundle_handoff",
+                bundle = %bundle.display(),
+                reason = reason.as_str(),
+                source = ?activation.source(),
+                compact
+            );
+            Ok(StartupOwnership::DeliverOnly)
+        }
+    }
 }
 
 fn forward_to_existing_owner(
@@ -71,13 +127,44 @@ fn current_executable_for_handoff() -> Result<std::path::PathBuf, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
     {
-        // On macOS `_NSGetExecutablePath` keeps symlink paths (such as `/usr/local/bin/windshare`);
-        // canonicalize so fallback owner spawns launch the real `.app` bundle executable.
+        // On macOS `_NSGetExecutablePath` keeps symlink paths (such as a manual or Homebrew
+        // symlink); canonicalize so owner handoffs resolve the real `.app` bundle.
         Ok(std::fs::canonicalize(&executable).unwrap_or(executable))
     }
     #[cfg(not(target_os = "macos"))]
     {
         Ok(executable)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn run_with_ownership<S, Owner, ElectErr, ForwardErr, Elect, Forward, RunOwner>(
+    ownership: StartupOwnership,
+    scope: S,
+    activation: Activation,
+    activation_token: Option<ActivationToken>,
+    elect: Elect,
+    forward: Forward,
+    run_owner: RunOwner,
+) -> Result<(), RunError>
+where
+    ElectErr: std::fmt::Display,
+    ForwardErr: std::fmt::Display,
+    Elect: FnOnce(&S) -> Result<Option<Owner>, ElectErr>,
+    Forward: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), ForwardErr>,
+    RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
+{
+    match ownership {
+        StartupOwnership::DeliverOnly => forward(&scope, &activation, activation_token)
+            .map_err(|error| RunError::Launch(error.to_string())),
+        StartupOwnership::ElectInPlace => run_or_forward(
+            scope,
+            activation,
+            activation_token,
+            elect,
+            forward,
+            run_owner,
+        ),
     }
 }
 

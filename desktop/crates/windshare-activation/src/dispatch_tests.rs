@@ -65,6 +65,8 @@ struct FakeState {
     foreground_after_spawn: ForegroundPresentation,
     spawn_outcomes: VecDeque<VecDeque<Option<ExitOutcome>>>,
     make_running_after_spawn: bool,
+    make_running_after_connect_failures: Option<u32>,
+    connect_failures_after_spawn: u32,
     activate_behavior: ActivateBehavior,
     activate_attempts: u32,
 }
@@ -105,6 +107,16 @@ impl Transport for FakeTransport {
         let state_arc = self.state.clone();
         let running = {
             let mut state = state_arc.lock().unwrap();
+            if !state.owner_running
+                && !state.spawned_tokens.is_empty()
+                && let Some(threshold) = state.make_running_after_connect_failures
+            {
+                if state.connect_failures_after_spawn >= threshold {
+                    state.owner_running = true;
+                } else {
+                    state.connect_failures_after_spawn += 1;
+                }
+            }
             if state.owner_running {
                 state.connect_allow_foreground.push(allow_foreground);
             }
@@ -195,6 +207,8 @@ fn base_state(owner_running: bool) -> FakeState {
         foreground_after_spawn: ForegroundPresentation::AlreadyHandled,
         spawn_outcomes: VecDeque::new(),
         make_running_after_spawn: false,
+        make_running_after_connect_failures: None,
+        connect_failures_after_spawn: 0,
         activate_behavior: ActivateBehavior::Accept,
         activate_attempts: 0,
     }
@@ -247,6 +261,33 @@ fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
     assert_eq!(
         state.lock().unwrap().spawned_tokens.len(),
         MAX_OWNER_LAUNCHES as usize
+    );
+}
+
+#[test]
+fn pending_async_launcher_waits_for_delayed_owner_without_double_spawning() {
+    let state = Arc::new(Mutex::new(FakeState {
+        make_running_after_connect_failures: Some(3),
+        foreground_after_spawn: ForegroundPresentation::Focus,
+        ..base_state(false)
+    }));
+    let transport = FakeTransport {
+        state: state.clone(),
+    };
+    deliver_with_options(
+        &transport,
+        &sample_activation(),
+        None,
+        Path::new("windshare"),
+        Duration::from_secs(5),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    let locked = state.lock().unwrap();
+    assert_eq!(locked.spawned_tokens.len(), 1);
+    assert_eq!(
+        locked.activate_foregrounds,
+        vec![ForegroundPresentation::Focus]
     );
 }
 

@@ -30,6 +30,11 @@ if [[ "$MODE" == "auto" ]]; then
   fi
 fi
 
+quote_shell() {
+  local value="$1"
+  printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
 run_for_gui_user() {
   if [[ "$MODE" == "system" ]]; then
     case "${SUDO_USER:-}" in
@@ -68,6 +73,8 @@ TARGET_APP="${SYSTEM_ROOT}${APP_PARENT}/${APP_NAME}"
 TARGET_BIN="${SYSTEM_ROOT}${BIN_DIR}/${BIN_NAME}"
 TARGET_SUPPORT_DIR="${SYSTEM_ROOT}${SUPPORT_DIR}"
 EXPECTED_EXEC="${APP_PARENT}/${APP_NAME}/Contents/MacOS/windshare"
+WRAPPER_MARKER="# windshare-macos-cli-wrapper"
+EXPECTED_EXEC_LINE="exec $(quote_shell "$EXPECTED_EXEC") \"\$@\""
 
 if [[ -z "$SYSTEM_ROOT" ]]; then
   LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -76,11 +83,10 @@ if [[ -z "$SYSTEM_ROOT" ]]; then
   fi
 fi
 
-if [[ -L "$TARGET_BIN" ]]; then
-  LINK_TARGET="$(readlink "$TARGET_BIN" || true)"
-  if [[ "$LINK_TARGET" == "$EXPECTED_EXEC" ]]; then
-    rm -f -- "$TARGET_BIN"
-  fi
+if [[ -f "$TARGET_BIN" && ! -L "$TARGET_BIN" ]] \
+  && grep -Fqx "$WRAPPER_MARKER" "$TARGET_BIN" \
+  && grep -Fqx "$EXPECTED_EXEC_LINE" "$TARGET_BIN"; then
+  rm -f -- "$TARGET_BIN"
 fi
 
 rm -rf -- "$TARGET_APP"

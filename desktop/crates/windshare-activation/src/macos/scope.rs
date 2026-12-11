@@ -1,6 +1,7 @@
 use crate::{
     ActivationToken, ForegroundPresentation,
-    transport::{AcceptOutcome, Transport},
+    macos_bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec},
+    transport::{AcceptOutcome, ExitOutcome, OwnerProcess, Transport},
     unix::{
         scope::{
             InstanceOwner, current_euid, ensure_private_directory, ensure_socket_path_fits,
@@ -9,6 +10,7 @@ use crate::{
         socket::{Connection, Listener},
     },
 };
+use anyhow::Context as _;
 use std::{
     ffi::OsString,
     os::unix::{ffi::OsStringExt, process::CommandExt},
@@ -20,6 +22,8 @@ use std::{
 // macOS `sockaddr_un.sun_path` holds 104 bytes including the NUL terminator.
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 const FALLBACK_TMP_ROOT: &str = "/private/tmp";
+const OPEN_BINARY: &str = "/usr/bin/open";
+const COMPACT_FLAG: &str = "--compact";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
@@ -27,6 +31,7 @@ pub struct Scope {
     pub namespace: String,
     pub socket: PathBuf,
     lock: PathBuf,
+    compact_launch: bool,
 }
 
 impl Scope {
@@ -79,7 +84,15 @@ impl Scope {
             namespace: namespace.to_owned(),
             socket,
             lock,
+            compact_launch: false,
         })
+    }
+
+    /// Configures whether a cold-started owner launched by this scope opens in
+    /// compact window dimensions.
+    pub const fn with_compact_launch(mut self, compact: bool) -> Self {
+        self.compact_launch = compact;
+        self
     }
 
     /// Attempts a non-blocking exclusive instance lock for this user and installation channel.
@@ -123,11 +136,60 @@ pub(super) fn darwin_user_temp_dir() -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_vec(buffer)))
 }
 
+/// Handle for a macOS owner process spawned during cold start or handoff recovery.
+pub enum OwnerHandle {
+    /// Directly spawned unbundled executable (`cargo run` or test binary).
+    Direct(Child),
+    /// Asynchronous macOS Launch Services launcher (`/usr/bin/open`).
+    ///
+    /// Once `/usr/bin/open` exits `0`, Launch Services owns the `.app` lifecycle;
+    /// polling returns `Ok(None)` so delivery keeps waiting for the `.app` socket
+    /// instead of mistaking the launcher exit for an application exit.
+    LaunchServices {
+        launcher: Option<Child>,
+        bundle: PathBuf,
+    },
+}
+
+impl OwnerProcess for OwnerHandle {
+    fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
+        match self {
+            Self::Direct(child) => child.poll_exit(),
+            Self::LaunchServices { launcher, bundle } => {
+                let Some(child) = launcher.as_mut() else {
+                    return Ok(None);
+                };
+                let Some(outcome) = child.poll_exit()? else {
+                    return Ok(None);
+                };
+                *launcher = None;
+                match outcome {
+                    ExitOutcome::Success => {
+                        tracing::debug!(
+                            event = "activation.macos_launch_services_accepted",
+                            bundle = %bundle.display()
+                        );
+                        Ok(None)
+                    }
+                    ExitOutcome::Failed(_) => {
+                        tracing::warn!(
+                            event = "activation.macos_launch_services_failed",
+                            bundle = %bundle.display(),
+                            %outcome
+                        );
+                        Ok(Some(outcome))
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Transport for Scope {
     type Owner = InstanceOwner;
     type Listener = Listener;
     type Conn = Connection;
-    type Process = Child;
+    type Process = OwnerHandle;
 
     fn endpoint_label(&self) -> String {
         self.socket.display().to_string()
@@ -158,20 +220,58 @@ impl Transport for Scope {
         executable: &Path,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        let mut command = Command::new(executable);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // SAFETY: `setsid` is async-signal-safe per POSIX and detaches the launched
-        // owner from the invoking CLI or launcher process group/session.
-        unsafe {
-            command.pre_exec(|| {
-                let _ = libc::setsid();
-                Ok(())
-            });
+        let cwd = std::env::current_dir().ok();
+        match build_owner_launch_spec(
+            executable,
+            self.compact_launch,
+            cwd.as_deref(),
+            std::env::var_os,
+        ) {
+            OwnerLaunchSpec::LaunchServices { bundle, args } => {
+                tracing::info!(
+                    event = "activation.macos_spawning_bundle_via_launch_services",
+                    bundle = %bundle.display(),
+                    compact = self.compact_launch
+                );
+                let mut command = Command::new(OPEN_BINARY);
+                command
+                    .args(args)
+                    .env_remove(CLI_LAUNCH_ENV)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let launcher = command.spawn().with_context(|| {
+                    format!("launch {} via macOS Launch Services", bundle.display())
+                })?;
+                Ok(OwnerHandle::LaunchServices {
+                    launcher: Some(launcher),
+                    bundle,
+                })
+            }
+            OwnerLaunchSpec::DirectExecutable {
+                executable,
+                compact,
+            } => {
+                let mut command = Command::new(executable);
+                if compact {
+                    command.arg(COMPACT_FLAG);
+                }
+                command
+                    .env_remove(CLI_LAUNCH_ENV)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                // SAFETY: `setsid` is async-signal-safe per POSIX and detaches the launched
+                // owner from the invoking CLI or launcher process group/session.
+                unsafe {
+                    command.pre_exec(|| {
+                        let _ = libc::setsid();
+                        Ok(())
+                    });
+                }
+                Ok(OwnerHandle::Direct(command.spawn()?))
+            }
         }
-        Ok(command.spawn()?)
     }
 
     fn foreground_after_spawn(&self) -> ForegroundPresentation {

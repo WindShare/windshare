@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -872,7 +872,7 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
   }
 });
 
-test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, symlink, and support dir', {
+test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI wrapper, and support dir', {
   skip: process.platform === 'win32',
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'windshare-macos-install-'));
@@ -891,15 +891,28 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, sym
     }
 
     const destdir = join(root, 'destdir');
+    // Seed a pre-existing symlink to verify install.sh replaces it cleanly without writing through it.
+    const preTarget = join(root, 'pre-existing-target');
+    await writeFile(preTarget, 'keep-intact\n');
+    const binLauncher = join(destdir, 'usr', 'local', 'bin', id.binName);
+    await mkdir(join(destdir, 'usr', 'local', 'bin'), { recursive: true });
+    await symlink(preTarget, binLauncher);
+
     const installRes = spawnSync('bash', [join(staging, 'install.sh'), '--system'], {
       env: { ...process.env, DESTDIR: destdir },
       encoding: 'utf8',
     });
     assert.equal(installRes.status, 0, installRes.stderr);
+    assert.equal(await readFile(preTarget, 'utf8'), 'keep-intact\n');
     assert.ok(existsSync(join(destdir, 'Applications', id.appName, 'Contents', 'MacOS', 'windshare')));
-    const binLink = join(destdir, 'usr', 'local', 'bin', id.binName);
-    assert.equal((await lstat(binLink)).isSymbolicLink(), true);
-    assert.equal(await readlink(binLink), `/Applications/${id.appName}/Contents/MacOS/windshare`);
+    const launcherStat = await lstat(binLauncher);
+    assert.equal(launcherStat.isFile(), true);
+    assert.equal(launcherStat.isSymbolicLink(), false);
+    assert.equal(launcherStat.mode & 0o111, 0o111);
+    const launcherContent = await readFile(binLauncher, 'utf8');
+    assert.ok(launcherContent.includes('# windshare-macos-cli-wrapper'));
+    assert.ok(launcherContent.includes('export WINDSHARE_MACOS_CLI_LAUNCH=1'));
+    assert.ok(launcherContent.includes(`exec '/Applications/${id.appName}/Contents/MacOS/windshare' "$@"`));
     const persistedSupportDir = join(destdir, 'Library', 'Application Support', 'windshare', id.channel);
     const persistedUninstall = join(persistedSupportDir, 'uninstall.sh');
     assert.ok(existsSync(persistedUninstall));
@@ -914,14 +927,18 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, sym
     assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
     assert.equal(existsSync(join(destdir, 'Applications', id.appName)), false);
     assert.equal(existsSync(persistedSupportDir), false);
-    await assert.rejects(() => lstat(binLink), { code: 'ENOENT' });
+    await assert.rejects(() => lstat(binLauncher), { code: 'ENOENT' });
 
-    // Verify --user install + uninstall also clears channel-scoped SuperShare state.
+    // Verify --user install produces a runnable wrapper forwarding WINDSHARE_MACOS_CLI_LAUNCH and args,
+    // and uninstall clears channel-scoped SuperShare state while leaving unrelated bin files untouched.
     const fakeHome = join(root, 'home');
     const userStaging = join(root, 'user-staging');
     const userAppDir = join(userStaging, id.appName);
     await mkdir(join(userAppDir, 'Contents', 'MacOS'), { recursive: true });
-    await writeFile(join(userAppDir, 'Contents', 'MacOS', 'windshare'), '#!/bin/sh\nexit 0\n');
+    await writeFile(
+      join(userAppDir, 'Contents', 'MacOS', 'windshare'),
+      '#!/bin/sh\nprintf "%s|%s|%s\\n" "$WINDSHARE_MACOS_CLI_LAUNCH" "$1" "$2"\n',
+    );
     await chmod(join(userAppDir, 'Contents', 'MacOS', 'windshare'), 0o755);
     await writeMacosMeta(userStaging, id);
     for (const script of ['install.sh', 'uninstall.sh']) {
@@ -935,6 +952,25 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, sym
       encoding: 'utf8',
     });
     assert.equal(userInstallRes.status, 0, userInstallRes.stderr);
+    const userBinLauncher = join(userDestdir, fakeHome, '.local', 'bin', id.binName);
+    const userLauncherContent = await readFile(userBinLauncher, 'utf8');
+    assert.ok(userLauncherContent.includes(`exec '${fakeHome}/Applications/${id.appName}/Contents/MacOS/windshare' "$@"`));
+
+    // Place a stub executable at the un-prefixed HOME path so we can execute the generated
+    // wrapper directly without invoking install.sh with an empty DESTDIR (which touches lsregister/pbs).
+    const runnableExecDir = join(fakeHome, 'Applications', id.appName, 'Contents', 'MacOS');
+    await mkdir(runnableExecDir, { recursive: true });
+    const runnableExec = join(runnableExecDir, 'windshare');
+    await copyFile(join(userAppDir, 'Contents', 'MacOS', 'windshare'), runnableExec);
+    await chmod(runnableExec, 0o755);
+    const directRun = spawnSync(userBinLauncher, ['--live-share', 'a b.txt'], {
+      encoding: 'utf8',
+    });
+    assert.equal(directRun.status, 0, directRun.stderr);
+    assert.equal(directRun.stdout.trim(), '1|--live-share|a b.txt');
+
+    // Replace the user launcher with an unrelated script and confirm uninstall preserves it.
+    await writeFile(userBinLauncher, '#!/bin/sh\necho custom\n');
     const supershareDir = join(userDestdir, fakeHome, 'Library', 'Application Support', 'windshare', 'desktop', id.channel);
     const supershareFile = join(supershareDir, 'supershare');
     await mkdir(supershareDir, { recursive: true });
@@ -947,6 +983,7 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, sym
     assert.equal(userUninstallRes.status, 0, userUninstallRes.stderr);
     assert.equal(existsSync(supershareFile), false);
     assert.equal(existsSync(join(userDestdir, fakeHome, 'Applications', id.appName)), false);
+    assert.equal(await readFile(userBinLauncher, 'utf8'), '#!/bin/sh\necho custom\n');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

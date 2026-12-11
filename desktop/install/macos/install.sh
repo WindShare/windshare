@@ -34,6 +34,11 @@ if [[ "$MODE" == "system" ]]; then
   umask 022
 fi
 
+quote_shell() {
+  local value="$1"
+  printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
 run_for_gui_user() {
   # Launch Services and Pasteboard/Services (pbs) are per-user Aqua session daemons.
   # Under `sudo ./install.sh --system`, execute refreshes inside `$SUDO_USER`'s session.
@@ -79,8 +84,10 @@ fi
 TARGET_APP_PARENT="${SYSTEM_ROOT}${APP_PARENT}"
 TARGET_APP="${TARGET_APP_PARENT}/${APP_NAME}"
 TARGET_BIN_DIR="${SYSTEM_ROOT}${BIN_DIR}"
+TARGET_BIN="${TARGET_BIN_DIR}/${BIN_NAME}"
 TARGET_SUPPORT_DIR="${SYSTEM_ROOT}${SUPPORT_DIR}"
 APP_EXEC="${APP_PARENT}/${APP_NAME}/Contents/MacOS/windshare"
+WRAPPER_MARKER="# windshare-macos-cli-wrapper"
 
 mkdir -p "$TARGET_APP_PARENT" "$TARGET_BIN_DIR" "$TARGET_SUPPORT_DIR"
 rm -rf -- "$TARGET_APP"
@@ -90,7 +97,18 @@ else
   cp -R "$SOURCE_APP" "$TARGET_APP"
 fi
 
-ln -sfn "$APP_EXEC" "${TARGET_BIN_DIR}/${BIN_NAME}"
+# Install a thin POSIX wrapper instead of a bare symlink into Contents/MacOS so
+# CLI launches resolve the canonical bundle executable and hand GUI ownership off
+# to macOS Launch Services. Remove any existing path first so redirection cannot
+# write through a prior symlink into the bundle binary.
+rm -f -- "$TARGET_BIN"
+{
+  printf '%s\n' '#!/bin/sh'
+  printf '%s\n' "$WRAPPER_MARKER"
+  printf '%s\n' 'export WINDSHARE_MACOS_CLI_LAUNCH=1'
+  printf 'exec %s "$@"\n' "$(quote_shell "$APP_EXEC")"
+} > "$TARGET_BIN"
+chmod 0755 "$TARGET_BIN"
 install -m 0644 "$SCRIPT_DIR/install-meta.sh" "${TARGET_SUPPORT_DIR}/install-meta.sh"
 install -m 0755 "$SCRIPT_DIR/uninstall.sh" "${TARGET_SUPPORT_DIR}/uninstall.sh"
 
@@ -118,7 +136,7 @@ if [[ -z "$SYSTEM_ROOT" ]]; then
   fi
 
   if [[ "$MODE" == "user" && ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
-    echo "Note: CLI symlink installed at ${BIN_DIR}/${BIN_NAME}. Add ${BIN_DIR} to your PATH to run '${BIN_NAME}' from Terminal."
+    echo "Note: CLI launcher installed at ${BIN_DIR}/${BIN_NAME}. Add ${BIN_DIR} to your PATH to run '${BIN_NAME}' from Terminal."
   fi
 fi
 
