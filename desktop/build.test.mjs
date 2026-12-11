@@ -872,6 +872,21 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
   }
 });
 
+async function stageMacosInstall(staging, id, executableScript = '#!/bin/sh\nexit 0\n') {
+  const appDir = join(staging, id.appName);
+  await mkdir(join(appDir, 'Contents', 'MacOS'), { recursive: true });
+  const execPath = join(appDir, 'Contents', 'MacOS', 'windshare');
+  await writeFile(execPath, executableScript);
+  await chmod(execPath, 0o755);
+  await writeMacosMeta(staging, id);
+  for (const script of ['install.sh', 'uninstall.sh']) {
+    const dest = join(staging, script);
+    await copyFile(join(desktopDir, 'install', 'macos', script), dest);
+    await chmod(dest, 0o755);
+  }
+  return { appDir, execPath };
+}
+
 test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI wrapper, and support dir', {
   skip: process.platform === 'win32',
 }, async () => {
@@ -879,16 +894,7 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI
   try {
     const id = macosIdentity({ channel: 'development', version: '0.1.0', architecture: 'arm64' });
     const staging = join(root, 'staging');
-    const appDir = join(staging, id.appName);
-    await mkdir(join(appDir, 'Contents', 'MacOS'), { recursive: true });
-    await writeFile(join(appDir, 'Contents', 'MacOS', 'windshare'), '#!/bin/sh\nexit 0\n');
-    await chmod(join(appDir, 'Contents', 'MacOS', 'windshare'), 0o755);
-    await writeMacosMeta(staging, id);
-    for (const script of ['install.sh', 'uninstall.sh']) {
-      const dest = join(staging, script);
-      await copyFile(join(desktopDir, 'install', 'macos', script), dest);
-      await chmod(dest, 0o755);
-    }
+    await stageMacosInstall(staging, id);
 
     const destdir = join(root, 'destdir');
     // Seed a pre-existing symlink to verify install.sh replaces it cleanly without writing through it.
@@ -916,7 +922,10 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI
     const persistedSupportDir = join(destdir, 'Library', 'Application Support', 'windshare', id.channel);
     const persistedUninstall = join(persistedSupportDir, 'uninstall.sh');
     assert.ok(existsSync(persistedUninstall));
-    assert.ok(existsSync(join(persistedSupportDir, 'install-meta.sh')));
+    const persistedMeta = await readFile(join(persistedSupportDir, 'install-meta.sh'), 'utf8');
+    assert.ok(persistedMeta.includes("INSTALL_MODE='system'"));
+    const stagingMeta = await readFile(join(staging, 'install-meta.sh'), 'utf8');
+    assert.equal(stagingMeta.includes('INSTALL_MODE='), false);
 
     // Delete the staging archive directory before uninstalling to verify the persisted uninstaller works standalone.
     await rm(staging, { recursive: true, force: true });
@@ -933,19 +942,11 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI
     // and uninstall clears channel-scoped SuperShare state while leaving unrelated bin files untouched.
     const fakeHome = join(root, 'home');
     const userStaging = join(root, 'user-staging');
-    const userAppDir = join(userStaging, id.appName);
-    await mkdir(join(userAppDir, 'Contents', 'MacOS'), { recursive: true });
-    await writeFile(
-      join(userAppDir, 'Contents', 'MacOS', 'windshare'),
+    const { execPath: userStagedExec } = await stageMacosInstall(
+      userStaging,
+      id,
       '#!/bin/sh\nprintf "%s|%s|%s\\n" "$WINDSHARE_MACOS_CLI_LAUNCH" "$1" "$2"\n',
     );
-    await chmod(join(userAppDir, 'Contents', 'MacOS', 'windshare'), 0o755);
-    await writeMacosMeta(userStaging, id);
-    for (const script of ['install.sh', 'uninstall.sh']) {
-      const dest = join(userStaging, script);
-      await copyFile(join(desktopDir, 'install', 'macos', script), dest);
-      await chmod(dest, 0o755);
-    }
     const userDestdir = join(root, 'user-destdir');
     const userInstallRes = spawnSync('bash', [join(userStaging, 'install.sh'), '--user'], {
       env: { ...process.env, HOME: fakeHome, DESTDIR: userDestdir },
@@ -961,7 +962,7 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI
     const runnableExecDir = join(fakeHome, 'Applications', id.appName, 'Contents', 'MacOS');
     await mkdir(runnableExecDir, { recursive: true });
     const runnableExec = join(runnableExecDir, 'windshare');
-    await copyFile(join(userAppDir, 'Contents', 'MacOS', 'windshare'), runnableExec);
+    await copyFile(userStagedExec, runnableExec);
     await chmod(runnableExec, 0o755);
     const directRun = spawnSync(userBinLauncher, ['--live-share', 'a b.txt'], {
       encoding: 'utf8',
@@ -984,6 +985,123 @@ test('macOS install.sh persists uninstaller and uninstall.sh removes bundle, CLI
     assert.equal(existsSync(supershareFile), false);
     assert.equal(existsSync(join(userDestdir, fakeHome, 'Applications', id.appName)), false);
     assert.equal(await readFile(userBinLauncher, 'utf8'), '#!/bin/sh\necho custom\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('macOS uninstall.sh enforces persisted INSTALL_MODE, privileges, leftover cleanup, and honest no-op output', {
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'windshare-macos-uninstall-mode-'));
+  try {
+    const id = macosIdentity({ channel: 'development', version: '0.1.0', architecture: 'arm64' });
+    const staging = join(root, 'staging');
+    await stageMacosInstall(staging, id);
+    const destdir = join(root, 'destdir');
+    const fakeHome = join(root, 'home');
+    const stagedEnv = { ...process.env, HOME: fakeHome, DESTDIR: destdir };
+    delete stagedEnv.INSTALL_MODE;
+
+    const sysInstall = spawnSync('bash', [join(staging, 'install.sh'), '--system'], {
+      env: stagedEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(sysInstall.status, 0, sysInstall.stderr);
+    const sysSupportDir = join(destdir, 'Library', 'Application Support', 'windshare', id.channel);
+    const sysUninstall = join(sysSupportDir, 'uninstall.sh');
+    const sysApp = join(destdir, 'Applications', id.appName);
+    const sysBin = join(destdir, 'usr', 'local', 'bin', id.binName);
+
+    // Seed per-user SuperShare state under destdir and under real fakeHome to verify
+    // system uninstall failures never silently fall back to user mode and wipe user state.
+    const stagedSupershare = join(destdir, fakeHome, 'Library', 'Application Support', 'windshare', 'desktop', id.channel, 'supershare');
+    await mkdir(dirname(stagedSupershare), { recursive: true });
+    await writeFile(stagedSupershare, 'keep');
+
+    const conflictRes = spawnSync('bash', [sysUninstall, '--user'], { env: stagedEnv, encoding: 'utf8' });
+    assert.notEqual(conflictRes.status, 0);
+    assert.match(conflictRes.stderr, /Refusing --user.*system installation/);
+    assert.ok(existsSync(sysApp));
+    assert.ok(existsSync(stagedSupershare));
+
+    // Real-host privilege guards (empty DESTDIR) must fail fast before touching host or user state.
+    const hostEnv = { ...process.env, HOME: fakeHome };
+    delete hostEnv.DESTDIR;
+    delete hostEnv.INSTALL_MODE;
+    if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const hostUserApp = join(fakeHome, 'Applications', id.appName);
+      const hostSupershare = join(fakeHome, 'Library', 'Application Support', 'windshare', 'desktop', id.channel, 'supershare');
+      await mkdir(hostUserApp, { recursive: true });
+      await mkdir(dirname(hostSupershare), { recursive: true });
+      await writeFile(hostSupershare, 'keep-host');
+
+      const noSudoSys = spawnSync('bash', [sysUninstall], { env: hostEnv, encoding: 'utf8' });
+      assert.notEqual(noSudoSys.status, 0);
+      assert.match(noSudoSys.stderr, /System uninstall requires root privileges/);
+      assert.ok(existsSync(hostUserApp));
+      assert.ok(existsSync(hostSupershare));
+
+      const noSudoInstall = spawnSync('bash', [join(staging, 'install.sh'), '--system'], { env: hostEnv, encoding: 'utf8' });
+      assert.notEqual(noSudoInstall.status, 0);
+      assert.match(noSudoInstall.stderr, /System install requires root privileges/);
+
+      // Unbound archive uninstall.sh without flags must refuse to guess user mode and delete
+      // SuperShare state when only a system install exists.
+      const autoMismatch = spawnSync('bash', [join(staging, 'uninstall.sh')], { env: stagedEnv, encoding: 'utf8' });
+      assert.notEqual(autoMismatch.status, 0);
+      assert.match(autoMismatch.stderr, /No user installation.*system installation exists/);
+      assert.ok(existsSync(stagedSupershare));
+      assert.ok(existsSync(sysApp));
+    }
+
+    // Explicit --user on an empty user scope stays idempotent (exit 0) and reports nothing to remove,
+    // while ignoring ambient INSTALL_MODE env vars.
+    await rm(stagedSupershare, { force: true });
+    const explicitEmpty = spawnSync('bash', [join(staging, 'uninstall.sh'), '--user'], {
+      env: { ...stagedEnv, INSTALL_MODE: 'system' },
+      encoding: 'utf8',
+    });
+    assert.equal(explicitEmpty.status, 0, explicitEmpty.stderr);
+    assert.match(explicitEmpty.stdout, /not installed.*nothing to remove/);
+    assert.match(explicitEmpty.stderr, /system installation exists/);
+
+    // Simulate a user manually dragging WindShare.app to Trash, then running persisted uninstall.sh
+    // without --system: leftover CLI wrapper and support dir must still be cleaned up.
+    await rm(sysApp, { recursive: true, force: true });
+    const leftoverCleanup = spawnSync('bash', [sysUninstall], { env: stagedEnv, encoding: 'utf8' });
+    assert.equal(leftoverCleanup.status, 0, leftoverCleanup.stderr);
+    assert.match(leftoverCleanup.stdout, /Removed WindShare/);
+    assert.equal(existsSync(sysBin), false);
+    assert.equal(existsSync(sysSupportDir), false);
+
+    // Re-running uninstall once everything is gone stays idempotent and honest.
+    const secondRun = spawnSync('bash', [join(staging, 'uninstall.sh'), '--system'], { env: stagedEnv, encoding: 'utf8' });
+    assert.equal(secondRun.status, 0, secondRun.stderr);
+    assert.match(secondRun.stdout, /not installed.*nothing to remove/);
+
+    // Verify persisted user uninstaller works without --user and refuses --system.
+    const userInstall = spawnSync('bash', [join(staging, 'install.sh'), '--user'], { env: stagedEnv, encoding: 'utf8' });
+    assert.equal(userInstall.status, 0, userInstall.stderr);
+    const userSupportDir = join(destdir, fakeHome, 'Library', 'Application Support', 'windshare', id.channel);
+    const userUninstall = join(userSupportDir, 'uninstall.sh');
+    const userMeta = await readFile(join(userSupportDir, 'install-meta.sh'), 'utf8');
+    assert.ok(userMeta.includes("INSTALL_MODE='user'"));
+
+    const userConflict = spawnSync('bash', [userUninstall, '--system'], { env: stagedEnv, encoding: 'utf8' });
+    assert.notEqual(userConflict.status, 0);
+    assert.match(userConflict.stderr, /Refusing --system.*user installation/);
+
+    if (typeof process.getuid === 'function' && process.getuid() === 0) {
+      const rootUserUninstall = spawnSync('bash', [userUninstall], { env: hostEnv, encoding: 'utf8' });
+      assert.notEqual(rootUserUninstall.status, 0);
+      assert.match(rootUserUninstall.stderr, /not with sudo/);
+    }
+
+    const userRemove = spawnSync('bash', [userUninstall], { env: stagedEnv, encoding: 'utf8' });
+    assert.equal(userRemove.status, 0, userRemove.stderr);
+    assert.equal(existsSync(join(destdir, fakeHome, 'Applications', id.appName)), false);
+    assert.equal(existsSync(userSupportDir), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

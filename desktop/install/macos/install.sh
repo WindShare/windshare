@@ -39,6 +39,27 @@ quote_shell() {
   printf "'%s'" "${value//\'/\'\\\'\'}"
 }
 
+write_persisted_meta() {
+  local source_meta="$1"
+  local target_meta="$2"
+  local mode="$3"
+  local line
+  # Record the installation scope only in the persisted metadata copy (without
+  # mutating the archive's install-meta.sh) so the persisted uninstaller stays
+  # bound to this installation regardless of caller UID.
+  rm -f -- "$target_meta"
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      case "$line" in
+        INSTALL_MODE=*) continue ;;
+      esac
+      printf '%s\n' "$line"
+    done < "$source_meta"
+    printf 'INSTALL_MODE=%s\n' "$(quote_shell "$mode")"
+  } > "$target_meta"
+  chmod 0644 "$target_meta"
+}
+
 run_for_gui_user() {
   # Launch Services and Pasteboard/Services (pbs) are per-user Aqua session daemons.
   # Under `sudo ./install.sh --system`, execute refreshes inside `$SUDO_USER`'s session.
@@ -65,6 +86,18 @@ run_for_gui_user() {
 
 SYSTEM_ROOT="${DESTDIR:-}"
 SYSTEM_ROOT="${SYSTEM_ROOT%/}"
+if [[ -z "$SYSTEM_ROOT" ]]; then
+  # Guard real-host installs before touching /Applications or ~/Applications so
+  # mismatched privilege levels fail fast instead of leaving partial or root-owned files.
+  if [[ "$MODE" == "system" && "$(id -u)" -ne 0 ]]; then
+    echo "System install requires root privileges. Run: sudo \"$0\" --system" >&2
+    exit 1
+  fi
+  if [[ "$MODE" == "user" && "$(id -u)" -eq 0 ]]; then
+    echo "User install must be run as your user account, not with sudo. Run: \"$0\" --user" >&2
+    exit 1
+  fi
+fi
 if [[ "$MODE" == "system" ]]; then
   APP_PARENT="/Applications"
   BIN_DIR="/usr/local/bin"
@@ -109,7 +142,7 @@ rm -f -- "$TARGET_BIN"
   printf 'exec %s "$@"\n' "$(quote_shell "$APP_EXEC")"
 } > "$TARGET_BIN"
 chmod 0755 "$TARGET_BIN"
-install -m 0644 "$SCRIPT_DIR/install-meta.sh" "${TARGET_SUPPORT_DIR}/install-meta.sh"
+write_persisted_meta "$SCRIPT_DIR/install-meta.sh" "${TARGET_SUPPORT_DIR}/install-meta.sh" "$MODE"
 install -m 0755 "$SCRIPT_DIR/uninstall.sh" "${TARGET_SUPPORT_DIR}/uninstall.sh"
 
 if [[ -z "$SYSTEM_ROOT" ]]; then
