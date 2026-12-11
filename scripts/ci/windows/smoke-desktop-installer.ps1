@@ -4,6 +4,7 @@ param(
     [string]$Version = '',
     [string]$CommitSHA = '',
     [ValidateSet('release', 'development')][string]$Channel = 'release',
+    [ValidateSet('classic', 'sparse-msix')][string]$RegistrationMode = 'classic',
     [ValidateSet('debug', 'release')][string]$Profile = 'release',
     [ValidateSet('amd64', 'arm64')][string]$Arch = 'amd64'
 )
@@ -31,7 +32,11 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
     if ($Channel -ceq 'release') {
         throw 'Release smoke verification requires -Version and -CommitSHA'
     }
-    $installerName = "windshare-desktop-windows-$Arch-$Profile-classic.exe"
+    $installerName = if ($RegistrationMode -ceq 'sparse-msix') {
+        "windshare-desktop-windows-$Arch-$Profile-sparse-msix.exe"
+    } else {
+        "windshare-desktop-windows-$Arch-$Profile.exe"
+    }
 }
 
 $checksumName = "SHA256SUMS-desktop-windows-$Arch"
@@ -505,24 +510,30 @@ try {
     Stop-LockHelper $dllLockHelper
     $dllLockHelper = $null
 
-    # Verify silent uninstall refuses cleanly without destroying files or registry when windshare.exe is running.
-    Write-Output 'event=desktop_smoke_running_exe_uninstall_guard_start'
-    $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $windshareExe -ReadyFile (Join-Path $smokeRoot 'exe-lock.ready')
+    # Verify silent uninstall refuses cleanly without destroying files or registry when
+    # either windshare.exe or the bundled wind.exe CLI is running.
     $uninstaller = Join-Path $installDir 'unins000.exe'
-    $blockedUninstall = Start-Process -FilePath $uninstaller `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
-        -Wait -PassThru
-    if ($blockedUninstall.ExitCode -eq 0) {
-        throw 'Silent uninstall unexpectedly succeeded while windshare.exe was in use'
+    foreach ($guardTarget in @(
+        @{ Name = 'windshare.exe'; Path = $windshareExe; Ready = 'exe-lock.ready' },
+        @{ Name = 'wind.exe'; Path = $windExe; Ready = 'wind-lock.ready' }
+    )) {
+        Write-Output "event=desktop_smoke_running_app_uninstall_guard_start binary=$($guardTarget.Name)"
+        $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $guardTarget.Path -ReadyFile (Join-Path $smokeRoot $guardTarget.Ready)
+        $blockedUninstall = Start-Process -FilePath $uninstaller `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
+            -Wait -PassThru
+        if ($blockedUninstall.ExitCode -eq 0) {
+            throw "Silent uninstall unexpectedly succeeded while $($guardTarget.Name) was in use"
+        }
+        if (-not (Test-Path -LiteralPath $windshareExe -PathType Leaf)) {
+            throw "Aborted uninstall deleted windshare.exe while $($guardTarget.Name) was in use"
+        }
+        if (-not (Test-Path -LiteralPath $uninstallRegKey)) {
+            throw "Aborted uninstall removed uninstall registry entry while $($guardTarget.Name) was in use"
+        }
+        Stop-LockHelper $exeLockHelper
+        $exeLockHelper = $null
     }
-    if (-not (Test-Path -LiteralPath $windshareExe -PathType Leaf)) {
-        throw 'Aborted uninstall deleted windshare.exe while in use'
-    }
-    if (-not (Test-Path -LiteralPath $uninstallRegKey)) {
-        throw 'Aborted uninstall removed uninstall registry entry while windshare.exe was in use'
-    }
-    Stop-LockHelper $exeLockHelper
-    $exeLockHelper = $null
 
     # Verify non-admin silent uninstall cleanly removes {app} even while Explorer still maps windshare_shell.dll.
     Write-Output 'event=desktop_smoke_locked_dll_uninstall_start'

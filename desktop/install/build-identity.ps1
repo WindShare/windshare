@@ -10,15 +10,37 @@ if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.regi
     throw "Invalid or missing registrationMode in identity.json: $($metadata.registrationMode)"
 }
 $registrationMode = [string]$metadata.registrationMode
-$sdkBase = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
-$sdk = Get-ChildItem -LiteralPath $sdkBase -Directory | Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
-    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-if (!$sdk) { throw 'Windows SDK packaging tools are required' }
-$sdkArch = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64) { 'arm64' } else { 'x64' }
-$tools = Join-Path $sdk.FullName $sdkArch
-if (-not (Test-Path -LiteralPath $tools -PathType Container)) {
-    $tools = Join-Path $sdk.FullName 'x64'
+$archCandidates = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64) {
+    @('arm64', 'x64')
+} else {
+    @('x64')
 }
+$sdkBases = @()
+if ($env:WindowsSdkDir) {
+    $sdkBases += (Join-Path $env:WindowsSdkDir 'bin')
+}
+if (${env:ProgramFiles(x86)}) {
+    $sdkBases += (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin')
+}
+$tools = $null
+foreach ($sdkBase in $sdkBases) {
+    if (-not (Test-Path -LiteralPath $sdkBase -PathType Container)) { continue }
+    $versions = Get-ChildItem -LiteralPath $sdkBase -Directory |
+        Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
+        Sort-Object { [version]$_.Name } -Descending
+    foreach ($sdk in $versions) {
+        foreach ($arch in $archCandidates) {
+            $candidateDir = Join-Path $sdk.FullName $arch
+            if (Test-Path -LiteralPath (Join-Path $candidateDir 'mt.exe') -PathType Leaf) {
+                $tools = $candidateDir
+                break
+            }
+        }
+        if ($tools) { break }
+    }
+    if ($tools) { break }
+}
+if (!$tools) { throw 'Windows SDK packaging tools (mt.exe) are required' }
 function Invoke-Sdk([string]$Tool, [string[]]$Arguments) {
     & (Join-Path $tools $Tool) @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed with exit code $LASTEXITCODE" }

@@ -40,17 +40,20 @@ import {
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 
 test('development and release installations have distinct identities', async () => {
-  const development = identity({ version: '0.1.0.1' });
-  const release = identity({ channel: 'release', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
+  const development = identity({ registrationMode: 'sparse-msix', version: '0.1.0.1' });
+  const devDefault = identity({ version: '0.1.0.1' });
+  const release = identity({ channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
   const classicRelease = identity({ channel: 'release', registrationMode: 'classic', version: '1.0.0.0' });
+  assert.equal(devDefault.registrationMode, 'classic');
+  assert.equal(devDefault.publisher, null);
   assert.notEqual(development.name, release.name);
   assert.notEqual(development.clsid, release.clsid);
   assert.notEqual(development.publisher, release.publisher);
   assert.notEqual(development.verbKey, release.verbKey);
   assert.notEqual(development.innoAppId, release.innoAppId);
-  assert.equal(release.installSubdir, 'WindShare Desktop');
-  assert.equal(development.installSubdir, 'WindShare Desktop Dev');
-  // Release and development install directories must remain siblings (never nested) and separate from standalone CLI.
+  assert.equal(release.installSubdir, 'WindShare');
+  assert.equal(development.installSubdir, 'WindShare Dev');
+  // Release and development install directories must remain siblings (never nested).
   assert.equal(development.installSubdir.startsWith(`${release.installSubdir}\\`), false);
   assert.equal(classicRelease.clsid, release.clsid);
   assert.equal(classicRelease.innoAppId, release.innoAppId);
@@ -67,8 +70,8 @@ test('development and release installations have distinct identities', async () 
   }
   for (const options of [
     { channel: 'release' },
-    { channel: 'release', publisher: 'CN=Official Publisher' },
-    { channel: 'release', version: '1.0.0.0' },
+    { channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher' },
+    { channel: 'release', registrationMode: 'sparse-msix', version: '1.0.0.0' },
     { channel: 'release', registrationMode: 'classic' },
     { channel: 'release', registrationMode: 'classic', version: '1.0.0.0', publisher: 'CN=Unexpected' },
     { registrationMode: 'unknown' },
@@ -100,25 +103,37 @@ test('development and release installations have distinct identities', async () 
 test('Windows packaging planner, SDK selector, and Inno Setup renderer keep channels and modes orthogonal', async () => {
   const commit = 'a'.repeat(40);
   const devDefault = resolveWindowsPackagingPlan({ channel: 'development' });
-  assert.equal(devDefault.config.registrationMode, 'sparse-msix');
+  assert.equal(devDefault.config.registrationMode, 'classic');
+  assert.equal(devDefault.config.installSubdir, 'WindShare Dev');
   assert.equal(devDefault.explicitVersion, false);
 
-  const devClassic = resolveWindowsPackagingPlan({
+  const devSparse = resolveWindowsPackagingPlan({
     channel: 'development',
-    registrationMode: 'classic',
+    registrationMode: 'sparse-msix',
   });
-  assert.equal(devClassic.config.registrationMode, 'classic');
-  assert.equal(devClassic.config.installSubdir, 'WindShare Desktop Dev');
-  assert.equal(devClassic.explicitVersion, false);
+  assert.equal(devSparse.config.registrationMode, 'sparse-msix');
+  assert.equal(devSparse.config.installSubdir, 'WindShare Dev');
+  assert.equal(devSparse.explicitVersion, false);
   assert.equal(
     windowsInstallerFilename({
       releaseVersion: null,
       goArch: 'amd64',
       profile: 'debug',
       channel: 'development',
+      registrationMode: 'sparse-msix',
+    }),
+    'windshare-desktop-windows-amd64-debug-sparse-msix.exe',
+  );
+  // Unstamped release installers never collide with development filenames.
+  assert.equal(
+    windowsInstallerFilename({
+      releaseVersion: null,
+      goArch: 'amd64',
+      profile: 'release',
+      channel: 'release',
       registrationMode: 'classic',
     }),
-    'windshare-desktop-windows-amd64-debug-classic.exe',
+    'windshare-desktop-release-windows-amd64-release-classic.exe',
   );
 
   const unsignedRelease = resolveWindowsPackagingPlan({
@@ -196,7 +211,7 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /^ChangesEnvironment=yes$/mu);
   assert.match(classicIss, /^CloseApplications=yes$/mu);
   assert.match(classicIss, /^CloseApplicationsFilter=windshare\.exe,wind\.exe$/mu);
-  assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare Desktop$/mu);
+  assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare$/mu);
   assert.match(classicIss, /^AppId=\{\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B\}$/mu);
   assert.match(classicIss, /Name: "desktopicon";.*Flags: unchecked/u);
   assert.doesNotMatch(classicIss, /^LicenseFile=/mu);
@@ -205,7 +220,11 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.doesNotMatch(classicIss, /restartreplace|uninsrestartdelete/u);
   assert.match(classicIss, /windshare_shell\.dll.*BeforeInstall: MoveAsideLockedShellDll/u);
   assert.match(classicIss, /EvacuateLockedShellDllForUninstall/u);
+  assert.match(classicIss, /function SameVolume\(/u);
   assert.match(classicIss, /function InitializeUninstall\(\): Boolean;/u);
+  assert.match(classicIss, /IsFileInUse\(AddBackslash\(AppDir\) \+ 'wind\.exe'\)/u);
+  assert.match(classicIss, /FILE_SHARE_READ_FLAG or FILE_SHARE_DELETE_FLAG/u);
+  assert.match(classicIss, /DLLGetLastError = ERROR_SHARING_VIOLATION_CODE/u);
   assert.match(classicIss, /ExpandEnvironmentStringsW/u);
   assert.match(classicIss, /wind\.exe/u);
   assert.match(classicIss, /NOTICE/u);
@@ -239,9 +258,14 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(signedIss, /identity\.msix/u);
   assert.match(signedIss, /resources\.pri/u);
   assert.match(signedIss, /register-identity\.ps1/u);
-  // Sparse MSIX registration must check exit codes via Pascal Script Exec rather than silent [Run].
-  assert.match(signedIss, /procedure RunRegisterIdentity/u);
-  assert.match(signedIss, /RaiseException/u);
+  assert.match(signedIss, /Description: "Register File Explorer context menu and Windows Share"/u);
+  assert.doesNotMatch(signedIss, /Windows package identity/u);
+  // Sparse MSIX validates Windows 11 before copying files and reports post-install failures
+  // cleanly via SuppressibleMsgBox + GetCustomSetupExitCode instead of unhandled RaiseException.
+  assert.match(signedIss, /function PrepareToInstall\(/u);
+  assert.match(signedIss, /function RunRegisterIdentity\(/u);
+  assert.match(signedIss, /function GetCustomSetupExitCode: Integer;/u);
+  assert.doesNotMatch(signedIss, /RaiseException/u);
   assert.doesNotMatch(signedIss, /^\[UninstallRun\]/mu);
   // Upgrading from unsigned classic to signed sparse-msix must remove stale classic HKCU shell entries.
   assert.match(signedIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}"; Flags: dontcreatekey deletekey/u);

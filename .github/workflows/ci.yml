@@ -349,36 +349,35 @@ jobs:
           cmd-format: rustup run stable {0}
       - name: Check desktop formatting, Clippy, and native build
         run: make desktop-check
-      - name: Verify relocated desktop package and development sparse-msix installer
-        env:
-          WINDSHARE_REQUIRE_INSTALLER: '1'
-        run: node desktop/package.mjs debug
       - name: Package and smoke-test Windows classic installer
         shell: pwsh
-        env:
-          CI_CLASSIC_ASSETS: ${{ runner.temp }}\desktop-classic-smoke
         run: |
           $ErrorActionPreference = 'Stop'
-          $env:WINDSHARE_INSTALL_CHANNEL = 'development'
+          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
-          $env:WINDSHARE_DESKTOP_OUT = $env:CI_CLASSIC_ASSETS
-          $env:WINDSHARE_DESKTOP_ARCHIVE = '0'
           $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
-          $env:WINDSHARE_REQUIRE_INSTALLER = '1'
           node desktop/package.mjs debug
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/ci/windows/smoke-desktop-installer.ps1 `
-            -AssetsDir $env:CI_CLASSIC_ASSETS `
+            -AssetsDir dist/desktop `
             -Channel development `
+            -RegistrationMode classic `
             -Profile debug `
             -Arch amd64
+      - name: Package Windows development sparse-msix installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'sparse-msix'
+          node desktop/package.mjs debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows
           path: |
-            dist/desktop/*.tar.gz
             dist/desktop/*.exe
             dist/desktop/*.sha256
+            dist/desktop/SHA256SUMS-*
 
   web:
     name: Web application

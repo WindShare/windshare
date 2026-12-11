@@ -202,12 +202,13 @@ pub fn render_resource_script(
     ))
 }
 
-/// Maps the build host architecture (`std::env::consts::ARCH`) to its Windows SDK `bin/<version>/<arch>` directory.
-pub fn windows_sdk_arch(host_arch: &str) -> Result<&'static str, String> {
+/// Maps the build host architecture (`std::env::consts::ARCH`) to Windows SDK `bin/<version>/<arch>`
+/// directories in priority order (ARM64 hosts fall back to x64 SDK tools when arm64 tools are absent).
+pub fn windows_sdk_arch_candidates(host_arch: &str) -> Result<&'static [&'static str], String> {
     match host_arch {
-        "x86_64" => Ok("x64"),
-        "aarch64" => Ok("arm64"),
-        "x86" => Ok("x86"),
+        "x86_64" => Ok(&["x64"]),
+        "aarch64" => Ok(&["arm64", "x64"]),
+        "x86" => Ok(&["x86"]),
         other => Err(format!(
             "unsupported Windows SDK host architecture {other:?}"
         )),
@@ -240,8 +241,8 @@ where
         .map(|(_, path)| path)
 }
 
-/// Locates `rc.exe` inside a Windows Kits `bin` directory for the host architecture.
-pub fn find_sdk_rc_in_dir(kits_bin_dir: &Path, sdk_arch: &str) -> Option<PathBuf> {
+/// Locates `rc.exe` inside a Windows Kits `bin` directory using ordered host architecture candidates.
+pub fn find_sdk_rc_in_dir(kits_bin_dir: &Path, sdk_arches: &[&str]) -> Option<PathBuf> {
     let entries = std::fs::read_dir(kits_bin_dir).ok()?;
     let mut named_paths = Vec::new();
     for entry in entries.flatten() {
@@ -254,9 +255,12 @@ pub fn find_sdk_rc_in_dir(kits_bin_dir: &Path, sdk_arch: &str) -> Option<PathBuf
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        let candidate = entry.path().join(sdk_arch).join("rc.exe");
-        if candidate.is_file() {
-            named_paths.push((name, candidate));
+        for sdk_arch in sdk_arches {
+            let candidate = entry.path().join(sdk_arch).join("rc.exe");
+            if candidate.is_file() {
+                named_paths.push((name, candidate));
+                break;
+            }
         }
     }
     select_newest_sdk_rc(

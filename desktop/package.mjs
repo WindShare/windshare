@@ -41,8 +41,18 @@ const architecture = process.arch === 'arm64' ? 'arm64' : 'x64';
 const outDir = process.env.WINDSHARE_DESKTOP_OUT?.trim()
   ? resolve(process.env.WINDSHARE_DESKTOP_OUT.trim())
   : join(root, 'dist', 'desktop');
-const includeArchive = parseBooleanEnv('WINDSHARE_DESKTOP_ARCHIVE', process.env.WINDSHARE_DESKTOP_ARCHIVE, true);
-const requireInstaller = parseBooleanEnv('WINDSHARE_REQUIRE_INSTALLER', process.env.WINDSHARE_REQUIRE_INSTALLER, false);
+const defaultIncludeArchive = process.platform !== 'win32';
+const includeArchive = parseBooleanEnv(
+  'WINDSHARE_DESKTOP_ARCHIVE',
+  process.env.WINDSHARE_DESKTOP_ARCHIVE,
+  defaultIncludeArchive,
+);
+const defaultRequireInstaller = process.platform === 'win32';
+const requireInstaller = parseBooleanEnv(
+  'WINDSHARE_REQUIRE_INSTALLER',
+  process.env.WINDSHARE_REQUIRE_INSTALLER,
+  defaultRequireInstaller,
+);
 const checksumManifestName = parseChecksumManifestName(process.env.WINDSHARE_DESKTOP_CHECKSUM_MANIFEST);
 
 const windowsPlan = process.platform === 'win32'
@@ -155,9 +165,8 @@ try {
     'Uses saved wind relay/frontend settings, with in-app manual setup when needed.\n' +
     'Closing asks before stopping unfinished shares, then waits for shutdown.\n' +
     'Windows: run the WindShare Windows installer (.exe) to install WindShare, wind CLI, and Explorer integration.\n' +
-    'Windows development Sparse Package: powershell.exe -File install.ps1 -DevelopmentRegistration (Developer Mode required).\n' +
     'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
-    'Remove via Windows Settings (Installed apps) / uninstall.ps1 (Windows) or uninstall.sh (Linux).\n');
+    'Remove via Windows Settings (Installed apps) on Windows, or uninstall.sh / apt on Linux.\n');
 
   if (process.platform === 'win32') {
     if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
@@ -176,9 +185,6 @@ try {
     if (isSparseMsix) {
       await copyFile(join(iconOutputDir, 'windshare.ico'), join(staging, 'windshare.ico'));
       await copyFile(join(iconOutputDir, 'windshare-app.ico'), join(staging, 'windshare-app.ico'));
-      for (const script of ['install.ps1', 'uninstall.ps1', 'lifetime.ps1']) {
-        await copyFile(join(desktop, 'install', script), join(staging, script));
-      }
       await copyFile(
         join(desktop, 'install', 'windows', 'register-identity.ps1'),
         join(staging, 'register-identity.ps1'),
@@ -213,7 +219,11 @@ try {
     const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], { stdio: 'inherit' });
     if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
     hash = await sha256File(archive);
-    if (checksumManifestName) {
+    if (!archive && !installer && !deb) {
+    throw new Error('Desktop packaging produced no output artifacts');
+  }
+
+  if (checksumManifestName) {
       manifestEntries.push({ hash, filename: basename(archive) });
     } else {
       await writeFile(archive + '.sha256', hash + '\n');
@@ -222,8 +232,11 @@ try {
 
   if (process.platform === 'win32') {
     const iscc = findInnoCompiler();
-    if (!iscc && requireInstaller) {
-      throw new Error('Inno Setup compiler (ISCC.exe) is required when WINDSHARE_REQUIRE_INSTALLER=1');
+    const mustBuildInstaller = requireInstaller || channel === 'release' || !includeArchive;
+    if (!iscc && mustBuildInstaller) {
+      throw new Error(
+        'Inno Setup compiler (ISCC.exe) is required for Windows desktop packaging (install Inno Setup 6 or set WINDSHARE_ISCC)',
+      );
     }
     if (iscc) {
       const built = await buildWindowsInstaller({
@@ -239,7 +252,11 @@ try {
       });
       installer = built.installerPath;
       installerSha256 = await sha256File(installer);
-      if (checksumManifestName) {
+      if (!archive && !installer && !deb) {
+    throw new Error('Desktop packaging produced no output artifacts');
+  }
+
+  if (checksumManifestName) {
         manifestEntries.push({ hash: installerSha256, filename: built.filename });
       } else {
         await writeFile(installer + '.sha256', installerSha256 + '\n');
@@ -250,11 +267,19 @@ try {
   if (process.platform === 'linux' && hasDpkgDeb()) {
     deb = await buildDebPackage({ staging, outputDir: outDir, id: linuxConfig });
     debSha256 = await sha256File(deb);
-    if (checksumManifestName) {
+    if (!archive && !installer && !deb) {
+    throw new Error('Desktop packaging produced no output artifacts');
+  }
+
+  if (checksumManifestName) {
       manifestEntries.push({ hash: debSha256, filename: basename(deb) });
     } else {
       await writeFile(deb + '.sha256', debSha256 + '\n');
     }
+  }
+
+  if (!archive && !installer && !deb) {
+    throw new Error('Desktop packaging produced no output artifacts');
   }
 
   if (checksumManifestName) {

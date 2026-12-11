@@ -49,7 +49,7 @@ export function identity({
   publisher,
   version,
   architecture = 'x64',
-  registrationMode = 'sparse-msix',
+  registrationMode = 'classic',
 } = {}) {
   if (!['development', 'release'].includes(channel)) throw new Error('Unknown installation channel');
   if (!['x64', 'arm64'].includes(architecture)) throw new Error('Unsupported Explorer architecture');
@@ -90,10 +90,10 @@ export function identity({
     clsid: isRelease ? 'C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1' : 'E09C97A5-7670-4317-877F-D14DBF33C9AB',
     verbKey: isRelease ? 'WindShare.Share' : 'WindShare.Share.Development',
     innoAppId: isRelease ? '4B8359A6-9125-42F7-B7C5-8E77492E8C0B' : '9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2',
-    // Keep desktop release/dev sibling directories completely isolated from the standalone
-    // `wind` CLI install root (`%LOCALAPPDATA%\Programs\WindShare`) and script-installed
-    // Sparse Package directories (`%LOCALAPPDATA%\Programs\WindShare\<channel>`).
-    installSubdir: isRelease ? 'WindShare Desktop' : 'WindShare Desktop Dev',
+    // Keep release and development install directories as non-nested siblings; release shares
+    // `%LOCALAPPDATA%\Programs\WindShare` with standalone `wind` CLI so bundled `wind.exe`
+    // upgrades in place without PATH shadowing or firewall-preference drift.
+    installSubdir: isRelease ? 'WindShare' : 'WindShare Dev',
     superShareStateRelPath: `windshare\\desktop\\${channel}\\supershare`,
   };
 }

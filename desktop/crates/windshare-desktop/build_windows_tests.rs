@@ -1,7 +1,7 @@
 use super::build_windows::{
     APP_ICO_SIZES, SYMBOL_MAX_SIDE, WindowsVersion, encode_ico, find_sdk_rc_in_dir,
     parse_sdk_version, render_resource_script, resolve_install_channel, resolve_windows_version,
-    select_newest_sdk_rc, windows_sdk_arch,
+    select_newest_sdk_rc, windows_sdk_arch_candidates,
 };
 use std::path::PathBuf;
 
@@ -116,9 +116,12 @@ fn encodes_ico_header_and_256px_zero_dimension() {
 
 #[test]
 fn selects_newest_windows_sdk_rc_and_arch() {
-    assert_eq!(windows_sdk_arch("x86_64"), Ok("x64"));
-    assert_eq!(windows_sdk_arch("aarch64"), Ok("arm64"));
-    assert!(windows_sdk_arch("riscv64").is_err());
+    assert_eq!(windows_sdk_arch_candidates("x86_64"), Ok(&["x64"][..]));
+    assert_eq!(
+        windows_sdk_arch_candidates("aarch64"),
+        Ok(&["arm64", "x64"][..])
+    );
+    assert!(windows_sdk_arch_candidates("riscv64").is_err());
     assert_eq!(parse_sdk_version("10.0.26100.0"), Some((10, 0, 26100, 0)));
     assert_eq!(parse_sdk_version("not-a-version"), None);
 
@@ -139,6 +142,14 @@ fn selects_newest_windows_sdk_rc_and_arch() {
     std::fs::create_dir_all(new_rc.parent().unwrap()).unwrap();
     std::fs::write(&old_rc, b"old").unwrap();
     std::fs::write(&new_rc, b"new").unwrap();
-    assert_eq!(find_sdk_rc_in_dir(temp.path(), "x64"), Some(new_rc));
-    assert_eq!(find_sdk_rc_in_dir(temp.path(), "arm64"), None);
+    assert_eq!(
+        find_sdk_rc_in_dir(temp.path(), &["x64"]),
+        Some(new_rc.clone())
+    );
+    assert_eq!(find_sdk_rc_in_dir(temp.path(), &["arm64"]), None);
+    // ARM64 host falls back to x64 when arm64 SDK tools are absent.
+    assert_eq!(
+        find_sdk_rc_in_dir(temp.path(), &["arm64", "x64"]),
+        Some(new_rc)
+    );
 }

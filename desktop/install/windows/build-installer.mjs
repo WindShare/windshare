@@ -59,10 +59,15 @@ export function selectNewestSdkTool(sdkRoot, toolName, hostArch = process.arch) 
 }
 
 function findSignTool(env = process.env) {
-  const sdkRoot = env['ProgramFiles(x86)']
-    ? join(env['ProgramFiles(x86)'], 'Windows Kits', '10', 'bin')
-    : null;
-  return selectNewestSdkTool(sdkRoot, 'signtool.exe') ?? 'signtool.exe';
+  const roots = [
+    env.WindowsSdkDir ? join(env.WindowsSdkDir, 'bin') : null,
+    env['ProgramFiles(x86)'] ? join(env['ProgramFiles(x86)'], 'Windows Kits', '10', 'bin') : null,
+  ].filter(Boolean);
+  for (const sdkRoot of roots) {
+    const found = selectNewestSdkTool(sdkRoot, 'signtool.exe');
+    if (found) return found;
+  }
+  return 'signtool.exe';
 }
 
 export async function buildWindowsInstaller({

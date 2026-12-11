@@ -5,7 +5,7 @@ mod build_windows;
 mod windows_resources {
     use super::build_windows::{
         APP_ICO_SIZES, SYMBOL_MAX_SIDE, encode_ico, find_sdk_rc_in_dir, render_resource_script,
-        resolve_install_channel, resolve_windows_version, windows_sdk_arch,
+        resolve_install_channel, resolve_windows_version, windows_sdk_arch_candidates,
     };
     use std::{
         env, fs,
@@ -55,11 +55,11 @@ mod windows_resources {
         fs::write(out_dir.join(RC_FILENAME), rc_script).expect("write windshare.rc");
 
         // `rc.exe` runs on the build host and produces an architecture-independent `.res` file,
-        // so select the SDK binary directory using the host architecture (not target arch).
-        let sdk_arch = windows_sdk_arch(std::env::consts::ARCH)
+        // so select the SDK binary directory using the host architecture (falling back to x64 on arm64).
+        let sdk_arches = windows_sdk_arch_candidates(std::env::consts::ARCH)
             .expect("supported Windows SDK host architecture");
         let res_path = out_dir.join(RES_FILENAME);
-        compile_rc(&out_dir, &res_path, sdk_arch);
+        compile_rc(&out_dir, &res_path, sdk_arches);
         println!("cargo:rustc-link-arg-bin=windshare={}", res_path.display());
     }
 
@@ -95,19 +95,21 @@ mod windows_resources {
             .map_err(|error| format!("encode PNG frame {side}: {error}"))
     }
 
-    fn locate_rc(sdk_arch: &str) -> PathBuf {
+    fn locate_rc(sdk_arches: &[&str]) -> PathBuf {
         if let Ok(sdk_dir) = env::var("WindowsSdkDir") {
             if let Ok(sdk_version) = env::var("WindowsSDKVersion") {
-                let candidate = Path::new(&sdk_dir)
-                    .join("bin")
-                    .join(sdk_version.trim_end_matches(['\\', '/']))
-                    .join(sdk_arch)
-                    .join("rc.exe");
-                if candidate.is_file() {
-                    return candidate;
+                for sdk_arch in sdk_arches {
+                    let candidate = Path::new(&sdk_dir)
+                        .join("bin")
+                        .join(sdk_version.trim_end_matches(['\\', '/']))
+                        .join(sdk_arch)
+                        .join("rc.exe");
+                    if candidate.is_file() {
+                        return candidate;
+                    }
                 }
             }
-            if let Some(found) = find_sdk_rc_in_dir(&Path::new(&sdk_dir).join("bin"), sdk_arch) {
+            if let Some(found) = find_sdk_rc_in_dir(&Path::new(&sdk_dir).join("bin"), sdk_arches) {
                 return found;
             }
         }
@@ -116,15 +118,15 @@ mod windows_resources {
                 .join("Windows Kits")
                 .join("10")
                 .join("bin");
-            if let Some(found) = find_sdk_rc_in_dir(&kits_bin, sdk_arch) {
+            if let Some(found) = find_sdk_rc_in_dir(&kits_bin, sdk_arches) {
                 return found;
             }
         }
         PathBuf::from("rc.exe")
     }
 
-    fn compile_rc(out_dir: &Path, res_path: &Path, sdk_arch: &str) {
-        let rc_tool = locate_rc(sdk_arch);
+    fn compile_rc(out_dir: &Path, res_path: &Path, sdk_arches: &[&str]) {
+        let rc_tool = locate_rc(sdk_arches);
         let output = Command::new(&rc_tool)
             .current_dir(out_dir)
             .args(["/nologo", "/fo"])

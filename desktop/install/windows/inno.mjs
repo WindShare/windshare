@@ -4,11 +4,18 @@ import {
   releaseVersionToWindowsVersion,
   resolveFourPartWindowsVersion,
 } from '../identity.mjs';
+import { renderInnoCodeSection } from './inno-code.mjs';
 
 const CANONICAL_COMMIT_PATTERN = /^[0-9a-f]{40}$/u;
 const INNO_OUTPUT_BASE_SAFE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/u;
 
-export function windowsInstallerFilename({ releaseVersion, goArch, profile, channel = 'development', registrationMode = null }) {
+export function windowsInstallerFilename({
+  releaseVersion,
+  goArch,
+  profile,
+  channel = 'development',
+  registrationMode = 'classic',
+}) {
   if (!['amd64', 'arm64'].includes(goArch)) {
     throw new Error(`Unsupported Windows installer architecture "${goArch}"`);
   }
@@ -19,9 +26,19 @@ export function windowsInstallerFilename({ releaseVersion, goArch, profile, chan
   if (!['debug', 'release'].includes(profile)) {
     throw new Error(`Unsupported desktop profile "${profile}"`);
   }
+  if (!['development', 'release'].includes(channel)) {
+    throw new Error(`Unknown installation channel "${channel}"`);
+  }
+  const resolvedMode = registrationMode ?? 'classic';
+  if (!WINDOWS_REGISTRATION_MODES.includes(resolvedMode)) {
+    throw new Error(`Unsupported Windows registration mode "${resolvedMode}"`);
+  }
+  if (channel === 'release') {
+    return `windshare-desktop-release-windows-${goArch}-${profile}-${resolvedMode}.exe`;
+  }
   const suffixParts = [goArch, profile];
-  if (channel === 'development' && registrationMode === 'classic') {
-    suffixParts.push('classic');
+  if (resolvedMode === 'sparse-msix') {
+    suffixParts.push('sparse-msix');
   }
   return `windshare-desktop-windows-${suffixParts.join('-')}.exe`;
 }
@@ -33,8 +50,9 @@ export function windowsInstallerFilename({ releaseVersion, goArch, profile, chan
  * (`classic` | `sparse-msix`) are orthogonal axes:
  * - Release builds require an explicit `registrationMode` so a missing signing
  *   configuration can never silently downgrade a signed release to unsigned classic.
- * - Development builds default to `sparse-msix` and also allow explicit `classic`
- *   for local and PR CI verification without touching release channel state.
+ * - Development builds default to `classic` (works on Windows 10/11 without Developer
+ *   Mode or temporary certificates) and allow explicit `sparse-msix` when testing
+ *   Windows 11 package identity and Windows Share Target integration.
  */
 export function resolveWindowsPackagingPlan({
   channel = 'development',
@@ -70,7 +88,7 @@ export function resolveWindowsPackagingPlan({
       'Release Windows packaging requires explicit WINDSHARE_WINDOWS_REGISTRATION_MODE ("classic" or "sparse-msix")',
     );
   } else {
-    resolvedMode = 'sparse-msix';
+    resolvedMode = 'classic';
   }
 
   if (resolvedMode === 'classic' && (trimmedPublisher || trimmedThumbprint)) {
@@ -133,10 +151,6 @@ function escapeInnoBraces(value, label) {
   return assertInnoSafe(value, label).replaceAll('{', '{{');
 }
 
-function escapePascalString(value, label) {
-  return assertInnoSafe(value, label).replaceAll("'", "''");
-}
-
 function innoArchitectures(architecture) {
   if (architecture === 'x64') return 'x64compatible';
   if (architecture === 'arm64') return 'arm64';
@@ -170,7 +184,7 @@ export function renderInnoScript({
   const tasks = [
     `Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked`,
     isSparseMsix
-      ? `Name: "contextmenu"; Description: "Register Windows package identity, File Explorer context menu, and Windows Share"; GroupDescription: "Windows Shell integration:"`
+      ? `Name: "contextmenu"; Description: "Register File Explorer context menu and Windows Share"; GroupDescription: "File Explorer integration:"`
       : `Name: "contextmenu"; Description: "Add ""Share with WindShare"" to File Explorer context menu"; GroupDescription: "File Explorer integration:"`,
   ];
   if (includeCli) {
@@ -231,102 +245,15 @@ export function renderInnoScript({
     `Filename: "{app}\\windshare.exe"; Description: "{cm:LaunchProgram,${escapeInnoBraces(displayName, 'launchDisplayName')}}"; Flags: nowait postinstall skipifsilent`,
   ];
 
-  const devFlag = isDevelopment ? ' -DevelopmentRegistration' : '';
-  const escapedPackageNamePascal = escapePascalString(packageName, 'packageName');
-  const escapedClsidPascal = escapePascalString(clsid, 'clsid');
-  const escapedVerbKeyPascal = escapePascalString(verbKey, 'verbKey');
-
-  const registrationHelpers = isSparseMsix
-    ? `
-procedure RunRegisterIdentity(const ExtraArgs: String; const ActionLabel: String);
-var
-  PowerShell, Params: String;
-  ResultCode: Integer;
-begin
-  PowerShell := ExpandConstant('{sys}\\WindowsPowerShell\\v1.0\\powershell.exe');
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\\register-identity.ps1') + '" -InstallDir "' + ExpandConstant('{app}') + '"' + ExtraArgs;
-  if not Exec(PowerShell, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    RaiseException(ActionLabel + ' failed: could not launch Windows PowerShell.');
-  if ResultCode <> 0 then
-    RaiseException(ActionLabel + ' failed with exit code ' + IntToStr(ResultCode) + '. Sparse Package registration requires Windows 11 (build 22000+) and a trusted certificate (or Developer Mode for development builds).');
-end;
-`
-    : `
-procedure RemoveClassicContextMenu;
-begin
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\{${escapedClsidPascal}}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\AllFilesystemObjects\\shell\\${escapedVerbKeyPascal}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\*\\shell\\${escapedVerbKeyPascal}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\Directory\\shell\\${escapedVerbKeyPascal}');
-end;
-
-function HasInstalledSparsePackage(const PackageName: String): Boolean;
-var
-  Subkeys: TArrayOfString;
-  Prefix: String;
-  I: Integer;
-begin
-  Result := False;
-  Prefix := Lowercase(PackageName + '_');
-  if not RegGetSubkeyNames(
-    HKEY_CURRENT_USER,
-    'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages',
-    Subkeys
-  ) then
-    Exit;
-  for I := 0 to GetArrayLength(Subkeys) - 1 do
-  begin
-    if Pos(Prefix, Lowercase(Subkeys[I])) = 1 then
-    begin
-      Result := True;
-      Exit;
-    end;
-  end;
-end;
-
-procedure RemoveStaleSparsePackageIfPresent;
-var
-  PowerShell, Params: String;
-  ResultCode: Integer;
-begin
-  if not HasInstalledSparsePackage('${escapedPackageNamePascal}') then
-    Exit;
-  PowerShell := ExpandConstant('{sys}\\WindowsPowerShell\\v1.0\\powershell.exe');
-  Params := '-NoProfile -NonInteractive -Command "Get-AppxPackage -Name ''${escapedPackageNamePascal}'' -ErrorAction SilentlyContinue | Remove-AppxPackage"';
-  Exec(PowerShell, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-`;
-
-  const postInstallRegistration = isSparseMsix
-    ? `    if WizardIsTaskSelected('contextmenu') then
-      RunRegisterIdentity('${devFlag}', 'Windows Sparse Package registration')
-    else
-      RunRegisterIdentity(' -Uninstall', 'Windows Sparse Package unregistration');
-`
-    : `    RemoveStaleSparsePackageIfPresent;
-    if not WizardIsTaskSelected('contextmenu') then
-      RemoveClassicContextMenu;
-`;
-
-  const uninstallRegistration = isSparseMsix
-    ? `    if FileExists(ExpandConstant('{app}\\register-identity.ps1')) then
-      RunRegisterIdentity(' -Uninstall', 'Windows Sparse Package unregistration');
-`
-    : `    RemoveClassicContextMenu;
-`;
-
-  const postInstallPathUpdate = includeCli
-    ? `    if WizardIsTaskSelected('addtopath') then
-      AddDirToUserPath(ExpandConstant('{app}'))
-    else
-      RemoveDirFromUserPath(ExpandConstant('{app}'));
-`
-    : '';
-
-  const postUninstallPathUpdate = includeCli
-    ? `    RemoveDirFromUserPath(ExpandConstant('{app}'));
-`
-    : '';
+  const codeSection = renderInnoCodeSection({
+    isSparseMsix,
+    isDevelopment,
+    includeCli,
+    packageName,
+    clsid,
+    verbKey,
+    assertInnoSafe,
+  });
 
   return `; Generated by desktop/install/windows/inno.mjs
 [Setup]
@@ -385,269 +312,5 @@ ${runEntries.join('\n')}
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\\${assertInnoSafe(config.superShareStateRelPath, 'superShareStateRelPath')}"
 
-[Code]
-const
-  GENERIC_WRITE_ACCESS = $40000000;
-  OPEN_EXISTING_DISPOSITION = 3;
-  FILE_ATTRIBUTE_NORMAL_FLAG = $80;
-  INVALID_HANDLE = -1;
-
-function ExpandEnvironmentStringsW(lpSrc: String; lpDst: String; nSize: DWORD): DWORD;
-  external 'ExpandEnvironmentStringsW@kernel32.dll stdcall';
-
-function CreateFileW(
-  lpFileName: String;
-  dwDesiredAccess: DWORD;
-  dwShareMode: DWORD;
-  lpSecurityAttributes: LongInt;
-  dwCreationDisposition: DWORD;
-  dwFlagsAndAttributes: DWORD;
-  hTemplateFile: LongInt
-): LongInt;
-  external 'CreateFileW@kernel32.dll stdcall';
-
-function CloseHandle(hObject: LongInt): BOOL;
-  external 'CloseHandle@kernel32.dll stdcall';
-
-function IsFileInUse(const FilePath: String): Boolean;
-var
-  Handle: LongInt;
-begin
-  Result := False;
-  if not FileExists(FilePath) then
-    Exit;
-  Handle := CreateFileW(
-    FilePath,
-    GENERIC_WRITE_ACCESS,
-    0,
-    0,
-    OPEN_EXISTING_DISPOSITION,
-    FILE_ATTRIBUTE_NORMAL_FLAG,
-    0
-  );
-  if Handle = INVALID_HANDLE then
-    Result := True
-  else
-    CloseHandle(Handle);
-end;
-
-function ExpandEnvPath(const Value: String): String;
-var
-  Buffer: String;
-  Needed: DWORD;
-begin
-  Result := Value;
-  if Pos('%', Value) = 0 then
-    Exit;
-  SetLength(Buffer, 4096);
-  Needed := ExpandEnvironmentStringsW(Value, Buffer, Length(Buffer));
-  if (Needed > 1) and (Needed <= Length(Buffer)) then
-    Result := Copy(Buffer, 1, Needed - 1);
-end;
-
-function NormalizePathEntry(const Value: String): String;
-var
-  S: String;
-begin
-  S := Trim(Value);
-  if (Length(S) >= 2) and (S[1] = '"') and (S[Length(S)] = '"') then
-    S := Copy(S, 2, Length(S) - 2);
-  S := Trim(ExpandEnvPath(S));
-  while (Length(S) > 3) and (S[Length(S)] = '\\') do
-    Delete(S, Length(S), 1);
-  Result := Lowercase(S);
-end;
-
-procedure AddDirToUserPath(const Dir: String);
-var
-  CurrentPath, Remaining, Entry, NormalizedTarget, NewPath: String;
-  SepPos: Integer;
-begin
-  NormalizedTarget := NormalizePathEntry(Dir);
-  if NormalizedTarget = '' then
-    Exit;
-  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', CurrentPath) then
-    CurrentPath := '';
-  Remaining := CurrentPath;
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-    if NormalizePathEntry(Entry) = NormalizedTarget then
-      Exit;
-  end;
-  if CurrentPath = '' then
-    NewPath := Dir
-  else if CurrentPath[Length(CurrentPath)] = ';' then
-    NewPath := CurrentPath + Dir
-  else
-    NewPath := CurrentPath + ';' + Dir;
-  // Preserve REG_EXPAND_SZ so %USERPROFILE% and similar references in user PATH keep expanding.
-  RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
-end;
-
-procedure RemoveDirFromUserPath(const Dir: String);
-var
-  CurrentPath, Remaining, Entry, NormalizedTarget, Rebuilt: String;
-  SepPos: Integer;
-  Changed: Boolean;
-begin
-  NormalizedTarget := NormalizePathEntry(Dir);
-  if NormalizedTarget = '' then
-    Exit;
-  if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', CurrentPath) then
-    Exit;
-  Remaining := CurrentPath;
-  Rebuilt := '';
-  Changed := False;
-  while Remaining <> '' do
-  begin
-    SepPos := Pos(';', Remaining);
-    if SepPos > 0 then
-    begin
-      Entry := Copy(Remaining, 1, SepPos - 1);
-      Delete(Remaining, 1, SepPos);
-    end
-    else
-    begin
-      Entry := Remaining;
-      Remaining := '';
-    end;
-    if Trim(Entry) = '' then
-      Continue;
-    if NormalizePathEntry(Entry) = NormalizedTarget then
-    begin
-      Changed := True;
-      Continue;
-    end;
-    if Rebuilt = '' then
-      Rebuilt := Entry
-    else
-      Rebuilt := Rebuilt + ';' + Entry;
-  end;
-  if Changed then
-    RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', Rebuilt);
-end;
-
-procedure MoveAsideFile(const TargetPath, DestBase: String);
-var
-  Attempt: Integer;
-  Candidate: String;
-begin
-  if not FileExists(TargetPath) then
-    Exit;
-  if DeleteFile(TargetPath) then
-    Exit;
-  for Attempt := 0 to 99 do
-  begin
-    Candidate := DestBase + '.' + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.' + IntToStr(Attempt) + '.old';
-    if not FileExists(Candidate) then
-    begin
-      if RenameFile(TargetPath, Candidate) then
-        Exit;
-    end;
-  end;
-end;
-
-procedure SweepStaleShellDlls(const AppDir: String; const EvacuateToTemp: Boolean);
-var
-  FindRec: TFindRec;
-  FilePath, TempBase: String;
-begin
-  TempBase := AddBackslash(ExpandConstant('{localappdata}\\Temp')) + 'windshare-shell-stale';
-  if FindFirst(AddBackslash(AppDir) + 'windshare_shell.dll.*.old', FindRec) then
-  begin
-    try
-      repeat
-        FilePath := AddBackslash(AppDir) + FindRec.Name;
-        if not DeleteFile(FilePath) then
-        begin
-          if EvacuateToTemp then
-            MoveAsideFile(FilePath, TempBase);
-        end;
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
-end;
-
-procedure MoveAsideLockedShellDll;
-var
-  AppDir, DllPath: String;
-begin
-  AppDir := ExpandConstant('{app}');
-  SweepStaleShellDlls(AppDir, False);
-  DllPath := AddBackslash(AppDir) + 'windshare_shell.dll';
-  MoveAsideFile(DllPath, DllPath);
-end;
-
-procedure EvacuateLockedShellDllForUninstall;
-var
-  AppDir, DllPath, TempBase: String;
-begin
-  AppDir := ExpandConstant('{app}');
-  SweepStaleShellDlls(AppDir, True);
-  DllPath := AddBackslash(AppDir) + 'windshare_shell.dll';
-  TempBase := AddBackslash(ExpandConstant('{localappdata}\\Temp')) + 'windshare-shell-stale';
-  MoveAsideFile(DllPath, TempBase);
-end;
-${registrationHelpers}
-function InitializeUninstall(): Boolean;
-var
-  AppDir: String;
-  Answer: Integer;
-begin
-  Result := True;
-  AppDir := ExpandConstant('{app}');
-  // Refuse to strip shortcuts, registry entries, or SuperShare state while WindShare
-  // is still running, so active shares are never interrupted or left half-uninstalled.
-  while IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll') do
-  begin
-    if UninstallSilent() then
-    begin
-      Result := False;
-      Exit;
-    end;
-    Answer := SuppressibleMsgBox(
-      'WindShare is currently running. Close WindShare before uninstalling so active shares can finish cleanly.',
-      mbError,
-      MB_RETRYCANCEL,
-      IDCANCEL
-    );
-    if Answer <> IDRETRY then
-    begin
-      Result := False;
-      Exit;
-    end;
-  end;
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-begin
-  if CurStep = ssPostInstall then
-  begin
-${postInstallPathUpdate}${postInstallRegistration}  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usUninstall then
-  begin
-${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
-  end
-  else if CurUninstallStep = usPostUninstall then
-  begin
-${postUninstallPathUpdate}  end;
-end;
-`;
+${codeSection}`;
 }
