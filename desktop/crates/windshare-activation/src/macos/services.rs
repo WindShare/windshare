@@ -145,8 +145,7 @@ fn install_on_app(
     }
 }
 
-/// Result of pumping `AppKit` briefly on a secondary `.app` launch to catch a pending
-/// `NSServices` dispatch before falling back to forwarding `Activation::ShowWindow`.
+/// Result of pumping `AppKit` on a secondary `.app` launch for a pending `NSServices` dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceRelayOutcome {
     /// A macOS Services invocation arrived and was either forwarded or rejected to `pbs`.
@@ -155,9 +154,11 @@ pub enum ServiceRelayOutcome {
     NoService,
 }
 
-/// Briefly pumps a headless (`Accessory`) `NSApplication` loop on a secondary `.app`
-/// launch so `pbs`-delivered `NSServices` selections are forwarded to the already-running
-/// owner instead of being dropped when pre-GUI single-instance election loses.
+/// Relays a pending `NSServices` selection from a secondary `.app` launch.
+///
+/// Briefly pumps a headless (`Accessory`) `NSApplication` loop so `pbs`-delivered selections
+/// are forwarded to the already-running owner instead of being dropped when pre-GUI
+/// single-instance election loses.
 pub fn relay_pending_service<F>(timeout: Duration, handler: F) -> ServiceRelayOutcome
 where
     F: Fn(Vec<PathBuf>) -> Result<(), String> + 'static,
