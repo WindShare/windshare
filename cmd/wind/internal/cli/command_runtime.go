@@ -147,7 +147,7 @@ func (a *App) openCommandTrace(
 	}
 	target, targetErr := options.traceTarget()
 	if targetErr != nil {
-		renderer.RenderTraceOpenFailure(false)
+		renderer.RenderTraceOpenFailure(humanoutput.TraceOpenFailed)
 		return nil, errUserTraceOpen
 	}
 	recorder, err := opener(target, command, diaglog.RunOptions{Now: terminal.clock.Now})
@@ -160,12 +160,34 @@ func (a *App) openCommandTrace(
 	if recorder != nil {
 		recorder.CloseRun()
 	}
-	exists := errors.Is(err, diaglog.ErrTraceExists)
-	renderer.RenderTraceOpenFailure(exists)
-	if exists {
+	failure := traceOpenFailure(err, options.traceDirectoryMode())
+	renderer.RenderTraceOpenFailure(failure)
+	if failure == humanoutput.TraceOpenExists {
 		return nil, errors.Join(errUserTraceOpen, diaglog.ErrTraceExists)
 	}
 	return nil, errUserTraceOpen
+}
+
+// traceOpenFailure maps recorder-open errors to owner-safe categories; the
+// sentinels carry no provider detail or path text. ErrTraceFileUnavailable is
+// also raised in --trace-dir mode (existing but unwritable directory, full
+// disk), so directory mode maps it to the --trace-dir guidance. The name and
+// run-ID sentinels (ErrTraceNameUnavailable, ErrRunIDUnavailable) are not
+// owner-fixable and intentionally use the generic message.
+func traceOpenFailure(err error, directoryMode bool) humanoutput.TraceOpenFailure {
+	switch {
+	case errors.Is(err, diaglog.ErrTraceExists):
+		return humanoutput.TraceOpenExists
+	case errors.Is(err, diaglog.ErrTraceDirectoryUnavailable):
+		return humanoutput.TraceOpenDirectoryUnavailable
+	case errors.Is(err, diaglog.ErrTraceFileUnavailable):
+		if directoryMode {
+			return humanoutput.TraceOpenDirectoryUnavailable
+		}
+		return humanoutput.TraceOpenFileUnavailable
+	default:
+		return humanoutput.TraceOpenFailed
+	}
 }
 
 func openNativeUserTrace(

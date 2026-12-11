@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -402,5 +404,69 @@ func decodeRecordPayload(t *testing.T, payload any, target any) {
 	}
 	if err := json.Unmarshal(raw, target); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCommandRuntimeTraceOpenFailureNamesOwnerActionableCause(t *testing.T) {
+	secret := "provider-secret"
+	path := "private-name.ndjson"
+	cases := []struct {
+		name    string
+		cause   error
+		options observationOptions
+		want    string
+	}{
+		{"exact file unavailable", diaglog.ErrTraceFileUnavailable, testExactTraceOptions(path), "trace file could not be created"},
+		{"file unavailable in directory mode", diaglog.ErrTraceFileUnavailable, testDirectoryTraceOptions(path), "--trace-dir path and its permissions"},
+		{"directory unavailable", diaglog.ErrTraceDirectoryUnavailable, testDirectoryTraceOptions(path), "trace directory could not be created or written"},
+		{"unclassified", errors.New(secret), testExactTraceOptions(path), "trace is incomplete"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			app := &App{
+				Stderr: &stderr,
+				openUserTrace: func(diaglog.Target, string, diaglog.RunOptions) (runTraceRecorder, error) {
+					return nil, errors.Join(errors.New(secret), test.cause)
+				},
+			}
+			runtime, err := app.newCommandRuntime(commandShare, test.options)
+			if !errors.Is(err, errUserTraceOpen) || runtime != nil {
+				t.Fatalf("runtime=%v err=%v", runtime, err)
+			}
+			output := stderr.String()
+			if !strings.Contains(output, test.want) || strings.Contains(output, secret) || strings.Contains(output, path) || (test.options.traceDirectoryMode() && strings.Contains(output, "--trace parent")) {
+				t.Fatalf("stderr=%q, want %q without provider text or path (and no --trace parent hint in directory mode)", output, test.want)
+			}
+		})
+	}
+}
+
+func TestCommandRuntimeRealTraceOpenFailuresAreActionable(t *testing.T) {
+	root := t.TempDir()
+	blocker := filepath.Join(root, "blocker")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		options observationOptions
+		want    string
+	}{
+		{"missing parent", testExactTraceOptions(filepath.Join(root, "missing", "trace.ndjson")), "trace file could not be created"},
+		{"directory is a file", testDirectoryTraceOptions(filepath.Join(blocker, "traces")), "trace directory could not be created or written"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			app := &App{Stderr: &stderr}
+			runtime, err := app.newCommandRuntime(commandGet, test.options)
+			if !errors.Is(err, errUserTraceOpen) || runtime != nil {
+				t.Fatalf("runtime=%v err=%v", runtime, err)
+			}
+			if output := stderr.String(); !strings.Contains(output, test.want) || strings.Contains(output, root) {
+				t.Fatalf("stderr=%q, want %q without the requested path", output, test.want)
+			}
+		})
 	}
 }
