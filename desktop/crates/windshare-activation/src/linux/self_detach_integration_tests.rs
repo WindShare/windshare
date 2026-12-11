@@ -33,10 +33,37 @@ mod linux {
 
     const REPORT_ENV: &str = "WINDSHARE_TEST_SELF_DETACH_REPORT";
     const FORCE_PGRP_LEADER_ENV: &str = "WINDSHARE_TEST_FORCE_PGRP_LEADER";
+    const COLD_START_OWNER_ENV: &str = "WINDSHARE_TEST_COLD_START_OWNER";
     const RUNTIME_DIR_MODE: u32 = 0o700;
     const FAST_HANDOFF_BUDGET: Duration = Duration::from_secs(2);
     const DELIVERY_TIMEOUT: Duration = Duration::from_secs(3);
     const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DriverMode {
+        WarmNormal,
+        WarmPgrpLeader,
+        ColdInPlaceOwner,
+    }
+
+    impl DriverMode {
+        const fn as_arg(self) -> &'static str {
+            match self {
+                Self::WarmNormal => "normal",
+                Self::WarmPgrpLeader => "pgrp-leader",
+                Self::ColdInPlaceOwner => "cold-in-place",
+            }
+        }
+
+        fn parse(value: &str) -> Self {
+            match value {
+                "normal" => Self::WarmNormal,
+                "pgrp-leader" => Self::WarmPgrpLeader,
+                "cold-in-place" => Self::ColdInPlaceOwner,
+                other => panic!("unexpected driver mode: {other}"),
+            }
+        }
+    }
 
     pub fn run() {
         let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -47,16 +74,18 @@ mod linux {
         if let [flag, mode] = arguments.as_slice()
             && flag == "--driver-case"
         {
-            run_driver_case(mode == "pgrp-leader");
+            run_driver_case(DriverMode::parse(&mode.to_string_lossy()));
             return;
         }
         if arguments.iter().any(|arg| arg == "--list") {
             println!("from_shell_detaches_single_threaded_child: test");
             println!("from_shell_detaches_when_child_is_process_group_leader: test");
+            println!("from_shell_detaches_and_claims_owner_in_place_on_cold_start: test");
             return;
         }
-        run_case(false);
-        run_case(true);
+        run_case(DriverMode::WarmNormal);
+        run_case(DriverMode::WarmPgrpLeader);
+        run_case(DriverMode::ColdInPlaceOwner);
     }
 
     fn run_dispatch_child(endpoint: &str) {
@@ -73,6 +102,47 @@ mod linux {
         let handoff =
             linux_activation::dispatch::receive_and_detach(endpoint).expect("receive_and_detach");
 
+        let report = build_child_report(parent_pid, &handoff);
+        if std::env::var_os(COLD_START_OWNER_ENV).is_some() {
+            let _owner = handoff
+                .scope
+                .elect()
+                .expect("elect in-place")
+                .expect("cold-start detached dispatcher should win election in-place");
+            let instance = IntentId::new();
+            let (done_tx, done_rx) = mpsc::channel();
+            let _server = Server::start(handoff.scope, move |request| match request {
+                Request::Probe => Reply::Status {
+                    instance,
+                    phase: Phase::Running,
+                },
+                Request::Activate { .. } => {
+                    let _ = done_tx.send(());
+                    Reply::Accepted { instance }
+                }
+            })
+            .expect("start in-place server");
+            write_report(&report_path, &report);
+            done_rx
+                .recv_timeout(DELIVERY_TIMEOUT)
+                .expect("driver should activate in-place owner");
+            return;
+        }
+
+        write_report(&report_path, &report);
+        windshare_activation::deliver(
+            &handoff.scope,
+            &handoff.envelope.activation,
+            handoff.envelope.activation_token,
+            &std::env::current_exe().unwrap(),
+        )
+        .expect("deliver detached handoff");
+    }
+
+    fn build_child_report(
+        parent_pid: u32,
+        handoff: &windshare_activation::DispatchHandoff,
+    ) -> String {
         let detached_pid = std::process::id();
         let (ppid, session_id) = read_proc_parent_and_session(detached_pid);
         let stdin_target = fs::read_link(format!("/proc/{detached_pid}/fd/0"))
@@ -88,20 +158,26 @@ mod linux {
             .display()
             .to_string();
         let has_env_token = std::env::var_os(linux_activation::ACTIVATION_TOKEN_ENV).is_some();
-
-        let tmp = PathBuf::from(format!("{}.tmp", report_path.display()));
-        let report = format!(
+        let envelope_token = handoff
+            .envelope
+            .activation_token
+            .as_ref()
+            .map_or("", ActivationToken::as_str);
+        format!(
             "parent_pid={parent_pid}\ndetached_pid={detached_pid}\nppid={ppid}\n\
              session_id={session_id}\nstdin={stdin_target}\nstdout={stdout_target}\n\
-             stderr={stderr_target}\nhas_env_token={has_env_token}\n"
-        );
-        fs::write(&tmp, report).unwrap();
-        fs::rename(&tmp, &report_path).unwrap();
-
-        handoff.deliver().expect("deliver detached handoff");
+             stderr={stderr_target}\nhas_env_token={has_env_token}\n\
+             envelope_token={envelope_token}\n"
+        )
     }
 
-    fn run_case(force_pgrp_leader: bool) {
+    fn write_report(report_path: &Path, report: &str) {
+        let tmp = PathBuf::from(format!("{}.tmp", report_path.display()));
+        fs::write(&tmp, report).unwrap();
+        fs::rename(&tmp, report_path).unwrap();
+    }
+
+    fn run_case(mode: DriverMode) {
         let dir = tempfile::tempdir().unwrap();
         let runtime_dir = dir.path().join("runtime");
         fs::create_dir(&runtime_dir).unwrap();
@@ -115,38 +191,42 @@ mod linux {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .arg("--driver-case")
-            .arg(if force_pgrp_leader {
-                "pgrp-leader"
-            } else {
-                "normal"
-            })
+            .arg(mode.as_arg())
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("DISPLAY", ":99")
             .env_remove("WAYLAND_DISPLAY")
             .env(linux_activation::ACTIVATION_TOKEN_ENV, "stale-host-token")
             .env(REPORT_ENV, &report_path)
             .env("WINDSHARE_TEST_SHARED_ROOT", &shared_root);
-        if force_pgrp_leader {
+        if mode == DriverMode::WarmPgrpLeader {
             command.env(FORCE_PGRP_LEADER_ENV, "1");
         } else {
             command.env_remove(FORCE_PGRP_LEADER_ENV);
         }
+        if mode == DriverMode::ColdInPlaceOwner {
+            command.env(COLD_START_OWNER_ENV, "1");
+        } else {
+            command.env_remove(COLD_START_OWNER_ENV);
+        }
         let status = command.status().unwrap();
         assert!(
             status.success(),
-            "driver case (force_pgrp_leader={force_pgrp_leader}) failed with {status}"
+            "driver case (mode={}) failed with {status}",
+            mode.as_arg()
         );
     }
 
-    fn run_driver_case(force_pgrp_leader: bool) {
-        let report_path = PathBuf::from(std::env::var_os(REPORT_ENV).unwrap());
-        let shared_root = PathBuf::from(std::env::var_os("WINDSHARE_TEST_SHARED_ROOT").unwrap());
-
-        let scope = Scope::current().unwrap();
-        let _owner = scope.elect().unwrap().expect("elect test instance");
+    fn start_warm_server(
+        scope: &Scope,
+    ) -> (
+        windshare_activation::InstanceOwner,
+        Server,
+        mpsc::Receiver<(Activation, ForegroundPresentation)>,
+    ) {
+        let owner = scope.elect().unwrap().expect("elect test instance");
         let instance = IntentId::new();
         let (tx, rx) = mpsc::channel();
-        let _server = Server::start(scope, move |request| match request {
+        let server = Server::start(scope.clone(), move |request| match request {
             Request::Probe => Reply::Status {
                 instance,
                 phase: Phase::Running,
@@ -162,7 +242,51 @@ mod linux {
             }
         })
         .unwrap();
+        (owner, server, rx)
+    }
 
+    fn assert_detached_report(
+        report: &str,
+        mode: DriverMode,
+        caller_session_id: u32,
+        expected_token: &ActivationToken,
+    ) {
+        let fields: HashMap<&str, &str> = report
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let parent_pid: u32 = fields["parent_pid"].parse().unwrap();
+        let detached_pid: u32 = fields["detached_pid"].parse().unwrap();
+        let session_id: u32 = fields["session_id"].parse().unwrap();
+
+        assert_ne!(detached_pid, parent_pid);
+        assert_ne!(session_id, caller_session_id);
+        if mode == DriverMode::WarmPgrpLeader {
+            assert_eq!(
+                session_id, detached_pid,
+                "post-fork setsid fallback should create a session led by the detached child"
+            );
+        } else {
+            assert_ne!(
+                session_id, detached_pid,
+                "pre-fork setsid should leave the detached child as a non-session-leader"
+            );
+        }
+        assert_eq!(fields["stdin"], "/dev/null");
+        assert_eq!(fields["stdout"], "/dev/null");
+        assert_eq!(fields["stderr"], "/dev/null");
+        assert_eq!(fields["has_env_token"], "false");
+        assert_eq!(fields["envelope_token"], expected_token.as_str());
+        assert_not_direct_child(parent_pid);
+        assert_not_direct_child(detached_pid);
+    }
+
+    fn run_driver_case(mode: DriverMode) {
+        let report_path = PathBuf::from(std::env::var_os(REPORT_ENV).unwrap());
+        let shared_root = PathBuf::from(std::env::var_os("WINDSHARE_TEST_SHARED_ROOT").unwrap());
+
+        let scope = Scope::current().unwrap();
+        let warm_server = (mode != DriverMode::ColdInPlaceOwner).then(|| start_warm_server(&scope));
         let expected_activation = Activation::ShareSelection(ShareIntent::new(
             EntrySource::FileManager,
             vec![shared_root],
@@ -184,42 +308,32 @@ mod linux {
         );
 
         let report = wait_for_file(&report_path, DELIVERY_TIMEOUT);
-        let fields: HashMap<&str, &str> = report
-            .lines()
-            .filter_map(|line| line.split_once('='))
-            .collect();
-        let parent_pid: u32 = fields["parent_pid"].parse().unwrap();
-        let detached_pid: u32 = fields["detached_pid"].parse().unwrap();
-        let session_id: u32 = fields["session_id"].parse().unwrap();
+        assert_detached_report(&report, mode, caller_session_id, &expected_token);
 
-        assert_ne!(detached_pid, parent_pid);
-        assert_ne!(session_id, caller_session_id);
-        if force_pgrp_leader {
+        if let Some((_owner, _server, rx)) = warm_server {
+            let (delivered_activation, delivered_foreground) = rx
+                .recv_timeout(DELIVERY_TIMEOUT)
+                .expect("detached child should deliver activation to running server");
+            assert_eq!(delivered_activation, expected_activation);
             assert_eq!(
-                session_id, detached_pid,
-                "post-fork setsid fallback should create a session led by the detached child"
+                delivered_foreground,
+                ForegroundPresentation::WithToken(expected_token)
             );
         } else {
-            assert_ne!(
-                session_id, detached_pid,
-                "pre-fork setsid should leave the detached child as a non-session-leader"
+            // Confirm the detached `--dispatch` child itself now owns the single-instance lock
+            // and answers IPC directly on the scope without spawning another process.
+            assert!(
+                scope.elect().unwrap().is_none(),
+                "in-place cold-start owner should hold the single-instance lock"
             );
+            windshare_activation::deliver(
+                &scope,
+                &Activation::ShowWindow,
+                None,
+                Path::new("must-not-spawn"),
+            )
+            .expect("activate in-place detached owner");
         }
-        assert_eq!(fields["stdin"], "/dev/null");
-        assert_eq!(fields["stdout"], "/dev/null");
-        assert_eq!(fields["stderr"], "/dev/null");
-        assert_eq!(fields["has_env_token"], "false");
-        assert_not_direct_child(parent_pid);
-        assert_not_direct_child(detached_pid);
-
-        let (delivered_activation, delivered_foreground) = rx
-            .recv_timeout(DELIVERY_TIMEOUT)
-            .expect("detached child should deliver activation to running server");
-        assert_eq!(delivered_activation, expected_activation);
-        assert_eq!(
-            delivered_foreground,
-            ForegroundPresentation::WithToken(expected_token)
-        );
     }
 
     fn read_proc_parent_and_session(pid: u32) -> (u32, u32) {

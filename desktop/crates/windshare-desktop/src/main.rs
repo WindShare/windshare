@@ -77,6 +77,34 @@ const fn should_show_failure_dialog(error: &live::RunError, context: FailureDial
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MainError {
+    /// Pre-handoff `--dispatch` receipt failed while the invoking file manager
+    /// still owns user-visible error reporting.
+    PreHandoff(String),
+    /// Launch or shutdown failure owned by this process.
+    Owned {
+        error: live::RunError,
+        kind: LaunchKind,
+    },
+}
+
+impl MainError {
+    const fn should_show_dialog(&self, stderr_is_terminal: bool, running_in_ci: bool) -> bool {
+        match self {
+            Self::PreHandoff(_) => false,
+            Self::Owned { error, kind } => should_show_failure_dialog(
+                error,
+                FailureDialogContext {
+                    kind: *kind,
+                    stderr_is_terminal,
+                    running_in_ci,
+                },
+            ),
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
@@ -90,7 +118,7 @@ fn main() -> std::process::ExitCode {
     let _capture = profiling::start();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err((error, kind)) => report_run_error(&error, kind),
+        Err(error) => report_main_error(&error),
     }
 }
 
@@ -101,37 +129,49 @@ fn run_linux_dispatch(endpoint: &str) -> std::process::ExitCode {
     // the invoking file manager still owns error reporting until receipt succeeds.
     let handoff = match windshare_activation::linux::dispatch::receive_and_detach(endpoint) {
         Ok(handoff) => handoff,
-        Err(error) => {
-            eprintln!("windshare: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
+        Err(error) => return report_main_error(&MainError::PreHandoff(error.to_string())),
     };
     let _logs = logging::start();
     #[cfg(feature = "motion-profile")]
     let _capture = profiling::start();
-    match handoff.deliver() {
+    match run_dispatch_handoff(handoff) {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => report_run_error(
-            &live::RunError::Launch(error.to_string()),
-            LaunchKind::UserFacing,
-        ),
+        Err(error) => report_main_error(&MainError::Owned {
+            error,
+            kind: LaunchKind::UserFacing,
+        }),
     }
 }
 
-fn report_run_error(error: &live::RunError, kind: LaunchKind) -> std::process::ExitCode {
+fn run_dispatch_handoff(
+    handoff: windshare_activation::DispatchHandoff,
+) -> Result<(), live::RunError> {
+    handoff.log_received();
+    live::run_in_scope(
+        handoff.scope,
+        handoff.envelope.activation,
+        handoff.envelope.activation_token,
+        false,
+    )
+}
+
+fn report_main_error(error: &MainError) -> std::process::ExitCode {
     let ci = std::env::var_os("CI");
     let running_in_ci = is_ci_env(ci.as_deref());
     let stderr_is_terminal = std::io::stderr().is_terminal();
-    let show_dialog = should_show_failure_dialog(
-        error,
-        FailureDialogContext {
-            kind,
-            stderr_is_terminal,
-            running_in_ci,
-        },
-    );
+    let show_dialog = error.should_show_dialog(stderr_is_terminal, running_in_ci);
     match error {
-        live::RunError::Launch(message) => {
+        MainError::PreHandoff(message) => {
+            tracing::error!(
+                event = "desktop.dispatch_receipt_failed",
+                error = %message
+            );
+            eprintln!("windshare: {message}");
+        }
+        MainError::Owned {
+            error: live::RunError::Launch(message),
+            kind,
+        } => {
             tracing::error!(
                 event = "desktop.launch_failed",
                 ?kind,
@@ -145,61 +185,84 @@ fn report_run_error(error: &live::RunError, kind: LaunchKind) -> std::process::E
                 windshare_activation::show_failure_before_exit(message);
             }
         }
-        live::RunError::Shutdown(message) => {
+        MainError::Owned {
+            error: live::RunError::Shutdown(message),
+            ..
+        } => {
             tracing::error!(event = "desktop.shutdown_failed", error = %message);
         }
     }
     std::process::ExitCode::FAILURE
 }
 
-fn run() -> Result<(), (live::RunError, LaunchKind)> {
+fn run() -> Result<(), MainError> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let pre_parse_kind = launch::classify(&arguments);
     #[cfg(windows)]
     if pre_parse_kind != LaunchKind::Diagnostic
-        && windshare_activation::windows::share_target::handle_activation()
-            .map_err(|error| (live::RunError::Launch(error.to_string()), pre_parse_kind))?
+        && launch::dispatch_endpoint(&arguments).is_none()
+        && windshare_activation::windows::share_target::handle_activation().map_err(|error| {
+            MainError::Owned {
+                error: live::RunError::Launch(error.to_string()),
+                kind: pre_parse_kind,
+            }
+        })?
     {
         return Ok(());
     }
-    let cwd = std::env::current_dir()
-        .map_err(|error| (live::RunError::Launch(error.to_string()), pre_parse_kind))?;
-    let launch = launch::parse(arguments, &cwd)
-        .map_err(|error| (live::RunError::Launch(error.message), error.kind))?;
+    let cwd = std::env::current_dir().map_err(|error| MainError::Owned {
+        error: live::RunError::Launch(error.to_string()),
+        kind: pre_parse_kind,
+    })?;
+    let launch = launch::parse(arguments, &cwd).map_err(|error| MainError::Owned {
+        error: live::RunError::Launch(error.message),
+        kind: error.kind,
+    })?;
     let kind = launch.kind();
     match launch {
-        Launch::HostCheck => windshare_host::check_host()
-            .map_err(|error| (live::RunError::Launch(error.to_string()), kind)),
+        Launch::HostCheck => windshare_host::check_host().map_err(|error| MainError::Owned {
+            error: live::RunError::Launch(error.to_string()),
+            kind,
+        }),
         Launch::IdentityCheck => {
             #[cfg(windows)]
-            return windshare_activation::windows::identity_check()
-                .map_err(|error| (live::RunError::Launch(error.to_string()), kind));
+            return windshare_activation::windows::identity_check().map_err(|error| {
+                MainError::Owned {
+                    error: live::RunError::Launch(error.to_string()),
+                    kind,
+                }
+            });
             #[cfg(not(windows))]
-            Err((
-                live::RunError::Launch("Package identity is only supported on Windows".into()),
+            Err(MainError::Owned {
+                error: live::RunError::Launch(
+                    "Package identity is only supported on Windows".into(),
+                ),
                 kind,
-            ))
+            })
         }
         Launch::Dispatch { endpoint } => {
             #[cfg(target_os = "linux")]
             {
                 let _ = endpoint;
-                Err((
-                    live::RunError::Launch(
+                Err(MainError::Owned {
+                    error: live::RunError::Launch(
                         "Linux --dispatch handoffs must detach before background threads start"
                             .into(),
                     ),
                     kind,
-                ))
+                })
             }
             #[cfg(not(target_os = "linux"))]
-            windshare_activation::receive_dispatch(&endpoint)
-                .map_err(|error| (live::RunError::Launch(error.to_string()), kind))
+            {
+                let handoff = windshare_activation::receive_dispatch(&endpoint)
+                    .map_err(|error| MainError::PreHandoff(error.to_string()))?;
+                run_dispatch_handoff(handoff).map_err(|error| MainError::Owned { error, kind })
+            }
         }
         Launch::Application {
             activation,
             compact,
-        } => live::run(activation, compact).map_err(|error| (error, kind)),
+        } => live::run(activation, compact).map_err(|error| MainError::Owned { error, kind }),
         Launch::Preview { compact, delay_ms } => {
             run_preview(compact, delay_ms);
             Ok(())

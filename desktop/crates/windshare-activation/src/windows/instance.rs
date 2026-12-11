@@ -11,7 +11,7 @@ use windows::{
     core::PCWSTR,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Scope {
     pub sid: String,
     pub pipe: String,

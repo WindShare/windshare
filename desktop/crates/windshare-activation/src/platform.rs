@@ -1,4 +1,4 @@
-use crate::{Activation, ActivationToken, Reply, Request};
+use crate::{Activation, ActivationToken, DispatchEnvelope, Reply, Request};
 #[cfg(feature = "window")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::path::Path;
@@ -94,17 +94,37 @@ pub fn deliver(
     }
 }
 
-/// Receives a `--dispatch <endpoint>` shell handoff and delivers it to the application instance.
+/// Acknowledged `--dispatch <endpoint>` shell handoff ready to claim single-instance
+/// ownership in-place on cold start or forward to an already-running instance.
+#[derive(Debug)]
+pub struct DispatchHandoff {
+    pub scope: Scope,
+    pub envelope: DispatchEnvelope,
+}
+
+impl DispatchHandoff {
+    /// Records receipt of the shell handoff once application logging is initialized.
+    pub fn log_received(&self) {
+        tracing::info!(
+            event = "activation.dispatcher_received",
+            source = ?self.envelope.activation.source(),
+            has_token = self.envelope.activation_token.is_some()
+        );
+    }
+}
+
+/// Receives and acknowledges a `--dispatch <endpoint>` shell handoff without spawning
+/// a second application process, allowing the caller to elect in-place on cold start.
 /// # Errors
-/// Returns handoff receipt or application delivery failures.
-pub fn receive_dispatch(endpoint: &str) -> anyhow::Result<()> {
+/// Returns pre-handoff transport, validation, detachment, or acknowledgment failures.
+pub fn receive_dispatch(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
     #[cfg(windows)]
     {
         crate::windows::dispatch::receive(endpoint)
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux::dispatch::receive_and_detach(endpoint)?.deliver()
+        crate::linux::dispatch::receive_and_detach(endpoint)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {

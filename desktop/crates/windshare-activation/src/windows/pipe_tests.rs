@@ -125,3 +125,61 @@ fn an_incomplete_client_cannot_hold_the_listener_forever() {
     );
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+#[test]
+fn dispatch_receive_transfers_envelope_for_in_place_cold_start_election() {
+    let scope = isolated_scope();
+    let endpoint = uuid::Uuid::new_v4().to_string();
+    let server_pipe =
+        pipe::Pipe::listen(&scope.dispatch_pipe(&endpoint).unwrap(), &scope.sid).unwrap();
+    let expected = crate::DispatchEnvelope {
+        activation: Activation::ShareSelection(crate::ShareIntent::new(
+            crate::EntrySource::FileManager,
+            vec![std::env::current_dir().unwrap().join("原生.txt")],
+        )),
+        activation_token: None,
+    };
+    let sender_envelope = expected.clone();
+    let sender = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        server_pipe.accept(deadline).unwrap();
+        server_pipe.send(&sender_envelope, deadline).unwrap();
+        let received: bool = server_pipe.receive(deadline).unwrap();
+        assert!(received);
+        server_pipe.send(&(), deadline).unwrap();
+    });
+
+    let actual = dispatch::receive_in_scope(&scope, &endpoint).unwrap();
+    sender.join().unwrap();
+    assert_eq!(actual, expected);
+    // Cold-start `--dispatch` now elects in-place instead of spawning a second owner.
+    let _owner = scope
+        .elect()
+        .unwrap()
+        .expect("cold-start dispatch receiver should elect in-place");
+}
+
+#[test]
+fn dispatch_receive_rejects_invalid_selection_without_acknowledging() {
+    let scope = isolated_scope();
+    let endpoint = uuid::Uuid::new_v4().to_string();
+    let server_pipe =
+        pipe::Pipe::listen(&scope.dispatch_pipe(&endpoint).unwrap(), &scope.sid).unwrap();
+    let invalid = crate::DispatchEnvelope {
+        activation: Activation::ShareSelection(crate::ShareIntent::new(
+            crate::EntrySource::FileManager,
+            vec![std::path::PathBuf::from("relative-invalid-path")],
+        )),
+        activation_token: None,
+    };
+    let sender = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        server_pipe.accept(deadline).unwrap();
+        server_pipe.send(&invalid, deadline).unwrap();
+        let ack: anyhow::Result<bool> = server_pipe.receive(deadline);
+        assert!(ack.is_err(), "invalid selection must not be acknowledged");
+    });
+
+    assert!(dispatch::receive_in_scope(&scope, &endpoint).is_err());
+    sender.join().unwrap();
+}

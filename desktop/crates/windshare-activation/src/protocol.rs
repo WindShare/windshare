@@ -1,4 +1,4 @@
-use crate::{IntentId, ShareIntent};
+use crate::{EntrySource, IntentId, ShareIntent};
 use serde::{Deserialize, Deserializer, Serialize};
 
 // Native path units cost more than UTF-8 on the wire. Host request validation
@@ -55,7 +55,16 @@ pub enum Activation {
     ShareSelection(ShareIntent),
 }
 
-/// Payload exchanged between a short-lived shell handoff (`--dispatch`) and its invoker.
+impl Activation {
+    pub const fn source(&self) -> Option<EntrySource> {
+        match self {
+            Self::ShowWindow => None,
+            Self::ShareSelection(intent) => Some(intent.source),
+        }
+    }
+}
+
+/// Payload exchanged between a shell handoff (`--dispatch`) and its invoker.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchEnvelope {

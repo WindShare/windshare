@@ -250,13 +250,6 @@ fn format_delivery_error(
     }
 }
 
-pub const fn activation_source(activation: &Activation) -> Option<EntrySource> {
-    match activation {
-        Activation::ShowWindow => None,
-        Activation::ShareSelection(intent) => Some(intent.source),
-    }
-}
-
 const fn activation_id(activation: &Activation) -> Option<IntentId> {
     match activation {
         Activation::ShowWindow => None,

@@ -1,7 +1,7 @@
 use super::{InstanceOwner, Scope, pipe::Pipe};
 use crate::{
-    Activation, ActivationToken, DispatchEnvelope, ForegroundPresentation,
-    dispatch::{RECEIPT_TIMEOUT, activation_source},
+    Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
+    dispatch::RECEIPT_TIMEOUT,
     transport::{AcceptOutcome, Transport},
 };
 use std::{
@@ -104,7 +104,7 @@ impl Transport for Scope {
     }
 }
 
-/// Hands ownership to a short-lived process before returning to Explorer.
+/// Hands ownership to a `--dispatch` process before returning to Explorer.
 /// # Errors
 /// Returns launch, capacity, or dispatcher receipt errors.
 pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<()> {
@@ -145,10 +145,16 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
     result
 }
 
+/// Receives and acknowledges a `--dispatch <endpoint>` shell handoff from Explorer.
 /// # Errors
-/// Returns a receipt or application acceptance failure; the executable displays it.
-pub fn receive(endpoint: &str) -> anyhow::Result<()> {
+/// Returns pre-handoff pipe, validation, or acknowledgment failures.
+pub fn receive(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
     let scope = Scope::current()?;
+    let envelope = receive_in_scope(&scope, endpoint)?;
+    Ok(DispatchHandoff { scope, envelope })
+}
+
+pub(super) fn receive_in_scope(scope: &Scope, endpoint: &str) -> anyhow::Result<DispatchEnvelope> {
     let pipe = Pipe::connect(&scope.dispatch_pipe(endpoint)?)?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
     let envelope: DispatchEnvelope = pipe.receive(deadline)?;
@@ -158,14 +164,5 @@ pub fn receive(endpoint: &str) -> anyhow::Result<()> {
     pipe.send(&true, deadline)?;
     let _: () = pipe.receive(deadline)?;
     drop(pipe);
-    tracing::info!(
-        event = "activation.dispatcher_received",
-        source = ?activation_source(&envelope.activation)
-    );
-    crate::dispatch::deliver(
-        &scope,
-        &envelope.activation,
-        envelope.activation_token,
-        &std::env::current_exe()?,
-    )
+    Ok(envelope)
 }

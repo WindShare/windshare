@@ -3,8 +3,8 @@ use super::{
     socket::{Connection, Listener},
 };
 use crate::{
-    Activation, ActivationToken, DispatchEnvelope, ForegroundPresentation,
-    dispatch::{RECEIPT_TIMEOUT, activation_source},
+    Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
+    dispatch::RECEIPT_TIMEOUT,
     transport::{AcceptOutcome, Transport},
 };
 use std::{
@@ -84,33 +84,8 @@ impl Transport for Scope {
     }
 }
 
-/// Received shell handoff ready for background delivery after self-detachment.
-pub struct DetachedDispatch {
-    scope: Scope,
-    envelope: DispatchEnvelope,
-}
-
-impl DetachedDispatch {
-    /// Delivers the already-acknowledged selection to the single running application instance.
-    /// # Errors
-    /// Returns an explicit failure if the application does not accept the handoff before timeout.
-    pub fn deliver(self) -> anyhow::Result<()> {
-        tracing::info!(
-            event = "activation.dispatcher_received",
-            source = ?activation_source(&self.envelope.activation),
-            has_token = self.envelope.activation_token.is_some()
-        );
-        crate::dispatch::deliver(
-            &self.scope,
-            &self.envelope.activation,
-            self.envelope.activation_token,
-            &std::env::current_exe()?,
-        )
-    }
-}
-
-/// Hands ownership to a short-lived dispatcher process that self-detaches before
-/// returning to the file manager.
+/// Hands ownership to a `--dispatch` process whose direct child exits immediately
+/// after self-detaching into a new session.
 /// # Errors
 /// Returns launch, capacity, peer verification, or dispatcher receipt errors.
 pub fn from_shell(
@@ -187,14 +162,14 @@ pub(super) fn from_shell_in_scope_with_timeout(
 ///
 /// Must be called before spawning any background threads (such as async logging).
 /// On success, the original direct child has exited with status `0` and only the
-/// detached background child returns `Ok(DetachedDispatch)`.
+/// detached background child returns `Ok(DispatchHandoff)`.
 ///
 /// # Errors
 /// Returns pre-handoff socket, validation, detachment, or acknowledgment failures.
-pub fn receive_and_detach(endpoint: &str) -> anyhow::Result<DetachedDispatch> {
+pub fn receive_and_detach(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
     let scope = Scope::current()?;
     let envelope = receive_and_detach_in_scope(&scope, endpoint)?;
-    Ok(DetachedDispatch { scope, envelope })
+    Ok(DispatchHandoff { scope, envelope })
 }
 
 pub(super) fn receive_and_detach_in_scope(
