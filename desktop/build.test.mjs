@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -909,7 +909,9 @@ test('macOS install.sh and uninstall.sh manage app bundles and CLI symlinks in a
     });
     assert.equal(installRes.status, 0, installRes.stderr);
     assert.ok(existsSync(join(destdir, 'Applications', id.appName, 'Contents', 'MacOS', 'windshare')));
-    assert.ok(existsSync(join(destdir, 'usr', 'local', 'bin', id.binName)));
+    const binLink = join(destdir, 'usr', 'local', 'bin', id.binName);
+    assert.equal((await lstat(binLink)).isSymbolicLink(), true);
+    assert.equal(await readlink(binLink), `/Applications/${id.appName}/Contents/MacOS/windshare`);
 
     const uninstallRes = spawnSync('bash', [join(staging, 'uninstall.sh'), '--system'], {
       env: { ...process.env, DESTDIR: destdir },
@@ -917,7 +919,7 @@ test('macOS install.sh and uninstall.sh manage app bundles and CLI symlinks in a
     });
     assert.equal(uninstallRes.status, 0, uninstallRes.stderr);
     assert.equal(existsSync(join(destdir, 'Applications', id.appName)), false);
-    assert.equal(existsSync(join(destdir, 'usr', 'local', 'bin', id.binName)), false);
+    await assert.rejects(() => lstat(binLink), { code: 'ENOENT' });
   } finally {
     await rm(root, { recursive: true, force: true });
   }
