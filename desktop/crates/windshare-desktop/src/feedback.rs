@@ -1,8 +1,10 @@
 use crate::{
     desktop::Desktop,
+    layout::page_gutter,
     live::SubmissionError,
     localization::{Language, Text, language},
-    model::Action,
+    model::{Action, Page},
+    motion::lerp,
 };
 use gpui::{
     Animation, AnimationExt, Context, Div, MouseButton, Role, ease_out_quint, prelude::*, px,
@@ -16,10 +18,14 @@ mod tests;
 
 const TOAST_DURATION_SECS: u64 = 4;
 const ACTION_TOAST_DURATION_SECS: u64 = 5;
-const FEEDBACK_BOTTOM_OFFSET: f32 = 52.;
-const FEEDBACK_RIGHT_OFFSET: f32 = 32.;
-const FEEDBACK_STACK_GAP: f32 = 10.;
-const ERROR_ALERT_MAX_WIDTH: f32 = 460.;
+const TOAST_ENTER_BOTTOM: f32 = 44.;
+const TOAST_BOTTOM_OFFSET: f32 = 52.;
+const TOAST_RIGHT_OFFSET: f32 = 32.;
+const WORKSPACE_ERROR_TOP_PADDING: f32 = 4.;
+const WORKSPACE_ERROR_BOTTOM_PADDING: f32 = 8.;
+const OVERLAY_ERROR_TOP_OFFSET: f32 = 12.;
+const OVERLAY_ERROR_HORIZONTAL_MARGIN: f32 = 24.;
+const ERROR_ALERT_MAX_WIDTH: f32 = 520.;
 const FEEDBACK_REVEAL_MS: u64 = 280;
 
 #[derive(Clone, Copy, Debug)]
@@ -91,14 +97,39 @@ impl From<crate::live::ActivationError> for ErrorMessage {
     }
 }
 
+/// Identifies the user workflow that produced an actionable error alert so
+/// page navigation and recovery actions clear only matching stale errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorScope {
+    Share,
+    DownloadDirectory,
+    Action,
+}
+
+impl ErrorScope {
+    /// Preserves an error across navigation only when the destination page
+    /// belongs to the same troubleshooting workflow (for example, opening
+    /// Settings from Receive to repair an invalid download folder).
+    pub fn survives_navigation(self, from: Page, to: Page) -> bool {
+        if from == to {
+            return true;
+        }
+        match self {
+            Self::Share | Self::Action => false,
+            Self::DownloadDirectory => matches!(to, Page::Settings | Page::Receive),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorAlert {
     pub id: usize,
+    pub scope: ErrorScope,
     pub message: ErrorMessage,
 }
 
-/// Owns viewport-anchored shell feedback independent of active page layout,
-/// scroll offset, and modal overlays.
+/// Owns shell-level completion toasts and scoped actionable error alerts
+/// independent of page scroll offset and optional toast preferences.
 #[derive(Default)]
 pub struct ShellFeedback {
     next_sequence: usize,
@@ -107,6 +138,7 @@ pub struct ShellFeedback {
 }
 
 impl ShellFeedback {
+    #[cfg(test)]
     pub const fn is_empty(&self) -> bool {
         self.toast.is_none() && self.error.is_none()
     }
@@ -158,14 +190,18 @@ impl ShellFeedback {
 
     /// Surfaces an actionable error regardless of the optional completion-toast
     /// preference so rejected user actions never fail silently.
-    pub fn show_error(&mut self, message: impl Into<ErrorMessage>) -> Option<usize> {
+    pub fn show_error(
+        &mut self,
+        scope: ErrorScope,
+        message: impl Into<ErrorMessage>,
+    ) -> Option<usize> {
         let message = message.into();
         if message.is_empty() {
             return None;
         }
         self.next_sequence += 1;
         let id = self.next_sequence;
-        self.error = Some(ErrorAlert { id, message });
+        self.error = Some(ErrorAlert { id, scope, message });
         Some(id)
     }
 
@@ -178,21 +214,32 @@ impl ShellFeedback {
         }
     }
 
-    pub fn clear_error(&mut self) -> bool {
-        self.error.take().is_some()
+    pub fn dismiss_active_error(&mut self) -> Option<usize> {
+        self.error.take().map(|alert| alert.id)
     }
 
-    pub fn clear_error_matching(&mut self, expected: &ErrorMessage) -> bool {
-        if self
-            .error
-            .as_ref()
-            .is_some_and(|current| &current.message == expected)
-        {
-            self.error = None;
-            true
-        } else {
-            false
+    pub fn clear_error_for(&mut self, scope: ErrorScope) -> Option<usize> {
+        let alert = self.error.as_ref()?;
+        if alert.scope != scope {
+            return None;
         }
+        self.error.take().map(|cleared| cleared.id)
+    }
+
+    pub fn clear_error_on_navigate(&mut self, from: Page, to: Page) -> Option<(usize, ErrorScope)> {
+        let alert = self.error.as_ref()?;
+        if alert.scope.survives_navigation(from, to) {
+            return None;
+        }
+        self.error.take().map(|cleared| (cleared.id, cleared.scope))
+    }
+
+    pub fn clear_error_matching(&mut self, expected: &ErrorMessage) -> Option<(usize, ErrorScope)> {
+        let alert = self.error.as_ref()?;
+        if &alert.message != expected {
+            return None;
+        }
+        self.error.take().map(|cleared| (cleared.id, cleared.scope))
     }
 }
 
@@ -232,11 +279,12 @@ impl Desktop {
 
     pub fn report_error(
         &mut self,
+        scope: ErrorScope,
         source: &'static str,
         message: impl Into<ErrorMessage>,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.feedback.show_error(message) else {
+        let Some(id) = self.feedback.show_error(scope, message) else {
             return;
         };
         if let Some(alert) = self.feedback.error() {
@@ -245,6 +293,7 @@ impl Desktop {
                 event = "desktop.error_alert_shown",
                 session = std::process::id(),
                 alert_id = id,
+                ?scope,
                 source,
                 page = ?self.page,
                 overlay_depth = self.overlays.len(),
@@ -260,17 +309,42 @@ impl Desktop {
                 event = "desktop.error_alert_dismissed",
                 session = std::process::id(),
                 alert_id = id,
+                trigger = "button",
                 page = ?self.page,
+                overlay_depth = self.overlays.len(),
             );
             cx.notify();
         }
     }
 
-    pub fn clear_error(&mut self, reason: &'static str, cx: &mut Context<Self>) {
-        if self.feedback.clear_error() {
+    pub(crate) fn dismiss_error_with_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.feedback.dismiss_active_error() else {
+            return false;
+        };
+        tracing::info!(
+            event = "desktop.error_alert_dismissed",
+            session = std::process::id(),
+            alert_id = id,
+            trigger = "escape",
+            page = ?self.page,
+            overlay_depth = self.overlays.len(),
+        );
+        cx.notify();
+        true
+    }
+
+    pub fn clear_error_for(
+        &mut self,
+        scope: ErrorScope,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.feedback.clear_error_for(scope) {
             tracing::debug!(
                 event = "desktop.error_alert_cleared",
                 session = std::process::id(),
+                alert_id = id,
+                ?scope,
                 reason,
                 page = ?self.page,
             );
@@ -285,10 +359,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let expected = expected.into();
-        if self.feedback.clear_error_matching(&expected) {
+        if let Some((id, scope)) = self.feedback.clear_error_matching(&expected) {
             tracing::debug!(
                 event = "desktop.error_alert_cleared",
                 session = std::process::id(),
+                alert_id = id,
+                ?scope,
                 reason,
                 page = ?self.page,
             );
@@ -296,36 +372,78 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn shell_feedback_layer(&self, theme: Theme, cx: &Context<Self>) -> Div {
-        let toast = self.feedback.toast();
-        let error = self.feedback.error();
-        // Anchor dismissible errors at the bottom of the stack so expiring
-        // toasts above never shift the close button under the pointer.
-        column()
-            .absolute()
-            .bottom(px(FEEDBACK_BOTTOM_OFFSET))
-            .right(px(FEEDBACK_RIGHT_OFFSET))
-            .items_end()
-            .gap(px(FEEDBACK_STACK_GAP))
-            .when_some(toast, |stack, toast| {
-                stack.child(Self::toast_banner(theme, toast, cx))
-            })
-            .when_some(error, |stack, alert| {
-                stack.child(Self::error_alert_banner(theme, alert, cx))
-            })
+    pub(crate) fn clear_error_on_navigate(&mut self, from: Page, to: Page, cx: &mut Context<Self>) {
+        if let Some((id, scope)) = self.feedback.clear_error_on_navigate(from, to) {
+            tracing::debug!(
+                event = "desktop.error_alert_cleared",
+                session = std::process::id(),
+                alert_id = id,
+                ?scope,
+                reason = "navigate",
+                ?from,
+                ?to,
+            );
+            cx.notify();
+        }
     }
 
-    fn toast_banner(theme: Theme, toast: Toast, cx: &Context<Self>) -> impl IntoElement {
+    /// Renders active action errors in-flow between the titlebar and active workspace
+    /// body when no modal is open so they never scroll off-screen or cover titlebar
+    /// drag handles, section tabs, or Receive Explorer footer actions.
+    pub(crate) fn workspace_error_banner(
+        &self,
+        theme: Theme,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if !self.overlays.is_empty() {
+            return None;
+        }
+        let alert = self.feedback.error()?;
+        Some(
+            column()
+                .flex_shrink_0()
+                .w_full()
+                .items_center()
+                .px(px(page_gutter(compact)))
+                .pt(px(WORKSPACE_ERROR_TOP_PADDING))
+                .pb(px(WORKSPACE_ERROR_BOTTOM_PADDING))
+                .child(Self::error_alert_banner(theme, alert, cx)),
+        )
+    }
+
+    /// Elevates active action errors above open modal overlays so rejections arriving
+    /// while a dialog is visible stay legible and dismissible without closing the dialog.
+    pub(crate) fn overlay_error_banner(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
+        if self.overlays.is_empty() {
+            return None;
+        }
+        let alert = self.feedback.error()?;
+        // Only the inner alert occludes pointer events; the full-width centering row
+        // remains click-through so backdrop clicks outside the banner still work.
+        Some(
+            row()
+                .absolute()
+                .top(px(OVERLAY_ERROR_TOP_OFFSET))
+                .left_0()
+                .right_0()
+                .px(px(OVERLAY_ERROR_HORIZONTAL_MARGIN))
+                .justify_center()
+                .child(Self::error_alert_banner(theme, alert, cx)),
+        )
+    }
+
+    pub(crate) fn toast_banner(theme: Theme, toast: Toast, cx: &Context<Self>) -> impl IntoElement {
         let locale = language(cx);
         let has_action = toast.action.is_some();
-        let reveal_ms = if cx.reduce_motion() {
-            1
-        } else {
-            FEEDBACK_REVEAL_MS
-        };
+        let reduce_motion = cx.reduce_motion();
+        let reveal_ms = if reduce_motion { 1 } else { FEEDBACK_REVEAL_MS };
         row()
             .id(("toast-banner", toast.id))
             .role(Role::Status)
+            .absolute()
+            .bottom(px(TOAST_BOTTOM_OFFSET))
+            .right(px(TOAST_RIGHT_OFFSET))
             .pl(px(if has_action { 18. } else { 20. }))
             .pr(px(if has_action { 4. } else { 20. }))
             .py(px(if has_action { 8. } else { 14. }))
@@ -370,7 +488,14 @@ impl Desktop {
             .with_animation(
                 ("toast", toast.id),
                 Animation::new(Duration::from_millis(reveal_ms)).with_easing(ease_out_quint()),
-                gpui::Styled::opacity,
+                move |el, delta| {
+                    let el = el.opacity(delta);
+                    if reduce_motion {
+                        el
+                    } else {
+                        el.bottom(px(lerp(TOAST_ENTER_BOTTOM, TOAST_BOTTOM_OFFSET, delta)))
+                    }
+                },
             )
     }
 
@@ -389,6 +514,7 @@ impl Desktop {
         row()
             .id(("error-alert", id))
             .role(Role::Alert)
+            .min_w_0()
             .max_w(px(ERROR_ALERT_MAX_WIDTH))
             .pl(px(18.))
             .pr(px(8.))

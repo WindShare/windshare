@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     flow_state::ShareRun,
     model::{Page, Share, ShareAge, ShareContents, ShareSource, ShareState},
     sharing::LinkDisclosure,
@@ -96,11 +97,10 @@ impl Desktop {
         }
         #[cfg(any(target_os = "macos", test))]
         if let Some(error) = pending.error {
-            // Surface OS activation rejections in the viewport-anchored shell
-            // feedback layer so they remain visible on showcase pages (such as
-            // SuperShare), scrolled workspaces, and active overlays without
-            // overriding page navigation.
-            self.report_error("os_activation", error, cx);
+            // Surface OS activation rejections in the shell error layer so they
+            // remain visible on showcase pages (such as SuperShare), scrolled
+            // workspaces, and active overlays without overriding page navigation.
+            self.report_error(ErrorScope::Share, "os_activation", error, cx);
         }
         let Some(target) = resolve_presentation(pending.foreground, fallback) else {
             return;
@@ -196,7 +196,7 @@ impl Desktop {
             .presentations
             .entry(operation_id.into())
             .or_insert_with(|| ShareRun::new(id, Instant::now(), perch, animation));
-        self.clear_error("share_presented", cx);
+        self.clear_error_for(ErrorScope::Share, "share_presented", cx);
         self.link_disclosure = LinkDisclosure::Summary;
         self.navigate(Page::Share, window, cx);
         self.present_share(run, window, cx);

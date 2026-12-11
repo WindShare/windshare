@@ -1,6 +1,7 @@
 use crate::localization::{LanguageSettings, Text};
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     flow_state::{
         COPY_FEEDBACK_MS, CopyFeedback, CopyTarget, LinkFeedback, RECEIVE_OPEN_MS, RECEIVE_SAVE_MS,
         ReceiveFlow, SampleBundle, ShareFlow,
@@ -59,7 +60,12 @@ impl Desktop {
             self.clear_matching_error(Text::ClipboardEmpty, "clipboard_pasted", cx);
             input.update(cx, |field, cx| field.set_value(text, cx));
         } else {
-            self.report_error("paste_clipboard", Text::ClipboardEmpty, cx);
+            self.report_error(
+                ErrorScope::Action,
+                "paste_clipboard",
+                Text::ClipboardEmpty,
+                cx,
+            );
         }
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -75,6 +81,7 @@ impl Desktop {
                     self.choose_return_sequence += 1;
                 }
                 self.share_flow = ShareFlow::Choose;
+                self.clear_error_for(ErrorScope::Share, "new_share_started", cx);
                 self.navigate(Page::Share, window, cx);
             }
             Action::Receive => self.navigate(Page::Receive, window, cx),
@@ -170,6 +177,11 @@ impl Desktop {
             Action::ChooseSaveDirectory => self.choose_save_directory(window, cx),
             Action::ResetSaveDirectory => {
                 crate::preferences::reset_download_directory(cx);
+                self.clear_error_for(
+                    ErrorScope::DownloadDirectory,
+                    "download_directory_reset",
+                    cx,
+                );
                 self.refresh_retained_receives(cx);
             }
             Action::RetrySaveDirectory => {

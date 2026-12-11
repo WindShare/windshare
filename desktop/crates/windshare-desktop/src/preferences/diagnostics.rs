@@ -1,5 +1,6 @@
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     flow_state::CopyFeedback,
     live::Runtime,
     localization::{Text, language},
@@ -177,7 +178,12 @@ impl Desktop {
                 event = "desktop.log_folder_unavailable",
                 session = std::process::id()
             );
-            self.report_error("log_folder", Text::LogFolderUnavailable, cx);
+            self.report_error(
+                ErrorScope::Action,
+                "log_folder",
+                Text::LogFolderUnavailable,
+                cx,
+            );
             return;
         };
         self.clear_matching_error(Text::LogFolderUnavailable, "log_folder_opened", cx);

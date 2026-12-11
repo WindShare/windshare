@@ -1,6 +1,7 @@
 use super::{Runtime, presentation::FallbackPresentation};
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     localization::{Text, language},
 };
 #[cfg(not(windows))]
@@ -219,7 +220,11 @@ impl Desktop {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::warn!(event = "desktop.picker_open_failed", ?kind, %error);
-                self.report_error("picker_open", error, cx);
+                let scope = match kind {
+                    PickerKind::ShareFiles | PickerKind::ShareFolders => ErrorScope::Share,
+                    PickerKind::SaveDirectory => ErrorScope::DownloadDirectory,
+                };
+                self.report_error(scope, "picker_open", error, cx);
                 None
             }
         }
@@ -244,7 +249,7 @@ impl Desktop {
         let Some((token, selection)) = self.open_picker(kind, title, window, cx) else {
             return;
         };
-        self.clear_error("share_picker_opened", cx);
+        self.clear_error_for(ErrorScope::Share, "share_picker_opened", cx);
         let Runtime::Native(session) = &mut self.runtime else {
             self.picker.finish(token);
             return;
@@ -328,7 +333,7 @@ impl Desktop {
                     picker_token = token.as_u64(),
                     %error
                 );
-                self.report_error("share_picker", error, cx);
+                self.report_error(ErrorScope::Share, "share_picker", error, cx);
             }
         }
     }
@@ -343,7 +348,11 @@ impl Desktop {
         else {
             return;
         };
-        self.clear_error("save_directory_picker_opened", cx);
+        self.clear_error_for(
+            ErrorScope::DownloadDirectory,
+            "save_directory_picker_opened",
+            cx,
+        );
         let epoch = if let Runtime::Native(session) = &mut self.runtime {
             session.interaction_epoch += 1;
             Some(session.interaction_epoch)
@@ -409,7 +418,14 @@ impl Desktop {
             Ok(Some(paths)) => {
                 if let Some(folder) = paths.into_iter().next() {
                     match crate::preferences::select_download_directory(&folder, cx) {
-                        Ok(()) => self.refresh_retained_receives(cx),
+                        Ok(()) => {
+                            self.clear_error_for(
+                                ErrorScope::DownloadDirectory,
+                                "download_directory_selected",
+                                cx,
+                            );
+                            self.refresh_retained_receives(cx);
+                        }
                         Err(error) => {
                             tracing::warn!(
                                 event = "desktop.save_directory_picker_rejected",
@@ -431,7 +447,12 @@ impl Desktop {
                     picker_token = token.as_u64(),
                     %error
                 );
-                self.report_error("save_directory_picker", error, cx);
+                self.report_error(
+                    ErrorScope::DownloadDirectory,
+                    "save_directory_picker",
+                    error,
+                    cx,
+                );
             }
         }
     }
@@ -455,7 +476,7 @@ impl Desktop {
                 .submit_share(ShareIntent::new(source, paths))
         };
         if let Err(error) = submitted {
-            self.report_error("share_submission", error, cx);
+            self.report_error(ErrorScope::Share, "share_submission", error, cx);
             return;
         }
         self.consume_activations_or_present(FallbackPresentation::InAppRecovery, window, cx);
@@ -483,7 +504,7 @@ impl Desktop {
         match repeated {
             Ok(operation_id) => self.present_native_operation(&operation_id, window, cx),
             Err(error) => {
-                self.report_error("share_repeat", error, cx);
+                self.report_error(ErrorScope::Share, "share_repeat", error, cx);
                 None
             }
         }

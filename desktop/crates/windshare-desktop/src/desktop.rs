@@ -239,7 +239,9 @@ impl Desktop {
         if matches!(page, Page::Receive | Page::Transfers) {
             self.refresh_retained_receives(cx);
         }
+        let previous_page = self.page;
         self.page = page;
+        self.clear_error_on_navigate(previous_page, page, cx);
         self.clear_modal_receive_preview_on_navigate(window, cx);
         self.overlays.clear();
         self.network_ui.clear_transient();
@@ -328,6 +330,10 @@ impl Desktop {
                 .map_or(&self.focus, |frame| &frame.scope);
             advance_focus(scope, key.modifiers.shift, window, cx);
             cx.stop_propagation();
+        } else if is_plain_escape(key) && self.dismiss_error_with_escape(cx) {
+            // Peel off the active error alert before closing a modal beneath it or
+            // clearing an Explorer file selection so Esc matches visual z-order.
+            cx.stop_propagation();
         } else if key.key == "escape" && !self.overlays.is_empty() {
             self.close_overlay(window, cx);
             cx.notify();
@@ -358,6 +364,7 @@ impl Desktop {
 
     fn main_pane(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let theme = Theme::current(window, cx);
+        let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         // A showcase owns its layout; workspace gutters must not crop its visual canvas.
         let body = match self.page {
             Page::SuperShare => column().flex_1().min_h_0().child(self.super_share.clone()),
@@ -370,6 +377,10 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .child(Self::titlebar(window, cx))
+            .when_some(
+                self.workspace_error_banner(theme, compact, cx),
+                gpui::ParentElement::child,
+            )
             .child(body)
             .child(self.statusbar(theme, cx))
     }
@@ -608,8 +619,19 @@ impl Render for Desktop {
             .when(!self.overlays.is_empty(), |root| {
                 root.child(self.overlay_view(window, cx))
             })
-            .when(!self.feedback.is_empty(), |root| {
-                root.child(self.shell_feedback_layer(theme, cx))
+            .when_some(self.overlay_error_banner(theme, cx), |root, alert| {
+                root.child(alert)
+            })
+            .when_some(self.feedback.toast(), |root, toast| {
+                root.child(Self::toast_banner(theme, toast, cx))
             })
     }
+}
+
+fn is_plain_escape(key: &gpui::Keystroke) -> bool {
+    key.key == "escape"
+        && !key.modifiers.control
+        && !key.modifiers.alt
+        && !key.modifiers.platform
+        && !key.modifiers.shift
 }

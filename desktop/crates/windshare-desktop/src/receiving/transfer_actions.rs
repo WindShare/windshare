@@ -1,5 +1,6 @@
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     live::Runtime,
     localization::{Text, language},
     model::{Action, Page},
@@ -150,7 +151,14 @@ impl Desktop {
         };
         let host = session.host.clone();
         let destination = match cx.global::<DownloadDirectorySettings>().destination_path() {
-            Ok(destination) => destination,
+            Ok(destination) => {
+                self.clear_error_for(
+                    ErrorScope::DownloadDirectory,
+                    "download_directory_resolved",
+                    cx,
+                );
+                destination
+            }
             Err(error) => {
                 tracing::warn!(
                     event = "desktop.receive_download_rejected",
@@ -400,7 +408,12 @@ impl Desktop {
             DownloadDirectoryError::NonUtf8Path => Text::DownloadFolderInvalidEncoding,
             DownloadDirectoryError::EmptyPath => Text::DownloadFolderInvalidPath,
         };
-        self.report_error("download_directory", message, cx);
+        self.report_error(
+            ErrorScope::DownloadDirectory,
+            "download_directory",
+            message,
+            cx,
+        );
     }
 
     pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
@@ -418,7 +431,12 @@ impl Desktop {
             self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.open_with_system(parent);
         } else {
-            self.report_error("saved_folder", Text::SavedFolderUnavailable, cx);
+            self.report_error(
+                ErrorScope::Action,
+                "saved_folder",
+                Text::SavedFolderUnavailable,
+                cx,
+            );
         }
     }
 }
