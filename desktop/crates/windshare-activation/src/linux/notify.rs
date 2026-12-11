@@ -36,7 +36,7 @@ pub fn spawn_failure_dialog(message: &str) -> Option<Child> {
     let path_var = std::env::var_os("PATH");
     spawn_failure_dialog_with(
         message,
-        has_graphical_session(),
+        super::has_graphical_session(),
         desktop.as_deref(),
         path_var.as_deref(),
     )
@@ -104,10 +104,6 @@ fn spawn_dialog_candidate(candidate: &DialogCommand, path_var: Option<&OsStr>) -
     }
 }
 
-pub fn has_graphical_session() -> bool {
-    has_non_empty_env("WAYLAND_DISPLAY") || has_non_empty_env("DISPLAY")
-}
-
 /// Orders desktop dialog helpers according to the active environment and constructs
 /// argument vectors immune to Pango markup interpretation and leading-dash messages.
 pub(super) fn dialog_candidates(desktop_env: Option<&str>, message: &str) -> Vec<DialogCommand> {
@@ -161,8 +157,4 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| {
         metadata.is_file() && metadata.permissions().mode() & EXECUTABLE_BIT_MASK != 0
     })
-}
-
-fn has_non_empty_env(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }

@@ -133,6 +133,21 @@ pub fn receive_dispatch(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
     }
 }
 
+/// Reports whether a newly opened cold-start window needs an explicit deferred
+/// native presentation after GPUI creates the window.
+///
+/// On Windows, Explorer shell launches pass foreground permission via
+/// `AllowSetForegroundWindow` before the window exists and GPUI's
+/// `App::activate` is a no-op, so deferring [`present_window`] provides the
+/// `SetForegroundWindow` fallback and records `activation.window_presented`.
+/// On Linux Wayland, GPUI consumes the single-use `XDG_ACTIVATION_TOKEN`
+/// during initial window creation, so a follow-up tokenless presentation would
+/// compete with startup activation.
+#[cfg(feature = "window")]
+pub const fn needs_cold_start_presentation() -> bool {
+    cfg!(windows)
+}
+
 /// Presents the application's native window using platform-specific foreground APIs.
 ///
 /// Returns `true` when the platform handled presentation and callers should skip

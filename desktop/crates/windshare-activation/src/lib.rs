@@ -16,12 +16,12 @@ pub mod windows;
 
 pub use channel::InstallChannel;
 pub use intent::{EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
-#[cfg(feature = "window")]
-pub use platform::present_window;
 pub use platform::{
     DispatchHandoff, InstanceOwner, Scope, Server, deliver, receive_dispatch,
     show_failure_before_exit, startup_activation_token,
 };
+#[cfg(feature = "window")]
+pub use platform::{needs_cold_start_presentation, present_window};
 pub use protocol::{
     Activation, ActivationToken, DispatchAck, DispatchEnvelope, ForegroundPresentation, Phase,
     Reply, Request,

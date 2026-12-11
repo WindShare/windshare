@@ -127,9 +127,9 @@ fn run_owner(
     };
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
     application.start(controller.clone());
-    // Cold-start `ShowWindow` is handled directly by `cx.open_window` (which also
-    // consumes Wayland's `XDG_ACTIVATION_TOKEN`) and `cx.activate(true)` below.
-    // Only an initial share selection needs admission before the window opens.
+    // Cold-start `ShowWindow` opens the initial window directly via `cx.open_window`
+    // (which also consumes Wayland's `XDG_ACTIVATION_TOKEN` on Linux). Only an
+    // initial share selection needs admission before the window opens.
     if let Activation::ShareSelection(intent) = activation
         && let Err(error) = application.submit_share(intent)
     {
@@ -184,11 +184,14 @@ fn run_owner(
                 let runtime =
                     Runtime::native(application_controller, event_application, window, cx);
                 let mut desktop = Desktop::new(window, runtime, cx);
-                desktop.consume_activations(window, cx);
+                let foreground = desktop.consume_activations(window, cx);
+                Desktop::present_cold_start_if_needed(foreground, window, cx);
                 desktop
             })
         })
         .expect("open WindShare window");
+        // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
+        // treat `App::activate` as a no-op and rely on native window presentation above.
         cx.activate(true);
     });
     tracing::info!(

@@ -1,7 +1,8 @@
 use super::spawn_failure_dialog_with;
 use std::{
+    ffi::{OsStr, OsString},
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::Child,
     time::{Duration, Instant},
@@ -112,6 +113,31 @@ fn spawn_failure_dialog_skips_helpers_without_graphical_session() {
     );
     assert!(child.is_none());
     assert!(!marker.exists());
+
+    for (wayland, x11) in [
+        (None, None),
+        (Some(""), None),
+        (None, Some("")),
+        (Some("   "), Some("\t ")),
+    ] {
+        assert!(
+            !super::super::has_graphical_session_env(wayland.map(OsStr::new), x11.map(OsStr::new)),
+            "blank display vars ({wayland:?}, {x11:?}) must not qualify as a graphical session"
+        );
+    }
+    let non_utf8 = OsString::from_vec(vec![b'w', 0xff]);
+    assert!(super::super::has_graphical_session_env(
+        Some(OsStr::new("wayland-0")),
+        None,
+    ));
+    assert!(super::super::has_graphical_session_env(
+        None,
+        Some(OsStr::new(":0")),
+    ));
+    assert!(super::super::has_graphical_session_env(
+        Some(non_utf8.as_os_str()),
+        None,
+    ));
 }
 
 #[test]

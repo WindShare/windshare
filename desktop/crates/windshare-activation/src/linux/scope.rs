@@ -49,8 +49,8 @@ impl Scope {
     pub fn current() -> anyhow::Result<Self> {
         Self::resolve(
             crate::InstallChannel::current(),
-            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
-            std::env::var_os("DISPLAY").as_deref(),
+            std::env::var_os(super::WAYLAND_DISPLAY_ENV).as_deref(),
+            std::env::var_os(super::X11_DISPLAY_ENV).as_deref(),
             resolve_runtime_dir,
         )
     }
@@ -126,7 +126,7 @@ fn ensure_graphical_session(
     wayland_display: Option<&OsStr>,
     x11_display: Option<&OsStr>,
 ) -> anyhow::Result<()> {
-    if has_non_blank_display(wayland_display) || has_non_blank_display(x11_display) {
+    if super::has_graphical_session_env(wayland_display, x11_display) {
         return Ok(());
     }
     tracing::warn!(
@@ -134,13 +134,6 @@ fn ensure_graphical_session(
         channel = %channel
     );
     Err(anyhow::Error::msg(NO_GRAPHICAL_SESSION_MESSAGE))
-}
-
-fn has_non_blank_display(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|raw| {
-        raw.to_str()
-            .map_or(!raw.is_empty(), |text| !text.trim().is_empty())
-    })
 }
 
 pub(super) fn current_euid() -> u32 {

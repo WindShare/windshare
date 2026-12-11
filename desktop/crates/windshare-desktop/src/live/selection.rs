@@ -1,4 +1,4 @@
-use super::{Runtime, application::ForegroundRequest};
+use super::{Runtime, application::ForegroundRequest, presentation::ForegroundDisposition};
 use crate::{
     desktop::Desktop,
     localization::{Text, language},
@@ -459,12 +459,12 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let presented_foreground = self.consume_activations(window, cx);
+        let foreground = self.consume_activations(window, cx);
         // Recover focus for unfocused drops and OS picker completions where the
         // platform did not automatically return focus (such as Windows
         // cross-thread `IFileOpenDialog` Z-order drops or Linux portal races),
         // while avoiding redundant activation requests when already focused.
-        if !presented_foreground && !Self::window_is_foreground(window) {
+        if foreground == ForegroundDisposition::Unchanged && !Self::window_is_foreground(window) {
             tracing::debug!(event = "desktop.in_app_share_foreground_recovery", ?source);
             Self::present_window_foreground(ForegroundRequest::Focus, window, cx);
         }

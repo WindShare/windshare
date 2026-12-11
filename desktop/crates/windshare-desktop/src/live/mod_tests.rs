@@ -1,4 +1,8 @@
-use super::{RunError, run_or_forward};
+use super::{
+    RunError,
+    presentation::{ForegroundDisposition, should_present_cold_start_window},
+    run_or_forward,
+};
 use std::path::PathBuf;
 use windshare_activation::{Activation, ActivationToken, EntrySource, ShareIntent};
 
@@ -108,5 +112,29 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
     assert_eq!(
         forward_error,
         Err(RunError::Launch("owner timed out".into()))
+    );
+}
+
+#[test]
+fn cold_start_presentation_runs_only_when_platform_requires_it_and_none_was_scheduled() {
+    assert!(should_present_cold_start_window(
+        ForegroundDisposition::Unchanged,
+        true,
+    ));
+    assert!(!should_present_cold_start_window(
+        ForegroundDisposition::Scheduled,
+        true,
+    ));
+    assert!(!should_present_cold_start_window(
+        ForegroundDisposition::Unchanged,
+        false,
+    ));
+    assert!(!should_present_cold_start_window(
+        ForegroundDisposition::Scheduled,
+        false,
+    ));
+    assert_eq!(
+        windshare_activation::needs_cold_start_presentation(),
+        cfg!(windows)
     );
 }

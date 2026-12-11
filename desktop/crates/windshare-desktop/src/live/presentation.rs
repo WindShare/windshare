@@ -13,6 +13,19 @@ use gpui::{Context, Window};
 use std::time::{Instant, SystemTime};
 use windshare_ui::{Icon, Tone};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForegroundDisposition {
+    Scheduled,
+    Unchanged,
+}
+
+pub(super) const fn should_present_cold_start_window(
+    foreground: ForegroundDisposition,
+    needs_cold_start_presentation: bool,
+) -> bool {
+    matches!(foreground, ForegroundDisposition::Unchanged) && needs_cold_start_presentation
+}
+
 impl Desktop {
     pub fn observe_activations(application: Application, window: &Window, cx: &Context<Self>) {
         cx.spawn_in(window, async move |view, cx| {
@@ -28,23 +41,46 @@ impl Desktop {
 
     /// Drains queued shares and external foreground requests.
     ///
-    /// Returns `true` when foreground presentation was scheduled so in-app
-    /// callers do not issue a competing fallback activation request.
-    pub fn consume_activations(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Reports whether foreground presentation was scheduled so callers can avoid
+    /// issuing a competing fallback activation request.
+    pub(super) fn consume_activations(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ForegroundDisposition {
         let Runtime::Native(session) = &mut self.runtime else {
-            return false;
+            return ForegroundDisposition::Unchanged;
         };
         let pending = session.application.drain_pending();
         if pending.is_empty() {
-            return false;
+            return ForegroundDisposition::Unchanged;
         }
         for operation_id in pending.shares {
             self.present_native_operation(&operation_id, window, cx);
         }
         let Some(foreground) = pending.foreground else {
-            return false;
+            return ForegroundDisposition::Unchanged;
         };
         Self::present_window_foreground(foreground, window, cx)
+    }
+
+    pub(super) fn present_cold_start_if_needed(
+        foreground: ForegroundDisposition,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !should_present_cold_start_window(
+            foreground,
+            windshare_activation::needs_cold_start_presentation(),
+        ) {
+            return;
+        }
+        // Defer directly to `present_window` so Windows asserts `SetForegroundWindow`
+        // and records `activation.window_presented` without falling back to GPUI's
+        // `window.activate_window()` (which injects synthetic `SendInput(VK_MENU)`).
+        window.defer(cx, |window, _| {
+            let _ = windshare_activation::present_window(window, None);
+        });
     }
 
     pub(super) fn window_is_foreground(window: &Window) -> bool {
@@ -55,14 +91,14 @@ impl Desktop {
         foreground: ForegroundRequest,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> ForegroundDisposition {
         let token = foreground.into_token();
         // Always consume a compositor activation token (to end Wayland launch
         // feedback even if focused), but skip redundant tokenless activation
         // when the window is already visible and focused.
         if token.is_none() && Self::window_is_foreground(window) {
             tracing::debug!(event = "desktop.foreground_skipped_already_active");
-            return false;
+            return ForegroundDisposition::Unchanged;
         }
         window.defer(cx, move |window, _| {
             if token.is_none() && Self::window_is_foreground(window) {
@@ -73,8 +109,10 @@ impl Desktop {
                 window.activate_window();
             }
         });
+        // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
+        // treat `App::activate` as a no-op.
         cx.activate(true);
-        true
+        ForegroundDisposition::Scheduled
     }
 
     pub(super) fn present_native_operation(
