@@ -101,7 +101,7 @@ desktop-check:
 	$(RUST_CARGO) fmt --manifest-path desktop/Cargo.toml --all -- --check
 	$(RUST_CARGO) clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --all-features --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings
 	$(RUST_CARGO) test --manifest-path desktop/Cargo.toml --workspace --locked --jobs $(RUST_BUILD_JOBS)
-	node --test desktop/build.test.mjs
+	node --test desktop/build.test.mjs desktop/install/windows/inno.test.mjs
 	node desktop/build.mjs $(DESKTOP_BUILD)
 
 $(PLATFORM_TARGETS):

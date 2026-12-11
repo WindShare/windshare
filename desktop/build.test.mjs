@@ -284,7 +284,7 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(classicIss, /^ArchitecturesInstallIn64BitMode=x64compatible$/mu);
   assert.match(classicIss, /^ChangesAssociations=yes$/mu);
   assert.match(classicIss, /^ChangesEnvironment=yes$/mu);
-  assert.match(classicIss, /^CloseApplications=yes$/mu);
+  assert.match(classicIss, /^CloseApplications=no$/mu);
   assert.match(classicIss, /^CloseApplicationsFilter=windshare\.exe,wind\.exe$/mu);
   assert.match(classicIss, /^DefaultDirName=\{localappdata\}\\Programs\\WindShare$/mu);
   assert.match(classicIss, /^AppId=\{\{4B8359A6-9125-42F7-B7C5-8E77492E8C0B\}$/mu);

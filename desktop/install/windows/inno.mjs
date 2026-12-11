@@ -166,10 +166,12 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
 ChangesEnvironment=yes
-; Limit Restart Manager strictly to WindShare executables so Setup never closes Explorer
-; when windshare_shell.dll is loaded in-process.
-CloseApplications=yes
-CloseApplicationsFilter=windshare.exe,wind.exe
+; Never let Windows Restart Manager shut down WindShare, wind, or Explorer during install/upgrade:
+; PrepareToInstall explicitly guards running app binaries so active shares finish cleanly, while
+; MoveAsideLockedShellDll handles locked windshare_shell.dll in-place on NTFS without touching Explorer.
+; Keep CloseApplicationsFilter excluding windshare_shell.dll in case a caller passes /CLOSEAPPLICATIONS.
+CloseApplications=no
+CloseApplicationsFilter=${includeCli ? 'windshare.exe,wind.exe' : 'windshare.exe'}
 RestartApplications=no
 ShowLanguageDialog=no
 

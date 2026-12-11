@@ -73,7 +73,7 @@ begin
   Result := (PageID = wpFinished) and RegistrationFailed;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function ValidateSparsePackagePrerequisites: String;
 var
   WinVer: TWindowsVersion;
 begin

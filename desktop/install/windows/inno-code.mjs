@@ -368,9 +368,21 @@ export function renderInnoCodeSection({
     : `  Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
     IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll');`;
 
-  const runningFilesPrompt = includeCli
+  const installRunningFilesPrompt = includeCli
+    ? 'WindShare (or the bundled wind CLI) is currently running. Close it before installing so active shares can finish cleanly.'
+    : 'WindShare is currently running. Close WindShare before installing so active shares can finish cleanly.';
+
+  const uninstallRunningFilesPrompt = includeCli
     ? 'WindShare (or the bundled wind CLI) is currently running. Close it before uninstalling so active shares can finish cleanly.'
     : 'WindShare is currently running. Close WindShare before uninstalling so active shares can finish cleanly.';
+
+  const sparseInstallPrerequisiteCheck = isSparseMsix
+    ? `  Result := ValidateSparsePackagePrerequisites;
+  if Result <> '' then
+    Exit;
+`
+    : `  Result := '';
+`;
 
   const postInstallStepVars = isSparseMsix
     ? `var
@@ -429,6 +441,33 @@ end;
 function HasRunningAppFiles(const AppDir: String): Boolean;
 begin
 ${runningFilesCheck}
+end;
+
+function WaitForRunningAppFiles(const AppDir, Prompt: String; const Silent: Boolean): Boolean;
+var
+  Answer: Integer;
+begin
+  Result := True;
+  while HasRunningAppFiles(AppDir) do
+  begin
+    Log('Blocked by running WindShare files in ' + AppDir + ': ' + Prompt);
+    if Silent then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Answer := SuppressibleMsgBox(
+      Prompt,
+      mbError,
+      MB_RETRYCANCEL,
+      IDCANCEL
+    );
+    if Answer <> IDRETRY then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
 end;
 ${pathHelpers}
 function SameVolume(const PathA, PathB: String): Boolean;
@@ -596,34 +635,19 @@ begin
   EvacuateFileForUninstall(DllPath, AppDir);
 end;
 ${registrationHelpers}
-function InitializeUninstall(): Boolean;
-var
-  AppDir: String;
-  Answer: Integer;
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Result := True;
-  AppDir := ExpandConstant('{app}');
+${sparseInstallPrerequisiteCheck}  // Refuse to overwrite installed binaries while WindShare or its bundled wind CLI is
+  // running so active shares are never bypassed via Restart Manager or interrupted mid-transfer.
+  if not WaitForRunningAppFiles(ExpandConstant('{app}'), '${installRunningFilesPrompt}', WizardSilent()) then
+    Result := '${installRunningFilesPrompt}';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
   // Refuse to strip shortcuts, registry entries, or SuperShare state while WindShare
   // or its bundled wind CLI is still running, so active shares are never interrupted.
-  while HasRunningAppFiles(AppDir) do
-  begin
-    if UninstallSilent() then
-    begin
-      Result := False;
-      Exit;
-    end;
-    Answer := SuppressibleMsgBox(
-      '${runningFilesPrompt}',
-      mbError,
-      MB_RETRYCANCEL,
-      IDCANCEL
-    );
-    if Answer <> IDRETRY then
-    begin
-      Result := False;
-      Exit;
-    end;
-  end;
+  Result := WaitForRunningAppFiles(ExpandConstant('{app}'), '${uninstallRunningFilesPrompt}', UninstallSilent());
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

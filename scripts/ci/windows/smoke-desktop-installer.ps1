@@ -690,6 +690,36 @@ try {
         throw "WindShareManagedPathDir was not cleared after removing managed PATH: '$managedRecord'"
     }
 
+    # Verify silent upgrade refuses cleanly without killing active processes or mutating PATH/files
+    # when windshare.exe, windshare_host.dll, or the bundled wind.exe CLI is in use.
+    $hostDll = Join-Path $installDir 'windshare_host.dll'
+    foreach ($guardTarget in @(
+        @{ Name = 'windshare.exe'; Path = $windshareExe; Ready = 'upgrade-exe-lock.ready' },
+        @{ Name = 'windshare_host.dll'; Path = $hostDll; Ready = 'upgrade-host-lock.ready' },
+        @{ Name = 'wind.exe'; Path = $windExe; Ready = 'upgrade-wind-lock.ready' }
+    )) {
+        Write-Output "event=desktop_smoke_running_app_upgrade_guard_start binary=$($guardTarget.Name)"
+        $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $guardTarget.Path -ReadyFile (Join-Path $smokeRoot $guardTarget.Ready)
+        $blockedUpgrade = Start-Process -FilePath $installerPath `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu,addtopath') `
+            -Wait -PassThru
+        if ($blockedUpgrade.ExitCode -eq 0) {
+            throw "Silent upgrade unexpectedly succeeded while $($guardTarget.Name) was in use"
+        }
+        if ($exeLockHelper.Process.HasExited) {
+            throw "Silent upgrade terminated process holding $($guardTarget.Name)"
+        }
+        if ((Get-UserPathMatchCount $installDir) -ne 0) {
+            throw "Aborted upgrade modified user PATH while $($guardTarget.Name) was in use"
+        }
+        $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
+        if (-not [string]::IsNullOrEmpty($managedRecord)) {
+            throw "Aborted upgrade recorded managed user PATH while $($guardTarget.Name) was in use: '$managedRecord'"
+        }
+        Stop-LockHelper $exeLockHelper
+        $exeLockHelper = $null
+    }
+
     # Verify non-admin upgrade succeeds while Explorer holds windshare_shell.dll mapped via LoadLibraryW,
     # and re-enables installer-managed PATH so uninstall verifies PATH cleanup too.
     Write-Output 'event=desktop_smoke_locked_dll_upgrade_start'
