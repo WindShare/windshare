@@ -400,12 +400,7 @@ impl Desktop {
             DownloadDirectoryError::NonUtf8Path => Text::DownloadFolderInvalidEncoding,
             DownloadDirectoryError::EmptyPath => Text::DownloadFolderInvalidPath,
         };
-        if let Runtime::Native(session) = &mut self.runtime {
-            session.error = Some(language(cx).text(message).to_owned());
-            cx.notify();
-        } else {
-            self.notify(message, cx);
-        }
+        self.report_error("download_directory", language(cx).text(message), cx);
     }
 
     pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {

@@ -172,7 +172,7 @@ impl<Owner: ShareOwner> Application<Owner> {
     }
 
     /// Queues an actionable error from an OS-delivered in-process activation so the
-    /// workspace notice banner surfaces it without forcing a page switch.
+    /// shell feedback layer surfaces it without forcing a page switch.
     #[cfg(any(target_os = "macos", test))]
     pub fn record_os_activation_error(&self, message: String) {
         let mut state = self.state.lock().expect("activation state");

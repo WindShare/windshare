@@ -281,7 +281,7 @@ impl Desktop {
     }
 
     fn share_again(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.toast = None;
+        self.clear_toast();
         if self.runtime.is_preview() {
             if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
                 share.state = ShareState::Live {

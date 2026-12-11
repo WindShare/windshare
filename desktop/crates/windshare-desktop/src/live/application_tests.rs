@@ -340,6 +340,21 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
         }
     );
 
+    // An error arriving after a queued share in the same wakeup batch is preserved
+    // alongside the share so presentation can show both in order.
+    let earlier_share = intent();
+    app.submit_os_activation(Activation::ShareSelection(earlier_share.clone()))
+        .unwrap();
+    app.record_os_activation_error("Later rejection".into());
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![earlier_share.id.to_string()],
+            error: Some("Later rejection".into()),
+            foreground: Some(ForegroundRequest::Focus),
+        }
+    );
+
     app.submit_os_activation(Activation::ShowWindow).unwrap();
     assert_eq!(
         app.drain_pending(),

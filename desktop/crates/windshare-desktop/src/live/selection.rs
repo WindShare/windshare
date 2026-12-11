@@ -210,7 +210,7 @@ impl Desktop {
         kind: PickerKind,
         title: String,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<(PickerToken, impl Future<Output = PickerResult> + use<>)> {
         match self
             .picker
@@ -219,15 +219,13 @@ impl Desktop {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::warn!(event = "desktop.picker_open_failed", ?kind, %error);
-                if let Runtime::Native(session) = &mut self.runtime {
-                    session.error = Some(error);
-                }
+                self.report_error("picker_open", error, cx);
                 None
             }
         }
     }
 
-    pub fn choose_native(&mut self, folders: bool, window: &Window, cx: &Context<Self>) {
+    pub fn choose_native(&mut self, folders: bool, window: &Window, cx: &mut Context<Self>) {
         if self.runtime.selection_disabled(cx) || !matches!(self.runtime, Runtime::Native(_)) {
             return;
         }
@@ -246,11 +244,11 @@ impl Desktop {
         let Some((token, selection)) = self.open_picker(kind, title, window, cx) else {
             return;
         };
+        self.clear_error("share_picker_opened", cx);
         let Runtime::Native(session) = &mut self.runtime else {
             self.picker.finish(token);
             return;
         };
-        session.error = None;
         session.interaction_epoch += 1;
         let epoch = session.interaction_epoch;
         let generation = session.application.generation();
@@ -330,14 +328,12 @@ impl Desktop {
                     picker_token = token.as_u64(),
                     %error
                 );
-                if let Runtime::Native(session) = &mut self.runtime {
-                    session.error = Some(error);
-                }
+                self.report_error("share_picker", error, cx);
             }
         }
     }
 
-    pub fn choose_save_directory(&mut self, window: &Window, cx: &Context<Self>) {
+    pub fn choose_save_directory(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.runtime.selection_disabled(cx) {
             return;
         }
@@ -347,8 +343,8 @@ impl Desktop {
         else {
             return;
         };
+        self.clear_error("save_directory_picker_opened", cx);
         let epoch = if let Runtime::Native(session) = &mut self.runtime {
-            session.error = None;
             session.interaction_epoch += 1;
             Some(session.interaction_epoch)
         } else {
@@ -384,7 +380,7 @@ impl Desktop {
             );
             return;
         }
-        if let Runtime::Native(session) = &mut self.runtime {
+        if let Runtime::Native(session) = &self.runtime {
             // Interaction epoch guards against preemption that superseded the
             // modal dialog; unlike `choose_native`, an unrelated incoming share
             // generation does not discard a folder choice confirmed before
@@ -397,9 +393,6 @@ impl Desktop {
                     current_epoch = session.interaction_epoch
                 );
                 return;
-            }
-            if let Err(error) = &result {
-                session.error = Some(error.clone());
             }
         }
         self.apply_save_directory_result(token, result, cx);
@@ -432,11 +425,14 @@ impl Desktop {
                 event = "desktop.save_directory_picker_cancelled",
                 picker_token = token.as_u64()
             ),
-            Err(error) => tracing::warn!(
-                event = "desktop.save_directory_picker_failed",
-                picker_token = token.as_u64(),
-                %error
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    event = "desktop.save_directory_picker_failed",
+                    picker_token = token.as_u64(),
+                    %error
+                );
+                self.report_error("save_directory_picker", error, cx);
+            }
         }
     }
 
@@ -450,13 +446,16 @@ impl Desktop {
         if paths.is_empty() {
             return;
         }
-        let Runtime::Native(session) = &mut self.runtime else {
-            return;
+        let submitted = {
+            let Runtime::Native(session) = &self.runtime else {
+                return;
+            };
+            session
+                .application
+                .submit_share(ShareIntent::new(source, paths))
         };
-        let intent = ShareIntent::new(source, paths);
-        if let Err(error) = session.application.submit_share(intent) {
-            session.error = Some(error);
-            cx.notify();
+        if let Err(error) = submitted {
+            self.report_error("share_submission", error, cx);
             return;
         }
         self.consume_activations_or_present(FallbackPresentation::InAppRecovery, window, cx);
@@ -471,20 +470,20 @@ impl Desktop {
         if self.runtime.selection_disabled(cx) {
             return None;
         }
-        let Runtime::Native(session) = &mut self.runtime else {
-            return None;
+        let repeated = {
+            let Runtime::Native(session) = &self.runtime else {
+                return None;
+            };
+            let share = self.shares.iter().find(|share| share.id == id)?;
+            let crate::model::ShareSource::Native { operation_id } = &share.source else {
+                return None;
+            };
+            session.controller(cx).repeat(operation_id)
         };
-        let share = self.shares.iter().find(|share| share.id == id)?;
-        let crate::model::ShareSource::Native { operation_id } = &share.source else {
-            return None;
-        };
-        match session.controller(cx).repeat(operation_id) {
+        match repeated {
             Ok(operation_id) => self.present_native_operation(&operation_id, window, cx),
             Err(error) => {
-                if let Runtime::Native(session) = &mut self.runtime {
-                    session.error = Some(error);
-                }
-                cx.notify();
+                self.report_error("share_repeat", error, cx);
                 None
             }
         }

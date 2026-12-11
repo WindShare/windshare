@@ -38,7 +38,6 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
 
     assert_eq!(
         select_runtime_notice(
-            None,
             Some(&command_error),
             &Connection::Connected,
             Some(&empty_env),
@@ -49,7 +48,6 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
 
     assert!(
         select_runtime_notice(
-            None,
             Some(&command_error),
             &Connection::Connected,
             None,
@@ -65,7 +63,6 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
     };
     assert!(
         select_runtime_notice(
-            None,
             Some(&command_error),
             &Connection::Connected,
             Some(&other_config),
@@ -76,21 +73,6 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
 
     assert_eq!(
         select_runtime_notice(
-            Some("local failure"),
-            Some(&command_error),
-            &Connection::Connected,
-            Some(&empty_env),
-            Language::English,
-        ),
-        Some(RuntimeNotice {
-            message: "local failure".into(),
-            dismissible: true,
-        })
-    );
-
-    assert_eq!(
-        select_runtime_notice(
-            None,
             Some(&command_error),
             &Connection::Closed(Err("host closed".into())),
             Some(&empty_env),

@@ -66,7 +66,6 @@ pub struct Session {
     pub application: super::application::Application,
     pub presentations: std::collections::HashMap<String, ShareRun>,
     pub quit_state: QuitState,
-    pub error: Option<String>,
     retry_wakeup: Option<gpui::Task<()>>,
 }
 
@@ -176,7 +175,6 @@ impl Runtime {
             application,
             presentations: std::collections::HashMap::new(),
             quit_state: QuitState::Running,
-            error: None,
             retry_wakeup: None,
         }))
     }
@@ -202,7 +200,6 @@ impl Runtime {
         };
         let model = session.model(cx);
         select_runtime_notice(
-            session.error.as_deref(),
             model.command_error.as_ref(),
             &model.connection,
             rendered_config,
@@ -549,9 +546,8 @@ impl Desktop {
         })
     }
 
-    pub(crate) fn dismiss_runtime_notice(&mut self, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &mut self.runtime {
-            session.error = None;
+    pub(crate) fn dismiss_runtime_notice(&self, cx: &mut Context<Self>) {
+        if let Runtime::Native(session) = &self.runtime {
             let host = session.host.clone();
             host.update(cx, HostStore::clear_command_error);
             cx.notify();
@@ -617,18 +613,11 @@ impl Desktop {
 }
 
 fn select_runtime_notice(
-    session_error: Option<&str>,
     command_error: Option<&windshare_host::Failure>,
     connection: &Connection,
     rendered_config: Option<&windshare_host::ConfigFailure>,
     locale: crate::localization::Language,
 ) -> Option<RuntimeNotice> {
-    if let Some(error) = session_error {
-        return Some(RuntimeNotice {
-            message: error.to_owned(),
-            dismissible: true,
-        });
-    }
     if let Some(error) = command_error {
         // Suppress the global command banner when the active page card already
         // renders the exact same ConfigFailure (for example, EmptyEnvPath on

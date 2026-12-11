@@ -85,20 +85,21 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Runtime::Native(session) = &mut self.runtime else {
-            return;
+        let pending = {
+            let Runtime::Native(session) = &self.runtime else {
+                return;
+            };
+            session.application.drain_pending()
         };
-        let pending = session.application.drain_pending();
-        if pending.shares.is_empty()
-            && let Some(error) = pending.error
-        {
-            // Surface OS activation rejections in the current workspace notice banner
-            // without overriding active page navigation (e.g. Receive or Settings).
-            session.error = Some(error);
-            cx.notify();
-        }
         for operation_id in pending.shares {
             self.present_native_operation(&operation_id, window, cx);
+        }
+        if let Some(error) = pending.error {
+            // Surface OS activation rejections in the viewport-anchored shell
+            // feedback layer so they remain visible on showcase pages (such as
+            // SuperShare), scrolled workspaces, and active overlays without
+            // overriding page navigation.
+            self.report_error("os_activation", error, cx);
         }
         let Some(target) = resolve_presentation(pending.foreground, fallback) else {
             return;
@@ -135,7 +136,6 @@ impl Desktop {
         session.interaction_epoch += 1;
         let epoch = session.interaction_epoch;
         session.quit_state = QuitState::Running;
-        session.error = None;
         if let Some(token) = self.picker.cancel() {
             tracing::info!(
                 event = "desktop.picker_preempted",
@@ -195,6 +195,7 @@ impl Desktop {
             .presentations
             .entry(operation_id.into())
             .or_insert_with(|| ShareRun::new(id, Instant::now(), perch, animation));
+        self.clear_error("share_presented", cx);
         self.link_disclosure = LinkDisclosure::Summary;
         self.navigate(Page::Share, window, cx);
         self.present_share(run, window, cx);

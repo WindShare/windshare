@@ -4,6 +4,7 @@ mod account;
 mod artwork;
 mod commands;
 mod desktop;
+mod feedback;
 mod flow_state;
 mod layout;
 mod live;
