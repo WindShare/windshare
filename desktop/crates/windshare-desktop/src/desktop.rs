@@ -117,6 +117,7 @@ impl Desktop {
                     ) {
                         this.receive_flow = ReceiveFlow::default();
                     }
+                    this.clear_matching_error(Text::ClipboardEmpty, "receive_link_edited", cx);
                     this.on_receive_link_edited(cx);
                     cx.notify();
                 }
@@ -125,6 +126,7 @@ impl Desktop {
                 if matches!(event, InputEvent::Submit) {
                     this.dispatch(Action::OpenPreview, window, cx);
                 } else {
+                    this.clear_matching_error(Text::ClipboardEmpty, "receive_key_edited", cx);
                     this.clear_native_receive_open_error(cx);
                     cx.notify();
                 }
@@ -501,7 +503,7 @@ impl Desktop {
         if let Some(notice) = self.account_notice(theme, cx) {
             notices.push(notice);
         }
-        if let Some(notice) = self.runtime.notice(rendered_config, cx) {
+        for notice in self.runtime.notices(rendered_config, cx) {
             notices.push(Self::runtime_notice_card(theme, notice, cx));
         }
         notices

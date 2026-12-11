@@ -409,13 +409,16 @@ impl Desktop {
 
     pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         if path.is_file() {
+            self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.reveal_path(path);
         } else if path.is_dir() {
+            self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.open_with_system(path);
         } else if let Some(parent) = path.parent().filter(|dir| dir.is_dir()) {
+            self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.open_with_system(parent);
         } else {
-            self.notify(Text::SavedFolderUnavailable, cx);
+            self.report_error("saved_folder", Text::SavedFolderUnavailable, cx);
         }
     }
 }

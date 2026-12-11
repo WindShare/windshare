@@ -181,6 +181,19 @@ impl ShellFeedback {
     pub fn clear_error(&mut self) -> bool {
         self.error.take().is_some()
     }
+
+    pub fn clear_error_matching(&mut self, expected: &ErrorMessage) -> bool {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|current| &current.message == expected)
+        {
+            self.error = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Desktop {
@@ -255,6 +268,24 @@ impl Desktop {
 
     pub fn clear_error(&mut self, reason: &'static str, cx: &mut Context<Self>) {
         if self.feedback.clear_error() {
+            tracing::debug!(
+                event = "desktop.error_alert_cleared",
+                session = std::process::id(),
+                reason,
+                page = ?self.page,
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn clear_matching_error(
+        &mut self,
+        expected: impl Into<ErrorMessage>,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let expected = expected.into();
+        if self.feedback.clear_error_matching(&expected) {
             tracing::debug!(
                 event = "desktop.error_alert_cleared",
                 session = std::process::id(),

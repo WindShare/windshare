@@ -177,9 +177,10 @@ impl Desktop {
                 event = "desktop.log_folder_unavailable",
                 session = std::process::id()
             );
-            self.notify(Text::LogFolderUnavailable, cx);
+            self.report_error("log_folder", Text::LogFolderUnavailable, cx);
             return;
         };
+        self.clear_matching_error(Text::LogFolderUnavailable, "log_folder_opened", cx);
         tracing::info!(
             event = "desktop.log_folder_opened",
             session = std::process::id()

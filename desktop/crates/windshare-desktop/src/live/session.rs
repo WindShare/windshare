@@ -190,16 +190,16 @@ impl Runtime {
         }
     }
 
-    pub fn notice(
+    pub fn notices(
         &self,
         rendered_config: Option<&windshare_host::ConfigFailure>,
         cx: &App,
-    ) -> Option<RuntimeNotice> {
+    ) -> Vec<RuntimeNotice> {
         let Self::Native(session) = self else {
-            return None;
+            return Vec::new();
         };
         let model = session.model(cx);
-        select_runtime_notice(
+        select_runtime_notices(
             model.command_error.as_ref(),
             &model.connection,
             rendered_config,
@@ -612,12 +612,21 @@ impl Desktop {
     }
 }
 
-fn select_runtime_notice(
+fn select_runtime_notices(
     command_error: Option<&windshare_host::Failure>,
     connection: &Connection,
     rendered_config: Option<&windshare_host::ConfigFailure>,
     locale: crate::localization::Language,
-) -> Option<RuntimeNotice> {
+) -> Vec<RuntimeNotice> {
+    let mut notices = Vec::new();
+    // Surface fatal host termination ahead of any transient command error so a
+    // retained command failure can never mask a closed host engine.
+    if let Connection::Closed(Err(error)) = connection {
+        notices.push(RuntimeNotice {
+            message: error.clone(),
+            dismissible: false,
+        });
+    }
     if let Some(error) = command_error {
         // Suppress the global command banner when the active page card already
         // renders the exact same ConfigFailure (for example, EmptyEnvPath on
@@ -625,20 +634,13 @@ fn select_runtime_notice(
         let duplicated =
             rendered_config.is_some() && error.config_failure.as_deref() == rendered_config;
         if !duplicated {
-            return Some(RuntimeNotice {
+            notices.push(RuntimeNotice {
                 message: locale.failure_message(error),
                 dismissible: true,
             });
         }
     }
-    if let Connection::Closed(Err(error)) = connection {
-        Some(RuntimeNotice {
-            message: error.clone(),
-            dismissible: false,
-        })
-    } else {
-        None
-    }
+    notices
 }
 
 #[cfg(test)]

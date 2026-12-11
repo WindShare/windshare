@@ -104,12 +104,30 @@ fn error_alert_coexists_with_toast_and_guards_stale_dismissal() {
 }
 
 #[test]
+fn clear_error_matching_only_removes_matching_error() {
+    let mut feedback = ShellFeedback::default();
+    assert!(!feedback.clear_error_matching(&ErrorMessage::from(Text::LogFolderUnavailable)));
+
+    let id = feedback
+        .show_error(Text::LogFolderUnavailable)
+        .expect("log folder error");
+    assert!(!feedback.clear_error_matching(&ErrorMessage::from(Text::SavedFolderUnavailable)));
+    assert_eq!(feedback.error().map(|alert| alert.id), Some(id));
+
+    assert!(feedback.clear_error_matching(&ErrorMessage::from(Text::LogFolderUnavailable)));
+    assert!(feedback.is_empty());
+}
+
+#[test]
 fn typed_error_alerts_render_in_active_language() {
     let mut feedback = ShellFeedback::default();
     for message in [
         ErrorMessage::from(ActivationError::SelectionUrl(SelectionUrlError::NonLocal)),
         ErrorMessage::from(SubmissionError::TooManyRequests),
         ErrorMessage::from(Text::DownloadFolderInvalidPath),
+        ErrorMessage::from(Text::LogFolderUnavailable),
+        ErrorMessage::from(Text::SavedFolderUnavailable),
+        ErrorMessage::from(Text::ClipboardEmpty),
     ] {
         assert!(feedback.show_error(message.clone()).is_some());
         let alert = feedback.error().expect("active alert");

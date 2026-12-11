@@ -56,9 +56,10 @@ impl Desktop {
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
         if let Some(text) = pasted {
+            self.clear_matching_error(Text::ClipboardEmpty, "clipboard_pasted", cx);
             input.update(cx, |field, cx| field.set_value(text, cx));
         } else {
-            self.notify(Text::ClipboardEmpty, cx);
+            self.report_error("paste_clipboard", Text::ClipboardEmpty, cx);
         }
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
