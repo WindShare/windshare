@@ -5,7 +5,7 @@ use windows::Win32::{
     },
 };
 
-/// Presents the application's native window, including a hidden cold launch.
+/// Restores or shows the native window if needed and brings it to the foreground.
 /// Windows validates the handle; callers provide their own GPUI window's HWND.
 pub fn present(handle: isize) {
     let hwnd = HWND(handle as *mut std::ffi::c_void);

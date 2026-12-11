@@ -1,6 +1,6 @@
 use super::{InstanceOwner, Scope, pipe::Pipe};
 use crate::{
-    Activation, ActivationToken, DispatchEnvelope,
+    Activation, ActivationToken, DispatchEnvelope, ForegroundPresentation,
     dispatch::{RECEIPT_TIMEOUT, activation_source},
     transport::{AcceptOutcome, Transport},
 };
@@ -94,6 +94,13 @@ impl Transport for Scope {
         Ok(Command::new(executable)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?)
+    }
+
+    fn foreground_after_spawn(&self) -> ForegroundPresentation {
+        // Windows grants foreground permission via `AllowSetForegroundWindow` on
+        // the IPC pipe connection during Activate, so the freshly spawned owner
+        // still presents its window upon receiving Activate.
+        ForegroundPresentation::Focus
     }
 }
 

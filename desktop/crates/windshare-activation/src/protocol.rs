@@ -72,6 +72,50 @@ pub enum Phase {
     Closing,
 }
 
+/// How the running instance should handle window foregrounding for an IPC activation.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "mode",
+    content = "token",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ForegroundPresentation {
+    /// Initial window creation already handled foreground activation (for example,
+    /// GPUI consuming `XDG_ACTIVATION_TOKEN` when a cold-started Linux owner opens).
+    AlreadyHandled,
+    /// Bring the window to the foreground using platform defaults.
+    #[default]
+    Focus,
+    /// Activate the window using a compositor-issued `XDG_ACTIVATION_TOKEN`.
+    WithToken(ActivationToken),
+}
+
+impl ForegroundPresentation {
+    pub fn from_token(token: Option<ActivationToken>) -> Self {
+        token.map_or(Self::Focus, Self::WithToken)
+    }
+
+    pub const fn token(&self) -> Option<&ActivationToken> {
+        match self {
+            Self::WithToken(token) => Some(token),
+            Self::AlreadyHandled | Self::Focus => None,
+        }
+    }
+
+    pub const fn needs_present(&self) -> bool {
+        !matches!(self, Self::AlreadyHandled)
+    }
+
+    pub const fn mode_label(&self) -> &'static str {
+        match self {
+            Self::AlreadyHandled => "already_handled",
+            Self::Focus => "focus",
+            Self::WithToken(_) => "with_token",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "request", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -79,8 +123,8 @@ pub enum Request {
     Activate {
         instance: IntentId,
         activation: Activation,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        activation_token: Option<ActivationToken>,
+        #[serde(default)]
+        foreground: ForegroundPresentation,
     },
 }
 

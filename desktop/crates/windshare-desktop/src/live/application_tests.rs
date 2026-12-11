@@ -34,10 +34,18 @@ fn intent() -> ShareIntent {
     )
 }
 fn request(app: &Application<Owner>, intent: ShareIntent) -> Request {
+    request_with_foreground(app, intent, ForegroundPresentation::Focus)
+}
+
+fn request_with_foreground(
+    app: &Application<Owner>,
+    intent: ShareIntent,
+    foreground: ForegroundPresentation,
+) -> Request {
     Request::Activate {
         instance: app.instance,
         activation: Activation::ShareSelection(intent),
-        activation_token: None,
+        foreground,
     }
 }
 
@@ -56,16 +64,39 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
         Reply::Accepted { .. }
     ));
     assert_eq!(
-        app.drain(),
-        vec![Presentation::Share(intent.id.to_string())]
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![intent.id.to_string()],
+            foreground: Some(ForegroundRequest::Focus),
+        }
     );
     let generation = app.generation();
+    // A tokenless retry of an already-presented intent must neither re-queue the
+    // share nor leave a stale foreground request behind.
     assert!(matches!(
         app.receive(request(&app, intent.clone())),
         Reply::Accepted { .. }
     ));
-    assert_eq!(app.drain(), Vec::<Presentation>::new());
+    assert_eq!(app.drain_pending(), PendingPresentations::default());
     assert_eq!(app.generation(), generation);
+    // A retry carrying a fresh compositor activation token still surfaces the
+    // token so Wayland launch feedback finishes cleanly.
+    let retry_token = ActivationToken::parse("tok-retry").unwrap();
+    assert!(matches!(
+        app.receive(request_with_foreground(
+            &app,
+            intent.clone(),
+            ForegroundPresentation::WithToken(retry_token.clone()),
+        )),
+        Reply::Accepted { .. }
+    ));
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: Vec::new(),
+            foreground: Some(ForegroundRequest::WithToken(retry_token)),
+        }
+    );
     let mut conflicting = intent;
     conflicting.roots.push(PathBuf::from("different"));
     assert!(matches!(
@@ -77,24 +108,35 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
 }
 
 #[test]
-fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries() {
+fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_show_window() {
     let app = Application::new();
     let owner = Owner::default();
     app.start(owner.clone());
     let first = intent();
-    app.submit(Activation::ShareSelection(first.clone()))
-        .unwrap();
+    app.submit_share(first.clone()).unwrap();
     for _ in 1..PRESENTATION_CAPACITY {
-        app.submit(Activation::ShareSelection(intent())).unwrap();
+        app.submit_share(intent()).unwrap();
     }
-    assert!(app.submit(Activation::ShareSelection(intent())).is_err());
-    app.submit(Activation::ShareSelection(first)).unwrap();
+    assert!(app.submit_share(intent()).is_err());
+    app.submit_share(first).unwrap();
+    // ShowWindow does not occupy a share slot, so bringing the window forward
+    // remains available even when the share queue is full.
+    assert!(matches!(
+        app.receive(Request::Activate {
+            instance: app.instance,
+            activation: Activation::ShowWindow,
+            foreground: ForegroundPresentation::Focus,
+        }),
+        Reply::Accepted { .. }
+    ));
     assert_eq!(
         owner.0.lock().unwrap().selections.len(),
         PRESENTATION_CAPACITY
     );
-    assert_eq!(app.drain().len(), PRESENTATION_CAPACITY);
-    app.submit(Activation::ShareSelection(intent())).unwrap();
+    let drained = app.drain_pending();
+    assert_eq!(drained.shares.len(), PRESENTATION_CAPACITY);
+    assert_eq!(drained.foreground, Some(ForegroundRequest::Focus));
+    app.submit_share(intent()).unwrap();
 }
 
 #[test]
@@ -103,7 +145,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
     let owner = Owner::default();
     app.start(owner.clone());
     let generation = app.generation();
-    app.submit(Activation::ShareSelection(intent())).unwrap();
+    app.submit_share(intent()).unwrap();
     assert!(!app.commit_shutdown(generation));
     assert!(!owner.0.lock().unwrap().closing);
     assert!(app.commit_shutdown(app.generation()));
@@ -116,7 +158,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
         app.receive(Request::Activate {
             instance: IntentId::new(),
             activation: Activation::ShowWindow,
-            activation_token: None,
+            foreground: ForegroundPresentation::Focus,
         }),
         Reply::Rejected { message }
             if message == "The application session changed. Try opening WindShare again."
@@ -125,7 +167,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
         app.receive(Request::Activate {
             instance: IntentId::new(),
             activation: Activation::ShareSelection(intent()),
-            activation_token: None,
+            foreground: ForegroundPresentation::Focus,
         }),
         Reply::Rejected { message }
             if message == "The application session changed. Retry the share."
@@ -133,41 +175,110 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
 }
 
 #[test]
-fn activation_token_is_retained_until_drained_and_replaced_by_newer_activation() {
+fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_upgrading_tokens() {
     let app = Application::new();
     let owner = Owner::default();
     app.start(owner);
-    let first = intent();
-    let second = intent();
+
+    // Cold-start/in-process share submission and Linux post-spawn AlreadyHandled
+    // handoffs enqueue shares without requesting a competing foreground activation.
+    let initial = intent();
+    let cold_ipc = intent();
+    app.submit_share(initial.clone()).unwrap();
+    assert!(matches!(
+        app.receive(request_with_foreground(
+            &app,
+            cold_ipc.clone(),
+            ForegroundPresentation::AlreadyHandled,
+        )),
+        Reply::Accepted { .. }
+    ));
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![initial.id.to_string(), cold_ipc.id.to_string()],
+            foreground: None,
+        }
+    );
+
+    // Focus upgrades to WithToken, WithToken survives tokenless Focus/AlreadyHandled/in-process
+    // submissions, and a newer token replaces an older pending token.
+    let focus_share = intent();
+    let tok1_share = intent();
+    let local_share = intent();
+    let tok2_share = intent();
+    let tok1 = ActivationToken::parse("tok-1").unwrap();
+    let tok2 = ActivationToken::parse("tok-2").unwrap();
+
+    assert!(matches!(
+        app.receive(request(&app, focus_share.clone())),
+        Reply::Accepted { .. }
+    ));
+    assert!(matches!(
+        app.receive(request_with_foreground(
+            &app,
+            tok1_share.clone(),
+            ForegroundPresentation::WithToken(tok1.clone()),
+        )),
+        Reply::Accepted { .. }
+    ));
     assert!(matches!(
         app.receive(Request::Activate {
             instance: app.instance,
-            activation: Activation::ShareSelection(first.clone()),
-            activation_token: ActivationToken::parse("tok-1"),
+            activation: Activation::ShowWindow,
+            foreground: ForegroundPresentation::Focus,
         }),
         Reply::Accepted { .. }
     ));
     assert!(matches!(
         app.receive(Request::Activate {
             instance: app.instance,
-            activation: Activation::ShareSelection(second.clone()),
-            activation_token: ActivationToken::parse("tok-2"),
+            activation: Activation::ShowWindow,
+            foreground: ForegroundPresentation::AlreadyHandled,
         }),
         Reply::Accepted { .. }
     ));
-    let batch = app.drain_pending();
+    app.submit_share(local_share.clone()).unwrap();
+
+    // Confirm tok-1 survived tokenless Focus, AlreadyHandled, and in-process submit.
+    let mid = app.drain_pending();
     assert_eq!(
-        batch.items,
-        vec![
-            Presentation::Share(first.id.to_string()),
-            Presentation::Share(second.id.to_string()),
-        ]
+        mid,
+        PendingPresentations {
+            shares: vec![
+                focus_share.id.to_string(),
+                tok1_share.id.to_string(),
+                local_share.id.to_string(),
+            ],
+            foreground: Some(ForegroundRequest::WithToken(tok1)),
+        }
     );
+
+    let tok1_again = ActivationToken::parse("tok-1b").unwrap();
+    assert!(matches!(
+        app.receive(Request::Activate {
+            instance: app.instance,
+            activation: Activation::ShowWindow,
+            foreground: ForegroundPresentation::WithToken(tok1_again),
+        }),
+        Reply::Accepted { .. }
+    ));
+    assert!(matches!(
+        app.receive(request_with_foreground(
+            &app,
+            tok2_share.clone(),
+            ForegroundPresentation::WithToken(tok2.clone()),
+        )),
+        Reply::Accepted { .. }
+    ));
     assert_eq!(
-        batch.activation_token.as_ref().map(ActivationToken::as_str),
-        Some("tok-2")
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![tok2_share.id.to_string()],
+            foreground: Some(ForegroundRequest::WithToken(tok2)),
+        }
     );
-    assert_eq!(app.drain_pending().activation_token, None);
+    assert_eq!(app.drain_pending(), PendingPresentations::default());
 }
 
 #[test]
@@ -184,7 +295,7 @@ fn concurrent_shutdown_and_admission_have_one_order() {
             closing.commit_shutdown(0)
         });
         barrier.wait();
-        let accepted = app.submit(Activation::ShareSelection(intent())).is_ok();
+        let accepted = app.submit_share(intent()).is_ok();
         let closed = thread.join().unwrap();
         assert_ne!(accepted, closed);
         assert_eq!(

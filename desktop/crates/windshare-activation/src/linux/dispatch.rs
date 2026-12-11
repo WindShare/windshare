@@ -3,7 +3,7 @@ use super::{
     socket::{Connection, Listener},
 };
 use crate::{
-    Activation, ActivationToken, DispatchEnvelope,
+    Activation, ActivationToken, DispatchEnvelope, ForegroundPresentation,
     dispatch::{RECEIPT_TIMEOUT, activation_source},
     transport::{AcceptOutcome, Transport},
 };
@@ -73,6 +73,14 @@ impl Transport for Scope {
             });
         }
         Ok(command.spawn()?)
+    }
+
+    fn foreground_after_spawn(&self) -> ForegroundPresentation {
+        // Cold-starting the owner already maps the initial window and hands any
+        // single-use Wayland `XDG_ACTIVATION_TOKEN` to GPUI via the environment;
+        // sending `Focus` on the follow-up IPC Activate would issue a competing
+        // unprivileged `xdg_activation_v1` request right after startup.
+        ForegroundPresentation::AlreadyHandled
     }
 }
 

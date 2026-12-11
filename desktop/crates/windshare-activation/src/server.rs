@@ -128,7 +128,10 @@ pub fn exchange<T: Transport>(
     request: &Request,
     deadline: Instant,
 ) -> Result<Reply, ExchangeFailure> {
-    let allow_foreground = matches!(request, Request::Activate { .. });
+    let allow_foreground = matches!(
+        request,
+        Request::Activate { foreground, .. } if foreground.needs_present()
+    );
     let connection = transport
         .connect_owner(allow_foreground)
         .map_err(ExchangeFailure::NotConnected)?;

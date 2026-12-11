@@ -27,8 +27,8 @@ mod linux {
         time::{Duration, Instant},
     };
     use windshare_activation::{
-        Activation, ActivationToken, EntrySource, IntentId, Phase, Reply, Request, Scope, Server,
-        ShareIntent, launch, linux as linux_activation,
+        Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, Phase, Reply,
+        Request, Scope, Server, ShareIntent, launch, linux as linux_activation,
     };
 
     const REPORT_ENV: &str = "WINDSHARE_TEST_SELF_DETACH_REPORT";
@@ -154,10 +154,10 @@ mod linux {
             Request::Activate {
                 instance: target,
                 activation,
-                activation_token,
+                foreground,
             } => {
                 assert_eq!(target, instance);
-                let _ = tx.send((activation, activation_token));
+                let _ = tx.send((activation, foreground));
                 Reply::Accepted { instance }
             }
         })
@@ -212,11 +212,14 @@ mod linux {
         assert_not_direct_child(parent_pid);
         assert_not_direct_child(detached_pid);
 
-        let (delivered_activation, delivered_token) = rx
+        let (delivered_activation, delivered_foreground) = rx
             .recv_timeout(DELIVERY_TIMEOUT)
             .expect("detached child should deliver activation to running server");
         assert_eq!(delivered_activation, expected_activation);
-        assert_eq!(delivered_token, Some(expected_token));
+        assert_eq!(
+            delivered_foreground,
+            ForegroundPresentation::WithToken(expected_token)
+        );
     }
 
     fn read_proc_parent_and_session(pid: u32) -> (u32, u32) {

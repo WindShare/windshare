@@ -22,7 +22,9 @@ pub use platform::{
     InstanceOwner, Scope, Server, deliver, receive_dispatch, show_failure_before_exit,
     startup_activation_token,
 };
-pub use protocol::{Activation, ActivationToken, DispatchEnvelope, Phase, Reply, Request};
+pub use protocol::{
+    Activation, ActivationToken, DispatchEnvelope, ForegroundPresentation, Phase, Reply, Request,
+};
 
 #[cfg(test)]
 #[path = "intent_tests.rs"]

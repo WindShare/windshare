@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    Activation, ActivationToken, EntrySource, IntentId, Phase, Reply, Request, ShareIntent,
+    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, Phase, Reply,
+    Request, ShareIntent,
     transport::{AcceptOutcome, Channel, ExitOutcome, OwnerProcess, Transport},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -59,7 +60,9 @@ struct FakeState {
     owner_running: bool,
     instance: IntentId,
     spawned_tokens: Vec<Option<ActivationToken>>,
-    activate_tokens: Vec<Option<ActivationToken>>,
+    activate_foregrounds: Vec<ForegroundPresentation>,
+    connect_allow_foreground: Vec<bool>,
+    foreground_after_spawn: ForegroundPresentation,
     spawn_outcomes: VecDeque<VecDeque<Option<ExitOutcome>>>,
     make_running_after_spawn: bool,
     activate_behavior: ActivateBehavior,
@@ -98,9 +101,15 @@ impl Transport for FakeTransport {
         AcceptOutcome::TimedOut
     }
 
-    fn connect_owner(&self, _allow_foreground: bool) -> anyhow::Result<Self::Conn> {
+    fn connect_owner(&self, allow_foreground: bool) -> anyhow::Result<Self::Conn> {
         let state_arc = self.state.clone();
-        let running = state_arc.lock().unwrap().owner_running;
+        let running = {
+            let mut state = state_arc.lock().unwrap();
+            if state.owner_running {
+                state.connect_allow_foreground.push(allow_foreground);
+            }
+            state.owner_running
+        };
         anyhow::ensure!(running, "owner offline");
         Ok(FakeChannel {
             incoming: Mutex::new(VecDeque::new()),
@@ -114,11 +123,11 @@ impl Transport for FakeTransport {
                 }
                 Request::Activate {
                     instance,
-                    activation_token,
+                    foreground,
                     ..
                 } => {
                     let mut state = state_arc.lock().unwrap();
-                    state.activate_tokens.push(activation_token);
+                    state.activate_foregrounds.push(foreground);
                     state.activate_attempts += 1;
                     let reply = match state.activate_behavior {
                         ActivateBehavior::Accept => Some(Reply::Accepted { instance }),
@@ -159,6 +168,10 @@ impl Transport for FakeTransport {
         drop(state);
         Ok(FakeProcess { outcomes })
     }
+
+    fn foreground_after_spawn(&self) -> ForegroundPresentation {
+        self.state.lock().unwrap().foreground_after_spawn.clone()
+    }
 }
 
 fn sample_activation() -> Activation {
@@ -177,7 +190,9 @@ fn base_state(owner_running: bool) -> FakeState {
         owner_running,
         instance: IntentId::new(),
         spawned_tokens: Vec::new(),
-        activate_tokens: Vec::new(),
+        activate_foregrounds: Vec::new(),
+        connect_allow_foreground: Vec::new(),
+        foreground_after_spawn: ForegroundPresentation::AlreadyHandled,
         spawn_outcomes: VecDeque::new(),
         make_running_after_spawn: false,
         activate_behavior: ActivateBehavior::Accept,
@@ -256,7 +271,39 @@ fn cold_start_hands_token_to_spawned_owner_once_without_replaying_on_activate() 
     .unwrap();
     let locked = state.lock().unwrap();
     assert_eq!(locked.spawned_tokens, vec![Some(token)]);
-    assert_eq!(locked.activate_tokens, vec![None]);
+    assert_eq!(
+        locked.activate_foregrounds,
+        vec![ForegroundPresentation::AlreadyHandled]
+    );
+    assert_eq!(locked.connect_allow_foreground, vec![false, false]);
+}
+
+#[test]
+fn cold_start_preserves_ipc_focus_when_transport_grants_foreground_on_activate() {
+    let state = Arc::new(Mutex::new(FakeState {
+        make_running_after_spawn: true,
+        foreground_after_spawn: ForegroundPresentation::Focus,
+        ..base_state(false)
+    }));
+    let transport = FakeTransport {
+        state: state.clone(),
+    };
+    deliver_with_options(
+        &transport,
+        &sample_activation(),
+        None,
+        Path::new("windshare"),
+        Duration::from_secs(5),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    let locked = state.lock().unwrap();
+    assert_eq!(locked.spawned_tokens, vec![None]);
+    assert_eq!(
+        locked.activate_foregrounds,
+        vec![ForegroundPresentation::Focus]
+    );
+    assert_eq!(locked.connect_allow_foreground, vec![false, true]);
 }
 
 #[test]
@@ -281,7 +328,11 @@ fn warm_handoff_skips_retry_backoff_and_forwards_token_on_activate() {
     assert!(started.elapsed() < Duration::from_millis(500));
     let locked = state.lock().unwrap();
     assert_eq!(locked.spawned_tokens, vec![]);
-    assert_eq!(locked.activate_tokens, vec![Some(token)]);
+    assert_eq!(
+        locked.activate_foregrounds,
+        vec![ForegroundPresentation::WithToken(token)]
+    );
+    assert_eq!(locked.connect_allow_foreground, vec![false, true]);
 }
 
 #[test]

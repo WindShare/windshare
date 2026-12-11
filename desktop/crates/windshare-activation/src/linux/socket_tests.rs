@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    Activation, ActivationToken, EntrySource, InstallChannel, IntentId, Phase, Reply, Request,
-    Server, ShareIntent,
+    Activation, ActivationToken, EntrySource, ForegroundPresentation, InstallChannel, IntentId,
+    Phase, Reply, Request, Server, ShareIntent,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -154,10 +154,10 @@ fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token(
         Request::Activate {
             instance: target,
             activation,
-            activation_token,
+            foreground,
         } => {
             assert_eq!(target, instance);
-            capture.lock().unwrap().push((activation, activation_token));
+            capture.lock().unwrap().push((activation, foreground));
             Reply::Accepted { instance }
         }
     })
@@ -191,7 +191,10 @@ fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token(
     }
     assert_eq!(
         *received.lock().unwrap(),
-        vec![(activation.clone(), Some(tok1)), (activation, Some(tok2)),]
+        vec![
+            (activation.clone(), ForegroundPresentation::WithToken(tok1)),
+            (activation, ForegroundPresentation::WithToken(tok2)),
+        ]
     );
 }
 

@@ -101,7 +101,7 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
 
     let envelope = DispatchEnvelope {
         activation: Activation::ShowWindow,
-        activation_token: Some(valid),
+        activation_token: Some(valid.clone()),
     };
     assert_eq!(
         protocol::decode::<DispatchEnvelope>(&protocol::encode(&envelope).unwrap()).unwrap(),
@@ -109,6 +109,25 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
     );
     let malformed = br#"{"activation":{"kind":"show_window"},"activation_token":"bad\ntoken"}"#;
     assert!(protocol::decode::<DispatchEnvelope>(malformed).is_err());
+
+    for foreground in [
+        ForegroundPresentation::AlreadyHandled,
+        ForegroundPresentation::Focus,
+        ForegroundPresentation::WithToken(valid),
+    ] {
+        let request = Request::Activate {
+            instance: IntentId::new(),
+            activation: Activation::ShowWindow,
+            foreground: foreground.clone(),
+        };
+        let decoded: Request = protocol::decode(&protocol::encode(&request).unwrap()).unwrap();
+        assert!(matches!(
+            decoded,
+            Request::Activate { foreground: actual, .. } if actual == foreground
+        ));
+    }
+    let malformed_request = br#"{"request":"activate","instance":"00000000-0000-0000-0000-000000000000","activation":{"kind":"show_window"},"foreground":{"mode":"with_token","token":"bad\ntoken"}}"#;
+    assert!(protocol::decode::<Request>(malformed_request).is_err());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::{
     Runtime,
-    application::{Application, Presentation},
+    application::{Application, ForegroundRequest},
     session::QuitState,
 };
 use crate::{
@@ -26,26 +26,55 @@ impl Desktop {
         .detach();
     }
 
-    pub fn consume_activations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Drains queued shares and external foreground requests.
+    ///
+    /// Returns `true` when foreground presentation was scheduled so in-app
+    /// callers do not issue a competing fallback activation request.
+    pub fn consume_activations(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Runtime::Native(session) = &mut self.runtime else {
-            return;
+            return false;
         };
         let pending = session.application.drain_pending();
-        if pending.items.is_empty() && pending.activation_token.is_none() {
-            return;
+        if pending.is_empty() {
+            return false;
         }
-        for presentation in pending.items {
-            if let Presentation::Share(id) = presentation {
-                self.present_native_operation(&id, window, cx);
-            }
+        for operation_id in pending.shares {
+            self.present_native_operation(&operation_id, window, cx);
         }
-        let token = pending.activation_token;
+        let Some(foreground) = pending.foreground else {
+            return false;
+        };
+        Self::present_window_foreground(foreground, window, cx)
+    }
+
+    pub(super) fn window_is_foreground(window: &Window) -> bool {
+        window.is_visible() && window.is_window_active()
+    }
+
+    pub(super) fn present_window_foreground(
+        foreground: ForegroundRequest,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let token = foreground.into_token();
+        // Always consume a compositor activation token (to end Wayland launch
+        // feedback even if focused), but skip redundant tokenless activation
+        // when the window is already visible and focused.
+        if token.is_none() && Self::window_is_foreground(window) {
+            tracing::debug!(event = "desktop.foreground_skipped_already_active");
+            return false;
+        }
         window.defer(cx, move |window, _| {
+            if token.is_none() && Self::window_is_foreground(window) {
+                tracing::debug!(event = "desktop.foreground_skipped_already_active_deferred");
+                return;
+            }
             if !windshare_activation::present_window(window, token.as_ref()) {
                 window.activate_window();
             }
         });
         cx.activate(true);
+        true
     }
 
     pub(super) fn present_native_operation(

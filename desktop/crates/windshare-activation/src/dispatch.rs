@@ -1,5 +1,6 @@
 use crate::{
-    Activation, ActivationToken, EntrySource, IntentId, Phase, Reply, Request,
+    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, Phase, Reply,
+    Request,
     server::{ExchangeFailure, exchange},
     transport::{ExitOutcome, OwnerProcess, Transport},
 };
@@ -38,13 +39,14 @@ pub fn deliver<T: Transport>(
 fn deliver_with_options<T: Transport>(
     transport: &T,
     activation: &Activation,
-    mut activation_token: Option<ActivationToken>,
+    activation_token: Option<ActivationToken>,
     executable: &Path,
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let deadline = started + timeout;
+    let mut foreground = ForegroundPresentation::from_token(activation_token);
     let mut state = DeliveryState::<T::Process>::default();
     loop {
         anyhow::ensure!(
@@ -57,7 +59,7 @@ fn deliver_with_options<T: Transport>(
             .map_or(Request::Probe, |instance| Request::Activate {
                 instance,
                 activation: activation.clone(),
-                activation_token: activation_token.clone(),
+                foreground: foreground.clone(),
             });
         match exchange(transport, &request, deadline) {
             Ok(Reply::Accepted { instance: accepted }) => {
@@ -69,6 +71,7 @@ fn deliver_with_options<T: Transport>(
                     event = "activation.application_accepted",
                     instance = %accepted,
                     intent = ?activation_id(activation),
+                    foreground = foreground.mode_label(),
                     elapsed_ms = started.elapsed().as_millis()
                 );
                 return Ok(());
@@ -102,7 +105,7 @@ fn deliver_with_options<T: Transport>(
                 handle_exchange_failure(
                     transport,
                     activation,
-                    &mut activation_token,
+                    &mut foreground,
                     executable,
                     &request,
                     failure,
@@ -135,7 +138,7 @@ impl<P> Default for DeliveryState<P> {
 fn handle_exchange_failure<T: Transport>(
     transport: &T,
     activation: &Activation,
-    activation_token: &mut Option<ActivationToken>,
+    foreground: &mut ForegroundPresentation,
     executable: &Path,
     request: &Request,
     failure: ExchangeFailure,
@@ -178,15 +181,18 @@ fn handle_exchange_failure<T: Transport>(
             state.launches < MAX_OWNER_LAUNCHES,
             "WindShare exited repeatedly before becoming ready. Check the desktop log and retry."
         );
-        // Wayland xdg-activation tokens are single-use: hand the token to the
+        // Wayland xdg-activation tokens are single-use: hand any token to the
         // cold-started owner's environment (consumed by GPUI on initial window
-        // creation) and clear it so Activate does not replay a spent token.
-        let spawn_token = activation_token.take();
+        // creation) and transition to the transport's post-spawn foreground mode
+        // so Activate neither replays a spent token nor fights initial startup.
+        let spawn_token = foreground.token().cloned();
         state.child = Some(transport.spawn_owner(executable, spawn_token.as_ref())?);
+        *foreground = transport.foreground_after_spawn();
         state.launches += 1;
         tracing::info!(
             event = "activation.owner_launched",
             intent = ?activation_id(activation),
+            foreground = foreground.mode_label(),
             attempt = state.launches
         );
     }

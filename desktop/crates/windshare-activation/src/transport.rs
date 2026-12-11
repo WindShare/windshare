@@ -1,4 +1,4 @@
-use crate::ActivationToken;
+use crate::{ActivationToken, ForegroundPresentation};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{path::Path, process::Child, time::Instant};
 
@@ -70,4 +70,7 @@ pub trait Transport: Clone + Send + 'static {
         executable: &Path,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process>;
+    /// Foreground behavior for the follow-up `Activate` request after this
+    /// transport spawns a fresh owner process.
+    fn foreground_after_spawn(&self) -> ForegroundPresentation;
 }

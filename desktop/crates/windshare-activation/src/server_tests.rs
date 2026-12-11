@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    ActivationToken, IntentId, Phase, Reply, Request,
+    ActivationToken, ForegroundPresentation, IntentId, Phase, Reply, Request,
     transport::{AcceptOutcome, Channel, ExitOutcome, OwnerProcess, Transport},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -140,6 +140,10 @@ impl Transport for FakeTransport {
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
         Ok(FakeProcess)
+    }
+
+    fn foreground_after_spawn(&self) -> ForegroundPresentation {
+        ForegroundPresentation::AlreadyHandled
     }
 }
 

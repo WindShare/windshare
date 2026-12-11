@@ -45,9 +45,12 @@ pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
     };
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
     application.start(controller.clone());
-    // Cold-start Wayland `XDG_ACTIVATION_TOKEN` is consumed directly by GPUI on
-    // initial window creation; only warm handoffs carry a token via IPC.
-    application.submit(activation).map_err(RunError::Launch)?;
+    // Cold-start `ShowWindow` is handled directly by `cx.open_window` (which also
+    // consumes Wayland's `XDG_ACTIVATION_TOKEN`) and `cx.activate(true)` below.
+    // Only an initial share selection needs admission before the window opens.
+    if let Activation::ShareSelection(intent) = activation {
+        application.submit_share(intent).map_err(RunError::Launch)?;
+    }
     let application_controller = controller.clone();
     let event_application = application.clone();
     gpui_platform::application()
