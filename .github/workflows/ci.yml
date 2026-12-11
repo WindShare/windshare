@@ -369,8 +369,29 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'sparse-msix'
+          $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
           node desktop/package.mjs debug
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST -ErrorAction SilentlyContinue
+
+          # Merge both per-mode manifests into one artifact-wide SHA256SUMS file after the
+          # classic smoke test (which strictly expects a single-entry manifest) has completed.
+          $classicManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64'
+          $sparseManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
+          $combined = @(
+            Get-Content -LiteralPath $classicManifest
+            Get-Content -LiteralPath $sparseManifest
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object { ($_ -split '  ', 2)[1] }
+          $installers = @(Get-ChildItem -LiteralPath 'dist/desktop' -Filter '*.exe' -File)
+          if ($combined.Count -ne 2 -or $installers.Count -ne $combined.Count) {
+            throw "Expected 2 desktop installer checksum entries matching dist/desktop/*.exe (entries=$($combined.Count), installers=$($installers.Count))"
+          }
+          [IO.File]::WriteAllText(
+            (Resolve-Path -LiteralPath $classicManifest).Path,
+            ($combined -join "`n") + "`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Remove-Item -LiteralPath $sparseManifest -Force
 
           # Exercise the signed sparse-msix packaging pipeline (makeappx + signtool on binaries,
           # identity.msix, and setup .exe) in an isolated temp dir without uploading an untrusted cert build.
@@ -406,8 +427,7 @@ jobs:
           name: windshare-desktop-windows
           path: |
             dist/desktop/*.exe
-            dist/desktop/*.sha256
-            dist/desktop/SHA256SUMS-*
+            dist/desktop/SHA256SUMS-desktop-windows-amd64
 
   web:
     name: Web application

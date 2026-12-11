@@ -5,9 +5,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop } from './build.mjs';
-import { writeIdentity } from './install/identity.mjs';
+import { writeWindowsManifests } from './install/windows/metadata.mjs';
+import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
-import { resolveWindowsPackagingPlan } from './install/windows/inno.mjs';
 import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
 
@@ -244,7 +244,7 @@ async function packageDesktop(plan) {
       if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
       buildBundledWindCli(staging, windowsPlan);
       const identityDirectory = join(staging, 'identity');
-      await writeIdentity(identityDirectory, windowsConfig);
+      await writeWindowsManifests(identityDirectory, windowsConfig);
       const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';
       const assetArgs = [
         ...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
@@ -261,16 +261,18 @@ async function packageDesktop(plan) {
           join(staging, 'register-identity.ps1'),
         );
       }
-      const identityBuildArgs = [
+      const payloadPrepArgs = [
         '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', join(desktop, 'install', 'build-identity.ps1'),
+        '-File', join(desktop, 'install', 'windows', 'prepare-payload.ps1'),
         '-Directory', staging,
       ];
       if (windowsPlan.signingThumbprint) {
-        identityBuildArgs.push('-SigningThumbprint', windowsPlan.signingThumbprint);
+        payloadPrepArgs.push('-SigningThumbprint', windowsPlan.signingThumbprint);
       }
-      const identityBuild = spawnSync('powershell.exe', identityBuildArgs, { stdio: 'inherit' });
-      if (identityBuild.error || identityBuild.status !== 0) throw identityBuild.error ?? new Error('Identity package build failed');
+      const payloadPrep = spawnSync('powershell.exe', payloadPrepArgs, { stdio: 'inherit' });
+      if (payloadPrep.error || payloadPrep.status !== 0) {
+        throw payloadPrep.error ?? new Error('Windows payload preparation failed');
+      }
     }
 
     if (platform === 'linux') {

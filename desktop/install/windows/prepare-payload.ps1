@@ -44,8 +44,8 @@ function Invoke-Sdk([string]$Tool, [string[]]$Arguments) {
     & (Join-Path $tools $Tool) @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed with exit code $LASTEXITCODE" }
 }
-# Preserve GPUI's Common Controls, OS compatibility and heap declarations. Identity
-# augments the executable's runtime manifest; replacing it prevents Windows loading it.
+# Preserve GPUI's Common Controls, OS compatibility and heap declarations. The
+# packaging manifest augments the executable's runtime manifest; replacing it prevents Windows loading it.
 $baseline = Join-Path $Directory 'runtime.manifest'
 try {
     Invoke-Sdk 'mt.exe' @('-nologo', "-inputresource:$(Join-Path $Directory 'windshare.exe');#1", "-out:$baseline")
@@ -54,7 +54,7 @@ try {
     if (Test-Path -LiteralPath $baseline) { Remove-Item -LiteralPath $baseline }
 }
 if ($registrationMode -eq 'classic') {
-    Write-Output "event=windows_identity_prepared mode=classic channel=$($metadata.channel)"
+    Write-Output "event=windows_payload_prepared mode=classic channel=$($metadata.channel)"
     return
 }
 if (-not ($metadata.PSObject.Properties['sparsePackageMode']) -or ($metadata.sparsePackageMode -notin @('signed-msix', 'development-manifest'))) {
@@ -96,7 +96,7 @@ if ($sparsePackageMode -eq 'development-manifest') {
     }
     # Loose-manifest Developer Mode registration (Add-AppxPackage -Register AppxManifest.xml)
     # neither consumes identity.msix nor trusts ephemeral self-signed signatures.
-    Write-Output "event=windows_identity_prepared mode=sparse-msix sparse_mode=development-manifest channel=$($metadata.channel)"
+    Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=development-manifest channel=$($metadata.channel)"
     return
 }
 if (!$SigningThumbprint) {
@@ -122,4 +122,4 @@ try {
     if (Test-Path -LiteralPath $msixStage) { Remove-Item -LiteralPath $msixStage -Recurse -Force }
 }
 Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory 'identity.msix'))
-Write-Output "event=windows_identity_prepared mode=sparse-msix sparse_mode=signed-msix channel=$($metadata.channel)"
+Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=signed-msix channel=$($metadata.channel)"

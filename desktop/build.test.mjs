@@ -9,13 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { desktopArtifacts } from './build.mjs';
 import { resolveDesktopPackagingPlan } from './package.mjs';
 import {
-  identity,
   releaseVersionToWindowsVersion,
   resolveFourPartWindowsVersion,
-  writeIdentity,
-} from './install/identity.mjs';
+  windowsPackageMetadata,
+  writeWindowsManifests,
+} from './install/windows/metadata.mjs';
+import { resolveWindowsPackagingPlan, windowsInstallerFilename } from './install/windows/plan.mjs';
 import { selectNewestSdkTool } from './install/windows/build-installer.mjs';
-import { renderInnoScript, resolveWindowsPackagingPlan, windowsInstallerFilename } from './install/windows/inno.mjs';
+import { renderInnoScript } from './install/windows/inno.mjs';
 import { FALLBACK_DEB_DEPENDS, debPostinstScript, parseShlibDeps } from './install/linux/build-deb.mjs';
 import {
   DOLPHIN_LOCAL_PROTOCOLS,
@@ -41,17 +42,17 @@ import {
 const desktopDir = dirname(fileURLToPath(import.meta.url));
 
 test('development and release installations have distinct identities', async () => {
-  const development = identity({ registrationMode: 'sparse-msix', version: '0.1.0.1' });
-  const signedDevelopment = identity({
+  const development = windowsPackageMetadata({ registrationMode: 'sparse-msix', version: '0.1.0.1' });
+  const signedDevelopment = windowsPackageMetadata({
     channel: 'development',
     registrationMode: 'sparse-msix',
     sparsePackageMode: 'signed-msix',
     publisher: 'CN=Dev Test Cert',
     version: '0.1.0.1',
   });
-  const devDefault = identity({ version: '0.1.0.1' });
-  const release = identity({ channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
-  const classicRelease = identity({ channel: 'release', registrationMode: 'classic', version: '1.0.0.0' });
+  const devDefault = windowsPackageMetadata({ version: '0.1.0.1' });
+  const release = windowsPackageMetadata({ channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
+  const classicRelease = windowsPackageMetadata({ channel: 'release', registrationMode: 'classic', version: '1.0.0.0' });
   assert.equal(devDefault.registrationMode, 'classic');
   assert.equal(devDefault.sparsePackageMode, null);
   assert.equal(devDefault.publisher, null);
@@ -97,20 +98,20 @@ test('development and release installations have distinct identities', async () 
     { version: '1.0.65536.0' },
     { architecture: 'ia32' },
   ]) {
-    assert.throws(() => identity(options));
+    assert.throws(() => windowsPackageMetadata(options));
   }
 
   const stage = await mkdtemp(join(tmpdir(), 'windshare-win-identity-'));
   try {
     const classicDir = join(stage, 'classic');
-    await writeIdentity(classicDir, classicRelease);
+    await writeWindowsManifests(classicDir, classicRelease);
     assert.equal(existsSync(join(classicDir, 'AppxManifest.xml')), false);
     const classicManifest = await readFile(join(classicDir, 'windshare.manifest'), 'utf8');
     assert.doesNotMatch(classicManifest, /<msix\b/u);
     assert.match(classicManifest, /<longPathAware[^>]*>true<\/longPathAware>/u);
 
     const signedDir = join(stage, 'signed');
-    await writeIdentity(signedDir, release);
+    await writeWindowsManifests(signedDir, release);
     const signedAppx = await readFile(join(signedDir, 'AppxManifest.xml'), 'utf8');
     assert.match(signedAppx, /<DisplayName>WindShare<\/DisplayName>/u);
     assert.match(signedAppx, /<uap:VisualElements\s+AppListEntry="none"\s+DisplayName="WindShare"\s+Description="WindShare"/u);
@@ -119,7 +120,7 @@ test('development and release installations have distinct identities', async () 
     assert.match(signedManifest, /<msix\b[^>]*publisher="CN=Official Publisher"/u);
 
     const devSparseDir = join(stage, 'dev-sparse');
-    await writeIdentity(devSparseDir, development);
+    await writeWindowsManifests(devSparseDir, development);
     const devAppx = await readFile(join(devSparseDir, 'AppxManifest.xml'), 'utf8');
     assert.match(devAppx, /<DisplayName>WindShare \(Development\)<\/DisplayName>/u);
     assert.match(devAppx, /<uap:VisualElements\s+AppListEntry="none"\s+DisplayName="WindShare \(Development\)"\s+Description="WindShare \(Development\)"/u);

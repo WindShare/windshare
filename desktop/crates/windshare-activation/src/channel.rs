@@ -7,7 +7,7 @@ const INVALID_CHANNEL_MESSAGE: &str =
 
 /// Installation channel compiled into the desktop binaries, IPC scope, and shell extensions.
 ///
-/// Mirrors the `development | release` contract enforced by `desktop/install/identity.mjs`
+/// Mirrors the `development | release` contract enforced by `desktop/install/windows/metadata.mjs`
 /// and `desktop/install/linux/entries.mjs` so direct Cargo builds cannot diverge from
 /// packaged Windows or Linux installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

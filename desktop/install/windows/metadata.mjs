@@ -45,7 +45,7 @@ export function resolveFourPartWindowsVersion({ packageVersion = null, releaseVe
   return fromPackage ?? fromRelease ?? null;
 }
 
-export function identity({
+export function windowsPackageMetadata({
   channel = 'development',
   publisher,
   version,
@@ -117,8 +117,8 @@ export function identity({
 
 const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
 
-export async function writeIdentity(directory, configuration) {
-  const id = Object.fromEntries(
+export async function writeWindowsManifests(directory, configuration) {
+  const escaped = Object.fromEntries(
     Object.entries(configuration).map(([key, value]) => [key, value === null ? '' : xml(value)]),
   );
   await mkdir(directory, { recursive: true });
@@ -135,24 +135,24 @@ export async function writeIdentity(directory, configuration) {
  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
  IgnorableNamespaces="uap uap10 rescap com desktop4 desktop5">
- <Identity Name="${id.name}" Publisher="${id.publisher}" Version="${id.version}" ProcessorArchitecture="${id.architecture}" />
+ <Identity Name="${escaped.name}" Publisher="${escaped.publisher}" Version="${escaped.version}" ProcessorArchitecture="${escaped.architecture}" />
  <Properties>
-  <DisplayName>${id.displayName}</DisplayName><PublisherDisplayName>WindShare</PublisherDisplayName>
+  <DisplayName>${escaped.displayName}</DisplayName><PublisherDisplayName>WindShare</PublisherDisplayName>
   <Logo>Assets\\logo-50.png</Logo><uap10:AllowExternalContent>true</uap10:AllowExternalContent>
  </Properties>
  <Resources><Resource Language="en-us" /><Resource Language="zh-cn" /></Resources>
  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
  <Applications>
-  <Application Id="${id.applicationId}" Executable="windshare.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
-   <uap:VisualElements AppListEntry="none" DisplayName="${id.displayName}" Description="${id.displayName}" BackgroundColor="transparent"
+  <Application Id="${escaped.applicationId}" Executable="windshare.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+   <uap:VisualElements AppListEntry="none" DisplayName="${escaped.displayName}" Description="${escaped.displayName}" BackgroundColor="transparent"
     Square150x150Logo="Assets\\logo-150.png" Square44x44Logo="Assets\\logo-44.png" />
    <Extensions>
-    <com:Extension Category="windows.comServer"><com:ComServer><com:SurrogateServer DisplayName="${id.displayName}">
-     <com:Class Id="${id.clsid}" Path="windshare_shell.dll" ThreadingModel="STA" />
+    <com:Extension Category="windows.comServer"><com:ComServer><com:SurrogateServer DisplayName="${escaped.displayName}">
+     <com:Class Id="${escaped.clsid}" Path="windshare_shell.dll" ThreadingModel="STA" />
     </com:SurrogateServer></com:ComServer></com:Extension>
     <desktop4:Extension Category="windows.fileExplorerContextMenus"><desktop4:FileExplorerContextMenus>
-     <desktop5:ItemType Type="*"><desktop5:Verb Id="ShareWithWindShare" Clsid="${id.clsid}" /></desktop5:ItemType>
-     <desktop5:ItemType Type="Directory"><desktop5:Verb Id="ShareWithWindShare" Clsid="${id.clsid}" /></desktop5:ItemType>
+     <desktop5:ItemType Type="*"><desktop5:Verb Id="ShareWithWindShare" Clsid="${escaped.clsid}" /></desktop5:ItemType>
+     <desktop5:ItemType Type="Directory"><desktop5:Verb Id="ShareWithWindShare" Clsid="${escaped.clsid}" /></desktop5:ItemType>
     </desktop4:FileExplorerContextMenus></desktop4:Extension>
     <uap:Extension Category="windows.shareTarget"><uap:ShareTarget>
      <uap:SupportedFileTypes><uap:SupportsAnyFileType /></uap:SupportedFileTypes>
@@ -166,11 +166,11 @@ export async function writeIdentity(directory, configuration) {
 `);
   }
   const msixLine = configuration.registrationMode === 'sparse-msix'
-    ? ` <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="${id.publisher}" packageName="${id.name}" applicationId="${id.applicationId}" />\n`
+    ? ` <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="${escaped.publisher}" packageName="${escaped.name}" applicationId="${escaped.applicationId}" />\n`
     : '';
   await writeFile(join(directory, 'windshare.manifest'), `<?xml version="1.0" encoding="utf-8"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
- <assemblyIdentity version="${id.version}" name="WindShare.Desktop" type="win32" />
+ <assemblyIdentity version="${escaped.version}" name="WindShare.Desktop" type="win32" />
  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges>
   <requestedExecutionLevel level="asInvoker" uiAccess="false" />
  </requestedPrivileges></security></trustInfo>
@@ -180,5 +180,7 @@ export async function writeIdentity(directory, configuration) {
  </windowsSettings></application>
 ${msixLine}</assembly>
 `);
+  // Always written into the staging directory so prepare-payload.ps1 has one structured
+  // metadata input; Inno Setup only ships identity/identity.json into {app} for sparse-msix.
   await writeFile(join(directory, 'identity.json'), JSON.stringify(configuration, null, 2) + '\n');
 }

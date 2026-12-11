@@ -3,7 +3,8 @@ import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { renderInnoScript, windowsInstallerFilename } from './inno.mjs';
+import { renderInnoScript } from './inno.mjs';
+import { windowsInstallerFilename } from './plan.mjs';
 
 const WINDOWS_SDK_VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/u;
 
