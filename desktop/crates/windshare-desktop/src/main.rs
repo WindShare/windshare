@@ -54,7 +54,7 @@ fn is_ci_env(value: Option<&OsStr>) -> bool {
 }
 
 const fn should_show_failure_dialog(error: &live::RunError, context: FailureDialogContext) -> bool {
-    // Only pre-window interactive launch failures need a native modal dialog;
+    // Only pre-window user-facing launch failures need a native modal dialog;
     // post-close shutdown failures, diagnostic probes, and CI runs must never
     // block exit waiting for human dismissal.
     if !matches!(error, live::RunError::Launch(_))
@@ -113,7 +113,7 @@ fn run_linux_dispatch(endpoint: &str) -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => report_run_error(
             &live::RunError::Launch(error.to_string()),
-            LaunchKind::Interactive,
+            LaunchKind::UserFacing,
         ),
     }
 }

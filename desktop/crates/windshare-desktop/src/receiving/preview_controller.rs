@@ -549,17 +549,16 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((origin, session_id)) = self
+        if self
             .receive_ui
             .active_preview()
-            .filter(|active| active.generation == generation)
-            .map(|active| (active.origin, active.session_id.clone()))
-        else {
+            .is_none_or(|active| active.generation != generation)
+        {
             if let FetchOutcome::Ready(DecodedPreview::Image { image, .. }) = outcome {
                 cx.drop_image(image, Some(window));
             }
             return;
-        };
+        }
 
         match outcome {
             FetchOutcome::Ready(DecodedPreview::Image {
@@ -611,33 +610,27 @@ impl Desktop {
                 self.clear_receive_preview(window, cx);
             }
             FetchOutcome::Failed(reason) => {
-                self.apply_failed_receive_preview(
-                    generation,
-                    automatic,
-                    origin,
-                    &session_id,
-                    reason,
-                    window,
-                    cx,
-                );
+                self.apply_failed_receive_preview(automatic, reason, window, cx);
             }
         }
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply_failed_receive_preview(
         &mut self,
-        generation: u64,
         automatic: bool,
-        origin: PreviewOrigin,
-        session_id: &str,
         reason: PreviewFailureReason,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(active) = self.receive_ui.active_preview() else {
+            return;
+        };
+        let generation = active.generation;
+        let origin = active.origin;
         let source_changed = reason.is_source_changed();
-        let session_source_changed = self.is_single_file_source_changed_for_session(session_id, cx);
+        let session_source_changed =
+            self.is_single_file_source_changed_for_session(&active.session_id, cx);
         // Reconcile the WS-before-HTTP race with the same drift policy used on snapshot
         // arrival so a stale non-drift error card never coexists with the needs-new-link banner.
         if session_source_changed

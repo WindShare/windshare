@@ -268,6 +268,22 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
     assert.equal(run.status, 0, run.stderr);
     assert.equal(existsSync(soloUca), false);
 
+    // Paths containing `%` must double `%` so Thunar never expands `%d`/`%f` field codes.
+    const percentUca = join(root, 'percent-config', 'Thunar', 'uca.xml');
+    run = spawnSync(python, [
+      script, 'install', percentUca, 'windshare-share-selection',
+      'Share with WindShare', 'top.ourworld.WindShare', '/home/100%dev/windshare',
+    ], { env: emptyXdgEnv, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(await readFile(percentUca, 'utf8'), /<command>\/home\/100%%dev\/windshare --file-manager-share %F<\/command>/u);
+
+    run = spawnSync(python, [
+      script, 'install', percentUca, 'windshare-share-selection',
+      'Share with WindShare', 'top.ourworld.WindShare', '/home/alice/100%dev Apps/windshare',
+    ], { env: emptyXdgEnv, encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(await readFile(percentUca, 'utf8'), /<command>'\/home\/alice\/100%%dev Apps\/windshare' --file-manager-share %F<\/command>/u);
+
     // Malformed user XML is never silently clobbered.
     const brokenUca = join(root, 'broken', 'uca.xml');
     await mkdir(dirname(brokenUca), { recursive: true });
@@ -371,11 +387,36 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     await mkdir(xdgData, { recursive: true });
     await mkdir(xdgConfig, { recursive: true });
 
+    // A malformed user Thunar uca.xml must warn and preserve the file without aborting the install.
+    const hasPython3 = spawnSync('python3', ['--version'], { stdio: 'ignore' }).status === 0;
+    const thunarUca = join(xdgConfig, 'Thunar', 'uca.xml');
+    const brokenUcaContent = '<actions><action><name>Unclosed';
+    if (hasPython3) {
+      await mkdir(dirname(thunarUca), { recursive: true });
+      await writeFile(thunarUca, brokenUcaContent);
+    }
+
     run = spawnSync('bash', [join(staging, 'install.sh'), '--user'], {
       env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stdout, /WindShare \(release\) installed to/u);
+    if (hasPython3) {
+      assert.match(run.stderr, /Warning: skipped XFCE Thunar integration/u);
+      assert.ok(run.stderr.includes(thunarUca));
+      assert.equal(await readFile(thunarUca, 'utf8'), brokenUcaContent);
+
+      // Once uca.xml is valid again, re-running install.sh updates Thunar with `%%`-escaped paths.
+      await writeFile(thunarUca, '<?xml version="1.0" encoding="UTF-8"?>\n<actions/>\n');
+      run = spawnSync('bash', [join(staging, 'install.sh'), '--user'], {
+        env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+        encoding: 'utf8',
+      });
+      assert.equal(run.status, 0, run.stderr);
+      const expectedThunarExe = `'${join(home, '.local', 'lib', 'windshare', id.channel, 'windshare').replaceAll('%', '%%')}'`;
+      assert.ok((await readFile(thunarUca, 'utf8')).includes(`<command>${expectedThunarExe} --file-manager-share %F</command>`));
+    }
 
     const userKf6 = join(xdgData, 'kio', 'servicemenus', id.serviceMenuName);
     const userKf5 = join(xdgData, 'kservices5', 'ServiceMenus', id.serviceMenuName);

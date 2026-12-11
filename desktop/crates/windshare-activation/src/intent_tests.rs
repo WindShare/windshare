@@ -47,9 +47,9 @@ fn ipc_preserves_non_utf8_unix_paths_for_explicit_host_rejection() {
 fn command_line_resolves_in_the_invoking_directory_without_scanning() {
     let cwd = root("invoker");
     let args = ["--compact", "--live-share", "资料.txt", "missing/folder"].map(OsString::from);
-    assert_eq!(launch::classify(&args), launch::LaunchKind::Interactive);
+    assert_eq!(launch::classify(&args), launch::LaunchKind::UserFacing);
     let parsed = launch::parse(args, &cwd).unwrap();
-    assert_eq!(parsed.kind(), launch::LaunchKind::Interactive);
+    assert_eq!(parsed.kind(), launch::LaunchKind::UserFacing);
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact,
@@ -66,12 +66,12 @@ fn command_line_resolves_in_the_invoking_directory_without_scanning() {
 }
 
 #[test]
-fn file_manager_launch_preserves_mixed_roots_dash_names_and_interactive_kind() {
+fn file_manager_launch_preserves_mixed_roots_dash_names_and_user_facing_kind() {
     let cwd = root("invoker");
     let args = ["--file-manager-share", "-weird.txt", "--host-check"].map(OsString::from);
-    assert_eq!(launch::classify(&args), launch::LaunchKind::Interactive);
+    assert_eq!(launch::classify(&args), launch::LaunchKind::UserFacing);
     let parsed = launch::parse(args, &cwd).unwrap();
-    assert_eq!(parsed.kind(), launch::LaunchKind::Interactive);
+    assert_eq!(parsed.kind(), launch::LaunchKind::UserFacing);
     let launch::Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact,
@@ -156,36 +156,33 @@ fn invalid_and_oversized_selections_are_never_truncated() {
 fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
     let cwd = root("invoker");
     for (args, expected_kind) in [
-        (vec!["--live-share"], launch::LaunchKind::Interactive),
-        (
-            vec!["--file-manager-share"],
-            launch::LaunchKind::Interactive,
-        ),
+        (vec!["--live-share"], launch::LaunchKind::UserFacing),
+        (vec!["--file-manager-share"], launch::LaunchKind::UserFacing),
         (
             vec!["--compact", "--file-manager-share"],
-            launch::LaunchKind::Interactive,
+            launch::LaunchKind::UserFacing,
         ),
         (
             vec!["--compact", "--dispatch", "not-a-uuid"],
-            launch::LaunchKind::Interactive,
+            launch::LaunchKind::UserFacing,
         ),
         (
             vec!["--dispatch", "--host-check"],
-            launch::LaunchKind::Interactive,
+            launch::LaunchKind::UserFacing,
         ),
         (
             vec!["--preview", "--live-share", "file"],
-            launch::LaunchKind::Interactive,
+            launch::LaunchKind::UserFacing,
         ),
         (
             vec!["--preview", "--file-manager-share", "file"],
-            launch::LaunchKind::Interactive,
+            launch::LaunchKind::UserFacing,
         ),
         (
             vec!["--share-delay-ms=invalid", "--host-check"],
-            launch::LaunchKind::Interactive,
+            launch::LaunchKind::UserFacing,
         ),
-        (vec!["--unknown"], launch::LaunchKind::Interactive),
+        (vec!["--unknown"], launch::LaunchKind::UserFacing),
         (vec!["--host-check", "file"], launch::LaunchKind::Diagnostic),
         (
             vec!["--compact", "--identity-check", "extra"],
@@ -212,11 +209,11 @@ fn empty_startup_selection_and_conflicting_modes_preserve_launch_kind() {
     let literal_flag_file = ["--live-share", "--host-check"].map(OsString::from);
     assert_eq!(
         launch::classify(&literal_flag_file),
-        launch::LaunchKind::Interactive
+        launch::LaunchKind::UserFacing
     );
     assert_eq!(
         launch::parse(literal_flag_file, &cwd).unwrap().kind(),
-        launch::LaunchKind::Interactive
+        launch::LaunchKind::UserFacing
     );
 }
 

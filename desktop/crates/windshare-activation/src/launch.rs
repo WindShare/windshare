@@ -21,10 +21,10 @@ pub enum Launch {
 }
 
 /// Distinguishes headless diagnostic probes (`--host-check`, `--identity-check`)
-/// from interactive application launches.
+/// from user-facing launches (application windows, share intents, and shell handoffs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchKind {
-    Interactive,
+    UserFacing,
     Diagnostic,
 }
 
@@ -35,10 +35,10 @@ pub struct ParseError {
 }
 
 impl ParseError {
-    const fn interactive(message: String) -> Self {
+    const fn user_facing(message: String) -> Self {
         Self {
             message,
-            kind: LaunchKind::Interactive,
+            kind: LaunchKind::UserFacing,
         }
     }
 
@@ -63,7 +63,7 @@ impl Launch {
         match self {
             Self::HostCheck | Self::IdentityCheck => LaunchKind::Diagnostic,
             Self::Application { .. } | Self::Dispatch { .. } | Self::Preview { .. } => {
-                LaunchKind::Interactive
+                LaunchKind::UserFacing
             }
         }
     }
@@ -73,7 +73,7 @@ const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
 const SHARE_DELAY_FLAG_PREFIX: &str = "--share-delay-ms=";
 
 /// Classifies leading flags before full argument parsing so platform startup
-/// hooks and pre-parse errors skip interactive handling for diagnostic probes
+/// hooks and pre-parse errors skip user-facing handling for diagnostic probes
 /// without treating positional file paths as flags.
 pub fn classify(arguments: &[OsString]) -> LaunchKind {
     for argument in arguments {
@@ -81,10 +81,10 @@ pub fn classify(arguments: &[OsString]) -> LaunchKind {
             Some("--host-check" | "--identity-check") => return LaunchKind::Diagnostic,
             Some("--compact" | "--preview") => {}
             Some(value) if matches!(parse_share_delay(value), Some(Ok(_))) => {}
-            _ => return LaunchKind::Interactive,
+            _ => return LaunchKind::UserFacing,
         }
     }
-    LaunchKind::Interactive
+    LaunchKind::UserFacing
 }
 
 /// Extracts the `--dispatch <endpoint>` identifier when `arguments` select
@@ -121,27 +121,27 @@ pub fn parse(
             Some("--dispatch") => {
                 let endpoint = arguments
                     .next()
-                    .ok_or_else(|| ParseError::interactive("Missing dispatcher endpoint".into()))?
+                    .ok_or_else(|| ParseError::user_facing("Missing dispatcher endpoint".into()))?
                     .into_string()
-                    .map_err(|_| ParseError::interactive("Invalid dispatcher endpoint".into()))?;
+                    .map_err(|_| ParseError::user_facing("Invalid dispatcher endpoint".into()))?;
                 uuid::Uuid::parse_str(&endpoint)
-                    .map_err(|_| ParseError::interactive("Invalid dispatcher endpoint".into()))?;
+                    .map_err(|_| ParseError::user_facing("Invalid dispatcher endpoint".into()))?;
                 return exclusive(arguments, Launch::Dispatch { endpoint })
-                    .map_err(ParseError::interactive);
+                    .map_err(ParseError::user_facing);
             }
             Some("--compact") => compact = true,
             Some("--preview") => preview = true,
             Some("--live-share") if !preview => {
                 return share_launch(arguments, cwd, EntrySource::CommandLine, compact)
-                    .map_err(ParseError::interactive);
+                    .map_err(ParseError::user_facing);
             }
             Some("--file-manager-share") if !preview => {
                 return share_launch(arguments, cwd, EntrySource::FileManager, compact)
-                    .map_err(ParseError::interactive);
+                    .map_err(ParseError::user_facing);
             }
             Some(value) => match parse_share_delay(value) {
                 Some(Ok(parsed)) => delay_ms = parsed,
-                Some(Err(message)) => return Err(ParseError::interactive(message.into())),
+                Some(Err(message)) => return Err(ParseError::user_facing(message.into())),
                 None => return Err(unsupported_argument(argument.as_os_str())),
             },
             None => return Err(unsupported_argument(argument.as_os_str())),
@@ -166,7 +166,7 @@ fn parse_share_delay(value: &str) -> Option<Result<u64, &'static str>> {
 }
 
 fn unsupported_argument(argument: &OsStr) -> ParseError {
-    ParseError::interactive(format!(
+    ParseError::user_facing(format!(
         "Unsupported launch argument: {}",
         argument.display()
     ))

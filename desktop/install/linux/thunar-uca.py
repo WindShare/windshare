@@ -60,7 +60,10 @@ def add_action(root: ET.Element, unique_id: str, name: str, icon: str, executabl
     ET.SubElement(action, "name").text = name
     ET.SubElement(action, "submenu").text = ""
     ET.SubElement(action, "unique-id").text = unique_id
-    ET.SubElement(action, "command").text = f"{shlex.quote(executable)} --file-manager-share %F"
+    # Thunar expands `%` field codes before passing `<command>` to `/bin/sh -c`,
+    # even inside single quotes, so literal `%` in executable paths must be doubled.
+    escaped_executable = shlex.quote(executable).replace("%", "%%")
+    ET.SubElement(action, "command").text = f"{escaped_executable} --file-manager-share %F"
     ET.SubElement(action, "description").text = ""
     ET.SubElement(action, "range").text = "*"
     ET.SubElement(action, "patterns").text = "*"

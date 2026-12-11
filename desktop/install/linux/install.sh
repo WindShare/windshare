@@ -256,7 +256,11 @@ else
     case "$(preferred_locale)" in
       zh*|ZH*) LABEL="$ACTION_LABEL_ZH" ;;
     esac
-    python3 "$TARGET_APP_DIR/thunar-uca.py" install "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" "$LABEL" "$APP_ID" "$APP_DIR/windshare"
+    # Keep optional Thunar integration best-effort so malformed user XML never
+    # leaves the core desktop install without refreshed desktop/icon caches.
+    if ! python3 "$TARGET_APP_DIR/thunar-uca.py" install "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" "$LABEL" "$APP_ID" "$APP_DIR/windshare"; then
+      echo "Warning: skipped XFCE Thunar integration; check ${THUNAR_UCA} and re-run install.sh after fixing it." >&2
+    fi
   fi
 fi
 
