@@ -91,10 +91,11 @@ fn scope_resolution_rejects_headless_sessions_before_touching_runtime_dir() {
 }
 
 #[test]
-fn dialog_candidates_respect_desktop_environment_and_escape_markup_and_dashes() {
+fn dialog_candidates_respect_desktop_environment_wrapping_and_dash_safety() {
     let message = "-bad & <script>";
     let gnome = notify::dialog_candidates(Some("ubuntu:GNOME"), message);
     assert_eq!(gnome[0].program, "zenity");
+    assert!(!gnome[0].args.iter().any(|arg| arg == "--no-wrap"));
     assert!(gnome[0].args.iter().any(|arg| arg == "--no-markup"));
     assert!(
         gnome[0]

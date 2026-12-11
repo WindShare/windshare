@@ -134,6 +134,8 @@ pub struct GObjectSymbols {
     pub free: unsafe extern "C" fn(*mut c_void),
     pub object_unref: unsafe extern "C" fn(*mut c_void),
     pub file_get_path: unsafe extern "C" fn(*mut GFile) -> *mut c_char,
+    pub filename_from_uri:
+        Option<unsafe extern "C" fn(*const c_char, *mut *mut c_char, *mut c_void) -> *mut c_char>,
 }
 
 pub struct NautilusSymbols {
@@ -147,6 +149,8 @@ pub struct NautilusSymbols {
     pub file_info_list_copy: unsafe extern "C" fn(*mut GList) -> *mut GList,
     pub file_info_list_free: unsafe extern "C" fn(*mut GList),
     pub file_info_get_location: unsafe extern "C" fn(*mut NautilusFileInfo) -> *mut GFile,
+    pub file_info_get_activation_uri:
+        Option<unsafe extern "C" fn(*mut NautilusFileInfo) -> *mut c_char>,
 }
 
 pub struct GtkLaunchSymbols {
@@ -246,6 +250,10 @@ fn resolve_gobject_symbols() -> Option<GObjectSymbols> {
             c"g_file_get_path",
             unsafe extern "C" fn(*mut GFile) -> *mut c_char
         )?,
+        filename_from_uri: load_sym!(
+            c"g_filename_from_uri",
+            unsafe extern "C" fn(*const c_char, *mut *mut c_char, *mut c_void) -> *mut c_char
+        ),
     })
 }
 
@@ -276,6 +284,10 @@ fn resolve_nautilus_symbols() -> Option<NautilusSymbols> {
             c"nautilus_file_info_get_location",
             unsafe extern "C" fn(*mut NautilusFileInfo) -> *mut GFile
         )?,
+        file_info_get_activation_uri: load_sym!(
+            c"nautilus_file_info_get_activation_uri",
+            unsafe extern "C" fn(*mut NautilusFileInfo) -> *mut c_char
+        ),
     })
 }
 

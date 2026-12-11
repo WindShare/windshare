@@ -104,14 +104,14 @@ fn spawn_dialog_candidate(candidate: &DialogCommand, path_var: Option<&OsStr>) -
     }
 }
 
-/// Orders desktop dialog helpers according to the active environment and constructs
-/// argument vectors immune to Pango markup interpretation and leading-dash messages.
+/// Orders desktop dialog helpers according to the active environment, disables Pango
+/// markup on `zenity` while letting dialogs wrap long lines natively, and isolates
+/// leading-dash messages via `--flag=value` or `--`.
 pub(super) fn dialog_candidates(desktop_env: Option<&str>, message: &str) -> Vec<DialogCommand> {
     let zenity = DialogCommand {
         program: "zenity",
         args: vec![
             "--error".into(),
-            "--no-wrap".into(),
             "--no-markup".into(),
             format!("--title={TITLE}"),
             format!("--text={message}"),

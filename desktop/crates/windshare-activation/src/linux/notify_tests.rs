@@ -56,7 +56,6 @@ fn spawn_failure_dialog_returns_without_blocking_when_dialog_helper_stays_open()
         lines,
         vec![
             "--error",
-            "--no-wrap",
             "--no-markup",
             "--title=WindShare",
             "--text=-bad & <text>",

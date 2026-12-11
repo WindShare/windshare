@@ -157,6 +157,8 @@ test('Linux channel identities and file manager integration entries stay isolate
 
   const script = nautilusScript(dev, exe);
   assert.match(script, /NAUTILUS_SCRIPT_SELECTED_FILE_PATHS/u);
+  assert.match(script, /NAUTILUS_SCRIPT_SELECTED_URIS/u);
+  assert.doesNotMatch(script, /--no-wrap/u);
   assert.match(script, /--no-markup/u);
   assert.match(script, /exit 1/u);
   assert.match(script, /exec '\/opt\/Wind Share\/windshare' --file-manager-share "\$\{paths\[@\]\}"/u);
@@ -712,6 +714,81 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       assert.equal(run.status, 0, run.stderr);
       assert.equal(existsSync(thunarUca), false);
     }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('Nautilus script ignores positional args when Nautilus supplies only non-local URIs', async t => {
+  if (process.platform !== 'linux') {
+    t.skip('Nautilus script execution requires Linux bash');
+    return;
+  }
+  const id = linuxIdentity({ channel: 'development', version: '0.1.0' });
+  const root = await mkdtemp(join(tmpdir(), 'windshare-nautilus-script-'));
+  try {
+    const fakeBin = join(root, 'bin');
+    await mkdir(fakeBin, { recursive: true });
+    const invokedLog = join(root, 'windshare-args.txt');
+    const zenityLog = join(root, 'zenity-args.txt');
+    const fakeWindshare = join(fakeBin, 'windshare');
+    await writeFile(fakeWindshare, `#!/bin/sh\nprintf '%s\\n' "$@" > '${invokedLog}'\n`);
+    await chmod(fakeWindshare, 0o755);
+    const fakeZenity = join(fakeBin, 'zenity');
+    await writeFile(fakeZenity, `#!/bin/sh\nprintf '%s\\n' "$@" > '${zenityLog}'\n`);
+    await chmod(fakeZenity, 0o755);
+
+    const scriptPath = join(root, 'share.sh');
+    await writeFile(scriptPath, nautilusScript(id, fakeWindshare));
+    await chmod(scriptPath, 0o755);
+
+    const baseEnv = {
+      PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
+      HOME: root,
+    };
+
+    // Non-local Nautilus selection: SELECTED_FILE_PATHS is empty while SELECTED_URIS is non-empty,
+    // so bogus positional args (e.g. remote/recent relative names) must not reach windshare.
+    let res = spawnSync('bash', [scriptPath, 'synthetic-recent-id'], {
+      env: {
+        ...baseEnv,
+        NAUTILUS_SCRIPT_SELECTED_FILE_PATHS: '',
+        NAUTILUS_SCRIPT_SELECTED_URIS: 'recent:///synthetic-recent-id\n',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 1);
+    assert.equal(existsSync(invokedLog), false);
+    const zenityArgs = (await readFile(zenityLog, 'utf8')).trim().split('\n');
+    assert.ok(zenityArgs.includes('--error'));
+    assert.ok(zenityArgs.includes('--no-markup'));
+    assert.ok(!zenityArgs.includes('--no-wrap'));
+
+    // Normal Nautilus local selection forwards SELECTED_FILE_PATHS.
+    res = spawnSync('bash', [scriptPath, 'ignored-basename'], {
+      env: {
+        ...baseEnv,
+        NAUTILUS_SCRIPT_SELECTED_FILE_PATHS: '/tmp/a file.txt\n/tmp/b.txt\n',
+        NAUTILUS_SCRIPT_SELECTED_URIS: 'file:///tmp/a%20file.txt\nfile:///tmp/b.txt\n',
+      },
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(
+      (await readFile(invokedLog, 'utf8')).trim().split('\n'),
+      ['--file-manager-share', '/tmp/a file.txt', '/tmp/b.txt'],
+    );
+
+    // Manual invocation outside Nautilus (no NAUTILUS_SCRIPT_* vars) keeps positional "$@" fallback.
+    res = spawnSync('bash', [scriptPath, '/tmp/manual.txt'], {
+      env: baseEnv,
+      encoding: 'utf8',
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(
+      (await readFile(invokedLog, 'utf8')).trim().split('\n'),
+      ['--file-manager-share', '/tmp/manual.txt'],
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }

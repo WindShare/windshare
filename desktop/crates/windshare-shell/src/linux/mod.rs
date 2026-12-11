@@ -3,13 +3,17 @@
 mod command;
 mod ffi;
 
+#[cfg(test)]
+#[path = "mod_tests.rs"]
+mod tests;
+
 use ffi::{
     GCallback, GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeModule, GTypeQuery,
     NautilusFileInfo, NautilusMenuItem, NautilusMenuProvider, NautilusMenuProviderInterface,
     Symbols, symbols,
 };
 use std::{
-    ffi::{CStr, CString, OsString, c_int, c_uint, c_void},
+    ffi::{CStr, CString, OsString, c_char, c_int, c_uint, c_void},
     os::unix::ffi::OsStringExt,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -337,23 +341,11 @@ unsafe fn collect_local_paths(
         if node.data.is_null() {
             anyhow::bail!("A selected item could not be resolved to a local path");
         }
-        // SAFETY: Each `GList` element is a `NautilusFileInfo*`; returned `GFile` and path are freed.
+        let file = node.data.cast::<NautilusFileInfo>();
+        // SAFETY: `file` is a live `NautilusFileInfo*` element from Nautilus's `GList`.
         let path = unsafe {
-            let location =
-                (syms.nautilus.file_info_get_location)(node.data.cast::<NautilusFileInfo>());
-            if location.is_null() {
-                None
-            } else {
-                let raw = (syms.gobject.file_get_path)(location);
-                (syms.gobject.object_unref)(location.cast());
-                if raw.is_null() {
-                    None
-                } else {
-                    let bytes = CStr::from_ptr(raw).to_bytes().to_vec();
-                    (syms.gobject.free)(raw.cast());
-                    (!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes)))
-                }
-            }
+            resolve_location_local_path(syms, file)
+                .or_else(|| resolve_activation_local_path(syms, file))
         };
         let path = path.ok_or_else(|| {
             anyhow::anyhow!("One or more selected items are not local files or folders")
@@ -362,6 +354,86 @@ unsafe fn collect_local_paths(
     }
     anyhow::ensure!(!roots.is_empty(), "No selection was supplied");
     Ok(roots)
+}
+
+unsafe fn resolve_location_local_path(
+    syms: &Symbols,
+    file: *mut NautilusFileInfo,
+) -> Option<PathBuf> {
+    // SAFETY: `file` is a valid `NautilusFileInfo*`; returned `GFile` is unreffed below.
+    let location = unsafe { (syms.nautilus.file_info_get_location)(file) };
+    if location.is_null() {
+        return None;
+    }
+    // SAFETY: `location` is a live `GFile*`; `raw` is owned by the caller when non-null.
+    let raw = unsafe { (syms.gobject.file_get_path)(location) };
+    // SAFETY: Release the `GFile` reference obtained from `nautilus_file_info_get_location`.
+    unsafe { (syms.gobject.object_unref)(location.cast()) };
+    if raw.is_null() {
+        None
+    } else {
+        // SAFETY: `raw` is a non-null NUL-terminated path allocated by GLib.
+        unsafe { take_owned_path(syms.gobject.free, raw) }
+    }
+}
+
+/// Resolves virtual views such as GNOME Files Recent (`recent:///`) whose `GFile`
+/// location has no direct local path but whose activation URI targets a local `file://`
+/// resource. Uses `g_filename_from_uri` instead of `g_file_new_for_uri` so remote
+/// activation URIs never resolve through `GVfs` FUSE mounts.
+unsafe fn resolve_activation_local_path(
+    syms: &Symbols,
+    file: *mut NautilusFileInfo,
+) -> Option<PathBuf> {
+    let get_activation_uri = syms.nautilus.file_info_get_activation_uri?;
+    let filename_from_uri = syms.gobject.filename_from_uri?;
+    // SAFETY: `file` is a valid `NautilusFileInfo*`; returned URI is owned and freed below.
+    let raw_uri = unsafe { get_activation_uri(file) };
+    if raw_uri.is_null() {
+        return None;
+    }
+    let mut raw_hostname: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `raw_uri` is a NUL-terminated URI string; `raw_hostname` receives an optional
+    // GLib-allocated hostname string and `error` is nullable.
+    let raw_path =
+        unsafe { filename_from_uri(raw_uri, &raw mut raw_hostname, std::ptr::null_mut()) };
+    // SAFETY: `raw_uri` was allocated by Nautilus/GLib.
+    unsafe { (syms.gobject.free)(raw_uri.cast()) };
+    let is_local_host = if raw_hostname.is_null() {
+        true
+    } else {
+        // SAFETY: `raw_hostname` is a NUL-terminated string allocated by `g_filename_from_uri`.
+        let host = unsafe { CStr::from_ptr(raw_hostname) }.to_bytes();
+        let local = is_local_file_uri_host(host);
+        // SAFETY: `raw_hostname` was allocated by GLib.
+        unsafe { (syms.gobject.free)(raw_hostname.cast()) };
+        local
+    };
+    if raw_path.is_null() {
+        return None;
+    }
+    if !is_local_host {
+        // SAFETY: Reject non-local `file://other-host/...` URIs without leaking the path buffer.
+        unsafe { (syms.gobject.free)(raw_path.cast()) };
+        return None;
+    }
+    // SAFETY: `raw_path` is a non-null NUL-terminated path allocated by GLib.
+    unsafe { take_owned_path(syms.gobject.free, raw_path) }
+}
+
+unsafe fn take_owned_path(
+    free: unsafe extern "C" fn(*mut c_void),
+    raw: *mut c_char,
+) -> Option<PathBuf> {
+    // SAFETY: `raw` is a valid NUL-terminated byte string allocated by GLib.
+    let bytes = unsafe { CStr::from_ptr(raw) }.to_bytes().to_vec();
+    // SAFETY: `raw` was allocated by GLib and is freed exactly once here.
+    unsafe { free(raw.cast()) };
+    (!bytes.is_empty()).then(|| PathBuf::from(OsString::from_vec(bytes)))
+}
+
+const fn is_local_file_uri_host(host: &[u8]) -> bool {
+    host.is_empty() || host.eq_ignore_ascii_case(b"localhost")
 }
 
 fn acquire_wayland_activation_token(syms: &Symbols) -> Option<ActivationToken> {
