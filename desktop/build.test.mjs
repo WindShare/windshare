@@ -93,9 +93,19 @@ test('development and release installations have distinct identities', async () 
 
     const signedDir = join(stage, 'signed');
     await writeIdentity(signedDir, release);
-    assert.equal(existsSync(join(signedDir, 'AppxManifest.xml')), true);
+    const signedAppx = await readFile(join(signedDir, 'AppxManifest.xml'), 'utf8');
+    assert.match(signedAppx, /<DisplayName>WindShare<\/DisplayName>/u);
+    assert.match(signedAppx, /<uap:VisualElements\s+AppListEntry="none"\s+DisplayName="WindShare"\s+Description="WindShare"/u);
+    assert.match(signedAppx, /<com:SurrogateServer DisplayName="WindShare">/u);
     const signedManifest = await readFile(join(signedDir, 'windshare.manifest'), 'utf8');
     assert.match(signedManifest, /<msix\b[^>]*publisher="CN=Official Publisher"/u);
+
+    const devSparseDir = join(stage, 'dev-sparse');
+    await writeIdentity(devSparseDir, development);
+    const devAppx = await readFile(join(devSparseDir, 'AppxManifest.xml'), 'utf8');
+    assert.match(devAppx, /<DisplayName>WindShare \(Development\)<\/DisplayName>/u);
+    assert.match(devAppx, /<uap:VisualElements\s+AppListEntry="none"\s+DisplayName="WindShare \(Development\)"\s+Description="WindShare \(Development\)"/u);
+    assert.match(devAppx, /<com:SurrogateServer DisplayName="WindShare \(Development\)">/u);
   } finally {
     await rm(stage, { recursive: true, force: true });
   }
@@ -308,17 +318,44 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   assert.match(signedIss, /register-identity\.ps1/u);
   assert.match(signedIss, /Description: "Register File Explorer context menu and Windows Share"/u);
   assert.doesNotMatch(signedIss, /Windows package identity/u);
-  // Sparse MSIX validates Windows 11 before copying files and reports post-install failures
-  // cleanly via SuppressibleMsgBox + GetCustomSetupExitCode instead of unhandled RaiseException.
+  // Sparse MSIX validates Windows 11 before copying files, skips the finish page and post-install
+  // launch on registration failure, keeps registration vs unregistration failure copy distinct,
+  // and gates uninstall removal on HasInstalledSparsePackage with Abort on failure.
+  assert.match(signedIss, /Check: not IsRegistrationFailed$/mu);
+  assert.match(signedIss, /function HasInstalledSparsePackage\(/u);
   assert.match(signedIss, /function PrepareToInstall\(/u);
-  assert.match(signedIss, /function RunRegisterIdentity\(/u);
+  assert.match(signedIss, /function ShouldSkipPage\(PageID: Integer\): Boolean;/u);
+  assert.match(signedIss, /Result := \(PageID = wpFinished\) and RegistrationFailed;/u);
+  assert.match(signedIss, /function RunIdentityScript\(/u);
+  assert.match(signedIss, /function RegisterSparsePackage\(/u);
+  assert.match(signedIss, /function UnregisterSparsePackage\(/u);
+  assert.match(signedIss, /function UnregisterSparsePackageForUninstall: Boolean;/u);
+  assert.match(signedIss, /MB_ABORTRETRYIGNORE/u);
+  assert.match(signedIss, /if not UnregisterSparsePackageForUninstall then\s+Abort;/u);
+  assert.match(signedIss, /Type: filesandordirs; Name: "\{app\}\\identity\\microsoft\.system\.package\.metadata"/u);
   assert.match(signedIss, /function GetCustomSetupExitCode: Integer;/u);
   assert.doesNotMatch(signedIss, /RaiseException/u);
   assert.doesNotMatch(signedIss, /^\[UninstallRun\]/mu);
+  // Unregistration helper must never tell users that removing a package requires a certificate or Developer Mode.
+  const unregisterFn = signedIss.slice(
+    signedIss.indexOf('function UnregisterSparsePackage('),
+    signedIss.indexOf('function GetCustomSetupExitCode'),
+  );
+  assert.doesNotMatch(unregisterFn, /trusted certificate|Developer Mode/u);
   // Upgrading from unsigned classic to signed sparse-msix must remove stale classic HKCU shell entries.
   assert.match(signedIss, /Software\\Classes\\CLSID\\\{\{C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1\}"; Flags: dontcreatekey deletekey/u);
   assert.match(signedIss, /Software\\Classes\\AllFilesystemObjects\\shell\\WindShare\.Share"; Flags: dontcreatekey deletekey/u);
   assert.doesNotMatch(signedIss, /-DevelopmentRegistration/u);
+
+  const devSparseIss = renderInnoScript({
+    config: devSparse.config,
+    stagingDir: 'C:\\stage',
+    outputDir: 'C:\\out',
+    outputBaseName: 'windshare-desktop-windows-amd64-debug-sparse-msix',
+    displayVersion: devSparse.displayVersion,
+  });
+  assert.match(devSparseIss, /-DevelopmentRegistration/u);
+  assert.doesNotMatch(classicIss, /Check: not IsRegistrationFailed/u);
 
   const sdkStage = await mkdtemp(join(tmpdir(), 'windshare-win-sdk-'));
   try {

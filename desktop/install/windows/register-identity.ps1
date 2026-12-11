@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) {
 }
 $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
 if ($Uninstall) {
-    Get-AppxPackage -Name $metadata.name -ErrorAction SilentlyContinue | Remove-AppxPackage
+    Get-AppxPackage -Name $metadata.name | Remove-AppxPackage
     Write-Output "event=windows_identity_unregistered name=$($metadata.name)"
     return
 }

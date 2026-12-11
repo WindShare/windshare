@@ -106,6 +106,9 @@ export async function writeIdentity(directory, configuration) {
   );
   await mkdir(directory, { recursive: true });
   if (configuration.registrationMode === 'sparse-msix') {
+    // Inno Setup exclusively owns Start Menu shortcuts and Installed Apps uninstallation across
+    // both registration modes; the Sparse Package stays hidden (AppListEntry="none") as a pure
+    // Windows 11 identity and shell-integration sidecar.
     await writeFile(join(directory, 'AppxManifest.xml'), `<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -117,17 +120,17 @@ export async function writeIdentity(directory, configuration) {
  IgnorableNamespaces="uap uap10 rescap com desktop4 desktop5">
  <Identity Name="${id.name}" Publisher="${id.publisher}" Version="${id.version}" ProcessorArchitecture="${id.architecture}" />
  <Properties>
-  <DisplayName>WindShare</DisplayName><PublisherDisplayName>WindShare</PublisherDisplayName>
+  <DisplayName>${id.displayName}</DisplayName><PublisherDisplayName>WindShare</PublisherDisplayName>
   <Logo>Assets\\logo-50.png</Logo><uap10:AllowExternalContent>true</uap10:AllowExternalContent>
  </Properties>
  <Resources><Resource Language="en-us" /><Resource Language="zh-cn" /></Resources>
  <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
  <Applications>
   <Application Id="${id.applicationId}" Executable="windshare.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
-   <uap:VisualElements DisplayName="WindShare" Description="WindShare" BackgroundColor="transparent"
+   <uap:VisualElements AppListEntry="none" DisplayName="${id.displayName}" Description="${id.displayName}" BackgroundColor="transparent"
     Square150x150Logo="Assets\\logo-150.png" Square44x44Logo="Assets\\logo-44.png" />
    <Extensions>
-    <com:Extension Category="windows.comServer"><com:ComServer><com:SurrogateServer DisplayName="WindShare">
+    <com:Extension Category="windows.comServer"><com:ComServer><com:SurrogateServer DisplayName="${id.displayName}">
      <com:Class Id="${id.clsid}" Path="windshare_shell.dll" ThreadingModel="STA" />
     </com:SurrogateServer></com:ComServer></com:Extension>
     <desktop4:Extension Category="windows.fileExplorerContextMenus"><desktop4:FileExplorerContextMenus>

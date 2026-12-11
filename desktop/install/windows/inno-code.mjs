@@ -1,114 +1,4 @@
-function escapePascalString(value, label, assertInnoSafe) {
-  return assertInnoSafe(value, label).replaceAll("'", "''");
-}
-
-function renderRegistrationHelpers({ isSparseMsix, packageName, clsid, verbKey, assertInnoSafe }) {
-  const escapedPackageName = escapePascalString(packageName, 'packageName', assertInnoSafe);
-  const escapedClsid = escapePascalString(clsid, 'clsid', assertInnoSafe);
-  const escapedVerbKey = escapePascalString(verbKey, 'verbKey', assertInnoSafe);
-
-  if (isSparseMsix) {
-    return `
-var
-  RegistrationFailed: Boolean;
-
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  WinVer: TWindowsVersion;
-begin
-  Result := '';
-  if not WizardIsTaskSelected('contextmenu') then
-    Exit;
-  GetWindowsVersionEx(WinVer);
-  if (WinVer.Major < 10) or ((WinVer.Major = 10) and (WinVer.Build < 22000)) then
-  begin
-    Result := 'Windows Sparse Package shell integration requires Windows 11 (build 22000 or newer). ' +
-      'Uncheck File Explorer integration or use the classic Windows installer.';
-  end;
-end;
-
-function RunRegisterIdentity(const ExtraArgs, ActionLabel: String; var ErrorMessage: String): Boolean;
-var
-  PowerShell, Params: String;
-  ResultCode: Integer;
-begin
-  Result := False;
-  ErrorMessage := '';
-  PowerShell := ExpandConstant('{sys}\\WindowsPowerShell\\v1.0\\powershell.exe');
-  Params := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\\register-identity.ps1') + '" -InstallDir "' + ExpandConstant('{app}') + '"' + ExtraArgs;
-  if not Exec(PowerShell, Params, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-  begin
-    ErrorMessage := ActionLabel + ' failed: could not launch Windows PowerShell.';
-    Exit;
-  end;
-  if ResultCode <> 0 then
-  begin
-    ErrorMessage := ActionLabel + ' failed with exit code ' + IntToStr(ResultCode) +
-      '. Sparse Package registration requires Windows 11 (build 22000+) and a trusted certificate (or Developer Mode for development builds).';
-    Exit;
-  end;
-  Result := True;
-end;
-
-function GetCustomSetupExitCode: Integer;
-begin
-  if RegistrationFailed then
-    Result := 1
-  else
-    Result := 0;
-end;
-`;
-  }
-
-  return `
-procedure RemoveClassicContextMenu;
-begin
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\CLSID\\{${escapedClsid}}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\AllFilesystemObjects\\shell\\${escapedVerbKey}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\*\\shell\\${escapedVerbKey}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\\Classes\\Directory\\shell\\${escapedVerbKey}');
-end;
-
-function HasInstalledSparsePackage(const PackageName: String): Boolean;
-var
-  Subkeys: TArrayOfString;
-  Prefix: String;
-  I: Integer;
-begin
-  Result := False;
-  Prefix := Lowercase(PackageName + '_');
-  if not RegGetSubkeyNames(
-    HKEY_CURRENT_USER,
-    'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages',
-    Subkeys
-  ) then
-    Exit;
-  for I := 0 to GetArrayLength(Subkeys) - 1 do
-  begin
-    if Pos(Prefix, Lowercase(Subkeys[I])) = 1 then
-    begin
-      Result := True;
-      Exit;
-    end;
-  end;
-end;
-
-procedure RemoveStaleSparsePackageIfPresent;
-var
-  PowerShell, Params: String;
-  ResultCode: Integer;
-begin
-  if not HasInstalledSparsePackage('${escapedPackageName}') then
-    Exit;
-  PowerShell := ExpandConstant('{sys}\\WindowsPowerShell\\v1.0\\powershell.exe');
-  Params := '-NoProfile -NonInteractive -Command "Get-AppxPackage -Name ''${escapedPackageName}'' -ErrorAction SilentlyContinue | Remove-AppxPackage"';
-  if not Exec(PowerShell, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Log('Warning: could not launch Windows PowerShell to remove stale Sparse Package ${escapedPackageName}.')
-  else if ResultCode <> 0 then
-    Log('Warning: removing stale Sparse Package ${escapedPackageName} exited with code ' + IntToStr(ResultCode) + '.');
-end;
-`;
-}
+import { escapePascalString, renderRegistrationHelpers } from './inno-registration-code.mjs';
 
 function renderPathHelpers({ innoAppId, assertInnoSafe }) {
   const escapedInnoAppId = escapePascalString(innoAppId, 'innoAppId', assertInnoSafe);
@@ -361,9 +251,10 @@ export function renderInnoCodeSection({
   verbKey,
   assertInnoSafe,
 }) {
-  const devFlag = isDevelopment ? ' -DevelopmentRegistration' : '';
+  const escapedPackageName = escapePascalString(packageName, 'packageName', assertInnoSafe);
   const registrationHelpers = renderRegistrationHelpers({
     isSparseMsix,
+    isDevelopment,
     packageName,
     clsid,
     verbKey,
@@ -376,15 +267,22 @@ export function renderInnoCodeSection({
   const postInstallRegistration = isSparseMsix
     ? `    if WizardIsTaskSelected('contextmenu') then
     begin
-      if not RunRegisterIdentity('${devFlag}', 'Windows shell registration', RegError) then
+      if not RegisterSparsePackage(RegError) then
       begin
         RegistrationFailed := True;
         Log(RegError);
         SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
       end;
     end
-    else if not RunRegisterIdentity(' -Uninstall', 'Windows shell unregistration', RegError) then
-      Log(RegError);
+    else if HasInstalledSparsePackage('${escapedPackageName}') then
+    begin
+      if not UnregisterSparsePackage(RegError) then
+      begin
+        RegistrationFailed := True;
+        Log(RegError);
+        SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
+      end;
+    end;
 `
     : `    RemoveStaleSparsePackageIfPresent;
     if not WizardIsTaskSelected('contextmenu') then
@@ -392,14 +290,8 @@ export function renderInnoCodeSection({
 `;
 
   const uninstallRegistration = isSparseMsix
-    ? `    if FileExists(ExpandConstant('{app}\\register-identity.ps1')) then
-    begin
-      if not RunRegisterIdentity(' -Uninstall', 'Windows shell unregistration', RegError) then
-      begin
-        Log(RegError);
-        SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
-      end;
-    end;
+    ? `    if not UnregisterSparsePackageForUninstall then
+      Abort;
 `
     : `    RemoveClassicContextMenu;
 `;
@@ -441,7 +333,7 @@ export function renderInnoCodeSection({
     ? 'WindShare (or the bundled wind CLI) is currently running. Close it before uninstalling so active shares can finish cleanly.'
     : 'WindShare is currently running. Close WindShare before uninstalling so active shares can finish cleanly.';
 
-  const stepVars = isSparseMsix
+  const postInstallStepVars = isSparseMsix
     ? `var
   RegError: String;
 `
@@ -657,14 +549,14 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-${stepVars}begin
+${postInstallStepVars}begin
 ${preInstallStep}
   begin
 ${postInstallRegistration}${postInstallPathUpdate}  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-${stepVars}begin
+begin
   if CurUninstallStep = usUninstall then
   begin
 ${uninstallPathSnapshot}${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
