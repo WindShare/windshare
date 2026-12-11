@@ -1,5 +1,6 @@
 use anyhow::{Context as _, ensure};
 use std::{
+    ffi::OsStr,
     fs::{self, DirBuilder, File, OpenOptions},
     io,
     os::unix::{
@@ -14,8 +15,7 @@ const LOCK_MODE: u32 = 0o600;
 const GROUP_AND_OTHER_MASK: u32 = 0o077;
 // Linux `sockaddr_un.sun_path` holds 108 bytes including the NUL terminator.
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
-const FNV_OFFSET_BASIS: u32 = 0x811c_9dc5;
-const FNV_PRIME: u32 = 0x0100_0193;
+const NO_GRAPHICAL_SESSION_MESSAGE: &str = "WindShare desktop requires a graphical session (WAYLAND_DISPLAY or DISPLAY is not set). Use the wind CLI for terminal sharing.";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
@@ -26,32 +26,43 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// Resolves the `(uid, channel)` single-instance scope for the active Linux
+    /// graphical session.
+    ///
+    /// Single-instance ownership is scoped by `(uid, channel)` rather than
+    /// `WAYLAND_DISPLAY`, `DISPLAY`, or `XDG_SESSION_ID`:
+    /// - A Wayland desktop exposes both Wayland and `XWayland` (`tmux`, forced-X11
+    ///   wrappers, and X11 apps may only carry `DISPLAY`), so keying on display
+    ///   protocol splits one screen into two competing instances.
+    /// - `systemd --user` / D-Bus-activated file managers (such as Nautilus)
+    ///   often omit `XDG_SESSION_ID`, which would split them from terminals.
+    /// - User configuration, relay settings, and account state are already
+    ///   per-user under `$XDG_CONFIG_HOME/windshare`.
+    ///
+    /// Requiring at least one graphical display variable prevents headless SSH
+    /// or cron invocations from silently routing activations to an unseen
+    /// physical desktop.
+    ///
     /// # Errors
-    /// Fails if a private user-owned runtime directory cannot be created or verified.
+    /// Fails when no graphical session is present or a private user-owned
+    /// runtime directory cannot be created or verified.
     pub fn current() -> anyhow::Result<Self> {
-        Self::for_channel(crate::InstallChannel::current())
-    }
-
-    pub(super) fn for_channel(channel: crate::InstallChannel) -> anyhow::Result<Self> {
-        Self::for_channel_and_display(
-            channel,
-            std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
-            std::env::var("DISPLAY").ok().as_deref(),
+        Self::resolve(
+            crate::InstallChannel::current(),
+            std::env::var_os("WAYLAND_DISPLAY").as_deref(),
+            std::env::var_os("DISPLAY").as_deref(),
+            resolve_runtime_dir,
         )
     }
 
-    pub(super) fn for_channel_and_display(
+    pub(super) fn resolve(
         channel: crate::InstallChannel,
-        wayland_display: Option<&str>,
-        x11_display: Option<&str>,
+        wayland_display: Option<&OsStr>,
+        x11_display: Option<&OsStr>,
+        runtime_dir: impl FnOnce() -> anyhow::Result<PathBuf>,
     ) -> anyhow::Result<Self> {
-        let namespace = channel_namespace(channel, wayland_display, x11_display);
-        Self::named(&namespace)
-    }
-
-    pub(super) fn named(namespace: &str) -> anyhow::Result<Self> {
-        let directory = resolve_runtime_dir()?;
-        Self::in_dir(directory, namespace)
+        ensure_graphical_session(channel, wayland_display, x11_display)?;
+        Self::in_dir(runtime_dir()?, channel.as_str())
     }
 
     pub(super) fn in_dir(directory: PathBuf, namespace: &str) -> anyhow::Result<Self> {
@@ -77,7 +88,7 @@ impl Scope {
         Ok(path)
     }
 
-    /// Attempts a non-blocking exclusive instance lock for this channel and graphical session.
+    /// Attempts a non-blocking exclusive instance lock for this user and installation channel.
     /// # Errors
     /// Returns filesystem or OS locking failures other than contention.
     pub fn elect(&self) -> anyhow::Result<Option<InstanceOwner>> {
@@ -110,47 +121,26 @@ pub struct InstanceOwner {
     _lock: File,
 }
 
-/// Scopes single-instance ownership to the active graphical display in addition to
-/// `(uid, channel)` so SSH-forwarded X11, VNC, or XRDP sessions never silently route
-/// activations to an invisible local desktop session.
-pub(super) fn channel_namespace(
+fn ensure_graphical_session(
     channel: crate::InstallChannel,
-    wayland_display: Option<&str>,
-    x11_display: Option<&str>,
-) -> String {
-    let base = channel.as_str();
-    let Some(session_key) = display_session_key(wayland_display, x11_display) else {
-        return base.to_owned();
-    };
-    format!("{base}-{:08x}", fnv1a_32(session_key.as_bytes()))
+    wayland_display: Option<&OsStr>,
+    x11_display: Option<&OsStr>,
+) -> anyhow::Result<()> {
+    if has_non_blank_display(wayland_display) || has_non_blank_display(x11_display) {
+        return Ok(());
+    }
+    tracing::warn!(
+        event = "activation.graphical_session_missing",
+        channel = %channel
+    );
+    Err(anyhow::Error::msg(NO_GRAPHICAL_SESSION_MESSAGE))
 }
 
-fn display_session_key(wayland_display: Option<&str>, x11_display: Option<&str>) -> Option<String> {
-    if let Some(wayland) = wayland_display.map(str::trim).filter(|v| !v.is_empty()) {
-        return Some(format!("wayland:{wayland}"));
-    }
-    let x11 = x11_display.map(str::trim).filter(|v| !v.is_empty())?;
-    Some(format!("x11:{}", normalize_x11_display(x11)))
-}
-
-fn normalize_x11_display(display: &str) -> &str {
-    // Strip optional `.screen` suffix (`:0.0` -> `:0`, `localhost:10.0` -> `localhost:10`)
-    // so processes targeting different screens on the same X server share one owner.
-    if let Some(colon) = display.rfind(':')
-        && let Some(dot) = display[colon..].find('.')
-    {
-        return &display[..colon + dot];
-    }
-    display
-}
-
-fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for &byte in bytes {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+fn has_non_blank_display(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|raw| {
+        raw.to_str()
+            .map_or(!raw.is_empty(), |text| !text.trim().is_empty())
+    })
 }
 
 pub(super) fn current_euid() -> u32 {

@@ -4,7 +4,7 @@ use crate::{
     Server, ShareIntent,
 };
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     os::unix::ffi::OsStringExt,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -18,36 +18,76 @@ fn isolated_scope() -> (tempfile::TempDir, Scope) {
 }
 
 #[test]
-fn channel_and_display_scopes_isolate_channels_and_remote_sessions() {
-    let dev_wayland =
-        scope::channel_namespace(InstallChannel::Development, Some("wayland-0"), Some(":0"));
-    let rel_wayland =
-        scope::channel_namespace(InstallChannel::Release, Some("wayland-0"), Some(":0"));
-    assert_ne!(dev_wayland, rel_wayland);
-    assert!(dev_wayland.starts_with("development-"));
-    assert!(rel_wayland.starts_with("release-"));
+fn graphical_scopes_unify_wayland_and_x11_per_channel_and_isolate_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let resolve = |channel, wayland: Option<&OsStr>, x11: Option<&OsStr>| {
+        Scope::resolve(channel, wayland, x11, || Ok(dir.path().to_path_buf())).unwrap()
+    };
 
-    // Wayland apps on the same compositor share one owner whether or not XWayland DISPLAY is set.
-    assert_eq!(
-        scope::channel_namespace(InstallChannel::Release, Some("wayland-0"), Some(":0")),
-        scope::channel_namespace(InstallChannel::Release, Some("wayland-0"), None)
+    let dev = resolve(
+        InstallChannel::Development,
+        Some(OsStr::new("wayland-0")),
+        Some(OsStr::new(":0")),
     );
+    let rel_wayland_xwayland = resolve(
+        InstallChannel::Release,
+        Some(OsStr::new("wayland-0")),
+        Some(OsStr::new(":0")),
+    );
+    assert_eq!(dev.namespace, "development");
+    assert_eq!(rel_wayland_xwayland.namespace, "release");
+    assert_ne!(dev.socket, rel_wayland_xwayland.socket);
 
-    // X11 screen suffixes on the same server normalize to the same owner.
-    assert_eq!(
-        scope::channel_namespace(InstallChannel::Release, None, Some(":0")),
-        scope::channel_namespace(InstallChannel::Release, None, Some(":0.0"))
-    );
+    // Development and Release maintain independent exclusive locks in the same runtime dir.
+    let _dev_owner = dev.elect().unwrap().expect("development owner");
+    let _rel_owner = rel_wayland_xwayland
+        .elect()
+        .unwrap()
+        .expect("release owner");
 
-    // SSH-forwarded X11 / VNC sessions stay isolated from a local desktop session.
-    assert_ne!(
-        scope::channel_namespace(InstallChannel::Release, Some("wayland-0"), Some(":0")),
-        scope::channel_namespace(InstallChannel::Release, None, Some("localhost:10.0"))
-    );
-    assert_ne!(
-        scope::channel_namespace(InstallChannel::Release, None, Some(":0")),
-        scope::channel_namespace(InstallChannel::Release, None, Some(":2"))
-    );
+    // Wayland, XWayland, and plain X11 callers on the same channel converge on one owner.
+    for (wayland, x11) in [
+        (Some("wayland-0"), None),
+        (Some("wayland-1"), Some(":1")),
+        (None, Some(":0")),
+        (None, Some(":0.0")),
+        (None, Some(":1")),
+    ] {
+        let resolved = resolve(
+            InstallChannel::Release,
+            wayland.map(OsStr::new),
+            x11.map(OsStr::new),
+        );
+        assert_eq!(resolved.namespace, rel_wayland_xwayland.namespace);
+        assert_eq!(resolved.socket, rel_wayland_xwayland.socket);
+        assert!(resolved.elect().unwrap().is_none());
+    }
+
+    let non_utf8_display = OsString::from_vec(vec![b'w', 0xff]);
+    let non_utf8 = resolve(InstallChannel::Release, Some(&non_utf8_display), None);
+    assert_eq!(non_utf8.socket, rel_wayland_xwayland.socket);
+}
+
+#[test]
+fn scope_resolution_rejects_headless_sessions_before_touching_runtime_dir() {
+    for (wayland, x11) in [
+        (None, None),
+        (Some(""), None),
+        (None, Some("")),
+        (Some("   "), Some("\t ")),
+    ] {
+        let error = Scope::resolve(
+            InstallChannel::Release,
+            wayland.map(OsStr::new),
+            x11.map(OsStr::new),
+            || panic!("runtime dir must not be resolved without a graphical session"),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("graphical session"),
+            "unexpected error: {error:#}"
+        );
+    }
 }
 
 #[test]
