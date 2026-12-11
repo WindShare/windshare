@@ -1,3 +1,4 @@
+mod activation;
 mod bytes;
 mod catalog;
 mod config_failure;
@@ -12,6 +13,8 @@ pub use bytes::{
     format_byte_progress, format_bytes, format_bytes_compact_floor, format_bytes_floor, format_rate,
 };
 pub use catalog::Text;
+#[cfg(any(target_os = "macos", test))]
+pub use preferences::ActiveLanguage;
 pub use preferences::{LanguageChoice, LanguageSettings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

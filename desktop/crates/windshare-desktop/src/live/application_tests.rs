@@ -119,7 +119,10 @@ fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_s
     for _ in 1..PRESENTATION_CAPACITY {
         app.submit_share(intent()).unwrap();
     }
-    assert!(app.submit_share(intent()).is_err());
+    assert_eq!(
+        app.submit_share(intent()),
+        Err(SubmissionError::TooManyRequests)
+    );
     app.submit_share(first).unwrap();
     // ShowWindow does not occupy a share slot, so bringing the window forward
     // remains available even when the share queue is full.
@@ -313,21 +316,31 @@ fn concurrent_shutdown_and_admission_have_one_order() {
 #[test]
 fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_errors() {
     let app = Application::new();
+    assert_eq!(app.submit_share(intent()), Err(SubmissionError::Starting));
+    assert_eq!(
+        app.submit_os_activation(Activation::ShowWindow),
+        Err(SubmissionError::Starting)
+    );
+
     let owner = Owner::default();
     app.start(owner);
 
-    app.record_os_activation_error("Not a local file".into());
+    let non_local =
+        ActivationError::SelectionUrl(windshare_activation::SelectionUrlError::NonLocal);
+    app.record_os_activation_error(non_local.clone());
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
             shares: Vec::new(),
-            error: Some("Not a local file".into()),
+            error: Some(non_local),
             foreground: Some(ForegroundRequest::Focus),
         }
     );
 
     // A newer valid OS share supersedes any queued external error.
-    app.record_os_activation_error("Stale error".into());
+    app.record_os_activation_error(ActivationError::Submission(
+        SubmissionError::TooManyRequests,
+    ));
     let share = intent();
     app.submit_os_activation(Activation::ShareSelection(share.clone()))
         .unwrap();
@@ -345,12 +358,14 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     let earlier_share = intent();
     app.submit_os_activation(Activation::ShareSelection(earlier_share.clone()))
         .unwrap();
-    app.record_os_activation_error("Later rejection".into());
+    let later_rejection =
+        ActivationError::SelectionUrl(windshare_activation::SelectionUrlError::Malformed);
+    app.record_os_activation_error(later_rejection.clone());
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
             shares: vec![earlier_share.id.to_string()],
-            error: Some("Later rejection".into()),
+            error: Some(later_rejection),
             foreground: Some(ForegroundRequest::Focus),
         }
     );
@@ -365,12 +380,13 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
         }
     );
 
-    assert_ne!(
-        os_activation_unavailable_message(true, crate::localization::Language::English),
-        os_activation_unavailable_message(true, crate::localization::Language::SimplifiedChinese),
+    app.begin_shutdown();
+    assert_eq!(app.submit_share(intent()), Err(SubmissionError::Closing));
+    assert_eq!(
+        app.submit_os_activation(Activation::ShareSelection(intent())),
+        Err(SubmissionError::Closing)
     );
-    assert_ne!(
-        os_activation_unavailable_message(false, crate::localization::Language::English),
-        os_activation_unavailable_message(false, crate::localization::Language::SimplifiedChinese),
-    );
+    // Once closing, queued OS errors are ignored rather than waking a shutting-down window.
+    app.record_os_activation_error(ActivationError::Submission(SubmissionError::Closing));
+    assert_eq!(app.drain_pending(), PendingPresentations::default());
 }

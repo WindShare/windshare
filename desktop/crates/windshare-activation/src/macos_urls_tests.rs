@@ -63,23 +63,18 @@ fn file_url_decoder_distinguishes_non_local_and_malformed_inputs() {
 }
 
 #[test]
-fn selection_url_errors_localize_for_english_and_simplified_chinese() {
-    assert!(is_chinese_locale(Some("zh-Hans-CN")));
-    assert!(is_chinese_locale(Some("zh_CN.UTF-8")));
-    assert!(!is_chinese_locale(Some("en-US")));
-    assert!(!is_chinese_locale(None));
-
-    for error in [
+fn selection_url_errors_expose_distinct_diagnostic_reasons() {
+    let variants = [
         SelectionUrlError::Empty,
         SelectionUrlError::TooManyItems,
         SelectionUrlError::NonLocal,
         SelectionUrlError::Malformed,
-    ] {
-        let en = error.localized_message(Some("en-US"));
-        let zh = error.localized_message(Some("zh-Hans"));
-        assert_ne!(en, "");
-        assert_ne!(zh, "");
-        assert_ne!(en, zh);
-        assert_ne!(error.reason(), "");
+    ];
+    let mut reasons = std::collections::HashSet::new();
+    for error in variants {
+        let reason = error.reason();
+        assert_ne!(reason, "");
+        assert_eq!(error.to_string(), reason);
+        assert!(reasons.insert(reason), "duplicate reason {reason}");
     }
 }

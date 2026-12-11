@@ -3,7 +3,7 @@ use super::Language;
 // One declaration defines the key and every translation, so missing entries fail to compile.
 macro_rules! messages {
     ($($key:ident => ($english:literal, $chinese:literal)),* $(,)?) => {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Text { $($key),* }
 
         impl Language {

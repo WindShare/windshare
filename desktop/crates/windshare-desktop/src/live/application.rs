@@ -8,6 +8,84 @@ use windshare_activation::{
 };
 use windshare_host::Controller;
 
+const TOO_MANY_REQUESTS_MESSAGE: &str =
+    "WindShare is handling too many requests. Try again shortly.";
+
+/// Structured admission rejection for in-process share and OS activation submissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubmissionError {
+    Starting,
+    Closing,
+    TooManyRequests,
+    Rejected(String),
+}
+
+impl SubmissionError {
+    #[cfg(any(target_os = "macos", test))]
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Starting => "application_starting",
+            Self::Closing => "application_closing",
+            Self::TooManyRequests => "too_many_requests",
+            Self::Rejected(_) => "application_rejected",
+        }
+    }
+}
+
+impl std::fmt::Display for SubmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Starting => formatter.write_str("WindShare is starting"),
+            Self::Closing => formatter.write_str("WindShare is closing"),
+            Self::TooManyRequests => formatter.write_str(TOO_MANY_REQUESTS_MESSAGE),
+            Self::Rejected(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SubmissionError {}
+
+/// Structured error queued from an in-process OS activation (such as macOS `openURLs`)
+/// so the desktop UI renders it using the active language preference.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivationError {
+    SelectionUrl(windshare_activation::SelectionUrlError),
+    Submission(SubmissionError),
+}
+
+enum AdmitOutcome {
+    Accepted,
+    Starting,
+    Closing,
+    TooManyRequests,
+    Rejected(String),
+}
+
+impl AdmitOutcome {
+    fn into_reply(self, instance: IntentId) -> Reply {
+        match self {
+            Self::Accepted => Reply::Accepted { instance },
+            Self::Starting => Reply::Starting,
+            Self::Closing => Reply::Closing,
+            Self::TooManyRequests => Reply::Rejected {
+                message: TOO_MANY_REQUESTS_MESSAGE.into(),
+            },
+            Self::Rejected(message) => Reply::Rejected { message },
+        }
+    }
+
+    fn into_submission_result(self) -> Result<(), SubmissionError> {
+        match self {
+            Self::Accepted => Ok(()),
+            Self::Starting => Err(SubmissionError::Starting),
+            Self::Closing => Err(SubmissionError::Closing),
+            Self::TooManyRequests => Err(SubmissionError::TooManyRequests),
+            Self::Rejected(message) => Err(SubmissionError::Rejected(message)),
+        }
+    }
+}
+
 pub trait ShareOwner: Clone {
     fn create(&self, intent: ShareIntent) -> Result<String, String>;
     fn begin_shutdown(&self);
@@ -37,7 +115,8 @@ enum Lifetime<Owner> {
 struct State<Owner> {
     lifetime: Lifetime<Owner>,
     pending_shares: VecDeque<String>,
-    pending_error: Option<String>,
+    #[cfg(any(target_os = "macos", test))]
+    pending_error: Option<ActivationError>,
     foreground: Option<ForegroundRequest>,
     presented: HashSet<IntentId>,
     generation: u64,
@@ -69,7 +148,8 @@ impl ForegroundRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingPresentations {
     pub shares: Vec<String>,
-    pub error: Option<String>,
+    #[cfg(any(target_os = "macos", test))]
+    pub error: Option<ActivationError>,
     pub foreground: Option<ForegroundRequest>,
 }
 
@@ -94,6 +174,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             state: Arc::new(Mutex::new(State {
                 lifetime: Lifetime::Starting,
                 pending_shares: VecDeque::new(),
+                #[cfg(any(target_os = "macos", test))]
                 pending_error: None,
                 foreground: None,
                 presented: HashSet::new(),
@@ -142,44 +223,35 @@ impl<Owner: ShareOwner> Application<Owner> {
                     };
                 }
                 self.accept_external_locked(&mut state, activation, foreground)
+                    .into_reply(self.instance)
             }
         }
     }
 
-    pub fn submit_share(&self, intent: ShareIntent) -> Result<(), String> {
+    pub fn submit_share(&self, intent: ShareIntent) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
-        match self.admit_share_locked(&mut state, intent, None, "in_process") {
-            Reply::Accepted { .. } => Ok(()),
-            Reply::Rejected { message } => Err(message),
-            Reply::Starting => Err("WindShare is starting".into()),
-            _ => Err("WindShare is closing".into()),
-        }
+        self.admit_share_locked(&mut state, intent, None, "in_process")
+            .into_submission_result()
     }
 
     /// Admits an OS-delivered in-process activation (such as macOS `openURLs`,
     /// Services, or Dock reopen) and requests foreground presentation.
     #[cfg(any(target_os = "macos", test))]
-    pub fn submit_os_activation(&self, activation: Activation) -> Result<(), String> {
+    pub fn submit_os_activation(&self, activation: Activation) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
-        let language =
-            crate::localization::Language::from_system_locale(sys_locale::get_locale().as_deref());
-        match self.accept_external_locked(&mut state, activation, ForegroundPresentation::Focus) {
-            Reply::Accepted { .. } => Ok(()),
-            Reply::Rejected { message } => Err(message),
-            Reply::Starting => Err(os_activation_unavailable_message(true, language).into()),
-            _ => Err(os_activation_unavailable_message(false, language).into()),
-        }
+        self.accept_external_locked(&mut state, activation, ForegroundPresentation::Focus)
+            .into_submission_result()
     }
 
     /// Queues an actionable error from an OS-delivered in-process activation so the
     /// shell feedback layer surfaces it without forcing a page switch.
     #[cfg(any(target_os = "macos", test))]
-    pub fn record_os_activation_error(&self, message: String) {
+    pub fn record_os_activation_error(&self, error: ActivationError) {
         let mut state = self.state.lock().expect("activation state");
         if !matches!(state.lifetime, Lifetime::Running(_)) {
             return;
         }
-        state.pending_error = Some(message);
+        state.pending_error = Some(error);
         let _ = merge_foreground(&mut state.foreground, Some(ForegroundRequest::Focus));
         drop(state);
         let _ = self.wake.try_send(());
@@ -190,14 +262,14 @@ impl<Owner: ShareOwner> Application<Owner> {
         state: &mut State<Owner>,
         activation: Activation,
         foreground: ForegroundPresentation,
-    ) -> Reply {
+    ) -> AdmitOutcome {
         let foreground_mode = foreground.mode_label();
         let incoming_foreground = ForegroundRequest::from_presentation(foreground);
         match activation {
             Activation::ShowWindow => {
                 match &state.lifetime {
-                    Lifetime::Starting => return Reply::Starting,
-                    Lifetime::Closing => return Reply::Closing,
+                    Lifetime::Starting => return AdmitOutcome::Starting,
+                    Lifetime::Closing => return AdmitOutcome::Closing,
                     Lifetime::Running(_) => {}
                 }
                 tracing::info!(
@@ -208,9 +280,7 @@ impl<Owner: ShareOwner> Application<Owner> {
                 if merge_foreground(&mut state.foreground, incoming_foreground) {
                     let _ = self.wake.try_send(());
                 }
-                Reply::Accepted {
-                    instance: self.instance,
-                }
+                AdmitOutcome::Accepted
             }
             Activation::ShareSelection(intent) => {
                 self.admit_share_locked(state, intent, incoming_foreground, foreground_mode)
@@ -224,18 +294,16 @@ impl<Owner: ShareOwner> Application<Owner> {
         intent: ShareIntent,
         incoming_foreground: Option<ForegroundRequest>,
         foreground_mode: &'static str,
-    ) -> Reply {
+    ) -> AdmitOutcome {
         let controller = match &state.lifetime {
-            Lifetime::Starting => return Reply::Starting,
-            Lifetime::Closing => return Reply::Closing,
+            Lifetime::Starting => return AdmitOutcome::Starting,
+            Lifetime::Closing => return AdmitOutcome::Closing,
             Lifetime::Running(controller) => controller,
         };
         let id = intent.id;
         let duplicate = state.presented.contains(&id);
         if !duplicate && state.pending_shares.len() >= PRESENTATION_CAPACITY {
-            return Reply::Rejected {
-                message: "WindShare is handling too many requests. Try again shortly.".into(),
-            };
+            return AdmitOutcome::TooManyRequests;
         }
         tracing::info!(
             event = "activation.accepting",
@@ -249,7 +317,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         // The owner verifies the selection even for a retry, so reusing an ID
         // cannot conceal different content. Only new ownership invalidates UI callbacks.
         if let Err(message) = controller.create(intent) {
-            return Reply::Rejected { message };
+            return AdmitOutcome::Rejected(message);
         }
         if state.presented.insert(id) {
             state.generation += 1;
@@ -263,21 +331,23 @@ impl<Owner: ShareOwner> Application<Owner> {
         };
         let foreground_updated = merge_foreground(&mut state.foreground, foreground_for_merge);
         if !duplicate {
-            state.pending_error = None;
+            #[cfg(any(target_os = "macos", test))]
+            {
+                state.pending_error = None;
+            }
             state.pending_shares.push_back(id.to_string());
         }
         if !duplicate || foreground_updated {
             let _ = self.wake.try_send(());
         }
-        Reply::Accepted {
-            instance: self.instance,
-        }
+        AdmitOutcome::Accepted
     }
 
     pub fn drain_pending(&self) -> PendingPresentations {
         let mut state = self.state.lock().expect("activation state");
         PendingPresentations {
             shares: state.pending_shares.drain(..).collect(),
+            #[cfg(any(target_os = "macos", test))]
             error: state.pending_error.take(),
             foreground: state.foreground.take(),
         }
@@ -311,19 +381,6 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
         state.lifetime = Lifetime::Closing;
         tracing::info!(event = "activation.owner_closing", instance = %self.instance);
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-const fn os_activation_unavailable_message(
-    starting: bool,
-    language: crate::localization::Language,
-) -> &'static str {
-    match (language, starting) {
-        (crate::localization::Language::English, true) => "WindShare is starting",
-        (crate::localization::Language::English, false) => "WindShare is closing",
-        (crate::localization::Language::SimplifiedChinese, true) => "WindShare 正在启动",
-        (crate::localization::Language::SimplifiedChinese, false) => "WindShare 正在关闭",
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::{
     desktop::Desktop,
-    localization::{Text, language},
+    live::SubmissionError,
+    localization::{Language, Text, language},
     model::Action,
 };
 use gpui::{
@@ -28,10 +29,72 @@ pub struct Toast {
     pub action: Option<(Text, Icon, Action)>,
 }
 
+/// Actionable error payload rendered in the active desktop language on every frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErrorMessage {
+    #[cfg(any(target_os = "macos", test))]
+    SelectionUrl(windshare_activation::SelectionUrlError),
+    Submission(SubmissionError),
+    Text(Text),
+    Raw(String),
+}
+
+impl ErrorMessage {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Raw(message) | Self::Submission(SubmissionError::Rejected(message)) => {
+                message.trim().is_empty()
+            }
+            #[cfg(any(target_os = "macos", test))]
+            Self::SelectionUrl(_) => false,
+            Self::Submission(
+                SubmissionError::Starting
+                | SubmissionError::Closing
+                | SubmissionError::TooManyRequests,
+            )
+            | Self::Text(_) => false,
+        }
+    }
+}
+
+impl From<String> for ErrorMessage {
+    fn from(message: String) -> Self {
+        Self::Raw(message)
+    }
+}
+
+impl From<&str> for ErrorMessage {
+    fn from(message: &str) -> Self {
+        Self::Raw(message.to_owned())
+    }
+}
+
+impl From<Text> for ErrorMessage {
+    fn from(text: Text) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<SubmissionError> for ErrorMessage {
+    fn from(error: SubmissionError) -> Self {
+        Self::Submission(error)
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl From<crate::live::ActivationError> for ErrorMessage {
+    fn from(error: crate::live::ActivationError) -> Self {
+        match error {
+            crate::live::ActivationError::SelectionUrl(error) => Self::SelectionUrl(error),
+            crate::live::ActivationError::Submission(error) => Self::Submission(error),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorAlert {
     pub id: usize,
-    pub message: String,
+    pub message: ErrorMessage,
 }
 
 /// Owns viewport-anchored shell feedback independent of active page layout,
@@ -95,9 +158,9 @@ impl ShellFeedback {
 
     /// Surfaces an actionable error regardless of the optional completion-toast
     /// preference so rejected user actions never fail silently.
-    pub fn show_error(&mut self, message: impl Into<String>) -> Option<usize> {
+    pub fn show_error(&mut self, message: impl Into<ErrorMessage>) -> Option<usize> {
         let message = message.into();
-        if message.trim().is_empty() {
+        if message.is_empty() {
             return None;
         }
         self.next_sequence += 1;
@@ -157,13 +220,14 @@ impl Desktop {
     pub fn report_error(
         &mut self,
         source: &'static str,
-        message: impl Into<String>,
+        message: impl Into<ErrorMessage>,
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.feedback.show_error(message) else {
             return;
         };
         if let Some(alert) = self.feedback.error() {
+            let detail = Language::English.error_message(&alert.message);
             tracing::warn!(
                 event = "desktop.error_alert_shown",
                 session = std::process::id(),
@@ -171,7 +235,7 @@ impl Desktop {
                 source,
                 page = ?self.page,
                 overlay_depth = self.overlays.len(),
-                detail = %alert.message,
+                %detail,
             );
         }
         cx.notify();
@@ -314,7 +378,7 @@ impl Desktop {
                     .child(icon(Icon::Alert, 18.).text_color(Tone::Rose.text(theme)))
                     .child(
                         theme
-                            .label(alert.message.clone(), 14.)
+                            .label(locale.error_message(&alert.message), 14.)
                             .line_height(px(20.))
                             .text_color(Tone::Rose.text(theme))
                             .min_w_0()

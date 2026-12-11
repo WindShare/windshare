@@ -301,6 +301,29 @@ fn appearance_and_language_save_independently() {
 }
 
 #[test]
+fn language_settings_syncs_active_language_handle_across_live_changes() {
+    use crate::localization::{Language, LanguageSettings};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(LanguageChoice::KEY);
+    let mut settings = LanguageSettings::new(
+        Preference::<LanguageChoice>::load_from(Some(path)),
+        Language::SimplifiedChinese,
+    );
+    let active = settings.active();
+    assert_eq!(settings.language(), Language::SimplifiedChinese);
+    assert_eq!(active.get(), Language::SimplifiedChinese);
+
+    settings.select(LanguageChoice::Language(Language::English));
+    assert_eq!(settings.language(), Language::English);
+    assert_eq!(active.get(), Language::English);
+
+    settings.select(LanguageChoice::System);
+    assert_eq!(settings.language(), Language::SimplifiedChinese);
+    assert_eq!(active.get(), Language::SimplifiedChinese);
+}
+
+#[test]
 fn corrupt_preference_falls_back_and_can_be_replaced() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(ThemePreference::KEY);

@@ -7,6 +7,9 @@ mod quit;
 mod selection;
 mod session;
 
+#[cfg(any(target_os = "macos", test))]
+pub use application::ActivationError;
+pub use application::SubmissionError;
 pub use host_store::{HostChange, HostStore, host_share_running, host_share_state};
 pub use selection::NativePickerSlot;
 pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
@@ -155,7 +158,7 @@ fn run_owner(
     {
         application.begin_shutdown();
         let _ = controller.join();
-        return Err(RunError::Launch(error));
+        return Err(RunError::Launch(error.to_string()));
     }
     let application_controller = controller.clone();
     let event_application = application.clone();
@@ -172,7 +175,11 @@ fn run_owner(
         crate::preferences::init(cx);
         crate::artwork::Artwork::preload();
         #[cfg(target_os = "macos")]
-        let mut macos_services = install_macos_services(&event_application);
+        let mut macos_services = install_macos_services(
+            &event_application,
+            cx.global::<crate::localization::LanguageSettings>()
+                .active(),
+        );
         let quit_application = event_application.clone();
         cx.on_app_quit(move |_| {
             #[cfg(target_os = "macos")]
@@ -235,41 +242,13 @@ fn run_owner(
 #[cfg(target_os = "macos")]
 fn register_macos_app_callbacks(app: &gpui::Application, application: &application::Application) {
     let open_application = application.clone();
-    app.on_open_urls(
-        move |urls| match windshare_activation::macos::parse_open_urls(&urls) {
-            Ok(roots) => {
-                let intent = windshare_activation::ShareIntent::new(
-                    windshare_activation::EntrySource::FileManager,
-                    roots,
-                );
-                match open_application.submit_os_activation(Activation::ShareSelection(intent)) {
-                    Ok(()) => {
-                        tracing::info!(
-                            event = "activation.macos_open_urls_accepted",
-                            count = urls.len()
-                        );
-                    }
-                    Err(message) => {
-                        tracing::warn!(
-                            event = "activation.macos_open_urls_rejected",
-                            reason = "application_rejected",
-                            count = urls.len(),
-                            detail = %message
-                        );
-                        open_application.record_os_activation_error(message);
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    event = "activation.macos_open_urls_rejected",
-                    reason = error.reason(),
-                    count = urls.len()
-                );
-                open_application.record_os_activation_error(error.message().into());
-            }
-        },
-    );
+    app.on_open_urls(move |urls| {
+        handle_macos_open_urls_result(
+            &open_application,
+            windshare_activation::macos::parse_open_urls(&urls),
+            urls.len(),
+        );
+    });
     let reopen_application = application.clone();
     app.on_reopen(move |_cx| {
         let _ = reopen_application.submit_os_activation(Activation::ShowWindow);
@@ -279,13 +258,79 @@ fn register_macos_app_callbacks(app: &gpui::Application, application: &applicati
 #[cfg(target_os = "macos")]
 fn install_macos_services(
     application: &application::Application,
+    active_language: crate::localization::ActiveLanguage,
 ) -> Option<windshare_activation::macos::services::ServicesRegistration> {
     let services_application = application.clone();
-    windshare_activation::macos::services::install(move |roots| {
-        let intent = windshare_activation::ShareIntent::new(
-            windshare_activation::EntrySource::FileManager,
-            roots,
-        );
-        services_application.submit_os_activation(Activation::ShareSelection(intent))
-    })
+    let submit_language = active_language.clone();
+    windshare_activation::macos::services::install(
+        move |roots| handle_macos_service_selection(&services_application, &submit_language, roots),
+        move |error| format_macos_service_selection_error(&active_language, error),
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn handle_macos_open_urls_result<Owner: application::ShareOwner>(
+    application: &application::Application<Owner>,
+    parsed: Result<Vec<std::path::PathBuf>, windshare_activation::SelectionUrlError>,
+    url_count: usize,
+) {
+    match parsed {
+        Ok(roots) => {
+            let intent = windshare_activation::ShareIntent::new(
+                windshare_activation::EntrySource::FileManager,
+                roots,
+            );
+            match application.submit_os_activation(Activation::ShareSelection(intent)) {
+                Ok(()) => {
+                    tracing::info!(
+                        event = "activation.macos_open_urls_accepted",
+                        count = url_count
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "activation.macos_open_urls_rejected",
+                        reason = error.reason(),
+                        count = url_count,
+                        detail = %error
+                    );
+                    application.record_os_activation_error(
+                        application::ActivationError::Submission(error),
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "activation.macos_open_urls_rejected",
+                reason = error.reason(),
+                count = url_count
+            );
+            application
+                .record_os_activation_error(application::ActivationError::SelectionUrl(error));
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn handle_macos_service_selection<Owner: application::ShareOwner>(
+    application: &application::Application<Owner>,
+    active_language: &crate::localization::ActiveLanguage,
+    roots: Vec<std::path::PathBuf>,
+) -> Result<(), String> {
+    let intent = windshare_activation::ShareIntent::new(
+        windshare_activation::EntrySource::FileManager,
+        roots,
+    );
+    application
+        .submit_os_activation(Activation::ShareSelection(intent))
+        .map_err(|error| active_language.get().submission_error(&error))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_macos_service_selection_error(
+    active_language: &crate::localization::ActiveLanguage,
+    error: windshare_activation::SelectionUrlError,
+) -> String {
+    active_language.get().selection_url_error(error).to_owned()
 }

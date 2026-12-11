@@ -1,6 +1,13 @@
-use super::{ACTION_TOAST_DURATION_SECS, ErrorAlert, ShellFeedback, TOAST_DURATION_SECS};
-use crate::{localization::Text, model::Action};
+use super::{
+    ACTION_TOAST_DURATION_SECS, ErrorAlert, ErrorMessage, ShellFeedback, TOAST_DURATION_SECS,
+};
+use crate::{
+    live::{ActivationError, SubmissionError},
+    localization::{Language, Text},
+    model::Action,
+};
 use std::time::Duration;
+use windshare_activation::SelectionUrlError;
 use windshare_ui::Icon;
 
 #[test]
@@ -44,6 +51,10 @@ fn error_alert_coexists_with_toast_and_guards_stale_dismissal() {
     let mut feedback = ShellFeedback::default();
 
     assert_eq!(feedback.show_error("   "), None);
+    assert_eq!(
+        feedback.show_error(SubmissionError::Rejected("  ".into())),
+        None
+    );
     assert!(feedback.is_empty());
 
     let first_error = feedback
@@ -53,7 +64,7 @@ fn error_alert_coexists_with_toast_and_guards_stale_dismissal() {
         feedback.error(),
         Some(&ErrorAlert {
             id: first_error,
-            message: "Not a local file".into(),
+            message: ErrorMessage::Raw("Not a local file".into()),
         })
     );
 
@@ -78,7 +89,7 @@ fn error_alert_coexists_with_toast_and_guards_stale_dismissal() {
         feedback.error(),
         Some(&ErrorAlert {
             id: second_error,
-            message: "Too many selected paths".into(),
+            message: ErrorMessage::Raw("Too many selected paths".into()),
         })
     );
 
@@ -90,4 +101,22 @@ fn error_alert_coexists_with_toast_and_guards_stale_dismissal() {
     assert!(feedback.clear_error());
     assert!(!feedback.clear_error());
     assert!(feedback.is_empty());
+}
+
+#[test]
+fn typed_error_alerts_render_in_active_language() {
+    let mut feedback = ShellFeedback::default();
+    for message in [
+        ErrorMessage::from(ActivationError::SelectionUrl(SelectionUrlError::NonLocal)),
+        ErrorMessage::from(SubmissionError::TooManyRequests),
+        ErrorMessage::from(Text::DownloadFolderInvalidPath),
+    ] {
+        assert!(feedback.show_error(message.clone()).is_some());
+        let alert = feedback.error().expect("active alert");
+        assert_eq!(alert.message, message);
+        assert_ne!(
+            Language::English.error_message(&alert.message),
+            Language::SimplifiedChinese.error_message(&alert.message),
+        );
+    }
 }

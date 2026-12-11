@@ -6,9 +6,11 @@ use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSString};
 use std::path::PathBuf;
 
 type ServiceHandler = Box<dyn Fn(Vec<PathBuf>) -> Result<(), String>>;
+type SelectionErrorFormatter = Box<dyn Fn(SelectionUrlError) -> String>;
 
 struct ServicesIvars {
     handler: ServiceHandler,
+    format_selection_error: SelectionErrorFormatter,
 }
 
 define_class!(
@@ -54,8 +56,9 @@ define_class!(
                         event = "activation.macos_service_rejected",
                         reason = error.reason()
                     );
+                    let message = (self.ivars().format_selection_error)(error);
                     // SAFETY: `error_out` is the out-parameter passed by AppKit's Services dispatch.
-                    unsafe { write_service_error(error_out, error.message()) };
+                    unsafe { write_service_error(error_out, &message) };
                 }
             }
         }
@@ -75,8 +78,15 @@ unsafe fn write_service_error(error_out: *mut *mut NSString, message: &str) {
 }
 
 impl ServicesProvider {
-    fn new(handler: ServiceHandler, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(ServicesIvars { handler });
+    fn new(
+        handler: ServiceHandler,
+        format_selection_error: SelectionErrorFormatter,
+        mtm: MainThreadMarker,
+    ) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(ServicesIvars {
+            handler,
+            format_selection_error,
+        });
         // SAFETY: `NSObject`'s `init` is its designated initializer.
         unsafe { msg_send![super(this), init] }
     }
@@ -101,14 +111,19 @@ impl Drop for ServicesRegistration {
 
 /// Registers the macOS Services provider (`NSMessage = shareSelection`) on `NSApplication`.
 ///
+/// `handler` admits validated local filesystem selections and returns any user-facing
+/// rejection message; `format_selection_error` formats categorized pasteboard rejections
+/// in the caller's active UI language.
+///
 /// Returns `None` if invoked off the `AppKit` main thread.
-pub fn install<F>(handler: F) -> Option<ServicesRegistration>
+pub fn install<F, E>(handler: F, format_selection_error: E) -> Option<ServicesRegistration>
 where
     F: Fn(Vec<PathBuf>) -> Result<(), String> + 'static,
+    E: Fn(SelectionUrlError) -> String + 'static,
 {
     let mtm = MainThreadMarker::new()?;
     let app = NSApplication::sharedApplication(mtm);
-    let provider = ServicesProvider::new(Box::new(handler), mtm);
+    let provider = ServicesProvider::new(Box::new(handler), Box::new(format_selection_error), mtm);
     // SAFETY: `ServicesRegistration` retains `provider` for as long as it remains installed
     // on `NSApplication`, and clears `servicesProvider` in `Drop`.
     unsafe {

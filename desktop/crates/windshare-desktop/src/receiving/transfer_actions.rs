@@ -400,7 +400,7 @@ impl Desktop {
             DownloadDirectoryError::NonUtf8Path => Text::DownloadFolderInvalidEncoding,
             DownloadDirectoryError::EmptyPath => Text::DownloadFolderInvalidPath,
         };
-        self.report_error("download_directory", language(cx).text(message), cx);
+        self.report_error("download_directory", message, cx);
     }
 
     pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
