@@ -9,15 +9,14 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dev-dependencies]
+anyhow.workspace = true
 resvg = { version = "0.46", default-features = false }
 
 [lints]
 workspace = true
 
-[dependencies]
-anyhow.workspace = true
-
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+anyhow.workspace = true
 windshare-activation = { path = "../windshare-activation" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

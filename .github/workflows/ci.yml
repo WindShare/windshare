@@ -403,7 +403,9 @@ jobs:
           archives=(dist/desktop/windshare-darwin-*-debug.tar.gz)
           test "${#archives[@]}" -eq 1
           archive="${archives[0]}"
-          (cd dist/desktop && shasum -a 256 -c "$(basename "$archive").sha256")
+          expected_sha="$(tr -d '[:space:]' < "${archive}.sha256")"
+          actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          test "$actual_sha" = "$expected_sha"
           work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-macos-desktop.XXXXXXXX")"
           appex="$work_dir/WindShare Dev.app/Contents/PlugIns/WindShareShareExtension.appex"
           cleanup() {
