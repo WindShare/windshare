@@ -10,6 +10,12 @@ if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.regi
     throw "Invalid or missing registrationMode in identity.json: $($metadata.registrationMode)"
 }
 $registrationMode = [string]$metadata.registrationMode
+$requiredPayloadBinaries = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll', 'wind.exe')
+foreach ($binary in $requiredPayloadBinaries) {
+    if (-not (Test-Path -LiteralPath (Join-Path $Directory $binary) -PathType Leaf)) {
+        throw "Required Windows payload binary is missing: $binary"
+    }
+}
 $archCandidates = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64) {
     @('arm64', 'x64')
 } else {
@@ -51,11 +57,7 @@ function Invoke-PayloadSigning([string]$Thumbprint, [string]$ExpectedPublisher =
     if ($ExpectedPublisher -and ($certificate.Subject -ne $ExpectedPublisher)) {
         throw 'Signing certificate does not match the package publisher'
     }
-    $binariesToSign = @('windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
-    if (Test-Path -LiteralPath (Join-Path $Directory 'wind.exe') -PathType Leaf) {
-        $binariesToSign += 'wind.exe'
-    }
-    foreach ($binary in $binariesToSign) {
+    foreach ($binary in $requiredPayloadBinaries) {
         Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $Thumbprint, '/s', 'My', (Join-Path $Directory $binary))
     }
 }

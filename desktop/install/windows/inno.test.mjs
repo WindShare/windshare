@@ -36,20 +36,6 @@ test('Inno Setup disables Restart Manager auto-close and shares running-app guar
     classicIss,
     /function InitializeUninstall\(\): Boolean;[\s\S]*WaitForRunningAppFiles\(ExpandConstant\('\{app\}'\),.*before uninstalling.*UninstallSilent\(\)\)/u,
   );
-
-  const noCliIss = renderInnoScript({
-    config: classicPlan.config,
-    stagingDir: 'C:\\stage',
-    outputDir: 'C:\\out',
-    outputBaseName: 'windshare-desktop-v0.3.2-windows-amd64',
-    displayVersion: classicPlan.displayVersion,
-    includeCli: false,
-  });
-  assert.match(noCliIss, /^CloseApplications=no$/mu);
-  assert.match(noCliIss, /^CloseApplicationsFilter=windshare\.exe$/mu);
-  assert.doesNotMatch(noCliIss, /wind\.exe/u);
-  assert.match(noCliIss, /'WindShare is currently running\. Close WindShare before installing/u);
-  assert.match(noCliIss, /'WindShare is currently running\. Close WindShare before uninstalling/u);
 });
 
 test('Sparse MSIX PrepareToInstall validates Windows 11 prerequisites before checking running app files', () => {

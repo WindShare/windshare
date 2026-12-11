@@ -345,16 +345,6 @@ test('Windows packaging planner, SDK selector, and Inno Setup renderer keep chan
   });
   assert.match(devClassicIss, /UNINSTALL_REG_SUBKEY = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\\{9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2\}_is1';/u);
 
-  const noCliIss = renderInnoScript({
-    config: unsignedRelease.config,
-    stagingDir: 'C:\\stage',
-    outputDir: 'C:\\out',
-    outputBaseName: 'windshare-desktop-v0.3.2-windows-amd64',
-    displayVersion: unsignedRelease.displayVersion,
-    includeCli: false,
-  });
-  assert.doesNotMatch(noCliIss, /addtopath|ReconcileUserPath|RemoveUserPathOnUninstall/u);
-
   const signedRelease = resolveWindowsPackagingPlan({
     channel: 'release',
     registrationMode: 'sparse-msix',

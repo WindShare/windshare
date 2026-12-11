@@ -1,5 +1,10 @@
 import { escapePascalString, renderRegistrationHelpers } from './inno-registration-code.mjs';
 
+const INSTALL_RUNNING_FILES_PROMPT =
+  'WindShare (or the bundled wind CLI) is currently running. Close it before installing so active shares can finish cleanly.';
+const UNINSTALL_RUNNING_FILES_PROMPT =
+  'WindShare (or the bundled wind CLI) is currently running. Close it before uninstalling so active shares can finish cleanly.';
+
 function renderPathHelpers({ innoAppId, assertInnoSafe }) {
   const escapedInnoAppId = escapePascalString(innoAppId, 'innoAppId', assertInnoSafe);
   return `
@@ -272,7 +277,6 @@ end;
 export function renderInnoCodeSection({
   isSparseMsix,
   useDevelopmentRegistration,
-  includeCli,
   innoAppId,
   packageName,
   clsid,
@@ -288,9 +292,7 @@ export function renderInnoCodeSection({
     verbKey,
     assertInnoSafe,
   });
-  const pathHelpers = includeCli
-    ? renderPathHelpers({ innoAppId, assertInnoSafe })
-    : '';
+  const pathHelpers = renderPathHelpers({ innoAppId, assertInnoSafe });
 
   const postInstallRegistration = isSparseMsix
     ? `    if WizardIsTaskSelected('contextmenu') then
@@ -334,47 +336,6 @@ export function renderInnoCodeSection({
     : `    RemoveStaleSparsePackageIfPresent;
     RemoveClassicContextMenu;
 `;
-
-  const preInstallStep = includeCli
-    ? `  if CurStep = ssInstall then
-    // Snapshot prior PATH ownership before Setup updates the Uninstall registry key.
-    ManagedUserPathDir := LoadManagedUserPathDir
-  else if CurStep = ssPostInstall then`
-    : `  if CurStep = ssPostInstall then`;
-
-  const postInstallPathUpdate = includeCli
-    ? `    ReconcileUserPath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
-`
-    : '';
-
-  const uninstallPathSnapshot = includeCli
-    ? `    // Read PATH ownership before Inno Setup deletes its Uninstall registry key.
-    ManagedUserPathDir := LoadManagedUserPathDir;
-`
-    : '';
-
-  const postUninstallStep = includeCli
-    ? `  else if CurUninstallStep = usPostUninstall then
-  begin
-    RemoveUserPathOnUninstall(ExpandConstant('{app}'));
-  end;
-`
-    : '';
-
-  const runningFilesCheck = includeCli
-    ? `  Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
-    IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll') or
-    IsFileInUse(AddBackslash(AppDir) + 'wind.exe');`
-    : `  Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
-    IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll');`;
-
-  const installRunningFilesPrompt = includeCli
-    ? 'WindShare (or the bundled wind CLI) is currently running. Close it before installing so active shares can finish cleanly.'
-    : 'WindShare is currently running. Close WindShare before installing so active shares can finish cleanly.';
-
-  const uninstallRunningFilesPrompt = includeCli
-    ? 'WindShare (or the bundled wind CLI) is currently running. Close it before uninstalling so active shares can finish cleanly.'
-    : 'WindShare is currently running. Close WindShare before uninstalling so active shares can finish cleanly.';
 
   const sparseInstallPrerequisiteCheck = isSparseMsix
     ? `  Result := ValidateSparsePackagePrerequisites;
@@ -440,7 +401,9 @@ end;
 
 function HasRunningAppFiles(const AppDir: String): Boolean;
 begin
-${runningFilesCheck}
+  Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
+    IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll') or
+    IsFileInUse(AddBackslash(AppDir) + 'wind.exe');
 end;
 
 function WaitForRunningAppFiles(const AppDir, Prompt: String; const Silent: Boolean): Boolean;
@@ -639,29 +602,40 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
 ${sparseInstallPrerequisiteCheck}  // Refuse to overwrite installed binaries while WindShare or its bundled wind CLI is
   // running so active shares are never bypassed via Restart Manager or interrupted mid-transfer.
-  if not WaitForRunningAppFiles(ExpandConstant('{app}'), '${installRunningFilesPrompt}', WizardSilent()) then
-    Result := '${installRunningFilesPrompt}';
+  if not WaitForRunningAppFiles(ExpandConstant('{app}'), '${INSTALL_RUNNING_FILES_PROMPT}', WizardSilent()) then
+    Result := '${INSTALL_RUNNING_FILES_PROMPT}';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
   // Refuse to strip shortcuts, registry entries, or SuperShare state while WindShare
   // or its bundled wind CLI is still running, so active shares are never interrupted.
-  Result := WaitForRunningAppFiles(ExpandConstant('{app}'), '${uninstallRunningFilesPrompt}', UninstallSilent());
+  Result := WaitForRunningAppFiles(ExpandConstant('{app}'), '${UNINSTALL_RUNNING_FILES_PROMPT}', UninstallSilent());
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 ${postInstallStepVars}begin
-${preInstallStep}
+  if CurStep = ssInstall then
+    // Snapshot prior PATH ownership before Setup updates the Uninstall registry key.
+    ManagedUserPathDir := LoadManagedUserPathDir
+  else if CurStep = ssPostInstall then
   begin
-${postInstallRegistration}${postInstallPathUpdate}  end;
+${postInstallRegistration}    ReconcileUserPath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-${uninstallPathSnapshot}${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
-  end${postUninstallStep ? `\n${postUninstallStep}` : ';\n'}end;
+    // Read PATH ownership before Inno Setup deletes its Uninstall registry key.
+    ManagedUserPathDir := LoadManagedUserPathDir;
+${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
+  end
+  else if CurUninstallStep = usPostUninstall then
+  begin
+    RemoveUserPathOnUninstall(ExpandConstant('{app}'));
+  end;
+end;
 `;
 }

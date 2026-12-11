@@ -34,7 +34,6 @@ export function renderInnoScript({
   outputBaseName,
   displayVersion,
   compression = 'lzma2',
-  includeCli = true,
 }) {
   if (!INNO_OUTPUT_BASE_SAFE_PATTERN.test(outputBaseName)) {
     throw new Error(`Unsafe Inno Setup OutputBaseFilename "${outputBaseName}"`);
@@ -61,10 +60,8 @@ export function renderInnoScript({
     isSparseMsix
       ? `Name: "contextmenu"; Description: "Register File Explorer context menu and Windows Share"; GroupDescription: "File Explorer integration:"`
       : `Name: "contextmenu"; Description: "Add ""Share with WindShare"" to File Explorer context menu"; GroupDescription: "File Explorer integration:"`,
+    `Name: "addtopath"; Description: "Add wind CLI to your user PATH"; GroupDescription: "Command-line tools:"`,
   ];
-  if (includeCli) {
-    tasks.push(`Name: "addtopath"; Description: "Add wind CLI to your user PATH"; GroupDescription: "Command-line tools:"`);
-  }
 
   const files = [
     `Source: "${escapedStaging}\\windshare.exe"; DestDir: "{app}"; Flags: ignoreversion`,
@@ -78,10 +75,8 @@ export function renderInnoScript({
     `Source: "${escapedStaging}\\NOTICE"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\THIRD_PARTY_LICENSES\\*"; DestDir: "{app}\\THIRD_PARTY_LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     `Source: "${escapedStaging}\\README.txt"; DestDir: "{app}"; Flags: ignoreversion`,
+    `Source: "${escapedStaging}\\wind.exe"; DestDir: "{app}"; Flags: ignoreversion`,
   ];
-  if (includeCli) {
-    files.push(`Source: "${escapedStaging}\\wind.exe"; DestDir: "{app}"; Flags: ignoreversion`);
-  }
   if (isSparseMsix) {
     files.push(
       `Source: "${escapedStaging}\\resources.pri"; DestDir: "{app}"; Flags: ignoreversion`,
@@ -121,7 +116,6 @@ Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: do
   const codeSection = renderInnoCodeSection({
     isSparseMsix,
     useDevelopmentRegistration,
-    includeCli,
     innoAppId,
     packageName,
     clsid,
@@ -171,7 +165,7 @@ ChangesEnvironment=yes
 ; MoveAsideLockedShellDll handles locked windshare_shell.dll in-place on NTFS without touching Explorer.
 ; Keep CloseApplicationsFilter excluding windshare_shell.dll in case a caller passes /CLOSEAPPLICATIONS.
 CloseApplications=no
-CloseApplicationsFilter=${includeCli ? 'windshare.exe,wind.exe' : 'windshare.exe'}
+CloseApplicationsFilter=windshare.exe,wind.exe
 RestartApplications=no
 ShowLanguageDialog=no
 

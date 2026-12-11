@@ -328,7 +328,6 @@ async function packageDesktop(plan) {
         displayVersion: windowsPlan.displayVersion,
         profile: windowsPlan.profile,
         signingThumbprint: windowsPlan.signingThumbprint,
-        includeCli: true,
         isccPath,
       });
       installer = built.installerPath;

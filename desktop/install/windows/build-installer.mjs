@@ -79,7 +79,6 @@ export async function buildWindowsInstaller({
   displayVersion,
   profile = 'release',
   signingThumbprint = null,
-  includeCli = true,
   isccPath = null,
 }) {
   const compiler = isccPath ?? findInnoCompiler();
@@ -102,7 +101,6 @@ export async function buildWindowsInstaller({
     outputBaseName,
     displayVersion,
     compression,
-    includeCli,
   });
 
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-inno-'));
