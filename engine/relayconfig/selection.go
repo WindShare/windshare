@@ -96,6 +96,15 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 	return candidates, nil
 }
 
+// ValidateRelayAddress checks that address is an accepted relay address and
+// returns the same detailed ErrRelayURL diagnostic that share --relay and the
+// relay enable/disable/remove commands report, so relay setup can reject a
+// malformed address with the same explanation before contacting any relay.
+func ValidateRelayAddress(address string) error {
+	_, err := validateRelayAddress(address)
+	return err
+}
+
 // validateRelayAddress normalizes a relay URL and rejects reserved share_id
 // query parameters under ErrRelayURL so single-address failures share one
 // taxonomy across SelectRelays, Config.Validate, ReplaceIdentity, SetEnabled,

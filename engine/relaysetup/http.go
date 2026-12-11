@@ -423,6 +423,13 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 // so spaces, BOMs, or backslashes cannot be masked by url.URL.String() escaping.
 func discoveryBaseURL(address string) (*url.URL, error) {
 	normalized := normalizeDiscoveryScheme(address)
+	// Explain a malformed relay address exactly as share --relay and relay
+	// enable/disable/remove do, and classify it as a usage error. Addresses that
+	// are valid relay endpoints but not discovery base URLs (for example with a
+	// query) keep the discovery-specific rejection below.
+	if err := relayconfig.ValidateRelayAddress(normalized); err != nil {
+		return nil, err
+	}
 	parsed, err := url.Parse(normalized)
 	if err != nil {
 		return nil, errors.New("invalid relay URL")

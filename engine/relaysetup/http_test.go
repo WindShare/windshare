@@ -474,12 +474,13 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		entered string
+		want    string
 	}{
-		{name: "embedded space", entered: "https://relay.example/my team"},
-		{name: "trailing space in path", entered: "ws://relay.example/team "},
-		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b"},
-		{name: "BOM in path", entered: "wss://relay.example/\ufeff"},
-		{name: "backslash in path", entered: `https://relay.example/a\b`},
+		{name: "embedded space", entered: "https://relay.example/my team", want: "relay discovery requires an HTTP(S) base URL"},
+		{name: "trailing space in path", entered: "ws://relay.example/team ", want: "invalid relay URL: contains whitespace or invisible spacing; remove it from the address"},
+		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b", want: "relay discovery requires an HTTP(S) base URL"},
+		{name: "BOM in path", entered: "wss://relay.example/\ufeff", want: "invalid relay URL: contains whitespace or invisible spacing; remove it from the address"},
+		{name: "backslash in path", entered: `https://relay.example/a\b`, want: "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -491,8 +492,8 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 				}),
 			})
 			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
-			if err == nil || err.Error() != "relay discovery requires an HTTP(S) base URL" {
-				t.Fatalf("error = %v, want base URL rejection", err)
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("error = %v, want %q", err, test.want)
 			}
 		})
 	}
