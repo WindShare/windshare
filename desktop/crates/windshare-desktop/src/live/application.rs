@@ -64,6 +64,16 @@ pub enum ActivationError {
     Submission(SubmissionError),
 }
 
+#[cfg(any(target_os = "macos", test))]
+impl ActivationError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::SelectionUrl(error) => error.reason(),
+            Self::Submission(error) => error.reason(),
+        }
+    }
+}
+
 pub trait ShareOwner: Clone {
     fn create(&self, intent: ShareIntent) -> Result<String, AdmissionError>;
     fn begin_shutdown(&self);
@@ -279,38 +289,49 @@ impl<Owner: ShareOwner> Application<Owner> {
         self.admit_share_locked(&mut state, intent, None, "in_process")
     }
 
-    /// Admits an OS-delivered in-process activation (such as macOS `openURLs`,
-    /// Services, or Dock reopen) and requests foreground presentation.
-    #[cfg_attr(
-        not(any(target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "called only by macOS in-process OS callbacks today"
-        )
-    )]
-    pub fn submit_os_activation(&self, activation: Activation) -> Result<(), SubmissionError> {
+    #[cfg(any(target_os = "macos", test))]
+    pub fn reopen(&self) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
-        self.accept_external_locked(&mut state, activation, ForegroundPresentation::Focus)
+        self.accept_external_locked(
+            &mut state,
+            Activation::ShowWindow,
+            ForegroundPresentation::Focus,
+        )
     }
 
-    /// Queues an actionable error from an OS-delivered in-process activation so the
-    /// shell feedback layer surfaces it without forcing a page switch.
-    #[cfg_attr(
-        not(any(target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "called only by macOS in-process OS callbacks today"
-        )
-    )]
-    pub fn record_os_activation_error(&self, error: ActivationError) {
+    /// Dock and Services share one presentation policy. Services also needs the
+    /// original error to report the rejection synchronously to `AppKit`.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn submit_os_selection(
+        &self,
+        selection: windshare_activation::macos::ParsedSelection,
+    ) -> Result<IntentId, ActivationError> {
+        let intent = selection
+            .map(|roots| ShareIntent::new(windshare_activation::EntrySource::FileManager, roots));
         let mut state = self.state.lock().expect("activation state");
-        if state.lifetime.local_owner().is_err() {
-            return;
+        let result = intent
+            .map_err(ActivationError::SelectionUrl)
+            .and_then(|intent| {
+                let id = intent.id;
+                self.accept_external_locked(
+                    &mut state,
+                    Activation::ShareSelection(intent),
+                    ForegroundPresentation::Focus,
+                )
+                .map_err(ActivationError::Submission)?;
+                Ok(id)
+            });
+        // A newer share can arrive over IPC. Publish rejection under the admission
+        // lock so it cannot reappear after that share has cleared stale errors.
+        if let Err(error) = result
+            && state.lifetime.local_owner().is_ok()
+        {
+            state.pending_error = Some(error);
+            let _ = merge_foreground(&mut state.foreground, Some(ForegroundRequest::Focus));
+            drop(state);
+            let _ = self.wake.try_send(());
         }
-        state.pending_error = Some(error);
-        let _ = merge_foreground(&mut state.foreground, Some(ForegroundRequest::Focus));
-        drop(state);
-        let _ = self.wake.try_send(());
+        result
     }
 
     fn accept_external_locked(

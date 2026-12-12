@@ -29,6 +29,9 @@ pub use scope::Scope;
 pub use secondary::forward_bundle_launch;
 pub use urls::SelectionUrlError;
 
+/// A macOS file selection is accepted or rejected as a whole.
+pub type ParsedSelection = Result<Vec<std::path::PathBuf>, SelectionUrlError>;
+
 #[cfg(all(target_os = "macos", test))]
 mod launcher_tests;
 

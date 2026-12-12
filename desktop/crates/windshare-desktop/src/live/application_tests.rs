@@ -1,6 +1,6 @@
 use super::*;
 use std::{collections::HashMap, path::PathBuf, sync::Barrier};
-use windshare_activation::EntrySource;
+use windshare_activation::{EntrySource, macos::SelectionUrlError};
 
 #[derive(Clone, Default)]
 struct Owner(Arc<Mutex<Owned>>);
@@ -40,12 +40,14 @@ fn running_application() -> (Application<Owner>, Owner) {
     (app, owner)
 }
 
-fn intent() -> ShareIntent {
-    ShareIntent::new(
-        EntrySource::FileManager,
-        vec![std::env::temp_dir().join("fixture")],
-    )
+fn selected_paths() -> Vec<PathBuf> {
+    vec![std::env::temp_dir().join("fixture")]
 }
+
+fn intent() -> ShareIntent {
+    ShareIntent::new(EntrySource::FileManager, selected_paths())
+}
+
 fn request(app: &Application<Owner>, intent: ShareIntent) -> Request {
     request_with_foreground(app, intent, ForegroundPresentation::Focus)
 }
@@ -448,17 +450,17 @@ fn concurrent_shutdown_and_admission_have_one_order() {
 fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_errors() {
     let app = Application::new();
     assert_eq!(app.submit_share(intent()), Err(SubmissionError::Starting));
-    assert_eq!(
-        app.submit_os_activation(Activation::ShowWindow),
-        Err(SubmissionError::Starting)
-    );
+    assert_eq!(app.reopen(), Err(SubmissionError::Starting));
 
     let owner = Owner::default();
     app.attach_owner(owner);
 
-    let non_local =
-        ActivationError::SelectionUrl(windshare_activation::macos::SelectionUrlError::NonLocal);
-    app.record_os_activation_error(non_local);
+    let non_local = ActivationError::SelectionUrl(SelectionUrlError::NonLocal);
+    assert_eq!(
+        app.submit_os_selection(Err(SelectionUrlError::NonLocal)),
+        Err(non_local)
+    );
+    app.updates.try_recv().expect("rejection wakes the desktop");
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
@@ -469,16 +471,14 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     );
 
     // A newer valid OS share supersedes any queued external error.
-    app.record_os_activation_error(ActivationError::Submission(
-        SubmissionError::TooManyRequests,
-    ));
-    let share = intent();
-    app.submit_os_activation(Activation::ShareSelection(share.clone()))
-        .unwrap();
+    app.submit_os_selection(Err(SelectionUrlError::TooManyItems))
+        .unwrap_err();
+    let share = app.submit_os_selection(Ok(selected_paths())).unwrap();
+    app.updates.try_recv().expect("pending retry");
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
-            shares: vec![share.id.to_string()],
+            shares: vec![share.to_string()],
             error: None,
             foreground: Some(ForegroundRequest::Focus),
         }
@@ -486,23 +486,23 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
 
     // An error arriving after a queued share in the same wakeup batch is preserved
     // alongside the share so presentation can show both in order.
-    let earlier_share = intent();
-    app.submit_os_activation(Activation::ShareSelection(earlier_share.clone()))
-        .unwrap();
-    let later_rejection =
-        ActivationError::SelectionUrl(windshare_activation::macos::SelectionUrlError::Malformed);
-    app.record_os_activation_error(later_rejection);
+    let earlier_share = app.submit_os_selection(Ok(selected_paths())).unwrap();
+    let later_rejection = app
+        .submit_os_selection(Err(SelectionUrlError::Malformed))
+        .unwrap_err();
     app.window_opened();
+    app.updates.try_recv().expect("pending share and rejection");
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
-            shares: vec![earlier_share.id.to_string()],
+            shares: vec![earlier_share.to_string()],
             error: Some(later_rejection),
             foreground: Some(ForegroundRequest::Focus),
         }
     );
 
-    app.submit_os_activation(Activation::ShowWindow).unwrap();
+    app.reopen().unwrap();
+    app.updates.try_recv().expect("pending presentation");
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
@@ -517,18 +517,18 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
         app.submit_share(intent()),
         Err(SubmissionError::ApplicationClosing)
     );
+    assert_eq!(app.reopen(), Err(SubmissionError::ApplicationClosing));
     assert_eq!(
-        app.submit_os_activation(Activation::ShowWindow),
-        Err(SubmissionError::ApplicationClosing)
+        app.submit_os_selection(Ok(selected_paths())),
+        Err(ActivationError::Submission(
+            SubmissionError::ApplicationClosing
+        ))
     );
     assert_eq!(
-        app.submit_os_activation(Activation::ShareSelection(intent())),
-        Err(SubmissionError::ApplicationClosing)
+        app.submit_os_selection(Err(SelectionUrlError::NonLocal)),
+        Err(non_local)
     );
-    // Once closing, queued OS errors are ignored rather than waking a shutting-down window.
-    app.record_os_activation_error(ActivationError::Submission(
-        SubmissionError::ApplicationClosing,
-    ));
+    assert!(app.updates.is_empty());
     assert_eq!(app.drain_pending(), PendingPresentations::default());
 }
 
@@ -547,8 +547,19 @@ fn host_admission_errors_preserve_typed_submission_and_ipc_reply_semantics() {
         assert_eq!(error, SubmissionError::Admission(cause));
         assert_eq!(error.reason(), cause.reason());
         assert_eq!(
-            app.submit_os_activation(Activation::ShareSelection(intent())),
-            Err(error)
+            app.submit_os_selection(Ok(selected_paths())),
+            Err(ActivationError::Submission(error))
+        );
+        app.updates
+            .try_recv()
+            .expect("admission rejection wakes the desktop");
+        assert_eq!(
+            app.drain_pending(),
+            PendingPresentations {
+                shares: Vec::new(),
+                error: Some(ActivationError::Submission(error)),
+                foreground: Some(ForegroundRequest::Focus),
+            }
         );
 
         let reply = app.receive(request(&app, intent()));

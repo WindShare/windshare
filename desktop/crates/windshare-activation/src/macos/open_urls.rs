@@ -1,4 +1,7 @@
-use super::urls::{SelectionUrlError, parse_file_url_bytes};
+use super::{
+    ParsedSelection,
+    urls::{SelectionUrlError, parse_file_url_bytes},
+};
 use crate::MAX_SELECTED_ROOTS;
 use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
@@ -10,12 +13,12 @@ use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 /// # Errors
 /// Returns a categorized [`SelectionUrlError`] when the selection is empty, exceeds
 /// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local, unresolvable, or malformed URL.
-pub fn parse_open_urls(urls: &[String]) -> Result<Vec<PathBuf>, SelectionUrlError> {
+pub fn parse_open_urls(urls: &[String]) -> ParsedSelection {
     validate_count(urls.len())?;
     urls.iter().map(|raw| resolve_file_url(raw)).collect()
 }
 
-pub(super) fn parse_native_urls(urls: &NSArray<NSURL>) -> Result<Vec<PathBuf>, SelectionUrlError> {
+pub(super) fn parse_native_urls(urls: &NSArray<NSURL>) -> ParsedSelection {
     validate_count(urls.count())?;
     urls.iter()
         .map(|url| {
@@ -25,7 +28,7 @@ pub(super) fn parse_native_urls(urls: &NSArray<NSURL>) -> Result<Vec<PathBuf>, S
         .collect()
 }
 
-const fn validate_count(count: usize) -> Result<(), SelectionUrlError> {
+pub(super) const fn validate_count(count: usize) -> Result<(), SelectionUrlError> {
     match count {
         0 => Err(SelectionUrlError::Empty),
         1..=MAX_SELECTED_ROOTS => Ok(()),
