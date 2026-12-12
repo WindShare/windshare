@@ -87,6 +87,15 @@ function Assert-DesktopShortcuts($Scope, [string]$InstallDir, [string]$Registrat
         $package = Get-AppxPackage -Name $Scope.PackageName -ErrorAction Stop
         $expected = "$($package.PackageFamilyName)!WindShare"
     }
+    # Exercise the production probe without inducing a real registration failure.
+    $noPackage = 15700
+    $expectedExit = if ($RegistrationMode -ceq 'sparse-msix') { 0 } else { $noPackage }
+    $probe = Join-Path (Get-ActivePayload $InstallDir) 'windshare-probe.exe'
+    $check = Start-Process -FilePath $probe -ArgumentList @('--shortcut-identity', $expected) `
+        -WorkingDirectory $InstallDir -WindowStyle Hidden -Wait -PassThru
+    if ($check.ExitCode -ne $expectedExit) {
+        throw "Launcher identity check for '$expected' exited with $($check.ExitCode), expected $expectedExit"
+    }
     $launcher = Join-Path $InstallDir 'windshare.exe'
     $shell = New-Object -ComObject Shell.Application
     $links = New-Object -ComObject WScript.Shell

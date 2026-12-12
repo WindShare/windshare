@@ -7,12 +7,13 @@ import {
   readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { release, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { findInnoCompiler } from '../../../desktop/install/windows/build-installer.mjs';
 import { renderInnoScript } from '../../../desktop/install/windows/inno.mjs';
+import { packagedAppUserModelId } from '../../../desktop/install/windows/metadata.mjs';
 import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/plan.mjs';
 
 const quiet = { windowsHide: true, timeout: 30_000 };
@@ -70,7 +71,7 @@ function stageProbe(staging, identity, clsid) {
     writeFileSync(join(staging, file), 'fixture');
   }
 
-  // Stand in for both diagnostics so installer recovery can run without a desktop build.
+  // Stand in for native diagnostics so installer recovery can run without a desktop build.
   const probe = join(staging, 'probe.cs');
   writeFileSync(probe, `
     using System.IO;
@@ -79,6 +80,14 @@ function stageProbe(staging, identity, clsid) {
         if (args.Length == 2 && args[0] == "--shell-check" && args[1] == "${clsid}") {
           const int BadExeFormat = 193;
           return File.ReadAllText("windshare_shell.dll") == "broken-shell" ? BadExeFormat : 0;
+        }
+        if (args.Length == 2 && args[0] == "--shortcut-identity") {
+          const int NoPackage = 15700, Timeout = 1460;
+          if (!File.Exists("probe-identity")) return Timeout;
+          var identity = File.ReadAllText("probe-identity");
+          File.Delete("probe-identity");
+          if (identity == "unpackaged") return NoPackage;
+          return identity == args[1] ? 0 : Timeout;
         }
         if (args.Length != 1 || args[0] != "--host-check") return 1;
         var content = File.ReadAllText("windshare_host.dll");
@@ -205,7 +214,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   }
 
   return {
-    root, app, build, dir, problem, identity, install, log, pending, selector, serverKey, state, uninstall,
+    root, app, build, dir, problem, identity, name, install, log, pending, selector, serverKey, state, uninstall,
     attemptKey, uninstallKey,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
@@ -322,6 +331,38 @@ test('a broken Explorer DLL keeps the previous command and still publishes the n
   install(build('1.1.0.0', 'valid'));
   assertMenuRegistered();
   assert.ok(!existsSync(previous));
+});
+
+const windows11Build = 22000;
+test('restored integration uses the launcher identity and preserves working links on probe failure', {
+  skip: process.platform !== 'win32' || Number(release().split('.')[2]) < windows11Build,
+}, t => {
+  const { app, name, build, install, startShortcut, desktopShortcut, verifyLinks } = fixture(t);
+  const links = [startShortcut, desktopShortcut];
+  const sparse = { channel: 'development', registrationMode: 'sparse-msix' };
+  const { config } = resolveWindowsPackagingPlan(sparse).forTarget(process.arch);
+  const packaged = packagedAppUserModelId({ ...config, name });
+
+  // Keep the provider in the private registry. Simulate Windows' independent
+  // process identity decision without requiring developer mode or a real package.
+  install(build('1.0.0.0', 'valid'), 0, '/MERGETASKS=contextmenu,desktopicon');
+  const upgrade = build('2.0.0.0', 'broken-shell', sparse);
+  const response = join(app, 'probe-identity');
+  function restore(identity) {
+    writeFileSync(response, identity);
+    const trace = install(upgrade);
+    assert.match(trace, /event=desktop_integration_result\b.*outcome=restored\b/u);
+    assert.ok(!existsSync(response));
+    return trace;
+  }
+
+  restore(packaged);
+  assertLaunchers(app, packaged, links);
+  const original = links.map(path => readFileSync(path));
+  assert.match(restore('timeout'), /event=desktop_shortcut_identity_unknown\b.*child_exit=1460\b/u);
+  assert.deepEqual(links.map(path => readFileSync(path)), original);
+  restore('unpackaged');
+  verifyLinks(...links);
 });
 
 test('optional registration failure keeps the app launchable and preserves the last working provider', {

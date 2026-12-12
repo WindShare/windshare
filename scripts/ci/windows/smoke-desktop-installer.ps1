@@ -317,10 +317,6 @@ try {
         } else {
             throw "Unsupported installed payloadKind: $($metadata.payloadKind)"
         }
-        $idCheck = Start-Process -FilePath $windshareExe -ArgumentList @('--identity-check') -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
-        if ($idCheck.ExitCode -ne 0) {
-            throw "Installed sparse-msix windshare.exe --identity-check exited with code $($idCheck.ExitCode)"
-        }
     } else {
         throw "Unsupported registrationMode: $RegistrationMode"
     }

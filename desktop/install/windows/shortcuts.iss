@@ -1,4 +1,5 @@
 const
+  APPMODEL_ERROR_NO_PACKAGE = 15700;
   DesktopTask = 'desktopicon';
   DesktopLink = 'desktop';
   StartMenuLink = 'start_menu';
@@ -10,9 +11,11 @@ type
   TDesktopDefault = (ddPending, ddAbsent, ddPresent, ddExplicit);
   TShortcutIntent = (siPreserve, siCreate, siRemove);
   TShortcutResult = (srDone, srOccupied, srFailed);
+  TShortcutIdentity = (siUnpackaged, siPackaged, siUnknown);
 
 var
   DesktopDefault: TDesktopDefault;
+  ShortcutIdentity: TShortcutIdentity;
 
 function DesktopTaskSpecified: Boolean;
 var
@@ -92,11 +95,35 @@ begin
     Trace('shortcut_receipt_retained', 'link=' + Kind + ' reason=delete_failed recovery=check_registry_access');
 end;
 
+function ResolveShortcutIdentity: TShortcutIdentity;
+var
+  Failure: TFailureDetail;
+begin
+  Result := siUnpackaged;
+  if PackagedAppUserModelId = '' then
+    Exit;
+  if IntegrationOutcome = ioEnabled then
+    Result := siPackaged
+  else if IntegrationOutcome in [ioRestored, ioRecoveryFailed] then
+  begin
+    // A retained Sparse registration can still match the new launcher.
+    // Never run the old provider's probe or infer a match from its name.
+    Result := siUnknown;
+    if RunChecked('shortcut_identity', Payload(Candidate) + '\windshare-probe.exe',
+      '--shortcut-identity "' + PackagedAppUserModelId + '"', ExpandConstant('{app}'), Failure) then
+      Result := siPackaged
+    else if (Failure.Source = csChildExit) and (Failure.Code = APPMODEL_ERROR_NO_PACKAGE) then
+      Result := siUnpackaged
+    else
+      Trace('shortcut_identity_unknown', 'generation=' + Candidate + FailureFields(Failure, '') +
+        ' recovery=preserve_matching_launcher');
+  end;
+end;
+
 function ShortcutAppUserModelId: String;
 begin
-  // An opt-out or a restored older provider leaves the new executable unpackaged.
-  // Only a verified registration of this payload gives its windows a package ID.
-  if (PackagedAppUserModelId <> '') and (IntegrationOutcome = ioEnabled) then
+  // New or relocated links still need a usable target if the probe fails.
+  if ShortcutIdentity = siPackaged then
     Result := PackagedAppUserModelId
   else
     Result := IdentityName;
@@ -213,7 +240,8 @@ begin
       Result := RemoveShortcut(Path, Kind)
     else if ManagedShortcut(Path, Kind) then
     begin
-      if not TargetsLauncher(Path) or not MatchesTaskbarIdentity(Path) then
+      if not TargetsLauncher(Path) or
+        ((ShortcutIdentity <> siUnknown) and not MatchesTaskbarIdentity(Path)) then
         Result := WriteShortcut(Path, Kind, True);
     end
     else if (Kind <> DesktopLink) and (ReplacedFile(Attr) or not TargetsLauncher(Path)) then
@@ -250,7 +278,9 @@ function PublishShortcuts: Boolean;
 var
   StartOK, DesktopOK: Boolean;
 begin
-  Trace('shortcut_identity', 'app_user_model_id=' + ShortcutAppUserModelId);
+  ShortcutIdentity := ResolveShortcutIdentity;
+  if ShortcutIdentity <> siUnknown then
+    Trace('shortcut_identity', 'app_user_model_id=' + ShortcutAppUserModelId);
   StartOK := PublishStartMenu;
   DesktopOK := ReconcileShortcut(DesktopShortcut, DesktopLink, DesktopIntent) = srDone;
   // A redirected or unwritable desktop must not undo a usable installation.
