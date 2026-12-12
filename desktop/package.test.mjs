@@ -79,7 +79,6 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     }), pattern);
   }
 
-  const commit = 'b'.repeat(40);
   const winRelease = resolveDesktopPackagingPlan({
     platform: 'win32',
     arch: 'x64',
@@ -88,12 +87,11 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
       WINDSHARE_INSTALL_CHANNEL: 'release',
       WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic',
       WINDSHARE_RELEASE_VERSION: 'v0.3.2',
-      WINDSHARE_RELEASE_COMMIT: commit,
       WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234',
     },
     findInnoCompilerFn: () => iscc,
   });
-  assert.deepEqual(winRelease.windowsPlan.releaseStamp, { version: 'v0.3.2', commit });
+  assert.equal(winRelease.windowsPlan.releaseVersion, 'v0.3.2');
   assert.equal(winRelease.windowsPlan.signingThumbprint, 'ABCDEF1234');
 
   for (const [argv, env, pattern] of [
@@ -102,9 +100,8 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     [['release'], { WINDSHARE_DESKTOP_ARCHIVE: '0' }, /WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows/u],
     [['release'], { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' }, /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u],
     [['release'], { WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires WINDSHARE_RELEASE_COMMIT/u],
-    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_RELEASE_COMMIT: commit, WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234', WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
-    [['debug'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_RELEASE_COMMIT: commit }, /requires the "release" profile/u],
+    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234', WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [['debug'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires the "release" profile/u],
   ]) {
     assert.throws(() => resolveDesktopPackagingPlan({
       platform: 'win32',

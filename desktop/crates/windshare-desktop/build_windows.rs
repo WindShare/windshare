@@ -33,7 +33,7 @@ impl WindowsVersion {
 ///
 /// Restricts `WINDSHARE_RELEASE_VERSION` to the `release` channel and rejects conflicting
 /// `WINDSHARE_PACKAGE_VERSION` and `WINDSHARE_RELEASE_VERSION` inputs so PE metadata cannot
-/// drift from the release version stamped on the installer and bundled CLI.
+/// drift from the release version stamped on the installer.
 pub fn resolve_windows_version(
     channel: &str,
     package_version: Option<&str>,

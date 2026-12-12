@@ -2,7 +2,6 @@
 param(
     [Parameter(Mandatory)][string]$AssetsDir,
     [string]$Version = '',
-    [string]$CommitSHA = '',
     [ValidateSet('release', 'development')][string]$Channel = 'release',
     [ValidateSet('classic', 'sparse-msix')][string]$RegistrationMode = 'classic',
     [ValidateSet('debug', 'release')][string]$Profile = 'release',
@@ -16,7 +15,6 @@ if (Test-Path Variable:PSNativeCommandUseErrorActionPreference) {
 }
 
 $expectedFileVersion = $null
-$expectedWindVersion = $null
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
     if ($Channel -cne 'release') {
         throw '-Version is only valid when -Channel is release'
@@ -29,17 +27,10 @@ if (-not [string]::IsNullOrWhiteSpace($Version)) {
     } else {
         throw "Invalid release version: $Version"
     }
-    if ($CommitSHA -cnotmatch '^[0-9a-f]{40}$') {
-        throw "Invalid release commit SHA: $CommitSHA"
-    }
     $installerName = "windshare-desktop-$Version-windows-$Arch.exe"
-    $expectedWindVersion = "wind $Version ($CommitSHA)"
 } else {
-    if (-not [string]::IsNullOrWhiteSpace($CommitSHA)) {
-        throw '-CommitSHA requires -Version'
-    }
     if ($Channel -ceq 'release') {
-        throw 'Release smoke verification requires -Version and -CommitSHA'
+        throw 'Release smoke verification requires -Version'
     }
     $installerName = if ($RegistrationMode -ceq 'sparse-msix') {
         "windshare-desktop-windows-$Arch-$Profile-sparse-msix.exe"
@@ -163,187 +154,6 @@ function Stop-LockHelper($Helper) {
             Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
         }
     }
-}
-
-function Start-EnvBroadcastListener([string]$EventLogFile, [string]$ReadyFile) {
-    # Listen on a hidden top-level Win32 window (HWND_BROADCAST skips HWND_MESSAGE windows)
-    # and snapshot HKCU\Environment\Path at the instant WM_SETTINGCHANGE("Environment") arrives.
-    $listenerScript = @'
-param([string]$EventLogFile, [string]$ReadyFile)
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @"
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-using Microsoft.Win32;
-
-public static class EnvBroadcastWatcher {
-    const uint WM_SETTINGCHANGE = 0x001A;
-
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    struct WNDCLASSW {
-        public uint style;
-        public WndProcDelegate lpfnWndProc;
-        public int cbClsExtra;
-        public int cbWndExtra;
-        public IntPtr hInstance;
-        public IntPtr hIcon;
-        public IntPtr hCursor;
-        public IntPtr hbrBackground;
-        public string lpszMenuName;
-        public string lpszClassName;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct MSG {
-        public IntPtr hwnd;
-        public uint message;
-        public IntPtr wParam;
-        public IntPtr lParam;
-        public uint time;
-        public int ptX;
-        public int ptY;
-    }
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr GetModuleHandleW(string lpModuleName);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern ushort RegisterClassW(ref WNDCLASSW lpWndClass);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    static extern IntPtr CreateWindowExW(
-        uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
-        int x, int y, int nWidth, int nHeight,
-        IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
-
-    [DllImport("user32.dll")]
-    static extern bool TranslateMessage(ref MSG lpMsg);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    static extern IntPtr DispatchMessageW(ref MSG lpMsg);
-
-    static string _logFile;
-    static WndProcDelegate _wndProc;
-
-    static string ReadRawUserPath() {
-        using (var key = Registry.CurrentUser.OpenSubKey("Environment", false)) {
-            if (key == null) return "";
-            object raw = key.GetValue("Path", "", RegistryValueOptions.DoNotExpandEnvironmentNames);
-            return raw == null ? "" : raw.ToString();
-        }
-    }
-
-    static IntPtr HandleMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam) {
-        if (msg == WM_SETTINGCHANGE && lParam != IntPtr.Zero) {
-            string section = Marshal.PtrToStringUni(lParam);
-            if (string.Equals(section, "Environment", StringComparison.OrdinalIgnoreCase)) {
-                string rawPath = ReadRawUserPath();
-                string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(rawPath));
-                File.AppendAllText(_logFile, encoded + Environment.NewLine, Encoding.ASCII);
-            }
-        }
-        return DefWindowProcW(hWnd, msg, wParam, lParam);
-    }
-
-    public static void Run(string logFile, string readyFile) {
-        _logFile = logFile;
-        _wndProc = HandleMessage;
-        IntPtr hInstance = GetModuleHandleW(null);
-        string className = "WindShareSmokeEnvWatcher_" + Guid.NewGuid().ToString("N");
-        var wc = new WNDCLASSW {
-            lpfnWndProc = _wndProc,
-            hInstance = hInstance,
-            lpszClassName = className
-        };
-        if (RegisterClassW(ref wc) == 0) {
-            throw new InvalidOperationException("RegisterClassW failed: " + Marshal.GetLastWin32Error());
-        }
-        IntPtr hwnd = CreateWindowExW(0, className, className, 0, 0, 0, 0, 0, IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
-        if (hwnd == IntPtr.Zero) {
-            throw new InvalidOperationException("CreateWindowExW failed: " + Marshal.GetLastWin32Error());
-        }
-        File.WriteAllText(readyFile, "ready", Encoding.ASCII);
-        MSG msg;
-        while (GetMessageW(out msg, IntPtr.Zero, 0, 0) > 0) {
-            TranslateMessage(ref msg);
-            DispatchMessageW(ref msg);
-        }
-    }
-}
-"@
-[EnvBroadcastWatcher]::Run($EventLogFile, $ReadyFile)
-'@
-    $scriptFile = Join-Path $env:TEMP ("windshare-env-watcher-" + [Guid]::NewGuid().ToString('N') + '.ps1')
-    Set-Content -LiteralPath $scriptFile -Value $listenerScript -Encoding utf8
-    $proc = Start-Process -FilePath $pwshPath `
-        -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', "`"$scriptFile`"", '-EventLogFile', "`"$EventLogFile`"", '-ReadyFile', "`"$ReadyFile`"") `
-        -PassThru -WindowStyle Hidden
-    Wait-Until {
-        if ($proc.HasExited) { throw "Env broadcast watcher exited prematurely with code $($proc.ExitCode)" }
-        Test-Path -LiteralPath $ReadyFile -PathType Leaf
-    } 15 'env broadcast watcher ready'
-    return [pscustomobject]@{ Process = $proc; ScriptFile = $scriptFile; ReadyFile = $ReadyFile; EventLogFile = $EventLogFile }
-}
-
-function Stop-EnvBroadcastListener($Listener) {
-    if ($null -eq $Listener) { return }
-    try {
-        if (-not $Listener.Process.HasExited) {
-            Stop-Process -Id $Listener.Process.Id -Force -ErrorAction SilentlyContinue
-            $Listener.Process.WaitForExit(5000) | Out-Null
-        }
-    } catch {}
-    foreach ($f in @($Listener.ScriptFile, $Listener.ReadyFile, $Listener.EventLogFile)) {
-        if ($f -and (Test-Path -LiteralPath $f)) {
-            Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
-
-function Get-EnvBroadcastSnapshots($Listener) {
-    if ($null -eq $Listener -or -not (Test-Path -LiteralPath $Listener.EventLogFile -PathType Leaf)) {
-        return @()
-    }
-    $lines = @(Get-Content -LiteralPath $Listener.EventLogFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    return @(foreach ($line in $lines) {
-        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line.Trim()))
-    })
-}
-
-function Get-EnvBroadcastSnapshotCount($Listener) {
-    return @(Get-EnvBroadcastSnapshots $Listener).Count
-}
-
-function Test-RawPathContainsDir([string]$RawPath, [string]$Dir) {
-    if ([string]::IsNullOrEmpty($RawPath)) { return $false }
-    $target = Get-NormalizedPathEntry $Dir
-    return @($RawPath.Split(';') | Where-Object {
-        -not [string]::IsNullOrWhiteSpace($_) -and (Get-NormalizedPathEntry $_) -ceq $target
-    }).Count -gt 0
-}
-
-function Wait-EnvBroadcastWithPathState($Listener, [int]$StartIndex, [string]$Dir, [bool]$ExpectedPresent, [string]$Label) {
-    Wait-Until {
-        $snapshots = @(Get-EnvBroadcastSnapshots $Listener)
-        if ($snapshots.Count -le $StartIndex) { return $false }
-        for ($i = $StartIndex; $i -lt $snapshots.Count; $i++) {
-            if ((Test-RawPathContainsDir $snapshots[$i] $Dir) -eq $ExpectedPresent) {
-                return $true
-            }
-        }
-        return $false
-    } 15 $Label
 }
 
 function Test-ComAndShellContextMenu([string]$ExpectedIconPath, [string]$ExpectedClsid, [string]$FixtureDir) {
@@ -551,103 +361,46 @@ Write-Output "event=desktop_com_and_shell_probe_passed title=$($com[0]) clsid=$(
     }
 }
 
-function Get-NormalizedPathEntry([string]$Entry) {
-    $trimmed = $Entry.Trim()
-    if ($trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
-        $trimmed = $trimmed.Substring(1, $trimmed.Length - 2)
-    }
-    $expanded = [Environment]::ExpandEnvironmentVariables($trimmed).Trim()
-    while ($expanded.Length -gt 3 -and $expanded.EndsWith('\')) {
-        $expanded = $expanded.Substring(0, $expanded.Length - 1)
-    }
-    return $expanded.ToLowerInvariant()
-}
-
-function Get-RawUserPathState {
-    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+function Get-RawUserPath {
+    # Leave HKCU untouched, including whether the value exists and its unexpanded spelling.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+    if ($null -eq $key) { return $null }
     try {
-        if ($null -eq $envKey) {
-            return [pscustomobject]@{ Exists = $false; Value = '' }
-        }
-        $raw = $envKey.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if ($null -eq $raw) {
-            return [pscustomobject]@{ Exists = $false; Value = '' }
-        }
-        return [pscustomobject]@{ Exists = $true; Value = [string]$raw }
+        return $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     } finally {
-        if ($null -ne $envKey) { $envKey.Dispose() }
+        $key.Dispose()
     }
 }
 
-function Get-UserPathMatchCount([string]$Dir) {
-    $state = Get-RawUserPathState
-    if ([string]::IsNullOrEmpty($state.Value)) { return 0 }
-    $target = Get-NormalizedPathEntry $Dir
-    return @($state.Value.Split(';') | Where-Object {
-        -not [string]::IsNullOrWhiteSpace($_) -and (Get-NormalizedPathEntry $_) -ceq $target
-    }).Count
-}
-
-function Add-SmokeUserPathEntry([string]$Dir) {
-    $envKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
-    try {
-        $raw = $envKey.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        $current = if ($null -eq $raw) { '' } else { [string]$raw }
-        $next = if ([string]::IsNullOrEmpty($current)) {
-            $Dir
-        } elseif ($current.EndsWith(';')) {
-            $current + $Dir
-        } else {
-            $current + ';' + $Dir
-        }
-        $envKey.SetValue('Path', $next, [Microsoft.Win32.RegistryValueKind]::ExpandString)
-    } finally {
-        if ($null -ne $envKey) { $envKey.Dispose() }
+function Assert-CliUnchanged([string]$Step) {
+    if ((Get-RawUserPath) -cne $originalUserPath) {
+        throw "Desktop changed the user PATH during $Step"
+    }
+    if ((Get-FileHash -LiteralPath $cliExe -Algorithm SHA256).Hash -cne $originalCliHash) {
+        throw "Desktop changed the standalone CLI during $Step"
+    }
+    if (Test-Path -LiteralPath (Join-Path $installDir 'wind.exe')) {
+        throw "Unexpected bundled CLI during $Step"
     }
 }
 
-function Remove-SmokeUserPathEntry([string]$Dir, [bool]$DeleteIfEmpty) {
-    $envKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    try {
-        if ($null -eq $envKey) { return }
-        $raw = $envKey.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if ($null -eq $raw) { return }
-        $target = Get-NormalizedPathEntry $Dir
-        $changed = $false
-        $kept = New-Object System.Collections.Generic.List[string]
-        foreach ($entry in ([string]$raw).Split(';')) {
-            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
-            if ((Get-NormalizedPathEntry $entry) -ceq $target) {
-                $changed = $true
-                continue
-            }
-            $kept.Add($entry)
-        }
-        if (-not $changed) { return }
-        if ($kept.Count -eq 0 -and $DeleteIfEmpty) {
-            $envKey.DeleteValue('Path', $false)
-        } else {
-            $envKey.SetValue('Path', ($kept -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)
-        }
-    } finally {
-        if ($null -ne $envKey) { $envKey.Dispose() }
-    }
-}
-
-function Get-ManagedUserPathRecord([string]$UninstallRegPath) {
-    if (-not (Test-Path -LiteralPath $UninstallRegPath)) { return $null }
-    $props = Get-ItemProperty -LiteralPath $UninstallRegPath
-    $prop = $props.PSObject.Properties['WindShareManagedPathDir']
-    if ($null -eq $prop) { return $null }
-    return [string]$prop.Value
+# /DIR only isolates binaries. The user's shell registration, shortcuts and activation
+# state would still be overwritten or removed during this test.
+$channelState = @(
+    $uninstallRegKey, $clsidKey, $allFsVerbKey, $legacyFileVerbKey, $legacyDirVerbKey,
+    (Join-Path $env:LOCALAPPDATA "WindShare\desktop\$Channel\supershare"),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) "$expectedDescription.lnk")
+)
+foreach ($item in $channelState) {
+    if (Test-Path -LiteralPath $item) { throw "Smoke test requires a clean $Channel installation scope, found $item" }
 }
 
 $smokeRoot = Join-Path ([IO.Path]::GetTempPath()) ('windshare-desktop-smoke-' + [Guid]::NewGuid().ToString('N'))
 # Deliberately include a space in the install path to verify quoting across Inno Setup, COM, and scripts.
 $installDir = Join-Path $smokeRoot 'WindShare App'
-$upgradedCliDir = Join-Path $smokeRoot 'Upgraded CLI'
-$sharedPathDir = Join-Path $smokeRoot 'Shared Tools'
-$activeInstallDir = $installDir
+$cliDir = Join-Path $smokeRoot 'Standalone CLI'
+$cliExe = Join-Path $cliDir 'wind.exe'
+$originalUserPath = Get-RawUserPath
 $fixtureDir = Join-Path $smokeRoot 'shell-fixtures'
 New-Item -ItemType Directory -Path $fixtureDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'sample-folder') -Force | Out-Null
@@ -658,8 +411,7 @@ New-Item -ItemType Directory -Path (Join-Path $fixtureDir 'sample-folder') -Forc
 $installed = $false
 $dllLockHelper = $null
 $exeLockHelper = $null
-$envBroadcastListener = $null
-$hadPreExistingUserPathValue = (Get-RawUserPathState).Exists
+$cliLock = $null
 $tempStaleDirs = @(
     (Join-Path $env:LOCALAPPDATA 'Temp'),
     [IO.Path]::GetTempPath()
@@ -674,17 +426,26 @@ $tempStaleBefore = @(foreach ($dir in $tempStaleDirs) {
 })
 
 try {
-    $envBroadcastListener = Start-EnvBroadcastListener `
-        -EventLogFile (Join-Path $smokeRoot 'env-broadcasts.log') `
-        -ReadyFile (Join-Path $smokeRoot 'env-watcher.ready')
+    New-Item -ItemType Directory -Path $cliDir | Out-Null
+    Set-Content -LiteralPath $cliExe -Value 'standalone-cli' -Encoding ascii
+    $originalCliHash = (Get-FileHash -LiteralPath $cliExe -Algorithm SHA256).Hash
 
-    # Pre-seed $installDir into user PATH to verify unchecking addtopath never removes
-    # a pre-existing user or standalone-CLI PATH entry.
-    Add-SmokeUserPathEntry $installDir
-    if ((Get-UserPathMatchCount $installDir) -ne 1) {
-        throw "Failed to pre-seed smoke install directory in user PATH: $installDir"
+    Write-Output 'event=desktop_smoke_foreign_directory_start'
+    $foreignInstall = Start-Process -FilePath $installerPath `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$cliDir`"") `
+        -Wait -PassThru
+    if ($foreignInstall.ExitCode -eq 0) {
+        $installDir = $cliDir
+        $installed = $true
+        throw 'Installer accepted a non-empty standalone CLI directory'
     }
+    if ((Test-Path -LiteralPath $uninstallRegKey) -or @(Get-ChildItem -LiteralPath $cliDir -Force).Count -ne 1) {
+        throw 'Rejected install left files or a registration behind'
+    }
+    Assert-CliUnchanged 'rejected install'
 
+    # Hold the same sharing lock as a running command throughout the Desktop lifecycle.
+    $cliLock = [IO.File]::Open($cliExe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     Write-Output "event=desktop_smoke_install_start installer=$installerName channel=$Channel dir=$installDir"
     $installProc = Start-Process -FilePath $installerPath `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
@@ -693,19 +454,12 @@ try {
         throw "Silent install failed with exit code $($installProc.ExitCode)"
     }
     $installed = $true
-    if ((Get-UserPathMatchCount $installDir) -ne 1) {
-        throw "Unchecked addtopath unexpectedly removed pre-existing user PATH entry: $installDir"
-    }
-    $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
-    if (-not [string]::IsNullOrEmpty($managedRecord)) {
-        throw "Pre-existing user PATH entry was unexpectedly marked installer-managed: '$managedRecord'"
-    }
+    Assert-CliUnchanged 'install'
 
     $requiredFiles = @(
         'windshare.exe',
         'windshare_host.dll',
         'windshare_shell.dll',
-        'wind.exe',
         'windshare.ico',
         'LICENSE',
         'NOTICE',
@@ -741,27 +495,6 @@ try {
     $hostCheck = Start-Process -FilePath $windshareExe -ArgumentList @('--host-check') -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
     if ($hostCheck.ExitCode -ne 0) {
         throw "Installed windshare.exe --host-check exited with code $($hostCheck.ExitCode)"
-    }
-
-    $windExe = Join-Path $installDir 'wind.exe'
-    $windOut = Join-Path $smokeRoot 'wind-version.out'
-    $windErr = Join-Path $smokeRoot 'wind-version.err'
-    $windProc = Start-Process -FilePath $windExe -ArgumentList @('--version') -WorkingDirectory $installDir `
-        -RedirectStandardOutput $windOut -RedirectStandardError $windErr -Wait -PassThru -NoNewWindow
-    if ($windProc.ExitCode -ne 0) {
-        throw "Installed wind.exe --version exited with code $($windProc.ExitCode)"
-    }
-    $errText = if (Test-Path -LiteralPath $windErr) { Get-Content -LiteralPath $windErr -Raw } else { '' }
-    if (-not [string]::IsNullOrEmpty($errText)) {
-        throw "Installed wind.exe --version wrote unexpected stderr: $errText"
-    }
-    $actualWindVersion = (Get-Content -LiteralPath $windOut -Raw).Trim()
-    if ($expectedWindVersion) {
-        if ($actualWindVersion -cne $expectedWindVersion) {
-            throw "Installed wind.exe --version = '$actualWindVersion', expected '$expectedWindVersion'"
-        }
-    } elseif (-not $actualWindVersion.StartsWith('wind ')) {
-        throw "Unexpected wind.exe --version output: '$actualWindVersion'"
     }
 
     if ($RegistrationMode -ceq 'classic') {
@@ -844,54 +577,16 @@ try {
         throw "Unsupported registrationMode: $RegistrationMode"
     }
 
-    # Verify installer-owned PATH lifecycle: selecting addtopath adds and records ownership,
-    # and later unchecking addtopath removes only the installer-managed entry.
-    Write-Output 'event=desktop_smoke_path_ownership_start'
-    Remove-SmokeUserPathEntry -Dir $installDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
-    $envEventsBeforeEnable = Get-EnvBroadcastSnapshotCount $envBroadcastListener
-    $enablePathProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu,addtopath') `
-        -Wait -PassThru
-    if ($enablePathProc.ExitCode -ne 0) {
-        throw "Silent upgrade enabling addtopath failed with exit code $($enablePathProc.ExitCode)"
-    }
-    if ((Get-UserPathMatchCount $installDir) -ne 1) {
-        throw "Enabling addtopath did not add $installDir to user PATH"
-    }
-    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeEnable -Dir $installDir -ExpectedPresent $true -Label 'WM_SETTINGCHANGE("Environment") after enabling addtopath'
-    $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
-    if ($managedRecord -ine $installDir) {
-        throw "WindShareManagedPathDir = '$managedRecord', expected '$installDir'"
-    }
-
-    $envEventsBeforeDisable = Get-EnvBroadcastSnapshotCount $envBroadcastListener
-    $disablePathProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
-        -Wait -PassThru
-    if ($disablePathProc.ExitCode -ne 0) {
-        throw "Silent upgrade disabling addtopath failed with exit code $($disablePathProc.ExitCode)"
-    }
-    if ((Get-UserPathMatchCount $installDir) -ne 0) {
-        throw "Unchecking addtopath did not remove installer-managed user PATH entry: $installDir"
-    }
-    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeDisable -Dir $installDir -ExpectedPresent $false -Label 'WM_SETTINGCHANGE("Environment") after disabling addtopath'
-    $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
-    if (-not [string]::IsNullOrEmpty($managedRecord)) {
-        throw "WindShareManagedPathDir was not cleared after removing managed PATH: '$managedRecord'"
-    }
-
-    # Verify silent upgrade refuses cleanly without killing active processes or mutating PATH/files
-    # when windshare.exe, windshare_host.dll, or the bundled wind.exe CLI is in use.
+    # Only active Desktop files should block an upgrade or removal.
     $hostDll = Join-Path $installDir 'windshare_host.dll'
     foreach ($guardTarget in @(
         @{ Name = 'windshare.exe'; Path = $windshareExe; Ready = 'upgrade-exe-lock.ready' },
-        @{ Name = 'windshare_host.dll'; Path = $hostDll; Ready = 'upgrade-host-lock.ready' },
-        @{ Name = 'wind.exe'; Path = $windExe; Ready = 'upgrade-wind-lock.ready' }
+        @{ Name = 'windshare_host.dll'; Path = $hostDll; Ready = 'upgrade-host-lock.ready' }
     )) {
         Write-Output "event=desktop_smoke_running_app_upgrade_guard_start binary=$($guardTarget.Name)"
         $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $guardTarget.Path -ReadyFile (Join-Path $smokeRoot $guardTarget.Ready)
         $blockedUpgrade = Start-Process -FilePath $installerPath `
-            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu,addtopath') `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
             -Wait -PassThru
         if ($blockedUpgrade.ExitCode -eq 0) {
             throw "Silent upgrade unexpectedly succeeded while $($guardTarget.Name) was in use"
@@ -899,35 +594,22 @@ try {
         if ($exeLockHelper.Process.HasExited) {
             throw "Silent upgrade terminated process holding $($guardTarget.Name)"
         }
-        if ((Get-UserPathMatchCount $installDir) -ne 0) {
-            throw "Aborted upgrade modified user PATH while $($guardTarget.Name) was in use"
-        }
-        $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
-        if (-not [string]::IsNullOrEmpty($managedRecord)) {
-            throw "Aborted upgrade recorded managed user PATH while $($guardTarget.Name) was in use: '$managedRecord'"
-        }
+        Assert-CliUnchanged 'blocked upgrade'
         Stop-LockHelper $exeLockHelper
         $exeLockHelper = $null
     }
 
-    # Verify non-admin upgrade succeeds while Explorer holds windshare_shell.dll mapped via LoadLibraryW,
-    # and re-enables installer-managed PATH so uninstall verifies PATH cleanup too.
+    # Explorer can still hold the shell extension when a user upgrades.
     Write-Output 'event=desktop_smoke_locked_dll_upgrade_start'
     $shellDll = Join-Path $installDir 'windshare_shell.dll'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-upgrade.ready')
     $upgradeProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu,addtopath') `
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
         -Wait -PassThru
     if ($upgradeProc.ExitCode -ne 0) {
         throw "Silent upgrade while windshare_shell.dll was locked failed with exit code $($upgradeProc.ExitCode)"
     }
-    if ((Get-UserPathMatchCount $installDir) -ne 1) {
-        throw "Locked-DLL upgrade with addtopath did not add $installDir to user PATH"
-    }
-    $managedRecord = Get-ManagedUserPathRecord $uninstallRegKey
-    if ($managedRecord -ine $installDir) {
-        throw "WindShareManagedPathDir after locked-DLL upgrade = '$managedRecord', expected '$installDir'"
-    }
+    Assert-CliUnchanged 'upgrade'
     if (-not (Test-Path -LiteralPath $shellDll -PathType Leaf)) {
         throw "Replacement windshare_shell.dll missing after locked-DLL upgrade"
     }
@@ -938,12 +620,10 @@ try {
     Stop-LockHelper $dllLockHelper
     $dllLockHelper = $null
 
-    # Verify silent uninstall refuses cleanly without destroying files or registry when
-    # either windshare.exe or the bundled wind.exe CLI is running.
     $uninstaller = Join-Path $installDir 'unins000.exe'
     foreach ($guardTarget in @(
         @{ Name = 'windshare.exe'; Path = $windshareExe; Ready = 'exe-lock.ready' },
-        @{ Name = 'wind.exe'; Path = $windExe; Ready = 'wind-lock.ready' }
+        @{ Name = 'windshare_host.dll'; Path = $hostDll; Ready = 'host-lock.ready' }
     )) {
         Write-Output "event=desktop_smoke_running_app_uninstall_guard_start binary=$($guardTarget.Name)"
         $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $guardTarget.Path -ReadyFile (Join-Path $smokeRoot $guardTarget.Ready)
@@ -959,9 +639,7 @@ try {
         if (-not (Test-Path -LiteralPath $uninstallRegKey)) {
             throw "Aborted uninstall removed uninstall registry entry while $($guardTarget.Name) was in use"
         }
-        if ((Get-UserPathMatchCount $installDir) -ne 1) {
-            throw "Aborted uninstall modified user PATH while $($guardTarget.Name) was in use"
-        }
+        Assert-CliUnchanged 'blocked uninstall'
         Stop-LockHelper $exeLockHelper
         $exeLockHelper = $null
     }
@@ -969,7 +647,6 @@ try {
     # Verify non-admin silent uninstall cleanly removes {app} even while Explorer still maps windshare_shell.dll.
     Write-Output 'event=desktop_smoke_locked_dll_uninstall_start'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-uninstall.ready')
-    $envEventsBeforeUninstall = Get-EnvBroadcastSnapshotCount $envBroadcastListener
     $uninstallProc = Start-Process -FilePath $uninstaller `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
         -Wait -PassThru
@@ -985,8 +662,7 @@ try {
         throw "Uninstall unexpectedly wrote stale shell DLL into install parent directory: $smokeRoot"
     }
     Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'uninstall registry cleanup'
-    Wait-Until { (Get-UserPathMatchCount $installDir) -eq 0 } 15 'installer-managed user PATH cleanup'
-    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeUninstall -Dir $installDir -ExpectedPresent $false -Label 'WM_SETTINGCHANGE("Environment") after uninstalling managed PATH'
+    Assert-CliUnchanged 'uninstall'
     if ($RegistrationMode -ceq 'classic') {
         foreach ($regKey in @($clsidKey, $allFsVerbKey)) {
             Wait-Until { -not (Test-Path -LiteralPath $regKey) } 15 "registry cleanup ($regKey)"
@@ -995,86 +671,13 @@ try {
     Stop-LockHelper $dllLockHelper
     $dllLockHelper = $null
 
-    # Verify uninstalling after an in-place upgrade of a pre-existing CLI directory prunes the
-    # dangling user PATH entry once {app} is completely removed (no zombie PATH).
-    Write-Output 'event=desktop_smoke_dangling_path_prune_start'
-    New-Item -ItemType Directory -Path $upgradedCliDir -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $upgradedCliDir 'wind.exe') -Value 'prior-standalone-cli' -Encoding ascii
-    Add-SmokeUserPathEntry $upgradedCliDir
-    $activeInstallDir = $upgradedCliDir
-    $danglingInstall = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$upgradedCliDir`"", '/TASKS=addtopath') `
-        -Wait -PassThru
-    if ($danglingInstall.ExitCode -ne 0) {
-        throw "Silent install over pre-existing CLI dir failed with exit code $($danglingInstall.ExitCode)"
-    }
-    $installed = $true
-    if (-not [string]::IsNullOrEmpty((Get-ManagedUserPathRecord $uninstallRegKey))) {
-        throw "Pre-existing CLI dir PATH entry was unexpectedly marked installer-managed"
-    }
-    $envEventsBeforeDanglingUninstall = Get-EnvBroadcastSnapshotCount $envBroadcastListener
-    $danglingUninstall = Start-Process -FilePath (Join-Path $upgradedCliDir 'unins000.exe') `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
-        -Wait -PassThru
-    if ($danglingUninstall.ExitCode -ne 0) {
-        throw "Silent uninstall of upgraded CLI dir failed with exit code $($danglingUninstall.ExitCode)"
-    }
-    $installed = $false
-    Wait-Until { -not (Test-Path -LiteralPath $upgradedCliDir) } 30 'upgraded CLI directory removal'
-    Wait-Until { (Get-UserPathMatchCount $upgradedCliDir) -eq 0 } 15 'dangling user PATH pruning'
-    Wait-EnvBroadcastWithPathState -Listener $envBroadcastListener -StartIndex $envEventsBeforeDanglingUninstall -Dir $upgradedCliDir -ExpectedPresent $false -Label 'WM_SETTINGCHANGE("Environment") after pruning dangling PATH'
-
-    # Verify uninstalling from a shared pre-existing PATH directory that still holds unrelated
-    # user files preserves both the directory and its pre-existing user PATH entry.
-    Write-Output 'event=desktop_smoke_shared_dir_path_preserve_start'
-    New-Item -ItemType Directory -Path $sharedPathDir -Force | Out-Null
-    $unrelatedTool = Join-Path $sharedPathDir 'keep-me.txt'
-    Set-Content -LiteralPath $unrelatedTool -Value 'unrelated user file' -Encoding ascii
-    Add-SmokeUserPathEntry $sharedPathDir
-    $activeInstallDir = $sharedPathDir
-    $sharedInstall = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$sharedPathDir`"", '/TASKS=addtopath') `
-        -Wait -PassThru
-    if ($sharedInstall.ExitCode -ne 0) {
-        throw "Silent install into shared PATH dir failed with exit code $($sharedInstall.ExitCode)"
-    }
-    $installed = $true
-    $sharedUninstallLog = Join-Path $smokeRoot 'shared-uninstall.log'
-    $sharedUninstall = Start-Process -FilePath (Join-Path $sharedPathDir 'unins000.exe') `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$sharedUninstallLog`"") `
-        -Wait -PassThru
-    if ($sharedUninstall.ExitCode -ne 0) {
-        throw "Silent uninstall from shared PATH dir failed with exit code $($sharedUninstall.ExitCode)"
-    }
-    $installed = $false
-    # Wait for Inno Setup's temp uninstaller to finish usPostUninstall and close its log before
-    # asserting that the pre-existing user PATH entry was preserved.
-    Wait-Until {
-        (Test-Path -LiteralPath $sharedUninstallLog -PathType Leaf) -and
-        ((Get-Content -LiteralPath $sharedUninstallLog -Raw -ErrorAction SilentlyContinue) -match 'Log closed\.')
-    } 30 'shared dir uninstall completion'
-    Wait-Until { -not (Test-Path -LiteralPath (Join-Path $sharedPathDir 'windshare.exe')) } 30 'shared dir windshare.exe removal'
-    Wait-Until { -not (Test-Path -LiteralPath (Join-Path $sharedPathDir 'wind.exe')) } 30 'shared dir wind.exe removal'
-    Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'shared dir uninstall registry cleanup'
-    if (-not (Test-Path -LiteralPath $unrelatedTool -PathType Leaf)) {
-        throw "Uninstall unexpectedly deleted unrelated file in shared dir: $unrelatedTool"
-    }
-    if ((Get-UserPathMatchCount $sharedPathDir) -ne 1) {
-        throw "Uninstall unexpectedly removed pre-existing user PATH entry for non-empty shared dir: $sharedPathDir"
-    }
-    $sharedUninstallLogText = Get-Content -LiteralPath $sharedUninstallLog -Raw
-    if ($sharedUninstallLogText -match 'Broadcast WM_SETTINGCHANGE') {
-        throw 'Uninstall unexpectedly broadcast WM_SETTINGCHANGE when user PATH was unchanged'
-    }
-    Remove-SmokeUserPathEntry -Dir $sharedPathDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
-
     Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$RegistrationMode"
 } finally {
-    Stop-EnvBroadcastListener $envBroadcastListener
+    if ($null -ne $cliLock) { $cliLock.Dispose() }
     Stop-LockHelper $exeLockHelper
     Stop-LockHelper $dllLockHelper
     if ($installed) {
-        $uninstaller = Join-Path $activeInstallDir 'unins000.exe'
+        $uninstaller = Join-Path $installDir 'unins000.exe'
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
             try {
                 Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null
@@ -1082,9 +685,6 @@ try {
                 Write-Warning "Best-effort smoke uninstall failed: $($_.Exception.Message)"
             }
         }
-    }
-    foreach ($pathDir in @($installDir, $upgradedCliDir, $sharedPathDir)) {
-        Remove-SmokeUserPathEntry -Dir $pathDir -DeleteIfEmpty (-not $hadPreExistingUserPathValue)
     }
     $tempStaleAfter = @(foreach ($dir in $tempStaleDirs) {
         Get-ChildItem -LiteralPath $dir -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName

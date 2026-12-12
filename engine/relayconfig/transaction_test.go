@@ -55,6 +55,29 @@ func TestTransactionsReadLatestSettingsAcrossIndependentStores(t *testing.T) {
 	}
 }
 
+func TestUpdatePreservesSettingsFromNewerClient(t *testing.T) {
+	// Desktop and CLI can upgrade independently while editing the same settings file.
+	const newer = `{"profiles":[],"future_preference":true}`
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(newer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := (FileStore{Path: path}).Update(t.Context(), func(current *Config) error {
+		current.FrontURL = "https://frontend.example"
+		return nil
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("update with unknown settings returned %v, want ErrConfig", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != newer {
+		t.Fatal("older client overwrote settings from a newer client")
+	}
+}
+
 func TestTransactionExcludesASeparateProcess(t *testing.T) {
 	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
 		t.Skip("bounded test process owner requires Windows or Linux")

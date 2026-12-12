@@ -1,15 +1,13 @@
-import { renderPathHelpers } from './inno-path-code.mjs';
 import { escapePascalString, renderRegistrationHelpers } from './inno-registration-code.mjs';
 
 const INSTALL_RUNNING_FILES_PROMPT =
-  'WindShare (or the bundled wind CLI) is currently running. Close it before installing so active shares can finish cleanly.';
+  'WindShare is currently running. Close it before installing so active shares can finish cleanly.';
 const UNINSTALL_RUNNING_FILES_PROMPT =
-  'WindShare (or the bundled wind CLI) is currently running. Close it before uninstalling so active shares can finish cleanly.';
+  'WindShare is currently running. Close it before uninstalling so active shares can finish cleanly.';
 
 export function renderInnoCodeSection({
   isSparseMsix,
   useDevelopmentRegistration,
-  innoAppId,
   packageName,
   clsid,
   verbKey,
@@ -24,7 +22,6 @@ export function renderInnoCodeSection({
     verbKey,
     assertInnoSafe,
   });
-  const pathHelpers = renderPathHelpers({ innoAppId, assertInnoSafe });
 
   const postInstallRegistration = isSparseMsix
     ? `    if WizardIsTaskSelected('contextmenu') then
@@ -134,8 +131,7 @@ end;
 function HasRunningAppFiles(const AppDir: String): Boolean;
 begin
   Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
-    IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll') or
-    IsFileInUse(AddBackslash(AppDir) + 'wind.exe');
+    IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll');
 end;
 
 function WaitForRunningAppFiles(const AppDir, Prompt: String; const Silent: Boolean): Boolean;
@@ -164,7 +160,40 @@ begin
     end;
   end;
 end;
-${pathHelpers}
+
+function IsDesktopDestination(const AppDir: String): Boolean;
+var
+  Entry: TFindRec;
+begin
+  // Reserve the standalone installer's default even when it has not been installed yet.
+  Result := CompareText(AppDir, ExpandConstant('{localappdata}\\Programs\\WindShare')) <> 0;
+  if not Result then
+    Exit;
+
+  // Only this channel's previous setup can vouch for a non-empty destination.
+  // Checking at install time also covers unattended /DIR overrides.
+  if (not DirExists(AppDir)) or (CompareText(AppDir, GetPreviousData('DesktopDir', '')) = 0) then
+    Exit;
+  Result := False;
+  if FindFirst(AddBackslash(AppDir) + '*', Entry) then
+  begin
+    try
+      repeat
+        if (Entry.Name <> '.') and (Entry.Name <> '..') then
+          Exit;
+      until not FindNext(Entry);
+      Result := True;
+    finally
+      FindClose(Entry);
+    end;
+  end;
+end;
+
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+begin
+  SetPreviousData(PreviousDataKey, 'DesktopDir', ExpandConstant('{app}'));
+end;
+
 function SameVolume(const PathA, PathB: String): Boolean;
 begin
   Result := (ExtractFileDrive(PathA) <> '') and
@@ -332,27 +361,26 @@ end;
 ${registrationHelpers}
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-${sparseInstallPrerequisiteCheck}  // Refuse to overwrite installed binaries while WindShare or its bundled wind CLI is
-  // running so active shares are never bypassed via Restart Manager or interrupted mid-transfer.
+${sparseInstallPrerequisiteCheck}  if not IsDesktopDestination(ExpandConstant('{app}')) then
+  begin
+    Log('event=desktop_install_rejected reason=directory_not_dedicated dir=' + ExpandConstant('{app}'));
+    Result := 'Choose an empty folder dedicated to WindShare Desktop.';
+    Exit;
+  end;
   if not WaitForRunningAppFiles(ExpandConstant('{app}'), '${INSTALL_RUNNING_FILES_PROMPT}', WizardSilent()) then
     Result := '${INSTALL_RUNNING_FILES_PROMPT}';
 end;
 
 function InitializeUninstall(): Boolean;
 begin
-  // Refuse to strip shortcuts, registry entries, or SuperShare state while WindShare
-  // or its bundled wind CLI is still running, so active shares are never interrupted.
   Result := WaitForRunningAppFiles(ExpandConstant('{app}'), '${UNINSTALL_RUNNING_FILES_PROMPT}', UninstallSilent());
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 ${postInstallStepVars}begin
-  if CurStep = ssInstall then
-    // Snapshot prior PATH ownership before Setup updates the Uninstall registry key.
-    ManagedUserPathDir := LoadManagedUserPathDir
-  else if CurStep = ssPostInstall then
+  if CurStep = ssPostInstall then
   begin
-${postInstallRegistration}    ReconcileUserPath(ExpandConstant('{app}'), WizardIsTaskSelected('addtopath'));
+${postInstallRegistration}
   end;
 end;
 
@@ -360,13 +388,7 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
   begin
-    // Read PATH ownership before Inno Setup deletes its Uninstall registry key.
-    ManagedUserPathDir := LoadManagedUserPathDir;
 ${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
-  end
-  else if CurUninstallStep = usPostUninstall then
-  begin
-    RemoveUserPathOnUninstall(ExpandConstant('{app}'));
   end;
 end;
 `;

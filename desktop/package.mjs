@@ -11,7 +11,6 @@ import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build
 import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
 
-const WIND_BUILD_INFO_PACKAGE = 'github.com/windshare/windshare/internal/buildinfo';
 const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
 
@@ -73,7 +72,6 @@ export function resolveDesktopPackagingPlan({
       profile,
       registrationMode: env.WINDSHARE_WINDOWS_REGISTRATION_MODE,
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
-      releaseCommit: env.WINDSHARE_RELEASE_COMMIT,
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
       architecture,
       signingThumbprint: env.WINDSHARE_SIGNING_THUMBPRINT,
@@ -130,48 +128,6 @@ async function sha256File(filePath) {
   return createHash('sha256').update(await readFile(filePath)).digest('hex');
 }
 
-function buildBundledWindCli(stagingDir, plan) {
-  const destination = join(stagingDir, 'wind.exe');
-  const args = ['build', '-trimpath', '-buildvcs=false'];
-  const stamp = plan.releaseStamp;
-  if (stamp) {
-    const ldflags = [
-      `-X ${WIND_BUILD_INFO_PACKAGE}.release=${stamp.version}`,
-      `-X ${WIND_BUILD_INFO_PACKAGE}.commit=${stamp.commit}`,
-      `-X ${WIND_BUILD_INFO_PACKAGE}.dirty=false`,
-    ].join(' ');
-    args.push('-ldflags', ldflags);
-  }
-  args.push('-o', destination, './cmd/wind');
-  const env = {
-    ...process.env,
-    GOWORK: 'off',
-    GOTOOLCHAIN: 'local',
-    CGO_ENABLED: '0',
-    GOOS: 'windows',
-    GOARCH: plan.config.goArch,
-    ...(stamp ? { GOENV: 'off', GOFLAGS: '' } : {}),
-  };
-  const build = spawnSync('go', args, { cwd: root, env, stdio: 'inherit' });
-  if (build.error || build.status !== 0) {
-    throw build.error ?? new Error(`Bundled wind CLI build failed (exit ${build.status})`);
-  }
-  const versionProbe = spawnSync(destination, ['--version'], { cwd: stagingDir, encoding: 'utf8', timeout: 15_000 });
-  if (versionProbe.error || versionProbe.status !== 0) {
-    throw versionProbe.error ?? new Error(`Bundled wind --version failed: ${versionProbe.stderr}`);
-  }
-  if (stamp) {
-    if (versionProbe.stderr.length !== 0) {
-      throw new Error(`Bundled wind --version wrote unexpected stderr: ${versionProbe.stderr}`);
-    }
-    const expected = `wind ${stamp.version} (${stamp.commit})`;
-    if (versionProbe.stdout.trim() !== expected) {
-      throw new Error(`Bundled wind version = "${versionProbe.stdout.trim()}", want "${expected}"`);
-    }
-  }
-  return destination;
-}
-
 function buildPackageReadme(platform) {
   const lines = [
     'WindShare desktop: keep the executable and Go host library together.',
@@ -181,7 +137,7 @@ function buildPackageReadme(platform) {
   ];
   if (platform === 'win32') {
     lines.push(
-      'Installed via the WindShare Windows installer (.exe) with windshare.exe, wind.exe CLI, and File Explorer integration.',
+      'Installed via the WindShare Windows installer (.exe) with windshare.exe and File Explorer integration.',
       'Remove via Windows Settings (Installed apps).',
     );
   } else if (platform === 'linux') {
@@ -260,7 +216,6 @@ async function packageDesktop(plan) {
 
     if (platform === 'win32') {
       if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
-      buildBundledWindCli(staging, windowsPlan);
       const identityDirectory = join(staging, 'identity');
       await writeWindowsManifests(identityDirectory, windowsConfig);
       const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';
@@ -324,7 +279,7 @@ async function packageDesktop(plan) {
         staging,
         outputDir: outDir,
         config: windowsConfig,
-        releaseVersion: windowsPlan.releaseStamp?.version ?? null,
+        releaseVersion: windowsPlan.releaseVersion,
         displayVersion: windowsPlan.displayVersion,
         profile: windowsPlan.profile,
         signingThumbprint: windowsPlan.signingThumbprint,

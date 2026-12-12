@@ -11,15 +11,6 @@ Import-Module (Join-Path $PSScriptRoot 'network.psm1') -Force
 $sourceRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../..'))
 $destinationRoot = [IO.Path]::GetFullPath($Destination)
 $executable = Join-Path $destinationRoot 'wind.exe'
-$desktopExecutable = Join-Path $destinationRoot 'windshare.exe'
-# Once WindShare Desktop is installed in a directory, it owns that directory (including its bundled
-# `wind.exe`); refuse standalone script mutations so the two lifecycles cannot corrupt each other.
-if (Test-Path -LiteralPath $desktopExecutable -PathType Leaf) {
-    if ($Uninstall) {
-        throw "WindShare Desktop manages $destinationRoot (including wind.exe). Uninstall WindShare from Windows Settings (Installed apps) instead."
-    }
-    throw "WindShare Desktop manages $destinationRoot (including wind.exe). Upgrade WindShare Desktop, or pass -Destination to install a standalone wind CLI elsewhere."
-}
 if ($Uninstall) {
     Invoke-WindShareNetworkSetup -Executable $executable -StateDirectory $StateDirectory -Choice Remove
     if (Test-Path -LiteralPath $executable) { Remove-Item -LiteralPath $executable -Force }

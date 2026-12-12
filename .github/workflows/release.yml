@@ -499,14 +499,12 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
-          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
           WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}\release-assets
         run: |
           $ErrorActionPreference = 'Stop'
           $env:WINDSHARE_INSTALL_CHANNEL = 'release'
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
           $env:WINDSHARE_RELEASE_VERSION = $env:RELEASE_VERSION
-          $env:WINDSHARE_RELEASE_COMMIT = $env:RELEASE_COMMIT_SHA
           $env:WINDSHARE_DESKTOP_OUT = $env:WINDSHARE_RELEASE_ASSETS
           $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
           $env:GOENV = 'off'
@@ -517,13 +515,11 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
-          RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
           WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}\release-assets
         run: |
           ./scripts/ci/windows/smoke-desktop-installer.ps1 `
             -AssetsDir $env:WINDSHARE_RELEASE_ASSETS `
             -Version $env:RELEASE_VERSION `
-            -CommitSHA $env:RELEASE_COMMIT_SHA `
             -Arch amd64
       - uses: actions/upload-artifact@v7
         with:
@@ -695,7 +691,7 @@ jobs:
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes the Windows desktop installer (amd64, bundling the wind CLI and Explorer integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
+            --notes 'Includes the Windows desktop installer (amd64, with Explorer integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
             "${assets[@]}"
 
   homebrew-tap:

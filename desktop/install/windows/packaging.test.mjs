@@ -38,8 +38,8 @@ test('development and release installations have distinct identities', async () 
   assert.notEqual(development.publisher, release.publisher);
   assert.notEqual(development.verbKey, release.verbKey);
   assert.notEqual(development.innoAppId, release.innoAppId);
-  assert.equal(release.installSubdir, 'WindShare');
-  assert.equal(development.installSubdir, 'WindShare Dev');
+  assert.equal(release.installSubdir, 'WindShare Desktop');
+  assert.equal(development.installSubdir, 'WindShare Desktop Dev');
   // Release and development install directories must remain siblings (never nested).
   assert.equal(development.installSubdir.startsWith(`${release.installSubdir}\\`), false);
   assert.equal(classicRelease.clsid, release.clsid);
@@ -103,10 +103,9 @@ test('development and release installations have distinct identities', async () 
 });
 
 test('Windows packaging planner keeps channels, registration modes, signing, and filenames orthogonal', () => {
-  const commit = 'a'.repeat(40);
   const devDefault = resolveWindowsPackagingPlan({ channel: 'development' });
   assert.equal(devDefault.config.registrationMode, 'classic');
-  assert.equal(devDefault.config.installSubdir, 'WindShare Dev');
+  assert.equal(devDefault.config.installSubdir, 'WindShare Desktop Dev');
   assert.equal(devDefault.explicitVersion, false);
 
   const devSparse = resolveWindowsPackagingPlan({
@@ -115,7 +114,7 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
   });
   assert.equal(devSparse.config.registrationMode, 'sparse-msix');
   assert.equal(devSparse.config.sparsePackageMode, 'development-manifest');
-  assert.equal(devSparse.config.installSubdir, 'WindShare Dev');
+  assert.equal(devSparse.config.installSubdir, 'WindShare Desktop Dev');
   assert.equal(devSparse.explicitVersion, false);
 
   const signedDevSparse = resolveWindowsPackagingPlan({
@@ -132,7 +131,6 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
     channel: 'release',
     registrationMode: 'sparse-msix',
     releaseVersion: 'v0.4.0',
-    releaseCommit: commit,
     signingThumbprint: '0123456789ABCDEF',
     publisher: 'CN=WindShare Foundation',
   });
@@ -171,7 +169,7 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
     assert.equal(plan.displayVersion, expectedVersion);
     assert.equal(plan.profile, expectedProfile);
     assert.equal(plan.explicitVersion, true);
-    assert.equal(plan.releaseStamp, null);
+    assert.equal(plan.releaseVersion, null);
   }
   assert.equal(
     windowsInstallerFilename({
@@ -189,17 +187,16 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
     profile: 'release',
     registrationMode: 'classic',
     releaseVersion: 'v0.3.2',
-    releaseCommit: commit,
     architecture: 'x64',
   });
   assert.equal(unsignedRelease.config.registrationMode, 'classic');
   assert.equal(unsignedRelease.config.version, '0.3.2.0');
   assert.equal(unsignedRelease.displayVersion, '0.3.2');
   assert.equal(unsignedRelease.explicitVersion, true);
-  assert.deepEqual(unsignedRelease.releaseStamp, { version: 'v0.3.2', commit });
+  assert.equal(unsignedRelease.releaseVersion, 'v0.3.2');
   assert.equal(
     windowsInstallerFilename({
-      releaseVersion: unsignedRelease.releaseStamp.version,
+      releaseVersion: unsignedRelease.releaseVersion,
       goArch: unsignedRelease.config.goArch,
       profile: unsignedRelease.profile,
       channel: unsignedRelease.config.channel,
@@ -214,7 +211,7 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
 
   for (const options of [
     { channel: 'development', signingThumbprint: '0123456789ABCDEF' },
-    { channel: 'release', profile: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: '0123456789ABCDEF' },
+    { channel: 'release', profile: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', signingThumbprint: '0123456789ABCDEF' },
   ]) {
     const signedClassic = resolveWindowsPackagingPlan(options);
     assert.equal(signedClassic.config.registrationMode, 'classic');
@@ -237,22 +234,17 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
   // Enforce orthogonal channel/registration/release-stamp invariants without silent downgrades.
   for (const [options, pattern] of [
     [{ channel: 'development', releaseVersion: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [{ channel: 'development', releaseVersion: 'v0.3.2', releaseCommit: commit }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [{ channel: 'development', releaseCommit: commit }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2' }, /requires WINDSHARE_RELEASE_COMMIT/u],
-    [{ channel: 'release', registrationMode: 'classic', packageVersion: '0.3.2.0', releaseCommit: commit }, /requires WINDSHARE_RELEASE_VERSION/u],
-    [{ channel: 'release', profile: 'debug', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit }, /requires the "release" profile/u],
-    [{ channel: 'release', releaseVersion: 'v0.3.2', releaseCommit: commit }, /explicit WINDSHARE_WINDOWS_REGISTRATION_MODE/u],
-    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit }, /requires both/u],
-    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234' }, /requires both/u],
-    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', releaseCommit: commit, publisher: 'CN=WindShare' }, /requires both/u],
+    [{ channel: 'release', profile: 'debug', registrationMode: 'classic', releaseVersion: 'v0.3.2' }, /requires the "release" profile/u],
+    [{ channel: 'release', releaseVersion: 'v0.3.2' }, /explicit WINDSHARE_WINDOWS_REGISTRATION_MODE/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2' }, /requires both/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', signingThumbprint: 'ABCDEF1234' }, /requires both/u],
+    [{ channel: 'release', registrationMode: 'sparse-msix', releaseVersion: 'v0.3.2', publisher: 'CN=WindShare' }, /requires both/u],
     [{ channel: 'development', registrationMode: 'sparse-msix', signingThumbprint: 'ABCDEF1234' }, /requires both/u],
     [{ channel: 'development', registrationMode: 'sparse-msix', publisher: 'CN=WindShare Dev' }, /requires both/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, signingThumbprint: 'ABCDEF1234', publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', signingThumbprint: 'ABCDEF1234', publisher: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
     [{ channel: 'development', registrationMode: 'classic', publisher: 'CN=WindShare Dev' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: commit, packageVersion: '9.9.9.0' }, /Conflicting/u],
-    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', releaseCommit: 'not-a-sha' }, /40-character/u],
+    [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', packageVersion: '9.9.9.0' }, /Conflicting/u],
   ]) {
     assert.throws(() => resolveWindowsPackagingPlan(options), pattern);
   }

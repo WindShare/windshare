@@ -4,8 +4,8 @@
 
 Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
 
-- Installs per-user under `%LOCALAPPDATA%\Programs\WindShare` without administrator privileges (sharing the canonical CLI location so WindShare Desktop upgrades and takes over `wind.exe` in place without `PATH` shadowing).
-- Bundles both the desktop app (`windshare.exe`) and the `wind` CLI (`wind.exe`, optionally added to your user `PATH`).
+- Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user without administrator privileges. For a custom location, choose a dedicated empty folder.
+- Install the [CLI](#release-archives) separately. Both apps share account and relay settings by default. Updating or uninstalling Desktop leaves the CLI, PATH and firewall settings intact.
 - Registers File Explorer context menu integration (**Share with WindShare**) for files, folders, and mixed selections; classic releases use per-user Explorer command registration (under **Show more options** on Windows 11, top-level on Windows 10), while signed Sparse Package releases register Windows 11 top-level Explorer and Windows Share integration.
 - Uninstall from Windows Settings (**Installed apps**); saved sharing configuration is retained.
 
@@ -52,7 +52,7 @@ If macOS Gatekeeper blocks a manually downloaded browser archive before notarize
 
 The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
-## Windows first setup
+## Windows CLI network setup
 
 ```powershell
 wind doctor network            # Inspect this executable's inbound rules; never elevates
@@ -66,7 +66,9 @@ at their original privilege level. Explicit diagnostics inspect executable-speci
 rules and active profile settings. Global rules are excluded; a present rule does
 not prove effective permission or a direct connection.
 
-The standalone CLI installer (`scripts/install/windows/install.ps1`) uses these same commands (the desktop `.exe` installer leaves Windows Firewall unchanged; run `wind setup network` if you want inbound firewall rules configured for `wind.exe`). Choices live in
+The Windows CLI installer defaults to `%LOCALAPPDATA%\Programs\WindShare`.
+Add that directory to your user PATH to run `wind` from any terminal.
+The installer uses the same network commands. Choices live in
 `%LOCALAPPDATA%/WindShare/network-preference.json`. Successful setup records the
 canonical executable path; moving the executable offers setup again. Skip persists
 across paths, and cancelling UAC preserves the previous choice.
@@ -80,7 +82,6 @@ prompt or open UAC: explicitly run `wind setup network --non-interactive` from a
 administrator terminal when needed. `--json` writes diagnostic results to stdout.
 Installer `-Firewall Configure` and `-Firewall Skip` explicitly select an action;
 `-Uninstall` with the same `-Destination` removes only its owned rules and executable.
-When WindShare Desktop is installed in `-Destination`, `install.ps1` refuses to overwrite or remove the desktop-managed `wind.exe` (manage it via WindShare Desktop / Windows Settings, or pass a separate `-Destination`).
 Automatic firewall configuration is Windows-only.
 
 ## Build from source
