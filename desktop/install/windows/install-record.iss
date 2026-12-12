@@ -10,9 +10,16 @@ const
   SnapshotSelected = 4;
   SnapshotDeselected = 5;
   SnapshotSize = SnapshotDeselected + 1;
+  SnapshotOriginal = SnapshotSize;
+  SnapshotReplacement = SnapshotOriginal + 1;
+  PreparedSize = SnapshotReplacement + 1;
 
 type
-  TInterruption = (ipNone, ipBeforeSwitch, ipAfterSwitch);
+  TRecovery = (rrNone, rrUnchanged, rrRestored, rrRemoved, rrLauncher, rrRecord, rrShell, rrNoSelector);
+  TInterruption = (ipNone, ipStaged, ipLauncherPrepared, ipAfterSwitch);
+  TPendingPublication = record
+    Generation, Original, Replacement: String;
+  end;
   TSetupRecord = record
     History, Version, Selected, Deselected: String;
   end;
@@ -20,6 +27,7 @@ type
 var
   BeforeInstall: TSetupRecord;
   Interruption: TInterruption;
+  Pending: TPendingPublication;
 
 function PendingFile: String;
 begin
@@ -51,14 +59,21 @@ end;
 
 // Inno persists its choices and version before ssPostInstall. Keep the previous
 // values across process exits, including an exit inside the host probe.
-function BeginPublication(var Failure: TFailureDetail): Boolean;
+function WritePending(const Change: TPendingPublication; var Failure: TFailureDetail): Boolean;
 var
   Data: TArrayOfString;
   Temp: String;
 begin
-  SetArrayLength(Data, SnapshotSize);
+  if Change.Original = Change.Replacement then
+    SetArrayLength(Data, SnapshotSize)
+  else
+  begin
+    SetArrayLength(Data, PreparedSize);
+    Data[SnapshotOriginal] := Change.Original;
+    Data[SnapshotReplacement] := Change.Replacement;
+  end;
   Data[SnapshotApp] := DesktopAppId;
-  Data[SnapshotCandidate] := Candidate;
+  Data[SnapshotCandidate] := Change.Generation;
   Data[SnapshotHistory] := BeforeInstall.History;
   Data[SnapshotVersion] := BeforeInstall.Version;
   Data[SnapshotSelected] := BeforeInstall.Selected;
@@ -71,6 +86,16 @@ begin
     Failure := FailureAt('stage_pending')
   else
     Result := ReplaceStagedFile(Temp, PendingFile, 'replace_pending', Failure);
+  if Result then
+    Pending := Change;
+end;
+
+function BeginPublication(var Failure: TFailureDetail): Boolean;
+var
+  Staged: TPendingPublication;
+begin
+  Staged.Generation := Candidate;
+  Result := WritePending(Staged, Failure);
 end;
 
 function RemoveSetupValue(const Name: String): Boolean;
@@ -132,9 +157,16 @@ begin
     Exit;
   Path := AddBackslash(Root) + PendingName;
   if ((GetFileAttributesW(Path) and REPARSE_POINT) <> 0) or
-    not LoadStringsFromFile(Path, Data) or (GetArrayLength(Data) <> SnapshotSize) or
+    not LoadStringsFromFile(Path, Data) or
+    ((GetArrayLength(Data) <> SnapshotSize) and (GetArrayLength(Data) <> PreparedSize)) or
     (Data[SnapshotApp] <> DesktopAppId) or not ValidGeneration(Data[SnapshotCandidate]) then
     Exit;
+  Pending.Generation := Data[SnapshotCandidate];
+  if GetArrayLength(Data) = PreparedSize then
+  begin
+    Pending.Original := Data[SnapshotOriginal];
+    Pending.Replacement := Data[SnapshotReplacement];
+  end;
   // A completed switch wins even if setup was interrupted before it could
   // mirror the selector in the registry. A pending file cannot select code.
   if ReadActiveAt(Root, Active) then
@@ -169,7 +201,10 @@ begin
     else if not ValidGeneration(History) or (History <> Data[SnapshotHistory]) then
       Exit;
   end;
-  Interruption := ipBeforeSwitch;
+  if GetArrayLength(Data) = PreparedSize then
+    Interruption := ipLauncherPrepared
+  else
+    Interruption := ipStaged;
   Saved.History := Data[SnapshotHistory];
   Saved.Version := Data[SnapshotVersion];
   Saved.Selected := Data[SnapshotSelected];

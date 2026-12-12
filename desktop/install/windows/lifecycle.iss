@@ -77,11 +77,16 @@ begin
   if OwnsDestination and FileExists(PendingFile) then
   begin
     case Interruption of
-      ipBeforeSwitch: RestoreLauncher;
-      ipAfterSwitch: if (Publication = pubSelected) and not RecoverInterruptedIntegration(RecoveryFailure) then
+      ipStaged: Recovery := rrUnchanged;
+      ipLauncherPrepared: RestoreLauncher;
+      ipAfterSwitch:
         begin
-          Recovery := rrShell;
-          Trace('recovery', 'generation=' + Previous + ' recovery=' + RecoveryFields);
+          DiscardLauncherBackup(Pending);
+          if (Publication = pubSelected) and not RecoverInterruptedIntegration(RecoveryFailure) then
+          begin
+            Recovery := rrShell;
+            Trace('recovery', 'generation=' + Previous + ' recovery=' + RecoveryFields);
+          end;
         end;
     end;
     if not RecoveryIncomplete then
@@ -193,7 +198,9 @@ begin
       SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
       Abort;
     end;
-    if not BeginPublication(Failure) then
+    // A failed undo still owns the journal. Its setup snapshot remains valid
+    // until a verified repair is ready to publish, even across another crash.
+    if (Recovery <> rrLauncher) and not BeginPublication(Failure) then
     begin
       Retire(Candidate);
       RemoveDir(Versions);
@@ -236,7 +243,8 @@ begin
       ClearPending;
     ReportFailure('extract', 'extraction_incomplete', RecoveryFields);
   end;
-  if (Phase = spExtracting) or ((Phase = spActivating) and not FileExists(PendingFile)) then
+  if (Phase = spExtracting) or
+    ((Phase = spActivating) and ((Pending.Generation <> Candidate) or not FileExists(PendingFile))) then
   begin
     Retire(Candidate);
     RemoveDir(Versions);

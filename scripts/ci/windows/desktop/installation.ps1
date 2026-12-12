@@ -182,8 +182,8 @@ function Test-ClassicUpgradeRollback($Scope, [string]$Installer, [string]$Instal
     $log = Join-Path (Split-Path -Parent $InstallDir) 'rollback.log'
     Write-Output "event=desktop_smoke_rollback_start channel=$($Scope.Channel) generation=$generation"
 
-    # Deny replacement after the launcher swap. Explorer must keep the original
-    # provider until a successful publication allows the requested opt-out.
+    # This retry uses the same installer. Keep the identical launcher and
+    # original provider until a successful publication allows the opt-out.
     $selector = [IO.File]::Open((Join-Path $InstallDir 'windshare-active'), 'Open', 'Read', 'Read')
     try {
         $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!contextmenu,desktopicon', "/LOG=`"$log`"")
@@ -195,8 +195,8 @@ function Test-ClassicUpgradeRollback($Scope, [string]$Installer, [string]$Instal
     $activationFailed = 20
     $failure = Select-String -LiteralPath $log -Pattern '\bevent=desktop_failed\b' | Select-Object -Last 1
     if ($setup.ExitCode -ne $activationFailed -or -not $failure -or
-        $failure.Line -notmatch '\breason=selector_replace_failed\b' -or $failure.Line -notmatch '\brecovery=restored\b') {
-        throw "Expected selector failure and recovery for $generation, got exit $($setup.ExitCode) $failure"
+        $failure.Line -notmatch '\breason=selector_replace_failed\b' -or $failure.Line -notmatch '\brecovery=unchanged\b') {
+        throw "Expected selector failure with unchanged launcher for $generation, got exit $($setup.ExitCode) $failure"
     }
     if ((Get-ActivePayload $InstallDir) -ine $previous -or (Test-Path -LiteralPath (Join-Path $InstallDir 'windshare-pending'))) {
         throw "Failed publication did not restore $generation"

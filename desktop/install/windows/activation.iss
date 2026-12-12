@@ -1,6 +1,5 @@
 type
   TCommitFailure = (cfNone, cfIncomplete, cfVerification, cfBusy, cfRecord, cfLauncher, cfSelector);
-  TRecovery = (rrNone, rrRestored, rrRemoved, rrLauncher, rrRecord, rrShell, rrNoSelector);
 
 var
   CommitFailure: TCommitFailure;
@@ -10,6 +9,7 @@ var
 function RecoveryFields: String;
 begin
   case Recovery of
+    rrUnchanged: Result := 'unchanged';
     rrRestored: Result := 'restored';
     rrRemoved: Result := 'removed';
     rrLauncher: Result := 'launcher_failed';
@@ -30,17 +30,10 @@ end;
 
 procedure RestoreLauncher;
 begin
-  // Integration is only changed after publication. A failed switch must
-  // never run a shell installer or unregister a working command.
-  if OwnsDestination and (Publication in [pubRecorded, pubUnknown]) then
-    Recovery := rrNoSelector
-  else if not InstallLauncher(Previous, RecoveryFailure) then
-    Recovery := rrLauncher
-  else if (Publication = pubNever) or not OwnsDestination then
-    Recovery := rrRemoved
-  else
-    Recovery := rrRestored;
-  Trace('recovery', 'generation=' + Previous + ' recovery=' + RecoveryFields);
+  Recovery := RollbackLauncher(Pending, RecoveryFailure);
+  if (Recovery <> rrLauncher) and OwnsDestination and (Publication in [pubRecorded, pubUnknown]) then
+    Recovery := rrNoSelector;
+  Trace('recovery', 'generation=' + Previous + ' candidate=' + Pending.Generation + ' recovery=' + RecoveryFields);
 end;
 
 function VerifyCandidate(var Failure: TFailureDetail): Boolean;
@@ -75,7 +68,7 @@ begin
   if not RecordPublication(PublicationInProgress) then
     Exit;
   Result := cfLauncher;
-  if not InstallLauncher(Candidate, Failure) then
+  if not PublishLauncher(Failure) then
     Exit;
   Result := cfSelector;
   if not WriteSelector(Candidate, ActiveFile, Failure) then
@@ -84,6 +77,7 @@ begin
     Exit;
   end;
   Result := cfNone;
+  DiscardLauncherBackup(Pending);
 end;
 
 function CommitReason: String;
@@ -108,7 +102,7 @@ begin
     Result := CustomMessage('PublishFailed');
   end;
   case Recovery of
-    rrNone: if (Publication = pubSelected) and (PreviousHealth = phPresent) then
+    rrNone, rrUnchanged: if (Publication = pubSelected) and (PreviousHealth = phPresent) then
       Result := Result + #13#10 + CustomMessage('PreviousUnchanged');
     rrRestored: Result := Result + #13#10 + CustomMessage('PreviousRestored');
     rrLauncher: Result := Result + #13#10 + CustomMessage('LauncherRecoveryFailed');

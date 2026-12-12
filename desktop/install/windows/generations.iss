@@ -3,6 +3,8 @@ const
   RetiredMarker = '.windshare-retired';
   ShellLibrary = 'windshare_shell.dll';
   AssetList = 'resources.resfiles';
+  LauncherStage = 'launcher.tmp';
+  LauncherBackup = 'launcher.previous';
 
 var
   Previous, Candidate: String;
@@ -62,29 +64,6 @@ begin
     Failure := Win32Failure(Step, DLLGetLastError);
 end;
 
-function InstallLauncher(const Name: String; var Failure: TFailureDetail): Boolean;
-var
-  Src, Dest, Temp: String;
-begin
-  Dest := ExpandConstant('{app}\windshare.exe');
-  if Name = '' then
-  begin
-    Result := not FileExists(Dest) or Boolean(DeleteFileW(Dest));
-    if not Result then
-      Failure := Win32Failure('remove_launcher', DLLGetLastError);
-    Exit;
-  end;
-  Src := Payload(Name) + '\windshare.exe';
-  Temp := Payload(Name) + '\launcher.tmp';
-  Result := Boolean(CopyFileW(Src, Temp, False));
-  if not Result then
-    Failure := Win32Failure('copy_launcher', DLLGetLastError)
-  else
-    Result := ReplaceStagedFile(Temp, Dest, 'replace_launcher', Failure);
-  if not Result then
-    DeleteFile(Temp);
-end;
-
 function WriteSelector(const Name, Destination: String; var Failure: TFailureDetail): Boolean;
 var
   Temp: String;
@@ -140,7 +119,8 @@ end;
 procedure CollectPayloadFiles(const Dir, Kind: String; Files: TStringList);
 begin
   Files.Add('active.tmp');
-  Files.Add('launcher.tmp');
+  Files.Add(LauncherStage);
+  Files.Add(LauncherBackup);
   Files.Add('windshare.exe');
   Files.Add('windshare-probe.exe');
   Files.Add('windshare_desktop.dll');

@@ -202,6 +202,7 @@ const
 #include "${installerSources}install-record.iss"
 #include "${installerSources}recovery/extraction.iss"
 #include "${installerSources}recovery/first-install.iss"
+#include "${installerSources}recovery/launcher.iss"
 #include "${installerSources}activation.iss"
 #include "${installerSources}integration.iss"
 #include "${installerSources}shortcuts.iss"
