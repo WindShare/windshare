@@ -397,6 +397,7 @@ impl Desktop {
         }
         let operation = self.next_operation();
         self.receive_flow = ReceiveFlow::Opening { operation };
+        self.on_receive_link_entry_exit(cx);
         self.focus_task(window, cx);
         tracing::info!(
             event = "receive.opening",
