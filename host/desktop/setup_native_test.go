@@ -149,12 +149,70 @@ func TestNativeCancellationRevokesPendingApprovalAndPreservesFrontend(t *testing
 	if !errors.Is(err, context.Canceled) || !result.FrontendSaved || result.RelaySaved {
 		t.Fatal("approval was not interrupted", result, err)
 	}
-	if err := setup.cancel(t.Context(), result.RelayURL); err != nil {
+	if err := setup.cancel(t.Context(), result.receiptID); err != nil {
 		t.Fatal(err)
 	}
 	saved, err := (relaysetup.FileStore{Settings: store}).Load()
 	if err != nil || saved.Pending != nil || saved.FrontURL != "https://chosen.example" || len(saved.Profiles) != 0 || cancellations.Load() != 1 {
 		t.Fatal("cancellation lost settings or retained approval", saved, err, cancellations.Load())
+	}
+}
+
+func TestNativeRevocationFailureAllowsAnotherRelay(t *testing.T) {
+	var cancellations atomic.Int32
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := "http://" + r.Host
+		var reply any
+		switch r.URL.Path {
+		case "/.well-known/windshare":
+			reply = map[string]any{"version": 1, "access": "restricted", "relay_url": origin, "console_url": origin}
+		case "/api/enrollments":
+			reply = map[string]any{"enrollment_id": "original", "user_code": "CODE", "verification_uri_complete": origin + "/approve", "expires_at": time.Now().Add(time.Minute).UnixMilli(), "interval_ms": 1000}
+		case "/api/enrollments/claim":
+			reply = map[string]string{"credential_id": "first", "access_key": "first-key"}
+		case "/api/enrollments/installed":
+			// A lost or malformed response cannot rule out remote activation.
+			reply = "unexpected response"
+		case "/api/enrollments/cancel":
+			cancellations.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		default:
+			t.Errorf("unexpected setup endpoint %s", r.URL.Path)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer first.Close()
+	other := httptest.NewServer(http.NotFoundHandler())
+	defer other.Close()
+	store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
+	setup := newTestNativeSetup(t, store)
+	app, _, _ := fixture(t)
+	app.deps.setup, app.deps.cancelSetup, app.deps.load = setup.run, setup.cancel, store.Load
+	configure := func(id, url, key string) {
+		t.Helper()
+		request := Request{Command: "configure", Setup: &SetupInput{ID: id, RelayURL: url, AccessKey: key, RelayOperation: relaysetup.AddProfile}}
+		if reply := app.execute(request); reply.Error != nil {
+			t.Fatal(reply.Error)
+		}
+		app.work.Wait()
+	}
+	configure("setup:1", first.URL, "")
+	if view := app.snapshot().Setup; view.Recovery != relaysetup.RecoveryContinue {
+		t.Fatalf("missing installation receipt: %+v", view)
+	}
+	if reply := app.execute(Request{Command: "cancel_setup", SetupID: "setup:1"}); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	app.work.Wait()
+	if view := app.snapshot().Setup; view.State != "failed" || view.Recovery != relaysetup.RecoveryRevoke || view.Error == nil {
+		t.Fatalf("remote failure lost or still blocking: %+v", view)
+	}
+	configure("setup:2", other.URL, "other-key")
+	saved, err := store.Load()
+	if err != nil || cancellations.Load() != 1 || len(saved.Profiles) != 1 || saved.Profiles[0].AccessKey != "other-key" {
+		t.Fatalf("replacement did not commit independently: %v", err)
 	}
 }
 
@@ -211,7 +269,7 @@ func (e *recordingSetupEngine) StartRelaySetup(context.Context, engine.RelaySetu
 	return nil, e.startErr
 }
 
-func (e *recordingSetupEngine) CancelRelaySetup(context.Context, string) error { return nil }
+func (e *recordingSetupEngine) CancelRelaySetupOperation(context.Context, string) error { return nil }
 
 func (e *recordingSetupEngine) NotifyRelaySettingsChanged(context.Context) { e.notified.Add(1) }
 

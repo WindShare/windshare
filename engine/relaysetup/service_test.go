@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,6 +21,7 @@ type memoryStore struct {
 }
 
 func clone(config Snapshot) Snapshot {
+	config.revocations = maps.Clone(config.revocations)
 	config.Profiles = slices.Clone(config.Profiles)
 	config.ActiveRelays = slices.Clone(config.ActiveRelays)
 	if config.Pending != nil {
@@ -30,7 +32,7 @@ func clone(config Snapshot) Snapshot {
 }
 func (store *memoryStore) Load() (Snapshot, error) { return clone(store.saved), nil }
 func (store *memoryStore) Save(config Snapshot) error {
-	if store.failInstall && config.Pending == nil {
+	if store.failInstall && config.Pending == nil && len(config.revocations) == 0 {
 		return errors.New("disk unavailable")
 	}
 	if config.SettingsRevision() != store.saved.SettingsRevision() {

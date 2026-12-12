@@ -205,6 +205,8 @@ messages! {
     FrontendSaved => ("Receiver website saved", "接收网页已保存"),
     CancelSetup => ("Cancel setup", "取消设置"),
     CancellingSetup => ("Cancelling setup…", "正在取消设置…"),
+    RevocationPending => ("Pairing cancelled locally. Credential revocation is pending.", "已在本机取消配对，远端凭据仍待撤销。"),
+    RetryRevocation => ("Retry revocation", "重试撤销"),
     RetrySetupCancellation => ("Retry cancellation", "重试取消"),
     SetupCancelled => ("Setup cancelled", "设置已取消"),
     RelayUnavailable => ("Relay admission ended · Existing transfers may continue", "中转已无法接入 · 已连接的传输可能仍在继续"),

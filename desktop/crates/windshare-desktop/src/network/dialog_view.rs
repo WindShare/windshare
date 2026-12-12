@@ -397,7 +397,9 @@ impl SetupDialog {
     fn feedback_view(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let locale = language(cx);
         let setup = self.setup(cx);
-        if setup.unfinished() && !setup.busy() {
+        if (setup.unfinished() && !setup.busy())
+            || (setup.revocation_pending() && self.feedback.is_some())
+        {
             Some(self.progress_view(theme, cx))
         } else if let Some(feedback) = &self.feedback {
             let (message, tone) = match feedback {

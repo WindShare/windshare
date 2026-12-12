@@ -460,7 +460,7 @@ impl Model {
                 crate::SetupRequestKind::Configure | crate::SetupRequestKind::Guest
             );
         }
-        self.setup.unfinished()
+        (self.setup.unfinished() || self.setup.revocation_pending())
             && !matches!(self.setup, Setup::Cancelling { .. })
             && self.setup.context().is_some_and(|ctx| ctx.id == setup_id)
     }
@@ -644,7 +644,11 @@ impl Model {
                         crate::SetupRequestKind::Guest,
                     )
                     | (
-                        Setup::CancelFailed { .. },
+                        Setup::CancelFailed { .. }
+                        | Setup::Failed {
+                            recovery: Some(crate::SetupRecovery::Revoke),
+                            ..
+                        },
                         crate::SetupRequestKind::Cancel { acknowledged: true },
                     ) => true,
                     _ => false,

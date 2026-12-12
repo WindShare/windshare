@@ -243,6 +243,42 @@ fn cancel_setup_ignores_stale_failure_until_acknowledged() {
 }
 
 #[test]
+fn deferred_revocation_settles_cancel_without_reserving_setup() {
+    let (shared, mut pending) = pending_create();
+    shared.update(|draft| {
+        draft.write().setup_request = crate::SetupRequest::Pending {
+            id: "setup:1".into(),
+            operation_id: "share:a".into(),
+            kind: crate::SetupRequestKind::Cancel { acknowledged: true },
+        };
+    });
+    let deferred = serde_json::json!({
+        "version": 1,
+        "snapshot": {
+            "session_id": "session",
+            "revision": 1,
+            "shares": [],
+            "setup": {
+                "state": "failed",
+                "id": "setup:1",
+                "operation_id": "share:a",
+                "recovery": "revoke",
+                "error": { "code": "setup_revocation_pending", "message": "offline" }
+            }
+        }
+    });
+    receive(&shared, &mut pending, &deferred.to_string()).unwrap();
+    let model = Arc::clone(&shared.model.lock().unwrap());
+    assert!(!model.setup_pending());
+    assert!(model.setup.can_configure("share:b"));
+    assert!(model.can_cancel_setup("setup:1"));
+    assert!(matches!(
+        model.setup_settlement("setup:1"),
+        Some(crate::SetupSettlement::Failed(_))
+    ));
+}
+
+#[test]
 fn cancel_setup_same_revision_reply_settles_against_authoritative_setup() {
     let cases = [
         (

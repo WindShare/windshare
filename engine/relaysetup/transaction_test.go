@@ -141,7 +141,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 			return response(200, map[string]bool{"ok": true})
 		case "/api/enrollments/cancel":
 			cancellationRequests++
-			if !confirmed || store.saved.Pending.phase.stage() != (cancelling{}).stage() {
+			if !confirmed || store.saved.Pending != nil || len(store.saved.revocations) != 1 {
 				t.Fatal("cancellation lost acknowledgement or durable cancellation fence")
 			}
 			return response(200, map[string]bool{"ok": true})
@@ -162,7 +162,7 @@ func TestAcknowledgedDiskFailureCanBeCancelledAndCancellationCanResume(t *testin
 	if _, err := New(dependencies).Run(t.Context(), Request{URL: "https://private.example", Operation: AddProfile}, nil); !errors.Is(err, ErrSetupSuperseded) {
 		t.Fatal(err)
 	}
-	if cancellationRequests != 2 || store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
+	if cancellationRequests != 2 || store.saved.Pending != nil || len(store.saved.revocations) != 0 || !slices.Equal(store.saved.Profiles, prior().Profiles) {
 		t.Fatal("abandoned installation changed settings or remained blocking")
 	}
 }

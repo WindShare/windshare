@@ -38,8 +38,8 @@ func (run *workflow) checkpoint(ctx context.Context, pending *PendingSetup, chan
 	})
 }
 
-func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) error {
-	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) (Snapshot, error) {
+	return run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if err := ownsPending(*current, pending); err != nil {
 			return err
 		}
@@ -49,5 +49,4 @@ func (run *workflow) clearPending(ctx context.Context, pending *PendingSetup) er
 		current.Pending = nil
 		return nil
 	})
-	return err
 }

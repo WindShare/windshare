@@ -240,8 +240,8 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 
 	t.Run("cancel 5xx failure logs http_status", func(t *testing.T) {
 		var logs bytes.Buffer
-		pending := expiredPending(time.Now().Add(time.Hour))
-		store := &memoryStore{saved: Snapshot{Pending: pending}}
+		store := &memoryStore{saved: pendingCredential(time.Now())}
+		pending := store.saved.Pending
 		service := New(Dependencies{
 			Store: store,
 			HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
@@ -250,12 +250,18 @@ func TestStructuredFailureLogsRetainUnderlyingDiagnostics(t *testing.T) {
 			Log: slog.New(slog.NewJSONHandler(&logs, nil)),
 		})
 		err := service.Cancel(t.Context(), pending.RelayURL)
-		if err == nil || err.Error() != "relay is temporarily unavailable (HTTP 503)" {
+		if !errors.Is(err, ErrRevocationPending) || !strings.Contains(err.Error(), "HTTP 503") {
 			t.Fatalf("Cancel error = %v", err)
 		}
 		var record map[string]any
-		if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
-			t.Fatalf("log json: %v (%q)", err, logs.String())
+		decoder := json.NewDecoder(&logs)
+		for decoder.More() {
+			if err := decoder.Decode(&record); err != nil {
+				t.Fatal(err)
+			}
+			if record["msg"] == "relay_cancel_failed" {
+				break
+			}
 		}
 		if record["msg"] != "relay_cancel_failed" || record["http_status"] != float64(http.StatusServiceUnavailable) {
 			t.Fatalf("unexpected cancel log record: %v", record)

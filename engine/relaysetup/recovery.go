@@ -12,6 +12,7 @@ const (
 	RecoveryContinue    RecoveryAction = "continue"
 	RecoveryCancel      RecoveryAction = "cancel"
 	RecoveryRetryCancel RecoveryAction = "retry_cancel"
+	RecoveryRevoke      RecoveryAction = "revoke"
 	RecoveryBlocked     RecoveryAction = "blocked"
 )
 
@@ -38,6 +39,7 @@ type recoveryStore struct {
 	Store
 	request  Request
 	recovery Recovery
+	ownedID  string
 }
 
 func (store *recoveryStore) Load() (Snapshot, error) {
@@ -45,6 +47,11 @@ func (store *recoveryStore) Load() (Snapshot, error) {
 	if err != nil {
 		store.recovery.Action = RecoveryUnknown
 	} else {
+		// Only the initial load may adopt an existing enrollment. A later
+		// read can observe a new operation at exactly the same relay address.
+		if store.recovery.Action == RecoveryUnknown && saved.Pending != nil && saved.Pending.matches(store.request) {
+			store.ownedID = saved.Pending.OperationID
+		}
 		store.observe(saved)
 	}
 	return saved, err
@@ -54,7 +61,12 @@ func (store *recoveryStore) Update(ctx context.Context, change func(*Snapshot) e
 	rejected := false
 	saved, err := store.Store.Update(ctx, func(current *Snapshot) error {
 		store.observe(*current)
+		creating := current.Pending == nil
 		err := change(current)
+		if err == nil && creating && current.Pending != nil {
+			store.ownedID = current.Pending.OperationID
+			store.recovery.OperationID = store.ownedID
+		}
 		rejected = err != nil
 		return err
 	})
@@ -77,10 +89,8 @@ func (store *recoveryStore) observe(saved Snapshot) {
 	}
 	store.recovery = Recovery{RelayURL: pending.RelayURL, OperationID: pending.OperationID}
 	switch {
-	case !pending.matches(store.request):
+	case pending.OperationID != store.ownedID:
 		store.recovery.Action = RecoveryBlocked
-	case pending.phase.stage() == (cancelling{}).stage():
-		store.recovery.Action = RecoveryRetryCancel
 	case pending.SettingsRevision != saved.SettingsRevision():
 		store.recovery.Action = RecoveryCancel
 	default:

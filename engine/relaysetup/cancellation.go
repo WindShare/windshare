@@ -3,7 +3,7 @@ package relaysetup
 import (
 	"context"
 	"errors"
-	"net/http"
+	"time"
 )
 
 func (service *Service) Cancel(ctx context.Context, address string) error {
@@ -18,6 +18,9 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 	saved, err := service.dependencies.Store.Load()
 	if err != nil {
 		return err
+	}
+	if work, ok := saved.revocationFor(address); ok {
+		return service.revoke(ctx, work)
 	}
 	if saved.Pending == nil {
 		service.dependencies.Log.Info("relay_cancel_without_pending", "address", address, "interruption", interrupted.String())
@@ -40,36 +43,62 @@ func (service *Service) Cancel(ctx context.Context, address string) error {
 	return service.cancelPending(ctx, saved.Pending)
 }
 
-func (service *workflow) cancelPending(ctx context.Context, pending *PendingSetup) error {
-	saved, err := service.dependencies.Store.Update(ctx, func(current *Snapshot) error {
+// CancelOperation is for owners that have joined their Run. A delayed cleanup
+// must never interrupt a replacement pairing, even at the same relay URL.
+func (service *Service) CancelOperation(ctx context.Context, operationID string) error {
+	if service.dependencies.Store == nil {
+		return errors.New("relay configuration storage is unavailable")
+	}
+	saved, err := service.dependencies.Store.Load()
+	if err != nil {
+		return err
+	}
+	if work, ok := saved.revocations[operationID]; ok {
+		return service.revoke(ctx, work)
+	}
+	if saved.Pending == nil || saved.Pending.OperationID != operationID {
+		return ErrNoPendingSetup
+	}
+	return service.cancelPending(ctx, saved.Pending)
+}
+
+// Uninstalled approvals cannot activate once their local checkpoint is gone.
+// Give the console a brief chance to remove the prompt before it expires.
+const approvalDismissalTimeout = 3 * time.Second
+
+func (run *workflow) cancelPending(ctx context.Context, pending *PendingSetup) error {
+	var work revocation
+	var phase setupPhase
+	_, err := run.dependencies.Store.Update(ctx, func(current *Snapshot) error {
 		if err := ownsPending(*current, pending); err != nil {
 			return err
 		}
-		// Commit the cancellation fence before contacting the server so another
-		// process cannot install a credential whose revocation is in flight.
-		current.Pending = current.Pending.withPhase(cancelling{EnrollmentID: current.Pending.enrollment().ID})
+		// Claim may have completed in another process since Load. Only the
+		// locked phase tells us whether an installation could be in flight.
+		active := current.Pending
+		phase = active.phase
+		work = revocation{claimAuthority: active.claimAuthority, EnrollmentID: active.enrollment().ID}
+		if _, ok := phase.(installing); ok {
+			current.trackRevocation(work)
+		}
+		current.Pending = nil
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	return service.finishCancellation(ctx, saved.Pending)
-}
-
-func (service *workflow) finishCancellation(ctx context.Context, pending *PendingSetup) error {
-	if pending.enrollment().ID != "" {
-		var response map[string]any
-		err := service.call(ctx, http.MethodPost, endpoint(pending.ConsoleURL, "enrollments/cancel"), claimant(pending), &response)
-		if err != nil && !errors.Is(err, ErrExpired) {
-			logFailure(service.dependencies.Log, "relay_cancel_failed", err,
-				"operation_id", pending.OperationID, "enrollment_id", pending.enrollment().ID,
-				"relay_url", pending.RelayURL, "reason", err)
-			return err
+	run.dependencies.Log.Info("relay_setup_abandoned", "operation_id", work.OperationID,
+		"enrollment_id", work.EnrollmentID, "phase", phase.stage(), "relay_url", work.RelayURL)
+	switch value := phase.(type) {
+	case installing:
+		return run.revoke(ctx, work)
+	case awaiting:
+		if run.dependencies.Now().UnixMilli() < value.Enrollment.ExpiresAt {
+			notify, cancel := context.WithTimeout(ctx, approvalDismissalTimeout)
+			defer cancel()
+			_ = run.notifyCancellation(notify, work)
 		}
 	}
-	if err := service.clearPending(ctx, pending); err != nil {
-		return err
-	}
-	service.emit(nil, Progress{Stage: "cancelled", OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
+	run.emit(nil, Progress{Stage: "cancelled", OperationID: work.OperationID, EnrollmentID: work.EnrollmentID})
 	return nil
 }
