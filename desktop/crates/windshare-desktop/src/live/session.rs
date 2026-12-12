@@ -5,7 +5,7 @@ use crate::{
     localization::{Text, language},
     model::{Overlay, Page, ShareSource},
 };
-use gpui::{App, AppContext, Context, Div, Entity, Subscription, Window, prelude::*, px};
+use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -16,7 +16,6 @@ use windshare_host::{
     Model, Nickname, RelayMode, RelayPreferences, SavedRelay, ShareState as HostShareState,
     StopOutcome,
 };
-use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, row};
 
 pub const PREVIEW_DEFAULT_FRONTEND: &str = "https://windshare.top";
 // Smallest byte count >= 1.8 * 1024^3 so compact floor formatting renders "1.8 GB".
@@ -40,12 +39,6 @@ fn share_operation_id(shares: &[crate::model::Share], id: usize) -> Option<&str>
                 None
             }
         })
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeNotice {
-    pub message: String,
-    pub dismissible: bool,
 }
 
 pub enum Runtime {
@@ -190,23 +183,6 @@ impl Runtime {
         }
     }
 
-    pub fn notices(
-        &self,
-        rendered_config: Option<&windshare_host::ConfigFailure>,
-        cx: &App,
-    ) -> Vec<RuntimeNotice> {
-        let Self::Native(session) = self else {
-            return Vec::new();
-        };
-        let model = session.model(cx);
-        select_runtime_notices(
-            model.command_error.as_ref(),
-            &model.connection,
-            rendered_config,
-            language(cx),
-        )
-    }
-
     pub fn setup_cancellation_error(&self, cx: &App) -> Option<String> {
         if let Self::Native(session) = self
             && let windshare_host::Setup::CancelFailed { error, .. } = &session.model(cx).setup
@@ -319,6 +295,7 @@ impl Desktop {
         self.network_ui.prune_expanded(&model.preferences);
         self.project_native_shares(model);
         self.sync_native_receive_state(previous_model, model, window, cx);
+        self.apply_command_feedback(previous_model, model, cx);
         if previous_model.connection != Connection::Connected
             && model.connection == Connection::Connected
         {
@@ -546,46 +523,6 @@ impl Desktop {
         })
     }
 
-    pub(crate) fn dismiss_runtime_notice(&self, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            let host = session.host.clone();
-            host.update(cx, HostStore::clear_command_error);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn runtime_notice_card(
-        theme: Theme,
-        notice: RuntimeNotice,
-        cx: &Context<Self>,
-    ) -> Div {
-        let locale = language(cx);
-        theme.card().px(px(18.)).py(px(14.)).child(
-            row()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    theme
-                        .label(notice.message, 15.)
-                        .text_color(Tone::Rose.text(theme))
-                        .flex_1()
-                        .min_w_0(),
-                )
-                .when(notice.dismissible, |el| {
-                    el.child(
-                        Button::new("dismiss-runtime-notice", "")
-                            .icon(Icon::Close)
-                            .style(ButtonStyle::Ghost)
-                            .compact()
-                            .tooltip(locale.text(Text::CloseNotice))
-                            .on_press(cx.listener(|this, (), _, cx| {
-                                this.dismiss_runtime_notice(cx);
-                            })),
-                    )
-                }),
-        )
-    }
-
     pub fn stop_native_share(&self, id: usize, cx: &mut App) -> StopOutcome {
         let Runtime::Native(session) = &self.runtime else {
             return StopOutcome::AlreadyEnded;
@@ -611,38 +548,3 @@ impl Desktop {
             .update(cx, |store, cx| store.stop_operation(operation_id, cx))
     }
 }
-
-fn select_runtime_notices(
-    command_error: Option<&windshare_host::Failure>,
-    connection: &Connection,
-    rendered_config: Option<&windshare_host::ConfigFailure>,
-    locale: crate::localization::Language,
-) -> Vec<RuntimeNotice> {
-    let mut notices = Vec::new();
-    // Surface fatal host termination ahead of any transient command error so a
-    // retained command failure can never mask a closed host engine.
-    if let Connection::Closed(Err(error)) = connection {
-        notices.push(RuntimeNotice {
-            message: error.clone(),
-            dismissible: false,
-        });
-    }
-    if let Some(error) = command_error {
-        // Suppress the global command banner when the active page card already
-        // renders the exact same ConfigFailure (for example, EmptyEnvPath on
-        // Official Account settings or a blocked share card).
-        let duplicated =
-            rendered_config.is_some() && error.config_failure.as_deref() == rendered_config;
-        if !duplicated {
-            notices.push(RuntimeNotice {
-                message: locale.failure_message(error),
-                dismissible: true,
-            });
-        }
-    }
-    notices
-}
-
-#[cfg(test)]
-#[path = "session_tests.rs"]
-mod tests;

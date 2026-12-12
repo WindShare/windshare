@@ -504,7 +504,18 @@ impl Desktop {
         rendered_config: Option<&windshare_host::ConfigFailure>,
         cx: &Context<Self>,
     ) -> Vec<gpui::Div> {
-        let mut notices = Vec::new();
+        let mut notices = self
+            .runtime_notices(rendered_config, cx)
+            .into_iter()
+            .map(|message| {
+                theme.card().px(px(18.)).py(px(14.)).child(
+                    theme
+                        .label(message, 15.)
+                        .text_color(Tone::Rose.text(theme))
+                        .min_w_0(),
+                )
+            })
+            .collect::<Vec<_>>();
         if let Some(error) = self.runtime.setup_cancellation_error(cx) {
             notices.push(self.setup_cancellation_notice(theme, &error, cx));
         }
@@ -513,9 +524,6 @@ impl Desktop {
         }
         if let Some(notice) = self.account_notice(theme, cx) {
             notices.push(notice);
-        }
-        for notice in self.runtime.notices(rendered_config, cx) {
-            notices.push(Self::runtime_notice_card(theme, notice, cx));
         }
         notices
     }

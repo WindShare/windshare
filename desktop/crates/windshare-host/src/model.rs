@@ -17,7 +17,7 @@ pub use share::{
 use crate::Setup;
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
 
@@ -38,6 +38,7 @@ pub struct Snapshot {
     pub receive_session: Option<ReceiveSession>,
     #[serde(default)]
     pub receives: Vec<ReceiveTransfer>,
+    pub retained_scan_error: Option<Failure>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -201,7 +202,8 @@ pub struct Model {
     /// Locally accepted receive launches (download, resume, or redownload)
     /// queued for the host and awaiting their reply.
     pub pending_receive_starts: HashMap<u64, PendingReceiveStart>,
-    pub command_error: Option<Failure>,
+    pub action_events: crate::ActionEvents,
+    pub refresh_failures: BTreeMap<crate::RefreshSource, Failure>,
     pub account_request: crate::AccountRequest,
     pub supershare_request: crate::SuperShareRequest,
     pub setup_request: crate::SetupRequest,
@@ -225,7 +227,8 @@ impl Default for Model {
             operations: Vec::new(),
             stopping_operations: HashSet::new(),
             pending_receive_starts: HashMap::new(),
-            command_error: None,
+            action_events: crate::ActionEvents::default(),
+            refresh_failures: BTreeMap::new(),
             account_request: crate::AccountRequest::Idle,
             supershare_request: crate::SuperShareRequest::default(),
             setup_request: crate::SetupRequest::Idle,
@@ -242,6 +245,18 @@ impl Default for Model {
 }
 
 impl Model {
+    pub(crate) fn set_refresh_failure(
+        &mut self,
+        source: crate::RefreshSource,
+        error: Option<Failure>,
+    ) {
+        if let Some(error) = error {
+            self.refresh_failures.insert(source, error);
+        } else {
+            self.refresh_failures.remove(&source);
+        }
+    }
+
     pub fn has_pending_receive_start(&self, share_instance: &str, target_path: &str) -> bool {
         !share_instance.is_empty()
             && !target_path.is_empty()
@@ -513,6 +528,10 @@ impl Model {
         self.sender_trace = snapshot.sender_trace;
         self.receive_session = snapshot.receive_session;
         self.receives = snapshot.receives;
+        self.set_refresh_failure(
+            crate::RefreshSource::RetainedScan,
+            snapshot.retained_scan_error,
+        );
         self.supershare_request
             .reconcile(snapshot.supershare_redemption);
         self.reconcile_account_request();

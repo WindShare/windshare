@@ -168,9 +168,26 @@ impl SetupDialog {
         }
     }
 
-    pub(super) fn command_error<'a>(&'a self, cx: &'a App) -> Option<&'a windshare_host::Failure> {
+    pub(crate) fn visible_failure<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> Option<&'a windshare_host::Failure> {
+        let setup = self.setup(cx);
+        if !self.form_visible(cx) || (setup.unfinished() && !setup.busy()) {
+            return None;
+        }
+        if let Some(feedback) = &self.feedback {
+            return feedback.as_ref().err().map(AsRef::as_ref);
+        }
+        // Loading the saved relays is a dependency of the form, unlike other
+        // refreshes that can happen while the dialog is open.
+
         match &self.source {
-            SetupSource::Native { host, .. } => host.read(cx).model().command_error.as_ref(),
+            SetupSource::Native { host, .. } => host
+                .read(cx)
+                .model()
+                .refresh_failures
+                .get(&windshare_host::RefreshSource::Preferences),
             SetupSource::Preview { .. } => None,
         }
     }

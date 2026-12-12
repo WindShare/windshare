@@ -225,30 +225,28 @@ impl Controller {
             let pending_id = self.next_sequence();
             // Hold the model lock across enqueue and fence installation so a fast
             // loopback reply (accepted snapshot or rejection) can never outrun it.
-            match self.enqueue_command(Command::ReceiveDownload {
-                operation_id: operation_id.clone(),
-                receive: wire,
-                pending_id,
-            }) {
+            match self.enqueue_tracked(
+                draft,
+                Command::ReceiveDownload {
+                    operation_id: operation_id.clone(),
+                    receive: wire,
+                    pending_id,
+                },
+            ) {
                 Ok(()) => {
                     queued = true;
-                    draft.set_command_error(None);
                     draft
                         .write()
                         .pending_receive_starts
                         .insert(pending_id, pending);
                 }
-                Err(error) => {
-                    let reason = error.reason();
-                    let failure = error.into_failure();
+                Err(reason) => {
                     tracing::warn!(
                         event = "desktop.receive_download_enqueue_failed",
                         session_id = ?draft.read().session_id,
                         operation_id = %operation_id,
                         reason,
-                        error_code = %failure.code,
                     );
-                    draft.set_command_error(Some(failure));
                 }
             }
         });
@@ -319,16 +317,18 @@ impl Controller {
                 })
                 .map_or(PendingReceiveStart::Unscoped, PendingReceiveStart::Entry);
             let pending_id = self.next_sequence();
-            match self.enqueue_command(make_command(operation_id.into(), receive, pending_id)) {
-                Ok(()) => {
-                    queued = true;
-                    draft.set_command_error(None);
-                    draft
-                        .write()
-                        .pending_receive_starts
-                        .insert(pending_id, pending);
-                }
-                Err(error) => draft.set_command_error(Some(error.into_failure())),
+            if self
+                .enqueue_tracked(
+                    draft,
+                    make_command(operation_id.into(), receive, pending_id),
+                )
+                .is_ok()
+            {
+                queued = true;
+                draft
+                    .write()
+                    .pending_receive_starts
+                    .insert(pending_id, pending);
             }
         });
         if queued {

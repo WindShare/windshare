@@ -115,7 +115,14 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
         assert!(!model.has_pending_receive_start("inst-a", "drifted.bin"));
         assert!(model.pending_receive_starts.is_empty());
         assert_eq!(
-            model.command_error.as_ref().map(|e| e.code.as_str()),
+            model
+                .action_events
+                .latest()
+                .unwrap()
+                .result
+                .as_ref()
+                .err()
+                .map(|e| e.code.as_str()),
             Some("receive_needs_new_link")
         );
     }
@@ -148,8 +155,12 @@ fn rejected_receive_commands_clear_launch_fences_without_snapshot_revision_advan
     assert_eq!(
         controller
             .model()
-            .command_error
+            .action_events
+            .latest()
+            .unwrap()
+            .result
             .as_ref()
+            .err()
             .map(|e| e.code.as_str()),
         Some("share_stopped")
     );
@@ -676,4 +687,27 @@ fn receive_open_replayed_after_reconnecting_still_settles_reply_and_error() {
         controller.model().receive_open_request,
         ReceiveOpenRequest::Idle
     );
+}
+#[test]
+fn download_retries_match_the_selection_and_session_across_new_operation_ids() {
+    let (controller, receiver) = test_controller();
+    drop(receiver);
+    let rejected = |session_id: &str, path: &str| {
+        let mut input = single_path_download(path);
+        input.session_id = session_id.to_owned();
+        assert!(controller.receive_download(input).is_none());
+        controller
+            .model()
+            .action_events
+            .latest()
+            .unwrap()
+            .action
+            .clone()
+    };
+    let first = rejected("session-1", "a.bin");
+    let retry = rejected("session-1", "a.bin");
+    assert_ne!(first, retry);
+    assert!(first.same_workflow(&retry));
+    assert!(!first.same_workflow(&rejected("session-1", "b.bin")));
+    assert!(!first.same_workflow(&rejected("session-2", "a.bin")));
 }

@@ -268,6 +268,8 @@ pub struct Failure {
 impl Failure {
     pub const CODE_SHARE_SELECTION_TOO_LARGE: &'static str = "share_selection_too_large";
     pub const CODE_RECEIVE_SELECTION_TOO_LARGE: &'static str = "receive_selection_too_large";
+    pub const CODE_QUEUE_FULL: &'static str = "command_queue_full";
+    pub const CODE_HOST_UNAVAILABLE: &'static str = "host_unavailable";
     pub const CODE_REQUEST_TOO_LARGE: &'static str = "request_too_large";
 
     #[must_use]

@@ -116,6 +116,18 @@ impl Language {
             ErrorMessage::Submission(error) => self.submission_error(*error).to_owned(),
             ErrorMessage::Repeat(error) => self.repeat_error(*error).to_owned(),
             ErrorMessage::Text(text) => self.text(*text).to_owned(),
+            ErrorMessage::Host(failures) => {
+                let Some((_, failure)) = failures.last() else {
+                    return String::new();
+                };
+                let detail = self.failure_message(failure);
+                let count = failures.len();
+                match (self, count) {
+                    (_, 1) => detail,
+                    (Self::English, _) => format!("{count} operations failed. {detail}"),
+                    (Self::SimplifiedChinese, _) => format!("{count} 项操作失败。{detail}"),
+                }
+            }
             ErrorMessage::Raw(message) => message.clone(),
         }
     }

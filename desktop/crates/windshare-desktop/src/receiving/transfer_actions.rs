@@ -3,13 +3,11 @@ use crate::{
     feedback::ErrorScope,
     live::Runtime,
     localization::{Text, language},
-    model::{Action, Page},
     preferences::{DownloadDirectoryError, DownloadDirectorySettings, ReceiveConnectivitySettings},
 };
 use gpui::{Context, PromptButton, PromptLevel, Window};
 use std::path::Path;
 use windshare_host::{ReceiveDownloadInput, ReceiveSelection, ReceiveTransferKind};
-use windshare_ui::Icon;
 
 #[derive(Clone, Copy)]
 enum RedownloadAfterConfirm {
@@ -193,17 +191,6 @@ impl Desktop {
                 self.receive_ui.inline_transfer_op = Some(op_id.clone());
             } else {
                 self.receive_ui.undismiss_dock_transfer(op_id);
-                if self.page != Page::Receive {
-                    self.notify_with_action(
-                        Text::DownloadStartedToast,
-                        Some((
-                            Text::ViewTransfers,
-                            Icon::Activity,
-                            Action::Navigate(Page::Transfers),
-                        )),
-                        cx,
-                    );
-                }
             }
             cx.notify();
         }

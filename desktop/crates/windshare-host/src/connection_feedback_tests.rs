@@ -1,0 +1,174 @@
+use super::*;
+use crate::{HostAction, RefreshSource, supershare::tests::test_controller};
+use serde_json::json;
+
+#[test]
+fn only_the_matching_reply_clears_a_refresh_failure_even_without_a_new_revision() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    let snapshot = json!({"session_id":"session-1","revision":1,"shares":[],
+        "retained_scan_error":{"code":"retained_scan_failed","message":"denied"}});
+    let mut deliver = |id: u64, reply: serde_json::Value| {
+        let mut reply = reply;
+        reply["version"] = json!(1);
+        if id != 0 {
+            reply["id"] = json!(id.to_string());
+            pending.insert(
+                id,
+                Request {
+                    id: id.to_string(),
+                    command: receiver.try_recv().unwrap(),
+                },
+            );
+        }
+        receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
+    };
+    deliver(0, json!({"snapshot":snapshot}));
+    assert!(
+        controller
+            .model()
+            .refresh_failures
+            .contains_key(&RefreshSource::RetainedScan)
+    );
+    let unavailable = json!({"error":{"code":"settings_unavailable","message":"denied"}});
+    controller.refresh_preferences();
+    deliver(1, unavailable.clone());
+    assert!(controller.receive_refresh_retained("root".into()));
+    deliver(2, unavailable.clone());
+    let failed = controller.model();
+    assert_eq!(failed.refresh_failures.len(), 3);
+    assert!(failed.action_events.latest().is_none());
+
+    controller.refresh_preferences();
+    assert!(std::sync::Arc::ptr_eq(&failed, &controller.model()));
+    deliver(3, unavailable);
+    assert!(std::sync::Arc::ptr_eq(&failed, &controller.model()));
+    assert!(controller.receive_clear_completed());
+    deliver(4, json!({"snapshot":snapshot}));
+    assert_eq!(controller.model().refresh_failures, failed.refresh_failures);
+    assert!(controller.receive_refresh_retained("root".into()));
+    deliver(5, json!({"snapshot":snapshot}));
+    assert!(
+        controller
+            .model()
+            .refresh_failures
+            .contains_key(&RefreshSource::Preferences)
+    );
+    controller.refresh_preferences();
+    deliver(6, json!({"snapshot":snapshot}));
+    let confirmed = controller.model();
+    assert_eq!(confirmed.refresh_failures.len(), 1);
+    assert!(
+        confirmed
+            .refresh_failures
+            .contains_key(&RefreshSource::RetainedScan)
+    );
+    deliver(
+        0,
+        json!({"snapshot":{"session_id":"session-1","revision":2,"shares":[]}}),
+    );
+    assert!(controller.model().refresh_failures.is_empty());
+    assert_eq!(controller.model().action_events, confirmed.action_events);
+}
+
+#[test]
+fn feedback_follows_acknowledgements_once_across_coalesced_updates() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    let before = controller.model();
+    for id in 1..=3 {
+        assert!(controller.receive_pause("transfer"));
+        pending.insert(
+            id,
+            Request {
+                id: id.to_string(),
+                command: receiver.try_recv().unwrap(),
+            },
+        );
+    }
+    assert!(controller.model().action_events.latest().is_none());
+    let reject = |id: &str| {
+        json!({"version":1,"id":id,"error":{"code":"conflict","message":"busy"}}).to_string()
+    };
+    for id in ["1", "1", "2"] {
+        receive(&controller.shared, &mut pending, &reject(id)).unwrap();
+    }
+    let failed = controller.model();
+    let events = failed
+        .action_events
+        .since(&before.action_events)
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2);
+    assert!(events[1].sequence > events[0].sequence);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.action == HostAction::Pause("transfer".into()) && e.result.is_err())
+    );
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"3"}"#,
+    )
+    .unwrap();
+    let recovered = controller.model();
+    let mut changes = recovered.action_events.since(&failed.action_events);
+    let success = changes.next().unwrap();
+    assert!(success.action.same_workflow(&events[1].action));
+    assert!(success.result.is_ok());
+    assert!(changes.next().is_none());
+}
+#[test]
+fn account_retry_has_distinct_feedback_without_changing_the_control_protocol() {
+    let (controller, receiver) = test_controller();
+    let mut pending = BTreeMap::new();
+    controller.reload_account_selection();
+    controller.retry_account_selection();
+    controller.retry_account_selection();
+    for id in 1_u64..=3 {
+        let command = receiver.try_recv().unwrap();
+        assert_eq!(
+            serde_json::to_value(&command).unwrap(),
+            json!({"command":"reload_account_selection"})
+        );
+        pending.insert(
+            id,
+            Request {
+                id: id.to_string(),
+                command,
+            },
+        );
+    }
+    for id in ["1", "2"] {
+        let reply =
+            json!({"version":1, "id":id, "error":{"code":"denied","message":"unavailable"}});
+        receive(&controller.shared, &mut pending, &reply.to_string()).unwrap();
+    }
+    let failed = controller.model();
+    assert!(
+        failed
+            .refresh_failures
+            .contains_key(&RefreshSource::AccountSelection)
+    );
+    assert_eq!(failed.action_events.sequence(), 1);
+    assert_eq!(
+        failed.action_events.latest().unwrap().action,
+        HostAction::RetryAccountSelection
+    );
+    receive(
+        &controller.shared,
+        &mut pending,
+        r#"{"version":1,"id":"3"}"#,
+    )
+    .unwrap();
+    assert!(controller.model().refresh_failures.is_empty());
+    assert!(
+        controller
+            .model()
+            .action_events
+            .latest()
+            .unwrap()
+            .result
+            .is_ok()
+    );
+}

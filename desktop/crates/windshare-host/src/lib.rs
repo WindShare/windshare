@@ -8,6 +8,8 @@ mod admission;
 pub use admission::{AdmissionError, RepeatError};
 mod config_failure;
 mod connection;
+mod feedback;
+pub use feedback::{ActionEvent, ActionEvents, HostAction, RefreshSource};
 mod model;
 mod preview;
 mod receive;
@@ -119,12 +121,6 @@ impl ModelDraft<'_> {
                 }
             }
             model.connection = connection;
-        }
-    }
-
-    fn set_command_error(&mut self, error: Option<Failure>) {
-        if self.read().command_error != error {
-            self.write().command_error = error;
         }
     }
 }
@@ -239,8 +235,14 @@ impl EnqueueError {
         match self {
             Self::Closing => Failure::from("WindShare is closing".to_owned()),
             Self::Invalid(error) => error.into_failure(),
-            Self::QueueFull => Failure::from("sending on a full channel".to_owned()),
-            Self::ChannelClosed => Failure::from("sending on a closed channel".to_owned()),
+            Self::QueueFull => Failure::new(
+                Failure::CODE_QUEUE_FULL,
+                "WindShare is busy. Try again shortly.",
+            ),
+            Self::ChannelClosed => Failure::new(
+                Failure::CODE_HOST_UNAVAILABLE,
+                "The WindShare engine is unavailable.",
+            ),
         }
     }
 }
@@ -301,31 +303,41 @@ impl Controller {
     }
 
     pub(crate) fn enqueue_command(&self, command: Command) -> Result<(), EnqueueError> {
+        self.enqueue_or_reject(command, |_, error| error)
+    }
+
+    // The full command is only needed to classify local failures. Avoid
+    // cloning IDs or inspecting large download selections on successful enqueue.
+    fn enqueue_or_reject<E>(
+        &self,
+        command: Command,
+        reject: impl FnOnce(&Command, EnqueueError) -> E,
+    ) -> Result<(), E> {
         if self.shared.closing.load(Ordering::Acquire) {
-            return Err(EnqueueError::Closing);
+            return Err(reject(&command, EnqueueError::Closing));
         }
-        command.validate().map_err(EnqueueError::Invalid)?;
+        if let Err(error) = command.validate() {
+            return Err(reject(&command, EnqueueError::Invalid(error)));
+        }
         self.commands
             .try_send(command)
             .map_err(|error| match error {
-                mpsc::TrySendError::Full(_) => EnqueueError::QueueFull,
-                mpsc::TrySendError::Disconnected(_) => EnqueueError::ChannelClosed,
+                mpsc::TrySendError::Full(command) => reject(&command, EnqueueError::QueueFull),
+                mpsc::TrySendError::Disconnected(command) => {
+                    reject(&command, EnqueueError::ChannelClosed)
+                }
             })
     }
 
     fn command(&self, command: Command) -> bool {
-        let error = self
-            .enqueue_command(command)
-            .err()
-            .map(EnqueueError::into_failure);
-        let queued = error.is_none();
-        self.shared.update(|draft| draft.set_command_error(error));
-        let _ = self.shared.wake.notify();
+        let mut queued = false;
+        self.shared.update(|draft| {
+            queued = self.enqueue_tracked(draft, command).is_ok();
+        });
+        if queued {
+            let _ = self.shared.wake.notify();
+        }
         queued
-    }
-
-    pub fn clear_command_error(&self) {
-        self.shared.update(|draft| draft.set_command_error(None));
     }
 
     fn next_sequence(&self) -> u64 {
@@ -338,7 +350,15 @@ impl Controller {
     }
 
     pub fn reload_account_selection(&self) {
-        self.command(Command::ReloadAccountSelection);
+        self.command(Command::ReloadAccountSelection {
+            origin: request::ReloadOrigin::Automatic,
+        });
+    }
+
+    pub fn retry_account_selection(&self) {
+        self.command(Command::ReloadAccountSelection {
+            origin: request::ReloadOrigin::UserRetry,
+        });
     }
 
     pub fn set_account_view_visible(&self, visible: bool) {
@@ -409,10 +429,9 @@ impl Controller {
             };
             // Keep the model lock while recording the local stop fence so a fast
             // host reply or immediate window close observes the stopping intent.
-            match self.enqueue_command(command) {
+            match self.enqueue_tracked(draft, command) {
                 Ok(()) => {
                     wake = true;
-                    draft.set_command_error(None);
                     draft.write().mark_operation_stopping(operation_id);
                     outcome = StopOutcome::Queued(kind);
                     tracing::info!(
@@ -425,8 +444,7 @@ impl Controller {
                         task_id = task_id.as_deref(),
                     );
                 }
-                Err(error) => {
-                    let reason = error.reason();
+                Err(reason) => {
                     tracing::warn!(
                         event = "desktop.share_stop_enqueue_failed",
                         session_id = ?draft.read().session_id,
@@ -435,7 +453,6 @@ impl Controller {
                         ?kind,
                         reason,
                     );
-                    draft.set_command_error(Some(error.into_failure()));
                     outcome = StopOutcome::Failed;
                 }
             }

@@ -301,7 +301,7 @@ fn account_and_setup_submissions_record_pending_and_local_failure_atomically() {
         controller.model().account_request,
         AccountRequest::Failed { .. }
     ));
-    assert!(controller.model().command_error.is_none());
+    assert!(controller.model().action_events.latest().is_none());
     let rejected_id = controller.edit_preference("", PreferenceEdit::Mode(RelayMode::Automatic));
     assert!(matches!(
         &controller.model().setup_request,
@@ -311,7 +311,7 @@ fn account_and_setup_submissions_record_pending_and_local_failure_atomically() {
         controller.model().setup_settlement(&rejected_id),
         Some(SetupSettlement::Failed(_))
     ));
-    assert!(controller.model().command_error.is_none());
+    assert!(controller.model().action_events.latest().is_none());
 }
 
 #[test]
@@ -579,11 +579,11 @@ fn guest_setup_marks_pending_blocks_duplicates_and_keeps_cancel_available() {
         Command::CancelSetup { setup_id } if setup_id == "setup:1"
     ));
     assert!(!controller.model().can_guest_current_setup());
-    assert!(controller.model().command_error.is_none());
+    assert!(controller.model().action_events.latest().is_none());
 }
 
 #[test]
-fn guest_setup_local_rejection_routes_to_setup_request_instead_of_command_error() {
+fn guest_setup_local_rejection_routes_to_setup_request_without_global_feedback() {
     let (controller, _receiver) = controller();
     let open_approval: Snapshot = serde_json::from_value(serde_json::json!({
         "session_id": "session",
@@ -608,7 +608,7 @@ fn guest_setup_local_rejection_routes_to_setup_request_instead_of_command_error(
         &controller.model().setup_request,
         SetupRequest::Rejected { id, .. } if id == "setup:1"
     ));
-    assert!(controller.model().command_error.is_none());
+    assert!(controller.model().action_events.latest().is_none());
 }
 
 #[test]
@@ -816,7 +816,7 @@ fn stop_operation_routes_pre_live_states_to_cancel_and_skips_ended_operations() 
         );
         assert!(receiver.try_recv().is_err(), "{op_id}");
     }
-    assert!(controller.model().command_error.is_none());
+    assert!(controller.model().action_events.latest().is_none());
 }
 
 #[test]
@@ -843,25 +843,34 @@ fn stop_operation_reports_enqueue_failure_without_installing_stop_fence() {
     }
     assert_eq!(controller.stop_operation("op:live"), StopOutcome::Failed);
     let after_first = controller.model();
-    assert!(after_first.command_error.is_some());
+    assert!(after_first.action_events.latest().unwrap().result.is_err());
     assert!(!after_first.is_operation_stopping("op:live"));
     assert!(after_first.has_unfinished_work());
 
-    // A repeated identical enqueue failure keeps the same Arc<Model> pointer yet
-    // still returns Failed so callers never strand the share in Stopping.
+    // A second attempt deserves its own feedback even for the same queue error.
     assert_eq!(controller.stop_operation("op:live"), StopOutcome::Failed);
     let after_second = controller.model();
-    assert!(Arc::ptr_eq(&after_first, &after_second));
+    assert_eq!(
+        after_second
+            .action_events
+            .since(&after_first.action_events)
+            .count(),
+        1
+    );
+    assert_eq!(
+        after_second.action_events.latest().unwrap().result,
+        after_first.action_events.latest().unwrap().result
+    );
     assert!(!after_second.is_operation_stopping("op:live"));
     assert!(after_second.has_unfinished_work());
 
-    // Draining the queue lets a subsequent retry succeed and clears command_error.
+    // Admission alone cannot confirm that the host stopped the share.
     while receiver.try_recv().is_ok() {}
     assert_eq!(
         controller.stop_operation("op:live"),
         StopOutcome::Queued(StopKind::Stop)
     );
-    assert!(controller.model().command_error.is_none());
+    assert_eq!(controller.model().action_events, after_second.action_events);
     assert!(controller.model().is_operation_stopping("op:live"));
 }
 
@@ -908,11 +917,31 @@ fn stop_operation_fails_cleanly_when_closing_or_disconnected() {
 }
 
 #[test]
-fn clear_command_error_resets_retained_failure() {
+fn coalesced_failures_remain_distinct_without_replaying_on_later_updates() {
     let (controller, receiver) = controller();
     drop(receiver);
+    let initial = controller.model();
     assert!(!controller.receive_clear_completed());
-    assert!(controller.model().command_error.is_some());
-    controller.clear_command_error();
-    assert!(controller.model().command_error.is_none());
+    assert!(!controller.receive_pause("other"));
+    let latest = controller.model();
+    let events = latest
+        .action_events
+        .since(&initial.action_events)
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action, HostAction::ClearCompleted);
+    assert_eq!(events[1].action, HostAction::Pause("other".into()));
+    assert!(events[1].sequence > events[0].sequence);
+    assert!(events.iter().all(|event| event.result.is_err()));
+    controller.refresh_preferences();
+    let refreshed = controller.model();
+    assert!(
+        refreshed
+            .refresh_failures
+            .contains_key(&RefreshSource::Preferences)
+    );
+    assert_eq!(
+        refreshed.action_events.since(&latest.action_events).count(),
+        0
+    );
 }

@@ -100,6 +100,7 @@ fn snapshot(revision: u64, shares: Vec<Share>) -> Snapshot {
         sender_trace: crate::SenderTrace::Off,
         receive_session: None,
         receives: Vec::new(),
+        retained_scan_error: None,
     }
 }
 
@@ -157,6 +158,7 @@ fn snapshots_cannot_move_backwards_or_cross_host_sessions() {
         sender_trace: crate::SenderTrace::Off,
         receive_session: None,
         receives: Vec::new(),
+        retained_scan_error: None,
     });
     assert_eq!(model.revision, 5);
     assert_eq!(model.operations[0].share().unwrap().state, stopping("one"));

@@ -102,6 +102,7 @@ func (a *Application) updateRetainedRootLocked(input *ReceiveInput) error {
 	if clean != a.retainedRoot {
 		a.retainedRoot = clean
 		a.retainedOps = nil
+		a.retainedScanError = nil
 	}
 	return nil
 }
@@ -122,20 +123,24 @@ func (a *Application) scheduleRetainedRefreshLocked() {
 		if a.closing || seq != a.retainedScanSeq || root != a.retainedRoot {
 			return
 		}
-		if err != nil {
-			if isMissingRetainedRootError(err) {
-				a.retainedOps = nil
-				a.snapshotLocked()
-				return
-			}
+		// Scheduling a retry says nothing about the availability of this directory.
+		// Keep the last inventory on transient failures until a current scan settles.
+		switch {
+		case err == nil:
+			a.retainedScanError = nil
+			a.applyRetainedSnapshotLocked(root, snap)
+		case isMissingRetainedRootError(err):
+			a.retainedScanError = nil
+			a.retainedOps = nil
+		default:
 			f := engineFailure("retained_scan_failed", err)
 			a.deps.log("host.receive_retained_scan_failed", map[string]any{
-				"error_code":        f.Code,
-				"engine_error_code": f.EngineCode,
+				"session_id": a.sessionID, "scan_id": seq,
+				"error_code": f.Code, "engine_error_code": f.EngineCode,
 			})
-			return
+			// A recurring page notice should not expose local filesystem paths.
+			a.retainedScanError = &Failure{Code: f.Code, EngineCode: f.EngineCode, Message: "Could not check for unfinished downloads."}
 		}
-		a.applyRetainedSnapshotLocked(root, snap)
 		a.snapshotLocked()
 	})
 }

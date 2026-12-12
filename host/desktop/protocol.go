@@ -351,6 +351,7 @@ type Snapshot struct {
 	SenderTrace          SenderTraceState        `json:"sender_trace"`
 	Account              *AccountView            `json:"account,omitempty"`
 	ReceiveSession       *ReceiveSessionView     `json:"receive_session,omitempty"`
+	RetainedScanError    *Failure                `json:"retained_scan_error,omitempty"`
 	Receives             []ReceiveView           `json:"receives"`
 }
 

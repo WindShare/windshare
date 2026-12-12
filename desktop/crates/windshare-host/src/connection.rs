@@ -22,6 +22,10 @@ mod registered_socket;
 mod tests;
 
 #[cfg(test)]
+#[path = "connection_feedback_tests.rs"]
+mod feedback_tests;
+
+#[cfg(test)]
 #[path = "connection_receive_tests.rs"]
 mod receive_tests;
 
@@ -31,7 +35,7 @@ mod socket_tests;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(500);
-const MAX_PENDING: usize = 32;
+pub const MAX_PENDING: usize = 32;
 
 #[derive(Deserialize)]
 struct Envelope {
@@ -261,6 +265,12 @@ fn apply_reply(draft: &mut crate::ModelDraft<'_>, command: Option<Command>, mess
     let stop_acknowledged = message.error.is_none()
         && matches!(command, Some(Command::Stop { .. } | Command::Cancel { .. }));
     let pending_receive_id = command.as_ref().and_then(Command::pending_receive_id);
+    // A reply can settle feedback even when no snapshot revision changed.
+    if message.error.is_none()
+        && let Some(request) = &command
+    {
+        draft.settle_feedback(request.feedback_route(), Ok(()));
+    }
     if matches!(command, Some(Command::SetSenderTrace { .. })) {
         let next = if message.error.is_some() {
             SenderTraceChange::Failed
@@ -373,18 +383,23 @@ fn apply_command_error(
     command: Option<Command>,
     error: crate::Failure,
 ) {
+    let Some(command) = command else {
+        // Replayed or unsolicited frames have no user action to attribute a new event to.
+        tracing::warn!(event = "desktop.unmatched_command_error", session_id = ?draft.read().session_id, code = %error.code);
+        return;
+    };
     // Only the matching pending request may release its form, even when
     // unrelated refreshes fail or snapshots coalesce.
     match command {
-        Some(Command::Create { operation_id, .. } | Command::Repeat { operation_id, .. }) => {
+        Command::Create { operation_id, .. } | Command::Repeat { operation_id, .. } => {
             if draft.read().can_reject(&operation_id, &error) {
                 draft.write().reject(&operation_id, error);
             }
         }
-        Some(Command::RedeemSupershareCode {
+        Command::RedeemSupershareCode {
             operation_id,
             supershare,
-        }) => {
+        } => {
             let model = draft.read();
             let pending = model.supershare_request.pending_id() == Some(operation_id.as_str());
             let reason = sanitize_redemption_rejection(&error.message, &supershare);
@@ -400,7 +415,7 @@ fn apply_command_error(
                 draft.write().supershare_request.fail(&operation_id);
             }
         }
-        Some(Command::Account { operation_id, .. }) => {
+        Command::Account { operation_id, .. } => {
             if matches!(
                 &draft.read().account_request,
                 crate::AccountRequest::Pending { id, .. } if id == &operation_id
@@ -411,7 +426,7 @@ fn apply_command_error(
                 };
             }
         }
-        Some(Command::Configure { setup, .. }) => {
+        Command::Configure { setup, .. } => {
             if matches!(
                 &draft.read().setup_request,
                 crate::SetupRequest::Pending { id, .. } if id == &setup.id
@@ -422,7 +437,7 @@ fn apply_command_error(
                 };
             }
         }
-        Some(Command::GuestSetup { setup_id }) => {
+        Command::GuestSetup { setup_id } => {
             if matches!(
                 &draft.read().setup_request,
                 crate::SetupRequest::Pending {
@@ -437,7 +452,7 @@ fn apply_command_error(
                 };
             }
         }
-        Some(Command::CancelSetup { setup_id }) => {
+        Command::CancelSetup { setup_id } => {
             if matches!(
                 &draft.read().setup_request,
                 crate::SetupRequest::Pending { id, .. } if id == &setup_id
@@ -448,63 +463,59 @@ fn apply_command_error(
                 };
             }
         }
-        Some(Command::Cancel { operation_id }) => {
-            clear_rejected_stop_fence(draft, &operation_id, None, &error);
-            draft.set_command_error(Some(error));
-        }
-        Some(Command::Stop {
-            operation_id,
-            task_id,
-        }) => {
-            clear_rejected_stop_fence(draft, &operation_id, Some(&task_id), &error);
-            draft.set_command_error(Some(error));
-        }
-        Some(Command::ReceiveOpen { pending_id, .. }) => {
+        Command::ReceiveOpen { pending_id, .. } => {
             settle_receive_open_error(draft, pending_id, error);
         }
-        Some(Command::ReceiveDownload {
+        _ => {
+            release_rejected_fences(draft, &command, &error);
+            draft.settle_feedback(command.feedback_route(), Err(Box::new(error)));
+        }
+    }
+}
+
+fn release_rejected_fences(
+    draft: &mut crate::ModelDraft<'_>,
+    command: &Command,
+    error: &crate::Failure,
+) {
+    match command {
+        Command::Cancel { operation_id } => {
+            clear_rejected_stop_fence(draft, operation_id, None, error);
+        }
+        Command::Stop {
+            operation_id,
+            task_id,
+        } => clear_rejected_stop_fence(draft, operation_id, Some(task_id), error),
+        Command::ReceiveDownload {
             operation_id,
             pending_id,
             ..
-        }) => {
-            clear_rejected_receive_fence(
-                draft,
-                "receive_download",
-                &operation_id,
-                pending_id,
-                &error,
-            );
-            draft.set_command_error(Some(error));
-        }
-        Some(Command::ReceiveResume {
+        } => clear_rejected_receive_fence(
+            draft,
+            "receive_download",
+            operation_id,
+            *pending_id,
+            error,
+        ),
+        Command::ReceiveResume {
             operation_id,
             pending_id,
             ..
-        }) => {
-            clear_rejected_receive_fence(
-                draft,
-                "receive_resume",
-                &operation_id,
-                pending_id,
-                &error,
-            );
-            draft.set_command_error(Some(error));
+        } => {
+            clear_rejected_receive_fence(draft, "receive_resume", operation_id, *pending_id, error);
         }
-        Some(Command::ReceiveRedownload {
+        Command::ReceiveRedownload {
             operation_id,
             pending_id,
             ..
-        }) => {
-            clear_rejected_receive_fence(
-                draft,
-                "receive_redownload",
-                &operation_id,
-                pending_id,
-                &error,
-            );
-            draft.set_command_error(Some(error));
-        }
-        _ => draft.set_command_error(Some(error)),
+        } => clear_rejected_receive_fence(
+            draft,
+            "receive_redownload",
+            operation_id,
+            *pending_id,
+            error,
+        ),
+        _ => {}
     }
 }
 

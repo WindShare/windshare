@@ -399,14 +399,14 @@ impl SetupDialog {
         let setup = self.setup(cx);
         if setup.unfinished() && !setup.busy() {
             Some(self.progress_view(theme, cx))
-        } else if let Some(feedback) = &self.feedback {
-            let (message, tone) = match feedback {
-                Ok(label) => (locale.text(*label).to_owned(), Tone::Mint),
-                Err(error) => (locale.failure_message(error), Tone::Rose),
-            };
-            Some(theme.caption(message).text_color(tone.text(theme)))
+        } else if let Some(Ok(label)) = &self.feedback {
+            Some(
+                theme
+                    .caption(locale.text(*label))
+                    .text_color(Tone::Mint.text(theme)),
+            )
         } else {
-            self.command_error(cx).map(|error| {
+            self.visible_failure(cx).map(|error| {
                 theme
                     .caption(locale.failure_message(error))
                     .text_color(Tone::Rose.text(theme))

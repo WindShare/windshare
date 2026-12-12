@@ -322,3 +322,43 @@ fn typed_error_alerts_render_in_active_language() {
         );
     }
 }
+#[test]
+fn host_feedback_is_scoped_across_recovery_dismissal_and_retry() {
+    use windshare_host::{ActionEvent, Failure, HostAction};
+    let mut shell = ShellFeedback::default();
+    let rejection = |sequence, action| ActionEvent {
+        sequence,
+        action,
+        result: Err(Box::new(Failure::new("rejected", "busy"))),
+    };
+    let paused = HostAction::Pause("a".into());
+    let first = rejection(1, paused.clone());
+    shell.apply_host_events(std::iter::once(&first));
+    let id = shell.error().unwrap().id;
+    let unrelated = ActionEvent {
+        sequence: 2,
+        action: HostAction::Pause("b".into()),
+        result: Ok(()),
+    };
+    shell.apply_host_events(std::iter::once(&unrelated));
+    assert_eq!(shell.dismiss_active_error(), Some(id));
+    shell.apply_host_events(std::iter::empty());
+    assert!(shell.is_empty());
+
+    let retry = rejection(3, paused.clone());
+    let other = rejection(4, HostAction::ClearCompleted);
+    shell.apply_host_events([&retry, &other].into_iter());
+    assert!(!shell.dismiss_error(id));
+    let recovered = ActionEvent {
+        sequence: 5,
+        action: paused,
+        result: Ok(()),
+    };
+    shell.apply_host_events(std::iter::once(&recovered));
+    assert!(
+        matches!(&shell.error().unwrap().message, ErrorMessage::Host(errors)
+        if errors.len() == 1 && errors[0].0 == HostAction::ClearCompleted)
+    );
+    shell.clear_error_on_navigate(Page::Receive, Page::Share);
+    assert!(shell.is_empty());
+}

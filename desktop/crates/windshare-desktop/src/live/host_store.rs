@@ -205,11 +205,6 @@ impl HostStore {
         queued
     }
 
-    pub fn clear_command_error(&mut self, cx: &mut Context<Self>) {
-        self.controller.clear_command_error();
-        self.refresh(cx);
-    }
-
     pub fn clear_receive_open_error(&mut self, cx: &mut Context<Self>) {
         self.controller.clear_receive_open_error();
         self.refresh(cx);

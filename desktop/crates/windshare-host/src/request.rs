@@ -4,6 +4,11 @@ use serde::Serialize;
 #[path = "request_tests.rs"]
 mod tests;
 
+pub enum ReloadOrigin {
+    Automatic,
+    UserRetry,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
@@ -11,7 +16,10 @@ pub enum Command {
     SetSenderTrace {
         sender_trace: bool,
     },
-    ReloadAccountSelection,
+    ReloadAccountSelection {
+        #[serde(skip_serializing)]
+        origin: ReloadOrigin,
+    },
     SetAccountView {
         account_view_visible: bool,
     },
@@ -171,7 +179,7 @@ impl Command {
                 fields.action = Some(if *sender_trace { "enable" } else { "disable" });
                 "set_sender_trace"
             }
-            Self::ReloadAccountSelection => "reload_account_selection",
+            Self::ReloadAccountSelection { .. } => "reload_account_selection",
             Self::SetAccountView {
                 account_view_visible,
             } => {

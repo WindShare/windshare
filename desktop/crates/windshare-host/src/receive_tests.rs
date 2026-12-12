@@ -262,7 +262,15 @@ fn enqueue_failures_and_closed_connection_never_strand_pending_receive_fences() 
     assert!(!controller.receive_redownload("op-file", None));
     assert!(controller.model().pending_receive_starts.is_empty());
     assert!(!controller.model().has_unfinished_work());
-    assert!(controller.model().command_error.is_some());
+    assert!(
+        controller
+            .model()
+            .action_events
+            .latest()
+            .unwrap()
+            .result
+            .is_err()
+    );
 
     // Drain queue, install a fence, and verify Closing / Closed clears it cleanly.
     while receiver.try_recv().is_ok() {}
@@ -420,9 +428,12 @@ fn oversized_receive_commands_fail_locally_with_semantic_failure_codes() {
     let model = controller.model();
     assert!(model.pending_receive_starts.is_empty());
     let error = model
-        .command_error
+        .action_events
+        .latest()
+        .unwrap()
+        .result
         .as_ref()
-        .expect("oversized download error");
+        .expect_err("oversized download error");
     assert_eq!(error.code, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE);
     assert!(error.message.contains("download"));
     assert!(!error.message.contains("share"));

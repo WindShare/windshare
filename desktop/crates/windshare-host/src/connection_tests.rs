@@ -140,8 +140,8 @@ fn a_rejected_settings_submission_retains_its_own_failure() {
     );
     assert_eq!(
         model
-            .command_error
-            .as_ref()
+            .refresh_failures
+            .get(&crate::RefreshSource::Preferences)
             .map(|error| error.message.as_str()),
         Some("5")
     );
@@ -320,7 +320,7 @@ fn cancel_setup_same_revision_reply_settles_against_authoritative_setup() {
 }
 
 #[test]
-fn guest_setup_errors_route_through_setup_request_without_sticky_command_error() {
+fn guest_setup_errors_route_through_setup_request_without_global_feedback() {
     let (shared, mut pending) = pending_create();
     let running = serde_json::json!({
         "version": 1,
@@ -362,7 +362,7 @@ fn guest_setup_errors_route_through_setup_request_without_sticky_command_error()
     receive(&shared, &mut pending, &rejection.to_string()).unwrap();
     {
         let model = shared.model.lock().unwrap();
-        assert_eq!(model.command_error, None);
+        assert_eq!(model.action_events.latest(), None);
         assert_eq!(
             model.setup_request,
             crate::SetupRequest::Rejected {
@@ -373,7 +373,7 @@ fn guest_setup_errors_route_through_setup_request_without_sticky_command_error()
         assert_eq!(model.setup_settlement("setup:1"), None);
     }
 
-    // A late GuestSetup error after Cancel took ownership must neither clobber Cancel nor set command_error.
+    // A late GuestSetup error after Cancel took ownership must neither clobber Cancel nor emit an action event.
     shared.update(|draft| {
         draft.write().setup_request = crate::SetupRequest::Pending {
             id: "setup:1".into(),
@@ -399,7 +399,7 @@ fn guest_setup_errors_route_through_setup_request_without_sticky_command_error()
     });
     receive(&shared, &mut pending, &late_error.to_string()).unwrap();
     let model = shared.model.lock().unwrap();
-    assert_eq!(model.command_error, None);
+    assert_eq!(model.action_events.latest(), None);
     assert_eq!(
         model.setup_request,
         crate::SetupRequest::Pending {
@@ -595,7 +595,7 @@ fn supershare_rejection_logs_sanitized_reason_and_skips_model_write_when_stale()
     });
     assert!(pending.is_empty());
     assert_no_secrets(&events, CODE, KEY);
-    assert_eq!(controller.model().command_error, None);
+    assert_eq!(controller.model().action_events.latest(), None);
     assert_eq!(
         controller.model().supershare_request.result(&op_id),
         Some(RedemptionStatus::Unavailable)
@@ -686,7 +686,7 @@ fn supershare_stale_rejection_preserves_newer_pending_request_and_redacts_key() 
     assert!(pending.is_empty());
     assert_no_secrets(&events, CODE, KEY);
     assert!(Arc::ptr_eq(&before, &controller.model()));
-    assert_eq!(controller.model().command_error, None);
+    assert_eq!(controller.model().action_events.latest(), None);
     assert_eq!(
         controller.model().supershare_request.pending_id(),
         Some(active_id.as_str())
@@ -893,7 +893,14 @@ fn rejected_stop_and_cancel_clear_stop_fence_without_task_lookup() {
         assert!(model.stopping_operations.is_empty());
         assert!(model.has_unfinished_work());
         assert_eq!(
-            model.command_error.as_ref().map(|e| e.message.as_str()),
+            model
+                .action_events
+                .latest()
+                .unwrap()
+                .result
+                .as_ref()
+                .err()
+                .map(|e| e.message.as_str()),
             Some(message)
         );
     }

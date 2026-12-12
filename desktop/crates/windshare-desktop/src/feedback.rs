@@ -42,6 +42,7 @@ pub enum ErrorMessage {
     IntentValidation(windshare_activation::IntentValidationError),
     Submission(SubmissionError),
     Repeat(windshare_host::RepeatError),
+    Host(Vec<(windshare_host::HostAction, Box<windshare_host::Failure>)>),
     Text(Text),
     Raw(String),
 }
@@ -53,13 +54,14 @@ impl ErrorMessage {
             Self::IntentValidation(error) => Some(error.reason()),
             Self::Submission(error) => Some(error.reason()),
             Self::Repeat(error) => Some(error.reason()),
-            Self::Text(_) | Self::Raw(_) => None,
+            Self::Host(_) | Self::Text(_) | Self::Raw(_) => None,
         }
     }
 
     fn is_empty(&self) -> bool {
         match self {
             Self::Raw(message) => message.trim().is_empty(),
+            Self::Host(failures) => failures.is_empty(),
             Self::SelectionUrl(_)
             | Self::IntentValidation(_)
             | Self::Submission(_)
@@ -118,6 +120,7 @@ impl From<crate::live::ActivationError> for ErrorMessage {
 /// page navigation and recovery actions clear only matching stale errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorScope {
+    Host,
     Share,
     DownloadDirectory,
     ClipboardPaste,
@@ -135,7 +138,8 @@ impl ErrorScope {
             return true;
         }
         match self {
-            Self::Share
+            Self::Host
+            | Self::Share
             | Self::ClipboardPaste
             | Self::OpenDownloadDirectory
             | Self::RevealReceivedOutput
@@ -173,6 +177,13 @@ impl ShellFeedback {
 
     pub const fn error(&self) -> Option<&ErrorAlert> {
         self.error.as_ref()
+    }
+
+    pub fn visible_host_failure(&self) -> Option<&windshare_host::Failure> {
+        let ErrorMessage::Host(failures) = &self.error()?.message else {
+            return None;
+        };
+        failures.last().map(|(_, failure)| failure.as_ref())
     }
 
     pub const fn show_toast(
@@ -227,6 +238,38 @@ impl ShellFeedback {
         let id = self.next_sequence;
         self.error = Some(ErrorAlert { id, scope, message });
         Some(id)
+    }
+
+    /// Multiple commands can settle during a single GUI wakeup. Keep one
+    /// dismissible alert, replacing repeated attempts at the same action.
+    pub fn apply_host_events<'a>(
+        &mut self,
+        events: impl Iterator<Item = &'a windshare_host::ActionEvent>,
+    ) {
+        let mut failures = Vec::new();
+        for event in events {
+            let action = &event.action;
+            failures.retain(|(previous, _)| !action.same_workflow(previous));
+            match &event.result {
+                Err(error) => failures.push((action.clone(), error.clone())),
+                Ok(()) => {
+                    if let Some(ErrorAlert {
+                        message: ErrorMessage::Host(active),
+                        ..
+                    }) = &mut self.error
+                    {
+                        active.retain(|(previous, _)| !action.same_workflow(previous));
+                        if active.is_empty() {
+                            self.error = None;
+                        }
+                    }
+                }
+            }
+        }
+        if !failures.is_empty() {
+            let id = self.show_error(ErrorScope::Host, ErrorMessage::Host(failures));
+            tracing::debug!(event = "desktop.host_alert_shown", alert_id = id);
+        }
     }
 
     pub fn dismiss_error(&mut self, id: usize) -> bool {

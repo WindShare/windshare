@@ -179,9 +179,9 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn reload_account_selection(&self, cx: &App) {
+    pub(crate) fn retry_account_selection(&self, cx: &App) {
         if let Runtime::Native(session) = &self.runtime {
-            session.controller(cx).reload_account_selection();
+            session.controller(cx).retry_account_selection();
         }
     }
 

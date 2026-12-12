@@ -147,7 +147,7 @@ impl Desktop {
             Action::ShareAgain(id) => self.share_again(id, window, cx),
             Action::ConfigureShare(id) => self.configure_share(id, window, cx),
             Action::OpenAccount => self.open_account(window, cx),
-            Action::ReloadAccountSelection => self.reload_account_selection(cx),
+            Action::ReloadAccountSelection => self.retry_account_selection(cx),
             Action::DismissCommunityNotice => {
                 if self.community_notice.dismiss() {
                     tracing::info!(
@@ -273,6 +273,17 @@ impl Desktop {
             closed_overlays,
             preview = self.runtime.is_preview(),
         );
+        if self.runtime.is_preview() {
+            self.notify_share_stopped(id, kind, cx);
+        }
+    }
+
+    pub(crate) fn notify_share_stopped(
+        &mut self,
+        id: usize,
+        kind: StopKind,
+        cx: &mut Context<Self>,
+    ) {
         match kind {
             StopKind::Stop => self.notify_with_action(
                 Text::SharingStoppedToast,

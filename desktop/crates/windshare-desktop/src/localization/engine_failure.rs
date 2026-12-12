@@ -245,6 +245,22 @@ impl Language {
             (Self::SimplifiedChinese, "discard_needs_attention") => {
                 Some("暂时无法安全清除未完成的下载数据。")
             }
+            (Self::English, "retained_scan_failed") => {
+                Some("Could not check for unfinished downloads.")
+            }
+            (Self::SimplifiedChinese, "retained_scan_failed") => Some("无法检查未完成的下载。"),
+            (Self::English, Failure::CODE_QUEUE_FULL) => {
+                Some("WindShare is busy. Try again shortly.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_QUEUE_FULL) => {
+                Some("WindShare 正忙，请稍后重试。")
+            }
+            (Self::English, Failure::CODE_HOST_UNAVAILABLE) => {
+                Some("The WindShare engine is unavailable.")
+            }
+            (Self::SimplifiedChinese, Failure::CODE_HOST_UNAVAILABLE) => {
+                Some("WindShare 引擎不可用。")
+            }
             (Self::English, "invalid_destination") => Some("Choose a valid download folder."),
             (Self::SimplifiedChinese, "invalid_destination") => Some("请选择有效的保存目录。"),
             (Self::English, "invalid_selection") => Some("The selected items are no longer valid."),

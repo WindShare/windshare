@@ -143,6 +143,7 @@ type Application struct {
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
 	retainedRoot             string
 	retainedScanSeq          uint64
+	retainedScanError        *Failure
 	retainedOps              []*retainedReceiveRecord
 	retainedDiscards         map[receivecontract.OperationID]struct{}
 }

@@ -21,8 +21,9 @@ func (a *Application) snapshotLocked() Snapshot {
 		SessionID:            a.sessionID, Revision: a.snapshotValue.Revision,
 		Shares: make([]Share, 0, len(a.operations)), Setup: a.setup,
 		Preferences: a.preferences, Account: a.accountView, SenderTrace: a.deps.senderTrace.state(),
-		ReceiveSession: a.projectReceiveStageLocked(),
-		Receives:       a.projectReceivesLocked(),
+		ReceiveSession:    a.projectReceiveStageLocked(),
+		Receives:          a.projectReceivesLocked(),
+		RetainedScanError: a.retainedScanError,
 	}
 	next.Preferences.CommunityNotice = a.communityNotice
 	for _, op := range a.operations {
@@ -34,7 +35,8 @@ func (a *Application) snapshotLocked() Snapshot {
 	if next.Revision != 0 && next.SuperShareRedemption == a.snapshotValue.SuperShareRedemption && next.SenderTrace == a.snapshotValue.SenderTrace &&
 		reflect.DeepEqual(next.Shares, a.snapshotValue.Shares) && reflect.DeepEqual(next.Setup, a.snapshotValue.Setup) &&
 		reflect.DeepEqual(next.Preferences, a.snapshotValue.Preferences) && accountViewEqual(next.Account, a.snapshotValue.Account) &&
-		reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) && reflect.DeepEqual(next.Receives, a.snapshotValue.Receives) {
+		reflect.DeepEqual(next.ReceiveSession, a.snapshotValue.ReceiveSession) && reflect.DeepEqual(next.Receives, a.snapshotValue.Receives) &&
+		reflect.DeepEqual(next.RetainedScanError, a.snapshotValue.RetainedScanError) {
 		return a.snapshotValue
 	}
 	next.Revision++

@@ -1,5 +1,6 @@
 mod application;
 mod blocking;
+mod command_feedback;
 mod host_store;
 mod presentation;
 mod projection;
