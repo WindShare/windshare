@@ -164,6 +164,10 @@ fn run_owner(
         let _ = controller.join();
         return Err(RunError::Launch(error.to_string()));
     }
+    // A forwarding process can inherit the owner's CSV path. Open it only
+    // once this process is ready to run GPUI, before the first frame.
+    #[cfg(feature = "motion-profile")]
+    let _capture = crate::profiling::start();
     let application_controller = controller.clone();
     let event_application = application.clone();
     let app = apply_startup_activation_token(

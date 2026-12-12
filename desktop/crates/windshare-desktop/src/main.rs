@@ -94,8 +94,6 @@ fn main() -> std::process::ExitCode {
                     return report_main_error(&MainError::PreHandoff(format!("{error:#}")));
                 }
             };
-            #[cfg(feature = "motion-profile")]
-            let _capture = profiling::start();
             handoff.log_received();
             let result = live::run_in_scope(
                 invocation,
@@ -109,8 +107,6 @@ fn main() -> std::process::ExitCode {
         StartupMode::Standard(arguments) => {
             let kind = arguments.kind();
             let _logs = logging::start();
-            #[cfg(feature = "motion-profile")]
-            let _capture = profiling::start();
             finish_launch(origin, kind, run(invocation, arguments))
         }
     }
@@ -211,6 +207,8 @@ fn run(invocation: Invocation, arguments: StandardArgs) -> Result<(), live::RunE
 }
 
 fn run_preview(compact: bool, share_delay_ms: u64) {
+    #[cfg(feature = "motion-profile")]
+    let _capture = profiling::start();
     let preview_share_delay = Duration::from_millis(share_delay_ms);
     gpui_platform::application()
         .with_assets(DesktopAssets)

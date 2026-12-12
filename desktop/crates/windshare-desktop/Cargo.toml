@@ -9,6 +9,10 @@ publish.workspace = true
 name = "windshare"
 path = "src/main.rs"
 
+[[test]]
+name = "motion_profile_tests"
+required-features = ["motion-profile"]
+
 [features]
 motion-profile = ["gpui/profiler"]
 
