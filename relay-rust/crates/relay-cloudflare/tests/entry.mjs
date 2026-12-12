@@ -31,7 +31,7 @@ export class ShareRelayObject extends DurableObject {
         const digest = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(credential)))))
           .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
         const access = await this.env.ACCESS.getByName("authority").fetch("https://internal/internal/authorize", {
-          method: "POST", body: JSON.stringify({ digest, share_id: url.searchParams.get("share_id"), operation_id: "preview-status" }),
+          method: "POST", body: JSON.stringify({ digest, share_id: url.searchParams.get("share_id"), generation: 0, operation_id: "preview-status" }),
         });
         return Response.json({
           boot: this.boot,

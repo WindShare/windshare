@@ -138,6 +138,16 @@ pub struct CloudflareHost<'a> {
     pub image: &'a mut Image,
 }
 
+impl CloudflareHost<'_> {
+    pub fn save_index(&mut self, index: crate::revocation::Index) -> Result<()> {
+        let mut updated = self.image.clone();
+        updated.revocation = index;
+        self.database.put(IMAGE, &updated)?;
+        self.image.revocation = index;
+        Ok(())
+    }
+}
+
 impl Host for CloudflareHost<'_> {
     fn now(&self) -> UnixMillis {
         now()

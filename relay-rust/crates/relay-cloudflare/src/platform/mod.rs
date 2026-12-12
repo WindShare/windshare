@@ -8,6 +8,7 @@ mod edge;
 pub use access::AccessObject;
 mod io;
 mod recovery;
+mod registration;
 mod storage;
 mod trace;
 mod turn;
@@ -20,7 +21,7 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use storage::{IMAGE, api};
 use windshare_relay_core::{
-    access::{RegistrationDecision, RegistrationRequest},
+    access::RegistrationDecision,
     ingress::{Control, FrameKind},
     share::Input,
 };
@@ -48,6 +49,7 @@ pub struct ShareRelayObject {
     env: Env,
     loaded: RefCell<Loaded>,
     alarm: Cell<AlarmState>,
+    registrations: registration::Maintenance,
 }
 
 fn failure(error: impl std::fmt::Display) -> worker::Error {
@@ -128,7 +130,13 @@ impl ShareRelayObject {
             }
         };
         let deadline = match &*self.loaded.borrow() {
-            Loaded::Ready(ready) => ready.runtime.deadline().map(|at| at.0),
+            Loaded::Ready(ready) => ready
+                .runtime
+                .deadline()
+                .map(|at| at.0)
+                .into_iter()
+                .chain(self.registrations.deadline(ready))
+                .min(),
             Loaded::Cold => Some(io::now().0.saturating_add(RECOVERY_RETRY_MS)),
         };
         if let Some(at) = config::earlier_alarm(scheduled, deadline) {
@@ -165,68 +173,6 @@ impl ShareRelayObject {
         })
     }
 
-    async fn registration_access(
-        &self,
-        ws: &WebSocket,
-        request: &RegistrationRequest,
-    ) -> RegistrationDecision {
-        let connection = request.connection();
-        // Authorization records drive revocation. Bind their target before any
-        // remote side effect, using the object's restored identity as authority.
-        let route = request.registration().route();
-        let matches_object = matches!(&*self.loaded.borrow(), Loaded::Ready(ready)
-            if route.share_id() == ready.identity.share);
-        if !matches_object {
-            worker::console_log!(
-                "{}",
-                json!({"event":"registration_route_refused",
-                "operation_id":persistence::tag(connection),
-                "share_id":windshare_relay_console::text_id(route.share_id().as_bytes())})
-            );
-            return RegistrationDecision::Denied;
-        }
-        let digest = self
-            .state
-            .get_tags(ws)
-            .iter()
-            .find_map(|tag| tag.strip_prefix(access::CREDENTIAL_TAG).map(str::to_string));
-        let Some(digest) = digest else {
-            return RegistrationDecision::Denied;
-        };
-        let body = json!({"digest":digest, "share_id":windshare_relay_console::text_id(request.registration().route().share_id().as_bytes()),
-            "operation_id":persistence::tag(connection)});
-        let resolve = async {
-            let request = Request::new_with_init(
-                "https://internal/internal/authorize",
-                worker::RequestInit::new()
-                    .with_method(Method::Post)
-                    .with_body(Some(body.to_string().into())),
-            )?;
-            let mut response = access::fetch(&self.env, request).await?;
-            if response.status_code() == 403 {
-                return Ok(RegistrationDecision::Denied);
-            }
-            if response.status_code() != 200 {
-                return Ok(RegistrationDecision::SERVICE_UNAVAILABLE);
-            }
-            let value: serde_json::Value = response.json().await?;
-            let attribution =
-                serde_json::from_value(value["attribution"].clone()).map_err(failure)?;
-            Ok::<_, worker::Error>(RegistrationDecision::Granted(attribution))
-        };
-        match resolve.await {
-            Ok(access) => access,
-            Err(error) => {
-                worker::console_log!(
-                    "{}",
-                    json!({"event":"registration_access_unavailable",
-                    "operation_id":persistence::tag(connection),"share_id":windshare_relay_console::text_id(request.registration().route().share_id().as_bytes()),"reason":error.to_string()})
-                );
-                RegistrationDecision::SERVICE_UNAVAILABLE
-            }
-        }
-    }
-
     fn disconnected(&self, ws: &WebSocket) -> HostResult<()> {
         self.initialize(None)?;
         let connection = io::connection(&self.state, ws)?;
@@ -244,6 +190,7 @@ impl DurableObject for ShareRelayObject {
             env,
             loaded: RefCell::new(Loaded::Cold),
             alarm: Cell::new(AlarmState::Unknown),
+            registrations: registration::Maintenance::default(),
         }
     }
 
@@ -399,6 +346,9 @@ impl DurableObject for ShareRelayObject {
             self.with_runtime(|runtime, host| runtime.event(host, Input::Tick))?;
             api(Response::empty())
         })();
+        if result.is_ok() {
+            self.retire_registrations().await?;
+        }
         self.finish(result).await
     }
 }

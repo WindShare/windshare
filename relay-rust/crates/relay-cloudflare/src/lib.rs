@@ -4,6 +4,8 @@ mod config;
 #[cfg(any(target_arch = "wasm32", test))]
 mod persistence;
 #[cfg(any(target_arch = "wasm32", test))]
+mod revocation;
+#[cfg(any(target_arch = "wasm32", test))]
 mod runtime;
 #[cfg(any(target_arch = "wasm32", test))]
 mod turn_credentials;

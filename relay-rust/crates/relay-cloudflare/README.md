@@ -10,6 +10,8 @@ digest on the socket; admission checks current credential status for every fresh
 Committed registrations retain principal and credential attribution. RESUME and signed STOP
 keep independent authority, and frame forwarding performs no account lookup. Revocation can
 also queue durable termination of the credential's existing shares, preventing later RESUME.
+The share object retires stale credential mappings asynchronously after a failed registration,
+STOP, or grace expiry. Generation checks protect newer grants and queued stops retain their fences.
 
 Share storage retains endpoint identity, connection allocation, session watermark, and
 authority. Attachments retain established connection state and delivery ledgers through

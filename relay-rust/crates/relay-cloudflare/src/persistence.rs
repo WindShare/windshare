@@ -19,6 +19,8 @@ pub struct Image {
     share: [u8; 12],
     relay: [u8; 32],
     last_connection: u64,
+    #[serde(default)]
+    pub revocation: crate::revocation::Index,
     pub last_session: u64,
 }
 
@@ -30,6 +32,7 @@ impl Image {
             share: *route.share.as_bytes(),
             relay: *route.relay.as_bytes(),
             last_connection: 0,
+            revocation: crate::revocation::Index::Empty(0),
             last_session: 0,
         }
     }

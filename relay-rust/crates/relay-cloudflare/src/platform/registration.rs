@@ -1,0 +1,180 @@
+use super::{Loaded, ShareRelayObject, access, failure, io, recovery::Ready};
+use crate::{persistence, revocation::Retirement};
+use serde_json::json;
+use std::cell::Cell;
+use windshare_relay_console::text_id;
+use windshare_relay_core::access::{RegistrationDecision, RegistrationRequest};
+use worker::{Method, Request, RequestInit, Result, WebSocket};
+
+const RETIREMENT_RETRY_MS: u64 = 5_000;
+
+#[derive(Default)]
+pub(super) struct Maintenance {
+    in_flight: Cell<usize>,
+    retry_at: Cell<u64>,
+}
+
+impl Maintenance {
+    const fn retirement(&self, ready: &Ready) -> Option<Retirement> {
+        ready.image.revocation.retirement(
+            self.in_flight.get(),
+            ready.runtime.registration_credential(),
+        )
+    }
+
+    pub(super) fn deadline(&self, ready: &Ready) -> Option<u64> {
+        self.retirement(ready)
+            .map(|_| self.retry_at.get().max(io::now().0))
+    }
+}
+
+impl ShareRelayObject {
+    pub(super) async fn registration_access(
+        &self,
+        ws: &WebSocket,
+        request: &RegistrationRequest,
+    ) -> RegistrationDecision {
+        let connection = request.connection();
+        // Authorization records drive revocation. Bind their target before any
+        // remote side effect, using the object's restored identity as authority.
+        let route = request.registration().route();
+        let matches_object = matches!(&*self.loaded.borrow(), Loaded::Ready(ready)
+            if route.share_id() == ready.identity.share);
+        if !matches_object {
+            worker::console_log!(
+                "{}",
+                json!({"event":"registration_route_refused",
+                "operation_id":persistence::tag(connection),
+                "share_id":text_id(route.share_id().as_bytes())})
+            );
+            return RegistrationDecision::Denied;
+        }
+        let digest = self
+            .state
+            .get_tags(ws)
+            .iter()
+            .find_map(|tag| tag.strip_prefix(access::CREDENTIAL_TAG).map(str::to_string));
+        let Some(digest) = digest else {
+            return RegistrationDecision::Denied;
+        };
+        let pending = &self.registrations.in_flight;
+        pending.set(pending.get() + 1);
+        let resolve = async {
+            let generation = self
+                .with_runtime(|_, host| {
+                    let next = host.image.revocation.begin()?;
+                    host.save_index(next)?;
+                    Ok(next.generation())
+                })
+                .map_err(failure)?;
+            let body = json!({
+                "digest": digest,
+                "share_id": text_id(route.share_id().as_bytes()),
+                "generation": generation,
+                "operation_id": persistence::tag(connection),
+            });
+            let request = Request::new_with_init(
+                "https://internal/internal/authorize",
+                RequestInit::new()
+                    .with_method(Method::Post)
+                    .with_body(Some(body.to_string().into())),
+            )?;
+            let mut response = access::fetch(&self.env, request).await?;
+            if response.status_code() == 403 {
+                return Ok(RegistrationDecision::Denied);
+            }
+            if response.status_code() != 200 {
+                return Ok(RegistrationDecision::SERVICE_UNAVAILABLE);
+            }
+            let value: serde_json::Value = response.json().await?;
+            let attribution =
+                serde_json::from_value(value["attribution"].clone()).map_err(failure)?;
+            Ok::<_, worker::Error>(RegistrationDecision::Granted(attribution))
+        };
+        let result = resolve.await;
+        // No await separates this decrement from the kernel consuming the decision.
+        pending.set(pending.get() - 1);
+        match result {
+            Ok(access) => access,
+            Err(error) => {
+                worker::console_log!(
+                    "{}",
+                    json!({"event":"registration_access_unavailable",
+                    "operation_id": persistence::tag(connection), "share_id": text_id(route.share_id().as_bytes()),
+                    "reason": error.to_string()})
+                );
+                RegistrationDecision::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+
+    pub(super) async fn retire_registrations(&self) -> Result<()> {
+        let (share, retirement, kernel_deadline) = {
+            let loaded = self.loaded.borrow();
+            let Loaded::Ready(ready) = &*loaded else {
+                return Ok(());
+            };
+            let Some(retirement) = self.registrations.retirement(ready) else {
+                return Ok(());
+            };
+            (
+                *ready.identity.share.as_bytes(),
+                retirement,
+                ready.runtime.deadline(),
+            )
+        };
+        let now = io::now().0;
+        if self.registrations.retry_at.get() > now {
+            return Ok(());
+        }
+        // Access may be unavailable. Preserve any nearer kernel deadline and
+        // keep failure of this housekeeping request out of socket recovery.
+        self.registrations
+            .retry_at
+            .set(now.saturating_add(RETIREMENT_RETRY_MS));
+        // Idle shares need no second wake after a successful retirement.
+        if kernel_deadline.is_some() {
+            self.schedule().await?;
+        }
+        let result = async {
+            let body = access::RetireRegistrations {
+                share_id: share,
+                retirement,
+            };
+            let request = Request::new_with_init(
+                "https://internal/internal/retire",
+                RequestInit::new()
+                    .with_method(Method::Post)
+                    .with_body(Some(serde_json::to_string(&body)?.into())),
+            )?;
+            let response = access::fetch(&self.env, request).await?;
+            if response.status_code() != 200 {
+                return Err(failure(format!(
+                    "retirement HTTP {}",
+                    response.status_code()
+                )));
+            }
+            self.with_runtime(|_, host| {
+                let acknowledged = host.image.revocation.acknowledged(retirement);
+                if host.image.revocation != acknowledged {
+                    host.save_index(acknowledged)?;
+                }
+                Ok(())
+            })
+            .map_err(failure)
+        }
+        .await;
+        match result {
+            Ok(()) => self.registrations.retry_at.set(0),
+            Err(error) => worker::console_log!(
+                "{}",
+                json!({
+                    "platform": "cloudflare", "event": "registration_retirement_retry",
+                    "share_id": text_id(&share), "through": retirement.through,
+                    "retry_at": self.registrations.retry_at.get(), "reason": error.to_string(),
+                })
+            ),
+        }
+        Ok(())
+    }
+}
