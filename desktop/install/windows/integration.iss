@@ -120,25 +120,33 @@ begin
     Result := RegisterIntegration(Provider.Generation, Failure);
 end;
 
-function RestoreIntegration(var Failure: TFailureDetail): TIntegrationOutcome;
+function RetainIntegration: TIntegrationOutcome;
 var
   ReceiptFailure: TFailureDetail;
 begin
-  Result := ioRecoveryFailed;
   case Provider.Source of
-    psAbsent:
-      if RemoveIntegration(Failure) then
-        Result := ioFailed;
+    psAbsent: Result := ioFailed;
     psReceipt, psRegistry:
-      if EnsurePreviousProvider(Failure) then
       begin
-        // The live registration remains usable even if repairing the receipt
-        // fails. A later setup can still rediscover it from the same evidence.
+        // A later setup can rediscover a live Classic command even if
+        // repairing its receipt fails.
         if Provider.Source = psRegistry then
           SaveProvider(Provider.Generation, ReceiptFailure);
         Result := ioRestored;
       end;
+  else
+    Result := ioRecoveryFailed;
   end;
+end;
+
+function RestoreIntegration(var Failure: TFailureDetail): TIntegrationOutcome;
+begin
+  Result := ioRecoveryFailed;
+  case Provider.Source of
+    psAbsent: if not RemoveIntegration(Failure) then Exit;
+    psReceipt, psRegistry: if not EnsurePreviousProvider(Failure) then Exit;
+  end;
+  Result := RetainIntegration;
 end;
 
 function DisableIntegration(var Failure: TFailureDetail): TIntegrationOutcome;
@@ -174,12 +182,36 @@ begin
           SaveProvider(Provider.Generation, Failure);
         IntegrationOutcome := ioUnsupported;
       end;
-    iaRemove: IntegrationOutcome := DisableIntegration(Failure);
+    iaRemove:
+      begin
+        Reason := 'removal_failed';
+        IntegrationOutcome := DisableIntegration(Failure);
+      end;
     iaRegister:
-      if RegisterIntegration(Candidate, Failure) and SaveProvider(Candidate, Failure) then
+      if not VerifyCandidateCommand(Failure) then
+      begin
+        // No registration was attempted. Replaying an old sparse package
+        // could remove a working entry just because its replacement failed.
+        Reason := 'verification_failed';
+        if Provider.Source = psAbsent then
+          RecoveryStatus := 'not_needed';
+        if Recovery = rrShell then
+        begin
+          RestoreFailure := RecoveryFailure;
+          IntegrationOutcome := ioRecoveryFailed;
+        end
+        else
+          IntegrationOutcome := RetainIntegration;
+      end
+      else if RegisterIntegration(Candidate, Failure) and SaveProvider(Candidate, Failure) then
         IntegrationOutcome := ioEnabled
       else
+      begin
+        Reason := 'registration_failed';
         IntegrationOutcome := RestoreIntegration(RestoreFailure);
+        if IntegrationOutcome = ioFailed then
+          RecoveryStatus := 'removed';
+      end;
   end;
   case IntegrationOutcome of
     ioEnabled: Outcome := 'enabled';
@@ -191,15 +223,9 @@ begin
   end;
   if IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed] then
   begin
-    if IntegrationAction = iaRemove then
-      Reason := 'removal_failed'
-    else
-      Reason := 'registration_failed';
-    if IntegrationOutcome = ioFailed then
-      RecoveryStatus := 'removed'
-    else if Provider.Source = psUnknown then
+    if Provider.Source = psUnknown then
       RecoveryStatus := 'unverified'
-    else
+    else if RecoveryStatus = '' then
       RecoveryStatus := Outcome;
     ReportProblem('integration_warning', 'integration', Reason + FailureFields(Failure, ''),
       RecoveryStatus + FailureFields(RestoreFailure, 'recovery_'));

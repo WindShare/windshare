@@ -6509,6 +6509,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows 0.62.2",
  "windshare-activation",
  "windshare-host",
  "windshare-ui",

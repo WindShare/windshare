@@ -1,54 +1,69 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[path = "probe/explorer.rs"]
+mod explorer;
+
+#[cfg(windows)]
 use std::{
     env, io,
-    process::{Command, ExitCode},
+    process::{self, Command},
     thread,
     time::{Duration, Instant},
 };
 
 #[cfg(windows)]
-fn diagnostic(mut command: Command) -> io::Result<ExitCode> {
-    const TIMEOUT: Duration = Duration::from_secs(60);
+fn diagnostic(command: &mut Command, timeout: Duration) -> io::Result<i32> {
     const POLL: Duration = Duration::from_millis(50);
 
-    // A broken native host can hang before the control socket and its timeouts exist.
+    // Native initialization can hang before any application timeout exists.
     // Only a child created for this headless probe may be stopped by Setup.
     let mut child = command.spawn()?;
     let started = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
-            return Ok(if status.success() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            });
+            return Ok(status.code().unwrap_or(1));
         }
-        if started.elapsed() >= TIMEOUT {
+        if started.elapsed() >= timeout {
             child.kill()?;
             child.wait()?;
-            return Err(io::ErrorKind::TimedOut.into());
+            return Ok(windows::Win32::Foundation::ERROR_TIMEOUT.0.cast_signed());
         }
         thread::sleep(POLL);
     }
 }
 
 #[cfg(windows)]
-fn main() -> ExitCode {
-    let Some(flag) = env::args_os()
-        .nth(1)
-        .filter(|arg| arg == "--host-check" || arg == "--identity-check")
-    else {
-        return ExitCode::FAILURE;
-    };
-    let Ok(mut executable) = env::current_exe() else {
-        return ExitCode::FAILURE;
-    };
-    executable.set_file_name("windshare.exe");
-    let mut command = Command::new(executable);
-    command.arg(flag);
-    diagnostic(command).unwrap_or(ExitCode::FAILURE)
+fn run() -> io::Result<i32> {
+    const APP_TIMEOUT: Duration = Duration::from_secs(60);
+    const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+    const SHELL_WORKER: &str = "--shell-worker";
+
+    let executable = env::current_exe()?;
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [flag] if flag == "--host-check" || flag == "--identity-check" => diagnostic(
+            Command::new(executable.with_file_name("windshare.exe")).arg(flag),
+            APP_TIMEOUT,
+        ),
+        [flag, clsid] if flag == "--shell-check" => diagnostic(
+            Command::new(executable).arg(SHELL_WORKER).arg(clsid),
+            SHELL_TIMEOUT,
+        ),
+        [flag, clsid] if flag == SHELL_WORKER => {
+            let clsid = clsid.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            explorer::check(&executable.with_file_name("windshare_shell.dll"), clsid)?;
+            Ok(0)
+        }
+        _ => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+
+#[cfg(windows)]
+fn main() {
+    // Keep the loader error or COM HRESULT intact for Setup's child_exit field.
+    let code = run().unwrap_or_else(|error| error.raw_os_error().filter(|&n| n != 0).unwrap_or(1));
+    process::exit(code);
 }
 
 #[cfg(not(windows))]

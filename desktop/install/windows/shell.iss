@@ -99,6 +99,19 @@ begin
     Failure := FailureAt('check_shell_library');
 end;
 
+function VerifyCandidateCommand(var Failure: TFailureDetail): Boolean;
+var
+  Dir: String;
+begin
+  // Only new providers need to prove they can serve the installer's CLSID.
+  // Discovery and recovery must not execute a historical payload's probe.
+  Dir := Payload(Candidate);
+  Result := CheckShellLibrary(Dir, Failure) and
+    RunChecked('shell_check', Dir + '\windshare-probe.exe', '--shell-check {#ShellClass}', Dir, Failure);
+  if Result then
+    Trace('shell_verified', 'generation=' + Candidate + ' mode=' + PackageMode);
+end;
+
 function HasShellLibrary(const Dir: String): Boolean;
 var
   Ignored: TFailureDetail;

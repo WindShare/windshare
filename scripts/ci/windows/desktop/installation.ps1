@@ -129,6 +129,26 @@ function Assert-DesktopHost([string]$InstallDir) {
     }
 }
 
+function Test-ShellCandidate($Scope, [string]$Payload, [string]$Root) {
+    # A working command is already registered. Only the DLL beside the copied
+    # probe may satisfy the check, even when the working directory is healthy.
+    $candidate = New-Item -ItemType Directory -Path (Join-Path $Root 'candidate')
+    $probe = Join-Path $candidate.FullName 'windshare-probe.exe'
+    $dll = Join-Path $candidate.FullName 'windshare_shell.dll'
+    Copy-Item -LiteralPath (Join-Path $Payload 'windshare-probe.exe') -Destination $probe
+    Copy-Item -LiteralPath (Join-Path $Payload 'windshare_shell.dll') -Destination $dll
+    $clsid = ([guid]$Scope.Clsid).ToString()
+    $check = {
+        param([string]$Class)
+        (Start-Process -FilePath $probe -ArgumentList '--shell-check', $Class -WorkingDirectory $Payload `
+            -WindowStyle Hidden -Wait -PassThru).ExitCode
+    }
+    if ((& $check $clsid) -ne 0) { throw 'The staged Explorer command could not be created' }
+    if ((& $check ([guid]::NewGuid().ToString())) -eq 0) { throw 'The probe accepted a different CLSID' }
+    Set-Content -LiteralPath $dll -Value 'damaged' -Encoding ascii
+    if ((& $check $clsid) -eq 0) { throw 'The probe accepted an unloadable Explorer DLL' }
+}
+
 function Assert-ClassicIntegration($Scope, [string]$Payload, [string]$FixtureDir) {
     $inproc = Get-ItemProperty -LiteralPath $Scope.InprocKey
     $expectedDll = Join-Path $Payload 'windshare_shell.dll'

@@ -60,7 +60,7 @@ function assertLaunchers(app, appUserModelId, shortcuts) {
   });
 }
 
-function stageProbe(staging, identity) {
+function stageProbe(staging, identity, clsid) {
   mkdirSync(staging);
   mkdirSync(join(staging, 'identity'));
   mkdirSync(join(staging, 'THIRD_PARTY_LICENSES'));
@@ -69,12 +69,17 @@ function stageProbe(staging, identity) {
     writeFileSync(join(staging, file), 'fixture');
   }
 
-  // Exercise the real installer with a tiny deterministic host probe. No desktop build required.
+  // Stand in for both diagnostics so installer recovery can run without a desktop build.
   const probe = join(staging, 'probe.cs');
   writeFileSync(probe, `
     using System.IO;
     class Probe {
-      static int Main() {
+      static int Main(string[] args) {
+        if (args.Length == 2 && args[0] == "--shell-check" && args[1] == "${clsid}") {
+          const int BadExeFormat = 193;
+          return File.ReadAllText("windshare_shell.dll") == "broken-shell" ? BadExeFormat : 0;
+        }
+        if (args.Length != 1 || args[0] != "--host-check") return 1;
         var content = File.ReadAllText("windshare_host.dll");
         if (content == "invalid" || content == "old") {
           File.Copy("../../windshare-pending", "../../interrupted-install", true);
@@ -168,7 +173,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
         rm(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })));
     }
   });
-  stageProbe(staging, identity);
+  stageProbe(staging, identity, clsid);
 
   function build(version, content, { channel = 'release', registrationMode = 'classic', architecture = process.arch } = {}) {
     if (registrationMode === 'sparse-msix') {
@@ -281,6 +286,41 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
   install(x64, 0, '/MERGETASKS=desktopicon');
   install(arm64);
   verifyNoMenu();
+});
+
+test('a broken Explorer DLL keeps the previous command and still publishes the new app', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, build, dir, install, problem, assertMenuRegistered, assertMenuUnregistered } = fixture(t);
+  const receipt = join(app, 'windshare-integration');
+
+  function installBrokenCommand(version, recovery) {
+    const trace = install(build(version, 'broken-shell'), 0, '/MERGETASKS=contextmenu');
+    const warning = problem(trace);
+    assert.equal(warning.reason, 'verification_failed');
+    assert.equal(warning.recovery, recovery);
+    assert.equal(warning.step, 'shell_check');
+    assert.equal(warning.child_exit, '193');
+    assert.match(trace, /event=desktop_completed\b.*outcome=partial\b/u);
+    assert.equal(readFileSync(join(dir(), 'windshare_shell.dll'), 'utf8'), 'broken-shell');
+  }
+
+  installBrokenCommand('1.0.0.0', 'not_needed');
+  assertMenuUnregistered();
+  assert.ok(!existsSync(receipt));
+  install(build('1.0.0.0', 'valid'));
+  const previous = dir();
+  assertMenuRegistered(previous);
+
+  installBrokenCommand('1.1.0.0', 'restored');
+  assert.notEqual(dir(), previous);
+  assert.equal(readFileSync(receipt, 'utf8'), basename(previous));
+  assert.ok(existsSync(join(previous, 'windshare_shell.dll')));
+  assertMenuRegistered(previous);
+
+  install(build('1.1.0.0', 'valid'));
+  assertMenuRegistered();
+  assert.ok(!existsSync(previous));
 });
 
 test('optional registration failure keeps the app launchable and preserves the last working provider', {

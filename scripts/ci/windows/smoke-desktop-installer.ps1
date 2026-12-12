@@ -267,6 +267,7 @@ try {
     }
 
     Assert-DesktopHost $installDir
+    Test-ShellCandidate $scope $payload $smokeRoot
 
     if ($RegistrationMode -ceq 'classic') {
         foreach ($forbidden in @('identity', 'Assets', 'resources.pri', 'identity.msix', 'register-identity.ps1')) {
