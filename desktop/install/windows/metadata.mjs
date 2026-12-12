@@ -178,7 +178,7 @@ export async function writeWindowsManifests(directory, configuration) {
  </windowsSettings></application>
 ${msixLine}</assembly>
 `);
-  // Always written into the staging directory so prepare-payload.ps1 has one structured
-  // metadata input; Inno Setup only ships identity/identity.json into {app} for sparse-msix.
+  // A stale uninstall entry alone cannot claim a directory that has since been repurposed.
+  await writeFile(join(directory, 'desktop.id'), configuration.innoAppId, 'ascii');
   await writeFile(join(directory, 'identity.json'), JSON.stringify(configuration, null, 2) + '\n');
 }

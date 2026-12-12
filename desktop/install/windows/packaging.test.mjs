@@ -78,6 +78,7 @@ test('development and release installations have distinct identities', async () 
     const classicDir = join(stage, 'classic');
     await writeWindowsManifests(classicDir, classicRelease);
     assert.equal(existsSync(join(classicDir, 'AppxManifest.xml')), false);
+    assert.equal(await readFile(join(classicDir, 'desktop.id'), 'ascii'), release.innoAppId);
     const classicManifest = await readFile(join(classicDir, 'windshare.manifest'), 'utf8');
     assert.doesNotMatch(classicManifest, /<msix\b/u);
     assert.match(classicManifest, /<longPathAware[^>]*>true<\/longPathAware>/u);
@@ -93,6 +94,7 @@ test('development and release installations have distinct identities', async () 
 
     const devSparseDir = join(stage, 'dev-sparse');
     await writeWindowsManifests(devSparseDir, development);
+    assert.equal(await readFile(join(devSparseDir, 'desktop.id'), 'ascii'), development.innoAppId);
     const devAppx = await readFile(join(devSparseDir, 'AppxManifest.xml'), 'utf8');
     assert.match(devAppx, /<DisplayName>WindShare \(Development\)<\/DisplayName>/u);
     assert.match(devAppx, /<uap:VisualElements\s+AppListEntry="none"\s+DisplayName="WindShare \(Development\)"\s+Description="WindShare \(Development\)"/u);

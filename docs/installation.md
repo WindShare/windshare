@@ -4,9 +4,9 @@
 
 Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
 
-- Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user without administrator privileges. For a custom location, choose a dedicated empty folder.
+- Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user without administrator privileges. Use **Location** to choose an empty folder on another drive. Updates reuse your folder and options.
 - Install the [CLI](#release-archives) separately. Both apps share account and relay settings by default. Updating or uninstalling Desktop leaves the CLI, PATH and firewall settings intact.
-- Registers File Explorer context menu integration (**Share with WindShare**) for files, folders, and mixed selections; classic releases use per-user Explorer command registration (under **Show more options** on Windows 11, top-level on Windows 10), while signed Sparse Package releases register Windows 11 top-level Explorer and Windows Share integration.
+- Enables File Explorer context menu integration by default (**Share with WindShare**) for files, folders, and mixed selections; classic releases use per-user Explorer command registration (under **Show more options** on Windows 11, top-level on Windows 10), while signed Sparse Package releases register Windows 11 top-level Explorer and Windows Share integration.
 - Uninstall from Windows Settings (**Installed apps**); saved sharing configuration is retained.
 
 ## macOS and Linux (quick install)

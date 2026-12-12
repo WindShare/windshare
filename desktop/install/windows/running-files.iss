@@ -1,86 +1,3 @@
-import { escapePascalString, renderRegistrationHelpers } from './inno-registration-code.mjs';
-
-const INSTALL_RUNNING_FILES_PROMPT =
-  'WindShare is currently running. Close it before installing so active shares can finish cleanly.';
-const UNINSTALL_RUNNING_FILES_PROMPT =
-  'WindShare is currently running. Close it before uninstalling so active shares can finish cleanly.';
-
-export function renderInnoCodeSection({
-  isSparseMsix,
-  useDevelopmentRegistration,
-  packageName,
-  clsid,
-  verbKey,
-  assertInnoSafe,
-}) {
-  const escapedPackageName = escapePascalString(packageName, 'packageName', assertInnoSafe);
-  const registrationHelpers = renderRegistrationHelpers({
-    isSparseMsix,
-    useDevelopmentRegistration,
-    packageName,
-    clsid,
-    verbKey,
-    assertInnoSafe,
-  });
-
-  const postInstallRegistration = isSparseMsix
-    ? `    if WizardIsTaskSelected('contextmenu') then
-    begin
-      if RegisterSparsePackage(RegError) then
-        // Clear any classic COM entries only after Sparse Package registration succeeds so a
-        // failed upgrade preserves the user's working classic context menu.
-        RemoveClassicContextMenu
-      else
-      begin
-        RegistrationFailed := True;
-        Log(RegError);
-        SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
-      end;
-    end
-    else
-    begin
-      if HasInstalledSparsePackage('${escapedPackageName}') then
-      begin
-        if not UnregisterSparsePackage(RegError) then
-        begin
-          RegistrationFailed := True;
-          Log(RegError);
-          SuppressibleMsgBox(RegError, mbError, MB_OK, IDOK);
-        end;
-      end;
-      if not RegistrationFailed then
-        RemoveClassicContextMenu;
-    end;
-`
-    : `    RemoveStaleSparsePackageIfPresent;
-    if not WizardIsTaskSelected('contextmenu') then
-      RemoveClassicContextMenu;
-`;
-
-  const uninstallRegistration = isSparseMsix
-    ? `    if not UnregisterSparsePackageForUninstall then
-      Abort;
-    RemoveClassicContextMenu;
-`
-    : `    RemoveStaleSparsePackageIfPresent;
-    RemoveClassicContextMenu;
-`;
-
-  const sparseInstallPrerequisiteCheck = isSparseMsix
-    ? `  Result := ValidateSparsePackagePrerequisites;
-  if Result <> '' then
-    Exit;
-`
-    : `  Result := '';
-`;
-
-  const postInstallStepVars = isSparseMsix
-    ? `var
-  RegError: String;
-`
-    : '';
-
-  return `[Code]
 const
   GENERIC_WRITE_ACCESS = $40000000;
   FILE_SHARE_READ_FLAG = $00000001;
@@ -89,6 +6,9 @@ const
   FILE_ATTRIBUTE_NORMAL_FLAG = $80;
   ERROR_SHARING_VIOLATION_CODE = 32;
   INVALID_HANDLE = -1;
+  // A user backup like windshare_shell.dll.backup.old does not belong to Setup.
+  ShellBackupPrefix = 'windshare_shell.dll.' + DesktopAppId;
+  TempBackupPrefix = 'windshare-shell-stale.' + DesktopAppId;
 
 function CreateFileW(
   lpFileName: String;
@@ -141,7 +61,7 @@ begin
   Result := True;
   while HasRunningAppFiles(AppDir) do
   begin
-    Log('Blocked by running WindShare files in ' + AppDir + ': ' + Prompt);
+    Log('event=desktop_files_busy app=' + DesktopAppId + ' dir=' + AppDir);
     if Silent then
     begin
       Result := False;
@@ -159,39 +79,6 @@ begin
       Exit;
     end;
   end;
-end;
-
-function IsDesktopDestination(const AppDir: String): Boolean;
-var
-  Entry: TFindRec;
-begin
-  // Reserve the standalone installer's default even when it has not been installed yet.
-  Result := CompareText(AppDir, ExpandConstant('{localappdata}\\Programs\\WindShare')) <> 0;
-  if not Result then
-    Exit;
-
-  // Only this channel's previous setup can vouch for a non-empty destination.
-  // Checking at install time also covers unattended /DIR overrides.
-  if (not DirExists(AppDir)) or (CompareText(AppDir, GetPreviousData('DesktopDir', '')) = 0) then
-    Exit;
-  Result := False;
-  if FindFirst(AddBackslash(AppDir) + '*', Entry) then
-  begin
-    try
-      repeat
-        if (Entry.Name <> '.') and (Entry.Name <> '..') then
-          Exit;
-      until not FindNext(Entry);
-      Result := True;
-    finally
-      FindClose(Entry);
-    end;
-  end;
-end;
-
-procedure RegisterPreviousData(PreviousDataKey: Integer);
-begin
-  SetPreviousData(PreviousDataKey, 'DesktopDir', ExpandConstant('{app}'));
 end;
 
 function SameVolume(const PathA, PathB: String): Boolean;
@@ -261,7 +148,7 @@ end;
 procedure CollectOsTempDirs(var Dirs: TArrayOfString);
 begin
   SetArrayLength(Dirs, 0);
-  AddUniqueDir(Dirs, ExpandConstant('{localappdata}\\Temp'));
+  AddUniqueDir(Dirs, ExpandConstant('{localappdata}\Temp'));
   AddUniqueDir(Dirs, GetEnv('TEMP'));
   AddUniqueDir(Dirs, GetEnv('TMP'));
 end;
@@ -280,7 +167,7 @@ begin
     Exit;
   if not SameVolume(AppDir, TempDir) then
     Exit;
-  Result := MoveAsideFile(TargetPath, AddBackslash(TempDir) + 'windshare-shell-stale');
+  Result := MoveAsideFile(TargetPath, AddBackslash(TempDir) + TempBackupPrefix);
 end;
 
 procedure EvacuateFileForUninstall(const TargetPath, AppDir: String);
@@ -293,7 +180,7 @@ begin
   if DeleteFile(TargetPath) then
     Exit;
   // Only evacuate locked shell DLLs into OS-managed temp directories on the same volume.
-  // Never fall back to AppDir's parent directory (which can be a drive root like D:\\)
+  // Never fall back to AppDir's parent directory (which can be a drive root like D:\)
   // because uninstall will not run again to clean it up; leaving a single locked DLL
   // inside {app} lets Inno Setup show its standard residual-files notice cleanly.
   CollectOsTempDirs(TempDirs);
@@ -312,7 +199,7 @@ var
 begin
   CollectOsTempDirs(TempDirs);
   for I := 0 to GetArrayLength(TempDirs) - 1 do
-    DeleteUnlockedMatches(TempDirs[I], 'windshare-shell-stale.*.old');
+    DeleteUnlockedMatches(TempDirs[I], TempBackupPrefix + '.*.old');
 end;
 
 procedure SweepStaleShellDlls(const AppDir: String; const EvacuateLocked: Boolean);
@@ -321,7 +208,7 @@ var
   FilePath: String;
 begin
   SweepEvacuatedStaleDlls;
-  if FindFirst(AddBackslash(AppDir) + 'windshare_shell.dll.*.old', FindRec) then
+  if FindFirst(AddBackslash(AppDir) + ShellBackupPrefix + '.*.old', FindRec) then
   begin
     try
       repeat
@@ -345,7 +232,7 @@ begin
   AppDir := ExpandConstant('{app}');
   SweepStaleShellDlls(AppDir, False);
   DllPath := AddBackslash(AppDir) + 'windshare_shell.dll';
-  if not MoveAsideFile(DllPath, DllPath) then
+  if not MoveAsideFile(DllPath, AddBackslash(AppDir) + ShellBackupPrefix) then
     Log('Warning: could not rename locked shell DLL aside at ' + DllPath);
 end;
 
@@ -358,38 +245,3 @@ begin
   DllPath := AddBackslash(AppDir) + 'windshare_shell.dll';
   EvacuateFileForUninstall(DllPath, AppDir);
 end;
-${registrationHelpers}
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-${sparseInstallPrerequisiteCheck}  if not IsDesktopDestination(ExpandConstant('{app}')) then
-  begin
-    Log('event=desktop_install_rejected reason=directory_not_dedicated dir=' + ExpandConstant('{app}'));
-    Result := 'Choose an empty folder dedicated to WindShare Desktop.';
-    Exit;
-  end;
-  if not WaitForRunningAppFiles(ExpandConstant('{app}'), '${INSTALL_RUNNING_FILES_PROMPT}', WizardSilent()) then
-    Result := '${INSTALL_RUNNING_FILES_PROMPT}';
-end;
-
-function InitializeUninstall(): Boolean;
-begin
-  Result := WaitForRunningAppFiles(ExpandConstant('{app}'), '${UNINSTALL_RUNNING_FILES_PROMPT}', UninstallSilent());
-end;
-
-procedure CurStepChanged(CurStep: TSetupStep);
-${postInstallStepVars}begin
-  if CurStep = ssPostInstall then
-  begin
-${postInstallRegistration}
-  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  if CurUninstallStep = usUninstall then
-  begin
-${uninstallRegistration}    EvacuateLockedShellDllForUninstall;
-  end;
-end;
-`;
-}

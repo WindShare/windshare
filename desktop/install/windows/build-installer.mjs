@@ -106,7 +106,7 @@ export async function buildWindowsInstaller({
   const workDir = await mkdtemp(join(tmpdir(), 'windshare-inno-'));
   try {
     const scriptPath = join(workDir, 'windshare.iss');
-    await writeFile(scriptPath, script, 'utf8');
+    await writeFile(scriptPath, '\uFEFF' + script, 'utf8');
     const compile = spawnSync(compiler, ['/Q', scriptPath], { stdio: 'inherit' });
     if (compile.error || compile.status !== 0) {
       throw compile.error ?? new Error(`ISCC.exe failed with exit code ${compile.status}`);

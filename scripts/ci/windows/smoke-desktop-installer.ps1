@@ -386,13 +386,23 @@ function Assert-CliUnchanged([string]$Step) {
 
 # /DIR only isolates binaries. The user's shell registration, shortcuts and activation
 # state would still be overwritten or removed during this test.
+$startShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$expectedDescription.lnk"
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) "$expectedDescription.lnk"
+$stateDir = Join-Path $env:LOCALAPPDATA "windshare\desktop\$Channel\supershare"
+$defaultFolder = if ($isRelease) { 'WindShare Desktop' } else { 'WindShare Desktop Dev' }
+$defaultDir = Join-Path $env:LOCALAPPDATA "Programs\$defaultFolder"
 $channelState = @(
     $uninstallRegKey, $clsidKey, $allFsVerbKey, $legacyFileVerbKey, $legacyDirVerbKey,
-    (Join-Path $env:LOCALAPPDATA "WindShare\desktop\$Channel\supershare"),
-    (Join-Path ([Environment]::GetFolderPath('Programs')) "$expectedDescription.lnk")
+    $startShortcut, $desktopShortcut, $stateDir, $defaultDir
 )
 foreach ($item in $channelState) {
     if (Test-Path -LiteralPath $item) { throw "Smoke test requires a clean $Channel installation scope, found $item" }
+}
+
+$identity = if ($isRelease) { 'WindShare.Desktop' } else { 'WindShare.Desktop.Development' }
+$packages = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages'
+if (Test-Path -Path "$packages\$($identity)_*") {
+    throw "Installer smoke test requires a clean profile without $identity"
 }
 
 $smokeRoot = Join-Path ([IO.Path]::GetTempPath()) ('windshare-desktop-smoke-' + [Guid]::NewGuid().ToString('N'))
@@ -422,24 +432,26 @@ $tempStaleDirs = @(
     } |
     Select-Object -Unique
 $tempStaleBefore = @(foreach ($dir in $tempStaleDirs) {
-    Get-ChildItem -LiteralPath $dir -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+    Get-ChildItem -LiteralPath $dir -Filter "windshare-shell-stale.$($expectedAppId.Trim('{}')).*.old" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
 })
 
 try {
-    New-Item -ItemType Directory -Path $cliDir | Out-Null
+    New-Item -ItemType Directory -Path $cliDir, $installDir | Out-Null
     Set-Content -LiteralPath $cliExe -Value 'standalone-cli' -Encoding ascii
+    # Even an apparent local receipt must not authorize takeover without installation records.
+    [IO.File]::WriteAllText((Join-Path $cliDir 'desktop.id'), $expectedAppId.Trim('{}'))
     $originalCliHash = (Get-FileHash -LiteralPath $cliExe -Algorithm SHA256).Hash
 
     Write-Output 'event=desktop_smoke_foreign_directory_start'
     $foreignInstall = Start-Process -FilePath $installerPath `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$cliDir`"") `
-        -Wait -PassThru
+        -WindowStyle Hidden -Wait -PassThru
     if ($foreignInstall.ExitCode -eq 0) {
         $installDir = $cliDir
         $installed = $true
         throw 'Installer accepted a non-empty standalone CLI directory'
     }
-    if ((Test-Path -LiteralPath $uninstallRegKey) -or @(Get-ChildItem -LiteralPath $cliDir -Force).Count -ne 1) {
+    if ((Test-Path -LiteralPath $uninstallRegKey) -or @(Get-ChildItem -LiteralPath $cliDir -Force).Count -ne 2) {
         throw 'Rejected install left files or a registration behind'
     }
     Assert-CliUnchanged 'rejected install'
@@ -448,15 +460,19 @@ try {
     $cliLock = [IO.File]::Open($cliExe, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
     Write-Output "event=desktop_smoke_install_start installer=$installerName channel=$Channel dir=$installDir"
     $installProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
-        -Wait -PassThru
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"") `
+        -WindowStyle Hidden -Wait -PassThru
     if ($installProc.ExitCode -ne 0) {
         throw "Silent install failed with exit code $($installProc.ExitCode)"
     }
     $installed = $true
     Assert-CliUnchanged 'install'
+    if ((Test-Path -LiteralPath $desktopShortcut) -or -not (Test-Path -LiteralPath $startShortcut)) {
+        throw 'Unexpected default shortcut selection'
+    }
 
     $requiredFiles = @(
+        'desktop.id',
         'windshare.exe',
         'windshare_host.dll',
         'windshare_shell.dll',
@@ -577,6 +593,36 @@ try {
         throw "Unsupported registrationMode: $RegistrationMode"
     }
 
+    # An installation record alone must not claim a directory whose ownership changed.
+    $receipt = Join-Path $installDir 'desktop.id'
+    $oldIdentity = [IO.File]::ReadAllText($receipt)
+    try {
+        [IO.File]::WriteAllText($receipt, 'unrelated')
+        $stale = Start-Process -FilePath $installerPath `
+            -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
+            -WindowStyle Hidden -Wait -PassThru
+        if ($stale.ExitCode -eq 0 -or [IO.File]::ReadAllText($receipt) -cne 'unrelated') {
+            throw 'A stale installation record allowed takeover of an unrelated folder'
+        }
+    } finally {
+        [IO.File]::WriteAllText($receipt, $oldIdentity)
+    }
+    # Repair must retain both the custom location and an explicit Explorer opt-out.
+    $extraFile = Join-Path $installDir 'windshare_shell.dll.backup.old'
+    [IO.File]::WriteAllText($extraFile, 'unrelated')
+    if ($RegistrationMode -ceq 'classic') {
+        Write-Output 'event=desktop_smoke_repair_start'
+        foreach ($taskOptions in @('/MERGETASKS=!contextmenu', '')) {
+            $repairArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+            if ($taskOptions) { $repairArgs += $taskOptions }
+            $repair = Start-Process -FilePath $installerPath -ArgumentList $repairArgs -WindowStyle Hidden -Wait -PassThru
+            if ($repair.ExitCode -ne 0 -or (Test-Path -LiteralPath $allFsVerbKey) -or (Test-Path -LiteralPath $defaultDir)) {
+                throw "Repair failed to preserve custom location or Explorer opt-out (exit $($repair.ExitCode))"
+            }
+            Assert-CliUnchanged 'repair'
+        }
+    }
+
     # Only active Desktop files should block an upgrade or removal.
     $hostDll = Join-Path $installDir 'windshare_host.dll'
     foreach ($guardTarget in @(
@@ -587,7 +633,7 @@ try {
         $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $guardTarget.Path -ReadyFile (Join-Path $smokeRoot $guardTarget.Ready)
         $blockedUpgrade = Start-Process -FilePath $installerPath `
             -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
-            -Wait -PassThru
+            -WindowStyle Hidden -Wait -PassThru
         if ($blockedUpgrade.ExitCode -eq 0) {
             throw "Silent upgrade unexpectedly succeeded while $($guardTarget.Name) was in use"
         }
@@ -604,16 +650,19 @@ try {
     $shellDll = Join-Path $installDir 'windshare_shell.dll'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-upgrade.ready')
     $upgradeProc = Start-Process -FilePath $installerPath `
-        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installDir`"", '/TASKS=contextmenu') `
-        -Wait -PassThru
+        -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=contextmenu') `
+        -WindowStyle Hidden -Wait -PassThru
     if ($upgradeProc.ExitCode -ne 0) {
         throw "Silent upgrade while windshare_shell.dll was locked failed with exit code $($upgradeProc.ExitCode)"
     }
     Assert-CliUnchanged 'upgrade'
+    if ($RegistrationMode -ceq 'classic' -and -not (Test-Path -LiteralPath $allFsVerbKey)) {
+        throw 'Explorer opt-in was not applied during upgrade'
+    }
     if (-not (Test-Path -LiteralPath $shellDll -PathType Leaf)) {
         throw "Replacement windshare_shell.dll missing after locked-DLL upgrade"
     }
-    $renamedOld = @(Get-ChildItem -LiteralPath $installDir -Filter 'windshare_shell.dll.*.old')
+    $renamedOld = @(Get-ChildItem -LiteralPath $installDir -Filter "windshare_shell.dll.$($expectedAppId.Trim('{}')).*.old")
     if ($renamedOld.Count -lt 1) {
         throw "Expected NTFS rename-aside .old file during locked-DLL upgrade"
     }
@@ -629,7 +678,7 @@ try {
         $exeLockHelper = Start-LockHelper -Mode 'file' -TargetPath $guardTarget.Path -ReadyFile (Join-Path $smokeRoot $guardTarget.Ready)
         $blockedUninstall = Start-Process -FilePath $uninstaller `
             -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
-            -Wait -PassThru
+            -WindowStyle Hidden -Wait -PassThru
         if ($blockedUninstall.ExitCode -eq 0) {
             throw "Silent uninstall unexpectedly succeeded while $($guardTarget.Name) was in use"
         }
@@ -644,12 +693,12 @@ try {
         $exeLockHelper = $null
     }
 
-    # Verify non-admin silent uninstall cleanly removes {app} even while Explorer still maps windshare_shell.dll.
+    # The uninstaller owns only the installed files, even when Explorer still maps the DLL.
     Write-Output 'event=desktop_smoke_locked_dll_uninstall_start'
     $dllLockHelper = Start-LockHelper -Mode 'dll' -TargetPath $shellDll -ReadyFile (Join-Path $smokeRoot 'dll-lock-uninstall.ready')
     $uninstallProc = Start-Process -FilePath $uninstaller `
         -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') `
-        -Wait -PassThru
+        -WindowStyle Hidden -Wait -PassThru
     if ($uninstallProc.ExitCode -ne 0) {
         throw "Silent uninstall while windshare_shell.dll was locked failed with exit code $($uninstallProc.ExitCode)"
     }
@@ -657,8 +706,9 @@ try {
 
     # Inno Setup's uninstaller copies itself to %TEMP% and finishes cleanup asynchronously after exit.
     Wait-Until { -not (Test-Path -LiteralPath $windshareExe) } 30 'windshare.exe removal'
-    Wait-Until { -not (Test-Path -LiteralPath $installDir) } 30 'install directory removal'
-    if (@(Get-ChildItem -LiteralPath $smokeRoot -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue).Count -ne 0) {
+    Wait-Until { @(Get-ChildItem -LiteralPath $installDir -Force).Count -eq 1 } 30 'installed files removal'
+    if ([IO.File]::ReadAllText($extraFile) -cne 'unrelated') { throw 'Uninstall modified user data' }
+    if (@(Get-ChildItem -LiteralPath $smokeRoot -Filter "windshare-shell-stale.$($expectedAppId.Trim('{}')).*.old" -ErrorAction SilentlyContinue).Count -ne 0) {
         throw "Uninstall unexpectedly wrote stale shell DLL into install parent directory: $smokeRoot"
     }
     Wait-Until { -not (Test-Path -LiteralPath $uninstallRegKey) } 30 'uninstall registry cleanup'
@@ -680,14 +730,14 @@ try {
         $uninstaller = Join-Path $installDir 'unins000.exe'
         if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
             try {
-                Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait | Out-Null
+                Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait | Out-Null
             } catch {
                 Write-Warning "Best-effort smoke uninstall failed: $($_.Exception.Message)"
             }
         }
     }
     $tempStaleAfter = @(foreach ($dir in $tempStaleDirs) {
-        Get-ChildItem -LiteralPath $dir -Filter 'windshare-shell-stale*.old' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+        Get-ChildItem -LiteralPath $dir -Filter "windshare-shell-stale.$($expectedAppId.Trim('{}')).*.old" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
     })
     foreach ($stale in $tempStaleAfter) {
         if ($stale -notin $tempStaleBefore) {

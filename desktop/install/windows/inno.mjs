@@ -1,5 +1,8 @@
+import { fileURLToPath } from 'node:url';
 import { WINDOWS_SPARSE_PACKAGE_MODES } from './metadata.mjs';
-import { renderInnoCodeSection } from './inno-code.mjs';
+
+const installerSources = fileURLToPath(new URL('.', import.meta.url));
+const chineseMessages = fileURLToPath(new URL('../../../third_party/inno/ChineseSimplified.isl', import.meta.url));
 
 const INNO_OUTPUT_BASE_SAFE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,179}$/u;
 
@@ -55,14 +58,10 @@ export function renderInnoScript({
   const isSignedSparseMsix = isSparseMsix && config.sparsePackageMode === 'signed-msix';
   const useDevelopmentRegistration = isSparseMsix && config.sparsePackageMode === 'development-manifest';
 
-  const tasks = [
-    `Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked`,
-    isSparseMsix
-      ? `Name: "contextmenu"; Description: "Register File Explorer context menu and Windows Share"; GroupDescription: "File Explorer integration:"`
-      : `Name: "contextmenu"; Description: "Add ""Share with WindShare"" to File Explorer context menu"; GroupDescription: "File Explorer integration:"`,
-  ];
+  const contextMenuMessage = isSparseMsix ? 'ExplorerAndShare' : 'ExplorerMenu';
 
   const files = [
+    `Source: "${escapedStaging}\\identity\\desktop.id"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\windshare.exe"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\windshare_host.dll"; DestDir: "{app}"; Flags: ignoreversion`,
     // Explorer may hold windshare_shell.dll loaded in-process. Under PrivilegesRequired=lowest,
@@ -111,15 +110,6 @@ Root: HKCU; Subkey: "Software\\Classes\\Directory\\shell\\${verbKey}"; Flags: do
     `Filename: "{app}\\windshare.exe"; Description: "{cm:LaunchProgram,${escapeInnoBraces(displayName, 'launchDisplayName')}}"; Flags: nowait postinstall skipifsilent${launchCheck}`,
   ];
 
-  const codeSection = renderInnoCodeSection({
-    isSparseMsix,
-    useDevelopmentRegistration,
-    packageName,
-    clsid,
-    verbKey,
-    assertInnoSafe,
-  });
-
   const uninstallDeleteEntries = [
     `Type: filesandordirs; Name: "{localappdata}\\${assertInnoSafe(config.superShareStateRelPath, 'superShareStateRelPath')}"`,
     // Development Add-AppxPackage -Register creates Windows AppX metadata under {app}\identity;
@@ -142,6 +132,10 @@ AppPublisher=WindShare
 AppPublisherURL=https://ws.ourworld.top
 AppSupportURL=https://github.com/WindShare/windshare
 DefaultDirName={localappdata}\\Programs\\${assertInnoSafe(config.installSubdir, 'installSubdir')}
+; The options page links back to the native picker for custom installs.
+DisableDirPage=no
+DirExistsWarning=no
+AlwaysShowDirOnReadyPage=yes
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=
@@ -164,12 +158,16 @@ CloseApplications=no
 CloseApplicationsFilter=windshare.exe
 RestartApplications=no
 ShowLanguageDialog=no
+UsePreviousLanguage=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "${chineseMessages}"
+#include "${installerSources}messages.iss"
 
 [Tasks]
-${tasks.join('\n')}
+Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
 ${files.join('\n')}
@@ -186,5 +184,16 @@ ${runEntries.join('\n')}
 [UninstallDelete]
 ${uninstallDeleteEntries.join('\n')}
 
-${codeSection}`;
+[Code]
+#define DesktopId "${innoAppId}"
+#define ShellClass "${clsid}"
+#define ShellVerb "${verbKey}"
+#define PackageName "${packageName}"
+${isSparseMsix ? '#define SparsePackage' : ''}
+${useDevelopmentRegistration ? '#define DevelopmentRegistration' : ''}
+#include "${installerSources}destination.iss"
+#include "${installerSources}running-files.iss"
+#include "${installerSources}shell.iss"
+#include "${installerSources}lifecycle.iss"
+`;
 }

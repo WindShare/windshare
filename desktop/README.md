@@ -26,13 +26,15 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 
 ## Windows installation
 
-Windows packaging requires the Windows SDK (`rc`, `mt`; `signtool` when signing; plus `makepri` for Sparse Package builds and `makeappx` for signed Sparse Package builds) and Inno Setup 6 (`ISCC.exe`) for `.exe` installers. Ordinary `cargo build` embeds the Windows icon and version metadata via `rc.exe` and needs no signing or registration.
+Windows packaging requires the Windows SDK (`rc`, `mt`; `signtool` when signing; plus `makepri` for Sparse Package builds and `makeappx` for signed Sparse Package builds) and Inno Setup 6.5+ (`ISCC.exe`) for `.exe` installers. Ordinary `cargo build` embeds the Windows icon and version metadata via `rc.exe` and needs no signing or registration.
 
 - For releases set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z`. Local builds can use `WINDSHARE_PACKAGE_VERSION=X.Y.Z.0` instead of a release tag. Choose the registration mode below and run `node desktop/package.mjs release`.
 - **Classic** uses `WINDSHARE_WINDOWS_REGISTRATION_MODE=classic` for per-user Explorer integration. Signing with `WINDSHARE_SIGNING_THUMBPRINT` is optional.
 - **Signed Sparse Package** uses `WINDSHARE_WINDOWS_REGISTRATION_MODE=sparse-msix`, `WINDSHARE_PACKAGE_PUBLISHER` and `WINDSHARE_SIGNING_THUMBPRINT` for a Windows-trusted certificate. This enables top-level Windows 11 Explorer and Windows Share integration.
 - **Development**: `make desktop-package` defaults to `classic` HKCU COM registration (works on Windows 10/11 without Developer Mode or certificates; optionally set `WINDSHARE_SIGNING_THUMBPRINT` to test Authenticode-signed classic builds, and use `WINDSHARE_PACKAGE_VERSION` rather than `WINDSHARE_RELEASE_*` to pin a development version). Set `WINDSHARE_WINDOWS_REGISTRATION_MODE=sparse-msix` to build an unsigned development Sparse Package `.exe` that registers `identity/AppxManifest.xml` directly under Windows 11 Developer Mode (or also pass paired `WINDSHARE_PACKAGE_PUBLISHER` + `WINDSHARE_SIGNING_THUMBPRINT` to test a signed `identity.msix` development build).
 - **Remove**: uninstall from Windows Settings (**Installed apps**). Uninstalling refuses to remove files while `windshare.exe` or `windshare_host.dll` is in use so active shares are not interrupted; locked `windshare_shell.dll` files are renamed aside on NTFS without restarting Explorer. Saved configuration remains; channel-scoped SuperShare state is cleared.
+
+For unattended installation, `/DIR="D:\Apps\WindShare Desktop"` selects a dedicated folder. `/MERGETASKS="!contextmenu"` disables Explorer integration. The installer follows the Windows display language (English or Simplified Chinese).
 
 Release and development builds use separate directories under `%LOCALAPPDATA%\Programs` (`WindShare Desktop` and `WindShare Desktop Dev`), Inno Setup AppIds, COM CLSIDs, package names, and instance scopes. The [standalone CLI](../docs/installation.md#release-archives) shares account and relay settings. Older clients reject unknown fields, so update both clients when the configuration format changes. Official network provisioning remains a separate [release dependency](../deploy/network/README.md).
 
