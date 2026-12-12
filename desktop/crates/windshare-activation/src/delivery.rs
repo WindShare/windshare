@@ -27,6 +27,7 @@ pub fn deliver<T: Transport>(
         activation,
         activation_token,
         launch,
+        &crate::ConfigRequirement::current()?,
         DELIVERY_TIMEOUT,
         RETRY_INTERVAL,
     )
@@ -37,6 +38,7 @@ fn deliver_with_options<T: Transport>(
     activation: &Activation,
     activation_token: Option<ActivationToken>,
     launch: OwnerLaunch<'_>,
+    config: &crate::ConfigRequirement,
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
@@ -55,6 +57,7 @@ fn deliver_with_options<T: Transport>(
             .map_or(Request::Probe, |instance| Request::Activate {
                 instance,
                 activation: activation.clone(),
+                config: config.clone(),
                 foreground: foreground.clone(),
             });
         match exchange(transport, &request, deadline) {

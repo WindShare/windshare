@@ -21,6 +21,7 @@ pub mod windows;
 
 pub use channel::InstallChannel;
 pub use intent::{EntrySource, IntentId, IntentValidationError, MAX_SELECTED_ROOTS, ShareIntent};
+pub use macos::ConfigRequirement;
 pub use platform::{
     DispatchHandoff, InstanceOwner, OwnerLaunch, Scope, Server, deliver, receive_dispatch,
     show_failure_before_exit, startup_activation_token,

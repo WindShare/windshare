@@ -123,8 +123,16 @@ fn bundle_launch_preserves_compact_mode_and_forwards_only_runtime_env() {
 }
 
 #[test]
-fn build_owner_launch_spec_preserves_empty_or_blank_config_env_and_direct_non_bundle_fallback() {
+fn build_owner_launch_spec_resolves_whitespace_filenames_and_preserves_direct_launch() {
     let bundle_exe = Path::new("/Applications/WindShare.app/Contents/MacOS/windshare");
+    let empty_spec =
+        build_owner_launch_spec(bundle_exe, false, Some(Path::new("/Users/alice")), |name| {
+            (name == "WINDSHARE_CONFIG_FILE").then(OsString::new)
+        });
+    assert!(
+        matches!(empty_spec, OwnerLaunchSpec::LaunchServices { environment, .. }
+        if environment == [("WINDSHARE_CONFIG_FILE", OsString::new())])
+    );
     let blank_spec =
         build_owner_launch_spec(bundle_exe, false, Some(Path::new("/Users/alice")), |name| {
             (name == "WINDSHARE_CONFIG_FILE").then(|| OsString::from("   "))
@@ -134,7 +142,7 @@ fn build_owner_launch_spec_preserves_empty_or_blank_config_env_and_direct_non_bu
         OwnerLaunchSpec::LaunchServices {
             bundle: PathBuf::from("/Applications/WindShare.app"),
             compact: false,
-            environment: vec![("WINDSHARE_CONFIG_FILE", OsString::from("   "))],
+            environment: vec![("WINDSHARE_CONFIG_FILE", OsString::from("/Users/alice/   "))],
         }
     );
 

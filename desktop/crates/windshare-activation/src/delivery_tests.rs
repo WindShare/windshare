@@ -52,6 +52,7 @@ impl OwnerProcess for FakeProcess {
 
 enum ActivateBehavior {
     Accept,
+    RequireConfig(crate::ConfigRequirement),
     DropAndExitOwner,
     DropThenRestartOwner(IntentId),
 }
@@ -137,6 +138,7 @@ impl Transport for FakeTransport {
                 Request::Activate {
                     instance,
                     foreground,
+                    config,
                     ..
                 } => {
                     let mut state = state_arc.lock().unwrap();
@@ -144,6 +146,15 @@ impl Transport for FakeTransport {
                     state.activate_attempts += 1;
                     let reply = match state.activate_behavior {
                         ActivateBehavior::Accept => Some(Reply::Accepted { instance }),
+                        ActivateBehavior::RequireConfig(ref expected) => {
+                            if &config == expected {
+                                Some(Reply::Accepted { instance })
+                            } else {
+                                Some(Reply::Rejected {
+                                    message: "configuration conflict".into(),
+                                })
+                            }
+                        }
                         ActivateBehavior::DropAndExitOwner => {
                             state.owner_running = false;
                             None
@@ -233,6 +244,7 @@ fn failed_cold_start_bails_immediately_instead_of_respawning_until_timeout() {
         &sample_activation(),
         ActivationToken::parse("tok-cold"),
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -257,6 +269,7 @@ fn new_instance_exit_without_status_fails_once_without_claiming_a_signal() {
         &share_activation(EntrySource::CommandLine),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -285,6 +298,7 @@ fn reused_instance_closing_during_launch_allows_one_replacement() {
         &sample_activation(),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(1),
         Duration::ZERO,
     )
@@ -311,6 +325,7 @@ fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
         &sample_activation(),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -337,6 +352,7 @@ fn pending_async_launcher_waits_for_delayed_owner_without_double_spawning() {
         &sample_activation(),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -364,6 +380,7 @@ fn cold_start_hands_token_to_spawned_owner_once_without_replaying_on_activate() 
         &sample_activation(),
         Some(token.clone()),
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -392,6 +409,7 @@ fn cold_start_preserves_ipc_focus_when_transport_grants_foreground_on_activate()
         &sample_activation(),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -418,6 +436,7 @@ fn warm_handoff_skips_retry_backoff_and_forwards_token_on_activate() {
         &sample_activation(),
         Some(token.clone()),
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         // Large retry interval ensures a regression to sleeping between Probe
         // and Activate fails immediately.
@@ -432,6 +451,43 @@ fn warm_handoff_skips_retry_backoff_and_forwards_token_on_activate() {
         vec![ForegroundPresentation::WithToken(token)]
     );
     assert_eq!(locked.connect_allow_foreground, vec![false, true]);
+}
+
+#[test]
+fn explicit_config_travels_on_activate_and_rejection_is_terminal() {
+    use crate::ConfigRequirement;
+    let config = ConfigRequirement::File("/Users/alice/work.json".into());
+    for (running, expected, accepted) in [
+        (true, config.clone(), true),
+        (false, config.clone(), true),
+        (
+            true,
+            ConfigRequirement::File("/Users/alice/home.json".into()),
+            false,
+        ),
+    ] {
+        let state = Arc::new(Mutex::new(FakeState {
+            activate_behavior: ActivateBehavior::RequireConfig(expected),
+            make_running_after_spawn: true,
+            ..base_state(running)
+        }));
+        let result = deliver_with_options(
+            &FakeTransport {
+                state: state.clone(),
+            },
+            &share_activation(EntrySource::CommandLine),
+            None,
+            OwnerLaunch::new(Path::new("windshare")),
+            &config,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        );
+        assert_eq!(result.is_ok(), accepted, "running={running}: {result:?}");
+        let state = state.lock().unwrap();
+        assert_eq!(state.connect_allow_foreground.len(), 2);
+        assert_eq!(state.spawned_launches.len(), usize::from(!running));
+        assert_eq!(state.activate_attempts, 1);
+    }
 }
 
 #[test]
@@ -518,6 +574,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
         &Activation::ShowWindow,
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::ZERO,
         Duration::from_millis(1),
     )
@@ -538,6 +595,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
         &share_activation(EntrySource::CommandLine),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -558,6 +616,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
         &share_activation(EntrySource::FileManager),
         None,
         OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
         Duration::from_secs(5),
         Duration::from_millis(1),
     )
@@ -585,6 +644,7 @@ fn cold_start_forwards_owner_launch_executable_and_compact_flag() {
             &sample_activation(),
             None,
             OwnerLaunch::new(Path::new("/opt/windshare")).with_compact(compact),
+            &crate::ConfigRequirement::Unspecified,
             Duration::from_secs(5),
             Duration::from_millis(1),
         )

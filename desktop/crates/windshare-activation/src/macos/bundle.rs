@@ -11,15 +11,17 @@ mod tests;
 /// command-line entry point that should hand off to a Launch Services `.app` owner.
 pub const CLI_LAUNCH_ENV: &str = "WINDSHARE_MACOS_CLI_LAUNCH";
 
+pub(crate) const CONFIG_FILE_ENV: &str = "WINDSHARE_CONFIG_FILE";
+
 /// Environment passed explicitly to a new Launch Services instance.
 pub const FORWARDED_ENV_VARS: &[&str] = &[
-    "WINDSHARE_CONFIG_FILE",
+    CONFIG_FILE_ENV,
     "WINDSHARE_TRACE",
     "WINDSHARE_MOTION_PROFILE",
     "RUST_LOG",
 ];
 
-const PATH_ENV_VARS: &[&str] = &["WINDSHARE_CONFIG_FILE", "WINDSHARE_MOTION_PROFILE"];
+const PATH_ENV_VARS: &[&str] = &[CONFIG_FILE_ENV, "WINDSHARE_MOTION_PROFILE"];
 
 /// Why a macOS launch resolved to a Launch Services `.app` handoff instead of
 /// claiming single-instance ownership in-place.
@@ -142,13 +144,18 @@ pub fn build_owner_launch_spec(
     }
 }
 
-fn resolve_forwarded_env_value(name: &str, value: OsString, cwd: Option<&Path>) -> OsString {
+pub(super) fn resolve_forwarded_env_value(
+    name: &str,
+    value: OsString,
+    cwd: Option<&Path>,
+) -> OsString {
     if !PATH_ENV_VARS.contains(&name) || value.is_empty() {
         return value;
     }
-    // Preserve whitespace-only values verbatim so downstream config validation
-    // surfaces the exact caller-supplied diagnostic instead of joining with cwd.
-    if value.to_str().is_some_and(|text| text.trim().is_empty()) || is_posix_absolute(&value) {
+    // Go treats every non-empty config value as a filename, including whitespace.
+    if is_posix_absolute(&value)
+        || (name != CONFIG_FILE_ENV && value.to_str().is_some_and(|text| text.trim().is_empty()))
+    {
         return value;
     }
     let Some(cwd) = cwd else {

@@ -129,6 +129,7 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
         let request = Request::Activate {
             instance: IntentId::new(),
             activation: Activation::ShowWindow,
+            config: crate::ConfigRequirement::Unspecified,
             foreground: foreground.clone(),
         };
         let decoded: Request = protocol::decode(&protocol::encode(&request).unwrap()).unwrap();

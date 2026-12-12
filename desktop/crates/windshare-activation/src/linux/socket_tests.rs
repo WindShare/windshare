@@ -156,6 +156,7 @@ fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token(
             instance: target,
             activation,
             foreground,
+            ..
         } => {
             assert_eq!(target, instance);
             capture.lock().unwrap().push((activation, foreground));

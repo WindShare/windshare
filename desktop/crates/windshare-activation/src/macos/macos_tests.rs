@@ -114,6 +114,7 @@ fn single_instance_socket_exchange_verifies_peer_and_preserves_native_paths() {
             instance: target,
             activation,
             foreground,
+            ..
         } => {
             assert_eq!(target, instance);
             capture.lock().unwrap().push((activation, foreground));

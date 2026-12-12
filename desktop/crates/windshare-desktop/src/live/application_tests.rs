@@ -47,10 +47,55 @@ fn request_with_foreground(
     foreground: ForegroundPresentation,
 ) -> Request {
     Request::Activate {
+        config: windshare_activation::ConfigRequirement::Unspecified,
         instance: app.instance,
         activation: Activation::ShareSelection(intent),
         foreground,
     }
+}
+
+#[test]
+fn config_conflicts_leave_existing_shares_and_foreground_untouched() {
+    let app = Application::new();
+    let owner = Owner::default();
+    app.start(owner.clone());
+    let existing = intent();
+    app.submit_share(existing.clone()).unwrap();
+    app.drain_pending();
+    let generation = app.generation();
+    let conflicting = |activation| Request::Activate {
+        instance: app.instance,
+        activation,
+        config: windshare_activation::ConfigRequirement::File(
+            std::env::temp_dir()
+                .join(IntentId::new().to_string())
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        foreground: ForegroundPresentation::Focus,
+    };
+    for activation in [Activation::ShowWindow, Activation::ShareSelection(intent())] {
+        assert!(matches!(
+            app.receive(conflicting(activation)),
+            Reply::Rejected { .. }
+        ));
+    }
+    assert_eq!(app.generation(), generation);
+    assert_eq!(app.drain_pending(), PendingPresentations::default());
+    let state = owner.0.lock().unwrap();
+    assert!(!state.closing);
+    assert_eq!(state.selections.len(), 1);
+    assert!(state.selections.contains_key(&existing.id));
+    drop(state);
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Accepted { .. }
+    ));
+    app.begin_shutdown();
+    assert!(matches!(
+        app.receive(conflicting(Activation::ShowWindow)),
+        Reply::Closing
+    ));
 }
 
 #[test]
@@ -136,6 +181,7 @@ fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_s
     // remains available even when the share queue is full.
     assert!(matches!(
         app.receive(Request::Activate {
+            config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
             foreground: ForegroundPresentation::Focus,
@@ -169,6 +215,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
     assert_eq!(owner.0.lock().unwrap().selections.len(), 1);
     assert!(matches!(
         app.receive(Request::Activate {
+            config: windshare_activation::ConfigRequirement::Unspecified,
             instance: IntentId::new(),
             activation: Activation::ShowWindow,
             foreground: ForegroundPresentation::Focus,
@@ -178,6 +225,7 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
     ));
     assert!(matches!(
         app.receive(Request::Activate {
+            config: windshare_activation::ConfigRequirement::Unspecified,
             instance: IntentId::new(),
             activation: Activation::ShareSelection(intent()),
             foreground: ForegroundPresentation::Focus,
@@ -238,6 +286,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     ));
     assert!(matches!(
         app.receive(Request::Activate {
+            config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
             foreground: ForegroundPresentation::Focus,
@@ -246,6 +295,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     ));
     assert!(matches!(
         app.receive(Request::Activate {
+            config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
             foreground: ForegroundPresentation::AlreadyHandled,
@@ -272,6 +322,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     let tok1_again = ActivationToken::parse("tok-1b").unwrap();
     assert!(matches!(
         app.receive(Request::Activate {
+            config: windshare_activation::ConfigRequirement::Unspecified,
             instance: app.instance,
             activation: Activation::ShowWindow,
             foreground: ForegroundPresentation::WithToken(tok1_again),

@@ -265,6 +265,7 @@ mod linux {
                 instance: target,
                 activation,
                 foreground,
+                ..
             } => {
                 assert_eq!(target, instance);
                 let _ = tx.send((activation, foreground));

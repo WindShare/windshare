@@ -162,6 +162,11 @@ pub enum Request {
     Activate {
         instance: IntentId,
         activation: Activation,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::ConfigRequirement::is_unspecified"
+        )]
+        config: crate::ConfigRequirement,
         #[serde(default)]
         foreground: ForegroundPresentation,
     },

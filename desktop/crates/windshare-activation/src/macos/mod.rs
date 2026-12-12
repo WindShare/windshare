@@ -1,4 +1,6 @@
 pub mod bundle;
+mod config;
+pub use config::{ConfigConflict, ConfigRequirement};
 #[cfg(target_os = "macos")]
 mod exit_watch;
 #[cfg(target_os = "macos")]

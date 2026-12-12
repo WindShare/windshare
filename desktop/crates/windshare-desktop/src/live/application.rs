@@ -180,11 +180,10 @@ impl<Owner: ShareOwner> Application<Owner> {
     }
 
     pub fn receive(&self, request: Request) -> Reply {
-        let mut state = self.state.lock().expect("activation state");
         match request {
             Request::Probe => Reply::Status {
                 instance: self.instance,
-                phase: match state.lifetime {
+                phase: match self.state.lock().expect("activation state").lifetime {
                     Lifetime::Starting => Phase::Starting,
                     Lifetime::Running(_) => Phase::Running,
                     Lifetime::Closing => Phase::Closing,
@@ -193,6 +192,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             Request::Activate {
                 instance,
                 activation,
+                config,
                 foreground,
             } => {
                 if instance != self.instance {
@@ -208,7 +208,27 @@ impl<Owner: ShareOwner> Application<Owner> {
                         message: message.into(),
                     };
                 }
-                match self.accept_external_locked(&mut state, activation, foreground) {
+                // Resolving directory aliases can block. Never hold the application
+                // lock across filesystem work, and let a closing owner hand off normally.
+                let verification = config.verify();
+                let mut state = self.state.lock().expect("activation state");
+                if let Err(conflict) = verification
+                    && matches!(state.lifetime, Lifetime::Running(_))
+                {
+                    drop(state);
+                    tracing::warn!(
+                        event = "activation.config_rejected",
+                        %instance,
+                        source = ?activation.source(),
+                        reason = ?conflict,
+                    );
+                    return Reply::Rejected {
+                        message: conflict.to_string(),
+                    };
+                }
+                let admission = self.accept_external_locked(&mut state, activation, foreground);
+                drop(state);
+                match admission {
                     Ok(()) => Reply::Accepted { instance },
                     Err(SubmissionError::Starting) => Reply::Starting,
                     Err(
