@@ -199,9 +199,9 @@ func (inspect directorySegmentInspector) open(authority *os.Root, path string) (
 // Borrow the authority for direct lookups, including selected single files.
 func (inspect directorySegmentInspector) fileParent(authority *os.Root, relative string) (*os.Root, string, error) {
 	if inspect != nil {
-		if split := strings.LastIndexByte(relative, '/'); split >= 0 {
-			parent, err := inspect.open(authority, relative[:split])
-			return parent, relative[split+1:], err
+		if directory, name, found := strings.CutLast(relative, "/"); found {
+			parent, err := inspect.open(authority, directory)
+			return parent, name, err
 		}
 	}
 	return authority, relative, nil
