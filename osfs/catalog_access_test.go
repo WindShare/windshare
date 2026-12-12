@@ -607,6 +607,11 @@ func TestMidShareDehydratedDirectoryClassifiesAsStale(t *testing.T) {
 				t.Cleanup(func() { _ = source.Close() })
 				childRecord := discoverChildDirectoryRecord(t, source.selected, source.SelectedRoots()[0], "sub")
 
+				stream, err := diag.NewStream(8, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				source.selected.diagnostics = stream.Sink()
 				calls := 0
 				source.selected.catalogBaselineFn = func(handle *os.File) (catalog.SourceIdentity, catalog.VersionCandidate, error) {
 					calls++
@@ -616,9 +621,18 @@ func TestMidShareDehydratedDirectoryClassifiesAsStale(t *testing.T) {
 					return platformCatalogBaseline(handle)
 				}
 
+				attempt := catalog.ScanAttemptID{2}
 				_, err = source.ScanDirectory(t.Context(), catalog.ScanRequest{
-					Directory: childRecord, Work: &countingScanWork{}, Children: &collectingScanChildren{},
+					Directory: childRecord, AttemptID: attempt, Work: &countingScanWork{}, Children: &collectingScanChildren{},
 				})
+				stream.Close()
+				trace, ok := <-stream.Records()
+				if !ok || trace.Name() != "catalog_source_policy" ||
+					trace.Correlation().Get("scan_attempt_id").Text() != diag.Identity(attempt.Bytes()).Text() ||
+					trace.Payload().Get("decision").Text() != "directory_stale" ||
+					trace.Payload().Get("reason").Text() != "cloud_placeholder" {
+					t.Fatalf("missing eviction evidence for failed scan: %+v", trace)
+				}
 				if calls != tc.failOnCall {
 					t.Fatalf("baseline calls = %d, want %d", calls, tc.failOnCall)
 				}

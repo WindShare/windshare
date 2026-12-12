@@ -3,6 +3,9 @@ package osfs
 import (
 	"errors"
 	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -39,6 +42,78 @@ func TestDarwinSourceRequiresEvidenceBeforeRejectingAFile(t *testing.T) {
 		if kind != tc.want || audit != tc.wantAudit || !errors.Is(err, tc.probeErr) || probed != tc.wantProbe {
 			t.Errorf("case %+v: got kind=%v audit=%+v err=%v probed=%v", tc, kind, audit, err, probed)
 		}
+	}
+}
+
+func TestDarwinScanChecksPublishedDirectoriesBeforeOpen(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join("a", "b", "c")
+	if err := os.MkdirAll(filepath.Join(root, path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	authority, err := os.OpenRoot(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authority.Close()
+
+	for _, tc := range []struct {
+		name, path, evicted string
+		wantChecks          []string
+	}{
+		{"selected root", ".", ".", []string{"."}},
+		{"ancestor", path, "b", []string{"a", "b"}},
+		{"leaf", path, "c", []string{"a", "b", "c"}},
+		{"local", path, "", []string{"a", "b", "c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks []string
+			var parents []*os.Root
+			inspect := func(parent *os.Root, name string) (sourceEntryKind, error) {
+				if info, err := parent.Lstat(name); err != nil || !info.IsDir() {
+					t.Fatalf("inspect %q from %q: %v", name, parent.Name(), err)
+				}
+				checks = append(checks, name)
+				parents = append(parents, parent)
+				var flags uint32
+				if name == tc.evicted {
+					flags = darwinSFDataless
+				}
+				kind, _, err := classifyDarwinSource(sourceEntryDirectory, name, flags, nil)
+				return kind, err
+			}
+			opened := false
+			dir, err := walkLocalDirectory(authority, tc.path, inspect, func(parent *os.Root, name string) (*os.Root, error) {
+				opened = true
+				return parent.OpenRoot(name)
+			})
+			if dir != nil {
+				defer dir.Close()
+			}
+			if !slices.Equal(checks, tc.wantChecks) {
+				t.Fatalf("inspected %v, want %v", checks, tc.wantChecks)
+			}
+			for _, parent := range parents[1:] {
+				if _, err := parent.Stat("."); !errors.Is(err, fs.ErrClosed) {
+					t.Fatalf("intermediate directory still open: %v", err)
+				}
+			}
+			if tc.evicted != "" {
+				if opened || dir != nil || !errors.Is(err, errSourceCloudPlaceholder) {
+					t.Fatalf("evicted path opened=%v, directory=%v, err=%v", opened, dir, err)
+				}
+				if classified := classifyDirectoryOpenError(authority, tc.path, err); !errors.Is(classified, catalog.ErrDirectoryStale) {
+					t.Fatalf("eviction after publication = %v, want stale", classified)
+				}
+				return
+			}
+			if err != nil || dir == nil {
+				t.Fatalf("local path open failed: %v", err)
+			}
+			if _, err := dir.Stat("."); err != nil {
+				t.Fatalf("returned directory is not usable: %v", err)
+			}
+		})
 	}
 }
 

@@ -162,6 +162,18 @@ func (source *SelectedCatalogSource) traceSelectedRootLink(slot RootSlot, audit 
 	source.diagnostics.Emit(diag.New("catalog_source_policy", fields))
 }
 
+func (source *SelectedCatalogSource) traceDirectoryEviction(request catalog.ScanRequest, locator sourceLocation, cause error) {
+	if !source.diagnostics.Enabled() || !errors.Is(cause, errSourceCloudPlaceholder) {
+		return
+	}
+	source.diagnostics.Emit(diag.New("catalog_source_policy", diag.Fields{
+		"root_slot":     diag.Uint(uint64(locator.RootSlot())),
+		"relative_path": diag.Text(locator.RelativePath()),
+		"decision":      diag.Text("directory_stale"),
+		"reason":        diag.Text(string(catalog.SourceOmissionCloudPlaceholder)),
+	}).Correlate(catalogScanCorrelation(request)))
+}
+
 func (source *SelectedCatalogSource) traceChildTraversalProbeDeferred(
 	request catalog.ScanRequest, parent sourceLocation, name string, err error,
 ) {
