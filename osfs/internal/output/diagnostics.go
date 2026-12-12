@@ -101,3 +101,22 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 	}
 	sink.Emit(diagnostics.New("filesystem_output", fields).Correlate(correlation))
 }
+
+func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
+	event := traceEvent{
+		component:          "file",
+		operation:          "recover_file",
+		decision:           decision,
+		checkpointDecision: checkpointDecision,
+		operationID:        s.intent.OperationID(),
+		intentDigest:       s.intent.Digest(),
+		sessionID:          s.sessionID,
+		fileID:             fileID,
+	}
+	if err != nil {
+		event.failed = true
+		event.failureStage = FailureCheckpoint
+		event.nativeClass, _ = ClassifyNativeError(err)
+	}
+	emitTrace(s.authority.diagnostics, event)
+}

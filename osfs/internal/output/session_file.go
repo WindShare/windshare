@@ -283,19 +283,6 @@ func (s *Session) tryReconcilePublished(
 	return true, false, nil
 }
 
-func (s *Session) tracePublicationMismatch(fileID catalog.FileID) {
-	emitTrace(s.authority.diagnostics, traceEvent{
-		component:          "file",
-		operation:          "recover_file",
-		decision:           "collision",
-		checkpointDecision: "publication_mismatch",
-		operationID:        s.intent.OperationID(),
-		intentDigest:       s.intent.Digest(),
-		sessionID:          s.sessionID,
-		fileID:             fileID,
-	})
-}
-
 // preflightRecoveredStageCollision rejects an already-occupied destination
 // before resuming or publishing a verified stage so no extra network transfer
 // or redundant journal writes occur while the staged .part stays intact.
@@ -423,11 +410,11 @@ func (s *Session) reconcilePublishingFileLocked(
 		})
 	}
 
-	partFile, validStage, err := s.openValidatedPublishingStage(ctx, pub)
+	partFile, _, err := s.openVerifiedStage(ctx, pub.FileID, pub.PartName, pub.matchesStage)
 	if err != nil {
 		return transfer.FileStart{}, err
 	}
-	if !validStage {
+	if partFile == nil {
 		occupied, statErr := destinationOccupied(ctx, parent.dir, physLeaf)
 		if statErr != nil {
 			return transfer.FileStart{}, statErr
@@ -463,22 +450,43 @@ func (s *Session) reconcilePublishingFileLocked(
 	)
 }
 
-func (s *Session) openValidatedPublishingStage(ctx context.Context, pub publishingEntry) (*os.File, bool, error) {
-	partFile, err := openChildFile(s.op.opDir, pub.PartName, os.O_RDWR, publicFileMode)
+// Only a missing stage or a completed check that disproves reuse permits
+// restarting. An I/O failure leaves the journal and stage intact for retry.
+func (s *Session) openVerifiedStage(
+	ctx context.Context,
+	fileID catalog.FileID,
+	partName string,
+	matches func(*os.File, uint64) (bool, error),
+) (verified *os.File, missing bool, err error) {
+	part, err := openChildFile(s.op.opDir, partName, os.O_RDWR, publicFileMode)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
+		return nil, true, nil
 	}
 	if err != nil {
-		return nil, false, wrapFileFault(ctx, transferfault.OutputStateIO, "reopen publishing staged file", err)
+		return nil, false, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
 	}
-	info, statErr := partFile.Stat()
-	if statErr == nil && info.Mode().IsRegular() && uint64(max(info.Size(), 0)) == pub.ExactSize {
-		if fp, fpErr := samplePublicationFingerprint(partFile, pub.ExactSize); fpErr == nil && fp == pub.Fingerprint {
-			return partFile, true, nil
+	info, err := part.Stat()
+	if err == nil && info.Mode().IsRegular() && info.Size() >= 0 {
+		var valid bool
+		valid, err = matches(part, uint64(info.Size()))
+		if err == nil && valid {
+			return part, false, nil
 		}
 	}
-	_ = partFile.Close()
+	_ = part.Close()
+	if err != nil {
+		s.traceCheckpointDecision(fileID, "retained", "unverified", err)
+		return nil, false, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", err)
+	}
 	return nil, false, nil
+}
+
+func (pub publishingEntry) matchesStage(part *os.File, size uint64) (bool, error) {
+	if size != pub.ExactSize {
+		return false, nil
+	}
+	fp, err := samplePublicationFingerprint(part, size)
+	return err == nil && fp == pub.Fingerprint, err
 }
 
 func (s *Session) handleRevisionMismatchLocked(
@@ -557,30 +565,25 @@ func (s *Session) reconcilePublishedWithoutStageLocked(
 		return transfer.NewFileSettlementStart(settlement)
 	}
 	if collided {
-		s.tracePublicationMismatch(pub.FileID)
+		s.traceCheckpointDecision(pub.FileID, "collision", "publication_mismatch", nil)
 		return s.settleCollisionLocked(canonicalPath, file.Target())
 	}
 	_ = s.op.journal.recordRetired(pub.FileID, canonicalPath)
 	return s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
 }
 
-func validatePartialStage(partFile *os.File, exactSize uint64, ranges []content.Range, fingerprint [stageFingerprintBytes]byte) bool {
-	info, statErr := partFile.Stat()
-	if statErr != nil || !info.Mode().IsRegular() || info.Size() < 0 {
-		return false
-	}
-	size := uint64(info.Size())
+func validatePartialStage(part *os.File, size, exactSize uint64, ranges []content.Range, fingerprint [stageFingerprintBytes]byte) (bool, error) {
 	if size > exactSize || size < maxRangeEnd(ranges) {
-		return false
+		return false, nil
 	}
 	if len(ranges) == 0 {
-		return size == 0
+		return size == 0, nil
 	}
 	if fingerprint == ([stageFingerprintBytes]byte{}) {
-		return false
+		return false, nil
 	}
-	actualFP, fpErr := sampleStageRangesFingerprint(partFile, ranges)
-	return fpErr == nil && actualFP == fingerprint
+	fp, err := sampleStageRangesFingerprint(part, ranges)
+	return err == nil && fp == fingerprint, err
 }
 
 func (s *Session) restartInvalidPartialStageLocked(
@@ -594,16 +597,7 @@ func (s *Session) restartInvalidPartialStageLocked(
 ) (transfer.FileStart, error) {
 	canonicalPath := file.MaterializationRelativePath().String()
 	if !stageMissing {
-		emitTrace(s.authority.diagnostics, traceEvent{
-			component:          "file",
-			operation:          "recover_file",
-			decision:           "rejected",
-			checkpointDecision: "invalid",
-			operationID:        s.intent.OperationID(),
-			intentDigest:       s.intent.Digest(),
-			sessionID:          s.sessionID,
-			fileID:             file.Descriptor().FileID(),
-		})
+		s.traceCheckpointDecision(partial.FileID, "rejected", "invalid", nil)
 	}
 	// Preflight destination collision before discarding or recreating .part so
 	// an already-occupied destination path never triggers a wasted download.
@@ -613,16 +607,7 @@ func (s *Session) restartInvalidPartialStageLocked(
 	}
 	if occupied {
 		if stageMissing {
-			emitTrace(s.authority.diagnostics, traceEvent{
-				component:          "file",
-				operation:          "recover_file",
-				decision:           "collision",
-				checkpointDecision: "missing_stage_collision",
-				operationID:        s.intent.OperationID(),
-				intentDigest:       s.intent.Digest(),
-				sessionID:          s.sessionID,
-				fileID:             file.Descriptor().FileID(),
-			})
+			s.traceCheckpointDecision(partial.FileID, "collision", "missing_stage_collision", nil)
 		}
 		return s.settleCollisionLocked(canonicalPath, file.Target())
 	}
@@ -666,19 +651,21 @@ func (s *Session) resumePartialFileLocked(
 	}
 
 	persistedSet, rangeErr := content.NewRangeSet(partial.Ranges)
-	partFile, openErr := openChildFile(s.op.opDir, partial.PartName, os.O_RDWR, publicFileMode)
-	if openErr != nil && !errors.Is(openErr, fs.ErrNotExist) {
-		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", openErr)
-	}
-	if openErr != nil || rangeErr != nil || !validatePartialStage(partFile, desc.ExactSize(), persistedSet.Ranges(), partial.Fingerprint) {
-		stageMissing := errors.Is(openErr, fs.ErrNotExist)
-		if partFile != nil {
-			_ = partFile.Close()
+	matches := func(part *os.File, size uint64) (bool, error) {
+		if rangeErr != nil {
+			return false, nil
 		}
+		return validatePartialStage(part, size, desc.ExactSize(), partial.Ranges, partial.Fingerprint)
+	}
+	partFile, stageMissing, err := s.openVerifiedStage(ctx, partial.FileID, partial.PartName, matches)
+	if err != nil {
+		return transfer.FileStart{}, err
+	}
+	if partFile == nil {
 		return s.restartInvalidPartialStageLocked(ctx, file, binding, parent, physLeaf, partial, stageMissing)
 	}
 
-	reusedBytes := rangeTotalBytes(persistedSet.Ranges())
+	reusedBytes := rangeTotalBytes(partial.Ranges)
 	if start, settled, err := s.preflightRecoveredStageCollisionLocked(
 		ctx, file, parent.dir, physLeaf, partFile, prevEvidence.FileRevision, comparison.Reason, reusedBytes,
 	); settled {
