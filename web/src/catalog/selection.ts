@@ -87,7 +87,7 @@ class SelectionPolicyEvaluator {
   }
 
   directorySelected(directoryId: string, directoryAncestry: readonly string[]): boolean {
-    return this.selectedByDirectories([...directoryAncestry, directoryId])
+    return this.directoryOverrides.get(directoryId)?.selected ?? this.selectedByDirectories(directoryAncestry)
   }
 
   decision(entry: CatalogEntry, directoryAncestry: readonly string[]): SelectionDecision {

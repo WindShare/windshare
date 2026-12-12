@@ -123,12 +123,10 @@ export interface MissingSelectionTarget {
   readonly idText: string
 }
 
-export interface TraversableFrame {
-  readonly id: Uint8Array
-  readonly idText: string
-  readonly path: readonly string[]
-  readonly ancestry: readonly string[]
+export interface DiscoveryFrame {
+  readonly node: DirectoryChainNode
   readonly selected: boolean
+  readonly resume?: DeferredDirectoryScan
 }
 
 export interface DeferredDirectoryScan {
@@ -253,15 +251,6 @@ export class SelectionDiscoveryTracker {
   }
 }
 
-export interface QueueableDiscoveryFrame {
-  readonly selected: boolean
-}
-
-export interface DiscoveryQueuesOptions<T extends QueueableDiscoveryFrame> {
-  readonly fallbackOrder?: 'fifo' | 'lifo'
-  readonly ancestryOf: (frame: T) => readonly string[]
-}
-
 const FIFO_COMPACT_HEAD_THRESHOLD = 64
 
 class FifoQueue<T> {
@@ -299,20 +288,18 @@ class FifoQueue<T> {
   }
 }
 
-export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
+export class DiscoveryQueues {
   readonly #fallbackOrder: 'fifo' | 'lifo'
-  readonly #ancestryOf: (frame: T) => readonly string[]
-  readonly #guided: T[] = []
-  readonly #selected = new FifoQueue<T>()
-  readonly #fallbackFifo = new FifoQueue<T>()
-  readonly #fallbackStack: T[] = []
+  readonly #guided: DiscoveryFrame[] = []
+  readonly #selected = new FifoQueue<DiscoveryFrame>()
+  readonly #fallbackFifo = new FifoQueue<DiscoveryFrame>()
+  readonly #fallbackStack: DiscoveryFrame[] = []
 
-  constructor(options: DiscoveryQueuesOptions<T>) {
-    this.#fallbackOrder = options.fallbackOrder ?? 'fifo'
-    this.#ancestryOf = options.ancestryOf
+  constructor(fallbackOrder: 'fifo' | 'lifo') {
+    this.#fallbackOrder = fallbackOrder
   }
 
-  enqueue(frame: T, hinted: boolean): void {
+  enqueue(frame: DiscoveryFrame, hinted: boolean): void {
     if (hinted) {
       this.#guided.push(frame)
     } else if (frame.selected) {
@@ -326,7 +313,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
    * Queues a directory's fallback children in canonical visit order while
    * keeping LIFO DFS stacks bounded to active tree depth rather than full width.
    */
-  enqueueFallbackBatch(frames: readonly T[]): void {
+  enqueueFallbackBatch(frames: readonly DiscoveryFrame[]): void {
     if (this.#fallbackOrder === 'lifo') {
       for (let index = frames.length - 1; index >= 0; index -= 1) {
         this.#fallbackStack.push(frames[index]!)
@@ -342,11 +329,11 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
    * Queues an incomplete directory scan strictly behind guided and selected work
    * so it only resumes if hints fail to resolve every positive target.
    */
-  deferFallback(frame: T): void {
+  deferFallback(frame: DiscoveryFrame): void {
     this.#pushFallback(frame)
   }
 
-  next(tracker: SelectionDiscoveryTracker): { readonly frame: T; readonly guided: boolean } | undefined {
+  next(tracker: SelectionDiscoveryTracker): { readonly frame: DiscoveryFrame; readonly guided: boolean } | undefined {
     const guided = this.#nextGuided(tracker)
     if (guided !== undefined) return { frame: guided, guided: true }
     const selected = this.#selected.shift()
@@ -362,7 +349,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
 
   forEachPendingFrame(
     tracker: SelectionDiscoveryTracker,
-    visit: (frame: T) => void,
+    visit: (frame: DiscoveryFrame) => void,
   ): void {
     for (const frame of this.#guided) {
       if (frame.selected || tracker.hasRemainingTargets) visit(frame)
@@ -377,7 +364,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
     }
   }
 
-  #pushFallback(frame: T): void {
+  #pushFallback(frame: DiscoveryFrame): void {
     if (this.#fallbackOrder === 'lifo') {
       this.#fallbackStack.push(frame)
     } else {
@@ -385,7 +372,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
     }
   }
 
-  #popFallback(): T | undefined {
+  #popFallback(): DiscoveryFrame | undefined {
     return this.#fallbackOrder === 'lifo'
       ? this.#fallbackStack.pop()
       : this.#fallbackFifo.shift()
@@ -396,10 +383,10 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
     this.#fallbackFifo.clear()
   }
 
-  #nextGuided(tracker: SelectionDiscoveryTracker): T | undefined {
+  #nextGuided(tracker: SelectionDiscoveryTracker): DiscoveryFrame | undefined {
     while (this.#guided.length > 0) {
       const frame = this.#guided.pop()!
-      if (tracker.isHintedDirectory(this.#ancestryOf(frame))) return frame
+      if (tracker.isHintedDirectory(directoryChainAncestry(frame.node))) return frame
       if (frame.selected) {
         this.#selected.push(frame)
       } else if (tracker.hasRemainingTargets) {
