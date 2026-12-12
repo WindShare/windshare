@@ -433,6 +433,20 @@ jobs:
               Remove-Item -LiteralPath $signedOut -Recurse -Force -ErrorAction SilentlyContinue
             }
           }
+      - name: Verify Windows Classic channels side by side
+        shell: pwsh
+        env:
+          WINDSHARE_INSTALL_CHANNEL: release
+          WINDSHARE_WINDOWS_REGISTRATION_MODE: classic
+          WINDSHARE_PACKAGE_VERSION: '1.0.0.0'
+          WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}\desktop-release-channel
+        run: |
+          # Exercise release identity with cached debug dependencies, outside the uploaded artifacts.
+          node desktop/package.mjs debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/windows/desktop/smoke-channels.ps1 `
+            -DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe `
+            -ReleaseInstaller "$env:WINDSHARE_DESKTOP_OUT\windshare-desktop-release-windows-amd64-debug-classic.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows

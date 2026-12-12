@@ -21,7 +21,9 @@ use windows::{
     },
     core::{BOOL, GUID, PCWSTR, PWSTR, Ref, implement},
 };
-use windshare_activation::{Activation, EntrySource, MAX_SELECTED_ROOTS, ShareIntent};
+use windshare_activation::{
+    Activation, EntrySource, InstallChannel, MAX_SELECTED_ROOTS, ShareIntent,
+};
 
 #[implement(IExplorerCommand)]
 pub struct ShareCommand {
@@ -39,10 +41,11 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
     fn GetTitle(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
         // SAFETY: this API has no pointer arguments or initialization requirements.
         let chinese = unsafe { GetUserDefaultUILanguage() } & 0x03ff == 0x04;
-        duplicate(if chinese {
-            "用 WindShare 分享"
-        } else {
-            "Share with WindShare"
+        duplicate(match (InstallChannel::current(), chinese) {
+            (InstallChannel::Release, true) => "用 WindShare 分享",
+            (InstallChannel::Release, false) => "Share with WindShare",
+            (InstallChannel::Development, true) => "用 WindShare 分享 (Dev)",
+            (InstallChannel::Development, false) => "Share with WindShare (Dev)",
         })
     }
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {

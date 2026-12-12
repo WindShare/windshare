@@ -163,6 +163,8 @@ UsePreviousLanguage=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "${chineseMessages}"
+#define DesktopName "${displayName}"
+#define ExplorerSuffix "${config.channel === 'development' ? ' (Dev)' : ''}"
 #include "${installerSources}messages.iss"
 
 [Tasks]
