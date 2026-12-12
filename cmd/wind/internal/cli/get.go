@@ -269,8 +269,12 @@ func normalizeReceiveSelection(requested []string) (receiveSelection, error) {
 	typed := make([]string, 0, cap(paths))
 	var totalBytes uint64
 	for _, raw := range requested {
-		path, err := catalog.CanonicalPath(strings.TrimSuffix(raw, "/"))
+		trimmed := strings.TrimSuffix(raw, "/")
+		path, err := catalog.CanonicalPath(trimmed)
 		if err != nil {
+			if problem := selectionComponentProblem(trimmed); problem != "" {
+				return receiveSelection{}, selectionSpellingError{typed: command.RedactToken(raw), problem: problem, cause: err}
+			}
 			return receiveSelection{}, fmt.Errorf("--only %q: %w", command.RedactToken(raw), err)
 		}
 		if _, duplicate := seen[path]; duplicate {
@@ -289,6 +293,37 @@ func normalizeReceiveSelection(requested []string) (receiveSelection, error) {
 	}
 	return receiveSelection{paths: paths, typed: typed}, nil
 }
+
+// selectionComponentProblem names a dot or empty component in the typed
+// spelling. Catalog errors number components from zero and call all of these
+// "relative", which does not tell a CLI user what to change.
+func selectionComponentProblem(path string) string {
+	if path == "" || strings.HasPrefix(path, "/") {
+		return ""
+	}
+	for component := range strings.SplitSeq(path, "/") {
+		switch component {
+		case "":
+			return `contains an empty component (repeated "/")`
+		case ".", "..":
+			return fmt.Sprintf("contains a %q component", component)
+		}
+	}
+	return ""
+}
+
+// selectionSpellingError keeps the catalog cause for errors.Is callers while
+// rendering the repair in the same terms as the not-found --only guidance.
+type selectionSpellingError struct {
+	typed, problem string
+	cause          error
+}
+
+func (err selectionSpellingError) Error() string {
+	return fmt.Sprintf(`--only %q: %s; --only paths start with the shared file or folder name (<name>/...) and use a single "/" between names, without "." or ".."`, err.typed, err.problem)
+}
+
+func (err selectionSpellingError) Unwrap() error { return err.cause }
 
 func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link, error) {
 	input := engine.ReceiveLinkInput{URL: raw, SeparateKey: keyString}
