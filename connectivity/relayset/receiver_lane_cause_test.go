@@ -114,9 +114,11 @@ func TestRetiredLaneErrorPreservesConnectionCauseAndCapacityBoundary(t *testing.
 func TestRetiredLaneErrorRetryabilityAndBackoffPhase(t *testing.T) {
 	const pressure = 15 * time.Second
 	clock := &receiverFakeClock{now: time.Unix(100, 0)}
+	var retry ReceiverRecoveryObservation
 	recovery, err := NewReceiverRecovery(ReceiverRecoveryOptions{
-		Clock:  clock,
-		Jitter: func(delay time.Duration) time.Duration { return delay },
+		Clock:   clock,
+		Jitter:  func(delay time.Duration) time.Duration { return delay },
+		Observe: func(o ReceiverRecoveryObservation) { retry = o },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -160,9 +162,10 @@ func TestRetiredLaneErrorRetryabilityAndBackoffPhase(t *testing.T) {
 			if !test.retryable {
 				return
 			}
-			_, phase := recovery.localRetryDelay(clock.Now(), 0, cause)
-			if phase != test.wantPhase {
-				t.Fatalf("localRetryDelay(%v) phase = %q, want %q", cause, phase, test.wantPhase)
+			recovery.recordFailure(test.name, cause)
+			recovery.scheduleEndpointRetry(test.name, recovery.retryPace(clock.Now(), 0), nil)
+			if retry.Phase != test.wantPhase {
+				t.Fatalf("retry for %v: phase = %q, want %q", cause, retry.Phase, test.wantPhase)
 			}
 		})
 	}

@@ -317,8 +317,7 @@ func (receiver *Receiver) run(url string) {
 		if !receiverEndpointRetryable(err) {
 			return
 		}
-		delay, phase := recovery.localRetryDelay(started, failures, err)
-		delay = recovery.scheduleEndpointRetry(url, phase, delay, runtime, err)
+		delay := recovery.scheduleEndpointRetry(url, recovery.retryPace(started, failures), runtime)
 		failures++
 		if err := receiver.config.Clock.Wait(receiver.ctx, delay); err != nil {
 			return
