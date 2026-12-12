@@ -848,10 +848,13 @@ func mustEncodeTestMetaLine(t *testing.T, seed byte) []byte {
 		t.Fatal(err)
 	}
 	rec, err := metaToRecord(taskMeta{
-		Intent:          intent,
-		SelectionDigest: intent.SelectionSpec().Digest(),
-		Lifecycle:       journalLifecycleActive,
-		StateGen:        initialStateGeneration,
+		taskHeader: taskHeader{
+			ResultRoot:      nativeRootIdentity(1),
+			Intent:          intent,
+			SelectionDigest: intent.SelectionSpec().Digest(),
+		},
+		Lifecycle: journalLifecycleActive,
+		StateGen:  initialStateGeneration,
 	}, true)
 	if err != nil {
 		t.Fatal(err)

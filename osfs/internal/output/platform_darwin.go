@@ -15,6 +15,10 @@ import (
 
 const darwinPathBufferBytes = 1024
 
+func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+	return nativeRootIdentity(dir.fileNumber), nil
+}
+
 func renameNoReplace(from int, old string, to int, name string) error {
 	return noReplaceError(unix.RenameatxNp(from, old, to, name, unix.RENAME_EXCL))
 }

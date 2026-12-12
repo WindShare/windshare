@@ -169,6 +169,31 @@ func TestReopenRejectsReplacedResultDirectory(t *testing.T) {
 				rows[0].NeedsAttentionReason() != AttentionDestination {
 				t.Fatalf("expected persistent conflict: %+v, %v", rows, err)
 			}
+			if replacement != "missing" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Rename(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+			inv, err = ListOperations(t.Context(), root)
+			if rows := inv.Summaries(); err != nil || len(rows) != 1 || rows[0].State() == RecoveryOperationNeedsAttention {
+				t.Fatalf("restored reservation still blocked: %+v, %v", rows, err)
+			}
+			byID, err := receivecontract.SelectOperationID(intent.OperationID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := newBoundAuthority(t, root)
+			defer retry.Close()
+			lookup, err = retry.SelectOperation(t.Context(), intent.SelectionSpec(), byID)
+			if err != nil || lookup.Kind() != LookupReopened {
+				t.Fatalf("restored result directory: lookup=%v attention=%v err=%v", lookup.Kind(), lookup.Attention(), err)
+			}
+			if meta := lookup.Operation().journal.meta(); meta.Lifecycle != journalLifecycleActive || meta.Attention != AttentionNone {
+				t.Fatalf("conflict not resolved in journal: %s %v", meta.Lifecycle, meta.Attention)
+			}
 		})
 	}
 }

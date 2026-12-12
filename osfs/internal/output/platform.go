@@ -1,10 +1,12 @@
 package output
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,11 +14,11 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
 const (
-	// ControlDirName holds all private WindShare receive state inside the
-	// destination container so user output trees stay clean.
+	// ControlDirName keeps transfer state outside the public result tree.
 	ControlDirName   = ".windshare-tmp"
 	taskLockFileName = "task.lock"
 	journalFileName  = "state.log"
@@ -106,9 +108,119 @@ type Dir struct {
 	path   string
 	handle *os.File
 	info   os.FileInfo
-	// A nonzero file number can disprove continuity of a reserved child
-	// within this container. Some providers expose no usable number.
+	// A live handle's number is not necessarily persistent across mounts.
 	fileNumber uint64
+}
+
+// The reservation already carries a random ID and a digest binding the task,
+// name and authority. Only filesystems with volatile numbers need to put that
+// evidence inside the result root itself.
+type resultRootIdentity struct {
+	Method rootIdentityMethod
+	Number uint64
+}
+
+type rootIdentityMethod string
+
+const (
+	rootByNumber      rootIdentityMethod = "file-number"
+	rootByMarker      rootIdentityMethod = "reservation-marker"
+	rootByReservation rootIdentityMethod = "reservation-only"
+)
+
+func nativeRootIdentity(number uint64) resultRootIdentity {
+	if number == 0 {
+		return resultRootIdentity{Method: rootByReservation}
+	}
+	return resultRootIdentity{Method: rootByNumber, Number: number}
+}
+
+func (id resultRootIdentity) verify(dir *Dir, res receivecontract.DestinationReservation) error {
+	switch id.Method {
+	case rootByNumber:
+		current, err := resultIdentityFor(dir)
+		if err != nil || current.Method != rootByNumber {
+			return errors.Join(errResultDirectoryUnverified, err)
+		}
+		if current.Number != id.Number {
+			return ErrUnsafeNamespace
+		}
+	case rootByMarker:
+		f, err := openResultMarker(dir, res)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	case rootByReservation:
+		// The no-follow directory open is the strongest evidence available.
+	default:
+		return errResultDirectoryUnverified
+	}
+	return nil
+}
+
+func resultMarkerName(res receivecontract.DestinationReservation) string {
+	return ControlDirName + "." + hex.EncodeToString(res.ID().Bytes()) + ".root"
+}
+
+func publishResultMarker(opDir, resultDir *Dir, res receivecontract.DestinationReservation) error {
+	// Stage privately so a short write or a crash cannot leave a partial
+	// credential in the user's tree. Publication never replaces another entry.
+	name := resultMarkerName(res)
+	f, err := openChildFile(opDir, name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, privateFileMode)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(res.Digest().Bytes()); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	stage := stagedFile{dir: opDir, name: name, file: f}
+	return stage.publish(resultDir, name)
+}
+
+func openResultMarker(dir *Dir, res receivecontract.DestinationReservation) (*os.File, error) {
+	f, err := openChildFile(dir, resultMarkerName(res), os.O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	digest := res.Digest()
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(digest)+1)))
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if !bytes.Equal(data, digest[:]) {
+		return nil, errors.Join(ErrUnsafeNamespace, f.Close())
+	}
+	return f, nil
+}
+
+// A marker may have been moved or replaced by the user. Only the exact
+// reservation can authorize cleanup outside the operation's private directory.
+func removeResultMarker(dir *Dir, res receivecontract.DestinationReservation) (resultErr error) {
+	f, err := openResultMarker(dir, res)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, f.Close()) }()
+	// The root may already have its final source timestamp.
+	info, err := dir.handle.Stat()
+	if err != nil {
+		return err
+	}
+	if err := unlinkVerifiedMarker(dir, resultMarkerName(res), f); err != nil {
+		if errors.Is(err, errStageDisplaced) || errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return setDirModifiedTime(dir, info.ModTime())
 }
 
 func openedChildDir(handle *os.File) (*Dir, error) {

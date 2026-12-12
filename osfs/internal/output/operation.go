@@ -273,6 +273,14 @@ func (a *Authority) initializeOperationDirLocked(
 	resDir *Dir,
 	ownsRes bool,
 ) (*Operation, error) {
+	var identity resultRootIdentity
+	if ownsRes {
+		var err error
+		identity, err = resultIdentityFor(resDir)
+		if err != nil {
+			return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "identify result directory", err)
+		}
+	}
 	opDirName := hex.EncodeToString(intent.OperationID().Bytes())
 	if err := mkdirChild(ctrlDir, opDirName, privateDirMode); err != nil {
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "create operation directory", err)
@@ -289,21 +297,33 @@ func (a *Authority) initializeOperationDirLocked(
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock new operation", err)
 	}
 	meta := taskMeta{
-		Intent:          intent,
-		SelectionDigest: a.admission.selection.Digest(),
-		Redownload:      a.admission.redownload,
-		Lifecycle:       journalLifecycleActive,
-		Attention:       AttentionNone,
-		StateGen:        1,
-	}
-	if ownsRes {
-		meta.ResultRootFileNumber = resDir.fileNumber
+		taskHeader: taskHeader{
+			Intent:          intent,
+			SelectionDigest: a.admission.selection.Digest(),
+			Redownload:      a.admission.redownload,
+			ResultRoot:      identity,
+		},
+		Lifecycle: journalLifecycleActive,
+		StateGen:  initialStateGeneration,
 	}
 	journal, err := createTaskJournal(opDir, meta, a.now)
+	if err == nil && identity.Method == rootByMarker {
+		res, _ := intent.MaterializationPlan().DestinationReservation()
+		if err = publishResultMarker(opDir, resDir, res); err != nil {
+			err = errors.Join(err, journal.close())
+		}
+	}
 	if err != nil {
 		_ = errors.Join(taskLock.Close(), opDir.Close())
 		_ = removeOperationDirectory(ctrlDir, opDirName)
-		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "create task journal", err)
+		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "initialize task reservation", err)
+	}
+	if ownsRes {
+		emitTrace(a.diagnostics, traceEvent{
+			component: "session", operation: "bind_result_directory",
+			decision: string(identity.Method), bindingID: a.bindingID,
+			operationID: intent.OperationID(), intentDigest: intent.Digest(),
+		})
 	}
 	_ = ctrlDir.Sync()
 
@@ -579,10 +599,15 @@ func (op *Operation) closeResources() error {
 }
 
 func (op *Operation) retirementHooks() operationRetirementHooks {
-	return operationRetirementHooks{
+	hooks := operationRetirementHooks{
 		markCleanupPending: op.markCleanupPendingBestEffort,
 		release:            op.closeResources,
 	}
+	if op.ownsRes && op.journal != nil && op.journal.meta().ResultRoot.Method == rootByMarker {
+		res, _ := op.intent.MaterializationPlan().DestinationReservation()
+		hooks.removeMarker = func() error { return removeResultMarker(op.resultDir, res) }
+	}
+	return hooks
 }
 
 func (op *Operation) markCleanupPendingBestEffort() {

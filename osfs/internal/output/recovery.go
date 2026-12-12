@@ -186,7 +186,7 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 			unknownEntries = true
 			continue
 		}
-		summary, ok := inspectOperationDir(opID, opDir)
+		summary, ok := inspectOperationDir(root, opID, opDir)
 		_ = opDir.Close()
 		if !ok {
 			unknownEntries = true
@@ -213,7 +213,7 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 	}, nil
 }
 
-func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (RecoverySummary, bool) {
+func inspectOperationDir(root *Dir, opID receivecontract.OperationID, opDir *Dir) (RecoverySummary, bool) {
 	lock, _, lockErr := acquireLockFile(opDir, taskLockFileName, true)
 	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
 		// Without proving task.lock is idle (or absent under dirLock), another
@@ -300,17 +300,22 @@ func inspectOperationDir(opID receivecontract.OperationID, opDir *Dir) (Recovery
 
 	opState := RecoveryOperationIncomplete
 	attention := AttentionNone
-	switch meta.Lifecycle {
-	case journalLifecycleAttn:
+	// Inventory is read-only. Recheck only previously blocked destinations so
+	// the desktop can offer Resume again. The opener verifies under task.lock.
+	if meta.canRecheckDestination() {
+		if dir, _, err := openReservedResult(root, meta); err == nil {
+			_ = dir.Close()
+			meta.Lifecycle = journalLifecycleActive
+		}
+	}
+	if meta.Lifecycle == journalLifecycleAttn {
 		opState = RecoveryOperationNeedsAttention
 		attention = meta.Attention
 		if !attention.Valid() {
 			attention = AttentionOperation
 		}
-	default:
-		if hasResumable {
-			opState = RecoveryOperationResumable
-		}
+	} else if hasResumable {
+		opState = RecoveryOperationResumable
 	}
 
 	summary := RecoverySummary{
@@ -507,6 +512,12 @@ func DiscardOperation(
 		closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, ErrOperationChanged), closeErr)
 	}
+	if taskLock != nil && readErr == nil && state.hasMeta && state.meta.ResultRoot.Method == rootByMarker {
+		if err := discardResultMarker(root, state.meta); err != nil {
+			closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
+			return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureDurability, err), closeErr)
+		}
+	}
 	releaseErr := errors.Join(taskLock.Close(), opDir.Close())
 	if releaseErr != nil {
 		releaseErr = errors.Join(releaseErr, ctrlDir.Close(), dirLock.Close())
@@ -537,6 +548,18 @@ func DiscardOperation(
 	return summary, nil
 }
 
+func discardResultMarker(root *Dir, meta taskMeta) error {
+	res, _ := meta.Intent.MaterializationPlan().DestinationReservation()
+	dir, err := openChildDir(root, res.PhysicalName())
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.Join(removeResultMarker(dir, res), dir.Close())
+}
+
 // operationRetirementHooks coordinates releasing an active operation's open
 // handles during retireControlDir while ensuring failed retirement attempts
 // durably mark cleanup_pending before task.lock is released.
@@ -545,12 +568,22 @@ type operationRetirementHooks struct {
 	// task journal only when retirement aborts before ctrlDir is usable, so
 	// normal completion and discard pay zero extra journal writes or fsyncs.
 	markCleanupPending func()
+	// Keep ownership evidence intact when we cannot acquire the container lock.
+	removeMarker func() error
 	// release closes the operation's open handles (including journal and
 	// task.lock).
 	release func() error
 }
 
 func (h operationRetirementHooks) releaseForRemoval() error {
+	var err error
+	if h.removeMarker != nil {
+		err = h.removeMarker()
+	}
+	return errors.Join(err, h.releaseHandles())
+}
+
+func (h operationRetirementHooks) releaseHandles() error {
 	if h.release == nil {
 		return nil
 	}
@@ -561,7 +594,7 @@ func (h operationRetirementHooks) abortBeforeRemove() error {
 	if h.markCleanupPending != nil {
 		h.markCleanupPending()
 	}
-	return h.releaseForRemoval()
+	return h.releaseHandles()
 }
 
 // retireControlDir deletes one completed or discarded operation directory and

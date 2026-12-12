@@ -359,6 +359,10 @@ func ntFileAccessAndDisposition(flags int) (access, disposition uint32) {
 	return access, disposition
 }
 
+func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+	return nativeRootIdentity(dir.fileNumber), nil
+}
+
 func openChildDir(parent *Dir, name string) (*Dir, error) {
 	if err := validName(name); err != nil {
 		return nil, err
@@ -468,6 +472,23 @@ func removeChild(parent *Dir, name string, isDir bool) error {
 		return wrapAtError("unlinkat", parent, name, err, false)
 	}
 	return nil
+}
+
+func unlinkVerifiedMarker(dir *Dir, name string, marker *os.File) error {
+	h, err := ntCreateAt(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, windowsSyncFileOpts)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	info, err := inspectOpenHandle(h, false)
+	if err != nil {
+		return err
+	}
+	defer runtime.KeepAlive(marker)
+	if err := requireSameWindowsFile(windows.Handle(marker.Fd()), h, info); err != nil {
+		return err
+	}
+	return deleteOpenHandle(h)
 }
 
 func deleteOpenHandle(h windows.Handle) error {

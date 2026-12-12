@@ -39,13 +39,14 @@ type journalRecord struct {
 	Kind string `json:"k"`
 
 	// Meta record ("meta")
-	Intent               json.RawMessage `json:"intent,omitempty"`
-	SelectionDigest      string          `json:"sel,omitempty"`
-	Redownload           bool            `json:"redl,omitempty"`
-	ResultRootFileNumber uint64          `json:"root_file_number,omitempty"`
-	Lifecycle            string          `json:"life,omitempty"`
-	Attention            string          `json:"attn,omitempty"`
-	StateGen             uint64          `json:"sgen,omitempty"`
+	Intent               json.RawMessage    `json:"intent,omitempty"`
+	SelectionDigest      string             `json:"sel,omitempty"`
+	Redownload           bool               `json:"redl,omitempty"`
+	ResultRootFileNumber uint64             `json:"root_file_number,omitempty"`
+	ResultRootFallback   rootIdentityMethod `json:"root_fallback,omitempty"`
+	Lifecycle            string             `json:"life,omitempty"`
+	Attention            string             `json:"attn,omitempty"`
+	StateGen             uint64             `json:"sgen,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -71,19 +72,17 @@ type journalRecord struct {
 // fields (Lifecycle, Attention, StateGen) can be updated by later records and
 // are excluded here so header-only readers cannot observe stale state.
 type taskHeader struct {
+	ResultRoot      resultRootIdentity
 	Intent          transfer.ReceiveIntent
 	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
 	Redownload      bool
 }
 
 type taskMeta struct {
-	Intent               transfer.ReceiveIntent
-	SelectionDigest      [transfer.SelectionSpecDigestBytes]byte
-	Redownload           bool
-	ResultRootFileNumber uint64
-	Lifecycle            string
-	Attention            AttentionReason
-	StateGen             uint64
+	taskHeader
+	Lifecycle string
+	Attention AttentionReason
+	StateGen  uint64
 }
 
 type partialEntry struct {
@@ -162,6 +161,25 @@ func (s *journalState) apply(rec journalRecord) error {
 	}
 }
 
+// The chosen evidence is immutable. Reject mixed or absent methods rather
+// than letting a damaged header silently downgrade a directory reservation.
+func decodeRootIdentity(kind receivecontract.ContainerEntryKind, number uint64, fallback rootIdentityMethod) (resultRootIdentity, error) {
+	switch kind {
+	case receivecontract.ContainerEntrySingleFile:
+		if number == 0 && fallback == "" {
+			return resultRootIdentity{}, nil
+		}
+	case receivecontract.ContainerEntryResultRoot:
+		if number != 0 && fallback == "" {
+			return nativeRootIdentity(number), nil
+		}
+		if number == 0 && (fallback == rootByMarker || fallback == rootByReservation) {
+			return resultRootIdentity{Method: fallback}, nil
+		}
+	}
+	return resultRootIdentity{}, fmt.Errorf("%w: invalid result root identity", errJournalCorrupt)
+}
+
 func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 	if rec.Kind != "meta" || len(rec.Intent) == 0 || rec.StateGen == 0 {
 		return taskHeader{}, fmt.Errorf("%w: missing meta header", errJournalCorrupt)
@@ -170,7 +188,13 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 	if err := json.Unmarshal(rec.Intent, &intent); err != nil {
 		return taskHeader{}, fmt.Errorf("%w: decode intent: %w", errJournalCorrupt, err)
 	}
+	res, _ := intent.MaterializationPlan().DestinationReservation()
+	identity, err := decodeRootIdentity(res.EntryKind(), rec.ResultRootFileNumber, rec.ResultRootFallback)
+	if err != nil {
+		return taskHeader{}, err
+	}
 	return taskHeader{
+		ResultRoot:      identity,
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Redownload:      rec.Redownload,
@@ -179,9 +203,7 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 
 func (s *journalState) applyMeta(rec journalRecord) error {
 	if len(rec.Intent) > 0 {
-		// Creation fields (Intent, SelectionDigest, Redownload) are immutable
-		// once established on the first record so header-only scans and full
-		// replays can never disagree about operation identity or reservations.
+		// Header-only scans and full replays must agree about ownership.
 		if s.hasMeta {
 			return fmt.Errorf("%w: duplicate meta intent", errJournalCorrupt)
 		}
@@ -189,10 +211,7 @@ func (s *journalState) applyMeta(rec journalRecord) error {
 		if err != nil {
 			return err
 		}
-		s.meta.Intent = header.Intent
-		s.meta.SelectionDigest = header.SelectionDigest
-		s.meta.Redownload = header.Redownload
-		s.meta.ResultRootFileNumber = rec.ResultRootFileNumber
+		s.meta.taskHeader = header
 		s.hasMeta = true
 	}
 	if rec.Lifecycle != "" {
@@ -369,7 +388,10 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		rec.Intent = encoded
 		rec.SelectionDigest = hex.EncodeToString(meta.SelectionDigest[:])
 		rec.Redownload = meta.Redownload
-		rec.ResultRootFileNumber = meta.ResultRootFileNumber
+		rec.ResultRootFileNumber = meta.ResultRoot.Number
+		if meta.ResultRoot.Method != rootByNumber {
+			rec.ResultRootFallback = meta.ResultRoot.Method
+		}
 	}
 	return rec, nil
 }

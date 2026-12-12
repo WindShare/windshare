@@ -12,6 +12,12 @@ func resolveContainerTarget(string, os.FileInfo, func(string) (os.FileInfo, erro
 	return "", nil, ErrUnsupportedOutput
 }
 
+func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+	return resultRootIdentity{}, ErrUnsupportedOutput
+}
+
+func unlinkVerifiedMarker(*Dir, string, *os.File) error { return ErrUnsupportedOutput }
+
 func openDirHandle(string) (*Dir, error)                      { return nil, ErrUnsupportedOutput }
 func openVerifiedDirHandle(string, os.FileInfo) (*Dir, error) { return nil, ErrUnsupportedOutput }
 func openChildDir(*Dir, string) (*Dir, error)                 { return nil, ErrUnsupportedOutput }

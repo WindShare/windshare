@@ -16,6 +16,23 @@ import (
 
 const procFileDescriptorDirectory = "/proc/self/fd"
 
+func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+	// Query only a reserved result root. FAT drivers assign inode numbers
+	// dynamically, even when the directory on disk has never changed.
+	var stat unix.Statfs_t
+	err := unix.Fstatfs(int(dir.handle.Fd()), &stat)
+	runtime.KeepAlive(dir.handle)
+	if err != nil {
+		return resultRootIdentity{}, os.NewSyscallError("fstatfs", err)
+	}
+	switch stat.Type {
+	case unix.MSDOS_SUPER_MAGIC, unix.EXFAT_SUPER_MAGIC:
+		return resultRootIdentity{Method: rootByMarker}, nil
+	default:
+		return nativeRootIdentity(dir.fileNumber), nil
+	}
+}
+
 func setDirModifiedTime(d *Dir, t time.Time) error {
 	if d == nil || d.handle == nil {
 		return fs.ErrClosed

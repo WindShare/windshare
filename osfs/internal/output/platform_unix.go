@@ -329,6 +329,18 @@ func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int
 	return nil
 }
 
+func unlinkVerifiedMarker(dir *Dir, name string, marker *os.File) error {
+	var original unix.Stat_t
+	if err := unix.Fstat(int(marker.Fd()), &original); err != nil {
+		return err
+	}
+	defer runtime.KeepAlive(marker)
+	if err := requireStageEntry(dir, name, &original); err != nil {
+		return err
+	}
+	return removeChild(dir, name, false)
+}
+
 func requireStageEntry(dir *Dir, name string, original *unix.Stat_t) error {
 	var entry unix.Stat_t
 	err := unix.Fstatat(int(dir.handle.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW)
