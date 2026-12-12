@@ -36,6 +36,22 @@ function operation(trace) {
   return [...ids][0];
 }
 
+function assertLaunchers(app, ...shortcuts) {
+  const launcher = join(app, 'windshare.exe');
+  assert.ok(existsSync(launcher));
+  for (const file of shortcuts) assert.ok(existsSync(file), file);
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($file in ($env:TEST_LINKS | ConvertFrom-Json)) {
+      $link = $shell.CreateShortcut($file)
+      if ($link.TargetPath -ne $env:TEST_LAUNCHER -or $link.Arguments) {
+        throw "Unexpected command in $file -> $($link.TargetPath) $($link.Arguments)"
+      }
+    }
+  `], { ...quiet, env: { ...process.env, TEST_LINKS: JSON.stringify(shortcuts), TEST_LAUNCHER: launcher } });
+}
+
 function stageProbe(staging, identity) {
   mkdirSync(staging);
   mkdirSync(join(staging, 'identity'));
@@ -577,27 +593,67 @@ test('reinstall accepts only the files left by a deferred uninstall', {
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { app, root, build, install, log, startShortcut, assertMenuRegistered } = fixture(t);
+  const { app, root, build, install, log, startShortcut, desktopShortcut, assertMenuRegistered } = fixture(t);
   const setup = build('2.0.0.0', 'current');
   const original = join(root, 'original');
   const detached = join(root, 'detached');
-  run(setup, ['/DIR=' + original], log);
+  run(setup, ['/DIR=' + original, '/MERGETASKS=desktopicon'], log);
   const oldLink = readFileSync(startShortcut);
+  const oldDesktop = readFileSync(desktopShortcut);
   // Both paths are children of this fixture's private temporary directory.
   renameSync(original, detached);
   const replace = '/REPLACEUNAVAILABLE=1';
   assert.match(install(setup, preflightRejected), /ownership=location_missing\b/u);
   assert.match(install(build('1.0.0.0', 'older'), preflightRejected, replace), /reason=downgrade\b/u);
+  // A failed move can leave the new directory registered while both links still point to the missing drive.
+  const failed = install(build('2.1.0.0', 'invalid'), setupFailed, replace, '/MERGETASKS=!desktopicon');
+  assert.match(failed, /ownership=location_missing\b.*publication=record_only\b/u);
   assert.deepEqual(readFileSync(startShortcut), oldLink);
-  assert.match(install(setup, 0, replace), /ownership=location_missing\b.*publication=record_only\b/u);
+  assert.deepEqual(readFileSync(desktopShortcut), oldDesktop);
+  assert.match(install(setup), /ownership=verified\b.*publication=record_only\b/u);
   assertMenuRegistered();
-  assert.notDeepEqual(readFileSync(startShortcut), oldLink);
-  assert.ok(existsSync(join(app, 'windshare.exe')));
+  assertLaunchers(app, startShortcut, desktopShortcut);
   assert.ok(existsSync(join(detached, 'windshare.exe')));
   renameSync(detached, original);
   run(join(original, 'unins000.exe'), [], log, uninstallAborted);
   assertMenuRegistered();
   assert.ok(existsSync(join(original, 'windshare.exe')));
+});
+
+test('user commands survive opt-out and uninstall, with one usable Start menu alternative', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, build, install, log, uninstall, startShortcut, desktopShortcut } = fixture(t);
+  const setup = build('1.0.0.0', 'app');
+  install(setup, 0, '/TASKS=desktopicon');
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    $shell = New-Object -ComObject WScript.Shell
+    $desktop = $shell.CreateShortcut($env:TEST_DESKTOP)
+    $desktop.Arguments = '--host-check'
+    $desktop.Save()
+    $start = $shell.CreateShortcut($env:TEST_START)
+    $start.TargetPath = $env:TEST_START + '.other.exe'
+    $start.Save()
+  `], { ...quiet, env: { ...process.env, TEST_DESKTOP: desktopShortcut, TEST_START: startShortcut } });
+  const start = readFileSync(startShortcut);
+  const desktop = readFileSync(desktopShortcut);
+  const folder = dirname(startShortcut);
+  install(setup, 0, '/TASKS=contextmenu');
+  const alternatives = readdirSync(folder).filter(name => name !== basename(startShortcut));
+  assert.equal(alternatives.length, 1);
+  const alternate = join(folder, alternatives[0]);
+  assertLaunchers(app, alternate);
+  const published = readFileSync(alternate);
+  install(setup);
+  assert.equal(readdirSync(folder).length, 2);
+  assert.deepEqual(readFileSync(alternate), published);
+  run(uninstall, [], log);
+  assert.ok(!existsSync(alternate));
+  assert.deepEqual(readFileSync(startShortcut), start);
+  assert.deepEqual(readFileSync(desktopShortcut), desktop);
+  unlinkSync(startShortcut);
+  unlinkSync(desktopShortcut);
 });
 
 test('cleanup follows installed files across Explorer opt-out and package changes', {
@@ -640,6 +696,7 @@ test('cleanup follows installed files across Explorer opt-out and package change
   writeFileSync(outside, 'mine');
   writeFileSync(join(sparse, 'resources.resfiles'), 'Assets\\..\\logo-outside.png\r\n', { flag: 'a' });
   install(next, 0, '/MERGETASKS=contextmenu');
+  assert.deepEqual(readdirSync(dirname(startShortcut)), [basename(startShortcut)]);
   assert.equal(existsSync(image), false);
   assert.equal(readFileSync(personal, 'utf8'), 'mine');
   assert.equal(readFileSync(outside, 'utf8'), 'mine');
@@ -655,4 +712,35 @@ test('cleanup follows installed files across Explorer opt-out and package change
   assert.equal(readFileSync(classicFile, 'utf8'), 'mine');
   assert.equal(readFileSync(join(replacement, 'user.txt'), 'utf8'), 'mine');
   assert.equal(existsSync(join(classic, '.windshare')), false);
+});
+
+test('desktop changes follow the current icon and explicit choices, independently of Explorer', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, build, install, desktopShortcut, startShortcut, assertMenuUnregistered, log } = fixture(t);
+  const initial = build('1.0.0.0', 'first');
+  const upgrade = build('2.0.0.0', 'second');
+  install(initial, 0, '/MERGETASKS=!contextmenu,desktopicon');
+  assertLaunchers(app, desktopShortcut, startShortcut);
+  const start = readFileSync(startShortcut);
+  unlinkSync(desktopShortcut);
+  run(upgrade, [], log);
+  assert.ok(!existsSync(desktopShortcut));
+  assert.deepEqual(readFileSync(startShortcut), start);
+  assertMenuUnregistered();
+
+  install(upgrade, 0, '/MERGETASKS=desktopicon');
+  const desktop = readFileSync(desktopShortcut);
+  chmodSync(desktopShortcut, 0o444);
+  try {
+    const partial = install(upgrade, 0, '/MERGETASKS=!desktopicon');
+    assert.match(partial, /event=desktop_shortcut_removal_failed\b.*link=desktop reason=access_denied\b/u);
+    assert.match(partial, /event=desktop_completed\b.*outcome=partial\b/u);
+  } finally { chmodSync(desktopShortcut, 0o666); }
+  // The last saved task is now unchecked, but deleting this icon still requires an explicit request.
+  install(upgrade, 0, '/MERGETASKS=contextmenu');
+  assert.deepEqual(readFileSync(desktopShortcut), desktop);
+  install(upgrade, 0, '/MERGETASKS=!desktopicon');
+  assert.ok(!existsSync(desktopShortcut));
+  assert.deepEqual(readFileSync(startShortcut), start);
 });

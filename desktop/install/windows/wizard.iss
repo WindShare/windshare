@@ -19,7 +19,7 @@ procedure ShowInstallOptions;
 var
   Delta: Integer;
 begin
-  // Inno restores task selections automatically when returning from its folder picker.
+  InitializeDesktopTask;
   WizardForm.BackButton.Caption := CustomMessage('ChangeFolder');
   WizardForm.SelectTasksLabel.ShowAccelChar := False;
   WizardForm.SelectTasksLabel.Caption := CustomMessage('Location') + #13#10 + WizardDirValue;
