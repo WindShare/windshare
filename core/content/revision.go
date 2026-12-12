@@ -10,6 +10,7 @@ import (
 
 var (
 	ErrRevisionStale        = errors.New("catalog file version candidate is stale")
+	ErrRevisionUnavailable  = errors.New("source revision cannot be verified at this time")
 	ErrRevisionNotFound     = errors.New("catalog file was not found")
 	ErrRevisionUnreadable   = errors.New("file revision is unreadable")
 	ErrSourceBusy           = errors.New("source file is currently in use by another process")

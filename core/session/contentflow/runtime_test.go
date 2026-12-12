@@ -807,6 +807,7 @@ func TestOperationFailureValidationRejectsAmbiguousValues(t *testing.T) {
 func TestErrorClassificationPreservesOperationScope(t *testing.T) {
 	for err, expected := range map[error]uint16{
 		content.ErrRevisionStale:        RevisionCodeStale,
+		content.ErrRevisionUnavailable:  RevisionCodeUnavailable,
 		content.ErrRevisionNotFound:     RevisionCodeNotFound,
 		content.ErrSourceBusy:           RevisionCodeBusy,
 		content.ErrUnsupportedStability: RevisionCodeUnsupportedStability,

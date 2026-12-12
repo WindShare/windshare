@@ -140,6 +140,16 @@ func WithRevisionComparison(err error, comparison RevisionComparison) error {
 	return revisionComparisonError{comparison: comparison, err: err}
 }
 
+// IsRevisionUnavailable separates a rejected lookup from proven drift. An
+// unclassified error also lacks evidence, but may belong to a different domain.
+func IsRevisionUnavailable(err error) bool {
+	if errors.Is(err, ErrRevisionUnavailable) {
+		return true
+	}
+	return (errors.Is(err, ErrRevisionStale) || errors.Is(err, ErrSourceDrift)) &&
+		RevisionComparisonOf(err) == RevisionComparisonUnavailable
+}
+
 func RevisionComparisonOf(err error) RevisionComparison {
 	if err == nil {
 		return RevisionComparisonMetadataAgreement

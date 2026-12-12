@@ -4,8 +4,7 @@ import { requirePeerSlot } from './peer-slots/slots'
 import {
   DIRECTORY_FAILURE_CODE_CANCELLED,
   DIRECTORY_FAILURE_CODE_STALE,
-  REVISION_CODE_BUSY,
-  REVISION_CODE_STALE,
+  REVISION_CODE_RANGE,
 } from '../protocol/operation-codes'
 import { isWellFormedUnicode } from '../protocol/text'
 import {
@@ -234,7 +233,7 @@ function operationErrorCodeRange(
     case 'directory':
       return [BigInt(DIRECTORY_FAILURE_CODE_STALE), BigInt(DIRECTORY_FAILURE_CODE_CANCELLED)]
     case 'revision':
-      return [BigInt(REVISION_CODE_STALE), BigInt(REVISION_CODE_BUSY)]
+      return REVISION_CODE_RANGE
     case 'block':
       return [0x4001n, 0x4006n]
     case 'peer':
@@ -384,7 +383,7 @@ function validateOpenResult(value: unknown): void {
     throw new MessageError('Open result has an unknown outcome shape')
   }
   const code = requireUnsigned(item[2], 'revision failure code')
-  if (code < BigInt(REVISION_CODE_STALE) || code > BigInt(REVISION_CODE_BUSY)) {
+  if (code < REVISION_CODE_RANGE[0] || code > REVISION_CODE_RANGE[1]) {
     throw new MessageError('Revision failure code is outside its scope')
   }
   const retryable = requireBoolean(item[3], 'revision failure retryable')

@@ -370,6 +370,33 @@ func pureSourceDrift(t *testing.T) SettlementInput {
 	}}
 }
 
+func TestUnavailableLastFilePreservesCheckpointsBeforeReadmission(t *testing.T) {
+	prepared, authority := recoveryTestPreparation(t)
+	unavailable, err := transferfault.NewSource(transferfault.ScopeFileLocal, transferfault.SourceUnavailable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Opening the source failed before the output could report prior saved ranges.
+	input := SettlementInput{Result: transfer.JobResult{
+		Outcome: transfer.DirectTreeOutcomePartial,
+		Files:   []transfer.FileJobFailure{{Path: "d/b.txt", Stage: transfer.FailureRevisionOpen, Fault: unavailable}},
+		Progress: transfer.ReceiveProgressSnapshot{
+			Discovery: transfer.DiscoveryComplete, CountersExact: true, DiscoveredFiles: 2, PublishedFiles: 1,
+			FileOutcomes: transfer.FileOutcomeSummary{DownloadedFiles: 1, FailedFiles: 1},
+		},
+	}}
+	request := Request{Capability: link.Link{Suite: link.SuiteSenderAuthenticated}, Connectivity: ConnectivityRelayOnly}
+	completed := runOperation(t.Context(), request, Dependencies{}, func(_ context.Context, _ preparedRequest, _ Dependencies, retained *getOutputPreparation) attemptOutcome {
+		*retained = prepared
+		return transferAttemptOutcome(input)
+	})
+	recovery := completed.Value.Recovery
+	if authority.discards != 0 || recovery.Retention != RetentionCheckpoints ||
+		!recovery.Retryable() || recovery.HasSourceDrift() || recovery.NeedsNewLink() {
+		t.Fatalf("unavailable last file: recovery=%+v discards=%d", recovery, authority.discards)
+	}
+}
+
 func TestSourceDriftAutomaticallyRetiresUncontinuableOutput(t *testing.T) {
 	for _, test := range []struct {
 		name        string

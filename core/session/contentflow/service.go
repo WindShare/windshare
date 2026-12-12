@@ -540,6 +540,9 @@ func classifyRevisionError(err error) RevisionFailure {
 	}
 	code := RevisionCodeUnreadable
 	switch {
+	case content.IsRevisionUnavailable(err):
+		// Retain checkpoints without scheduling capacity retries ahead of sibling files.
+		code = RevisionCodeUnavailable
 	case errors.Is(err, content.ErrRevisionStale):
 		code = RevisionCodeStale
 	case errors.Is(err, content.ErrRevisionNotFound):

@@ -1,7 +1,7 @@
 import { BLOCK_BROKER_PARALLEL_READS, type BlockRangeReader } from '../content/broker'
 import { ByteRangeSet, byteRange } from '../content/geometry'
 import type { FileRevisionDescriptor } from '../content/records'
-import { compareRevisionDescriptors, compareRevisionMetadata } from '../content/revision-comparison'
+import { compareRevisionDescriptors, compareRevisionMetadata, RevisionEvidenceUnavailableError } from '../content/revision-comparison'
 import {
   RemoteRevisionError,
   RevisionCapacityBusyError,
@@ -21,6 +21,7 @@ import {
   TransferPauseError,
   TransferStopError,
   isRecoverableTransferInterruption,
+  isRevisionUnavailableError,
   isSourceBusyError,
   isSourceRevisionChangedError,
   sourceFault,
@@ -64,18 +65,25 @@ export type TransferExit =
   | Readonly<{ kind: 'stopped' | 'detached' | 'aborted' }>
   | Readonly<{ kind: 'failed'; error: unknown }>
 
+type DeferredSource = Readonly<{ kind: 'source-deferred'; error: unknown }>
+
 export type SingleFileTransferOutcome = TransferExit
   | Readonly<{ kind: 'completed'; size: bigint }>
   | Readonly<{ kind: 'source-changed' }>
   | Readonly<{ kind: 'source-unavailable'; error: unknown }>
+  | DeferredSource
   | Readonly<{ kind: 'source-busy'; error: unknown }>
+
+type RevisionReadmission =
+  | Readonly<{ kind: 'checkpoint'; revision: FileRevisionDescriptor }>
+  | Readonly<{ kind: 'discarded-publication'; revision: FileRevisionDescriptor; failure: RetryableFilePublishError }>
 
 interface FileTransferAttemptState {
   readonly attemptIndex: number
   readonly leaseRetries: number
   readonly stalledReopens: number
   readonly retriedPublication: boolean
-  readonly reopenedFrom?: FileRevisionDescriptor
+  readonly readmission?: RevisionReadmission
 }
 
 type AttemptResult =
@@ -129,19 +137,13 @@ async function attemptSingleFileTransfer(
     }
 
     opened = await openRevisionWithBackoff(ctx, file.entry.id)
-    const readmissionFailure = verifyReadmittedRevision(state.reopenedFrom, opened.descriptor)
-    if (readmissionFailure !== undefined) {
-      ctx.onMemberFailure?.()
-      return readmissionFailure
-    }
+    verifyReadmittedRevision(state.readmission, opened.descriptor)
 
     const desc = opened.descriptor
     const revisionText = encodeBase64Url(desc.fileRevision)
     writer = await openOutputFile(ctx, file, opened, revisionText)
 
-    if (hasObservedRevisionChange(writer, opened, revisionText)) {
-      throw new TransferFaultError(sourceFault(FaultScope.FileLocal, SourceFaultCode.RevisionChanged), 'Source file changed')
-    }
+    verifySavedRevision(writer, opened, revisionText)
 
     active = new ActiveFileWrite(writer, desc.exactSize, ctx.signal, ctx.output.capabilities.periodicCheckpoint)
     ctx.trackWrite?.(active)
@@ -184,7 +186,12 @@ function retryDiscardedPublication(
   }
   return {
     kind: 'retry',
-    next: { ...state, attemptIndex: state.attemptIndex + 1, retriedPublication: true, reopenedFrom: revision },
+    next: {
+      ...state,
+      attemptIndex: state.attemptIndex + 1,
+      retriedPublication: true,
+      readmission: { kind: 'discarded-publication', revision, failure: error },
+    },
   }
 }
 
@@ -205,14 +212,16 @@ function checkAlreadyCompleted(
 }
 
 function verifyReadmittedRevision(
-  previous: FileRevisionDescriptor | undefined,
+  prior: RevisionReadmission | undefined,
   current: FileRevisionDescriptor,
-): SingleFileTransferOutcome | undefined {
-  if (previous === undefined) return undefined
-  const comparison = compareRevisionDescriptors(previous, current)
-  if (comparison.kind === 'metadata-agreement') return undefined
-  if (comparison.kind === 'observed-change') return { kind: 'source-changed' }
-  return { kind: 'failed', error: new RevisionReopenedDuringRecoveryError(previous, current) }
+): void {
+  if (prior === undefined) return
+  const comparison = compareRevisionDescriptors(prior.revision, current)
+  if (comparison.kind === 'metadata-agreement') return
+  // A failed initial publication already discarded its bytes. There is no
+  // checkpoint to pause and no evidence authorizing a replacement writer.
+  if (comparison.kind === 'unavailable' && prior.kind === 'discarded-publication') throw prior.failure
+  throw new RevisionReopenedDuringRecoveryError(prior.revision, current)
 }
 
 function openOutputFile(
@@ -236,12 +245,12 @@ function openOutputFile(
   }, ctx.signal)
 }
 
-function hasObservedRevisionChange(
+function verifySavedRevision(
   writer: TransferOutputFile,
   opened: OpenedRevision,
   revisionText: string,
-): boolean {
-  if (writer.savedRevision === undefined || writer.completedRanges.length === 0) return false
+): void {
+  if (writer.savedRevision === undefined || writer.completedRanges.length === 0) return
   const desc = opened.descriptor
   const comparison = compareRevisionMetadata(
     {
@@ -255,7 +264,10 @@ function hasObservedRevisionChange(
       ...(desc.sourceMetadata === undefined ? {} : { sourceMetadata: desc.sourceMetadata }),
     },
   )
-  return comparison.kind !== 'metadata-agreement'
+  if (comparison.kind === 'unavailable') throw new RevisionEvidenceUnavailableError()
+  if (comparison.kind === 'observed-change') {
+    throw new TransferFaultError(sourceFault(FaultScope.FileLocal, SourceFaultCode.RevisionChanged), 'Source file changed')
+  }
 }
 
 async function streamMissingRanges(
@@ -324,7 +336,8 @@ async function handleFileError(
   }
 
   const pauseReason = exit?.reason ?? (error instanceof TransferPauseError ? error.reason : undefined)
-  if (pauseReason !== undefined) return pauseFile(ctx, writer, active, error, pauseReason)
+  if (pauseReason !== undefined) return pauseFile(ctx, writer, active, error, { kind: 'paused', reason: pauseReason })
+  if (isRevisionUnavailableError(error)) return settleUnverifiedRevision(ctx, writer, active, error)
   const next = nextRetryStateFor(ctx, (active?.coverage ?? 0n) > initialBytes, error, state)
   if (next !== undefined) {
     try {
@@ -335,9 +348,21 @@ async function handleFileError(
     }
   }
   if (ctx.output.capabilities.resumable && !ctx.signal.aborted && isRecoverableTransferInterruption(error)) {
-    return pauseFile(ctx, writer, active, error, 'interrupted')
+    return pauseFile(ctx, writer, active, error, { kind: 'paused', reason: 'interrupted' })
   }
   return abortFile(ctx, writer, error, terminalFileOutcome(error))
+}
+
+function settleUnverifiedRevision(
+  ctx: FileTransferContext,
+  writer: TransferOutputFile | undefined,
+  active: ActiveFileWrite | undefined,
+  error: unknown,
+): Promise<SingleFileTransferOutcome> {
+  if (ctx.output.capabilities.resumable) {
+    return pauseFile(ctx, writer, active, error, { kind: 'source-deferred', error })
+  }
+  return abortFile(ctx, writer, error, { kind: 'source-unavailable', error })
 }
 
 function terminalFileOutcome(error: unknown): SingleFileTransferOutcome {
@@ -382,12 +407,12 @@ async function pauseFile(
   writer: TransferOutputFile | undefined,
   active: ActiveFileWrite | undefined,
   error: unknown,
-  reason: ReceivePauseReason,
+  outcome: TransferPause | DeferredSource,
 ): Promise<SingleFileTransferOutcome> {
-  if (active === undefined) return abortFile(ctx, writer, error, { kind: 'paused', reason })
+  if (active === undefined) return abortFile(ctx, writer, error, outcome)
   try {
     await active.pause(error)
-    return { kind: 'paused', reason }
+    return outcome
   } catch (cause) {
     return abortFile(ctx, writer, cause, outputFailureOutcome(ctx, cause))
   }
@@ -408,7 +433,7 @@ function nextRetryStateFor(
       attemptIndex: state.attemptIndex + 1,
       leaseRetries: madeProgress ? 0 : state.leaseRetries,
       stalledReopens,
-      reopenedFrom: error.previous,
+      readmission: { kind: 'checkpoint', revision: error.previous },
     }
   }
   if (requiresRevisionLeaseReplacement(error)) {

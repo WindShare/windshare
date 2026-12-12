@@ -72,30 +72,27 @@ describe('transfer discovery and job execution', () => {
     expect(fixture.readRanges).toEqual([byteRange(4n, 8n)])
     expect([...target]).toEqual([...payload])
 
-    // Now simulate a mismatched saved revision -> must report source-changed without overwriting.
-    const staleOutput: TransferOutputSession = {
-      ...output,
-      openFile: async (): Promise<TransferOutputFile> => ({
-        completedRanges: [byteRange(0n, 4n)],
-        savedRevision: encodeBase64Url(id(77)),
-        savedSize: 8n,
-        writeAt: async () => { throw new Error('must not write to changed revision') },
-        checkpoint: async () => 'saved',
-        commit: async () => undefined,
-        pause: async () => undefined,
-        abort: async () => undefined,
-      }),
-    }
-    const staleResult = await new TransferJob({
-      descriptor: fixture.descriptor,
-      catalog: fixture.catalog,
+    // A different handle alone cannot prove drift when source metadata is unavailable.
+    const resume = (savedSize: bigint) => new TransferJob({
+      ...fixture,
       selection: new SelectionPolicy(true).snapshot(),
-      revisions: fixture.revisions,
-      broker: fixture.broker,
-      output: staleOutput,
+      output: {
+        ...output,
+        openFile: async () => outputFile({
+          completedRanges: [byteRange(0n, 4n)],
+          savedRevision: encodeBase64Url(id(77)),
+          savedSize,
+          writeAt: async () => { throw new Error('must not write to an unverified revision') },
+        }),
+      },
     }).run()
-    expect(staleResult.status).toBe('source-changed')
-    expect(staleResult.sourceRevisionFailures?.count).toBe(1n)
+    const unavailable = await resume(8n)
+    expect(unavailable.status).toBe('paused')
+    expect(unavailable.sourceRevisionFailures?.files[0]?.reason).toBe('source-unavailable')
+    const changed = await resume(9n)
+    expect(changed.status).toBe('source-changed')
+    expect(changed.sourceRevisionFailures?.files[0]?.reason).toBe('source-changed')
+    expect(fixture.readRanges).toEqual([byteRange(4n, 8n)])
   })
 
   it('pauses cleanly mid-stream and preserves written ranges', async () => {
@@ -713,7 +710,7 @@ describe('reopened revision readmission', () => {
     expect(portableCheckpoints).toBe(0)
     expect(portableAborts).toBe(1)
 
-    // 3. Observed source change reports source-changed immediately; unavailable metadata fails without retry.
+    // 3. Observed source change reports source-changed immediately; unavailable metadata pauses without retry.
     const changedResult = await new TransferJob({
       descriptor,
       catalog,
@@ -768,7 +765,7 @@ describe('reopened revision readmission', () => {
         }),
       },
     }).run()
-    expect(unavailableResult.status).toBe('failed')
+    expect(unavailableResult.status).toBe('paused')
     expect(unavailableOpens).toBe(1)
   })
 

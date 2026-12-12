@@ -104,6 +104,7 @@ export class TransferJob {
   #discoveryError = false
   #sourceChangedCount = 0n
   #sourceUnavailableCount = 0n
+  #deferredSourceFiles = 0n
   #sourceBusyCount = 0n
   readonly #sourceFailures: SourceRevisionFailure[] = []
   readonly #missingFiles: MissingFileWarning[] = []
@@ -255,6 +256,11 @@ export class TransferJob {
       externalSignal?.removeEventListener('abort', onExternalAbort)
     }
 
+    // A file whose source could not be verified must keep its checkpoints.
+    // Delay the pause until siblings finish and let explicit stop or detach win.
+    if (this.#exit === undefined && this.#deferredSourceFiles > 0n) {
+      this.#exit = { kind: 'paused', reason: 'interrupted' }
+    }
     return this.#buildResult()
   }
 
@@ -472,9 +478,11 @@ export class TransferJob {
         this.#recordMissing({ path: file.relativePath, reason: 'source-changed' })
         this.#abortAllOrNothing()
         return
+      case 'source-deferred':
       case 'source-unavailable':
         this.#failedFiles += 1n
-        this.#sourceUnavailableCount += 1n
+        if (outcome.kind === 'source-deferred') this.#deferredSourceFiles += 1n
+        else this.#sourceUnavailableCount += 1n
         this.#firstError ??= outcome.error
         this.#tracker.observeFileFailed()
         this.#recordSourceFailure(file, 'source-unavailable')
@@ -531,7 +539,7 @@ export class TransferJob {
 
   #buildResult(): TransferJobResult {
     const safeRenamed = this.#options.output.safeRenamedSummary?.()
-    const sourceFailureCount = this.#sourceChangedCount + this.#sourceUnavailableCount + this.#sourceBusyCount
+    const sourceFailureCount = this.#sourceChangedCount + this.#sourceUnavailableCount + this.#deferredSourceFiles + this.#sourceBusyCount
     const sourceRevisionFailures: SourceRevisionFailures | undefined = sourceFailureCount === 0n
       ? undefined
       : Object.freeze({

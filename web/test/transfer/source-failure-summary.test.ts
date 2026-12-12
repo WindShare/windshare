@@ -6,7 +6,8 @@ import {
   type CatalogEntry,
 } from '../../src/catalog/records'
 import { SelectionPolicy } from '../../src/catalog/selection'
-import { REVISION_CODE_BUSY, REVISION_CODE_STALE, REVISION_CODE_UNREADABLE } from '../../src/content/flow'
+import { REVISION_CODE_BUSY, REVISION_CODE_STALE, REVISION_CODE_UNAVAILABLE, REVISION_CODE_UNREADABLE } from '../../src/content/flow'
+import { byteRange, type ByteRange } from '../../src/content/geometry'
 import { RemoteOperationError } from '../../src/content/session-operations'
 import { RemoteRevisionError } from '../../src/content/session-services'
 import { encodeBase64Url } from '../../src/crypto/bytes'
@@ -33,6 +34,89 @@ function remoteRevisionError(code: number): RemoteRevisionError {
     },
   }))
 }
+
+describe('TransferJob unverified revisions', () => {
+  it('finishes healthy siblings before pausing and requests only missing ranges once the source returns', async () => {
+    const fixture = makeShareFixture([
+      { seed: 10, name: 'first.bin', bytes: FILE_PAYLOAD },
+      { seed: 11, name: 'second.bin', bytes: FILE_PAYLOAD },
+    ])
+    const firstId = encodeBase64Url(id(10))
+    const delivered = new Map<string, { size: bigint }>()
+    const run = (available: boolean) => new TransferJob({
+      ...fixture,
+      selection,
+      revisions: {
+        open: async fileId => {
+          if (!available && encodeBase64Url(fileId) === firstId) throw remoteRevisionError(REVISION_CODE_UNAVAILABLE)
+          return fixture.revisions.open(fileId)
+        },
+      },
+      output: {
+        sessionId: 'resume-after-lookup',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        checkCompleted: async fileId => delivered.get(fileId),
+        openFile: async request => outputFile({
+          completedRanges: request.fileId === firstId ? [byteRange(0n, 2n)] : [],
+          savedRevision: request.revision,
+          commit: async () => { delivered.set(request.fileId, { size: request.exactSize }) },
+        }),
+      },
+    }).run()
+
+    const paused = await run(false)
+    expect(paused).toMatchObject({ status: 'paused', pauseReason: 'interrupted', completedFiles: 1n })
+    expect(paused.sourceRevisionFailures?.files[0]?.reason).toBe('source-unavailable')
+    expect((await run(true)).status).toBe('completed')
+    expect(fixture.openedFileIds).toEqual([encodeBase64Url(id(11)), firstId])
+    expect(fixture.readRanges).toEqual([byteRange(0n, 4n), byteRange(2n, 4n)])
+  })
+
+  it('keeps a non-resumable download terminal when a source cannot be verified', async () => {
+    const fixture = makeShareFixture([{ seed: 10, name: 'first.bin', bytes: FILE_PAYLOAD }])
+    const result = await new TransferJob({
+      ...fixture,
+      selection,
+      revisions: { open: async () => { throw remoteRevisionError(REVISION_CODE_UNAVAILABLE) } },
+      output: {
+        sessionId: 'portable-unavailable',
+        capabilities: { maxConcurrentFiles: 1, resumable: false, partialOutput: false },
+        openFile: async () => outputFile({}),
+      },
+    }).run()
+    expect(result.status).toBe('failed')
+    expect(result.sourceRevisionFailures?.files[0]?.reason).toBe('source-unavailable')
+  })
+
+  it('checkpoints accepted bytes when verification fails during a read', async () => {
+    const fixture = makeShareFixture([{ seed: 10, name: 'first.bin', bytes: FILE_PAYLOAD }])
+    const paused: ByteRange[] = []
+    const result = await new TransferJob({
+      ...fixture,
+      selection,
+      broker: {
+        readRange: async function* () {
+          yield { offset: 0n, data: FILE_PAYLOAD.subarray(0, 2) }
+          throw new RemoteOperationError(createReceivedProtocolError({
+            requestKind: 'request_blocks',
+            correlation: {
+              protocolSessionId: createProtocolSessionIdentity(id(40)),
+              protocolOperationId: createProtocolOperationIdentity(42n),
+            },
+            content: { scope: 'revision', code: REVISION_CODE_UNAVAILABLE, retryable: false },
+          }))
+        },
+      },
+      output: {
+        sessionId: 'checkpoint-before-defer',
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        openFile: async () => outputFile({ pause: async ranges => { paused.push(...ranges) } }),
+      },
+    }).run()
+    expect(result.status).toBe('paused')
+    expect(paused).toEqual([byteRange(0n, 2n)])
+  })
+})
 
 describe('TransferJob source revision failure summary', () => {
   it('counts both source-changed and source-unavailable failures when mixed', async () => {

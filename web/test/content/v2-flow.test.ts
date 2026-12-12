@@ -8,6 +8,7 @@ import {
   LEASE_RENEW_AFTER_MILLISECONDS,
   LEASE_TTL_MILLISECONDS,
   REVISION_CODE_BUSY,
+  REVISION_CODE_UNAVAILABLE,
   REVISION_CODE_QUOTA,
   REVISION_RETRY_MAXIMUM_MILLISECONDS,
 } from '../../src/content/flow'
@@ -63,7 +64,11 @@ describe('v2 content result frozen bounds', () => {
       code: REVISION_CODE_BUSY,
       retryable: false,
     })
-    expect(() => decodeOpenResults(nonRetryableOpen(REVISION_CODE_BUSY + 1), fileId))
+    expect(decodeOpenResults(nonRetryableOpen(REVISION_CODE_UNAVAILABLE), fileId).failure).toEqual({
+      code: REVISION_CODE_UNAVAILABLE,
+      retryable: false,
+    })
+    expect(() => decodeOpenResults(nonRetryableOpen(REVISION_CODE_UNAVAILABLE + 1), fileId))
       .toThrow(/outside its scope/i)
   })
 
