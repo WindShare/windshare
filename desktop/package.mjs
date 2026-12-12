@@ -165,6 +165,12 @@ async function packageDesktop(plan) {
     isccPath,
   } = plan;
 
+  if (windowsPlan) {
+    // Only installer builds participate in the installed app's taskbar group.
+    // Both Rust binaries and Inno take their channel identity from this plan.
+    process.env.WINDSHARE_WINDOWS_APP_USER_MODEL_ID = windowsConfig.name;
+    process.env.WINDSHARE_WINDOWS_DISPLAY_NAME = windowsConfig.displayName;
+  }
   if (windowsPlan?.explicitVersion) {
     // Only export an explicit version to windshare-desktop's build.rs so stamped/release
     // builds embed exact PE FileVersion/ProductVersion while unstamped dev builds keep a

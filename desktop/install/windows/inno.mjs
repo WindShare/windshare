@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { WINDOWS_SPARSE_PACKAGE_MODES } from './metadata.mjs';
+import { packagedAppUserModelId, WINDOWS_SPARSE_PACKAGE_MODES } from './metadata.mjs';
 
 const installerSources = fileURLToPath(new URL('.', import.meta.url));
 const chineseMessages = fileURLToPath(new URL('../../../third_party/inno/ChineseSimplified.isl', import.meta.url));
@@ -107,6 +107,11 @@ export function renderInnoScript({
     }
   }
 
+  // The live shortcuts remain owned by shortcuts.iss. Only the private templates
+  // use [Icons] because CreateShellLink cannot set System.AppUserModel.ID.
+  const packagedId = isSparseMsix ? packagedAppUserModelId(config) : '';
+  const iconTemplate = id =>
+    `Name: "{tmp}\\${id}"; Filename: "{app}\\windshare.exe"; WorkingDir: "{app}"; AppUserModelID: "${id}"; Flags: uninsneveruninstall`;
   const runEntries = [
     `Filename: "{app}\\windshare.exe"; Description: "{cm:LaunchProgram,${escapeInnoBraces(displayName, 'launchDisplayName')}}"; Flags: nowait postinstall skipifsilent; Check: CanLaunch`,
   ];
@@ -164,6 +169,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [Files]
 ${files.join('\n')}
 
+[Icons]
+${iconTemplate(packageName)}
+${isSparseMsix ? iconTemplate(packagedId) : ''}
+
 [Run]
 ${runEntries.join('\n')}
 
@@ -183,6 +192,7 @@ const
   PackageMode = '{#InstallerMode}';
   InstallChannel = '{#InstallChannel}';
   IdentityName = '{#PackageName}';
+  PackagedAppUserModelId = '${packagedId}';
   ShellArchitecture = '${config.architecture}';
   StartShortcut = '${shortcutPath(environment.programs)}';
   DesktopShortcut = '${shortcutPath(environment.desktop)}';

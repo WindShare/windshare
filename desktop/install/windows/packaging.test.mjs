@@ -6,12 +6,22 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { selectNewestSdkTool } from './build-installer.mjs';
 import {
+  packagedAppUserModelId,
   releaseVersionToWindowsVersion,
   resolveFourPartWindowsVersion,
   windowsPackageMetadata,
   writeWindowsManifests,
 } from './metadata.mjs';
 import { resolveWindowsPackagingPlan, windowsInstallerFilename } from './plan.mjs';
+
+test('sparse shortcut IDs match the Windows package family and manifest application', () => {
+  // Windows Calculator provides a known publisher ID independent of our encoder.
+  assert.equal(packagedAppUserModelId({
+    name: 'Microsoft.WindowsCalculator',
+    publisher: 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US',
+    applicationId: 'App',
+  }), 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App');
+});
 
 test('development and release installations have distinct identities', async () => {
   const development = windowsPackageMetadata({ registrationMode: 'sparse-msix', version: '0.1.0.1' });

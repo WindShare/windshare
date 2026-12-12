@@ -81,6 +81,26 @@ function Test-ComAndShellContextMenu($Scope, [string]$ExpectedIconPath, [string]
     }
 }
 
+function Assert-DesktopShortcuts($Scope, [string]$InstallDir, [string]$RegistrationMode) {
+    $expected = $Scope.PackageName
+    if ($RegistrationMode -ceq 'sparse-msix') {
+        $package = Get-AppxPackage -Name $Scope.PackageName -ErrorAction Stop
+        $expected = "$($package.PackageFamilyName)!WindShare"
+    }
+    $launcher = Join-Path $InstallDir 'windshare.exe'
+    $shell = New-Object -ComObject Shell.Application
+    $links = New-Object -ComObject WScript.Shell
+    foreach ($path in $Scope.StartShortcut, $Scope.DesktopShortcut) {
+        if ($path -eq $Scope.DesktopShortcut -and -not (Test-Path -LiteralPath $path)) { continue }
+        $item = $shell.NameSpace((Split-Path -Parent $path)).ParseName((Split-Path -Leaf $path))
+        $actual = $item.ExtendedProperty('System.AppUserModel.ID')
+        $link = $links.CreateShortcut($path)
+        if ($actual -cne $expected -or $link.TargetPath -ine $launcher -or $link.Arguments) {
+            throw "Unexpected shortcut $path (ID '$actual', target '$($link.TargetPath)', arguments '$($link.Arguments)')"
+        }
+    }
+}
+
 function Assert-DesktopHost([string]$InstallDir) {
     Write-Output 'event=desktop_smoke_host_check_start'
     $launcher = Join-Path $InstallDir 'windshare.exe'

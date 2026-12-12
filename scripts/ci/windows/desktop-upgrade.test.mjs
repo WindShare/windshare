@@ -36,20 +36,27 @@ function operation(trace) {
   return [...ids][0];
 }
 
-function assertLaunchers(app, ...shortcuts) {
+function assertLaunchers(app, appUserModelId, shortcuts) {
   const launcher = join(app, 'windshare.exe');
   assert.ok(existsSync(launcher));
   for (const file of shortcuts) assert.ok(existsSync(file), file);
   execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
     $ErrorActionPreference = 'Stop'
     $shell = New-Object -ComObject WScript.Shell
+    $explorer = New-Object -ComObject Shell.Application
     foreach ($file in ($env:TEST_LINKS | ConvertFrom-Json)) {
+      $item = $explorer.NameSpace((Split-Path -Parent $file)).ParseName((Split-Path -Leaf $file))
+      $id = $item.ExtendedProperty('System.AppUserModel.ID')
+      if ($id -cne $env:TEST_AUMID) { throw "Unexpected taskbar ID '$id' for $file" }
       $link = $shell.CreateShortcut($file)
       if ($link.TargetPath -ne $env:TEST_LAUNCHER -or $link.Arguments) {
         throw "Unexpected command in $file -> $($link.TargetPath) $($link.Arguments)"
       }
     }
-  `], { ...quiet, env: { ...process.env, TEST_LINKS: JSON.stringify(shortcuts), TEST_LAUNCHER: launcher } });
+  `], {
+    ...quiet,
+    env: { ...process.env, TEST_LINKS: JSON.stringify(shortcuts), TEST_LAUNCHER: launcher, TEST_AUMID: appUserModelId },
+  });
 }
 
 function stageProbe(staging, identity) {
@@ -180,6 +187,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   return {
     root, app, build, dir, diagnostic, identity, install, log, pending, selector, serverKey, state, uninstall,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
+    verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };
 }
 
@@ -593,7 +601,7 @@ test('reinstall accepts only the files left by a deferred uninstall', {
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { app, root, build, install, log, startShortcut, desktopShortcut, assertMenuRegistered } = fixture(t);
+  const { app, root, build, install, log, startShortcut, desktopShortcut, assertMenuRegistered, verifyLinks } = fixture(t);
   const setup = build('2.0.0.0', 'current');
   const original = join(root, 'original');
   const detached = join(root, 'detached');
@@ -612,7 +620,7 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
   assert.deepEqual(readFileSync(desktopShortcut), oldDesktop);
   assert.match(install(setup), /ownership=verified\b.*publication=record_only\b/u);
   assertMenuRegistered();
-  assertLaunchers(app, startShortcut, desktopShortcut);
+  verifyLinks(startShortcut, desktopShortcut);
   assert.ok(existsSync(join(detached, 'windshare.exe')));
   renameSync(detached, original);
   run(join(original, 'unins000.exe'), [], log, uninstallAborted);
@@ -623,7 +631,7 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
 test('user commands survive opt-out and uninstall, with one usable Start menu alternative', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { app, build, install, log, uninstall, startShortcut, desktopShortcut } = fixture(t);
+  const { build, install, log, uninstall, startShortcut, desktopShortcut, verifyLinks } = fixture(t);
   const setup = build('1.0.0.0', 'app');
   install(setup, 0, '/TASKS=desktopicon');
   execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
@@ -643,7 +651,7 @@ test('user commands survive opt-out and uninstall, with one usable Start menu al
   const alternatives = readdirSync(folder).filter(name => name !== basename(startShortcut));
   assert.equal(alternatives.length, 1);
   const alternate = join(folder, alternatives[0]);
-  assertLaunchers(app, alternate);
+  verifyLinks(alternate);
   const published = readFileSync(alternate);
   install(setup);
   assert.equal(readdirSync(folder).length, 2);
@@ -717,11 +725,11 @@ test('cleanup follows installed files across Explorer opt-out and package change
 test('desktop changes follow the current icon and explicit choices, independently of Explorer', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { app, build, install, desktopShortcut, startShortcut, assertMenuUnregistered, log } = fixture(t);
+  const { build, install, desktopShortcut, startShortcut, assertMenuUnregistered, log, verifyLinks } = fixture(t);
   const initial = build('1.0.0.0', 'first');
   const upgrade = build('2.0.0.0', 'second');
   install(initial, 0, '/MERGETASKS=!contextmenu,desktopicon');
-  assertLaunchers(app, desktopShortcut, startShortcut);
+  verifyLinks(desktopShortcut, startShortcut);
   const start = readFileSync(startShortcut);
   unlinkSync(desktopShortcut);
   run(upgrade, [], log);
@@ -730,6 +738,7 @@ test('desktop changes follow the current icon and explicit choices, independentl
   assertMenuUnregistered();
 
   install(upgrade, 0, '/MERGETASKS=desktopicon');
+  verifyLinks(desktopShortcut, startShortcut);
   const desktop = readFileSync(desktopShortcut);
   chmodSync(desktopShortcut, 0o444);
   try {

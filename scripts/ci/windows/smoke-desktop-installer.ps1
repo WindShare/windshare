@@ -209,6 +209,7 @@ try {
     }
     $installed = $true
     Assert-CliUnchanged 'install'
+    Assert-DesktopShortcuts $scope $installDir $RegistrationMode
     if ((Test-Path -LiteralPath $scope.DesktopShortcut) -or -not (Test-Path -LiteralPath $scope.StartShortcut)) {
         throw 'Unexpected default shortcut selection'
     }
@@ -340,6 +341,7 @@ try {
                 throw "Repair failed to preserve custom location or Explorer opt-out (exit $($repair.ExitCode))"
             }
             Assert-CliUnchanged 'repair'
+            Assert-DesktopShortcuts $scope $installDir $RegistrationMode
         }
     }
 
@@ -378,6 +380,8 @@ try {
         throw "Silent upgrade while windshare_shell.dll was locked failed with exit code $($upgradeProc.ExitCode)"
     }
     Assert-CliUnchanged 'upgrade'
+    Assert-DesktopShortcuts $scope $installDir $RegistrationMode
+    Assert-DesktopHost $installDir
     if ($RegistrationMode -ceq 'classic' -and -not (Test-Path -LiteralPath $scope.VerbKey)) {
         throw 'Explorer opt-in was not applied during upgrade'
     }

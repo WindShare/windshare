@@ -37,6 +37,7 @@ function Assert-ChannelInstalled($App, [string]$FixtureDir) {
         -not (Test-Path -LiteralPath $scope.StartShortcut)) {
         throw "Wrong installation or Explorer registration for $($scope.Channel)"
     }
+    Assert-DesktopShortcuts $scope $App.Root 'classic'
     $icon = Join-Path $payload 'windshare.ico'
     Test-ComAndShellContextMenu -Scope $scope -ExpectedIconPath $icon -FixtureDir $FixtureDir
 }

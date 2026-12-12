@@ -92,6 +92,27 @@ begin
     Trace('shortcut_receipt_retained', 'link=' + Kind + ' reason=delete_failed recovery=check_registry_access');
 end;
 
+function ShortcutAppUserModelId: String;
+begin
+  // An opt-out or a restored older provider leaves the new executable unpackaged.
+  // Only a verified registration of this payload gives its windows a package ID.
+  if (PackagedAppUserModelId <> '') and (IntegrationOutcome = ioEnabled) then
+    Result := PackagedAppUserModelId
+  else
+    Result := IdentityName;
+end;
+
+function MatchesTaskbarIdentity(const Path: String): Boolean;
+var
+  Shell, Folder, Item, Id: Variant;
+begin
+  Shell := CreateOleObject('Shell.Application');
+  Folder := Shell.NameSpace(ExtractFileDir(Path));
+  Item := Folder.ParseName(ExtractFileName(Path));
+  Id := Item.ExtendedProperty('System.AppUserModel.ID');
+  Result := not VarIsNull(Id) and not VarIsEmpty(Id) and (Id = ShortcutAppUserModelId);
+end;
+
 function TargetsLauncher(const Path: String): Boolean;
 var
   Shell, Link: Variant;
@@ -129,9 +150,7 @@ var
   Staged, Digest: String;
 begin
   Result := srFailed;
-  Staged := ExpandConstant('{tmp}\') + Kind + '.lnk';
-  CreateShellLink(Staged, '', ExpandConstant('{app}\windshare.exe'), '',
-    ExpandConstant('{app}'), '', 0, SW_SHOWNORMAL);
+  Staged := ExpandConstant('{tmp}\') + ShortcutAppUserModelId + '.lnk';
   // Hash the staged copy so we never claim a user's replacement as our own.
   Digest := GetSHA256OfFile(Staged);
   if Replace then
@@ -194,7 +213,7 @@ begin
       Result := RemoveShortcut(Path, Kind)
     else if ManagedShortcut(Path, Kind) then
     begin
-      if not TargetsLauncher(Path) then
+      if not TargetsLauncher(Path) or not MatchesTaskbarIdentity(Path) then
         Result := WriteShortcut(Path, Kind, True);
     end
     else if (Kind <> DesktopLink) and (ReplacedFile(Attr) or not TargetsLauncher(Path)) then
@@ -231,6 +250,7 @@ function PublishShortcuts: Boolean;
 var
   StartOK, DesktopOK: Boolean;
 begin
+  Trace('shortcut_identity', 'app_user_model_id=' + ShortcutAppUserModelId);
   StartOK := PublishStartMenu;
   DesktopOK := ReconcileShortcut(DesktopShortcut, DesktopLink, DesktopIntent) = srDone;
   // A redirected or unwritable desktop must not undo a usable installation.

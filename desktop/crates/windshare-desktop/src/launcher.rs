@@ -36,7 +36,7 @@ fn diagnostic(mut command: Command) -> io::Result<ExitCode> {
 
 #[cfg(windows)]
 fn launch(probe: bool) -> io::Result<ExitCode> {
-    use windshare_activation::windows::installation::active_payload;
+    use windshare_activation::windows::{TaskbarIdentity, installation::active_payload};
 
     let executable = env::current_exe()?;
     let root = executable.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -56,7 +56,16 @@ fn launch(probe: bool) -> io::Result<ExitCode> {
     if probe {
         return diagnostic(app);
     }
-    app.spawn()?;
+    let child = app.spawn()?;
+    if let Some(identity) = TaskbarIdentity::INSTALLED
+        && let Err(error) = identity.associate_launcher(&child)
+    {
+        // The child already owns startup. A Shell failure must not offer to reinstall.
+        eprintln!(
+            "event=launcher.taskbar_identity_failed child={} error={error}",
+            child.id()
+        );
+    }
     Ok(ExitCode::SUCCESS)
 }
 

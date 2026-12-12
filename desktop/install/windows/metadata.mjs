@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
@@ -109,6 +110,19 @@ export function windowsPackageMetadata({
     innoAppId: isRelease ? '4B8359A6-9125-42F7-B7C5-8E77492E8C0B' : '9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2',
     installSubdir: isRelease ? 'WindShare Desktop' : 'WindShare Desktop Dev',
   };
+}
+
+// Inno stages links before registration, so Get-AppxPackage could still describe
+// the previous publisher. Windows encodes the first 64 hash bits as 13 base32 digits.
+export function packagedAppUserModelId({ name, publisher, applicationId }) {
+  const alphabet = '0123456789abcdefghjkmnpqrstvwxyz';
+  const hash = createHash('sha256').update(publisher, 'utf16le').digest();
+  const padded = hash.readBigUInt64BE() << 1n;
+  let publisherId = '';
+  for (let shift = 60n; shift >= 0n; shift -= 5n) {
+    publisherId += alphabet[Number((padded >> shift) & 31n)];
+  }
+  return `${name}_${publisherId}!${applicationId}`;
 }
 
 const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
