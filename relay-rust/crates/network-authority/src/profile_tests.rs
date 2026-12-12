@@ -238,6 +238,33 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
 }
 
 #[test]
+fn email_refill_starts_at_the_first_send_after_full_recovery() {
+    let mut authority = fixture();
+    let settings = Settings {
+        registration: RegistrationPolicy::Email,
+        ..Settings::default()
+    };
+    save(&mut authority.store, "settings", &settings).unwrap();
+    let address = Mailbox::parse("alice@gmail.com").unwrap();
+    let request = registration(1);
+    let start = authority.environment.now;
+    let mut send_at = |offset| {
+        authority.environment.now = start + offset;
+        authority.deliver_email("source", registration_email(&request), &address)
+    };
+
+    send_at(0).unwrap();
+    // The recipient bucket was full at 600s. Its next credit is due 600s after the new send.
+    for offset in [1140, 1160, 1180] {
+        send_at(offset).unwrap();
+    }
+    assert!(matches!(
+        send_at(1200).unwrap_err().downcast_ref::<Fault>(),
+        Some(Fault::RateLimited { retry_after: 540 })
+    ));
+}
+
+#[test]
 fn email_delivery_throttles_atomically_by_recipient_account_and_global_buckets() {
     let mut authority = fixture();
     let mut settings = authority.settings().unwrap();

@@ -65,15 +65,18 @@ impl TokenBucket {
         Ok(bucket)
     }
 
-    fn refill(&mut self, rate: &Rate, now: u64) -> bool {
+    const fn refill(&mut self, rate: &Rate, now: u64) {
         let elapsed = now.saturating_sub(self.updated);
         let refill = elapsed / rate.refill_seconds;
-        if refill == 0 {
-            return false;
+        let credit = self.credit.saturating_add(refill);
+        // Pruning may already have removed an expired row, even if the rate changed.
+        // A full bucket cannot bank time toward another credit.
+        if self.expires_at <= now || credit >= rate.burst {
+            *self = Self::new(rate, now);
+        } else if refill > 0 {
+            self.credit = credit;
+            self.updated = now - elapsed % rate.refill_seconds;
         }
-        self.credit = self.credit.saturating_add(refill).min(rate.burst);
-        self.updated = now - elapsed % rate.refill_seconds;
-        true
     }
 
     const fn mark_expiry(&mut self, rate: &Rate) {
@@ -326,9 +329,8 @@ impl<R: Store, E: Environment> Authority<R, E> {
             });
         let global =
             TokenBucket::load(&self.store, GLOBAL_CREATION_KEY, &settings.global_rate, now)?;
-        if local.bucket.refill(&settings.source_rate, now)
-            && local.bucket.credit == settings.source_rate.burst
-        {
+        local.bucket.refill(&settings.source_rate, now);
+        if local.bucket.credit == settings.source_rate.burst {
             local.bursts = 0;
         }
         let local_wait = local.bucket.retry_after(&settings.source_rate, now);
