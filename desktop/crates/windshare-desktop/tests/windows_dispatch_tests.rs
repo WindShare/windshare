@@ -15,7 +15,7 @@ fn missing_runtime_rejects_the_shell_handoff_before_acceptance() {
     fs::write(root.path().join("windshare-active"), generation).unwrap();
     let executable =
         installation::application_executable(&payload.join("windshare_shell.dll")).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_windshare"), &executable).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_windshare-bootstrap"), &executable).unwrap();
 
     // Exceed the pipe buffer so a bootstrap that replies without draining
     // Explorer's request cannot accidentally pass with a small selection.

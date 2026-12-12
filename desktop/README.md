@@ -26,6 +26,8 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 
 ## Windows installation
 
+The Cargo target `windshare` always starts the desktop app, even with all features enabled. Windows packaging stages `windshare-bootstrap` as `windshare.exe` without replacing the development executable or its Go host.
+
 Ordinary Windows builds need only `rc.exe` from the SDK. Packaging adds Inno Setup 6.5+ and `mt.exe`. Signing requires `signtool`, Sparse requires `makepri`, and signed Sparse also needs `makeappx`. Packaging prefers `WindowsSDKVersion`, then the newest complete SDK toolset for the build host. All packaged binaries must agree on x64 or ARM64.
 
 - For releases set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z`. Local builds can use `WINDSHARE_PACKAGE_VERSION=X.Y.Z.N` instead of a release tag. Choose the registration mode below and run `node desktop/package.mjs release`.

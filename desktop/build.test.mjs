@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import test from 'node:test';
-import { desktopArtifacts } from './build.mjs';
+import { desktopArtifacts, windowsInstallerArtifacts } from './build.mjs';
 
 const hostPackage = 'path+file:///checkout/desktop/crates/windshare-host#0.1.0';
 const compilerArtifact = (packageId, name, kind, executable, isTest = false) => ({
@@ -40,6 +41,25 @@ for (const fresh of [false, true]) {
     assert.deepEqual(desktopArtifacts(messages), { executable, hostDirectory });
   });
 }
+
+test('the desktop and Windows installer require their own binaries even with all features enabled', () => {
+  const hostDirectory = '/custom/build/host/out';
+  const app = compilerArtifact('desktop', 'windshare', 'bin', '/debug/windshare.exe');
+  const bootstrap = compilerArtifact('desktop', 'windshare-bootstrap', 'bin', '/debug/windshare-bootstrap.exe');
+  const probe = compilerArtifact('desktop', 'windshare-probe', 'bin', '/debug/windshare-probe.exe');
+  const shared = [hostArtifact, hostBuild(hostDirectory), probe];
+  const messages = [...shared, app, bootstrap];
+  assert.equal(desktopArtifacts(messages).executable, app.executable);
+  const installer = windowsInstallerArtifacts(messages);
+  assert.equal(installer.executable, bootstrap.executable);
+  assert.equal(installer.probe, probe.executable);
+  assert.equal(installer.library, join(hostDirectory, 'windshare_host.dll'));
+
+  assert.throws(() => desktopArtifacts([...shared, bootstrap]), /windshare binary/u);
+  assert.throws(() => windowsInstallerArtifacts([...shared, app, {
+    ...bootstrap, profile: { test: true },
+  }]), /windshare-bootstrap/u);
+});
 
 test('missing host build output cannot reuse another package output', () => {
   assert.throws(() => desktopArtifacts([

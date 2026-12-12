@@ -11,6 +11,11 @@ name = "windshare"
 path = "src/main.rs"
 
 [[bin]]
+name = "windshare-bootstrap"
+path = "src/bootstrap.rs"
+required-features = ["windows-installer"]
+
+[[bin]]
 name = "windshare-probe"
 path = "src/probe.rs"
 required-features = ["windows-installer"]

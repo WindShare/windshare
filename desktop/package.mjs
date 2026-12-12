@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { buildDesktop, buildWindowsRuntime } from './build.mjs';
+import { buildDesktop, buildWindowsPayload } from './build.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
 import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
 import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
@@ -179,17 +179,15 @@ async function packageDesktop(plan) {
 
   const buildOptions = [
     '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
-    ...(windows ? ['--features', 'windshare-desktop/windows-installer'] : []),
     '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
   ];
-  const artifacts = await buildDesktop([...cargo, 'build', '--workspace', ...buildOptions], buildEnv);
-  const runtime = windows ? buildWindowsRuntime([
-    ...cargo, 'rustc', '-p', 'windshare-desktop', '--lib', '--crate-type', 'cdylib', ...buildOptions,
-  ], buildEnv) : null;
+  const artifacts = windows
+    ? buildWindowsPayload(cargo, buildOptions, buildEnv)
+    : await buildDesktop([...cargo, 'build', '--workspace', ...buildOptions], buildEnv);
   const windowsTarget = windows
-    ? windows.plan.forTarget(await windowsPayloadArchitecture({ ...artifacts, runtime }))
+    ? windows.plan.forTarget(await windowsPayloadArchitecture(artifacts))
     : null;
-  const executable = basename(artifacts.executable);
+  const executable = windows ? 'windshare.exe' : basename(artifacts.executable);
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
   // never create leftover directories inside the repository tree.
@@ -213,7 +211,8 @@ async function packageDesktop(plan) {
   }
 
   try {
-    for (const source of [artifacts.executable, artifacts.library, ...(artifacts.shell ? [artifacts.shell] : [])]) {
+    await copyFile(artifacts.executable, join(staging, executable));
+    for (const source of [artifacts.library, ...(artifacts.shell ? [artifacts.shell] : [])]) {
       await copyFile(source, join(staging, basename(source)));
     }
     await copyFile(join(root, 'LICENSE'), join(staging, 'LICENSE'));
@@ -228,8 +227,13 @@ async function packageDesktop(plan) {
     await writeFile(join(staging, 'README.txt'), buildPackageReadme(platform));
 
     if (windows) {
-      await copyFile(runtime, join(staging, 'windshare_desktop.dll'));
+      await copyFile(artifacts.runtime, join(staging, 'windshare_desktop.dll'));
       await copyFile(artifacts.probe, join(staging, 'windshare-probe.exe'));
+      console.log(JSON.stringify({
+        event: 'windows_payload_staged', channel: windows.plan.channel, version: windows.plan.version,
+        bootstrap: artifacts.executable, executable: join(staging, executable),
+        runtime: artifacts.runtime, host: artifacts.library,
+      }));
       const identityDirectory = join(staging, 'identity');
       await writeWindowsManifests(identityDirectory, windowsTarget.config);
       const isSparseMsix = windows.plan.payloadKind !== 'classic';

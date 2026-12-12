@@ -1,19 +1,26 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
 use gpui as _; // Retain GPUI's Windows manifest on the process image.
+#[cfg(windows)]
 use libloading::Library;
+#[cfg(windows)]
 use std::{
     env, io,
     mem::ManuallyDrop,
     process::{Command, ExitCode},
 };
+#[cfg(windows)]
 use windshare_activation::{
     launch::{self, LaunchKind, StartupMode},
     windows::{dispatch, installation, share_target, show_failure},
 };
 
-type DesktopMain = unsafe extern "C" fn() -> i32;
-const ENTRY: &[u8] = b"WindShareDesktopMainV1\0";
+#[cfg(not(windows))]
+fn main() {}
 
-pub fn run() -> ExitCode {
+#[cfg(windows)]
+fn main() -> ExitCode {
     let startup = launch::inspect(env::args_os().skip(1));
     let diagnostic =
         matches!(&startup, StartupMode::Standard(args) if args.kind() == LaunchKind::Diagnostic);
@@ -40,7 +47,11 @@ pub fn run() -> ExitCode {
     })
 }
 
+#[cfg(windows)]
 fn start(diagnostic: bool) -> io::Result<ExitCode> {
+    type DesktopMain = unsafe extern "C" fn() -> i32;
+    const ENTRY: &[u8] = b"WindShareDesktopMainV1\0";
+
     let executable = env::current_exe()?;
     let payload = match installation::entry_point(&executable, diagnostic)? {
         installation::EntryPoint::Runtime(payload) => payload,
