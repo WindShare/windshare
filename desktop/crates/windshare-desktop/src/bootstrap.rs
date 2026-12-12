@@ -5,30 +5,42 @@ use std::{
     mem::ManuallyDrop,
     process::{Command, ExitCode},
 };
-use windshare_activation::windows::{installation, share_target, show_failure};
+use windshare_activation::{
+    launch::{self, LaunchKind, StartupMode},
+    windows::{dispatch, installation, share_target, show_failure},
+};
 
 type DesktopMain = unsafe extern "C" fn() -> i32;
 const ENTRY: &[u8] = b"WindShareDesktopMainV1\0";
 
 pub fn run() -> ExitCode {
-    let diagnostic = env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--host-check" || arg == "--identity-check");
-    launch(diagnostic).unwrap_or_else(|error| {
+    let startup = launch::inspect(env::args_os().skip(1));
+    let diagnostic =
+        matches!(&startup, StartupMode::Standard(args) if args.kind() == LaunchKind::Diagnostic);
+    start(diagnostic).unwrap_or_else(|error| {
+        let pid = std::process::id();
+        let from_shell = matches!(startup, StartupMode::Dispatch { .. });
         eprintln!(
-            "event=desktop.bootstrap_failed pid={} diagnostic={diagnostic} error={error}",
-            std::process::id()
+            "event=desktop.bootstrap_failed pid={pid} diagnostic={diagnostic} from_shell={from_shell} error={error}"
         );
-        if !diagnostic {
-            show_failure(&format!(
-                "Could not start WindShare. Run Setup to repair the installation.\n{error}"
-            ));
+        let message = format!("{}\n{error}", installation::REPAIR_MESSAGE);
+        match startup {
+            StartupMode::Dispatch { endpoint } => {
+                // Explorer owns the failure dialog even if the pipe itself is unavailable.
+                if let Err(failure) = dispatch::reject(&endpoint, message) {
+                    eprintln!(
+                        "event=desktop.dispatch_rejection_failed pid={pid} error={failure:#}"
+                    );
+                }
+            }
+            StartupMode::Standard(_) if !diagnostic => show_failure(&message),
+            StartupMode::Standard(_) => {}
         }
         ExitCode::FAILURE
     })
 }
 
-fn launch(diagnostic: bool) -> io::Result<ExitCode> {
+fn start(diagnostic: bool) -> io::Result<ExitCode> {
     let executable = env::current_exe()?;
     let payload = match installation::entry_point(&executable, diagnostic)? {
         installation::EntryPoint::Runtime(payload) => payload,

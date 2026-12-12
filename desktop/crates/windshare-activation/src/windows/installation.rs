@@ -8,6 +8,8 @@ use std::{
 const VERSIONS: &str = "versions";
 const ACTIVE: &str = "windshare-active";
 
+pub const REPAIR_MESSAGE: &str = "Could not start WindShare. Run Setup to repair the installation.";
+
 /// Resolve the installer's single published generation without enumerating old builds.
 ///
 /// # Errors

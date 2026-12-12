@@ -1,6 +1,7 @@
 // windows::implement generates these patterns in COM vtables.
 #![allow(clippy::ref_as_ptr, clippy::inline_always)]
 
+use anyhow::Context as _;
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows::{
     Win32::{
@@ -15,7 +16,7 @@ use windows::{
     core::{BOOL, GUID, PCWSTR, PWSTR, Ref, implement},
 };
 use windshare_activation::windows::installation::{
-    application_executable, module_path, shell_icon,
+    REPAIR_MESSAGE, application_executable, module_path, shell_icon,
 };
 use windshare_activation::{
     Activation, EntrySource, InstallChannel, MAX_SELECTED_ROOTS, ShareIntent,
@@ -72,11 +73,13 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
         Err(E_NOTIMPL.into())
     }
     fn Invoke(&self, items: Ref<IShellItemArray>, _: Ref<IBindCtx>) -> windows::core::Result<()> {
-        let result = invoke(&items);
-        if let Err(error) = result {
-            windshare_activation::windows::show_failure(&format!(
-                "{error:#}\nPlease select local files or folders and try again."
-            ));
+        if let Err(error) = invoke(&items) {
+            let message = error
+                .chain()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            windshare_activation::windows::show_failure(&message);
         }
         // The failure has a visible owner; do not make Explorer add an opaque second dialog.
         Ok(())
@@ -96,7 +99,8 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
     let mut roots = Vec::with_capacity(count as usize);
     for index in 0..count {
         // SAFETY: index is bounded by GetCount; returned text is freed after copying native units.
-        let path = unsafe { items.GetItemAt(index)?.GetDisplayName(SIGDN_FILESYSPATH)? };
+        let path = unsafe { items.GetItemAt(index)?.GetDisplayName(SIGDN_FILESYSPATH) }
+            .context("Please select local files or folders and try again.")?;
         // SAFETY: SIGDN_FILESYSPATH returns a terminated CoTaskMem string.
         let root = unsafe { PathBuf::from(OsString::from_wide(path.as_wide())) };
         // SAFETY: GetDisplayName transferred this allocation to the caller.
@@ -107,8 +111,10 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
     }
     let intent = ShareIntent::new(EntrySource::FileManager, roots);
     intent.validate().map_err(anyhow::Error::msg)?;
+    let module = module_path().context(REPAIR_MESSAGE)?;
+    let executable = application_executable(&module).context(REPAIR_MESSAGE)?;
     windshare_activation::windows::dispatch::from_shell(
-        &application_executable(&module_path()?)?,
+        &executable,
         &Activation::ShareSelection(intent),
     )
 }
