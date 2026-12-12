@@ -96,8 +96,7 @@ else
   if command -v python3 >/dev/null 2>&1 && [[ -n "$THUNAR_HELPER" ]]; then
     python3 "$THUNAR_HELPER" remove "$THUNAR_UCA" "$THUNAR_UNIQUE_ID" || true
   fi
-  # Reset channel-scoped SuperShare state on user uninstall (matching Windows uninstall)
-  # while preserving roaming sharing settings under ~/.config/windshare.
+  # Linux user installs reset only this channel's activation, leaving shared settings intact.
   rm -f "${TARGET_SHARE_DIR}/windshare/desktop/${CHANNEL}/supershare"
 fi
 

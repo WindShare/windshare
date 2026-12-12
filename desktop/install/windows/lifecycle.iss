@@ -192,19 +192,41 @@ begin
     ReportFailure('prepare', 'files_busy', 'not_needed');
 end;
 
+procedure RecordRemovalFailed(const Path, Failure: String);
+begin
+  ReportFailure('remove_state', Failure + ' file=' + ExtractFileName(Path), 'check_access_and_retry_uninstall');
+  SuppressibleMsgBox(CustomMessage('CannotRemoveState'), mbError, MB_OK, IDOK);
+  Abort;
+end;
+
+procedure RemoveInstallRecord(const Path: String);
+var
+  Failure: String;
+begin
+  if not DeleteInstalledFile(Path, Failure) then
+    RecordRemovalFailed(Path, Failure);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Failure: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
+    if not CanDeleteInstalledFile(PendingFile, Failure) then
+      RecordRemovalFailed(PendingFile, Failure);
+    if not CanDeleteInstalledFile(ActiveFile, Failure) then
+      RecordRemovalFailed(ActiveFile, Failure);
     if not UnregisterSparsePackageForUninstall or not RemoveClassic then
     begin
       ReportFailure('unregister', 'registration_removal_failed', 'not_needed');
       SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
       Abort;
     end;
+    // Keep the active selector and the uninstaller usable if the first removal fails.
+    RemoveInstallRecord(PendingFile);
+    RemoveInstallRecord(ActiveFile);
     RemoveShortcuts;
-    DeleteFile(ActiveFile);
-    ClearPending;
     Sweep('', '');
   end
   else if CurUninstallStep = usDone then

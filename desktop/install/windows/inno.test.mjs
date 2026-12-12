@@ -30,6 +30,7 @@ test('each channel has an independent per-user installer and no bundled CLI', ()
     assert.match(script, /^CloseApplications=no$/mu);
     assert.match(script, /^RestartApplications=no$/mu);
     assert.doesNotMatch(script, /wind\.exe|ChangesEnvironment=yes/iu);
+    assert.doesNotMatch(script, /supershare|filesandordirs/iu);
     assert.doesNotMatch(script, /Source:.*windshare-app\.ico/u);
     assert.match(script, /THIRD_PARTY_LICENSES/u);
   }

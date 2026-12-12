@@ -30,11 +30,6 @@ begin
   end;
 end;
 
-function MissingPath(Code: DWORD): Boolean;
-begin
-  Result := (Code = ERROR_FILE_NOT_FOUND_CODE) or (Code = ERROR_PATH_NOT_FOUND_CODE);
-end;
-
 function InspectOwnership(var Registered: String): TOwnership;
 var
   Receipt, Selected, RecordedName, VersionsDir: String;

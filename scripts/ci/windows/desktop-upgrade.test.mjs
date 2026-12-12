@@ -17,6 +17,7 @@ const quiet = { windowsHide: true, timeout: 30_000 };
 const setupFailed = 20;
 const rollbackFailed = 21;
 const preflightRejected = 7;
+const uninstallAborted = 1;
 const silent = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'];
 
 function run(exe, args, log, expected = 0) {
@@ -78,16 +79,22 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
     desktop: join(root, 'Desktop'),
   };
   const registry = 'HKCU\\' + environment.classesKey;
+  const shortcutKey = registry + '.Shortcuts';
   const serverKey = registry + '\\CLSID\\{' + clsid + '}\\InprocServer32';
   const verbKey = registry + '\\AllFilesystemObjects\\shell\\' + name;
   const startShortcut = join(environment.programs, name + '.lnk');
   const desktopShortcut = join(environment.desktop, name + '.lnk');
-  // The profile must stay under LOCALAPPDATA, but TEMP can be on another volume.
   const app = mkdtempSync(join(tmpdir(), 'WindShare Desktop '));
   const log = join(root, 'install.log');
   const uninstall = join(app, 'unins000.exe');
   const selector = join(app, 'windshare-active');
-  const state = join(root, 'activation');
+  const profile = join(root, 'LocalAppData');
+  const desktopData = join(profile, 'windshare', 'desktop');
+  const state = join(desktopData, 'release', 'supershare');
+  const personal = join(desktopData, 'development', 'supershare', 'backup', 'notes.txt');
+  mkdirSync(dirname(state), { recursive: true });
+  mkdirSync(dirname(personal), { recursive: true });
+  writeFileSync(personal, 'mine');
   const dir = () => join(app, 'versions', readFileSync(selector, 'utf8'));
   const install = (exe, expected = 0, ...extra) => run(exe, ['/DIR=' + app, ...extra], log, expected);
   const diagnostic = join(root, name + '-last-failure.log');
@@ -110,12 +117,14 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   t.after(async () => {
     try {
       if (existsSync(uninstall) && existsSync(join(app, 'desktop.id'))) run(uninstall, [], log);
-      for (const file of [startShortcut, desktopShortcut, state]) {
+      assert.equal(readFileSync(personal, 'utf8'), 'mine');
+      for (const file of [startShortcut, desktopShortcut]) {
         assert.equal(existsSync(file), false, file);
       }
       assertMenuUnregistered();
+      assert.equal(spawnSync('reg.exe', ['query', shortcutKey, '/reg:64'], quiet).status, 1);
     } finally {
-      spawnSync('reg.exe', ['delete', registry, '/f', '/reg:64'], quiet);
+      for (const key of [registry, shortcutKey]) spawnSync('reg.exe', ['delete', key, '/f', '/reg:64'], quiet);
       // The uninstaller's temporary child finishes deleting its own log after the parent exits.
       await Promise.all([app, root].map(path =>
         rm(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })));
@@ -137,13 +146,14 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
     const script = renderInnoScript({
       config: {
         ...config, innoAppId: identity, clsid, name, displayName: name, verbKey: name,
-        installSubdir: name, superShareStateRelPath: join('Temp', basename(root), 'activation'),
+        installSubdir: name,
       },
       environment, displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
     });
     for (const file of ['windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const path = join(root, 'test.iss');
-    writeFileSync(path, '\uFEFF' + script);
+    // /DIR isolates only the binaries. A reintroduced profile deletion must hit the fixture.
+    writeFileSync(path, '\uFEFF' + script.replaceAll('{localappdata}', () => profile));
     execFileSync(compiler, ['/Q', path], quiet);
     return join(root, outputBaseName + '.exe');
   }
@@ -313,7 +323,7 @@ test('failed file copy, host validation and publication preserve the installed g
   try {
     const retried = install(next, 0, '/MERGETASKS=desktopicon');
     assert.ok(existsSync(desktopShortcut));
-    assert.match(retried, /event=desktop_retire_deferred\b.*reason=access_denied\b/u);
+    assert.match(retried, /event=desktop_retire_deferred\b.*reason=access_denied win32=5 recovery=retry_on_next_setup/u);
     assert.equal(existsSync(pending), false);
   } finally { chmodSync(retiredDll, 0o666); }
   const current = dir();
@@ -356,12 +366,22 @@ test('failed file copy, host validation and publication preserve the installed g
   install(build('1.9.0.0', 'development', { channel: 'development' }));
   verify(dir(), 'development');
   assert.ok(existsSync(desktopShortcut));
+  chmodSync(selector, 0o444);
+  try {
+    const blocked = run(uninstall, [], log, uninstallAborted);
+    const summary = readFileSync(diagnostic, 'utf8');
+    assert.equal(operation(summary), operation(blocked));
+    assert.match(summary, /stage=remove_state reason=access_denied win32=5 file=windshare-active recovery=check_access_and_retry_uninstall/u);
+    assert.ok(existsSync(uninstall));
+    assert.ok(existsSync(desktopShortcut));
+    assertMenuRegistered();
+  } finally { chmodSync(selector, 0o666); }
   writeFileSync(selector, 'invalid');
   const removal = run(uninstall, [], log);
   assert.match(removal, /action=uninstall\b/u);
   assert.notEqual(operation(removal), first);
   assert.equal(existsSync(selector), false);
-  assert.equal(existsSync(state), false);
+  assert.equal(readFileSync(state, 'utf8'), 'active');
   assert.equal(existsSync(join(app, 'versions')), false);
 });
 
@@ -427,14 +447,29 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
 test('cleanup follows installed files across Explorer opt-out and package changes', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { build, dir, install, log, uninstall, startShortcut } = fixture(t);
+  const { build, dir, install, log, uninstall, startShortcut, desktopShortcut } = fixture(t);
   const next = build('1.10.0.0', 'classic');
   install(next);
   // Opting out of Explorer does not change the files installed by a sparse build.
   const classic = dir();
-  // A file with the start link's name is not proof that it belongs to this installation.
-  writeFileSync(startShortcut, 'personal');
+  // This desktop link was never published by Setup, even though its target is identical.
+  mkdirSync(dirname(desktopShortcut), { recursive: true });
+  copyFileSync(startShortcut, desktopShortcut);
+  const copied = readFileSync(desktopShortcut);
+  // A user can customize a managed link without changing its command line.
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_SHORTCUT)
+    $link.Description = 'Personal shortcut'
+    $link.Save()
+  `], { ...quiet, env: { ...process.env, TEST_SHORTCUT: startShortcut } });
+  const customized = readFileSync(startShortcut);
+  assert.notDeepEqual(customized, copied);
   mkdirSync(join(classic, 'Assets'));
+  const replacement = join(classic, 'windshare.ico');
+  unlinkSync(replacement);
+  mkdirSync(replacement);
+  writeFileSync(join(replacement, 'user.txt'), 'mine');
   const classicFile = join(classic, 'Assets', 'logo-personal.png');
   writeFileSync(classicFile, 'mine');
   const sparseSetup = build('1.10.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
@@ -453,9 +488,15 @@ test('cleanup follows installed files across Explorer opt-out and package change
   assert.equal(readFileSync(personal, 'utf8'), 'mine');
   assert.equal(readFileSync(outside, 'utf8'), 'mine');
 
-  run(uninstall, [], log);
-  assert.equal(readFileSync(startShortcut, 'utf8'), 'personal');
+  const removal = run(uninstall, [], log);
+  assert.match(removal, /link=desktop reason=unmanaged\b/u);
+  assert.match(removal, /link=start_menu reason=modified\b/u);
+  assert.deepEqual(readFileSync(startShortcut), customized);
+  assert.deepEqual(readFileSync(desktopShortcut), copied);
   unlinkSync(startShortcut);
+  unlinkSync(desktopShortcut);
   assert.equal(readFileSync(personal, 'utf8'), 'mine');
   assert.equal(readFileSync(classicFile, 'utf8'), 'mine');
+  assert.equal(readFileSync(join(replacement, 'user.txt'), 'utf8'), 'mine');
+  assert.equal(existsSync(join(classic, '.windshare')), false);
 });

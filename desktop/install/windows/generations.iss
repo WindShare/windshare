@@ -1,28 +1,5 @@
-const
-  ERROR_FILE_NOT_FOUND_CODE = 2;
-  ERROR_PATH_NOT_FOUND_CODE = 3;
-  ERROR_ACCESS_DENIED_CODE = 5;
-  ERROR_LOCK_VIOLATION_CODE = 33;
-  ERROR_USER_MAPPED_FILE_CODE = 1224;
-  REPARSE_POINT = $400;
-  INVALID_ATTRIBUTES = $FFFFFFFF;
-
 var
   Previous, Candidate: String;
-
-function DeleteFileW(Path: String): BOOL;
-  external 'DeleteFileW@kernel32.dll stdcall';
-
-function GetFileAttributesW(Path: String): DWORD;
-  external 'GetFileAttributesW@kernel32.dll stdcall';
-
-function PlainDirectory(const Path: String): Boolean;
-var
-  Attr: DWORD;
-begin
-  Attr := GetFileAttributesW(Path);
-  Result := (Attr <> INVALID_ATTRIBUTES) and ((Attr and REPARSE_POINT) = 0) and DirExists(Path);
-end;
 
 function ActiveFile: String;
 begin
@@ -204,27 +181,19 @@ begin
   end;
 end;
 
-// A remaining file is not evidence of a lock. Capture the failure from
-// DeleteFileW itself, before any other call can change the Windows error.
 procedure RetireFile(const Name, FileName: String; var Deferred: Boolean);
 var
-  Code: DWORD;
-  Reason: String;
+  Failure, Recovery: String;
 begin
-  if DeleteFileW(AddBackslash(Payload(Name)) + FileName) then
+  if DeleteInstalledFile(AddBackslash(Payload(Name)) + FileName, Failure) then
     Exit;
-  Code := DLLGetLastError;
-  case Code of
-    ERROR_FILE_NOT_FOUND_CODE, ERROR_PATH_NOT_FOUND_CODE: Exit;
-    ERROR_SHARING_VIOLATION_CODE, ERROR_LOCK_VIOLATION_CODE,
-      ERROR_USER_MAPPED_FILE_CODE: Reason := 'locked';
-    ERROR_ACCESS_DENIED_CODE: Reason := 'access_denied';
-  else
-    Reason := 'delete_failed';
-  end;
   Deferred := True;
+  if OperationAction = 'uninstall' then
+    Recovery := 'check_access_and_remove_manually'
+  else
+    Recovery := 'retry_on_next_setup';
   Trace('retire_deferred', 'generation=' + Name + ' file=' + FileName +
-    ' reason=' + Reason + ' win32=' + IntToStr(Code));
+    ' reason=' + Failure + ' recovery=' + Recovery);
 end;
 
 // MakePRI already records exactly which images the package ships. The list
@@ -244,7 +213,7 @@ begin
     not LoadStringsFromFile(Receipt, Files) then
   begin
     Deferred := True;
-    Trace('retire_deferred', 'generation=' + Name + ' reason=asset_receipt_unreadable');
+    Trace('retire_deferred', 'generation=' + Name + ' reason=asset_receipt_unreadable recovery=restore_receipt_and_retry');
     Exit;
   end;
   ImagesBusy := False;
@@ -270,19 +239,18 @@ end;
 
 procedure Retire(const Name: String);
 var
-  Dir, Marker, Kind: String;
+  Dir, Kind: String;
   Deferred: Boolean;
 begin
   if not ValidGeneration(Name) or not PlainDirectory(Versions) then
     Exit;
   Dir := Payload(Name);
-  Marker := Dir + '\.windshare';
   Kind := PayloadKind(Dir);
   if Kind = '' then
     Exit;
   if HasRunningAppFiles(Dir) then
   begin
-    Trace('retire_deferred', 'generation=' + Name + ' reason=running');
+    Trace('retire_deferred', 'generation=' + Name + ' reason=running recovery=close_and_retry');
     Exit;
   end;
   // Only generation-owned files may be removed. Explorer can retain the DLL long after
@@ -316,8 +284,9 @@ begin
   end;
   if not Deferred then
   begin
-    DeleteFile(Marker);
-    RemoveDir(Dir);
+    RetireFile(Name, '.windshare', Deferred);
+    if not Deferred then
+      RemoveDir(Dir);
   end;
 end;
 

@@ -12,7 +12,7 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 - Run the same installer to repair Desktop without losing settings or SuperShare activation. If the installed version is newer or cannot be verified, release installers require `/ALLOWDOWNGRADE=1` to replace it.
 - If the installation drive is missing, reconnect it to update. If it is permanently lost, choose a new empty folder and confirm replacement. For unattended recovery use `/REPLACEUNAVAILABLE=1 /DIR="D:\Apps\WindShare Desktop"`. The previous folder is left untouched.
 - If Explorer registration fails, you can still start WindShare. Rerun Setup to retry registration.
-- Uninstall from Windows Settings (**Installed apps**). Saved sharing configuration is retained.
+- Uninstall from Windows Settings (**Installed apps**). Personal settings and SuperShare activation stay on this device. Reinstall the same channel under the same Windows user to keep the remaining activation time.
 
 ## macOS and Linux (quick install)
 

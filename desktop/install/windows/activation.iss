@@ -27,9 +27,11 @@ begin
 end;
 
 procedure ClearPending;
+var
+  Failure: String;
 begin
-  if FileExists(PendingFile) and not DeleteFile(PendingFile) then
-    Trace('pending_retained', 'reason=delete_failed');
+  if not DeleteInstalledFile(PendingFile, Failure) then
+    Trace('pending_retained', 'reason=' + Failure + ' recovery=retry_on_next_setup');
 end;
 
 procedure RestorePrevious(Cause: TRecoveryCause);

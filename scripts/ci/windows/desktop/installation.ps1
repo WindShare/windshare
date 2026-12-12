@@ -5,13 +5,15 @@ function Get-DesktopScope([ValidateSet('development', 'release')][string]$Channe
     $expectedAppId = if ($isRelease) { '{4B8359A6-9125-42F7-B7C5-8E77492E8C0B}' } else { '{9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2}' }
     $expectedDescription = if ($isRelease) { 'WindShare' } else { 'WindShare (Development)' }
 
+    $packageName = if ($isRelease) { 'WindShare.Desktop' } else { 'WindShare.Desktop.Development' }
     $clsidKey = "HKCU:\Software\Classes\CLSID\$expectedClsid"
     $defaultFolder = if ($isRelease) { 'WindShare Desktop' } else { 'WindShare Desktop Dev' }
     [pscustomobject]@{
         Channel = $Channel
         AppId = $expectedAppId
         Description = $expectedDescription
-        PackageName = if ($isRelease) { 'WindShare.Desktop' } else { 'WindShare.Desktop.Development' }
+        PackageName = $packageName
+        ShortcutKey = "HKCU:\Software\$packageName.Shortcuts"
         Clsid = $expectedClsid
         ClsidKey = $clsidKey
         InprocKey = "$clsidKey\InprocServer32"
@@ -34,10 +36,10 @@ function Get-ActivePayload([string]$InstallDir) {
 }
 
 function Assert-DesktopScopeClean($Scope) {
-    # /DIR only isolates binaries. Setup also owns registrations, shortcuts and activation state.
+    # /DIR only isolates binaries. Reserve a clean profile so a regression cannot touch real activation data.
     $paths = @(
         $Scope.UninstallKey, $Scope.ClsidKey, $Scope.VerbKey, $Scope.StartShortcut,
-        $Scope.DesktopShortcut, $Scope.StatePath, $Scope.DefaultDir
+        $Scope.DesktopShortcut, $Scope.ShortcutKey, $Scope.StatePath, $Scope.DefaultDir
     ) + $Scope.LegacyVerbKeys
     foreach ($path in $paths) {
         if (Test-Path -LiteralPath $path) {
