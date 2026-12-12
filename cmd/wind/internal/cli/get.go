@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -305,8 +304,9 @@ func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link
 	if a.Stdin == nil {
 		return link.Link{}, fmt.Errorf("%w: %w", engine.ErrReceiveKeyRequired, commandinput.ErrInputUnavailable)
 	}
-	a.stderrLines().WriteLines("Link has no key; enter the key string: ")
-	line, readErr := commandinput.ReadLine(ctx, bufio.NewReader(a.Stdin))
+	a.stderrLines().WriteLines("Link has no key; enter the key string (input hidden): ")
+	// The key is the share's read capability, so a terminal must not echo it.
+	line, readErr := commandinput.ReadSecretLine(ctx, a.Stdin)
 	// Use the same trimming as --key and the browser key box.
 	line = link.TrimCopiedText(line)
 	if line == "" {
