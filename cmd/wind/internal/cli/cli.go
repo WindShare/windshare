@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
@@ -171,6 +172,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitUsage
 	}
 	if command.IsHelpToken(args[0]) {
+		if len(args) > 1 {
+			return a.runHelpTopic(ctx, args[1])
+		}
 		a.usage()
 		return ExitOK
 	}
@@ -197,6 +201,22 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.usage()
 		return ExitUsage
 	}
+}
+
+// runHelpTopic answers "wind help <command>" with that command's own help, the
+// same text "wind <command> --help" prints, by dispatching through Run so the
+// help verb can never drift from the command table. Only the topic token is
+// forwarded: later tokens could be positionals that a command would act on
+// instead of reading as help. An empty or dash-led topic that is not a version
+// token cannot name a command, so it keeps the top-level usage instead of
+// reporting (and echoing) it as an unknown command.
+func (a *App) runHelpTopic(ctx context.Context, topic string) int {
+	if command.IsHelpToken(topic) || (!command.IsVersionToken(topic) && (topic == "" || strings.HasPrefix(topic, "-"))) {
+		a.usage()
+		return ExitOK
+	}
+	// topic is not a help token, so this cannot re-enter runHelpTopic.
+	return a.Run(ctx, []string{topic, "--help"})
 }
 
 func (a *App) runVersion(args []string) int {
