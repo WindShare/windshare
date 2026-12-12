@@ -68,13 +68,28 @@ pub fn run_in_scope(
                     compact
                 );
             }
-            windshare_activation::deliver(
-                scope,
-                activation,
-                token,
-                OwnerLaunch::new(&executable).with_compact(compact),
-            )
-            .map_err(|error| error.to_string())
+            let launch = OwnerLaunch::new(&executable).with_compact(compact);
+            // Launch Services sends documents independently of argv. Only a secondary
+            // bundle without an explicit request needs AppKit to disambiguate startup.
+            #[cfg(target_os = "macos")]
+            if origin == LaunchOrigin::Desktop
+                && matches!(activation, Activation::ShowWindow)
+                && windshare_activation::macos::bundle::app_bundle_root(&executable).is_some()
+            {
+                return windshare_activation::macos::forward_bundle_launch(
+                    scope,
+                    launch,
+                    |error| {
+                        crate::localization::LanguageSettings::load()
+                            .language()
+                            .selection_url_error(error)
+                            .to_owned()
+                    },
+                )
+                .map_err(|error| error.to_string());
+            }
+            windshare_activation::deliver(scope, activation, token, launch)
+                .map_err(|error| error.to_string())
         },
         |scope, owner, activation, token| {
             run_owner(scope, owner, activation, token.as_ref(), compact)

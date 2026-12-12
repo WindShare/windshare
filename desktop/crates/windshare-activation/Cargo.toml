@@ -49,7 +49,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSArray", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSURL", "std",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-  "NSAlert", "NSApplication", "NSPasteboard", "NSPasteboardItem",
+  "NSAlert", "NSApplication", "NSEvent", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem",
   "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace",
   "block2", "libc",
 ] }

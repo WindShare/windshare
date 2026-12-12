@@ -1,6 +1,6 @@
 use super::urls::{SelectionUrlError, parse_file_url_bytes};
 use crate::MAX_SELECTED_ROOTS;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSArray, NSString, NSURL};
 use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 
 /// Parses local `file://` and Finder file-reference URLs from `application:openURLs:`.
@@ -11,17 +11,26 @@ use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 /// Returns a categorized [`SelectionUrlError`] when the selection is empty, exceeds
 /// [`crate::MAX_SELECTED_ROOTS`], or contains any non-local, unresolvable, or malformed URL.
 pub fn parse_open_urls(urls: &[String]) -> Result<Vec<PathBuf>, SelectionUrlError> {
-    if urls.is_empty() {
-        return Err(SelectionUrlError::Empty);
+    validate_count(urls.len())?;
+    urls.iter().map(|raw| resolve_file_url(raw)).collect()
+}
+
+pub(super) fn parse_native_urls(urls: &NSArray<NSURL>) -> Result<Vec<PathBuf>, SelectionUrlError> {
+    validate_count(urls.count())?;
+    urls.iter()
+        .map(|url| {
+            let raw = url.absoluteString().ok_or(SelectionUrlError::Malformed)?;
+            resolve_file_url(&raw.to_string())
+        })
+        .collect()
+}
+
+const fn validate_count(count: usize) -> Result<(), SelectionUrlError> {
+    match count {
+        0 => Err(SelectionUrlError::Empty),
+        1..=MAX_SELECTED_ROOTS => Ok(()),
+        _ => Err(SelectionUrlError::TooManyItems),
     }
-    if urls.len() > MAX_SELECTED_ROOTS {
-        return Err(SelectionUrlError::TooManyItems);
-    }
-    let mut roots = Vec::with_capacity(urls.len());
-    for raw in urls {
-        roots.push(resolve_file_url(raw)?);
-    }
-    Ok(roots)
 }
 
 /// Resolves a macOS `file://` or `file:///.file/id=...` URL into a validated local path.

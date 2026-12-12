@@ -1,11 +1,15 @@
 use super::{Scope, bundle::CLI_LAUNCH_ENV, exit_watch::ExitWatch};
-use crate::{InstallChannel, IntentId, Phase, Reply, Request, unix::socket::Connection};
+use crate::{
+    Activation, EntrySource, InstallChannel, IntentId, Phase, Reply, Request, Server,
+    unix::socket::Connection,
+};
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::NSString;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -147,6 +151,47 @@ fn verify_early_exit(root: &Path) {
     assert_eq!(report, "ok");
 }
 
+fn verify_secondary_bundle_launch(app: &StagedApp, scope: &Scope, root: &Path) {
+    // An unbundled owner (such as cargo run) holds the channel lock but cannot
+    // receive Apple events addressed to the installed bundle. No host is needed.
+    let _owner = scope.elect().unwrap().expect("isolated development scope");
+    let instance = IntentId::new();
+    let (sent, received) = mpsc::channel();
+    let _server = Server::start(scope.clone(), move |request| match request {
+        Request::Probe => Reply::Status {
+            instance,
+            phase: Phase::Running,
+        },
+        Request::Activate { activation, .. } => {
+            sent.send(activation).unwrap();
+            Reply::Accepted { instance }
+        }
+    })
+    .unwrap();
+
+    let folder = root.join("分享目录 #1");
+    fs::create_dir(&folder).unwrap();
+    let selection = [root.join(SELECTION), folder];
+    for paths in [&selection[..], &[]] {
+        // -W waits for the forwarding process to exit, so an extra ShowWindow
+        // cannot slip past the assertion after the first request is accepted.
+        let mut open = Command::new("/usr/bin/open");
+        open.args(["-n", "-W", "--env", "CI=1", "-a"])
+            .arg(&app.0)
+            .args(paths);
+        invoke(open, 0, EARLY_EXIT_LIMIT);
+        let requests: Vec<_> = received.try_iter().collect();
+        match requests.as_slice() {
+            [Activation::ShareSelection(intent)] if !paths.is_empty() => {
+                assert_eq!(intent.source, EntrySource::FileManager);
+                assert_eq!(intent.roots, paths);
+            }
+            [Activation::ShowWindow] if paths.is_empty() => {}
+            _ => panic!("unexpected handoff for {paths:?}: {requests:?}"),
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the staged development package and an isolated macOS GUI session"]
 fn packaged_cli_handoff() {
@@ -170,6 +215,7 @@ fn packaged_cli_handoff() {
     verify_early_exit(&root);
 
     let app = StagedApp(bundle);
+    verify_secondary_bundle_launch(&app, &scope, &root);
     let mut cold = launcher(&root, "windshare-cli-wrapper");
     cold.env("WINDSHARE_CONFIG_FILE", SETTINGS)
         .args(["--live-share", SELECTION]);

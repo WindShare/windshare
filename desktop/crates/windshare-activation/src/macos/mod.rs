@@ -11,6 +11,8 @@ pub(crate) mod notify;
 pub mod open_urls;
 #[cfg(target_os = "macos")]
 mod scope;
+#[cfg(any(target_os = "macos", test))]
+mod secondary;
 #[cfg(target_os = "macos")]
 pub mod services;
 mod urls;
@@ -23,6 +25,8 @@ pub use crate::unix::scope::InstanceOwner;
 pub use open_urls::parse_open_urls;
 #[cfg(target_os = "macos")]
 pub use scope::Scope;
+#[cfg(target_os = "macos")]
+pub use secondary::forward_bundle_launch;
 pub use urls::SelectionUrlError;
 
 #[cfg(all(target_os = "macos", test))]
