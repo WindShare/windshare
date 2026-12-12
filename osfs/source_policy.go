@@ -21,6 +21,38 @@ const (
 	darwinICloudStubSuffix        = ".icloud"
 )
 
+// The name is only a filter. An unreadable attribute must not turn an I/O
+// failure into a claim that the user needs to download the file.
+func classifyDarwinSource(
+	kind sourceEntryKind, name string, flags uint32,
+	probe func() (darwinCloudMetadata, error),
+) (sourceEntryKind, sourceEntryAudit, error) {
+	if kind == sourceEntrySymbolicLink {
+		return kind, sourceEntryAudit{}, nil
+	}
+	metadata := darwinCloudMetadata{flags: flags}
+	if kind == sourceEntryRegularFile && !isDarwinDatalessFlags(flags) && isDarwinICloudStubName(name) {
+		var err error
+		metadata, err = probe()
+		if err != nil {
+			return 0, sourceEntryAudit{}, err
+		}
+	}
+	// The same file may have become dataless during the metadata lookup.
+	if isDarwinDatalessFlags(metadata.flags) {
+		return sourceEntryCloudPlaceholder, sourceEntryAudit{bsdFlags: metadata.flags}, nil
+	}
+	if metadata.hasItemName {
+		return sourceEntryCloudPlaceholder, sourceEntryAudit{icloudStub: true}, nil
+	}
+	return kind, sourceEntryAudit{}, nil
+}
+
+type darwinCloudMetadata struct {
+	flags       uint32
+	hasItemName bool
+}
+
 func isDarwinICloudStubName(name string) bool {
 	return len(name) > len(darwinICloudStubSuffix)+1 &&
 		strings.HasPrefix(name, ".") &&

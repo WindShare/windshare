@@ -1,11 +1,46 @@
 package osfs
 
 import (
+	"errors"
+	"io/fs"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
 	diag "github.com/windshare/windshare/core/diagnostics"
 )
+
+func TestDarwinSourceRequiresEvidenceBeforeRejectingAFile(t *testing.T) {
+	const candidate = ".report.pdf.icloud"
+	for _, tc := range []struct {
+		name      string
+		kind      sourceEntryKind
+		flags     uint32
+		metadata  darwinCloudMetadata
+		probeErr  error
+		want      sourceEntryKind
+		wantProbe bool
+		wantAudit sourceEntryAudit
+	}{
+		{name: candidate, kind: sourceEntryRegularFile, want: sourceEntryRegularFile, wantProbe: true},
+		{name: candidate, kind: sourceEntryRegularFile, metadata: darwinCloudMetadata{hasItemName: true}, want: sourceEntryCloudPlaceholder, wantProbe: true, wantAudit: sourceEntryAudit{icloudStub: true}},
+		{name: candidate, kind: sourceEntryRegularFile, probeErr: fs.ErrPermission, wantProbe: true},
+		{name: candidate, kind: sourceEntryRegularFile, metadata: darwinCloudMetadata{flags: darwinSFDataless}, want: sourceEntryCloudPlaceholder, wantProbe: true, wantAudit: sourceEntryAudit{bsdFlags: darwinSFDataless}},
+		{name: candidate, kind: sourceEntryRegularFile, flags: darwinSFDataless, want: sourceEntryCloudPlaceholder, wantAudit: sourceEntryAudit{bsdFlags: darwinSFDataless}},
+		{name: "CloudFolder", kind: sourceEntryDirectory, flags: darwinSFDataless, want: sourceEntryCloudPlaceholder, wantAudit: sourceEntryAudit{bsdFlags: darwinSFDataless}},
+		{name: candidate, kind: sourceEntryDirectory, want: sourceEntryDirectory},
+		{name: candidate, kind: sourceEntrySymbolicLink, flags: darwinSFDataless, want: sourceEntrySymbolicLink},
+		{name: "report.pdf", kind: sourceEntryRegularFile, want: sourceEntryRegularFile},
+	} {
+		probed := false
+		kind, audit, err := classifyDarwinSource(tc.kind, tc.name, tc.flags, func() (darwinCloudMetadata, error) {
+			probed = true
+			return tc.metadata, tc.probeErr
+		})
+		if kind != tc.want || audit != tc.wantAudit || !errors.Is(err, tc.probeErr) || probed != tc.wantProbe {
+			t.Errorf("case %+v: got kind=%v audit=%+v err=%v probed=%v", tc, kind, audit, err, probed)
+		}
+	}
+}
 
 func TestDarwinCloudPlaceholderClassifiers(t *testing.T) {
 	for _, tc := range []struct {

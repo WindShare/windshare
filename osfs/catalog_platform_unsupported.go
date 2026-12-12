@@ -26,7 +26,3 @@ func newPlatformRootedRevisionSource([]*os.Root, diagnostics.Sink) (*RootedRevis
 // probeDirectoryTraversal is a no-op on platforms outside windows/linux/darwin,
 // where catalog stability itself is unsupported.
 func probeDirectoryTraversal(*os.File) error { return nil }
-
-func classifyPlatformPOSIXCloudPlaceholder(fs.FileInfo) (bool, sourceEntryAudit) {
-	return false, sourceEntryAudit{}
-}

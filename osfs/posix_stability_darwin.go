@@ -4,22 +4,9 @@ package osfs
 
 import (
 	"errors"
-	"io/fs"
 	"os"
 	"syscall"
 )
-
-func classifyPlatformPOSIXCloudPlaceholder(info fs.FileInfo) (bool, sourceEntryAudit) {
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && isDarwinDatalessFlags(stat.Flags) {
-		return true, sourceEntryAudit{bsdFlags: stat.Flags}
-	}
-	// Legacy iCloud Drive (bird) placeholders are regular stub files named `.name.icloud`,
-	// never real directories.
-	if info.Mode().IsRegular() && isDarwinICloudStubName(info.Name()) {
-		return true, sourceEntryAudit{icloudStub: true}
-	}
-	return false, sourceEntryAudit{}
-}
 
 func platformMutationToken(file *os.File) (posixMutationToken, error) {
 	information, err := file.Stat()
