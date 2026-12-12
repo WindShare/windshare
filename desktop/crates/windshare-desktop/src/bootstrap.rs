@@ -8,6 +8,7 @@ use libloading::Library;
 use std::{
     env, io,
     mem::ManuallyDrop,
+    path::Path,
     process::{Command, ExitCode},
 };
 #[cfg(windows)]
@@ -16,21 +17,76 @@ use windshare_activation::{
     windows::{dispatch, installation, share_target, show_failure},
 };
 
+#[cfg(all(windows, test))]
+#[path = "bootstrap_tests.rs"]
+mod tests;
+
 #[cfg(not(windows))]
 fn main() {}
+
+#[cfg(windows)]
+#[derive(Debug)]
+enum BootstrapError {
+    Installation(io::Error),
+    RuntimeLoad(libloading::Error),
+    Activation(anyhow::Error),
+    Launch(io::Error),
+}
+
+#[cfg(windows)]
+impl BootstrapError {
+    const fn stage(&self) -> &'static str {
+        match self {
+            Self::Installation(_) => "installation",
+            Self::RuntimeLoad(_) => "runtime_load",
+            Self::Activation(_) => "activation",
+            Self::Launch(_) => "launch",
+        }
+    }
+
+    fn message(&self) -> String {
+        use std::error::Error as _;
+
+        const LOAD_FAILED: &str = "Could not load the WindShare desktop runtime.";
+
+        let (summary, cause) = match self {
+            // A missing source file can have the same OS error as a missing
+            // executable. Keep the guidance from acquisition or delivery intact.
+            Self::Activation(error) => return error.to_string(),
+            Self::Installation(error) => ("Could not read the WindShare installation.", error),
+            Self::Launch(error) => ("Could not start WindShare.", error),
+            Self::RuntimeLoad(error) => {
+                let Some(cause) = error.source().and_then(|e| e.downcast_ref::<io::Error>()) else {
+                    return format!("{LOAD_FAILED}\n{error}");
+                };
+                (LOAD_FAILED, cause)
+            }
+        };
+        let advice = if installation::needs_repair(cause) {
+            installation::REPAIR_MESSAGE
+        } else {
+            summary
+        };
+        format!("{advice}\n{cause}")
+    }
+}
 
 #[cfg(windows)]
 fn main() -> ExitCode {
     let startup = launch::inspect(env::args_os().skip(1));
     let diagnostic =
         matches!(&startup, StartupMode::Standard(args) if args.kind() == LaunchKind::Diagnostic);
-    start(diagnostic).unwrap_or_else(|error| {
+    let result = env::current_exe()
+        .map_err(BootstrapError::Launch)
+        .and_then(|exe| start(&exe, diagnostic, share_target::handle_activation));
+    result.unwrap_or_else(|error| {
         let pid = std::process::id();
         let from_shell = matches!(startup, StartupMode::Dispatch { .. });
+        let stage = error.stage();
+        let message = error.message();
         eprintln!(
-            "event=desktop.bootstrap_failed pid={pid} diagnostic={diagnostic} from_shell={from_shell} error={error}"
+            "event=desktop.bootstrap_failed pid={pid} diagnostic={diagnostic} from_shell={from_shell} stage={stage} error={message:?}"
         );
-        let message = format!("{}\n{error}", installation::REPAIR_MESSAGE);
         match startup {
             StartupMode::Dispatch { endpoint } => {
                 // Explorer owns the failure dialog even if the pipe itself is unavailable.
@@ -48,19 +104,28 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
-fn start(diagnostic: bool) -> io::Result<ExitCode> {
+fn start(
+    executable: &Path,
+    diagnostic: bool,
+    activate: impl FnOnce() -> anyhow::Result<Option<ExitCode>>,
+) -> Result<ExitCode, BootstrapError> {
     type DesktopMain = unsafe extern "C" fn() -> i32;
     const ENTRY: &[u8] = b"WindShareDesktopMainV1\0";
 
-    let executable = env::current_exe()?;
-    let payload = match installation::entry_point(&executable, diagnostic)? {
+    let entry =
+        installation::entry_point(executable, diagnostic).map_err(BootstrapError::Installation)?;
+    let payload = match entry {
         installation::EntryPoint::Runtime(payload) => payload,
         installation::EntryPoint::ShareTarget { owner } => {
             // Windows Share delivers its operation to the registered version's
             // process. Acquire it there before handing off to the stable owner.
-            if !share_target::handle_activation().map_err(io::Error::other)? {
-                Command::new(owner).args(env::args_os().skip(1)).spawn()?;
+            if let Some(status) = activate().map_err(BootstrapError::Activation)? {
+                return Ok(status);
             }
+            Command::new(owner)
+                .args(env::args_os().skip(1))
+                .spawn()
+                .map_err(BootstrapError::Launch)?;
             return Ok(ExitCode::SUCCESS);
         }
     };
@@ -72,10 +137,10 @@ fn start(diagnostic: bool) -> io::Result<ExitCode> {
     // SAFETY: Setup installs the runtime at this absolute path and its entry
     // point takes no arguments. It is invoked once on the main thread.
     unsafe {
-        let runtime = ManuallyDrop::new(Library::new(&path).map_err(io::Error::other)?);
+        let runtime = ManuallyDrop::new(Library::new(&path).map_err(BootstrapError::RuntimeLoad)?);
         let main = runtime
             .get::<DesktopMain>(ENTRY)
-            .map_err(io::Error::other)?;
+            .map_err(BootstrapError::RuntimeLoad)?;
         Ok(if main() == 0 {
             ExitCode::SUCCESS
         } else {

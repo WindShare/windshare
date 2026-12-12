@@ -6495,6 +6495,7 @@ dependencies = [
 name = "windshare-desktop"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-channel",
  "dirs",
  "getrandom 0.4.3",

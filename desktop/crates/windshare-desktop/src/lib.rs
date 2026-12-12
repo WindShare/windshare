@@ -130,7 +130,7 @@ pub fn run_desktop() -> std::process::ExitCode {
             #[cfg(feature = "motion-profile")]
             let _capture = profiling::start();
             match run(arguments) {
-                Ok(()) => std::process::ExitCode::SUCCESS,
+                Ok(status) => status,
                 Err(error) => report_main_error(&error),
             }
         }
@@ -224,18 +224,17 @@ fn report_host_identity() {
     let _ = writeln!(std::io::stdout(), "{report}");
 }
 
-fn run(arguments: StandardArgs) -> Result<(), MainError> {
+fn run(arguments: StandardArgs) -> Result<std::process::ExitCode, MainError> {
     let pre_parse_kind = arguments.kind();
     #[cfg(windows)]
     if pre_parse_kind != LaunchKind::Diagnostic
-        && windshare_activation::windows::share_target::handle_activation().map_err(|error| {
-            MainError::Owned {
+        && let Some(status) = windshare_activation::windows::share_target::handle_activation()
+            .map_err(|error| MainError::Owned {
                 error: live::RunError::Launch(error.to_string()),
                 kind: pre_parse_kind,
-            }
-        })?
+            })?
     {
-        return Ok(());
+        return Ok(status);
     }
     let cwd = std::env::current_dir().map_err(|error| MainError::Owned {
         error: live::RunError::Launch(error.to_string()),
@@ -256,22 +255,18 @@ fn run(arguments: StandardArgs) -> Result<(), MainError> {
             report_host_identity();
             Ok(())
         }
+        #[cfg(windows)]
         Launch::IdentityCheck => {
-            #[cfg(windows)]
-            return windshare_activation::windows::identity_check().map_err(|error| {
-                MainError::Owned {
-                    error: live::RunError::Launch(error.to_string()),
-                    kind,
-                }
-            });
-            #[cfg(not(windows))]
-            Err(MainError::Owned {
-                error: live::RunError::Launch(
-                    "Package identity is only supported on Windows".into(),
-                ),
+            windshare_activation::windows::identity_check().map_err(|error| MainError::Owned {
+                error: live::RunError::Launch(error.to_string()),
                 kind,
             })
         }
+        #[cfg(not(windows))]
+        Launch::IdentityCheck => Err(MainError::Owned {
+            error: live::RunError::Launch("Package identity is only supported on Windows".into()),
+            kind,
+        }),
         Launch::Application {
             activation,
             compact,
@@ -280,7 +275,8 @@ fn run(arguments: StandardArgs) -> Result<(), MainError> {
             run_preview(compact, delay_ms);
             Ok(())
         }
-    }
+    }?;
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 fn run_preview(compact: bool, share_delay_ms: u64) {

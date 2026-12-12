@@ -10,6 +10,29 @@ const ACTIVE: &str = "windshare-active";
 
 pub const REPAIR_MESSAGE: &str = "Could not start WindShare. Run Setup to repair the installation.";
 
+/// Only failures resolving or loading installed components are evidence for repair.
+/// A sharing violation or denied access can also prevent a healthy build from starting.
+pub fn needs_repair(error: &io::Error) -> bool {
+    use windows::Win32::Foundation::{
+        ERROR_BAD_EXE_FORMAT, ERROR_DLL_NOT_FOUND, ERROR_INVALID_DLL, ERROR_MOD_NOT_FOUND,
+        ERROR_PROC_NOT_FOUND, WIN32_ERROR,
+    };
+
+    const BROKEN_BINARY: &[WIN32_ERROR] = &[
+        ERROR_MOD_NOT_FOUND,
+        ERROR_DLL_NOT_FOUND,
+        ERROR_PROC_NOT_FOUND,
+        ERROR_BAD_EXE_FORMAT,
+        ERROR_INVALID_DLL,
+    ];
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| BROKEN_BINARY.contains(&WIN32_ERROR(code.cast_unsigned())))
+}
+
 /// Resolve the installer's single published generation without enumerating old builds.
 ///
 /// # Errors

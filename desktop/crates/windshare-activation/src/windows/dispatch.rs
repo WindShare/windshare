@@ -99,9 +99,10 @@ impl Transport for Scope {
         executable: &Path,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        Ok(Command::new(executable)
+        Command::new(executable)
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?)
+            .spawn()
+            .map_err(owner_launch_error)
     }
 
     fn foreground_after_spawn(&self) -> ForegroundPresentation {
@@ -110,6 +111,15 @@ impl Transport for Scope {
         // still presents its window upon receiving Activate.
         ForegroundPresentation::Focus
     }
+}
+
+fn owner_launch_error(error: io::Error) -> anyhow::Error {
+    let advice = if installation::needs_repair(&error) {
+        installation::REPAIR_MESSAGE
+    } else {
+        "Could not start WindShare. Try opening it from the Start menu."
+    };
+    anyhow::Error::new(error).context(advice)
 }
 
 /// Hands ownership to a `--dispatch` process before returning to Explorer.
@@ -129,13 +139,7 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         .args(["--dispatch", &endpoint])
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|error| {
-            let advice = match error.kind() {
-                io::ErrorKind::NotFound => installation::REPAIR_MESSAGE,
-                _ => "Could not start WindShare. Try opening it from the Start menu.",
-            };
-            anyhow::Error::new(error).context(advice)
-        })?;
+        .map_err(owner_launch_error)?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
     let result = (|| -> Result<(), HandoffSendError> {
         pipe.accept(deadline)

@@ -25,7 +25,7 @@ name = "windows_dispatch_tests"
 required-features = ["windows-installer"]
 
 [features]
-windows-installer = ["dep:libloading", "dep:windows"]
+windows-installer = ["dep:anyhow", "dep:libloading", "dep:windows"]
 motion-profile = ["gpui/profiler"]
 
 [lints]
@@ -49,6 +49,7 @@ tracing-subscriber.workspace = true
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
+anyhow = { workspace = true, optional = true }
 libloading = { version = "0.8.9", optional = true }
 windows = { version = "0.62.2", optional = true, features = ["Win32_System_Com", "Win32_UI_Shell"] }
 

@@ -3,7 +3,10 @@ use super::{
     provenance::{AcquisitionContext, Provenance, SAVE_LOCALLY},
 };
 use crate::{Activation, EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
-use std::time::{Duration, Instant};
+use std::{
+    process::ExitCode,
+    time::{Duration, Instant},
+};
 use windows::{
     ApplicationModel::{
         Activation::{ActivationKind, IShareTargetActivatedEventArgs},
@@ -19,10 +22,17 @@ use windows_future::{AsyncStatus, IAsyncOperation};
 const ACQUISITION_TIMEOUT: Duration = Duration::from_secs(30);
 const ACQUISITION_POLL: Duration = Duration::from_millis(20);
 
-/// Owns Windows share objects on a dedicated MTA through acquisition and handoff.
+#[cfg(test)]
+#[path = "share_target_tests.rs"]
+mod tests;
+
+/// A share target owns the process through acquisition and handoff. Only a
+/// non-share launch returns `None` to continue normal startup.
+///
 /// # Errors
-/// Returns acquisition or application acceptance errors after notifying Windows.
-pub fn handle_activation() -> anyhow::Result<bool> {
+/// Returns failures that still need a local reporter. When Windows accepts
+/// the error, the process must exit unsuccessfully without a second dialog.
+pub fn handle_activation() -> anyhow::Result<Option<ExitCode>> {
     std::thread::Builder::new()
         .name("windshare-share-target".into())
         .spawn(handle_on_mta)?
@@ -30,19 +40,19 @@ pub fn handle_activation() -> anyhow::Result<bool> {
         .map_err(|_| anyhow::anyhow!("Windows share acquisition failed"))?
 }
 
-fn handle_on_mta() -> anyhow::Result<bool> {
+fn handle_on_mta() -> anyhow::Result<Option<ExitCode>> {
     let _apartment = super::handles::Apartment::new(RO_INIT_MULTITHREADED)?;
     tracing::info!(event = "activation.inspecting_system_arguments");
     if Package::Current().is_err() {
-        return Ok(false);
+        return Ok(None);
     }
     let Ok(arguments) = AppInstance::GetActivatedEventArgs() else {
-        return Ok(false);
+        return Ok(None);
     };
     let kind = arguments.Kind()?;
     tracing::info!(event = "activation.system_arguments", kind = kind.0);
     if kind != ActivationKind::ShareTarget {
-        return Ok(false);
+        return Ok(None);
     }
     let intent_id = IntentId::new();
     let operation = arguments
@@ -50,11 +60,24 @@ fn handle_on_mta() -> anyhow::Result<bool> {
         .ShareOperation()?;
     operation.ReportStarted()?;
     let result = acquire_and_handoff(&operation, intent_id);
-    if let Err(error) = &result {
-        tracing::error!(event = "activation.system_share_failed", %intent_id, %error);
-        let _ = operation.ReportError(&format!("{error:#}").into());
-    }
-    result.map(|()| true)
+    finish_share(intent_id, result, |message| {
+        operation.ReportError(&message.into())
+    })
+    .map(Some)
+}
+
+fn finish_share(
+    intent_id: IntentId,
+    result: anyhow::Result<()>,
+    report_error: impl FnOnce(&str) -> windows::core::Result<()>,
+) -> anyhow::Result<ExitCode> {
+    let Err(error) = result else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let report = report_error(&format!("{error:#}"));
+    tracing::error!(event = "activation.system_share_failed", %intent_id, %error,
+        reported = report.is_ok(), report_error = ?report.as_ref().err());
+    report.map(|()| ExitCode::FAILURE).map_err(|_| error)
 }
 
 fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyhow::Result<()> {

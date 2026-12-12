@@ -51,6 +51,29 @@ fn cargo_and_sparse_activation_locate_their_respective_owners() {
 }
 
 #[test]
+fn repair_requires_evidence_of_a_missing_or_invalid_component() {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+        ERROR_SHARING_VIOLATION,
+    };
+
+    for code in [
+        ERROR_MOD_NOT_FOUND,
+        ERROR_PROC_NOT_FOUND,
+        ERROR_BAD_EXE_FORMAT,
+    ] {
+        assert!(needs_repair(&io::Error::from_raw_os_error(
+            code.0.cast_signed()
+        )));
+    }
+    for code in [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION] {
+        assert!(!needs_repair(&io::Error::from_raw_os_error(
+            code.0.cast_signed()
+        )));
+    }
+}
+
+#[test]
 fn selector_only_accepts_a_single_installed_generation() {
     for invalid in [
         "",
