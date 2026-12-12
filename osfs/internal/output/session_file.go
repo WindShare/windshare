@@ -85,9 +85,8 @@ func (s *Session) BeginFile(
 
 	// 3. Check existing partial progress in the journal.
 	if partial, hasPartial := s.op.journal.lookupPartial(canonicalPath); hasPartial {
-		switch partial.BlockedReason {
-		case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
-			return s.retryBlockedPublicationLocked(ctx, binding, parent, physLeaf, partial)
+		if partial.requiresExclusiveCreate() {
+			return s.retryPublicationLocked(ctx, binding, parent, physLeaf, partial)
 		}
 		return s.resumePartialFileLocked(ctx, file, binding, parent, physLeaf, partial)
 	}
@@ -116,10 +115,14 @@ func (s *Session) beginFreshFileLocked(
 
 	partName := partFileName(target.FileID(), target.Locator().Digest())
 	_ = removeChild(s.op.opDir, partName, false)
-	return s.createStageLocked(ctx, binding, canonicalPath, parent, physLeaf, partName)
+	stage := stagedFile{dir: s.op.opDir, name: partName}
+	if err := stage.ensureWriter(); err != nil {
+		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "create staged file", err)
+	}
+	return s.startEmptyFileLocked(binding, canonicalPath, parent, physLeaf, stage)
 }
 
-func (s *Session) retryBlockedPublicationLocked(
+func (s *Session) retryPublicationLocked(
 	ctx context.Context,
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
@@ -134,6 +137,12 @@ func (s *Session) retryBlockedPublicationLocked(
 	}
 	target := binding.Target()
 	if kind != EntryAbsent {
+		if partial.BlockedReason == 0 {
+			partial.BlockedReason = transfer.ItemBlockOwnedObjectUnknown
+			if err := s.op.journal.recordPartial(partial, true); err != nil {
+				return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record displaced retry", err))
+			}
+		}
 		return s.blockFileLocked(partial.Path, target, partial.BlockedReason)
 	}
 	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
@@ -146,34 +155,34 @@ func (s *Session) retryBlockedPublicationLocked(
 		}
 		return s.settleCollisionLocked(partial.Path, target)
 	}
-	partName := partFileName(target.FileID(), target.Locator().Digest())
-	return s.createStageLocked(ctx, binding, partial.Path, parent, physLeaf, partName)
+	// A cleared block grants permission to create, never to adopt a pathname.
+	// Until data arrives there is no stage to lose on pause or process exit.
+	stage := stagedFile{dir: s.op.opDir, name: partFileName(target.FileID(), target.Locator().Digest())}
+	pending := newPartialEntry(binding, partial.Path, stage.name)
+	if err := s.op.journal.recordPartial(pending, true); err != nil {
+		s.traceCheckpointDecision(pending.FileID, "failed", "retry_pending", err)
+		return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record pending retry", err))
+	}
+	s.traceCheckpointDecision(pending.FileID, "reconciled", "retry_pending", nil)
+	return s.startEmptyFileLocked(binding, partial.Path, parent, physLeaf, stage)
 }
 
-func (s *Session) createStageLocked(
-	ctx context.Context,
+func (s *Session) startEmptyFileLocked(
 	binding transfer.MaterializedFileBinding,
 	canonicalPath string,
 	parent fileParent,
-	physLeaf, partName string,
+	physLeaf string,
+	stage stagedFile,
 ) (transfer.FileStart, error) {
-	partFile, err := openChildFile(s.op.opDir, partName, os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
-	if err != nil {
-		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "create staged file", err)
-	}
 	emptyRanges, _ := content.NewRangeSet(nil)
 	durable, err := transfer.VerifyRestartRanges(binding, 0, emptyRanges)
 	if err != nil {
-		_ = partFile.Close()
-		_ = removeChild(s.op.opDir, partName, false)
-		return transfer.FileStart{}, err
+		return transfer.FileStart{}, errors.Join(err, stage.abortCreation())
 	}
-	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, partName, partFile, emptyRanges, 0)
+	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, stage, emptyRanges, 0)
 	start, err := transfer.NewFileTransactionStart(tx, durable)
 	if err != nil {
-		_ = partFile.Close()
-		_ = removeChild(s.op.opDir, partName, false)
-		return transfer.FileStart{}, err
+		return transfer.FileStart{}, errors.Join(err, stage.abortCreation())
 	}
 	s.registerActiveFileLocked(canonicalPath, tx)
 	return start, nil
@@ -358,7 +367,8 @@ func (s *Session) admitRecoveredTransactionLocked(
 		_ = partFile.Close()
 		return transfer.FileStart{}, err
 	}
-	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, partName, partFile, persisted, checkpointGen)
+	stage := stagedFile{dir: s.op.opDir, name: partName, file: partFile}
+	tx := newFileTransaction(s, binding, canonicalPath, parent, physLeaf, stage, persisted, checkpointGen)
 	start, err := transfer.NewFileTransactionStart(tx, durable)
 	if err != nil {
 		_ = partFile.Close()

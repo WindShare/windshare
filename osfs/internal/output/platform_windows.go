@@ -474,7 +474,7 @@ func removeChild(parent *Dir, name string, isDir bool) error {
 	return nil
 }
 
-func unlinkVerifiedMarker(dir *Dir, name string, marker *os.File) error {
+func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
 	h, err := ntCreateAt(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, windowsSyncFileOpts)
 	if err != nil {
 		return err
@@ -484,8 +484,8 @@ func unlinkVerifiedMarker(dir *Dir, name string, marker *os.File) error {
 	if err != nil {
 		return err
 	}
-	defer runtime.KeepAlive(marker)
-	if err := requireSameWindowsFile(windows.Handle(marker.Fd()), h, info); err != nil {
+	defer runtime.KeepAlive(expected)
+	if err := requireSameWindowsFile(windows.Handle(expected.Fd()), h, info); err != nil {
 		return err
 	}
 	return deleteOpenHandle(h)

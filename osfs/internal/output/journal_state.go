@@ -98,6 +98,27 @@ type partialEntry struct {
 	Fingerprint   [stageFingerprintBytes]byte
 }
 
+func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName string) partialEntry {
+	desc := binding.Descriptor()
+	return partialEntry{
+		FileID: desc.FileID(), Path: path, PartName: partName,
+		Revision: desc.FileRevision(), Metadata: desc.SourceMetadata(), ExactSize: desc.ExactSize(),
+	}
+}
+
+// Generation zero has no checkpoint. Its part name is a guarded slot, not
+// evidence that any file found there belongs to this download.
+func (p partialEntry) requiresExclusiveCreate() bool {
+	switch p.BlockedReason {
+	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
+		return true
+	case 0:
+		return p.CheckpointGen == 0 && len(p.Ranges) == 0
+	default:
+		return false
+	}
+}
+
 // publishingEntry records a completed staged file just before its no-replace
 // rename so restart recovery can reconcile a lost delivery receipt without
 // re-downloading or overwriting a foreign destination file.

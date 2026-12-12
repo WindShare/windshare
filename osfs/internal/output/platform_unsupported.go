@@ -16,7 +16,7 @@ func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
 	return resultRootIdentity{}, ErrUnsupportedOutput
 }
 
-func unlinkVerifiedMarker(*Dir, string, *os.File) error { return ErrUnsupportedOutput }
+func unlinkVerifiedFile(*Dir, string, *os.File) error { return ErrUnsupportedOutput }
 
 func openDirHandle(string) (*Dir, error)                      { return nil, ErrUnsupportedOutput }
 func openVerifiedDirHandle(string, os.FileInfo) (*Dir, error) { return nil, ErrUnsupportedOutput }

@@ -61,7 +61,69 @@ type stagedFile struct {
 	file *os.File
 }
 
+// A retry can hold an exclusive-create intent without owning a file. Closing
+// invalidates the directory as well, so a failed commit cannot reopen a writer.
+func (s *stagedFile) closed() bool { return s.file == nil && s.dir == nil }
+
+func (s *stagedFile) ensureWriter() error {
+	if s.file != nil {
+		return nil
+	}
+	if s.dir == nil {
+		return fs.ErrClosed
+	}
+	file, err := openChildFile(s.dir, s.name, os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	if err != nil {
+		return err
+	}
+	s.file = file
+	return nil
+}
+
+func (s *stagedFile) writeAt(data []byte, offset int64) error {
+	if s.file != nil {
+		_, err := s.file.WriteAt(data, offset)
+		return err
+	}
+	if err := s.ensureWriter(); err != nil {
+		return err
+	}
+	if _, err := s.file.WriteAt(data, offset); err != nil {
+		// A failed first write has no accepted ranges. Keep the guarded slot
+		// retryable, but never remove an entry that displaced our writer.
+		return errors.Join(err, s.abortCreation())
+	}
+	return nil
+}
+
+func (s *stagedFile) abortCreation() error {
+	if s.file == nil {
+		return s.close()
+	}
+	return errors.Join(unlinkVerifiedFile(s.dir, s.name, s.file), s.close())
+}
+
+// A pending retry owns no directory entry. Removing its guard while occupied
+// would allow a later fresh start to unlink the replacement.
+func (s *stagedFile) retire() error {
+	if s.file != nil {
+		return unlinkVerifiedFile(s.dir, s.name, s.file)
+	}
+	if s.dir == nil {
+		return fs.ErrClosed
+	}
+	kind, _, err := lstatChild(s.dir, s.name)
+	if err != nil {
+		return err
+	}
+	if kind != EntryAbsent {
+		return errStageDisplaced
+	}
+	return nil
+}
+
 func (s *stagedFile) close() error {
+	s.dir = nil
 	if s.file == nil {
 		return nil
 	}
@@ -214,7 +276,7 @@ func removeResultMarker(dir *Dir, res receivecontract.DestinationReservation) (r
 	if err != nil {
 		return err
 	}
-	if err := unlinkVerifiedMarker(dir, resultMarkerName(res), f); err != nil {
+	if err := unlinkVerifiedFile(dir, resultMarkerName(res), f); err != nil {
 		if errors.Is(err, errStageDisplaced) || errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}

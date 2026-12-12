@@ -329,12 +329,12 @@ func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int
 	return nil
 }
 
-func unlinkVerifiedMarker(dir *Dir, name string, marker *os.File) error {
+func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
 	var original unix.Stat_t
-	if err := unix.Fstat(int(marker.Fd()), &original); err != nil {
+	if err := unix.Fstat(int(expected.Fd()), &original); err != nil {
 		return err
 	}
-	defer runtime.KeepAlive(marker)
+	defer runtime.KeepAlive(expected)
 	if err := requireStageEntry(dir, name, &original); err != nil {
 		return err
 	}
