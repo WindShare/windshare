@@ -81,4 +81,7 @@ fn main() {
 }
 
 #[cfg(not(windows))]
-fn main() {}
+fn main() -> std::process::ExitCode {
+    eprintln!("windshare-probe requires Windows");
+    std::process::ExitCode::FAILURE
+}

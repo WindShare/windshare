@@ -27,7 +27,10 @@ use windshare_activation::{
 mod tests;
 
 #[cfg(not(windows))]
-fn main() {}
+fn main() -> std::process::ExitCode {
+    eprintln!("windshare-bootstrap requires Windows");
+    std::process::ExitCode::FAILURE
+}
 
 #[cfg(windows)]
 #[derive(Debug)]
