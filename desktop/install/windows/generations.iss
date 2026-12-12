@@ -138,13 +138,23 @@ begin
   until not DirExists(Payload(Result));
 end;
 
-function OwnedPayload(const Dir: String): Boolean;
+// A sparse build can have shell integration disabled. The registration mode
+// in the selector cannot tell us which files that build installed.
+function PayloadKind(const Dir: String): String;
 var
-  Owner: AnsiString;
+  Receipt: AnsiString;
+  Marker, Kind, Mode: String;
 begin
-  Result := PlainDirectory(Dir) and ((GetFileAttributesW(Dir + '\.windshare') and REPARSE_POINT) = 0) and
-    LoadStringFromFile(Dir + '\.windshare', Owner) and
-    (String(Owner) = DesktopAppId);
+  Result := '';
+  Marker := Dir + '\.windshare';
+  if not PlainDirectory(Dir) or ((GetFileAttributesW(Marker) and REPARSE_POINT) <> 0) or
+    not LoadStringFromFile(Marker, Receipt) then
+    Exit;
+  Mode := GenerationMode(ExtractFileName(Dir));
+  Kind := Copy(String(Receipt), Length(DesktopAppId) + 2, Length(Receipt));
+  if ((Mode = 'none') or (Mode = Kind)) and (String(Receipt) = DesktopAppId + ':' + Kind) and
+    ((Kind = 'classic') or (Kind = 'manifest') or (Kind = 'msix')) then
+    Result := Kind;
 end;
 
 function OnlyExtension(const Dir: String): Boolean;
@@ -152,7 +162,7 @@ var
   Entry: TFindRec;
 begin
   Result := False;
-  if not OwnedPayload(Dir) or not FindFirst(AddBackslash(Dir) + '*', Entry) then
+  if (PayloadKind(Dir) = '') or not FindFirst(AddBackslash(Dir) + '*', Entry) then
     Exit;
   try
     repeat
@@ -216,16 +226,58 @@ begin
     ' reason=' + Reason + ' win32=' + IntToStr(Code));
 end;
 
+// MakePRI already records exactly which images the package ships. The list
+// lives in a writable directory, so accept only direct PNG children of Assets.
+procedure RetireAssets(const Name: String; var Deferred: Boolean);
+var
+  Dir, Receipt, Asset, Leaf: String;
+  Files: TArrayOfString;
+  I: Integer;
+  ImagesBusy: Boolean;
+begin
+  Dir := Payload(Name);
+  Receipt := Dir + '\resources.resfiles';
+  if not FileExists(Receipt) then
+    Exit;
+  if ((GetFileAttributesW(Receipt) and REPARSE_POINT) <> 0) or
+    not LoadStringsFromFile(Receipt, Files) then
+  begin
+    Deferred := True;
+    Trace('retire_deferred', 'generation=' + Name + ' reason=asset_receipt_unreadable');
+    Exit;
+  end;
+  ImagesBusy := False;
+  if PlainDirectory(Dir + '\Assets') then
+  begin
+    for I := 0 to GetArrayLength(Files) - 1 do
+    begin
+      Asset := Files[I];
+      Leaf := ExtractFileName(Asset);
+      if (Asset <> 'Assets\' + Leaf) or (Pos('/', Leaf) <> 0) or
+        (Pos(':', Leaf) <> 0) or (ExtractFileExt(Leaf) <> '.png') then
+        Continue;
+      RetireFile(Name, Asset, ImagesBusy);
+    end;
+    RemoveDir(Dir + '\Assets');
+  end;
+  // Keep the receipt for a later sweep only when its own files need a retry.
+  if ImagesBusy then
+    Deferred := True
+  else
+    RetireFile(Name, 'resources.resfiles', Deferred);
+end;
+
 procedure Retire(const Name: String);
 var
-  Dir, Marker: String;
+  Dir, Marker, Kind: String;
   Deferred: Boolean;
 begin
   if not ValidGeneration(Name) or not PlainDirectory(Versions) then
     Exit;
   Dir := Payload(Name);
   Marker := Dir + '\.windshare';
-  if not OwnedPayload(Dir) then
+  Kind := PayloadKind(Dir);
+  if Kind = '' then
     Exit;
   if HasRunningAppFiles(Dir) then
   begin
@@ -242,21 +294,24 @@ begin
   RetireFile(Name, 'windshare_host.dll', Deferred);
   RetireFile(Name, 'windshare_shell.dll', Deferred);
   RetireFile(Name, 'windshare.ico', Deferred);
-  RetireFile(Name, 'resources.pri', Deferred);
-  RetireFile(Name, 'identity.msix', Deferred);
-  RetireFile(Name, 'register-identity.ps1', Deferred);
-  if PlainDirectory(Dir + '\identity') then
+  if Kind <> 'classic' then
   begin
-    RetireFile(Name, 'identity\identity.json', Deferred);
-    RetireFile(Name, 'identity\AppxManifest.xml', Deferred);
-    if PlainDirectory(Dir + '\identity\microsoft.system.package.metadata') then
-      DelTree(Dir + '\identity\microsoft.system.package.metadata', True, True, True);
-    RemoveDir(Dir + '\identity');
-  end;
-  if PlainDirectory(Dir + '\Assets') then
-  begin
-    DelTree(Dir + '\Assets\logo-*.png', False, True, False);
-    RemoveDir(Dir + '\Assets');
+    RetireFile(Name, 'resources.pri', Deferred);
+    RetireFile(Name, 'register-identity.ps1', Deferred);
+    if Kind = 'msix' then
+      RetireFile(Name, 'identity.msix', Deferred);
+    if PlainDirectory(Dir + '\identity') then
+    begin
+      RetireFile(Name, 'identity\identity.json', Deferred);
+      if Kind = 'manifest' then
+      begin
+        RetireFile(Name, 'identity\AppxManifest.xml', Deferred);
+        if PlainDirectory(Dir + '\identity\microsoft.system.package.metadata') then
+          RemoveDir(Dir + '\identity\microsoft.system.package.metadata');
+      end;
+      RemoveDir(Dir + '\identity');
+    end;
+    RetireAssets(Name, Deferred);
   end;
   if not Deferred then
   begin

@@ -19,26 +19,6 @@ begin
   Result := True;
 end;
 
-function ShouldSkipPage(PageID: Integer): Boolean;
-begin
-  // The native picker sits before the options page. Only navigate to it via
-  // Change location, keeping Inno's path validation and folder browser intact.
-  Result := (PageID = wpSelectDir) and
-    ((WizardForm.CurPageID <> wpSelectTasks) or (InstalledDirectory <> ''));
-  if (PageID = wpFinished) and (CommitFailure <> cfNone) then
-    Result := True;
-end;
-
-procedure CurPageChanged(CurPageID: Integer);
-begin
-  if CurPageID = wpSelectTasks then
-    ShowInstallOptions;
-#ifndef SparsePackage
-  if CurPageID = wpFinished then
-    ShowClassicWin11ContextMenuHint;
-#endif
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Rejection: String;
@@ -133,7 +113,7 @@ begin
   begin
     if not ForceDirectories(Versions) or not PlainDirectory(Versions) or
       not CreateDir(Payload(Candidate)) or
-      not SaveStringToFile(Payload(Candidate) + '\.windshare', DesktopAppId, False) then
+      not SaveStringToFile(Payload(Candidate) + '\.windshare', DesktopAppId + ':' + PackageMode, False) then
     begin
       ReportFailure('prepare', 'create_payload_failed', RecoveryName);
       SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);

@@ -35,8 +35,8 @@ english.RemoveAnyway=Choose Retry to try again or Abort to cancel. Ignore contin
 chinesesimplified.RemoveAnyway=选择“重试”以再次尝试，或选择“中止”取消卸载。选择“忽略”将继续卸载，分享入口可能会保留。
 english.Downgrade=A newer version of WindShare is already installed. Use the latest installer.
 chinesesimplified.Downgrade=已安装更高版本的 WindShare，请使用最新的安装包。
-english.VersionUnknown=Could not verify the installed version. Check the original installation or uninstall WindShare from Windows Settings before reinstalling.
-chinesesimplified.VersionUnknown=无法确认原有版本。请检查原安装目录，或从 Windows 设置卸载 WindShare 后重新安装。
+english.VersionUnknown=Windows could not verify the installed version. To replace it anyway, run Setup with /ALLOWDOWNGRADE=1.
+chinesesimplified.VersionUnknown=无法确认已安装的版本。如需强制替换，请使用 /ALLOWDOWNGRADE=1 运行安装程序。
 english.InstallRecordError=Could not confirm the WindShare installation folder. Check that the original folder and its files are accessible, then retry.
 chinesesimplified.InstallRecordError=无法确认 WindShare 安装目录。请检查原安装目录及其中的文件是否可以访问，然后重试。
 english.PrepareFailed=Could not prepare the new WindShare folder. Check free space and folder permissions, then retry.

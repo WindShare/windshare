@@ -92,6 +92,7 @@ export function renderInnoScript({
   ];
   if (isSparseMsix) {
     files.push(
+      `Source: "${escapedStaging}\\resources.resfiles"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
       `Source: "${escapedStaging}\\resources.pri"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
       `Source: "${escapedStaging}\\register-identity.ps1"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
       `Source: "${escapedStaging}\\identity\\identity.json"; DestDir: "{code:CandidateDir}\\identity"; Flags: ignoreversion uninsneveruninstall`,
@@ -209,5 +210,6 @@ const
 #include "${installerSources}installation.iss"
 #include "${installerSources}activation.iss"
 #include "${installerSources}lifecycle.iss"
+#include "${installerSources}wizard.iss"
 `;
 }

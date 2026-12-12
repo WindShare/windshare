@@ -157,33 +157,3 @@ begin
     Exit;
   end;
 end;
-
-#ifndef SparsePackage
-procedure ShowClassicWin11ContextMenuHint;
-var
-  Caption, ClickFinish: String;
-  Delta: Integer;
-begin
-  if WizardSilent() or (not IsWindows11OrNewer) or (GenerationMode(Candidate) <> 'classic') then
-    Exit;
-  Caption := WizardForm.FinishedLabel.Caption;
-  if Pos(CustomMessage('ClassicHint'), Caption) > 0 then
-    Exit;
-  ClickFinish := SetupMessage(msgClickFinish);
-  // Insert before "Click Finish to exit Setup." so Inno's trailing newline above RunList stays intact.
-  if (ClickFinish <> '') and (Pos(ClickFinish, Caption) > 0) then
-    StringChangeEx(Caption, ClickFinish, CustomMessage('ClassicHint') + #13#10#13#10 + ClickFinish, True)
-  else
-    Caption := TrimRight(Caption) + #13#10#13#10 + CustomMessage('ClassicHint') + #13#10;
-  WizardForm.FinishedLabel.Caption := Caption;
-  Delta := WizardForm.FinishedLabel.AdjustHeight;
-  if Delta <> 0 then
-  begin
-    WizardForm.RunList.Top := WizardForm.RunList.Top + Delta;
-    if WizardForm.RunList.Height > Delta then
-      WizardForm.RunList.Height := WizardForm.RunList.Height - Delta;
-  end;
-  Trace('classic_hint', 'shown=1');
-end;
-
-#endif

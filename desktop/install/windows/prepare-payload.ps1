@@ -106,9 +106,8 @@ try {
         Set-Content -LiteralPath $resourceFiles -Encoding utf8
     Invoke-Sdk 'makepri.exe' @('new', '/pr', $Directory, '/mn', (Join-Path $identityDirectory 'AppxManifest.xml'), '/cf', $resourceConfig, '/of', (Join-Path $Directory 'resources.pri'), '/o')
 } finally {
-    foreach ($temporary in @($resourceConfig, $resourceFiles)) {
-        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
-    }
+    # Keep MakePRI's input as the exact asset receipt for this generation, even across mode changes.
+    if (Test-Path -LiteralPath $resourceConfig) { Remove-Item -LiteralPath $resourceConfig }
 }
 if ($sparsePackageMode -eq 'development-manifest') {
     if ($metadata.channel -ne 'development') {

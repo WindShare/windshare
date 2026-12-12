@@ -57,36 +57,3 @@ begin
   if Result <> '' then
     Trace('destination_rejected', 'reason=folder_conflict');
 end;
-
-function NextButtonClick(CurPageID: Integer): Boolean;
-var
-  Problem: String;
-begin
-  Result := True;
-  // Interactive users can correct a conflict in place. PrepareToInstall checks all
-  // entry points again, including /DIR, /LOADINF and unattended installs.
-  if WizardSilent or ((CurPageID <> wpSelectDir) and (CurPageID <> wpSelectTasks)) then
-    Exit;
-  Problem := DestinationError(WizardDirValue);
-  if Problem <> '' then
-  begin
-    MsgBox(Problem, mbError, MB_OK);
-    Result := False;
-  end;
-end;
-
-procedure ShowInstallOptions;
-var
-  Delta: Integer;
-begin
-  // Inno restores task selections automatically when returning from its folder picker.
-  WizardForm.BackButton.Caption := CustomMessage('ChangeFolder');
-  WizardForm.SelectTasksLabel.ShowAccelChar := False;
-  WizardForm.SelectTasksLabel.Caption := CustomMessage('Location') + #13#10 + WizardDirValue;
-  if not CanOfferContextMenu then
-    WizardForm.SelectTasksLabel.Caption := WizardForm.SelectTasksLabel.Caption + #13#10#13#10 +
-      CustomMessage('ClassicUnavailable');
-  Delta := WizardForm.SelectTasksLabel.AdjustHeight;
-  WizardForm.TasksList.Top := WizardForm.TasksList.Top + Delta;
-  WizardForm.TasksList.Height := WizardForm.TasksList.Height - Delta;
-end;

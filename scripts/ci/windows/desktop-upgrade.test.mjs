@@ -106,7 +106,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
 
   t.after(async () => {
     try {
-      if (existsSync(uninstall) && existsSync(selector)) run(uninstall, [], log);
+      if (existsSync(uninstall) && existsSync(join(app, 'desktop.id'))) run(uninstall, [], log);
       for (const file of [startShortcut, desktopShortcut, state]) {
         assert.equal(existsSync(file), false, file);
       }
@@ -119,9 +119,15 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   });
   stageProbe(staging, identity);
 
-  function build(version, content, { channel = 'release', architecture = process.arch } = {}) {
+  function build(version, content, { channel = 'release', registrationMode = 'classic', architecture = process.arch } = {}) {
+    if (registrationMode === 'sparse-msix') {
+      mkdirSync(join(staging, 'Assets'));
+      for (const file of ['resources.pri', 'identity/identity.json', 'identity/AppxManifest.xml',
+        'register-identity.ps1', 'Assets/logo-44.png']) writeFileSync(join(staging, file), 'fixture');
+      writeFileSync(join(staging, 'resources.resfiles'), '\uFEFFAssets\\logo-44.png\r\n');
+    }
     const { config, displayVersion } = resolveWindowsPackagingPlan({
-      channel, registrationMode: 'classic', packageVersion: version, architecture,
+      channel, registrationMode, packageVersion: version, architecture,
     });
     const outputBaseName = 'setup-' + content + '-' + channel;
     const script = renderInnoScript({
@@ -191,7 +197,7 @@ test('failed file copy, host validation and publication preserve the installed g
   // alongside it still disqualifies the directory, even with the right receipt.
   const retired = join(app, 'versions', '1.0.0.0-123-classic');
   mkdirSync(retired, { recursive: true });
-  writeFileSync(join(retired, '.windshare'), identity);
+  writeFileSync(join(retired, '.windshare'), identity + ':classic');
   writeFileSync(join(retired, 'windshare_shell.dll'), 'retired');
   const foreign = join(retired, 'unrelated');
   writeFileSync(foreign, 'preserve');
@@ -259,6 +265,16 @@ test('failed file copy, host validation and publication preserve the installed g
   } finally { chmodSync(retiredDll, 0o666); }
   const current = dir();
   verify(current, 'new');
+  // An absent selector must not turn an existing installation into a fresh one.
+  unlinkSync(selector);
+  assert.match(install(old, preflightRejected), /reason=downgrade\b/u);
+  assert.equal(existsSync(selector), false);
+  assert.ok(existsSync(join(current, 'windshare.exe')));
+  const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
+  execFileSync('reg.exe', ['delete', uninstallKey, '/v', 'DisplayVersion', '/f', '/reg:64'], quiet);
+  assert.match(install(old, preflightRejected), /reason=version_unknown\b/u);
+  // A stamped release uses a three-part display version.
+  execFileSync('reg.exe', ['add', uninstallKey, '/v', 'DisplayVersion', '/d', '1.10.0', '/f', '/reg:64'], quiet);
   writeFileSync(selector, 'bad-record');
   assert.match(install(old, preflightRejected), /reason=downgrade\b/u);
   const receipt = join(app, 'desktop.id');
@@ -292,4 +308,36 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.equal(existsSync(selector), false);
   assert.equal(existsSync(state), false);
   assert.equal(existsSync(join(app, 'versions')), false);
+});
+
+test('cleanup follows installed files across Explorer opt-out and package changes', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { build, dir, install, log, uninstall } = fixture(t);
+  const next = build('1.10.0.0', 'classic');
+  install(next);
+  // Opting out of Explorer does not change the files installed by a sparse build.
+  const classic = dir();
+  mkdirSync(join(classic, 'Assets'));
+  const classicFile = join(classic, 'Assets', 'logo-personal.png');
+  writeFileSync(classicFile, 'mine');
+  const sparseSetup = build('1.10.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
+  install(sparseSetup, 0, '/MERGETASKS=!contextmenu');
+  assert.equal(readFileSync(classicFile, 'utf8'), 'mine');
+  const sparse = dir();
+  const image = join(sparse, 'Assets', 'logo-44.png');
+  assert.ok(existsSync(image));
+  const personal = join(sparse, 'Assets', 'logo-personal.png');
+  writeFileSync(personal, 'mine');
+  const outside = join(sparse, 'logo-outside.png');
+  writeFileSync(outside, 'mine');
+  writeFileSync(join(sparse, 'resources.resfiles'), 'Assets\\..\\logo-outside.png\r\n', { flag: 'a' });
+  install(next, 0, '/MERGETASKS=contextmenu');
+  assert.equal(existsSync(image), false);
+  assert.equal(readFileSync(personal, 'utf8'), 'mine');
+  assert.equal(readFileSync(outside, 'utf8'), 'mine');
+
+  run(uninstall, [], log);
+  assert.equal(readFileSync(personal, 'utf8'), 'mine');
+  assert.equal(readFileSync(classicFile, 'utf8'), 'mine');
 });

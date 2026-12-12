@@ -28,7 +28,7 @@ begin
   if CompareText(Registered, Root) <> 0 then
     Exit;
   RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
-  if ReadActive(Previous) and OwnedPayload(Payload(Previous)) then
+  if ReadActive(Previous) and (PayloadKind(Payload(Previous)) <> '') then
   begin
     Installation := isPublished;
     InstalledVersion := GenerationVersion(Previous);
@@ -41,9 +41,15 @@ begin
     Installation := isDamaged;
     Previous := '';
     InstalledVersion := 'unknown';
-    if StrToVersion(PreviousDisplayVersion, Packed) then
+    // Inno accepts empty and partial versions as zero. Only a complete release
+    // tag or a four-part package version can establish a downgrade boundary.
+    if StrToVersion(PreviousDisplayVersion, Packed) and
+      ((PreviousDisplayVersion = VersionToStr(Packed)) or (PreviousDisplayVersion + '.0' = VersionToStr(Packed))) then
       InstalledVersion := VersionToStr(Packed);
-    Trace('selector_unavailable', 'installed=' + InstalledVersion);
+    if FileExists(ActiveFile) then
+      Trace('selector_unavailable', 'reason=invalid installed=' + InstalledVersion)
+    else
+      Trace('selector_unavailable', 'reason=missing installed=' + InstalledVersion);
   end;
   Result := True;
 end;
@@ -95,7 +101,7 @@ begin
     Exit;
   try
     repeat
-      if ValidGeneration(Entry.Name) and OwnedPayload(Payload(Entry.Name)) and
+      if ValidGeneration(Entry.Name) and (PayloadKind(Payload(Entry.Name)) <> '') and
         not WaitForRunningAppFiles(Payload(Entry.Name), Prompt, Silent) then
       begin
         Result := False;
