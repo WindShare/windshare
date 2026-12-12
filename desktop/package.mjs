@@ -137,7 +137,7 @@ function buildPackageReadme(platform) {
   ];
   if (platform === 'win32') {
     lines.push(
-      'Installed via the WindShare Windows installer (.exe) with windshare.exe and File Explorer integration.',
+      'The Windows installer offers File Explorer integration on compatible systems.',
       'Remove via Windows Settings (Installed apps).',
     );
   } else if (platform === 'linux') {

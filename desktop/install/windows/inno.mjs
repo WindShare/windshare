@@ -143,7 +143,7 @@ Name: "chinesesimplified"; MessagesFile: "${chineseMessages}"
 #include "${installerSources}messages.iss"
 
 [Tasks]
-Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"
+Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"; Check: CanOfferContextMenu
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
@@ -172,12 +172,13 @@ ${isSparseMsix ? '#define SparsePackage' : ''}
 #define IsRelease "${config.channel === 'release' ? 'True' : 'False'}"
 const
   DesktopAppId = '{#DesktopId}';
+  ShellArchitecture = '${config.architecture}';
   UninstallKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + DesktopAppId + '}_is1';
 
 #include "${installerSources}running-files.iss"
 #include "${installerSources}generations.iss"
-#include "${installerSources}destination.iss"
 #include "${installerSources}shell.iss"
+#include "${installerSources}destination.iss"
 #include "${installerSources}lifecycle.iss"
 `;
 }

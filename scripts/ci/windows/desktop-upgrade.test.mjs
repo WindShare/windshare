@@ -23,7 +23,8 @@ function run(exe, args, log, success = true) {
   }
 }
 
-function fixture(root) {
+function fixture(t, { simulateArm64 = false } = {}) {
+  const root = mkdtempSync(join(process.env.LOCALAPPDATA, 'Temp', 'windshare-test-'));
   const identity = randomUUID();
   const staging = join(root, 'stage');
   const name = 'WindShareTest-' + identity;
@@ -51,17 +52,19 @@ function fixture(root) {
   copyFileSync(join(staging, 'windshare.exe'), join(staging, 'windshare-launcher.exe'));
 
   // No real Explorer verb, COM server, profile state or shortcuts enter this test.
-  const shell = readFileSync(new URL('../../../desktop/install/windows/shell.iss', import.meta.url), 'utf8')
+  let shell = readFileSync(new URL('../../../desktop/install/windows/shell.iss', import.meta.url), 'utf8')
     .replaceAll('Software\\Classes\\CLSID\\', 'Software\\' + name + '\\')
     .replaceAll('Software\\Classes\\AllFilesystemObjects\\shell\\', 'Software\\' + name + '\\');
+  // Inject only the OS probe so Setup still owns task selection and persistence.
+  if (simulateArm64) shell = shell.replace('ProcessorArchitecture', 'paArm64');
   writeFileSync(join(root, 'test-shell.iss'), shell);
 
-  function build(version, content, channel = 'release') {
+  function build(version, content, { channel = 'release', architecture = process.arch } = {}) {
     const { config, displayVersion } = resolveWindowsPackagingPlan({
-      channel, registrationMode: 'classic', packageVersion: version,
+      channel, registrationMode: 'classic', packageVersion: version, architecture,
     });
     const outputBaseName = 'setup-' + content + '-' + channel;
-    const script = renderInnoScript({
+    let script = renderInnoScript({
       config: { ...config, innoAppId: identity, clsid: identity, name, displayName: name, verbKey: name,
         installSubdir: name, superShareStateRelPath: 'Temp\\' + basename(root) + '\\activation' },
       displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
@@ -69,23 +72,20 @@ function fixture(root) {
       .replace(/^#include ".*[\\/]shell\.iss"$/mu, '#include "test-shell.iss"')
       .replaceAll('{autoprograms}', root).replaceAll('{autodesktop}', root);
     assert.ok(script.includes('#include "test-shell.iss"'));
+    if (simulateArm64) {
+      // Only the native Arm64 fixture needs a different launch constraint on x64 CI.
+      script = script.replace(/^(ArchitecturesAllowed|ArchitecturesInstallIn64BitMode)=arm64$/gmu, '$1=win64');
+    }
     for (const file of ['windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const path = join(root, 'test.iss');
     writeFileSync(path, '\uFEFF' + script);
     execFileSync(compiler, ['/Q', path], quiet);
     return join(root, outputBaseName + '.exe');
   }
-  return { build, name, identity };
-}
 
-test('failed file copy, host validation and publication preserve the installed generation', {
-  skip: process.platform !== 'win32',
-}, t => {
-  const root = mkdtempSync(join(process.env.LOCALAPPDATA, 'Temp', 'windshare-test-'));
   const app = join(root, 'Desktop App');
   const log = join(root, 'install.log');
   const uninstall = join(app, 'unins000.exe');
-  const { build, name, identity } = fixture(root);
   const selector = join(app, 'windshare-active');
   const state = join(root, 'activation');
   const dir = () => join(app, 'versions', readFileSync(selector, 'utf8'));
@@ -96,6 +96,55 @@ test('failed file copy, host validation and publication preserve the installed g
     spawnSync('reg.exe', ['delete', 'HKCU\\Software\\' + name, '/f', '/reg:64'], quiet);
     await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   });
+  const serverKey = 'HKCU\\Software\\' + name + '\\{' + identity + '}\\InprocServer32';
+  const verbKey = 'HKCU\\Software\\' + name + '\\' + name;
+  return { root, app, build, dir, identity, install, log, name, selector, serverKey, state, verbKey };
+}
+
+test('Arm64 Windows keeps Classic registration native and remembers explicit choices across emulated installs', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, build, dir, install, log, selector, serverKey, verbKey } = fixture(t, { simulateArm64: true });
+  const x64 = build('1.0.0.0', 'emulated', { architecture: 'x64' });
+  const arm64 = build('1.0.0.0', 'native', { architecture: 'arm64' });
+
+  function verifyNoMenu() {
+    assert.ok(existsSync(join(app, 'windshare.exe')));
+    assert.ok(dir().endsWith('-none'));
+    for (const key of [serverKey, verbKey]) {
+      assert.equal(spawnSync('reg.exe', ['query', key, '/reg:64'], quiet).status, 1);
+    }
+  }
+  function verifyNativeMenu() {
+    assert.ok(dir().endsWith('-classic'));
+    const server = execFileSync('reg.exe', ['query', serverKey, '/ve', '/reg:64'], quiet);
+    assert.ok(server.toString().includes(join(dir(), 'windshare_shell.dll')));
+    execFileSync('reg.exe', ['query', verbKey, '/v', 'ExplorerCommandHandler', '/reg:64'], quiet);
+  }
+
+  install(x64, true, '/TASKS=contextmenu');
+  verifyNoMenu();
+  assert.match(readFileSync(log, 'utf8'), /reason=architecture_mismatch shell=x64 os=arm64/u);
+  install(arm64);
+  verifyNativeMenu();
+
+  // A failed switch must restore the native generation even from an x64 installer.
+  chmodSync(selector, 0o444);
+  try { install(x64, false); } finally { chmodSync(selector, 0o666); }
+  verifyNativeMenu();
+  install(x64, true, '/MERGETASKS=contextmenu');
+  verifyNoMenu();
+
+  install(arm64, true, '/MERGETASKS=!contextmenu');
+  install(x64, true, '/MERGETASKS=desktopicon');
+  install(arm64);
+  verifyNoMenu();
+});
+
+test('failed file copy, host validation and publication preserve the installed generation', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { root, app, build, dir, identity, install, name, selector, serverKey, state } = fixture(t);
   const old = build('1.9.0.0', 'old');
   const next = build('1.10.0.0', 'new');
   const invalid = build('1.11.0.0', 'invalid');
@@ -121,8 +170,7 @@ test('failed file copy, host validation and publication preserve the installed g
     assert.equal(readFileSync(state, 'utf8'), 'active');
     assert.ok(existsSync(join(expected, 'windshare.exe')));
     assert.equal(readFileSync(join(expected, 'windshare_host.dll'), 'utf8'), content);
-    const server = execFileSync('reg.exe', ['query',
-      'HKCU\\Software\\' + name + '\\{' + identity + '}\\InprocServer32', '/ve', '/reg:64'], quiet);
+    const server = execFileSync('reg.exe', ['query', serverKey, '/ve', '/reg:64'], quiet);
     assert.ok(server.toString().includes(join(expected, 'windshare_shell.dll')), server.toString());
     assert.equal(readFileSync(join(expected, 'windshare_shell.dll'), 'utf8'), content);
   }
@@ -134,7 +182,6 @@ test('failed file copy, host validation and publication preserve the installed g
   rmdirSync(conflict);
   verify(initial, 'old');
   // Simulate interruption between COM registration and publishing the selector.
-  const serverKey = 'HKCU\\Software\\' + name + '\\{' + identity + '}\\InprocServer32';
   execFileSync('reg.exe', ['add', serverKey, '/ve', '/d', 'interrupted', '/f', '/reg:64'], quiet);
   writeFileSync(join(app, 'windshare-pending'), 'interrupted');
   install(invalid, false, '/MERGETASKS=!contextmenu');
@@ -158,6 +205,6 @@ test('failed file copy, host validation and publication preserve the installed g
   install(old, true, '/ALLOWDOWNGRADE=1');
   verify(dir(), 'old');
   install(next);
-  install(build('1.9.0.0', 'development', 'development'));
+  install(build('1.9.0.0', 'development', { channel: 'development' }));
   verify(dir(), 'development');
 });

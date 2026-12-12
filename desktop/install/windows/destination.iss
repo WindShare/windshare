@@ -82,6 +82,9 @@ begin
   WizardForm.BackButton.Caption := CustomMessage('ChangeFolder');
   WizardForm.SelectTasksLabel.ShowAccelChar := False;
   WizardForm.SelectTasksLabel.Caption := CustomMessage('Location') + #13#10 + WizardDirValue;
+  if not CanOfferContextMenu then
+    WizardForm.SelectTasksLabel.Caption := WizardForm.SelectTasksLabel.Caption + #13#10#13#10 +
+      CustomMessage('ClassicUnavailable');
   Delta := WizardForm.SelectTasksLabel.AdjustHeight;
   WizardForm.TasksList.Top := WizardForm.TasksList.Top + Delta;
   WizardForm.TasksList.Height := WizardForm.TasksList.Height - Delta;

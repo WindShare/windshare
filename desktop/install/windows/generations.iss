@@ -1,6 +1,5 @@
 const
   PackageVersion = '{#InstallerVersion}';
-  PackageMode = '{#InstallerMode}';
   ReleaseChannel = {#IsRelease};
   MOVE_REPLACE = 1;
   MOVE_WRITE_THROUGH = 8;
@@ -140,13 +139,8 @@ begin
     (ExpandConstant('{param:ALLOWDOWNGRADE|0}') <> '1');
 end;
 
-function NewGeneration: String;
-var
-  Mode: String;
+function NewGeneration(const Mode: String): String;
 begin
-  Mode := 'none';
-  if WizardIsTaskSelected('contextmenu') then
-    Mode := PackageMode;
   // A repair of an identical build must never reuse a damaged or partly populated folder.
   repeat
     Result := PackageVersion + '-' + GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) +

@@ -1,10 +1,40 @@
 const
   IdentityName = '{#PackageName}';
+  PackageMode = '{#InstallerMode}';
+  ContextMenuTask = 'contextmenu';
   CommandId = '{{#ShellClass}}';
   ClassPath = 'Software\Classes\CLSID\{{#ShellClass}}';
   VerbPath = 'Software\Classes\AllFilesystemObjects\shell\{#ShellVerb}';
   WINDOWS_11_MIN_MAJOR = 10;
   WINDOWS_11_MIN_BUILD = 22000;
+
+function NativeWindowsArchitecture: String;
+begin
+  case ProcessorArchitecture of
+    paX64: Result := 'x64';
+    paArm64: Result := 'arm64';
+  else
+    Result := 'unknown';
+  end;
+end;
+
+function CanOfferContextMenu: Boolean;
+begin
+  // Classic loads inside native Explorer. Sparse packages use a COM surrogate.
+  Result := (PackageMode <> 'classic') or (NativeWindowsArchitecture = ShellArchitecture);
+end;
+
+function EffectiveIntegrationMode: String;
+begin
+  // Persist the effective mode so recovery replays the previous generation's
+  // selection even if the installer performing recovery has a different architecture.
+  Result := 'none';
+  if not CanOfferContextMenu then
+    Log('event=desktop_integration_skipped app=' + DesktopAppId +
+      ' mode=classic reason=architecture_mismatch shell=' + ShellArchitecture + ' os=' + NativeWindowsArchitecture)
+  else if WizardIsTaskSelected(ContextMenuTask) then
+    Result := PackageMode;
+end;
 
 function IsWindows11OrNewer: Boolean;
 var
@@ -148,7 +178,7 @@ var
   Caption, ClickFinish: String;
   Delta: Integer;
 begin
-  if WizardSilent() or (not IsWindows11OrNewer) or (not WizardIsTaskSelected('contextmenu')) then
+  if WizardSilent() or (not IsWindows11OrNewer) or (GenerationMode(Candidate) <> 'classic') then
     Exit;
   Caption := WizardForm.FinishedLabel.Caption;
   if Pos(CustomMessage('ClassicHint'), Caption) > 0 then

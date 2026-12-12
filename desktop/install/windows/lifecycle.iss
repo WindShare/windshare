@@ -31,7 +31,7 @@ begin
   if Result <> '' then
     Exit;
 #ifdef SparsePackage
-  if WizardIsTaskSelected('contextmenu') and (not IsWindows11OrNewer) then
+  if WizardIsTaskSelected(ContextMenuTask) and (not IsWindows11OrNewer) then
   begin
     Result := CustomMessage('NeedsWindows11');
     Exit;
@@ -66,7 +66,7 @@ begin
     RegQueryStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
     RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
   end;
-  Candidate := NewGeneration;
+  Candidate := NewGeneration(EffectiveIntegrationMode);
   Log('event=desktop_install_prepared previous=' + Previous + ' candidate=' + Candidate);
 end;
 
@@ -128,6 +128,24 @@ begin
   Result := not PublicationFailed;
 end;
 
+procedure PreserveContextMenuOptOut;
+var
+  Tasks: String;
+begin
+  // Inno omits hidden tasks from both lists. Keep an earlier opt-out across
+  // emulated upgrades without turning a missing capability into a new opt-out.
+  if CanOfferContextMenu or (Pos(',' + ContextMenuTask + ',', ',' + PreviousDeselected + ',') = 0) then
+    Exit;
+  if RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, Tasks) then
+  begin
+    if Tasks <> '' then
+      Tasks := Tasks + ',';
+    if RegWriteStringValue(HKCU, UninstallKey, DeselectedTasks, Tasks + ContextMenuTask) then
+      Exit;
+  end;
+  Log('event=desktop_preference_save_failed generation=' + Candidate + ' task=' + ContextMenuTask);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Error: String;
@@ -160,7 +178,10 @@ begin
       SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
     end
     else
+    begin
+      PreserveContextMenuOptOut;
       Sweep(Candidate);
+    end;
   end;
 end;
 
