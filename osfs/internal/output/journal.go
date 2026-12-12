@@ -408,7 +408,7 @@ func (j *taskJournal) compactLocked() error {
 		return err
 	}
 	j.file = nil
-	renameErr := renameFileNoReplace(j.opDir, tmpName, j.opDir, journalFileName, true)
+	renameErr := replaceChild(j.opDir, tmpName, journalFileName)
 	if renameErr != nil {
 		_ = removeChild(j.opDir, tmpName, false)
 	} else {

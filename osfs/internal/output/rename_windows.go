@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -127,7 +128,7 @@ func isTransientWindowsRenameError(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
-func renameFileNoReplace(srcDir *Dir, srcName string, dstDir *Dir, dstName string, replace bool) error {
+func replaceChild(dir *Dir, srcName, dstName string) error {
 	if err := validName(srcName); err != nil {
 		return err
 	}
@@ -135,17 +136,102 @@ func renameFileNoReplace(srcDir *Dir, srcName string, dstDir *Dir, dstName strin
 		return err
 	}
 	return retryWindowsRename(func() error {
-		h, err := ntCreateAt(srcDir, srcName, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		h, err := ntCreateAt(dir, srcName, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 			windows.FILE_OPEN, windowsSyncFileOpts)
 		if err != nil {
-			return wrapAtError("openat", srcDir, srcName, err, false)
+			return wrapAtError("openat", dir, srcName, err, false)
 		}
 		if _, err := verifyOpenHandle(h, false); err != nil {
 			return err
 		}
 		defer windows.CloseHandle(h)
-		return renameHandle(h, dstDir, dstName, replace)
+		return renameHandle(h, dir, dstName, true)
 	}, time.Sleep)
+}
+
+func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
+	return s.publishWithBackoff(parent, name, time.Sleep)
+}
+
+func (s *stagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
+	original := windows.Handle(s.file.Fd())
+	defer runtime.KeepAlive(s.file)
+	return retryWindowsRename(func() error {
+		// Do not follow the writer to a new name. Pin the current entry against
+		// further moves only for this attempt, including the identity check.
+		h, err := ntCreateAtShared(s.dir, s.name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+				return errors.Join(errStageDisplaced, err)
+			}
+			return wrapAtError("openat", s.dir, s.name, err, false)
+		}
+		defer windows.CloseHandle(h)
+		candidate, err := inspectOpenHandle(h, false)
+		if err != nil {
+			if errors.Is(err, ErrUnsafeNamespace) {
+				return errors.Join(errStageDisplaced, err)
+			}
+			return err
+		}
+		if err := requireSameWindowsFile(original, h, candidate); err != nil {
+			return err
+		}
+		return renameHandle(h, parent, name, false)
+	}, wait)
+}
+
+// FILE_ID_INFO preserves all 128 bits on ReFS. A legacy index is useful
+// only while both handles remain open and the volume uses 64-bit IDs.
+type publicationFileID struct {
+	volume uint64
+	id     [16]byte
+}
+
+func readPublicationFileID(h windows.Handle) (publicationFileID, error) {
+	var id publicationFileID
+	err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)))
+	if err == nil && id.id == [16]byte{} {
+		return id, ErrUnsupportedOutput
+	}
+	return id, err
+}
+
+func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHandleFileInformation) error {
+	expected, err := readPublicationFileID(original)
+	if err == nil {
+		current, err := readPublicationFileID(h)
+		if err != nil {
+			return err
+		}
+		if current != expected {
+			return errStageDisplaced
+		}
+		return nil
+	}
+	if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) && !errors.Is(err, windows.ERROR_NOT_SUPPORTED) &&
+		!errors.Is(err, windows.ERROR_INVALID_FUNCTION) && !errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED) {
+		return err
+	}
+	var filesystem [32]uint16
+	if err := windows.GetVolumeInformationByHandle(original, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))); err != nil {
+		return err
+	}
+	if filesystem[0] == 0 || strings.EqualFold(windows.UTF16ToString(filesystem[:]), "ReFS") {
+		return ErrUnsupportedOutput
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(original, &info); err != nil {
+		return err
+	}
+	if info.FileIndexHigh == 0 && info.FileIndexLow == 0 {
+		return ErrUnsupportedOutput
+	}
+	if info.VolumeSerialNumber != candidate.VolumeSerialNumber || info.FileIndexHigh != candidate.FileIndexHigh || info.FileIndexLow != candidate.FileIndexLow {
+		return errStageDisplaced
+	}
+	return nil
 }
 
 // Header scans run under dirLock without each task's task.lock; a short bounded

@@ -1,6 +1,6 @@
 # Native output
 
-Windows, Linux, and macOS share one best-effort resume lifecycle in `osfs/internal/output`. All private scratch state lives under `<destination>/.windshare-tmp/<operation-id>/`, keeping user output trees free of sidecar identity files. Platform files supply atomic no-replace publication (`renameat2`/`renameatx_np`/`NtSetInformationFile`), exclusive OS locks (`flock`/`LockFileEx`), no-follow directory traversal, and handle-bound timestamps. Recovery does not require hard links, filesystem-specific object IDs, or extended attributes.
+Windows, Linux, and macOS share one best-effort resume lifecycle in `osfs/internal/output`. All private scratch state lives under `<destination>/.windshare-tmp/<operation-id>/`, keeping user output trees free of sidecar identity files. Platform files supply atomic no-replace publication (`renameat2`/`renameatx_np`/`NtSetInformationFile`), exclusive OS locks (`flock`/`LockFileEx`), no-follow directory traversal, and handle-bound timestamps. Publication verifies the staging entry against the open writer. Windows renames the verified handle. Unix checks the entry before rename and the destination afterward. A displaced stage blocks that file without a receipt. Recovery does not require hard links, persisted filesystem IDs, or extended attributes.
 
 Two-level locking coordinates concurrent receivers: a short-lived destination-container lock (`flock` on the destination directory on Unix; a container-identity `Local\` named mutex on Windows) serializes `.windshare-tmp` lookup, creation, and removal without leaving lock files behind, while each active task holds an exclusive `<operation-id>/task.lock` that the kernel releases automatically on crash.
 
@@ -8,7 +8,7 @@ Each operation keeps an append-only, CRC32-checksummed `state.log` (automaticall
 
 Durability is tiered by file size to avoid small-file I/O amplification while protecting large transfers across restarts:
 
-- **Small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, closed, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
+- **Small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
 - **Large files (`>= 8 MiB`)**: range checkpoints flush `.part` data before updating `state.log` on `Accept` once 8 MiB accumulates or 2 seconds elapse since the previous checkpoint, and on explicit checkpoint/pause/commit (no background idle timer).
 
 `get` automatically continues a matching task. `get --redownload` reserves a separate collision-safe destination and leaves the original continuation target intact; `resume retry --operation <id>` selects either task. Completion or `resume discard` removes `.windshare-tmp/<op>/` (and `.windshare-tmp/` when empty) while preserving all published and unrelated files in the destination.

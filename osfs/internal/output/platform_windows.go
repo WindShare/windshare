@@ -223,15 +223,19 @@ func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
 // handle so child operations stay anchored across directory renames and bypass
 // intermediate path re-resolution and Win32 MAX_PATH limits.
 func ntCreateAt(dir *Dir, name string, access, disposition, options uint32) (windows.Handle, error) {
+	return ntCreateAtShared(dir, name, access, disposition, options, windowsShareAll)
+}
+
+func ntCreateAtShared(dir *Dir, name string, access, disposition, options, share uint32) (windows.Handle, error) {
 	if dir == nil || dir.handle == nil {
 		return windows.InvalidHandle, fs.ErrClosed
 	}
-	h, err := ntCreateRelative(windows.Handle(dir.handle.Fd()), name, access, disposition, options)
+	h, err := ntCreateRelative(windows.Handle(dir.handle.Fd()), name, access, disposition, options, share)
 	runtime.KeepAlive(dir.handle)
 	return h, err
 }
 
-func ntCreateRelative(root windows.Handle, name string, access, disposition, options uint32) (windows.Handle, error) {
+func ntCreateRelative(root windows.Handle, name string, access, disposition, options, share uint32) (windows.Handle, error) {
 	objName := &windows.NTUnicodeString{}
 	if name != "" {
 		var err error
@@ -249,7 +253,7 @@ func ntCreateRelative(root windows.Handle, name string, access, disposition, opt
 	var handle windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
 	err := windows.NtCreateFile(&handle, access, &attrs, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL,
-		windowsShareAll, disposition, options|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
+		share, disposition, options|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
 	if err != nil {
 		return windows.InvalidHandle, ntStatusToError(err, options)
 	}
@@ -283,21 +287,32 @@ func ntStatusToError(err error, options uint32) error {
 }
 
 func verifyOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInformation, error) {
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil ||
-		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+	info, err := inspectOpenHandle(h, wantDir)
+	if err != nil {
 		_ = windows.CloseHandle(h)
 		return windows.ByHandleFileInformation{}, errors.Join(ErrUnsafeNamespace, err)
 	}
+	return info, nil
+}
+
+// Keep metadata query failures distinct from an observed unsafe entry. Only
+// the latter proves that a stage has been displaced during publication.
+func inspectOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInformation, error) {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return info, err
+	}
 	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
-	if wantDir != isDir {
-		_ = windows.CloseHandle(h)
-		return windows.ByHandleFileInformation{}, ErrUnsafeNamespace
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || wantDir != isDir {
+		return info, ErrUnsafeNamespace
 	}
 	if !wantDir {
-		if fileType, err := windows.GetFileType(h); err != nil || fileType != windows.FILE_TYPE_DISK {
-			_ = windows.CloseHandle(h)
-			return windows.ByHandleFileInformation{}, errors.Join(ErrUnsafeNamespace, err)
+		fileType, err := windows.GetFileType(h)
+		if err != nil {
+			return info, err
+		}
+		if fileType != windows.FILE_TYPE_DISK {
+			return info, ErrUnsafeNamespace
 		}
 	}
 	return info, nil
@@ -478,7 +493,7 @@ func deleteOpenHandleFallback(h windows.Handle) error {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err == nil &&
 		info.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 {
-		wh, err := ntCreateRelative(h, "", windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, 0)
+		wh, err := ntCreateRelative(h, "", windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, 0, windowsShareAll)
 		if err != nil {
 			return err
 		}

@@ -846,9 +846,8 @@ func TestSmallFileCommitCollisionSkipsPartialWhenStageCannotBeSampled(t *testing
 		tx.mu.Unlock()
 		t.Fatal(err)
 	}
-	// Simulate an inability to reopen .part right after Close() during a small-file
-	// commit collision: settleCommitCollisionLocked must not persist a zero-fp partial.
-	if err := removeChild(op.opDir, tx.partName, false); err != nil {
+	// A stage truncated during a collision cannot supply the accepted ranges.
+	if err := tx.stage.file.Truncate(0); err != nil {
 		tx.mu.Unlock()
 		t.Fatal(err)
 	}

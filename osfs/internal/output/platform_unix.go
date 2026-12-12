@@ -285,22 +285,63 @@ func noReplaceError(err error) error {
 	return err
 }
 
-func renameFileNoReplace(srcDir *Dir, srcName string, dstDir *Dir, dstName string, replace bool) error {
+func replaceChild(dir *Dir, srcName, dstName string) error {
 	if err := validName(srcName); err != nil {
 		return err
 	}
 	if err := validName(dstName); err != nil {
 		return err
 	}
-	var err error
-	if replace {
-		err = unix.Renameat(int(srcDir.handle.Fd()), srcName, int(dstDir.handle.Fd()), dstName)
-	} else {
-		err = renameNoReplace(int(srcDir.handle.Fd()), srcName, int(dstDir.handle.Fd()), dstName)
-	}
-	runtime.KeepAlive(srcDir.handle)
-	runtime.KeepAlive(dstDir.handle)
+	fd := int(dir.handle.Fd())
+	err := unix.Renameat(fd, srcName, fd, dstName)
+	runtime.KeepAlive(dir.handle)
 	return err
+}
+
+func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
+	return s.publishWithRename(parent, name, renameNoReplace)
+}
+
+func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int, string, int, string) error) error {
+	var original unix.Stat_t
+	if err := unix.Fstat(int(s.file.Fd()), &original); err != nil {
+		return err
+	}
+	defer runtime.KeepAlive(s.file)
+	if err := requireStageEntry(s.dir, s.name, &original); err != nil {
+		return err
+	}
+	// renameat operates on names. Check both sides of the syscall while the
+	// inode is pinned. A post-rename mismatch must never authorize unlinking
+	// the destination or issuing a delivery receipt.
+	err := rename(int(s.dir.handle.Fd()), s.name, int(parent.handle.Fd()), name)
+	runtime.KeepAlive(s.dir.handle)
+	if errors.Is(err, unix.ENOENT) {
+		return errors.Join(errStageDisplaced, err)
+	}
+	if err != nil {
+		return err
+	}
+	if err := requireStageEntry(parent, name, &original); err != nil {
+		return errors.Join(errPublicationUnverified, err)
+	}
+	return nil
+}
+
+func requireStageEntry(dir *Dir, name string, original *unix.Stat_t) error {
+	var entry unix.Stat_t
+	err := unix.Fstatat(int(dir.handle.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW)
+	runtime.KeepAlive(dir.handle)
+	if errors.Is(err, unix.ENOENT) {
+		return errStageDisplaced
+	}
+	if err != nil {
+		return &os.PathError{Op: "fstatat", Path: filepath.Join(dir.path, name), Err: err}
+	}
+	if entry.Mode&unix.S_IFMT != unix.S_IFREG || entry.Dev != original.Dev || entry.Ino != original.Ino {
+		return errStageDisplaced
+	}
+	return nil
 }
 
 func directoryEntryMatchesSpelling(parent *Dir, name string, observed unix.Stat_t) (exact bool, resultErr error) {

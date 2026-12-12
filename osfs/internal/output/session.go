@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"strings"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -252,6 +253,59 @@ func (s *Session) AdmitDirectory(
 	}
 	s.dirsByLogical[logicalPath] = state
 	return admission, nil
+}
+
+type fileParent struct {
+	state *dirState
+	dir   *Dir
+}
+
+func (s *Session) resolveFileParentLocked(file transfer.MaterializationFile) (fileParent, error) {
+	parent := file.Parent()
+	if parent.Kind() == transfer.MaterializationFileParentReference {
+		return fileParent{dir: s.op.resultDir}, nil
+	}
+	state, ok := s.dirsByLogical[parent.Admission().Path()]
+	if !ok || !state.admission.Equal(parent.Admission()) || !state.materialized {
+		return fileParent{}, transfer.ErrInvalidOutputBinding
+	}
+	if state.dir != nil {
+		return fileParent{state: state, dir: state.dir}, nil
+	}
+	// Parent directory was already finalized or evicted; reopen from resultDir.
+	reopened, err := s.reopenLogicalDirLocked(state.logicalPath)
+	if err != nil {
+		return fileParent{}, err
+	}
+	state.dir = reopened
+	return fileParent{state: state, dir: reopened}, nil
+}
+
+func (s *Session) reopenLogicalDirLocked(logicalPath string) (*Dir, error) {
+	phys, err := s.names.resolve(logicalPath)
+	if err != nil {
+		return nil, err
+	}
+	dir, _, err := s.openRelativeDir(phys)
+	return dir, err
+}
+
+func (s *Session) openRelativeDir(physRel string) (*Dir, bool, error) {
+	if physRel == "" {
+		return s.op.resultDir, false, nil
+	}
+	cur := s.op.resultDir
+	for seg := range strings.SplitSeq(physRel, "/") {
+		next, err := openChildDir(cur, seg)
+		if cur != s.op.resultDir {
+			_ = cur.Close()
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		cur = next
+	}
+	return cur, true, nil
 }
 
 func (s *Session) openAdmittedDirLocked(

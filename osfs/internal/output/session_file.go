@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
@@ -14,11 +13,6 @@ import (
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
-
-type fileParent struct {
-	state *dirState
-	dir   *Dir
-}
 
 func (s *Session) BeginFile(
 	ctx context.Context,
@@ -91,6 +85,10 @@ func (s *Session) BeginFile(
 
 	// 3. Check existing partial progress in the journal.
 	if partial, hasPartial := s.op.journal.lookupPartial(canonicalPath); hasPartial {
+		switch partial.BlockedReason {
+		case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
+			return s.retryBlockedPublicationLocked(ctx, binding, parent, physLeaf, partial)
+		}
 		return s.resumePartialFileLocked(ctx, file, binding, parent, physLeaf, partial)
 	}
 
@@ -105,7 +103,6 @@ func (s *Session) beginFreshFileLocked(
 	parent fileParent,
 	physLeaf string,
 ) (transfer.FileStart, error) {
-	desc := file.Descriptor()
 	target := file.Target()
 	canonicalPath := file.MaterializationRelativePath().String()
 
@@ -117,8 +114,49 @@ func (s *Session) beginFreshFileLocked(
 		return s.settleCollisionLocked(canonicalPath, target)
 	}
 
-	partName := partFileName(desc.FileID(), target.Locator().Digest())
+	partName := partFileName(target.FileID(), target.Locator().Digest())
 	_ = removeChild(s.op.opDir, partName, false)
+	return s.createStageLocked(ctx, binding, canonicalPath, parent, physLeaf, partName)
+}
+
+func (s *Session) retryBlockedPublicationLocked(
+	ctx context.Context,
+	binding transfer.MaterializedFileBinding,
+	parent fileParent,
+	physLeaf string,
+	partial partialEntry,
+) (transfer.FileStart, error) {
+	// Never adopt or unlink a replacement just because its name or samples
+	// match. Only an empty slot permits a new exclusive create on retry.
+	kind, _, err := lstatChild(s.op.opDir, partial.PartName)
+	if err != nil {
+		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect blocked stage", err)
+	}
+	target := binding.Target()
+	if kind != EntryAbsent {
+		return s.blockFileLocked(partial.Path, target, partial.BlockedReason)
+	}
+	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
+	if err != nil {
+		return transfer.FileStart{}, err
+	}
+	if occupied {
+		if partial.BlockedReason == transfer.ItemBlockPublicationAmbiguous {
+			return s.blockFileLocked(partial.Path, target, partial.BlockedReason)
+		}
+		return s.settleCollisionLocked(partial.Path, target)
+	}
+	partName := partFileName(target.FileID(), target.Locator().Digest())
+	return s.createStageLocked(ctx, binding, partial.Path, parent, physLeaf, partName)
+}
+
+func (s *Session) createStageLocked(
+	ctx context.Context,
+	binding transfer.MaterializedFileBinding,
+	canonicalPath string,
+	parent fileParent,
+	physLeaf, partName string,
+) (transfer.FileStart, error) {
 	partFile, err := openChildFile(s.op.opDir, partName, os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "create staged file", err)
@@ -486,21 +524,16 @@ func (s *Session) handleRevisionMismatchLocked(
 		recoveryReason:     comparison.Reason,
 		retainedBytes:      retainedBytes,
 	})
-	stateRef, err := transfer.NewMaterializationStateRef(s.sessionID, target.Locator().Digest())
-	if err != nil {
-		return transfer.FileStart{}, err
+	return s.blockFileLocked(canonicalPath, target, transfer.ItemBlockRevisionConflict)
+}
+
+func (s *Session) blockFileLocked(path string, target transfer.FileMaterializationTarget, reason transfer.ItemBlockReason) (transfer.FileStart, error) {
+	outcome := settledFileOutcome{fileID: target.FileID(), revision: target.FileRevision(), kind: transfer.FileItemBlocked, itemBlockReason: reason}
+	start, err := s.replaySettledOutcome(outcome, target)
+	if err == nil {
+		s.recordSettledOutcomeLocked(path, nil, outcome)
 	}
-	settlement, err := transfer.NewImmediateItemBlockedFileSettlement(target, stateRef, transfer.ItemBlockRevisionConflict)
-	if err != nil {
-		return transfer.FileStart{}, err
-	}
-	s.recordSettledOutcomeLocked(canonicalPath, nil, settledFileOutcome{
-		fileID:          target.FileID(),
-		revision:        target.FileRevision(),
-		kind:            transfer.FileItemBlocked,
-		itemBlockReason: transfer.ItemBlockRevisionConflict,
-	})
-	return transfer.NewFileSettlementStart(settlement)
+	return start, err
 }
 
 func (s *Session) reconcilePublishedWithoutStageLocked(
@@ -666,54 +699,6 @@ func (s *Session) resumePartialFileLocked(
 		file, binding, parent, physLeaf, partial.PartName, partFile, persistedSet,
 		partial.CheckpointGen, prevEvidence.FileRevision, comparison.Reason, reusedBytes,
 	)
-}
-
-func (s *Session) resolveFileParentLocked(file transfer.MaterializationFile) (fileParent, error) {
-	parent := file.Parent()
-	if parent.Kind() == transfer.MaterializationFileParentReference {
-		return fileParent{dir: s.op.resultDir}, nil
-	}
-	state, ok := s.dirsByLogical[parent.Admission().Path()]
-	if !ok || !state.admission.Equal(parent.Admission()) || !state.materialized {
-		return fileParent{}, transfer.ErrInvalidOutputBinding
-	}
-	if state.dir != nil {
-		return fileParent{state: state, dir: state.dir}, nil
-	}
-	// Parent directory was already finalized or evicted; reopen from resultDir.
-	reopened, err := s.reopenLogicalDirLocked(state.logicalPath)
-	if err != nil {
-		return fileParent{}, err
-	}
-	state.dir = reopened
-	return fileParent{state: state, dir: reopened}, nil
-}
-
-func (s *Session) reopenLogicalDirLocked(logicalPath string) (*Dir, error) {
-	phys, err := s.names.resolve(logicalPath)
-	if err != nil {
-		return nil, err
-	}
-	dir, _, err := s.openRelativeDir(phys)
-	return dir, err
-}
-
-func (s *Session) openRelativeDir(physRel string) (*Dir, bool, error) {
-	if physRel == "" {
-		return s.op.resultDir, false, nil
-	}
-	cur := s.op.resultDir
-	for seg := range strings.SplitSeq(physRel, "/") {
-		next, err := openChildDir(cur, seg)
-		if cur != s.op.resultDir {
-			_ = cur.Close()
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		cur = next
-	}
-	return cur, true, nil
 }
 
 func fullRangeSet(size uint64) (content.RangeSet, error) {

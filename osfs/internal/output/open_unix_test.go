@@ -16,6 +16,38 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestUnixPublicationChecksDestinationAfterRename(t *testing.T) {
+	path := t.TempDir()
+	dir, _, err := OpenContainer(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "stage.part"
+	f, err := openChildFile(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	stage := stagedFile{dir: dir, name: name, file: f}
+	final := filepath.Join(path, "final")
+	err = stage.publishWithRename(dir, "final", func(from int, old string, to int, newName string) error {
+		if err := renameNoReplace(from, old, to, newName); err != nil {
+			return err
+		}
+		if err := os.Rename(final, final+".moved"); err != nil {
+			return err
+		}
+		return os.WriteFile(final, []byte("replacement"), privateFileMode)
+	})
+	if !errors.Is(err, errPublicationUnverified) {
+		t.Fatalf("post-rename identity mismatch: %v", err)
+	}
+	if data, err := os.ReadFile(final); err != nil || string(data) != "replacement" {
+		t.Fatalf("replacement changed: %q, %v", data, err)
+	}
+}
+
 func TestOpenChildFileRejectsNonRegularWithoutBlockingAndRestoresBlockingMode(t *testing.T) {
 	dirPath := t.TempDir()
 	root, _, err := OpenContainer(dirPath, false)

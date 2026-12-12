@@ -45,6 +45,38 @@ const (
 	EntryOther
 )
 
+var (
+	errStageDisplaced        = errors.New("osfs: staged name no longer identifies the downloaded file")
+	errPublicationUnverified = errors.New("osfs: cannot confirm published file identity")
+)
+
+// The open file pins identity for this transaction only. Paths remain relative
+// to pinned directories, even when the user moves the destination tree.
+type stagedFile struct {
+	dir  *Dir
+	name string
+	file *os.File
+}
+
+func (s *stagedFile) close() error {
+	if s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file = nil
+	return err
+}
+
+func (s *stagedFile) publish(parent *Dir, name string) error {
+	if err := validName(s.name); err != nil {
+		return err
+	}
+	if err := validName(name); err != nil {
+		return err
+	}
+	return s.publishNoReplace(parent, name)
+}
+
 // DestinationCapabilities reports whether the destination supports atomic
 // no-replace publication required for safe resumable downloads.
 type DestinationCapabilities struct {
@@ -223,9 +255,8 @@ func ProbeDestination(root *Dir) (caps DestinationCapabilities, resultErr error)
 	if err != nil {
 		return DestinationCapabilities{}, err
 	}
-	if err := src.Close(); err != nil {
-		return DestinationCapabilities{}, err
-	}
+	stage := stagedFile{dir: probeDir, name: "src", file: src}
+	defer func() { resultErr = errors.Join(resultErr, stage.close()) }()
 	existing, err := openChildFile(probeDir, "existing", os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		return DestinationCapabilities{}, err
@@ -235,7 +266,7 @@ func ProbeDestination(root *Dir) (caps DestinationCapabilities, resultErr error)
 	}
 
 	// Verify no-replace fails with collision when target exists.
-	collisionErr := renameFileNoReplace(probeDir, "src", probeDir, "existing", false)
+	collisionErr := stage.publish(probeDir, "existing")
 	if errors.Is(collisionErr, ErrUnsupportedOutput) {
 		return DestinationCapabilities{
 			SafePublish:             false,
@@ -259,7 +290,7 @@ func ProbeDestination(root *Dir) (caps DestinationCapabilities, resultErr error)
 	}
 
 	// Verify no-replace succeeds when target is absent.
-	publishErr := renameFileNoReplace(probeDir, "src", probeDir, "published", false)
+	publishErr := stage.publish(probeDir, "published")
 	if errors.Is(publishErr, ErrUnsupportedOutput) {
 		return DestinationCapabilities{
 			SafePublish:             false,

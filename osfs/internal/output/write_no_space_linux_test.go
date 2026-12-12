@@ -20,7 +20,7 @@ func TestWriteRangeReportsFullVolumeAsOutputPauseNoSpaceFault(t *testing.T) {
 		t.Skipf("/dev/full unavailable: %v", err)
 	}
 	defer full.Close()
-	tx := &fileTransaction{file: full, exactSize: 16}
+	tx := &fileTransaction{stage: stagedFile{file: full}, exactSize: 16}
 
 	err = tx.WriteRange(context.Background(), 0, []byte("payload"))
 

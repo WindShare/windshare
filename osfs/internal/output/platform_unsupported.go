@@ -31,6 +31,7 @@ func setFileModifiedTime(*os.File, time.Time) error                             
 func setDirModifiedTime(*Dir, time.Time) error                                  { return ErrUnsupportedOutput }
 func acquireDirLock(*Dir) (*DirLock, error)                                     { return nil, ErrUnsupportedOutput }
 func lockFile(*os.File) (func() error, error)                                   { return nil, ErrUnsupportedOutput }
-func renameFileNoReplace(*Dir, string, *Dir, string, bool) error                { return ErrUnsupportedOutput }
+func replaceChild(*Dir, string, string) error                                   { return ErrUnsupportedOutput }
+func (*stagedFile) publishNoReplace(*Dir, string) error                         { return ErrUnsupportedOutput }
 func classifyPlatformError(error) (NativeErrorClass, bool)                      { return 0, false }
 func classifyPlatformBindingError(error, bool) (DestinationBindingReason, bool) { return 0, false }
