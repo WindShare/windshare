@@ -1,6 +1,7 @@
 package catalogflow
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/diagnostics"
 )
 
 var ErrClientClosed = errors.New("catalog client is closed")
@@ -28,6 +30,7 @@ const (
 
 type ClientConfig struct {
 	ShareInstance        catalog.ShareInstance
+	Diagnostics          diagnostics.Sink
 	Transport            PageTransport
 	Verifier             ObjectVerifier
 	MaxPagesPerDirectory uint32
@@ -36,7 +39,7 @@ type ClientConfig struct {
 	MaxDirectories       int
 	// MaxConcurrentLoads sets two related concurrency ceilings aligned with the
 	// sender's per-session scan/catalog worker budget:
-	//   1. Directory-level fail-fast admission for LoadDirectory, AcquireDirectory,
+	//   1. Cancellable FIFO admission for LoadDirectory, AcquireDirectory,
 	//      and direct cursor fetches (PageReadOnDemand and PageReadContinuous page 0).
 	//   2. Cursor pipeline page-fetch concurrency in pageSlotPool (up to
 	//      MaxConcurrentLoads workers, with speculative lookahead capped at
@@ -70,6 +73,8 @@ type acquireClaim struct {
 }
 
 type loadCall struct {
+	directory         catalog.DirectoryID
+	queued            *list.Element
 	ctx               context.Context
 	cancel            context.CancelFunc
 	done              chan struct{}
@@ -90,7 +95,6 @@ type Client struct {
 	maxObjectBytes uint32
 	maxCacheBytes  uint64
 	maxDirectories int
-	maxConcurrent  int
 	now            func() time.Time
 
 	mu                      sync.Mutex
@@ -105,7 +109,7 @@ type Client struct {
 	maxLeaseClaims          int
 	maxDirectoryLeaseClaims int
 	loads                   sync.WaitGroup
-	activeCursorFetches     int
+	directories             directoryAdmission
 	pageSlots               pageSlotPool
 	cursorFetchCancels      map[*pageCursor]context.CancelFunc
 	pipelineCancels         map[*pagePipeline]context.CancelFunc
@@ -172,7 +176,7 @@ func NewClient(config ClientConfig) (*Client, error) {
 		shareInstance: config.ShareInstance, transport: config.Transport, verifier: config.Verifier,
 		maxPages: config.MaxPagesPerDirectory, maxObjectBytes: config.MaxObjectBytes,
 		maxCacheBytes: config.MaxCacheBytes, maxDirectories: config.MaxDirectories,
-		maxConcurrent: config.MaxConcurrentLoads, now: config.Now,
+		directories: directoryAdmission{limit: config.MaxConcurrentLoads, diagnostics: config.Diagnostics}, now: config.Now,
 		cache:                   make(map[catalog.DirectoryID]*cachedResult),
 		inflight:                make(map[catalog.DirectoryID]*loadCall),
 		leaseClaimsByDirectory:  make(map[catalog.DirectoryID]int),
@@ -286,20 +290,24 @@ func (c *Client) beginRequestLocked(
 	}
 	call := c.inflight[directory]
 	if call == nil {
-		if len(c.inflight)+c.activeCursorFetches >= c.maxConcurrent {
-			return catalog.DirectorySnapshot{}, nil, true, ErrClientBudget
+		acquired, err := c.directories.tryAcquire()
+		if err != nil {
+			return catalog.DirectorySnapshot{}, nil, true, err
 		}
 		callContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &loadCall{
-			ctx: callContext, cancel: cancel, done: make(chan struct{}),
+			directory: directory, ctx: callContext, cancel: cancel, done: make(chan struct{}),
 			previousAttempt: previousAttempt, previousResult: current,
 			acquireClaims: make(map[*acquireClaim]struct{}),
 		}
 		c.inflight[directory] = call
-		// Admission and accounting share c.mu so Close can never race Wait with
-		// a late Add. The goroutine therefore belongs to the client, not its waiter.
-		c.loads.Add(1)
-		go c.runLoad(directory, call)
+		// Publish before waiting so callers for the same directory share a
+		// queue position, the fetch and its exact authenticated result.
+		if acquired {
+			c.startLoadLocked(call)
+		} else {
+			call.queued = c.directories.enqueue(func() { c.startLoadLocked(call) })
+		}
 	}
 	call.waiters++
 	if persistent {
@@ -323,7 +331,7 @@ func (c *Client) awaitLoad(ctx context.Context, directory catalog.DirectoryID, c
 		call.waiters--
 		call.persistentWaiters--
 		if call.waiters == 0 {
-			call.cancel()
+			c.cancelLoadLocked(call)
 		}
 		c.mu.Unlock()
 		return catalog.DirectorySnapshot{}, ctx.Err()
@@ -346,7 +354,7 @@ func (c *Client) awaitAcquire(
 			call.waiters--
 			c.releaseAcquireClaimLocked(claim)
 			if call.waiters == 0 {
-				call.cancel()
+				c.cancelLoadLocked(call)
 			}
 		} else {
 			c.releaseAcquireClaimLocked(claim)
@@ -356,8 +364,9 @@ func (c *Client) awaitAcquire(
 	}
 }
 
-func (c *Client) runLoad(directory catalog.DirectoryID, call *loadCall) {
+func (c *Client) runLoad(call *loadCall) {
 	defer c.loads.Done()
+	directory := call.directory
 	snapshot, bytesUsed, err := c.fetchGeneration(call.ctx, directory)
 	c.mu.Lock()
 	c.inflightBytes -= bytesUsed
@@ -371,6 +380,7 @@ func (c *Client) runLoad(directory catalog.DirectoryID, call *loadCall) {
 		err = c.cacheLoadResultLocked(directory, call, snapshot, bytesUsed, err)
 	}
 	delete(c.inflight, directory)
+	c.directories.release()
 	call.snapshot, call.err = snapshot, err
 	close(call.done)
 	call.cancel()

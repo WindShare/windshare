@@ -114,6 +114,7 @@ func (a *runner) connectGetReceiverWithProgress(
 				Capability:                        request.link,
 				ContentRoutePolicy:                receiverRoutePolicy(request.connectivity),
 				CatalogProgress:                   catalogProgress,
+				CatalogDiagnostics:                observation.control.Diagnostics,
 				PeerControls:                      v2signal.ReceiverControlValidator{},
 				ProtocolObservations:              observation.protocolObservations(),
 				LaneSettlementObservationCapacity: observation.laneSettlementObservationCapacity(),

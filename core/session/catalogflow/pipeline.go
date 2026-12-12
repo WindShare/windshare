@@ -26,14 +26,14 @@ func speculativePageLimit(maxConcurrent int) int {
 }
 
 // pageSlotPool is the shared page-fetch concurrency pool for one Client,
-// decoupled from directory-level admission (inflight + activeCursorFetches).
+// decoupled from directory-level admission.
 // All mutable state is owned by Client and guarded by Client.mu (no independent
 // mutex), keeping the package lock hierarchy to two levels: p.mu -> c.mu.
 //
 // Three admission paths separate directory-gated direct fetches from pipeline
 // work without failing concurrent pipelines with ErrClientBudget:
 //   - acquireDirect: used only by direct/page-0 fetches already capped at
-//     <= MaxConcurrentLoads by inflight + activeCursorFetches, so interactive
+//     <= MaxConcurrentLoads by directory admission, so interactive
 //     browsing never blocks behind busy or draining pipeline workers while
 //     still counting toward active so pipelines immediately back off.
 //   - tryAcquirePrimary: caps actively awaited pipeline head pages at limit
@@ -150,7 +150,7 @@ type pipelineOutcome struct {
 // client's pageSlotPool across concurrent directories. Pages are streamed
 // without reserving Client.inflightBytes, stop() is non-blocking (Client.Close
 // joins remaining workers via Client.loads), and idle pipelines never pin
-// Client.activeCursorFetches.
+// a directory slot.
 // Lock order: p.mu -> c.mu (never reverse).
 type pagePipeline struct {
 	client       *Client

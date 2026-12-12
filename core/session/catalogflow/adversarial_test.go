@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -353,6 +354,10 @@ func TestClientRetryTransportFailurePreservesAuthenticatedFailure(t *testing.T) 
 }
 
 func TestClientBoundsDistinctInflightDirectories(t *testing.T) {
+	synctest.Test(t, testClientBoundsDistinctInflightDirectories)
+}
+
+func testClientBoundsDistinctInflightDirectories(t *testing.T) {
 	instance := shareInstance(t, 97)
 	started := make(chan catalog.DirectoryID, 2)
 	transport := PageTransportFunc(func(ctx context.Context, request ListRequest) ([]byte, error) {
@@ -369,8 +374,9 @@ func TestClientBoundsDistinctInflightDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 	contexts := make([]context.CancelFunc, 0, 2)
-	done := make(chan error, 2)
+	done := make(chan error, 3)
 	for index := range 2 {
 		ctx, cancel := context.WithCancel(context.Background())
 		contexts = append(contexts, cancel)
@@ -381,13 +387,28 @@ func TestClientBoundsDistinctInflightDirectories(t *testing.T) {
 		}()
 		<-started
 	}
-	if _, err := client.LoadDirectory(context.Background(), directoryID(t, 101)); !errors.Is(err, ErrClientBudget) {
-		t.Fatalf("distinct inflight overflow = %v", err)
+	third := directoryID(t, 101)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_, err := client.LoadDirectory(ctx, third)
+		done <- err
+	}()
+	synctest.Wait()
+	select {
+	case dir := <-started:
+		t.Fatalf("started %v above the concurrency limit", dir)
+	case err := <-done:
+		t.Fatalf("queued load returned early: %v", err)
+	default:
 	}
-	for _, cancel := range contexts {
-		cancel()
+	contexts[0]()
+	if dir := <-started; dir != third {
+		t.Fatalf("unexpected next directory %v", dir)
 	}
-	for range contexts {
+	contexts[1]()
+	cancel()
+	for range 3 {
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancel inflight load = %v", err)
 		}

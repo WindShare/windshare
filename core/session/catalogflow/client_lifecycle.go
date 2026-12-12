@@ -15,6 +15,9 @@ func (c *Client) Stop() {
 		return
 	}
 	c.stopped = true
+	for c.directories.pending.Len() > 0 {
+		c.directories.wakeNext()
+	}
 	calls := make([]*loadCall, 0, len(c.inflight))
 	for _, call := range c.inflight {
 		calls = append(calls, call)
@@ -62,7 +65,7 @@ func (c *Client) Close() {
 		c.cursorFetchCancels = nil
 		c.pipelineCancels = nil
 		c.pageSlots.close()
-		c.activeCursorFetches = 0
+		c.directories.active = 0
 		c.leaseClaimsByDirectory = nil
 		c.residentEntries = 0
 		c.usedBytes = 0

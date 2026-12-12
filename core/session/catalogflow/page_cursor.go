@@ -205,7 +205,7 @@ func mapPageChainError(err error) error {
 }
 
 func (cursor *pageCursor) maybeStartPipelineLocked() *pagePipeline {
-	if cursor.chain.Terminal() || cursor.chain.NextPageIndex() != 1 || cursor.client.maxConcurrent <= 1 {
+	if cursor.chain.Terminal() || cursor.chain.NextPageIndex() != 1 || cursor.client.directories.limit <= 1 {
 		return nil
 	}
 	maxIdx, ok := pipelineMaxIndex(cursor.mode, cursor.chain.PageCount(), cursor.client.maxPages)
@@ -271,7 +271,7 @@ func (c *Client) fetchCursorPage(
 	cursor *pageCursor,
 	cancel context.CancelFunc,
 ) (catalog.CatalogPage, error) {
-	if err := c.beginCursorFetch(cursor, cancel); err != nil {
+	if err := c.beginCursorFetch(ctx, cursor, cancel); err != nil {
 		return catalog.CatalogPage{}, err
 	}
 	defer c.endCursorFetch(cursor)
@@ -286,16 +286,15 @@ func (c *Client) fetchCursorPage(
 	return verified.Page, nil
 }
 
-func (c *Client) beginCursorFetch(cursor *pageCursor, cancel context.CancelFunc) error {
+func (c *Client) beginCursorFetch(ctx context.Context, cursor *pageCursor, cancel context.CancelFunc) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped {
 		return ErrClientClosed
 	}
-	if len(c.inflight)+c.activeCursorFetches >= c.maxConcurrent {
-		return ErrClientBudget
+	if err := c.acquireCursorSlotLocked(ctx); err != nil {
+		return err
 	}
-	c.activeCursorFetches++
 	c.pageSlots.acquireDirect()
 	c.cursorFetchCancels[cursor] = cancel
 	c.loads.Add(1)
@@ -305,9 +304,7 @@ func (c *Client) beginCursorFetch(cursor *pageCursor, cancel context.CancelFunc)
 func (c *Client) endCursorFetch(cursor *pageCursor) {
 	c.mu.Lock()
 	if !c.cleaned {
-		if c.activeCursorFetches > 0 {
-			c.activeCursorFetches--
-		}
+		c.directories.release()
 		delete(c.cursorFetchCancels, cursor)
 		c.pageSlots.release()
 	}

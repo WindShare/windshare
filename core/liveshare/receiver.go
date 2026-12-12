@@ -11,6 +11,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/content/records"
+	"github.com/windshare/windshare/core/diagnostics"
 	framechannel "github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/internal/keyderiv"
 	"github.com/windshare/windshare/core/link"
@@ -40,6 +41,7 @@ type ReceiverConfig struct {
 	DescriptorObject                  []byte
 	RootPreloadPolicy                 receiversession.RootPreloadPolicy
 	Random                            io.Reader
+	CatalogDiagnostics                diagnostics.Sink
 	CatalogProgress                   receiversession.CatalogScanProgressObserver
 	PeerControls                      receiversession.PeerSemantics
 	ProtocolObservations              observationstream.Producer[sessionobs.ProtocolObservation]
@@ -110,6 +112,7 @@ func PrepareReceiver(config ReceiverConfig) (*PreparedReceiver, error) {
 		CatalogVerifier:   catalogflow.CatalogPayloadDecoder{}, RecordDecoder: records.Decoder{ShareInstance: descriptor.ShareInstance()},
 		ReassemblyProcess: config.Capacity.reassembly, ReassemblyShare: shareReassembly, PlaintextProcess: config.Capacity.plaintext,
 		Random: config.Random, CatalogProgress: config.CatalogProgress, PeerControls: config.PeerControls,
+		CatalogDiagnostics:                config.CatalogDiagnostics,
 		ProtocolObservations:              config.ProtocolObservations,
 		LaneSettlementObservationCapacity: config.LaneSettlementObservationCapacity,
 	})
