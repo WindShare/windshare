@@ -294,22 +294,56 @@ func normalizeReceiveSelection(requested []string) (receiveSelection, error) {
 	return receiveSelection{paths: paths, typed: typed}, nil
 }
 
-// selectionComponentProblem names a dot or empty component in the typed
-// spelling. Catalog errors number components from zero and call all of these
-// "relative", which does not tell a CLI user what to change.
+// selectionPathHint is the --only path shape shared by the spelling and
+// not-found diagnostics.
+const selectionPathHint = "--only paths start with the shared file or folder name (<name>/...)"
+
+// selectionComponentProblem names the first "." / ".." / empty segment of the
+// typed spelling, but only when removing those segments would make catalog
+// accept the path. Otherwise catalog's own diagnosis (backslash, leading "/",
+// invalid UTF-8, control characters, length or depth) is the more important
+// one and the caller keeps it verbatim. Dot and empty segments are invariant
+// under NFC, so scanning the typed text agrees with what CanonicalPath sees.
+// A trailing "/" beyond the one already trimmed is reported by catalog as
+// "path must be relative and slash-separated", and is covered here as an empty
+// segment. ".." is repaired with a placeholder name rather than dropped, so a
+// parent reference alone does not make the rest of the path look valid or
+// invalid by accident.
 func selectionComponentProblem(path string) string {
 	if path == "" || strings.HasPrefix(path, "/") {
 		return ""
 	}
+	var problem string
+	repaired := make([]string, 0, strings.Count(path, "/")+1)
 	for component := range strings.SplitSeq(path, "/") {
 		switch component {
 		case "":
-			return `contains an empty component (repeated "/")`
-		case ".", "..":
-			return fmt.Sprintf("contains a %q component", component)
+			if problem == "" {
+				problem = `contains an empty component (repeated "/")`
+			}
+		case ".":
+			if problem == "" {
+				problem = `contains a "." component`
+			}
+		case "..":
+			if problem == "" {
+				problem = `contains a ".." component`
+			}
+			repaired = append(repaired, "x")
+		default:
+			repaired = append(repaired, component)
 		}
 	}
-	return ""
+	if problem == "" {
+		return ""
+	}
+	if len(repaired) == 0 {
+		repaired = append(repaired, "x")
+	}
+	if _, err := catalog.CanonicalPath(strings.Join(repaired, "/")); err != nil {
+		return ""
+	}
+	return problem
 }
 
 // selectionSpellingError keeps the catalog cause for errors.Is callers while
@@ -320,7 +354,7 @@ type selectionSpellingError struct {
 }
 
 func (err selectionSpellingError) Error() string {
-	return fmt.Sprintf(`--only %q: %s; --only paths start with the shared file or folder name (<name>/...) and use a single "/" between names, without "." or ".."`, err.typed, err.problem)
+	return fmt.Sprintf(`--only %q: %s; %s and use a single "/" between names, without "." or ".." segments`, err.typed, err.problem, selectionPathHint)
 }
 
 func (err selectionSpellingError) Unwrap() error { return err.cause }
