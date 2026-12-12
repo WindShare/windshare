@@ -1,7 +1,7 @@
 use super::Language;
 use crate::{feedback::ErrorMessage, live::SubmissionError, localization::Text};
 use windshare_activation::{IntentValidationError, macos::SelectionUrlError};
-use windshare_host::{AdmissionError, Failure, RepeatError};
+use windshare_host::{AdmissionError, RepeatError, SelectionError};
 
 #[test]
 fn selection_url_and_intent_validation_errors_localize_and_share_canonical_too_large_copy() {
@@ -39,17 +39,17 @@ fn selection_url_and_intent_validation_errors_localize_and_share_canonical_too_l
         );
     }
 
-    // Dock openURLs, window drops, pickers, and host oversized failures must all
-    // render the single canonical selection-too-large message.
-    let host_too_large = Failure::new(Failure::CODE_SHARE_SELECTION_TOO_LARGE, "raw");
     for language in [Language::English, Language::SimplifiedChinese] {
-        let canonical = language.failure_message(&host_too_large);
+        let canonical = language.admission_error(AdmissionError::InvalidSelection(
+            SelectionError::RequestTooLarge,
+        ));
         assert_eq!(
             language.selection_url_error(SelectionUrlError::TooManyItems),
             canonical
         );
+        let too_many = SelectionError::Intent(IntentValidationError::TooManyRoots);
         assert_eq!(
-            language.intent_validation_error(IntentValidationError::TooManyRoots),
+            language.admission_error(AdmissionError::InvalidSelection(too_many)),
             canonical
         );
     }
@@ -82,6 +82,8 @@ fn admission_repeat_and_submission_errors_localize_for_english_and_simplified_ch
         AdmissionError::HostClosed,
         AdmissionError::IntentConflict,
         AdmissionError::ShareLimitReached,
+        AdmissionError::InvalidSelection(SelectionError::RequestTooLarge),
+        AdmissionError::InvalidSelection(SelectionError::NonUnicodePath),
     ] {
         let submission = ErrorMessage::Submission(SubmissionError::Admission(cause));
         let repeat = ErrorMessage::Repeat(RepeatError::Admission(cause));

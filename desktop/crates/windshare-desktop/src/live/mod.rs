@@ -168,7 +168,7 @@ fn run_owner(
     // (which also consumes Wayland's `XDG_ACTIVATION_TOKEN` on Linux). Only an
     // initial share selection needs admission before the window opens.
     if let Activation::ShareSelection(intent) = activation
-        && let Err(error) = application.submit_share(intent)
+        && let Err(error) = application.submit_initial_share(intent)
     {
         application.begin_shutdown();
         let _ = controller.join();

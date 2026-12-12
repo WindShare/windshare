@@ -498,30 +498,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if paths.is_empty() || !matches!(self.runtime, Runtime::Native(_)) {
+        let Runtime::Native(session) = &self.runtime else {
             return;
-        }
-        let intent = ShareIntent::new(source, paths);
-        // Validate in-app selections before admission so oversized drops/picks surface
-        // the same localized shell alert as Dock openURLs instead of switching pages
-        // to a non-retryable failed share card.
-        if let Err(error) = intent.validate() {
-            tracing::warn!(
-                event = "desktop.share_selection_rejected",
-                session = std::process::id(),
-                ?source,
-                count = intent.roots.len(),
-                reason = error.reason()
-            );
-            self.report_error(ErrorScope::Share, "share_selection", error, cx);
-            return;
-        }
-        let submitted = {
-            let Runtime::Native(session) = &self.runtime else {
-                return;
-            };
-            session.application.submit_share(intent)
         };
+        if paths.is_empty() {
+            return;
+        }
+        let submitted = session
+            .application
+            .submit_share(ShareIntent::new(source, paths));
         if let Err(error) = submitted {
             self.report_error(ErrorScope::Share, "share_submission", error, cx);
             return;

@@ -49,17 +49,13 @@ impl std::fmt::Display for SubmissionError {
 
 impl std::error::Error for SubmissionError {}
 
-/// Structured error queued from an in-process OS activation (such as macOS `openURLs`)
-/// so the desktop UI renders it using the active language preference.
+/// Keep activation errors typed until the window knows its language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(target_os = "macos", test)),
-    expect(
-        dead_code,
-        reason = "constructed only by macOS in-process activation handlers today; kept cross-platform so State, PendingPresentations, and ErrorMessage share one layout"
-    )
-)]
 pub enum ActivationError {
+    #[cfg_attr(
+        not(any(target_os = "macos", test)),
+        expect(dead_code, reason = "only macOS receives file URLs")
+    )]
     SelectionUrl(windshare_activation::macos::SelectionUrlError),
     Submission(SubmissionError),
 }
@@ -286,7 +282,16 @@ impl<Owner: ShareOwner> Application<Owner> {
 
     pub fn submit_share(&self, intent: ShareIntent) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
-        self.admit_share_locked(&mut state, intent, None, "in_process")
+        self.admit_share_locked(&mut state, intent, None)
+    }
+
+    pub fn submit_initial_share(&self, intent: ShareIntent) -> Result<(), SubmissionError> {
+        let mut state = self.state.lock().expect("activation state");
+        self.accept_external_locked(
+            &mut state,
+            Activation::ShareSelection(intent),
+            ForegroundPresentation::AlreadyHandled,
+        )
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -313,25 +318,32 @@ impl<Owner: ShareOwner> Application<Owner> {
             .map_err(ActivationError::SelectionUrl)
             .and_then(|intent| {
                 let id = intent.id;
-                self.accept_external_locked(
-                    &mut state,
-                    Activation::ShareSelection(intent),
-                    ForegroundPresentation::Focus,
-                )
-                .map_err(ActivationError::Submission)?;
+                self.admit_share_locked(&mut state, intent, Some(&ForegroundPresentation::Focus))
+                    .map_err(ActivationError::Submission)?;
                 Ok(id)
             });
-        // A newer share can arrive over IPC. Publish rejection under the admission
-        // lock so it cannot reappear after that share has cleared stale errors.
         if let Err(error) = result
             && state.lifetime.local_owner().is_ok()
         {
-            state.pending_error = Some(error);
-            let _ = merge_foreground(&mut state.foreground, Some(ForegroundRequest::Focus));
-            drop(state);
-            let _ = self.wake.try_send(());
+            self.queue_error_locked(&mut state, error, ForegroundPresentation::Focus);
         }
+        drop(state);
         result
+    }
+
+    fn queue_error_locked(
+        &self,
+        state: &mut State<Owner>,
+        error: ActivationError,
+        foreground: ForegroundPresentation,
+    ) {
+        // A later valid share must be able to clear this error in admission order.
+        state.pending_error = Some(error);
+        let _ = merge_foreground(
+            &mut state.foreground,
+            ForegroundRequest::from_presentation(foreground),
+        );
+        let _ = self.wake.try_send(());
     }
 
     fn accept_external_locked(
@@ -340,23 +352,38 @@ impl<Owner: ShareOwner> Application<Owner> {
         activation: Activation,
         foreground: ForegroundPresentation,
     ) -> Result<(), SubmissionError> {
-        let foreground_mode = foreground.mode_label();
-        let incoming_foreground = ForegroundRequest::from_presentation(foreground);
         match activation {
             Activation::ShowWindow => {
                 state.lifetime.local_owner()?;
                 tracing::info!(
                     event = "activation.accepting_window",
                     instance = %self.instance,
-                    foreground = foreground_mode
+                    foreground = foreground.mode_label()
                 );
-                if merge_foreground(&mut state.foreground, incoming_foreground) {
+                if merge_foreground(
+                    &mut state.foreground,
+                    ForegroundRequest::from_presentation(foreground),
+                ) {
                     let _ = self.wake.try_send(());
                 }
                 Ok(())
             }
             Activation::ShareSelection(intent) => {
-                self.admit_share_locked(state, intent, incoming_foreground, foreground_mode)
+                match self.admit_share_locked(state, intent, Some(&foreground)) {
+                    // The window owns feedback for a delivered activation. Returning a
+                    // launch failure here would exit on cold start or alert twice over IPC.
+                    Err(
+                        error @ SubmissionError::Admission(AdmissionError::InvalidSelection(_)),
+                    ) => {
+                        self.queue_error_locked(
+                            state,
+                            ActivationError::Submission(error),
+                            foreground,
+                        );
+                        Ok(())
+                    }
+                    result => result,
+                }
             }
         }
     }
@@ -365,8 +392,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         &self,
         state: &mut State<Owner>,
         intent: ShareIntent,
-        incoming_foreground: Option<ForegroundRequest>,
-        foreground_mode: &'static str,
+        foreground: Option<&ForegroundPresentation>,
     ) -> Result<(), SubmissionError> {
         let controller = state.lifetime.local_owner()?;
         let id = intent.id;
@@ -381,7 +407,7 @@ impl<Owner: ShareOwner> Application<Owner> {
             source = ?intent.source,
             count = intent.roots.len(),
             duplicate,
-            foreground = foreground_mode
+            foreground = foreground.map_or("in_process", ForegroundPresentation::mode_label)
         );
         // The owner verifies the selection even for a retry, so reusing an ID
         // cannot conceal different content. Only new ownership invalidates UI callbacks.
@@ -391,6 +417,9 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
         // Silent retries of an already-presented intent must not re-pop the window
         // unless the caller supplied a fresh compositor token that needs consuming.
+        let incoming_foreground = foreground
+            .cloned()
+            .and_then(ForegroundRequest::from_presentation);
         let foreground_for_merge = if duplicate {
             incoming_foreground.filter(|request| matches!(request, ForegroundRequest::WithToken(_)))
         } else {

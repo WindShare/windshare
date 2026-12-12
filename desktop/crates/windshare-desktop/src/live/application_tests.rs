@@ -1,6 +1,7 @@
 use super::*;
 use std::{collections::HashMap, path::PathBuf, sync::Barrier};
 use windshare_activation::{EntrySource, macos::SelectionUrlError};
+use windshare_host::SelectionError;
 
 #[derive(Clone, Default)]
 struct Owner(Arc<Mutex<Owned>>);
@@ -320,7 +321,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
     // handoffs enqueue shares without requesting a competing foreground activation.
     let initial = intent();
     let cold_ipc = intent();
-    app.submit_share(initial.clone()).unwrap();
+    app.submit_initial_share(initial.clone()).unwrap();
     app.window_opened();
     assert!(matches!(
         app.receive(request_with_foreground(
@@ -533,6 +534,65 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
 }
 
 #[test]
+fn selection_errors_preserve_interactions_and_follow_the_activation_owner() {
+    let app = Application::new();
+    let owner = Owner::default();
+    let cause = AdmissionError::InvalidSelection(SelectionError::RequestTooLarge);
+    owner.0.lock().unwrap().forced_error = Some(cause);
+    app.attach_owner(owner.clone());
+    let submission = SubmissionError::Admission(cause);
+    let feedback = ActivationError::Submission(submission);
+
+    app.submit_initial_share(intent()).unwrap();
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            error: Some(feedback),
+            ..PendingPresentations::default()
+        }
+    );
+    app.window_opened();
+    app.updates.try_recv().unwrap();
+
+    // The in-app caller reports its own error immediately.
+    assert_eq!(app.submit_share(intent()), Err(submission));
+    assert!(app.updates.is_empty());
+    assert_eq!(app.drain_pending(), PendingPresentations::default());
+
+    assert_eq!(app.submit_os_selection(Ok(selected_paths())), Err(feedback));
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![],
+            error: Some(feedback),
+            foreground: Some(ForegroundRequest::Focus),
+        }
+    );
+    app.updates.try_recv().unwrap();
+
+    let token = ActivationToken::parse("selection-error").unwrap();
+    let request = request_with_foreground(
+        &app,
+        intent(),
+        ForegroundPresentation::WithToken(token.clone()),
+    );
+    assert!(matches!(app.receive(request), Reply::Accepted { .. }));
+    app.updates.try_recv().unwrap();
+    assert_eq!(
+        app.drain_pending(),
+        PendingPresentations {
+            shares: vec![],
+            error: Some(feedback),
+            foreground: Some(ForegroundRequest::WithToken(token)),
+        }
+    );
+    assert_eq!(app.generation(), 0);
+    assert!(app.state.lock().unwrap().presented.is_empty());
+    assert!(owner.0.lock().unwrap().selections.is_empty());
+    assert!(app.commit_shutdown(0));
+}
+
+#[test]
 fn host_admission_errors_preserve_typed_submission_and_ipc_reply_semantics() {
     let (app, owner) = running_application();
 
@@ -563,15 +623,10 @@ fn host_admission_errors_preserve_typed_submission_and_ipc_reply_semantics() {
         );
 
         let reply = app.receive(request(&app, intent()));
-        match cause {
-            AdmissionError::Closing => assert!(matches!(reply, Reply::Closing)),
-            AdmissionError::HostClosed
-            | AdmissionError::ShareLimitReached
-            | AdmissionError::IntentConflict => {
-                assert!(
-                    matches!(reply, Reply::Rejected { message } if message == cause.to_string())
-                );
-            }
+        if cause == AdmissionError::Closing {
+            assert!(matches!(reply, Reply::Closing));
+        } else {
+            assert!(matches!(reply, Reply::Rejected { message } if message == cause.to_string()));
         }
         assert!(matches!(
             app.receive(Request::Probe),

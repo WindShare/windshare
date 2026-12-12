@@ -200,15 +200,6 @@ impl Language {
         }
     }
 
-    pub(super) const fn share_selection_too_large_text(self) -> &'static str {
-        match self {
-            Self::English => {
-                "This selection is too large. Select fewer files or folders and try again."
-            }
-            Self::SimplifiedChinese => "所选内容超出限制，请减少文件或文件夹数量后重试。",
-        }
-    }
-
     fn host_failure_text(self, code: &str) -> Option<&'static str> {
         match (self, code) {
             (Self::English, "receive_session_required") => {
@@ -253,9 +244,6 @@ impl Language {
             (Self::SimplifiedChinese, "invalid_selection") => Some("当前选择的文件项无效。"),
             (Self::English, "invalid_connectivity") => Some("Invalid connection preference."),
             (Self::SimplifiedChinese, "invalid_connectivity") => Some("无效的连接策略设置。"),
-            (_, Failure::CODE_SHARE_SELECTION_TOO_LARGE) => {
-                Some(self.share_selection_too_large_text())
-            }
             (Self::English, Failure::CODE_RECEIVE_SELECTION_TOO_LARGE) => {
                 Some("Too many selected items; download their containing folder instead.")
             }

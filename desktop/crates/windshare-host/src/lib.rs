@@ -5,7 +5,7 @@ pub use account::{
     AccountStatus, AccountView, Allowance, Nickname,
 };
 mod admission;
-pub use admission::{AdmissionError, RepeatError};
+pub use admission::{AdmissionError, RepeatError, SelectionError};
 mod config_failure;
 mod connection;
 mod model;

@@ -333,7 +333,6 @@ const MAXIMUM_REQUEST_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandValidationError {
-    ShareSelectionTooLarge,
     ReceiveSelectionTooLarge,
     RequestTooLarge,
     Serialize(String),
@@ -343,10 +342,6 @@ impl CommandValidationError {
     #[must_use]
     pub fn into_failure(self) -> crate::Failure {
         match self {
-            Self::ShareSelectionTooLarge => crate::Failure::new(
-                crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE,
-                "The share request is too large. Select fewer files or folders and try again.",
-            ),
             Self::ReceiveSelectionTooLarge => crate::Failure::new(
                 crate::Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,
                 "Too many selected items; download their containing folder instead",
@@ -388,7 +383,6 @@ impl Command {
 
     const fn oversized_error(&self) -> CommandValidationError {
         match self {
-            Self::Create { .. } => CommandValidationError::ShareSelectionTooLarge,
             Self::ReceiveDownload { .. } => CommandValidationError::ReceiveSelectionTooLarge,
             _ => CommandValidationError::RequestTooLarge,
         }

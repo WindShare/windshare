@@ -3,7 +3,7 @@ use crate::{feedback::ErrorMessage, live::SubmissionError};
 use windshare_activation::{
     IntentValidationError, macos::SelectionUrlError, protocol::EncodeError,
 };
-use windshare_host::{AdmissionError, RepeatError};
+use windshare_host::{AdmissionError, RepeatError, SelectionError};
 
 #[cfg(test)]
 #[path = "activation_tests.rs"]
@@ -33,6 +33,15 @@ pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 impl Language {
+    const fn share_selection_too_large_text(self) -> &'static str {
+        match self {
+            Self::English => {
+                "This selection is too large. Select fewer files or folders and try again."
+            }
+            Self::SimplifiedChinese => "所选内容超出限制，请减少文件或文件夹数量后重试。",
+        }
+    }
+
     const fn invalid_selection_paths_text(self) -> &'static str {
         match self {
             Self::English => {
@@ -80,6 +89,18 @@ impl Language {
 
     pub const fn admission_error(self, error: AdmissionError) -> &'static str {
         match (self, error) {
+            (_, AdmissionError::InvalidSelection(selection)) => match selection {
+                SelectionError::Intent(error) => self.intent_validation_error(error),
+                SelectionError::RequestTooLarge => self.share_selection_too_large_text(),
+                SelectionError::NonUnicodePath => match self {
+                    Self::English => {
+                        "A selected path cannot be represented as Unicode. Rename the file or folder and try again."
+                    }
+                    Self::SimplifiedChinese => {
+                        "所选路径无法用 Unicode 表示，请重命名文件或文件夹后重试。"
+                    }
+                },
+            },
             (Self::English, AdmissionError::Closing) => "WindShare is closing",
             (Self::SimplifiedChinese, AdmissionError::Closing) => "WindShare 正在关闭",
             (Self::English, AdmissionError::HostClosed) => {
