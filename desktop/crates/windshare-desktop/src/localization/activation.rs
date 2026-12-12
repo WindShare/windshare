@@ -1,11 +1,36 @@
-use super::Language;
+use super::{Language, LanguageSettings};
 use crate::{feedback::ErrorMessage, live::SubmissionError};
-use windshare_activation::{IntentValidationError, macos::SelectionUrlError};
+use windshare_activation::{
+    IntentValidationError, macos::SelectionUrlError, protocol::EncodeError,
+};
 use windshare_host::{AdmissionError, RepeatError};
 
 #[cfg(test)]
 #[path = "activation_tests.rs"]
 mod tests;
+
+// Secondary processes have no window or active language. Only read preferences
+// when an error needs localizing, never on a successful handoff.
+pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(reason) = error.downcast_ref::<SelectionUrlError>() {
+        return LanguageSettings::load()
+            .language()
+            .selection_url_error(*reason)
+            .to_owned();
+    }
+    if let Some(reason) = error.downcast_ref::<EncodeError>() {
+        return match (LanguageSettings::load().language(), reason) {
+            (Language::English, _) => reason.to_string(),
+            (Language::SimplifiedChinese, EncodeError::TooLarge { .. }) => {
+                "所选文件和文件夹的路径总长度超出限制，请减少选择数量后重试。".to_owned()
+            }
+            (Language::SimplifiedChinese, EncodeError::Serialize(_)) => {
+                "无法编码分享请求。".to_owned()
+            }
+        };
+    }
+    error.to_string()
+}
 
 impl Language {
     const fn invalid_selection_paths_text(self) -> &'static str {

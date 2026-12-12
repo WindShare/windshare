@@ -1,4 +1,6 @@
-use crate::{Activation, DispatchAck, DispatchEnvelope, transport::Channel};
+use crate::{
+    Activation, DispatchAck, DispatchEnvelope, protocol::EncodedMessage, transport::Channel,
+};
 use std::{
     io,
     process::{Child, ExitStatus},
@@ -22,11 +24,11 @@ pub enum SendError {
 /// callers can let a cleanly exiting dispatcher flush diagnostics before reaping it.
 pub fn send<C: Channel>(
     channel: &C,
-    envelope: &DispatchEnvelope,
+    envelope: EncodedMessage,
     deadline: Instant,
 ) -> Result<(), SendError> {
     channel
-        .send(envelope, deadline)
+        .send_encoded(envelope, deadline)
         .map_err(SendError::Transport)?;
     match channel
         .receive::<DispatchAck>(deadline)

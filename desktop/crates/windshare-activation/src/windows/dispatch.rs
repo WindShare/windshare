@@ -116,11 +116,10 @@ pub(super) fn owner_command(launch: OwnerLaunch<'_>) -> Command {
 /// # Errors
 /// Returns launch, capacity, or dispatcher receipt errors.
 pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<()> {
-    let envelope = DispatchEnvelope {
+    let envelope = crate::protocol::encode(&DispatchEnvelope {
         activation: activation.clone(),
         activation_token: None,
-    };
-    crate::protocol::encode(&envelope).map_err(anyhow::Error::msg)?;
+    })?;
     let scope = Scope::current()?;
     let endpoint = uuid::Uuid::new_v4().to_string();
     let pipe = Pipe::listen(&scope.dispatch_pipe(&endpoint)?, &scope.sid)?;
@@ -143,7 +142,7 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id())
         };
-        handoff::send(&pipe, &envelope, deadline)
+        handoff::send(&pipe, envelope, deadline)
     })();
     match result {
         Ok(()) => Ok(()),

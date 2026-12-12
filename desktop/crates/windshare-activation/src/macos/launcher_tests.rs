@@ -1,7 +1,7 @@
 use super::{Scope, bundle::CLI_LAUNCH_ENV, exit_watch::ExitWatch};
 use crate::{
     Activation, EntrySource, InstallChannel, IntentId, Phase, Reply, Request, Server,
-    unix::socket::Connection,
+    transport::Channel, unix::socket::Connection,
 };
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::NSString;

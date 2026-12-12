@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
     ActivationToken, ForegroundPresentation, IntentId, OwnerLaunch, Phase, Reply, Request,
+    protocol::EncodedMessage,
     transport::{AcceptOutcome, Channel, ExitOutcome, OwnerProcess, Transport},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     collections::VecDeque,
     sync::{
@@ -36,7 +37,7 @@ impl Drop for FakeListener {
 }
 
 struct FakeConnection {
-    incoming: Mutex<VecDeque<Vec<u8>>>,
+    incoming: Mutex<VecDeque<EncodedMessage>>,
 }
 
 impl FakeConnection {
@@ -51,8 +52,7 @@ impl FakeConnection {
 }
 
 impl Channel for FakeConnection {
-    fn send<T: Serialize>(&self, value: &T, _deadline: Instant) -> anyhow::Result<()> {
-        let _ = crate::protocol::encode(value).map_err(anyhow::Error::msg)?;
+    fn send_encoded(&self, _message: EncodedMessage, _deadline: Instant) -> anyhow::Result<()> {
         Ok(())
     }
 

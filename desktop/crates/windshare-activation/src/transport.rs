@@ -1,9 +1,16 @@
-use crate::{ActivationToken, ForegroundPresentation, OwnerLaunch};
+use crate::{
+    ActivationToken, ForegroundPresentation, OwnerLaunch,
+    protocol::{self, EncodedMessage},
+};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{process::Child, time::Instant};
 
 pub trait Channel {
-    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()>;
+    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
+        self.send_encoded(protocol::encode(value)?, deadline)
+    }
+
+    fn send_encoded(&self, message: EncodedMessage, deadline: Instant) -> anyhow::Result<()>;
     fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T>;
 }
 

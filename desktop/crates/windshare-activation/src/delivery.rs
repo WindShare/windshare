@@ -147,6 +147,15 @@ fn handle_exchange_failure<T: Transport>(
     state: &mut DeliveryState<T::Process>,
 ) -> anyhow::Result<()> {
     let error = match failure {
+        ExchangeFailure::Encode(error) => {
+            tracing::warn!(
+                event = "activation.request_encoding_failed",
+                intent = ?activation_id(activation),
+                instance = ?state.instance,
+                ?error,
+            );
+            return Err(error.into());
+        }
         ExchangeFailure::NotConnected(error) => error,
         ExchangeFailure::DeliveryUncertain(error) => {
             state.may_be_accepted |= matches!(request, Request::Activate { .. });

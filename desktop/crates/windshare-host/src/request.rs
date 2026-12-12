@@ -345,7 +345,7 @@ impl CommandValidationError {
         match self {
             Self::ShareSelectionTooLarge => crate::Failure::new(
                 crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE,
-                "Too many selected paths; share their containing folder instead",
+                "The share request is too large. Select fewer files or folders and try again.",
             ),
             Self::ReceiveSelectionTooLarge => crate::Failure::new(
                 crate::Failure::CODE_RECEIVE_SELECTION_TOO_LARGE,

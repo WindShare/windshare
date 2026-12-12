@@ -202,8 +202,10 @@ impl Language {
 
     pub(super) const fn share_selection_too_large_text(self) -> &'static str {
         match self {
-            Self::English => "Too many selected paths; share their containing folder instead.",
-            Self::SimplifiedChinese => "选择的路径过多，请改为分享它们的父文件夹。",
+            Self::English => {
+                "This selection is too large. Select fewer files or folders and try again."
+            }
+            Self::SimplifiedChinese => "所选内容超出限制，请减少文件或文件夹数量后重试。",
         }
     }
 

@@ -9,6 +9,7 @@ mod preferences;
 mod receive;
 mod view;
 
+pub use activation::activation_failure;
 pub use bytes::{
     format_byte_progress, format_bytes, format_bytes_compact_floor, format_bytes_floor, format_rate,
 };

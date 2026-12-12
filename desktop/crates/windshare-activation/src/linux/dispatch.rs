@@ -127,11 +127,10 @@ pub(super) fn from_shell_in_scope_with_timeout(
     activation_token: Option<ActivationToken>,
     timeout: Duration,
 ) -> anyhow::Result<()> {
-    let envelope = DispatchEnvelope {
+    let envelope = crate::protocol::encode(&DispatchEnvelope {
         activation: activation.clone(),
         activation_token,
-    };
-    crate::protocol::encode(&envelope).map_err(anyhow::Error::msg)?;
+    })?;
     let endpoint = uuid::Uuid::new_v4().to_string();
     let listener = Listener::bind(&scope.dispatch_socket(&endpoint)?)?;
     // Spawn without `pre_exec` so glibc/musl use `posix_spawn` instead of `fork()`
@@ -153,7 +152,7 @@ pub(super) fn from_shell_in_scope_with_timeout(
                 "Unexpected dispatcher process"
             )));
         }
-        handoff::send(&connection, &envelope, deadline)
+        handoff::send(&connection, envelope, deadline)
     })();
     match result {
         Ok(()) => {

@@ -80,20 +80,11 @@ pub fn run_in_scope(
                 && matches!(activation, Activation::ShowWindow)
                 && windshare_activation::macos::bundle::app_bundle_root(&executable).is_some()
             {
-                return windshare_activation::macos::forward_bundle_launch(
-                    scope,
-                    launch,
-                    |error| {
-                        crate::localization::LanguageSettings::load()
-                            .language()
-                            .selection_url_error(error)
-                            .to_owned()
-                    },
-                )
-                .map_err(|error| error.to_string());
+                return windshare_activation::macos::forward_bundle_launch(scope, launch)
+                    .map_err(|error| crate::localization::activation_failure(error.as_ref()));
             }
             windshare_activation::deliver(scope, activation, token, launch)
-                .map_err(|error| error.to_string())
+                .map_err(|error| crate::localization::activation_failure(error.as_ref()))
         },
         |scope, owner, activation, token| {
             run_owner(scope, owner, activation, token.as_ref(), compact)

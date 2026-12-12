@@ -7,6 +7,7 @@ use crate::{
             from_shell_in_scope, from_shell_in_scope_with_timeout, receive_and_detach_with,
         },
     },
+    transport::Channel,
     unix::socket::Listener,
 };
 use std::{

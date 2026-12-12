@@ -1,10 +1,10 @@
 use super::scope::current_euid;
 use crate::{
-    protocol::{MAX_MESSAGE_BYTES, decode, encode},
+    protocol::{EncodedMessage, MAX_MESSAGE_BYTES, decode},
     transport::{AcceptOutcome, Channel},
 };
 use anyhow::{Context as _, ensure};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -177,16 +177,17 @@ impl Connection {
             peer,
         })
     }
+}
 
-    pub fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
-        let payload = encode(value).map_err(anyhow::Error::msg)?;
-        let length = u32::try_from(payload.len())?;
+impl Channel for Connection {
+    fn send_encoded(&self, message: EncodedMessage, deadline: Instant) -> anyhow::Result<()> {
+        let length = u32::try_from(message.len())?;
         write_all_until(&self.stream, &length.to_le_bytes(), deadline)?;
-        write_all_until(&self.stream, &payload, deadline)?;
+        write_all_until(&self.stream, &message, deadline)?;
         Ok(())
     }
 
-    pub fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
+    fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
         let mut header = [0_u8; 4];
         read_exact_until(&self.stream, &mut header, deadline)?;
         let length = u32::from_le_bytes(header) as usize;
@@ -197,16 +198,6 @@ impl Connection {
         let mut payload = vec![0_u8; length];
         read_exact_until(&self.stream, &mut payload, deadline)?;
         decode(&payload).map_err(anyhow::Error::msg)
-    }
-}
-
-impl Channel for Connection {
-    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
-        Self::send(self, value, deadline)
-    }
-
-    fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
-        Self::receive(self, deadline)
     }
 }
 

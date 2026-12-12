@@ -88,12 +88,6 @@ fn oversized_selection_is_retained_as_failure_without_queueing() {
         model.operations[0].failure().unwrap().code,
         crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
     );
-    assert!(
-        model.operations[0]
-            .error()
-            .unwrap()
-            .contains("containing folder")
-    );
     assert_eq!(model.operations[0].paths.len(), 2048);
     assert!(receiver.try_recv().is_err());
 }

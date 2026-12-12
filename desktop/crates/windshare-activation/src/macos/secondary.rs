@@ -18,19 +18,15 @@ type Selection = Result<ShareIntent, SelectionUrlError>;
 pub fn forward_bundle_launch(
     scope: &super::Scope,
     launch: crate::OwnerLaunch<'_>,
-    format_error: impl Fn(SelectionUrlError) -> String,
 ) -> anyhow::Result<()> {
-    forward(
-        appkit::launch_selections()?,
-        |activation| crate::deliver(scope, activation, None, launch),
-        format_error,
-    )
+    forward(appkit::launch_selections()?, |activation| {
+        crate::deliver(scope, activation, None, launch)
+    })
 }
 
 fn forward(
     selections: Vec<Selection>,
     mut deliver: impl FnMut(&Activation) -> anyhow::Result<()>,
-    format_error: impl Fn(SelectionUrlError) -> String,
 ) -> anyhow::Result<()> {
     let session = std::process::id();
     tracing::info!(
@@ -66,7 +62,7 @@ fn forward(
                     session,
                     reason = error.reason(),
                 );
-                Err(anyhow::Error::msg(format_error(error)))
+                Err(error.into())
             }
         };
         result = result.and(delivery);

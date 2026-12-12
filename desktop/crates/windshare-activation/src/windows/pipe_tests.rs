@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::Channel;
 use crate::{Activation, DispatchAck, InstallChannel, IntentId, Phase, Reply, Request, Server};
 use std::{
     sync::{Arc, Mutex},

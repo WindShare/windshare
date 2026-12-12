@@ -173,8 +173,9 @@ fn report_main_error(error: &MainError) -> std::process::ExitCode {
 fn run(invocation: Invocation, arguments: StandardArgs) -> Result<(), live::RunError> {
     #[cfg(windows)]
     if arguments.kind() != LaunchKind::Diagnostic
-        && windshare_activation::windows::share_target::handle_activation()
-            .map_err(|error| live::RunError::Launch(error.to_string()))?
+        && windshare_activation::windows::share_target::handle_activation().map_err(|error| {
+            live::RunError::Launch(localization::activation_failure(error.as_ref()))
+        })?
     {
         return Ok(());
     }

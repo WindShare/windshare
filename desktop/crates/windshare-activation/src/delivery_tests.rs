@@ -2,9 +2,10 @@ use super::*;
 use crate::{
     Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, Phase, Reply,
     Request, ShareIntent,
+    protocol::{EncodeError, EncodedMessage, MAX_MESSAGE_BYTES},
     transport::{AcceptOutcome, Channel, ExitOutcome, OwnerProcess, Transport},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -13,17 +14,16 @@ use std::{
 };
 
 struct FakeChannel {
-    incoming: Mutex<VecDeque<Vec<u8>>>,
+    incoming: Mutex<VecDeque<EncodedMessage>>,
     on_request: Arc<dyn Fn(Request) -> Option<Reply> + Send + Sync>,
 }
 
 impl Channel for FakeChannel {
-    fn send<T: Serialize>(&self, value: &T, _deadline: Instant) -> anyhow::Result<()> {
-        let bytes = crate::protocol::encode(value).map_err(anyhow::Error::msg)?;
+    fn send_encoded(&self, bytes: EncodedMessage, _deadline: Instant) -> anyhow::Result<()> {
         if let Ok(request) = crate::protocol::decode::<Request>(&bytes)
             && let Some(reply) = (self.on_request)(request)
         {
-            let encoded = crate::protocol::encode(&reply).map_err(anyhow::Error::msg)?;
+            let encoded = crate::protocol::encode(&reply)?;
             self.incoming.lock().unwrap().push_back(encoded);
         }
         Ok(())
@@ -53,6 +53,7 @@ impl OwnerProcess for FakeProcess {
 enum OwnerBehavior {
     Accept,
     RequireConfig(crate::ConfigRequirement),
+    LoseFirstReceipt,
     DropAndExitOwner,
     DropThenRestartOwner(IntentId),
     StartingThenReady,
@@ -183,6 +184,11 @@ impl Transport for FakeTransport {
                                     message: "configuration conflict".into(),
                                 })
                             }
+                        }
+                        OwnerBehavior::LoseFirstReceipt => {
+                            state.accepted.push((instance, activation));
+                            state.owner_behavior = OwnerBehavior::Accept;
+                            return None;
                         }
                         OwnerBehavior::DropAndExitOwner => {
                             state.owner_running = false;
@@ -520,6 +526,76 @@ fn cold_start_preserves_ipc_focus_when_transport_grants_foreground_on_activate()
         vec![ForegroundPresentation::Focus]
     );
     assert_eq!(locked.connect_allow_foreground, vec![false, true]);
+}
+
+#[test]
+fn oversized_selection_fails_after_probe_without_contacting_the_owner_again() {
+    // Each 'x' costs four bytes ("120,") in the native path array on both platforms.
+    const PATH_PADDING: usize = MAX_MESSAGE_BYTES / crate::MAX_SELECTED_ROOTS / 4;
+    let directory = std::env::current_dir()
+        .unwrap()
+        .join("x".repeat(PATH_PADDING));
+    let roots = (0..crate::MAX_SELECTED_ROOTS)
+        .map(|index| directory.join(index.to_string()))
+        .collect();
+    let intent = ShareIntent::new(EntrySource::FileManager, roots);
+    intent.validate().unwrap();
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(base_state(true))),
+    };
+    let error = deliver_with_options(
+        &transport,
+        &Activation::ShareSelection(intent),
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
+        Duration::from_secs(2),
+        RETRY_INTERVAL,
+    )
+    .unwrap_err();
+
+    let cause: &dyn std::error::Error = error.as_ref();
+    assert!(matches!(
+        cause.downcast_ref::<EncodeError>(),
+        Some(EncodeError::TooLarge { bytes }) if *bytes > MAX_MESSAGE_BYTES
+    ));
+    let state = transport.state.lock().unwrap();
+    assert_eq!(state.connect_allow_foreground, [false]);
+    assert_eq!(state.activate_attempts, 0);
+    assert_eq!(state.spawned_launches, vec![]);
+    drop(state);
+}
+
+#[test]
+fn lost_receipt_retries_the_same_intent_in_the_same_session() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            owner_behavior: OwnerBehavior::LoseFirstReceipt,
+            ..base_state(true)
+        })),
+    };
+    let activation = sample_activation();
+    deliver_with_options(
+        &transport,
+        &activation,
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
+        Duration::from_secs(2),
+        Duration::from_millis(1),
+    )
+    .unwrap();
+
+    let state = transport.state.lock().unwrap();
+    assert_eq!(
+        state.accepted,
+        [
+            (state.instance, activation.clone()),
+            (state.instance, activation)
+        ]
+    );
+    assert_eq!(state.spawned_launches, vec![]);
+    drop(state);
 }
 
 #[test]

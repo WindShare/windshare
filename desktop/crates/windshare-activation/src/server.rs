@@ -1,5 +1,6 @@
 use crate::{
     Reply, Request,
+    protocol::{self, EncodeError},
     transport::{AcceptOutcome, Channel, Transport},
 };
 use std::{
@@ -119,6 +120,7 @@ impl Drop for Server {
 
 #[derive(Debug)]
 pub enum ExchangeFailure {
+    Encode(EncodeError),
     NotConnected(anyhow::Error),
     DeliveryUncertain(anyhow::Error),
 }
@@ -128,6 +130,8 @@ pub fn exchange<T: Transport>(
     request: &Request,
     deadline: Instant,
 ) -> Result<Reply, ExchangeFailure> {
+    // Never open a connection or grant foreground access for an unsendable request.
+    let message = protocol::encode(request).map_err(ExchangeFailure::Encode)?;
     let allow_foreground = matches!(
         request,
         Request::Activate { foreground, .. } if foreground.needs_present()
@@ -137,7 +141,7 @@ pub fn exchange<T: Transport>(
         .map_err(ExchangeFailure::NotConnected)?;
     let deadline = deadline.min(Instant::now() + EXCHANGE_TIMEOUT);
     connection
-        .send(request, deadline)
+        .send_encoded(message, deadline)
         .map_err(ExchangeFailure::DeliveryUncertain)?;
     let reply = connection
         .receive(deadline)

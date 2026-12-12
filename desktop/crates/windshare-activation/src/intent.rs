@@ -69,8 +69,10 @@ impl std::fmt::Display for IntentValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Empty => formatter.write_str("Select at least one file or folder"),
-            Self::TooManyRoots => formatter
-                .write_str("Too many selected paths; share their containing folder instead"),
+            Self::TooManyRoots => write!(
+                formatter,
+                "Select at most {MAX_SELECTED_ROOTS} files or folders."
+            ),
             Self::RelativePath => formatter.write_str("Selected paths must be absolute"),
         }
     }
