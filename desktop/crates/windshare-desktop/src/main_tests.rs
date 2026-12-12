@@ -16,6 +16,10 @@ fn failure_dialog_decouples_diagnostic_commands_from_runtime_environment() {
 
     assert!(should_show_failure_dialog(&launch, user_facing));
     assert!(!should_show_failure_dialog(
+        &RunError::CliHandoff("app exited".into()),
+        user_facing
+    ));
+    assert!(!should_show_failure_dialog(
         &launch,
         FailureDialogContext {
             kind: LaunchKind::Diagnostic,

@@ -84,7 +84,7 @@ fn plan_bundle_handoff_separates_cli_launches_from_bundle_and_dev_launches() {
 }
 
 #[test]
-fn build_owner_launch_spec_uses_open_for_bundles_and_forwards_runtime_env() {
+fn bundle_launch_preserves_compact_mode_and_forwards_only_runtime_env() {
     let bundle_exe = Path::new("/Applications/WindShare Dev.app/Contents/MacOS/windshare");
     let env = HashMap::from([
         ("WINDSHARE_CONFIG_FILE", "./dev/config.json"),
@@ -105,18 +105,18 @@ fn build_owner_launch_spec_uses_open_for_bundles_and_forwards_runtime_env() {
         spec,
         OwnerLaunchSpec::LaunchServices {
             bundle: PathBuf::from("/Applications/WindShare Dev.app"),
-            args: vec![
-                OsString::from("--env"),
-                OsString::from("WINDSHARE_CONFIG_FILE=/Users/alice/project/./dev/config.json"),
-                OsString::from("--env"),
-                OsString::from("WINDSHARE_TRACE=1"),
-                OsString::from("--env"),
-                OsString::from("WINDSHARE_MOTION_PROFILE=/tmp/motion.csv"),
-                OsString::from("--env"),
-                OsString::from("RUST_LOG=windshare_desktop=debug"),
-                OsString::from("/Applications/WindShare Dev.app"),
-                OsString::from("--args"),
-                OsString::from("--compact"),
+            compact: true,
+            environment: vec![
+                (
+                    "WINDSHARE_CONFIG_FILE",
+                    OsString::from("/Users/alice/project/./dev/config.json")
+                ),
+                ("WINDSHARE_TRACE", OsString::from("1")),
+                (
+                    "WINDSHARE_MOTION_PROFILE",
+                    OsString::from("/tmp/motion.csv")
+                ),
+                ("RUST_LOG", OsString::from("windshare_desktop=debug")),
             ],
         }
     );
@@ -133,11 +133,8 @@ fn build_owner_launch_spec_preserves_empty_or_blank_config_env_and_direct_non_bu
         blank_spec,
         OwnerLaunchSpec::LaunchServices {
             bundle: PathBuf::from("/Applications/WindShare.app"),
-            args: vec![
-                OsString::from("--env"),
-                OsString::from("WINDSHARE_CONFIG_FILE=   "),
-                OsString::from("/Applications/WindShare.app"),
-            ],
+            compact: false,
+            environment: vec![("WINDSHARE_CONFIG_FILE", OsString::from("   "))],
         }
     );
 

@@ -173,6 +173,20 @@ fn deliver_only_ownership_forwards_without_claiming_lock_or_running_owner() {
 }
 
 #[test]
+fn failed_bundle_handoff_belongs_to_the_invoking_cli() {
+    let result = run_with_ownership(
+        StartupOwnership::DeliverOnly,
+        (),
+        Activation::ShowWindow,
+        None,
+        |()| -> Result<Option<()>, &str> { panic!("unexpected election") },
+        |(), _, _| Err("app exited"),
+        |(), (), _, _| panic!("unexpected owner"),
+    );
+    assert_eq!(result, Err(RunError::CliHandoff("app exited".into())));
+}
+
+#[test]
 fn presentation_resolution_prefers_external_requests_and_falls_back_when_absent() {
     let token = ActivationToken::parse("tok-resolve").expect("valid token");
 

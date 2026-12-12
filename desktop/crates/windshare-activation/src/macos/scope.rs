@@ -1,4 +1,7 @@
-use super::bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec};
+use super::{
+    bundle::{CLI_LAUNCH_ENV, OwnerLaunchSpec, build_owner_launch_spec},
+    launch_services::BundleLaunch,
+};
 use crate::{
     ActivationToken, ForegroundPresentation, OwnerLaunch,
     transport::{AcceptOutcome, ExitOutcome, OwnerProcess, Transport},
@@ -10,7 +13,6 @@ use crate::{
         socket::{Connection, Listener},
     },
 };
-use anyhow::Context as _;
 use std::{
     ffi::OsString,
     os::unix::{ffi::OsStringExt, process::CommandExt},
@@ -22,7 +24,6 @@ use std::{
 // macOS `sockaddr_un.sun_path` holds 104 bytes including the NUL terminator.
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 const FALLBACK_TMP_ROOT: &str = "/private/tmp";
-const OPEN_BINARY: &str = "/usr/bin/open";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
@@ -130,47 +131,14 @@ pub(super) fn darwin_user_temp_dir() -> Option<PathBuf> {
 pub enum OwnerHandle {
     /// Directly spawned unbundled executable (`cargo run` or test binary).
     Direct(Child),
-    /// Asynchronous macOS Launch Services launcher (`/usr/bin/open`).
-    ///
-    /// Once `/usr/bin/open` exits `0`, Launch Services owns the `.app` lifecycle;
-    /// polling returns `Ok(None)` so delivery keeps waiting for the `.app` socket
-    /// instead of mistaking the launcher exit for an application exit.
-    LaunchServices {
-        launcher: Option<Child>,
-        bundle: PathBuf,
-    },
+    LaunchServices(BundleLaunch),
 }
 
 impl OwnerProcess for OwnerHandle {
     fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
         match self {
             Self::Direct(child) => child.poll_exit(),
-            Self::LaunchServices { launcher, bundle } => {
-                let Some(child) = launcher.as_mut() else {
-                    return Ok(None);
-                };
-                let Some(outcome) = child.poll_exit()? else {
-                    return Ok(None);
-                };
-                *launcher = None;
-                match outcome {
-                    ExitOutcome::Success => {
-                        tracing::debug!(
-                            event = "activation.macos_launch_services_accepted",
-                            bundle = %bundle.display()
-                        );
-                        Ok(None)
-                    }
-                    ExitOutcome::Failed(_) => {
-                        tracing::warn!(
-                            event = "activation.macos_launch_services_failed",
-                            bundle = %bundle.display(),
-                            %outcome
-                        );
-                        Ok(Some(outcome))
-                    }
-                }
-            }
+            Self::LaunchServices(launch) => launch.poll_exit(),
         }
     }
 }
@@ -217,26 +185,12 @@ impl Transport for Scope {
             cwd.as_deref(),
             std::env::var_os,
         ) {
-            OwnerLaunchSpec::LaunchServices { bundle, args } => {
-                tracing::info!(
-                    event = "activation.macos_spawning_bundle_via_launch_services",
-                    bundle = %bundle.display(),
-                    compact = launch.compact
-                );
-                let mut command = Command::new(OPEN_BINARY);
-                command
-                    .args(args)
-                    .env_remove(CLI_LAUNCH_ENV)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                let launcher = command.spawn().with_context(|| {
-                    format!("launch {} via macOS Launch Services", bundle.display())
-                })?;
-                Ok(OwnerHandle::LaunchServices {
-                    launcher: Some(launcher),
-                    bundle,
-                })
+            OwnerLaunchSpec::LaunchServices {
+                bundle,
+                compact,
+                environment,
+            } => {
+                BundleLaunch::open(&bundle, compact, &environment).map(OwnerHandle::LaunchServices)
             }
             OwnerLaunchSpec::DirectExecutable {
                 executable,

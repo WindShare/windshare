@@ -2,7 +2,7 @@ use crate::{
     Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, OwnerLaunch, Phase,
     Reply, Request,
     server::{ExchangeFailure, exchange},
-    transport::{ExitOutcome, OwnerProcess, Transport},
+    transport::{OwnerProcess, Transport},
 };
 use std::time::{Duration, Instant};
 
@@ -166,11 +166,17 @@ fn handle_exchange_failure<T: Transport>(
         && let Some(outcome) = process.poll_exit()?
     {
         state.child = None;
-        if let ExitOutcome::Failed(_) = outcome {
-            anyhow::bail!(
-                "WindShare exited before starting ({outcome}). Check the desktop log and retry."
-            );
-        }
+        tracing::warn!(
+            event = "activation.owner_exited_before_ready",
+            intent = ?activation_id(activation),
+            attempt = state.launches,
+            ?outcome,
+            retry = outcome.permits_retry() && state.launches < MAX_OWNER_LAUNCHES
+        );
+        anyhow::ensure!(
+            outcome.permits_retry(),
+            "WindShare exited before becoming ready ({outcome}). Check the desktop log and retry."
+        );
     }
     if state.child.is_none() {
         anyhow::ensure!(

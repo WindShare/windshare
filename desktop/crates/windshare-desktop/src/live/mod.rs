@@ -24,6 +24,8 @@ mod tests;
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
     Launch(String),
+    /// The installed CLI must exit even when a script redirects stderr.
+    CliHandoff(String),
     Shutdown(String),
 }
 
@@ -162,7 +164,7 @@ where
 {
     match ownership {
         StartupOwnership::DeliverOnly => deliver(&scope, &activation, activation_token)
-            .map_err(|error| RunError::Launch(error.to_string())),
+            .map_err(|error| RunError::CliHandoff(error.to_string())),
         StartupOwnership::ElectInPlace => run_or_deliver(
             scope,
             activation,

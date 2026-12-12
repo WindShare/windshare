@@ -1,5 +1,9 @@
 pub mod bundle;
 #[cfg(target_os = "macos")]
+mod exit_watch;
+#[cfg(target_os = "macos")]
+mod launch_services;
+#[cfg(target_os = "macos")]
 pub(crate) mod notify;
 #[cfg(target_os = "macos")]
 pub mod open_urls;

@@ -169,7 +169,7 @@ fn report_main_error(error: &MainError) -> std::process::ExitCode {
             eprintln!("windshare: {message}");
         }
         MainError::Owned {
-            error: live::RunError::Launch(message),
+            error: live::RunError::Launch(message) | live::RunError::CliHandoff(message),
             kind,
         } => {
             tracing::error!(

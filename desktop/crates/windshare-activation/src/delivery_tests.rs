@@ -242,6 +242,59 @@ fn failed_cold_start_bails_immediately_instead_of_respawning_until_timeout() {
 }
 
 #[test]
+fn new_instance_exit_without_status_fails_once_without_claiming_a_signal() {
+    let state = Arc::new(Mutex::new(FakeState {
+        spawn_outcomes: VecDeque::from([VecDeque::from([
+            None,
+            Some(ExitOutcome::StatusUnavailable { preexisting: false }),
+        ])]),
+        ..base_state(false)
+    }));
+    let error = deliver_with_options(
+        &FakeTransport {
+            state: state.clone(),
+        },
+        &share_activation(EntrySource::CommandLine),
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("exit status unavailable"),
+        "{error:#}"
+    );
+    assert!(!error.to_string().contains("signal"), "{error:#}");
+    assert_eq!(state.lock().unwrap().spawned_launches.len(), 1);
+}
+
+#[test]
+fn reused_instance_closing_during_launch_allows_one_replacement() {
+    let state = Arc::new(Mutex::new(FakeState {
+        spawn_outcomes: VecDeque::from([VecDeque::from([Some(ExitOutcome::StatusUnavailable {
+            preexisting: true,
+        })])]),
+        make_running_after_connect_failures: Some(1),
+        ..base_state(false)
+    }));
+    deliver_with_options(
+        &FakeTransport {
+            state: state.clone(),
+        },
+        &sample_activation(),
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let state = state.lock().unwrap();
+    assert_eq!(state.spawned_launches.len(), 2);
+    assert_eq!(state.activate_attempts, 1);
+}
+
+#[test]
 fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
     let state = Arc::new(Mutex::new(FakeState {
         spawn_outcomes: VecDeque::from([

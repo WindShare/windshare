@@ -11,8 +11,7 @@ mod tests;
 /// command-line entry point that should hand off to a Launch Services `.app` owner.
 pub const CLI_LAUNCH_ENV: &str = "WINDSHARE_MACOS_CLI_LAUNCH";
 
-/// Runtime and diagnostic environment variables forwarded through `/usr/bin/open --env`
-/// when a macOS CLI invocation cold-starts the `.app` owner via Launch Services.
+/// Environment passed explicitly to a new Launch Services instance.
 pub const FORWARDED_ENV_VARS: &[&str] = &[
     "WINDSHARE_CONFIG_FILE",
     "WINDSHARE_TRACE",
@@ -55,11 +54,12 @@ pub enum BundleHandoffPlan {
 /// Concrete owner spawn plan for macOS cold starts and closing-owner handoffs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerLaunchSpec {
-    /// Launch the `.app` bundle via `/usr/bin/open` so Launch Services binds
-    /// `NSBundle`, `CFBundleIdentifier`, Dock drop, `open -a`, and `pbs` Services.
+    /// Launch Services owns the GUI session so Dock drops and Finder Services
+    /// keep working after the terminal closes.
     LaunchServices {
         bundle: PathBuf,
-        args: Vec<OsString>,
+        compact: bool,
+        environment: Vec<(&'static str, OsString)>,
     },
     /// Directly spawn an unbundled executable (for example `cargo run` or test harnesses).
     DirectExecutable { executable: PathBuf, compact: bool },
@@ -115,9 +115,6 @@ pub fn plan_bundle_handoff(
 }
 
 /// Builds the owner spawn specification for a macOS canonical executable path.
-///
-/// Bundled executables launch via `/usr/bin/open` so macOS Launch Services owns the
-/// GUI app session; unbundled executables fall back to direct detached spawning.
 pub fn build_owner_launch_spec(
     executable: &Path,
     compact: bool,
@@ -131,21 +128,18 @@ pub fn build_owner_launch_spec(
         };
     };
 
-    let mut args = Vec::new();
-    for &name in FORWARDED_ENV_VARS {
-        let Some(value) = env_lookup(name) else {
-            continue;
-        };
-        let resolved = resolve_forwarded_env_value(name, value, cwd);
-        args.push(OsString::from("--env"));
-        args.push(format_env_assignment(name, &resolved));
+    let environment = FORWARDED_ENV_VARS
+        .iter()
+        .filter_map(|&name| {
+            let value = env_lookup(name)?;
+            Some((name, resolve_forwarded_env_value(name, value, cwd)))
+        })
+        .collect();
+    OwnerLaunchSpec::LaunchServices {
+        bundle,
+        compact,
+        environment,
     }
-    args.push(bundle.as_os_str().to_owned());
-    if compact {
-        args.push(OsString::from("--args"));
-        args.push(OsString::from(crate::launch::COMPACT_FLAG));
-    }
-    OwnerLaunchSpec::LaunchServices { bundle, args }
 }
 
 fn resolve_forwarded_env_value(name: &str, value: OsString, cwd: Option<&Path>) -> OsString {
@@ -161,14 +155,6 @@ fn resolve_forwarded_env_value(name: &str, value: OsString, cwd: Option<&Path>) 
         return value;
     };
     join_posix_path(cwd, &value)
-}
-
-fn format_env_assignment(name: &str, value: &OsStr) -> OsString {
-    let mut entry = OsString::with_capacity(name.len() + 1 + value.len());
-    entry.push(name);
-    entry.push("=");
-    entry.push(value);
-    entry
 }
 
 fn is_posix_absolute(value: &OsStr) -> bool {
