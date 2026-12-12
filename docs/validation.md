@@ -89,7 +89,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Rust relay (Linux) | Full `make rust` gate. |
 | Rust relay (Windows) | `cargo test -p windshare-relay-native --locked`: native unit and process integration tests, without workspace coverage or Wasm builds. |
 | Rust desktop (Windows) | `make desktop-check`, then package the executable with its Go library and verify authenticated host startup and joined shutdown from the relocated package. |
-| Rust desktop (macOS) | `make desktop-check`, package and strictly verify the signed `.app` bundle tarball (direct, symlink, and CLI wrapper `--host-check`), verify staged `install.sh`/`uninstall.sh` lifecycle, and validate the live Launch Services contract (`scripts/ci/macos/verify-launch-services.swift`). |
+| Rust desktop (macOS) | `make desktop-check`, signed archive and `--host-check`, staged install/uninstall, Launch Services file associations, and packaged CLI handoff (cold/warm, configuration, early exit, environment, profiler output). |
 | Web | Lint, build, and unit tests (Web and Consoles). |
 | Go E2E | The critical sender/relay/receiver process test. |
 | Chromium relay smoke | Relay smoke, sustained native-size block bursts, and session isolation. |
@@ -97,6 +97,10 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Windows | Native build, vet, and short tests. |
 | FAT/exFAT (Linux) | Disposable image remounts verify partial reuse, publication, and owned cleanup after native IDs change. |
 | macOS (arm64 and amd64) | Each runner builds its native CLI and relay, runs the output/recovery suites, and captures APFS evidence for CLI file/folder downloads and SIGKILL recovery. |
+
+**Manual macOS check** — CI verifies IPC acceptance. On a Mac, start a share via the
+installed `windshare --live-share <file>`, begin a browser download, then close Terminal.
+Verify the download finishes, the original link still works, and a Finder share reaches the same app.
 
 **Private relay verification** checks the embedded console, deployment scripts, prebuilt bundle
 packaging/dry-run smoke, and local Miniflare access and managed TURN contracts on relay-related

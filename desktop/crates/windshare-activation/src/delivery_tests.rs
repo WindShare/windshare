@@ -50,11 +50,13 @@ impl OwnerProcess for FakeProcess {
     }
 }
 
-enum ActivateBehavior {
+enum OwnerBehavior {
     Accept,
     RequireConfig(crate::ConfigRequirement),
     DropAndExitOwner,
     DropThenRestartOwner(IntentId),
+    CloseOnProbe(IntentId),
+    CloseOnActivate(IntentId),
 }
 
 struct FakeState {
@@ -69,8 +71,9 @@ struct FakeState {
     make_running_after_spawn: bool,
     make_running_after_connect_failures: Option<u32>,
     connect_failures_after_spawn: u32,
-    activate_behavior: ActivateBehavior,
+    owner_behavior: OwnerBehavior,
     activate_attempts: u32,
+    accepted: Vec<(IntentId, Activation)>,
 }
 
 #[derive(Clone)]
@@ -129,24 +132,38 @@ impl Transport for FakeTransport {
             incoming: Mutex::new(VecDeque::new()),
             on_request: Arc::new(move |request| match request {
                 Request::Probe => {
-                    let instance = state_arc.lock().unwrap().instance;
-                    Some(Reply::Status {
-                        instance,
-                        phase: Phase::Running,
-                    })
+                    let mut state = state_arc.lock().unwrap();
+                    let instance = state.instance;
+                    let phase =
+                        if let OwnerBehavior::CloseOnProbe(replacement) = state.owner_behavior {
+                            state.instance = replacement;
+                            state.owner_behavior = OwnerBehavior::Accept;
+                            Phase::Closing
+                        } else {
+                            Phase::Running
+                        };
+                    drop(state);
+                    Some(Reply::Status { instance, phase })
                 }
                 Request::Activate {
                     instance,
                     foreground,
                     config,
-                    ..
+                    activation,
                 } => {
                     let mut state = state_arc.lock().unwrap();
                     state.activate_foregrounds.push(foreground);
                     state.activate_attempts += 1;
-                    let reply = match state.activate_behavior {
-                        ActivateBehavior::Accept => Some(Reply::Accepted { instance }),
-                        ActivateBehavior::RequireConfig(ref expected) => {
+                    assert_eq!(instance, state.instance, "must probe the new owner");
+                    let reply = match state.owner_behavior {
+                        OwnerBehavior::Accept => Some(Reply::Accepted { instance }),
+                        OwnerBehavior::CloseOnProbe(_) => panic!("activation before probe"),
+                        OwnerBehavior::CloseOnActivate(replacement) => {
+                            state.instance = replacement;
+                            state.owner_behavior = OwnerBehavior::Accept;
+                            Some(Reply::Closing)
+                        }
+                        OwnerBehavior::RequireConfig(ref expected) => {
                             if &config == expected {
                                 Some(Reply::Accepted { instance })
                             } else {
@@ -155,11 +172,11 @@ impl Transport for FakeTransport {
                                 })
                             }
                         }
-                        ActivateBehavior::DropAndExitOwner => {
+                        OwnerBehavior::DropAndExitOwner => {
                             state.owner_running = false;
                             None
                         }
-                        ActivateBehavior::DropThenRestartOwner(replacement) => {
+                        OwnerBehavior::DropThenRestartOwner(replacement) => {
                             if state.activate_attempts == 1 {
                                 None
                             } else {
@@ -171,6 +188,9 @@ impl Transport for FakeTransport {
                             }
                         }
                     };
+                    if matches!(reply, Some(Reply::Accepted { .. })) {
+                        state.accepted.push((instance, activation));
+                    }
                     drop(state);
                     reply
                 }
@@ -225,8 +245,9 @@ fn base_state(owner_running: bool) -> FakeState {
         make_running_after_spawn: false,
         make_running_after_connect_failures: None,
         connect_failures_after_spawn: 0,
-        activate_behavior: ActivateBehavior::Accept,
+        owner_behavior: OwnerBehavior::Accept,
         activate_attempts: 0,
+        accepted: Vec::new(),
     }
 }
 
@@ -306,6 +327,38 @@ fn reused_instance_closing_during_launch_allows_one_replacement() {
     let state = state.lock().unwrap();
     assert_eq!(state.spawned_launches.len(), 2);
     assert_eq!(state.activate_attempts, 1);
+}
+
+#[test]
+fn closing_before_acceptance_reprobes_and_delivers_the_original_share_once() {
+    let replacement = IntentId::new();
+    for (owner_behavior, attempts) in [
+        (OwnerBehavior::CloseOnProbe(replacement), 1),
+        (OwnerBehavior::CloseOnActivate(replacement), 2),
+    ] {
+        let share = share_activation(EntrySource::CommandLine);
+        let transport = FakeTransport {
+            state: Arc::new(Mutex::new(FakeState {
+                owner_behavior,
+                ..base_state(true)
+            })),
+        };
+        deliver_with_options(
+            &transport,
+            &share,
+            None,
+            OwnerLaunch::new(Path::new("windshare")),
+            &crate::ConfigRequirement::Unspecified,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let state = transport.state.lock().unwrap();
+        assert_eq!(state.activate_attempts, attempts);
+        assert_eq!(state.accepted, [(replacement, share)]);
+        assert_eq!(state.spawned_launches, vec![]);
+        drop(state);
+    }
 }
 
 #[test]
@@ -467,7 +520,7 @@ fn explicit_config_travels_on_activate_and_rejection_is_terminal() {
         ),
     ] {
         let state = Arc::new(Mutex::new(FakeState {
-            activate_behavior: ActivateBehavior::RequireConfig(expected),
+            owner_behavior: OwnerBehavior::RequireConfig(expected),
             make_running_after_spawn: true,
             ..base_state(running)
         }));
@@ -586,7 +639,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
 
     let exit_transport = FakeTransport {
         state: Arc::new(Mutex::new(FakeState {
-            activate_behavior: ActivateBehavior::DropAndExitOwner,
+            owner_behavior: OwnerBehavior::DropAndExitOwner,
             ..base_state(true)
         })),
     };
@@ -607,7 +660,7 @@ fn deliver_reports_activation_specific_errors_for_timeout_exit_and_restart() {
 
     let restart_transport = FakeTransport {
         state: Arc::new(Mutex::new(FakeState {
-            activate_behavior: ActivateBehavior::DropThenRestartOwner(IntentId::new()),
+            owner_behavior: OwnerBehavior::DropThenRestartOwner(IntentId::new()),
             ..base_state(true)
         })),
     };

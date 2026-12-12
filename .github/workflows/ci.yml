@@ -451,6 +451,7 @@ jobs:
           test ! -e "$persisted_uninstall"
           "$lsregister" -f "$app_bundle"
           swift scripts/ci/macos/verify-launch-services.swift "$app_bundle"
+          bash scripts/ci/macos/verify-cli.sh "$work_dir"
           "$lsregister" -u "$app_bundle"
       - uses: actions/upload-artifact@v7
         with:

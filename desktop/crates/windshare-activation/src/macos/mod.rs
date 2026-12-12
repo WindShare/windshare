@@ -26,5 +26,8 @@ pub use scope::Scope;
 pub use urls::SelectionUrlError;
 
 #[cfg(all(target_os = "macos", test))]
+mod launcher_tests;
+
+#[cfg(all(target_os = "macos", test))]
 #[path = "macos_tests.rs"]
 mod tests;
