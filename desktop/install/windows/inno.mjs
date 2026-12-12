@@ -82,7 +82,8 @@ export function renderInnoScript({
   const files = [
     `Source: "${escapedStaging}\\identity\\desktop.id"; DestDir: "{app}"; Flags: ignoreversion`,
     // Setup retires generations separately from Inno's append-only uninstall log.
-    `Source: "${escapedStaging}\\windshare-launcher.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
+    `Source: "${escapedStaging}\\windshare-probe.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
+    `Source: "${escapedStaging}\\windshare_desktop.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
     `Source: "${escapedStaging}\\windshare.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
     `Source: "${escapedStaging}\\windshare_host.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
     `Source: "${escapedStaging}\\windshare_shell.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,

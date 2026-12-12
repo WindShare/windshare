@@ -215,7 +215,7 @@ try {
     }
 
     $payload = Get-ActivePayload $installDir
-    foreach ($file in 'windshare.exe', 'windshare_host.dll', 'windshare_shell.dll', 'windshare.ico') {
+    foreach ($file in 'windshare.exe', 'windshare-probe.exe', 'windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll', 'windshare.ico') {
         if (-not (Test-Path -LiteralPath (Join-Path $payload $file) -PathType Leaf)) {
             throw "Missing active file $file"
         }
@@ -241,7 +241,7 @@ try {
         throw "Unexpected build-time windshare-app.ico installed in $installDir"
     }
 
-    $windshareExe = Join-Path $payload 'windshare.exe'
+    $windshareExe = Join-Path $installDir 'windshare.exe'
     $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($windshareExe)
     if ($expectedFileVersion -and ($versionInfo.FileVersion -cne $expectedFileVersion)) {
         throw "windshare.exe FileVersion = '$($versionInfo.FileVersion)', expected '$expectedFileVersion'"
@@ -340,6 +340,7 @@ try {
             if ($repair.ExitCode -ne 0 -or (Test-Path -LiteralPath $scope.VerbKey) -or (Test-Path -LiteralPath $scope.DefaultDir)) {
                 throw "Repair failed to preserve custom location or Explorer opt-out (exit $($repair.ExitCode))"
             }
+            Assert-DesktopHost $installDir
             Assert-CliUnchanged 'repair'
             Assert-DesktopShortcuts $scope $installDir $RegistrationMode
         }
@@ -347,10 +348,10 @@ try {
 
     # Only active Desktop files should block an upgrade or removal.
     $payload = Get-ActivePayload $installDir
-    $windshareExe = Join-Path $payload 'windshare.exe'
     $hostDll = Join-Path $payload 'windshare_host.dll'
     foreach ($guardTarget in @(
         @{ Name = 'windshare.exe'; Path = $windshareExe; Ready = 'upgrade-exe-lock.ready' },
+        @{ Name = 'windshare_desktop.dll'; Path = Join-Path $payload 'windshare_desktop.dll'; Ready = 'upgrade-runtime-lock.ready' },
         @{ Name = 'windshare_host.dll'; Path = $hostDll; Ready = 'upgrade-host-lock.ready' }
     )) {
         Write-Output "event=desktop_smoke_running_app_upgrade_guard_start binary=$($guardTarget.Name)"
@@ -389,7 +390,6 @@ try {
     if ($replacement -eq $payload -or -not (Test-Path -LiteralPath $shellDll)) {
         throw 'Setup must publish a fresh generation without replacing the mapped extension'
     }
-    $windshareExe = Join-Path $replacement 'windshare.exe'
     $hostDll = Join-Path $replacement 'windshare_host.dll'
     $shellDll = Join-Path $replacement 'windshare_shell.dll'
     if ($RegistrationMode -ceq 'classic' -and (Get-ItemProperty -LiteralPath $scope.InprocKey).'(default)' -ine $shellDll) {

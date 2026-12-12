@@ -52,7 +52,7 @@ begin
     Trace('verification', 'reason=missing_payload');
     Exit;
   end;
-  Result := Exec(Dir + '\windshare-launcher.exe', '--host-check', Dir, SW_HIDE, ewWaitUntilTerminated, Code)
+  Result := Exec(Dir + '\windshare-probe.exe', '--host-check', Dir, SW_HIDE, ewWaitUntilTerminated, Code)
     and (Code = 0);
   Trace('verification', 'candidate=' + Candidate + ' code=' + IntToStr(Code));
 end;

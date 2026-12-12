@@ -33,6 +33,6 @@ try {
     Add-AppxPackage @package
 }
 
-$check = Start-Process -FilePath (Join-Path $InstallDir 'windshare-launcher.exe') -ArgumentList '--identity-check' -WindowStyle Hidden -PassThru -Wait
+$check = Start-Process -FilePath (Join-Path $InstallDir 'windshare-probe.exe') -ArgumentList '--identity-check' -WindowStyle Hidden -PassThru -Wait
 if ($check.ExitCode -ne 0) { throw 'Installed package identity check failed' }
 Write-Output "event=windows_identity_registered name=$expectedName version=$($metadata.version)"

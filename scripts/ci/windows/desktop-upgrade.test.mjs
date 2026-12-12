@@ -84,7 +84,7 @@ function stageProbe(staging, identity) {
     }`);
   execFileSync(join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
     ['/nologo', '/target:winexe', '/out:' + join(staging, 'windshare.exe'), probe], quiet);
-  copyFileSync(join(staging, 'windshare.exe'), join(staging, 'windshare-launcher.exe'));
+  copyFileSync(join(staging, 'windshare.exe'), join(staging, 'windshare-probe.exe'));
 }
 
 function fixture(t, { nativeArchitecture = process.arch } = {}) {
@@ -176,7 +176,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
       },
       environment, displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
     });
-    for (const file of ['windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
+    for (const file of ['windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const path = join(root, 'test.iss');
     // /DIR isolates only the binaries. A reintroduced profile deletion must hit the fixture.
     writeFileSync(path, '\uFEFF' + script.replaceAll('{localappdata}', () => profile));
@@ -348,7 +348,7 @@ test('failed file copy, host validation and publication preserve the installed g
     assert.ok(existsSync(startShortcut));
     assert.ok(existsSync(join(app, 'windshare.exe')));
     assert.equal(readFileSync(state, 'utf8'), 'active');
-    assert.ok(existsSync(join(expected, 'windshare.exe')));
+    assert.equal(readFileSync(join(expected, 'windshare_desktop.dll'), 'utf8'), content);
     assert.equal(readFileSync(join(expected, 'windshare_host.dll'), 'utf8'), content);
     assertMenuRegistered();
     assert.equal(readFileSync(join(expected, 'windshare_shell.dll'), 'utf8'), content);
@@ -403,7 +403,7 @@ test('failed file copy, host validation and publication preserve the installed g
   verify(initial, 'old');
 
   // A damaged old launcher cannot be a prerequisite for installing its replacement.
-  unlinkSync(join(initial, 'windshare-launcher.exe'));
+  unlinkSync(join(initial, 'windshare.exe'));
   chmodSync(selector, 0o444);
   try {
     const failed = install(next, rollbackFailed, '/LANG=english');

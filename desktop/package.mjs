@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { buildDesktop } from './build.mjs';
+import { buildDesktop, buildWindowsRuntime } from './build.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
@@ -167,7 +167,7 @@ async function packageDesktop(plan) {
 
   if (windowsPlan) {
     // Only installer builds participate in the installed app's taskbar group.
-    // Both Rust binaries and Inno take their channel identity from this plan.
+    // The runtime and Inno take their channel identity from this plan.
     process.env.WINDSHARE_WINDOWS_APP_USER_MODEL_ID = windowsConfig.name;
     process.env.WINDSHARE_WINDOWS_DISPLAY_NAME = windowsConfig.displayName;
   }
@@ -178,11 +178,12 @@ async function packageDesktop(plan) {
     process.env.WINDSHARE_PACKAGE_VERSION = windowsConfig.version;
   }
 
-  const artifacts = await buildDesktop([
-    ...cargo, 'build', '--workspace', '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
+  const buildOptions = [
+    '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
     ...(windowsPlan ? ['--features', 'windshare-desktop/windows-installer'] : []),
     '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
-  ]);
+  ];
+  const artifacts = await buildDesktop([...cargo, 'build', '--workspace', ...buildOptions]);
   const executable = basename(artifacts.executable);
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
@@ -223,8 +224,12 @@ async function packageDesktop(plan) {
 
     if (platform === 'win32') {
       if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
-      if (!artifacts.launcher) throw new Error('Cargo did not report the Windows launcher');
-      await copyFile(artifacts.launcher, join(staging, 'windshare-launcher.exe'));
+      if (!artifacts.probe) throw new Error('Cargo did not report the Windows installer probe');
+      const runtime = buildWindowsRuntime([
+        ...cargo, 'rustc', '-p', 'windshare-desktop', '--lib', '--crate-type', 'cdylib', ...buildOptions,
+      ]);
+      await copyFile(runtime, join(staging, 'windshare_desktop.dll'));
+      await copyFile(artifacts.probe, join(staging, 'windshare-probe.exe'));
       const identityDirectory = join(staging, 'identity');
       await writeWindowsManifests(identityDirectory, windowsConfig);
       const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';

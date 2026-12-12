@@ -43,7 +43,7 @@ impl Api {
         let path = library_path()?;
         tracing::debug!(event = "desktop.host_library_loading", path = %path.display());
         // SAFETY: build.rs builds cmd/windshare-host for this native target, and
-        // packaging supplies that library beside the executable. Its Go runtime
+        // packaging supplies that library beside the desktop runtime. Its Go runtime
         // initialization requires no caller-owned data. ManuallyDrop prevents
         // unloading its code, even if resolving an export below fails.
         let library = ManuallyDrop::new(
@@ -114,14 +114,18 @@ impl Drop for Buffer {
 }
 
 fn library_path() -> Result<PathBuf> {
-    // Tests use their own build output; relocated applications only trust the
-    // packaged sibling, independently of the working directory or search path.
+    // Resolve beside the running code, never through a second read of the
+    // publication selector or a search of the working directory.
     let directory = if cfg!(test) {
         PathBuf::from(env!("OUT_DIR"))
     } else {
-        std::env::current_exe()?
+        #[cfg(windows)]
+        let module = windshare_activation::windows::installation::module_path()?;
+        #[cfg(not(windows))]
+        let module = std::env::current_exe()?;
+        module
             .parent()
-            .context("executable directory")?
+            .context("desktop runtime directory")?
             .to_path_buf()
     };
     let name = if cfg!(target_os = "windows") {

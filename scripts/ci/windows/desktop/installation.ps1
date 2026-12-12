@@ -103,10 +103,29 @@ function Assert-DesktopShortcuts($Scope, [string]$InstallDir, [string]$Registrat
 
 function Assert-DesktopHost([string]$InstallDir) {
     Write-Output 'event=desktop_smoke_host_check_start'
-    $launcher = Join-Path $InstallDir 'windshare.exe'
-    $hostCheck = Start-Process -FilePath $launcher -ArgumentList @('--host-check') -WorkingDirectory $InstallDir -Wait -PassThru -NoNewWindow
-    if ($hostCheck.ExitCode -ne 0) {
-        throw "Installed windshare.exe --host-check exited with code $($hostCheck.ExitCode)"
+    $exe = Join-Path $InstallDir 'windshare.exe'
+    $runtime = Join-Path (Get-ActivePayload $InstallDir) 'windshare_desktop.dll'
+    $start = [Diagnostics.ProcessStartInfo]::new($exe, '--host-check')
+    $start.WorkingDirectory = $InstallDir
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $check = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $check.StandardOutput.ReadToEndAsync()
+        if (-not $check.WaitForExit(60000)) {
+            $check.Kill($true)
+            throw 'Installed host check timed out'
+        }
+        if ($check.ExitCode -ne 0) { throw "Installed host check failed with exit code $($check.ExitCode)" }
+        $identity = $output.GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($identity.pid -ne $check.Id -or $identity.executable -ine $exe -or $identity.runtime -ine $runtime) {
+            throw "The installed process did not run the selected host in place: $identity"
+        }
+        Write-Output "event=desktop_smoke_host_verified pid=$($check.Id) executable=$exe runtime=$runtime"
+    } finally {
+        $check.Dispose()
     }
 }
 

@@ -10,7 +10,7 @@ if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.regi
     throw "Invalid or missing registrationMode in identity.json: $($metadata.registrationMode)"
 }
 $registrationMode = [string]$metadata.registrationMode
-$requiredPayloadBinaries = @('windshare-launcher.exe', 'windshare.exe', 'windshare_host.dll', 'windshare_shell.dll')
+$requiredPayloadBinaries = @('windshare-probe.exe', 'windshare.exe', 'windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll')
 foreach ($binary in $requiredPayloadBinaries) {
     if (-not (Test-Path -LiteralPath (Join-Path $Directory $binary) -PathType Leaf)) {
         throw "Required Windows payload binary is missing: $binary"

@@ -6500,6 +6500,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gpui-pre",
  "gpui-pre-platform",
+ "libloading",
  "raw-window-handle",
  "resvg",
  "serde_json",

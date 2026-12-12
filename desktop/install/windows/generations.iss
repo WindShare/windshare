@@ -101,7 +101,7 @@ begin
     Result := not FileExists(Dest) or DeleteFile(Dest);
     Exit;
   end;
-  Src := Payload(Name) + '\windshare-launcher.exe';
+  Src := Payload(Name) + '\windshare.exe';
   Temp := Payload(Name) + '\launcher.tmp';
   Result := FileCopy(Src, Temp, False) and
     Boolean(MoveFileExW(Temp, Dest, MOVE_REPLACE or MOVE_WRITE_THROUGH));
@@ -163,7 +163,8 @@ begin
   Files.Add('active.tmp');
   Files.Add('launcher.tmp');
   Files.Add('windshare.exe');
-  Files.Add('windshare-launcher.exe');
+  Files.Add('windshare-probe.exe');
+  Files.Add('windshare_desktop.dll');
   Files.Add('windshare_host.dll');
   Files.Add(ShellLibrary);
   Files.Add('windshare.ico');

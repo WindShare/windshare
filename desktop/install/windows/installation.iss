@@ -20,7 +20,8 @@ end;
 function ApplicationFilesPresent(const Dir: String): Boolean;
 begin
   Result := FileExists(Dir + '\windshare.exe') and FileExists(Dir + '\windshare_host.dll') and
-    FileExists(Dir + '\windshare-launcher.exe') and FileExists(Dir + '\windshare.ico');
+    FileExists(Dir + '\windshare_desktop.dll') and FileExists(Dir + '\windshare-probe.exe') and
+    FileExists(Dir + '\windshare.ico');
 end;
 
 function PublicationName: String;

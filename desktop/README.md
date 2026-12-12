@@ -16,7 +16,7 @@ make desktop-preview
 make desktop-preview DESKTOP_ARGS='--share-delay-ms=<ms>'
 ```
 
-Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) and stage the Go library beside the executable ([`build.mjs`](build.mjs)); the generated C header stays in the build output. Window dimensions and preview defaults live in [`main.rs`](crates/windshare-desktop/src/main.rs).
+Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) and stage the Go library beside the executable ([`build.mjs`](build.mjs)); the generated C header stays in the build output. Window dimensions and preview defaults live in [`lib.rs`](crates/windshare-desktop/src/lib.rs).
 
 | Command | Behavior |
 |---|---|
@@ -32,8 +32,8 @@ Windows packaging requires the Windows SDK (`rc`, `mt`; `signtool` when signing;
 - **Classic** uses `WINDSHARE_WINDOWS_REGISTRATION_MODE=classic` for per-user Explorer integration. Signing with `WINDSHARE_SIGNING_THUMBPRINT` is optional.
 - **Signed Sparse Package** uses `WINDSHARE_WINDOWS_REGISTRATION_MODE=sparse-msix`, `WINDSHARE_PACKAGE_PUBLISHER` and `WINDSHARE_SIGNING_THUMBPRINT` for a Windows-trusted certificate. This enables top-level Windows 11 Explorer and Windows Share integration.
 - **Development**: `make desktop-package` defaults to `classic` HKCU COM registration (works on Windows 10/11 without Developer Mode or certificates; optionally set `WINDSHARE_SIGNING_THUMBPRINT` to test Authenticode-signed classic builds, and use `WINDSHARE_PACKAGE_VERSION` rather than `WINDSHARE_RELEASE_*` to pin a development version). Set `WINDSHARE_WINDOWS_REGISTRATION_MODE=sparse-msix` to build an unsigned development Sparse Package `.exe` that registers `identity/AppxManifest.xml` directly under Windows 11 Developer Mode (or also pass paired `WINDSHARE_PACKAGE_PUBLISHER` + `WINDSHARE_SIGNING_THUMBPRINT` to test a signed `identity.msix` development build).
-- **Taskbar** shortcuts target the root launcher. Each channel shares an AppUserModelID across shortcuts and processes. A registered sparse package supplies its own ID.
-- **Upgrades and repairs** stage a fresh directory under `versions`. After host verification, `windshare-active` selects the build for both the launcher and Explorer. Setup recovers interrupted changes from `windshare-pending` and tracks the Explorer provider in `windshare-integration`. A missing Classic record can be recovered from a matching command and DLL in an owned generation. A later install or uninstall retries cleanup of mapped DLLs.
+- **Windows identity** stays with the installed `windshare.exe`. It loads the selected `windshare_desktop.dll` and its sibling Go host in-process, keeping path-based firewall rules applicable across repairs and upgrades. Explorer dispatches directly to that executable. Shortcuts share the channel's AppUserModelID or the registered sparse package ID.
+- **Upgrades and repairs** stage a fresh directory under `versions`. After host verification, `windshare-active` selects the runtime and Explorer icon. Setup recovers interrupted changes from `windshare-pending` and tracks the Explorer provider in `windshare-integration`. A missing Classic record can be recovered from a matching command and DLL in an owned generation. A later install or uninstall retries cleanup of mapped DLLs.
 - **Removal** waits for Desktop to exit. Uninstalling from Windows Settings keeps personal settings and SuperShare activation. Reinstalling the same channel under the same Windows user reuses the original expiration date.
 
 For unattended installation, `/DIR="D:\Apps\WindShare Desktop"` selects a dedicated folder. `/MERGETASKS="!contextmenu"` disables Explorer integration. The desktop shortcut is opt-in. Upgrades respect manual deletion. Use `/MERGETASKS="desktopicon"` to create it or `/MERGETASKS="!desktopicon"` to remove an installer-managed icon. The installer follows the Windows display language (English or Simplified Chinese).

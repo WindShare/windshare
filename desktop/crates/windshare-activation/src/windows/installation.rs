@@ -1,5 +1,7 @@
 use std::{
+    ffi::OsString,
     fs, io,
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
 };
 
@@ -37,24 +39,114 @@ fn valid_generation(name: &str) -> bool {
         && parts.next().is_none()
 }
 
-/// Explorer can retain an old COM object across several upgrades. Resolve at invocation
-/// time and spawn the dispatcher directly because its pipe authenticates the child PID.
+/// An installed shell extension can stay mapped across publications. Share targets
+/// also run under the package's versioned identity. Neither owns the network session.
+fn installation_root(module: &Path) -> Option<&Path> {
+    let directory = module.parent()?;
+    let versions = directory.parent()?;
+    if versions.ends_with(VERSIONS) && valid_generation(directory.file_name()?.to_str()?) {
+        return versions.parent();
+    }
+    None
+}
+
+pub enum EntryPoint {
+    Runtime(PathBuf),
+    ShareTarget { owner: PathBuf },
+}
+
+/// A selector commits a runtime independently of the installer's ownership
+/// receipt. Losing the receipt must not stop an otherwise healthy installation.
 ///
 /// # Errors
-/// Returns an error if the extension cannot locate the current installation.
-pub fn shell_payload(module: &Path) -> io::Result<PathBuf> {
-    let parent = module.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if let Some(versions) = parent.parent()
-        && versions.ends_with(VERSIONS)
-        && parent
-            .file_name()
-            .and_then(|v| v.to_str())
-            .is_some_and(valid_generation)
-    {
-        return active_payload(versions.parent().ok_or(io::ErrorKind::InvalidInput)?);
+/// A broken installation must never fall back to loading an adjacent DLL.
+pub fn entry_point(executable: &Path, diagnostic: bool) -> io::Result<EntryPoint> {
+    let directory = executable.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    match active_payload(directory) {
+        Ok(payload) => Ok(EntryPoint::Runtime(payload)),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && !directory.join("desktop.id").try_exists()? =>
+        {
+            // Both packaging and Setup have to probe an unpublished build.
+            if diagnostic && directory.join("windshare-probe.exe").is_file() {
+                Ok(EntryPoint::Runtime(directory.to_owned()))
+            } else if !diagnostic && installation_root(executable).is_some() {
+                Ok(EntryPoint::ShareTarget {
+                    owner: application_executable(executable)?,
+                })
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
     }
-    // Cargo builds can also be registered directly for local shell development.
-    Ok(parent.to_path_buf())
+}
+
+/// Launch the owner directly. Explorer authenticates the dispatcher by child PID.
+///
+/// # Errors
+/// Returns an error if the module has no directory or the installation was removed.
+pub fn application_executable(module: &Path) -> io::Result<PathBuf> {
+    let directory = if let Some(root) = installation_root(module) {
+        active_payload(root)?;
+        root
+    } else {
+        // Cargo builds register their extension beside the development binary.
+        module.parent().ok_or(io::ErrorKind::InvalidInput)?
+    };
+    Ok(directory.join("windshare.exe"))
+}
+
+/// # Errors
+/// Returns an error if Explorer cannot resolve the published icon.
+pub fn shell_icon(module: &Path) -> io::Result<PathBuf> {
+    let directory = if let Some(root) = installation_root(module) {
+        active_payload(root)?
+    } else {
+        module
+            .parent()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_owned()
+    };
+    Ok(directory.join("windshare.ico"))
+}
+
+/// Resolve the module containing this statically linked copy of the activation crate.
+/// This pins dependent files to the same build, even if Setup changes the selector.
+///
+/// # Errors
+/// Returns the Windows loader error if the module cannot be located.
+pub fn module_path() -> windows::core::Result<PathBuf> {
+    use windows::{
+        Win32::{
+            Foundation::HMODULE,
+            System::LibraryLoader::{
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+                GetModuleHandleExW,
+            },
+        },
+        core::PCWSTR,
+    };
+    const MAX_WINDOWS_PATH_UNITS: usize = 32_768;
+    let mut module = HMODULE::default();
+    // SAFETY: FROM_ADDRESS treats the function pointer as an address within this module,
+    // not a string; UNCHANGED_REFCOUNT leaves ownership with the loader.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR((module_path as *const ()).cast::<u16>()),
+            &raw mut module,
+        )?;
+    }
+    let mut buffer = vec![0; MAX_WINDOWS_PATH_UNITS];
+    // SAFETY: the buffer is writable and the module handle belongs to this module.
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut buffer) } as usize;
+    if length == 0 || length == buffer.len() {
+        return Err(windows::core::Error::from_thread());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
 #[cfg(test)]

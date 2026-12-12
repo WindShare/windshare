@@ -150,6 +150,7 @@ end;
 function HasRunningAppFiles(const AppDir: String): Boolean;
 begin
   Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
+    IsFileInUse(AddBackslash(AppDir) + 'windshare_desktop.dll') or
     IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll');
 end;
 

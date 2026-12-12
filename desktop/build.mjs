@@ -13,8 +13,8 @@ export function desktopArtifacts(messages) {
     message.reason === 'compiler-artifact' && !message.profile.test);
   const executable = artifacts.find(message =>
     message.target.name === 'windshare' && message.target.kind.includes('bin'))?.executable;
-  const launcher = artifacts.find(message =>
-    message.target.name === 'windshare-launcher' && message.target.kind.includes('bin'))?.executable;
+  const probe = artifacts.find(message =>
+    message.target.name === 'windshare-probe' && message.target.kind.includes('bin'))?.executable;
   const host = artifacts.find(message =>
     message.target.name === 'windshare_host' && message.target.kind.includes('lib'));
   const output = messages.find(message =>
@@ -23,11 +23,10 @@ export function desktopArtifacts(messages) {
   const shell = artifacts.find(message => message.target.name === 'windshare_shell' &&
     message.target.kind.includes('cdylib'))?.filenames?.find(path =>
     path.endsWith('.dll') || path.endsWith('.so'));
-  return { executable, hostDirectory: output, ...(shell ? { shell } : {}), ...(launcher ? { launcher } : {}) };
+  return { executable, hostDirectory: output, ...(shell ? { shell } : {}), ...(probe ? { probe } : {}) };
 }
 
-export async function buildDesktop(command) {
-  if (!hostLibrary) throw new Error('Unsupported desktop platform');
+function cargoMessages(command) {
   if (!command.length) throw new Error('Expected a Cargo build command');
   const build = spawnSync(command[0], [...command.slice(1), '--message-format=json-render-diagnostics'], {
     stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: MAX_CARGO_OUTPUT_BYTES,
@@ -40,13 +39,29 @@ export async function buildDesktop(command) {
     }
   }
   if (build.status !== 0) throw new Error(`Cargo build failed: ${build.status ?? build.signal}`);
-  const { executable, hostDirectory, shell, launcher } = desktopArtifacts(messages);
+  return messages;
+}
+
+// Only the Windows installer needs a dynamic desktop. Normal builds link the
+// same library directly, with no extra artifacts or runtime dependencies.
+export function buildWindowsRuntime(command) {
+  const runtime = cargoMessages(command).find(message =>
+    message.reason === 'compiler-artifact' && !message.profile.test &&
+    message.target.name === 'windshare_desktop' && message.target.kind.includes('cdylib'))
+    ?.filenames?.find(path => path.endsWith('.dll'));
+  if (!runtime) throw new Error('Cargo did not report the Windows desktop runtime');
+  return runtime;
+}
+
+export async function buildDesktop(command) {
+  if (!hostLibrary) throw new Error('Unsupported desktop platform');
+  const { executable, hostDirectory, shell, probe } = desktopArtifacts(cargoMessages(command));
   // Cargo's intermediate layout is private; its messages bind the library from
   // this build to the executable, including fresh builds and custom target dirs.
   const library = join(dirname(executable), hostLibrary);
   await copyFile(join(hostDirectory, hostLibrary), library);
   console.log(JSON.stringify({ event: 'desktop.host_staged', executable, library, hostDirectory }));
-  return { executable, library, ...(shell ? { shell } : {}), ...(launcher ? { launcher } : {}) };
+  return { executable, library, ...(shell ? { shell } : {}), ...(probe ? { probe } : {}) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

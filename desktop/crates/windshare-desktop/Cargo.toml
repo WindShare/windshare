@@ -11,12 +11,12 @@ name = "windshare"
 path = "src/main.rs"
 
 [[bin]]
-name = "windshare-launcher"
-path = "src/launcher.rs"
+name = "windshare-probe"
+path = "src/probe.rs"
 required-features = ["windows-installer"]
 
 [features]
-windows-installer = []
+windows-installer = ["dep:libloading"]
 motion-profile = ["gpui/profiler"]
 
 [lints]
@@ -38,6 +38,9 @@ windshare-ui.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+libloading = { version = "0.8.9", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 resvg = { version = "0.46", default-features = false }

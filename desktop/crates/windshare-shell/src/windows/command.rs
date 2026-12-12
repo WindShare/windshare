@@ -4,22 +4,18 @@
 use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
 use windows::{
     Win32::{
-        Foundation::{E_NOTIMPL, HMODULE},
+        Foundation::E_NOTIMPL,
         Globalization::GetUserDefaultUILanguage,
-        System::{
-            Com::{CoTaskMemFree, IBindCtx},
-            LibraryLoader::{
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
-                GetModuleHandleExW,
-            },
-        },
+        System::Com::{CoTaskMemFree, IBindCtx},
         UI::Shell::{
             ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
             IExplorerCommand_Impl, IShellItemArray, SHStrDupW, SIGDN_FILESYSPATH,
         },
     },
     core::{BOOL, GUID, PCWSTR, PWSTR, Ref, implement},
+};
+use windshare_activation::windows::installation::{
+    application_executable, module_path, shell_icon,
 };
 use windshare_activation::{
     Activation, EntrySource, InstallChannel, MAX_SELECTED_ROOTS, ShareIntent,
@@ -49,9 +45,8 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
         })
     }
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
-        let path = windshare_activation::windows::installation::shell_payload(&module_path()?)
-            .map_err(|_| windows::core::Error::from(E_NOTIMPL))?
-            .join("windshare.ico");
+        let path =
+            shell_icon(&module_path()?).map_err(|_| windows::core::Error::from(E_NOTIMPL))?;
         duplicate(
             path.to_str()
                 .ok_or_else(|| windows::core::Error::from(E_NOTIMPL))?,
@@ -113,8 +108,7 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
     let intent = ShareIntent::new(EntrySource::FileManager, roots);
     intent.validate().map_err(anyhow::Error::msg)?;
     windshare_activation::windows::dispatch::from_shell(
-        &windshare_activation::windows::installation::shell_payload(&module_path()?)?
-            .join("windshare.exe"),
+        &application_executable(&module_path()?)?,
         &Activation::ShareSelection(intent),
     )
 }
@@ -123,25 +117,4 @@ fn duplicate(text: &str) -> windows::core::Result<PWSTR> {
     let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     // SAFETY: SHStrDup allocates the terminated string with the allocator required by COM.
     unsafe { SHStrDupW(PCWSTR(text.as_ptr())) }
-}
-
-fn module_path() -> windows::core::Result<PathBuf> {
-    const MAX_WINDOWS_PATH_UNITS: usize = 32_768;
-    let mut module = HMODULE::default();
-    // SAFETY: FROM_ADDRESS treats the function pointer as an address within this DLL,
-    // not a string; UNCHANGED_REFCOUNT keeps ownership with Explorer.
-    unsafe {
-        GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            PCWSTR((module_path as *const ()).cast::<u16>()),
-            &raw mut module,
-        )?;
-    }
-    let mut buffer = vec![0; MAX_WINDOWS_PATH_UNITS];
-    // SAFETY: the buffer is writable and the module handle belongs to this DLL.
-    let length = unsafe { GetModuleFileNameW(Some(module), &mut buffer) } as usize;
-    if length == 0 || length == buffer.len() {
-        return Err(windows::core::Error::from_thread());
-    }
-    Ok(PathBuf::from(OsString::from_wide(&buffer[..length])))
 }

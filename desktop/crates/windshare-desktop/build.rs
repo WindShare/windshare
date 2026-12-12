@@ -64,7 +64,7 @@ mod windows_resources {
         println!("cargo:rustc-link-arg-bin=windshare={}", res_path.display());
         if env::var_os("CARGO_FEATURE_WINDOWS_INSTALLER").is_some() {
             println!(
-                "cargo:rustc-link-arg-bin=windshare-launcher={}",
+                "cargo:rustc-link-arg-bin=windshare-probe={}",
                 res_path.display()
             );
         }
