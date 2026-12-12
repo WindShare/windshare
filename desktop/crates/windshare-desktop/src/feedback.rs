@@ -127,6 +127,7 @@ impl From<crate::live::ActivationError> for ErrorMessage {
 pub enum ErrorScope {
     Share,
     DownloadDirectory,
+    ReceiveSelection,
     ClipboardPaste,
     OpenDownloadDirectory,
     RevealReceivedOutput,
@@ -143,6 +144,7 @@ impl ErrorScope {
         }
         match self {
             Self::Share
+            | Self::ReceiveSelection
             | Self::ClipboardPaste
             | Self::OpenDownloadDirectory
             | Self::RevealReceivedOutput

@@ -3,8 +3,8 @@ use super::{
     browser_table as table,
     preview_model::can_preview_entry,
     state::{
-        EntrySelectionState, EntryTransferBadge, LONG_NAME_TOOLTIP_COLUMNS, display_width_columns,
-        file_icon_for_name,
+        EntrySelectionState, EntryTransferBadge, LONG_NAME_TOOLTIP_COLUMNS, SelectionAction,
+        display_width_columns, file_icon_for_name,
     },
 };
 use crate::{
@@ -465,9 +465,7 @@ impl Desktop {
         if !caps.can_download {
             return;
         }
-        let ancestry = rendered.ancestry_ids();
-        self.receive_ui.toggle_entry(entry, &ancestry);
-        cx.notify();
+        self.change_receive_selection(rendered, SelectionAction::ToggleEntry(entry), cx);
     }
 
     fn open_native_receive_entry(

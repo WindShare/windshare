@@ -406,6 +406,8 @@ messages! {
     DownloadFile => ("Download file", "下载此文件"),
     DownloadThisFolder => ("Download folder", "下载此文件夹"),
     SelectPage => ("Select page", "全选本页"),
+    ReceiveSelectionLimit => ("This would exceed the selection limit. Your selection is unchanged. Receive in smaller batches.", "本次选择超出上限，已保留原选择。请分批接收。"),
+    ReceiveExclusionLimit => ("Excluding these items would exceed the selection limit. They remain selected. Receive in smaller batches.", "取消勾选会超出选择上限，已保留原选择。请分批接收。"),
     Refresh => ("Refresh", "刷新"),
     DownloadingBadge => ("Downloading", "下载中"),
     DownloadedBadge => ("Downloaded", "已下载"),

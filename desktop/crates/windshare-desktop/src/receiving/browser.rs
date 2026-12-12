@@ -633,8 +633,7 @@ impl Desktop {
                                 .style(ButtonStyle::Ghost)
                                 .compact()
                                 .on_press(cx.listener(|this, (), _, cx| {
-                                    this.receive_ui.clear_selection();
-                                    cx.notify();
+                                    this.clear_receive_selection(cx);
                                 })),
                         )
                     })

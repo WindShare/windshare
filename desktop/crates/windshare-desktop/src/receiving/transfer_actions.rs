@@ -58,7 +58,7 @@ impl Desktop {
             )
             .is_some()
         {
-            self.receive_ui.clear_selection();
+            self.clear_receive_selection(cx);
         }
     }
 

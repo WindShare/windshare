@@ -1,4 +1,7 @@
-use super::{browser::ExplorerScope, state::EntrySelectionState};
+use super::{
+    browser::ExplorerScope,
+    state::{EntrySelectionState, SelectionAction},
+};
 use crate::{
     desktop::Desktop,
     localization::{Text, language},
@@ -192,8 +195,6 @@ impl Desktop {
         if !caps.can_download {
             return;
         }
-        let ancestry = rendered.ancestry_ids();
-        self.receive_ui.toggle_page(&rendered.entries, &ancestry);
-        cx.notify();
+        self.change_receive_selection(rendered, SelectionAction::TogglePage, cx);
     }
 }
