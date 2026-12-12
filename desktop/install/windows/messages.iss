@@ -34,6 +34,10 @@ english.ShortcutFailed=WindShare was installed, but some shortcuts could not be 
 chinesesimplified.ShortcutFailed=WindShare 已安装，但部分快捷方式未能更新。可打开 %1 启动 WindShare。
 english.LocationMissing=The installation folder %1 is unavailable. Reconnect the drive or choose a new location if the original is permanently lost.
 chinesesimplified.LocationMissing=无法访问安装目录 %1。请重新连接原磁盘。如果原目录已永久丢失，请更改安装位置。
+english.ConfirmReinstall=The installation folder %1 is missing. Recreate it and reinstall {#DesktopName} there?
+chinesesimplified.ConfirmReinstall=原安装目录 %1 已不存在。要重新创建该目录并在此安装 {#DesktopName} 吗？
+english.RecoveryDeclined=Go back to choose a different folder or cancel Setup.
+chinesesimplified.RecoveryDeclined=请返回选择其他安装位置，或取消安装。
 english.ConfirmReplacement=Replace the unavailable installation at %1? Windows will use the new location. Files at the original location will be left untouched.
 chinesesimplified.ConfirmReplacement=要替换无法访问的 %1 中的安装吗？Windows 将使用新位置。原目录中的文件不会被删除。
 #ifdef SparsePackage

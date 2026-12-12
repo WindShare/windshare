@@ -168,9 +168,42 @@ begin
   Result := True;
 end;
 
-function ReplacementRequested: Boolean;
+function IsInPlaceRecovery(const Candidate: String; const Directory: TDirectoryRecord): Boolean;
+begin
+  Result := (Directory.Ownership = owMissing) and (Candidate <> '') and
+    (CompareText(RemoveBackslashUnlessRoot(ExpandFileName(Candidate)), Directory.Root) = 0);
+end;
+
+function ReplacementRequested(const Candidate: String; const Directory: TDirectoryRecord): Boolean;
 begin
   Result := ExpandConstant('{param:REPLACEUNAVAILABLE|0}') = '1';
+  // Inno can reuse the previous path without /DIR. A relocation script must
+  // never recreate a missing installation just because it inherited that path.
+  if Result and IsInPlaceRecovery(Candidate, Directory) then
+    Result := IsInPlaceRecovery(ExpandConstant('{param:DIR|}'), Directory);
+end;
+
+function CanRecreateLocation(const Dir: String): Boolean;
+begin
+  // Only the final folder may be missing. An absent drive can also report
+  // path-not-found, and a redirected parent may lead somewhere unexpected.
+  Result := PlainDirectory(ExtractFileDir(Dir)) and
+    (GetFileAttributesW(Dir) = INVALID_ATTRIBUTES) and MissingPath(DLLGetLastError);
+end;
+
+function ConfirmLocationRecovery(const Candidate: String; const Directory: TDirectoryRecord): Boolean;
+var
+  Prompt: String;
+begin
+  Result := True;
+  if (Directory.Ownership <> owMissing) or ReplacementRequested(Candidate, Directory) then
+    Exit;
+  if IsInPlaceRecovery(Candidate, Directory) then
+    Prompt := CustomMessage('ConfirmReinstall')
+  else
+    Prompt := CustomMessage('ConfirmReplacement');
+  Result := SuppressibleMsgBox(FmtMessage(Prompt, [Directory.Root]),
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
 end;
 
 function OwnershipProblem(const Directory: TDirectoryRecord): String;
@@ -194,13 +227,15 @@ begin
     owVerified, owRecoverable:
       if CompareText(Dir, Existing.Root) <> 0 then
         Result := FmtMessage(CustomMessage('KeepLocation'), [Existing.Root]);
-    owMissing:
-      if (CompareText(Dir, Existing.Root) = 0) or (WizardSilent and not ReplacementRequested) then
+    owMissing, owUnregistered:
+      if (Existing.Ownership = owMissing) and WizardSilent and not ReplacementRequested(Dir, Existing) then
         Result := OwnershipProblem(Existing)
+      else if IsInPlaceRecovery(Dir, Existing) then
+      begin
+        if not CanRecreateLocation(Dir) then
+          Result := OwnershipProblem(Existing);
+      end
       else if not IsAvailableDirectory(Dir) then
-        Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
-    owUnregistered:
-      if not IsAvailableDirectory(Dir) then
         Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
   else
     Result := OwnershipProblem(Existing);

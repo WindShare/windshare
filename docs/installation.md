@@ -10,7 +10,9 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 - On Windows 11 Arm64, the x64 installer keeps an existing native menu but can?t add one. You can always drag files or folders into WindShare.
 - Signed Sparse Package builds provide the Windows 11 top-level menu and Windows Share.
 - Run the same installer to repair Desktop without losing settings or SuperShare activation. If the installed version is newer or cannot be verified, release installers require `/ALLOWDOWNGRADE=1` to replace it.
-- If the installation drive is missing, reconnect it to update. If it is permanently lost, choose a new empty folder and confirm replacement. For unattended recovery use `/REPLACEUNAVAILABLE=1 /DIR="D:\Apps\WindShare Desktop"`. The previous folder is left untouched.
+- If the installation folder was deleted and its parent is still available, confirm reinstallation at the same path.
+- If the drive is missing, reconnect it to update. If it is permanently lost, choose a new empty folder and confirm replacement. Setup leaves the original folder untouched.
+- For unattended recovery, specify the destination explicitly with `/REPLACEUNAVAILABLE=1 /DIR="D:\Apps\WindShare Desktop"`.
 - If Explorer registration fails, Setup keeps the previous menu when possible. You can start WindShare immediately and rerun Setup to retry.
 - Uninstall from Windows Settings (**Installed apps**). Personal settings and SuperShare activation stay on this device. Reinstall the same channel under the same Windows user to keep the remaining activation time.
 

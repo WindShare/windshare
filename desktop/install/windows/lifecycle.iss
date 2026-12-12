@@ -4,7 +4,7 @@ const
   ExitRecoveryFailed = 21;
 
 type
-  TSetupPhase = (spPreparing, spExtracting, spActivating, spPublished);
+  TSetupPhase = (spPreparing, spRecreated, spExtracting, spActivating, spPublished);
 
 var
   Phase: TSetupPhase;
@@ -52,11 +52,10 @@ begin
       Result := CustomMessage('VersionUnknown');
     Exit;
   end;
-  if (Existing.Ownership = owMissing) and not ReplacementRequested and
-    (SuppressibleMsgBox(FmtMessage(CustomMessage('ConfirmReplacement'), [Existing.Root]),
-      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES) then
+  if not ConfirmLocationRecovery(ExpandConstant('{app}'), Existing) then
   begin
-    Result := FmtMessage(CustomMessage('LocationMissing'), [Existing.Root]);
+    Trace('recovery_declined', 'ownership=' + OwnershipName(Existing.Ownership));
+    Result := CustomMessage('RecoveryDeclined');
     Exit;
   end;
   if not WaitForInstallation(CustomMessage('CloseToInstall'), WizardSilent()) then
@@ -146,13 +145,35 @@ begin
   Trace('completed', OperationContext + ' active=' + Candidate + ' outcome=' + Outcome + ' exit=0');
 end;
 
+function PrepareVersions: Boolean;
+begin
+  if IsInPlaceRecovery(ExpandConstant('{app}'), Existing) then
+  begin
+    // The drive or folder may have returned while the confirmation was open.
+    // Require exclusive creation instead of adopting whatever is there now.
+    Result := PlainDirectory(ExtractFileDir(Existing.Root)) and CreateDir(Existing.Root);
+    if not Result then
+      Exit;
+    Result := CreateDir(Versions);
+    if not Result then
+    begin
+      RemoveDir(Existing.Root);
+      Exit;
+    end;
+    Phase := spRecreated;
+    Trace('location_recreated', 'ownership=' + OwnershipName(Existing.Ownership));
+  end
+  else
+    Result := ForceDirectories(Versions);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Failure: TFailureDetail;
 begin
   if CurStep = ssInstall then
   begin
-    if not ForceDirectories(Versions) or not PlainDirectory(Versions) or
+    if not PrepareVersions or not PlainDirectory(Versions) or
       not CreateDir(Payload(Candidate)) or
       not SaveStringToFile(AddBackslash(Payload(Candidate)) + PayloadMarker, DesktopAppId + ':' + PackageMode, False) then
     begin
@@ -207,6 +228,11 @@ begin
     Retire(Candidate);
     RemoveDir(Versions);
   end;
+  // Leaving an empty folder without a receipt would block a second attempt.
+  if Phase = spRecreated then
+    RemoveDir(Versions);
+  if (Phase in [spRecreated, spExtracting]) and IsInPlaceRecovery(ExpandConstant('{app}'), Existing) then
+    RemoveDir(Existing.Root);
 end;
 
 function InitializeUninstall: Boolean;

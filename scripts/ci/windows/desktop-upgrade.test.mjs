@@ -110,7 +110,8 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   const verbKey = registry + '\\AllFilesystemObjects\\shell\\' + name;
   const startShortcut = join(environment.programs, name + '.lnk');
   const desktopShortcut = join(environment.desktop, name + '.lnk');
-  const app = mkdtempSync(join(tmpdir(), 'WindShare Desktop '));
+  // Keep renamed installations on the same volume even when TEMP is redirected.
+  const app = mkdtempSync(join(dirname(root), 'WindShare Desktop '));
   const log = join(root, 'install.log');
   const uninstall = join(app, 'unins000.exe');
   const selector = join(app, 'windshare-active');
@@ -662,6 +663,37 @@ test('reinstall accepts only the files left by a deferred uninstall', {
   assert.equal(existsSync(retired), false);
 });
 
+test('recreating the registered folder requires an explicit destination and preserves version history', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, root, build, install, log, startShortcut, desktopShortcut, assertMenuRegistered, verifyLinks } = fixture(t);
+  const setup = build('2.0.0.0', 'current');
+  const replace = '/REPLACEUNAVAILABLE=1';
+  install(setup, 0, '/MERGETASKS=desktopicon');
+  const backup = join(root, 'backup');
+  renameSync(app, backup);
+  try {
+    assert.match(install(setup, preflightRejected), /ownership=location_missing\b/u);
+    assert.match(run(setup, [replace], log, preflightRejected), /ownership=location_missing\b/u);
+    assert.match(install(build('1.0.0.0', 'older'), preflightRejected, replace), /reason=downgrade\b/u);
+    assert.ok(!existsSync(app));
+
+    mkdirSync(app);
+    try {
+      assert.match(install(setup, preflightRejected, replace), /ownership=unverified\b/u);
+    } finally { rmdirSync(app); }
+
+    const recovered = install(setup, 0, replace);
+    assert.match(recovered, /ownership=location_missing\b.*publication=record_only\b/u);
+    assert.match(recovered, /event=desktop_completed\b.*action=repair\b/u);
+    assertMenuRegistered();
+    verifyLinks(startShortcut, desktopShortcut);
+    assert.ok(existsSync(join(backup, 'windshare.exe')));
+  } finally {
+    if (!existsSync(app)) renameSync(backup, app);
+  }
+});
+
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
   skip: process.platform !== 'win32',
 }, t => {
@@ -669,14 +701,17 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
     app, root, build, install, log, problem, startShortcut, desktopShortcut, assertMenuRegistered, verifyLinks,
   } = fixture(t);
   const setup = build('2.0.0.0', 'current');
-  const original = join(root, 'original');
+  const drive = join(root, 'drive');
+  const original = join(drive, 'original');
   const detached = join(root, 'detached');
   run(setup, ['/DIR=' + original, '/MERGETASKS=desktopicon'], log);
   const oldLink = readFileSync(startShortcut);
   const oldDesktop = readFileSync(desktopShortcut);
-  // Both paths are children of this fixture's private temporary directory.
-  renameSync(original, detached);
+  // An absent parent must not be recreated by an in-place recovery.
+  renameSync(drive, detached);
   const replace = '/REPLACEUNAVAILABLE=1';
+  assert.match(run(setup, ['/DIR=' + original, replace], log, preflightRejected), /ownership=location_missing\b/u);
+  assert.ok(!existsSync(drive));
   assert.match(install(setup, preflightRejected), /ownership=location_missing\b/u);
   assert.match(install(build('1.0.0.0', 'older'), preflightRejected, replace), /reason=downgrade\b/u);
   // A failed move can leave the new directory registered while both links still point to the missing drive.
@@ -692,8 +727,8 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
   assert.match(install(setup), /ownership=verified\b.*publication=record_only\b/u);
   assertMenuRegistered();
   verifyLinks(startShortcut, desktopShortcut);
-  assert.ok(existsSync(join(detached, 'windshare.exe')));
-  renameSync(detached, original);
+  assert.ok(existsSync(join(detached, 'original', 'windshare.exe')));
+  renameSync(detached, drive);
   run(join(original, 'unins000.exe'), [], log, uninstallAborted);
   assertMenuRegistered();
   assert.ok(existsSync(join(original, 'windshare.exe')));
