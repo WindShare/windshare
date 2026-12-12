@@ -161,7 +161,7 @@ Name: "contextmenu"; Description: "{cm:${contextMenuMessage}}"; Check: CanOfferC
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-${files.join('\n')}
+${files.map(entry => entry + '; BeforeInstall: BeginExtractFile; AfterInstall: EndExtractFile').join('\n')}
 
 [Icons]
 ${iconTemplate(packageName)}
@@ -200,6 +200,8 @@ const
 #include "${installerSources}destination.iss"
 #include "${installerSources}installation.iss"
 #include "${installerSources}install-record.iss"
+#include "${installerSources}recovery/extraction.iss"
+#include "${installerSources}recovery/first-install.iss"
 #include "${installerSources}activation.iss"
 #include "${installerSources}integration.iss"
 #include "${installerSources}shortcuts.iss"

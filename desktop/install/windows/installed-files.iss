@@ -124,7 +124,7 @@ begin
     Failure := DeletionFailure(Code);
 end;
 
-function IsFileInUse(const FilePath: String): Boolean;
+function HasSharingViolation(const FilePath: String): Boolean;
 var
   Handle: LongInt;
 begin
@@ -143,13 +143,16 @@ begin
     0
   );
   if Handle = INVALID_HANDLE then
-  begin
-    Result := DLLGetLastError = ERROR_SHARING_VIOLATION_CODE;
-    if Result then
-      Trace('files_busy', 'file=' + ExtractFileName(FilePath) + ' reason=sharing_violation');
-  end
+    Result := DLLGetLastError = ERROR_SHARING_VIOLATION_CODE
   else
     CloseHandle(Handle);
+end;
+
+function IsFileInUse(const FilePath: String): Boolean;
+begin
+  Result := HasSharingViolation(FilePath);
+  if Result then
+    Trace('files_busy', 'file=' + ExtractFileName(FilePath) + ' reason=sharing_violation');
 end;
 
 function HasRunningAppFiles(const AppDir: String): Boolean;

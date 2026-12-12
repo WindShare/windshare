@@ -64,6 +64,12 @@ begin
     Result := CustomMessage('CloseToInstall');
     Exit;
   end;
+  if (Existing.Ownership = owUnregistered) and not PrepareFirstInstall(SetupRoot) then
+  begin
+    ReportFailure('prepare', 'first_install_cleanup_failed', 'check_access_and_retry');
+    Result := CustomMessage('PrepareFailed');
+    Exit;
+  end;
   InspectIntegration;
   Recovery := rrNone;
   // An interrupted update may have left a broken launcher. A verified fresh
@@ -173,6 +179,12 @@ var
 begin
   if CurStep = ssInstall then
   begin
+    if (Existing.Ownership = owUnregistered) and not BeginFirstInstall then
+    begin
+      ReportFailure('prepare', 'attempt_write_failed', 'check_registry_access');
+      SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
     if not PrepareVersions or not PlainDirectory(Versions) or
       not CreateDir(Payload(Candidate)) or
       not SaveStringToFile(AddBackslash(Payload(Candidate)) + PayloadMarker, DesktopAppId + ':' + PackageMode, False) then
@@ -195,6 +207,7 @@ begin
   begin
     // Inno has finalized its own transaction. Never report success if activation aborts.
     Phase := spActivating;
+    ForgetFirstInstall;
     CommitFailure := cfIncomplete;
     CommitFailure := CommitCandidate(Failure);
     if CommitFailure = cfNone then
@@ -227,6 +240,8 @@ begin
   begin
     Retire(Candidate);
     RemoveDir(Versions);
+    if (Existing.Ownership = owUnregistered) and IsAvailableDirectory(ExpandConstant('{app}')) then
+      ForgetFirstInstall;
   end;
   // Leaving an empty folder without a receipt would block a second attempt.
   if Phase = spRecreated then
@@ -284,6 +299,7 @@ begin
     for I := 0 to GetArrayLength(Records) - 1 do
       if not DeleteInstalledFile(Records[I], Failure) then
         RecordRemovalFailed(Records[I], Failure);
+    ForgetFirstInstall;
     RemoveShortcuts;
     Sweep('', '');
   end

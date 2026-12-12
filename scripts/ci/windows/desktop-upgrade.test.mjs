@@ -106,6 +106,8 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   };
   const registry = 'HKCU\\' + environment.classesKey;
   const shortcutKey = registry + '.Shortcuts';
+  const attemptKey = registry + '.Setup';
+  const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
   const serverKey = registry + '\\CLSID\\{' + clsid + '}\\InprocServer32';
   const verbKey = registry + '\\AllFilesystemObjects\\shell\\' + name;
   const startShortcut = join(environment.programs, name + '.lnk');
@@ -151,7 +153,8 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
 
   t.after(async () => {
     try {
-      if (existsSync(uninstall) && existsSync(join(app, 'desktop.id'))) run(uninstall, [], log);
+      if (existsSync(uninstall) && existsSync(join(app, 'desktop.id')) &&
+          spawnSync('reg.exe', ['query', uninstallKey, '/reg:64'], quiet).status === 0) run(uninstall, [], log);
       assert.equal(readFileSync(personal, 'utf8'), 'mine');
       for (const file of [startShortcut, desktopShortcut]) {
         assert.equal(existsSync(file), false, file);
@@ -159,7 +162,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
       assertMenuUnregistered();
       assert.equal(spawnSync('reg.exe', ['query', shortcutKey, '/reg:64'], quiet).status, 1);
     } finally {
-      for (const key of [registry, shortcutKey]) spawnSync('reg.exe', ['delete', key, '/f', '/reg:64'], quiet);
+      for (const key of [registry, shortcutKey, attemptKey]) spawnSync('reg.exe', ['delete', key, '/f', '/reg:64'], quiet);
       // The uninstaller's temporary child finishes deleting its own log after the parent exits.
       await Promise.all([app, root].map(path =>
         rm(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })));
@@ -197,6 +200,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
 
   return {
     root, app, build, dir, problem, identity, install, log, pending, selector, serverKey, state, uninstall,
+    attemptKey, uninstallKey,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };
@@ -550,6 +554,77 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.equal(existsSync(pending), false);
   assert.equal(readFileSync(state, 'utf8'), 'active');
   assert.equal(existsSync(join(app, 'versions')), false);
+});
+
+test('interrupted first extraction can be retried, uninstalled and installed again in place', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { root, app, build, install, log, pending, selector, uninstall, attemptKey, uninstallKey } = fixture(t);
+  const setup = build('1.0.0.0', 'good');
+  const script = join(root, 'test.iss');
+  const crash = join(root, 'interrupted.exe');
+  const abruptExit = 89;
+  // Exit from inside a real file write, bypassing both Inno rollback and
+  // DeinitializeSetup. Padding makes this deterministic without racing a timer.
+  writeFileSync(join(root, 'stage', 'windshare_desktop.dll'), Buffer.alloc(12 * 1024 * 1024));
+  const source = readFileSync(script, 'utf8').replace(/^OutputBaseFilename=.*$/mu, 'OutputBaseFilename=interrupted');
+  writeFileSync(script, source + `
+procedure ExitFixture(Code: LongWord); external 'ExitProcess@kernel32.dll stdcall';
+<event('CurInstallProgressChanged')>
+procedure InterruptExtraction(CurProgress, MaxProgress: Integer);
+begin
+  if (MaxProgress > 0) and (CurProgress > MaxProgress div 2) then
+    ExitFixture(${abruptExit});
+end;
+`);
+  execFileSync(findInnoCompiler(), ['/Q', script], quiet);
+  const keyExists = key => spawnSync('reg.exe', ['query', key, '/reg:64'], quiet).status === 0;
+  install(crash, abruptExit);
+  assert.equal(keyExists(uninstallKey), false);
+  assert.ok(keyExists(attemptKey));
+  assert.ok(existsSync(uninstall));
+  const before = readFileSync(pending, 'utf8');
+  const payload = join(app, 'versions', before.split(/\r?\n/u)[1]);
+  assert.ok(readdirSync(payload).some(file => file.endsWith('.tmp')));
+
+  // Even a file looking like Inno's temporary output must be preserved.
+  const foreign = join(payload, 'is-ABCDEFGHIJ.tmp');
+  writeFileSync(foreign, 'personal');
+  install(setup, preflightRejected);
+  assert.equal(readFileSync(foreign, 'utf8'), 'personal');
+  unlinkSync(foreign);
+  writeFileSync(pending, before.replace('unpublished', 'publishing'));
+  install(setup, preflightRejected);
+  writeFileSync(pending, before);
+  const moved = join(root, 'moved');
+  renameSync(app, moved);
+  try {
+    run(setup, ['/DIR=' + moved], log, preflightRejected);
+  } finally { renameSync(moved, app); }
+  assert.ok(existsSync(uninstall));
+  assert.equal(readFileSync(pending, 'utf8'), before);
+
+  chmodSync(uninstall, 0o444);
+  try {
+    assert.match(install(setup, preflightRejected), /reason=first_install_cleanup_failed\b/u);
+    assert.equal(readFileSync(pending, 'utf8'), before);
+    assert.ok(existsSync(join(app, 'desktop.id')));
+  } finally { chmodSync(uninstall, 0o666); }
+
+  assert.match(install(crash, abruptExit), /event=desktop_attempt_recovered\b/u);
+  assert.equal(existsSync(payload), false);
+  assert.match(install(setup), /event=desktop_attempt_recovered\b/u);
+  assert.ok(existsSync(selector));
+  assert.equal(keyExists(attemptKey), false);
+  assert.equal(readdirSync(join(app, 'versions')).length, 1);
+  assert.equal(existsSync(join(app, 'unins001.exe')), false);
+  run(uninstall, [], log);
+  const deadline = Date.now() + quiet.timeout;
+  while (existsSync(app) && readdirSync(app).length > 0) {
+    assert.ok(Date.now() < deadline, 'uninstall left files in the original directory');
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.match(install(setup), /action=install\b/u);
 });
 
 test('failed first publication, lost receipt and missing selector have distinct recovery policies', {

@@ -217,6 +217,8 @@ begin
     Result := CustomMessage('InstallRecordError');
 end;
 
+function CanRetryFirstInstall(const Root: String): Boolean; forward;
+
 function DestinationError(const Candidate: String; const Existing: TDirectoryRecord): String;
 var
   Dir: String;
@@ -227,8 +229,8 @@ begin
     owVerified, owRecoverable:
       if CompareText(Dir, Existing.Root) <> 0 then
         Result := FmtMessage(CustomMessage('KeepLocation'), [Existing.Root]);
-    owMissing, owUnregistered:
-      if (Existing.Ownership = owMissing) and WizardSilent and not ReplacementRequested(Dir, Existing) then
+    owMissing:
+      if WizardSilent and not ReplacementRequested(Dir, Existing) then
         Result := OwnershipProblem(Existing)
       else if IsInPlaceRecovery(Dir, Existing) then
       begin
@@ -236,6 +238,9 @@ begin
           Result := OwnershipProblem(Existing);
       end
       else if not IsAvailableDirectory(Dir) then
+        Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
+    owUnregistered:
+      if not IsAvailableDirectory(Dir) and not CanRetryFirstInstall(Dir) then
         Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
   else
     Result := OwnershipProblem(Existing);
