@@ -8,9 +8,11 @@ Two-level locking coordinates concurrent receivers: a short-lived destination-co
 
 Each operation keeps an append-only, CRC32-checksummed `state.log` (automatically compacted as records churn) recording the frozen intent, compatible-name mappings, partial range progress, and delivery receipts. Continuation skips files already delivered by that task even if their public copies were moved, deleted, replaced, or the source changed. Reopening a source file reuses partial ranges when comparison metadata agrees and blocks only affected files on observed change or unavailable evidence.
 
+Each durable checkpoint and pending publication binds the original writer to its recovery record. Reopening a stage or inferring a missing receipt checks native file identity and bounded content samples. Volumes without persistent file numbers (including FAT/exFAT) require rereading the recorded ranges on resume to verify their SHA-256 digest. An identity or digest mismatch blocks reuse and preserves the checkpoint. Native identity cannot detect every in-place edit outside the samples.
+
 Durability is tiered by file size to avoid small-file I/O amplification while protecting large transfers across restarts:
 
-- **Small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
+- **One-shot small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
 - **Large files (`>= 8 MiB`)**: range checkpoints flush `.part` data before updating `state.log` on `Accept` once 8 MiB accumulates or 2 seconds elapse since the previous checkpoint, and on explicit checkpoint/pause/commit (no background idle timer).
 
 `get` automatically continues a matching task. `get --redownload` reserves a separate collision-safe destination and leaves the original continuation target intact; `resume retry --operation <id>` selects either task. Completion or `resume discard` removes `.windshare-tmp/<op>/` (and `.windshare-tmp/` when empty) while preserving all published and unrelated files in the destination.

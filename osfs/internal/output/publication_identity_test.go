@@ -71,6 +71,7 @@ func TestPublicationRejectsDisplacedStage(t *testing.T) {
 				// Swapping after fingerprinting also exercises the interval spent syncing the intent.
 				session.op.journal.appendHook = func(kind string) error {
 					if kind == "publishing" {
+						session.op.journal.appendHook = nil
 						return displace()
 					}
 					return nil

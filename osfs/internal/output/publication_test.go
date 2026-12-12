@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
@@ -298,7 +299,7 @@ func TestJournalCompactionAndRedownload(t *testing.T) {
 		if err := op.journal.recordPartial(partialEntry{
 			FileID: fid, Path: "windshare-selection/big.bin", Revision: rev,
 			ExactSize: 1000, PartName: "big.part", Ranges: []content.Range{{Offset: 0, End: i}},
-			CheckpointGen: i, Fingerprint: fp,
+			CheckpointGen: i, Fingerprint: fp, Proof: stageproof.Native("big"),
 		}, false); err != nil {
 			t.Fatal(err)
 		}

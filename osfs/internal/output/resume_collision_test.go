@@ -368,6 +368,10 @@ func setupPendingPublication(t *testing.T, seed byte) (string, transfer.Selectio
 	if err != nil {
 		t.Fatal(err)
 	}
+	partial, ok := op.journal.lookupPartial(f.MaterializationRelativePath().String())
+	if !ok {
+		t.Fatal("missing checkpoint")
+	}
 	fp, err := samplePublicationFingerprint(partHandle, uint64(len(payload)))
 	_ = partHandle.Close()
 	if err != nil {
@@ -382,6 +386,7 @@ func setupPendingPublication(t *testing.T, seed byte) (string, transfer.Selectio
 		PartName:      partName,
 		CheckpointGen: 2,
 		Fingerprint:   fp,
+		Proof:         partial.Proof,
 	}, true); err != nil {
 		t.Fatal(err)
 	}

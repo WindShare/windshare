@@ -268,6 +268,7 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if err != nil {
 		return err
 	}
+	tx.stage.witness.Wrote(offset, data)
 	tx.accepted = merged
 	tx.unpersistedBytes += uint64(len(data))
 	return nil
@@ -291,7 +292,7 @@ func (tx *fileTransaction) Accept(ctx context.Context) (transfer.FileProgress, e
 	if tx.exactSize >= SmallFileThreshold && tx.unpersistedBytes > 0 {
 		now := tx.session.authority.now()
 		if tx.unpersistedBytes >= LargeCheckpointBytes || now.Sub(tx.lastCheckpoint) >= LargeCheckpointInterval {
-			if err := tx.persistLocked(); err != nil {
+			if err := tx.persistLocked(ctx); err != nil {
 				return transfer.FileProgress{}, DiagnoseFailure(FailureCheckpoint, wrapFileFault(ctx, transferfault.OutputStateIO, "checkpoint large file", err))
 			}
 		}
@@ -325,14 +326,14 @@ func (tx *fileTransaction) Checkpoint(ctx context.Context) (transfer.VerifiedRan
 		return transfer.VerifiedRanges{}, transfer.ErrInvalidOutputBinding
 	}
 	if tx.stage.file != nil && (tx.unpersistedBytes > 0 || tx.persistedGen == 0) {
-		if err := tx.persistLocked(); err != nil {
+		if err := tx.persistLocked(ctx); err != nil {
 			return transfer.VerifiedRanges{}, DiagnoseFailure(FailureCheckpoint, wrapFileFault(ctx, transferfault.OutputStateIO, "checkpoint file", err))
 		}
 	}
 	return transfer.VerifyRestartRanges(tx.binding, transfer.CheckpointGeneration(tx.persistedGen), tx.persisted)
 }
 
-func (tx *fileTransaction) persistLocked() error {
+func (tx *fileTransaction) persistLocked(ctx context.Context) error {
 	if err := tx.stage.file.Sync(); err != nil {
 		return err
 	}
@@ -353,6 +354,10 @@ func (tx *fileTransaction) persistLocked() error {
 	partial.CheckpointGen = tx.persistedGen + 1
 	partial.Ranges = ranges
 	partial.Fingerprint = fp
+	partial.Proof, err = tx.stage.witness.Capture(ctx, tx.stage.file, ranges, nativeStageIdentity)
+	if err != nil {
+		return err
+	}
 	if err := tx.session.op.journal.recordPartial(partial, true); err != nil {
 		return err
 	}
@@ -449,8 +454,13 @@ func (tx *fileTransaction) prepareStageForPublishLocked(
 		if err != nil {
 			return publishingEntry{}, nil, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "fingerprint staged file", err))
 		}
+		proof, err := tx.stage.witness.Capture(ctx, tx.stage.file, tx.accepted.Ranges(), nativeStageIdentity)
+		if err != nil {
+			return publishingEntry{}, nil, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "identify staged file", err))
+		}
 		desc := tx.binding.Descriptor()
 		pubEntry = publishingEntry{
+			Proof:         proof,
 			FileID:        desc.FileID(),
 			Path:          tx.canonicalPath,
 			Revision:      desc.FileRevision(),
@@ -490,12 +500,7 @@ func (tx *fileTransaction) blockStageLocked(operation string, reason transfer.It
 		sessionID:          tx.session.sessionID,
 		fileID:             desc.FileID(),
 	})
-	// Supersede even a durable publishing intent. A replacement with identical
-	// samples must not be adopted as a completed file or a reusable checkpoint.
-	partial := newPartialEntry(tx.binding, tx.canonicalPath, tx.stage.name)
-	partial.CheckpointGen = tx.persistedGen + 1
-	partial.BlockedReason = reason
-	err := tx.session.op.journal.recordPartial(partial, true)
+	err := tx.persistStageBlock(reason)
 	if err = errors.Join(err, closeErr); err != nil {
 		return transfer.FileSettlement{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record stage block", err))
 	}
@@ -517,11 +522,26 @@ func (tx *fileTransaction) blockStageLocked(operation string, reason transfer.It
 	return settlement, nil
 }
 
+func (tx *fileTransaction) persistStageBlock(reason transfer.ItemBlockReason) error {
+	j := tx.session.op.journal
+	if reason == transfer.ItemBlockOwnedObjectUnknown {
+		if recorded, err := j.recordDisplaced(tx.canonicalPath); recorded {
+			return err
+		}
+	}
+	// Without a stable identity the only permitted retry is an exclusive
+	// create after the user has cleared the slot.
+	partial := newPartialEntry(tx.binding, tx.canonicalPath, tx.stage.name)
+	partial.CheckpointGen = tx.persistedGen + 1
+	partial.BlockedReason = reason
+	return j.recordPartial(partial, true)
+}
+
 func (tx *fileTransaction) settleCommitCollisionLocked(durablePublish bool) (transfer.FileSettlement, error) {
 	// The durable intent already contains the complete fingerprint. For a
 	// one-shot file, checkpoint the writer itself while we still own it.
 	if !durablePublish {
-		if err := tx.persistLocked(); err != nil {
+		if err := tx.persistLocked(context.Background()); err != nil {
 			// The destination collision remains authoritative even if we cannot
 			// save a reusable checkpoint for the retry.
 			nativeClass, _ := ClassifyNativeError(err)
@@ -591,7 +611,7 @@ func (tx *fileTransaction) settlePublishedLocked(warnings []transfer.FileMetadat
 func (tx *fileTransaction) persistAndCloseForPauseLocked() error {
 	var persistErr error
 	if tx.stage.file != nil && (tx.unpersistedBytes > 0 || (tx.persistedGen == 0 && !tx.accepted.IsEmpty())) {
-		persistErr = tx.persistLocked()
+		persistErr = tx.persistLocked(context.Background())
 	}
 	return errors.Join(persistErr, tx.stage.close())
 }

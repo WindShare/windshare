@@ -3,6 +3,8 @@
 package output
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -10,11 +12,46 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 	"github.com/windshare/windshare/osfs/internal/pathfailure"
 	"golang.org/x/sys/unix"
 )
 
 const procFileDescriptorDirectory = "/proc/self/fd"
+
+func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
+	defer runtime.KeepAlive(file)
+	fd := int(file.Fd())
+	var volume unix.Statfs_t
+	if err := unix.Fstatfs(fd, &volume); err != nil {
+		return "", os.NewSyscallError("fstatfs", err)
+	}
+	if volatileFileNumbers(&volume) {
+		return "", nil
+	}
+	// Device numbers may change across mounts. Birth time distinguishes a
+	// recycled inode without treating a chmod, rename, or later write as a swap.
+	var st unix.Statx_t
+	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_INO|unix.STATX_BTIME, &st)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) {
+		return "", nil
+	}
+	if err != nil {
+		return "", os.NewSyscallError("statx", err)
+	}
+	if st.Mask&unix.STATX_INO == 0 || st.Ino == 0 {
+		return "", nil
+	}
+	return stageproof.Native(fmt.Sprintf("linux:%x:%x:%x:%x", volume.Fsid.Val, st.Ino, st.Btime.Sec, st.Btime.Nsec)), nil
+}
+
+func volatileFileNumbers(volume *unix.Statfs_t) bool {
+	switch volume.Type {
+	case unix.MSDOS_SUPER_MAGIC, unix.EXFAT_SUPER_MAGIC:
+		return true
+	}
+	return false
+}
 
 func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
 	// Query only a reserved result root. FAT drivers assign inode numbers
@@ -25,12 +62,10 @@ func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
 	if err != nil {
 		return resultRootIdentity{}, os.NewSyscallError("fstatfs", err)
 	}
-	switch stat.Type {
-	case unix.MSDOS_SUPER_MAGIC, unix.EXFAT_SUPER_MAGIC:
+	if volatileFileNumbers(&stat) {
 		return resultRootIdentity{Method: rootByMarker}, nil
-	default:
-		return nativeRootIdentity(dir.fileNumber), nil
 	}
+	return nativeRootIdentity(dir.fileNumber), nil
 }
 
 func setDirModifiedTime(d *Dir, t time.Time) error {

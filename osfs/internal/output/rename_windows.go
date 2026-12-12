@@ -4,6 +4,7 @@ package output
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"runtime"
@@ -12,6 +13,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 // windowsFileRenameInformationEx is NT FILE_INFORMATION_CLASS value 65
@@ -198,6 +201,42 @@ func readPublicationFileID(h windows.Handle) (publicationFileID, error) {
 	return id, err
 }
 
+func windowsFileIDUnsupported(err error) bool {
+	return errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
+		errors.Is(err, windows.ERROR_INVALID_FUNCTION) || errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+func windowsVolumeType(h windows.Handle) (string, error) {
+	var filesystem [32]uint16
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(filesystem[:]), nil
+}
+
+func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
+	defer runtime.KeepAlive(file)
+	h := windows.Handle(file.Fd())
+	filesystem, err := windowsVolumeType(h)
+	if err != nil {
+		return "", err
+	}
+	// A successful ID query alone says nothing about rename stability on FAT.
+	switch strings.ToUpper(filesystem) {
+	case "NTFS", "REFS":
+	default:
+		return "", nil
+	}
+	id, err := readPublicationFileID(h)
+	if windowsFileIDUnsupported(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return stageproof.Native(fmt.Sprintf("windows:%x:%x", id.volume, id.id)), nil
+}
+
 func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHandleFileInformation) error {
 	expected, err := readPublicationFileID(original)
 	if err == nil {
@@ -210,15 +249,14 @@ func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHand
 		}
 		return nil
 	}
-	if !errors.Is(err, windows.ERROR_INVALID_PARAMETER) && !errors.Is(err, windows.ERROR_NOT_SUPPORTED) &&
-		!errors.Is(err, windows.ERROR_INVALID_FUNCTION) && !errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED) {
+	if !windowsFileIDUnsupported(err) {
 		return err
 	}
-	var filesystem [32]uint16
-	if err := windows.GetVolumeInformationByHandle(original, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))); err != nil {
+	filesystem, err := windowsVolumeType(original)
+	if err != nil {
 		return err
 	}
-	if filesystem[0] == 0 || strings.EqualFold(windows.UTF16ToString(filesystem[:]), "ReFS") {
+	if filesystem == "" || strings.EqualFold(filesystem, "ReFS") {
 		return ErrUnsupportedOutput
 	}
 	var info windows.ByHandleFileInformation

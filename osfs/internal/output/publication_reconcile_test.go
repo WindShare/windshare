@@ -337,6 +337,10 @@ func TestPublishInterruptedBeforeRenameResumesWithoutRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	partial, ok := op.journal.lookupPartial(f.MaterializationRelativePath().String())
+	if !ok {
+		t.Fatal("missing checkpoint")
+	}
 	fp, err := samplePublicationFingerprint(partHandle, uint64(len(payload)))
 	_ = partHandle.Close()
 	if err != nil {
@@ -351,6 +355,7 @@ func TestPublishInterruptedBeforeRenameResumesWithoutRedownload(t *testing.T) {
 		PartName:      partName,
 		CheckpointGen: 2,
 		Fingerprint:   fp,
+		Proof:         partial.Proof,
 	}, true); err != nil {
 		t.Fatal(err)
 	}

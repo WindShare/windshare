@@ -15,6 +15,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 const (
@@ -56,9 +57,10 @@ var (
 // The open file pins identity for this transaction only. Paths remain relative
 // to pinned directories, even when the user moves the destination tree.
 type stagedFile struct {
-	dir  *Dir
-	name string
-	file *os.File
+	witness stageproof.Witness
+	dir     *Dir
+	name    string
+	file    *os.File
 }
 
 // A retry can hold an exclusive-create intent without owning a file. Closing

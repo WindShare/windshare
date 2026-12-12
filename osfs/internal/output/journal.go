@@ -217,6 +217,31 @@ func (j *taskJournal) recordPublishing(entry publishingEntry, syncNow bool) erro
 	return j.appendLocked(publishingToRecord(entry), syncNow)
 }
 
+// A displaced name does not invalidate the original writer's ranges. Retain
+// native evidence so restoring the object can undo the block. When writing
+// this diagnostic fails, replay of the preceding proof is equally safe.
+func (j *taskJournal) recordDisplaced(path string) (bool, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	var rec journalRecord
+	switch {
+	case j.state.publishing[path].Proof != "":
+		rec = publishingToRecord(j.state.publishing[path])
+	case j.state.partials[path].Proof != "":
+		rec = partialToRecord(j.state.partials[path])
+	default:
+		return false, nil
+	}
+	if rec.Proof.ByContent() {
+		return false, nil
+	}
+	if transfer.ItemBlockReason(rec.BlockedReason) == transfer.ItemBlockOwnedObjectUnknown {
+		return true, nil
+	}
+	rec.BlockedReason = uint16(transfer.ItemBlockOwnedObjectUnknown)
+	return true, j.appendLocked(rec, true)
+}
+
 func (j *taskJournal) recordDelivered(entry deliveredEntry, syncNow bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()

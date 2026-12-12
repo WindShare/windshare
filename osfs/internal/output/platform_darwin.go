@@ -3,17 +3,41 @@
 package output
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"unsafe"
 
+	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 	"github.com/windshare/windshare/osfs/internal/pathfailure"
 	"golang.org/x/sys/unix"
 	"golang.org/x/text/unicode/norm"
 )
 
 const darwinPathBufferBytes = 1024
+
+func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
+	defer runtime.KeepAlive(file)
+	fd := int(file.Fd())
+	var volume unix.Statfs_t
+	if err := unix.Fstatfs(fd, &volume); err != nil {
+		return "", os.NewSyscallError("fstatfs", err)
+	}
+	switch unix.ByteSliceToString(volume.Fstypename[:]) {
+	case "msdos", "exfat":
+		return "", nil
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return "", os.NewSyscallError("fstat", err)
+	}
+	if st.Ino == 0 {
+		return "", nil
+	}
+	// On macOS setting an older modification date may also move birth time.
+	return stageproof.Native(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
+}
 
 func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
 	return nativeRootIdentity(dir.fileNumber), nil
