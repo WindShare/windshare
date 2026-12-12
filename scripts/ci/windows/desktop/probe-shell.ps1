@@ -15,35 +15,35 @@ using System.Text;
 
 [ComImport, Guid("a08ce4d0-fa25-44ab-b57c-c7b1c323e0b9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IExplorerCommandProbe {
-    int GetTitle(IntPtr psiItemArray, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
-    int GetIcon(IntPtr psiItemArray, [MarshalAs(UnmanagedType.LPWStr)] out string ppszIcon);
-    int GetToolTip(IntPtr psiItemArray, [MarshalAs(UnmanagedType.LPWStr)] out string ppszInfotip);
-    int GetCanonicalName(out Guid pguidCommandName);
-    int GetState(IntPtr psiItemArray, bool fOkToBeSlow, out uint pCmdState);
-    int Invoke(IntPtr psiItemArray, IntPtr pbc);
-    int GetFlags(out uint pFlags);
-    int EnumSubCommands(out IntPtr ppEnum);
+    [PreserveSig] int GetTitle(IntPtr psiItemArray, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
+    [PreserveSig] int GetIcon(IntPtr psiItemArray, [MarshalAs(UnmanagedType.LPWStr)] out string ppszIcon);
+    [PreserveSig] int GetToolTip(IntPtr psiItemArray, [MarshalAs(UnmanagedType.LPWStr)] out string ppszInfotip);
+    [PreserveSig] int GetCanonicalName(out Guid pguidCommandName);
+    [PreserveSig] int GetState(IntPtr psiItemArray, bool fOkToBeSlow, out uint pCmdState);
+    [PreserveSig] int Invoke(IntPtr psiItemArray, IntPtr pbc);
+    [PreserveSig] int GetFlags(out uint pFlags);
+    [PreserveSig] int EnumSubCommands(out IntPtr ppEnum);
 }
 
 [ComImport, Guid("000214E6-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IShellFolderProbe {
-    int ParseDisplayName(IntPtr hwnd, IntPtr pbc, [MarshalAs(UnmanagedType.LPWStr)] string pszDisplayName, out uint pchEaten, out IntPtr ppidl, ref uint pdwAttributes);
-    int EnumObjects(IntPtr hwnd, uint grfFlags, out IntPtr ppenumIDList);
-    int BindToObject(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
-    int BindToStorage(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
-    int CompareIDs(IntPtr lParam, IntPtr pidl1, IntPtr pidl2);
-    int CreateViewObject(IntPtr hwndOwner, ref Guid riid, out IntPtr ppv);
-    int GetAttributesOf(uint cidl, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref uint rgfInOut);
-    int GetUIObjectOf(IntPtr hwndOwner, uint cidl, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref Guid riid, IntPtr rgfReserved, out IntPtr ppv);
-    int GetDisplayNameOf(IntPtr pidl, uint uFlags, IntPtr pName);
-    int SetNameOf(IntPtr hwnd, IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string pszName, uint uFlags, out IntPtr ppidlOut);
+    [PreserveSig] int ParseDisplayName(IntPtr hwnd, IntPtr pbc, [MarshalAs(UnmanagedType.LPWStr)] string pszDisplayName, out uint pchEaten, out IntPtr ppidl, ref uint pdwAttributes);
+    [PreserveSig] int EnumObjects(IntPtr hwnd, uint grfFlags, out IntPtr ppenumIDList);
+    [PreserveSig] int BindToObject(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+    [PreserveSig] int BindToStorage(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+    [PreserveSig] int CompareIDs(IntPtr lParam, IntPtr pidl1, IntPtr pidl2);
+    [PreserveSig] int CreateViewObject(IntPtr hwndOwner, ref Guid riid, out IntPtr ppv);
+    [PreserveSig] int GetAttributesOf(uint cidl, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref uint rgfInOut);
+    [PreserveSig] int GetUIObjectOf(IntPtr hwndOwner, uint cidl, [MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref Guid riid, IntPtr rgfReserved, out IntPtr ppv);
+    [PreserveSig] int GetDisplayNameOf(IntPtr pidl, uint uFlags, IntPtr pName);
+    [PreserveSig] int SetNameOf(IntPtr hwnd, IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string pszName, uint uFlags, out IntPtr ppidlOut);
 }
 
 [ComImport, Guid("000214E4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 public interface IContextMenuProbe {
-    int QueryContextMenu(IntPtr hmenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
-    int InvokeCommand(IntPtr pici);
-    int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+    [PreserveSig] int QueryContextMenu(IntPtr hmenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+    [PreserveSig] int InvokeCommand(IntPtr pici);
+    [PreserveSig] int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
 }
 
 public static class WindShareShellProbe {
@@ -52,6 +52,13 @@ public static class WindShareShellProbe {
 
     [DllImport("shell32.dll")]
     static extern int SHBindToParent(IntPtr pidl, ref Guid riid, out IntPtr ppv, out IntPtr ppidlLast);
+
+    [DllImport("shell32.dll")]
+    static extern int SHCreateShellItemArrayFromIDLists(uint count,
+        [In, MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] IntPtr[] pidls, out IntPtr items);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetShellWindow();
 
     [DllImport("shell32.dll")]
     static extern void ILFree(IntPtr pidl);
@@ -71,22 +78,22 @@ public static class WindShareShellProbe {
     const uint MF_BYPOSITION = 0x00000400;
     const uint CMF_NORMAL = 0x00000000;
 
-    public static string[] InspectCom(string clsidText) {
+    public static string[] InspectCom(string clsidText, IntPtr selection) {
         Type comType = Type.GetTypeFromCLSID(new Guid(clsidText), true);
         object instance = Activator.CreateInstance(comType);
         try {
             var cmd = (IExplorerCommandProbe)instance;
             string title;
-            int hrTitle = cmd.GetTitle(IntPtr.Zero, out title);
+            int hrTitle = cmd.GetTitle(selection, out title);
             if (hrTitle != 0) throw new COMException("GetTitle failed", hrTitle);
             string icon;
-            int hrIcon = cmd.GetIcon(IntPtr.Zero, out icon);
+            int hrIcon = cmd.GetIcon(selection, out icon);
             if (hrIcon != 0) throw new COMException("GetIcon failed", hrIcon);
             Guid canonical;
             int hrGuid = cmd.GetCanonicalName(out canonical);
             if (hrGuid != 0) throw new COMException("GetCanonicalName failed", hrGuid);
             uint state;
-            int hrState = cmd.GetState(IntPtr.Zero, true, out state);
+            int hrState = cmd.GetState(selection, true, out state);
             if (hrState != 0) throw new COMException("GetState failed", hrState);
             uint flags;
             int hrFlags = cmd.GetFlags(out flags);
@@ -103,7 +110,7 @@ public static class WindShareShellProbe {
         }
     }
 
-    public static string[] QueryShellMenuLabels(string parentDir, string[] childNames) {
+    public static string[] QueryShellMenuLabels(string parentDir, string[] childNames, string clsid, string title) {
         Guid iidShellFolder = new Guid("000214E6-0000-0000-C000-000000000046");
         Guid iidContextMenu = new Guid("000214E4-0000-0000-C000-000000000046");
         var fullPidls = new List<IntPtr>();
@@ -133,6 +140,20 @@ public static class WindShareShellProbe {
                 }
                 childPidls.Add(childPidl);
             }
+            // The Shell can filter per-user verbs when the caller isn't the user's Explorer.
+            // Exercise the registered command on the actual selection even in that host.
+            int hrItems = SHCreateShellItemArrayFromIDLists((uint)fullPidls.Count, fullPidls.ToArray(), out var items);
+            if (hrItems != 0) throw new COMException("SHCreateShellItemArrayFromIDLists failed", hrItems);
+            try {
+                var command = InspectCom(clsid, items);
+                const string enabled = "0"; // ECS_ENABLED
+                if (command[0] != title || command[3] != enabled) {
+                    throw new InvalidOperationException(
+                        $"Expected enabled '{title}' for {fullPidls.Count} items, got '{command[0]}' state={command[3]}");
+                }
+            } finally {
+                Marshal.Release(items);
+            }
             int hrUi = parentFolder.GetUIObjectOf(IntPtr.Zero, (uint)childPidls.Count, childPidls.ToArray(), ref iidContextMenu, IntPtr.Zero, out contextMenuPtr);
             if (hrUi != 0) throw new COMException("GetUIObjectOf(IContextMenu) failed", hrUi);
             var menu = (IContextMenuProbe)Marshal.GetObjectForIUnknown(contextMenuPtr);
@@ -158,7 +179,21 @@ public static class WindShareShellProbe {
     }
 }
 "@
-$com = [WindShareShellProbe]::InspectCom($ExpectedClsid)
+
+# Resolve from the merged class registration just as a client would. Checking the
+# CLSID alone would also pass with a missing, duplicated or single-select verb.
+$verbs = @(Get-ChildItem -LiteralPath 'Registry::HKEY_CLASSES_ROOT\AllFilesystemObjects\shell' |
+    Where-Object { $_.GetValue('ExplorerCommandHandler') -ieq $ExpectedClsid })
+if ($verbs.Count -ne 1 -or $verbs[0].GetValue('MultiSelectModel') -cne 'Player') {
+    throw "Expected one multi-select shell verb for $ExpectedClsid, found $($verbs.Count)"
+}
+foreach ($restriction in 'LegacyDisable', 'ProgrammaticAccessOnly', 'Extended', 'AppliesTo') {
+    if ($restriction -in $verbs[0].GetValueNames()) {
+        throw "Unexpected visibility restriction on $ExpectedClsid verb: $restriction"
+    }
+}
+$handler = $verbs[0].GetValue('ExplorerCommandHandler')
+$com = [WindShareShellProbe]::InspectCom($handler, [IntPtr]::Zero)
 $title = $com[0]
 if ([string]::IsNullOrWhiteSpace($title) -or ($title.EndsWith(' (Dev)') -ne ($Channel -ceq 'development'))) {
     throw "Explorer command does not identify the $Channel channel: $title"
@@ -177,15 +212,21 @@ if ($com[4] -cne '0') {
     throw "Unexpected Explorer command GetFlags(): $($com[4]) (expected 0 / ECF_DEFAULT)"
 }
 
-# Verify Windows Shell itself resolves the AllFilesystemObjects verb for mixed file+folder
-# selections and >15-item multi-selections (MultiSelectModel=Player).
-$mixedLabels = [WindShareShellProbe]::QueryShellMenuLabels($FixtureDir, @('sample-01.txt', 'sample-folder'))
-if (@($mixedLabels -ceq $title).Count -ne 1) {
-    throw "Windows Shell mixed file+folder menu must contain one '$title' command (labels: $($mixedLabels -join ', '))"
+# The hosted Windows runner is elevated. Its popup is not the normal user's
+# Explorer menu. Keep duplicate detection everywhere and require visibility on
+# a regular desktop, where the popup is evidence of the installed experience.
+$hasShell = [WindShareShellProbe]::GetShellWindow() -ne [IntPtr]::Zero
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+$elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+function Assert-ShellSelection([string]$Selection, [string[]]$Names) {
+    $labels = [WindShareShellProbe]::QueryShellMenuLabels($FixtureDir, $Names, $handler, $title)
+    $matchesFound = @($labels -ceq $title).Count
+    Write-Output "event=desktop_shell_selection channel=$Channel selection=$Selection enabled=true shell=$hasShell elevated=$elevated menu_matches=$matchesFound"
+    if ($matchesFound -gt 1 -or ($hasShell -and -not $elevated -and $matchesFound -ne 1)) {
+        throw "Windows Shell $Selection menu must contain one '$title' command (labels: $($labels -join ', '))"
+    }
 }
-$multiNames = @(1..16 | ForEach-Object { "sample-$('{0:D2}' -f $_).txt" })
-$multiLabels = [WindShareShellProbe]::QueryShellMenuLabels($FixtureDir, $multiNames)
-if (@($multiLabels -ceq $title).Count -ne 1) {
-    throw "Windows Shell 16-file multi-selection menu must contain one '$title' command (labels: $($multiLabels -join ', '))"
-}
-Write-Output "event=desktop_com_and_shell_probe_passed channel=$Channel title=$($com[0]) clsid=$($com[2]) mixed_count=$($mixedLabels.Count) multi16_count=$($multiLabels.Count)"
+
+Assert-ShellSelection 'mixed' @('sample-01.txt', 'sample-folder')
+Assert-ShellSelection 'multi16' @(1..16 | ForEach-Object { "sample-$('{0:D2}' -f $_).txt" })
+Write-Output "event=desktop_com_and_shell_probe_passed channel=$Channel title=$title clsid=$($com[2])"
