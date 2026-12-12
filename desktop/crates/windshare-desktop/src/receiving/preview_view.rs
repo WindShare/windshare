@@ -1,13 +1,13 @@
 use super::{
     preview_controller::{ActiveReceivePreview, PreviewContent, PreviewFailureReason},
-    preview_model::PreviewOrigin,
+    preview_model::{PreparedPreviewText, PreviewOrigin, TextPreviewExtent},
 };
 use crate::{
     desktop::Desktop,
     layout::FlowLayout,
     localization::{Language, Text, format_bytes, language},
 };
-use gpui::{Context, Div, ElementId, ObjectFit, SharedString, div, img, prelude::*, px};
+use gpui::{Context, Div, ElementId, ObjectFit, div, img, prelude::*, px};
 use std::sync::Arc;
 use windshare_host::{ReceiveEntry, ReceivePreviewMode, ReceiveSession};
 use windshare_ui::{Button, ButtonStyle, Icon, MONO_FONT, Theme, Tone, column, icon, row};
@@ -67,7 +67,6 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let locale = language(cx);
-        let meta = preview_meta_caption(preview);
         let (max_img_h, max_text_h) = match layout {
             FlowLayout::Roomy => (INLINE_IMAGE_MAX_H_ROOMY, INLINE_TEXT_MAX_H_ROOMY),
             FlowLayout::Compact => (INLINE_IMAGE_MAX_H_COMPACT, INLINE_TEXT_MAX_H_COMPACT),
@@ -112,14 +111,9 @@ impl Desktop {
                                     .object_fit(ObjectFit::Contain),
                             ),
                     )
-                    .child(self.inline_preview_bar(theme, meta, bar_width, true, None, locale, cx))
+                    .child(self.inline_preview_bar(theme, preview, bar_width, locale, cx))
             }
-            PreviewContent::Text {
-                text,
-                copy_text,
-                truncated,
-                ..
-            } => column()
+            PreviewContent::Text { text, .. } => column()
                 .w_full()
                 .max_w(px(640.))
                 .gap(px(8.))
@@ -127,19 +121,10 @@ impl Desktop {
                     theme,
                     ("inline-preview-text", preview.generation),
                     text,
-                    *truncated,
                     max_text_h,
                     locale,
                 ))
-                .child(self.inline_preview_bar(
-                    theme,
-                    meta,
-                    640.,
-                    true,
-                    (!copy_text.is_empty()).then_some(preview.generation),
-                    locale,
-                    cx,
-                )),
+                .child(self.inline_preview_bar(theme, preview, 640., locale, cx)),
             PreviewContent::Failed { reason } => Self::preview_error_card(
                 theme,
                 session,
@@ -184,14 +169,11 @@ impl Desktop {
             .child(theme.indeterminate_progress(Tone::Lavender, cx.reduce_motion()))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn inline_preview_bar(
         &self,
         theme: Theme,
-        meta: String,
+        preview: &ActiveReceivePreview,
         max_w: f32,
-        allow_expand: bool,
-        copy_generation: Option<u64>,
         locale: Language,
         cx: &Context<Self>,
     ) -> Div {
@@ -201,30 +183,26 @@ impl Desktop {
             .justify_between()
             .flex_wrap()
             .gap(px(10.))
-            .child(theme.caption(meta))
+            .child(theme.caption(preview_meta_caption(preview)))
             .child(
                 row()
                     .gap(px(6.))
-                    .when_some(copy_generation, |el, generation| {
-                        el.child(self.preview_copy_button(
-                            "copy-inline-preview-text",
-                            generation,
-                            ButtonStyle::Ghost,
-                            locale,
-                            cx,
-                        ))
-                    })
-                    .when(allow_expand, |el| {
-                        el.child(
-                            Button::new("expand-inline-preview", locale.text(Text::ExpandPreview))
-                                .icon(Icon::Expand)
-                                .style(ButtonStyle::Ghost)
-                                .compact()
-                                .on_press(cx.listener(|this, (), window, cx| {
-                                    this.expand_inline_receive_preview(window, cx);
-                                })),
-                        )
-                    })
+                    .children(self.preview_copy_button(
+                        "copy-inline-preview-text",
+                        preview,
+                        ButtonStyle::Ghost,
+                        locale,
+                        cx,
+                    ))
+                    .child(
+                        Button::new("expand-inline-preview", locale.text(Text::ExpandPreview))
+                            .icon(Icon::Expand)
+                            .style(ButtonStyle::Ghost)
+                            .compact()
+                            .on_press(cx.listener(|this, (), window, cx| {
+                                this.expand_inline_receive_preview(window, cx);
+                            })),
+                    )
                     .child(
                         Button::new("hide-inline-preview", locale.text(Text::HidePreview))
                             .icon(Icon::Close)
@@ -240,41 +218,50 @@ impl Desktop {
     pub(super) fn preview_copy_button(
         &self,
         id: &'static str,
-        generation: u64,
+        preview: &ActiveReceivePreview,
         style: ButtonStyle,
         locale: Language,
         cx: &Context<Self>,
-    ) -> Button {
-        let copied = self.copy_feedback.is_preview_text(generation);
-        Button::new(
-            id,
-            locale.text(if copied {
-                Text::Copied
-            } else {
-                Text::CopyContent
-            }),
-        )
-        .icon(if copied { Icon::Check } else { Icon::Copy })
-        .style(if copied {
-            ButtonStyle::Tinted(Tone::Mint)
+    ) -> Option<Button> {
+        let text = preview.copyable_text()?;
+        let copied = self.copy_feedback.is_preview_text(preview.generation);
+        let label = if copied {
+            Text::Copied
         } else {
-            style
-        })
-        .compact()
-        .on_press(cx.listener(|this, (), _, cx| {
-            this.copy_active_preview_text(cx);
-        }))
+            match text.extent {
+                TextPreviewExtent::Complete => Text::CopyContent,
+                TextPreviewExtent::DisplayTruncated => Text::CopyFullContent,
+                TextPreviewExtent::SourceTruncated => Text::CopyPreviewContent,
+            }
+        };
+        Some(
+            Button::new(id, locale.text(label))
+                .icon(if copied { Icon::Check } else { Icon::Copy })
+                .style(if copied {
+                    ButtonStyle::Tinted(Tone::Mint)
+                } else {
+                    style
+                })
+                .compact()
+                .on_press(cx.listener(|this, (), _, cx| {
+                    this.copy_active_preview_text(cx);
+                })),
+        )
     }
 
     pub(super) fn preview_text_box(
         theme: Theme,
         id: impl Into<ElementId>,
-        text: &SharedString,
-        truncated: bool,
+        text: &PreparedPreviewText,
         max_h: f32,
         locale: Language,
     ) -> Div {
-        let content_view = if text.is_empty() {
+        let note = match text.extent {
+            TextPreviewExtent::Complete => None,
+            TextPreviewExtent::DisplayTruncated => Some(Text::PreviewPartialNote),
+            TextPreviewExtent::SourceTruncated => Some(Text::PreviewTruncatedNote),
+        };
+        let content_view = if text.display.is_empty() && note.is_none() {
             div()
                 .py(px(28.))
                 .flex()
@@ -287,7 +274,7 @@ impl Desktop {
                 .text_size(px(13.))
                 .line_height(px(20.))
                 .text_color(theme.text())
-                .child(text.clone())
+                .child(text.display.clone())
                 .into_any_element()
         };
         column()
@@ -306,14 +293,14 @@ impl Desktop {
                     .p(px(16.))
                     .child(content_view),
             )
-            .when(truncated, |col| {
+            .when_some(note, |col, note| {
                 col.child(
                     row()
                         .px(px(16.))
                         .py(px(8.))
                         .border_t_1()
                         .border_color(theme.border())
-                        .child(theme.caption(locale.text(Text::PreviewTruncatedNote))),
+                        .child(theme.caption(locale.text(note))),
                 )
             })
     }

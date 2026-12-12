@@ -1,4 +1,5 @@
 use crate::localization::{Language, Text};
+use gpui::SharedString;
 use std::path::Path;
 use windshare_host::{Failure, ReceiveEntry, ReceiveEntryKind};
 
@@ -14,6 +15,7 @@ pub const AUTO_PREVIEW_PHOTO_BYTES: u64 = 4 * 1024 * 1024;
 pub const AUTO_PREVIEW_TIMEOUT_MS: u64 = 5_000;
 const MAX_RENDERED_TEXT_BYTES: usize = 256 * 1024;
 const MAX_DISPLAY_LINE_CHARS: usize = 240;
+const TAB_WIDTH: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewOrigin {
@@ -304,91 +306,46 @@ fn is_known_text_filename(name: &str) -> bool {
     )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SanitizedPreviewText {
-    pub text: String,
-    pub line_count: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextPreviewExtent {
+    Complete,
+    DisplayTruncated,
+    SourceTruncated,
 }
 
-/// Prepares validated UTF-8 preview text for safe, responsive GPUI rendering.
-/// Normalizes line endings, expands tabs, strips unsafe control/BiDi characters,
-/// and soft-breaks ultra-long single lines (such as minified JSON/JS) so text
-/// shaping never stalls the UI thread.
-pub fn sanitize_preview_text(raw: &str) -> SanitizedPreviewText {
-    let mut out = String::with_capacity(raw.len().min(MAX_RENDERED_TEXT_BYTES));
-    let mut col = 0_usize;
-    let mut lines = usize::from(!raw.is_empty());
-    let mut chars = raw.chars().peekable();
+pub struct PreparedPreviewText {
+    pub display: SharedString,
+    pub clipboard: String,
+    pub extent: TextPreviewExtent,
+}
 
-    while let Some(ch) = chars.next() {
-        if out.len() >= MAX_RENDERED_TEXT_BYTES {
-            break;
-        }
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
-                }
-                out.push('\n');
-                col = 0;
-                lines += 1;
-            }
-            '\n' => {
-                out.push('\n');
-                col = 0;
-                lines += 1;
-            }
-            '\t' => {
-                for _ in 0..4 {
-                    if col >= MAX_DISPLAY_LINE_CHARS {
-                        out.push('\n');
-                        col = 0;
-                        lines += 1;
-                    }
-                    out.push(' ');
-                    col += 1;
-                }
-            }
-            c if c.is_control()
-                || matches!(
-                    c,
-                    '\u{061C}'
-                        | '\u{200E}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                ) => {}
-            c => {
-                if col >= MAX_DISPLAY_LINE_CHARS {
-                    out.push('\n');
-                    col = 0;
-                    lines += 1;
-                }
-                out.push(c);
-                col += 1;
-            }
-        }
-    }
-
-    SanitizedPreviewText {
-        text: out,
-        line_count: lines,
+pub fn prepare_preview_text(raw: &str, source_truncated: bool) -> PreparedPreviewText {
+    let mut clipboard = normalize_preview_text(raw);
+    let (display, displayed_end) = render_preview_text(&clipboard, MAX_RENDERED_TEXT_BYTES);
+    // A prefix cannot offer full-text copy. For complete files, layout limits
+    // must not silently drop rows or invalidate JSON on the clipboard.
+    let extent = if source_truncated {
+        clipboard.truncate(displayed_end);
+        TextPreviewExtent::SourceTruncated
+    } else if displayed_end < clipboard.len() {
+        TextPreviewExtent::DisplayTruncated
+    } else {
+        TextPreviewExtent::Complete
+    };
+    PreparedPreviewText {
+        display: display.into(),
+        clipboard,
+        extent,
     }
 }
 
-/// Normalizes line endings and strips unsafe control/BiDi characters for clipboard
-/// copy without inserting artificial soft-wraps or expanding tabs.
-pub fn sanitize_copy_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(MAX_RENDERED_TEXT_BYTES));
+fn normalize_preview_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
-        if out.len() >= MAX_RENDERED_TEXT_BYTES {
-            break;
-        }
         match ch {
             '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    let _ = chars.next();
-                }
+                let _ = chars.next_if_eq(&'\n');
                 out.push('\n');
             }
             '\n' | '\t' => out.push(ch),
@@ -404,6 +361,36 @@ pub fn sanitize_copy_text(raw: &str) -> String {
         }
     }
     out
+}
+
+/// The returned offset belongs to the normalized UTF-8 input, before tab
+/// expansion and soft breaks change its byte positions.
+fn render_preview_text(text: &str, byte_limit: usize) -> (String, usize) {
+    let mut display = String::with_capacity(text.len().min(byte_limit));
+    let mut column = 0;
+    for (offset, ch) in text.char_indices() {
+        let start = display.len();
+        let (glyph, count) = if ch == '\t' {
+            (' ', TAB_WIDTH)
+        } else {
+            (ch, 1)
+        };
+        for _ in 0..count {
+            let wrap = column == MAX_DISPLAY_LINE_CHARS && glyph != '\n';
+            if display.len() + usize::from(wrap) + glyph.len_utf8() > byte_limit {
+                // A tab and any wrap inside it must fit as one source character.
+                display.truncate(start);
+                return (display, offset);
+            }
+            if wrap {
+                display.push('\n');
+                column = 0;
+            }
+            display.push(glyph);
+            column = if glyph == '\n' { 0 } else { column + 1 };
+        }
+    }
+    (display, text.len())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
