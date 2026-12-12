@@ -4,6 +4,7 @@
 import os
 import shlex
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 
 
@@ -85,11 +86,16 @@ def write_xml(tree: ET.ElementTree, path: str) -> None:
         os.makedirs(parent, exist_ok=True)
     if hasattr(ET, "indent"):
         ET.indent(tree, space="  ")
-    tmp = f"{path}.windshare.tmp"
-    tree.write(tmp, encoding="utf-8", xml_declaration=True)
-    with open(tmp, "ab") as handle:
-        handle.write(b"\n")
-    os.replace(tmp, path)
+    # A fixed sibling name may already belong to the user or be a symlink.
+    handle = tempfile.NamedTemporaryFile(dir=parent or ".", delete=False)
+    try:
+        with handle:
+            tree.write(handle, encoding="utf-8", xml_declaration=True)
+            handle.write(b"\n")
+        os.replace(handle.name, path)
+    except BaseException:
+        os.unlink(handle.name)
+        raise
 
 
 def main() -> int:
@@ -97,6 +103,8 @@ def main() -> int:
         return 2
     mode, path, unique_id = sys.argv[1], sys.argv[2], sys.argv[3]
     try:
+        if os.path.islink(path):
+            raise ValueError(f"Refusing to replace symlink at {path}")
         if mode == "install":
             if len(sys.argv) != 7:
                 return 2

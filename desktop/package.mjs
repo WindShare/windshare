@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,7 @@ import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
 import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
-import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
+import { linuxIdentity, stageLinuxInstaller } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
 import { buildMacosAppBundle } from './install/macos/bundle.mjs';
 import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
@@ -144,7 +144,7 @@ function buildPackageReadme(platform) {
   } else if (platform === 'linux') {
     lines.push(
       'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).',
-      'Remove with uninstall.sh or apt.',
+      'Remove a .deb with apt. For an archive installation, run its installed uninstall.sh.',
     );
   } else if (platform === 'darwin') {
     lines.push(
@@ -296,13 +296,7 @@ async function packageDesktop(plan) {
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
         '--linux', linuxConfig.appId, iconDirectory], { stdio: 'inherit' });
       if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
-      await writeLinuxMeta(staging, linuxConfig);
-      await writeLinuxTemplates(staging, linuxConfig);
-      for (const script of ['install.sh', 'uninstall.sh', 'thunar-uca.py']) {
-        const destination = join(staging, script);
-        await copyFile(join(desktop, 'install', 'linux', script), destination);
-        await chmod(destination, 0o755);
-      }
+      await stageLinuxInstaller(staging, linuxConfig);
     }
 
     const check = spawnSync(hostCheckExecutable, ['--host-check'], { cwd: staging, timeout: 60_000 });

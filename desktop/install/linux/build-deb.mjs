@@ -84,6 +84,25 @@ async function normalizeDebPermissions(root, executables) {
   await walk(root);
 }
 
+// dpkg cannot see files placed by the standalone installer. Check before
+// unpacking, while the archive uninstaller still has its original payload.
+export function debPreinstScript(id) {
+  return [
+    '#!/bin/sh',
+    'set -e',
+    `app_dir="\${DPKG_ROOT:-}/usr/lib/${id.installSubdir}"`,
+    'if [ "$1" = install ]; then',
+    '  for path in "$app_dir/.archive-receipt" "$app_dir/windshare"; do',
+    '    if [ -e "$path" ] || [ -L "$path" ]; then',
+    '      echo "An existing WindShare installation was found in $app_dir. Remove it before installing this package." >&2',
+    '      exit 1',
+    '    fi',
+    '  done',
+    'fi',
+    '',
+  ].join('\n');
+}
+
 export function debPostinstScript(id) {
   return [
     '#!/bin/sh',
@@ -170,11 +189,13 @@ export async function buildDebPackage({ staging, outputDir, id }) {
       'fi',
       '',
     ].join('\n');
+    await writeFile(join(debianDir, 'preinst'), debPreinstScript(id));
     await writeFile(join(debianDir, 'postinst'), postinst);
     await writeFile(join(debianDir, 'postrm'), postrm);
 
     await normalizeDebPermissions(debRoot, new Set([
       ...elfBinaries,
+      join(debianDir, 'preinst'),
       join(debianDir, 'postinst'),
       join(debianDir, 'postrm'),
     ]));

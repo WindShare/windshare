@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { FALLBACK_DEB_DEPENDS, debPostinstScript, parseShlibDeps } from './build-deb.mjs';
+import { FALLBACK_DEB_DEPENDS, buildDebPackage, debPostinstScript, hasDpkgDeb, parseShlibDeps } from './build-deb.mjs';
 import {
   DOLPHIN_LOCAL_PROTOCOLS,
   EXEC_DESKTOP_PLACEHOLDER,
@@ -19,6 +19,7 @@ import {
   nemoAction,
   quoteDesktopArg,
   shadowCheckScript,
+  stageLinuxInstaller,
   systemInstallShadowPaths,
   userInstallShadowPaths,
   warnShadowingSystemInstallSh,
@@ -360,6 +361,9 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
     ].join('\n'));
 
     const userUca = join(root, 'user-config', 'Thunar', 'uca.xml');
+    await mkdir(dirname(userUca), { recursive: true });
+    const unrelated = userUca + '.windshare.tmp';
+    await writeFile(unrelated, 'personal');
     const env = { ...process.env, XDG_CONFIG_DIRS: sysXdg };
     const exePath = '/home/alice/My Apps/windshare';
 
@@ -387,6 +391,7 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
     // Removing WindShare keeps the seeded system default intact.
     run = spawnSync(python, [script, 'remove', userUca, 'windshare-share-selection'], { env, encoding: 'utf8' });
     assert.equal(run.status, 0, run.stderr);
+    assert.equal(await readFile(unrelated, 'utf8'), 'personal');
     const afterRemove = await readFile(userUca, 'utf8');
     assert.match(afterRemove, /Open Terminal Here/u);
     assert.doesNotMatch(afterRemove, /windshare-share-selection/u);
@@ -436,6 +441,179 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
   }
 });
 
+async function stageFixture(root, id) {
+  const staging = join(root, 'staging');
+  await stageLinuxInstaller(staging, id);
+  for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
+    await writeFile(join(staging, file), `fixture:${file}\n`);
+  }
+  for (const size of LINUX_ICON_SIZES) {
+    const dir = join(staging, 'icons', 'hicolor', size, 'apps');
+    await mkdir(dir, { recursive: true });
+    const iconPath = join(dir, `${id.appId}.png`);
+    await writeFile(iconPath, `png:${size}`);
+    await chmod(iconPath, 0o600);
+  }
+  const scalableDir = join(staging, 'icons', 'hicolor', 'scalable', 'apps');
+  await mkdir(scalableDir, { recursive: true });
+  const svgPath = join(scalableDir, `${id.appId}.svg`);
+  await writeFile(svgPath, '<svg/>');
+  await chmod(svgPath, 0o600);
+  return staging;
+}
+
+const linuxOnly = { skip: process.platform !== 'linux' };
+
+async function archiveFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'windshare-archive-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const id = linuxIdentity({ channel: 'release', version: '1.2.3' });
+  const staging = await stageFixture(root, id);
+  const home = join(root, 'home');
+  const system = join(root, 'system');
+  const share = join(home, '.local', 'share');
+  const app = join(home, '.local', 'lib', 'windshare', id.channel);
+  const sysApp = join(system, 'usr', 'lib', id.installSubdir);
+  const extension = join(root, 'nautilus');
+  const tools = join(root, 'tools');
+  await mkdir(tools);
+  await mkdir(extension);
+  await writeFile(join(tools, 'pkg-config'), '#!/bin/sh\necho "$EXTENSION"\n', { mode: 0o755 });
+  const env = {
+    ...process.env, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: join(home, '.config'),
+    DESTDIR: system, DPKG_ROOT: system, EXTENSION: extension, PATH: tools + ':' + process.env.PATH,
+  };
+  function run(script, ...args) {
+    const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  function refuse(script, ...args) {
+    const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stderr);
+  }
+  return {
+    root, id, staging, home, app, system, sysApp, share, extension, run, refuse,
+    install: join(staging, 'install.sh'), uninstall: join(staging, 'uninstall.sh'),
+    launcher: join(home, '.local', 'bin', id.binName),
+    activation: join(share, 'windshare', 'desktop', id.channel, 'supershare'),
+  };
+}
+
+test('Archive upgrades use the previous receipt and uninstall preserves unknown and replaced files', linuxOnly, async t => {
+  const { id, app, share, launcher, staging, install, run, refuse, activation } = await archiveFixture(t);
+  const exe = join(app, 'windshare');
+  const desktop = join(share, 'applications', id.appId + '.desktop');
+  const menu = join(share, 'kio', 'servicemenus', id.serviceMenuName);
+  const backup = join(app, 'notes', 'backup');
+  await mkdir(dirname(backup), { recursive: true });
+  await writeFile(backup, 'personal');
+  await writeFile(exe, 'foreign');
+  refuse(install, '--user');
+  assert.equal(await readFile(exe, 'utf8'), 'foreign');
+  assert.equal(existsSync(desktop), false);
+  await rm(exe);
+
+  run(install, '--user');
+  await writeFile(join(staging, 'windshare'), 'v2');
+  run(install, '--user');
+  assert.equal(await readFile(exe, 'utf8'), 'v2');
+  await mkdir(dirname(activation), { recursive: true });
+  await writeFile(activation, 'active');
+  await rm(launcher);
+  await writeFile(launcher, 'local wrapper');
+  await writeFile(menu, 'custom menu');
+  await writeFile(join(app, 'README.txt'), 'local documentation');
+  await rm(desktop);
+  await symlink(backup, desktop);
+  await writeFile(join(staging, 'windshare'), 'v3');
+  refuse(install, '--user');
+  assert.equal(await readFile(exe, 'utf8'), 'v2');
+  refuse(join(app, 'uninstall.sh'), '--system');
+  run(join(app, 'uninstall.sh'));
+  assert.equal(existsSync(exe), false);
+  assert.equal(existsSync(join(app, 'libwindshare_host.so')), false);
+  assert.equal(await readFile(backup, 'utf8'), 'personal');
+  assert.equal(await readlink(desktop), backup);
+  assert.equal(await readFile(menu, 'utf8'), 'custom menu');
+  assert.equal(await readFile(join(app, 'README.txt'), 'utf8'), 'local documentation');
+  assert.equal(await readFile(launcher, 'utf8'), 'local wrapper');
+  if (!existsSync(join('/usr/lib', id.installSubdir, 'windshare'))) assert.equal(existsSync(activation), false);
+});
+
+test('Archive cleanup respects redirects, independent links and shared activation', linuxOnly, async t => {
+  const { root, id, app, activation, launcher, extension, install, uninstall, run, refuse } = await archiveFixture(t);
+  await mkdir(dirname(activation), { recursive: true });
+  await writeFile(activation, 'active');
+  await mkdir(dirname(launcher), { recursive: true });
+  await symlink(join(app, 'windshare'), launcher);
+  run(uninstall, '--user');
+  await assert.rejects(readlink(launcher), { code: 'ENOENT' });
+  assert.equal(await readFile(activation, 'utf8'), 'active');
+
+  run(install, '--user');
+  const moved = join(root, 'moved');
+  await rename(app, moved);
+  await symlink(moved, app);
+  refuse(install, '--user');
+  refuse(uninstall, '--user');
+  assert.ok(existsSync(join(moved, 'windshare')));
+  assert.equal(await readlink(launcher), join(app, 'windshare'));
+  await rm(app);
+  await rename(moved, app);
+  const receipt = app + '.receipt';
+  const proof = await readFile(receipt);
+  await writeFile(receipt, 'unrelated');
+  refuse(uninstall, '--user');
+  assert.ok(existsSync(join(app, 'windshare')));
+  assert.equal(await readFile(receipt, 'utf8'), 'unrelated');
+  await writeFile(receipt, proof);
+  await writeFile(join(extension, id.nautilusLibName), 'system extension');
+  run(install, '--user');
+  assert.equal(existsSync(join(root, 'home/.local/share/nautilus/scripts', id.scriptName)), false);
+  run(uninstall, '--user');
+  assert.equal(existsSync(app), false);
+  assert.equal(await readFile(activation, 'utf8'), 'active');
+});
+
+test('System archive refuses dpkg paths even after an overlay leaves its own receipt behind', linuxOnly, async t => {
+  if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
+  const { root, id, staging, install, uninstall, system, sysApp, run, refuse } = await archiveFixture(t);
+  const deb = await buildDebPackage({ staging, outputDir: root, id });
+  const control = join(root, 'control');
+  const preinst = join(control, 'preinst');
+  const executable = join(sysApp, 'windshare');
+  const launcher = join(system, 'usr/bin', id.binName);
+  const unpack = (...args) => {
+    const result = spawnSync('dpkg-deb', args, { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  unpack('-e', deb, control);
+  run(preinst, 'install');
+  run(install, '--system');
+  refuse(preinst, 'install');
+  unpack('-x', deb, system);
+  run(preinst, 'upgrade');
+  // Only one path is registered, so dpkg-query prints a match but exits 1.
+  const db = join(system, 'var/lib/dpkg');
+  await mkdir(join(db, 'info'), { recursive: true });
+  await writeFile(join(db, 'status'), [
+    'Package: ' + id.packageName, 'Status: install ok installed', 'Architecture: all',
+    'Version: 1.2.3', 'Maintainer: Fixture <test@example.invalid>', 'Description: Fixture', '',
+  ].join('\n'));
+  await writeFile(join(db, 'info', id.packageName + '.list'), '/usr/lib/' + id.installSubdir + '/windshare\n');
+  const packageLink = await readlink(launcher);
+  refuse(join(sysApp, 'uninstall.sh'), '--system');
+  refuse(uninstall, '--system');
+  assert.equal(await readlink(launcher), packageLink);
+  assert.equal(await readFile(executable, 'utf8'), 'fixture:windshare\n');
+  // No conflicting symlink or differing bytes can mask a missing dpkg guard.
+  await rm(launcher);
+  await writeFile(join(staging, 'windshare'), 'new version');
+  refuse(install, '--system');
+  assert.equal(await readFile(executable, 'utf8'), 'fixture:windshare\n');
+  assert.ok(existsSync(join(sysApp, 'uninstall.sh')));
+});
+
 test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and install KDE Plasma 5 & 6 menus', async t => {
   if (process.platform !== 'linux') {
     t.skip('Linux installer execution requires Linux POSIX permissions');
@@ -444,29 +622,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
   const id = linuxIdentity({ channel: 'release', version: '1.2.3' });
   const root = await mkdtemp(join(tmpdir(), 'windshare-linux-install-'));
   try {
-    const staging = join(root, 'staging');
-    await writeLinuxMeta(staging, id);
-    await writeLinuxTemplates(staging, id);
-    for (const script of ['install.sh', 'uninstall.sh', 'thunar-uca.py']) {
-      const dst = join(staging, script);
-      await copyFile(join(linuxInstallDir, script), dst);
-      await chmod(dst, 0o755);
-    }
-    for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
-      await writeFile(join(staging, file), `fixture:${file}\n`);
-    }
-    for (const size of LINUX_ICON_SIZES) {
-      const dir = join(staging, 'icons', 'hicolor', size, 'apps');
-      await mkdir(dir, { recursive: true });
-      const iconPath = join(dir, `${id.appId}.png`);
-      await writeFile(iconPath, `png:${size}`);
-      await chmod(iconPath, 0o600);
-    }
-    const scalableDir = join(staging, 'icons', 'hicolor', 'scalable', 'apps');
-    await mkdir(scalableDir, { recursive: true });
-    const svgPath = join(scalableDir, `${id.appId}.svg`);
-    await writeFile(svgPath, '<svg/>');
-    await chmod(svgPath, 0o600);
+    const staging = await stageFixture(root, id);
 
     // System mode: install only WindShare's 7 icons with 0644 and leave unrelated hicolor directories untouched.
     const destdir = join(root, 'destdir');
@@ -509,6 +665,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);
+    assert.equal(existsSync(join(destdir, 'usr', 'lib', id.installSubdir)), false);
     assert.equal(existsSync(sysKf6), false);
     assert.equal(existsSync(sysKf5), false);
     assert.equal(existsSync(join(destdir, 'usr', 'share', 'icons', 'hicolor', '256x256', 'apps', `${id.appId}.png`)), false);
@@ -621,6 +778,9 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     // is already missing or incomplete so Thunar custom actions are not left behind.
     if (hasPython3) {
       assert.ok((await readFile(thunarUca, 'utf8')).includes(id.thunarUniqueId));
+      const activation = join(xdgData, 'windshare', 'desktop', id.channel, 'supershare');
+      await mkdir(dirname(activation), { recursive: true });
+      await writeFile(activation, 'active');
       await rm(join(home, '.local', 'lib', 'windshare', id.channel), { recursive: true, force: true });
       run = spawnSync('bash', [join(staging, 'uninstall.sh'), '--user'], {
         env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
@@ -628,6 +788,8 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       });
       assert.equal(run.status, 0, run.stderr);
       assert.equal(existsSync(thunarUca), false);
+      assert.equal(existsSync(userDesktop), false);
+      assert.equal(await readFile(activation, 'utf8'), 'active');
     }
   } finally {
     await rm(root, { recursive: true, force: true });

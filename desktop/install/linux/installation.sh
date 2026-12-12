@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Both archive entry points derive their targets here. Never load metadata from
+# the installation being inspected when running a freshly extracted archive.
+INSTALL_SCOPE=archive
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/install-meta.sh"
+
+fail() { echo "WindShare: $*" >&2; exit 1; }
+exists() { [[ -e "$1" || -L "$1" ]]; }
+regular() { [[ -f "$1" && ! -L "$1" ]]; }
+trace() {
+  if [[ "${WINDSHARE_INSTALL_TRACE:-0}" == 1 ]]; then
+    printf 'windshare.install pid=%s channel=%s scope=%s %s\n' "$$" "$CHANNEL" "$MODE" "$*" >&2
+  fi
+}
+
+select_installation() {
+  local operation="$1"
+  shift
+  MODE=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --user|--system)
+        [[ -z "$MODE" || "$MODE" == "${1#--}" ]] || fail "Choose either --user or --system."
+        MODE="${1#--}" ;;
+      -h|--help) echo "Usage: $0 [--user | --system]"; exit 0 ;;
+      *) fail "Unknown option: $1" ;;
+    esac
+    shift
+  done
+  if [[ "$INSTALL_SCOPE" != archive ]]; then
+    [[ -z "$MODE" || "$MODE" == "$INSTALL_SCOPE" ]] || fail "This uninstaller belongs to the $INSTALL_SCOPE installation."
+    MODE="$INSTALL_SCOPE"
+  elif [[ -z "$MODE" ]]; then
+    if [[ "$EUID" == 0 ]]; then MODE=system; else MODE=user; fi
+  fi
+
+  SYSTEM_ROOT=""
+  if [[ "$MODE" == system ]]; then
+    umask 022
+    SYSTEM_ROOT="${DESTDIR:-}"
+    SYSTEM_ROOT="${SYSTEM_ROOT%/}"
+    [[ -z "$SYSTEM_ROOT" || "$SYSTEM_ROOT" == /* ]] || fail "Expected an absolute DESTDIR."
+    APP_DIR="/usr/lib/$INSTALL_SUBDIR"
+    BIN_DIR=/usr/bin
+    SHARE_DIR=/usr/share
+    RECEIPT="$SYSTEM_ROOT$APP_DIR/.archive-receipt"
+  else
+    [[ "$HOME" == /* && "$HOME" != / ]] || fail "Expected an absolute user home."
+    APP_DIR="$HOME/.local/lib/windshare/$CHANNEL"
+    BIN_DIR="$HOME/.local/bin"
+    SHARE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+    THUNAR_UCA="${XDG_CONFIG_HOME:-$HOME/.config}/Thunar/uca.xml"
+    [[ "$SHARE_DIR" == /* && "$THUNAR_UCA" == /* ]] || fail "Expected absolute XDG paths."
+    # Keep evidence for menu cleanup even if the user has already deleted the app.
+    RECEIPT="$APP_DIR.receipt"
+    [[ ! -L "${APP_DIR%/*}" ]] || fail "Refusing redirected installation at ${APP_DIR%/*}."
+  fi
+  TARGET_APP_DIR="$SYSTEM_ROOT$APP_DIR"
+  [[ ! -L "$TARGET_APP_DIR" ]] || fail "Refusing redirected installation at $TARGET_APP_DIR."
+  if [[ "$INSTALL_SCOPE" != archive && ! "$SCRIPT_DIR" -ef "$TARGET_APP_DIR" ]]; then
+    fail "This uninstaller belongs to $SCRIPT_DIR, not $TARGET_APP_DIR."
+  fi
+  trace "operation=$operation source=$INSTALL_SCOPE"
+}
+
+detect_nautilus_ext_dir() {
+  local candidate
+  if command -v pkg-config >/dev/null 2>&1; then
+    local pc_dir
+    pc_dir="$(pkg-config --variable=extensiondir libnautilus-extension-4 2>/dev/null || true)"
+    if [[ -n "$pc_dir" ]]; then
+      printf '%s\n' "$pc_dir"
+      return
+    fi
+  fi
+  for candidate in \
+    "/usr/lib/${MULTIARCH}/nautilus/extensions-4" \
+    "/usr/lib64/nautilus/extensions-4" \
+    "/usr/lib/nautilus/extensions-4"; do
+    if [[ -d "$SYSTEM_ROOT$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return
+    fi
+  done
+  printf '/usr/lib/%s/nautilus/extensions-4\n' "$MULTIARCH"
+}
+
+# Logical paths keep staged installs relocatable. Only these destinations can
+# ever be modified. The receipt contributes fingerprints, never path arguments.
+declare -A FILE_SOURCE=() FILE_MODE=() LINK_TARGET=()
+
+archive_file() {
+  FILE_SOURCE["$1"]="$2"
+  FILE_MODE["$1"]="$3"
+}
+
+plan_archive() {
+  local name size menu_mode=0644 generated="${1:-$SCRIPT_DIR}"
+  for name in windshare libwindshare_host.so libwindshare_shell.so uninstall.sh thunar-uca.py; do
+    archive_file "$APP_DIR/$name" "$SCRIPT_DIR/$name" 0755
+  done
+  for name in LICENSE README.txt installation.sh; do
+    archive_file "$APP_DIR/$name" "$SCRIPT_DIR/$name" 0644
+  done
+  archive_file "$APP_DIR/install-meta.sh" "$generated/install-meta.sh" 0644
+  LINK_TARGET["$BIN_DIR/$BIN_NAME"]="$APP_DIR/windshare"
+
+  for size in "${ICON_SIZES[@]}"; do
+    name="icons/hicolor/$size/apps/$APP_ID.png"
+    archive_file "$SHARE_DIR/$name" "$SCRIPT_DIR/$name" 0644
+  done
+  name="icons/hicolor/scalable/apps/$APP_ID.svg"
+  archive_file "$SHARE_DIR/$name" "$SCRIPT_DIR/$name" 0644
+
+  # KDE requires executable user-owned menus, even on a clean Plasma 5 account.
+  if [[ "$MODE" == user ]]; then menu_mode=0755; fi
+  archive_file "$SHARE_DIR/applications/$APP_ID.desktop" "$generated/app" 0644
+  archive_file "$SHARE_DIR/kio/servicemenus/$SERVICE_MENU_NAME" "$generated/kf6" "$menu_mode"
+  archive_file "$SHARE_DIR/kservices5/ServiceMenus/$SERVICE_MENU_NAME" "$generated/kf5" "$menu_mode"
+  archive_file "$SHARE_DIR/nemo/actions/$NEMO_ACTION_NAME" "$generated/nemo" 0644
+
+  NAUTILUS_EXT_DIR="$(detect_nautilus_ext_dir)"
+  [[ "$NAUTILUS_EXT_DIR" == /* && "$NAUTILUS_EXT_DIR/" != */../* ]] || fail "Expected an absolute Nautilus extension directory."
+  if [[ "$MODE" == system ]]; then
+    LINK_TARGET["$NAUTILUS_EXT_DIR/$NAUTILUS_LIB_NAME"]="$APP_DIR/libwindshare_shell.so"
+  else
+    NAUTILUS_SCRIPT="$SHARE_DIR/nautilus/scripts/$SCRIPT_NAME"
+    archive_file "$NAUTILUS_SCRIPT" "$generated/nautilus" 0755
+  fi
+}
+
+# Respect the configured XDG root, but don't follow redirects within it.
+# A staging tree must never route operations back to the host filesystem.
+check_parents() {
+  local path parent
+  for path in "${!FILE_SOURCE[@]}" "${!LINK_TARGET[@]}"; do
+    parent="${path%/*}"
+    while [[ -n "$parent" ]]; do
+      if [[ -z "$SYSTEM_ROOT" ]]; then
+        [[ "$parent" != "$SHARE_DIR" && "$parent" != "$BIN_DIR" ]] || break
+        [[ "$parent" == "$APP_DIR" || "$parent" == "$SHARE_DIR/"* ]] || break
+      fi
+      if [[ -L "$SYSTEM_ROOT$parent" || ( -e "$SYSTEM_ROOT$parent" && ! -d "$SYSTEM_ROOT$parent" ) ]]; then
+        fail "Refusing redirected or invalid directory at $SYSTEM_ROOT$parent."
+      fi
+      parent="${parent%/*}"
+    done
+  done
+}
+
+check_package_ownership() {
+  [[ "$MODE" == system ]] || return 0
+  local db="$SYSTEM_ROOT/var/lib/dpkg" owners status=0
+  [[ -d "$db" ]] || return 0
+  command -v dpkg-query >/dev/null || fail "Cannot check system package ownership in $db without dpkg-query."
+  # A mixed query returns 1 even when some paths have owners. Stale archive
+  # metadata may survive a .deb overlay, so package ownership always wins.
+  owners="$(dpkg-query --admindir="$db" -S "${!FILE_SOURCE[@]}" "${!LINK_TARGET[@]}" 2>/dev/null)" || status=$?
+  if [[ -n "$owners" ]]; then
+    trace "decision=refuse reason=package_owned"
+    fail "Use the package manager for this installation. Package-owned path: ${owners%%$'\n'*}"
+  fi
+  (( status <= 1 )) || fail "Could not check package ownership in $db."
+}
+
+inspect_archive() {
+  local header
+  check_parents
+  check_package_ownership
+  command -v sha256sum >/dev/null || fail "Cannot verify the archive without sha256sum."
+  RECORD="WindShare archive $APP_ID $MODE"
+  MANAGED=0
+  if exists "$RECEIPT"; then
+    if ! regular "$RECEIPT" || ! IFS= read -r header < "$RECEIPT" || [[ "$header" != "$RECORD" ]]; then
+      fail "Unrecognized installation record at $RECEIPT. Existing files preserved."
+    fi
+    MANAGED=1
+  fi
+  trace "action=inspect managed=$MANAGED"
+}
+
+matches_file() {
+  local fingerprint
+  [[ "$MANAGED" == 1 ]] && regular "$SYSTEM_ROOT$1" || return 1
+  fingerprint="$(cd "${SYSTEM_ROOT:-/}" && sha256sum -- "${1#/}")" || return 1
+  grep -Fxq -- "$fingerprint" "$RECEIPT"
+}
+
+matches_link() {
+  [[ -L "$SYSTEM_ROOT$1" && "$(readlink -- "$SYSTEM_ROOT$1")" == "${LINK_TARGET[$1]}" ]]
+}
+
+refresh_caches() {
+  [[ -z "$SYSTEM_ROOT" ]] || return 0
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "$SHARE_DIR/applications" || true
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "$SHARE_DIR/icons/hicolor" || true
+  fi
+}

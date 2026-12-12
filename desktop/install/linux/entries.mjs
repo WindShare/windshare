@@ -1,4 +1,4 @@
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const CHANNELS = new Set(['development', 'release']);
@@ -289,6 +289,16 @@ export function shadowCheckScript(id) {
     warnShadowingSystemInstallSh(id),
     '',
   ].join('\n');
+}
+
+export async function stageLinuxInstaller(directory, id) {
+  await writeLinuxMeta(directory, id);
+  await writeLinuxTemplates(directory, id);
+  for (const script of ['install.sh', 'installation.sh', 'uninstall.sh', 'thunar-uca.py']) {
+    const destination = join(directory, script);
+    await copyFile(new URL(script, import.meta.url), destination);
+    await chmod(destination, 0o755);
+  }
 }
 
 export async function writeLinuxMeta(directory, id) {
