@@ -1,4 +1,4 @@
-use super::{RuntimeNotice, select_runtime_notice};
+use super::{RuntimeNotice, select_runtime_notices};
 use crate::localization::Language;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigPathOrigin, Connection, Failure,
@@ -32,30 +32,29 @@ fn failure_with(config: ConfigFailure) -> Failure {
 }
 
 #[test]
-fn select_runtime_notice_suppresses_only_matching_config_failure() {
+fn select_runtime_notices_suppresses_only_matching_config_failure() {
     let empty_env = empty_env_config();
     let command_error = failure_with(empty_env.clone());
 
     assert_eq!(
-        select_runtime_notice(
-            None,
+        select_runtime_notices(
             Some(&command_error),
             &Connection::Connected,
             Some(&empty_env),
             Language::English,
         ),
-        None
+        Vec::new()
     );
 
-    assert!(
-        select_runtime_notice(
-            None,
+    assert_eq!(
+        select_runtime_notices(
             Some(&command_error),
             &Connection::Connected,
             None,
             Language::English,
         )
-        .is_some()
+        .len(),
+        1
     );
 
     let other_config = ConfigFailure {
@@ -63,42 +62,52 @@ fn select_runtime_notice_suppresses_only_matching_config_failure() {
         path: Some("/tmp/missing.json".into()),
         ..empty_env.clone()
     };
-    assert!(
-        select_runtime_notice(
-            None,
+    assert_eq!(
+        select_runtime_notices(
             Some(&command_error),
             &Connection::Connected,
             Some(&other_config),
             Language::English,
         )
-        .is_some()
+        .len(),
+        1
     );
 
     assert_eq!(
-        select_runtime_notice(
-            Some("local failure"),
-            Some(&command_error),
-            &Connection::Connected,
-            Some(&empty_env),
-            Language::English,
-        ),
-        Some(RuntimeNotice {
-            message: "local failure".into(),
-            dismissible: true,
-        })
-    );
-
-    assert_eq!(
-        select_runtime_notice(
-            None,
+        select_runtime_notices(
             Some(&command_error),
             &Connection::Closed(Err("host closed".into())),
             Some(&empty_env),
             Language::English,
         ),
-        Some(RuntimeNotice {
+        vec![RuntimeNotice {
             message: "host closed".into(),
             dismissible: false,
-        })
+        }]
+    );
+}
+
+#[test]
+fn select_runtime_notices_keeps_closed_host_visible_ahead_of_command_error() {
+    let command_error = failure_with(empty_env_config());
+    let notices = select_runtime_notices(
+        Some(&command_error),
+        &Connection::Closed(Err("host closed".into())),
+        None,
+        Language::English,
+    );
+
+    assert_eq!(
+        notices,
+        vec![
+            RuntimeNotice {
+                message: "host closed".into(),
+                dismissible: false,
+            },
+            RuntimeNotice {
+                message: Language::English.failure_message(&command_error),
+                dismissible: true,
+            },
+        ]
     );
 }

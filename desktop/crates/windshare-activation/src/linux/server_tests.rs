@@ -1,8 +1,9 @@
-use super::{Scope, socket::Connection, socket::Listener};
+use super::Scope;
 use crate::{
     IntentId, Phase, Reply, Request,
     server::{ExchangeFailure, Server, exchange},
     transport::AcceptOutcome,
+    unix::socket::{Connection, Listener},
 };
 use std::time::{Duration, Instant};
 

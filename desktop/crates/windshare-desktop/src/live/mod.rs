@@ -7,13 +7,17 @@ mod quit;
 mod selection;
 mod session;
 
+pub use application::{ActivationError, SubmissionError};
 pub use host_store::{HostChange, HostStore, host_share_running, host_share_state};
 pub use selection::NativePickerSlot;
 pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
 
 use crate::desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use windshare_activation::{Activation, ActivationToken, InstanceOwner, Scope};
+use windshare_activation::{
+    Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope,
+    launch::{Invocation, LaunchOrigin},
+};
 use windshare_host::Controller;
 
 #[cfg(test)]
@@ -26,9 +30,10 @@ pub enum RunError {
     Shutdown(String),
 }
 
-pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
+pub fn run(invocation: Invocation, activation: Activation, compact: bool) -> Result<(), RunError> {
     let scope = Scope::current().map_err(|error| RunError::Launch(error.to_string()))?;
     run_in_scope(
+        invocation,
         scope,
         activation,
         windshare_activation::startup_activation_token(),
@@ -37,20 +42,49 @@ pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
 }
 
 pub fn run_in_scope(
+    invocation: Invocation,
     scope: Scope,
     activation: Activation,
     activation_token: Option<ActivationToken>,
     compact: bool,
 ) -> Result<(), RunError> {
-    run_or_forward(
+    let origin = invocation.origin();
+    run_or_deliver(
+        origin,
         scope,
         activation,
         activation_token,
         Scope::elect,
         |scope, activation, token| {
-            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-            windshare_activation::deliver(scope, activation, token, &executable)
-                .map_err(|error| error.to_string())
+            let executable = invocation
+                .into_executable()
+                .map_err(|error| error.to_string())?;
+            if let LaunchOrigin::InstalledCli(reason) = origin {
+                tracing::info!(
+                    event = "activation.macos_cli_bundle_handoff",
+                    executable = %executable.display(),
+                    reason = reason.as_str(),
+                    source = ?activation.source(),
+                    compact
+                );
+            }
+            let launch = OwnerLaunch {
+                executable: &executable,
+                origin,
+                compact,
+            };
+            // Launch Services sends documents independently of argv. Only a secondary
+            // bundle without an explicit request needs AppKit to disambiguate startup.
+            #[cfg(target_os = "macos")]
+            if origin == LaunchOrigin::Desktop
+                && matches!(activation, Activation::ShowWindow)
+                && windshare_activation::macos::bundle::app_bundle_root(&executable).is_some()
+            {
+                return windshare_activation::macos::forward_bundle_launch(scope, launch)
+                    .map_err(|error| crate::localization::activation_failure(error.as_ref()));
+            }
+            windshare_activation::deliver(scope, activation, token, launch)
+                .map_err(|error| crate::localization::activation_failure(error.as_ref()))
         },
         |scope, owner, activation, token| {
             run_owner(scope, owner, activation, token.as_ref(), compact)
@@ -58,36 +92,39 @@ pub fn run_in_scope(
     )
 }
 
-fn run_or_forward<S, Owner, ElectErr, ForwardErr, Elect, Forward, RunOwner>(
+fn run_or_deliver<S, Owner, ElectErr, DeliverErr, Elect, Deliver, RunOwner>(
+    origin: LaunchOrigin,
     scope: S,
     activation: Activation,
     activation_token: Option<ActivationToken>,
     elect: Elect,
-    forward: Forward,
+    deliver: Deliver,
     run_owner: RunOwner,
 ) -> Result<(), RunError>
 where
     ElectErr: std::fmt::Display,
-    ForwardErr: std::fmt::Display,
+    DeliverErr: std::fmt::Display,
     Elect: FnOnce(&S) -> Result<Option<Owner>, ElectErr>,
-    Forward: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), ForwardErr>,
+    Deliver: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), DeliverErr>,
     RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
 {
-    let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? else {
+    if origin == LaunchOrigin::Desktop {
+        if let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? {
+            tracing::info!(
+                event = "activation.claimed_in_place_owner",
+                source = ?activation.source(),
+                has_token = activation_token.is_some()
+            );
+            return run_owner(scope, owner, activation, activation_token);
+        }
         tracing::info!(
             event = "activation.forwarding_to_existing_owner",
             source = ?activation.source(),
             has_token = activation_token.is_some()
         );
-        return forward(&scope, &activation, activation_token)
-            .map_err(|error| RunError::Launch(error.to_string()));
-    };
-    tracing::info!(
-        event = "activation.claimed_in_place_owner",
-        source = ?activation.source(),
-        has_token = activation_token.is_some()
-    );
-    run_owner(scope, owner, activation, activation_token)
+    }
+    deliver(&scope, &activation, activation_token)
+        .map_err(|error| RunError::Launch(error.to_string()))
 }
 
 // On Linux this configures `GraphicalEnvironment` for Wayland startup activation;
@@ -123,34 +160,48 @@ fn run_owner(
     let _server = {
         let receiver = application.clone();
         windshare_activation::Server::start(scope, move |request| receiver.receive(request))
-            .map_err(|error| RunError::Launch(error.to_string()))?
+            .map_err(|error| RunError::Launch(format!("{error:#}")))?
     };
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
-    application.start(controller.clone());
+    application.attach_owner(controller.clone());
     // Cold-start `ShowWindow` opens the initial window directly via `cx.open_window`
     // (which also consumes Wayland's `XDG_ACTIVATION_TOKEN` on Linux). Only an
     // initial share selection needs admission before the window opens.
     if let Activation::ShareSelection(intent) = activation
-        && let Err(error) = application.submit_share(intent)
+        && let Err(error) = application.submit_initial_share(intent)
     {
         application.begin_shutdown();
         let _ = controller.join();
-        return Err(RunError::Launch(error));
+        return Err(RunError::Launch(error.to_string()));
     }
+    // A forwarding process can inherit the owner's CSV path. Open it only
+    // once this process is ready to run GPUI, before the first frame.
+    #[cfg(feature = "motion-profile")]
+    let _capture = crate::profiling::start();
     let application_controller = controller.clone();
     let event_application = application.clone();
-    apply_startup_activation_token(
+    let app = apply_startup_activation_token(
         gpui_platform::application()
             .with_assets(crate::DesktopAssets)
             .with_quit_mode(gpui::QuitMode::LastWindowClosed),
         activation_token,
-    )
-    .run(move |cx| {
-        windshare_ui::init(cx);
+    );
+    #[cfg(target_os = "macos")]
+    register_macos_app_callbacks(&app, &application);
+    app.run(move |cx| {
+        windshare_ui::init::<Desktop>(cx);
         crate::preferences::init(cx);
         crate::artwork::Artwork::preload();
+        #[cfg(target_os = "macos")]
+        let mut macos_services = install_macos_services(
+            &event_application,
+            cx.global::<crate::localization::LanguageSettings>()
+                .active(),
+        );
         let quit_application = event_application.clone();
         cx.on_app_quit(move |_| {
+            #[cfg(target_os = "macos")]
+            drop(macos_services.take());
             // OS quit paths also seal admission. Joining belongs after the event
             // loop so network cleanup cannot exhaust GPUI's short quit budget.
             quit_application.begin_shutdown();
@@ -181,8 +232,12 @@ fn run_owner(
         };
         cx.open_window(options, |window, cx| {
             cx.new(|cx| {
-                let runtime =
-                    Runtime::native(application_controller, event_application, window, cx);
+                let runtime = Runtime::native(
+                    application_controller,
+                    event_application.clone(),
+                    window,
+                    cx,
+                );
                 let mut desktop = Desktop::new(window, runtime, cx);
                 desktop.consume_activations_or_present(
                     presentation::FallbackPresentation::ColdStart,
@@ -196,6 +251,8 @@ fn run_owner(
         // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
         // treat `App::activate` as a no-op and rely on native window presentation above.
         cx.activate(true);
+        // The launcher stops observing early exits as soon as we accept its request.
+        event_application.window_opened();
     });
     tracing::info!(
         event = "desktop.event_loop_stopped",
@@ -204,4 +261,77 @@ fn run_owner(
     // Keep process ownership until cleanup settles, without keeping a window open.
     application.begin_shutdown();
     controller.join().map_err(RunError::Shutdown)
+}
+
+#[cfg(target_os = "macos")]
+fn register_macos_app_callbacks(app: &gpui::Application, application: &application::Application) {
+    let open_application = application.clone();
+    app.on_open_urls(move |urls| {
+        handle_macos_open_urls_result(
+            &open_application,
+            windshare_activation::macos::parse_open_urls(&urls),
+            urls.len(),
+        );
+    });
+    let reopen_application = application.clone();
+    app.on_reopen(move |_cx| {
+        let _ = reopen_application.reopen();
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_services(
+    application: &application::Application,
+    active_language: crate::localization::ActiveLanguage,
+) -> Option<windshare_activation::macos::services::ServicesRegistration> {
+    let services_application = application.clone();
+    windshare_activation::macos::services::install(move |selection| {
+        handle_macos_service_selection(&services_application, &active_language, selection)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn handle_macos_open_urls_result<Owner: application::ShareOwner>(
+    application: &application::Application<Owner>,
+    selection: windshare_activation::macos::ParsedSelection,
+    url_count: usize,
+) {
+    let session = std::process::id();
+    match application.submit_os_selection(selection) {
+        Ok(id) => tracing::info!(
+            event = "activation.macos_open_urls_accepted",
+            session,
+            intent_id = %id,
+            count = url_count,
+        ),
+        Err(error) => tracing::warn!(
+            event = "activation.macos_open_urls_rejected",
+            session,
+            reason = error.reason(),
+            count = url_count,
+        ),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn handle_macos_service_selection<Owner: application::ShareOwner>(
+    application: &application::Application<Owner>,
+    active_language: &crate::localization::ActiveLanguage,
+    selection: windshare_activation::macos::ParsedSelection,
+) -> Result<(), String> {
+    let session = std::process::id();
+    match application.submit_os_selection(selection) {
+        Ok(id) => {
+            tracing::info!(event = "activation.macos_service_accepted", session, intent_id = %id);
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(
+                event = "activation.macos_service_rejected",
+                session,
+                reason = error.reason(),
+            );
+            Err(active_language.get().error_message(&error.into()))
+        }
+    }
 }

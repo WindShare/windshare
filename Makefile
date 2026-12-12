@@ -64,10 +64,11 @@ browser-weekly: browser browser-weekly-supplement
 check: rust desktop-check
 
 # Cargo owns its bounded workers; MSYS Make's jobserver handles cannot be used by
-# native Windows Cargo. Keep scheduler state out of this leaf gate on both hosts.
-rust: private export MAKEFLAGS :=
-rust: private export MFLAGS :=
-rust: private export CARGO_MAKEFLAGS :=
+# native Windows Cargo. Keep scheduler state out of this leaf gate on all hosts
+# without GNU Make 3.82+ `private` syntax so stock macOS Make 3.81 works too.
+rust: export MAKEFLAGS :=
+rust: export MFLAGS :=
+rust: export CARGO_MAKEFLAGS :=
 rust:
 	@echo "== rust =="
 	cd $(RUST_WORKSPACE) && $(RUST_CARGO) fmt --all -- --check
@@ -84,7 +85,7 @@ rust:
 DESKTOP_BUILD = $(RUST_CARGO) build --manifest-path desktop/Cargo.toml --locked --jobs $(RUST_BUILD_JOBS) $(DESKTOP_CARGO_ARGS)
 .PHONY: desktop desktop-preview desktop-package
 
-desktop-package: private export CARGO_BUILD_JOBS := $(RUST_BUILD_JOBS)
+desktop-package: export CARGO_BUILD_JOBS := $(RUST_BUILD_JOBS)
 desktop-package:
 	node desktop/package.mjs release $(RUST_CARGO)
 
@@ -94,9 +95,9 @@ desktop:
 desktop-preview:
 	node desktop/build.mjs $(DESKTOP_BUILD) -- --preview $(DESKTOP_ARGS)
 
-desktop-check: private export MAKEFLAGS :=
-desktop-check: private export MFLAGS :=
-desktop-check: private export CARGO_MAKEFLAGS :=
+desktop-check: export MAKEFLAGS :=
+desktop-check: export MFLAGS :=
+desktop-check: export CARGO_MAKEFLAGS :=
 desktop-check:
 	$(RUST_CARGO) fmt --manifest-path desktop/Cargo.toml --all -- --check
 	$(RUST_CARGO) clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --all-features --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings

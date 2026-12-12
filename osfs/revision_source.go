@@ -204,52 +204,105 @@ func (s *RootedRevisionSource) waitForRetry(ctx context.Context, delay time.Dura
 	return waitContextDelay(ctx, delay)
 }
 
-func (s *RootedRevisionSource) openPreliminaryOnce(
-	slot int,
-	relative string,
-) (*os.File, sourceObjectIdentity, sourceObjectIdentity, bool, error) {
+// A pinned parent keeps the metadata lookup and Open on the same directory.
+// It is borrowed for direct lookups and owned only for a checked descent.
+type revisionTarget struct {
+	parent   *os.Root
+	name     string
+	identity sourceObjectIdentity
+}
+
+func (t revisionTarget) release(root *os.Root) {
+	if t.parent != root {
+		_ = t.parent.Close()
+	}
+}
+
+type revisionLookup struct {
+	inspectDirectory directorySegmentInspector
+	inspectFile      func(*os.Root, string) (sourceObjectIdentity, bool, error)
+}
+
+func (lookup revisionLookup) resolve(root *os.Root, relative, operation string) (revisionTarget, error) {
+	parent, name, err := lookup.inspectDirectory.fileParent(root, relative)
+	if err != nil {
+		switch {
+		case errors.Is(err, errSourceCloudPlaceholder):
+			return revisionTarget{}, err
+		case errors.Is(err, catalog.ErrDirectoryStale):
+			return revisionTarget{}, content.ErrRevisionStale
+		default:
+			return revisionTarget{}, classifyRootRelativeOpenError(operation, relative, err)
+		}
+	}
+	identity, regular, err := lookup.inspectFile(parent, name)
+	target := revisionTarget{parent: parent, name: name, identity: identity}
+	if err == nil && regular {
+		return target, nil
+	}
+	target.release(root)
+	if err != nil {
+		return revisionTarget{}, classifyRootRelativeOpenError(operation, relative, err)
+	}
+	return revisionTarget{}, content.ErrRevisionStale
+}
+
+type preliminaryRevision struct {
+	file          *os.File
+	before, after sourceObjectIdentity
+}
+
+func (lookup revisionLookup) open(root *os.Root, relative string) (preliminaryRevision, error) {
+	before, err := lookup.resolve(root, relative, "inspect stable revision")
+	if err != nil {
+		return preliminaryRevision{}, err
+	}
+	file, err := openRootObjectNoRecall(before.parent, before.name)
+	before.release(root)
+	if err != nil {
+		return preliminaryRevision{}, classifyRootRelativeOpenError("open stable revision", relative, err)
+	}
+	// Re-resolve from the selected root: the pinned parent can survive a
+	// rename and would otherwise hide replacement of the original path.
+	after, err := lookup.resolve(root, relative, "reinspect stable revision")
+	if err != nil {
+		_ = file.Close()
+		return preliminaryRevision{}, err
+	}
+	after.release(root)
+	return preliminaryRevision{file: file, before: before.identity, after: after.identity}, nil
+}
+
+func (s *RootedRevisionSource) openPreliminaryOnce(slot int, relative string) (preliminaryRevision, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed {
-		return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, content.WithRevisionComparison(
+		return preliminaryRevision{}, content.WithRevisionComparison(
 			content.ErrRevisionStoreClosed, content.RevisionComparisonUnavailable,
 		)
 	}
 	if slot < 0 || slot >= len(s.roots) {
-		return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, content.WithRevisionComparison(
+		return preliminaryRevision{}, content.WithRevisionComparison(
 			content.ErrRevisionStale, content.RevisionComparisonMismatch,
 		)
 	}
-	root := s.roots[slot]
-	before, beforeOK, err := s.inspector.inspectRelativeRegularFile(root, slot, relative)
-	if err != nil {
-		return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, classifyRootRelativeOpenError("inspect stable revision", relative, err)
+	lookup := revisionLookup{
+		inspectDirectory: sourceDirectoryChecks(),
+		inspectFile: func(parent *os.Root, name string) (sourceObjectIdentity, bool, error) {
+			return s.inspector.inspectRelativeRegularFile(parent, slot, name)
+		},
 	}
-	if !beforeOK {
-		return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, content.WithRevisionComparison(
-			content.ErrRevisionStale, content.RevisionComparisonMismatch,
-		)
-	}
-	handle, err := openRootObjectNoRecall(root, relative)
-	if err != nil {
-		return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, classifyRootRelativeOpenError("open stable revision", relative, err)
-	}
-	after, afterOK, afterErr := s.inspector.inspectRelativeRegularFile(root, slot, relative)
-	if afterErr != nil {
-		_ = handle.Close()
-		return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, classifyRootRelativeOpenError("reinspect stable revision", relative, afterErr)
-	}
-	return handle, before, after, afterOK, nil
+	return lookup.open(s.roots[slot], relative)
 }
 
 func (s *RootedRevisionSource) openPreliminaryWithBackoff(
 	ctx context.Context,
 	slot RootSlot,
 	relative string,
-) (*os.File, sourceObjectIdentity, sourceObjectIdentity, bool, error) {
-	handle, before, after, afterOK, err := s.openPreliminaryOnce(int(slot), relative)
+) (preliminaryRevision, error) {
+	preliminary, err := s.openPreliminaryOnce(int(slot), relative)
 	if err == nil || !isTransientRevisionOpenError(err) {
-		return handle, before, after, afterOK, err
+		return preliminary, err
 	}
 	started := time.Now()
 	attempts := 1
@@ -258,23 +311,40 @@ func (s *RootedRevisionSource) openPreliminaryWithBackoff(
 	for _, delay := range revisionOpenSharingBackoff {
 		if waitErr := s.waitForRetry(ctx, delay); waitErr != nil {
 			traceRevisionOpenRetry(s.diagnostics, "preliminary", slot, attempts, time.Since(started), "canceled")
-			return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, content.WithRevisionComparison(
+			return preliminaryRevision{}, content.WithRevisionComparison(
 				waitErr, content.RevisionComparisonUnavailable,
 			)
 		}
 		attempts++
-		handle, before, after, afterOK, err = s.openPreliminaryOnce(int(slot), relative)
+		preliminary, err = s.openPreliminaryOnce(int(slot), relative)
 		if err == nil {
 			traceRevisionOpenRetry(s.diagnostics, "preliminary", slot, attempts, time.Since(started), "recovered")
-			return handle, before, after, afterOK, nil
+			return preliminary, nil
 		}
 		if !isTransientRevisionOpenError(err) {
 			traceRevisionOpenRetry(s.diagnostics, "preliminary", slot, attempts, time.Since(started), "failed")
-			return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, err
+			return preliminaryRevision{}, err
 		}
 	}
 	traceRevisionOpenRetry(s.diagnostics, "preliminary", slot, attempts, time.Since(started), "exhausted")
-	return nil, sourceObjectIdentity{}, sourceObjectIdentity{}, false, err
+	return preliminaryRevision{}, err
+}
+
+func (s *RootedRevisionSource) revisionOpenError(file catalog.FileID, locator sourceLocation, err error) error {
+	if !errors.Is(err, errSourceCloudPlaceholder) {
+		return err
+	}
+	// The file was already published. Match an evicted leaf without leaking
+	// the selection-time placeholder error into classifySourceError.
+	if s.diagnostics.Enabled() {
+		s.diagnostics.Emit(diagnostics.New("catalog_source_policy", diagnostics.Fields{
+			"root_slot":     diagnostics.Uint(uint64(locator.RootSlot())),
+			"relative_path": diagnostics.Text(locator.RelativePath()),
+			"decision":      diagnostics.Text("revision_stale"),
+			"reason":        diagnostics.Text(string(catalog.SourceOmissionCloudPlaceholder)),
+		}).Correlate(diagnostics.Fields{"file_id": diagnostics.Identity(file.Bytes())}))
+	}
+	return content.ErrRevisionStale
 }
 
 func (s *RootedRevisionSource) OpenStable(ctx context.Context, record catalog.NodeRecord) (content.StableFile, error) {
@@ -289,10 +359,11 @@ func (s *RootedRevisionSource) OpenStable(ctx context.Context, record catalog.No
 	if err != nil || locator.RelativePath() == "" {
 		return nil, content.WithRevisionComparison(content.ErrRevisionStale, content.RevisionComparisonMismatch)
 	}
-	handle, before, after, afterOK, err := s.openPreliminaryWithBackoff(ctx, locator.RootSlot(), locator.RelativePath())
+	preliminary, err := s.openPreliminaryWithBackoff(ctx, locator.RootSlot(), locator.RelativePath())
 	if err != nil {
-		return nil, err
+		return nil, s.revisionOpenError(fileID, locator, err)
 	}
+	handle := preliminary.file
 	owned := false
 	defer func() {
 		if !owned {
@@ -308,8 +379,8 @@ func (s *RootedRevisionSource) OpenStable(ctx context.Context, record catalog.No
 	// No-follow metadata inspection on both sides of Open prevents a path
 	// replacement from being accepted merely because its final target is regular.
 	// The binder then matches the opened handle to the parent generation's private identity.
-	if !afterOK || opened.kind != sourceEntryRegularFile ||
-		!before.sameObject(opened.identity) || !after.sameObject(opened.identity) ||
+	if opened.kind != sourceEntryRegularFile ||
+		!preliminary.before.sameObject(opened.identity) || !preliminary.after.sameObject(opened.identity) ||
 		opened.size != record.Entry().ExpectedSize() {
 		return nil, content.WithRevisionComparison(content.ErrRevisionStale, content.RevisionComparisonMismatch)
 	}

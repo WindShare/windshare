@@ -1,5 +1,4 @@
-//! Harness-free Linux integration tests verifying real single-threaded
-//! `setsid() + fork()` self-detachment across `from_shell` and `receive_and_detach`.
+//! Linux instance election and self-detachment require process isolation.
 //!
 //! Rust's default `libtest` runner spawns worker threads even under `--test-threads=1`,
 //! which intentionally trips the single-thread guard in `detach_current_process`. Using
@@ -42,6 +41,7 @@ mod linux {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum DriverMode {
+        InstanceElection,
         WarmNormal,
         WarmPgrpLeader,
         ColdInPlaceOwner,
@@ -51,6 +51,7 @@ mod linux {
     impl DriverMode {
         const fn as_arg(self) -> &'static str {
             match self {
+                Self::InstanceElection => "election",
                 Self::WarmNormal => "normal",
                 Self::WarmPgrpLeader => "pgrp-leader",
                 Self::ColdInPlaceOwner => "cold-in-place",
@@ -60,6 +61,7 @@ mod linux {
 
         fn parse(value: &str) -> Self {
             match value {
+                "election" => Self::InstanceElection,
                 "normal" => Self::WarmNormal,
                 "pgrp-leader" => Self::WarmPgrpLeader,
                 "cold-in-place" => Self::ColdInPlaceOwner,
@@ -82,6 +84,7 @@ mod linux {
             return;
         }
         if arguments.iter().any(|arg| arg == "--list") {
+            println!("instance_election_is_exclusive_until_owner_drops: test");
             println!("from_shell_detaches_single_threaded_child: test");
             println!("from_shell_detaches_when_child_is_process_group_leader: test");
             println!("from_shell_detaches_and_claims_owner_in_place_on_cold_start: test");
@@ -90,6 +93,7 @@ mod linux {
             );
             return;
         }
+        run_case(DriverMode::InstanceElection);
         run_case(DriverMode::WarmNormal);
         run_case(DriverMode::WarmPgrpLeader);
         run_case(DriverMode::ColdInPlaceOwner);
@@ -159,7 +163,7 @@ mod linux {
             &handoff.scope,
             &handoff.envelope.activation,
             handoff.envelope.activation_token,
-            &std::env::current_exe().unwrap(),
+            windshare_activation::OwnerLaunch::new(&std::env::current_exe().unwrap()),
         )
         .expect("deliver detached handoff");
     }
@@ -265,6 +269,7 @@ mod linux {
                 instance: target,
                 activation,
                 foreground,
+                ..
             } => {
                 assert_eq!(target, instance);
                 let _ = tx.send((activation, foreground));
@@ -311,11 +316,30 @@ mod linux {
         assert_not_direct_child(detached_pid);
     }
 
+    // A concurrent spawn can briefly inherit the flock descriptor before exec.
+    // Only this driver owns it, so dropping the owner must release it immediately.
+    fn assert_exclusive_election(scope: &Scope) {
+        let contender_can_acquire = || {
+            let contender = scope.clone();
+            std::thread::spawn(move || contender.elect().unwrap().is_some())
+                .join()
+                .unwrap()
+        };
+        let owner = scope.elect().unwrap().expect("elect initial owner");
+        assert!(!contender_can_acquire(), "second owner acquired the lock");
+        drop(owner);
+        assert!(contender_can_acquire(), "lock outlived its owner");
+    }
+
     fn run_driver_case(mode: DriverMode) {
+        let scope = Scope::current().unwrap();
+        if mode == DriverMode::InstanceElection {
+            assert_exclusive_election(&scope);
+            return;
+        }
         let report_path = PathBuf::from(std::env::var_os(REPORT_ENV).unwrap());
         let shared_root = PathBuf::from(std::env::var_os("WINDSHARE_TEST_SHARED_ROOT").unwrap());
 
-        let scope = Scope::current().unwrap();
         let warm_server = matches!(mode, DriverMode::WarmNormal | DriverMode::WarmPgrpLeader)
             .then(|| start_warm_server(&scope));
         let expected_activation = Activation::ShareSelection(ShareIntent::new(
@@ -379,7 +403,7 @@ mod linux {
                 &scope,
                 &Activation::ShowWindow,
                 None,
-                Path::new("must-not-spawn"),
+                windshare_activation::OwnerLaunch::new(Path::new("must-not-spawn")),
             )
             .expect("activate in-place detached owner");
         }

@@ -1,10 +1,8 @@
 use super::{InstanceOwner, Scope, pipe::Pipe};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
-    dispatch::{
-        HandoffSendError, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, receive_handoff, send_handoff,
-        wait_child_exit_until,
-    },
+    OwnerLaunch,
+    handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
     transport::{AcceptOutcome, Transport},
 };
 use std::{
@@ -91,12 +89,10 @@ impl Transport for Scope {
 
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        Ok(Command::new(executable)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?)
+        Ok(owner_command(launch).spawn()?)
     }
 
     fn foreground_after_spawn(&self) -> ForegroundPresentation {
@@ -107,15 +103,23 @@ impl Transport for Scope {
     }
 }
 
+pub(super) fn owner_command(launch: OwnerLaunch<'_>) -> Command {
+    let mut command = Command::new(launch.executable);
+    if launch.compact {
+        command.arg(crate::launch::COMPACT_FLAG);
+    }
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 /// Hands ownership to a `--dispatch` process before returning to Explorer.
 /// # Errors
 /// Returns launch, capacity, or dispatcher receipt errors.
 pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<()> {
-    let envelope = DispatchEnvelope {
+    let envelope = crate::protocol::encode(&DispatchEnvelope {
         activation: activation.clone(),
         activation_token: None,
-    };
-    crate::protocol::encode(&envelope).map_err(anyhow::Error::msg)?;
+    })?;
     let scope = Scope::current()?;
     let endpoint = uuid::Uuid::new_v4().to_string();
     let pipe = Pipe::listen(&scope.dispatch_pipe(&endpoint)?, &scope.sid)?;
@@ -124,12 +128,12 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
-    let result = (|| -> Result<(), HandoffSendError> {
+    let result = (|| -> Result<(), SendError> {
         pipe.accept(deadline)
-            .map_err(|error| HandoffSendError::Transport(error.into()))?;
-        let client_pid = pipe.client_pid().map_err(HandoffSendError::Transport)?;
+            .map_err(|error| SendError::Transport(error.into()))?;
+        let client_pid = pipe.client_pid().map_err(SendError::Transport)?;
         if client_pid != child.id() {
-            return Err(HandoffSendError::Transport(anyhow::anyhow!(
+            return Err(SendError::Transport(anyhow::anyhow!(
                 "Unexpected dispatcher process"
             )));
         }
@@ -138,11 +142,11 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         let _ = unsafe {
             windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id())
         };
-        send_handoff(&pipe, &envelope, deadline)
+        handoff::send(&pipe, envelope, deadline)
     })();
     match result {
         Ok(()) => Ok(()),
-        Err(HandoffSendError::Rejected(message)) => {
+        Err(SendError::Rejected(message)) => {
             if !matches!(
                 wait_child_exit_until(&mut child, Instant::now() + REJECT_REAP_GRACE),
                 Ok(Some(_))
@@ -152,7 +156,7 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
             }
             Err(anyhow::anyhow!("{message}"))
         }
-        Err(HandoffSendError::Transport(error)) => {
+        Err(SendError::Transport(error)) => {
             let _ = child.kill();
             let _ = child.wait();
             Err(error)
@@ -172,7 +176,7 @@ pub fn receive(endpoint: &str) -> anyhow::Result<DispatchHandoff> {
 pub(super) fn receive_in_scope(scope: &Scope, endpoint: &str) -> anyhow::Result<DispatchEnvelope> {
     let pipe = Pipe::connect(&scope.dispatch_pipe(endpoint)?)?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
-    let envelope = receive_handoff(&pipe, deadline, || Ok(()))?;
+    let envelope = handoff::receive(&pipe, deadline, || Ok(()))?;
     drop(pipe);
     Ok(envelope)
 }

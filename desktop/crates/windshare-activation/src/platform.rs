@@ -1,4 +1,4 @@
-use crate::{Activation, ActivationToken, DispatchEnvelope, Reply, Request};
+use crate::{Activation, ActivationToken, DispatchEnvelope, Reply, Request, launch::LaunchOrigin};
 #[cfg(feature = "window")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use std::path::Path;
@@ -7,7 +7,9 @@ use std::path::Path;
 pub type Scope = crate::windows::Scope;
 #[cfg(target_os = "linux")]
 pub type Scope = crate::linux::Scope;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub type Scope = crate::macos::Scope;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 #[derive(Clone, Debug)]
 pub struct Scope;
 
@@ -15,10 +17,12 @@ pub struct Scope;
 pub type InstanceOwner = crate::windows::InstanceOwner;
 #[cfg(target_os = "linux")]
 pub type InstanceOwner = crate::linux::InstanceOwner;
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub type InstanceOwner = crate::macos::InstanceOwner;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct InstanceOwner;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl Scope {
     /// # Errors
     /// Always succeeds on platforms without single-instance IPC coordination.
@@ -34,7 +38,7 @@ impl Scope {
 }
 
 pub struct Server {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     _inner: crate::server::Server,
 }
 
@@ -46,13 +50,13 @@ impl Server {
         scope: Scope,
         receive: impl Fn(Request) -> Reply + Send + 'static,
     ) -> anyhow::Result<Self> {
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             Ok(Self {
                 _inner: crate::server::Server::start_transport(scope, receive)?,
             })
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let _ = (scope, receive);
             Ok(Self {})
@@ -74,6 +78,30 @@ pub fn startup_activation_token() -> Option<ActivationToken> {
     }
 }
 
+/// How [`deliver`] launches a fresh owner process when no running instance is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerLaunch<'a> {
+    pub executable: &'a Path,
+    pub origin: LaunchOrigin,
+    pub compact: bool,
+}
+
+impl<'a> OwnerLaunch<'a> {
+    pub const fn new(executable: &'a Path) -> Self {
+        Self {
+            executable,
+            origin: LaunchOrigin::Desktop,
+            compact: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+}
+
 /// Delivers an activation to the single running application instance, launching one if needed.
 /// # Errors
 /// Returns an explicit failure if acceptance cannot be confirmed before the deadline.
@@ -81,15 +109,15 @@ pub fn deliver(
     scope: &Scope,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
 ) -> anyhow::Result<()> {
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        crate::dispatch::deliver(scope, activation, activation_token, executable)
+        crate::delivery::deliver(scope, activation, activation_token, launch)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = (scope, activation, activation_token, executable);
+        let _ = (scope, activation, activation_token, launch);
         anyhow::bail!("Single-instance delivery is not supported on this platform")
     }
 }
@@ -221,7 +249,11 @@ pub fn present_window<W: HasWindowHandle + HasDisplayHandle>(
     {
         crate::linux::window::present(window, trigger, is_foreground)
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::window::present(window, trigger, is_foreground)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = window;
         let action = default_present_action(trigger, is_foreground);
@@ -237,7 +269,10 @@ pub fn present_window<W: HasWindowHandle + HasDisplayHandle>(
 }
 
 #[cfg(all(feature = "window", any(not(any(windows, target_os = "linux")), test)))]
-const fn default_present_action(trigger: PresentTrigger<'_>, is_foreground: bool) -> PresentAction {
+pub const fn default_present_action(
+    trigger: PresentTrigger<'_>,
+    is_foreground: bool,
+) -> PresentAction {
     match trigger {
         PresentTrigger::ColdStart => PresentAction::FallbackActivate,
         PresentTrigger::External(_) | PresentTrigger::InAppRecovery => {
@@ -252,17 +287,19 @@ const fn default_present_action(trigger: PresentTrigger<'_>, is_foreground: bool
 
 /// Displays a visible pre-window launch failure immediately before process exit.
 ///
-/// On Windows this shows an in-process modal `MessageBoxW`. On Linux it spawns a
-/// desktop dialog or notification helper without blocking or reaping, relying on
-/// imminent process exit so PID 1 / the user subreaper adopts and reaps the helper.
-/// Long-lived Linux hosts must use `linux::notify::spawn_failure_dialog` and reap
-/// the returned child explicitly.
+/// On Windows this shows an in-process modal `MessageBoxW`. On macOS this shows a
+/// modal `NSAlert`. On Linux it spawns a desktop dialog or notification helper
+/// without blocking or reaping, relying on imminent process exit so PID 1 / the
+/// user subreaper adopts and reaps the helper. Long-lived Linux hosts must use
+/// `linux::notify::spawn_failure_dialog` and reap the returned child explicitly.
 pub fn show_failure_before_exit(message: &str) {
     #[cfg(windows)]
     crate::windows::show_failure(message);
     #[cfg(target_os = "linux")]
     crate::linux::notify::show_failure_before_exit(message);
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    crate::macos::notify::show_failure_before_exit(message);
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = message;
 }
 

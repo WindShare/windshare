@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -14,6 +15,54 @@ import (
 )
 
 var errSourceCloudPlaceholder = errors.New("osfs: source item is not fully available on this device")
+
+const (
+	// macOS <sys/stat.h> SF_DATALESS marks APFS / FileProvider evicted cloud placeholders.
+	darwinSFDataless       uint32 = 0x40000000
+	darwinICloudStubSuffix        = ".icloud"
+)
+
+// The name is only a filter. An unreadable attribute must not turn an I/O
+// failure into a claim that the user needs to download the file.
+func classifyDarwinSource(
+	kind sourceEntryKind, name string, flags uint32,
+	probe func() (darwinCloudMetadata, error),
+) (sourceEntryKind, sourceEntryAudit, error) {
+	if kind == sourceEntrySymbolicLink {
+		return kind, sourceEntryAudit{}, nil
+	}
+	metadata := darwinCloudMetadata{flags: flags}
+	if kind == sourceEntryRegularFile && !isDarwinDatalessFlags(flags) && isDarwinICloudStubName(name) {
+		var err error
+		metadata, err = probe()
+		if err != nil {
+			return 0, sourceEntryAudit{}, err
+		}
+	}
+	// The same file may have become dataless during the metadata lookup.
+	if isDarwinDatalessFlags(metadata.flags) {
+		return sourceEntryCloudPlaceholder, sourceEntryAudit{bsdFlags: metadata.flags}, nil
+	}
+	if metadata.hasItemName {
+		return sourceEntryCloudPlaceholder, sourceEntryAudit{icloudStub: true}, nil
+	}
+	return kind, sourceEntryAudit{}, nil
+}
+
+type darwinCloudMetadata struct {
+	flags       uint32
+	hasItemName bool
+}
+
+func isDarwinICloudStubName(name string) bool {
+	return len(name) > len(darwinICloudStubSuffix)+1 &&
+		strings.HasPrefix(name, ".") &&
+		strings.HasSuffix(name, darwinICloudStubSuffix)
+}
+
+func isDarwinDatalessFlags(flags uint32) bool {
+	return flags&darwinSFDataless != 0
+}
 
 // openedSourceHandle captures the classified kind, audit metadata, object
 // identity, size, and modification time from one already-open handle so callers
@@ -39,16 +88,25 @@ const (
 
 // sourceEntryAudit carries platform metadata for structured diagnostic logs on
 // cloud entries and rejected reparse points. Ordinary local files keep the zero value.
+// Windows uses attributes/reparseTag/placeholderState; Darwin uses bsdFlags
+// (Stat_t.Flags) for APFS/FileProvider dataless placeholders and icloudStub for
+// legacy iCloud Drive (.name.icloud) stub files.
 type sourceEntryAudit struct {
 	attributes       uint32
 	reparseTag       uint32
 	placeholderState uint32
+	bsdFlags         uint32
 	hydratedCloud    bool
 	hasCloudState    bool
+	icloudStub       bool
+}
+
+func (a sourceEntryAudit) hasWindowsAudit() bool {
+	return a.hydratedCloud || a.reparseTag != 0 || a.attributes != 0 || a.hasCloudState
 }
 
 func (a sourceEntryAudit) present() bool {
-	return a.hydratedCloud || a.reparseTag != 0 || a.attributes != 0
+	return a.hasWindowsAudit() || a.bsdFlags != 0 || a.icloudStub
 }
 
 func omissionForEntryKind(kind sourceEntryKind) catalog.SourceOmissionReason {
@@ -119,27 +177,54 @@ func classifyDirectoryScanError(err error) error {
 	return catalog.NewTransientScanError(err, 0)
 }
 
-// classifyDirectoryOpenError classifies selected.authority.OpenRoot(path)
-// failures. Go's os.Root.OpenRoot reports some genuine replacements with
-// unexported errors (such as "not a directory" when a directory becomes a
-// regular file, or errPathEscapes when replaced by a link pointing outside the
-// root), so unclassified failures probe path segments without following links
-// or recalling cloud placeholders before falling back to TransientIO.
+type directorySegmentInspector func(*os.Root, string) (sourceEntryKind, error)
+
+// Only Darwin needs to check each ancestor before a successful lookup.
+// Other platforms keep their direct root-relative operations.
+func sourceDirectoryChecks() directorySegmentInspector {
+	if runtime.GOOS == "darwin" {
+		return inspectRootSegmentKind
+	}
+	return nil
+}
+
+func (inspect directorySegmentInspector) open(authority *os.Root, path string) (*os.Root, error) {
+	if inspect == nil {
+		return authority.OpenRoot(path)
+	}
+	return walkLocalDirectory(authority, path, inspect, (*os.Root).OpenRoot)
+}
+
+// Source references already have validated, slash-separated native components.
+// Borrow the authority for direct lookups, including selected single files.
+func (inspect directorySegmentInspector) fileParent(authority *os.Root, relative string) (*os.Root, string, error) {
+	if inspect != nil {
+		if directory, name, found := strings.CutLast(relative, "/"); found {
+			parent, err := inspect.open(authority, directory)
+			return parent, name, err
+		}
+	}
+	return authority, relative, nil
+}
+
+// Go's os.Root.OpenRoot reports some genuine replacements with unexported
+// errors (e.g. a regular file or escaping symlink). Only positive evidence of
+// drift may turn an unknown open failure into a permanent catalog failure.
 func classifyDirectoryOpenError(authority *os.Root, path string, err error) error {
 	return classifyDirectoryOpenErrorWith(authority, path, err, inspectRootSegmentKind)
 }
 
 func classifyDirectoryOpenErrorWith(
-	authority *os.Root,
-	path string,
-	err error,
-	inspectSegment func(*os.Root, string) (sourceEntryKind, error),
+	authority *os.Root, path string, err error, inspect directorySegmentInspector,
 ) error {
 	if classified, known := classifyKnownDirectoryScanError(err); known {
 		return classified
 	}
-	if probeDirectoryOpenFailureWith(authority, path, inspectSegment) == directoryOpenProbeDrifted {
-		return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	if path != "." && filepath.IsLocal(path) {
+		_, probeErr := walkLocalDirectory(authority, path, inspect, nil)
+		if isStaleDirectoryScanError(probeErr) {
+			return catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+		}
 	}
 	return catalog.NewTransientScanError(err, 0)
 }
@@ -194,59 +279,51 @@ func matchesAnyError(err error, targets []error) bool {
 	return false
 }
 
-type directoryOpenProbeResult uint8
-
-const (
-	directoryOpenProbeInconclusive directoryOpenProbeResult = iota
-	directoryOpenProbeDrifted
-)
-
-func probeDirectoryOpenFailureWith(
-	authority *os.Root,
-	path string,
-	inspectSegment func(*os.Root, string) (sourceEntryKind, error),
-) directoryOpenProbeResult {
-	if authority == nil || path == "" || path == "." || !filepath.IsLocal(path) || inspectSegment == nil {
-		return directoryOpenProbeInconclusive
+// A lookup through a dataless ancestor can materialize it even for Lstat (Apple
+// TN3150). Check one component at a time from the last pinned directory. The
+// failure probe stops at the leaf so it never retries a failed open.
+func walkLocalDirectory(
+	authority *os.Root, path string, inspect directorySegmentInspector,
+	openLeaf func(*os.Root, string) (*os.Root, error),
+) (*os.Root, error) {
+	if authority == nil || inspect == nil {
+		return nil, fs.ErrInvalid
 	}
-	segments := strings.Split(filepath.ToSlash(path), "/")
+	path = filepath.ToSlash(path)
 	current := authority
 	defer func() {
-		if current != authority && current != nil {
+		if current != authority {
 			_ = current.Close()
 		}
 	}()
-	for index, segment := range segments {
-		if segment == "" || segment == "." || segment == ".." {
-			return directoryOpenProbeInconclusive
+	for {
+		name, rest, more := strings.Cut(path, "/")
+		if name == "" || name == ".." || (name == "." && (current != authority || more)) {
+			return nil, fs.ErrInvalid
 		}
-		kind, err := inspectSegment(current, segment)
+		kind, err := inspect(current, name)
 		if err != nil {
-			if isStaleDirectoryScanError(err) {
-				return directoryOpenProbeDrifted
-			}
-			return directoryOpenProbeInconclusive
+			return nil, err
+		}
+		if kind == sourceEntryCloudPlaceholder {
+			return nil, errSourceCloudPlaceholder
 		}
 		if kind != sourceEntryDirectory {
-			// Any published path segment that is no longer a local or hydrated
-			// directory (including files, symlinks, reparse points, and
-			// mid-share dehydrated cloud placeholders) has drifted from the catalog.
-			return directoryOpenProbeDrifted
+			return nil, catalog.ErrDirectoryStale
 		}
-		if index == len(segments)-1 {
-			return directoryOpenProbeInconclusive
-		}
-		next, openErr := current.OpenRoot(segment)
-		if openErr != nil {
-			if isStaleDirectoryScanError(openErr) {
-				return directoryOpenProbeDrifted
+		if !more {
+			if openLeaf == nil {
+				return nil, nil
 			}
-			return directoryOpenProbeInconclusive
+			return openLeaf(current, name)
+		}
+		next, err := current.OpenRoot(name)
+		if err != nil {
+			return nil, err
 		}
 		if current != authority {
 			_ = current.Close()
 		}
-		current = next
+		current, path = next, rest
 	}
-	return directoryOpenProbeInconclusive
 }

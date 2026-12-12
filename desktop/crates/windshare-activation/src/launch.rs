@@ -4,6 +4,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod invocation;
+pub use invocation::{Invocation, LaunchOrigin};
+
+/// Opening the bundle on behalf of a command changes who reports startup
+/// errors, while the new process still participates in desktop election.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupReporter {
+    Local(LaunchOrigin),
+    #[cfg(any(target_os = "macos", test))]
+    Launcher(crate::macos::FailureEndpoint),
+}
+
 pub enum Launch {
     Application {
         activation: Activation,
@@ -38,13 +50,30 @@ enum StandardArgsState {
     // `--dispatch` or leaving an unreachable `Ok` branch in `parse_standard`.
     MalformedDispatch(ParseError),
     Arguments(Vec<OsString>),
+    #[cfg(any(target_os = "macos", test))]
+    Bundle {
+        launcher: crate::macos::FailureEndpoint,
+        compact: bool,
+    },
 }
 
 impl StandardArgs {
+    pub const fn reporter(&self, origin: LaunchOrigin) -> StartupReporter {
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(origin, LaunchOrigin::Desktop)
+            && let StandardArgsState::Bundle { launcher, .. } = self.state
+        {
+            return StartupReporter::Launcher(launcher);
+        }
+        StartupReporter::Local(origin)
+    }
+
     pub fn kind(&self) -> LaunchKind {
         match &self.state {
             StandardArgsState::MalformedDispatch(error) => error.kind,
             StandardArgsState::Arguments(arguments) => classify(arguments),
+            #[cfg(any(target_os = "macos", test))]
+            StandardArgsState::Bundle { .. } => LaunchKind::UserFacing,
         }
     }
 
@@ -55,6 +84,11 @@ impl StandardArgs {
         match self.state {
             StandardArgsState::MalformedDispatch(error) => Err(error),
             StandardArgsState::Arguments(arguments) => parse_standard(arguments, cwd),
+            #[cfg(any(target_os = "macos", test))]
+            StandardArgsState::Bundle { compact, .. } => Ok(Launch::Application {
+                activation: Activation::ShowWindow,
+                compact,
+            }),
         }
     }
 }
@@ -106,6 +140,7 @@ impl Launch {
     }
 }
 
+pub(crate) const COMPACT_FLAG: &str = "--compact";
 const DEFAULT_PREVIEW_DELAY_MS: u64 = 1_900;
 const SHARE_DELAY_FLAG_PREFIX: &str = "--share-delay-ms=";
 const SHARE_DELAY_PREVIEW_ONLY_ERROR: &str = "--share-delay-ms can only be used with --preview";
@@ -120,7 +155,13 @@ const FILE_MANAGER_NON_LOCAL_ERROR: &str = "One or more selected items are not l
 /// background threads (such as async logging). Malformed `--dispatch` invocations
 /// stay on [`StartupMode::Standard`] so they receive normal logged error reporting.
 pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
-    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    let arguments = filter_platform_args(arguments);
+    #[cfg(any(target_os = "macos", test))]
+    if let Some((launcher, compact)) = crate::macos::FailureEndpoint::parse(&arguments) {
+        return StartupMode::Standard(StandardArgs {
+            state: StandardArgsState::Bundle { launcher, compact },
+        });
+    }
     if let Some((first, rest)) = arguments.split_first()
         && first == "--dispatch"
     {
@@ -133,6 +174,50 @@ pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
     }
     StartupMode::Standard(StandardArgs {
         state: StandardArgsState::Arguments(arguments),
+    })
+}
+
+fn filter_platform_args(arguments: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    #[cfg(target_os = "macos")]
+    {
+        strip_macos_psn_args(arguments)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        arguments.into_iter().collect()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn strip_macos_psn_args(arguments: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut filtered = Vec::new();
+    let mut passthrough_paths = false;
+    for argument in arguments {
+        if passthrough_paths {
+            filtered.push(argument);
+            continue;
+        }
+        if let Some(text) = argument.to_str() {
+            if is_macos_psn_arg(text) {
+                continue;
+            }
+            if matches!(text, "--live-share" | "--file-manager-share") {
+                passthrough_paths = true;
+            }
+        }
+        filtered.push(argument);
+    }
+    filtered
+}
+
+/// Recognizes macOS Launch Services Process Serial Number arguments (`-psn_0_12345`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_macos_psn_arg(argument: &str) -> bool {
+    argument.strip_prefix("-psn_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'_')
     })
 }
 
@@ -212,7 +297,7 @@ fn parse_standard(arguments: Vec<OsString>, cwd: &Path) -> Result<Launch, ParseE
                     "{flag} cannot be combined with other launch flags"
                 )));
             }
-            Some("--compact") => flags.compact = true,
+            Some(COMPACT_FLAG) => flags.compact = true,
             Some("--preview") => flags.preview = true,
             Some(flag @ ("--live-share" | "--file-manager-share")) => {
                 let source = if flag == "--live-share" {
@@ -289,7 +374,7 @@ fn share_launch(
         return Err(FILE_MANAGER_EMPTY_SELECTION_ERROR.into());
     }
     let intent = ShareIntent::new(source, roots);
-    intent.validate()?;
+    intent.validate().map_err(|error| error.to_string())?;
     Ok(Launch::Application {
         activation: Activation::ShareSelection(intent),
         compact: flags.compact,

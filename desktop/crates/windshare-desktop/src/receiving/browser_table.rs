@@ -25,6 +25,17 @@ const HEADER_HEIGHT: f32 = 40.;
 // Align the visible check with the title and footer while giving it a larger hit target.
 pub(super) const LIST_INSET: f32 = GUTTER - (CHECK_COLUMN - CHECK_SIZE) / 2.;
 
+pub(super) fn list_toast(toast: impl IntoElement) -> Div {
+    const FOOTER_GAP: f32 = 16.;
+    row()
+        .absolute()
+        .bottom(px(FOOTER_GAP))
+        .left(px(LIST_INSET + CHECK_COLUMN))
+        .right(px(LIST_INSET + ACTION_COLUMN))
+        .justify_center()
+        .child(toast)
+}
+
 pub(super) fn columns(check: Stateful<Div>, name: Div, size: Div, action: impl IntoElement) -> Div {
     row()
         .flex_shrink_0()

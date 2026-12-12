@@ -1,10 +1,10 @@
 use crate::localization::{LanguageSettings, Text, language};
 use crate::{
-    flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow, Toast},
+    feedback::{ErrorScope, ShellFeedback, ToastAnchor},
+    flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow},
     layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
     model::{Action, Filter, Page, SettingsSection, Share, Transfer, demo_shares, demo_transfers},
-    motion::lerp,
     overlays::OverlayFrame,
     sharing::{IntroAnchors, LinkDisclosure},
 };
@@ -15,12 +15,12 @@ use gpui::{
 use std::time::Duration;
 use windshare_ui::InputEvent;
 use windshare_ui::{
-    Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, Theme, Tone, UI_FONT, advance_focus, column,
-    icon, row,
+    Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, PromptHost, Theme, Tone, UI_FONT,
+    advance_focus, column, row,
 };
 
-const TOAST_DURATION_SECS: u64 = 4;
-const ACTION_TOAST_DURATION_SECS: u64 = 5;
+const WINDOW_TOAST_BOTTOM: f32 = 52.;
+const WINDOW_TOAST_RIGHT: f32 = 32.;
 
 pub struct Desktop {
     pub page: Page,
@@ -51,11 +51,10 @@ pub struct Desktop {
     pub operation_sequence: usize,
     pub overlays: Vec<OverlayFrame>,
     pub link_disclosure: LinkDisclosure,
-    pub toast: Option<Toast>,
+    pub feedback: ShellFeedback,
     pub preview_transfer_details: bool,
     pub browser_trace: bool,
     pub dialog_sequence: usize,
-    toast_sequence: usize,
     pub focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -121,6 +120,7 @@ impl Desktop {
                     ) {
                         this.receive_flow = ReceiveFlow::default();
                     }
+                    this.clear_error_for(ErrorScope::ClipboardPaste, "receive_link_edited", cx);
                     this.on_receive_link_edited(cx);
                     cx.notify();
                 }
@@ -129,6 +129,7 @@ impl Desktop {
                 if matches!(event, InputEvent::Submit) {
                     this.dispatch(Action::OpenPreview, window, cx);
                 } else {
+                    this.clear_error_for(ErrorScope::ClipboardPaste, "receive_key_edited", cx);
                     this.clear_native_receive_open_error(cx);
                     cx.notify();
                 }
@@ -181,11 +182,10 @@ impl Desktop {
             operation_sequence: if preview { 3 } else { 0 },
             overlays: Vec::new(),
             link_disclosure: LinkDisclosure::default(),
-            toast: None,
+            feedback: ShellFeedback::default(),
             preview_transfer_details: true,
             browser_trace: false,
             dialog_sequence: 0,
-            toast_sequence: 0,
             focus,
             _subscriptions: subscriptions,
         }
@@ -222,47 +222,6 @@ impl Desktop {
             })
     }
 
-    pub fn notify(&mut self, message: Text, cx: &mut Context<Self>) {
-        self.notify_with_action(message, None, cx);
-    }
-
-    pub fn notify_with_action(
-        &mut self,
-        message: Text,
-        action: Option<(Text, Icon, Action)>,
-        cx: &mut Context<Self>,
-    ) {
-        if !cx
-            .global::<crate::preferences::NotificationsSettings>()
-            .choice
-            .enabled()
-        {
-            return;
-        }
-        self.toast_sequence += 1;
-        let id = self.toast_sequence;
-        let duration = Duration::from_secs(if action.is_some() {
-            ACTION_TOAST_DURATION_SECS
-        } else {
-            TOAST_DURATION_SECS
-        });
-        self.toast = Some(Toast {
-            id,
-            message,
-            action,
-        });
-        cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = view.update(cx, |this, cx| {
-                if this.toast.is_some_and(|current| current.id == id) {
-                    this.toast = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
     pub fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if !self.page_available(page) {
             return;
@@ -283,7 +242,9 @@ impl Desktop {
         if matches!(page, Page::Receive | Page::Transfers) {
             self.refresh_retained_receives(cx);
         }
+        let previous_page = self.page;
         self.page = page;
+        self.clear_error_on_navigate(previous_page, page, cx);
         self.clear_modal_receive_preview_on_navigate(window, cx);
         self.overlays.clear();
         self.network_ui.clear_transient();
@@ -372,6 +333,10 @@ impl Desktop {
                 .map_or(&self.focus, |frame| &frame.scope);
             advance_focus(scope, key.modifiers.shift, window, cx);
             cx.stop_propagation();
+        } else if self.dismiss_alert_on_escape(key, cx) {
+            // Peel off the active error alert before closing a modal beneath it or
+            // clearing an Explorer file selection so Esc matches visual z-order.
+            cx.stop_propagation();
         } else if key.key == "escape" && !self.overlays.is_empty() {
             self.close_overlay(window, cx);
             cx.notify();
@@ -402,6 +367,7 @@ impl Desktop {
 
     fn main_pane(&self, window: &Window, cx: &Context<Self>) -> gpui::Div {
         let theme = Theme::current(window, cx);
+        let compact = window.viewport_size().width < px(COMPACT_WIDTH);
         // A showcase owns its layout; workspace gutters must not crop its visual canvas.
         let body = match self.page {
             Page::SuperShare => column().flex_1().min_h_0().child(self.super_share.clone()),
@@ -414,6 +380,10 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .child(Self::titlebar(window, cx))
+            .when_some(
+                self.workspace_error_banner(theme, compact, window, cx),
+                gpui::ParentElement::child,
+            )
             .child(body)
             .child(self.statusbar(theme, cx))
     }
@@ -547,7 +517,7 @@ impl Desktop {
         if let Some(notice) = self.account_notice(theme, cx) {
             notices.push(notice);
         }
-        if let Some(notice) = self.runtime.notice(rendered_config, cx) {
+        for notice in self.runtime.notices(rendered_config, cx) {
             notices.push(Self::runtime_notice_card(theme, notice, cx));
         }
         notices
@@ -609,63 +579,6 @@ impl Desktop {
             _ => None,
         }
     }
-    fn toast_banner(theme: Theme, toast: Toast, cx: &Context<Self>) -> impl IntoElement {
-        let locale = language(cx);
-        let has_action = toast.action.is_some();
-        row()
-            .absolute()
-            .bottom(px(52.))
-            .right(px(32.))
-            .pl(px(if has_action { 18. } else { 20. }))
-            .pr(px(if has_action { 4. } else { 20. }))
-            .py(px(if has_action { 8. } else { 14. }))
-            .rounded(px(16.))
-            .bg(theme.notification_surface())
-            .border_1()
-            .border_color(theme.notification_border())
-            .shadow_sm()
-            .child(
-                row()
-                    .gap(px(10.))
-                    .child(icon(Icon::Check, 18.).text_color(theme.accent_text()))
-                    .child(
-                        theme
-                            .label(locale.text(toast.message), 15.)
-                            .text_color(theme.accent_text()),
-                    ),
-            )
-            .when_some(toast.action, |el, (label, symbol, action)| {
-                el.child(
-                    gpui::div()
-                        .ml(px(16.))
-                        .mr(px(2.))
-                        .w(px(1.))
-                        .h(px(16.))
-                        .bg(theme.notification_border()),
-                )
-                .child(
-                    Self::button(
-                        ("toast-action", toast.id),
-                        locale.text(label),
-                        symbol,
-                        ButtonStyle::Quiet,
-                        action,
-                        cx,
-                    )
-                    .compact(),
-                )
-            })
-            .with_animation(
-                ("toast", toast.id),
-                Animation::new(Duration::from_millis(if cx.reduce_motion() {
-                    1
-                } else {
-                    280
-                }))
-                .with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta).bottom(px(lerp(44., 52., delta))),
-            )
-    }
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -709,8 +622,21 @@ impl Render for Desktop {
             .when(!self.overlays.is_empty(), |root| {
                 root.child(self.overlay_view(window, cx))
             })
-            .when_some(self.toast, |root, toast| {
-                root.child(Self::toast_banner(theme, toast, cx))
-            })
+            .when_some(
+                self.overlay_error_banner(theme, window, cx),
+                gpui::ParentElement::child,
+            )
+            .when_some(
+                self.toast_at(ToastAnchor::Window, theme, cx),
+                |root, toast| {
+                    root.child(
+                        row()
+                            .absolute()
+                            .bottom(px(WINDOW_TOAST_BOTTOM))
+                            .right(px(WINDOW_TOAST_RIGHT))
+                            .child(toast),
+                    )
+                },
+            )
     }
 }

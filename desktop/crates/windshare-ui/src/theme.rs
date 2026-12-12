@@ -84,6 +84,12 @@ impl Theme {
     pub fn notification_border(self) -> Hsla {
         self.color(0xb9_e8_cc, 0x46_6e_55)
     }
+    pub fn error_notification_surface(self) -> Hsla {
+        self.color(0xf9_ea_ea, 0x3b_24_2a)
+    }
+    pub fn error_notification_border(self) -> Hsla {
+        self.color(0xe5_c1_c2, 0x6e_44_4f)
+    }
     pub fn focus_ring(self) -> Hsla {
         self.accent_text()
     }

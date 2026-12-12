@@ -83,17 +83,17 @@ fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyho
         roots.push(provenance.acquire(&items.GetAt(index)?, deadline, context)?);
     }
     let intent = ShareIntent::with_id(intent_id, EntrySource::ShareTarget, roots);
-    intent.validate().map_err(anyhow::Error::msg)?;
+    intent.validate()?;
     // Every source is independently owned by the user's filesystem. No stream,
     // broker lease, temporary copy, or source-process object remains necessary.
     operation.ReportDataRetrieved()?;
     tracing::info!(event = "activation.system_data_retrieved", intent_id = %intent.id, count,
         elapsed_ms = started.elapsed().as_millis());
-    crate::dispatch::deliver(
+    crate::delivery::deliver(
         &Scope::current()?,
         &Activation::ShareSelection(intent.clone()),
         None,
-        &std::env::current_exe()?,
+        crate::OwnerLaunch::new(&std::env::current_exe()?),
     )?;
     operation.ReportCompleted()?;
     tracing::info!(event = "activation.system_share_completed", intent_id = %intent.id,

@@ -1,12 +1,15 @@
 use super::{Runtime, presentation::FallbackPresentation};
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     localization::{Text, language},
 };
 #[cfg(not(windows))]
 use gpui::PathPromptOptions;
 use gpui::{Context, Window};
 use std::path::PathBuf;
+#[cfg(windows)]
+use windshare_activation::IntentValidationError;
 use windshare_activation::{EntrySource, ShareIntent};
 
 #[cfg(windows)]
@@ -15,7 +18,15 @@ pub type NativePickerHandle = windshare_activation::windows::picker::Picker;
 pub type NativePickerHandle = ();
 
 pub type NativePickerSlot = PickerSlot<NativePickerHandle>;
-type PickerResult = Result<Option<Vec<PathBuf>>, String>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum PickerFailure {
+    #[cfg(windows)]
+    TooManyItems,
+    Message(String),
+}
+
+type PickerResult = Result<Option<Vec<PathBuf>>, PickerFailure>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickerToken(u64);
@@ -138,7 +149,7 @@ fn open_platform_picker(
     String,
 > {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windshare_activation::windows::picker::{Picker, PickerMode};
+    use windshare_activation::windows::picker::{Picker, PickerError, PickerMode};
 
     let owner = match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
@@ -152,11 +163,12 @@ fn open_platform_picker(
     let (picker, receiver) =
         Picker::start(owner, mode, title).map_err(|error| error.to_string())?;
     Ok((picker, async move {
-        receiver
-            .recv()
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(std::convert::identity)
+        match receiver.recv().await {
+            Ok(Ok(paths)) => Ok(paths),
+            Ok(Err(PickerError::TooManyItems)) => Err(PickerFailure::TooManyItems),
+            Ok(Err(PickerError::Dialog(message))) => Err(PickerFailure::Message(message)),
+            Err(error) => Err(PickerFailure::Message(error.to_string())),
+        }
     }))
 }
 
@@ -199,8 +211,8 @@ fn open_platform_picker(
     Ok(((), async move {
         selection
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|value| value.map_err(|error| error.to_string()))
+            .map_err(|error| PickerFailure::Message(error.to_string()))
+            .and_then(|value| value.map_err(|error| PickerFailure::Message(error.to_string())))
     }))
 }
 
@@ -210,7 +222,7 @@ impl Desktop {
         kind: PickerKind,
         title: String,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<(PickerToken, impl Future<Output = PickerResult> + use<>)> {
         match self
             .picker
@@ -219,15 +231,17 @@ impl Desktop {
             Ok(opened) => opened,
             Err(error) => {
                 tracing::warn!(event = "desktop.picker_open_failed", ?kind, %error);
-                if let Runtime::Native(session) = &mut self.runtime {
-                    session.error = Some(error);
-                }
+                let scope = match kind {
+                    PickerKind::ShareFiles | PickerKind::ShareFolders => ErrorScope::Share,
+                    PickerKind::SaveDirectory => ErrorScope::DownloadDirectory,
+                };
+                self.report_error(scope, "picker_open", error, cx);
                 None
             }
         }
     }
 
-    pub fn choose_native(&mut self, folders: bool, window: &Window, cx: &Context<Self>) {
+    pub fn choose_native(&mut self, folders: bool, window: &Window, cx: &mut Context<Self>) {
         if self.runtime.selection_disabled(cx) || !matches!(self.runtime, Runtime::Native(_)) {
             return;
         }
@@ -246,11 +260,11 @@ impl Desktop {
         let Some((token, selection)) = self.open_picker(kind, title, window, cx) else {
             return;
         };
+        self.clear_error_for(ErrorScope::Share, "share_picker_opened", cx);
         let Runtime::Native(session) = &mut self.runtime else {
             self.picker.finish(token);
             return;
         };
-        session.error = None;
         session.interaction_epoch += 1;
         let epoch = session.interaction_epoch;
         let generation = session.application.generation();
@@ -324,20 +338,32 @@ impl Desktop {
                 event = "desktop.selection_cancelled",
                 picker_token = token.as_u64()
             ),
-            Err(error) => {
+            #[cfg(windows)]
+            Err(PickerFailure::TooManyItems) => {
+                tracing::warn!(
+                    event = "desktop.selection_rejected",
+                    picker_token = token.as_u64(),
+                    reason = IntentValidationError::TooManyRoots.reason()
+                );
+                self.report_error(
+                    ErrorScope::Share,
+                    "share_picker",
+                    IntentValidationError::TooManyRoots,
+                    cx,
+                );
+            }
+            Err(PickerFailure::Message(error)) => {
                 tracing::warn!(
                     event = "desktop.selection_failed",
                     picker_token = token.as_u64(),
                     %error
                 );
-                if let Runtime::Native(session) = &mut self.runtime {
-                    session.error = Some(error);
-                }
+                self.report_error(ErrorScope::Share, "share_picker", error, cx);
             }
         }
     }
 
-    pub fn choose_save_directory(&mut self, window: &Window, cx: &Context<Self>) {
+    pub fn choose_save_directory(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.runtime.selection_disabled(cx) {
             return;
         }
@@ -347,8 +373,12 @@ impl Desktop {
         else {
             return;
         };
+        self.clear_error_for(
+            ErrorScope::DownloadDirectory,
+            "save_directory_picker_opened",
+            cx,
+        );
         let epoch = if let Runtime::Native(session) = &mut self.runtime {
-            session.error = None;
             session.interaction_epoch += 1;
             Some(session.interaction_epoch)
         } else {
@@ -384,7 +414,7 @@ impl Desktop {
             );
             return;
         }
-        if let Runtime::Native(session) = &mut self.runtime {
+        if let Runtime::Native(session) = &self.runtime {
             // Interaction epoch guards against preemption that superseded the
             // modal dialog; unlike `choose_native`, an unrelated incoming share
             // generation does not discard a folder choice confirmed before
@@ -397,9 +427,6 @@ impl Desktop {
                     current_epoch = session.interaction_epoch
                 );
                 return;
-            }
-            if let Err(error) = &result {
-                session.error = Some(error.clone());
             }
         }
         self.apply_save_directory_result(token, result, cx);
@@ -416,7 +443,9 @@ impl Desktop {
             Ok(Some(paths)) => {
                 if let Some(folder) = paths.into_iter().next() {
                     match crate::preferences::select_download_directory(&folder, cx) {
-                        Ok(()) => self.refresh_retained_receives(cx),
+                        Ok(()) => {
+                            self.on_download_directory_changed("download_directory_selected", cx);
+                        }
                         Err(error) => {
                             tracing::warn!(
                                 event = "desktop.save_directory_picker_rejected",
@@ -432,11 +461,33 @@ impl Desktop {
                 event = "desktop.save_directory_picker_cancelled",
                 picker_token = token.as_u64()
             ),
-            Err(error) => tracing::warn!(
-                event = "desktop.save_directory_picker_failed",
-                picker_token = token.as_u64(),
-                %error
-            ),
+            #[cfg(windows)]
+            Err(PickerFailure::TooManyItems) => {
+                tracing::warn!(
+                    event = "desktop.save_directory_picker_rejected",
+                    picker_token = token.as_u64(),
+                    reason = IntentValidationError::TooManyRoots.reason()
+                );
+                self.report_error(
+                    ErrorScope::DownloadDirectory,
+                    "save_directory_picker",
+                    IntentValidationError::TooManyRoots,
+                    cx,
+                );
+            }
+            Err(PickerFailure::Message(error)) => {
+                tracing::warn!(
+                    event = "desktop.save_directory_picker_failed",
+                    picker_token = token.as_u64(),
+                    %error
+                );
+                self.report_error(
+                    ErrorScope::DownloadDirectory,
+                    "save_directory_picker",
+                    error,
+                    cx,
+                );
+            }
         }
     }
 
@@ -447,16 +498,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Runtime::Native(session) = &self.runtime else {
+            return;
+        };
         if paths.is_empty() {
             return;
         }
-        let Runtime::Native(session) = &mut self.runtime else {
-            return;
-        };
-        let intent = ShareIntent::new(source, paths);
-        if let Err(error) = session.application.submit_share(intent) {
-            session.error = Some(error);
-            cx.notify();
+        let submitted = session
+            .application
+            .submit_share(ShareIntent::new(source, paths));
+        if let Err(error) = submitted {
+            self.report_error(ErrorScope::Share, "share_submission", error, cx);
             return;
         }
         self.consume_activations_or_present(FallbackPresentation::InAppRecovery, window, cx);
@@ -471,20 +523,20 @@ impl Desktop {
         if self.runtime.selection_disabled(cx) {
             return None;
         }
-        let Runtime::Native(session) = &mut self.runtime else {
-            return None;
+        let repeated = {
+            let Runtime::Native(session) = &self.runtime else {
+                return None;
+            };
+            let share = self.shares.iter().find(|share| share.id == id)?;
+            let crate::model::ShareSource::Native { operation_id } = &share.source else {
+                return None;
+            };
+            session.controller(cx).repeat(operation_id)
         };
-        let share = self.shares.iter().find(|share| share.id == id)?;
-        let crate::model::ShareSource::Native { operation_id } = &share.source else {
-            return None;
-        };
-        match session.controller(cx).repeat(operation_id) {
+        match repeated {
             Ok(operation_id) => self.present_native_operation(&operation_id, window, cx),
             Err(error) => {
-                if let Runtime::Native(session) = &mut self.runtime {
-                    session.error = Some(error);
-                }
-                cx.notify();
+                self.report_error(ErrorScope::Share, "share_repeat", error, cx);
                 None
             }
         }

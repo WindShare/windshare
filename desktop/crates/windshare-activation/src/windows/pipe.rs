@@ -2,8 +2,8 @@ use super::{
     handles::{Handle, wide},
     security::Security,
 };
-use crate::protocol::{self, MAX_MESSAGE_BYTES};
-use serde::{Serialize, de::DeserializeOwned};
+use crate::protocol::{self, EncodedMessage, MAX_MESSAGE_BYTES};
+use serde::de::DeserializeOwned;
 use std::time::Instant;
 use windows::{
     Win32::{
@@ -85,25 +85,6 @@ impl Pipe {
             Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(()),
             result => result.map(|_| ()),
         }
-    }
-
-    pub fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
-        let bytes = protocol::encode(value).map_err(anyhow::Error::msg)?;
-        self.write(&u32::try_from(bytes.len())?.to_le_bytes(), deadline)?;
-        self.write(&bytes, deadline)
-    }
-
-    pub fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
-        let mut length = [0; 4];
-        self.read(&mut length, deadline)?;
-        let length = u32::from_le_bytes(length) as usize;
-        anyhow::ensure!(
-            length <= MAX_MESSAGE_BYTES,
-            "Activation message is too large"
-        );
-        let mut bytes = vec![0; length];
-        self.read(&mut bytes, deadline)?;
-        protocol::decode(&bytes).map_err(anyhow::Error::msg)
     }
 
     pub fn client_pid(&self) -> anyhow::Result<u32> {
@@ -231,11 +212,21 @@ impl Pipe {
 }
 
 impl crate::transport::Channel for Pipe {
-    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
-        Self::send(self, value, deadline)
+    fn send_encoded(&self, message: EncodedMessage, deadline: Instant) -> anyhow::Result<()> {
+        self.write(&u32::try_from(message.len())?.to_le_bytes(), deadline)?;
+        self.write(&message, deadline)
     }
 
     fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T> {
-        Self::receive(self, deadline)
+        let mut length = [0; 4];
+        self.read(&mut length, deadline)?;
+        let length = u32::from_le_bytes(length) as usize;
+        anyhow::ensure!(
+            length <= MAX_MESSAGE_BYTES,
+            "Activation message is too large"
+        );
+        let mut bytes = vec![0; length];
+        self.read(&mut bytes, deadline)?;
+        protocol::decode(&bytes).map_err(anyhow::Error::msg)
     }
 }

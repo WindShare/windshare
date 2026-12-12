@@ -1,9 +1,10 @@
 use super::{
-    preview_model::file_preview_capability, progress_motion::STATUSBAR_REVEAL_DELAY,
-    state::PendingResumeTarget,
+    classify_native_receive_stage, preview_model::file_preview_capability,
+    progress_motion::STATUSBAR_REVEAL_DELAY, state::PendingResumeTarget,
 };
 use crate::{
-    desktop::Desktop, live::Runtime, model::Page, preferences::ReceiveConnectivitySettings,
+    desktop::Desktop, feedback::ErrorScope, live::Runtime, model::Page,
+    preferences::ReceiveConnectivitySettings,
 };
 use gpui::{Context, Focusable, Window};
 use std::{sync::Arc, time::Instant};
@@ -48,6 +49,10 @@ impl Desktop {
             );
         });
         self.focus_task(window, cx);
+    }
+
+    pub(crate) fn on_receive_link_entry_exit(&mut self, cx: &mut Context<Self>) {
+        self.clear_error_for(ErrorScope::ClipboardPaste, "receive_link_entry_exited", cx);
     }
 
     pub fn on_receive_link_edited(&self, cx: &mut Context<Self>) {
@@ -127,6 +132,11 @@ impl Desktop {
         let prev_session = previous.receive_session.as_ref();
         let prev_state = prev_session.map(|s| s.state);
         let curr_session = current.receive_session.as_ref();
+        if classify_native_receive_stage(prev_session).is_link_entry()
+            && !classify_native_receive_stage(curr_session).is_link_entry()
+        {
+            self.on_receive_link_entry_exit(cx);
+        }
         let session_changed = self
             .receive_ui
             .sync_session(curr_session.map(|s| s.session_id.as_str()));

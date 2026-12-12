@@ -313,6 +313,29 @@ jobs:
         working-directory: relay-rust
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
+  desktop-linux:
+    name: Rust desktop activation (ubuntu-latest)
+    if: *ci-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and Clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          cache-bin: false
+          cmd-format: rustup run stable {0}
+      - name: Lint Linux activation and process tests
+        working-directory: desktop
+        run: rustup run stable cargo clippy -p windshare-activation --all-targets --all-features --locked -- -D warnings
+      - name: Test Linux activation and process handoff
+        working-directory: desktop
+        run: rustup run stable cargo test -p windshare-activation --all-features --locked
+
   desktop-windows:
     name: Rust desktop (windows-latest)
     if: *ci-run
@@ -354,6 +377,108 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows
+          path: |
+            dist/desktop/*.tar.gz
+            dist/desktop/*.sha256
+
+  desktop-macos:
+    name: Rust desktop (macos-15)
+    if: *ci-run
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install stable Rust and desktop validation components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          cache-bin: false
+          cmd-format: rustup run stable {0}
+      - name: Check desktop formatting, Clippy, and native build
+        run: make desktop-check
+      - name: Package and verify macOS .app bundle
+        run: node desktop/package.mjs debug
+      - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/desktop/windshare-darwin-*-debug.tar.gz)
+          test "${#archives[@]}" -eq 1
+          archive="${archives[0]}"
+          expected_sha="$(tr -d '[:space:]' < "${archive}.sha256")"
+          actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          test "$actual_sha" = "$expected_sha"
+          work_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-macos-desktop.XXXXXXXX")"
+          app_bundle="$work_dir/WindShare Dev.app"
+          lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+          cleanup() {
+            if [[ -d "$app_bundle" && -x "$lsregister" ]]; then
+              "$lsregister" -u "$app_bundle" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$work_dir"
+          }
+          trap cleanup EXIT
+          tar -xzf "$archive" -C "$work_dir"
+          test -d "$app_bundle"
+          test -x "$app_bundle/Contents/MacOS/windshare"
+          test -f "$app_bundle/Contents/Frameworks/libwindshare_host.dylib"
+          test ! -e "$app_bundle/Contents/PlugIns"
+          plutil -lint -s "$app_bundle/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=4 "$app_bundle"
+          "$app_bundle/Contents/MacOS/windshare" --host-check
+          cli_symlink="$work_dir/windshare-cli-symlink"
+          ln -s "$app_bundle/Contents/MacOS/windshare" "$cli_symlink"
+          "$cli_symlink" --host-check
+          cli_wrapper="$work_dir/windshare-cli-wrapper"
+          printf '#!/bin/sh\nexport WINDSHARE_MACOS_CLI_LAUNCH=1\nexec "%s" "$@"\n' "$app_bundle/Contents/MacOS/windshare" > "$cli_wrapper"
+          chmod 0755 "$cli_wrapper"
+          "$cli_wrapper" --host-check
+          # CI suppresses native alerts. Exercise redirected errors as a normal caller.
+          env -u CI node --input-type=module - "$cli_wrapper" "$cli_symlink" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { spawnSync } from 'node:child_process';
+          const startupTimeoutMs = 10_000;
+          for (const launcher of process.argv.slice(2)) {
+            const result = spawnSync(launcher, ['--live-share'], {
+              encoding: 'utf8', timeout: startupTimeoutMs, killSignal: 'SIGKILL',
+            });
+            assert.ifError(result.error);
+            assert.equal(result.status, 1, launcher);
+            assert.ok(result.stderr.trim(), launcher);
+          }
+          NODE
+          DESTDIR="$work_dir/destdir" bash "$work_dir/install.sh" --system
+          test -x "$work_dir/destdir/Applications/WindShare Dev.app/Contents/MacOS/windshare"
+          installed_wrapper="$work_dir/destdir/usr/local/bin/windshare-dev"
+          test -f "$installed_wrapper"
+          test ! -L "$installed_wrapper"
+          test -x "$installed_wrapper"
+          grep -Fqx "# windshare-macos-cli-wrapper" "$installed_wrapper"
+          grep -Fqx "export WINDSHARE_MACOS_CLI_LAUNCH=1" "$installed_wrapper"
+          persisted_uninstall="$work_dir/destdir/Library/Application Support/windshare/development/uninstall.sh"
+          test -x "$persisted_uninstall"
+          DESTDIR="$work_dir/destdir" bash "$persisted_uninstall" --system
+          test ! -e "$work_dir/destdir/Applications/WindShare Dev.app"
+          test ! -e "$installed_wrapper"
+          test ! -e "$persisted_uninstall"
+          "$lsregister" -f "$app_bundle"
+          swift scripts/ci/macos/verify-launch-services.swift "$app_bundle"
+          bash scripts/ci/macos/verify-cli.sh "$work_dir"
+          "$lsregister" -u "$app_bundle"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windshare-desktop-macos
           path: |
             dist/desktop/*.tar.gz
             dist/desktop/*.sha256

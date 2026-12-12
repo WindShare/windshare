@@ -129,6 +129,7 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
         let request = Request::Activate {
             instance: IntentId::new(),
             activation: Activation::ShowWindow,
+            config: crate::ConfigRequirement::Unspecified,
             foreground: foreground.clone(),
         };
         let decoded: Request = protocol::decode(&protocol::encode(&request).unwrap()).unwrap();
@@ -160,15 +161,13 @@ fn activation_token_rejects_empty_control_and_oversized_values_including_wire_de
 
 #[test]
 fn invalid_and_oversized_selections_are_never_truncated() {
-    assert!(
-        ShareIntent::new(EntrySource::Drop, vec![])
-            .validate()
-            .is_err()
+    assert_eq!(
+        ShareIntent::new(EntrySource::Drop, vec![]).validate(),
+        Err(IntentValidationError::Empty)
     );
-    assert!(
-        ShareIntent::new(EntrySource::Drop, vec![PathBuf::from("relative")])
-            .validate()
-            .is_err()
+    assert_eq!(
+        ShareIntent::new(EntrySource::Drop, vec![PathBuf::from("relative")]).validate(),
+        Err(IntentValidationError::RelativePath)
     );
     let mut intent = ShareIntent::new(
         EntrySource::FileManager,
@@ -176,7 +175,7 @@ fn invalid_and_oversized_selections_are_never_truncated() {
     );
     assert!(intent.validate().is_ok());
     intent.roots.push(root("extra"));
-    assert!(intent.validate().is_err());
+    assert_eq!(intent.validate(), Err(IntentValidationError::TooManyRoots));
     assert!(protocol::decode::<Activation>(&vec![0; protocol::MAX_MESSAGE_BYTES + 1]).is_err());
 }
 
@@ -405,4 +404,30 @@ fn dispatch_endpoint_and_startup_inspect_split_valid_dispatch_only() {
             ..
         } if intent.roots == vec![cwd.join("--dispatch"), cwd.join(&valid_id)]
     ));
+}
+
+#[test]
+fn macos_psn_filtering_strips_launch_flags_without_dropping_positional_paths() {
+    assert!(launch::is_macos_psn_arg("-psn_0_123456"));
+    assert!(launch::is_macos_psn_arg("-psn_1"));
+    assert!(!launch::is_macos_psn_arg("-psn_"));
+    assert!(!launch::is_macos_psn_arg("-psn_0_abc"));
+    assert!(!launch::is_macos_psn_arg("--psn_0_123"));
+    assert!(!launch::is_macos_psn_arg("--compact"));
+
+    let stripped = launch::strip_macos_psn_args(
+        ["-psn_0_123456", "--compact", "-psn_1_2"].map(OsString::from),
+    );
+    assert_eq!(stripped, vec![OsString::from("--compact")]);
+
+    let preserved_paths = launch::strip_macos_psn_args(
+        ["-psn_0_99", "--live-share", "-psn_0_file"].map(OsString::from),
+    );
+    assert_eq!(
+        preserved_paths,
+        vec![
+            OsString::from("--live-share"),
+            OsString::from("-psn_0_file")
+        ]
+    );
 }

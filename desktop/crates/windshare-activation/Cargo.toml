@@ -9,8 +9,8 @@ publish.workspace = true
 workspace = true
 
 [[test]]
-name = "linux_self_detach_tests"
-path = "src/linux/self_detach_integration_tests.rs"
+name = "linux_process_tests"
+path = "src/linux/process_integration_tests.rs"
 harness = false
 
 [features]
@@ -30,14 +30,29 @@ uuid = { version = "1", features = ["v4", "serde"] }
 tracing.workspace = true
 anyhow.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 wayland-backend = { version = "0.3.15", features = ["client_system", "dlopen"], optional = true }
 wayland-client = { version = "0.31.11", optional = true }
 wayland-protocols = { version = "0.32.9", features = ["client", "staging"], optional = true }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-tempfile.workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+rustix = { version = "1", features = ["event", "process"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "NSArray", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSString", "NSURL", "std",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "NSAlert", "NSApplication", "NSEvent", "NSGraphicsContext", "NSPasteboard", "NSPasteboardItem",
+  "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace",
+  "block2", "libc",
+] }
 
 [target.'cfg(windows)'.dependencies]
 async-channel = "2.5.0"

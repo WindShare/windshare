@@ -1,21 +1,16 @@
 use crate::{
-    Activation, ActivationToken, DispatchAck, DispatchEnvelope, EntrySource,
-    ForegroundPresentation, IntentId, Phase, Reply, Request,
+    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, OwnerLaunch, Phase,
+    Reply, Request,
     server::{ExchangeFailure, exchange},
-    transport::{Channel, ExitOutcome, OwnerProcess, Transport},
+    transport::{OwnerProcess, Transport},
 };
-use std::{
-    io,
-    path::Path,
-    process::{Child, ExitStatus},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
-pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
-pub const REJECT_REAP_GRACE: Duration = Duration::from_millis(250);
-const REAP_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
+// Once the listener responds, a full reconnect delay can leave the newly
+// opened window on the file picker for several frames before a CLI share.
+const STARTING_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 // Cap owner spawns so a broken executable or race loop can never turn into a
 // 30-second process/notification storm. Two attempts allow one clean retry when
 // a concurrent cold launcher wins election and exits before we connect.
@@ -28,14 +23,15 @@ pub fn deliver<T: Transport>(
     transport: &T,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
 ) -> anyhow::Result<()> {
     deliver_with_options(
         transport,
         activation,
         activation_token,
-        executable,
-        DISPATCH_TIMEOUT,
+        launch,
+        &crate::ConfigRequirement::current()?,
+        DELIVERY_TIMEOUT,
         RETRY_INTERVAL,
     )
 }
@@ -44,7 +40,8 @@ fn deliver_with_options<T: Transport>(
     transport: &T,
     activation: &Activation,
     activation_token: Option<ActivationToken>,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
+    config: &crate::ConfigRequirement,
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
@@ -63,8 +60,10 @@ fn deliver_with_options<T: Transport>(
             .map_or(Request::Probe, |instance| Request::Activate {
                 instance,
                 activation: activation.clone(),
+                config: config.clone(),
                 foreground: foreground.clone(),
             });
+        let mut retry_after = retry_interval;
         match exchange(transport, &request, deadline) {
             Ok(Reply::Accepted { instance: accepted }) => {
                 anyhow::ensure!(
@@ -89,19 +88,18 @@ fn deliver_with_options<T: Transport>(
                 {
                     anyhow::bail!("{}", delivery_error(activation, DeliveryFailure::Restarted));
                 }
-                let discovered_running = state.instance.is_none() && phase == Phase::Running;
-                state.instance = (phase != Phase::Closing).then_some(current);
-                if discovered_running {
-                    // Send Activate immediately once Probe confirms a live owner
-                    // rather than paying a retry backoff on every warm handoff.
+                // Keep probing during startup so large selections cross IPC only
+                // when a window can accept them. Warm owners need no retry delay.
+                state.instance = (phase == Phase::Running).then_some(current);
+                if phase == Phase::Running && matches!(request, Request::Probe) {
                     continue;
                 }
+                if phase == Phase::Starting {
+                    retry_after = retry_interval.min(STARTING_PROBE_INTERVAL);
+                }
             }
-            Ok(Reply::Closing) => {
+            Ok(Reply::Starting | Reply::Closing) => {
                 state.instance = None;
-                state.may_be_accepted = false;
-            }
-            Ok(Reply::Starting) => {
                 state.may_be_accepted = false;
             }
             Ok(Reply::Rejected { message }) => anyhow::bail!("{message}"),
@@ -110,14 +108,14 @@ fn deliver_with_options<T: Transport>(
                     transport,
                     activation,
                     &mut foreground,
-                    executable,
+                    launch,
                     &request,
                     failure,
                     &mut state,
                 )?;
             }
         }
-        std::thread::sleep(retry_interval);
+        std::thread::sleep(retry_after);
     }
 }
 
@@ -143,12 +141,21 @@ fn handle_exchange_failure<T: Transport>(
     transport: &T,
     activation: &Activation,
     foreground: &mut ForegroundPresentation,
-    executable: &Path,
+    launch: OwnerLaunch<'_>,
     request: &Request,
     failure: ExchangeFailure,
     state: &mut DeliveryState<T::Process>,
 ) -> anyhow::Result<()> {
     let error = match failure {
+        ExchangeFailure::Encode(error) => {
+            tracing::warn!(
+                event = "activation.request_encoding_failed",
+                intent = ?activation_id(activation),
+                instance = ?state.instance,
+                ?error,
+            );
+            return Err(error.into());
+        }
         ExchangeFailure::NotConnected(error) => error,
         ExchangeFailure::DeliveryUncertain(error) => {
             state.may_be_accepted |= matches!(request, Request::Activate { .. });
@@ -174,11 +181,17 @@ fn handle_exchange_failure<T: Transport>(
         && let Some(outcome) = process.poll_exit()?
     {
         state.child = None;
-        if let ExitOutcome::Failed(_) = outcome {
-            anyhow::bail!(
-                "WindShare exited before starting ({outcome}). Check the desktop log and retry."
-            );
-        }
+        tracing::warn!(
+            event = "activation.owner_exited_before_ready",
+            intent = ?activation_id(activation),
+            attempt = state.launches,
+            ?outcome,
+            retry = outcome.permits_retry() && state.launches < MAX_OWNER_LAUNCHES
+        );
+        anyhow::ensure!(
+            outcome.permits_retry(),
+            "WindShare exited before becoming ready ({outcome}). Check the desktop log and retry."
+        );
     }
     if state.child.is_none() {
         anyhow::ensure!(
@@ -190,13 +203,14 @@ fn handle_exchange_failure<T: Transport>(
         // creation) and transition to the transport's post-spawn foreground mode
         // so Activate neither replays a spent token nor fights initial startup.
         let spawn_token = foreground.token().cloned();
-        state.child = Some(transport.spawn_owner(executable, spawn_token.as_ref())?);
+        state.child = Some(transport.spawn_owner(launch, spawn_token.as_ref())?);
         *foreground = transport.foreground_after_spawn();
         state.launches += 1;
         tracing::info!(
             event = "activation.owner_launched",
             intent = ?activation_id(activation),
             foreground = foreground.mode_label(),
+            compact = launch.compact,
             attempt = state.launches
         );
     }
@@ -213,7 +227,9 @@ enum DeliveryFailure {
 
 #[cfg(windows)]
 const FILE_MANAGER_LABEL: &str = "Explorer";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+const FILE_MANAGER_LABEL: &str = "Finder";
+#[cfg(not(any(windows, target_os = "macos")))]
 const FILE_MANAGER_LABEL: &str = "your file manager";
 
 fn delivery_error(activation: &Activation, failure: DeliveryFailure) -> String {
@@ -261,103 +277,6 @@ const fn activation_id(activation: &Activation) -> Option<IntentId> {
     }
 }
 
-pub enum HandoffSendError {
-    /// Dispatcher cooperatively rejected the handoff and is exiting cleanly.
-    Rejected(String),
-    /// Transport, peer verification, or timeout failure before an explicit reply.
-    Transport(anyhow::Error),
-}
-
-/// Transfers a shell handoff envelope and waits for explicit acceptance or rejection.
-/// # Errors
-/// Distinguishes a cooperative [`DispatchAck::Rejected`] from transport failures so
-/// callers can let a cleanly exiting dispatcher flush diagnostics before reaping it.
-pub fn send_handoff<C: Channel>(
-    channel: &C,
-    envelope: &DispatchEnvelope,
-    deadline: Instant,
-) -> Result<(), HandoffSendError> {
-    channel
-        .send(envelope, deadline)
-        .map_err(HandoffSendError::Transport)?;
-    match channel
-        .receive::<DispatchAck>(deadline)
-        .map_err(HandoffSendError::Transport)?
-    {
-        DispatchAck::Accepted => channel
-            .send(&(), deadline)
-            .map_err(HandoffSendError::Transport),
-        DispatchAck::Rejected(message) => {
-            let reason = DispatchAck::normalize_rejection_message(message);
-            tracing::warn!(event = "activation.dispatcher_rejected", reason = %reason);
-            Err(HandoffSendError::Rejected(reason))
-        }
-    }
-}
-
-/// Receives and validates a shell handoff envelope, runs `before_ack` (such as
-/// Linux single-threaded self-detachment), and sends back an explicit `DispatchAck`.
-///
-/// Post-connect decoding, validation, or `before_ack` failures send a best-effort
-/// [`DispatchAck::Rejected`] before returning the original error so the invoking file
-/// manager can surface the concrete failure instead of a generic socket EOF.
-/// # Errors
-/// Returns envelope decode, validation, `before_ack`, or acknowledgment I/O failures.
-pub fn receive_handoff<C: Channel, F>(
-    channel: &C,
-    deadline: Instant,
-    before_ack: F,
-) -> anyhow::Result<DispatchEnvelope>
-where
-    F: FnOnce() -> anyhow::Result<()>,
-{
-    let envelope = match receive_and_prepare(channel, deadline, before_ack) {
-        Ok(envelope) => envelope,
-        Err(error) => {
-            // Best-effort rejection: never let a broken peer socket mask the root error.
-            let _ = channel.send(&DispatchAck::rejected(format!("{error:#}")), deadline);
-            return Err(error);
-        }
-    };
-    channel.send(&DispatchAck::Accepted, deadline)?;
-    let _: () = channel.receive(deadline)?;
-    Ok(envelope)
-}
-
-fn receive_and_prepare<C: Channel, F>(
-    channel: &C,
-    deadline: Instant,
-    before_ack: F,
-) -> anyhow::Result<DispatchEnvelope>
-where
-    F: FnOnce() -> anyhow::Result<()>,
-{
-    let envelope: DispatchEnvelope = channel.receive(deadline)?;
-    if let Activation::ShareSelection(intent) = &envelope.activation {
-        intent.validate().map_err(anyhow::Error::msg)?;
-    }
-    before_ack()?;
-    Ok(envelope)
-}
-
-/// Polls a direct child process until it exits or `deadline` elapses.
-/// # Errors
-/// Returns OS errors from `Child::try_wait`.
-pub fn wait_child_exit_until(
-    child: &mut Child,
-    deadline: Instant,
-) -> io::Result<Option<ExitStatus>> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Ok(None);
-        };
-        std::thread::sleep(remaining.min(REAP_POLL_INTERVAL));
-    }
-}
-
 #[cfg(test)]
-#[path = "dispatch_tests.rs"]
+#[path = "delivery_tests.rs"]
 mod tests;

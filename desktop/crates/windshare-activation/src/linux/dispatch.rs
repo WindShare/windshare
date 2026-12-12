@@ -1,14 +1,10 @@
-use super::{
-    ACTIVATION_TOKEN_ENV, InstanceOwner, Scope, process,
-    socket::{Connection, Listener},
-};
+use super::{ACTIVATION_TOKEN_ENV, InstanceOwner, Scope, process};
 use crate::{
     Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
-    dispatch::{
-        HandoffSendError, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, receive_handoff, send_handoff,
-        wait_child_exit_until,
-    },
+    OwnerLaunch,
+    handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
     transport::{AcceptOutcome, Transport},
+    unix::socket::{Connection, Listener},
 };
 use std::{
     io,
@@ -52,19 +48,10 @@ impl Transport for Scope {
 
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        let mut command = Command::new(executable);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Some(token) = activation_token {
-            command.env(ACTIVATION_TOKEN_ENV, token.as_str());
-        } else {
-            command.env_remove(ACTIVATION_TOKEN_ENV);
-        }
+        let mut command = owner_command(launch, activation_token);
         // SAFETY: `setsid` is async-signal-safe per POSIX and detaches the launched
         // owner from the invoking file manager's process group/session.
         unsafe {
@@ -83,6 +70,26 @@ impl Transport for Scope {
         // unprivileged `xdg_activation_v1` request right after startup.
         ForegroundPresentation::AlreadyHandled
     }
+}
+
+pub(super) fn owner_command(
+    launch: OwnerLaunch<'_>,
+    activation_token: Option<&ActivationToken>,
+) -> Command {
+    let mut command = Command::new(launch.executable);
+    if launch.compact {
+        command.arg(crate::launch::COMPACT_FLAG);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(token) = activation_token {
+        command.env(ACTIVATION_TOKEN_ENV, token.as_str());
+    } else {
+        command.env_remove(ACTIVATION_TOKEN_ENV);
+    }
+    command
 }
 
 /// Hands ownership to a `--dispatch` process whose direct child exits immediately
@@ -120,11 +127,10 @@ pub(super) fn from_shell_in_scope_with_timeout(
     activation_token: Option<ActivationToken>,
     timeout: Duration,
 ) -> anyhow::Result<()> {
-    let envelope = DispatchEnvelope {
+    let envelope = crate::protocol::encode(&DispatchEnvelope {
         activation: activation.clone(),
         activation_token,
-    };
-    crate::protocol::encode(&envelope).map_err(anyhow::Error::msg)?;
+    })?;
     let endpoint = uuid::Uuid::new_v4().to_string();
     let listener = Listener::bind(&scope.dispatch_socket(&endpoint)?)?;
     // Spawn without `pre_exec` so glibc/musl use `posix_spawn` instead of `fork()`
@@ -138,15 +144,15 @@ pub(super) fn from_shell_in_scope_with_timeout(
         .stderr(Stdio::null())
         .spawn()?;
     let deadline = Instant::now() + timeout;
-    let result = (|| -> Result<(), HandoffSendError> {
-        let connection = accept_from_child(&listener, &mut child, deadline)
-            .map_err(HandoffSendError::Transport)?;
+    let result = (|| -> Result<(), SendError> {
+        let connection =
+            accept_from_child(&listener, &mut child, deadline).map_err(SendError::Transport)?;
         if connection.peer.pid != child.id() {
-            return Err(HandoffSendError::Transport(anyhow::anyhow!(
+            return Err(SendError::Transport(anyhow::anyhow!(
                 "Unexpected dispatcher process"
             )));
         }
-        send_handoff(&connection, &envelope, deadline)
+        handoff::send(&connection, envelope, deadline)
     })();
     match result {
         Ok(()) => {
@@ -157,7 +163,7 @@ pub(super) fn from_shell_in_scope_with_timeout(
             );
             Ok(())
         }
-        Err(HandoffSendError::Rejected(message)) => {
+        Err(SendError::Rejected(message)) => {
             reap_direct_child(
                 &mut child,
                 Instant::now() + REJECT_REAP_GRACE,
@@ -165,7 +171,7 @@ pub(super) fn from_shell_in_scope_with_timeout(
             );
             Err(anyhow::anyhow!("{message}"))
         }
-        Err(HandoffSendError::Transport(error)) => {
+        Err(SendError::Transport(error)) => {
             terminate_direct_child(&mut child);
             Err(error)
         }
@@ -210,7 +216,7 @@ where
     // detached background child owns delivery and the direct parent has exited `0`.
     // Linux captures `SO_PEERCRED` at `connect()` time, so the host's peer PID
     // verification already bound to the direct child.
-    let envelope = receive_handoff(&connection, deadline, || {
+    let envelope = handoff::receive(&connection, deadline, || {
         detach().map_err(anyhow::Error::from)
     })?;
     drop(connection);

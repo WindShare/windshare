@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::Channel;
 use crate::{Activation, DispatchAck, InstallChannel, IntentId, Phase, Reply, Request, Server};
 use std::{
     sync::{Arc, Mutex},
@@ -77,7 +78,7 @@ fn pipe_exchanges_bound_session_identity_and_preserve_retried_intent() {
                 &scope,
                 &activation,
                 None,
-                std::path::Path::new("must-not-launch"),
+                crate::OwnerLaunch::new(std::path::Path::new("must-not-launch")),
             )
         })
         .join()
@@ -190,4 +191,17 @@ fn dispatch_receive_rejects_invalid_selection_with_explicit_error() {
 
     assert!(dispatch::receive_in_scope(&scope, &endpoint).is_err());
     sender.join().unwrap();
+}
+
+#[test]
+fn owner_command_passes_compact_flag_only_when_requested() {
+    let executable = std::path::Path::new(r"C:\Program Files\WindShare\windshare.exe");
+    let regular = dispatch::owner_command(crate::OwnerLaunch::new(executable));
+    assert_eq!(regular.get_program(), executable.as_os_str());
+    assert!(regular.get_args().next().is_none());
+
+    let compact = dispatch::owner_command(crate::OwnerLaunch::new(executable).with_compact(true));
+    assert_eq!(compact.get_program(), executable.as_os_str());
+    let args: Vec<_> = compact.get_args().collect();
+    assert_eq!(args, vec![std::ffi::OsStr::new("--compact")]);
 }

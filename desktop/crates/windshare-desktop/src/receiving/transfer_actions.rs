@@ -1,5 +1,6 @@
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     live::Runtime,
     localization::{Text, language},
     model::{Action, Page},
@@ -150,7 +151,14 @@ impl Desktop {
         };
         let host = session.host.clone();
         let destination = match cx.global::<DownloadDirectorySettings>().destination_path() {
-            Ok(destination) => destination,
+            Ok(destination) => {
+                self.clear_error_for(
+                    ErrorScope::DownloadDirectory,
+                    "download_directory_resolved",
+                    cx,
+                );
+                destination
+            }
             Err(error) => {
                 tracing::warn!(
                     event = "desktop.receive_download_rejected",
@@ -400,19 +408,35 @@ impl Desktop {
             DownloadDirectoryError::NonUtf8Path => Text::DownloadFolderInvalidEncoding,
             DownloadDirectoryError::EmptyPath => Text::DownloadFolderInvalidPath,
         };
-        if let Runtime::Native(session) = &mut self.runtime {
-            session.error = Some(language(cx).text(message).to_owned());
-            cx.notify();
-        } else {
-            self.notify(message, cx);
-        }
+        self.report_error(
+            ErrorScope::DownloadDirectory,
+            "download_directory",
+            message,
+            cx,
+        );
+    }
+
+    pub(crate) fn on_download_directory_changed(
+        &mut self,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        // Previous transfers keep their original destinations when the default changes.
+        self.clear_error_for(ErrorScope::DownloadDirectory, reason, cx);
+        self.clear_error_for(ErrorScope::OpenDownloadDirectory, reason, cx);
+        self.refresh_retained_receives(cx);
+    }
+
+    pub(crate) fn open_download_directory(&mut self, cx: &mut Context<Self>) {
+        let path = cx.global::<DownloadDirectorySettings>().effective_path();
+        self.reveal_path(&path, ErrorScope::OpenDownloadDirectory, cx);
     }
 
     pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
-        self.reveal_path(Path::new(target), cx);
+        self.reveal_path(Path::new(target), ErrorScope::RevealReceivedOutput, cx);
     }
 
-    pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+    fn reveal_path(&mut self, path: &Path, scope: ErrorScope, cx: &mut Context<Self>) {
         if path.is_file() {
             cx.reveal_path(path);
         } else if path.is_dir() {
@@ -420,7 +444,9 @@ impl Desktop {
         } else if let Some(parent) = path.parent().filter(|dir| dir.is_dir()) {
             cx.open_with_system(parent);
         } else {
-            self.notify(Text::SavedFolderUnavailable, cx);
+            self.report_error(scope, "saved_folder", Text::SavedFolderUnavailable, cx);
+            return;
         }
+        self.clear_error_for(scope, "saved_folder_opened", cx);
     }
 }

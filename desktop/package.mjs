@@ -6,6 +6,8 @@ import { buildDesktop } from './build.mjs';
 import { identity, writeIdentity } from './install/identity.mjs';
 import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
+import { buildMacosAppBundle } from './install/macos/bundle.mjs';
+import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
 
 const desktop = dirname(fileURLToPath(import.meta.url));
 const root = dirname(desktop);
@@ -29,6 +31,13 @@ const linuxConfig = process.platform === 'linux'
     architecture,
   })
   : null;
+const macosConfig = process.platform === 'darwin'
+  ? macosIdentity({
+    channel,
+    version: process.env.WINDSHARE_PACKAGE_VERSION,
+    architecture,
+  })
+  : null;
 const artifacts = await buildDesktop([
   ...cargo, 'build', '--workspace', '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
   '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
@@ -37,8 +46,10 @@ const executable = basename(artifacts.executable);
 const output = join(root, 'dist', 'desktop');
 await mkdir(output, { recursive: true });
 const staging = await mkdtemp(join(output, 'windshare-'));
-for (const source of [artifacts.executable, artifacts.library, ...(artifacts.shell ? [artifacts.shell] : [])]) {
-  await copyFile(source, join(staging, basename(source)));
+if (process.platform !== 'darwin') {
+  for (const source of [artifacts.executable, artifacts.library, ...(artifacts.shell ? [artifacts.shell] : [])]) {
+    await copyFile(source, join(staging, basename(source)));
+  }
 }
 await copyFile(join(root, 'LICENSE'), join(staging, 'LICENSE'));
 await writeFile(join(staging, 'README.txt'),
@@ -49,7 +60,8 @@ await writeFile(join(staging, 'README.txt'),
   'Windows 11: powershell.exe -File install.ps1 (requires a Windows-trusted signing certificate).\n' +
   'Development package: powershell.exe -File install.ps1 -DevelopmentRegistration (Developer Mode required).\n' +
   'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).\n' +
-  'Remove with uninstall.ps1 (Windows) or uninstall.sh (Linux).\n');
+  'macOS: ./install.sh (current user ~/Applications) or sudo ./install.sh --system (/Applications) for Dock drag-and-drop, Finder Services, and CLI launcher.\n' +
+  'Remove with uninstall.ps1 (Windows) or uninstall.sh (Linux / macOS).\n');
 if (process.platform === 'win32') {
   if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
   const identityDirectory = join(staging, 'identity');
@@ -81,7 +93,20 @@ if (process.platform === 'linux') {
     await chmod(destination, 0o755);
   }
 }
-const check = spawnSync(join(staging, executable), ['--host-check'], { cwd: staging, timeout: 60_000 });
+let hostCheckExecutable = join(staging, executable);
+if (process.platform === 'darwin') {
+  const bundle = await buildMacosAppBundle({
+    staging,
+    desktopDir: desktop,
+    cargo,
+    executable: artifacts.executable,
+    hostLibrary: artifacts.library,
+    id: macosConfig,
+  });
+  await stageMacosInstaller(staging, macosConfig);
+  hostCheckExecutable = bundle.executablePath;
+}
+const check = spawnSync(hostCheckExecutable, ['--host-check'], { cwd: staging, timeout: 60_000 });
 if (check.error || check.status !== 0) throw check.error ?? new Error('Packaged host check failed');
 const archive = join(output, `windshare-${process.platform}-${process.arch}-${profile}.tar.gz`);
 const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], { stdio: 'inherit' });

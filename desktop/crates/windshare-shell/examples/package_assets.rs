@@ -8,6 +8,18 @@ const APP_ICON_SIZES: [u16; 14] = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 8
 const SHELL_ICON_SIZES: [u16; 15] = [16, 20, 24, 28, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256];
 const LINUX_SYMBOL_SIZES: [u16; 3] = [16, 24, 32];
 const LINUX_LOGO_SIZES: [u16; 3] = [48, 128, 256];
+const MACOS_ICONSET_ENTRIES: [(&str, u16, bool); 10] = [
+    ("icon_16x16.png", 16, true),
+    ("icon_16x16@2x.png", 32, true),
+    ("icon_32x32.png", 32, true),
+    ("icon_32x32@2x.png", 64, false),
+    ("icon_128x128.png", 128, false),
+    ("icon_128x128@2x.png", 256, false),
+    ("icon_256x256.png", 256, false),
+    ("icon_256x256@2x.png", 512, false),
+    ("icon_512x512.png", 512, false),
+    ("icon_512x512@2x.png", 1024, false),
+];
 const APP_ICON_FORMS: [&str; 3] = ["", "_altform-unplated", "_altform-lightunplated"];
 const ICO_MAX_SIDE: u16 = 256;
 const ICO_HEADER_BYTES: u32 = 6;
@@ -19,7 +31,9 @@ const SPIRIT_SYMBOL_SVG: &[u8] = include_bytes!("../../windshare-desktop/assets/
 fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next().ok_or_else(|| {
-        anyhow::anyhow!("Expected asset output directory or --linux <app_id> <dir>")
+        anyhow::anyhow!(
+            "Expected asset output directory, --linux <app_id> <dir>, or --macos <iconset_dir>"
+        )
     })?;
     if first == "--linux" {
         let app_id = args
@@ -32,6 +46,13 @@ fn main() -> anyhow::Result<()> {
                 .ok_or_else(|| anyhow::anyhow!("Expected output directory after Linux app_id"))?,
         );
         return write_linux_icons(&directory, &app_id);
+    }
+    if first == "--macos" {
+        let directory = PathBuf::from(
+            args.next()
+                .ok_or_else(|| anyhow::anyhow!("Expected iconset directory after --macos"))?,
+        );
+        return write_macos_iconset(&directory);
     }
     let directory = PathBuf::from(first);
     std::fs::create_dir_all(&directory)?;
@@ -79,6 +100,17 @@ fn write_linux_icons(directory: &Path, app_id: &str) -> anyhow::Result<()> {
     let scalable = directory.join("hicolor/scalable/apps");
     std::fs::create_dir_all(&scalable)?;
     std::fs::write(scalable.join(format!("{app_id}.svg")), SPIRIT_MARK_SVG)?;
+    Ok(())
+}
+
+fn write_macos_iconset(directory: &Path) -> anyhow::Result<()> {
+    let mark = resvg::usvg::Tree::from_data(SPIRIT_MARK_SVG, &resvg::usvg::Options::default())?;
+    let symbol = resvg::usvg::Tree::from_data(SPIRIT_SYMBOL_SVG, &resvg::usvg::Options::default())?;
+    std::fs::create_dir_all(directory)?;
+    for (filename, side, use_symbol) in MACOS_ICONSET_ENTRIES {
+        let tree = if use_symbol { &symbol } else { &mark };
+        std::fs::write(directory.join(filename), render_png(tree, side)?)?;
+    }
     Ok(())
 }
 

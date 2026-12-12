@@ -1,5 +1,5 @@
 use super::*;
-use windshare_activation::{EntrySource, ShareIntent};
+use windshare_activation::{EntrySource, IntentValidationError, ShareIntent};
 
 fn controller() -> (Controller, mpsc::Receiver<Command>) {
     let (commands, receiver) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
@@ -60,11 +60,9 @@ fn retries_find_the_owned_operation_and_conflicting_content_is_rejected() {
     assert_eq!(id, controller.create(first.clone()).unwrap());
     let mut conflict = first;
     conflict.roots = intent("different.txt").roots;
-    assert!(
-        controller
-            .create(conflict)
-            .unwrap_err()
-            .contains("different selection")
+    assert_eq!(
+        controller.create(conflict),
+        Err(AdmissionError::IntentConflict)
     );
     assert_eq!(controller.model().operations.len(), 1);
     assert!(receiver.try_recv().is_ok());
@@ -72,52 +70,61 @@ fn retries_find_the_owned_operation_and_conflicting_content_is_rejected() {
 }
 
 #[test]
-fn oversized_selection_is_retained_as_failure_without_queueing() {
+fn invalid_selections_never_own_an_operation_or_disturb_the_model() {
     let (controller, receiver) = controller();
-    let paths = (0..2048)
-        .map(|index| {
-            std::env::current_dir()
-                .unwrap()
-                .join(format!("{index}/{}", "long-path".repeat(20)))
-        })
+    let base = std::env::current_dir().unwrap();
+    let long_paths = (0..2048)
+        .map(|index| base.join(format!("{index}/{}", "long-path".repeat(20))))
         .collect();
-    let id = controller
-        .create(ShareIntent::new(EntrySource::Drop, paths))
-        .unwrap();
-    let model = controller.model();
-    assert_eq!(model.operations[0].id, id);
-    assert_eq!(
-        model.operations[0].failure().unwrap().code,
-        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
-    );
-    assert!(
-        model.operations[0]
-            .error()
-            .unwrap()
-            .contains("containing folder")
-    );
-    assert_eq!(model.operations[0].paths.len(), 2048);
+    let too_many = vec![base.join("a"); windshare_activation::MAX_SELECTED_ROOTS + 1];
+    let before = controller.model();
+    for (paths, cause) in [
+        (long_paths, SelectionError::RequestTooLarge),
+        (
+            too_many,
+            SelectionError::Intent(IntentValidationError::TooManyRoots),
+        ),
+        (
+            Vec::new(),
+            SelectionError::Intent(IntentValidationError::Empty),
+        ),
+        (
+            vec!["relative".into()],
+            SelectionError::Intent(IntentValidationError::RelativePath),
+        ),
+    ] {
+        assert_eq!(
+            controller.create(ShareIntent::new(EntrySource::Drop, paths)),
+            Err(AdmissionError::InvalidSelection(cause))
+        );
+    }
+    assert!(Arc::ptr_eq(&before, &controller.model()));
+    assert!(controller.updates.is_empty());
     assert!(receiver.try_recv().is_err());
 }
 
-#[cfg(windows)]
 #[test]
-fn unsupported_native_paths_remain_visible_without_unicode_replacement() {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+fn non_unicode_paths_are_rejected_without_lossy_conversion() {
+    use std::ffi::OsString;
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
     let (controller, receiver) = controller();
-    let path = std::env::current_dir()
-        .unwrap()
-        .join(OsString::from_wide(&[0xd800]));
-    controller
-        .create(ShareIntent::new(
-            EntrySource::FileManager,
-            vec![path.clone()],
+    let path = std::env::current_dir().unwrap().join(name);
+    assert_eq!(
+        controller.create(ShareIntent::new(EntrySource::FileManager, vec![path])),
+        Err(AdmissionError::InvalidSelection(
+            SelectionError::NonUnicodePath
         ))
-        .unwrap();
-    let model = controller.model();
-    let operation = &model.operations[0];
-    assert_eq!(operation.paths, vec![path]);
-    assert!(operation.error().unwrap().contains("Unicode"));
+    );
+    assert_eq!(controller.model().operations.len(), 0);
     assert!(receiver.try_recv().is_err());
 }
 
@@ -125,12 +132,59 @@ fn unsupported_native_paths_remain_visible_without_unicode_replacement() {
 fn committed_shutdown_rejects_new_work_and_retries() {
     let (controller, receiver) = controller();
     let first = intent("file");
-    controller.create(first.clone()).unwrap();
+    let first_id = controller.create(first.clone()).unwrap();
     receiver.try_recv().unwrap();
     controller.begin_shutdown();
-    assert!(controller.create(first).is_err());
-    assert!(controller.create(intent("later")).is_err());
+    assert_eq!(controller.create(first), Err(AdmissionError::Closing));
+    assert_eq!(
+        controller.create(intent("later")),
+        Err(AdmissionError::Closing)
+    );
+    assert_eq!(
+        controller.repeat(&first_id),
+        Err(RepeatError::Admission(AdmissionError::Closing))
+    );
     assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn closed_host_missing_source_and_share_limit_return_typed_admission_errors() {
+    let (closed_controller, receiver) = controller();
+    let existing = closed_controller.create(intent("first")).unwrap();
+    receiver.try_recv().unwrap();
+    assert_eq!(
+        closed_controller.repeat("missing-operation"),
+        Err(RepeatError::SourceNotFound)
+    );
+
+    closed_controller.shared.update(|draft| {
+        draft.set_connection(Connection::Closed(Err("host exited".into())));
+    });
+    assert_eq!(
+        closed_controller.create(intent("after-host-closed")),
+        Err(AdmissionError::HostClosed)
+    );
+    assert_eq!(
+        closed_controller.repeat(&existing),
+        Err(RepeatError::Admission(AdmissionError::HostClosed))
+    );
+
+    let (full_controller, full_receiver) = controller();
+    for index in 0..MAXIMUM_OPERATIONS {
+        full_controller
+            .create(intent(&format!("op-{index}")))
+            .unwrap();
+        let _ = full_receiver.try_recv();
+    }
+    assert_eq!(
+        full_controller.create(intent("overflow")),
+        Err(AdmissionError::ShareLimitReached)
+    );
+    let retained_id = full_controller.model().operations[0].id.clone();
+    assert_eq!(
+        full_controller.repeat(&retained_id),
+        Err(RepeatError::Admission(AdmissionError::ShareLimitReached))
+    );
 }
 
 #[test]

@@ -1,23 +1,29 @@
 mod channel;
-#[cfg(any(windows, target_os = "linux", test))]
-mod dispatch;
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+mod delivery;
+#[cfg(any(windows, target_os = "linux"))]
+mod handoff;
 mod intent;
 pub mod launch;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod macos;
 mod platform;
 pub mod protocol;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod server;
-#[cfg(any(windows, target_os = "linux", test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 mod transport;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix;
 #[cfg(windows)]
 pub mod windows;
 
 pub use channel::InstallChannel;
-pub use intent::{EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
+pub use intent::{EntrySource, IntentId, IntentValidationError, MAX_SELECTED_ROOTS, ShareIntent};
+pub use macos::ConfigRequirement;
 pub use platform::{
-    DispatchHandoff, InstanceOwner, Scope, Server, deliver, receive_dispatch,
+    DispatchHandoff, InstanceOwner, OwnerLaunch, Scope, Server, deliver, receive_dispatch,
     show_failure_before_exit, startup_activation_token,
 };
 #[cfg(feature = "window")]

@@ -2,10 +2,10 @@ pub mod dispatch;
 pub mod notify;
 mod process;
 mod scope;
-mod socket;
 pub mod window;
 
-pub use scope::{InstanceOwner, Scope};
+pub use crate::unix::scope::InstanceOwner;
+pub use scope::Scope;
 
 #[cfg(test)]
 #[path = "server_tests.rs"]
