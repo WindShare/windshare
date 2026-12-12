@@ -59,33 +59,28 @@ begin
     ClearPending;
 end;
 
-procedure VerifyCandidate;
+function VerifyCandidate: Boolean;
 var
   Dir: String;
   Code: Integer;
 begin
   Dir := Payload(Candidate);
-  Verified := FileExists(Dir + '\windshare.exe') and FileExists(Dir + '\windshare_host.dll') and
+  Result := FileExists(Dir + '\windshare.exe') and FileExists(Dir + '\windshare_host.dll') and
     FileExists(Dir + '\windshare_shell.dll') and FileExists(Dir + '\windshare.ico');
-  if not Verified then
+  if not Result then
   begin
     Trace('verification', 'reason=missing_payload');
     Exit;
   end;
-  Verified := Exec(Dir + '\windshare-launcher.exe', '--host-check', Dir, SW_HIDE, ewWaitUntilTerminated, Code)
+  Result := Exec(Dir + '\windshare-launcher.exe', '--host-check', Dir, SW_HIDE, ewWaitUntilTerminated, Code)
     and (Code = 0);
   Trace('verification', 'candidate=' + Candidate + ' code=' + IntToStr(Code));
-end;
-
-function IsVerified: Boolean;
-begin
-  Result := Verified;
 end;
 
 function CommitCandidate: TCommitFailure;
 begin
   Result := cfVerification;
-  if not Verified then
+  if not VerifyCandidate then
     Exit;
   // Sharing may have started during extraction. Never interrupt a running share.
   Result := cfBusy;

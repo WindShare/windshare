@@ -9,7 +9,6 @@ const
 
 var
   Previous, Candidate: String;
-  Verified: Boolean;
 
 function DeleteFileW(Path: String): BOOL;
   external 'DeleteFileW@kernel32.dll stdcall';

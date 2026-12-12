@@ -60,8 +60,8 @@ export function renderInnoScript({
     ? 'ProcessorArchitecture'
     : innoArchitecture(environment.nativeArchitecture).processor;
   const classesKey = assertInnoSafe(environment.classesKey, 'classesKey');
-  const programs = escapeInnoString(environment.programs, 'programs');
-  const desktop = escapeInnoString(environment.desktop, 'desktop');
+  const shortcutPath = folder =>
+    `${assertInnoSafe(folder, 'shortcut folder')}\\${config.displayName}.lnk`.replaceAll("'", "''");
   const clsid = assertInnoSafe(config.clsid, 'clsid');
   const verbKey = assertInnoSafe(config.verbKey, 'verbKey');
   const packageName = assertInnoSafe(config.name, 'name');
@@ -81,6 +81,8 @@ export function renderInnoScript({
 
   const files = [
     `Source: "${escapedStaging}\\identity\\desktop.id"; DestDir: "{app}"; Flags: ignoreversion`,
+    // Setup retires generations separately from Inno's append-only uninstall log.
+    `Source: "${escapedStaging}\\windshare-launcher.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
     `Source: "${escapedStaging}\\windshare.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
     `Source: "${escapedStaging}\\windshare_host.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
     `Source: "${escapedStaging}\\windshare_shell.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
@@ -104,10 +106,6 @@ export function renderInnoScript({
       files.push(`Source: "${escapedStaging}\\identity\\AppxManifest.xml"; DestDir: "{code:CandidateDir}\\identity"; Flags: ignoreversion uninsneveruninstall`);
     }
   }
-
-  // The probe runs last, after every runtime file is in the same private directory.
-  // Generation cleanup is owned by Setup, outside Inno's append-only uninstall log.
-  files.push(`Source: "${escapedStaging}\\windshare-launcher.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall; AfterInstall: VerifyCandidate`);
 
   const runEntries = [
     `Filename: "{app}\\windshare.exe"; Description: "{cm:LaunchProgram,${escapeInnoBraces(displayName, 'launchDisplayName')}}"; Flags: nowait postinstall skipifsilent; Check: CanLaunch`,
@@ -170,12 +168,6 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 [Files]
 ${files.join('\n')}
 
-; Inno Setup owns Start Menu and Desktop shortcuts across both classic and sparse-msix modes
-; (AppxManifest.xml sets AppListEntry="none" so Windows never duplicates Start Menu entries).
-[Icons]
-Name: "${programs}\\${displayName}"; Filename: "{app}\\windshare.exe"; Check: IsVerified
-Name: "${desktop}\\${displayName}"; Filename: "{app}\\windshare.exe"; Tasks: desktopicon; Check: IsVerified
-
 [Run]
 ${runEntries.join('\n')}
 
@@ -200,6 +192,8 @@ const
   InstallChannel = '{#InstallChannel}';
   IdentityName = '{#PackageName}';
   ShellArchitecture = '${config.architecture}';
+  StartShortcut = '${shortcutPath(environment.programs)}';
+  DesktopShortcut = '${shortcutPath(environment.desktop)}';
   UninstallKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + DesktopAppId + '}_is1';
 
 #include "${installerSources}diagnostics.iss"
@@ -209,6 +203,7 @@ const
 #include "${installerSources}destination.iss"
 #include "${installerSources}installation.iss"
 #include "${installerSources}activation.iss"
+#include "${installerSources}shortcuts.iss"
 #include "${installerSources}lifecycle.iss"
 #include "${installerSources}wizard.iss"
 `;

@@ -125,7 +125,7 @@ function Test-ClassicUpgradeRollback($Scope, [string]$Installer, [string]$Instal
     # command before publication, so rollback must actively restore it.
     $selector = [IO.File]::Open((Join-Path $InstallDir 'windshare-active'), 'Open', 'Read', 'Read')
     try {
-        $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!contextmenu', "/LOG=`"$log`"")
+        $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!contextmenu,desktopicon', "/LOG=`"$log`"")
         $setup = Start-Process -FilePath $Installer -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
     } finally {
         $selector.Dispose()
@@ -139,6 +139,9 @@ function Test-ClassicUpgradeRollback($Scope, [string]$Installer, [string]$Instal
     }
     if ((Get-ActivePayload $InstallDir) -ine $previous -or (Test-Path -LiteralPath (Join-Path $InstallDir 'windshare-pending'))) {
         throw "Failed publication did not restore $generation"
+    }
+    if ((Test-Path -LiteralPath $Scope.DesktopShortcut) -or -not (Test-Path -LiteralPath $Scope.StartShortcut)) {
+        throw 'Failed publication changed the installed shortcuts'
     }
     Assert-DesktopHost $InstallDir
     Assert-ClassicIntegration $Scope $previous $FixtureDir

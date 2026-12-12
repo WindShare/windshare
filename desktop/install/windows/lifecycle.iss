@@ -142,6 +142,7 @@ begin
     else
     begin
       Phase := spPublished;
+      PublishShortcuts;
       PreserveContextMenuOptOut;
       Sweep(Candidate);
     end;
@@ -186,6 +187,7 @@ begin
       SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
       Abort;
     end;
+    RemoveShortcuts;
     DeleteFile(ActiveFile);
     ClearPending;
     Sweep('');

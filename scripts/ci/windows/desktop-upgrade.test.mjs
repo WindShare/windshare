@@ -6,6 +6,7 @@ import {
   readdirSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { findInnoCompiler } from '../../../desktop/install/windows/build-installer.mjs';
@@ -20,7 +21,7 @@ const silent = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'];
 
 function run(exe, args, log, expected = 0) {
   const result = spawnSync(exe, [...silent, ...args, '/LOG=' + log], {
-    ...quiet, env: { ...process.env, TEMP: dirname(log) },
+    ...quiet, env: { ...process.env, TEMP: dirname(log), TMP: dirname(log) },
   });
   if (result.error) throw result.error;
   const trace = readFileSync(log, 'utf8');
@@ -79,7 +80,8 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   const verbKey = registry + '\\AllFilesystemObjects\\shell\\' + name;
   const startShortcut = join(environment.programs, name + '.lnk');
   const desktopShortcut = join(environment.desktop, name + '.lnk');
-  const app = join(root, 'Desktop App');
+  // The profile must stay under LOCALAPPDATA, but TEMP can be on another volume.
+  const app = mkdtempSync(join(tmpdir(), 'WindShare Desktop '));
   const log = join(root, 'install.log');
   const uninstall = join(app, 'unins000.exe');
   const selector = join(app, 'windshare-active');
@@ -114,7 +116,8 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
     } finally {
       spawnSync('reg.exe', ['delete', registry, '/f', '/reg:64'], quiet);
       // The uninstaller's temporary child finishes deleting its own log after the parent exits.
-      await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+      await Promise.all([app, root].map(path =>
+        rm(path, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 })));
     }
   });
   stageProbe(staging, identity);
@@ -146,7 +149,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
 
   return {
     root, app, build, dir, diagnostic, identity, install, log, pending, selector, serverKey, state, uninstall,
-    startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered,
+    startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
   };
 }
 
@@ -181,6 +184,52 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
   install(x64, 0, '/MERGETASKS=desktopicon');
   install(arm64);
   verifyNoMenu();
+});
+
+test('failed Classic registration leaves no shortcuts and a retry can publish them', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const {
+    app, build, install, log, pending, selector, startShortcut, desktopShortcut,
+    assertMenuRegistered, assertMenuUnregistered, verbKey,
+  } = fixture(t);
+  // A persistent verb cannot be created below a volatile key. The server can
+  // register first, so this exercises rollback without touching any real ACL.
+  const parent = dirname(verbKey);
+  execFileSync('reg.exe', ['add', dirname(parent), '/f', '/reg:64'], quiet);
+  execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey(
+      '${parent.slice('HKCU\\'.length)}', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+      [Microsoft.Win32.RegistryOptions]::Volatile).Dispose()
+  `], quiet);
+  const setup = build('1.0.0.0', 'app');
+  const enableBoth = '/MERGETASKS=contextmenu,desktopicon';
+  const failed = install(setup, setupFailed, enableBoth);
+  assert.match(failed, /reason=registration_failed\b.*recovery=removed\b/u);
+  assertMenuUnregistered();
+  for (const file of [pending, selector, join(app, 'windshare.exe'), startShortcut, desktopShortcut]) {
+    assert.equal(existsSync(file), false, file);
+  }
+
+  install(setup, 0, '/MERGETASKS=!contextmenu,!desktopicon');
+  const original = readFileSync(startShortcut);
+  const active = readFileSync(selector, 'utf8');
+  const next = build('1.1.0.0', 'update');
+  const upgrade = install(next, setupFailed, enableBoth);
+  assert.match(upgrade, /reason=registration_failed\b.*recovery=restored\b/u);
+  assert.equal(readFileSync(selector, 'utf8'), active);
+  assert.deepEqual(readFileSync(startShortcut), original);
+  assert.equal(existsSync(desktopShortcut), false);
+  assertMenuUnregistered();
+
+  execFileSync('reg.exe', ['delete', parent, '/f', '/reg:64'], quiet);
+  // A successful retry without /DIR must repair the missing Start link in the same installation.
+  unlinkSync(startShortcut);
+  run(next, [enableBoth], log);
+  assertMenuRegistered();
+  assert.ok(existsSync(startShortcut));
+  assert.ok(existsSync(desktopShortcut));
 });
 
 test('failed file copy, host validation and publication preserve the installed generation', {
@@ -237,7 +286,8 @@ test('failed file copy, host validation and publication preserve the installed g
   // Prevent the commit only after registration has changed, forcing compensation.
   chmodSync(selector, 0o444);
   try {
-    const rollback = install(next, setupFailed);
+    const rollback = install(next, setupFailed, '/MERGETASKS=desktopicon');
+    assert.equal(existsSync(desktopShortcut), false);
     assert.match(rollback, /reason=selector_replace_failed\b.*recovery=restored\b/u);
   } finally { chmodSync(selector, 0o666); }
   verify(initial, 'old');
@@ -313,11 +363,13 @@ test('failed file copy, host validation and publication preserve the installed g
 test('cleanup follows installed files across Explorer opt-out and package changes', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { build, dir, install, log, uninstall } = fixture(t);
+  const { build, dir, install, log, uninstall, startShortcut } = fixture(t);
   const next = build('1.10.0.0', 'classic');
   install(next);
   // Opting out of Explorer does not change the files installed by a sparse build.
   const classic = dir();
+  // A file with the start link's name is not proof that it belongs to this installation.
+  writeFileSync(startShortcut, 'personal');
   mkdirSync(join(classic, 'Assets'));
   const classicFile = join(classic, 'Assets', 'logo-personal.png');
   writeFileSync(classicFile, 'mine');
@@ -338,6 +390,8 @@ test('cleanup follows installed files across Explorer opt-out and package change
   assert.equal(readFileSync(outside, 'utf8'), 'mine');
 
   run(uninstall, [], log);
+  assert.equal(readFileSync(startShortcut, 'utf8'), 'personal');
+  unlinkSync(startShortcut);
   assert.equal(readFileSync(personal, 'utf8'), 'mine');
   assert.equal(readFileSync(classicFile, 'utf8'), 'mine');
 });
