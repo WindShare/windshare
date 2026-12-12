@@ -87,15 +87,26 @@ pub struct Application<Owner = Controller> {
 
 enum Lifetime<Owner> {
     Starting,
+    Initializing(Owner),
     Running(Owner),
     Closing,
 }
 
 impl<Owner> Lifetime<Owner> {
-    const fn running_owner(&self) -> Result<&Owner, SubmissionError> {
+    const fn ipc_phase(&self) -> Phase {
+        match self {
+            Self::Starting | Self::Initializing(_) => Phase::Starting,
+            Self::Running(_) => Phase::Running,
+            Self::Closing => Phase::Closing,
+        }
+    }
+
+    // Initial selections and OS callbacks have no IPC caller to retry them.
+    // They can prepare shares and queue presentations while the window opens.
+    const fn local_owner(&self) -> Result<&Owner, SubmissionError> {
         match self {
             Self::Starting => Err(SubmissionError::Starting),
-            Self::Running(owner) => Ok(owner),
+            Self::Initializing(owner) | Self::Running(owner) => Ok(owner),
             Self::Closing => Err(SubmissionError::ApplicationClosing),
         }
     }
@@ -171,10 +182,22 @@ impl<Owner: ShareOwner> Application<Owner> {
         }
     }
 
-    pub fn start(&self, controller: Owner) {
+    pub fn attach_owner(&self, owner: Owner) {
         let mut state = self.state.lock().expect("activation state");
         assert!(matches!(state.lifetime, Lifetime::Starting));
-        state.lifetime = Lifetime::Running(controller);
+        state.lifetime = Lifetime::Initializing(owner);
+        drop(state);
+        tracing::info!(event = "activation.owner_initializing", instance = %self.instance);
+    }
+
+    pub fn window_opened(&self) {
+        let mut state = self.state.lock().expect("activation state");
+        let Lifetime::Initializing(owner) = &state.lifetime else {
+            // A quit during startup permanently seals admission.
+            debug_assert!(matches!(state.lifetime, Lifetime::Closing));
+            return;
+        };
+        state.lifetime = Lifetime::Running(owner.clone());
         drop(state);
         tracing::info!(event = "activation.owner_running", instance = %self.instance);
     }
@@ -183,11 +206,12 @@ impl<Owner: ShareOwner> Application<Owner> {
         match request {
             Request::Probe => Reply::Status {
                 instance: self.instance,
-                phase: match self.state.lock().expect("activation state").lifetime {
-                    Lifetime::Starting => Phase::Starting,
-                    Lifetime::Running(_) => Phase::Running,
-                    Lifetime::Closing => Phase::Closing,
-                },
+                phase: self
+                    .state
+                    .lock()
+                    .expect("activation state")
+                    .lifetime
+                    .ipc_phase(),
             },
             Request::Activate {
                 instance,
@@ -212,9 +236,14 @@ impl<Owner: ShareOwner> Application<Owner> {
                 // lock across filesystem work, and let a closing owner hand off normally.
                 let verification = config.verify();
                 let mut state = self.state.lock().expect("activation state");
-                if let Err(conflict) = verification
-                    && matches!(state.lifetime, Lifetime::Running(_))
-                {
+                // Starting promises the caller still owns the request. Check under
+                // the admission lock before changing focus or submitting a share.
+                match state.lifetime.ipc_phase() {
+                    Phase::Starting => return Reply::Starting,
+                    Phase::Closing => return Reply::Closing,
+                    Phase::Running => {}
+                }
+                if let Err(conflict) = verification {
                     drop(state);
                     tracing::warn!(
                         event = "activation.config_rejected",
@@ -275,7 +304,7 @@ impl<Owner: ShareOwner> Application<Owner> {
     )]
     pub fn record_os_activation_error(&self, error: ActivationError) {
         let mut state = self.state.lock().expect("activation state");
-        if !matches!(state.lifetime, Lifetime::Running(_)) {
+        if state.lifetime.local_owner().is_err() {
             return;
         }
         state.pending_error = Some(error);
@@ -294,7 +323,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         let incoming_foreground = ForegroundRequest::from_presentation(foreground);
         match activation {
             Activation::ShowWindow => {
-                state.lifetime.running_owner()?;
+                state.lifetime.local_owner()?;
                 tracing::info!(
                     event = "activation.accepting_window",
                     instance = %self.instance,
@@ -318,7 +347,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         incoming_foreground: Option<ForegroundRequest>,
         foreground_mode: &'static str,
     ) -> Result<(), SubmissionError> {
-        let controller = state.lifetime.running_owner()?;
+        let controller = state.lifetime.local_owner()?;
         let id = intent.id;
         let duplicate = state.presented.contains(&id);
         if !duplicate && state.pending_shares.len() >= PRESENTATION_CAPACITY {
@@ -389,7 +418,7 @@ impl<Owner: ShareOwner> Application<Owner> {
     }
 
     fn close_locked(&self, state: &mut State<Owner>) {
-        if let Lifetime::Running(controller) = &state.lifetime {
+        if let Ok(controller) = state.lifetime.local_owner() {
             controller.begin_shutdown();
         }
         state.lifetime = Lifetime::Closing;

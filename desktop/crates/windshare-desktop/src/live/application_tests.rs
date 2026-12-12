@@ -31,6 +31,15 @@ impl ShareOwner for Owner {
         self.0.lock().unwrap().closing = true;
     }
 }
+
+fn running_application() -> (Application<Owner>, Owner) {
+    let app = Application::new();
+    let owner = Owner::default();
+    app.attach_owner(owner.clone());
+    app.window_opened();
+    (app, owner)
+}
+
 fn intent() -> ShareIntent {
     ShareIntent::new(
         EntrySource::FileManager,
@@ -56,9 +65,7 @@ fn request_with_foreground(
 
 #[test]
 fn config_conflicts_leave_existing_shares_and_foreground_untouched() {
-    let app = Application::new();
-    let owner = Owner::default();
-    app.start(owner.clone());
+    let (app, owner) = running_application();
     let existing = intent();
     app.submit_share(existing.clone()).unwrap();
     app.drain_pending();
@@ -99,7 +106,7 @@ fn config_conflicts_leave_existing_shares_and_foreground_untouched() {
 }
 
 #[test]
-fn retries_reuse_owned_selection_without_replaying_presentation() {
+fn ipc_waits_for_the_window_without_taking_ownership_or_focus() {
     let app = Application::new();
     let owner = Owner::default();
     let intent = intent();
@@ -107,7 +114,40 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
         app.receive(request(&app, intent.clone())),
         Reply::Starting
     ));
-    app.start(owner.clone());
+    app.attach_owner(owner.clone());
+    assert!(matches!(
+        app.receive(Request::Probe),
+        Reply::Status {
+            phase: Phase::Starting,
+            ..
+        }
+    ));
+    let show = || {
+        app.receive(Request::Activate {
+            instance: app.instance,
+            activation: Activation::ShowWindow,
+            foreground: ForegroundPresentation::Focus,
+            config: windshare_activation::ConfigRequirement::Unspecified,
+        })
+    };
+    assert!(matches!(show(), Reply::Starting));
+    assert!(matches!(
+        app.receive(request(&app, intent.clone())),
+        Reply::Starting
+    ));
+    assert_eq!(app.generation(), 0);
+    assert!(owner.0.lock().unwrap().selections.is_empty());
+    assert_eq!(app.drain_pending(), PendingPresentations::default());
+
+    app.window_opened();
+    assert!(matches!(
+        app.receive(Request::Probe),
+        Reply::Status {
+            phase: Phase::Running,
+            ..
+        }
+    ));
+    assert!(matches!(show(), Reply::Accepted { .. }));
     assert!(matches!(
         app.receive(request(&app, intent.clone())),
         Reply::Accepted { .. }
@@ -120,6 +160,43 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
             foreground: Some(ForegroundRequest::Focus),
         }
     );
+    assert_eq!(owner.0.lock().unwrap().selections.len(), 1);
+}
+
+#[test]
+fn startup_shutdown_seals_the_attached_owner_even_if_the_window_later_opens() {
+    let app = Application::new();
+    let owner = Owner::default();
+    app.attach_owner(owner.clone());
+    app.begin_shutdown();
+    app.window_opened();
+    assert!(owner.0.lock().unwrap().closing);
+    assert!(matches!(
+        app.receive(Request::Probe),
+        Reply::Status {
+            phase: Phase::Closing,
+            ..
+        }
+    ));
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Closing
+    ));
+    assert_eq!(
+        app.submit_share(intent()),
+        Err(SubmissionError::ApplicationClosing)
+    );
+}
+
+#[test]
+fn retries_reuse_owned_selection_without_replaying_presentation() {
+    let (app, owner) = running_application();
+    let intent = intent();
+    assert!(matches!(
+        app.receive(request(&app, intent.clone())),
+        Reply::Accepted { .. }
+    ));
+    app.drain_pending();
     let generation = app.generation();
     // A tokenless retry of an already-presented intent must neither re-queue the
     // share nor leave a stale foreground request behind.
@@ -160,9 +237,7 @@ fn retries_reuse_owned_selection_without_replaying_presentation() {
 
 #[test]
 fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_show_window() {
-    let app = Application::new();
-    let owner = Owner::default();
-    app.start(owner.clone());
+    let (app, owner) = running_application();
     let first = intent();
     app.submit_share(first.clone()).unwrap();
     for _ in 1..PRESENTATION_CAPACITY {
@@ -200,9 +275,7 @@ fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_s
 
 #[test]
 fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
-    let app = Application::new();
-    let owner = Owner::default();
-    app.start(owner.clone());
+    let (app, owner) = running_application();
     let generation = app.generation();
     app.submit_share(intent()).unwrap();
     assert!(!app.commit_shutdown(generation));
@@ -239,13 +312,14 @@ fn new_share_invalidates_pending_quit_but_committed_shutdown_seals_admission() {
 fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_upgrading_tokens() {
     let app = Application::new();
     let owner = Owner::default();
-    app.start(owner);
+    app.attach_owner(owner);
 
     // Cold-start/in-process share submission and Linux post-spawn AlreadyHandled
     // handoffs enqueue shares without requesting a competing foreground activation.
     let initial = intent();
     let cold_ipc = intent();
     app.submit_share(initial.clone()).unwrap();
+    app.window_opened();
     assert!(matches!(
         app.receive(request_with_foreground(
             &app,
@@ -351,9 +425,7 @@ fn foreground_requests_skip_in_process_and_cold_handoffs_while_preserving_and_up
 #[test]
 fn concurrent_shutdown_and_admission_have_one_order() {
     for _ in 0..16 {
-        let app = Application::new();
-        let owner = Owner::default();
-        app.start(owner.clone());
+        let (app, owner) = running_application();
         let barrier = Arc::new(Barrier::new(2));
         let closing = app.clone();
         let ready = barrier.clone();
@@ -382,7 +454,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     );
 
     let owner = Owner::default();
-    app.start(owner);
+    app.attach_owner(owner);
 
     let non_local =
         ActivationError::SelectionUrl(windshare_activation::macos::SelectionUrlError::NonLocal);
@@ -420,6 +492,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     let later_rejection =
         ActivationError::SelectionUrl(windshare_activation::macos::SelectionUrlError::Malformed);
     app.record_os_activation_error(later_rejection);
+    app.window_opened();
     assert_eq!(
         app.drain_pending(),
         PendingPresentations {
@@ -461,9 +534,7 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
 
 #[test]
 fn host_admission_errors_preserve_typed_submission_and_ipc_reply_semantics() {
-    let app = Application::new();
-    let owner = Owner::default();
-    app.start(owner.clone());
+    let (app, owner) = running_application();
 
     for cause in [
         AdmissionError::Closing,

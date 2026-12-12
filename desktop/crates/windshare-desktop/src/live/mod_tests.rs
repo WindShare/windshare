@@ -245,7 +245,7 @@ fn macos_open_urls_queues_typed_errors_and_services_follow_active_language() {
             .to_owned())
     );
 
-    app.start(StubOwner);
+    app.attach_owner(StubOwner);
     handle_macos_open_urls_result(&app, Err(SelectionUrlError::Malformed), 1);
     let pending = app.drain_pending();
     assert_eq!(

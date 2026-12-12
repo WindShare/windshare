@@ -55,6 +55,8 @@ enum OwnerBehavior {
     RequireConfig(crate::ConfigRequirement),
     DropAndExitOwner,
     DropThenRestartOwner(IntentId),
+    StartingThenReady,
+    ExitWhileStarting,
     CloseOnProbe(IntentId),
     CloseOnActivate(IntentId),
 }
@@ -134,14 +136,22 @@ impl Transport for FakeTransport {
                 Request::Probe => {
                     let mut state = state_arc.lock().unwrap();
                     let instance = state.instance;
-                    let phase =
-                        if let OwnerBehavior::CloseOnProbe(replacement) = state.owner_behavior {
+                    let phase = match state.owner_behavior {
+                        OwnerBehavior::StartingThenReady => {
+                            state.owner_behavior = OwnerBehavior::Accept;
+                            Phase::Starting
+                        }
+                        OwnerBehavior::ExitWhileStarting => {
+                            state.owner_running = false;
+                            Phase::Starting
+                        }
+                        OwnerBehavior::CloseOnProbe(replacement) => {
                             state.instance = replacement;
                             state.owner_behavior = OwnerBehavior::Accept;
                             Phase::Closing
-                        } else {
-                            Phase::Running
-                        };
+                        }
+                        _ => Phase::Running,
+                    };
                     drop(state);
                     Some(Reply::Status { instance, phase })
                 }
@@ -157,7 +167,9 @@ impl Transport for FakeTransport {
                     assert_eq!(instance, state.instance, "must probe the new owner");
                     let reply = match state.owner_behavior {
                         OwnerBehavior::Accept => Some(Reply::Accepted { instance }),
-                        OwnerBehavior::CloseOnProbe(_) => panic!("activation before probe"),
+                        OwnerBehavior::StartingThenReady
+                        | OwnerBehavior::ExitWhileStarting
+                        | OwnerBehavior::CloseOnProbe(_) => panic!("activation before probe"),
                         OwnerBehavior::CloseOnActivate(replacement) => {
                             state.instance = replacement;
                             state.owner_behavior = OwnerBehavior::Accept;
@@ -304,6 +316,38 @@ fn new_instance_exit_without_status_fails_once_without_claiming_a_signal() {
 }
 
 #[test]
+fn owner_exiting_after_a_starting_probe_fails_without_transferring_the_selection() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            make_running_after_spawn: true,
+            owner_behavior: OwnerBehavior::ExitWhileStarting,
+            spawn_outcomes: VecDeque::from([VecDeque::from([Some(
+                ExitOutcome::StatusUnavailable { preexisting: false },
+            )])]),
+            ..base_state(false)
+        })),
+    };
+    let error = deliver_with_options(
+        &transport,
+        &share_activation(EntrySource::CommandLine),
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("exit status unavailable"),
+        "{error:#}"
+    );
+    let state = transport.state.lock().unwrap();
+    assert_eq!(state.spawned_launches.len(), 1);
+    assert_eq!(state.connect_allow_foreground, [false]);
+    assert_eq!(state.activate_attempts, 0);
+}
+
+#[test]
 fn reused_instance_closing_during_launch_allows_one_replacement() {
     let state = Arc::new(Mutex::new(FakeState {
         spawn_outcomes: VecDeque::from([VecDeque::from([Some(ExitOutcome::StatusUnavailable {
@@ -394,6 +438,7 @@ fn repeated_clean_exits_without_owner_are_bounded_by_max_owner_launches() {
 fn pending_async_launcher_waits_for_delayed_owner_without_double_spawning() {
     let state = Arc::new(Mutex::new(FakeState {
         make_running_after_connect_failures: Some(3),
+        owner_behavior: OwnerBehavior::StartingThenReady,
         foreground_after_spawn: ForegroundPresentation::Focus,
         ..base_state(false)
     }));
@@ -412,6 +457,7 @@ fn pending_async_launcher_waits_for_delayed_owner_without_double_spawning() {
     .unwrap();
     let locked = state.lock().unwrap();
     assert_eq!(locked.spawned_tokens.len(), 1);
+    assert_eq!(locked.connect_allow_foreground, [false, false, true]);
     assert_eq!(
         locked.activate_foregrounds,
         vec![ForegroundPresentation::Focus]

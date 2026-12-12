@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_INTERVAL: Duration = Duration::from_millis(75);
+// Once the listener responds, a full reconnect delay can leave the newly
+// opened window on the file picker for several frames before a CLI share.
+const STARTING_PROBE_INTERVAL: Duration = Duration::from_millis(10);
 // Cap owner spawns so a broken executable or race loop can never turn into a
 // 30-second process/notification storm. Two attempts allow one clean retry when
 // a concurrent cold launcher wins election and exits before we connect.
@@ -60,6 +63,7 @@ fn deliver_with_options<T: Transport>(
                 config: config.clone(),
                 foreground: foreground.clone(),
             });
+        let mut retry_after = retry_interval;
         match exchange(transport, &request, deadline) {
             Ok(Reply::Accepted { instance: accepted }) => {
                 anyhow::ensure!(
@@ -84,19 +88,18 @@ fn deliver_with_options<T: Transport>(
                 {
                     anyhow::bail!("{}", delivery_error(activation, DeliveryFailure::Restarted));
                 }
-                let discovered_running = state.instance.is_none() && phase == Phase::Running;
-                state.instance = (phase != Phase::Closing).then_some(current);
-                if discovered_running {
-                    // Send Activate immediately once Probe confirms a live owner
-                    // rather than paying a retry backoff on every warm handoff.
+                // Keep probing during startup so large selections cross IPC only
+                // when a window can accept them. Warm owners need no retry delay.
+                state.instance = (phase == Phase::Running).then_some(current);
+                if phase == Phase::Running && matches!(request, Request::Probe) {
                     continue;
                 }
+                if phase == Phase::Starting {
+                    retry_after = retry_interval.min(STARTING_PROBE_INTERVAL);
+                }
             }
-            Ok(Reply::Closing) => {
+            Ok(Reply::Starting | Reply::Closing) => {
                 state.instance = None;
-                state.may_be_accepted = false;
-            }
-            Ok(Reply::Starting) => {
                 state.may_be_accepted = false;
             }
             Ok(Reply::Rejected { message }) => anyhow::bail!("{message}"),
@@ -112,7 +115,7 @@ fn deliver_with_options<T: Transport>(
                 )?;
             }
         }
-        std::thread::sleep(retry_interval);
+        std::thread::sleep(retry_after);
     }
 }
 
