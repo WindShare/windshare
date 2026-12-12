@@ -166,9 +166,6 @@ ${files.join('\n')}
 [Run]
 ${runEntries.join('\n')}
 
-[UninstallDelete]
-Type: files; Name: "{app}\\windshare.exe"
-
 [Code]
 #define DesktopId "${innoAppId}"
 #define NativeProcessor "${nativeProcessor}"

@@ -267,7 +267,8 @@ test('failed file copy, host validation and publication preserve the installed g
   mkdirSync(retired, { recursive: true });
   writeFileSync(join(retired, '.windshare'), identity + ':classic');
   writeFileSync(join(retired, 'windshare_shell.dll'), 'retired');
-  const foreign = join(retired, 'unrelated');
+  // Even a shipped filename cannot turn an ordinary copied payload into an uninstall residue.
+  const foreign = join(retired, 'windshare.ico');
   writeFileSync(foreign, 'preserve');
   install(old, preflightRejected);
   assert.equal(readFileSync(foreign, 'utf8'), 'preserve');
@@ -397,7 +398,8 @@ test('failed file copy, host validation and publication preserve the installed g
   verify(dir(), 'development');
   assert.ok(existsSync(desktopShortcut));
   const provider = join(app, 'windshare-integration');
-  for (const record of [selector, provider]) {
+  writeFileSync(pending, 'interrupted');
+  for (const record of [selector, provider, pending, receipt, join(app, 'windshare.exe')]) {
     chmodSync(record, 0o444);
     try {
       const blocked = run(uninstall, [], log, uninstallAborted);
@@ -416,6 +418,7 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.notEqual(operation(removal), first);
   assert.equal(existsSync(selector), false);
   assert.equal(existsSync(provider), false);
+  assert.equal(existsSync(pending), false);
   assert.equal(readFileSync(state, 'utf8'), 'active');
   assert.equal(existsSync(join(app, 'versions')), false);
 });
@@ -451,11 +454,11 @@ test('failed first publication, lost receipt and missing selector have distinct 
   const selected = readFileSync(selector);
   unlinkSync(receipt);
   try {
-    assert.match(run(older, alternate, log, preflightRejected), /ownership=receipt_missing\b/u);
+    assert.match(run(older, alternate, log, preflightRejected), /reason=missing ownership=corroborated\b/u);
     assert.match(install(older, preflightRejected), /reason=downgrade\b/u);
     unlinkSync(selector);
     try {
-      assert.match(install(good, preflightRejected), /ownership=conflict\b/u);
+      assert.match(install(good, preflightRejected), /ownership=unverified\b/u);
     } finally { writeFileSync(selector, selected); }
     assert.ok(!existsSync(join(second, 'windshare.exe')));
     assert.match(install(good), /action=repair\b/u);
@@ -464,9 +467,70 @@ test('failed first publication, lost receipt and missing selector have distinct 
     if (!existsSync(receipt)) writeFileSync(receipt, identity);
   }
 
+  // Both lost and partial writes need independent proof, even with explicit overrides.
+  const active = readFileSync(selector);
+  const marker = join(app, 'versions', active.toString(), '.windshare');
+  const original = readFileSync(marker);
+  const partial = identity.slice(0, -1);
+  try {
+    writeFileSync(receipt, partial);
+    writeFileSync(marker, randomUUID() + ':classic');
+    assert.match(install(good, preflightRejected), /ownership=unverified\b/u);
+    assert.equal(readFileSync(receipt, 'utf8'), partial);
+    writeFileSync(marker, original);
+    assert.match(run(older, alternate, log, preflightRejected), /reason=truncated ownership=corroborated\b/u);
+    assert.match(install(good), /action=repair\b/u);
+    assert.equal(readFileSync(receipt, 'utf8'), identity);
+    const foreign = randomUUID();
+    writeFileSync(receipt, foreign);
+    assert.match(run(good, alternate, log, preflightRejected), /ownership=conflict\b/u);
+    assert.match(run(uninstall, [], log, uninstallAborted), /ownership=conflict\b/u);
+    assert.equal(readFileSync(receipt, 'utf8'), foreign);
+    assert.ok(!existsSync(second));
+  } finally {
+    if (existsSync(marker)) writeFileSync(marker, original);
+    writeFileSync(receipt, identity);
+  }
+
   unlinkSync(receipt);
-  assert.match(run(uninstall, [], log), /ownership=receipt_missing\b/u);
+  assert.match(run(uninstall, [], log), /reason=missing ownership=corroborated\b/u);
   assert.ok(!existsSync(selector));
+});
+
+test('reinstall accepts only the files left by a deferred uninstall', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { app, build, install, log, dir, uninstall } = fixture(t);
+  const setup = build('1.0.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
+  const classic = build('2.0.0.0', 'classic');
+  install(setup, 0, '/MERGETASKS=!contextmenu');
+  const retired = dir();
+  const files = [join(retired, 'windshare.ico'), join(retired, 'Assets', 'logo-44.png')];
+  writeFileSync(join(app, 'desktop.id'), '');
+  for (const path of files) chmodSync(path, 0o444);
+  try {
+    const removal = run(uninstall, [], log);
+    assert.match(removal, /reason=truncated ownership=corroborated\b/u);
+    assert.match(removal, /event=desktop_retire_deferred\b.*file=windshare\.ico\b/u);
+    for (const path of files) assert.ok(existsSync(path));
+    // The Inno child finishes removing its own executable after its parent exits.
+    const cleanupDeadline = Date.now() + quiet.timeout;
+    while (readdirSync(app).some(name => name.startsWith('unins000.'))) {
+      assert.ok(Date.now() < cleanupDeadline, 'uninstaller did not finish removing itself');
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const foreign = join(retired, 'Assets', 'mine.png');
+    writeFileSync(foreign, 'personal');
+    install(classic, preflightRejected);
+    assert.equal(readFileSync(foreign, 'utf8'), 'personal');
+    unlinkSync(foreign);
+    install(classic);
+    for (const path of files) assert.ok(existsSync(path));
+  } finally {
+    for (const path of files) if (existsSync(path)) chmodSync(path, 0o666);
+  }
+  install(classic);
+  assert.equal(existsSync(retired), false);
 });
 
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
@@ -489,6 +553,10 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
   assert.notDeepEqual(readFileSync(startShortcut), oldLink);
   assert.ok(existsSync(join(app, 'windshare.exe')));
   assert.ok(existsSync(join(detached, 'windshare.exe')));
+  renameSync(detached, original);
+  run(join(original, 'unins000.exe'), [], log, uninstallAborted);
+  assertMenuRegistered();
+  assert.ok(existsSync(join(original, 'windshare.exe')));
 });
 
 test('cleanup follows installed files across Explorer opt-out and package changes', {

@@ -49,6 +49,8 @@ english.Downgrade=A newer version of WindShare is already installed. Use the lat
 chinesesimplified.Downgrade=已安装更高版本的 WindShare，请使用最新的安装包。
 english.VersionUnknown=Windows could not verify the installed version. To replace it anyway, run Setup with /ALLOWDOWNGRADE=1.
 chinesesimplified.VersionUnknown=无法确认已安装的版本。如需强制替换，请使用 /ALLOWDOWNGRADE=1 运行安装程序。
+english.UnverifiedFolder=Could not verify the WindShare installation in %1. Restore the original folder and try again. If the installation is lost, move the old WindShare folder to a backup location, then run Setup and choose a new folder.
+chinesesimplified.UnverifiedFolder=无法确认 %1 中的 WindShare 安装。请恢复原安装目录后重试。如果原安装已丢失，请将旧的 WindShare 目录移至备份位置，再运行安装程序并选择新目录。
 english.InstallRecordError=Could not confirm the WindShare installation folder. Check that the original folder and its files are accessible, then retry.
 chinesesimplified.InstallRecordError=无法确认 WindShare 安装目录。请检查原安装目录及其中的文件是否可以访问，然后重试。
 english.IncompleteInstall={#DesktopName} (incomplete installation)

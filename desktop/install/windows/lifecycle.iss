@@ -29,7 +29,7 @@ begin
   Result := DestinationError(ExpandConstant('{app}'), Existing);
   if Result <> '' then
   begin
-    ReportFailure('prepare', 'destination_rejected', 'not_needed');
+    ReportFailure('prepare', 'destination_rejected ownership=' + OwnershipName(Existing.Ownership), 'check_destination');
     Exit;
   end;
 #ifdef SparsePackage
@@ -151,7 +151,7 @@ begin
   begin
     if not ForceDirectories(Versions) or not PlainDirectory(Versions) or
       not CreateDir(Payload(Candidate)) or
-      not SaveStringToFile(Payload(Candidate) + '\.windshare', DesktopAppId + ':' + PackageMode, False) then
+      not SaveStringToFile(AddBackslash(Payload(Candidate)) + PayloadMarker, DesktopAppId + ':' + PackageMode, False) then
     begin
       ReportFailure('prepare', 'create_payload_failed', RecoveryName);
       SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
@@ -210,8 +210,8 @@ begin
   Result := OwnsDestination and InspectInstallation;
   if not Result then
   begin
-    ReportFailure('prepare', 'ownership_unverified', 'not_needed');
-    SuppressibleMsgBox(CustomMessage('InstallRecordError'), mbError, MB_OK, IDOK);
+    ReportFailure('prepare', 'ownership_unverified ownership=' + OwnershipName(Existing.Ownership), 'check_installation');
+    SuppressibleMsgBox(OwnershipProblem(Existing), mbError, MB_OK, IDOK);
     Exit;
   end;
   Trace('prepared', OperationContext + ' mode=' + GenerationMode(Previous));
@@ -227,36 +227,30 @@ begin
   Abort;
 end;
 
-procedure RemoveInstallRecord(const Path: String);
-var
-  Failure: String;
-begin
-  if not DeleteInstalledFile(Path, Failure) then
-    RecordRemovalFailed(Path, Failure);
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
+  Records: TArrayOfString;
   Failure: String;
+  I: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if not CanDeleteInstalledFile(PendingFile, Failure) then
-      RecordRemovalFailed(PendingFile, Failure);
-    if not CanDeleteInstalledFile(IntegrationFile, Failure) then
-      RecordRemovalFailed(IntegrationFile, Failure);
-    if not CanDeleteInstalledFile(ActiveFile, Failure) then
-      RecordRemovalFailed(ActiveFile, Failure);
+    // Preflight the same ordered set we will remove. Keep ownership evidence
+    // until last so an interrupted uninstall can still be retried.
+    Records := [PendingFile, IntegrationFile, ExpandConstant('{app}\windshare.exe'),
+      ActiveFile, AddBackslash(Existing.Root) + ReceiptFile];
+    for I := 0 to GetArrayLength(Records) - 1 do
+      if not CanDeleteInstalledFile(Records[I], Failure) then
+        RecordRemovalFailed(Records[I], Failure);
     if not UnregisterSparsePackageForUninstall or not RemoveClassic then
     begin
       ReportFailure('unregister', 'registration_removal_failed', 'not_needed');
       SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
       Abort;
     end;
-    // Keep the active selector and the uninstaller usable if the first removal fails.
-    RemoveInstallRecord(PendingFile);
-    RemoveInstallRecord(IntegrationFile);
-    RemoveInstallRecord(ActiveFile);
+    for I := 0 to GetArrayLength(Records) - 1 do
+      if not DeleteInstalledFile(Records[I], Failure) then
+        RecordRemovalFailed(Records[I], Failure);
     RemoveShortcuts;
     Sweep('', '');
   end

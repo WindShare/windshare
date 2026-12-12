@@ -1,3 +1,9 @@
+const
+  PayloadMarker = '.windshare';
+  RetiredMarker = '.windshare-retired';
+  ShellLibrary = 'windshare_shell.dll';
+  AssetList = 'resources.resfiles';
+
 var
   Previous, Candidate: String;
 
@@ -126,13 +132,13 @@ end;
 
 // A sparse build can have shell integration disabled. The registration mode
 // in the selector cannot tell us which files that build installed.
-function PayloadKind(const Dir: String): String;
+function MarkedPayloadKind(const Dir, FileName: String): String;
 var
   Receipt: AnsiString;
   Marker, Kind, Mode: String;
 begin
   Result := '';
-  Marker := Dir + '\.windshare';
+  Marker := AddBackslash(Dir) + FileName;
   if not PlainDirectory(Dir) or ((GetFileAttributesW(Marker) and REPARSE_POINT) <> 0) or
     not LoadStringFromFile(Marker, Receipt) then
     Exit;
@@ -143,19 +149,98 @@ begin
     Result := Kind;
 end;
 
-function OnlyExtension(const Dir: String): Boolean;
+function PayloadKind(const Dir: String): String;
+begin
+  Result := MarkedPayloadKind(Dir, PayloadMarker);
+end;
+
+// Removal and admission of a retired directory must agree on the exact files
+// owned by each package.
+procedure CollectPayloadFiles(const Dir, Kind: String; Files: TStringList);
+begin
+  Files.Add('active.tmp');
+  Files.Add('launcher.tmp');
+  Files.Add('windshare.exe');
+  Files.Add('windshare-launcher.exe');
+  Files.Add('windshare_host.dll');
+  Files.Add(ShellLibrary);
+  Files.Add('windshare.ico');
+  if Kind = 'classic' then
+    Exit;
+  Files.Add('resources.pri');
+  Files.Add('register-identity.ps1');
+  if Kind = 'msix' then
+    Files.Add('identity.msix');
+  if PlainDirectory(Dir + '\identity') then
+  begin
+    Files.Add('identity\identity.json');
+    if Kind = 'manifest' then
+      Files.Add('identity\AppxManifest.xml');
+  end;
+end;
+
+// The writable MakePRI list can only name direct PNG children of Assets.
+function CollectAssets(const Dir: String; Files: TStringList): Boolean;
+var
+  Receipt, Asset, Leaf: String;
+  Images: TArrayOfString;
+  Attr: DWORD;
+  I: Integer;
+begin
+  Receipt := AddBackslash(Dir) + AssetList;
+  Attr := GetFileAttributesW(Receipt);
+  if Attr = INVALID_ATTRIBUTES then
+  begin
+    Result := MissingPath(DLLGetLastError);
+    Exit;
+  end;
+  Result := not ReplacedFile(Attr) and LoadStringsFromFile(Receipt, Images);
+  if not Result or not PlainDirectory(Dir + '\Assets') then
+    Exit;
+  for I := 0 to GetArrayLength(Images) - 1 do
+  begin
+    Asset := Images[I];
+    Leaf := ExtractFileName(Asset);
+    if (Asset = 'Assets\' + Leaf) and (Pos('/', Leaf) = 0) and
+      (Pos(':', Leaf) = 0) and (ExtractFileExt(Leaf) = '.png') then
+      Files.Add(Asset);
+  end;
+end;
+
+function HasListedChildren(const Folder: String; Files: TStringList): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 0 to Files.Count - 1 do
+    if ExtractFileDir(Files[I]) = Folder then
+      Exit;
+  Result := False;
+end;
+
+function OnlyListedFiles(const Dir, Prefix: String; Files: TStringList): Boolean;
 var
   Entry: TFindRec;
+  Relative: String;
 begin
   Result := False;
-  if (PayloadKind(Dir) = '') or not FindFirst(AddBackslash(Dir) + '*', Entry) then
+  if not PlainDirectory(Dir) or not FindFirst(AddBackslash(Dir) + '*', Entry) then
     Exit;
   try
     repeat
-      if (Entry.Name <> '.') and (Entry.Name <> '..') then
-        if ((Entry.Attributes and (FILE_ATTRIBUTE_DIRECTORY or REPARSE_POINT)) <> 0) or
-          ((Entry.Name <> '.windshare') and (Entry.Name <> 'windshare_shell.dll')) then
+      if (Entry.Name = '.') or (Entry.Name = '..') then
+        Continue;
+      if (Entry.Attributes and REPARSE_POINT) <> 0 then
+        Exit;
+      Relative := Prefix + Entry.Name;
+      if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
+      begin
+        if not HasListedChildren(Relative, Files) or
+          not OnlyListedFiles(AddBackslash(Dir) + Entry.Name, Relative + '\', Files) then
           Exit;
+      end
+      else if Files.IndexOf(Relative) < 0 then
+        Exit;
     until not FindNext(Entry);
     Result := True;
   finally
@@ -163,9 +248,42 @@ begin
   end;
 end;
 
-// After uninstall the registry receipt is gone. A still-mapped DLL must not block
-// reinstall, but a copied receipt in a shared folder must never authorize takeover.
-function OnlyRetiredExtensions(const Dir: String): Boolean;
+function OnlyRetiredPayload(const Dir: String): Boolean;
+var
+  Files: TStringList;
+  Kind: String;
+begin
+  Result := False;
+  Files := TStringList.Create;
+  try
+    Kind := MarkedPayloadKind(Dir, RetiredMarker);
+    if Kind <> '' then
+    begin
+      CollectPayloadFiles(Dir, Kind, Files);
+      Files.Add(RetiredMarker);
+      if Kind <> 'classic' then
+      begin
+        if not CollectAssets(Dir, Files) then
+          Exit;
+        Files.Add(AssetList);
+      end;
+    end
+    else
+    begin
+      // A normal receipt may accompany an Explorer DLL still mapped at
+      // uninstall. It never authorizes taking over a copied application.
+      if PayloadKind(Dir) = '' then
+        Exit;
+      Files.Add(PayloadMarker);
+      Files.Add(ShellLibrary);
+    end;
+    Result := OnlyListedFiles(Dir, '', Files);
+  finally
+    Files.Free;
+  end;
+end;
+
+function OnlyRetiredGenerations(const Dir: String): Boolean;
 var
   Entry: TFindRec;
   Found: Boolean;
@@ -178,7 +296,7 @@ begin
     repeat
       if (Entry.Name <> '.') and (Entry.Name <> '..') then
       begin
-        if not ValidGeneration(Entry.Name) or not OnlyExtension(AddBackslash(Dir) + Entry.Name) then
+        if not ValidGeneration(Entry.Name) or not OnlyRetiredPayload(AddBackslash(Dir) + Entry.Name) then
           Exit;
         Found := True;
       end;
@@ -191,110 +309,99 @@ end;
 
 procedure RetireFile(const Name, FileName: String; var Deferred: Boolean);
 var
-  Failure, Recovery: String;
+  Failure: String;
 begin
   if DeleteInstalledFile(AddBackslash(Payload(Name)) + FileName, Failure) then
     Exit;
   Deferred := True;
-  if OperationAction = 'uninstall' then
-    Recovery := 'check_access_and_remove_manually'
-  else
-    Recovery := 'retry_on_next_setup';
   Trace('retire_deferred', 'generation=' + Name + ' file=' + FileName +
-    ' reason=' + Failure + ' recovery=' + Recovery);
+    ' reason=' + Failure + ' recovery=retry_on_next_setup');
 end;
 
-// MakePRI already records exactly which images the package ships. The list
-// lives in a writable directory, so accept only direct PNG children of Assets.
-procedure RetireAssets(const Name: String; var Deferred: Boolean);
+procedure RetireAssets(const Name, Dir: String; var Deferred: Boolean);
 var
-  Dir, Receipt, Asset, Leaf: String;
-  Files: TArrayOfString;
+  Images: TStringList;
   I: Integer;
   ImagesBusy: Boolean;
 begin
-  Dir := Payload(Name);
-  Receipt := Dir + '\resources.resfiles';
-  if not FileExists(Receipt) then
-    Exit;
-  if ((GetFileAttributesW(Receipt) and REPARSE_POINT) <> 0) or
-    not LoadStringsFromFile(Receipt, Files) then
-  begin
-    Deferred := True;
-    Trace('retire_deferred', 'generation=' + Name + ' reason=asset_receipt_unreadable recovery=restore_receipt_and_retry');
-    Exit;
-  end;
-  ImagesBusy := False;
-  if PlainDirectory(Dir + '\Assets') then
-  begin
-    for I := 0 to GetArrayLength(Files) - 1 do
+  Images := TStringList.Create;
+  try
+    if not CollectAssets(Dir, Images) then
     begin
-      Asset := Files[I];
-      Leaf := ExtractFileName(Asset);
-      if (Asset <> 'Assets\' + Leaf) or (Pos('/', Leaf) <> 0) or
-        (Pos(':', Leaf) <> 0) or (ExtractFileExt(Leaf) <> '.png') then
-        Continue;
-      RetireFile(Name, Asset, ImagesBusy);
+      Deferred := True;
+      Trace('retire_deferred', 'generation=' + Name + ' reason=asset_receipt_unreadable recovery=restore_receipt_and_retry');
+      Exit;
     end;
-    RemoveDir(Dir + '\Assets');
+    ImagesBusy := False;
+    for I := 0 to Images.Count - 1 do
+      RetireFile(Name, Images[I], ImagesBusy);
+  finally
+    Images.Free;
   end;
-  // Keep the receipt for a later sweep only when its own files need a retry.
+  if PlainDirectory(Dir + '\Assets') then
+    RemoveDir(Dir + '\Assets');
+  // An unrelated lock (notably Explorer's DLL) must not retain the asset list.
   if ImagesBusy then
     Deferred := True
   else
-    RetireFile(Name, 'resources.resfiles', Deferred);
+    RetireFile(Name, AssetList, Deferred);
 end;
 
 procedure Retire(const Name: String);
 var
-  Dir, Kind: String;
+  Dir, Kind, Marker: String;
+  Files: TStringList;
+  I: Integer;
   Deferred: Boolean;
 begin
   if not ValidGeneration(Name) or not PlainDirectory(Versions) then
     Exit;
   Dir := Payload(Name);
+  Marker := PayloadMarker;
   Kind := PayloadKind(Dir);
   if Kind = '' then
-    Exit;
+  begin
+    Marker := RetiredMarker;
+    Kind := MarkedPayloadKind(Dir, Marker);
+    if Kind = '' then
+      Exit;
+  end;
   if HasRunningAppFiles(Dir) then
   begin
     Trace('retire_deferred', 'generation=' + Name + ' reason=running recovery=close_and_retry');
     Exit;
   end;
-  // Only generation-owned files may be removed. Explorer can retain the DLL long after
-  // registration switches, so keep the ownership marker until the next sweep.
-  Deferred := False;
-  RetireFile(Name, 'active.tmp', Deferred);
-  RetireFile(Name, 'launcher.tmp', Deferred);
-  RetireFile(Name, 'windshare.exe', Deferred);
-  RetireFile(Name, 'windshare-launcher.exe', Deferred);
-  RetireFile(Name, 'windshare_host.dll', Deferred);
-  RetireFile(Name, 'windshare_shell.dll', Deferred);
-  RetireFile(Name, 'windshare.ico', Deferred);
+  Files := TStringList.Create;
+  try
+    Deferred := False;
+    CollectPayloadFiles(Dir, Kind, Files);
+    for I := 0 to Files.Count - 1 do
+      RetireFile(Name, Files[I], Deferred);
+  finally
+    Files.Free;
+  end;
   if Kind <> 'classic' then
   begin
-    RetireFile(Name, 'resources.pri', Deferred);
-    RetireFile(Name, 'register-identity.ps1', Deferred);
-    if Kind = 'msix' then
-      RetireFile(Name, 'identity.msix', Deferred);
     if PlainDirectory(Dir + '\identity') then
     begin
-      RetireFile(Name, 'identity\identity.json', Deferred);
-      if Kind = 'manifest' then
-      begin
-        RetireFile(Name, 'identity\AppxManifest.xml', Deferred);
-        if PlainDirectory(Dir + '\identity\microsoft.system.package.metadata') then
-          RemoveDir(Dir + '\identity\microsoft.system.package.metadata');
-      end;
+      if (Kind = 'manifest') and PlainDirectory(Dir + '\identity\microsoft.system.package.metadata') then
+        RemoveDir(Dir + '\identity\microsoft.system.package.metadata');
       RemoveDir(Dir + '\identity');
     end;
-    RetireAssets(Name, Deferred);
+    RetireAssets(Name, Dir, Deferred);
   end;
   if not Deferred then
   begin
-    RetireFile(Name, '.windshare', Deferred);
+    RetireFile(Name, Marker, Deferred);
     if not Deferred then
       RemoveDir(Dir);
+  end
+  else if IsUninstaller and (Marker = PayloadMarker) and not OnlyRetiredPayload(Dir) then
+  begin
+    // Once Inno removes its registration, distinguish deferred payloads from
+    // copied live generations. Never overwrite a pre-existing retirement marker.
+    if not RenameFile(AddBackslash(Dir) + Marker, AddBackslash(Dir) + RetiredMarker) then
+      Trace('retirement_record_failed', 'generation=' + Name + ' recovery=check_access');
   end;
 end;
 
