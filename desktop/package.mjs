@@ -7,7 +7,7 @@ import { identity, writeIdentity } from './install/identity.mjs';
 import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
 import { buildMacosAppBundle } from './install/macos/bundle.mjs';
-import { macosIdentity, writeMacosMeta } from './install/macos/entries.mjs';
+import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
 
 const desktop = dirname(fileURLToPath(import.meta.url));
 const root = dirname(desktop);
@@ -103,12 +103,7 @@ if (process.platform === 'darwin') {
     hostLibrary: artifacts.library,
     id: macosConfig,
   });
-  await writeMacosMeta(staging, macosConfig);
-  for (const script of ['install.sh', 'uninstall.sh']) {
-    const destination = join(staging, script);
-    await copyFile(join(desktop, 'install', 'macos', script), destination);
-    await chmod(destination, 0o755);
-  }
+  await stageMacosInstaller(staging, macosConfig);
   hostCheckExecutable = bundle.executablePath;
 }
 const check = spawnSync(hostCheckExecutable, ['--host-check'], { cwd: staging, timeout: 60_000 });

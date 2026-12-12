@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const CHANNELS = new Set(['development', 'release']);
@@ -69,10 +69,6 @@ const stringsEscape = value => String(value)
   .replaceAll('\\', '\\\\')
   .replaceAll('"', '\\"')
   .replaceAll('\n', '\\n');
-
-export function quoteShellArg(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`;
-}
 
 // Uses `CFBundleTypeRole = Viewer` + `LSHandlerRank = None` so Launch Services accepts
 // Dock icon drops and explicit `open -a` invocations while keeping WindShare out of
@@ -177,13 +173,16 @@ export function servicesMenuStrings(id, locale) {
 export async function writeMacosMeta(directory, id) {
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, 'identity.json'), JSON.stringify(id, null, 2) + '\n');
-  const envLines = [
-    `CHANNEL=${quoteShellArg(id.channel)}`,
-    `VERSION=${quoteShellArg(id.version)}`,
-    `BUNDLE_ID=${quoteShellArg(id.bundleId)}`,
-    `APP_NAME=${quoteShellArg(id.appName)}`,
-    `BIN_NAME=${quoteShellArg(id.binName)}`,
-    '',
-  ].join('\n');
-  await writeFile(join(directory, 'install-meta.sh'), envLines);
+  // The installed copy gets its scope at install time. Neither file is executable shell input.
+  const fields = [id.channel, id.version, id.bundleId, id.appName, id.binName, 'archive'];
+  await writeFile(join(directory, 'install.meta'), fields.join('\n') + '\n');
+}
+
+export async function stageMacosInstaller(directory, id) {
+  await writeMacosMeta(directory, id);
+  for (const script of ['install.sh', 'uninstall.sh', 'installation.sh', 'upgrade.sh']) {
+    const destination = join(directory, script);
+    await copyFile(new URL(script, import.meta.url), destination);
+    await chmod(destination, 0o755);
+  }
 }
