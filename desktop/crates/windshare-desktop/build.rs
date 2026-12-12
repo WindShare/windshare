@@ -62,6 +62,12 @@ mod windows_resources {
         let res_path = out_dir.join(RES_FILENAME);
         compile_rc(&out_dir, &res_path, sdk_arches);
         println!("cargo:rustc-link-arg-bin=windshare={}", res_path.display());
+        if env::var_os("CARGO_FEATURE_WINDOWS_INSTALLER").is_some() {
+            println!(
+                "cargo:rustc-link-arg-bin=windshare-launcher={}",
+                res_path.display()
+            );
+        }
     }
 
     fn render_app_ico() -> Result<Vec<u8>, String> {

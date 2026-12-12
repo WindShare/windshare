@@ -349,6 +349,8 @@ jobs:
           cmd-format: rustup run stable {0}
       - name: Check desktop formatting, Clippy, and native build
         run: make desktop-check
+      - name: Verify Windows upgrade rollback and repair
+        run: node --test scripts/ci/windows/desktop-upgrade.test.mjs
       - name: Package and smoke-test Windows classic installer
         shell: pwsh
         run: |

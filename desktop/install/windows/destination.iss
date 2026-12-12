@@ -1,7 +1,3 @@
-const
-  DesktopAppId = '{#DesktopId}';
-  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + DesktopAppId + '}_is1';
-
 function InstalledDirectory: String;
 var
   Dir: String;
@@ -32,7 +28,8 @@ begin
     try
       repeat
         if (Entry.Name <> '.') and (Entry.Name <> '..') then
-          Exit;
+          if (Entry.Name <> 'versions') or not OnlyRetiredExtensions(AddBackslash(Dir) + Entry.Name) then
+            Exit;
       until not FindNext(Entry);
     finally
       FindClose(Entry);

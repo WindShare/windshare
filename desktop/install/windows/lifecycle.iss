@@ -1,13 +1,18 @@
+const
+  SelectedTasks = 'Inno Setup: Selected Tasks';
+  DeselectedTasks = 'Inno Setup: Deselected Tasks';
+
+var
+  PreviousDisplayVersion, PreviousSelected, PreviousDeselected: String;
+
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   // The native picker sits before the options page. Only navigate to it via
   // Change location, keeping Inno's path validation and folder browser intact.
   Result := (PageID = wpSelectDir) and
     ((WizardForm.CurPageID <> wpSelectTasks) or (InstalledDirectory <> ''));
-#ifdef SparsePackage
-  if (PageID = wpFinished) and RegistrationFailed then
+  if (PageID = wpFinished) and PublicationFailed then
     Result := True;
-#endif
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -32,52 +37,162 @@ begin
     Exit;
   end;
 #endif
-  if not WaitForRunningAppFiles(ExpandConstant('{app}'), CustomMessage('CloseToInstall'), WizardSilent) then
+  if (DirExists(Versions) and not PlainDirectory(Versions)) or not ReadActive(Previous) then
+  begin
+    Result := CustomMessage('InstallRecordError');
+    Exit;
+  end;
+  if IsDowngrade(Previous) then
+  begin
+    Result := CustomMessage('Downgrade');
+    Log('event=desktop_install_rejected reason=downgrade installed=' + Previous + ' requested=' + PackageVersion);
+    Exit;
+  end;
+  if not WaitForRunningAppFiles(ExpandConstant('{app}'), CustomMessage('CloseToInstall'), WizardSilent()) or
+    ((Previous <> '') and not WaitForRunningAppFiles(Payload(Previous), CustomMessage('CloseToInstall'), WizardSilent())) then
+  begin
     Result := CustomMessage('CloseToInstall');
+    Exit;
+  end;
+  if FileExists(PendingFile) and not RestoreIntegration then
+  begin
+    Result := CustomMessage('RecoveryFailed');
+    Exit;
+  end;
+  // Inno persists the requested choices before post-install registration can fail.
+  if Previous <> '' then
+  begin
+    RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
+    RegQueryStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
+    RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
+  end;
+  Candidate := NewGeneration;
+  Log('event=desktop_install_prepared previous=' + Previous + ' candidate=' + Candidate);
 end;
 
-function InitializeUninstall(): Boolean;
+procedure VerifyCandidate;
+var
+  Dir: String;
+  Code: Integer;
 begin
-  Result := WaitForRunningAppFiles(ExpandConstant('{app}'), CustomMessage('CloseToRemove'), UninstallSilent);
+  Dir := Payload(Candidate);
+  Verified := FileExists(Dir + '\windshare.exe') and FileExists(Dir + '\windshare_host.dll') and
+    FileExists(Dir + '\windshare_shell.dll') and FileExists(Dir + '\windshare.ico') and
+    Exec(Dir + '\windshare-launcher.exe', '--host-check', Dir, SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  Log('event=desktop_install_verified candidate=' + Candidate + ' code=' + IntToStr(Code) +
+    ' success=' + IntToStr(Ord(Verified)));
+end;
+
+function IsVerified: Boolean;
+begin
+  Result := Verified;
+end;
+
+function CommitCandidate: String;
+begin
+  Result := CustomMessage('VerifyFailed');
+  if not Verified then
+    Exit;
+  // Sharing may have started while Setup was extracting the candidate.
+  if (Previous <> '') and HasRunningAppFiles(Payload(Previous)) then
+  begin
+    Result := CustomMessage('CloseToInstall');
+    Exit;
+  end;
+  Result := CustomMessage('PublishFailed');
+  if not SaveStringToFile(PendingFile, AnsiString(Candidate), False) then
+    Exit;
+  Result := CustomMessage('CannotRegister');
+  if ApplyIntegration(Candidate) then
+  begin
+    Result := CustomMessage('PublishFailed');
+    if InstallLauncher(Candidate) and Publish(Candidate) then
+    begin
+      Result := '';
+      DeleteFile(PendingFile);
+      Log('event=desktop_install_committed previous=' + Previous + ' active=' + Candidate);
+      Exit;
+    end;
+  end;
+  if not RestoreIntegration then
+    Result := CustomMessage('RecoveryFailed');
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := Ord(PublicationFailed);
+end;
+
+function CanLaunch: Boolean;
+begin
+  Result := not PublicationFailed;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Error: String;
 begin
-  if CurStep <> ssPostInstall then
-    Exit;
-#ifdef SparsePackage
-  // A failed transition must leave a previously working classic command intact.
-  if WizardIsTaskSelected('contextmenu') then
+  if CurStep = ssInstall then
   begin
-    RegistrationFailed := not RegisterSparsePackage;
-    if RegistrationFailed then
-      SuppressibleMsgBox(CustomMessage('CannotRegister'), mbError, MB_OK, IDOK);
+    if not ForceDirectories(Versions) or not PlainDirectory(Versions) or
+      not CreateDir(Payload(Candidate)) or
+      not SaveStringToFile(Payload(Candidate) + '\.windshare', DesktopAppId, False) then
+    begin
+      SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
   end
-  else
+  else if CurStep = ssPostInstall then
   begin
-    RegistrationFailed := not UnregisterSparsePackage;
-    if RegistrationFailed then
-      SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
+    // Inno has finalized its log here. Handle failures explicitly, including silent exit status.
+    PublicationFailed := True;
+    Error := CommitCandidate;
+    PublicationFailed := Error <> '';
+    if PublicationFailed then
+    begin
+      Log('event=desktop_install_failed previous=' + Previous + ' candidate=' + Candidate + ' reason=' + Error);
+      if Previous <> '' then
+      begin
+        RegWriteStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
+        RegWriteStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
+        RegWriteStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
+      end;
+      SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
+    end
+    else
+      Sweep(Candidate);
   end;
-  if not RegistrationFailed then
-    RemoveClassicContextMenu;
-#else
-  RemoveStaleSparsePackageIfPresent;
-  if not WizardIsTaskSelected('contextmenu') then
-    RemoveClassicContextMenu;
-#endif
+end;
+
+procedure DeinitializeSetup;
+var
+  Live: String;
+begin
+  if (Candidate <> '') and ReadActive(Live) and (Live <> Candidate) and not FileExists(PendingFile) then
+  begin
+    Retire(Candidate);
+    RemoveDir(Versions);
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+begin
+  Result := ReadActive(Previous) and
+    WaitForRunningAppFiles(ExpandConstant('{app}'), CustomMessage('CloseToRemove'), UninstallSilent()) and
+    ((Previous = '') or WaitForRunningAppFiles(Payload(Previous), CustomMessage('CloseToRemove'), UninstallSilent()));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep <> usUninstall then
-    Exit;
-#ifdef SparsePackage
-  if not UnregisterSparsePackageForUninstall then
-    Abort;
-#else
-  RemoveStaleSparsePackageIfPresent;
-#endif
-  RemoveClassicContextMenu;
-  EvacuateLockedShellDllForUninstall;
+  if CurUninstallStep = usUninstall then
+  begin
+    if not UnregisterSparsePackageForUninstall or not RemoveClassic then
+    begin
+      SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
+    DeleteFile(ActiveFile);
+    DeleteFile(PendingFile);
+    Sweep('');
+  end;
 end;

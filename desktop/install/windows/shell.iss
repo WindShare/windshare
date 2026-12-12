@@ -1,4 +1,8 @@
 const
+  IdentityName = '{#PackageName}';
+  CommandId = '{{#ShellClass}}';
+  ClassPath = 'Software\Classes\CLSID\{{#ShellClass}}';
+  VerbPath = 'Software\Classes\AllFilesystemObjects\shell\{#ShellVerb}';
   WINDOWS_11_MIN_MAJOR = 10;
   WINDOWS_11_MIN_BUILD = 22000;
 
@@ -35,59 +39,80 @@ begin
   end;
 end;
 
-procedure RemoveClassicContextMenu;
+function RemoveKey(const Key: String): Boolean;
 begin
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\CLSID\{{#ShellClass}}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\AllFilesystemObjects\shell\{#ShellVerb}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\*\shell\{#ShellVerb}');
-  RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\Directory\shell\{#ShellVerb}');
+  Result := not RegKeyExists(HKCU, Key) or RegDeleteKeyIncludingSubkeys(HKCU, Key);
 end;
 
-#ifdef SparsePackage
-var
-  RegistrationFailed: Boolean;
-
-function IsRegistrationFailed: Boolean;
+function RemoveClassic: Boolean;
 begin
-  Result := RegistrationFailed;
+  Result := RemoveKey(VerbPath) and RemoveKey(ClassPath);
 end;
 
-function RunShellOperation(const Params, Operation: String): Boolean;
+function RegisterClassic(const Dir: String): Boolean;
 var
-  ResultCode: Integer;
+  Server: String;
+begin
+  // Publish the verb last so a new registration never points at an incomplete server.
+  Server := ClassPath + '\InprocServer32';
+  Result := RegWriteStringValue(HKCU, ClassPath, '', 'WindShare Explorer Command') and
+    RegWriteStringValue(HKCU, Server, 'ThreadingModel', 'Apartment') and
+    RegWriteStringValue(HKCU, Server, '', Dir + '\windshare_shell.dll') and
+    RegWriteStringValue(HKCU, VerbPath, 'MultiSelectModel', 'Player') and
+    RegWriteStringValue(HKCU, VerbPath, 'ExplorerCommandHandler', CommandId);
+end;
+
+function RunPackageCommand(const Params: String): Boolean;
+var
+  Code: Integer;
 begin
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -ExecutionPolicy Bypass ' + Params,
-    ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-  Log('event=desktop_shell app=' + DesktopAppId + ' operation=' + Operation +
-    ' result=' + IntToStr(ResultCode) + ' success=' + IntToStr(Ord(Result)));
+    '-NoProfile -NonInteractive ' + Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if not Result then
+    Log('event=desktop_package_failed code=' + IntToStr(Code));
 end;
 
-function IdentityCommand: String;
+function RemoveSparse: Boolean;
 begin
-  Result := '-File "' + ExpandConstant('{app}\register-identity.ps1') +
-    '" -InstallDir "' + ExpandConstant('{app}') + '"';
+  Result := not HasInstalledSparsePackage(IdentityName) or RunPackageCommand(
+    '-Command "$ErrorActionPreference = ''Stop''; Get-AppxPackage -Name ''' + IdentityName +
+    ''' | Remove-AppxPackage"');
 end;
 
-function RegisterSparsePackage: Boolean;
+function RegisterSparse(const Dir: String): Boolean;
 begin
-#ifdef DevelopmentRegistration
-  Result := RunShellOperation(IdentityCommand + ' -DevelopmentRegistration', 'register_dev');
-#else
-  Result := RunShellOperation(IdentityCommand, 'register');
-#endif
+  Result := RunPackageCommand('-ExecutionPolicy Bypass -File "' + Dir +
+    '\register-identity.ps1" -InstallDir "' + Dir + '"');
 end;
 
-function UnregisterSparsePackage: Boolean;
+function ApplyIntegration(const Name: String): Boolean;
+var
+  Mode: String;
 begin
-  Result := True;
-  if not HasInstalledSparsePackage('{#PackageName}') then
-    Exit;
-  if FileExists(ExpandConstant('{app}\register-identity.ps1')) and
-     FileExists(ExpandConstant('{app}\identity\identity.json')) then
-    Result := RunShellOperation(IdentityCommand + ' -Uninstall', 'unregister')
+  Mode := GenerationMode(Name);
+  Log('event=desktop_integration generation=' + Name + ' mode=' + Mode);
+  if Mode = 'classic' then
+    Result := RegisterClassic(Payload(Name)) and RemoveSparse
+  else if Mode = 'none' then
+    Result := RemoveSparse and RemoveClassic
   else
-    Result := RunShellOperation('-Command "$ErrorActionPreference = ''Stop''; Get-AppxPackage -Name ''{#PackageName}'' | Remove-AppxPackage"', 'unregister_fallback');
+    Result := RegisterSparse(Payload(Name)) and RemoveClassic;
+end;
+
+function PendingFile: String;
+begin
+  Result := ExpandConstant('{app}\windshare-pending');
+end;
+
+function RestoreIntegration: Boolean;
+begin
+  // The selector, not the interrupted installer's intent, determines ownership.
+  Result := ApplyIntegration(Previous);
+  if not InstallLauncher(Previous) then
+    Result := False;
+  Log('event=desktop_integration_recovery generation=' + Previous + ' success=' + IntToStr(Ord(Result)));
+  if Result then
+    DeleteFile(PendingFile);
 end;
 
 function UnregisterSparsePackageForUninstall: Boolean;
@@ -95,7 +120,7 @@ var
   Answer: Integer;
 begin
   Result := True;
-  while not UnregisterSparsePackage do
+  while not RemoveSparse do
   begin
     if UninstallSilent then
     begin
@@ -117,12 +142,7 @@ begin
   end;
 end;
 
-function GetCustomSetupExitCode: Integer;
-begin
-  Result := Ord(RegistrationFailed);
-end;
-
-#else
+#ifndef SparsePackage
 procedure ShowClassicWin11ContextMenuHint;
 var
   Caption, ClickFinish: String;
@@ -150,25 +170,4 @@ begin
   Log('Displayed Windows 11 classic context menu hint on completion page.');
 end;
 
-procedure RemoveStaleSparsePackageIfPresent;
-var
-  PowerShell, Params, MetadataDir: String;
-  ResultCode: Integer;
-begin
-  if not HasInstalledSparsePackage('{#PackageName}') then
-    Exit;
-  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  Params := '-NoProfile -NonInteractive -Command "$ErrorActionPreference = ''Stop''; Get-AppxPackage -Name ''{#PackageName}'' | Remove-AppxPackage"';
-  if not Exec(PowerShell, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    Log('Warning: could not launch Windows PowerShell to remove stale Sparse Package {#PackageName}.')
-  else if ResultCode <> 0 then
-    Log('Warning: removing stale Sparse Package {#PackageName} exited with code ' + IntToStr(ResultCode) + '.')
-  else
-  begin
-    // Clean up loose-manifest AppX metadata only after Remove-AppxPackage releases it.
-    MetadataDir := ExpandConstant('{app}\identity\microsoft.system.package.metadata');
-    if DirExists(MetadataDir) and (not DelTree(MetadataDir, True, True, True)) then
-      Log('Warning: could not remove stale AppX metadata directory ' + MetadataDir + '.');
-  end;
-end;
 #endif

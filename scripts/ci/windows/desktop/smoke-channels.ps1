@@ -30,20 +30,21 @@ function Assert-ChannelInstalled($App, [string]$FixtureDir) {
     $scope = $App.Scope
     $location = Get-ItemPropertyValue -LiteralPath $scope.UninstallKey -Name InstallLocation
     $handler = Get-ItemPropertyValue -LiteralPath $scope.VerbKey -Name ExplorerCommandHandler
+    $payload = Get-ActivePayload $App.Root
     $dll = (Get-Item -LiteralPath $scope.InprocKey).GetValue('')
     if ($location.TrimEnd('\') -ine $App.Root -or $handler -ine $scope.Clsid -or
-        -not $dll.StartsWith("$($App.Root)\", [StringComparison]::OrdinalIgnoreCase) -or
+        $dll -ine (Join-Path $payload 'windshare_shell.dll') -or
         -not (Test-Path -LiteralPath $scope.StartShortcut)) {
         throw "Wrong installation or Explorer registration for $($scope.Channel)"
     }
-    $icon = Join-Path (Split-Path -Parent $dll) 'windshare.ico'
+    $icon = Join-Path $payload 'windshare.ico'
     Test-ComAndShellContextMenu -Scope $scope -ExpectedIconPath $icon -FixtureDir $FixtureDir
 }
 
 function Test-ChannelIsolation($Resident, $Other, [string]$FixtureDir) {
     Invoke-ChannelSetup $Resident install
     # A mapped desktop executable should only block setup for its own channel.
-    $exe = Join-Path $Resident.Root 'windshare.exe'
+    $exe = Join-Path (Get-ActivePayload $Resident.Root) 'windshare.exe'
     $lock = [IO.File]::Open($exe, 'Open', 'Read', 'Read')
     try {
         Invoke-ChannelSetup $Other install

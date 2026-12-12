@@ -37,7 +37,6 @@ test('each channel has an independent per-user installer and no bundled CLI', ()
 
 test('classic and sparse package builds carry only the files needed by their registration mode', () => {
   const classic = render({ ...release, registrationMode: 'classic' });
-  assert.match(classic, /AllFilesystemObjects\\shell\\WindShare\.Share.*ExplorerCommandHandler/u);
   assert.doesNotMatch(classic, /identity\.msix|AppxManifest\.xml"|register-identity\.ps1|resources\.pri/u);
 
   const sparse = { registrationMode: 'sparse-msix' };

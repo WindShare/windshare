@@ -13,6 +13,8 @@ export function desktopArtifacts(messages) {
     message.reason === 'compiler-artifact' && !message.profile.test);
   const executable = artifacts.find(message =>
     message.target.name === 'windshare' && message.target.kind.includes('bin'))?.executable;
+  const launcher = artifacts.find(message =>
+    message.target.name === 'windshare-launcher' && message.target.kind.includes('bin'))?.executable;
   const host = artifacts.find(message =>
     message.target.name === 'windshare_host' && message.target.kind.includes('lib'));
   const output = messages.find(message =>
@@ -21,7 +23,7 @@ export function desktopArtifacts(messages) {
   const shell = artifacts.find(message => message.target.name === 'windshare_shell' &&
     message.target.kind.includes('cdylib'))?.filenames?.find(path =>
     path.endsWith('.dll') || path.endsWith('.so'));
-  return { executable, hostDirectory: output, ...(shell ? { shell } : {}) };
+  return { executable, hostDirectory: output, ...(shell ? { shell } : {}), ...(launcher ? { launcher } : {}) };
 }
 
 export async function buildDesktop(command) {
@@ -38,13 +40,13 @@ export async function buildDesktop(command) {
     }
   }
   if (build.status !== 0) throw new Error(`Cargo build failed: ${build.status ?? build.signal}`);
-  const { executable, hostDirectory, shell } = desktopArtifacts(messages);
+  const { executable, hostDirectory, shell, launcher } = desktopArtifacts(messages);
   // Cargo's intermediate layout is private; its messages bind the library from
   // this build to the executable, including fresh builds and custom target dirs.
   const library = join(dirname(executable), hostLibrary);
   await copyFile(join(hostDirectory, hostLibrary), library);
   console.log(JSON.stringify({ event: 'desktop.host_staged', executable, library, hostDirectory }));
-  return { executable, library, ...(shell ? { shell } : {}) };
+  return { executable, library, ...(shell ? { shell } : {}), ...(launcher ? { launcher } : {}) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

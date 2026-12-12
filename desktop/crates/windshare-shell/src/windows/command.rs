@@ -49,7 +49,9 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
         })
     }
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
-        let path = module_path()?.with_file_name("windshare.ico");
+        let path = windshare_activation::windows::installation::shell_payload(&module_path()?)
+            .map_err(|_| windows::core::Error::from(E_NOTIMPL))?
+            .join("windshare.ico");
         duplicate(
             path.to_str()
                 .ok_or_else(|| windows::core::Error::from(E_NOTIMPL))?,
@@ -111,7 +113,8 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
     let intent = ShareIntent::new(EntrySource::FileManager, roots);
     intent.validate().map_err(anyhow::Error::msg)?;
     windshare_activation::windows::dispatch::from_shell(
-        &module_path()?.with_file_name("windshare.exe"),
+        &windshare_activation::windows::installation::shell_payload(&module_path()?)?
+            .join("windshare.exe"),
         &Activation::ShareSelection(intent),
     )
 }

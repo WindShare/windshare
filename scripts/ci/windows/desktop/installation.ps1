@@ -25,6 +25,14 @@ function Get-DesktopScope([ValidateSet('development', 'release')][string]$Channe
     }
 }
 
+function Get-ActivePayload([string]$InstallDir) {
+    $generation = [IO.File]::ReadAllText((Join-Path $InstallDir 'windshare-active'))
+    if ($generation -cnotmatch '^\d+\.\d+\.\d+\.\d+-\d+-(classic|manifest|msix|none)$') {
+        throw "Invalid active generation: $generation"
+    }
+    Join-Path $InstallDir "versions\$generation"
+}
+
 function Assert-DesktopScopeClean($Scope) {
     # /DIR only isolates binaries. Setup also owns registrations, shortcuts and activation state.
     $paths = @(

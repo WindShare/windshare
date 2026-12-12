@@ -174,6 +174,7 @@ async function packageDesktop(plan) {
 
   const artifacts = await buildDesktop([
     ...cargo, 'build', '--workspace', '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
+    ...(windowsPlan ? ['--features', 'windshare-desktop/windows-installer'] : []),
     '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
   ]);
   const executable = basename(artifacts.executable);
@@ -216,6 +217,8 @@ async function packageDesktop(plan) {
 
     if (platform === 'win32') {
       if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
+      if (!artifacts.launcher) throw new Error('Cargo did not report the Windows launcher');
+      await copyFile(artifacts.launcher, join(staging, 'windshare-launcher.exe'));
       const identityDirectory = join(staging, 'identity');
       await writeWindowsManifests(identityDirectory, windowsConfig);
       const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';

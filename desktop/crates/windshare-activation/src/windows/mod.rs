@@ -1,5 +1,6 @@
 pub mod dispatch;
 mod handles;
+pub mod installation;
 mod instance;
 pub mod picker;
 mod picker_cancel;
