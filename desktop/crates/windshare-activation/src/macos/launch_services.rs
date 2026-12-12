@@ -1,15 +1,14 @@
-use super::exit_watch::ExitWatch;
-use crate::transport::{ExitOutcome, OwnerProcess};
+use super::{bundle::LaunchServicesRequest, exit_watch::ExitWatch};
+use crate::{
+    launch::LaunchOrigin,
+    transport::{ExitOutcome, OwnerProcess},
+};
 use anyhow::Context as _;
 use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
 use objc2_foundation::{NSArray, NSDate, NSError, NSMutableDictionary, NSString, NSURL};
-use std::{
-    ffi::OsString,
-    path::Path,
-    sync::mpsc::{self, Receiver, TryRecvError},
-};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[cfg(test)]
 #[path = "launch_services_tests.rs"]
@@ -30,14 +29,11 @@ enum LaunchObservation {
 }
 
 impl BundleLaunch {
-    pub(super) fn open(
-        bundle: &Path,
-        compact: bool,
-        environment: &[(&str, OsString)],
-    ) -> anyhow::Result<Self> {
+    pub(super) fn open(request: &LaunchServicesRequest) -> anyhow::Result<Self> {
         autoreleasepool(|_| {
-            let url = NSURL::from_directory_path(bundle).context("Invalid WindShare bundle URL")?;
-            let config = configuration(compact, environment)?;
+            let url = NSURL::from_directory_path(&request.bundle)
+                .context("Invalid WindShare bundle URL")?;
+            let config = configuration(request)?;
             let workspace = NSWorkspace::sharedWorkspace();
             let (tx, rx) = mpsc::channel();
             let requested = NSDate::timeIntervalSinceReferenceDate_class();
@@ -52,8 +48,11 @@ impl BundleLaunch {
                 });
             tracing::info!(
                 event = "activation.macos_spawning_bundle_via_launch_services",
-                bundle = %bundle.display(),
-                compact
+                session = std::process::id(),
+                bundle = %request.bundle.display(),
+                origin = ?request.origin,
+                prompts_user_if_needed = config.promptsUserIfNeeded(),
+                compact = request.compact
             );
             workspace.openApplicationAtURL_configuration_completionHandler(
                 &url,
@@ -134,19 +133,23 @@ fn launch_result(
 }
 
 fn configuration(
-    compact: bool,
-    environment: &[(&str, OsString)],
+    request: &LaunchServicesRequest,
 ) -> anyhow::Result<Retained<NSWorkspaceOpenConfiguration>> {
     let config = NSWorkspaceOpenConfiguration::configuration();
+    // AppKit delays completion until prompts are dismissed. The installed CLI
+    // owns error reporting on stderr, including when a script redirects it.
+    if matches!(request.origin, LaunchOrigin::InstalledCli(_)) {
+        config.setPromptsUserIfNeeded(false);
+    }
     // Reuse the selected bundle, never an identically named installation elsewhere.
     config.setAllowsRunningApplicationSubstitution(false);
-    if compact {
+    if request.compact {
         config.setArguments(&NSArray::from_retained_slice(&[NSString::from_str(
             crate::launch::COMPACT_FLAG,
         )]));
     }
     let variables = NSMutableDictionary::<NSString, NSString>::new();
-    for (key, value) in environment {
+    for (key, value) in &request.environment {
         let value = value
             .to_str()
             .with_context(|| format!("{key} must be UTF-8 for macOS Launch Services"))?;

@@ -179,18 +179,9 @@ impl Transport for Scope {
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
         let cwd = std::env::current_dir().ok();
-        match build_owner_launch_spec(
-            launch.executable,
-            launch.compact,
-            cwd.as_deref(),
-            std::env::var_os,
-        ) {
-            OwnerLaunchSpec::LaunchServices {
-                bundle,
-                compact,
-                environment,
-            } => {
-                BundleLaunch::open(&bundle, compact, &environment).map(OwnerHandle::LaunchServices)
+        match build_owner_launch_spec(launch, cwd.as_deref(), std::env::var_os) {
+            OwnerLaunchSpec::LaunchServices(request) => {
+                BundleLaunch::open(&request).map(OwnerHandle::LaunchServices)
             }
             OwnerLaunchSpec::DirectExecutable {
                 executable,

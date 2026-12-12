@@ -1,12 +1,37 @@
 use super::*;
+use crate::macos::bundle::CliLauncher;
 use std::{
     process::{Command, Stdio},
     time::Duration,
 };
 
+fn request(origin: LaunchOrigin) -> LaunchServicesRequest {
+    LaunchServicesRequest {
+        bundle: "/Applications/WindShare.app".into(),
+        origin,
+        compact: false,
+        environment: vec![],
+    }
+}
+
+#[test]
+fn only_installed_commands_suppress_launch_services_prompts() {
+    for launcher in [CliLauncher::Wrapper, CliLauncher::ExternalSymlink] {
+        let config = configuration(&request(LaunchOrigin::InstalledCli(launcher))).unwrap();
+        assert!(!config.promptsUserIfNeeded(), "{launcher:?}");
+    }
+    let desktop = configuration(&request(LaunchOrigin::Desktop)).unwrap();
+    assert!(desktop.promptsUserIfNeeded());
+}
+
 #[test]
 fn configuration_targets_the_selected_copy_and_keeps_values_intact() {
-    let config = configuration(true, &[("RUST_LOG", "windshare=debug,app=info".into())]).unwrap();
+    let config = configuration(&LaunchServicesRequest {
+        compact: true,
+        environment: vec![("RUST_LOG", "windshare=debug,app=info".into())],
+        ..request(LaunchOrigin::InstalledCli(CliLauncher::Wrapper))
+    })
+    .unwrap();
     assert!(!config.createsNewApplicationInstance());
     assert!(!config.allowsRunningApplicationSubstitution());
     let args = config.arguments();
@@ -18,14 +43,18 @@ fn configuration_targets_the_selected_copy_and_keeps_values_intact() {
     let env = config.environment();
     let value = env.objectForKey(&NSString::from_str("RUST_LOG")).unwrap();
     assert_eq!(value.to_string(), "windshare=debug,app=info");
-    assert_eq!(configuration(false, &[]).unwrap().arguments().count(), 0);
+    let regular = configuration(&request(LaunchOrigin::Desktop)).unwrap();
+    assert_eq!(regular.arguments().count(), 0);
 }
 
 #[test]
 fn workspace_reports_a_missing_bundle_without_an_app_run_loop() {
     let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("Missing.app");
-    let launch = BundleLaunch::open(&missing, false, &[]).unwrap();
+    let launch = BundleLaunch::open(&LaunchServicesRequest {
+        bundle: dir.path().join("Missing.app"),
+        ..request(LaunchOrigin::InstalledCli(CliLauncher::Wrapper))
+    })
+    .unwrap();
     let LaunchState::Pending(rx) = launch.state else {
         panic!("expected an asynchronous launch");
     };

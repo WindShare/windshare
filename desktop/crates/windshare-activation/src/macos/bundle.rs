@@ -1,3 +1,4 @@
+use crate::{OwnerLaunch, launch::LaunchOrigin};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -44,13 +45,17 @@ impl CliLauncher {
 pub enum OwnerLaunchSpec {
     /// Launch Services owns the GUI session so Dock drops and Finder Services
     /// keep working after the terminal closes.
-    LaunchServices {
-        bundle: PathBuf,
-        compact: bool,
-        environment: Vec<(&'static str, OsString)>,
-    },
+    LaunchServices(LaunchServicesRequest),
     /// Directly spawn an unbundled executable (for example `cargo run` or test harnesses).
     DirectExecutable { executable: PathBuf, compact: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchServicesRequest {
+    pub bundle: PathBuf,
+    pub origin: LaunchOrigin,
+    pub compact: bool,
+    pub environment: Vec<(&'static str, OsString)>,
 }
 
 /// Returns `<Bundle>.app` when `executable` resides at `<Bundle>.app/Contents/MacOS/<exe>`.
@@ -93,15 +98,14 @@ pub(crate) fn cli_entry(
 
 /// Builds the owner spawn specification for a macOS canonical executable path.
 pub fn build_owner_launch_spec(
-    executable: &Path,
-    compact: bool,
+    launch: OwnerLaunch<'_>,
     cwd: Option<&Path>,
     env_lookup: impl Fn(&'static str) -> Option<OsString>,
 ) -> OwnerLaunchSpec {
-    let Some(bundle) = app_bundle_root(executable) else {
+    let Some(bundle) = app_bundle_root(launch.executable) else {
         return OwnerLaunchSpec::DirectExecutable {
-            executable: executable.to_path_buf(),
-            compact,
+            executable: launch.executable.to_path_buf(),
+            compact: launch.compact,
         };
     };
 
@@ -112,11 +116,12 @@ pub fn build_owner_launch_spec(
             Some((name, resolve_forwarded_env_value(name, value, cwd)))
         })
         .collect();
-    OwnerLaunchSpec::LaunchServices {
+    OwnerLaunchSpec::LaunchServices(LaunchServicesRequest {
         bundle,
-        compact,
+        origin: launch.origin,
+        compact: launch.compact,
         environment,
-    }
+    })
 }
 
 pub(super) fn resolve_forwarded_env_value(

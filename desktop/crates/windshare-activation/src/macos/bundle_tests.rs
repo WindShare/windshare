@@ -1,7 +1,8 @@
 use super::{
-    CLI_LAUNCH_ENV, CliLauncher, OwnerLaunchSpec, app_bundle_root, build_owner_launch_spec,
-    cli_entry,
+    CLI_LAUNCH_ENV, CliLauncher, LaunchServicesRequest, OwnerLaunchSpec, app_bundle_root,
+    build_owner_launch_spec, cli_entry,
 };
+use crate::{OwnerLaunch, launch::LaunchOrigin};
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -83,15 +84,19 @@ fn bundle_launch_preserves_compact_mode_and_forwards_only_runtime_env() {
     ]);
 
     let spec = build_owner_launch_spec(
-        bundle_exe,
-        true,
+        OwnerLaunch {
+            executable: bundle_exe,
+            origin: LaunchOrigin::InstalledCli(CliLauncher::ExternalSymlink),
+            compact: true,
+        },
         Some(Path::new("/Users/alice/project")),
         |name| env.get(name).map(OsString::from),
     );
     assert_eq!(
         spec,
-        OwnerLaunchSpec::LaunchServices {
+        OwnerLaunchSpec::LaunchServices(LaunchServicesRequest {
             bundle: PathBuf::from("/Applications/WindShare Dev.app"),
+            origin: LaunchOrigin::InstalledCli(CliLauncher::ExternalSymlink),
             compact: true,
             environment: vec![
                 (
@@ -105,36 +110,37 @@ fn bundle_launch_preserves_compact_mode_and_forwards_only_runtime_env() {
                 ),
                 ("RUST_LOG", OsString::from("windshare_desktop=debug")),
             ],
-        }
+        })
     );
 }
 
 #[test]
 fn build_owner_launch_spec_resolves_whitespace_filenames_and_preserves_direct_launch() {
     let bundle_exe = Path::new("/Applications/WindShare.app/Contents/MacOS/windshare");
-    let empty_spec =
-        build_owner_launch_spec(bundle_exe, false, Some(Path::new("/Users/alice")), |name| {
-            (name == "WINDSHARE_CONFIG_FILE").then(OsString::new)
-        });
+    let launch = OwnerLaunch::new(bundle_exe);
+    let empty_spec = build_owner_launch_spec(launch, Some(Path::new("/Users/alice")), |name| {
+        (name == "WINDSHARE_CONFIG_FILE").then(OsString::new)
+    });
     assert!(
-        matches!(empty_spec, OwnerLaunchSpec::LaunchServices { environment, .. }
-        if environment == [("WINDSHARE_CONFIG_FILE", OsString::new())])
+        matches!(empty_spec, OwnerLaunchSpec::LaunchServices(request)
+        if request.environment == [("WINDSHARE_CONFIG_FILE", OsString::new())])
     );
-    let blank_spec =
-        build_owner_launch_spec(bundle_exe, false, Some(Path::new("/Users/alice")), |name| {
-            (name == "WINDSHARE_CONFIG_FILE").then(|| OsString::from("   "))
-        });
+    let blank_spec = build_owner_launch_spec(launch, Some(Path::new("/Users/alice")), |name| {
+        (name == "WINDSHARE_CONFIG_FILE").then(|| OsString::from("   "))
+    });
     assert_eq!(
         blank_spec,
-        OwnerLaunchSpec::LaunchServices {
+        OwnerLaunchSpec::LaunchServices(LaunchServicesRequest {
             bundle: PathBuf::from("/Applications/WindShare.app"),
+            origin: LaunchOrigin::Desktop,
             compact: false,
             environment: vec![("WINDSHARE_CONFIG_FILE", OsString::from("/Users/alice/   "))],
-        }
+        })
     );
 
     let cargo_exe = Path::new("/Users/alice/repo/desktop/.target/debug/windshare");
-    let direct_spec = build_owner_launch_spec(cargo_exe, true, None, |_| None);
+    let direct = OwnerLaunch::new(cargo_exe).with_compact(true);
+    let direct_spec = build_owner_launch_spec(direct, None, |_| None);
     assert_eq!(
         direct_spec,
         OwnerLaunchSpec::DirectExecutable {
@@ -144,9 +150,6 @@ fn build_owner_launch_spec_resolves_whitespace_filenames_and_preserves_direct_la
     );
 
     // Ensure `std::env::var_os` satisfies `env_lookup` directly without HRTB errors.
-    let live_env_spec = build_owner_launch_spec(bundle_exe, false, None, std::env::var_os);
-    assert!(matches!(
-        live_env_spec,
-        OwnerLaunchSpec::LaunchServices { .. }
-    ));
+    let live_env_spec = build_owner_launch_spec(launch, None, std::env::var_os);
+    assert!(matches!(live_env_spec, OwnerLaunchSpec::LaunchServices(_)));
 }

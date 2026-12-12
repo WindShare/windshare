@@ -68,7 +68,11 @@ pub fn run_in_scope(
                     compact
                 );
             }
-            let launch = OwnerLaunch::new(&executable).with_compact(compact);
+            let launch = OwnerLaunch {
+                executable: &executable,
+                origin,
+                compact,
+            };
             // Launch Services sends documents independently of argv. Only a secondary
             // bundle without an explicit request needs AppKit to disambiguate startup.
             #[cfg(target_os = "macos")]
