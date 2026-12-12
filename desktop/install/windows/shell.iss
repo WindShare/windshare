@@ -129,11 +129,6 @@ begin
     Result := RegisterSparse(Payload(Name)) and RemoveClassic;
 end;
 
-function PendingFile: String;
-begin
-  Result := ExpandConstant('{app}\windshare-pending');
-end;
-
 function UnregisterSparsePackageForUninstall: Boolean;
 var
   Answer: Integer;

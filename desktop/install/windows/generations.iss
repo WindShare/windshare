@@ -61,20 +61,28 @@ begin
   Result := True;
 end;
 
-function ReadActiveAt(const Root: String; var Name: String): Boolean;
+function ReadGeneration(const Selector: String; var Name: String): Boolean;
 var
   Data: AnsiString;
-  Selector: String;
 begin
   Name := '';
   Result := False;
-  Selector := AddBackslash(Root) + 'windshare-active';
   if ((GetFileAttributesW(Selector) and REPARSE_POINT) = 0) and
     LoadStringFromFile(Selector, Data) and ValidGeneration(String(Data)) then
   begin
     Name := String(Data);
     Result := True;
   end;
+end;
+
+function ReadActiveAt(const Root: String; var Name: String): Boolean;
+begin
+  Result := ReadGeneration(AddBackslash(Root) + 'windshare-active', Name);
+end;
+
+function IntegrationFile: String;
+begin
+  Result := ExpandConstant('{app}\windshare-integration');
 end;
 
 function InstallLauncher(const Name: String): Boolean;

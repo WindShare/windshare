@@ -1,7 +1,4 @@
 const
-  SelectedTasks = 'Inno Setup: Selected Tasks';
-  DeselectedTasks = 'Inno Setup: Deselected Tasks';
-
   // Inno owns its native failures. These codes apply only after file extraction.
   ExitActivationFailed = 20;
   ExitRecoveryFailed = 21;
@@ -10,13 +7,17 @@ type
   TSetupPhase = (spPreparing, spExtracting, spActivating, spPublished);
 
 var
-  PreviousSelected, PreviousDeselected: String;
   Phase: TSetupPhase;
 
 function InitializeSetup: Boolean;
 begin
   BeginOperation('install');
-  Result := True;
+  Result := RecoverSetupRecord;
+  if not Result then
+  begin
+    ReportFailure('prepare', 'record_recovery_failed', 'record_failed');
+    SuppressibleMsgBox(CustomMessage('RecoveryFailed'), mbError, MB_OK, IDOK);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -71,20 +72,24 @@ begin
   Recovery := rrNone;
   // An interrupted update may have left a broken launcher. A verified fresh
   // candidate can repair it even when the previous files cannot be restored.
-  if FileExists(PendingFile) then
-    RestorePrevious(rcInterruption);
-  if Existing.Ownership <> owUnregistered then
+  if OwnsDestination and FileExists(PendingFile) then
   begin
-    RegQueryStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
-    RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
+    case Interruption of
+      ipBeforeSwitch: RestoreLauncher;
+      ipAfterSwitch: if (Publication = pubSelected) and not ApplyIntegration(IntegratedGeneration) then
+        Recovery := rrShell;
+    end;
+    if not RecoveryIncomplete then
+      ClearPending;
   end;
+  CaptureSetupRecord;
   Candidate := NewGeneration(RequestedMode);
   Trace('prepared', OperationContext + ' candidate=' + Candidate);
 end;
 
 function GetCustomSetupExitCode: Integer;
 begin
-  if CommitFailure = cfNone then
+  if Phase = spPublished then
     Result := 0
   else if RecoveryIncomplete then
     Result := ExitRecoveryFailed
@@ -94,7 +99,7 @@ end;
 
 function CanLaunch: Boolean;
 begin
-  Result := CommitFailure = cfNone;
+  Result := Phase = spPublished;
 end;
 
 procedure PreserveContextMenuOptOut;
@@ -103,7 +108,7 @@ var
 begin
   // Inno omits hidden tasks from both lists. Keep an earlier opt-out across
   // emulated upgrades without turning a missing capability into a new opt-out.
-  if CanOfferContextMenu or (Pos(',' + ContextMenuTask + ',', ',' + PreviousDeselected + ',') = 0) then
+  if CanOfferContextMenu or (Pos(',' + ContextMenuTask + ',', ',' + BeforeInstall.Deselected + ',') = 0) then
     Exit;
   if RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, Tasks) then
   begin
@@ -113,6 +118,31 @@ begin
       Exit;
   end;
   Trace('preference_save_failed', 'generation=' + Candidate + ' task=' + ContextMenuTask);
+end;
+
+procedure CompletePublication;
+var
+  Recorded, ShortcutsOK: Boolean;
+  Outcome: String;
+begin
+  // Once the selector changes, failure of an optional operation must never
+  // retire the active payload or disable the launch action.
+  Phase := spPublished;
+  Trace('committed', 'previous=' + Previous + ' active=' + Candidate);
+  Recorded := RecordPublication(Candidate);
+  PreserveContextMenuOptOut;
+  PublishIntegration;
+  ShortcutsOK := PublishShortcuts;
+  if Recorded and (IntegrationOutcome <> ioRecoveryFailed) then
+  begin
+    ClearPending;
+    Sweep(Candidate, IntegratedGeneration);
+  end;
+  if not Recorded or not ShortcutsOK or (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
+    Outcome := 'partial'
+  else
+    Outcome := 'success';
+  Trace('completed', OperationContext + ' active=' + Candidate + ' outcome=' + Outcome + ' exit=0');
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -127,6 +157,14 @@ begin
       SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
       Abort;
     end;
+    if not BeginPublication then
+    begin
+      Retire(Candidate);
+      RemoveDir(Versions);
+      ReportFailure('prepare', 'pending_write_failed', RecoveryName);
+      SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
     Phase := spExtracting;
   end
   else if CurStep = ssPostInstall then
@@ -135,30 +173,16 @@ begin
     Phase := spActivating;
     CommitFailure := cfIncomplete;
     CommitFailure := CommitCandidate;
-    if CommitFailure <> cfNone then
-    begin
-      ReportFailure('activation', CommitReason, RecoveryName);
-      // Inno has already advertised this build. A failed first install has
-      // an uninstaller for cleanup, but no version that can block a retry.
-      RecordPublication(PublicationHistory);
-      RecordIntegration;
-      RegWriteStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
-      if Existing.Ownership <> owUnregistered then
-      begin
-        RegWriteStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
-        RegWriteStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
-      end;
-      SuppressibleMsgBox(CommitMessage, mbError, MB_OK, IDOK);
-    end
+    if CommitFailure = cfNone then
+      CompletePublication
     else
     begin
-      Phase := spPublished;
-      PublishIntegration;
-      ClearPending;
-      PublishShortcuts;
-      PreserveContextMenuOptOut;
-      if IntegrationOutcome <> ioRecoveryFailed then
-        Sweep(Candidate, IntegratedGeneration);
+      if not RestoreSetupRecord(BeforeInstall) then
+        Recovery := rrRecord;
+      if not RecoveryIncomplete then
+        ClearPending;
+      ReportFailure('activation', CommitReason, RecoveryName);
+      SuppressibleMsgBox(CommitMessage, mbError, MB_OK, IDOK);
     end;
   end;
 end;
@@ -167,7 +191,11 @@ procedure DeinitializeSetup;
 begin
   // A completed publication must survive a subsequent failure to read the selector.
   if Phase = spExtracting then
+  begin
+    if not RecoveryIncomplete then
+      ClearPending;
     ReportFailure('extract', 'extraction_incomplete', RecoveryName);
+  end;
   if (Phase = spExtracting) or ((Phase = spActivating) and not FileExists(PendingFile)) then
   begin
     Retire(Candidate);
@@ -215,6 +243,8 @@ begin
   begin
     if not CanDeleteInstalledFile(PendingFile, Failure) then
       RecordRemovalFailed(PendingFile, Failure);
+    if not CanDeleteInstalledFile(IntegrationFile, Failure) then
+      RecordRemovalFailed(IntegrationFile, Failure);
     if not CanDeleteInstalledFile(ActiveFile, Failure) then
       RecordRemovalFailed(ActiveFile, Failure);
     if not UnregisterSparsePackageForUninstall or not RemoveClassic then
@@ -225,6 +255,7 @@ begin
     end;
     // Keep the active selector and the uninstaller usable if the first removal fails.
     RemoveInstallRecord(PendingFile);
+    RemoveInstallRecord(IntegrationFile);
     RemoveInstallRecord(ActiveFile);
     RemoveShortcuts;
     Sweep('', '');

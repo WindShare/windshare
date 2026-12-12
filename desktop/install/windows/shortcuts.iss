@@ -48,14 +48,15 @@ begin
     Trace('shortcut_failed', 'link=' + Kind);
 end;
 
-procedure PublishShortcuts;
+function PublishShortcuts: Boolean;
 var
   StartOK, DesktopOK: Boolean;
 begin
   StartOK := PublishShortcut(StartShortcut, StartMenuLink);
   DesktopOK := not WizardIsTaskSelected('desktopicon') or PublishShortcut(DesktopShortcut, DesktopLink);
   // A redirected or unwritable desktop must not undo a usable installation.
-  if not (StartOK and DesktopOK) then
+  Result := StartOK and DesktopOK;
+  if not Result then
     SuppressibleMsgBox(FmtMessage(CustomMessage('ShortcutFailed'), [ExpandConstant('{app}\windshare.exe')]),
       mbInformation, MB_OK, IDOK);
 end;

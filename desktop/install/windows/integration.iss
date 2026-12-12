@@ -4,46 +4,47 @@ type
 var
   IntegrationOutcome: TIntegrationOutcome;
 
-procedure RecordIntegration;
+function SaveIntegration: Boolean;
+var
+  Failure: String;
 begin
-  // Inno recreates the uninstall key even when the previous provider survives.
-  if not RegWriteStringValue(HKCU, UninstallKey, IntegrationValue, IntegratedGeneration) then
-    Trace('integration_record_failed', 'generation=' + IntegratedGeneration);
+  if RequestedMode = 'none' then
+    Result := DeleteInstalledFile(IntegrationFile, Failure)
+  else
+    Result := not ReplacedFile(GetFileAttributesW(IntegrationFile)) and
+      WriteSelector(Candidate, IntegrationFile);
+  if not Result then
+    Trace('integration_record_failed', 'generation=' + Candidate)
+  else if RequestedMode = 'none' then
+    IntegratedGeneration := ''
+  else
+    IntegratedGeneration := Candidate;
 end;
 
 procedure PublishIntegration;
 var
-  MessageText, Outcome, Reason: String;
+  MessageText, Outcome, RecoveryStatus, Reason: String;
 begin
-  // Activation is already durable. An Explorer failure cannot revoke a usable
-  // installation, and a restored command may still load its previous DLL.
-  if ApplyIntegration(Candidate) then
+  if ApplyIntegration(Candidate) and SaveIntegration then
   begin
     if RequestedMode <> 'none' then
     begin
       IntegrationOutcome := ioEnabled;
-      IntegratedGeneration := Candidate;
       Outcome := 'enabled';
+    end
+    else if CanOfferContextMenu then
+    begin
+      IntegrationOutcome := ioDisabled;
+      Outcome := 'disabled';
     end
     else
     begin
-      IntegratedGeneration := '';
-      if CanOfferContextMenu then
-      begin
-        IntegrationOutcome := ioDisabled;
-        Outcome := 'disabled';
-      end
-      else
-      begin
-        IntegrationOutcome := ioUnsupported;
-        Outcome := 'unsupported';
-      end;
+      IntegrationOutcome := ioUnsupported;
+      Outcome := 'unsupported';
     end;
   end
   else
   begin
-    IntegrationOutcome := ioFailed;
-    Outcome := 'failed';
     if RequestedMode = 'none' then
     begin
       Reason := 'removal_failed';
@@ -54,25 +55,28 @@ begin
       Reason := 'registration_failed';
       MessageText := CustomMessage('RegistrationWarning');
     end;
-    if ApplyIntegration(IntegratedGeneration) then
+    // A successful removal of a partial registration leaves nothing to pin.
+    // If compensation also fails, either generation may still serve Explorer.
+    if not ApplyIntegration(IntegratedGeneration) then
     begin
-      if IntegratedGeneration <> '' then
-      begin
-        IntegrationOutcome := ioRestored;
-        Outcome := 'restored';
-        MessageText := CustomMessage('RestoredWarning');
-      end;
+      IntegrationOutcome := ioRecoveryFailed;
+      RecoveryStatus := 'recovery_failed';
+      Outcome := 'recovery_failed';
+    end
+    else if IntegratedGeneration = '' then
+    begin
+      IntegrationOutcome := ioFailed;
+      RecoveryStatus := 'removed';
+      Outcome := 'failed';
     end
     else
     begin
-      IntegrationOutcome := ioRecoveryFailed;
-      Outcome := 'recovery_failed';
+      IntegrationOutcome := ioRestored;
+      RecoveryStatus := 'restored';
+      Outcome := 'restored';
+      MessageText := CustomMessage('RestoredWarning');
     end;
-  end;
-  RecordIntegration;
-  if MessageText <> '' then
-  begin
-    ReportProblem('integration_warning', 'integration', Reason, Outcome);
+    ReportProblem('integration_warning', 'integration', Reason, RecoveryStatus);
     SuppressibleMsgBox(MessageText, mbInformation, MB_OK, IDOK);
   end;
   Trace('integration_result', 'generation=' + Candidate + ' outcome=' + Outcome +

@@ -197,6 +197,7 @@ const
 #include "${installerSources}shell.iss"
 #include "${installerSources}destination.iss"
 #include "${installerSources}installation.iss"
+#include "${installerSources}install-record.iss"
 #include "${installerSources}activation.iss"
 #include "${installerSources}integration.iss"
 #include "${installerSources}shortcuts.iss"

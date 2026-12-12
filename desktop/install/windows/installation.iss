@@ -1,7 +1,6 @@
 const
   NoPublication = 'unpublished';
   PublicationInProgress = 'publishing';
-  IntegrationValue = 'WindShareIntegratedGeneration';
 
 type
   TPublication = (pubNever, pubSelected, pubRecorded, pubUnknown);
@@ -94,11 +93,10 @@ begin
     Exit;
   InspectPublication;
   IntegratedGeneration := '';
-  // A version remembered only for downgrade protection must not authorize
-  // execution of registration code when the live selector is missing.
-  if (Publication = pubSelected) and RegQueryStringValue(HKCU, UninstallKey, IntegrationValue, Integrated) and
-    ValidGeneration(Integrated) and (GenerationMode(Integrated) <> 'none') and
-    (PayloadKind(Payload(Integrated)) <> '') then
+  // Inno recreates its uninstall key during extraction. The provider that
+  // Explorer still loads must survive that boundary and failed upgrades.
+  if (Publication = pubSelected) and ReadGeneration(IntegrationFile, Integrated) and
+    (GenerationMode(Integrated) <> 'none') and (PayloadKind(Payload(Integrated)) <> '') then
     IntegratedGeneration := Integrated;
   Trace('inspected', 'ownership=' + OwnershipName(Existing.Ownership) + ' publication=' +
     PublicationName + ' installed=' + InstalledVersion + ' integration=' + GenerationMode(IntegratedGeneration));

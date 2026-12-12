@@ -52,6 +52,9 @@ function stageProbe(staging, identity) {
     class Probe {
       static int Main() {
         var content = File.ReadAllText("windshare_host.dll");
+        if (content == "invalid" || content == "old") {
+          File.Copy("../../windshare-pending", "../../interrupted-install", true);
+        }
         if (content == "missing-shell") File.Delete("windshare_shell.dll");
         return content == "invalid" ? 7 : 0;
       }
@@ -217,7 +220,9 @@ test('optional registration failure keeps the app launchable and preserves the l
   const setup = build('1.0.0.0', 'app');
   const enableBoth = '/MERGETASKS=contextmenu,desktopicon';
   const partial = install(setup, 0, enableBoth);
-  assert.match(partial, /stage=integration reason=registration_failed\b/u);
+  assert.match(partial, /event=desktop_integration_warning\b.*reason=registration_failed\b.*recovery=removed\b/u);
+  assert.match(partial, /event=desktop_completed\b.*outcome=partial\b/u);
+  assert.doesNotMatch(partial, /event=desktop_failed\b/u);
   assertMenuUnregistered();
   assert.ok(!existsSync(pending));
   for (const file of [selector, join(app, 'windshare.exe'), startShortcut, desktopShortcut]) {
@@ -226,7 +231,8 @@ test('optional registration failure keeps the app launchable and preserves the l
 
   execFileSync('reg.exe', ['delete', parent, '/f', '/reg:64'], quiet);
   unlinkSync(startShortcut);
-  run(setup, [enableBoth], log);
+  const repaired = run(setup, [], log);
+  assert.match(repaired, /event=desktop_completed\b.*outcome=success\b/u);
   assertMenuRegistered();
   assert.ok(existsSync(startShortcut));
   const previous = join(app, 'versions', readFileSync(selector, 'utf8'));
@@ -288,18 +294,43 @@ test('failed file copy, host validation and publication preserve the installed g
   install(next, 5);
   rmdirSync(conflict);
   verify(initial, 'old');
-  // Simulate interruption between COM registration and publishing the selector.
+  const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
+  // A crash after the switch must finish that publication rather than reverting
+  // to the pre-install snapshot, even if a subsequent candidate is invalid.
+  copyFileSync(join(app, 'interrupted-install'), pending);
   execFileSync('reg.exe', ['add', serverKey, '/ve', '/d', 'interrupted', '/f', '/reg:64'], quiet);
-  writeFileSync(pending, 'interrupted');
   const failedCheck = install(invalid, setupFailed, '/MERGETASKS=!contextmenu');
+  assert.match(failedCheck, /event=desktop_record_recovered\b.*phase=published\b/u);
   assert.notEqual(operation(failedCheck), first);
   assert.match(failedCheck, /reason=verification_failed\b/u);
   assert.equal(existsSync(pending), false);
   verify(initial, 'old');
-  // Fail the selector swap after launcher replacement, before changing Explorer.
+  // Replay the actual snapshot from the failed probe, as if setup had exited
+  // with Inno's new selections but the old generation still selected.
+  copyFileSync(join(app, 'interrupted-install'), pending);
+  for (const [field, value] of [
+    ['DisplayVersion', '1.11.0.0'],
+    ['Inno Setup: Selected Tasks', 'desktopicon'],
+    ['Inno Setup: Deselected Tasks', 'contextmenu'],
+    ['WindSharePublishedGeneration', 'publishing'],
+  ]) {
+    execFileSync('reg.exe', ['add', uninstallKey, '/v', field, '/d', value, '/f', '/reg:64'], quiet);
+  }
+  const replayed = install(invalid, setupFailed);
+  assert.match(replayed, /event=desktop_record_recovered\b.*phase=staged\b/u);
+  assert.doesNotMatch(replayed, /event=desktop_integration\b/u);
+  assert.match(replayed, /event=desktop_prepared\b.*mode=classic\b/u);
+  assert.equal(existsSync(pending), false);
+  const recovered = execFileSync('reg.exe', ['query', uninstallKey, '/reg:64'], quiet).toString();
+  assert.match(recovered, /DisplayVersion\s+REG_SZ\s+1\.9\.0\.0\b/u);
+  assert.match(recovered, /Selected Tasks\s+REG_SZ\s+contextmenu\b/u);
+  assert.match(recovered, /Deselected Tasks\s+REG_SZ\s+desktopicon\b/u);
+  verify(initial, 'old');
+  // A failed switch must leave the working registration untouched.
   chmodSync(selector, 0o444);
   try {
-    const rollback = install(next, setupFailed, '/MERGETASKS=desktopicon');
+    const rollback = install(next, setupFailed, '/MERGETASKS=!contextmenu,desktopicon');
+    assert.doesNotMatch(rollback, /event=desktop_integration\b/u);
     assert.equal(existsSync(desktopShortcut), false);
     assert.match(rollback, /reason=selector_replace_failed\b.*recovery=restored\b/u);
   } finally { chmodSync(selector, 0o666); }
@@ -333,7 +364,6 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.match(install(old, preflightRejected), /reason=downgrade\b/u);
   assert.equal(existsSync(selector), false);
   assert.ok(existsSync(join(current, 'windshare.exe')));
-  const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
   const published = 'WindSharePublishedGeneration';
   execFileSync('reg.exe', ['delete', uninstallKey, '/v', published, '/f', '/reg:64'], quiet);
   // Inno's display metadata can belong to a build that never passed verification.
@@ -366,21 +396,26 @@ test('failed file copy, host validation and publication preserve the installed g
   install(build('1.9.0.0', 'development', { channel: 'development' }));
   verify(dir(), 'development');
   assert.ok(existsSync(desktopShortcut));
-  chmodSync(selector, 0o444);
-  try {
-    const blocked = run(uninstall, [], log, uninstallAborted);
-    const summary = readFileSync(diagnostic, 'utf8');
-    assert.equal(operation(summary), operation(blocked));
-    assert.match(summary, /stage=remove_state reason=access_denied win32=5 file=windshare-active recovery=check_access_and_retry_uninstall/u);
-    assert.ok(existsSync(uninstall));
-    assert.ok(existsSync(desktopShortcut));
-    assertMenuRegistered();
-  } finally { chmodSync(selector, 0o666); }
+  const provider = join(app, 'windshare-integration');
+  for (const record of [selector, provider]) {
+    chmodSync(record, 0o444);
+    try {
+      const blocked = run(uninstall, [], log, uninstallAborted);
+      const summary = readFileSync(diagnostic, 'utf8');
+      assert.equal(operation(summary), operation(blocked));
+      assert.ok(summary.includes('stage=remove_state reason=access_denied win32=5 file=' +
+        basename(record) + ' recovery=check_access_and_retry_uninstall'));
+      assert.ok(existsSync(uninstall));
+      assert.ok(existsSync(desktopShortcut));
+      assertMenuRegistered();
+    } finally { chmodSync(record, 0o666); }
+  }
   writeFileSync(selector, 'invalid');
   const removal = run(uninstall, [], log);
   assert.match(removal, /action=uninstall\b/u);
   assert.notEqual(operation(removal), first);
   assert.equal(existsSync(selector), false);
+  assert.equal(existsSync(provider), false);
   assert.equal(readFileSync(state, 'utf8'), 'active');
   assert.equal(existsSync(join(app, 'versions')), false);
 });
@@ -388,17 +423,29 @@ test('failed file copy, host validation and publication preserve the installed g
 test('failed first publication, lost receipt and missing selector have distinct recovery policies', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { app, root, build, install, log, selector, identity, uninstall } = fixture(t);
+  const {
+    app, root, build, install, log, selector, identity, uninstall, desktopShortcut, assertMenuRegistered, pending,
+  } = fixture(t);
   const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
   const invalid = build('2.0.0.0', 'invalid');
   const good = build('1.0.0.0', 'good');
   const older = build('0.9.0.0', 'older');
   const receipt = join(app, 'desktop.id');
-  assert.match(install(invalid, setupFailed), /reason=verification_failed\b/u);
+  assert.match(install(invalid, setupFailed, '/MERGETASKS=!contextmenu,desktopicon'), /reason=verification_failed\b/u);
   assert.ok(!existsSync(selector));
-  assert.doesNotMatch(execFileSync('reg.exe', ['query', key, '/v', 'DisplayVersion', '/reg:64'], quiet).toString(), /2\.0\.0/u);
-  assert.match(install(good), /action=install\b.*publication=never\b/u);
-
+  const failedRecord = execFileSync('reg.exe', ['query', key, '/reg:64'], quiet).toString();
+  assert.doesNotMatch(failedRecord, /\b(DisplayVersion|MajorVersion|MinorVersion|VersionMajor|VersionMinor)\b/u);
+  assert.ok(!existsSync(pending));
+  assert.ok(existsSync(uninstall));
+  // Recreate Inno's new key before the first host check could restore it.
+  copyFileSync(join(app, 'interrupted-install'), pending);
+  execFileSync('reg.exe', ['delete', key, '/v', 'WindSharePublishedGeneration', '/f', '/reg:64'], quiet);
+  execFileSync('reg.exe', ['add', key, '/v', 'DisplayVersion', '/d', '2.0.0.0', '/f', '/reg:64'], quiet);
+  const retry = install(good);
+  assert.match(retry, /event=desktop_record_recovered\b.*phase=staged\b/u);
+  assert.match(retry, /action=install\b.*publication=never\b/u);
+  assertMenuRegistered();
+  assert.ok(!existsSync(desktopShortcut));
   const second = join(root, 'elsewhere');
   const alternate = ['/DIR=' + second, '/REPLACEUNAVAILABLE=1', '/ALLOWDOWNGRADE=1'];
   const selected = readFileSync(selector);
