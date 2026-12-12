@@ -39,12 +39,13 @@ type journalRecord struct {
 	Kind string `json:"k"`
 
 	// Meta record ("meta")
-	Intent          json.RawMessage `json:"intent,omitempty"`
-	SelectionDigest string          `json:"sel,omitempty"`
-	Redownload      bool            `json:"redl,omitempty"`
-	Lifecycle       string          `json:"life,omitempty"`
-	Attention       string          `json:"attn,omitempty"`
-	StateGen        uint64          `json:"sgen,omitempty"`
+	Intent               json.RawMessage `json:"intent,omitempty"`
+	SelectionDigest      string          `json:"sel,omitempty"`
+	Redownload           bool            `json:"redl,omitempty"`
+	ResultRootFileNumber uint64          `json:"root_file_number,omitempty"`
+	Lifecycle            string          `json:"life,omitempty"`
+	Attention            string          `json:"attn,omitempty"`
+	StateGen             uint64          `json:"sgen,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -76,12 +77,13 @@ type taskHeader struct {
 }
 
 type taskMeta struct {
-	Intent          transfer.ReceiveIntent
-	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
-	Redownload      bool
-	Lifecycle       string
-	Attention       AttentionReason
-	StateGen        uint64
+	Intent               transfer.ReceiveIntent
+	SelectionDigest      [transfer.SelectionSpecDigestBytes]byte
+	Redownload           bool
+	ResultRootFileNumber uint64
+	Lifecycle            string
+	Attention            AttentionReason
+	StateGen             uint64
 }
 
 type partialEntry struct {
@@ -190,6 +192,7 @@ func (s *journalState) applyMeta(rec journalRecord) error {
 		s.meta.Intent = header.Intent
 		s.meta.SelectionDigest = header.SelectionDigest
 		s.meta.Redownload = header.Redownload
+		s.meta.ResultRootFileNumber = rec.ResultRootFileNumber
 		s.hasMeta = true
 	}
 	if rec.Lifecycle != "" {
@@ -366,6 +369,7 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		rec.Intent = encoded
 		rec.SelectionDigest = hex.EncodeToString(meta.SelectionDigest[:])
 		rec.Redownload = meta.Redownload
+		rec.ResultRootFileNumber = meta.ResultRootFileNumber
 	}
 	return rec, nil
 }

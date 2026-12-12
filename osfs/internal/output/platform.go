@@ -46,8 +46,9 @@ const (
 )
 
 var (
-	errStageDisplaced        = errors.New("osfs: staged name no longer identifies the downloaded file")
-	errPublicationUnverified = errors.New("osfs: cannot confirm published file identity")
+	errStageDisplaced            = errors.New("osfs: staged name no longer identifies the downloaded file")
+	errPublicationUnverified     = errors.New("osfs: cannot confirm published file identity")
+	errResultDirectoryUnverified = errors.New("osfs: cannot verify reserved directory identity")
 )
 
 // The open file pins identity for this transaction only. Paths remain relative
@@ -105,6 +106,21 @@ type Dir struct {
 	path   string
 	handle *os.File
 	info   os.FileInfo
+	// A nonzero file number can disprove continuity of a reserved child
+	// within this container. Some providers expose no usable number.
+	fileNumber uint64
+}
+
+func openedChildDir(handle *os.File) (*Dir, error) {
+	info, err := handle.Stat()
+	if err != nil {
+		// An unavailable attribute query says nothing about a replacement.
+		return nil, errors.Join(err, handle.Close())
+	}
+	if !info.IsDir() {
+		return nil, errors.Join(ErrUnsafeNamespace, handle.Close())
+	}
+	return &Dir{path: handle.Name(), handle: handle, info: info}, nil
 }
 
 func (d *Dir) Path() string {

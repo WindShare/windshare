@@ -555,23 +555,10 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 		tr.receiveOpID = snap.Operation
 		a.evictSupersededReceiveOpLocked(tr)
 	}
-	if snap.Destination != "" {
-		tr.destination = snap.Destination
-		tr.destinationAdjusted = snap.DestinationAdjusted
-	}
 	if snap.ContentPath != "" {
 		tr.contentPath = snap.ContentPath
 	}
-	p := snap.Progress
-	tr.discoveredFiles = p.DiscoveredFiles
-	tr.discoveredBytes = p.DiscoveredBytes
-	tr.publishedFiles = p.PublishedFiles
-	tr.publishedBytes = p.PublishedBytes
-	tr.completedBytes = p.CompletedBytes()
-	tr.restartReusableBytes = p.RestartReusableBytes
-	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
-	tr.countersExact = p.CountersExact
-	tr.sourceOmittedEntries = p.SourceOmittedEntries
+	tr.applyOutputSnapshot(snap)
 
 	if snap.Result == nil {
 		tr.bytesPerSecond = snap.BytesPerSecond
@@ -596,6 +583,39 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	a.settleReceiveTaskLocked(tr, snap.Result)
 }
 
+func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot) {
+	// Until an explicit resume acquires its operation, the attempt has no
+	// progress of its own. Zero counters must not erase the last checkpoint
+	// or turn the next retry into automatic selection of a sibling task.
+	if tr.activeAdmission == engine.ReceiveResumeExisting && tr.hasRetainedCheckpoint && snap.Operation.IsZero() {
+		if snap.Result == nil {
+			return
+		}
+		rec := snap.Result.Value.Recovery
+		failure, _ := errors.AsType[engine.ReceiveFailure](snap.Result.Err)
+		if rec.Retention == engine.ReceiveRetentionNone && rec.Retryable() && failure.Code != engine.ReceiveFailureRetainedOutputMissing {
+			return
+		}
+	}
+	if snap.Result != nil {
+		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && snap.Result.Value.Recovery.Retention.HasRetainedOutput()
+	}
+	if snap.Destination != "" {
+		tr.destination = snap.Destination
+		tr.destinationAdjusted = snap.DestinationAdjusted
+	}
+	p := snap.Progress
+	tr.discoveredFiles = p.DiscoveredFiles
+	tr.discoveredBytes = p.DiscoveredBytes
+	tr.publishedFiles = p.PublishedFiles
+	tr.publishedBytes = p.PublishedBytes
+	tr.completedBytes = p.CompletedBytes()
+	tr.restartReusableBytes = p.RestartReusableBytes
+	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
+	tr.countersExact = p.CountersExact
+	tr.sourceOmittedEntries = p.SourceOmittedEntries
+}
+
 func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
 	// Terminal settlement: detach from session exactly once and freeze terminal flags.
 	tr.task = nil
@@ -613,7 +633,6 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
 	tr.retryableAfterInspection = rec.RetryableAfterInspection()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
-	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention.HasRetainedOutput()
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
 	if rec.Retention == engine.ReceiveRetentionDiscarded {
 		// Discarded scratch .part files no longer exist on disk; report only

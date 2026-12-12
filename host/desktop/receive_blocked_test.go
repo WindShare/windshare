@@ -3,16 +3,71 @@ package desktop
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/recovery"
 	"github.com/windshare/windshare/engine/relayconfig"
 )
+
+func TestResumeAfterBusyPreparationKeepsSelectedOperation(t *testing.T) {
+	requests := make(chan engine.ReceiveRequest, 1)
+	app := newApplication("sess", dependencies{
+		defaultFrontend: "https://front.example",
+		log:             func(string, any) {},
+		close:           func(context.Context) error { return nil },
+		startReceive: func(_ context.Context, req engine.ReceiveRequest, _ receiveSessionHandle) (receiveTaskHandle, error) {
+			requests <- req
+			return nil, context.Canceled
+		},
+	})
+	t.Cleanup(func() { _ = app.close() })
+	root := t.TempDir()
+	id := receivecontract.OperationID{0xa2}
+	destination := filepath.Join(root, "photos-2")
+	task := newFakeReceiveTask("resume", root)
+	const saved = 16 << 10
+	tr := &receiveTransferRecord{
+		id: "redownload", receiveOpID: id, destinationRoot: root, destination: destination,
+		hasRetainedCheckpoint: true, completedBytes: saved, restartReusableBytes: saved,
+		state: ReceiveTransferPreparing, activeAdmission: engine.ReceiveResumeExisting, task: task,
+	}
+	busy, err := fault.NewOutput(fault.ScopeOutputPause, fault.OutputFileAlreadyActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	app.receives[tr.id] = tr
+	app.applyReceiveTaskSnapshotLocked(tr, task, task.Snapshot())
+	task.finish(engine.TaskResult[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureLocal,
+		Err:          engine.ReceiveFailure{Fault: busy},
+		Value: engine.ReceiveResult{
+			Recovery: engine.ReceiveRecoveryOutcome{Reason: engine.ReceiveRecoveryTransferFailure},
+		},
+	})
+	app.applyReceiveTaskSnapshotLocked(tr, task, task.Snapshot())
+	view := projectReceiveView(tr)
+	app.mu.Unlock()
+	if !view.CanResume || !view.CanDiscard || view.Error == nil || view.Error.EngineCode != string(engine.FailureOutputBusy) ||
+		view.CompletedBytes != saved || view.RestartReusableBytes != saved || view.Destination != destination {
+		t.Errorf("lost retained state after busy preparation: %+v", view)
+	}
+	if res := app.execute(Request{ID: "retry", Command: "receive_resume", OperationID: tr.id}); res.Error != nil {
+		t.Fatalf("resume: %+v", res.Error)
+	}
+	req := <-requests
+	if req.Admission != engine.ReceiveResumeExisting || req.OperationID != id {
+		t.Fatalf("retry would fall back to a different download: admission=%v id=%x", req.Admission, req.OperationID)
+	}
+}
 
 func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRetained(t *testing.T) {
 	fullURL, _, _ := testReceiveLinks(t)

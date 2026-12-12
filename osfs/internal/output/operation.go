@@ -296,6 +296,9 @@ func (a *Authority) initializeOperationDirLocked(
 		Attention:       AttentionNone,
 		StateGen:        1,
 	}
+	if ownsRes {
+		meta.ResultRootFileNumber = resDir.fileNumber
+	}
 	journal, err := createTaskJournal(opDir, meta, a.now)
 	if err != nil {
 		_ = errors.Join(taskLock.Close(), opDir.Close())

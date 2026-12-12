@@ -85,13 +85,14 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 		}
 		return nil, &os.PathError{Op: "openat", Path: filepath.Join(parent.path, name), Err: err}
 	}
-	childPath := filepath.Join(parent.path, name)
-	handle := os.NewFile(uintptr(fd), childPath)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
+	dir, err := openedChildDir(os.NewFile(uintptr(fd), filepath.Join(parent.path, name)))
+	if err != nil {
+		return nil, err
 	}
-	return &Dir{path: childPath, handle: handle, info: info}, nil
+	if stat, ok := dir.info.Sys().(*syscall.Stat_t); ok {
+		dir.fileNumber = stat.Ino
+	}
+	return dir, nil
 }
 
 func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.File, error) {

@@ -367,16 +367,16 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 	if err != nil {
 		return nil, wrapAtError("openat", parent, name, err, true)
 	}
-	if _, err := verifyOpenHandle(h, true); err != nil {
+	info, err := inspectOpenHandle(h, true)
+	if err != nil {
+		return nil, errors.Join(err, windows.CloseHandle(h))
+	}
+	dir, err := openedChildDir(os.NewFile(uintptr(h), filepath.Join(parent.Path(), name)))
+	if err != nil {
 		return nil, err
 	}
-	childPath := filepath.Join(parent.Path(), name)
-	handle := os.NewFile(uintptr(h), childPath)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
-	}
-	return &Dir{path: childPath, handle: handle, info: info}, nil
+	dir.fileNumber = uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	return dir, nil
 }
 
 func openChildFile(parent *Dir, name string, flags int, _ fs.FileMode) (*os.File, error) {
