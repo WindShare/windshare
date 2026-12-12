@@ -88,6 +88,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Core Go | Vet, short race tests, coverage, and protocol vectors. |
 | Rust relay (Linux) | Full `make rust` gate. |
 | Rust relay (Windows) | `cargo test -p windshare-relay-native --locked`: native unit and process integration tests, without workspace coverage or Wasm builds. |
+| Rust desktop activation (Linux) | Strict Clippy and all-feature `windshare-activation` tests, including isolated instance election and process handoff. |
 | Rust desktop (Windows) | `make desktop-check`, then package the executable with its Go library and verify authenticated host startup and joined shutdown from the relocated package. |
 | Rust desktop (macOS) | `make desktop-check`, signed archive and `--host-check`, staged install/uninstall, Launch Services file associations, and packaged CLI handoff (cold/warm, configuration, early exit, environment, profiler output). |
 | Web | Lint, build, and unit tests (Web and Consoles). |

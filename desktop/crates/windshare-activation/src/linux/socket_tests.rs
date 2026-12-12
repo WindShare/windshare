@@ -123,24 +123,6 @@ fn dialog_candidates_respect_desktop_environment_wrapping_and_dash_safety() {
 }
 
 #[test]
-fn instance_election_is_exclusive_until_owner_drops() {
-    let (_dir, scope) = isolated_scope();
-    let owner = scope.elect().unwrap().unwrap();
-    let contender = scope.clone();
-    assert!(
-        !std::thread::spawn(move || contender.elect().unwrap().is_some())
-            .join()
-            .unwrap()
-    );
-    drop(owner);
-    assert!(
-        std::thread::spawn(move || scope.elect().unwrap().is_some())
-            .join()
-            .unwrap()
-    );
-}
-
-#[test]
 fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token() {
     let (_dir, scope) = isolated_scope();
     let _owner = scope.elect().unwrap().unwrap();

@@ -9,8 +9,8 @@ publish.workspace = true
 workspace = true
 
 [[test]]
-name = "linux_self_detach_tests"
-path = "src/linux/self_detach_integration_tests.rs"
+name = "linux_process_tests"
+path = "src/linux/process_integration_tests.rs"
 harness = false
 
 [features]

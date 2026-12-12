@@ -313,6 +313,29 @@ jobs:
         working-directory: relay-rust
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
+  desktop-linux:
+    name: Rust desktop activation (ubuntu-latest)
+    if: *ci-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install stable Rust and Clippy
+        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+          cache-bin: false
+          cmd-format: rustup run stable {0}
+      - name: Lint Linux activation and process tests
+        working-directory: desktop
+        run: rustup run stable cargo clippy -p windshare-activation --all-targets --all-features --locked -- -D warnings
+      - name: Test Linux activation and process handoff
+        working-directory: desktop
+        run: rustup run stable cargo test -p windshare-activation --all-features --locked
+
   desktop-windows:
     name: Rust desktop (windows-latest)
     if: *ci-run
