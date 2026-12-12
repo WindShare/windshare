@@ -2,7 +2,7 @@ param([Parameter(Mandatory)][string]$InstallDir)
 $ErrorActionPreference = 'Stop'
 $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
 $metadata = Get-Content -LiteralPath (Join-Path $InstallDir 'identity\identity.json') -Raw | ConvertFrom-Json
-$expectedName = switch ($metadata.channel) {
+$expectedName = switch -CaseSensitive ($metadata.channel) {
     'development' { 'WindShare.Desktop.Development' }
     'release' { 'WindShare.Desktop' }
     default { throw 'Unknown Windows installation channel' }
@@ -10,14 +10,14 @@ $expectedName = switch ($metadata.channel) {
 if ($metadata.name -cne $expectedName) { throw 'Windows identity does not match the installation channel' }
 
 $package = @{ ExternalLocation = $InstallDir; ForceUpdateFromAnyVersion = $true }
-switch ($metadata.sparsePackageMode) {
-    'development-manifest' {
+switch -CaseSensitive ($metadata.payloadKind) {
+    'manifest' {
         if ($metadata.channel -ne 'development') { throw 'A release package requires signing' }
         $package.Register = $true
         $package.Path = Join-Path $InstallDir 'identity\AppxManifest.xml'
     }
-    'signed-msix' { $package.Path = Join-Path $InstallDir 'identity.msix' }
-    default { throw 'Unknown Windows registration mode' }
+    'msix' { $package.Path = Join-Path $InstallDir 'identity.msix' }
+    default { throw 'Unknown Windows sparse payload kind' }
 }
 
 try {

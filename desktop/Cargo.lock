@@ -6537,6 +6537,7 @@ dependencies = [
  "libc",
  "resvg",
  "tempfile",
+ "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windshare-activation",

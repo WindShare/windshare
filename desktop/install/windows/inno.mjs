@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { packagedAppUserModelId, WINDOWS_SPARSE_PACKAGE_MODES } from './metadata.mjs';
+import { packagedAppUserModelId } from './metadata.mjs';
 
 const installerSources = fileURLToPath(new URL('.', import.meta.url));
 const chineseMessages = fileURLToPath(new URL('../../../third_party/inno/ChineseSimplified.isl', import.meta.url));
@@ -70,13 +70,7 @@ export function renderInnoScript({
   const escapedDisplayVersion = escapeInnoString(displayVersion, 'displayVersion');
   const escapedStaging = escapeInnoString(stagingDir, 'stagingDir');
   const escapedOutput = escapeInnoString(outputDir, 'outputDir');
-  const isSparseMsix = config.registrationMode === 'sparse-msix';
-  if (isSparseMsix && !WINDOWS_SPARSE_PACKAGE_MODES.includes(config.sparsePackageMode)) {
-    throw new Error(`Unsupported Windows sparse package mode "${config.sparsePackageMode}"`);
-  }
-  const isSignedSparseMsix = isSparseMsix && config.sparsePackageMode === 'signed-msix';
-  const useDevelopmentRegistration = isSparseMsix && config.sparsePackageMode === 'development-manifest';
-
+  const isSparseMsix = config.payloadKind !== 'classic';
   const contextMenuMessage = isSparseMsix ? 'ExplorerAndShare' : 'ExplorerMenu';
 
   const files = [
@@ -101,7 +95,7 @@ export function renderInnoScript({
       `Source: "${escapedStaging}\\identity\\identity.json"; DestDir: "{code:CandidateDir}\\identity"; Flags: ignoreversion uninsneveruninstall`,
       `Source: "${escapedStaging}\\Assets\\*.png"; DestDir: "{code:CandidateDir}\\Assets"; Flags: ignoreversion uninsneveruninstall`,
     );
-    if (isSignedSparseMsix) {
+    if (config.payloadKind === 'msix') {
       files.push(`Source: "${escapedStaging}\\identity.msix"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`);
     } else {
       files.push(`Source: "${escapedStaging}\\identity\\AppxManifest.xml"; DestDir: "{code:CandidateDir}\\identity"; Flags: ignoreversion uninsneveruninstall`);
@@ -150,7 +144,6 @@ WizardStyle=modern
 ChangesAssociations=yes
 SetupMutex=WindShare-Setup-${innoAppId}
 CloseApplications=no
-CloseApplicationsFilter=windshare.exe
 RestartApplications=no
 ShowLanguageDialog=no
 UsePreviousLanguage=no
@@ -185,7 +178,7 @@ ${runEntries.join('\n')}
 #define ShellVerb "${verbKey}"
 #define PackageName "${packageName}"
 #define InstallerVersion "${config.version}"
-#define InstallerMode "${isSparseMsix ? (useDevelopmentRegistration ? 'manifest' : 'msix') : 'classic'}"
+#define InstallerMode "${config.payloadKind}"
 #define InstallChannel "${config.channel}"
 const
   DesktopAppId = '{#DesktopId}';
@@ -201,6 +194,7 @@ const
 
 #include "${installerSources}diagnostics.iss"
 #include "${installerSources}installed-files.iss"
+#include "${installerSources}contract/generation.iss"
 #include "${installerSources}generations.iss"
 #include "${installerSources}shell.iss"
 #include "${installerSources}destination.iss"

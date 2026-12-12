@@ -11,12 +11,13 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     env: {},
     rootDir: 'C:\\repo',
     findInnoCompilerFn: () => iscc,
+    resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
   assert.equal(winDefault.profile, 'debug');
   assert.equal(winDefault.includeArchive, false);
   assert.equal(winDefault.includeDeb, false);
-  assert.equal(winDefault.isccPath, iscc);
-  assert.equal(winDefault.windowsConfig.registrationMode, 'classic');
+  assert.equal(winDefault.windows.isccPath, iscc);
+  assert.equal(winDefault.windows.plan.payloadKind, 'classic');
 
   const winWithManifest = resolveDesktopPackagingPlan({
     platform: 'win32',
@@ -28,6 +29,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     },
     rootDir: 'C:\\repo',
     findInnoCompilerFn: () => iscc,
+    resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
   assert.equal(winWithManifest.includeArchive, false);
   assert.deepEqual(winWithManifest.cargo, ['cargo']);
@@ -41,6 +43,12 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     rootDir: 'C:\\repo',
     findInnoCompilerFn: () => null,
   }), /ISCC\.exe.*required/u);
+
+  for (const arch of ['ia32', 'other']) {
+    assert.throws(() => resolveDesktopPackagingPlan({
+      platform: 'win32', arch, argv: ['debug'], env: {}, findInnoCompilerFn: () => iscc,
+    }), /Unsupported Windows SDK host architecture/u);
+  }
 
   const linuxDefault = resolveDesktopPackagingPlan({
     platform: 'linux',
@@ -90,9 +98,10 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
       WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234',
     },
     findInnoCompilerFn: () => iscc,
+    resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
-  assert.equal(winRelease.windowsPlan.releaseVersion, 'v0.3.2');
-  assert.equal(winRelease.windowsPlan.signingThumbprint, 'ABCDEF1234');
+  assert.equal(winRelease.windows.plan.releaseVersion, 'v0.3.2');
+  assert.equal(winRelease.windows.plan.signingThumbprint, 'ABCDEF1234');
 
   for (const [argv, env, pattern] of [
     [['invalid'], {}, /debug or release/u],

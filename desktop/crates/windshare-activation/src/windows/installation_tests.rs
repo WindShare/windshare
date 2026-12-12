@@ -92,3 +92,15 @@ fn diagnostics_probe_only_unpublished_builds_and_follow_the_installed_selector()
     fs::write(root.path().join("desktop.id"), "installed").unwrap();
     assert!(entry_point(&exe, true).is_err());
 }
+
+#[test]
+fn generation_names_match_setup() {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../install/windows/contract/vectors.json"
+    ))
+    .unwrap();
+    for case in vectors["generations"].as_array().unwrap() {
+        let name = case[0].as_str().unwrap();
+        assert_eq!(valid_generation(name), case[1].as_bool().unwrap(), "{name}");
+    }
+}

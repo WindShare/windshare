@@ -9,6 +9,7 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { findInnoCompiler } from '../../../desktop/install/windows/build-installer.mjs';
 import { renderInnoScript } from '../../../desktop/install/windows/inno.mjs';
 import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/plan.mjs';
@@ -172,16 +173,15 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
         'register-identity.ps1', 'Assets/logo-44.png']) writeFileSync(join(staging, file), 'fixture');
       writeFileSync(join(staging, 'resources.resfiles'), '\uFEFFAssets\\logo-44.png\r\n');
     }
-    const { config, displayVersion } = resolveWindowsPackagingPlan({
-      channel, registrationMode, packageVersion: version, architecture,
-    });
+    const plan = resolveWindowsPackagingPlan({ channel, registrationMode, packageVersion: version });
+    const { config } = plan.forTarget(architecture);
     const outputBaseName = 'setup-' + content + '-' + channel;
     const script = renderInnoScript({
       config: {
         ...config, innoAppId: identity, clsid, name, displayName: name, verbKey: name,
         installSubdir: name,
       },
-      environment, displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
+      environment, displayVersion: plan.displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
     });
     const probe = join(staging, 'windshare-probe.exe');
     if (content === 'invalid-probe') writeFileSync(probe, 'broken');
@@ -200,6 +200,35 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };
 }
+
+test('Setup accepts the same generation names as the launcher', { skip: process.platform !== 'win32' }, t => {
+  const root = mkdtempSync(join(tmpdir(), 'windshare-generations-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  const contract = fileURLToPath(new URL('../../../desktop/install/windows/contract/', import.meta.url));
+  const { generations } = JSON.parse(readFileSync(join(contract, 'vectors.json'), 'utf8'));
+  const checks = generations.map(([name, valid]) =>
+    `  if ValidGeneration('${name.replaceAll("'", "''")}') <> ${valid} then begin Log('case ${name}'); Exit; end;`);
+  const source = join(root, 'generations.iss');
+  writeFileSync(source, `\uFEFF[Setup]
+AppName=WindShare Generation Contract
+AppVersion=1
+PrivilegesRequired=lowest
+Uninstallable=no
+CreateAppDir=no
+OutputDir=${root}
+OutputBaseFilename=generations
+[Code]
+#include "${join(contract, 'generation.iss')}"
+function InitializeSetup: Boolean;
+begin
+  Result := False;
+${checks.join('\n')}
+  Result := True;
+end;
+`);
+  execFileSync(findInnoCompiler(), ['/Q', source], quiet);
+  run(join(root, 'generations.exe'), [], join(root, 'contract.log'));
+});
 
 test('Arm64 Windows keeps Classic registration native and remembers explicit choices across emulated installs', {
   skip: process.platform !== 'win32',

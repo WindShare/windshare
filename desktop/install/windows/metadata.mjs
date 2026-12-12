@@ -1,111 +1,16 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
-export const WINDOWS_REGISTRATION_MODES = Object.freeze(['sparse-msix', 'classic']);
-export const WINDOWS_SPARSE_PACKAGE_MODES = Object.freeze(['signed-msix', 'development-manifest']);
-
-const CANONICAL_RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
-const WINDOWS_FOUR_PART_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
-const MAX_WINDOWS_VERSION_COMPONENT = 65535;
-
-export function releaseVersionToWindowsVersion(releaseVersion) {
-  if (typeof releaseVersion !== 'string') {
-    throw new Error('Release version must be a string in vX.Y.Z format');
-  }
-  const match = CANONICAL_RELEASE_VERSION_PATTERN.exec(releaseVersion.trim());
-  if (!match) {
-    throw new Error(`Invalid release version "${releaseVersion}": expected canonical vX.Y.Z`);
-  }
-  const components = match.slice(1).map(Number);
-  if (components.some(component => component > MAX_WINDOWS_VERSION_COMPONENT)) {
-    throw new Error(`Release version "${releaseVersion}" exceeds Windows 16-bit version limit (0..65535)`);
-  }
-  return `${components[0]}.${components[1]}.${components[2]}.0`;
-}
-
-export function validateWindowsFourPartVersion(version) {
-  if (
-    typeof version !== 'string' ||
-    !WINDOWS_FOUR_PART_VERSION_PATTERN.test(version) ||
-    version.split('.').some(n => Number(n) > MAX_WINDOWS_VERSION_COMPONENT)
-  ) {
-    throw new Error('Package version must have four components in 0..65535');
-  }
-  return version;
-}
-
-export function resolveFourPartWindowsVersion({ packageVersion = null, releaseVersion = null } = {}) {
-  const fromPackage = packageVersion ? validateWindowsFourPartVersion(packageVersion) : null;
-  const fromRelease = releaseVersion ? releaseVersionToWindowsVersion(releaseVersion) : null;
-  if (fromPackage && fromRelease && fromPackage !== fromRelease) {
-    throw new Error(
-      `Conflicting WINDSHARE_PACKAGE_VERSION (${fromPackage}) and WINDSHARE_RELEASE_VERSION (${releaseVersion} -> ${fromRelease})`,
-    );
-  }
-  return fromPackage ?? fromRelease ?? null;
-}
-
-export function windowsPackageMetadata({
-  channel = 'development',
-  publisher,
-  version,
-  architecture = 'x64',
-  registrationMode = 'classic',
-  sparsePackageMode,
-} = {}) {
-  if (!['development', 'release'].includes(channel)) throw new Error('Unknown installation channel');
-  if (!['x64', 'arm64'].includes(architecture)) throw new Error('Unsupported Explorer architecture');
-  if (!WINDOWS_REGISTRATION_MODES.includes(registrationMode)) {
-    throw new Error(`Unsupported Windows registration mode "${registrationMode}"`);
-  }
-  if (registrationMode === 'classic' && publisher) {
-    throw new Error('Classic Windows packaging does not accept an MSIX package publisher');
-  }
-  if (registrationMode === 'classic' && sparsePackageMode) {
-    throw new Error('Classic Windows packaging does not accept a sparse package mode');
-  }
-  let resolvedSparsePackageMode = null;
-  if (registrationMode === 'sparse-msix') {
-    resolvedSparsePackageMode = sparsePackageMode ?? (channel === 'release' ? 'signed-msix' : 'development-manifest');
-    if (!WINDOWS_SPARSE_PACKAGE_MODES.includes(resolvedSparsePackageMode)) {
-      throw new Error(`Unsupported Windows sparse package mode "${resolvedSparsePackageMode}"`);
-    }
-    if (channel === 'release' && resolvedSparsePackageMode !== 'signed-msix') {
-      throw new Error('Release sparse-msix packaging requires signed-msix mode');
-    }
-    if (resolvedSparsePackageMode === 'signed-msix' && !publisher) {
-      throw new Error('Signed sparse-msix packaging requires an explicit signing publisher');
-    }
-    if (resolvedSparsePackageMode === 'development-manifest' && publisher) {
-      throw new Error('Unsigned development sparse-msix packaging does not accept a signing publisher');
-    }
-  }
-  if (channel === 'release' && !version) {
-    throw new Error('Release packaging requires an explicit package version');
-  }
-  if (!version) {
-    const now = new Date();
-    const days = Math.floor(now.valueOf() / 86_400_000) - Math.floor(Date.UTC(2026, 0, 1) / 86_400_000);
-    version = `0.1.${Math.max(0, days)}.${Math.floor((now.valueOf() % 86_400_000) / 2000)}`;
-  }
-  validateWindowsFourPartVersion(version);
-  const resolvedPublisher = registrationMode === 'sparse-msix'
-    ? (resolvedSparsePackageMode === 'signed-msix' ? publisher : 'CN=WindShare Development')
-    : null;
+export function windowsChannelIdentity(channel) {
   const isRelease = channel === 'release';
+  const clsid = readFileSync(new URL(`./contract/${channel}.clsid`, import.meta.url), 'utf8').trim();
   return {
-    channel,
-    registrationMode,
-    sparsePackageMode: resolvedSparsePackageMode,
-    version,
-    architecture,
-    goArch: architecture === 'arm64' ? 'arm64' : 'amd64',
-    publisher: resolvedPublisher,
     name: isRelease ? 'WindShare.Desktop' : 'WindShare.Desktop.Development',
     displayName: isRelease ? 'WindShare' : 'WindShare (Development)',
     applicationId: 'WindShare',
-    clsid: isRelease ? 'C4C39339-1ADE-4A87-AE3F-20DB91EAC9A1' : 'E09C97A5-7670-4317-877F-D14DBF33C9AB',
+    clsid,
     verbKey: isRelease ? 'WindShare.Share' : 'WindShare.Share.Development',
     innoAppId: isRelease ? '4B8359A6-9125-42F7-B7C5-8E77492E8C0B' : '9A4C1F58-53D4-4A6D-94B0-2D6B8E5B31C2',
     installSubdir: isRelease ? 'WindShare Desktop' : 'WindShare Desktop Dev',
@@ -132,7 +37,7 @@ export async function writeWindowsManifests(directory, configuration) {
     Object.entries(configuration).map(([key, value]) => [key, value === null ? '' : xml(value)]),
   );
   await mkdir(directory, { recursive: true });
-  if (configuration.registrationMode === 'sparse-msix') {
+  if (configuration.payloadKind !== 'classic') {
     // Inno Setup owns Start Menu shortcuts and full product uninstallation across both modes.
     // AppListEntry="none" suppresses the Sparse Package from the Start Menu All Apps list so it
     // acts as a Windows 11 identity and shell-integration sidecar; Windows Settings Installed
@@ -176,7 +81,7 @@ export async function writeWindowsManifests(directory, configuration) {
 </Package>
 `);
   }
-  const msixLine = configuration.registrationMode === 'sparse-msix'
+  const msixLine = configuration.payloadKind !== 'classic'
     ? ` <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="${escaped.publisher}" packageName="${escaped.name}" applicationId="${escaped.applicationId}" />\n`
     : '';
   await writeFile(join(directory, 'windshare.manifest'), `<?xml version="1.0" encoding="utf-8"?>

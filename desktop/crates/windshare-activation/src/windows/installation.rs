@@ -29,9 +29,11 @@ fn valid_generation(name: &str) -> bool {
         return false;
     };
     version.split('.').count() == 4
-        && version
-            .split('.')
-            .all(|n| n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u16>().is_ok())
+        && version.split('.').all(|n| {
+            (n.len() == 1 || !n.starts_with('0'))
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<u16>().is_ok()
+        })
         && parts
             .next()
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))

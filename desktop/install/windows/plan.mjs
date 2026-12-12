@@ -1,179 +1,132 @@
-import {
-  WINDOWS_REGISTRATION_MODES,
-  releaseVersionToWindowsVersion,
-  resolveFourPartWindowsVersion,
-  windowsPackageMetadata,
-} from './metadata.mjs';
+import { windowsChannelIdentity } from './metadata.mjs';
 
-const INSTALL_CHANNELS = Object.freeze(['development', 'release']);
-const DESKTOP_PROFILES = Object.freeze(['debug', 'release']);
-const WINDOWS_GO_ARCHES = Object.freeze(['amd64', 'arm64']);
+const INSTALL_CHANNELS = ['development', 'release'];
+const DESKTOP_PROFILES = ['debug', 'release'];
+const DEVELOPMENT_EPOCH = Date.UTC(2026, 0, 1);
+const DAY_MS = 86_400_000;
+// Two-second ticks keep the revision within a Windows 16-bit component.
+const REVISION_MS = 2_000;
 
-function trimOrNull(value) {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+const CANONICAL_RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+const WINDOWS_FOUR_PART_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
+const MAX_WINDOWS_VERSION_COMPONENT = 65535;
+
+function releaseVersionToWindowsVersion(releaseVersion) {
+  if (typeof releaseVersion !== 'string') {
+    throw new Error('Release version must be a string in vX.Y.Z format');
+  }
+  const match = CANONICAL_RELEASE_VERSION_PATTERN.exec(releaseVersion.trim());
+  if (!match) {
+    throw new Error(`Invalid release version "${releaseVersion}": expected canonical vX.Y.Z`);
+  }
+  const components = match.slice(1).map(Number);
+  if (components.some(component => component > MAX_WINDOWS_VERSION_COMPONENT)) {
+    throw new Error(`Release version "${releaseVersion}" exceeds Windows 16-bit version limit (0..65535)`);
+  }
+  return `${components[0]}.${components[1]}.${components[2]}.0`;
 }
 
-export function windowsInstallerFilename({
-  releaseVersion,
-  goArch,
-  profile,
-  channel = 'development',
-  registrationMode = 'classic',
-}) {
-  if (!WINDOWS_GO_ARCHES.includes(goArch)) {
-    throw new Error(`Unsupported Windows installer architecture "${goArch}"`);
+function validateWindowsFourPartVersion(version) {
+  if (
+    typeof version !== 'string' ||
+    !WINDOWS_FOUR_PART_VERSION_PATTERN.test(version) ||
+    version.split('.').some(n => Number(n) > MAX_WINDOWS_VERSION_COMPONENT)
+  ) {
+    throw new Error('Package version must have four components in 0..65535');
   }
-  if (!DESKTOP_PROFILES.includes(profile)) {
-    throw new Error(`Unsupported desktop profile "${profile}"`);
-  }
-  if (!INSTALL_CHANNELS.includes(channel)) {
-    throw new Error(`Unknown installation channel "${channel}"`);
-  }
-  const resolvedMode = registrationMode ?? 'classic';
-  if (!WINDOWS_REGISTRATION_MODES.includes(resolvedMode)) {
-    throw new Error(`Unsupported Windows registration mode "${resolvedMode}"`);
-  }
-  const normalizedRelease = releaseVersion === undefined || releaseVersion === null
-    ? null
-    : (typeof releaseVersion === 'string' ? trimOrNull(releaseVersion) : releaseVersion);
-  if (normalizedRelease !== null) {
-    releaseVersionToWindowsVersion(normalizedRelease);
-    if (channel !== 'release') {
-      throw new Error(
-        'Official Windows release installer filename requires channel "release" (use WINDSHARE_PACKAGE_VERSION for development builds)',
-      );
-    }
-    if (profile !== 'release') {
-      throw new Error(
-        `Official Windows release installer filename requires Cargo "release" profile, got "${profile}"`,
-      );
-    }
-    return `windshare-desktop-${normalizedRelease}-windows-${goArch}.exe`;
-  }
-  if (channel === 'release') {
-    return `windshare-desktop-release-windows-${goArch}-${profile}-${resolvedMode}.exe`;
-  }
-  const suffixParts = [goArch, profile];
-  if (resolvedMode === 'sparse-msix') {
-    suffixParts.push('sparse-msix');
-  }
-  return `windshare-desktop-windows-${suffixParts.join('-')}.exe`;
+  return version;
 }
 
-/**
- * Resolves the Windows packaging plan from explicit environment configuration.
- *
- * Channel (`development` | `release`), OS shell registration mode
- * (`classic` | `sparse-msix`), and Authenticode code signing
- * (`WINDSHARE_SIGNING_THUMBPRINT`) are orthogonal axes:
- * - Release builds require an explicit `registrationMode` so a missing signing
- *   configuration can never silently downgrade a `sparse-msix` release to `classic`.
- * - `classic` registers per-user HKCU COM Explorer integration (Windows 10/11) and
- *   accepts an optional `WINDSHARE_SIGNING_THUMBPRINT` to Authenticode-sign payload
- *   binaries and the setup `.exe`. It rejects `WINDSHARE_PACKAGE_PUBLISHER` because
- *   package publisher identity is MSIX-only (which also catches misconfigured
- *   `sparse-msix` release environments).
- * - The release tag determines the installer filename, Inno version, and desktop PE version.
- *   Local builds can pin a four-part version via `WINDSHARE_PACKAGE_VERSION`.
- * - Development builds default to `classic` (works on Windows 10/11 without Developer
- *   Mode or certificates) and allow explicit `sparse-msix` when testing Windows 11
- *   package identity and Windows Share Target integration:
- *   - without signing credentials: `development-manifest` (loose `AppxManifest.xml`
- *     registration under Developer Mode, no temporary cert or `identity.msix`).
- *   - with paired `WINDSHARE_SIGNING_THUMBPRINT` + `WINDSHARE_PACKAGE_PUBLISHER`:
- *     `signed-msix` (signs binaries, `identity.msix`, and setup `.exe`, and registers
- *     `identity.msix` directly on the development channel).
- */
+function resolveFourPartWindowsVersion({ packageVersion, releaseVersion }) {
+  const fromPackage = packageVersion ? validateWindowsFourPartVersion(packageVersion) : null;
+  const fromRelease = releaseVersion ? releaseVersionToWindowsVersion(releaseVersion) : null;
+  if (fromPackage && fromRelease && fromPackage !== fromRelease) {
+    throw new Error(
+      `Conflicting WINDSHARE_PACKAGE_VERSION (${fromPackage}) and WINDSHARE_RELEASE_VERSION (${releaseVersion} -> ${fromRelease})`,
+    );
+  }
+  return fromPackage ?? fromRelease ?? null;
+}
+
+function developmentVersion(now) {
+  const days = Math.max(0, Math.floor((now - DEVELOPMENT_EPOCH) / DAY_MS));
+  return validateWindowsFourPartVersion(`0.1.${days}.${Math.floor((now % DAY_MS) / REVISION_MS)}`);
+}
+
+function resolvePayload(channel, mode, signingThumbprint, publisher) {
+  if (!mode && channel === 'release') {
+    throw new Error('Release Windows packaging requires explicit WINDSHARE_WINDOWS_REGISTRATION_MODE ("classic" or "sparse-msix")');
+  }
+  if (!mode || mode === 'classic') {
+    if (publisher) throw new Error('Classic Windows packaging does not accept WINDSHARE_PACKAGE_PUBLISHER');
+    return { payloadKind: 'classic', publisher: null };
+  }
+  if (mode !== 'sparse-msix') throw new Error(`Unsupported Windows registration mode "${mode}"`);
+  if (signingThumbprint && publisher) return { payloadKind: 'msix', publisher };
+  if (channel === 'release' || signingThumbprint || publisher) {
+    throw new Error('Signed sparse-msix packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER');
+  }
+  return { payloadKind: 'manifest', publisher: 'CN=WindShare Development' };
+}
+
+// Channel selects installation identity independently of Cargo optimizations.
+// Only an official tag requires both the release channel and the release profile.
 export function resolveWindowsPackagingPlan({
   channel = 'development',
   profile = 'release',
-  registrationMode = null,
-  releaseVersion = null,
-  packageVersion = null,
-  architecture = 'x64',
-  signingThumbprint = null,
-  publisher = null,
+  registrationMode,
+  releaseVersion,
+  packageVersion,
+  signingThumbprint,
+  publisher,
 } = {}) {
-  const trimmedMode = trimOrNull(registrationMode);
-  const trimmedRelease = trimOrNull(releaseVersion);
-  const trimmedPackageVersion = trimOrNull(packageVersion);
-  const trimmedThumbprint = trimOrNull(signingThumbprint);
-  const trimmedPublisher = trimOrNull(publisher);
-
-  if (!INSTALL_CHANNELS.includes(channel)) {
-    throw new Error(`Unknown installation channel "${channel}"`);
+  if (!INSTALL_CHANNELS.includes(channel)) throw new Error(`Unknown installation channel "${channel}"`);
+  if (!DESKTOP_PROFILES.includes(profile)) throw new Error(`Unsupported desktop profile "${profile}"`);
+  const tag = releaseVersion?.trim() || null;
+  if (tag && channel !== 'release') {
+    throw new Error('WINDSHARE_RELEASE_VERSION requires WINDSHARE_INSTALL_CHANNEL="release" (use WINDSHARE_PACKAGE_VERSION for development builds)');
   }
-  if (!DESKTOP_PROFILES.includes(profile)) {
-    throw new Error(`Unsupported desktop profile "${profile}"`);
+  if (tag && profile !== 'release') {
+    throw new Error('Stamped Windows release packaging requires the "release" profile');
   }
-  if (channel !== 'release' && trimmedRelease) {
-    throw new Error(
-      'WINDSHARE_RELEASE_VERSION requires WINDSHARE_INSTALL_CHANNEL="release" (use WINDSHARE_PACKAGE_VERSION to pin a development build version)',
-    );
-  }
-
-  let resolvedMode = trimmedMode;
-  if (resolvedMode !== null) {
-    if (!WINDOWS_REGISTRATION_MODES.includes(resolvedMode)) {
-      throw new Error(`Unsupported Windows registration mode "${resolvedMode}"`);
-    }
-  } else if (channel === 'release') {
-    throw new Error(
-      'Release Windows packaging requires explicit WINDSHARE_WINDOWS_REGISTRATION_MODE ("classic" or "sparse-msix")',
-    );
-  } else {
-    resolvedMode = 'classic';
-  }
-
-  if (resolvedMode === 'classic' && trimmedPublisher) {
-    throw new Error(
-      'Classic Windows packaging does not accept WINDSHARE_PACKAGE_PUBLISHER (publisher is only used for sparse-msix package identity)',
-    );
-  }
-  const hasSigningPair = Boolean(trimmedThumbprint && trimmedPublisher);
-  const hasPartialSigning = Boolean(trimmedThumbprint) !== Boolean(trimmedPublisher);
-  if (channel === 'release' && resolvedMode === 'sparse-msix' && !hasSigningPair) {
-    throw new Error(
-      'Signed sparse-msix release packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER',
-    );
-  }
-  if (resolvedMode === 'sparse-msix' && hasPartialSigning) {
-    throw new Error(
-      'Signed sparse-msix packaging requires both WINDSHARE_SIGNING_THUMBPRINT and WINDSHARE_PACKAGE_PUBLISHER',
-    );
-  }
-  const sparsePackageMode = resolvedMode === 'sparse-msix'
-    ? (hasSigningPair ? 'signed-msix' : 'development-manifest')
-    : undefined;
-
-  if (trimmedRelease && profile !== 'release') {
-    throw new Error(
-      `Stamped Windows release packaging (WINDSHARE_RELEASE_VERSION=${trimmedRelease}) requires the "release" profile, got "${profile}"`,
-    );
-  }
-
-  const derivedVersion = resolveFourPartWindowsVersion({
-    packageVersion: trimmedPackageVersion,
-    releaseVersion: trimmedRelease,
+  const thumbprint = signingThumbprint?.trim() || null;
+  const payload = resolvePayload(channel, registrationMode?.trim(), thumbprint, publisher?.trim());
+  const explicitVersion = resolveFourPartWindowsVersion({
+    packageVersion: packageVersion?.trim(), releaseVersion: tag,
   });
-
-  const config = windowsPackageMetadata({
-    channel,
-    publisher: sparsePackageMode === 'signed-msix' ? trimmedPublisher : undefined,
-    version: derivedVersion ?? undefined,
-    architecture,
-    registrationMode: resolvedMode,
-    sparsePackageMode,
-  });
-
+  if (channel === 'release' && !explicitVersion) {
+    throw new Error('Release packaging requires an explicit package version');
+  }
+  const version = explicitVersion ?? developmentVersion(Date.now());
+  const identity = windowsChannelIdentity(channel);
   return {
-    config,
+    identity,
+    payloadKind: payload.payloadKind,
+    channel,
     profile,
-    explicitVersion: derivedVersion !== null,
-    releaseVersion: trimmedRelease,
-    displayVersion: trimmedRelease ? trimmedRelease.slice(1) : config.version,
-    signingThumbprint: trimmedThumbprint,
+    version,
+    explicitVersion: explicitVersion !== null,
+    releaseVersion: tag,
+    displayVersion: tag ? tag.slice(1) : version,
+    signingThumbprint: thumbprint,
+    forTarget(architecture) {
+      if (architecture !== 'x64' && architecture !== 'arm64') throw new Error('Unsupported Explorer architecture');
+      const goArch = architecture === 'arm64' ? 'arm64' : 'amd64';
+      // Only public identity and payload facts belong in the installed metadata.
+      return {
+        config: { ...identity, ...payload, version, channel, architecture },
+        filename: installerFilename(tag, channel, profile, payload.payloadKind, goArch),
+      };
+    },
   };
+}
+
+function installerFilename(releaseVersion, channel, profile, payloadKind, goArch) {
+  if (releaseVersion) return `windshare-desktop-${releaseVersion}-windows-${goArch}.exe`;
+  const mode = payloadKind === 'classic' ? 'classic' : 'sparse-msix';
+  if (channel === 'release') {
+    return `windshare-desktop-release-windows-${goArch}-${profile}-${mode}.exe`;
+  }
+  const suffix = mode === 'classic' ? '' : '-sparse-msix';
+  return `windshare-desktop-windows-${goArch}-${profile}${suffix}.exe`;
 }

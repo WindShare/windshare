@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsRuntime } from './build.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
+import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
+import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
 import { linuxIdentity, writeLinuxMeta, writeLinuxTemplates } from './install/linux/entries.mjs';
@@ -41,6 +43,7 @@ export function resolveDesktopPackagingPlan({
   env = process.env,
   rootDir = root,
   findInnoCompilerFn = findInnoCompiler,
+  resolveWindowsSdkFn = resolveWindowsSdk,
   hasDpkgDebFn = hasDpkgDeb,
 } = {}) {
   const profile = argv[0] ?? 'release';
@@ -49,7 +52,6 @@ export function resolveDesktopPackagingPlan({
   }
   const cargo = argv.length > 1 ? argv.slice(1) : [...DEFAULT_CARGO_COMMAND];
   const channel = env.WINDSHARE_INSTALL_CHANNEL ?? 'development';
-  const architecture = arch === 'arm64' ? 'arm64' : 'x64';
   const outDir = env.WINDSHARE_DESKTOP_OUT?.trim()
     ? resolve(env.WINDSHARE_DESKTOP_OUT.trim())
     : join(rootDir, 'dist', 'desktop');
@@ -73,7 +75,6 @@ export function resolveDesktopPackagingPlan({
       registrationMode: env.WINDSHARE_WINDOWS_REGISTRATION_MODE,
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
-      architecture,
       signingThumbprint: env.WINDSHARE_SIGNING_THUMBPRINT,
       publisher: env.WINDSHARE_PACKAGE_PUBLISHER,
     })
@@ -82,23 +83,24 @@ export function resolveDesktopPackagingPlan({
     ? linuxIdentity({
       channel,
       version: env.WINDSHARE_PACKAGE_VERSION,
-      architecture,
+      architecture: arch === 'arm64' ? 'arm64' : 'x64',
     })
     : null;
 
   // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
   // prerequisites fail immediately rather than after a full build.
-  let isccPath = null;
-  if (platform === 'win32') {
-    isccPath = findInnoCompilerFn(env);
+  let windows = null;
+  if (windowsPlan) {
+    const isccPath = findInnoCompilerFn(env);
     if (!isccPath) {
       throw new Error(
         'Inno Setup compiler (ISCC.exe) is required for Windows desktop packaging (install Inno Setup 6 or set WINDSHARE_ISCC)',
       );
     }
+    windows = { plan: windowsPlan, isccPath, sdk: resolveWindowsSdkFn(windowsPlan, env, arch) };
   }
   const includeDeb = platform === 'linux' && hasDpkgDebFn();
-  if (!includeArchive && !isccPath && !includeDeb) {
+  if (!includeArchive && !windows && !includeDeb) {
     throw new Error(
       platform === 'linux'
         ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
@@ -111,16 +113,12 @@ export function resolveDesktopPackagingPlan({
     arch,
     profile,
     cargo,
-    channel,
-    architecture,
     outDir,
     includeArchive,
     includeDeb,
     checksumManifestName,
-    windowsPlan,
-    windowsConfig: windowsPlan?.config ?? null,
+    windows,
     linuxConfig,
-    isccPath,
   };
 }
 
@@ -159,31 +157,38 @@ async function packageDesktop(plan) {
     includeArchive,
     includeDeb,
     checksumManifestName,
-    windowsPlan,
-    windowsConfig,
+    windows,
     linuxConfig,
-    isccPath,
   } = plan;
 
-  if (windowsPlan) {
+  const buildEnv = { ...process.env };
+  if (windows) {
+    const { sdk, plan: windowsPlan } = windows;
     // Only installer builds participate in the installed app's taskbar group.
-    // The runtime and Inno take their channel identity from this plan.
-    process.env.WINDSHARE_WINDOWS_APP_USER_MODEL_ID = windowsConfig.name;
-    process.env.WINDSHARE_WINDOWS_DISPLAY_NAME = windowsConfig.displayName;
-  }
-  if (windowsPlan?.explicitVersion) {
-    // Only export an explicit version to windshare-desktop's build.rs so stamped/release
-    // builds embed exact PE FileVersion/ProductVersion while unstamped dev builds keep a
-    // stable CARGO_PKG_VERSION and avoid busting Cargo's link cache every 2 seconds.
-    process.env.WINDSHARE_PACKAGE_VERSION = windowsConfig.version;
+    buildEnv.WINDSHARE_WINDOWS_APP_USER_MODEL_ID = windowsPlan.identity.name;
+    buildEnv.WINDSHARE_WINDOWS_DISPLAY_NAME = windowsPlan.identity.displayName;
+    buildEnv.WINDSHARE_WINDOWS_SDK_BIN = sdk.directory;
+    // Generated development versions change every two seconds. Only explicit
+    // stamps should invalidate Cargo's PE resource and link caches.
+    if (windowsPlan.explicitVersion) buildEnv.WINDSHARE_PACKAGE_VERSION = windowsPlan.version;
+    console.log(JSON.stringify({
+      event: 'windows_sdk_selected', channel: windowsPlan.channel, version: windowsPlan.version,
+      payloadKind: windowsPlan.payloadKind, sdkVersion: sdk.version, sdkArch: sdk.arch, directory: sdk.directory,
+    }));
   }
 
   const buildOptions = [
     '--manifest-path', join(desktop, 'Cargo.toml'), '--locked',
-    ...(windowsPlan ? ['--features', 'windshare-desktop/windows-installer'] : []),
+    ...(windows ? ['--features', 'windshare-desktop/windows-installer'] : []),
     '--jobs', process.env.CARGO_BUILD_JOBS ?? '2', ...(profile === 'release' ? ['--release'] : []),
   ];
-  const artifacts = await buildDesktop([...cargo, 'build', '--workspace', ...buildOptions]);
+  const artifacts = await buildDesktop([...cargo, 'build', '--workspace', ...buildOptions], buildEnv);
+  const runtime = windows ? buildWindowsRuntime([
+    ...cargo, 'rustc', '-p', 'windshare-desktop', '--lib', '--crate-type', 'cdylib', ...buildOptions,
+  ], buildEnv) : null;
+  const windowsTarget = windows
+    ? windows.plan.forTarget(await windowsPayloadArchitecture({ ...artifacts, runtime }))
+    : null;
   const executable = basename(artifacts.executable);
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
@@ -222,17 +227,12 @@ async function packageDesktop(plan) {
     );
     await writeFile(join(staging, 'README.txt'), buildPackageReadme(platform));
 
-    if (platform === 'win32') {
-      if (!artifacts.shell) throw new Error('Cargo did not report the Explorer DLL');
-      if (!artifacts.probe) throw new Error('Cargo did not report the Windows installer probe');
-      const runtime = buildWindowsRuntime([
-        ...cargo, 'rustc', '-p', 'windshare-desktop', '--lib', '--crate-type', 'cdylib', ...buildOptions,
-      ]);
+    if (windows) {
       await copyFile(runtime, join(staging, 'windshare_desktop.dll'));
       await copyFile(artifacts.probe, join(staging, 'windshare-probe.exe'));
       const identityDirectory = join(staging, 'identity');
-      await writeWindowsManifests(identityDirectory, windowsConfig);
-      const isSparseMsix = windowsConfig.registrationMode === 'sparse-msix';
+      await writeWindowsManifests(identityDirectory, windowsTarget.config);
+      const isSparseMsix = windows.plan.payloadKind !== 'classic';
       const assetArgs = [
         ...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
@@ -251,10 +251,10 @@ async function packageDesktop(plan) {
       const payloadPrepArgs = [
         '-NoProfile', '-ExecutionPolicy', 'Bypass',
         '-File', join(desktop, 'install', 'windows', 'prepare-payload.ps1'),
-        '-Directory', staging,
+        '-Directory', staging, '-SdkBin', windows.sdk.directory,
       ];
-      if (windowsPlan.signingThumbprint) {
-        payloadPrepArgs.push('-SigningThumbprint', windowsPlan.signingThumbprint);
+      if (windows.plan.signingThumbprint) {
+        payloadPrepArgs.push('-SigningThumbprint', windows.plan.signingThumbprint);
       }
       const payloadPrep = spawnSync('powershell.exe', payloadPrepArgs, { stdio: 'inherit' });
       if (payloadPrep.error || payloadPrep.status !== 0) {
@@ -288,17 +288,8 @@ async function packageDesktop(plan) {
       hash = await recordArtifactChecksum(archive);
     }
 
-    if (platform === 'win32') {
-      const built = await buildWindowsInstaller({
-        staging,
-        outputDir: outDir,
-        config: windowsConfig,
-        releaseVersion: windowsPlan.releaseVersion,
-        displayVersion: windowsPlan.displayVersion,
-        profile: windowsPlan.profile,
-        signingThumbprint: windowsPlan.signingThumbprint,
-        isccPath,
-      });
+    if (windows) {
+      const built = await buildWindowsInstaller({ ...windows, ...windowsTarget, staging, outputDir: outDir });
       installer = built.installerPath;
       installerSha256 = await recordArtifactChecksum(installer, built.filename);
     }
@@ -326,9 +317,9 @@ async function packageDesktop(plan) {
     ...(installer ? {
       installer,
       installerSha256,
-      registrationMode: windowsConfig.registrationMode,
-      ...(windowsConfig.sparsePackageMode ? { sparsePackageMode: windowsConfig.sparsePackageMode } : {}),
-      signed: Boolean(windowsPlan.signingThumbprint),
+      architecture: windowsTarget.config.architecture,
+      payloadKind: windows.plan.payloadKind,
+      signed: Boolean(windows.plan.signingThumbprint),
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),

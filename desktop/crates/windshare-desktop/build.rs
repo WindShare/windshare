@@ -25,6 +25,7 @@ mod windows_resources {
             "WINDSHARE_RELEASE_VERSION",
             "WINDSHARE_INSTALL_CHANNEL",
             "ProgramFiles(x86)",
+            "WINDSHARE_WINDOWS_SDK_BIN",
             "WindowsSdkDir",
             "WindowsSDKVersion",
         ] {
@@ -103,6 +104,11 @@ mod windows_resources {
     }
 
     fn locate_rc(sdk_arches: &[&str]) -> PathBuf {
+        // Packaging has already selected a complete host toolset. Standalone Cargo
+        // builds only need rc.exe and must keep working with a partial SDK.
+        if let Some(bin) = env::var_os("WINDSHARE_WINDOWS_SDK_BIN") {
+            return PathBuf::from(bin).join("rc.exe");
+        }
         if let Ok(sdk_dir) = env::var("WindowsSdkDir") {
             if let Ok(sdk_version) = env::var("WindowsSDKVersion") {
                 for sdk_arch in sdk_arches {

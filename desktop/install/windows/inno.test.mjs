@@ -3,11 +3,12 @@ import test from 'node:test';
 import { renderInnoScript } from './inno.mjs';
 import { resolveWindowsPackagingPlan } from './plan.mjs';
 
-function render(options) {
-  const { config, displayVersion } = resolveWindowsPackagingPlan(options);
+function render({ architecture = 'x64', ...options }) {
+  const plan = resolveWindowsPackagingPlan(options);
+  const { config } = plan.forTarget(architecture);
   return renderInnoScript({
     config,
-    displayVersion,
+    displayVersion: plan.displayVersion,
     stagingDir: 'C:\\stage',
     outputDir: 'C:\\out',
     outputBaseName: 'windshare-desktop',

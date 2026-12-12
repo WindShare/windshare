@@ -1,18 +1,11 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { selectNewestSdkTool } from './build-installer.mjs';
-import {
-  packagedAppUserModelId,
-  releaseVersionToWindowsVersion,
-  resolveFourPartWindowsVersion,
-  windowsPackageMetadata,
-  writeWindowsManifests,
-} from './metadata.mjs';
-import { resolveWindowsPackagingPlan, windowsInstallerFilename } from './plan.mjs';
+import { packagedAppUserModelId, writeWindowsManifests } from './metadata.mjs';
+import { resolveWindowsPackagingPlan } from './plan.mjs';
 
 test('sparse shortcut IDs match the Windows package family and manifest application', () => {
   // Windows Calculator provides a known publisher ID independent of our encoder.
@@ -23,65 +16,37 @@ test('sparse shortcut IDs match the Windows package family and manifest applicat
   }), 'Microsoft.WindowsCalculator_8wekyb3d8bbwe!App');
 });
 
+const signed = { signingThumbprint: '0123456789ABCDEF', publisher: 'CN=Official Publisher' };
+const sparse = { registrationMode: 'sparse-msix' };
+const official = { channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2' };
+
+function metadata(options, arch = 'x64') {
+  return resolveWindowsPackagingPlan(options).forTarget(arch).config;
+}
+
 test('development and release installations have distinct identities', async () => {
-  const development = windowsPackageMetadata({ registrationMode: 'sparse-msix', version: '0.1.0.1' });
-  const signedDevelopment = windowsPackageMetadata({
-    channel: 'development',
-    registrationMode: 'sparse-msix',
-    sparsePackageMode: 'signed-msix',
-    publisher: 'CN=Dev Test Cert',
-    version: '0.1.0.1',
-  });
-  const devDefault = windowsPackageMetadata({ version: '0.1.0.1' });
-  const release = windowsPackageMetadata({ channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher', version: '1.0.0.0' });
-  const classicRelease = windowsPackageMetadata({ channel: 'release', registrationMode: 'classic', version: '1.0.0.0' });
-  assert.equal(devDefault.registrationMode, 'classic');
-  assert.equal(devDefault.sparsePackageMode, null);
+  const development = metadata(sparse);
+  const signedDevelopment = metadata({ ...sparse, ...signed });
+  const devDefault = metadata({});
+  const release = metadata({ ...official, ...sparse, ...signed });
+  const classicRelease = metadata(official);
+  assert.equal(devDefault.payloadKind, 'classic');
   assert.equal(devDefault.publisher, null);
-  assert.equal(development.sparsePackageMode, 'development-manifest');
-  assert.equal(signedDevelopment.sparsePackageMode, 'signed-msix');
-  assert.equal(signedDevelopment.publisher, 'CN=Dev Test Cert');
-  assert.equal(release.sparsePackageMode, 'signed-msix');
-  assert.equal(classicRelease.sparsePackageMode, null);
-  assert.notEqual(development.name, release.name);
-  assert.notEqual(development.clsid, release.clsid);
-  assert.notEqual(development.publisher, release.publisher);
-  assert.notEqual(development.verbKey, release.verbKey);
-  assert.notEqual(development.innoAppId, release.innoAppId);
+  assert.equal(development.payloadKind, 'manifest');
+  assert.equal(signedDevelopment.payloadKind, 'msix');
+  assert.equal(signedDevelopment.publisher, signed.publisher);
+  assert.equal(release.payloadKind, 'msix');
+  assert.equal(classicRelease.payloadKind, 'classic');
+  assert.equal(classicRelease.publisher, null);
+  assert.equal('signingThumbprint' in release, false);
+  for (const key of ['name', 'clsid', 'publisher', 'verbKey', 'innoAppId']) {
+    assert.notEqual(development[key], release[key], key);
+  }
   assert.equal(release.installSubdir, 'WindShare Desktop');
   assert.equal(development.installSubdir, 'WindShare Desktop Dev');
-  // Release and development install directories must remain siblings (never nested).
-  assert.equal(development.installSubdir.startsWith(`${release.installSubdir}\\`), false);
   assert.equal(classicRelease.clsid, release.clsid);
   assert.equal(classicRelease.innoAppId, release.innoAppId);
-  assert.equal(classicRelease.publisher, null);
-  assert.equal(classicRelease.registrationMode, 'classic');
-  assert.equal(releaseVersionToWindowsVersion('v0.2.15'), '0.2.15.0');
-  assert.equal(resolveFourPartWindowsVersion({ packageVersion: '0.2.15.0', releaseVersion: 'v0.2.15' }), '0.2.15.0');
-  assert.throws(
-    () => resolveFourPartWindowsVersion({ packageVersion: '1.2.3.4', releaseVersion: 'v0.2.15' }),
-    /Conflicting/u,
-  );
-  for (const badVersion of ['0.2.15', 'v01.2.3', 'v1.2.3.4', 'v1.65536.0']) {
-    assert.throws(() => releaseVersionToWindowsVersion(badVersion));
-  }
-  for (const options of [
-    { channel: 'release' },
-    { channel: 'release', registrationMode: 'sparse-msix', publisher: 'CN=Official Publisher' },
-    { channel: 'release', registrationMode: 'sparse-msix', version: '1.0.0.0' },
-    { channel: 'release', registrationMode: 'classic' },
-    { channel: 'release', registrationMode: 'classic', version: '1.0.0.0', publisher: 'CN=Unexpected' },
-    { registrationMode: 'classic', sparsePackageMode: 'development-manifest', version: '0.1.0.1' },
-    { channel: 'release', registrationMode: 'sparse-msix', sparsePackageMode: 'development-manifest', version: '1.0.0.0' },
-    { channel: 'development', registrationMode: 'sparse-msix', sparsePackageMode: 'signed-msix', version: '0.1.0.1' },
-    { channel: 'development', registrationMode: 'sparse-msix', publisher: 'CN=Unexpected', version: '0.1.0.1' },
-    { channel: 'development', registrationMode: 'sparse-msix', sparsePackageMode: 'unknown', version: '0.1.0.1' },
-    { registrationMode: 'unknown' },
-    { version: '1.0.65536.0' },
-    { architecture: 'ia32' },
-  ]) {
-    assert.throws(() => windowsPackageMetadata(options));
-  }
+  assert.throws(() => metadata({}, 'ia32'), /architecture/u);
 
   const stage = await mkdtemp(join(tmpdir(), 'windshare-win-identity-'));
   try {
@@ -114,135 +79,48 @@ test('development and release installations have distinct identities', async () 
   }
 });
 
-test('Windows packaging planner keeps channels, registration modes, signing, and filenames orthogonal', () => {
-  const devDefault = resolveWindowsPackagingPlan({ channel: 'development' });
-  assert.equal(devDefault.config.registrationMode, 'classic');
-  assert.equal(devDefault.config.installSubdir, 'WindShare Desktop Dev');
-  assert.equal(devDefault.explicitVersion, false);
+test('explicit versions match the Windows resource compiler inputs', async () => {
+  const { versions } = JSON.parse(await readFile(new URL('./contract/vectors.json', import.meta.url), 'utf8'));
+  for (const { expected, ...options } of versions) {
+    const resolve = () => resolveWindowsPackagingPlan({ registrationMode: 'classic', ...options });
+    if (expected === null) assert.throws(resolve, JSON.stringify(options));
+    else assert.equal(resolve().version, expected);
+  }
+  assert.equal(resolveWindowsPackagingPlan({}).explicitVersion, false);
+  assert.equal(resolveWindowsPackagingPlan(sparse).explicitVersion, false);
+  const stamped = resolveWindowsPackagingPlan(official);
+  assert.equal(stamped.version, '0.3.2.0');
+  assert.equal(stamped.displayVersion, '0.3.2');
+  assert.equal(stamped.explicitVersion, true);
+  const local = resolveWindowsPackagingPlan({ packageVersion: '0.3.2.1' });
+  assert.equal(local.explicitVersion, true);
+  assert.equal(local.displayVersion, '0.3.2.1');
+});
 
-  const devSparse = resolveWindowsPackagingPlan({
-    channel: 'development',
-    registrationMode: 'sparse-msix',
-  });
-  assert.equal(devSparse.config.registrationMode, 'sparse-msix');
-  assert.equal(devSparse.config.sparsePackageMode, 'development-manifest');
-  assert.equal(devSparse.config.installSubdir, 'WindShare Desktop Dev');
-  assert.equal(devSparse.explicitVersion, false);
-
-  const signedDevSparse = resolveWindowsPackagingPlan({
-    channel: 'development',
-    registrationMode: 'sparse-msix',
-    signingThumbprint: '0123456789ABCDEF',
-    publisher: 'CN=WindShare CI Test',
-  });
-  assert.equal(signedDevSparse.config.sparsePackageMode, 'signed-msix');
-  assert.equal(signedDevSparse.config.publisher, 'CN=WindShare CI Test');
-  assert.equal(signedDevSparse.signingThumbprint, '0123456789ABCDEF');
-
-  const signedRelease = resolveWindowsPackagingPlan({
-    channel: 'release',
-    registrationMode: 'sparse-msix',
-    releaseVersion: 'v0.4.0',
-    signingThumbprint: '0123456789ABCDEF',
-    publisher: 'CN=WindShare Foundation',
-  });
-  assert.equal(signedRelease.config.registrationMode, 'sparse-msix');
-  assert.equal(signedRelease.config.sparsePackageMode, 'signed-msix');
-
-  assert.equal(
-    windowsInstallerFilename({
-      releaseVersion: null,
-      goArch: 'amd64',
-      profile: 'debug',
-      channel: 'development',
-      registrationMode: 'sparse-msix',
-    }),
-    'windshare-desktop-windows-amd64-debug-sparse-msix.exe',
-  );
-  // Unstamped release installers never collide with development filenames.
-  assert.equal(
-    windowsInstallerFilename({
-      releaseVersion: null,
-      goArch: 'amd64',
-      profile: 'release',
-      channel: 'release',
-      registrationMode: 'classic',
-    }),
-    'windshare-desktop-release-windows-amd64-release-classic.exe',
-  );
-
-  for (const [options, expectedVersion, expectedProfile] of [
-    [{ channel: 'development', packageVersion: '0.3.2.0' }, '0.3.2.0', 'release'],
-    [{ channel: 'release', profile: 'release', registrationMode: 'classic', packageVersion: '0.3.2.0' }, '0.3.2.0', 'release'],
-    [{ channel: 'release', profile: 'debug', registrationMode: 'classic', packageVersion: '0.3.2.0' }, '0.3.2.0', 'debug'],
+test('the filename follows the validated channel, tag, profile and payload architecture', () => {
+  const localRelease = { channel: 'release', registrationMode: 'classic', packageVersion: '1.2.3.0' };
+  for (const [options, arch, name] of [
+    [official, 'x64', 'windshare-desktop-v0.3.2-windows-amd64.exe'],
+    [{ ...official, ...sparse, ...signed }, 'arm64', 'windshare-desktop-v0.3.2-windows-arm64.exe'],
+    [localRelease, 'x64', 'windshare-desktop-release-windows-amd64-release-classic.exe'],
+    [{ ...localRelease, profile: 'debug' }, 'x64', 'windshare-desktop-release-windows-amd64-debug-classic.exe'],
+    [{ profile: 'debug' }, 'x64', 'windshare-desktop-windows-amd64-debug.exe'],
+    [{ ...sparse, profile: 'debug' }, 'x64', 'windshare-desktop-windows-amd64-debug-sparse-msix.exe'],
   ]) {
     const plan = resolveWindowsPackagingPlan(options);
-    assert.equal(plan.config.version, expectedVersion);
-    assert.equal(plan.displayVersion, expectedVersion);
-    assert.equal(plan.profile, expectedProfile);
-    assert.equal(plan.explicitVersion, true);
-    assert.equal(plan.releaseVersion, null);
+    assert.equal(plan.forTarget(arch).filename, name);
   }
-  assert.equal(
-    windowsInstallerFilename({
-      releaseVersion: null,
-      goArch: 'amd64',
-      profile: 'debug',
-      channel: 'release',
-      registrationMode: 'classic',
-    }),
-    'windshare-desktop-release-windows-amd64-debug-classic.exe',
-  );
+});
 
-  const unsignedRelease = resolveWindowsPackagingPlan({
-    channel: 'release',
-    profile: 'release',
-    registrationMode: 'classic',
-    releaseVersion: 'v0.3.2',
-    architecture: 'x64',
-  });
-  assert.equal(unsignedRelease.config.registrationMode, 'classic');
-  assert.equal(unsignedRelease.config.version, '0.3.2.0');
-  assert.equal(unsignedRelease.displayVersion, '0.3.2');
-  assert.equal(unsignedRelease.explicitVersion, true);
-  assert.equal(unsignedRelease.releaseVersion, 'v0.3.2');
-  assert.equal(
-    windowsInstallerFilename({
-      releaseVersion: unsignedRelease.releaseVersion,
-      goArch: unsignedRelease.config.goArch,
-      profile: unsignedRelease.profile,
-      channel: unsignedRelease.config.channel,
-      registrationMode: unsignedRelease.config.registrationMode,
-    }),
-    'windshare-desktop-v0.3.2-windows-amd64.exe',
-  );
-  assert.equal(
-    windowsInstallerFilename({ releaseVersion: null, goArch: 'amd64', profile: 'debug' }),
-    'windshare-desktop-windows-amd64-debug.exe',
-  );
-
-  for (const options of [
-    { channel: 'development', signingThumbprint: '0123456789ABCDEF' },
-    { channel: 'release', profile: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', signingThumbprint: '0123456789ABCDEF' },
-  ]) {
-    const signedClassic = resolveWindowsPackagingPlan(options);
-    assert.equal(signedClassic.config.registrationMode, 'classic');
-    assert.equal(signedClassic.config.sparsePackageMode, null);
-    assert.equal(signedClassic.config.publisher, null);
-    assert.equal(signedClassic.signingThumbprint, '0123456789ABCDEF');
+test('signing is optional for Classic and required for release Sparse packages', () => {
+  for (const options of [{}, official]) {
+    const plan = resolveWindowsPackagingPlan({ ...options, signingThumbprint: signed.signingThumbprint });
+    assert.equal(plan.payloadKind, 'classic');
+    assert.equal(plan.signingThumbprint, signed.signingThumbprint);
   }
-
-  // Official versioned filenames must never be produced for development or debug builds,
-  // and filename validation must still check channel/profile/mode when releaseVersion is set.
-  for (const [args, pattern] of [
-    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'release', channel: 'development' }, /requires channel "release"/u],
-    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'debug', channel: 'release' }, /requires Cargo "release" profile/u],
-    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'invalid', channel: 'release' }, /Unsupported desktop profile/u],
-    [{ releaseVersion: 'v0.3.2', goArch: 'amd64', profile: 'release', channel: 'release', registrationMode: 'unknown' }, /Unsupported Windows registration mode/u],
-  ]) {
-    assert.throws(() => windowsInstallerFilename(args), pattern);
-  }
-
+  assert.throws(() => resolveWindowsPackagingPlan({ ...official, profile: 'invalid' }), /profile/u);
+  assert.throws(() => resolveWindowsPackagingPlan({ ...official, registrationMode: 'unknown' }), /registration mode/u);
+  assert.throws(() => resolveWindowsPackagingPlan({ channel: 'release', registrationMode: 'classic' }), /version/u);
   // Enforce orthogonal channel/registration/release-stamp invariants without silent downgrades.
   for (const [options, pattern] of [
     [{ channel: 'development', releaseVersion: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
@@ -259,25 +137,5 @@ test('Windows packaging planner keeps channels, registration modes, signing, and
     [{ channel: 'release', registrationMode: 'classic', releaseVersion: 'v0.3.2', packageVersion: '9.9.9.0' }, /Conflicting/u],
   ]) {
     assert.throws(() => resolveWindowsPackagingPlan(options), pattern);
-  }
-});
-
-test('Windows SDK tool selector picks the newest matching host architecture binary', async () => {
-  const sdkStage = await mkdtemp(join(tmpdir(), 'windshare-win-sdk-'));
-  try {
-    const oldX64 = join(sdkStage, '10.0.19041.0', 'x64');
-    const newX64 = join(sdkStage, '10.0.26100.0', 'x64');
-    const newArm64 = join(sdkStage, '10.0.26100.0', 'arm64');
-    await mkdir(oldX64, { recursive: true });
-    await mkdir(newX64, { recursive: true });
-    await mkdir(newArm64, { recursive: true });
-    await writeFile(join(oldX64, 'signtool.exe'), 'old');
-    await writeFile(join(newX64, 'signtool.exe'), 'new-x64');
-    await writeFile(join(newArm64, 'signtool.exe'), 'new-arm64');
-    assert.equal(selectNewestSdkTool(sdkStage, 'signtool.exe', 'x64'), join(newX64, 'signtool.exe'));
-    assert.equal(selectNewestSdkTool(sdkStage, 'signtool.exe', 'arm64'), join(newArm64, 'signtool.exe'));
-    assert.equal(selectNewestSdkTool(sdkStage, 'missing.exe', 'x64'), null);
-  } finally {
-    await rm(sdkStage, { recursive: true, force: true });
   }
 });

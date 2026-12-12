@@ -26,10 +26,10 @@ export function desktopArtifacts(messages) {
   return { executable, hostDirectory: output, ...(shell ? { shell } : {}), ...(probe ? { probe } : {}) };
 }
 
-function cargoMessages(command) {
+function cargoMessages(command, env) {
   if (!command.length) throw new Error('Expected a Cargo build command');
   const build = spawnSync(command[0], [...command.slice(1), '--message-format=json-render-diagnostics'], {
-    stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: MAX_CARGO_OUTPUT_BYTES,
+    env, stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: MAX_CARGO_OUTPUT_BYTES,
   });
   if (build.error) throw build.error;
   const messages = build.stdout.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line));
@@ -44,8 +44,8 @@ function cargoMessages(command) {
 
 // Only the Windows installer needs a dynamic desktop. Normal builds link the
 // same library directly, with no extra artifacts or runtime dependencies.
-export function buildWindowsRuntime(command) {
-  const runtime = cargoMessages(command).find(message =>
+export function buildWindowsRuntime(command, env) {
+  const runtime = cargoMessages(command, env).find(message =>
     message.reason === 'compiler-artifact' && !message.profile.test &&
     message.target.name === 'windshare_desktop' && message.target.kind.includes('cdylib'))
     ?.filenames?.find(path => path.endsWith('.dll'));
@@ -53,9 +53,9 @@ export function buildWindowsRuntime(command) {
   return runtime;
 }
 
-export async function buildDesktop(command) {
+export async function buildDesktop(command, env = process.env) {
   if (!hostLibrary) throw new Error('Unsupported desktop platform');
-  const { executable, hostDirectory, shell, probe } = desktopArtifacts(cargoMessages(command));
+  const { executable, hostDirectory, shell, probe } = desktopArtifacts(cargoMessages(command, env));
   // Cargo's intermediate layout is private; its messages bind the library from
   // this build to the executable, including fresh builds and custom target dirs.
   const library = join(dirname(executable), hostLibrary);

@@ -6,43 +6,26 @@ use super::build_windows::{
 use std::path::PathBuf;
 
 #[test]
-fn resolves_windows_version_and_rejects_conflicts() {
-    assert_eq!(
-        resolve_windows_version("development", Some("1.2.3.4"), None, "0.1.0"),
-        Ok(WindowsVersion {
-            major: 1,
-            minor: 2,
-            patch: 3,
-            build: 4,
-        })
-    );
-    assert_eq!(
-        resolve_windows_version("release", Some("1.2.3.4"), None, "0.1.0"),
-        Ok(WindowsVersion {
-            major: 1,
-            minor: 2,
-            patch: 3,
-            build: 4,
-        })
-    );
-    assert_eq!(
-        resolve_windows_version("release", Some("0.2.15.0"), Some("v0.2.15"), "0.1.0"),
-        Ok(WindowsVersion {
-            major: 0,
-            minor: 2,
-            patch: 15,
-            build: 0,
-        })
-    );
-    assert_eq!(
-        resolve_windows_version("release", None, Some("v0.2.15"), "0.1.0"),
-        Ok(WindowsVersion {
-            major: 0,
-            minor: 2,
-            patch: 15,
-            build: 0,
-        })
-    );
+fn explicit_versions_match_windows_packaging() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../install/windows/contract/vectors.json")).unwrap();
+    for case in vectors["versions"].as_array().unwrap() {
+        let resolved = resolve_windows_version(
+            case["channel"].as_str().unwrap(),
+            case["packageVersion"].as_str(),
+            case["releaseVersion"].as_str(),
+            "0.1.0",
+        );
+        assert_eq!(
+            resolved.ok().map(WindowsVersion::dot_separated).as_deref(),
+            case["expected"].as_str(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn unstamped_development_builds_keep_the_cargo_version() {
     assert_eq!(
         resolve_windows_version("development", Some("  "), Some(""), "0.1.0"),
         Ok(WindowsVersion {
@@ -52,20 +35,6 @@ fn resolves_windows_version_and_rejects_conflicts() {
             build: 0,
         })
     );
-    for invalid in [
-        resolve_windows_version("development", None, Some("v0.2.15"), "0.1.0"),
-        resolve_windows_version("development", Some("0.2.15.0"), Some("v0.2.15"), "0.1.0"),
-        resolve_windows_version("staging", Some("1.2.3.4"), None, "0.1.0"),
-        resolve_windows_version("release", Some("1.2.3.4"), Some("v9.9.9"), "0.1.0"),
-        resolve_windows_version("release", Some("1.2.3"), None, "0.1.0"),
-        resolve_windows_version("release", Some("1.2.65536.0"), None, "0.1.0"),
-        resolve_windows_version("release", Some("01.2.3.4"), None, "0.1.0"),
-        resolve_windows_version("release", None, Some("1.2.3"), "0.1.0"),
-        resolve_windows_version("release", None, Some("v01.2.3"), "0.1.0"),
-        resolve_windows_version("release", None, Some("v1.2.3.4"), "0.1.0"),
-    ] {
-        assert!(invalid.is_err(), "expected error, got {invalid:?}");
-    }
 }
 
 #[test]

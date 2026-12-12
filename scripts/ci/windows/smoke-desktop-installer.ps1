@@ -243,8 +243,21 @@ try {
 
     $windshareExe = Join-Path $installDir 'windshare.exe'
     $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($windshareExe)
-    if ($expectedFileVersion -and ($versionInfo.FileVersion -cne $expectedFileVersion)) {
-        throw "windshare.exe FileVersion = '$($versionInfo.FileVersion)', expected '$expectedFileVersion'"
+    # Inno pads its string resource. Compare the numeric PE version to the published
+    # generation even when a development build reuses Cargo's stable application version.
+    $setupVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($installerPath).FileVersionRaw.ToString()
+    $publishedVersion = (Split-Path -Leaf $payload).Split('-')[0]
+    if ($setupVersion -cne $publishedVersion) {
+        throw "Setup version '$setupVersion' differs from the published version '$publishedVersion'"
+    }
+    if ($expectedFileVersion) {
+        $probe = Join-Path $payload 'windshare-probe.exe'
+        foreach ($path in @($installerPath, $windshareExe, $probe)) {
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+            if ($info.FileVersionRaw.ToString() -cne $expectedFileVersion -or $info.FileVersion.Trim() -cne $expectedFileVersion) {
+                throw "$path FileVersion = '$($info.FileVersion)', expected '$expectedFileVersion'"
+            }
+        }
     }
     if ($versionInfo.ProductName -cne 'WindShare') {
         throw "windshare.exe ProductName = '$($versionInfo.ProductName)', expected 'WindShare'"
@@ -286,17 +299,14 @@ try {
         if ($metadata.channel -cne $Channel) {
             throw "Unexpected installed identity channel: $($metadata.channel) (expected $Channel)"
         }
-        if ($metadata.registrationMode -cne 'sparse-msix') {
-            throw "Unexpected installed registrationMode: $($metadata.registrationMode) (expected sparse-msix)"
-        }
-        if ($metadata.sparsePackageMode -ceq 'signed-msix') {
+        if ($metadata.payloadKind -ceq 'msix') {
             if (-not (Test-Path -LiteralPath (Join-Path $payload 'identity.msix') -PathType Leaf)) {
                 throw 'Missing identity.msix in signed-msix install'
             }
             if (Test-Path -LiteralPath (Join-Path $payload 'identity\AppxManifest.xml')) {
                 throw 'Unexpected loose identity\AppxManifest.xml in signed-msix install'
             }
-        } elseif ($metadata.sparsePackageMode -ceq 'development-manifest') {
+        } elseif ($metadata.payloadKind -ceq 'manifest') {
             if (-not (Test-Path -LiteralPath (Join-Path $payload 'identity\AppxManifest.xml') -PathType Leaf)) {
                 throw 'Missing identity\AppxManifest.xml in development-manifest install'
             }
@@ -304,7 +314,7 @@ try {
                 throw 'Unexpected identity.msix in development-manifest install'
             }
         } else {
-            throw "Unsupported installed sparsePackageMode: $($metadata.sparsePackageMode)"
+            throw "Unsupported installed payloadKind: $($metadata.payloadKind)"
         }
         $idCheck = Start-Process -FilePath $windshareExe -ArgumentList @('--identity-check') -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
         if ($idCheck.ExitCode -ne 0) {

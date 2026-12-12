@@ -1,54 +1,21 @@
 param(
     [Parameter(Mandatory)][string]$Directory,
-    [string]$SigningThumbprint = $env:WINDSHARE_SIGNING_THUMBPRINT
+    [Parameter(Mandatory)][string]$SdkBin,
+    [string]$SigningThumbprint
 )
 $ErrorActionPreference = 'Stop'
-$SigningThumbprint = if ($null -eq $SigningThumbprint) { '' } else { $SigningThumbprint.Trim() }
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
 $metadata = Get-Content -LiteralPath (Join-Path $Directory 'identity/identity.json') -Raw | ConvertFrom-Json
-if (-not ($metadata.PSObject.Properties['registrationMode']) -or ($metadata.registrationMode -notin @('classic', 'sparse-msix'))) {
-    throw "Invalid or missing registrationMode in identity.json: $($metadata.registrationMode)"
-}
-$registrationMode = [string]$metadata.registrationMode
+$kind = $metadata.payloadKind
+if ($kind -cnotin @('classic', 'manifest', 'msix')) { throw "Invalid Windows payload kind: $kind" }
 $requiredPayloadBinaries = @('windshare-probe.exe', 'windshare.exe', 'windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll')
 foreach ($binary in $requiredPayloadBinaries) {
     if (-not (Test-Path -LiteralPath (Join-Path $Directory $binary) -PathType Leaf)) {
         throw "Required Windows payload binary is missing: $binary"
     }
 }
-$archCandidates = if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [Runtime.InteropServices.Architecture]::Arm64) {
-    @('arm64', 'x64')
-} else {
-    @('x64')
-}
-$sdkBases = @()
-if ($env:WindowsSdkDir) {
-    $sdkBases += (Join-Path $env:WindowsSdkDir 'bin')
-}
-if (${env:ProgramFiles(x86)}) {
-    $sdkBases += (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin')
-}
-$tools = $null
-foreach ($sdkBase in $sdkBases) {
-    if (-not (Test-Path -LiteralPath $sdkBase -PathType Container)) { continue }
-    $versions = Get-ChildItem -LiteralPath $sdkBase -Directory |
-        Where-Object { $_.Name -match '^10\.0\.\d+\.0$' } |
-        Sort-Object { [version]$_.Name } -Descending
-    foreach ($sdk in $versions) {
-        foreach ($arch in $archCandidates) {
-            $candidateDir = Join-Path $sdk.FullName $arch
-            if (Test-Path -LiteralPath (Join-Path $candidateDir 'mt.exe') -PathType Leaf) {
-                $tools = $candidateDir
-                break
-            }
-        }
-        if ($tools) { break }
-    }
-    if ($tools) { break }
-}
-if (!$tools) { throw 'Windows SDK packaging tools (mt.exe) are required' }
 function Invoke-Sdk([string]$Tool, [string[]]$Arguments) {
-    & (Join-Path $tools $Tool) @Arguments
+    & (Join-Path $SdkBin $Tool) @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Tool failed with exit code $LASTEXITCODE" }
 }
 function Invoke-PayloadSigning([string]$Thumbprint, [string]$ExpectedPublisher = '') {
@@ -70,7 +37,7 @@ try {
 } finally {
     if (Test-Path -LiteralPath $baseline) { Remove-Item -LiteralPath $baseline }
 }
-if ($registrationMode -eq 'classic') {
+if ($kind -ceq 'classic') {
     $signed = $false
     if ($SigningThumbprint) {
         # Authenticode-sign PE binaries after mt.exe embeds windshare.manifest so resource edits never invalidate signatures.
@@ -80,10 +47,6 @@ if ($registrationMode -eq 'classic') {
     Write-Output "event=windows_payload_prepared mode=classic signed=$($signed.ToString().ToLowerInvariant()) channel=$($metadata.channel)"
     return
 }
-if (-not ($metadata.PSObject.Properties['sparsePackageMode']) -or ($metadata.sparsePackageMode -notin @('signed-msix', 'development-manifest'))) {
-    throw "Invalid or missing sparsePackageMode in identity.json: $($metadata.sparsePackageMode)"
-}
-$sparsePackageMode = [string]$metadata.sparsePackageMode
 # Sparse packages resolve visual resources from the external content root, not the
 # identity manifest directory. The index must live beside the executable and Assets.
 $identityDirectory = Join-Path $Directory 'identity'
@@ -109,7 +72,7 @@ try {
     # Keep MakePRI's input as the exact asset receipt for this generation, even across mode changes.
     if (Test-Path -LiteralPath $resourceConfig) { Remove-Item -LiteralPath $resourceConfig }
 }
-if ($sparsePackageMode -eq 'development-manifest') {
+if ($kind -ceq 'manifest') {
     if ($metadata.channel -ne 'development') {
         throw 'Development manifest packaging is only allowed for the development channel'
     }
@@ -118,7 +81,7 @@ if ($sparsePackageMode -eq 'development-manifest') {
     }
     # Loose-manifest Developer Mode registration (Add-AppxPackage -Register AppxManifest.xml)
     # neither consumes identity.msix nor trusts ephemeral self-signed signatures.
-    Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=development-manifest signed=false channel=$($metadata.channel)"
+    Write-Output "event=windows_payload_prepared mode=manifest signed=false channel=$($metadata.channel)"
     return
 }
 if (!$SigningThumbprint) {
@@ -138,4 +101,4 @@ try {
     if (Test-Path -LiteralPath $msixStage) { Remove-Item -LiteralPath $msixStage -Recurse -Force }
 }
 Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $SigningThumbprint, '/s', 'My', (Join-Path $Directory 'identity.msix'))
-Write-Output "event=windows_payload_prepared mode=sparse-msix sparse_mode=signed-msix signed=true channel=$($metadata.channel)"
+Write-Output "event=windows_payload_prepared mode=msix signed=true channel=$($metadata.channel)"
