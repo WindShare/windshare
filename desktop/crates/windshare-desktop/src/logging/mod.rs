@@ -8,6 +8,7 @@ use std::{
 use tracing_appender::non_blocking::{ErrorCounter, WorkerGuard};
 
 const LOG_QUEUE_CAPACITY: usize = 1024;
+pub const DEFAULT_FILTER: &str = "windshare=info";
 
 static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 
@@ -62,7 +63,13 @@ impl Write for Writer {
 }
 
 pub fn start() -> Logging {
-    let file = dirs::cache_dir()
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| DEFAULT_FILTER.into());
+    start_with(dirs::cache_dir(), filter)
+}
+
+pub fn start_with(cache: Option<PathBuf>, filter: tracing_subscriber::EnvFilter) -> Logging {
+    let file = cache
         .ok_or_else(|| io::Error::other("user cache directory unavailable"))
         .and_then(|cache| {
             let directory = cache.join("WindShare").join("logs");
@@ -82,14 +89,21 @@ pub fn start() -> Logging {
         .lossy(true)
         .finish(writer);
     let dropped = writer.error_counter();
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "windshare=info".into());
-    tracing_subscriber::fmt()
+    if let Err(error) = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(writer)
         .with_ansi(false)
         .with_target(false)
-        .init();
+        .try_init()
+    {
+        eprintln!("desktop.log_unavailable error={error}");
+    } else {
+        tracing::debug!(
+            event = "desktop.logging_started",
+            pid = std::process::id(),
+            file_logging = directory().is_some(),
+        );
+    }
     Logging {
         worker: Some(guard),
         dropped,

@@ -1,6 +1,11 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod logging;
+#[cfg(windows)]
+mod private_fs;
+
+#[cfg(windows)]
 use gpui as _; // Retain GPUI's Windows manifest on the process image.
 #[cfg(windows)]
 use libloading::Library;
@@ -78,7 +83,14 @@ fn main() -> ExitCode {
         matches!(&startup, StartupMode::Standard(args) if args.kind() == LaunchKind::Diagnostic);
     let result = env::current_exe()
         .map_err(BootstrapError::Launch)
-        .and_then(|exe| start(&exe, diagnostic, share_target::handle_activation));
+        .and_then(|exe| {
+            start(
+                &exe,
+                diagnostic,
+                logging::start,
+                share_target::handle_activation,
+            )
+        });
     result.unwrap_or_else(|error| {
         let pid = std::process::id();
         let from_shell = matches!(startup, StartupMode::Dispatch { .. });
@@ -104,9 +116,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(windows)]
-fn start(
+fn start<LogGuard>(
     executable: &Path,
     diagnostic: bool,
+    start_logs: impl FnOnce() -> LogGuard,
     activate: impl FnOnce() -> anyhow::Result<Option<ExitCode>>,
 ) -> Result<ExitCode, BootstrapError> {
     type DesktopMain = unsafe extern "C" fn() -> i32;
@@ -117,8 +130,9 @@ fn start(
     let payload = match entry {
         installation::EntryPoint::Runtime(payload) => payload,
         installation::EntryPoint::ShareTarget { owner } => {
-            // Windows Share delivers its operation to the registered version's
-            // process. Acquire it there before handing off to the stable owner.
+            // This process owns acquisition on a separate MTA thread and exits
+            // without loading the runtime. Keep its subscriber alive through handoff.
+            let _logs = start_logs();
             if let Some(status) = activate().map_err(BootstrapError::Activation)? {
                 return Ok(status);
             }
