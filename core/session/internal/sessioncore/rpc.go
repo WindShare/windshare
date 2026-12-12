@@ -43,12 +43,6 @@ func (source *operationIDSource) New() (protocolsession.OperationID, error) {
 	return protocolsession.OperationID(source.counter), nil
 }
 
-// OperationObserver is the consumer contract for a long-lived request owner.
-type OperationObserver interface {
-	BindTerminalOwner(*TerminalOwner)
-	ObserveAuthenticatedOperationViolation(protocolsession.AuthenticatedOperationViolation)
-}
-
 type Requests struct {
 	runtime *Runtime
 	ids     operationIDSource
@@ -255,16 +249,12 @@ func (client *Requests) sendRequest(
 	call *Call,
 	message protocolsession.Message,
 ) error {
-	var violationObserver func(protocolsession.AuthenticatedOperationViolation)
-	if message.Kind() == protocolsession.MessagePeerOffer {
-		violationObserver = call.observeAuthenticatedOperationViolation
-	}
 	for {
 		if err := client.waitRequestCapacity(ctx, call); err != nil {
 			return protocolsession.MarkNotSent(err)
 		}
 		op, maxContinuations, hasLimit, releaseInFlight, err := client.runtime.operations.AdmitOutboundRequest(
-			message, violationObserver,
+			message, call.onViolation,
 		)
 		if err != nil {
 			if protocolsession.IsOperationCapacityError(err) {
