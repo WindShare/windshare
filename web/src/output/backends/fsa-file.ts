@@ -8,8 +8,7 @@ import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { fileRecordId, fromRangeTuples, maxRangeEnd, toRangeTuples, type FSADiskFingerprint, type ReceiveFileRecord } from '../store/types'
 import {
-  inspectFSALeaf, isUncommittedEmptyPlaceholder, matchesFSADiskFingerprint, readFSADiskFingerprint, readFSALeafFingerprint,
-  removeUncommittedEmptyPlaceholder, removeVerifiedFSALeaf,
+  inspectFSALeaf, matchesFSADiskFingerprint, readFSADiskFingerprint, readFSALeafFingerprint, removeVerifiedFSALeaf,
 } from './fsa-cleanup'
 
 // Cap the extra network and disk work of replaying an unpublished file after a transient native close failure.
@@ -23,7 +22,7 @@ export function destinationChanged(path: string, cause?: unknown): TransferFault
   return new FileDestinationConflictError(path, { cause })
 }
 
-async function readExistingFingerprint(handle: FileSystemFileHandle, path: string): Promise<FSADiskFingerprint> {
+export async function readDestinationFingerprint(handle: FileSystemFileHandle, path: string): Promise<FSADiskFingerprint> {
   return readFSADiskFingerprint(handle).catch((cause: unknown) => { throw destinationChanged(path, cause) })
 }
 
@@ -34,7 +33,7 @@ function verifyStoredExtent(fingerprint: FSADiskFingerprint, ranges: ReceiveFile
 export async function verifyExistingFSAFile(
   record: ReceiveFileRecord, handle: FileSystemFileHandle, path: string,
 ): Promise<ReceiveFileRecord> {
-  const disk = await readExistingFingerprint(handle, path)
+  const disk = await readDestinationFingerprint(handle, path)
   if (record.status === 'completed') {
     if (BigInt(disk.size) !== record.size) throw destinationChanged(path)
     return record
@@ -48,11 +47,12 @@ export async function verifyExistingFSAFile(
     { ...confirmed, handle, completedRanges: ranges, fsaDiskFingerprint: disk }
 }
 
-export type FSAFileOrigin =
-  | Readonly<{ kind: 'recorded'; record: ReceiveFileRecord }>
-  | Readonly<{ kind: 'fresh-placeholder'; openedAtMs: number }>
+type UnrecordedPlaceholder =
+  | Readonly<{ kind: 'fresh-placeholder'; fingerprint: FSADiskFingerprint }>
   | Readonly<{ kind: 'reclaimed-placeholder'; fingerprint: FSADiskFingerprint }>
   | Readonly<{ kind: 'reserved-placeholder'; fingerprint: FSADiskFingerprint; onReleased: () => void }>
+
+export type FSAFileOrigin = UnrecordedPlaceholder | Readonly<{ kind: 'recorded'; record: ReceiveFileRecord }>
 
 interface FSAFileOptions {
   taskId: string
@@ -72,13 +72,7 @@ interface ObservedPublication {
   readonly record: ReceiveFileRecord
 }
 
-type UnrecordedFile =
-  | Readonly<{ kind: 'fresh-placeholder'; openedAtMs: number; acquiredAtMs: number }>
-  | Readonly<{ kind: 'reclaimed-placeholder'; fingerprint: FSADiskFingerprint }>
-  | Readonly<{ kind: 'reserved-placeholder'; fingerprint: FSADiskFingerprint; onReleased: () => void }>
-  | Readonly<{ kind: 'published'; observed?: ObservedPublication }>
-
-type UnrecordedPlaceholder = Exclude<UnrecordedFile, { kind: 'published' }>
+type UnrecordedFile = UnrecordedPlaceholder | Readonly<{ kind: 'published'; observed?: ObservedPublication }>
 
 export class FSAOutputFile implements TransferOutputFile {
   readonly completedRanges: readonly ByteRange[]
@@ -97,17 +91,7 @@ export class FSAOutputFile implements TransferOutputFile {
     this.#options = options
     const prior = options.origin.kind === 'recorded' ? options.origin.record : undefined
     this.#checkpoint = prior
-    if (options.origin.kind === 'recorded') {
-      this.#unrecorded = undefined
-    } else if (options.origin.kind === 'fresh-placeholder') {
-      this.#unrecorded = {
-        kind: 'fresh-placeholder',
-        openedAtMs: options.origin.openedAtMs,
-        acquiredAtMs: Date.now(),
-      }
-    } else {
-      this.#unrecorded = options.origin
-    }
+    this.#unrecorded = options.origin.kind === 'recorded' ? undefined : options.origin
     this.completedRanges = fromRangeTuples(prior?.completedRanges ?? [])
     this.#savedBytes = coveredBytes(this.completedRanges)
     if (prior !== undefined) {
@@ -215,14 +199,8 @@ export class FSAOutputFile implements TransferOutputFile {
   ): Promise<'unverified' | 'missing' | 'changed' | 'recorded' | 'preserved' | 'removed'> {
     const { parentDir, handle } = this.#options
     const name = this.#options.physicalPath.at(-1)!
-    switch (file.kind) {
-      case 'fresh-placeholder':
-        return removeUncommittedEmptyPlaceholder(parentDir, name, handle, file.openedAtMs, file.acquiredAtMs)
-      case 'reclaimed-placeholder':
-        return removeVerifiedFSALeaf(parentDir, name, handle, file.fingerprint)
-      case 'published':
-        return this.#recoverPublication(file.observed)
-    }
+    if (file.kind === 'published') return this.#recoverPublication(file.observed)
+    return removeVerifiedFSALeaf(parentDir, name, handle, file.fingerprint)
   }
 
   async #recoverPublication(observed: ObservedPublication | undefined): Promise<'unverified' | 'missing' | 'changed' | 'recorded' | 'preserved' | 'removed'> {
@@ -307,9 +285,7 @@ export class FSAOutputFile implements TransferOutputFile {
       await writer.abort(cause)
       this.#writer = undefined
       const name = physicalPath.at(-1)!
-      const outcome = placeholder.kind === 'fresh-placeholder'
-        ? await removeUncommittedEmptyPlaceholder(parentDir, name, handle, placeholder.openedAtMs, placeholder.acquiredAtMs)
-        : await removeVerifiedFSALeaf(parentDir, name, handle, placeholder.fingerprint)
+      const outcome = await removeVerifiedFSALeaf(parentDir, name, handle, placeholder.fingerprint)
       emitOutputTrace(diagnostics?.trace, 'output_write', {
         backend: 'file_system_access', task_id: taskId, file_id: request.fileId,
         transition: 'fresh_publish_rejected', placeholder: outcome, error: classifyNativeError(cause),
@@ -351,15 +327,11 @@ export class FSAOutputFile implements TransferOutputFile {
   async #verifyPlaceholder(placeholder: UnrecordedPlaceholder): Promise<FSADiskFingerprint> {
     const { handle, displayPath } = this.#options
     try {
-      // A fresh handle has no earlier fingerprint. Use the same creation window as abort cleanup
-      // and avoid a second directory lookup for every new file in a tree.
+      // Fresh handles belong to this open attempt. Re-resolve adopted handles against their saved paths.
       const disk = placeholder.kind === 'fresh-placeholder'
-        ? await readExistingFingerprint(handle, displayPath)
+        ? await readDestinationFingerprint(handle, displayPath)
         : await this.#readCurrent()
-      const matches = placeholder.kind === 'fresh-placeholder'
-        ? isUncommittedEmptyPlaceholder(disk, placeholder.openedAtMs, placeholder.acquiredAtMs)
-        : matchesFSADiskFingerprint(disk, placeholder.fingerprint)
-      if (!matches) throw destinationChanged(displayPath)
+      if (!matchesFSADiskFingerprint(disk, placeholder.fingerprint)) throw destinationChanged(displayPath)
       return disk
     } catch (error) {
       if (error instanceof FileDestinationConflictError) {

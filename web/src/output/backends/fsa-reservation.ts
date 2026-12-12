@@ -13,6 +13,8 @@ import {
 } from './fsa-cleanup'
 import { SafeNameRegistry, decideCollisionName, deterministicSafeCandidates } from './safe-name'
 
+// Allow one coarse filesystem timestamp tick around creation on the storage device.
+const PLACEHOLDER_MTIME_SKEW_MS = 2_000
 const MAX_COLLISION_ATTEMPTS = 1_000
 const EMPTY_CLAIMED_NAMES: ReadonlySet<string> = new Set()
 
@@ -217,13 +219,29 @@ export async function openFSADirectory(
   }
 }
 
+type CreateRequest = Readonly<{ kind: 'create-requested'; requestedAtMs: number; acquiredAtMs: number }>
+
+export type FSAFileEntry = Readonly<{ handle: FileSystemFileHandle }> & (Readonly<{ kind: 'existing' }> | CreateRequest)
+
+export function canClaimFSAPlaceholder(
+  disk: FSADiskFingerprint,
+  claim: CreateRequest | Readonly<{ kind: 'reopen'; reservedAtMs: number; reopenedAtMs: number }>,
+): boolean {
+  if (disk.size !== 0) return false
+  // A create request can race another writer. On recovery, the task lock gives a strict cutoff:
+  // extending it could claim a user file added after this session reopened.
+  const earliest = claim.kind === 'reopen' ? claim.reservedAtMs : claim.requestedAtMs
+  const latest = claim.kind === 'reopen' ? claim.reopenedAtMs : claim.acquiredAtMs + PLACEHOLDER_MTIME_SKEW_MS
+  return disk.lastModified >= earliest - PLACEHOLDER_MTIME_SKEW_MS && disk.lastModified <= latest
+}
+
 export async function openFSAFile(
   parent: FileSystemDirectoryHandle,
   logicalPath: readonly string[],
   leaf: string,
   safeNames: SafeNameRegistry,
   taskId: string,
-): Promise<{ handle: FileSystemFileHandle; created: boolean }> {
+): Promise<FSAFileEntry> {
   try {
     return await openOrCreateFSAFile(parent, leaf)
   } catch (error) {
@@ -235,13 +253,15 @@ export async function openFSAFile(
 export async function openOrCreateFSAFile(
   parent: FileSystemDirectoryHandle,
   name: string,
-): Promise<{ handle: FileSystemFileHandle; created: boolean }> {
+): Promise<FSAFileEntry> {
   try {
-    return { handle: await parent.getFileHandle(name), created: false }
+    return { kind: 'existing', handle: await parent.getFileHandle(name) }
   } catch (error) {
     if (!isMissingFSAEntry(error)) throw error
   }
-  return { handle: await parent.getFileHandle(name, { create: true }), created: true }
+  const requestedAtMs = Date.now()
+  const handle = await parent.getFileHandle(name, { create: true })
+  return { kind: 'create-requested', handle, requestedAtMs, acquiredAtMs: Date.now() }
 }
 
 async function openSafeFSAFile(
@@ -250,7 +270,7 @@ async function openSafeFSAFile(
   safeNames: SafeNameRegistry,
   taskId: string,
   initialError: unknown,
-): Promise<{ handle: FileSystemFileHandle; created: boolean }> {
+): Promise<FSAFileEntry> {
   const candidates = await deterministicSafeCandidates({ taskId, logicalPath, entryKind: 'file' })
   let lastError: unknown = initialError
   for (const candidate of candidates) {

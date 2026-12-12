@@ -23,7 +23,7 @@ import { mockDiscoveryCatalog } from '../transfer/share-fixture'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from './fsa-fixture'
 
 describe('FSA backend safety boundaries', () => {
-  it('allocates collision names, flushes before IDB checkpoint, skips fingerprint I/O on commit, verifies physical files on resume, and keeps completed and modified files on discard', async () => {
+  it('allocates collision names, flushes before IDB checkpoint, skips post-close fingerprint I/O on direct commit, verifies physical files on resume, and keeps completed and modified files on discard', async () => {
     const store = new MemoryReceiveStore()
     const parent = new FakeDirectoryHandle('Downloads', store.events, ['CON.txt'])
     await parent.getDirectoryHandle('Photos', { create: true })
@@ -52,11 +52,11 @@ describe('FSA backend safety boundaries', () => {
     await fileA.commit([byteRange(0n, 4n)])
     expect(session.transferOutput.safeRenamedSummary?.()?.count).toBe(1)
 
-    // A direct publish needs one last check, without an extra IndexedDB round trip or discard fingerprint.
+    // Creation and pre-close verification need no extra IndexedDB round trip or post-close fingerprint.
     const completedRow = await store.getFile('fsa-task-1', 'f1')
     expect(completedRow?.fsaDiskFingerprint).toBeUndefined()
     const physicalA = [...reserved.children.values()].find(entry => entry instanceof FakeFileHandle) as FakeFileHandle
-    expect(physicalA.getFileCalls).toBe(1)
+    expect(physicalA.getFileCalls).toBe(2)
     expect(store.events.filter(event => event.startsWith('putFile:f1:'))).toEqual(['putFile:f1:completed'])
 
     const closeIdx = store.events.findIndex(e => e.startsWith('writer.close:'))

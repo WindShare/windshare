@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { actionsForState, canForgetState } from '../../src/application/receive/admission'
 import { byteRange } from '../../src/content/geometry'
 import { discardFSATask, openNewFSASession, reopenFSASession } from '../../src/output/backends/fsa'
@@ -152,7 +152,7 @@ describe('FSA publication and recovery', () => {
     await resumed.close()
   })
 
-  it('performs one metadata write for a new file and reads the row only when the saved name is rediscovered', async () => {
+  it('checks creation and publication once each, writing one row and reading it only on rediscovery', async () => {
     const { open, root, session, memory } = await openFolderFixture()
     const lookup = vi.spyOn(memory, 'getFile')
     const persist = vi.spyOn(memory, 'putFile')
@@ -163,7 +163,7 @@ describe('FSA publication and recovery', () => {
     const handle = await root.getFileHandle('large')
     expect(lookup).not.toHaveBeenCalled()
     expect(persist).toHaveBeenCalledOnce()
-    expect(handle.getFileCalls).toBe(1)
+    expect(handle.getFileCalls).toBe(2)
     const again = await open('large')
     expect(again.completedRanges).toEqual(ranges)
     expect(lookup).toHaveBeenCalledExactlyOnceWith(session.taskId, 'large')
@@ -323,11 +323,83 @@ describe('FSA publication and recovery', () => {
 
     const reopened = await reopen(session, store)
     // A 0-byte file created after reopenFSASession acquired the task lock cannot be a prior session's placeholder.
-    root.putUserFile('newer', new Uint8Array(0), Date.now() + 10_000)
+    root.putUserFile('newer', new Uint8Array(0), Date.now() + 1_000)
     await expect(reopened.transferOutput.openFile({ ...request, fileId: 'newer', path: ['newer'] }, signal))
       .rejects.toMatchObject({ fault: { code: 'target-collision' } })
     expect(root.children.has('newer')).toBe(true)
     await reopened.close()
+  })
+})
+
+describe('FSA directory file creation', () => {
+  async function openFolderWithDiskTime(offsetMs: number, bytes = new Uint8Array(0)) {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const fixture = await openFolderFixture()
+    onTestFinished(() => fixture.session.close())
+    const { root } = fixture
+    const lookup = root.getFileHandle.bind(root)
+    vi.spyOn(root, 'getFileHandle').mockImplementation(async (name, options) => {
+      // A create request can return a file placed there since the missing-name probe.
+      if (options?.create && !root.children.has(name)) root.putUserFile(name, bytes, Date.now() + offsetMs)
+      return lookup(name, options)
+    })
+    return fixture
+  }
+
+  it.each([1_000, 2_000, -2_000])('publishes unchanged files with a %i ms disk offset', async offsetMs => {
+    const { open, root, session, memory } = await openFolderWithDiskTime(offsetMs)
+    const file = await open('large')
+    await file.writeAt(0n, new Uint8Array(8).fill(7))
+    await file.commit([byteRange(0n, 8n)])
+    expect((await root.getFileHandle('large')).bytes).toEqual(new Uint8Array(8).fill(7))
+
+    const empty = await session.transferOutput.openFile({ ...request, fileId: 'empty', path: ['empty'], exactSize: 0n }, signal)
+    await empty.commit([])
+    expect(await memory.getFile(session.taskId, 'empty')).toMatchObject({ status: 'completed', size: 0n })
+  })
+
+  it('keeps the first checkpoint resumable and removes only the cancelled placeholder on a fast disk', async () => {
+    const { open, root, session, store } = await openFolderWithDiskTime(1_000)
+    const file = await open('large')
+    await file.writeAt(0n, Uint8Array.of(1, 2))
+    expect(await file.checkpoint(prefix, 'disconnect')).toBe('saved')
+    const cancelled = await open('cancelled')
+    await cancelled.abort()
+    expect(root.children.has('cancelled')).toBe(false)
+
+    const resumed = await reopen(session, store)
+    onTestFinished(() => resumed.close())
+    const restored = await resumed.transferOutput.openFile(request, signal)
+    expect(restored.completedRanges).toEqual(prefix)
+    expect([...(await root.getFileHandle('large')).bytes]).toEqual([1, 2])
+  })
+
+  it.each([
+    { offsetMs: -2_001, size: 0 },
+    { offsetMs: 2_001, size: 0 },
+    { offsetMs: 0, size: 1 },
+  ])('refuses to adopt a competing file at create ($offsetMs ms, $size bytes)', async ({ offsetMs, size }) => {
+    const bytes = new Uint8Array(size).fill(9)
+    const { open, root, session, memory } = await openFolderWithDiskTime(offsetMs, bytes)
+    await expect(open('large')).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    const physical = await root.getFileHandle('large')
+    expect(physical.bytes).toEqual(bytes)
+    expect(physical.writableCalls).toEqual([])
+    expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
+  })
+
+  it('protects an empty file edited inside the creation window on publish and abort', async () => {
+    const { open, root, session, memory } = await openFolderWithDiskTime(0)
+    const file = await open('large')
+    await file.writeAt(0n, new Uint8Array(8))
+    const physical = await root.getFileHandle('large')
+    physical.overwriteExternally(new Uint8Array(0), physical.lastModified - 1)
+    await expect(file.commit([byteRange(0n, 8n)])).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    await file.abort()
+    expect(await root.getFileHandle('large')).toBe(physical)
+    expect(physical.bytes).toHaveLength(0)
+    expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
   })
 })
 
