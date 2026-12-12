@@ -163,24 +163,9 @@ function makeBrowseTree(rootPages: readonly (readonly ProbeNodeSpec[])[]) {
 function makeStaleHintPolicy(
   rules: readonly { readonly kind: 'directory' | 'file'; readonly entry: CatalogEntry; readonly ancestry: readonly string[] }[],
 ): FrozenSelectionPolicy {
-  const base = frozenSelectionPolicy(
-    false,
-    rules.map(rule => ({ kind: rule.kind, id: rule.entry.id.slice(), selected: true })),
-  )
-  return Object.freeze<FrozenSelectionPolicy>({
-    defaultSelected: base.defaultSelected,
-    canonicalRules: base.canonicalRules,
-    draftRules: Object.freeze(rules.map(rule => Object.freeze({
-      kind: rule.kind,
-      id: rule.entry.id.slice(),
-      selected: true,
-      ancestry: Object.freeze([...rule.ancestry]),
-    }))),
-    selected: (entry, ancestry) => base.selected(entry, ancestry),
-    directorySelected: (dirId, ancestry) => base.directorySelected(dirId, ancestry),
-    decision: (entry, ancestry) => base.decision(entry, ancestry),
-    shouldDiscover: (dirId, ancestry) => base.shouldDiscover(dirId, ancestry),
-  })
+  return frozenSelectionPolicy(false, rules.map(rule => ({
+    kind: rule.kind, id: rule.entry.id, selected: true, parentAncestry: rule.ancestry,
+  })))
 }
 
 function makeDriftingRootCatalog(tree: ReturnType<typeof makeBrowseTree>) {

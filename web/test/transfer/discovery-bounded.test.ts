@@ -28,6 +28,8 @@ import { catalogCapacityReason } from '../../src/transfer/fault'
 import {
   discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
+  selectionForResume,
+  selectionSpecFromPolicy,
 } from '../../src/transfer/selection'
 import {
   createSignedCatalogFixture,
@@ -154,27 +156,49 @@ function makeStaleHintPolicy(
     readonly ancestry: readonly string[]
   }[],
 ): FrozenSelectionPolicy {
-  const base = frozenSelectionPolicy(
-    false,
-    rules.map(rule => ({ kind: rule.kind, id: rule.entry.id.slice(), selected: true })),
-  )
-  return Object.freeze<FrozenSelectionPolicy>({
-    defaultSelected: base.defaultSelected,
-    canonicalRules: base.canonicalRules,
-    draftRules: Object.freeze(rules.map(rule => Object.freeze({
-      kind: rule.kind,
-      id: rule.entry.id.slice(),
-      selected: true,
-      ancestry: Object.freeze([...rule.ancestry]),
-    }))),
-    selected: (entry, ancestry) => base.selected(entry, ancestry),
-    directorySelected: (dirId, ancestry) => base.directorySelected(dirId, ancestry),
-    decision: (entry, ancestry) => base.decision(entry, ancestry),
-    shouldDiscover: (dirId, ancestry) => base.shouldDiscover(dirId, ancestry),
-  })
+  return frozenSelectionPolicy(false, rules.map(rule => ({
+    kind: rule.kind, id: rule.entry.id, selected: true, parentAncestry: rule.ancestry,
+  })))
 }
 
 describe('path-hinted cold resume resolution with real CatalogClient', () => {
+  it('resumes two files without charging unrelated folders against either discovery budget', async () => {
+    const fixture = createSignedCatalogFixture()
+    const { descriptor } = fixture
+    const { syntheticRoot, syntheticRootId, shareInstanceId } = descriptor
+    const parent = makeDirEntry(40, 1, 'z-photos')
+    const unrelated = Array.from({ length: 5 }, (_, index) => makeDirEntry(41, index, 'a-' + index))
+    const files = [makeFileEntry(42, 1, 'a.jpg'), makeFileEntry(42, 2, 'b.jpg')]
+    const pages = new Map([
+      [syntheticRootId, await sealPages(fixture, syntheticRoot, signedCatalogIdentity(0x61), [unrelated, [parent]])],
+      [parent.idText, await sealPages(fixture, parent.id, signedCatalogIdentity(0x62), [files])],
+    ])
+    const fetched: string[] = []
+    const client = new CatalogClient({
+      descriptor,
+      operations: makeWireOperations(pages, fetched),
+      store: new MemoryCatalogPageStore(),
+      // Only the common parent and two files fit. A blind root scan runs out on page zero.
+      discoveryLimits: { maxClaimedNodes: 3 },
+    })
+    try {
+      const draft = new SelectionPolicy(false)
+      for (const file of files) draft.set(file, [syntheticRootId, parent.idText], true)
+      const selection = draft.snapshot()
+      const spec = selectionSpecFromPolicy(shareInstanceId, syntheticRootId, selection)
+      const restored = policyFromSelectionSpec(structuredClone(selectionForResume(spec, selection)))
+      const failures: unknown[] = []
+      const items = await collectDiscovery(descriptor, client, restored, [parent.name], new AbortController().signal,
+        { onDirectoryFailed: (_, error) => failures.push(error) }, { maxUnselectedDirectories: 1 })
+      expect(failures).toEqual([])
+      expect(items.map(item => item.relativePath)).toEqual([['a.jpg'], ['b.jpg']])
+      expect(fetched).toEqual([`${syntheticRootId}#0`, `${syntheticRootId}#1`, `${parent.idText}#0`])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
   it('resolves cold single-file and single-folder resumes via findEntry without traversing preceding sibling folders', async () => {
     const fixture = createSignedCatalogFixture()
     const rootId = fixture.descriptor.syntheticRoot
@@ -226,7 +250,7 @@ describe('path-hinted cold resume resolution with real CatalogClient', () => {
     })
 
     try {
-      // 1. Cold resumed single-file selection (no draftRules, only persisted artifact path).
+      // 1. Cold resumed single-file selection (no ancestry hints, only persisted artifact path).
       const resumedFileSelection = policyFromSelectionSpec({
         shareInstance: fixture.descriptor.shareInstanceId,
         syntheticRoot: rootIdText,
@@ -529,11 +553,13 @@ describe('guided sibling deferral and stale-hint rescan safety', () => {
         { kind: 'file', entry: keptFile, ancestry: [rootIdText] },
         { kind: 'file', entry: movedFile, ancestry: [rootIdText, staleDir.idText] },
       ])
+      const spec = selectionSpecFromPolicy(fixture.descriptor.shareInstanceId, rootIdText, policy)
+      const resumed = policyFromSelectionSpec(structuredClone(selectionForResume(spec, policy)))
       const discoveredCallbacks: string[] = []
       const items = await collectDiscovery(
         fixture.descriptor,
         client,
-        policy,
+        resumed,
         [],
         new AbortController().signal,
         { onFileDiscovered: file => discoveredCallbacks.push(file.sourcePath.join('/')) },

@@ -22,8 +22,8 @@ export interface CanonicalSelectionRule {
 export interface FrozenSelectionPolicy {
   readonly defaultSelected: boolean
   readonly canonicalRules: readonly CanonicalSelectionRule[]
-  /** Draft paths are hints; discovery must validate every edge against authenticated pages. */
-  readonly draftRules?: readonly (CanonicalSelectionRule & { readonly ancestry: readonly string[] })[]
+  /** Ordered from the synthetic root to the parent. Only authenticated pages establish membership. */
+  parentAncestryHint(idText: string): readonly string[] | undefined
   selected(entry: CatalogEntry, directoryAncestry: readonly string[]): boolean
   directorySelected(directoryId: string, directoryAncestry: readonly string[]): boolean
   decision(entry: CatalogEntry, directoryAncestry: readonly string[]): SelectionDecision
@@ -32,7 +32,7 @@ export interface FrozenSelectionPolicy {
 
 export function frozenSelectionPolicy(
   defaultSelected: boolean,
-  rules: readonly CanonicalSelectionRule[],
+  rules: readonly (CanonicalSelectionRule & { readonly parentAncestry?: readonly string[] })[],
 ): FrozenSelectionPolicy {
   if (rules.length > MAXIMUM_SELECTION_RULE_OVERRIDES) {
     throw new RangeError('Catalog selection rule count exceeds the protocol limit')
@@ -47,7 +47,7 @@ export function frozenSelectionPolicy(
     }
     target.set(identity, Object.freeze({
       selected: rule.selected,
-      ancestry: Object.freeze([]),
+      ancestry: rule.parentAncestry ?? [],
       id: rule.id.slice(),
     }))
   }
@@ -153,8 +153,7 @@ export class SelectionPolicy extends SelectionPolicyEvaluator {
   }
 
   set(entry: CatalogEntry, directoryAncestry: readonly string[], selected: boolean): void {
-    const ancestry = snapshotSelectionAncestry(entry.kind === 'directory'
-      ? [...directoryAncestry, entry.idText] : directoryAncestry)
+    const ancestry = snapshotSelectionAncestry(entry, directoryAncestry)
     if (entry.kind === 'directory') this.clearDescendantOverrides(entry.idText)
     const overrides = entry.kind === 'directory' ? this.directoryOverrides : this.fileOverrides
     if (selected === this.selectedByDirectories(directoryAncestry)) {
@@ -207,8 +206,8 @@ export class SelectionPolicy extends SelectionPolicyEvaluator {
     for (const [kind, overrides] of [
       ['directory', this.directoryOverrides], ['file', this.fileOverrides],
     ] as const) {
-      for (const [identity, override] of overrides) {
-        const ancestry = override.ancestry.filter(id => id !== identity)
+      for (const override of overrides.values()) {
+        const { ancestry } = override
         const inherited = this.selectedByDirectories(ancestry)
         if (override.selected === inherited) continue
         if (!override.selected) excludedItems += 1
@@ -242,8 +241,6 @@ export class SelectionPolicy extends SelectionPolicyEvaluator {
 
 class SelectionSnapshot extends SelectionPolicyEvaluator implements FrozenSelectionPolicy {
   readonly canonicalRules: readonly CanonicalSelectionRule[]
-  /** Draft paths are hints; discovery must validate every edge against authenticated pages. */
-  readonly draftRules?: readonly (CanonicalSelectionRule & { readonly ancestry: readonly string[] })[]
 
   constructor(
     defaultSelected: boolean,
@@ -253,16 +250,6 @@ class SelectionSnapshot extends SelectionPolicyEvaluator implements FrozenSelect
     const frozenDirectories = snapshotOverrides(directories)
     const frozenFiles = snapshotOverrides(files)
     super(defaultSelected, frozenDirectories, frozenFiles)
-    this.draftRules = Object.freeze([
-      ...[...frozenDirectories.values()].map(override => Object.freeze({
-        kind: 'directory' as const, id: override.id.slice(), selected: override.selected,
-        ancestry: override.ancestry,
-      })),
-      ...[...frozenFiles.values()].map(override => Object.freeze({
-        kind: 'file' as const, id: override.id.slice(), selected: override.selected,
-        ancestry: override.ancestry,
-      })),
-    ])
     this.canonicalRules = Object.freeze([
       ...[...frozenDirectories.values()].map((override) => Object.freeze({
         kind: 'directory' as const,
@@ -277,6 +264,10 @@ class SelectionSnapshot extends SelectionPolicyEvaluator implements FrozenSelect
     ])
   }
 
+  parentAncestryHint(idText: string): readonly string[] | undefined {
+    const rule = this.fileOverrides.get(idText) ?? this.directoryOverrides.get(idText)
+    return rule?.selected && rule.ancestry.length > 0 ? rule.ancestry : undefined
+  }
 }
 
 function snapshotOverrides(
@@ -289,12 +280,13 @@ function snapshotOverrides(
   })]))
 }
 
-function snapshotSelectionAncestry(ancestry: readonly string[]): readonly string[] {
-  if (ancestry.length === 0 || ancestry.length > CATALOG_PATH_DEPTH + 1) {
+function snapshotSelectionAncestry(entry: CatalogEntry, ancestry: readonly string[]): readonly string[] {
+  // A directory rule and a file rule both point to their parent, never to themselves.
+  if ((entry.kind === 'file' && ancestry.length === 0) || ancestry.length > CATALOG_PATH_DEPTH) {
     throw new RangeError('Catalog selection ancestry exceeds the protocol path depth')
   }
   const identities = new Set(ancestry)
-  if (identities.size !== ancestry.length || ancestry.some((identity) => identity.length === 0)) {
+  if (identities.size !== ancestry.length || identities.has(entry.idText) || identities.has('')) {
     throw new Error('Catalog selection ancestry contains an invalid identity cycle')
   }
   return Object.freeze([...ancestry])

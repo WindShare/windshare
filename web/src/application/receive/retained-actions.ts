@@ -1,7 +1,7 @@
 import type { BrowserOutputWindow, OutputSessionHandle } from '../../output/backends/contract'
 import { loadFSARestorePlan, writeFSARestoreArtifact } from '../../output/backends/fsa-restore'
 import type { OPFSEnvironment } from '../../output/backends/opfs'
-import { emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
+import { diagnosticBackendName, emitOutputTrace, type OutputTraceSource } from '../../output/diagnostics'
 import type {
   RestorePlatform,
   SafeNameRestoreExportResult,
@@ -163,6 +163,14 @@ export class RetainedTaskActions {
       let sessionInput: SessionRunInput
       try {
         const selection = policyFromSelectionSpec(task.selection)
+        if (this.#options.outputTrace?.current && task.selection.rules.length > 1) {
+          const targets = task.selection.rules.filter(rule => rule.selected)
+          emitOutputTrace(this.#options.outputTrace, 'continuation', {
+            task_id: taskId, backend: diagnosticBackendName(task.backend), transition: 'selection_restored',
+            selected_targets: targets.length,
+            hinted_targets: targets.filter(rule => selection.parentAncestryHint(rule.id) !== undefined).length,
+          })
+        }
         sessionInput = {
           transferToken: token,
           joined,

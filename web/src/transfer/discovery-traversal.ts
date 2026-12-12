@@ -144,7 +144,7 @@ interface PositiveTarget {
 /**
  * Tracks unmatched positive (`selected: true`) overrides across authenticated pages.
  * Catalog node IDs are unique within a share, so once every positive override is
- * observed, no unselected directory can contain another selected node. Draft
+ * observed, no unselected directory can contain another selected node. Parent
  * ancestry paths act only as search-priority hints; every traversed edge is still
  * verified against authenticated pages and fallback directories remain eligible
  * while any target is unmatched.
@@ -153,15 +153,15 @@ export class SelectionDiscoveryTracker {
   readonly #remaining = new Map<string, PositiveTarget>()
 
   constructor(selection: FrozenSelectionPolicy, syntheticRootId: string) {
-    const hints = buildParentAncestryHints(selection, syntheticRootId)
     for (const rule of selection.canonicalRules) {
       if (!rule.selected) continue
       const idText = encodeBase64Url(rule.id)
       // Discovery always begins at the synthetic root itself.
       if (rule.kind === 'directory' && idText === syntheticRootId) continue
+      const hint = selection.parentAncestryHint(idText)
       this.#remaining.set(idText, {
         kind: rule.kind,
-        parentAncestry: hints.get(ruleHintKey(rule.kind, idText)),
+        parentAncestry: hint?.[0] === syntheticRootId ? hint : undefined,
       })
     }
   }
@@ -171,7 +171,7 @@ export class SelectionDiscoveryTracker {
   }
 
   /**
-   * Returns true when every unmatched positive override carries a draft
+   * Returns true when every unmatched positive override carries a
    * parent-ancestry hint so guided scans can defer unhinted sibling folders
    * unless a hint proves stale.
    */
@@ -427,37 +427,4 @@ export function shouldTraverseDirectory(
 ): boolean {
   if (selected) return true
   return tracker.hasRemainingTargets && selection.shouldDiscover(directoryId, parentAncestry)
-}
-
-function ruleHintKey(kind: 'directory' | 'file', idText: string): string {
-  return `${kind}:${idText}`
-}
-
-function buildParentAncestryHints(
-  selection: FrozenSelectionPolicy,
-  syntheticRootId: string,
-): Map<string, readonly string[]> {
-  const hints = new Map<string, readonly string[]>()
-  if (selection.draftRules === undefined) return hints
-  for (const rule of selection.draftRules) {
-    if (!rule.selected) continue
-    const idText = encodeBase64Url(rule.id)
-    const parentAncestry = normalizeParentAncestry(rule.kind, idText, rule.ancestry, syntheticRootId)
-    if (parentAncestry !== undefined) {
-      hints.set(ruleHintKey(rule.kind, idText), parentAncestry)
-    }
-  }
-  return hints
-}
-
-function normalizeParentAncestry(
-  kind: 'directory' | 'file',
-  idText: string,
-  ancestry: readonly string[],
-  syntheticRootId: string,
-): readonly string[] | undefined {
-  if (ancestry.length === 0 || ancestry[0] !== syntheticRootId) return undefined
-  if (kind === 'file') return ancestry
-  if (ancestry.length < 2 || ancestry.at(-1) !== idText) return undefined
-  return ancestry.slice(0, -1)
 }

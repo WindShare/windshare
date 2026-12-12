@@ -5,6 +5,7 @@ import {
   createTaskId,
   discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
+  selectionForResume,
   selectionKey,
   selectionSpecFromPolicy,
 } from '../../src/transfer/selection'
@@ -44,6 +45,50 @@ describe('selection specification', () => {
 
     const specAgain = selectionSpecFromPolicy('share-1', 'root', restored)
     expect(selectionKey(specAgain)).toBe(selectionKey(spec))
+  })
+
+  it('shares parent links across mixed targets without changing exclusions or selection identity', () => {
+    const id = (n: number) => new Uint8Array(16).fill(n)
+    const text = (n: number) => encodeBase64Url(id(n))
+    const root = text(1)
+    const shared = text(2)
+    const directory = { kind: 'directory' as const, id: id(3), idText: text(3), name: 'selected' }
+    const file = { kind: 'file' as const, id: id(4), idText: text(4), name: 'report', expectedSize: 5n }
+    const excluded = { ...file, id: id(5), idText: text(5), name: 'excluded' }
+    const draft = new SelectionPolicy(false)
+    draft.set(directory, [root, shared], true)
+    draft.set(excluded, [root, shared, directory.idText], false)
+    const single = draft.snapshot()
+    expect(selectionForResume(selectionSpecFromPolicy('share', root, single), single).parentIdHints).toBeUndefined()
+
+    draft.set(file, [root, shared], true)
+    const policy = draft.snapshot()
+    const spec = selectionSpecFromPolicy('share', root, policy)
+    const stored = structuredClone(selectionForResume(spec, policy))
+    expect(stored.parentIdHints).toEqual({
+      [directory.idText]: shared, [file.idText]: shared, [shared]: root,
+    })
+    expect(selectionKey(stored)).toBe(selectionKey(spec))
+    const restored = policyFromSelectionSpec(stored)
+    expect(restored.parentAncestryHint(directory.idText)).toEqual([root, shared])
+    expect(restored.parentAncestryHint(file.idText)).toEqual([root, shared])
+    expect(restored.selected(excluded, [root, shared, directory.idText])).toBe(false)
+    expect(restored.directorySelected(directory.idText, [root, shared])).toBe(true)
+  })
+
+  it('ignores broken parent chains without losing targets or valid sibling hints', () => {
+    const text = (n: number) => encodeBase64Url(new Uint8Array(16).fill(n))
+    const [root, a, b, other] = [text(1), text(2), text(3), text(4)] as const
+    for (const parent of [other, a, text(0), 'not-an-identity', text(5)]) {
+      const restored = policyFromSelectionSpec({
+        shareInstance: 'share', syntheticRoot: root, defaultSelected: false,
+        rules: [a, b].map(id => ({ kind: 'directory', id, selected: true })),
+        parentIdHints: { [a]: other, [other]: parent, [b]: root },
+      })
+      expect(restored.directorySelected(a, [root])).toBe(true)
+      expect(restored.parentAncestryHint(a)).toBeUndefined()
+      expect(restored.parentAncestryHint(b)).toEqual([root])
+    }
   })
 
   it('generates distinct URL-safe task identifiers', () => {
