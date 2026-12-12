@@ -42,19 +42,19 @@ begin
     Trace('pending_retained', 'reason=' + Failure + ' recovery=retry_on_next_setup');
 end;
 
+function SetupRecord(const History, Version: String): TSetupRecord;
+begin
+  Result.History := History;
+  if History = NoPublication then
+    Exit;
+  Result.Version := Version;
+  RegQueryStringValue(HKCU, UninstallKey, SelectedTasks, Result.Selected);
+  RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, Result.Deselected);
+end;
+
 procedure CaptureSetupRecord;
 begin
-  BeforeInstall.History := PublicationHistory;
-  BeforeInstall.Version := PreviousDisplayVersion;
-  BeforeInstall.Selected := '';
-  BeforeInstall.Deselected := '';
-  if Publication = pubNever then
-  begin
-    BeforeInstall.Version := '';
-    Exit;
-  end;
-  RegQueryStringValue(HKCU, UninstallKey, SelectedTasks, BeforeInstall.Selected);
-  RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, BeforeInstall.Deselected);
+  BeforeInstall := SetupRecord(PublicationHistory, PreviousDisplayVersion);
 end;
 
 // Inno persists its choices and version before ssPostInstall. Keep the previous

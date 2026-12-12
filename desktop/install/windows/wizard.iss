@@ -87,7 +87,7 @@ begin
   begin
     Directory := InspectDirectory;
     Result := (WizardForm.CurPageID <> wpSelectTasks) or
-      not (Directory.Ownership in [owUnregistered, owMissing]);
+      not (Directory.Ownership in [owUnregistered, owMissing, owRebuilding]);
   end;
   if (PageID = wpFinished) and (CommitFailure <> cfNone) then
     Result := True;

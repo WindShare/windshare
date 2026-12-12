@@ -6,7 +6,8 @@ const
   KEY_QUERY_VALUE_64 = $0101;
 
 type
-  TOwnership = (owUnregistered, owVerified, owRecoverable, owMissing, owUnavailable, owUnverified, owConflict);
+  TOwnership = (owUnregistered, owVerified, owRecoverable, owMissing, owRebuilding, owUnavailable, owUnverified, owConflict);
+  TAttemptOrigin = (aoFirstInstall, aoRebuild);
   TDirectoryRecord = record
     Ownership: TOwnership;
     Root: String;
@@ -25,6 +26,7 @@ begin
     owRecoverable: Result := 'corroborated';
     owUnverified: Result := 'unverified';
     owMissing: Result := 'location_missing';
+    owRebuilding: Result := 'rebuild_interrupted';
     owUnavailable: Result := 'unavailable';
   else
     Result := 'conflict';
@@ -96,6 +98,8 @@ begin
     (CompareText(Dir, ExpandConstant('{localappdata}\Programs\WindShare')) <> 0);
 end;
 
+function IsRebuildRoot(const Root: String): Boolean; forward;
+
 function InspectOwnership(var Registered: String): TOwnership;
 var
   Attr, Code, Handle: DWORD;
@@ -132,7 +136,12 @@ begin
   end;
   if (Attr and (FILE_ATTRIBUTE_DIRECTORY or REPARSE_POINT)) <> FILE_ATTRIBUTE_DIRECTORY then
     Exit;
-  Result := InspectReceipt(Registered);
+  // Inno extracts desktop.id before it commits the uninstaller. A partial
+  // rebuild must not be mistaken for a published installation at that point.
+  if IsRebuildRoot(Registered) then
+    Result := owRebuilding
+  else
+    Result := InspectReceipt(Registered);
 end;
 
 function InspectDirectory: TDirectoryRecord;
@@ -170,7 +179,7 @@ end;
 
 function IsInPlaceRecovery(const Candidate: String; const Directory: TDirectoryRecord): Boolean;
 begin
-  Result := (Directory.Ownership = owMissing) and (Candidate <> '') and
+  Result := (Directory.Ownership in [owMissing, owRebuilding]) and (Candidate <> '') and
     (CompareText(RemoveBackslashUnlessRoot(ExpandFileName(Candidate)), Directory.Root) = 0);
 end;
 
@@ -196,9 +205,11 @@ var
   Prompt: String;
 begin
   Result := True;
-  if (Directory.Ownership <> owMissing) or ReplacementRequested(Candidate, Directory) then
+  if not (Directory.Ownership in [owMissing, owRebuilding]) or ReplacementRequested(Candidate, Directory) then
     Exit;
-  if IsInPlaceRecovery(Candidate, Directory) then
+  if (Directory.Ownership = owRebuilding) and IsInPlaceRecovery(Candidate, Directory) then
+    Prompt := CustomMessage('ConfirmRetry')
+  else if IsInPlaceRecovery(Candidate, Directory) then
     Prompt := CustomMessage('ConfirmReinstall')
   else
     Prompt := CustomMessage('ConfirmReplacement');
@@ -210,14 +221,14 @@ function OwnershipProblem(const Directory: TDirectoryRecord): String;
 begin
   if Directory.Ownership = owMissing then
     Result := FmtMessage(CustomMessage('LocationMissing'), [Directory.Root])
-  else if (Directory.Ownership in [owConflict, owUnverified]) and (Directory.Root <> '') and
+  else if (Directory.Ownership in [owConflict, owUnverified, owRebuilding]) and (Directory.Root <> '') and
     PlainDirectory(Directory.Root) then
     Result := FmtMessage(CustomMessage('UnverifiedFolder'), [Directory.Root])
   else
     Result := CustomMessage('InstallRecordError');
 end;
 
-function CanRetryFirstInstall(const Root: String): Boolean; forward;
+function CanRetryAttempt(const Root: String; Origin: TAttemptOrigin): Boolean; forward;
 
 function DestinationError(const Candidate: String; const Existing: TDirectoryRecord): String;
 var
@@ -229,18 +240,20 @@ begin
     owVerified, owRecoverable:
       if CompareText(Dir, Existing.Root) <> 0 then
         Result := FmtMessage(CustomMessage('KeepLocation'), [Existing.Root]);
-    owMissing:
+    owMissing, owRebuilding:
       if WizardSilent and not ReplacementRequested(Dir, Existing) then
+        Result := OwnershipProblem(Existing)
+      else if (Existing.Ownership = owRebuilding) and not CanRetryAttempt(Existing.Root, aoRebuild) then
         Result := OwnershipProblem(Existing)
       else if IsInPlaceRecovery(Dir, Existing) then
       begin
-        if not CanRecreateLocation(Dir) then
+        if (Existing.Ownership = owMissing) and not CanRecreateLocation(Dir) then
           Result := OwnershipProblem(Existing);
       end
       else if not IsAvailableDirectory(Dir) then
         Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
     owUnregistered:
-      if not IsAvailableDirectory(Dir) and not CanRetryFirstInstall(Dir) then
+      if not IsAvailableDirectory(Dir) and not CanRetryAttempt(Dir, aoFirstInstall) then
         Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
   else
     Result := OwnershipProblem(Existing);

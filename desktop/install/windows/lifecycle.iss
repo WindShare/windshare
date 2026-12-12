@@ -64,9 +64,9 @@ begin
     Result := CustomMessage('CloseToInstall');
     Exit;
   end;
-  if (Existing.Ownership = owUnregistered) and not PrepareFirstInstall(SetupRoot) then
+  if not PrepareDestination(SetupRoot) then
   begin
-    ReportFailure('prepare', 'first_install_cleanup_failed', 'check_access_and_retry');
+    ReportFailure('prepare', 'attempt_cleanup_failed', 'check_access_and_retry');
     Result := CustomMessage('PrepareFailed');
     Exit;
   end;
@@ -164,15 +164,14 @@ function PrepareVersions: Boolean;
 begin
   if IsInPlaceRecovery(ExpandConstant('{app}'), Existing) then
   begin
-    // The drive or folder may have returned while the confirmation was open.
-    // Require exclusive creation instead of adopting whatever is there now.
-    Result := PlainDirectory(ExtractFileDir(Existing.Root)) and CreateDir(Existing.Root);
+    Result := RecreateRoot(Existing.Root);
     if not Result then
       Exit;
     Result := CreateDir(Versions);
     if not Result then
     begin
-      RemoveDir(Existing.Root);
+      if RemoveDir(Existing.Root) then
+        ForgetAttempt;
       Exit;
     end;
     Phase := spRecreated;
@@ -218,7 +217,7 @@ begin
   begin
     // Inno has finalized its own transaction. Never report success if activation aborts.
     Phase := spActivating;
-    ForgetFirstInstall;
+    ForgetAttempt;
     CommitFailure := cfIncomplete;
     CommitFailure := CommitCandidate(Failure);
     if CommitFailure = cfNone then
@@ -243,23 +242,35 @@ begin
   // A completed publication must survive a subsequent failure to read the selector.
   if Phase = spExtracting then
   begin
+    ReportFailure('extract', 'extraction_incomplete', RecoveryFields);
+    // A native rollback can leave some extracted files behind. Keep their
+    // witnesses until the same checks as a restart have succeeded.
+    if ExtractionStage <> esInactive then
+    begin
+      if Existing.Ownership = owUnregistered then
+      begin
+        if CleanAttempt(SetupRoot, aoFirstInstall) or IsAvailableDirectory(SetupRoot) then
+          ForgetAttempt;
+      end
+      else if CleanAttempt(SetupRoot, aoRebuild) or CanRecreateLocation(SetupRoot) then
+        ForgetAttempt;
+      Exit;
+    end;
     if not RecoveryIncomplete then
       ClearPending;
-    ReportFailure('extract', 'extraction_incomplete', RecoveryFields);
   end;
   if (Phase = spExtracting) or
     ((Phase = spActivating) and ((Pending.Generation <> Candidate) or not FileExists(PendingFile))) then
   begin
     Retire(Candidate);
     RemoveDir(Versions);
-    if (Existing.Ownership = owUnregistered) and IsAvailableDirectory(ExpandConstant('{app}')) then
-      ForgetFirstInstall;
   end;
-  // Leaving an empty folder without a receipt would block a second attempt.
   if Phase = spRecreated then
+  begin
     RemoveDir(Versions);
-  if (Phase in [spRecreated, spExtracting]) and IsInPlaceRecovery(ExpandConstant('{app}'), Existing) then
-    RemoveDir(Existing.Root);
+    if RemoveDir(Existing.Root) then
+      ForgetAttempt;
+  end;
 end;
 
 function InitializeUninstall: Boolean;
@@ -325,7 +336,7 @@ begin
       Retire(Previous);
     RemoveDir(Versions);
     RemoveRecords(OwnershipRecords);
-    ForgetFirstInstall;
+    ForgetAttempt;
     RemoveShortcuts;
   end
   else if CurUninstallStep = usPostUninstall then

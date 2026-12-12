@@ -1,12 +1,17 @@
 const
   AttemptKey = 'Software\' + IdentityName + '.Setup';
   AttemptValue = 'FirstInstall';
+  RebuildValue = 'WindShareRebuild';
   PartialValue = 'PartialFile';
   UninstallerName = 'unins000.exe';
   UninstallLog = 'unins000.dat';
 
+type
+  TExtractionStage = (esInactive, esUninstaller, esFiles);
+
 var
-  ExtractingDir: String;
+  ExtractionStage: TExtractionStage;
+  ExtractingDir, UninstallerPath: String;
 
 function AttemptIdentity(const Root, Name: String): String;
 begin
@@ -14,9 +19,12 @@ begin
   Result := Name + '|' + DesktopAppId + '|' + InstallChannel + '|' + Root;
 end;
 
-procedure ForgetFirstInstall;
+procedure ForgetAttempt;
 begin
-  if RegValueExists(HKCU, AttemptKey, AttemptValue) and not RegDeleteKeyIncludingSubkeys(HKCU, AttemptKey) then
+  ExtractionStage := esInactive;
+  if RegValueExists(HKCU, UninstallKey, RebuildValue) and not RegDeleteValue(HKCU, UninstallKey, RebuildValue) then
+    Trace('attempt_retained', 'reason=rebuild_delete_failed');
+  if RegKeyExists(HKCU, AttemptKey) and not RegDeleteKeyIncludingSubkeys(HKCU, AttemptKey) then
     Trace('attempt_retained', 'reason=delete_failed');
 end;
 
@@ -25,17 +33,19 @@ begin
   Result := RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
 end;
 
-function BeginFirstInstall: Boolean;
-var
-  Root: String;
+procedure TrackExtraction;
 begin
-  Root := SetupRoot;
-  Result := RegWriteStringValue(HKCU, AttemptKey, AttemptValue, AttemptIdentity(Root, Candidate));
+  ExtractionStage := esUninstaller;
+  ExtractingDir := SetupRoot;
+  UninstallerPath := AddBackslash(ExtractingDir) + UninstallerName;
+  Trace('attempt_started', 'candidate=' + Candidate + ' ownership=' + OwnershipName(Existing.Ownership));
+end;
+
+function BeginFirstInstall: Boolean;
+begin
+  Result := RegWriteStringValue(HKCU, AttemptKey, AttemptValue, AttemptIdentity(SetupRoot, Candidate));
   if Result then
-  begin
-    ExtractingDir := Root;
-    Trace('attempt_started', 'candidate=' + Candidate);
-  end;
+    TrackExtraction;
 end;
 
 // Unlike generation files, a generic name such as LICENSE is no evidence of
@@ -79,23 +89,28 @@ begin
   Trace('attempt_file_untracked', 'candidate=' + Candidate + ' file=' + ExtractFileName(Path));
 end;
 
+procedure RememberUninstaller;
+begin
+  RememberFile(UninstallerPath);
+  RememberFile(AddBackslash(SetupRoot) + UninstallLog);
+  ExtractionStage := esFiles;
+  ExtractingDir := '';
+end;
+
 procedure BeginExtractFile;
 begin
-  if Existing.Ownership <> owUnregistered then
+  if ExtractionStage = esInactive then
     Exit;
+  // A final progress notification may be skipped on a fast extraction.
+  if ExtractionStage = esUninstaller then
+    RememberUninstaller;
   ExtractingDir := ExtractFileDir(ExpandConstant(CurrentFileName));
-  if ExtractFileName(CurrentFileName) = ReceiptFile then
-  begin
-    // By the first [Files] entry Inno has finished its own executable.
-    RememberFile(AddBackslash(ExtractingDir) + UninstallerName);
-    RememberFile(AddBackslash(ExtractingDir) + UninstallLog);
-  end;
 end;
 
 procedure EndExtractFile;
 begin
   ExtractingDir := '';
-  if Existing.Ownership = owUnregistered then
+  if ExtractionStage = esFiles then
     RememberFile(ExpandConstant(CurrentFileName));
 end;
 
@@ -110,6 +125,10 @@ var
   Entry: TFindRec;
   Path, Receipt: String;
 begin
+  // The uninstaller reaches its final name before the first [Files] callback.
+  // Record it at the first opportunity, before an exit can orphan unins000.
+  if (ExtractionStage = esUninstaller) and FileExists(UninstallerPath) then
+    RememberUninstaller;
   // Inno writes a randomly named file before renaming it to the destination.
   // Never infer ownership from an is-*.tmp pattern during recovery.
   if (ExtractingDir = '') or not FindFirst(AddBackslash(ExtractingDir) + 'is-*.tmp', Entry) then
@@ -120,7 +139,7 @@ begin
     if not ReplacedFile(Entry.Attributes) and HasSharingViolation(Path) and not FindNext(Entry) then
     begin
       // The log already exists while Inno is extracting the uninstaller.
-      if (ExtractingDir = SetupRoot) and not FileExists(AddBackslash(ExtractingDir) + UninstallerName) then
+      if ExtractionStage = esUninstaller then
         RememberFile(AddBackslash(ExtractingDir) + UninstallLog);
       ExtractingDir := '';
       if not RegWriteStringValue(HKCU, AttemptKey, PartialValue, Receipt) then
