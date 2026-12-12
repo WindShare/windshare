@@ -16,7 +16,7 @@ use windows::{
     core::{BOOL, GUID, PCWSTR, PWSTR, Ref, implement},
 };
 use windshare_activation::windows::installation::{
-    REPAIR_MESSAGE, application_executable, module_path, shell_icon,
+    REPAIR_MESSAGE, application_executable, module_path, shell_icon_resource,
 };
 use windshare_activation::{
     Activation, EntrySource, InstallChannel, MAX_SELECTED_ROOTS, ShareIntent,
@@ -46,10 +46,11 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
         })
     }
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
-        let path =
-            shell_icon(&module_path()?).map_err(|_| windows::core::Error::from(E_NOTIMPL))?;
+        let resource = shell_icon_resource(&module_path()?)
+            .map_err(|_| windows::core::Error::from(E_NOTIMPL))?;
         duplicate(
-            path.to_str()
+            resource
+                .to_str()
                 .ok_or_else(|| windows::core::Error::from(E_NOTIMPL))?,
         )
     }

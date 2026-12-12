@@ -2,6 +2,7 @@ const
   PayloadMarker = '.windshare';
   RetiredMarker = '.windshare-retired';
   ShellLibrary = 'windshare_shell.dll';
+  ShellIcon = 'windshare.ico';
   AssetList = 'resources.resfiles';
   LauncherStage = 'launcher.tmp';
   LauncherBackup = 'launcher.previous';
@@ -126,7 +127,7 @@ begin
   Files.Add('windshare_desktop.dll');
   Files.Add('windshare_host.dll');
   Files.Add(ShellLibrary);
-  Files.Add('windshare.ico');
+  Files.Add(ShellIcon);
   if Kind = 'classic' then
     Exit;
   Files.Add('resources.pri');

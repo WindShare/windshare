@@ -3,7 +3,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
+  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
@@ -296,6 +296,35 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
   install(x64, 0, '/MERGETASKS=desktopicon');
   install(arm64);
   verifyNoMenu();
+});
+
+test('a missing Explorer icon blocks neither publication nor the share command', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { root, build, dir, install, assertMenuRegistered, assertMenuUnregistered } = fixture(t);
+  const setup = build('1.0.0.0', 'valid');
+  const script = join(root, 'test.iss');
+  // Lose the icon after extraction but before verification. The host probe runs too late.
+  appendFileSync(script, String.raw`
+<event('CurStepChanged')>
+procedure RemoveExplorerIcon(Step: TSetupStep);
+begin
+  if Step = ssPostInstall then
+    DeleteFile(Payload(Candidate) + '\windshare.ico');
+end;
+`);
+  execFileSync(findInnoCompiler(), ['/Q', script], quiet);
+
+  install(setup, 0, '/MERGETASKS=!contextmenu');
+  assert.ok(!existsSync(join(dir(), 'windshare.ico')));
+  assertMenuUnregistered();
+
+  const repair = install(setup, 0, '/MERGETASKS=contextmenu');
+  assert.doesNotMatch(repair, /event=desktop_payload_incomplete\b/u);
+  assert.match(repair, /event=desktop_shell_icon_missing\b/u);
+  assert.match(repair, /event=desktop_completed\b.*outcome=success\b/u);
+  assert.ok(!existsSync(join(dir(), 'windshare.ico')));
+  assertMenuRegistered();
 });
 
 test('a broken Explorer DLL keeps the previous command and still publishes the new app', {

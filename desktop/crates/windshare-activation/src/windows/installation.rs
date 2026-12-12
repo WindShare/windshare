@@ -126,8 +126,8 @@ pub fn application_executable(module: &Path) -> io::Result<PathBuf> {
 }
 
 /// # Errors
-/// Returns an error if Explorer cannot resolve the published icon.
-pub fn shell_icon(module: &Path) -> io::Result<PathBuf> {
+/// Returns an error if neither the Explorer artwork nor the application icon is available.
+pub fn shell_icon_resource(module: &Path) -> io::Result<OsString> {
     let directory = if let Some(root) = installation_root(module) {
         active_payload(root)?
     } else {
@@ -136,7 +136,19 @@ pub fn shell_icon(module: &Path) -> io::Result<PathBuf> {
             .ok_or(io::ErrorKind::InvalidInput)?
             .to_owned()
     };
-    Ok(directory.join("windshare.ico"))
+    let icon = directory.join("windshare.ico");
+    if icon.is_file() {
+        return Ok(icon.into_os_string());
+    }
+
+    // The current launcher embeds its own icon, even when an older DLL serves the command.
+    let launcher = directory.join("windshare.exe");
+    if !launcher.is_file() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut resource = launcher.into_os_string();
+    resource.push(",0");
+    Ok(resource)
 }
 
 /// Resolve the module containing this statically linked copy of the activation crate.

@@ -230,6 +230,9 @@ begin
     ReportProblem('integration_warning', 'integration', Reason + FailureFields(Failure, ''),
       RecoveryStatus + FailureFields(RestoreFailure, 'recovery_'));
   end;
+  // Even a retained command resolves its icon from the newly selected runtime.
+  if (Provider.Generation <> '') and not FileExists(AddBackslash(Payload(Candidate)) + ShellIcon) then
+    Trace('shell_icon_missing', 'generation=' + Candidate + ' provider=' + Provider.Generation);
   Trace('integration_result', 'generation=' + Candidate + ' outcome=' + Outcome +
     ' integrated=' + Provider.Generation);
 end;

@@ -38,17 +38,19 @@ end;
 
 function VerifyCandidate(var Failure: TFailureDetail): Boolean;
 var
-  Dir: String;
+  Dir, Probe: String;
 begin
   Dir := Payload(Candidate);
-  Result := ApplicationFilesPresent(Dir);
+  // Only the candidate needs a probe. An installed runtime can serve shares without it.
+  Probe := Dir + '\windshare-probe.exe';
+  Result := RuntimeFilesPresent(Dir) and FileExists(Probe);
   if not Result then
   begin
     Failure := FailureAt('check_payload');
     Trace('verification', 'reason=missing_payload');
     Exit;
   end;
-  Result := RunChecked('host_check', Dir + '\windshare-probe.exe', '--host-check', Dir, Failure);
+  Result := RunChecked('host_check', Probe, '--host-check', Dir, Failure);
   if Result then
     Trace('verification', 'candidate=' + Candidate + ' child_exit=0')
   else

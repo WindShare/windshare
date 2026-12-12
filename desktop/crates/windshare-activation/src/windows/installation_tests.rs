@@ -12,13 +12,17 @@ fn retained_extension_follows_the_icon_but_always_dispatches_to_the_stable_owner
         .join("windshare_shell.dll");
     for generation in [old, new] {
         fs::write(root.path().join(ACTIVE), generation).unwrap();
+        let payload = root.path().join(VERSIONS).join(generation);
+        fs::create_dir_all(&payload).unwrap();
+        assert!(shell_icon_resource(&module).is_err());
+        fs::write(payload.join("windshare.exe"), "").unwrap();
         assert_eq!(
-            shell_icon(&module).unwrap(),
-            root.path()
-                .join(VERSIONS)
-                .join(generation)
-                .join("windshare.ico")
+            shell_icon_resource(&module).unwrap(),
+            payload.join("windshare.exe,0").as_os_str()
         );
+        let icon = payload.join("windshare.ico");
+        fs::write(&icon, "").unwrap();
+        assert_eq!(shell_icon_resource(&module).unwrap(), icon.as_os_str());
         assert_eq!(
             application_executable(&module).unwrap(),
             root.path().join("windshare.exe")
@@ -26,7 +30,7 @@ fn retained_extension_follows_the_icon_but_always_dispatches_to_the_stable_owner
     }
     fs::remove_file(root.path().join(ACTIVE)).unwrap();
     assert!(application_executable(&module).is_err());
-    assert!(shell_icon(&module).is_err());
+    assert!(shell_icon_resource(&module).is_err());
 }
 
 #[test]
