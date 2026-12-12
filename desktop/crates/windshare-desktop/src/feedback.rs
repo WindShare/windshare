@@ -120,7 +120,10 @@ impl From<crate::live::ActivationError> for ErrorMessage {
 pub enum ErrorScope {
     Share,
     DownloadDirectory,
-    Action,
+    ClipboardPaste,
+    OpenDownloadDirectory,
+    RevealReceivedOutput,
+    OpenLogDirectory,
 }
 
 impl ErrorScope {
@@ -132,7 +135,11 @@ impl ErrorScope {
             return true;
         }
         match self {
-            Self::Share | Self::Action => false,
+            Self::Share
+            | Self::ClipboardPaste
+            | Self::OpenDownloadDirectory
+            | Self::RevealReceivedOutput
+            | Self::OpenLogDirectory => false,
             Self::DownloadDirectory => matches!(to, Page::Settings | Page::Receive),
         }
     }
@@ -250,14 +257,6 @@ impl ShellFeedback {
         }
         self.error.take().map(|cleared| (cleared.id, cleared.scope))
     }
-
-    pub fn clear_error_matching(&mut self, expected: &ErrorMessage) -> Option<(usize, ErrorScope)> {
-        let alert = self.error.as_ref()?;
-        if &alert.message != expected {
-            return None;
-        }
-        self.error.take().map(|cleared| (cleared.id, cleared.scope))
-    }
 }
 
 impl Desktop {
@@ -358,26 +357,6 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.feedback.clear_error_for(scope) {
-            tracing::debug!(
-                event = "desktop.error_alert_cleared",
-                session = std::process::id(),
-                alert_id = id,
-                ?scope,
-                reason,
-                page = ?self.page,
-            );
-            cx.notify();
-        }
-    }
-
-    pub fn clear_matching_error(
-        &mut self,
-        expected: impl Into<ErrorMessage>,
-        reason: &'static str,
-        cx: &mut Context<Self>,
-    ) {
-        let expected = expected.into();
-        if let Some((id, scope)) = self.feedback.clear_error_matching(&expected) {
             tracing::debug!(
                 event = "desktop.error_alert_cleared",
                 session = std::process::id(),

@@ -1,6 +1,6 @@
 use crate::localization::{LanguageSettings, Text, language};
 use crate::{
-    feedback::ShellFeedback,
+    feedback::{ErrorScope, ShellFeedback},
     flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow},
     layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
@@ -117,7 +117,7 @@ impl Desktop {
                     ) {
                         this.receive_flow = ReceiveFlow::default();
                     }
-                    this.clear_matching_error(Text::ClipboardEmpty, "receive_link_edited", cx);
+                    this.clear_error_for(ErrorScope::ClipboardPaste, "receive_link_edited", cx);
                     this.on_receive_link_edited(cx);
                     cx.notify();
                 }
@@ -126,7 +126,7 @@ impl Desktop {
                 if matches!(event, InputEvent::Submit) {
                     this.dispatch(Action::OpenPreview, window, cx);
                 } else {
-                    this.clear_matching_error(Text::ClipboardEmpty, "receive_key_edited", cx);
+                    this.clear_error_for(ErrorScope::ClipboardPaste, "receive_key_edited", cx);
                     this.clear_native_receive_open_error(cx);
                     cx.notify();
                 }

@@ -416,27 +416,37 @@ impl Desktop {
         );
     }
 
-    pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
-        self.reveal_path(Path::new(target), cx);
+    pub(crate) fn on_download_directory_changed(
+        &mut self,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        // Previous transfers keep their original destinations when the default changes.
+        self.clear_error_for(ErrorScope::DownloadDirectory, reason, cx);
+        self.clear_error_for(ErrorScope::OpenDownloadDirectory, reason, cx);
+        self.refresh_retained_receives(cx);
     }
 
-    pub fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+    pub(crate) fn open_download_directory(&mut self, cx: &mut Context<Self>) {
+        let path = cx.global::<DownloadDirectorySettings>().effective_path();
+        self.reveal_path(&path, ErrorScope::OpenDownloadDirectory, cx);
+    }
+
+    pub fn reveal_received_path(&mut self, target: &str, cx: &mut Context<Self>) {
+        self.reveal_path(Path::new(target), ErrorScope::RevealReceivedOutput, cx);
+    }
+
+    fn reveal_path(&mut self, path: &Path, scope: ErrorScope, cx: &mut Context<Self>) {
         if path.is_file() {
-            self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.reveal_path(path);
         } else if path.is_dir() {
-            self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.open_with_system(path);
         } else if let Some(parent) = path.parent().filter(|dir| dir.is_dir()) {
-            self.clear_matching_error(Text::SavedFolderUnavailable, "saved_folder_opened", cx);
             cx.open_with_system(parent);
         } else {
-            self.report_error(
-                ErrorScope::Action,
-                "saved_folder",
-                Text::SavedFolderUnavailable,
-                cx,
-            );
+            self.report_error(scope, "saved_folder", Text::SavedFolderUnavailable, cx);
+            return;
         }
+        self.clear_error_for(scope, "saved_folder_opened", cx);
     }
 }

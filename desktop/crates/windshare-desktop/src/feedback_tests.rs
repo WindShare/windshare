@@ -186,40 +186,77 @@ fn navigation_cleanup_preserves_same_page_and_related_repair_routes() {
     );
     assert!(feedback.is_empty());
 
-    let action_error = feedback
-        .show_error(ErrorScope::Action, Text::ClipboardEmpty)
-        .expect("action error");
-    assert_eq!(
-        feedback.clear_error_on_navigate(Page::Receive, Page::Receive),
-        None
-    );
-    assert_eq!(
-        feedback.clear_error_on_navigate(Page::Receive, Page::Share),
-        Some((action_error, ErrorScope::Action))
-    );
-    assert!(feedback.is_empty());
+    for (scope, message, from, to) in [
+        (
+            ErrorScope::ClipboardPaste,
+            Text::ClipboardEmpty,
+            Page::Receive,
+            Page::Settings,
+        ),
+        (
+            ErrorScope::OpenDownloadDirectory,
+            Text::SavedFolderUnavailable,
+            Page::Settings,
+            Page::Receive,
+        ),
+        (
+            ErrorScope::RevealReceivedOutput,
+            Text::SavedFolderUnavailable,
+            Page::Transfers,
+            Page::Receive,
+        ),
+        (
+            ErrorScope::OpenLogDirectory,
+            Text::LogFolderUnavailable,
+            Page::Settings,
+            Page::Receive,
+        ),
+    ] {
+        let id = feedback.show_error(scope, message).expect("action error");
+        assert_eq!(feedback.clear_error_on_navigate(from, from), None);
+        assert_eq!(
+            feedback.clear_error_on_navigate(from, to),
+            Some((id, scope))
+        );
+        assert!(feedback.is_empty());
+    }
 }
 
 #[test]
-fn clear_error_matching_only_removes_matching_error() {
+fn recovery_is_independent_of_shared_or_changed_error_messages() {
     let mut feedback = ShellFeedback::default();
-    assert_eq!(
-        feedback.clear_error_matching(&ErrorMessage::from(Text::LogFolderUnavailable)),
-        None
-    );
+    let operations = [
+        (ErrorScope::ClipboardPaste, Text::ClipboardEmpty),
+        (ErrorScope::OpenLogDirectory, Text::LogFolderUnavailable),
+        (
+            ErrorScope::OpenDownloadDirectory,
+            Text::SavedFolderUnavailable,
+        ),
+        (
+            ErrorScope::RevealReceivedOutput,
+            Text::SavedFolderUnavailable,
+        ),
+    ];
+    for (scope, message) in operations {
+        let id = feedback.show_error(scope, message).expect("action error");
+        for (other, _) in operations {
+            if scope != other {
+                assert_eq!(feedback.clear_error_for(other), None);
+            }
+        }
+        assert_eq!(
+            feedback.clear_error_for(ErrorScope::DownloadDirectory),
+            None
+        );
+        assert_eq!(feedback.clear_error_for(scope), Some(id));
+    }
 
     let id = feedback
-        .show_error(ErrorScope::Action, Text::LogFolderUnavailable)
-        .expect("log folder error");
+        .show_error(ErrorScope::ClipboardPaste, "Clipboard access denied")
+        .expect("another paste failure");
     assert_eq!(
-        feedback.clear_error_matching(&ErrorMessage::from(Text::SavedFolderUnavailable)),
-        None
-    );
-    assert_eq!(feedback.error().map(|alert| alert.id), Some(id));
-
-    assert_eq!(
-        feedback.clear_error_matching(&ErrorMessage::from(Text::LogFolderUnavailable)),
-        Some((id, ErrorScope::Action))
+        feedback.clear_error_for(ErrorScope::ClipboardPaste),
+        Some(id)
     );
     assert!(feedback.is_empty());
 }
@@ -259,14 +296,21 @@ fn typed_error_alerts_render_in_active_language() {
             ErrorMessage::from(Text::DownloadFolderInvalidPath),
         ),
         (
-            ErrorScope::Action,
+            ErrorScope::OpenLogDirectory,
             ErrorMessage::from(Text::LogFolderUnavailable),
         ),
         (
-            ErrorScope::Action,
+            ErrorScope::OpenDownloadDirectory,
             ErrorMessage::from(Text::SavedFolderUnavailable),
         ),
-        (ErrorScope::Action, ErrorMessage::from(Text::ClipboardEmpty)),
+        (
+            ErrorScope::RevealReceivedOutput,
+            ErrorMessage::from(Text::SavedFolderUnavailable),
+        ),
+        (
+            ErrorScope::ClipboardPaste,
+            ErrorMessage::from(Text::ClipboardEmpty),
+        ),
     ] {
         assert!(feedback.show_error(scope, message.clone()).is_some());
         let alert = feedback.error().expect("active alert");

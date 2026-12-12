@@ -444,12 +444,7 @@ impl Desktop {
                 if let Some(folder) = paths.into_iter().next() {
                     match crate::preferences::select_download_directory(&folder, cx) {
                         Ok(()) => {
-                            self.clear_error_for(
-                                ErrorScope::DownloadDirectory,
-                                "download_directory_selected",
-                                cx,
-                            );
-                            self.refresh_retained_receives(cx);
+                            self.on_download_directory_changed("download_directory_selected", cx);
                         }
                         Err(error) => {
                             tracing::warn!(

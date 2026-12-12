@@ -57,11 +57,11 @@ impl Desktop {
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
         if let Some(text) = pasted {
-            self.clear_matching_error(Text::ClipboardEmpty, "clipboard_pasted", cx);
+            self.clear_error_for(ErrorScope::ClipboardPaste, "clipboard_pasted", cx);
             input.update(cx, |field, cx| field.set_value(text, cx));
         } else {
             self.report_error(
-                ErrorScope::Action,
+                ErrorScope::ClipboardPaste,
                 "paste_clipboard",
                 Text::ClipboardEmpty,
                 cx,
@@ -177,22 +177,12 @@ impl Desktop {
             Action::ChooseSaveDirectory => self.choose_save_directory(window, cx),
             Action::ResetSaveDirectory => {
                 crate::preferences::reset_download_directory(cx);
-                self.clear_error_for(
-                    ErrorScope::DownloadDirectory,
-                    "download_directory_reset",
-                    cx,
-                );
-                self.refresh_retained_receives(cx);
+                self.on_download_directory_changed("download_directory_reset", cx);
             }
             Action::RetrySaveDirectory => {
                 crate::preferences::retry_download_directory_save(cx);
             }
-            Action::OpenDownloadDirectory => {
-                let path = cx
-                    .global::<crate::preferences::DownloadDirectorySettings>()
-                    .effective_path();
-                self.reveal_path(&path, cx);
-            }
+            Action::OpenDownloadDirectory => self.open_download_directory(cx),
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);
             }

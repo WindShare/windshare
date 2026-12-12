@@ -179,14 +179,14 @@ impl Desktop {
                 session = std::process::id()
             );
             self.report_error(
-                ErrorScope::Action,
+                ErrorScope::OpenLogDirectory,
                 "log_folder",
                 Text::LogFolderUnavailable,
                 cx,
             );
             return;
         };
-        self.clear_matching_error(Text::LogFolderUnavailable, "log_folder_opened", cx);
+        self.clear_error_for(ErrorScope::OpenLogDirectory, "log_folder_opened", cx);
         tracing::info!(
             event = "desktop.log_folder_opened",
             session = std::process::id()
