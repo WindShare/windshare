@@ -78,3 +78,69 @@ function Test-ComAndShellContextMenu($Scope, [string]$ExpectedIconPath, [string]
         throw "COM and Windows Shell context menu probe failed with exit code $LASTEXITCODE"
     }
 }
+
+function Assert-DesktopHost([string]$InstallDir) {
+    Write-Output 'event=desktop_smoke_host_check_start'
+    $launcher = Join-Path $InstallDir 'windshare.exe'
+    $hostCheck = Start-Process -FilePath $launcher -ArgumentList @('--host-check') -WorkingDirectory $InstallDir -Wait -PassThru -NoNewWindow
+    if ($hostCheck.ExitCode -ne 0) {
+        throw "Installed windshare.exe --host-check exited with code $($hostCheck.ExitCode)"
+    }
+}
+
+function Assert-ClassicIntegration($Scope, [string]$Payload, [string]$FixtureDir) {
+    $inproc = Get-ItemProperty -LiteralPath $Scope.InprocKey
+    $expectedDll = Join-Path $Payload 'windshare_shell.dll'
+    if ($inproc.'(default)' -ine $expectedDll) {
+        throw "CLSID InprocServer32 = '$($inproc.'(default)')', expected '$expectedDll'"
+    }
+    if ($inproc.ThreadingModel -cne 'Apartment') {
+        throw "CLSID ThreadingModel = '$($inproc.ThreadingModel)', expected 'Apartment'"
+    }
+    $verb = Get-ItemProperty -LiteralPath $Scope.VerbKey
+    if ($verb.ExplorerCommandHandler -ine $Scope.Clsid) {
+        throw "$($Scope.VerbKey) ExplorerCommandHandler = '$($verb.ExplorerCommandHandler)', expected '$($Scope.Clsid)'"
+    }
+    if ($verb.MultiSelectModel -cne 'Player') {
+        throw "$($Scope.VerbKey) MultiSelectModel = '$($verb.MultiSelectModel)', expected 'Player'"
+    }
+    foreach ($legacyKey in $Scope.LegacyVerbKeys) {
+        if (Test-Path -LiteralPath $legacyKey) {
+            throw "Unexpected legacy split shell verb key present: $legacyKey"
+        }
+    }
+    Test-ComAndShellContextMenu `
+        -ExpectedIconPath (Join-Path $Payload 'windshare.ico') `
+        -Scope $Scope `
+        -FixtureDir $FixtureDir
+}
+
+function Test-ClassicUpgradeRollback($Scope, [string]$Installer, [string]$InstallDir, [string]$FixtureDir) {
+    $previous = Get-ActivePayload $InstallDir
+    $generation = Split-Path -Leaf $previous
+    $log = Join-Path (Split-Path -Parent $InstallDir) 'rollback.log'
+    Write-Output "event=desktop_smoke_rollback_start channel=$($Scope.Channel) generation=$generation"
+
+    # Keep the selector readable but deny replacement. The candidate removes the Explorer
+    # command before publication, so rollback must actively restore it.
+    $selector = [IO.File]::Open((Join-Path $InstallDir 'windshare-active'), 'Open', 'Read', 'Read')
+    try {
+        $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!contextmenu', "/LOG=`"$log`"")
+        $setup = Start-Process -FilePath $Installer -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
+    } finally {
+        $selector.Dispose()
+    }
+    # An early refusal would also leave a working installation without exercising rollback.
+    $activationFailed = 20
+    $failure = Select-String -LiteralPath $log -Pattern '\bevent=desktop_failed\b' | Select-Object -Last 1
+    if ($setup.ExitCode -ne $activationFailed -or -not $failure -or
+        $failure.Line -notmatch '\breason=selector_replace_failed\b' -or $failure.Line -notmatch '\brecovery=restored\b') {
+        throw "Expected selector failure and recovery for $generation, got exit $($setup.ExitCode) $failure"
+    }
+    if ((Get-ActivePayload $InstallDir) -ine $previous -or (Test-Path -LiteralPath (Join-Path $InstallDir 'windshare-pending'))) {
+        throw "Failed publication did not restore $generation"
+    }
+    Assert-DesktopHost $InstallDir
+    Assert-ClassicIntegration $Scope $previous $FixtureDir
+    Write-Output "event=desktop_smoke_rollback_passed channel=$($Scope.Channel) generation=$generation"
+}

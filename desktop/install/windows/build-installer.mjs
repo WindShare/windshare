@@ -97,6 +97,7 @@ export async function buildWindowsInstaller({
   const script = renderInnoScript({
     config,
     stagingDir: staging,
+    setupIconFile: join(staging, 'windshare-app.ico'),
     outputDir,
     outputBaseName,
     displayVersion,

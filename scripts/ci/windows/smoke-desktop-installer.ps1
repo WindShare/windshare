@@ -173,8 +173,11 @@ $installed = $false
 $dllLockHelper = $null
 $exeLockHelper = $null
 $cliLock = $null
+$originalTemp = $env:TEMP
 
 try {
+    # Negative scenarios write a per-channel failure summary. Preserve any existing user diagnostic.
+    $env:TEMP = $smokeRoot
     New-Item -ItemType Directory -Path $cliDir, $installDir | Out-Null
     Set-Content -LiteralPath $cliExe -Value 'standalone-cli' -Encoding ascii
     # Even an apparent local receipt must not authorize takeover without installation records.
@@ -249,12 +252,7 @@ try {
         throw "windshare.exe FileDescription = '$($versionInfo.FileDescription)', expected '$($scope.Description)'"
     }
 
-    Write-Output 'event=desktop_smoke_host_check_start'
-    $launcher = Join-Path $installDir 'windshare.exe'
-    $hostCheck = Start-Process -FilePath $launcher -ArgumentList @('--host-check') -WorkingDirectory $installDir -Wait -PassThru -NoNewWindow
-    if ($hostCheck.ExitCode -ne 0) {
-        throw "Installed windshare.exe --host-check exited with code $($hostCheck.ExitCode)"
-    }
+    Assert-DesktopHost $installDir
 
     if ($RegistrationMode -ceq 'classic') {
         foreach ($forbidden in @('identity', 'Assets', 'resources.pri', 'identity.msix', 'register-identity.ps1')) {
@@ -262,30 +260,9 @@ try {
                 throw "Unexpected non-classic artifact installed in classic mode: $forbidden"
             }
         }
-        $inproc = Get-ItemProperty -LiteralPath $scope.InprocKey
-        $expectedDll = Join-Path $payload 'windshare_shell.dll'
-        if ($inproc.'(default)' -ine $expectedDll) {
-            throw "CLSID InprocServer32 = '$($inproc.'(default)')', expected '$expectedDll'"
-        }
-        if ($inproc.ThreadingModel -cne 'Apartment') {
-            throw "CLSID ThreadingModel = '$($inproc.ThreadingModel)', expected 'Apartment'"
-        }
-        $verb = Get-ItemProperty -LiteralPath $scope.VerbKey
-        if ($verb.ExplorerCommandHandler -ine $scope.Clsid) {
-            throw "$($scope.VerbKey) ExplorerCommandHandler = '$($verb.ExplorerCommandHandler)', expected '$($scope.Clsid)'"
-        }
-        if ($verb.MultiSelectModel -cne 'Player') {
-            throw "$($scope.VerbKey) MultiSelectModel = '$($verb.MultiSelectModel)', expected 'Player'"
-        }
-        foreach ($legacyKey in $scope.LegacyVerbKeys) {
-            if (Test-Path -LiteralPath $legacyKey) {
-                throw "Unexpected legacy split shell verb key present: $legacyKey"
-            }
-        }
-        Test-ComAndShellContextMenu `
-            -ExpectedIconPath (Join-Path $payload 'windshare.ico') `
-            -Scope $scope `
-            -FixtureDir $fixtureDir
+        Assert-ClassicIntegration $scope $payload $fixtureDir
+        Test-ClassicUpgradeRollback $scope $installerPath $installDir $fixtureDir
+        Assert-CliUnchanged 'failed publication'
     } elseif ($RegistrationMode -ceq 'sparse-msix') {
         foreach ($msixFile in @('identity\identity.json', 'resources.pri', 'register-identity.ps1')) {
             if (-not (Test-Path -LiteralPath (Join-Path $payload $msixFile) -PathType Leaf)) {
@@ -478,6 +455,7 @@ try {
 
     Write-Output "event=desktop_smoke_passed channel=$Channel version=$Version arch=$Arch mode=$RegistrationMode"
 } finally {
+    $env:TEMP = $originalTemp
     if ($null -ne $cliLock) { $cliLock.Dispose() }
     Stop-LockHelper $exeLockHelper
     Stop-LockHelper $dllLockHelper

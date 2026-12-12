@@ -1,14 +1,14 @@
 const
   ContextMenuTask = 'contextmenu';
   CommandId = '{{#ShellClass}}';
-  ClassPath = 'Software\Classes\CLSID\{{#ShellClass}}';
-  VerbPath = 'Software\Classes\AllFilesystemObjects\shell\{#ShellVerb}';
+  ClassPath = '{#ShellClasses}\CLSID\{{#ShellClass}}';
+  VerbPath = '{#ShellClasses}\AllFilesystemObjects\shell\{#ShellVerb}';
   WINDOWS_11_MIN_MAJOR = 10;
   WINDOWS_11_MIN_BUILD = 22000;
 
 function NativeWindowsArchitecture: String;
 begin
-  case ProcessorArchitecture of
+  case {#NativeProcessor} of
     paX64: Result := 'x64';
     paArm64: Result := 'arm64';
   else

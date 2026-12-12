@@ -24,10 +24,22 @@ function escapeInnoBraces(value, label) {
   return assertInnoSafe(value, label).replaceAll('{', '{{');
 }
 
-function innoArchitectures(architecture) {
-  if (architecture === 'x64') return 'x64compatible';
-  if (architecture === 'arm64') return 'arm64';
+function innoArchitecture(architecture) {
+  if (architecture === 'x64') return { allowed: 'x64compatible', processor: 'paX64' };
+  if (architecture === 'arm64') return { allowed: 'arm64', processor: 'paArm64' };
   throw new Error(`Unsupported Inno Setup architecture "${architecture}"`);
+}
+
+// Supply these bindings together so a private environment cannot silently use
+// the current user's Explorer registration or shortcuts.
+function windowsEnvironment(architecture) {
+  return {
+    setupArchitecture: architecture,
+    nativeArchitecture: 'auto',
+    classesKey: 'Software\\Classes',
+    programs: '{autoprograms}',
+    desktop: '{autodesktop}',
+  };
 }
 
 export function renderInnoScript({
@@ -37,11 +49,19 @@ export function renderInnoScript({
   outputBaseName,
   displayVersion,
   compression = 'lzma2',
+  environment = windowsEnvironment(config.architecture),
+  setupIconFile = null,
 }) {
   if (!INNO_OUTPUT_BASE_SAFE_PATTERN.test(outputBaseName)) {
     throw new Error(`Unsafe Inno Setup OutputBaseFilename "${outputBaseName}"`);
   }
-  const arch = innoArchitectures(config.architecture);
+  const arch = innoArchitecture(environment.setupArchitecture).allowed;
+  const nativeProcessor = environment.nativeArchitecture === 'auto'
+    ? 'ProcessorArchitecture'
+    : innoArchitecture(environment.nativeArchitecture).processor;
+  const classesKey = assertInnoSafe(environment.classesKey, 'classesKey');
+  const programs = escapeInnoString(environment.programs, 'programs');
+  const desktop = escapeInnoString(environment.desktop, 'desktop');
   const clsid = assertInnoSafe(config.clsid, 'clsid');
   const verbKey = assertInnoSafe(config.verbKey, 'verbKey');
   const packageName = assertInnoSafe(config.name, 'name');
@@ -121,7 +141,7 @@ ArchitecturesAllowed=${arch}
 ArchitecturesInstallIn64BitMode=${arch}
 OutputDir=${escapedOutput}
 OutputBaseFilename=${outputBaseName}
-SetupIconFile=${escapedStaging}\\windshare-app.ico
+${setupIconFile === null ? '' : `SetupIconFile=${escapeInnoString(setupIconFile, 'setupIconFile')}`}
 UninstallDisplayIcon={app}\\windshare.exe
 UninstallDisplayName=${displayName}
 Compression=${assertInnoSafe(compression, 'compression')}
@@ -152,8 +172,8 @@ ${files.join('\n')}
 ; Inno Setup owns Start Menu and Desktop shortcuts across both classic and sparse-msix modes
 ; (AppxManifest.xml sets AppListEntry="none" so Windows never duplicates Start Menu entries).
 [Icons]
-Name: "{autoprograms}\\${displayName}"; Filename: "{app}\\windshare.exe"; Check: IsVerified
-Name: "{autodesktop}\\${displayName}"; Filename: "{app}\\windshare.exe"; Tasks: desktopicon; Check: IsVerified
+Name: "${programs}\\${displayName}"; Filename: "{app}\\windshare.exe"; Check: IsVerified
+Name: "${desktop}\\${displayName}"; Filename: "{app}\\windshare.exe"; Tasks: desktopicon; Check: IsVerified
 
 [Run]
 ${runEntries.join('\n')}
@@ -163,6 +183,8 @@ ${uninstallDeleteEntries.join('\n')}
 
 [Code]
 #define DesktopId "${innoAppId}"
+#define NativeProcessor "${nativeProcessor}"
+#define ShellClasses "${classesKey}"
 #define ShellClass "${clsid}"
 #define ShellVerb "${verbKey}"
 #define PackageName "${packageName}"
