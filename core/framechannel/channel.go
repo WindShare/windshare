@@ -93,6 +93,8 @@ func SendDispositionOf(err error) SendDisposition {
 
 // Channel exposes only ordered frame delivery and lifecycle. Relay, WebRTC, and
 // in-memory tests implement it without importing session or content semantics.
+// Close can wait for an admitted terminal frame to reach Recv. Its sole reader
+// must keep receiving through shutdown, even after it stops processing frames.
 type Channel interface {
 	Send(context.Context, Frame) error
 	SendTerminal(context.Context, Frame) error

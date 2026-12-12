@@ -173,7 +173,7 @@ func (factory *Factory) Attach(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	admissionContext, endAdmission, ok := factory.beginAdmission(ctx)
@@ -213,7 +213,7 @@ func (runtime *Runtime) AdmitPeerChannel(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	if control == nil {
@@ -248,7 +248,7 @@ func (factory *Factory) attachCandidate(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	result, err := factory.settleCandidate(ctx, owner, encoded)
@@ -298,7 +298,7 @@ func (runtime *Runtime) acceptCandidate(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	channel = owner

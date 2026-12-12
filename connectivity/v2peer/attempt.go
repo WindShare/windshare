@@ -14,6 +14,7 @@ import (
 
 	"github.com/windshare/windshare/connectivity/v2peer/internal/candidatewriter"
 	"github.com/windshare/windshare/connectivity/v2signal"
+	"github.com/windshare/windshare/core/framechannel"
 	"github.com/windshare/windshare/core/session/protocolsession"
 
 	"github.com/windshare/windshare/core/session"
@@ -308,7 +309,7 @@ func (attempt *peerAttempt) closeInbox() {
 		select {
 		case event := <-attempt.events:
 			if event.channel != nil {
-				discardUnadoptedPeerChannel(event.channel)
+				_ = framechannel.CloseAndDrain(event.channel)
 			}
 			if event.completed != nil {
 				close(event.completed)

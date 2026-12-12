@@ -82,7 +82,7 @@ func (runtime *Runtime) AttachLane(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	admissionContext, endAdmission, err := runtime.core.BeginExternalAdmission(ctx)
