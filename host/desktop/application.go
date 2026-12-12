@@ -138,7 +138,8 @@ type Application struct {
 	receiveSessions          map[string]*receiveSessionRecord
 	receiveSessionSeq        uint64
 	receives                 map[string]*receiveTransferRecord
-	receiveDownloadReceipts  receiveDownloadReceipts
+	receiveDownloadReceipts  receiveReceipts[downloadDigest]
+	redownloadReceipts       receiveReceipts[redownloadReceipt]
 	stoppedShareInstances    map[catalog.ShareInstance]struct{}
 	sourceChangedSingleFiles map[catalog.ShareInstance]struct{}
 	retainedRoot             string
@@ -158,7 +159,8 @@ func newApplication(sessionID string, deps dependencies) *Application {
 		setupRequests:            make(map[string]setupCommand),
 		receiveSessions:          make(map[string]*receiveSessionRecord),
 		receives:                 make(map[string]*receiveTransferRecord),
-		receiveDownloadReceipts:  newReceiveDownloadReceipts(maximumOperations),
+		receiveDownloadReceipts:  newReceiveReceipts[downloadDigest](maximumOperations),
+		redownloadReceipts:       newReceiveReceipts[redownloadReceipt](maximumOperations),
 		stoppedShareInstances:    make(map[catalog.ShareInstance]struct{}),
 		sourceChangedSingleFiles: make(map[catalog.ShareInstance]struct{}),
 		retainedDiscards:         make(map[receivecontract.OperationID]struct{}),

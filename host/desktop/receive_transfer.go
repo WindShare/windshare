@@ -31,7 +31,7 @@ type receiveRestartRequest struct {
 type receiveTransferRecord struct {
 	id                       string
 	hasRequestDigest         bool
-	requestDigest            [32]byte
+	requestDigest            downloadDigest
 	sessionID                string
 	shareInstance            catalog.ShareInstance
 	singleFileShare          bool
@@ -206,7 +206,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	return nil
 }
 
-func (a *Application) receiveRedownloadLocked(request Request) error {
+func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
 	}

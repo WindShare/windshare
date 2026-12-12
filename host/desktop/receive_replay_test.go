@@ -331,8 +331,8 @@ func TestReceiveDownloadReplayIsIdempotentAcrossLifecycleAndRejectsConflicts(t *
 	}
 }
 
-func TestReceiveDownloadReceiptRingEvictsOldestWithoutBlockingCapacity(t *testing.T) {
-	ring := newReceiveDownloadReceipts(3)
+func TestReceiveReceiptRingEvictsOldestWithoutBlockingCapacity(t *testing.T) {
+	ring := newReceiveReceipts[downloadDigest](3)
 	d1 := [32]byte{1}
 	d2 := [32]byte{2}
 	d3 := [32]byte{3}
