@@ -101,3 +101,62 @@ func TestHelpVerbNeverActsOnTokensAfterTheTopic(t *testing.T) {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
 }
+
+func TestHelpVerbWithoutACommandTopicKeepsTopLevelUsage(t *testing.T) {
+	_, want, _ := runHelpTopicCase(t, []string{"help"})
+	for _, args := range [][]string{
+		{"--help", "--verbose"},
+		{"-h", "-v"},
+		{"help", "-v"},
+		{"help", "--json"},
+		{"help", "--"},
+		{"help", "-"},
+		{"help", ""},
+		{"-help", "--not-registered"},
+	} {
+		stdout, stderr, code := runHelpTopicCase(t, args)
+		if code != ExitOK || stdout != "" || stderr != want {
+			t.Fatalf("args=%q exit=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+	}
+}
+
+func TestHelpVerbNeverEchoesDashLedTopicValues(t *testing.T) {
+	const canary = "SYNTHKEYCANARY0123456789"
+	_, want, _ := runHelpTopicCase(t, []string{"help"})
+	for _, args := range [][]string{
+		{"-h", "--key=" + canary},
+		{"help", "--key=" + canary},
+		{"--help", "-" + canary},
+	} {
+		stdout, stderr, code := runHelpTopicCase(t, args)
+		if code != ExitOK || stdout != "" || stderr != want || strings.Contains(stderr, canary) {
+			t.Fatalf("args=%q exit=%d stdout=%q stderr=%q", args, code, stdout, stderr)
+		}
+	}
+}
+
+// Every command Run dispatches must answer "help <command>" exactly like
+// "<command> --help". The help verb forwards through Run, so this list only
+// needs to name the commands, not duplicate how they are dispatched.
+func TestHelpVerbAnswersEveryDispatchedCommandLikeItsOwnHelp(t *testing.T) {
+	for _, name := range []string{
+		"share", "s", "get", "relay", "account", "config", "doctor", "setup", "resume", "version",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, want, wantCode := runHelpTopicCase(t, []string{name, "--help"})
+			stdout, stderr, code := runHelpTopicCase(t, []string{"help", name})
+			if wantCode != ExitOK || code != wantCode || stdout != "" || stderr != want {
+				t.Fatalf("exit=%d want=%d stdout=%q stderr=%q want %q", code, wantCode, stdout, stderr, want)
+			}
+		})
+	}
+}
+
+func TestHelpVerbTopicMatchingIsCaseSensitiveLikeCommands(t *testing.T) {
+	_, want, wantCode := runHelpTopicCase(t, []string{"Share"})
+	stdout, stderr, code := runHelpTopicCase(t, []string{"help", "Share"})
+	if wantCode != ExitUsage || code != ExitUsage || stdout != "" || stderr != want {
+		t.Fatalf("exit=%d want=%d stdout=%q stderr=%q", code, wantCode, stdout, stderr)
+	}
+}

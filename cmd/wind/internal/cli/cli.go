@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
@@ -196,34 +197,26 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "resume":
 		return a.runResume(ctx, args[1:])
 	default:
-		return a.unknownCommand(args[0])
+		a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactToken(args[0]))
+		a.usage()
+		return ExitUsage
 	}
 }
 
 // runHelpTopic answers "wind help <command>" with that command's own help, the
-// same text "wind <command> --help" prints, so the help verb never silently
-// discards its topic. Only the topic token is forwarded: later tokens could be
-// positionals that a command would act on instead of reading as help.
+// same text "wind <command> --help" prints, by dispatching through Run so the
+// help verb can never drift from the command table. Only the topic token is
+// forwarded: later tokens could be positionals that a command would act on
+// instead of reading as help. An empty or dash-led topic that is not a version
+// token cannot name a command, so it keeps the top-level usage instead of
+// reporting (and echoing) it as an unknown command.
 func (a *App) runHelpTopic(ctx context.Context, topic string) int {
-	if command.IsHelpToken(topic) {
+	if command.IsHelpToken(topic) || (!command.IsVersionToken(topic) && (topic == "" || strings.HasPrefix(topic, "-"))) {
 		a.usage()
 		return ExitOK
 	}
-	if command.IsVersionToken(topic) {
-		return a.runVersion([]string{"--help"})
-	}
-	switch topic {
-	case "share", "s", "get", "relay", "account", "config", "doctor", "setup", "resume":
-		return a.Run(ctx, []string{topic, "--help"})
-	default:
-		return a.unknownCommand(topic)
-	}
-}
-
-func (a *App) unknownCommand(name string) int {
-	a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactToken(name))
-	a.usage()
-	return ExitUsage
+	// topic is not a help token, so this cannot re-enter runHelpTopic.
+	return a.Run(ctx, []string{topic, "--help"})
 }
 
 func (a *App) runVersion(args []string) int {
