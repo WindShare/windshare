@@ -171,6 +171,9 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitUsage
 	}
 	if command.IsHelpToken(args[0]) {
+		if len(args) > 1 {
+			return a.runHelpTopic(ctx, args[1])
+		}
 		a.usage()
 		return ExitOK
 	}
@@ -193,10 +196,34 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "resume":
 		return a.runResume(ctx, args[1:])
 	default:
-		a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactToken(args[0]))
-		a.usage()
-		return ExitUsage
+		return a.unknownCommand(args[0])
 	}
+}
+
+// runHelpTopic answers "wind help <command>" with that command's own help, the
+// same text "wind <command> --help" prints, so the help verb never silently
+// discards its topic. Only the topic token is forwarded: later tokens could be
+// positionals that a command would act on instead of reading as help.
+func (a *App) runHelpTopic(ctx context.Context, topic string) int {
+	if command.IsHelpToken(topic) {
+		a.usage()
+		return ExitOK
+	}
+	if command.IsVersionToken(topic) {
+		return a.runVersion([]string{"--help"})
+	}
+	switch topic {
+	case "share", "s", "get", "relay", "account", "config", "doctor", "setup", "resume":
+		return a.Run(ctx, []string{topic, "--help"})
+	default:
+		return a.unknownCommand(topic)
+	}
+}
+
+func (a *App) unknownCommand(name string) int {
+	a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactToken(name))
+	a.usage()
+	return ExitUsage
 }
 
 func (a *App) runVersion(args []string) int {
