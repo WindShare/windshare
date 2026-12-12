@@ -10,7 +10,7 @@ pub use focus::advance_focus;
 mod input;
 mod primitives;
 mod prompt;
-pub use prompt::dismiss_prompts;
+pub use prompt::{PromptHost, dismiss_prompts};
 mod qr_code;
 mod surface;
 mod theme;
@@ -33,13 +33,12 @@ pub use window_controls::{toggle_window_maximize, window_drag_area};
 
 /// # Panics
 /// Panics if the platform text system cannot register the bundled font.
-pub fn init(cx: &mut gpui::App) {
+pub fn init<Host: PromptHost>(cx: &mut gpui::App) {
     use std::borrow::Cow;
     cx.set_global(ThemePreference::default());
     // Keep confirmations inside the themed window on every platform; native
     // warning dialogs otherwise introduce system styling and alert sounds.
-    cx.set_global(prompt::ActivePrompts::default());
-    cx.set_prompt_builder(prompt::render_prompt);
+    prompt::install::<Host>(cx);
     cx.text_system()
         .add_fonts(vec![Cow::Borrowed(include_bytes!(
             "../assets/fonts/Manrope.ttf"

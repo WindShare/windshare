@@ -225,7 +225,7 @@ fn run_preview(compact: bool, share_delay_ms: u64) {
     gpui_platform::application()
         .with_assets(DesktopAssets)
         .run(move |cx| {
-            windshare_ui::init(cx);
+            windshare_ui::init::<Desktop>(cx);
             preferences::init(cx);
             artwork::Artwork::preload();
             let dimensions = if compact {

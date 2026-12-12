@@ -7,7 +7,8 @@ use crate::{
     motion::lerp,
 };
 use gpui::{
-    Animation, AnimationExt, Context, Div, MouseButton, Role, ease_out_quint, prelude::*, px,
+    Animation, AnimationExt, Context, Div, Keystroke, MouseButton, Role, Window, ease_out_quint,
+    prelude::*, px,
 };
 use std::time::Duration;
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
@@ -24,6 +25,8 @@ const WORKSPACE_ERROR_BOTTOM_PADDING: f32 = 8.;
 const OVERLAY_ERROR_TOP_OFFSET: f32 = 12.;
 const OVERLAY_ERROR_HORIZONTAL_MARGIN: f32 = 24.;
 const ERROR_ALERT_MAX_WIDTH: f32 = 520.;
+const ERROR_ALERT_LINE_HEIGHT: f32 = 20.;
+const PROMPT_ALERT_MAX_LINES: f32 = 6.;
 const FEEDBACK_REVEAL_MS: u64 = 280;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,8 +340,28 @@ impl Desktop {
             cx.notify();
         }
     }
+}
 
-    pub(crate) fn dismiss_error_with_escape(&mut self, cx: &mut Context<Self>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertHost {
+    Desktop,
+    Prompt,
+}
+
+impl windshare_ui::PromptHost for Desktop {
+    fn prompt_alert(&self, theme: Theme, cx: &Context<Self>) -> Option<gpui::AnyElement> {
+        self.error_alert_banner(AlertHost::Prompt, theme, cx)
+    }
+
+    fn dismiss_alert_on_escape(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
+        if key.key != "escape"
+            || key.modifiers.control
+            || key.modifiers.alt
+            || key.modifiers.platform
+            || key.modifiers.shift
+        {
+            return false;
+        }
         let Some(id) = self.feedback.dismiss_active_error() else {
             return false;
         };
@@ -353,7 +376,9 @@ impl Desktop {
         cx.notify();
         true
     }
+}
 
+impl Desktop {
     pub fn clear_error_for(
         &mut self,
         scope: ErrorScope,
@@ -388,6 +413,20 @@ impl Desktop {
         }
     }
 
+    // GPUI draws the prompt after the root, even above another overlay.
+    // Rendering the alert here as well would duplicate it underneath the backdrop.
+    fn desktop_alert(
+        &self,
+        window: &Window,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if window.has_active_prompt() {
+            return None;
+        }
+        self.error_alert_banner(AlertHost::Desktop, theme, cx)
+    }
+
     /// Renders active action errors in-flow between the titlebar and active workspace
     /// body when no modal is open so they never scroll off-screen or cover titlebar
     /// drag handles, section tabs, or Receive Explorer footer actions.
@@ -395,12 +434,13 @@ impl Desktop {
         &self,
         theme: Theme,
         compact: bool,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Option<Div> {
         if !self.overlays.is_empty() {
             return None;
         }
-        let alert = self.feedback.error()?;
+        let alert = self.desktop_alert(window, theme, cx)?;
         Some(
             column()
                 .flex_shrink_0()
@@ -409,17 +449,22 @@ impl Desktop {
                 .px(px(page_gutter(compact)))
                 .pt(px(WORKSPACE_ERROR_TOP_PADDING))
                 .pb(px(WORKSPACE_ERROR_BOTTOM_PADDING))
-                .child(Self::error_alert_banner(theme, alert, cx)),
+                .child(alert),
         )
     }
 
     /// Elevates active action errors above open modal overlays so rejections arriving
     /// while a dialog is visible stay legible and dismissible without closing the dialog.
-    pub(crate) fn overlay_error_banner(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
+    pub(crate) fn overlay_error_banner(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         if self.overlays.is_empty() {
             return None;
         }
-        let alert = self.feedback.error()?;
+        let alert = self.desktop_alert(window, theme, cx)?;
         // Only the inner alert occludes pointer events; the full-width centering row
         // remains click-through so backdrop clicks outside the banner still work.
         Some(
@@ -430,7 +475,7 @@ impl Desktop {
                 .right_0()
                 .px(px(OVERLAY_ERROR_HORIZONTAL_MARGIN))
                 .justify_center()
-                .child(Self::error_alert_banner(theme, alert, cx)),
+                .child(alert),
         )
     }
 
@@ -529,10 +574,12 @@ impl Desktop {
     }
 
     fn error_alert_banner(
+        &self,
+        host: AlertHost,
         theme: Theme,
-        alert: &ErrorAlert,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Option<gpui::AnyElement> {
+        let alert = self.feedback.error()?;
         let locale = language(cx);
         let id = alert.id;
         let reveal_ms = if cx.reduce_motion() {
@@ -540,7 +587,22 @@ impl Desktop {
         } else {
             FEEDBACK_REVEAL_MS
         };
-        row()
+        let message = theme
+            .label(locale.error_message(&alert.message), 14.)
+            .line_height(px(ERROR_ALERT_LINE_HEIGHT))
+            .text_color(Tone::Rose.text(theme))
+            .min_w_0()
+            .flex_shrink(1.);
+        // Keep the close button reachable even if a raw error spans many lines.
+        let message = match host {
+            AlertHost::Desktop => message.into_any_element(),
+            AlertHost::Prompt => message
+                .id(("prompt-alert-message", id))
+                .max_h(px(PROMPT_ALERT_MAX_LINES * ERROR_ALERT_LINE_HEIGHT))
+                .overflow_y_scroll()
+                .into_any_element(),
+        };
+        let banner = row()
             .id(("error-alert", id))
             .role(Role::Alert)
             .min_w_0()
@@ -555,6 +617,11 @@ impl Desktop {
             .border_color(theme.error_notification_border())
             .shadow_sm()
             .occlude()
+            // The close button disappears on click. Keep keyboard focus on the
+            // current control so the prompt's Tab cycle and Esc stay intact.
+            .when(host == AlertHost::Prompt, |banner| {
+                banner.capture_any_mouse_down(|_, window, _| window.prevent_default())
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 row()
@@ -562,14 +629,7 @@ impl Desktop {
                     .min_w_0()
                     .flex_shrink(1.)
                     .child(icon(Icon::Alert, 18.).text_color(Tone::Rose.text(theme)))
-                    .child(
-                        theme
-                            .label(locale.error_message(&alert.message), 14.)
-                            .line_height(px(20.))
-                            .text_color(Tone::Rose.text(theme))
-                            .min_w_0()
-                            .flex_shrink(1.),
-                    ),
+                    .child(message),
             )
             .child(
                 Button::new(("dismiss-error-alert", id), "")
@@ -585,6 +645,7 @@ impl Desktop {
                 ("error-alert-reveal", id),
                 Animation::new(Duration::from_millis(reveal_ms)).with_easing(ease_out_quint()),
                 gpui::Styled::opacity,
-            )
+            );
+        Some(banner.into_any_element())
     }
 }

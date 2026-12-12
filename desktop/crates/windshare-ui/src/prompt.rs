@@ -2,7 +2,7 @@ use crate::{Button, ButtonStyle, Icon, Theme, Tone, UI_FONT, column, row};
 use gpui::{
     App, AppContext, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Role,
-    SharedString, Window, prelude::*, px,
+    SharedString, WeakEntity, Window, prelude::*, px,
 };
 
 const PROMPT_WIDTH: f32 = 480.;
@@ -16,19 +16,30 @@ const PROMPT_DETAIL_HEIGHT: f32 = 26.;
 const PROMPT_BUTTON_GAP: f32 = 12.;
 const PROMPT_ACTION_MIN_WIDTH: f32 = 104.;
 
-#[derive(Default)]
-pub struct ActivePrompts(Vec<gpui::WeakEntity<PromptDialog>>);
-impl gpui::Global for ActivePrompts {}
+/// GPUI paints confirmations in a separate root. Borrow the window's live alert
+/// so a rejection can arrive, change, or clear without resolving the prompt.
+pub trait PromptHost: Render + Sized {
+    fn prompt_alert(&self, theme: Theme, cx: &Context<Self>) -> Option<gpui::AnyElement>;
+    fn dismiss_alert_on_escape(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool;
+}
+
+struct ActivePrompts<Host: PromptHost>(Vec<WeakEntity<PromptDialog<Host>>>);
+impl<Host: PromptHost> gpui::Global for ActivePrompts<Host> {}
+
+pub fn install<Host: PromptHost>(cx: &mut App) {
+    cx.set_global(ActivePrompts::<Host>(Vec::new()));
+    cx.set_prompt_builder(render_prompt::<Host>);
+}
 
 /// Cancels application confirmations when a newer explicit action supersedes them.
-pub fn dismiss_prompts(cx: &mut App) {
-    let pending = std::mem::take(&mut cx.global_mut::<ActivePrompts>().0);
+pub fn dismiss_prompts<Host: PromptHost>(cx: &mut Context<Host>) {
+    let pending = std::mem::take(&mut cx.global_mut::<ActivePrompts<Host>>().0);
     for prompt in pending {
         let _ = prompt.update(cx, |prompt, cx| prompt.dismiss(cx));
     }
 }
 
-pub fn render_prompt(
+fn render_prompt<Host: PromptHost>(
     level: PromptLevel,
     message: &str,
     detail: Option<&str>,
@@ -38,6 +49,7 @@ pub fn render_prompt(
     cx: &mut App,
 ) -> RenderablePromptHandle {
     let view = cx.new(|cx| PromptDialog {
+        host: window.root::<Host>().flatten().map(|root| root.downgrade()),
         level,
         message: message.to_owned().into(),
         detail: detail.map(|text| text.to_owned().into()),
@@ -48,7 +60,7 @@ pub fn render_prompt(
         scope: cx.focus_handle(),
         dismiss_focus: cx.focus_handle(),
     });
-    let prompts = &mut cx.global_mut::<ActivePrompts>().0;
+    let prompts = &mut cx.global_mut::<ActivePrompts<Host>>().0;
     prompts.retain(|prompt| prompt.upgrade().is_some());
     prompts.push(view.downgrade());
     // GPUI owns the response channel and restores the previous focus, including
@@ -56,7 +68,8 @@ pub fn render_prompt(
     handle.with_view(view, window, cx)
 }
 
-struct PromptDialog {
+struct PromptDialog<Host: PromptHost> {
+    host: Option<WeakEntity<Host>>,
     level: PromptLevel,
     message: SharedString,
     detail: Option<SharedString>,
@@ -65,7 +78,11 @@ struct PromptDialog {
     dismiss_focus: FocusHandle,
 }
 
-impl PromptDialog {
+impl<Host: PromptHost> PromptDialog<Host> {
+    fn host(&self) -> Option<gpui::Entity<Host>> {
+        self.host.as_ref()?.upgrade()
+    }
+
     fn cancel_index(&self) -> Option<usize> {
         self.actions
             .iter()
@@ -82,7 +99,16 @@ impl PromptDialog {
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "tab" => self.cycle_focus(event.keystroke.modifiers.shift, window, cx),
-            "escape" => self.dismiss(cx),
+            "escape" => {
+                let dismissed = self.host().is_some_and(|host| {
+                    host.update(cx, |host, cx| {
+                        host.dismiss_alert_on_escape(&event.keystroke, cx)
+                    })
+                });
+                if !dismissed {
+                    self.dismiss(cx);
+                }
+            }
             _ => {}
         }
         // A confirmation must not pass page shortcuts through to the obscured view.
@@ -122,11 +148,8 @@ impl PromptDialog {
             }
         }
     }
-}
 
-impl Render for PromptDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::current(window, cx);
+    fn card(&self, theme: Theme, window: &Window, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
         let heading = row()
             .items_start()
             .gap(px(PROMPT_BUTTON_GAP))
@@ -166,7 +189,7 @@ impl Render for PromptDialog {
                             )
                     }),
             );
-        let card = theme
+        theme
             .card()
             .id("prompt-dialog")
             .role(Role::Dialog)
@@ -191,8 +214,18 @@ impl Render for PromptDialog {
                         .line_height(px(PROMPT_DETAIL_HEIGHT)),
                 )
             })
-            .child(actions);
-        column()
+            .child(actions)
+    }
+}
+
+impl<Host: PromptHost> Render for PromptDialog<Host> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::current(window, cx);
+        let alert = self
+            .host()
+            .and_then(|host| host.update(cx, |host, cx| host.prompt_alert(theme, cx)));
+        let card = self.card(theme, window, cx);
+        let backdrop = column()
             .id("prompt-backdrop")
             .size_full()
             .items_center()
@@ -208,14 +241,30 @@ impl Render for PromptDialog {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.dismiss(cx)),
             )
-            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+        let Some(alert) = alert else {
+            return backdrop.child(card);
+        };
+
+        // Equal spacers leave the confirmation centered until a tall alert needs
+        // the space. The card can then scroll instead of hiding its actions.
+        backdrop
+            .child(
+                column()
+                    .flex_1()
+                    .w_full()
+                    .items_center()
+                    .px(px(PROMPT_MARGIN))
+                    .child(column().py(px(PROMPT_MARGIN / 2.)).child(alert)),
+            )
             .child(card)
+            .child(column().flex_1().min_h(px(PROMPT_MARGIN)))
     }
 }
 
-impl EventEmitter<PromptResponse> for PromptDialog {}
+impl<Host: PromptHost> EventEmitter<PromptResponse> for PromptDialog<Host> {}
 
-impl Focusable for PromptDialog {
+impl<Host: PromptHost> Focusable for PromptDialog<Host> {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         // Enter must preserve ongoing work unless the user deliberately focuses
         // another choice; source ordering is not an implicit destructive default.

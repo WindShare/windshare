@@ -15,8 +15,8 @@ use gpui::{
 use std::time::Duration;
 use windshare_ui::InputEvent;
 use windshare_ui::{
-    Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, Theme, Tone, UI_FONT, advance_focus, column,
-    row,
+    Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, PromptHost, Theme, Tone, UI_FONT,
+    advance_focus, column, row,
 };
 
 const WINDOW_TOAST_BOTTOM: f32 = 52.;
@@ -333,7 +333,7 @@ impl Desktop {
                 .map_or(&self.focus, |frame| &frame.scope);
             advance_focus(scope, key.modifiers.shift, window, cx);
             cx.stop_propagation();
-        } else if is_plain_escape(key) && self.dismiss_error_with_escape(cx) {
+        } else if self.dismiss_alert_on_escape(key, cx) {
             // Peel off the active error alert before closing a modal beneath it or
             // clearing an Explorer file selection so Esc matches visual z-order.
             cx.stop_propagation();
@@ -381,7 +381,7 @@ impl Desktop {
             .min_w_0()
             .child(Self::titlebar(window, cx))
             .when_some(
-                self.workspace_error_banner(theme, compact, cx),
+                self.workspace_error_banner(theme, compact, window, cx),
                 gpui::ParentElement::child,
             )
             .child(body)
@@ -622,9 +622,10 @@ impl Render for Desktop {
             .when(!self.overlays.is_empty(), |root| {
                 root.child(self.overlay_view(window, cx))
             })
-            .when_some(self.overlay_error_banner(theme, cx), |root, alert| {
-                root.child(alert)
-            })
+            .when_some(
+                self.overlay_error_banner(theme, window, cx),
+                gpui::ParentElement::child,
+            )
             .when_some(
                 self.toast_at(ToastAnchor::Window, theme, cx),
                 |root, toast| {
@@ -638,12 +639,4 @@ impl Render for Desktop {
                 },
             )
     }
-}
-
-fn is_plain_escape(key: &gpui::Keystroke) -> bool {
-    key.key == "escape"
-        && !key.modifiers.control
-        && !key.modifiers.alt
-        && !key.modifiers.platform
-        && !key.modifiers.shift
 }

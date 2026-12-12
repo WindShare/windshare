@@ -189,7 +189,7 @@ fn run_owner(
     #[cfg(target_os = "macos")]
     register_macos_app_callbacks(&app, &application);
     app.run(move |cx| {
-        windshare_ui::init(cx);
+        windshare_ui::init::<Desktop>(cx);
         crate::preferences::init(cx);
         crate::artwork::Artwork::preload();
         #[cfg(target_os = "macos")]
