@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     desktop::Desktop,
+    feedback::ToastAnchor,
     localization::{Language, Text, format_bytes, language},
 };
 use gpui::{Div, FontWeight, Role, SharedString, Stateful, Window, div, prelude::*, px};
@@ -80,42 +81,58 @@ impl OpenEntryAction {
 
 impl Desktop {
     pub(super) fn explorer_entry_list(
+        &self,
         theme: Theme,
         scope: &ExplorerScope<'_>,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
+        // The viewport ends at the actual footer, even when controls wrap or the dock grows.
+        let viewport = column().relative().flex_1().min_h_0();
+        let viewport = if let Some(state) = EmptyEntryListState::from_session(scope.session) {
+            viewport.child(Self::explorer_empty_state(theme, scope.session, state, cx))
+        } else {
+            viewport.child(Self::explorer_scroller(theme, scope, window, cx))
+        };
+        viewport.when_some(
+            self.toast_at(ToastAnchor::ExplorerList, theme, cx),
+            |list, toast| list.child(table::list_toast(toast)),
+        )
+    }
+
+    fn explorer_scroller(
+        theme: Theme,
+        scope: &ExplorerScope<'_>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let locale = language(cx);
         let session = scope.session;
-        if let Some(empty_state) = EmptyEntryListState::from_session(session) {
-            return Self::explorer_empty_state(theme, session, empty_state, cx);
-        }
-
         let scroll_id = gpui::SharedString::from(format!(
             "rx-list:{}:{}:{}",
             session.session_id, session.current_directory, session.page_index
         ));
-        column().flex_1().min_h_0().child(
-            column()
-                .id(scroll_id)
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(table::LIST_INSET))
-                .py(px(8.))
-                .gap(px(table::ROW_GAP))
-                .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
-                .children(session.entries.iter().enumerate().map(|(index, entry)| {
-                    Self::explorer_entry_row(theme, scope, index, entry, window, cx)
-                }))
-                .when(session.omitted_count > 0, |col| {
-                    col.child(
-                        div().px(px(10.)).pt(px(10.)).pb(px(4.)).child(
-                            theme.caption(locale.omitted_entries_note(session.omitted_count)),
-                        ),
-                    )
-                }),
-        )
+        column()
+            .id(scroll_id)
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(table::LIST_INSET))
+            .py(px(8.))
+            .gap(px(table::ROW_GAP))
+            .when(scope.inline_loading.is_some(), |el| el.opacity(0.6))
+            .children(session.entries.iter().enumerate().map(|(index, entry)| {
+                Self::explorer_entry_row(theme, scope, index, entry, window, cx)
+            }))
+            .when(session.omitted_count > 0, |col| {
+                col.child(
+                    div()
+                        .px(px(10.))
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .child(theme.caption(locale.omitted_entries_note(session.omitted_count))),
+                )
+            })
     }
 
     fn explorer_empty_state(

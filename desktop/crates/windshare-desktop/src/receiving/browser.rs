@@ -284,7 +284,7 @@ impl Desktop {
             .when(!session.entries.is_empty(), |col| {
                 col.child(Self::explorer_list_header(theme, &scope, window, cx))
             })
-            .child(Self::explorer_entry_list(theme, &scope, window, cx))
+            .child(self.explorer_entry_list(theme, &scope, window, cx))
             .when_some(
                 match footer_mode {
                     ExplorerFooterMode::Transfer(active_dock) => {

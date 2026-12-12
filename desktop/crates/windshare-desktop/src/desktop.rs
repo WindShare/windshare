@@ -1,6 +1,6 @@
 use crate::localization::{LanguageSettings, Text, language};
 use crate::{
-    feedback::{ErrorScope, ShellFeedback},
+    feedback::{ErrorScope, ShellFeedback, ToastAnchor},
     flow_state::{CopyFeedback, LinkFeedback, ReceiveFlow, ShareFlow},
     layout::{FlowLayout, MAX_PAGE_WIDTH, page_gutter},
     live::Runtime,
@@ -18,6 +18,9 @@ use windshare_ui::{
     Button, ButtonStyle, COMPACT_WIDTH, Icon, Input, Theme, Tone, UI_FONT, advance_focus, column,
     row,
 };
+
+const WINDOW_TOAST_BOTTOM: f32 = 52.;
+const WINDOW_TOAST_RIGHT: f32 = 32.;
 
 pub struct Desktop {
     pub page: Page,
@@ -622,9 +625,18 @@ impl Render for Desktop {
             .when_some(self.overlay_error_banner(theme, cx), |root, alert| {
                 root.child(alert)
             })
-            .when_some(self.feedback.toast(), |root, toast| {
-                root.child(Self::toast_banner(theme, toast, cx))
-            })
+            .when_some(
+                self.toast_at(ToastAnchor::Window, theme, cx),
+                |root, toast| {
+                    root.child(
+                        row()
+                            .absolute()
+                            .bottom(px(WINDOW_TOAST_BOTTOM))
+                            .right(px(WINDOW_TOAST_RIGHT))
+                            .child(toast),
+                    )
+                },
+            )
     }
 }
 

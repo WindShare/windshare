@@ -18,15 +18,19 @@ mod tests;
 
 const TOAST_DURATION_SECS: u64 = 4;
 const ACTION_TOAST_DURATION_SECS: u64 = 5;
-const TOAST_ENTER_BOTTOM: f32 = 44.;
-const TOAST_BOTTOM_OFFSET: f32 = 52.;
-const TOAST_RIGHT_OFFSET: f32 = 32.;
+const TOAST_SLIDE_DISTANCE: f32 = 8.;
 const WORKSPACE_ERROR_TOP_PADDING: f32 = 4.;
 const WORKSPACE_ERROR_BOTTOM_PADDING: f32 = 8.;
 const OVERLAY_ERROR_TOP_OFFSET: f32 = 12.;
 const OVERLAY_ERROR_HORIZONTAL_MARGIN: f32 = 24.;
 const ERROR_ALERT_MAX_WIDTH: f32 = 520.;
 const FEEDBACK_REVEAL_MS: u64 = 280;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastAnchor {
+    Window,
+    ExplorerList,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Toast {
@@ -430,7 +434,31 @@ impl Desktop {
         )
     }
 
-    pub(crate) fn toast_banner(theme: Theme, toast: Toast, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn toast_at(
+        &self,
+        anchor: ToastAnchor,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let toast = self.feedback.toast()?;
+        // A modal covers the list, so its notifications must stay above the backdrop.
+        let active = if self.page == Page::Receive
+            && self.overlays.is_empty()
+            && self.active_native_explorer_session(cx).is_some()
+        {
+            ToastAnchor::ExplorerList
+        } else {
+            ToastAnchor::Window
+        };
+        (anchor == active).then(|| Self::toast_banner(theme, toast, anchor, cx))
+    }
+
+    fn toast_banner(
+        theme: Theme,
+        toast: Toast,
+        anchor: ToastAnchor,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let locale = language(cx);
         let has_action = toast.action.is_some();
         let reduce_motion = cx.reduce_motion();
@@ -438,9 +466,8 @@ impl Desktop {
         row()
             .id(("toast-banner", toast.id))
             .role(Role::Status)
-            .absolute()
-            .bottom(px(TOAST_BOTTOM_OFFSET))
-            .right(px(TOAST_RIGHT_OFFSET))
+            .relative()
+            .min_w_0()
             .pl(px(if has_action { 18. } else { 20. }))
             .pr(px(if has_action { 4. } else { 20. }))
             .py(px(if has_action { 8. } else { 14. }))
@@ -449,15 +476,20 @@ impl Desktop {
             .border_1()
             .border_color(theme.notification_border())
             .shadow_sm()
-            .occlude()
+            .map(|el| match anchor {
+                ToastAnchor::Window => el.occlude(),
+                ToastAnchor::ExplorerList => el.block_mouse_except_scroll(),
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 row()
+                    .min_w_0()
                     .gap(px(10.))
                     .child(icon(Icon::Check, 18.).text_color(theme.accent_text()))
                     .child(
                         theme
                             .label(locale.text(toast.message), 15.)
+                            .min_w_0()
                             .text_color(theme.accent_text()),
                     ),
             )
@@ -490,7 +522,7 @@ impl Desktop {
                     if reduce_motion {
                         el
                     } else {
-                        el.bottom(px(lerp(TOAST_ENTER_BOTTOM, TOAST_BOTTOM_OFFSET, delta)))
+                        el.top(px(lerp(TOAST_SLIDE_DISTANCE, 0., delta)))
                     }
                 },
             )
