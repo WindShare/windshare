@@ -1,12 +1,12 @@
 use super::{
-    Configuration, Runtime, Settings, State, access::PreparedPolicy, descriptor::InstalledIdentity,
-    now, usage::Authority,
+    Configuration, Runtime, Settings, State, access::PreparedPolicy, budget::Limits,
+    descriptor::InstalledIdentity, now, usage::Authority,
 };
 use crate::storage::budget::BudgetRecords;
 use anyhow::{Context, Result, anyhow, ensure};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, MutexGuard, atomic::Ordering},
     time::{Duration, Instant},
 };
 use windshare_relay_access::{Issuer, trust::Generation};
@@ -144,7 +144,9 @@ impl Runtime {
             .state
             .lock()
             .map_err(|_| anyhow!("node state poisoned"))?;
-        let budgets = state.budgets.rollover(&settings, timestamp)?;
+        let budgets = state
+            .budgets
+            .rollover(Limits::configured(&settings), timestamp)?;
         ensure!(
             (budgets.is_empty() && contribution.is_none()) || state.control.is_some(),
             "missing persistent relay ledger"
@@ -215,10 +217,7 @@ impl Runtime {
                         || state.settings.contribution.daily_bytes.is_some(),
                     Ordering::Release,
                 );
-                self.next_rollover.store(
-                    state.budgets.next_rollover(&state.settings),
-                    Ordering::Release,
-                );
+                self.schedule_rollover(&state);
                 self.bump_descriptor_revision();
                 publication
             },
@@ -311,45 +310,57 @@ impl Runtime {
         if timestamp < self.next_rollover.load(Ordering::Acquire) {
             return Ok(());
         }
-        let writer = self.lock_control()?;
-        let (budgets, store) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| anyhow!("node state poisoned"))?;
-            let budgets = state.budgets.rollover(&state.settings, timestamp)?;
-            if budgets.is_empty() {
-                self.next_rollover.store(
-                    state.budgets.next_rollover(&state.settings),
-                    Ordering::Release,
-                );
-                return Ok(());
-            }
-            ensure!(state.control.is_some(), "missing persistent relay ledger");
-            (budgets, state.control.clone())
-        };
-        if let Some(store) = store {
-            store
-                .persist_node_settings(budgets, &[], None, |_| Ok(()))
-                .context("persisting rolled-over relay budgets")?;
+        let _writer = self.lock_control()?;
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| anyhow!("node state poisoned"))?;
+        let limits = Limits::configured(&state.settings);
+        self.rollover_locked(state, limits, timestamp)
+    }
+
+    // Both callers hold the control writer through publication. Socket polls
+    // can still spend current credit while a different ledger is persisted.
+    pub(super) fn rollover_locked(
+        &self,
+        state: MutexGuard<'_, State>,
+        limits: Limits,
+        timestamp: i64,
+    ) -> Result<()> {
+        let budgets = state.budgets.rollover(limits, timestamp)?;
+        if budgets.is_empty() {
+            self.schedule_rollover(&state);
+            return Ok(());
         }
+        let store = state
+            .control
+            .clone()
+            .ok_or_else(|| anyhow!("missing persistent relay ledger"))?;
+        drop(state);
+        store.persist_budgets(budgets)
+            .inspect_err(|error| {
+                tracing::error!(event = "relay_budget_rollover_failed", timestamp,
+                    monthly = budgets.monthly.is_some(), public_daily = budgets.public_daily.is_some(), %error);
+            })
+            .context("persisting rolled-over relay budgets")?;
+
         let mut state = self.state.lock().expect("node state");
-        let was_public_exhausted = state.budgets.public_exhausted(&state.settings, timestamp);
         state.budgets.advance(budgets);
         self.refresh_availability(&mut state, timestamp);
+        self.schedule_rollover(&state);
+        self.bump_descriptor_revision();
+        drop(state);
+        Ok(())
+    }
+
+    fn schedule_rollover(&self, state: &State) {
+        // Owner writes can advance just the month while the public day is still due.
         self.next_rollover.store(
-            state.budgets.next_rollover(&state.settings),
+            state
+                .budgets
+                .next_rollover(Limits::configured(&state.settings)),
             Ordering::Release,
         );
-        self.bump_descriptor_revision();
-        let public_just_exhausted =
-            !was_public_exhausted && state.budgets.public_exhausted(&state.settings, timestamp);
-        drop(state);
-        drop(writer);
-        if public_just_exhausted {
-            self.access.notify_policy_changed();
-        }
-        Ok(())
     }
 
     fn refresh_settings(&self, path: Option<&Path>, timestamp: i64) -> Result<()> {

@@ -1,3 +1,4 @@
+use super::super::metered_tests::next_billing_period;
 use super::*;
 use crate::{
     Database, Endpoint,
@@ -5,7 +6,6 @@ use crate::{
     test_support::capture_events,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, Months};
 use ed25519_dalek::SigningKey;
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -54,16 +54,6 @@ fn assert_public_settings(node: &Runtime, endpoint: &Endpoint, capacity: u64, an
     } else {
         assert_eq!(descriptor["public_relay"]["state"], "budget_exhausted");
     }
-}
-
-fn next_period(node: &Runtime) -> i64 {
-    let store = node.state.lock().unwrap().control.clone().unwrap();
-    let period = store.load_budgets().unwrap().monthly.unwrap().period;
-    DateTime::from_timestamp(period, 0)
-        .unwrap()
-        .checked_add_months(Months::new(1))
-        .unwrap()
-        .timestamp()
 }
 
 fn change_public_settings(settings: &mut Settings) {
@@ -142,7 +132,7 @@ fn issuer_write_failure_rolls_back_the_pending_billing_period() {
             certificate: URL_SAFE_NO_PAD.encode(generation.certify(&root).unwrap()),
         });
 
-    let effective_at = next_period(&node);
+    let effective_at = next_billing_period(&node);
     let error = node.update(settings.clone(), effective_at).unwrap_err();
     assert!(format!("{error:#}").contains("injected issuer write failure"));
     let stored_budget = store.load_budgets().unwrap().monthly.unwrap();
@@ -184,7 +174,7 @@ fn rejected_file_allows_the_active_budget_to_roll_over() {
     .unwrap();
 
     assert!(
-        node.refresh_settings(Some(&path), next_period(&node))
+        node.refresh_settings(Some(&path), next_billing_period(&node))
             .is_err()
     );
     assert_public_settings(&node, &endpoint, OLD_CAPACITY, true);
@@ -217,7 +207,7 @@ fn unchanged_config_file_skips_reapplying_while_still_rolling_over_budgets() {
     assert!(!node.available());
 
     // Crossing the billing period rolls over active budgets without re-applying unchanged settings.
-    node.refresh_settings(Some(&path), next_period(&node))
+    node.refresh_settings(Some(&path), next_billing_period(&node))
         .unwrap();
     assert!(!changes.has_changed().unwrap());
     assert_public_settings(&node, &endpoint, OLD_CAPACITY, true);
