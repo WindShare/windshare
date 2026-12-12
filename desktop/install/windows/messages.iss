@@ -11,8 +11,13 @@ english.ExplorerAndShare=Add {#DesktopName} to the File Explorer context menu an
 chinesesimplified.ExplorerAndShare=将 {#DesktopName} 添加到资源管理器右键菜单和 Windows 共享面板
 english.ClassicHint=On Windows 11, right-click a file or folder and select “Show more options” → “Share with WindShare{#ExplorerSuffix}”.
 chinesesimplified.ClassicHint=在 Windows 11 中，右键点击文件或文件夹，选择“显示更多选项” → “用 WindShare 分享{#ExplorerSuffix}”。
-english.ClassicUnavailable=Right-click sharing is unavailable in this version on Arm64. Select files or folders in {#DesktopName} or drag them into the app.
-chinesesimplified.ClassicUnavailable=此版本暂不支持 ARM64 设备上的右键分享。请在 {#DesktopName} 中选择文件或文件夹，或将它们拖入窗口。
+#ifdef SparsePackage
+english.IntegrationUnavailable=Adding File Explorer and Windows Share commands requires Windows 11. You can drag files into {#DesktopName} to share them.
+chinesesimplified.IntegrationUnavailable=添加右键分享和 Windows 共享入口需要 Windows 11。可将文件拖入 {#DesktopName} 分享。
+#else
+english.IntegrationUnavailable=This installer can’t add a right-click command on Arm64. You can drag files into {#DesktopName} to share them.
+chinesesimplified.IntegrationUnavailable=此安装包无法在 ARM64 设备上添加右键分享入口。可将文件拖入 {#DesktopName} 分享。
+#endif
 english.Location=Install in
 chinesesimplified.Location=安装位置
 english.ChangeFolder=&Location…
@@ -25,20 +30,25 @@ english.CloseToInstall={#DesktopName} is running. Wait for active shares to fini
 chinesesimplified.CloseToInstall={#DesktopName} 正在运行。请等待分享结束，退出 {#DesktopName} 后重试安装。
 english.CloseToRemove={#DesktopName} is running. Wait for active shares to finish, then close {#DesktopName} and retry uninstallation.
 chinesesimplified.CloseToRemove={#DesktopName} 正在运行。请等待分享结束，退出 {#DesktopName} 后重试卸载。
-english.NeedsWindows11=Windows Share requires Windows 11. Clear the File Explorer option to continue or use the standard installer.
-chinesesimplified.NeedsWindows11=Windows 共享面板需要 Windows 11。请取消勾选资源管理器选项后继续，或使用标准安装包。
 english.ShortcutFailed=WindShare was installed, but Windows could not create a shortcut. Open %1 to start WindShare.
 chinesesimplified.ShortcutFailed=WindShare 已安装，但 Windows 未能创建快捷方式。可打开 %1 启动 WindShare。
 english.LocationMissing=The installation folder %1 is unavailable. Reconnect the drive or choose a new location if the original is permanently lost.
 chinesesimplified.LocationMissing=无法访问安装目录 %1。请重新连接原磁盘。如果原目录已永久丢失，请更改安装位置。
 english.ConfirmReplacement=Replace the unavailable installation at %1? Windows will use the new location. Files at the original location will be left untouched.
 chinesesimplified.ConfirmReplacement=要替换无法访问的 %1 中的安装吗？Windows 将使用新位置。原目录中的文件不会被删除。
-english.RegistrationWarning=WindShare is installed, but File Explorer sharing is unavailable. You can start WindShare now. Run Setup again to retry.
-chinesesimplified.RegistrationWarning=WindShare 已安装，但右键分享入口不可用。可立即启动 WindShare，稍后重新运行安装程序修复。
-english.RemovalWarning=WindShare is installed, but Windows could not remove the sharing commands. Run Setup again to retry.
-chinesesimplified.RemovalWarning=WindShare 已安装，但未能移除分享入口。请稍后重新运行安装程序重试。
-english.RestoredWarning=WindShare is installed. The previous sharing commands were restored. Run Setup again to retry the change.
-chinesesimplified.RestoredWarning=WindShare 已安装，已恢复原有分享入口。请稍后重新运行安装程序重试修改。
+#ifdef SparsePackage
+english.RegistrationWarning=File Explorer and Windows Share commands are unavailable. Run Setup again to retry.
+chinesesimplified.RegistrationWarning=右键分享和 Windows 共享入口暂不可用。可重新运行安装程序修复。
+#else
+english.RegistrationWarning=Right-click sharing is unavailable. Run Setup again to retry.
+chinesesimplified.RegistrationWarning=右键分享暂不可用。可重新运行安装程序修复。
+#endif
+english.RemovalWarning=Windows couldn’t finish removing the sharing commands. Run Setup again to retry.
+chinesesimplified.RemovalWarning=未能完成分享入口的移除。可重新运行安装程序重试。
+english.RestoredWarning=Your previous sharing commands are still available. Run Setup again to retry the update.
+chinesesimplified.RestoredWarning=已保留原有分享入口。可重新运行安装程序重试更新。
+english.RecoveryWarning=Windows sharing commands may be unavailable. Run Setup again to repair them.
+chinesesimplified.RecoveryWarning=系统分享入口可能不可用。可重新运行安装程序修复。
 english.CannotRemoveState=Close WindShare, check write access to the installation folder and try uninstalling again. Run Setup to restore sharing commands if you keep the app.
 chinesesimplified.CannotRemoveState=请退出 WindShare，检查安装目录的写入权限后重试卸载。如需继续使用，请重新运行安装程序恢复分享入口。
 english.CannotUnregister=Windows could not remove the WindShare sharing commands. Close WindShare and try again.

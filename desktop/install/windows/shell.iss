@@ -3,6 +3,7 @@ const
   CommandId = '{{#ShellClass}}';
   ClassPath = '{#ShellClasses}\CLSID\{{#ShellClass}}';
   VerbPath = '{#ShellClasses}\AllFilesystemObjects\shell\{#ShellVerb}';
+  ServerPath = ClassPath + '\InprocServer32';
   WINDOWS_11_MIN_MAJOR = 10;
   WINDOWS_11_MIN_BUILD = 22000;
 
@@ -16,23 +17,6 @@ begin
   end;
 end;
 
-function CanOfferContextMenu: Boolean;
-begin
-  // Classic loads inside native Explorer. Sparse packages use a COM surrogate.
-  Result := (PackageMode <> 'classic') or (NativeWindowsArchitecture = ShellArchitecture);
-end;
-
-function EffectiveIntegrationMode: String;
-begin
-  // Persist the effective mode so recovery replays the previous generation's
-  // selection even if the installer performing recovery has a different architecture.
-  Result := 'none';
-  if not CanOfferContextMenu then
-    Trace('integration_skipped', 'mode=classic reason=architecture_mismatch shell=' + ShellArchitecture + ' os=' + NativeWindowsArchitecture)
-  else if WizardIsTaskSelected(ContextMenuTask) then
-    Result := PackageMode;
-end;
-
 function IsWindows11OrNewer: Boolean;
 var
   WinVer: TWindowsVersion;
@@ -40,6 +24,31 @@ begin
   GetWindowsVersionEx(WinVer);
   Result := (WinVer.Major > WINDOWS_11_MIN_MAJOR) or
     ((WinVer.Major = WINDOWS_11_MIN_MAJOR) and (WinVer.Build >= WINDOWS_11_MIN_BUILD));
+end;
+
+function CanOfferContextMenu: Boolean;
+begin
+  // Classic loads inside native Explorer. Sparse packages use a COM surrogate.
+  if PackageMode = 'classic' then
+    Result := NativeWindowsArchitecture = ShellArchitecture
+  else
+    Result := IsWindows11OrNewer;
+end;
+
+function PlanIntegration: TIntegrationAction;
+begin
+  if not CanOfferContextMenu then
+  begin
+    Result := iaUnavailable;
+    if PackageMode = 'classic' then
+      Trace('integration_skipped', 'mode=classic reason=architecture_mismatch shell=' + ShellArchitecture + ' os=' + NativeWindowsArchitecture)
+    else
+      Trace('integration_skipped', 'mode=' + PackageMode + ' reason=unsupported_windows');
+  end
+  else if WizardIsTaskSelected(ContextMenuTask) then
+    Result := iaRegister
+  else
+    Result := iaRemove;
 end;
 
 function HasInstalledSparsePackage(const PackageName: String): Boolean;
@@ -76,18 +85,38 @@ begin
   Result := RemoveKey(VerbPath) and RemoveKey(ClassPath);
 end;
 
-function RegisterClassic(const Dir: String): Boolean;
+function HasShellLibrary(const Dir: String): Boolean;
 var
-  Server: String;
+  Attr: DWORD;
+begin
+  Attr := GetFileAttributesW(AddBackslash(Dir) + ShellLibrary);
+  Result := (Attr <> INVALID_ATTRIBUTES) and not ReplacedFile(Attr);
+end;
+
+function RegisteredClassicGeneration: String;
+var
+  Handler, Server, CandidateName: String;
+begin
+  // Registry data can identify a provider, never an arbitrary DLL or a
+  // package registration script. Rebuild the path under the owned root.
+  Result := '';
+  if not RegQueryStringValue(HKCU, VerbPath, 'ExplorerCommandHandler', Handler) or
+    (CompareText(Handler, CommandId) <> 0) or not RegQueryStringValue(HKCU, ServerPath, '', Server) then
+    Exit;
+  CandidateName := ExtractFileName(ExtractFileDir(Server));
+  if ValidGeneration(CandidateName) and (GenerationMode(CandidateName) = 'classic') and
+    (CompareText(Server, AddBackslash(Payload(CandidateName)) + ShellLibrary) = 0) and
+    (PayloadKind(Payload(CandidateName)) = 'classic') and HasShellLibrary(Payload(CandidateName)) then
+    Result := CandidateName;
+end;
+
+function RegisterClassic(const Dir: String): Boolean;
 begin
   // Publish the verb last so a new registration never points at an incomplete server.
-  Result := False;
-  if not FileExists(Dir + '\windshare_shell.dll') then
-    Exit;
-  Server := ClassPath + '\InprocServer32';
-  Result := RegWriteStringValue(HKCU, ClassPath, '', 'WindShare Explorer Command') and
-    RegWriteStringValue(HKCU, Server, 'ThreadingModel', 'Apartment') and
-    RegWriteStringValue(HKCU, Server, '', Dir + '\windshare_shell.dll') and
+  Result := HasShellLibrary(Dir) and
+    RegWriteStringValue(HKCU, ClassPath, '', 'WindShare Explorer Command') and
+    RegWriteStringValue(HKCU, ServerPath, 'ThreadingModel', 'Apartment') and
+    RegWriteStringValue(HKCU, ServerPath, '', AddBackslash(Dir) + ShellLibrary) and
     RegWriteStringValue(HKCU, VerbPath, 'MultiSelectModel', 'Player') and
     RegWriteStringValue(HKCU, VerbPath, 'ExplorerCommandHandler', CommandId);
 end;
@@ -115,7 +144,16 @@ begin
     '\register-identity.ps1" -InstallDir "' + Dir + '"');
 end;
 
-function ApplyIntegration(const Name: String): Boolean;
+function RemoveIntegration: Boolean;
+var
+  SparseRemoved: Boolean;
+begin
+  // Either registration can survive an interrupted switch between packages.
+  SparseRemoved := RemoveSparse;
+  Result := RemoveClassic and SparseRemoved;
+end;
+
+function RegisterIntegration(const Name: String): Boolean;
 var
   Mode: String;
 begin
@@ -123,10 +161,10 @@ begin
   Trace('integration', 'generation=' + Name + ' mode=' + Mode);
   if Mode = 'classic' then
     Result := RegisterClassic(Payload(Name)) and RemoveSparse
-  else if Mode = 'none' then
-    Result := RemoveSparse and RemoveClassic
+  else if (Mode = 'manifest') or (Mode = 'msix') then
+    Result := RegisterSparse(Payload(Name)) and RemoveClassic
   else
-    Result := RegisterSparse(Payload(Name)) and RemoveClassic;
+    Result := False;
 end;
 
 function UnregisterSparsePackageForUninstall: Boolean;

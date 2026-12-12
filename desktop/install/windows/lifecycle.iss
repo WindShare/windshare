@@ -24,7 +24,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Rejection: String;
 begin
-  RequestedMode := EffectiveIntegrationMode;
+  IntegrationAction := PlanIntegration;
   Existing := InspectDirectory;
   Result := DestinationError(ExpandConstant('{app}'), Existing);
   if Result <> '' then
@@ -32,14 +32,6 @@ begin
     ReportFailure('prepare', 'destination_rejected ownership=' + OwnershipName(Existing.Ownership), 'check_destination');
     Exit;
   end;
-#ifdef SparsePackage
-  if WizardIsTaskSelected(ContextMenuTask) and (not IsWindows11OrNewer) then
-  begin
-    ReportFailure('prepare', 'unsupported_windows', 'not_needed');
-    Result := CustomMessage('NeedsWindows11');
-    Exit;
-  end;
-#endif
   if not InspectInstallation then
   begin
     ReportFailure('prepare', 'unsafe_destination', 'not_needed');
@@ -69,6 +61,7 @@ begin
     Result := CustomMessage('CloseToInstall');
     Exit;
   end;
+  InspectIntegration;
   Recovery := rrNone;
   // An interrupted update may have left a broken launcher. A verified fresh
   // candidate can repair it even when the previous files cannot be restored.
@@ -76,7 +69,7 @@ begin
   begin
     case Interruption of
       ipBeforeSwitch: RestoreLauncher;
-      ipAfterSwitch: if (Publication = pubSelected) and not ApplyIntegration(IntegratedGeneration) then
+      ipAfterSwitch: if (Publication = pubSelected) and not RecoverInterruptedIntegration then
         Recovery := rrShell;
     end;
     if not RecoveryIncomplete then
@@ -108,7 +101,7 @@ var
 begin
   // Inno omits hidden tasks from both lists. Keep an earlier opt-out across
   // emulated upgrades without turning a missing capability into a new opt-out.
-  if CanOfferContextMenu or (Pos(',' + ContextMenuTask + ',', ',' + BeforeInstall.Deselected + ',') = 0) then
+  if (IntegrationAction <> iaUnavailable) or (Pos(',' + ContextMenuTask + ',', ',' + BeforeInstall.Deselected + ',') = 0) then
     Exit;
   if RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, Tasks) then
   begin
@@ -136,7 +129,8 @@ begin
   if Recorded and (IntegrationOutcome <> ioRecoveryFailed) then
   begin
     ClearPending;
-    Sweep(Candidate, IntegratedGeneration);
+    if Provider.Source <> psUnknown then
+      Sweep(Candidate, Provider.Generation);
   end;
   if not Recorded or not ShortcutsOK or (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
     Outcome := 'partial'

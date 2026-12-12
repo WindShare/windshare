@@ -114,7 +114,9 @@ var
   Temp: String;
 begin
   // A reader sees either complete generation. Never truncate the live selector in place.
-  Temp := Payload(Name) + '\active.tmp';
+  // A recovered Explorer provider may live in an older, user-modified folder.
+  // Always stage writes in the fresh candidate directory.
+  Temp := Payload(Candidate) + '\active.tmp';
   Result := SaveStringToFile(Temp, AnsiString(Name), False) and
     Boolean(MoveFileExW(Temp, Destination, MOVE_REPLACE or MOVE_WRITE_THROUGH));
   if not Result then

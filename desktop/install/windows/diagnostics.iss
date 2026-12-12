@@ -2,8 +2,22 @@ const
   MOVE_REPLACE = 1;
   MOVE_WRITE_THROUGH = 8;
 
+type
+  TIntegrationAction = (iaUnavailable, iaRegister, iaRemove);
+
 var
-  OperationId, OperationAction, InstalledVersion, RequestedMode: String;
+  OperationId, OperationAction, InstalledVersion: String;
+  IntegrationAction: TIntegrationAction;
+
+// The generation describes what this payload can provide. Only the action
+// distinguishes an explicit opt-out from an unavailable integration.
+function RequestedMode: String;
+begin
+  if IntegrationAction = iaRegister then
+    Result := PackageMode
+  else
+    Result := 'none';
+end;
 
 function MoveFileExW(FromPath, ToPath: String; Flags: DWORD): BOOL;
   external 'MoveFileExW@kernel32.dll stdcall';
@@ -28,7 +42,7 @@ begin
   OperationId := GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) + '-' + IntToStr(GetCurrentProcessId);
   OperationAction := Action;
   InstalledVersion := 'none';
-  RequestedMode := 'none';
+  IntegrationAction := iaUnavailable;
   Trace('started', 'package=' + PackageVersion);
 end;
 

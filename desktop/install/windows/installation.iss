@@ -10,7 +10,7 @@ var
   Existing: TDirectoryRecord;
   Publication: TPublication;
   PreviousHealth: TPayloadHealth;
-  PreviousDisplayVersion, PublicationHistory, IntegratedGeneration: String;
+  PreviousDisplayVersion, PublicationHistory: String;
 
 function OwnsDestination: Boolean;
 begin
@@ -83,8 +83,6 @@ begin
 end;
 
 function InspectInstallation: Boolean;
-var
-  Integrated: String;
 begin
   Result := False;
   if OwnsDestination and (CompareText(Existing.Root, RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) then
@@ -92,14 +90,8 @@ begin
   if (DirExists(Versions) and not PlainDirectory(Versions)) then
     Exit;
   InspectPublication;
-  IntegratedGeneration := '';
-  // Inno recreates its uninstall key during extraction. The provider that
-  // Explorer still loads must survive that boundary and failed upgrades.
-  if (Publication = pubSelected) and ReadGeneration(IntegrationFile, Integrated) and
-    (GenerationMode(Integrated) <> 'none') and (PayloadKind(Payload(Integrated)) <> '') then
-    IntegratedGeneration := Integrated;
   Trace('inspected', 'ownership=' + OwnershipName(Existing.Ownership) + ' publication=' +
-    PublicationName + ' installed=' + InstalledVersion + ' integration=' + GenerationMode(IntegratedGeneration));
+    PublicationName + ' installed=' + InstalledVersion);
   Result := True;
 end;
 

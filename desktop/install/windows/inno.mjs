@@ -154,6 +154,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimplified"; MessagesFile: "${chineseMessages}"
 #define DesktopName "${displayName}"
 #define ExplorerSuffix "${config.channel === 'development' ? ' (Dev)' : ''}"
+${isSparseMsix ? '#define SparsePackage' : ''}
 #include "${installerSources}messages.iss"
 
 [Tasks]
@@ -173,7 +174,6 @@ ${runEntries.join('\n')}
 #define ShellClass "${clsid}"
 #define ShellVerb "${verbKey}"
 #define PackageName "${packageName}"
-${isSparseMsix ? '#define SparsePackage' : ''}
 #define InstallerVersion "${config.version}"
 #define InstallerMode "${isSparseMsix ? (useDevelopmentRegistration ? 'manifest' : 'msix') : 'classic'}"
 #define InstallChannel "${config.channel}"

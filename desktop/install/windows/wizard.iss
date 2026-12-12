@@ -25,29 +25,46 @@ begin
   WizardForm.SelectTasksLabel.Caption := CustomMessage('Location') + #13#10 + WizardDirValue;
   if not CanOfferContextMenu then
     WizardForm.SelectTasksLabel.Caption := WizardForm.SelectTasksLabel.Caption + #13#10#13#10 +
-      CustomMessage('ClassicUnavailable');
+      CustomMessage('IntegrationUnavailable');
   Delta := WizardForm.SelectTasksLabel.AdjustHeight;
   WizardForm.TasksList.Top := WizardForm.TasksList.Top + Delta;
   WizardForm.TasksList.Height := WizardForm.TasksList.Height - Delta;
 end;
 
-#ifndef SparsePackage
-procedure ShowClassicWin11ContextMenuHint;
+function IntegrationNotice: String;
+begin
+  Result := '';
+  case IntegrationOutcome of
+    ioEnabled:
+      if (PackageMode = 'classic') and IsWindows11OrNewer then
+        Result := CustomMessage('ClassicHint');
+    ioRestored: Result := CustomMessage('RestoredWarning');
+    ioFailed: Result := CustomMessage('RegistrationWarning');
+    ioRecoveryFailed:
+      if IntegrationAction = iaRemove then
+        Result := CustomMessage('RemovalWarning')
+      else
+        Result := CustomMessage('RecoveryWarning');
+  end;
+end;
+
+procedure ShowIntegrationNotice;
 var
-  Caption, ClickFinish: String;
+  Caption, ClickFinish, Notice: String;
   Delta: Integer;
 begin
-  if WizardSilent() or (not IsWindows11OrNewer) or (IntegrationOutcome <> ioEnabled) then
+  if WizardSilent() then
     Exit;
+  Notice := IntegrationNotice;
   Caption := WizardForm.FinishedLabel.Caption;
-  if Pos(CustomMessage('ClassicHint'), Caption) > 0 then
+  if (Notice = '') or (Pos(Notice, Caption) > 0) then
     Exit;
   ClickFinish := SetupMessage(msgClickFinish);
   // Insert before "Click Finish to exit Setup." so Inno's trailing newline above RunList stays intact.
   if (ClickFinish <> '') and (Pos(ClickFinish, Caption) > 0) then
-    StringChangeEx(Caption, ClickFinish, CustomMessage('ClassicHint') + #13#10#13#10 + ClickFinish, True)
+    StringChangeEx(Caption, ClickFinish, Notice + #13#10#13#10 + ClickFinish, True)
   else
-    Caption := TrimRight(Caption) + #13#10#13#10 + CustomMessage('ClassicHint') + #13#10;
+    Caption := TrimRight(Caption) + #13#10#13#10 + Notice + #13#10;
   WizardForm.FinishedLabel.Caption := Caption;
   Delta := WizardForm.FinishedLabel.AdjustHeight;
   if Delta <> 0 then
@@ -56,10 +73,8 @@ begin
     if WizardForm.RunList.Height > Delta then
       WizardForm.RunList.Height := WizardForm.RunList.Height - Delta;
   end;
-  Trace('classic_hint', 'shown=1');
+  Trace('integration_notice', 'shown=1');
 end;
-
-#endif
 
 function ShouldSkipPage(PageID: Integer): Boolean;
 var
@@ -82,8 +97,6 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpSelectTasks then
     ShowInstallOptions;
-#ifndef SparsePackage
   if CurPageID = wpFinished then
-    ShowClassicWin11ContextMenuHint;
-#endif
+    ShowIntegrationNotice;
 end;

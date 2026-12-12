@@ -1,84 +1,194 @@
 type
+  TProviderSource = (psAbsent, psReceipt, psRegistry, psUnknown);
+  TExplorerProvider = record
+    Source: TProviderSource;
+    Generation: String;
+  end;
   TIntegrationOutcome = (ioNotAttempted, ioEnabled, ioDisabled, ioUnsupported, ioRestored, ioFailed, ioRecoveryFailed);
 
 var
+  Provider: TExplorerProvider;
   IntegrationOutcome: TIntegrationOutcome;
 
-function SaveIntegration: Boolean;
+function ReceiptApplies(const Recorded, Live: String): Boolean;
+begin
+  // A crash can leave COM half-written. Otherwise the live command takes
+  // precedence over stale receipts, especially after a failed opt-out.
+  if (Interruption = ipAfterSwitch) and (GenerationMode(Previous) <> 'none') then
+    Result := True
+  else if GenerationMode(Recorded) = 'classic' then
+    Result := Recorded = Live
+  else
+    Result := (Live = '') and HasInstalledSparsePackage(IdentityName);
+end;
+
+function RegistrationKeyMissing(const Key: String): Boolean;
+var
+  Handle, Code: DWORD;
+begin
+  // Access denied is not permission to remove an unknown registration.
+  Code := RegOpenKeyExW(HKEY_CURRENT_USER, Key, 0, KEY_QUERY_VALUE_64, Handle);
+  if Code = 0 then
+    RegCloseKey(Handle);
+  Result := MissingPath(Code);
+end;
+
+function InspectProvider(var Generation: String): TProviderSource;
+var
+  Recorded, Live: String;
+begin
+  Generation := '';
+  Result := psUnknown;
+  if Publication = pubSelected then
+  begin
+    Live := RegisteredClassicGeneration;
+    if ReadGeneration(IntegrationFile, Recorded) and (GenerationMode(Recorded) <> 'none') and
+      (PayloadKind(Payload(Recorded)) <> '') and HasShellLibrary(Payload(Recorded)) and
+      ReceiptApplies(Recorded, Live) then
+    begin
+      Generation := Recorded;
+      Result := psReceipt;
+      Exit;
+    end;
+    if Live <> '' then
+    begin
+      Generation := Live;
+      Result := psRegistry;
+      Exit;
+    end;
+  end;
+  if RegistrationKeyMissing(VerbPath) and RegistrationKeyMissing(ClassPath) and
+    not HasInstalledSparsePackage(IdentityName) then
+    Result := psAbsent;
+end;
+
+procedure InspectIntegration;
+var
+  Source: String;
+begin
+  Provider.Source := InspectProvider(Provider.Generation);
+  case Provider.Source of
+    psAbsent: Source := 'absent';
+    psReceipt: Source := 'receipt';
+    psRegistry: Source := 'registry';
+    psUnknown: Source := 'unverified';
+  end;
+  Trace('integration_inspected', 'source=' + Source + ' generation=' + Provider.Generation);
+end;
+
+function SaveProvider(const Name: String): Boolean;
+begin
+  Result := not ReplacedFile(GetFileAttributesW(IntegrationFile)) and WriteSelector(Name, IntegrationFile);
+  if Result then
+  begin
+    Provider.Source := psReceipt;
+    Provider.Generation := Name;
+  end
+  else
+    Trace('integration_record_failed', 'generation=' + Name);
+end;
+
+function RecoverInterruptedIntegration: Boolean;
+begin
+  // An unavailable task or a completed opt-out must never reinstall a stale
+  // provider. A live Classic registration needs no replay to be usable.
+  Result := True;
+  if (GenerationMode(Previous) = 'none') or (IntegrationAction = iaUnavailable) then
+    Exit;
+  case Provider.Source of
+    psReceipt: Result := RegisterIntegration(Provider.Generation);
+    psUnknown: Result := False;
+  end;
+end;
+
+function EnsurePreviousProvider: Boolean;
+begin
+  // A denied registry write can leave the previous command intact. Avoid
+  // requiring write access to restore something that already works.
+  if (GenerationMode(Provider.Generation) = 'classic') and
+    (RegisteredClassicGeneration = Provider.Generation) then
+    Result := RemoveSparse
+  else
+    Result := RegisterIntegration(Provider.Generation);
+end;
+
+function RestoreIntegration: TIntegrationOutcome;
+begin
+  Result := ioRecoveryFailed;
+  case Provider.Source of
+    psAbsent:
+      if RemoveIntegration then
+        Result := ioFailed;
+    psReceipt, psRegistry:
+      if EnsurePreviousProvider then
+      begin
+        // The live registration remains usable even if repairing the receipt
+        // fails. A later setup can still rediscover it from the same evidence.
+        if Provider.Source = psRegistry then
+          SaveProvider(Provider.Generation);
+        Result := ioRestored;
+      end;
+  end;
+end;
+
+function DisableIntegration: TIntegrationOutcome;
 var
   Failure: String;
 begin
-  if RequestedMode = 'none' then
-    Result := DeleteInstalledFile(IntegrationFile, Failure)
+  // Never compensate a failed opt-out by adding back a removed command.
+  Result := ioRecoveryFailed;
+  if not RemoveIntegration then
+    Exit;
+  Provider.Source := psAbsent;
+  Provider.Generation := '';
+  if DeleteInstalledFile(IntegrationFile, Failure) then
+    Result := ioDisabled
   else
-    Result := not ReplacedFile(GetFileAttributesW(IntegrationFile)) and
-      WriteSelector(Candidate, IntegrationFile);
-  if not Result then
-    Trace('integration_record_failed', 'generation=' + Candidate)
-  else if RequestedMode = 'none' then
-    IntegratedGeneration := ''
-  else
-    IntegratedGeneration := Candidate;
+    Trace('integration_record_failed', 'reason=' + Failure);
 end;
 
 procedure PublishIntegration;
 var
-  MessageText, Outcome, RecoveryStatus, Reason: String;
+  Outcome, RecoveryStatus, Reason: String;
 begin
-  if ApplyIntegration(Candidate) and SaveIntegration then
+  case IntegrationAction of
+    iaUnavailable:
+      begin
+        // A native Classic command can still dispatch to the selected app
+        // through windshare-active. Leave the working DLL and COM keys alone.
+        if Provider.Source = psRegistry then
+          SaveProvider(Provider.Generation);
+        IntegrationOutcome := ioUnsupported;
+      end;
+    iaRemove: IntegrationOutcome := DisableIntegration;
+    iaRegister:
+      if RegisterIntegration(Candidate) and SaveProvider(Candidate) then
+        IntegrationOutcome := ioEnabled
+      else
+        IntegrationOutcome := RestoreIntegration;
+  end;
+  case IntegrationOutcome of
+    ioEnabled: Outcome := 'enabled';
+    ioDisabled: Outcome := 'disabled';
+    ioUnsupported: Outcome := 'unsupported';
+    ioRestored: Outcome := 'restored';
+    ioFailed: Outcome := 'failed';
+    ioRecoveryFailed: Outcome := 'recovery_failed';
+  end;
+  if IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed] then
   begin
-    if RequestedMode <> 'none' then
-    begin
-      IntegrationOutcome := ioEnabled;
-      Outcome := 'enabled';
-    end
-    else if CanOfferContextMenu then
-    begin
-      IntegrationOutcome := ioDisabled;
-      Outcome := 'disabled';
-    end
+    if IntegrationAction = iaRemove then
+      Reason := 'removal_failed'
     else
-    begin
-      IntegrationOutcome := ioUnsupported;
-      Outcome := 'unsupported';
-    end;
-  end
-  else
-  begin
-    if RequestedMode = 'none' then
-    begin
-      Reason := 'removal_failed';
-      MessageText := CustomMessage('RemovalWarning');
-    end
-    else
-    begin
       Reason := 'registration_failed';
-      MessageText := CustomMessage('RegistrationWarning');
-    end;
-    // A successful removal of a partial registration leaves nothing to pin.
-    // If compensation also fails, either generation may still serve Explorer.
-    if not ApplyIntegration(IntegratedGeneration) then
-    begin
-      IntegrationOutcome := ioRecoveryFailed;
-      RecoveryStatus := 'recovery_failed';
-      Outcome := 'recovery_failed';
-    end
-    else if IntegratedGeneration = '' then
-    begin
-      IntegrationOutcome := ioFailed;
-      RecoveryStatus := 'removed';
-      Outcome := 'failed';
-    end
+    if IntegrationOutcome = ioFailed then
+      RecoveryStatus := 'removed'
+    else if Provider.Source = psUnknown then
+      RecoveryStatus := 'unverified'
     else
-    begin
-      IntegrationOutcome := ioRestored;
-      RecoveryStatus := 'restored';
-      Outcome := 'restored';
-      MessageText := CustomMessage('RestoredWarning');
-    end;
+      RecoveryStatus := Outcome;
     ReportProblem('integration_warning', 'integration', Reason, RecoveryStatus);
-    SuppressibleMsgBox(MessageText, mbInformation, MB_OK, IDOK);
   end;
   Trace('integration_result', 'generation=' + Candidate + ' outcome=' + Outcome +
-    ' integrated=' + IntegratedGeneration);
+    ' integrated=' + Provider.Generation);
 end;

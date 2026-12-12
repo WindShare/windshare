@@ -191,10 +191,25 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
   chmodSync(selector, 0o444);
   try { install(x64, setupFailed); } finally { chmodSync(selector, 0o666); }
   assertMenuRegistered();
-  install(x64, 0, '/MERGETASKS=contextmenu');
-  verifyNoMenu();
+  const native = dir();
+  const emulated = install(x64, 0, '/MERGETASKS=contextmenu');
+  assert.match(emulated, /event=desktop_integration_result\b.*outcome=unsupported\b/u);
+  assert.ok(dir().endsWith('-none'));
+  assertMenuRegistered(native);
+  assert.ok(existsSync(join(native, 'windshare_shell.dll')));
 
-  install(arm64, 0, '/MERGETASKS=!contextmenu');
+  // A failed receipt deletion must not reinstate an explicitly removed verb.
+  const receipt = join(app, 'windshare-integration');
+  chmodSync(receipt, 0o444);
+  try {
+    const partial = install(arm64, 0, '/MERGETASKS=!contextmenu');
+    assert.match(partial, /event=desktop_completed\b.*outcome=partial\b/u);
+    verifyNoMenu();
+  } finally { chmodSync(receipt, 0o666); }
+  const disabled = install(arm64);
+  assert.match(disabled, /event=desktop_integration_result\b.*outcome=disabled\b/u);
+  verifyNoMenu();
+  assert.ok(!existsSync(native));
   install(x64, 0, '/MERGETASKS=desktopicon');
   install(arm64);
   verifyNoMenu();
@@ -204,7 +219,7 @@ test('optional registration failure keeps the app launchable and preserves the l
   skip: process.platform !== 'win32',
 }, t => {
   const {
-    app, build, install, log, pending, selector, startShortcut, desktopShortcut,
+    app, root, build, install, log, pending, selector, serverKey, startShortcut, desktopShortcut,
     assertMenuRegistered, assertMenuUnregistered, verbKey,
   } = fixture(t);
   // A persistent verb cannot be created below a volatile key. The server can
@@ -236,17 +251,43 @@ test('optional registration failure keeps the app launchable and preserves the l
   assertMenuRegistered();
   assert.ok(existsSync(startShortcut));
   const previous = join(app, 'versions', readFileSync(selector, 'utf8'));
+  const fixed = build('1.1.0.0', 'fixed');
   const next = build('1.1.0.0', 'missing-shell');
-  // Two failures require remembering the applied provider independently of
-  // the requested mode encoded in each newly published generation.
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const provider = join(app, 'windshare-integration');
+  // Fail after the COM server has switched, forcing a real rollback.
+  chmodSync(provider, 0o444);
+  try {
+    const rolledBack = install(fixed, 0, enableBoth);
+    assert.match(rolledBack, /event=desktop_integration_record_failed\b/u);
+    assert.match(rolledBack, /event=desktop_integration_result\b.*outcome=restored\b/u);
+    assertMenuRegistered(previous);
+  } finally { chmodSync(provider, 0o666); }
+  // Explorer may still use a generation older than the active app. Even with
+  // a lost receipt the next failed upgrade must recover that exact provider.
+  for (const receipt of ['missing', 'damaged']) {
+    if (receipt === 'missing') unlinkSync(provider);
+    else writeFileSync(provider, 'bad-record');
     const failed = install(next, 0, enableBoth);
+    assert.equal(readFileSync(provider, 'utf8'), basename(previous));
     assert.match(failed, /event=desktop_integration_result\b.*outcome=restored\b/u);
     assert.match(readFileSync(selector, 'utf8'), /^1\.1\.0\.0-/u);
     assertMenuRegistered(previous);
     assert.ok(existsSync(join(previous, 'windshare_shell.dll')));
   }
-  install(build('1.1.0.0', 'fixed'));
+  // A matching leaf name outside the installation is not a trusted provider.
+  unlinkSync(provider);
+  const foreign = join(root, basename(previous), 'windshare_shell.dll');
+  mkdirSync(dirname(foreign));
+  copyFileSync(join(previous, 'windshare_shell.dll'), foreign);
+  copyFileSync(join(previous, '.windshare'), join(dirname(foreign), '.windshare'));
+  execFileSync('reg.exe', ['add', serverKey, '/ve', '/d', foreign, '/f', '/reg:64'], quiet);
+  const uncertain = install(next, 0, enableBoth);
+  assert.match(uncertain, /event=desktop_integration_warning\b.*recovery=unverified\b/u);
+  assertMenuRegistered(dirname(foreign));
+  assert.ok(!existsSync(provider));
+  assert.ok(existsSync(join(previous, 'windshare_shell.dll')));
+
+  install(fixed);
   assertMenuRegistered();
   assert.ok(!existsSync(previous));
 });
