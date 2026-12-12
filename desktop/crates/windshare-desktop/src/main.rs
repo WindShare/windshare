@@ -111,6 +111,14 @@ fn main() -> std::process::ExitCode {
         StartupMode::Standard(arguments) => {
             let kind = arguments.kind();
             let reporter = arguments.reporter(origin);
+            #[cfg(target_os = "macos")]
+            if let Err(error) = invocation.prepare_cli(&arguments) {
+                return finish_launch(
+                    reporter,
+                    kind,
+                    Err(live::RunError::Launch(error.to_string())),
+                );
+            }
             let _logs = logging::start();
             finish_launch(reporter, kind, run(invocation, arguments))
         }
