@@ -47,6 +47,16 @@ pub enum ErrorMessage {
 }
 
 impl ErrorMessage {
+    const fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::SelectionUrl(error) => Some(error.reason()),
+            Self::IntentValidation(error) => Some(error.reason()),
+            Self::Submission(error) => Some(error.reason()),
+            Self::Repeat(error) => Some(error.reason()),
+            Self::Text(_) | Self::Raw(_) => None,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             Self::Raw(message) => message.trim().is_empty(),
@@ -304,6 +314,7 @@ impl Desktop {
                 source,
                 page = ?self.page,
                 overlay_depth = self.overlays.len(),
+                reason = alert.message.reason(),
                 %detail,
             );
         }

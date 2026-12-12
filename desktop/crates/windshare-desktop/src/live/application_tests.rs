@@ -127,6 +127,10 @@ fn bounded_presentation_queue_rejects_before_ownership_but_accepts_retries_and_s
         app.submit_share(intent()),
         Err(SubmissionError::TooManyRequests)
     );
+    assert!(matches!(
+        app.receive(request(&app, intent())),
+        Reply::Rejected { message } if message == SubmissionError::TooManyRequests.to_string()
+    ));
     app.submit_share(first).unwrap();
     // ShowWindow does not occupy a share slot, so bringing the window forward
     // remains available even when the share queue is full.
@@ -385,13 +389,22 @@ fn in_process_os_activations_and_errors_request_foreground_and_clear_stale_error
     );
 
     app.begin_shutdown();
-    assert_eq!(app.submit_share(intent()), Err(SubmissionError::Closing));
+    assert_eq!(
+        app.submit_share(intent()),
+        Err(SubmissionError::ApplicationClosing)
+    );
+    assert_eq!(
+        app.submit_os_activation(Activation::ShowWindow),
+        Err(SubmissionError::ApplicationClosing)
+    );
     assert_eq!(
         app.submit_os_activation(Activation::ShareSelection(intent())),
-        Err(SubmissionError::Closing)
+        Err(SubmissionError::ApplicationClosing)
     );
     // Once closing, queued OS errors are ignored rather than waking a shutting-down window.
-    app.record_os_activation_error(ActivationError::Submission(SubmissionError::Closing));
+    app.record_os_activation_error(ActivationError::Submission(
+        SubmissionError::ApplicationClosing,
+    ));
     assert_eq!(app.drain_pending(), PendingPresentations::default());
 }
 
@@ -401,39 +414,39 @@ fn host_admission_errors_preserve_typed_submission_and_ipc_reply_semantics() {
     let owner = Owner::default();
     app.start(owner.clone());
 
-    owner.0.lock().unwrap().forced_error = Some(AdmissionError::Closing);
-    assert_eq!(app.submit_share(intent()), Err(SubmissionError::Closing));
-    assert!(matches!(
-        app.receive(request(&app, intent())),
-        Reply::Closing
-    ));
+    for cause in [
+        AdmissionError::Closing,
+        AdmissionError::HostClosed,
+        AdmissionError::ShareLimitReached,
+        AdmissionError::IntentConflict,
+    ] {
+        owner.0.lock().unwrap().forced_error = Some(cause);
+        let error = app.submit_share(intent()).unwrap_err();
+        assert_eq!(error, SubmissionError::Admission(cause));
+        assert_eq!(error.reason(), cause.reason());
+        assert_eq!(
+            app.submit_os_activation(Activation::ShareSelection(intent())),
+            Err(error)
+        );
 
-    // HostClosed must reject IPC immediately instead of replying Closing while
-    // Probe still advertises Phase::Running.
-    owner.0.lock().unwrap().forced_error = Some(AdmissionError::HostClosed);
-    assert_eq!(app.submit_share(intent()), Err(SubmissionError::HostClosed));
-    assert!(matches!(
-        app.receive(request(&app, intent())),
-        Reply::Rejected { message } if message == AdmissionError::HostClosed.to_string()
-    ));
-
-    owner.0.lock().unwrap().forced_error = Some(AdmissionError::ShareLimitReached);
-    assert_eq!(
-        app.submit_share(intent()),
-        Err(SubmissionError::ShareLimitReached)
-    );
-    assert!(matches!(
-        app.receive(request(&app, intent())),
-        Reply::Rejected { message } if message == AdmissionError::ShareLimitReached.to_string()
-    ));
-
-    owner.0.lock().unwrap().forced_error = Some(AdmissionError::IntentConflict);
-    assert_eq!(
-        app.submit_share(intent()),
-        Err(SubmissionError::IntentConflict)
-    );
-    assert!(matches!(
-        app.receive(request(&app, intent())),
-        Reply::Rejected { message } if message == AdmissionError::IntentConflict.to_string()
-    ));
+        let reply = app.receive(request(&app, intent()));
+        match cause {
+            AdmissionError::Closing => assert!(matches!(reply, Reply::Closing)),
+            AdmissionError::HostClosed
+            | AdmissionError::ShareLimitReached
+            | AdmissionError::IntentConflict => {
+                assert!(
+                    matches!(reply, Reply::Rejected { message } if message == cause.to_string())
+                );
+            }
+        }
+        assert!(matches!(
+            app.receive(Request::Probe),
+            Reply::Status {
+                phase: Phase::Running,
+                ..
+            }
+        ));
+        assert_eq!(app.drain_pending(), PendingPresentations::default());
+    }
 }

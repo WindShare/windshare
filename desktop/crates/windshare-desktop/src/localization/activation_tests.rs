@@ -59,11 +59,8 @@ fn selection_url_and_intent_validation_errors_localize_and_share_canonical_too_l
 fn admission_repeat_and_submission_errors_localize_for_english_and_simplified_chinese() {
     for error in [
         SubmissionError::Starting,
-        SubmissionError::Closing,
+        SubmissionError::ApplicationClosing,
         SubmissionError::TooManyRequests,
-        SubmissionError::HostClosed,
-        SubmissionError::IntentConflict,
-        SubmissionError::ShareLimitReached,
     ] {
         let en = Language::English.submission_error(error);
         let zh = Language::SimplifiedChinese.submission_error(error);
@@ -80,25 +77,41 @@ fn admission_repeat_and_submission_errors_localize_for_english_and_simplified_ch
         );
     }
 
-    for error in [
-        RepeatError::SourceNotFound,
-        RepeatError::Admission(AdmissionError::Closing),
-        RepeatError::Admission(AdmissionError::HostClosed),
-        RepeatError::Admission(AdmissionError::IntentConflict),
-        RepeatError::Admission(AdmissionError::ShareLimitReached),
+    for cause in [
+        AdmissionError::Closing,
+        AdmissionError::HostClosed,
+        AdmissionError::IntentConflict,
+        AdmissionError::ShareLimitReached,
     ] {
-        let en = Language::English.repeat_error(error);
-        let zh = Language::SimplifiedChinese.repeat_error(error);
-        assert_ne!(en, "");
-        assert_ne!(zh, "");
-        assert_ne!(en, zh);
+        let submission = ErrorMessage::Submission(SubmissionError::Admission(cause));
+        let repeat = ErrorMessage::Repeat(RepeatError::Admission(cause));
+        assert_ne!(
+            Language::English.admission_error(cause),
+            Language::SimplifiedChinese.admission_error(cause)
+        );
+        for language in [Language::English, Language::SimplifiedChinese] {
+            let expected = language.admission_error(cause);
+            assert_ne!(expected, "");
+            assert_eq!(language.error_message(&submission), expected);
+            assert_eq!(language.error_message(&repeat), expected);
+        }
+    }
+
+    let missing = RepeatError::SourceNotFound;
+    assert_ne!(
+        Language::English.repeat_error(missing),
+        Language::SimplifiedChinese.repeat_error(missing)
+    );
+    for language in [Language::English, Language::SimplifiedChinese] {
+        let expected = language.repeat_error(missing);
+        assert_ne!(expected, "");
         assert_eq!(
-            Language::English.error_message(&ErrorMessage::Repeat(error)),
-            en
+            language.error_message(&ErrorMessage::Repeat(missing)),
+            expected
         );
         assert_eq!(
-            Language::SimplifiedChinese.error_message(&ErrorMessage::Repeat(error)),
-            zh
+            language.submission_error(SubmissionError::ApplicationClosing),
+            language.admission_error(AdmissionError::Closing)
         );
     }
 

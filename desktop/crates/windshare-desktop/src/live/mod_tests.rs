@@ -268,7 +268,7 @@ fn macos_open_urls_queues_typed_errors_and_services_follow_active_language() {
     assert_eq!(
         handle_macos_service_selection(&app, &active_zh, vec![PathBuf::from("/tmp/a.txt")]),
         Err(Language::SimplifiedChinese
-            .submission_error(SubmissionError::Closing)
+            .submission_error(SubmissionError::ApplicationClosing)
             .to_owned())
     );
 }

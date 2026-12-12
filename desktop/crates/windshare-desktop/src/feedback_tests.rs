@@ -242,7 +242,9 @@ fn typed_error_alerts_render_in_active_language() {
         ),
         (
             ErrorScope::Share,
-            ErrorMessage::from(SubmissionError::ShareLimitReached),
+            ErrorMessage::from(SubmissionError::Admission(
+                AdmissionError::ShareLimitReached,
+            )),
         ),
         (
             ErrorScope::Share,

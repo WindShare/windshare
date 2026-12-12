@@ -8,37 +8,29 @@ use windshare_activation::{
 };
 use windshare_host::{AdmissionError, Controller};
 
-const TOO_MANY_REQUESTS_MESSAGE: &str =
-    "WindShare is handling too many requests. Try again shortly.";
-
-/// Structured admission rejection for in-process share and OS activation submissions.
+/// Window activations can fail before a share ever reaches the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmissionError {
     Starting,
-    Closing,
+    ApplicationClosing,
     TooManyRequests,
-    HostClosed,
-    IntentConflict,
-    ShareLimitReached,
+    Admission(AdmissionError),
 }
 
 impl SubmissionError {
-    #[cfg_attr(
-        not(any(target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "logged only by macOS in-process activation handlers today"
-        )
-    )]
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Starting => "application_starting",
-            Self::Closing => "application_closing",
+            Self::ApplicationClosing => "application_closing",
             Self::TooManyRequests => "too_many_requests",
-            Self::HostClosed => "host_closed",
-            Self::IntentConflict => "intent_conflict",
-            Self::ShareLimitReached => "share_limit_reached",
+            Self::Admission(error) => error.reason(),
         }
+    }
+}
+
+impl From<AdmissionError> for SubmissionError {
+    fn from(error: AdmissionError) -> Self {
+        Self::Admission(error)
     }
 }
 
@@ -46,11 +38,11 @@ impl std::fmt::Display for SubmissionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Starting => formatter.write_str("WindShare is starting"),
-            Self::Closing => AdmissionError::Closing.fmt(formatter),
-            Self::TooManyRequests => formatter.write_str(TOO_MANY_REQUESTS_MESSAGE),
-            Self::HostClosed => AdmissionError::HostClosed.fmt(formatter),
-            Self::IntentConflict => AdmissionError::IntentConflict.fmt(formatter),
-            Self::ShareLimitReached => AdmissionError::ShareLimitReached.fmt(formatter),
+            Self::ApplicationClosing => AdmissionError::Closing.fmt(formatter),
+            Self::TooManyRequests => {
+                formatter.write_str("WindShare is handling too many requests. Try again shortly.")
+            }
+            Self::Admission(error) => error.fmt(formatter),
         }
     }
 }
@@ -70,49 +62,6 @@ impl std::error::Error for SubmissionError {}
 pub enum ActivationError {
     SelectionUrl(windshare_activation::macos::SelectionUrlError),
     Submission(SubmissionError),
-}
-
-enum AdmitOutcome {
-    Accepted,
-    Starting,
-    Closing,
-    TooManyRequests,
-    Rejected(AdmissionError),
-}
-
-impl AdmitOutcome {
-    fn into_reply(self, instance: IntentId) -> Reply {
-        match self {
-            Self::Accepted => Reply::Accepted { instance },
-            Self::Starting => Reply::Starting,
-            Self::Closing | Self::Rejected(AdmissionError::Closing) => Reply::Closing,
-            Self::TooManyRequests => Reply::Rejected {
-                message: TOO_MANY_REQUESTS_MESSAGE.into(),
-            },
-            // HostClosed must reject immediately rather than returning Reply::Closing:
-            // the window stays open with Lifetime::Running, so Reply::Closing would
-            // trap external IPC delivery in a 30-second Probe/Activate retry loop.
-            Self::Rejected(error) => Reply::Rejected {
-                message: error.to_string(),
-            },
-        }
-    }
-
-    const fn into_submission_result(self) -> Result<(), SubmissionError> {
-        match self {
-            Self::Accepted => Ok(()),
-            Self::Starting => Err(SubmissionError::Starting),
-            Self::Closing | Self::Rejected(AdmissionError::Closing) => {
-                Err(SubmissionError::Closing)
-            }
-            Self::TooManyRequests => Err(SubmissionError::TooManyRequests),
-            Self::Rejected(AdmissionError::HostClosed) => Err(SubmissionError::HostClosed),
-            Self::Rejected(AdmissionError::IntentConflict) => Err(SubmissionError::IntentConflict),
-            Self::Rejected(AdmissionError::ShareLimitReached) => {
-                Err(SubmissionError::ShareLimitReached)
-            }
-        }
-    }
 }
 
 pub trait ShareOwner: Clone {
@@ -141,6 +90,17 @@ enum Lifetime<Owner> {
     Running(Owner),
     Closing,
 }
+
+impl<Owner> Lifetime<Owner> {
+    const fn running_owner(&self) -> Result<&Owner, SubmissionError> {
+        match self {
+            Self::Starting => Err(SubmissionError::Starting),
+            Self::Running(owner) => Ok(owner),
+            Self::Closing => Err(SubmissionError::ApplicationClosing),
+        }
+    }
+}
+
 struct State<Owner> {
     lifetime: Lifetime<Owner>,
     pending_shares: VecDeque<String>,
@@ -248,8 +208,19 @@ impl<Owner: ShareOwner> Application<Owner> {
                         message: message.into(),
                     };
                 }
-                self.accept_external_locked(&mut state, activation, foreground)
-                    .into_reply(self.instance)
+                match self.accept_external_locked(&mut state, activation, foreground) {
+                    Ok(()) => Reply::Accepted { instance },
+                    Err(SubmissionError::Starting) => Reply::Starting,
+                    Err(
+                        SubmissionError::ApplicationClosing
+                        | SubmissionError::Admission(AdmissionError::Closing),
+                    ) => Reply::Closing,
+                    // With HostClosed the window can still advertise Running. Retrying
+                    // would keep probing the same instance until the delivery timeout.
+                    Err(error) => Reply::Rejected {
+                        message: error.to_string(),
+                    },
+                }
             }
         }
     }
@@ -257,7 +228,6 @@ impl<Owner: ShareOwner> Application<Owner> {
     pub fn submit_share(&self, intent: ShareIntent) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
         self.admit_share_locked(&mut state, intent, None, "in_process")
-            .into_submission_result()
     }
 
     /// Admits an OS-delivered in-process activation (such as macOS `openURLs`,
@@ -272,7 +242,6 @@ impl<Owner: ShareOwner> Application<Owner> {
     pub fn submit_os_activation(&self, activation: Activation) -> Result<(), SubmissionError> {
         let mut state = self.state.lock().expect("activation state");
         self.accept_external_locked(&mut state, activation, ForegroundPresentation::Focus)
-            .into_submission_result()
     }
 
     /// Queues an actionable error from an OS-delivered in-process activation so the
@@ -300,16 +269,12 @@ impl<Owner: ShareOwner> Application<Owner> {
         state: &mut State<Owner>,
         activation: Activation,
         foreground: ForegroundPresentation,
-    ) -> AdmitOutcome {
+    ) -> Result<(), SubmissionError> {
         let foreground_mode = foreground.mode_label();
         let incoming_foreground = ForegroundRequest::from_presentation(foreground);
         match activation {
             Activation::ShowWindow => {
-                match &state.lifetime {
-                    Lifetime::Starting => return AdmitOutcome::Starting,
-                    Lifetime::Closing => return AdmitOutcome::Closing,
-                    Lifetime::Running(_) => {}
-                }
+                state.lifetime.running_owner()?;
                 tracing::info!(
                     event = "activation.accepting_window",
                     instance = %self.instance,
@@ -318,7 +283,7 @@ impl<Owner: ShareOwner> Application<Owner> {
                 if merge_foreground(&mut state.foreground, incoming_foreground) {
                     let _ = self.wake.try_send(());
                 }
-                AdmitOutcome::Accepted
+                Ok(())
             }
             Activation::ShareSelection(intent) => {
                 self.admit_share_locked(state, intent, incoming_foreground, foreground_mode)
@@ -332,16 +297,12 @@ impl<Owner: ShareOwner> Application<Owner> {
         intent: ShareIntent,
         incoming_foreground: Option<ForegroundRequest>,
         foreground_mode: &'static str,
-    ) -> AdmitOutcome {
-        let controller = match &state.lifetime {
-            Lifetime::Starting => return AdmitOutcome::Starting,
-            Lifetime::Closing => return AdmitOutcome::Closing,
-            Lifetime::Running(controller) => controller,
-        };
+    ) -> Result<(), SubmissionError> {
+        let controller = state.lifetime.running_owner()?;
         let id = intent.id;
         let duplicate = state.presented.contains(&id);
         if !duplicate && state.pending_shares.len() >= PRESENTATION_CAPACITY {
-            return AdmitOutcome::TooManyRequests;
+            return Err(SubmissionError::TooManyRequests);
         }
         tracing::info!(
             event = "activation.accepting",
@@ -354,9 +315,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         );
         // The owner verifies the selection even for a retry, so reusing an ID
         // cannot conceal different content. Only new ownership invalidates UI callbacks.
-        if let Err(message) = controller.create(intent) {
-            return AdmitOutcome::Rejected(message);
-        }
+        controller.create(intent)?;
         if state.presented.insert(id) {
             state.generation += 1;
         }
@@ -375,7 +334,7 @@ impl<Owner: ShareOwner> Application<Owner> {
         if !duplicate || foreground_updated {
             let _ = self.wake.try_send(());
         }
-        AdmitOutcome::Accepted
+        Ok(())
     }
 
     pub fn drain_pending(&self) -> PendingPresentations {

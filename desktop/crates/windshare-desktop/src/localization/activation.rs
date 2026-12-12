@@ -94,20 +94,16 @@ impl Language {
         match (self, error) {
             (Self::English, SubmissionError::Starting) => "WindShare is starting",
             (Self::SimplifiedChinese, SubmissionError::Starting) => "WindShare 正在启动",
-            (_, SubmissionError::Closing) => self.admission_error(AdmissionError::Closing),
+            (_, SubmissionError::ApplicationClosing) => {
+                self.admission_error(AdmissionError::Closing)
+            }
             (Self::English, SubmissionError::TooManyRequests) => {
                 "WindShare is handling too many requests. Try again shortly."
             }
             (Self::SimplifiedChinese, SubmissionError::TooManyRequests) => {
                 "WindShare 正在处理的请求过多，请稍后重试。"
             }
-            (_, SubmissionError::HostClosed) => self.admission_error(AdmissionError::HostClosed),
-            (_, SubmissionError::IntentConflict) => {
-                self.admission_error(AdmissionError::IntentConflict)
-            }
-            (_, SubmissionError::ShareLimitReached) => {
-                self.admission_error(AdmissionError::ShareLimitReached)
-            }
+            (_, SubmissionError::Admission(error)) => self.admission_error(error),
         }
     }
 
