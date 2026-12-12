@@ -105,17 +105,18 @@ begin
     Trace('publication_record_failed', 'value=' + Value);
 end;
 
-function SetupRejection: String;
+function PlanSetup: String;
 var
   Installed, Requested: Int64;
   Comparison: Integer;
   AllowDowngrade: Boolean;
 begin
   Result := '';
-  OperationAction := 'install';
   if Publication = pubNever then
+  begin
+    OperationAction := 'install';
     Exit;
-  OperationAction := 'repair';
+  end;
   AllowDowngrade := (InstallChannel <> 'release') or (ExpandConstant('{param:ALLOWDOWNGRADE|0}') = '1');
   if (Publication = pubUnknown) or not StrToVersion(InstalledVersion, Installed) then
   begin
@@ -125,9 +126,11 @@ begin
   end;
   StrToVersion(PackageVersion, Requested);
   Comparison := ComparePackedVersion(Installed, Requested);
-  if Comparison < 0 then
+  if Comparison = 0 then
+    OperationAction := 'repair'
+  else if Comparison < 0 then
     OperationAction := 'upgrade'
-  else if Comparison > 0 then
+  else
   begin
     OperationAction := 'downgrade';
     if not AllowDowngrade then

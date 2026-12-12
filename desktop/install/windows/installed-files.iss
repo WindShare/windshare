@@ -69,9 +69,7 @@ begin
   Result := (Attr <> INVALID_ATTRIBUTES) and ((Attr and (FILE_ATTRIBUTE_DIRECTORY or REPARSE_POINT)) <> 0);
 end;
 
-function DeleteInstalledFile(const Path: String; var Failure: String): Boolean;
-var
-  Code: DWORD;
+function TryDeleteInstalledFile(const Path: String; var Code: DWORD): Boolean;
 begin
   Result := True;
   if ReplacedFile(GetFileAttributesW(Path)) then
@@ -84,6 +82,13 @@ begin
   // Capture the error before any other Windows call. Absence is success on a retry.
   Code := DLLGetLastError;
   Result := MissingPath(Code);
+end;
+
+function DeleteInstalledFile(const Path: String; var Failure: String): Boolean;
+var
+  Code: DWORD;
+begin
+  Result := TryDeleteInstalledFile(Path, Code);
   if not Result then
     Failure := DeletionFailure(Code);
 end;

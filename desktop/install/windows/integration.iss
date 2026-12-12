@@ -76,19 +76,23 @@ begin
   Trace('integration_inspected', 'source=' + Source + ' generation=' + Provider.Generation);
 end;
 
-function SaveProvider(const Name: String): Boolean;
+function SaveProvider(const Name: String; var Failure: TFailureDetail): Boolean;
 begin
-  Result := not ReplacedFile(GetFileAttributesW(IntegrationFile)) and WriteSelector(Name, IntegrationFile);
+  Result := False;
+  if ReplacedFile(GetFileAttributesW(IntegrationFile)) then
+    Failure := FailureAt('check_integration_record')
+  else
+    Result := WriteSelector(Name, IntegrationFile, Failure);
   if Result then
   begin
     Provider.Source := psReceipt;
     Provider.Generation := Name;
   end
   else
-    Trace('integration_record_failed', 'generation=' + Name);
+    Trace('integration_record_failed', 'generation=' + Name + FailureFields(Failure, ''));
 end;
 
-function RecoverInterruptedIntegration: Boolean;
+function RecoverInterruptedIntegration(var Failure: TFailureDetail): Boolean;
 begin
   // An unavailable task or a completed opt-out must never reinstall a stale
   // provider. A live Classic registration needs no replay to be usable.
@@ -96,60 +100,70 @@ begin
   if (GenerationMode(Previous) = 'none') or (IntegrationAction = iaUnavailable) then
     Exit;
   case Provider.Source of
-    psReceipt: Result := RegisterIntegration(Provider.Generation);
-    psUnknown: Result := False;
+    psReceipt: Result := RegisterIntegration(Provider.Generation, Failure);
+    psUnknown:
+      begin
+        Failure := FailureAt('verify_provider');
+        Result := False;
+      end;
   end;
 end;
 
-function EnsurePreviousProvider: Boolean;
+function EnsurePreviousProvider(var Failure: TFailureDetail): Boolean;
 begin
   // A denied registry write can leave the previous command intact. Avoid
   // requiring write access to restore something that already works.
   if (GenerationMode(Provider.Generation) = 'classic') and
     (RegisteredClassicGeneration = Provider.Generation) then
-    Result := RemoveSparse
+    Result := RemoveSparse(Failure)
   else
-    Result := RegisterIntegration(Provider.Generation);
+    Result := RegisterIntegration(Provider.Generation, Failure);
 end;
 
-function RestoreIntegration: TIntegrationOutcome;
+function RestoreIntegration(var Failure: TFailureDetail): TIntegrationOutcome;
+var
+  ReceiptFailure: TFailureDetail;
 begin
   Result := ioRecoveryFailed;
   case Provider.Source of
     psAbsent:
-      if RemoveIntegration then
+      if RemoveIntegration(Failure) then
         Result := ioFailed;
     psReceipt, psRegistry:
-      if EnsurePreviousProvider then
+      if EnsurePreviousProvider(Failure) then
       begin
         // The live registration remains usable even if repairing the receipt
         // fails. A later setup can still rediscover it from the same evidence.
         if Provider.Source = psRegistry then
-          SaveProvider(Provider.Generation);
+          SaveProvider(Provider.Generation, ReceiptFailure);
         Result := ioRestored;
       end;
   end;
 end;
 
-function DisableIntegration: TIntegrationOutcome;
+function DisableIntegration(var Failure: TFailureDetail): TIntegrationOutcome;
 var
-  Failure: String;
+  Code: DWORD;
 begin
   // Never compensate a failed opt-out by adding back a removed command.
   Result := ioRecoveryFailed;
-  if not RemoveIntegration then
+  if not RemoveIntegration(Failure) then
     Exit;
   Provider.Source := psAbsent;
   Provider.Generation := '';
-  if DeleteInstalledFile(IntegrationFile, Failure) then
+  if TryDeleteInstalledFile(IntegrationFile, Code) then
     Result := ioDisabled
   else
-    Trace('integration_record_failed', 'reason=' + Failure);
+  begin
+    Failure := Win32Failure('remove_integration_record', Code);
+    Trace('integration_record_failed', 'reason=' + DeletionFailure(Code));
+  end;
 end;
 
 procedure PublishIntegration;
 var
   Outcome, RecoveryStatus, Reason: String;
+  Failure, RestoreFailure: TFailureDetail;
 begin
   case IntegrationAction of
     iaUnavailable:
@@ -157,15 +171,15 @@ begin
         // A native Classic command can still dispatch to the selected app
         // through windshare-active. Leave the working DLL and COM keys alone.
         if Provider.Source = psRegistry then
-          SaveProvider(Provider.Generation);
+          SaveProvider(Provider.Generation, Failure);
         IntegrationOutcome := ioUnsupported;
       end;
-    iaRemove: IntegrationOutcome := DisableIntegration;
+    iaRemove: IntegrationOutcome := DisableIntegration(Failure);
     iaRegister:
-      if RegisterIntegration(Candidate) and SaveProvider(Candidate) then
+      if RegisterIntegration(Candidate, Failure) and SaveProvider(Candidate, Failure) then
         IntegrationOutcome := ioEnabled
       else
-        IntegrationOutcome := RestoreIntegration;
+        IntegrationOutcome := RestoreIntegration(RestoreFailure);
   end;
   case IntegrationOutcome of
     ioEnabled: Outcome := 'enabled';
@@ -187,7 +201,8 @@ begin
       RecoveryStatus := 'unverified'
     else
       RecoveryStatus := Outcome;
-    ReportProblem('integration_warning', 'integration', Reason, RecoveryStatus);
+    ReportProblem('integration_warning', 'integration', Reason + FailureFields(Failure, ''),
+      RecoveryStatus + FailureFields(RestoreFailure, 'recovery_'));
   end;
   Trace('integration_result', 'generation=' + Candidate + ' outcome=' + Outcome +
     ' integrated=' + Provider.Generation);

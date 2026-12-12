@@ -51,7 +51,7 @@ end;
 
 // Inno persists its choices and version before ssPostInstall. Keep the previous
 // values across process exits, including an exit inside the host probe.
-function BeginPublication: Boolean;
+function BeginPublication(var Failure: TFailureDetail): Boolean;
 var
   Data: TArrayOfString;
   Temp: String;
@@ -64,9 +64,13 @@ begin
   Data[SnapshotSelected] := BeforeInstall.Selected;
   Data[SnapshotDeselected] := BeforeInstall.Deselected;
   Temp := Payload(Candidate) + '\active.tmp';
-  Result := not ReplacedFile(GetFileAttributesW(PendingFile)) and
-    SaveStringsToFile(Temp, Data, False) and
-    Boolean(MoveFileExW(Temp, PendingFile, MOVE_REPLACE or MOVE_WRITE_THROUGH));
+  Result := False;
+  if ReplacedFile(GetFileAttributesW(PendingFile)) then
+    Failure := FailureAt('check_pending')
+  else if not SaveStringsToFile(Temp, Data, False) then
+    Failure := FailureAt('stage_pending')
+  else
+    Result := ReplaceStagedFile(Temp, PendingFile, 'replace_pending', Failure);
 end;
 
 function RemoveSetupValue(const Name: String): Boolean;

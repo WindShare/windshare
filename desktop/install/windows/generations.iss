@@ -91,25 +91,41 @@ begin
   Result := ExpandConstant('{app}\windshare-integration');
 end;
 
-function InstallLauncher(const Name: String): Boolean;
+function CopyFileW(ExistingPath, NewPath: String; FailIfExists: BOOL): BOOL;
+  external 'CopyFileW@kernel32.dll stdcall';
+
+function ReplaceStagedFile(const Temp, Dest, Step: String; var Failure: TFailureDetail): Boolean;
+begin
+  Result := Boolean(MoveFileExW(Temp, Dest, MOVE_REPLACE or MOVE_WRITE_THROUGH));
+  // Cleanup and rollback also call Windows. Preserve the original failure first.
+  if not Result then
+    Failure := Win32Failure(Step, DLLGetLastError);
+end;
+
+function InstallLauncher(const Name: String; var Failure: TFailureDetail): Boolean;
 var
   Src, Dest, Temp: String;
 begin
   Dest := ExpandConstant('{app}\windshare.exe');
   if Name = '' then
   begin
-    Result := not FileExists(Dest) or DeleteFile(Dest);
+    Result := not FileExists(Dest) or Boolean(DeleteFileW(Dest));
+    if not Result then
+      Failure := Win32Failure('remove_launcher', DLLGetLastError);
     Exit;
   end;
   Src := Payload(Name) + '\windshare.exe';
   Temp := Payload(Name) + '\launcher.tmp';
-  Result := FileCopy(Src, Temp, False) and
-    Boolean(MoveFileExW(Temp, Dest, MOVE_REPLACE or MOVE_WRITE_THROUGH));
+  Result := Boolean(CopyFileW(Src, Temp, False));
+  if not Result then
+    Failure := Win32Failure('copy_launcher', DLLGetLastError)
+  else
+    Result := ReplaceStagedFile(Temp, Dest, 'replace_launcher', Failure);
   if not Result then
     DeleteFile(Temp);
 end;
 
-function WriteSelector(const Name, Destination: String): Boolean;
+function WriteSelector(const Name, Destination: String; var Failure: TFailureDetail): Boolean;
 var
   Temp: String;
 begin
@@ -117,8 +133,11 @@ begin
   // A recovered Explorer provider may live in an older, user-modified folder.
   // Always stage writes in the fresh candidate directory.
   Temp := Payload(Candidate) + '\active.tmp';
-  Result := SaveStringToFile(Temp, AnsiString(Name), False) and
-    Boolean(MoveFileExW(Temp, Destination, MOVE_REPLACE or MOVE_WRITE_THROUGH));
+  Result := SaveStringToFile(Temp, AnsiString(Name), False);
+  if not Result then
+    Failure := FailureAt('stage_selector')
+  else
+    Result := ReplaceStagedFile(Temp, Destination, 'replace_selector', Failure);
   if not Result then
     DeleteFile(Temp);
 end;

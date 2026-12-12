@@ -40,7 +40,7 @@ For unattended installation, `/DIR="D:\Apps\WindShare Desktop"` selects a dedica
 
 Rerun Setup to repair a damaged installation. Setup returns `0` once the app is published, `20` if activation fails, or `21` if recovery is also incomplete. For a successful install, `/LOG` reports `desktop_completed` with `outcome=success` or `outcome=partial`. A `desktop_integration_warning` identifies unavailable sharing commands. Other failures retain Inno Setup's native exit codes. Old extensions awaiting cleanup do not block success.
 
-Use `/LOG` for detailed setup or removal traces. WindShare keeps one local failure summary per channel in `%TEMP%\WindShare.Desktop-last-failure.log` or `%TEMP%\WindShare.Desktop.Development-last-failure.log`. The operation ID links the summary to its trace.
+Setup keeps the latest failure or integration warning in `%TEMP%\WindShare.Desktop-last-failure.log` or `%TEMP%\WindShare.Desktop.Development-last-failure.log`. `win32` identifies a Windows error and `child_exit` a child process exit code. `recovery_` fields describe a separate recovery failure. Match `operation` to a detailed `/LOG` trace, which may contain personal paths.
 
 Release and development builds use separate directories under `%LOCALAPPDATA%\Programs` (`WindShare Desktop` and `WindShare Desktop Dev`), Inno Setup AppIds, COM CLSIDs, package names, and instance scopes. The [standalone CLI](../docs/installation.md#release-archives) shares account and relay settings. Older clients reject unknown fields, so update both clients when the configuration format changes. Official network provisioning remains a separate [release dependency](../deploy/network/README.md).
 

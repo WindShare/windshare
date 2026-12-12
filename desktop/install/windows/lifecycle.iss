@@ -11,7 +11,7 @@ var
 
 function InitializeSetup: Boolean;
 begin
-  BeginOperation('install');
+  BeginOperation('setup');
   Result := RecoverSetupRecord;
   if not Result then
   begin
@@ -24,6 +24,10 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Rejection: String;
 begin
+  // A retry can select a different destination. Only a verified version
+  // comparison can classify this attempt as a repair or an upgrade.
+  OperationAction := 'setup';
+  InstalledVersion := 'unknown';
   IntegrationAction := PlanIntegration;
   Existing := InspectDirectory;
   Result := DestinationError(ExpandConstant('{app}'), Existing);
@@ -38,7 +42,7 @@ begin
     Result := CustomMessage('InstallRecordError');
     Exit;
   end;
-  Rejection := SetupRejection;
+  Rejection := PlanSetup;
   if Rejection <> '' then
   begin
     ReportFailure('prepare', Rejection, 'not_needed');
@@ -69,8 +73,11 @@ begin
   begin
     case Interruption of
       ipBeforeSwitch: RestoreLauncher;
-      ipAfterSwitch: if (Publication = pubSelected) and not RecoverInterruptedIntegration then
-        Recovery := rrShell;
+      ipAfterSwitch: if (Publication = pubSelected) and not RecoverInterruptedIntegration(RecoveryFailure) then
+        begin
+          Recovery := rrShell;
+          Trace('recovery', 'generation=' + Previous + ' recovery=' + RecoveryFields);
+        end;
     end;
     if not RecoveryIncomplete then
       ClearPending;
@@ -140,6 +147,8 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Failure: TFailureDetail;
 begin
   if CurStep = ssInstall then
   begin
@@ -147,15 +156,15 @@ begin
       not CreateDir(Payload(Candidate)) or
       not SaveStringToFile(AddBackslash(Payload(Candidate)) + PayloadMarker, DesktopAppId + ':' + PackageMode, False) then
     begin
-      ReportFailure('prepare', 'create_payload_failed', RecoveryName);
+      ReportFailure('prepare', 'create_payload_failed', RecoveryFields);
       SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
       Abort;
     end;
-    if not BeginPublication then
+    if not BeginPublication(Failure) then
     begin
       Retire(Candidate);
       RemoveDir(Versions);
-      ReportFailure('prepare', 'pending_write_failed', RecoveryName);
+      ReportFailure('prepare', 'pending_write_failed' + FailureFields(Failure, ''), RecoveryFields);
       SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
       Abort;
     end;
@@ -166,16 +175,19 @@ begin
     // Inno has finalized its own transaction. Never report success if activation aborts.
     Phase := spActivating;
     CommitFailure := cfIncomplete;
-    CommitFailure := CommitCandidate;
+    CommitFailure := CommitCandidate(Failure);
     if CommitFailure = cfNone then
       CompletePublication
     else
     begin
       if not RestoreSetupRecord(BeforeInstall) then
+      begin
         Recovery := rrRecord;
+        RecoveryFailure := FailureAt('restore_record');
+      end;
       if not RecoveryIncomplete then
         ClearPending;
-      ReportFailure('activation', CommitReason, RecoveryName);
+      ReportFailure('activation', CommitReason + FailureFields(Failure, ''), RecoveryFields);
       SuppressibleMsgBox(CommitMessage, mbError, MB_OK, IDOK);
     end;
   end;
@@ -188,7 +200,7 @@ begin
   begin
     if not RecoveryIncomplete then
       ClearPending;
-    ReportFailure('extract', 'extraction_incomplete', RecoveryName);
+    ReportFailure('extract', 'extraction_incomplete', RecoveryFields);
   end;
   if (Phase = spExtracting) or ((Phase = spActivating) and not FileExists(PendingFile)) then
   begin
@@ -224,6 +236,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Records: TArrayOfString;
+  RemovalFailure: TFailureDetail;
   Failure: String;
   I: Integer;
 begin
@@ -236,9 +249,9 @@ begin
     for I := 0 to GetArrayLength(Records) - 1 do
       if not CanDeleteInstalledFile(Records[I], Failure) then
         RecordRemovalFailed(Records[I], Failure);
-    if not UnregisterSparsePackageForUninstall or not RemoveClassic then
+    if not UnregisterSparsePackageForUninstall(RemovalFailure) or not RemoveClassic(RemovalFailure) then
     begin
-      ReportFailure('unregister', 'registration_removal_failed', 'not_needed');
+      ReportFailure('unregister', 'registration_removal_failed' + FailureFields(RemovalFailure, ''), 'not_needed');
       SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
       Abort;
     end;

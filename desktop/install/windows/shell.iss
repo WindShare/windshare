@@ -80,17 +80,30 @@ begin
   Result := not RegKeyExists(HKCU, Key) or RegDeleteKeyIncludingSubkeys(HKCU, Key);
 end;
 
-function RemoveClassic: Boolean;
+function RemoveClassic(var Failure: TFailureDetail): Boolean;
 begin
   Result := RemoveKey(VerbPath) and RemoveKey(ClassPath);
+  if not Result then
+    Failure := FailureAt('remove_classic');
 end;
 
-function HasShellLibrary(const Dir: String): Boolean;
+function CheckShellLibrary(const Dir: String; var Failure: TFailureDetail): Boolean;
 var
   Attr: DWORD;
 begin
   Attr := GetFileAttributesW(AddBackslash(Dir) + ShellLibrary);
   Result := (Attr <> INVALID_ATTRIBUTES) and not ReplacedFile(Attr);
+  if Attr = INVALID_ATTRIBUTES then
+    Failure := Win32Failure('check_shell_library', DLLGetLastError)
+  else if not Result then
+    Failure := FailureAt('check_shell_library');
+end;
+
+function HasShellLibrary(const Dir: String): Boolean;
+var
+  Ignored: TFailureDetail;
+begin
+  Result := CheckShellLibrary(Dir, Ignored);
 end;
 
 function RegisteredClassicGeneration: String;
@@ -110,69 +123,84 @@ begin
     Result := CandidateName;
 end;
 
-function RegisterClassic(const Dir: String): Boolean;
+function RegisterClassic(const Dir: String; var Failure: TFailureDetail): Boolean;
 begin
+  Result := False;
+  if not CheckShellLibrary(Dir, Failure) then
+    Exit;
   // Publish the verb last so a new registration never points at an incomplete server.
-  Result := HasShellLibrary(Dir) and
-    RegWriteStringValue(HKCU, ClassPath, '', 'WindShare Explorer Command') and
-    RegWriteStringValue(HKCU, ServerPath, 'ThreadingModel', 'Apartment') and
-    RegWriteStringValue(HKCU, ServerPath, '', AddBackslash(Dir) + ShellLibrary) and
-    RegWriteStringValue(HKCU, VerbPath, 'MultiSelectModel', 'Player') and
-    RegWriteStringValue(HKCU, VerbPath, 'ExplorerCommandHandler', CommandId);
+  if not RegWriteStringValue(HKCU, ClassPath, '', 'WindShare Explorer Command') then
+    Failure := FailureAt('write_class')
+  else if not RegWriteStringValue(HKCU, ServerPath, 'ThreadingModel', 'Apartment') or
+    not RegWriteStringValue(HKCU, ServerPath, '', AddBackslash(Dir) + ShellLibrary) then
+    Failure := FailureAt('write_server')
+  else if not RegWriteStringValue(HKCU, VerbPath, 'MultiSelectModel', 'Player') or
+    not RegWriteStringValue(HKCU, VerbPath, 'ExplorerCommandHandler', CommandId) then
+    Failure := FailureAt('write_verb')
+  else
+    Result := True;
 end;
 
-function RunPackageCommand(const Params: String): Boolean;
-var
-  Code: Integer;
+function RunPackageCommand(const Step, Params: String; var Failure: TFailureDetail): Boolean;
 begin
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive ' + Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  Result := RunChecked(Step, ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive ' + Params, '', Failure);
   if not Result then
-    Trace('package_failed', 'code=' + IntToStr(Code));
+    Trace('package_failed', 'command=powershell' + FailureFields(Failure, ''));
 end;
 
-function RemoveSparse: Boolean;
+function RemoveSparse(var Failure: TFailureDetail): Boolean;
 begin
-  Result := not HasInstalledSparsePackage(IdentityName) or RunPackageCommand(
+  Result := not HasInstalledSparsePackage(IdentityName) or RunPackageCommand('remove_package',
     '-Command "$ErrorActionPreference = ''Stop''; Get-AppxPackage -Name ''' + IdentityName +
-    ''' | Remove-AppxPackage"');
+    ''' | Remove-AppxPackage"', Failure);
 end;
 
-function RegisterSparse(const Dir: String): Boolean;
+function RegisterSparse(const Dir: String; var Failure: TFailureDetail): Boolean;
 begin
-  Result := RunPackageCommand('-ExecutionPolicy Bypass -File "' + Dir +
-    '\register-identity.ps1" -InstallDir "' + Dir + '"');
+  Result := RunPackageCommand('register_package', '-ExecutionPolicy Bypass -File "' + Dir +
+    '\register-identity.ps1" -InstallDir "' + Dir + '"', Failure);
 end;
 
-function RemoveIntegration: Boolean;
+function RemoveIntegration(var Failure: TFailureDetail): Boolean;
 var
-  SparseRemoved: Boolean;
+  ClassicFailure: TFailureDetail;
 begin
-  // Either registration can survive an interrupted switch between packages.
-  SparseRemoved := RemoveSparse;
-  Result := RemoveClassic and SparseRemoved;
+  // Attempt both removals even if the first fails, preserving the first error.
+  Result := RemoveSparse(Failure);
+  if not RemoveClassic(ClassicFailure) then
+  begin
+    if Result then
+      Failure := ClassicFailure
+    else
+      Trace('integration_removal_failed', 'mode=classic' + FailureFields(ClassicFailure, ''));
+    Result := False;
+  end;
 end;
 
-function RegisterIntegration(const Name: String): Boolean;
+function RegisterIntegration(const Name: String; var Failure: TFailureDetail): Boolean;
 var
   Mode: String;
 begin
   Mode := GenerationMode(Name);
   Trace('integration', 'generation=' + Name + ' mode=' + Mode);
   if Mode = 'classic' then
-    Result := RegisterClassic(Payload(Name)) and RemoveSparse
+    Result := RegisterClassic(Payload(Name), Failure) and RemoveSparse(Failure)
   else if (Mode = 'manifest') or (Mode = 'msix') then
-    Result := RegisterSparse(Payload(Name)) and RemoveClassic
+    Result := RegisterSparse(Payload(Name), Failure) and RemoveClassic(Failure)
   else
+  begin
+    Failure := FailureAt('check_provider_mode');
     Result := False;
+  end;
 end;
 
-function UnregisterSparsePackageForUninstall: Boolean;
+function UnregisterSparsePackageForUninstall(var Failure: TFailureDetail): Boolean;
 var
   Answer: Integer;
 begin
   Result := True;
-  while not RemoveSparse do
+  while not RemoveSparse(Failure) do
   begin
     if UninstallSilent then
     begin

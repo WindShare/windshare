@@ -5,8 +5,9 @@ type
 var
   CommitFailure: TCommitFailure;
   Recovery: TRecovery;
+  RecoveryFailure: TFailureDetail;
 
-function RecoveryName: String;
+function RecoveryFields: String;
 begin
   case Recovery of
     rrRestored: Result := 'restored';
@@ -18,6 +19,8 @@ begin
   else
     Result := 'not_needed';
   end;
+  if Recovery in [rrLauncher, rrRecord, rrShell] then
+    Result := Result + FailureFields(RecoveryFailure, 'recovery_');
 end;
 
 function RecoveryIncomplete: Boolean;
@@ -31,36 +34,38 @@ begin
   // never run a shell installer or unregister a working command.
   if OwnsDestination and (Publication in [pubRecorded, pubUnknown]) then
     Recovery := rrNoSelector
-  else if not InstallLauncher(Previous) then
+  else if not InstallLauncher(Previous, RecoveryFailure) then
     Recovery := rrLauncher
   else if (Publication = pubNever) or not OwnsDestination then
     Recovery := rrRemoved
   else
     Recovery := rrRestored;
-  Trace('recovery', 'generation=' + Previous + ' recovery=' + RecoveryName);
+  Trace('recovery', 'generation=' + Previous + ' recovery=' + RecoveryFields);
 end;
 
-function VerifyCandidate: Boolean;
+function VerifyCandidate(var Failure: TFailureDetail): Boolean;
 var
   Dir: String;
-  Code: Integer;
 begin
   Dir := Payload(Candidate);
   Result := ApplicationFilesPresent(Dir);
   if not Result then
   begin
+    Failure := FailureAt('check_payload');
     Trace('verification', 'reason=missing_payload');
     Exit;
   end;
-  Result := Exec(Dir + '\windshare-probe.exe', '--host-check', Dir, SW_HIDE, ewWaitUntilTerminated, Code)
-    and (Code = 0);
-  Trace('verification', 'candidate=' + Candidate + ' code=' + IntToStr(Code));
+  Result := RunChecked('host_check', Dir + '\windshare-probe.exe', '--host-check', Dir, Failure);
+  if Result then
+    Trace('verification', 'candidate=' + Candidate + ' child_exit=0')
+  else
+    Trace('verification', 'candidate=' + Candidate + FailureFields(Failure, ''));
 end;
 
-function CommitCandidate: TCommitFailure;
+function CommitCandidate(var Failure: TFailureDetail): TCommitFailure;
 begin
   Result := cfVerification;
-  if not VerifyCandidate then
+  if not VerifyCandidate(Failure) then
     Exit;
   // Sharing may have started during extraction. Never interrupt a running share.
   Result := cfBusy;
@@ -70,10 +75,10 @@ begin
   if not RecordPublication(PublicationInProgress) then
     Exit;
   Result := cfLauncher;
-  if not InstallLauncher(Candidate) then
+  if not InstallLauncher(Candidate, Failure) then
     Exit;
   Result := cfSelector;
-  if not WriteSelector(Candidate, ActiveFile) then
+  if not WriteSelector(Candidate, ActiveFile, Failure) then
   begin
     RestoreLauncher;
     Exit;

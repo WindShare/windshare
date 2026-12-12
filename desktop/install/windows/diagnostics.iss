@@ -4,6 +4,12 @@ const
 
 type
   TIntegrationAction = (iaUnavailable, iaRegister, iaRemove);
+  TCodeSource = (csNone, csWin32, csChildExit);
+  TFailureDetail = record
+    Step: String;
+    Source: TCodeSource;
+    Code: Integer;
+  end;
 
 var
   OperationId, OperationAction, InstalledVersion: String;
@@ -25,6 +31,50 @@ function MoveFileExW(FromPath, ToPath: String; Flags: DWORD): BOOL;
 function GetCurrentProcessId: DWORD;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 
+// Only external calls with a documented error result can supply a code.
+// Inno helpers returning Boolean do not update DLLGetLastError reliably.
+function FailureAt(const Step: String): TFailureDetail;
+begin
+  Result.Step := Step;
+  Result.Source := csNone;
+end;
+
+function Win32Failure(const Step: String; Code: Integer): TFailureDetail;
+begin
+  Result.Step := Step;
+  Result.Source := csWin32;
+  Result.Code := Code;
+end;
+
+function FailureFields(const Detail: TFailureDetail; const Prefix: String): String;
+begin
+  Result := '';
+  if Detail.Step = '' then
+    Exit;
+  Result := ' ' + Prefix + 'step=' + Detail.Step;
+  case Detail.Source of
+    csWin32: Result := Result + ' ' + Prefix + 'win32=' + IntToStr(Detail.Code);
+    csChildExit: Result := Result + ' ' + Prefix + 'child_exit=' + IntToStr(Detail.Code);
+  end;
+end;
+
+function RunChecked(const Step, ProgramPath, Params, WorkingDir: String; var Failure: TFailureDetail): Boolean;
+var
+  Code: Integer;
+begin
+  // Exec returns a launch error only when no child was started.
+  Result := Exec(ProgramPath, Params, WorkingDir, SW_HIDE, ewWaitUntilTerminated, Code);
+  if not Result then
+    Failure := Win32Failure(Step, Code)
+  else if Code <> 0 then
+  begin
+    Failure.Step := Step;
+    Failure.Source := csChildExit;
+    Failure.Code := Code;
+    Result := False;
+  end;
+end;
+
 function EventLine(const Event, Fields: String): String;
 begin
   Result := 'event=desktop_' + Event + ' operation=' + OperationId +
@@ -41,7 +91,7 @@ begin
   // One wizard can revisit preparation before a candidate even exists.
   OperationId := GetDateTimeString('yyyymmddhhnnsszzz', #0, #0) + '-' + IntToStr(GetCurrentProcessId);
   OperationAction := Action;
-  InstalledVersion := 'none';
+  InstalledVersion := 'unknown';
   IntegrationAction := iaUnavailable;
   Trace('started', 'package=' + PackageVersion);
 end;

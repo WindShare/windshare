@@ -84,7 +84,6 @@ function stageProbe(staging, identity) {
     }`);
   execFileSync(join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
     ['/nologo', '/target:winexe', '/out:' + join(staging, 'windshare.exe'), probe], quiet);
-  copyFileSync(join(staging, 'windshare.exe'), join(staging, 'windshare-probe.exe'));
 }
 
 function fixture(t, { nativeArchitecture = process.arch } = {}) {
@@ -125,6 +124,14 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   const install = (exe, expected = 0, ...extra) => run(exe, ['/DIR=' + app, ...extra], log, expected);
   const diagnostic = join(root, name + '-last-failure.log');
   const pending = join(app, 'windshare-pending');
+
+  function problem(trace) {
+    const summary = readFileSync(diagnostic, 'utf8').trim();
+    assert.equal(operation(summary), operation(trace));
+    assert.ok(trace.includes(summary));
+    assert.ok(!summary.includes(root) && !summary.includes(app));
+    return Object.fromEntries(summary.split(' ').map(field => field.split('=')));
+  }
 
   function assertMenuRegistered(payload = dir()) {
     assert.ok(payload.endsWith('-classic'));
@@ -176,6 +183,9 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
       },
       environment, displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
     });
+    const probe = join(staging, 'windshare-probe.exe');
+    if (content === 'invalid-probe') writeFileSync(probe, 'broken');
+    else copyFileSync(join(staging, 'windshare.exe'), probe);
     for (const file of ['windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const path = join(root, 'test.iss');
     // /DIR isolates only the binaries. A reintroduced profile deletion must hit the fixture.
@@ -185,7 +195,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   }
 
   return {
-    root, app, build, dir, diagnostic, identity, install, log, pending, selector, serverKey, state, uninstall,
+    root, app, build, dir, problem, identity, install, log, pending, selector, serverKey, state, uninstall,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };
@@ -243,7 +253,7 @@ test('optional registration failure keeps the app launchable and preserves the l
   skip: process.platform !== 'win32',
 }, t => {
   const {
-    app, root, build, install, log, pending, selector, serverKey, startShortcut, desktopShortcut,
+    app, root, build, install, log, pending, problem, selector, serverKey, startShortcut, desktopShortcut,
     assertMenuRegistered, assertMenuUnregistered, verbKey,
   } = fixture(t);
   // A persistent verb cannot be created below a volatile key. The server can
@@ -259,6 +269,10 @@ test('optional registration failure keeps the app launchable and preserves the l
   const setup = build('1.0.0.0', 'app');
   const enableBoth = '/MERGETASKS=contextmenu,desktopicon';
   const partial = install(setup, 0, enableBoth);
+  const registration = problem(partial);
+  assert.equal(registration.step, 'write_verb');
+  assert.equal(registration.win32, undefined);
+  assert.equal(registration.child_exit, undefined);
   assert.match(partial, /event=desktop_integration_warning\b.*reason=registration_failed\b.*recovery=removed\b/u);
   assert.match(partial, /event=desktop_completed\b.*outcome=partial\b/u);
   assert.doesNotMatch(partial, /event=desktop_failed\b/u);
@@ -271,6 +285,8 @@ test('optional registration failure keeps the app launchable and preserves the l
   execFileSync('reg.exe', ['delete', parent, '/f', '/reg:64'], quiet);
   unlinkSync(startShortcut);
   const repaired = run(setup, [], log);
+  assert.match(repaired, /event=desktop_prepared\b.*action=repair\b/u);
+  assert.doesNotMatch(repaired, /\baction=install\b/u);
   assert.match(repaired, /event=desktop_completed\b.*outcome=success\b/u);
   assertMenuRegistered();
   assert.ok(existsSync(startShortcut));
@@ -282,6 +298,10 @@ test('optional registration failure keeps the app launchable and preserves the l
   chmodSync(provider, 0o444);
   try {
     const rolledBack = install(fixed, 0, enableBoth);
+    const warning = problem(rolledBack);
+    assert.equal(warning.win32, '5');
+    assert.equal(warning.recovery, 'restored');
+    assert.equal(warning.recovery_win32, undefined);
     assert.match(rolledBack, /event=desktop_integration_record_failed\b/u);
     assert.match(rolledBack, /event=desktop_integration_result\b.*outcome=restored\b/u);
     assertMenuRegistered(previous);
@@ -292,6 +312,9 @@ test('optional registration failure keeps the app launchable and preserves the l
     if (receipt === 'missing') unlinkSync(provider);
     else writeFileSync(provider, 'bad-record');
     const failed = install(next, 0, enableBoth);
+    const warning = problem(failed);
+    assert.equal(warning.step, 'check_shell_library');
+    assert.equal(warning.win32, '2');
     assert.equal(readFileSync(provider, 'utf8'), basename(previous));
     assert.match(failed, /event=desktop_integration_result\b.*outcome=restored\b/u);
     assert.match(readFileSync(selector, 'utf8'), /^1\.1\.0\.0-/u);
@@ -320,7 +343,7 @@ test('failed file copy, host validation and publication preserve the installed g
   skip: process.platform !== 'win32',
 }, t => {
   const {
-    root, app, build, dir, diagnostic, identity, install, log, pending, selector, serverKey, state, uninstall,
+    app, build, dir, problem, identity, install, log, pending, selector, serverKey, state, uninstall,
     startShortcut, desktopShortcut, assertMenuRegistered,
   } = fixture(t);
   const old = build('1.9.0.0', 'old');
@@ -368,7 +391,14 @@ test('failed file copy, host validation and publication preserve the installed g
   const failedCheck = install(invalid, setupFailed, '/MERGETASKS=!contextmenu');
   assert.match(failedCheck, /event=desktop_record_recovered\b.*phase=published\b/u);
   assert.notEqual(operation(failedCheck), first);
-  assert.match(failedCheck, /reason=verification_failed\b/u);
+  assert.match(failedCheck, /event=desktop_started\b.*action=setup\b/u);
+  assert.doesNotMatch(failedCheck, /\baction=install\b/u);
+  const check = problem(failedCheck);
+  assert.equal(check.action, 'upgrade');
+  assert.equal(check.reason, 'verification_failed');
+  assert.equal(check.step, 'host_check');
+  assert.equal(check.child_exit, '7');
+  assert.equal(check.win32, undefined);
   assert.equal(existsSync(pending), false);
   verify(initial, 'old');
   // Replay the actual snapshot from the failed probe, as if setup had exited
@@ -407,10 +437,12 @@ test('failed file copy, host validation and publication preserve the installed g
   chmodSync(selector, 0o444);
   try {
     const failed = install(next, rollbackFailed, '/LANG=english');
-    const summary = readFileSync(diagnostic, 'utf8');
-    assert.equal(operation(failed), operation(summary));
-    assert.match(summary, /reason=selector_replace_failed\b.*recovery=launcher_failed\b/u);
-    assert.ok(!summary.includes(root));
+    const summary = problem(failed);
+    assert.equal(summary.reason, 'selector_replace_failed');
+    assert.equal(summary.win32, '5');
+    assert.equal(summary.recovery, 'launcher_failed');
+    assert.equal(summary.recovery_step, 'copy_launcher');
+    assert.equal(summary.recovery_win32, '2');
     assert.ok(existsSync(pending));
   } finally { chmodSync(selector, 0o666); }
   verify(initial, 'old');
@@ -468,10 +500,12 @@ test('failed file copy, host validation and publication preserve the installed g
     chmodSync(record, 0o444);
     try {
       const blocked = run(uninstall, [], log, uninstallAborted);
-      const summary = readFileSync(diagnostic, 'utf8');
-      assert.equal(operation(summary), operation(blocked));
-      assert.ok(summary.includes('stage=remove_state reason=access_denied win32=5 file=' +
-        basename(record) + ' recovery=check_access_and_retry_uninstall'));
+      const summary = problem(blocked);
+      assert.equal(summary.stage, 'remove_state');
+      assert.equal(summary.reason, 'access_denied');
+      assert.equal(summary.win32, '5');
+      assert.equal(summary.file, basename(record));
+      assert.equal(summary.recovery, 'check_access_and_retry_uninstall');
       assert.ok(existsSync(uninstall));
       assert.ok(existsSync(desktopShortcut));
       assertMenuRegistered();
@@ -511,7 +545,8 @@ test('failed first publication, lost receipt and missing selector have distinct 
   execFileSync('reg.exe', ['add', key, '/v', 'DisplayVersion', '/d', '2.0.0.0', '/f', '/reg:64'], quiet);
   const retry = install(good);
   assert.match(retry, /event=desktop_record_recovered\b.*phase=staged\b/u);
-  assert.match(retry, /action=install\b.*publication=never\b/u);
+  assert.match(retry, /event=desktop_inspected\b.*publication=never\b/u);
+  assert.match(retry, /event=desktop_prepared\b.*action=install\b/u);
   assertMenuRegistered();
   assert.ok(!existsSync(desktopShortcut));
   const second = join(root, 'elsewhere');
@@ -601,7 +636,9 @@ test('reinstall accepts only the files left by a deferred uninstall', {
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { app, root, build, install, log, startShortcut, desktopShortcut, assertMenuRegistered, verifyLinks } = fixture(t);
+  const {
+    app, root, build, install, log, problem, startShortcut, desktopShortcut, assertMenuRegistered, verifyLinks,
+  } = fixture(t);
   const setup = build('2.0.0.0', 'current');
   const original = join(root, 'original');
   const detached = join(root, 'detached');
@@ -614,7 +651,12 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
   assert.match(install(setup, preflightRejected), /ownership=location_missing\b/u);
   assert.match(install(build('1.0.0.0', 'older'), preflightRejected, replace), /reason=downgrade\b/u);
   // A failed move can leave the new directory registered while both links still point to the missing drive.
-  const failed = install(build('2.1.0.0', 'invalid'), setupFailed, replace, '/MERGETASKS=!desktopicon');
+  const failed = install(build('2.1.0.0', 'invalid-probe'), setupFailed, replace, '/MERGETASKS=!desktopicon');
+  const launch = problem(failed);
+  assert.equal(launch.step, 'host_check');
+  // The system error for a malformed executable can vary. No child ran.
+  assert.match(launch.win32, /^[1-9]\d*$/u);
+  assert.equal(launch.child_exit, undefined);
   assert.match(failed, /ownership=location_missing\b.*publication=record_only\b/u);
   assert.deepEqual(readFileSync(startShortcut), oldLink);
   assert.deepEqual(readFileSync(desktopShortcut), oldDesktop);
