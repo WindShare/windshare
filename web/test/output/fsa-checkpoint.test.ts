@@ -134,6 +134,27 @@ describe('FSA durable coverage', () => {
     await session.close()
   })
 
+  it('preserves a same-size edit made while IndexedDB records the next publish intent', async () => {
+    const { open, session, root, memory } = await openFolderFixture()
+    const file = await open('large')
+    await file.writeAt(0n, Uint8Array.of(1, 2))
+    await file.checkpoint([byteRange(0n, 2n)], 'disconnect')
+    await file.writeAt(2n, new Uint8Array(6))
+    const handle = await root.getFileHandle('large')
+    const persist = memory.putFile.bind(memory)
+    vi.spyOn(memory, 'putFile').mockImplementationOnce(async row => {
+      await persist(row)
+      handle.overwriteExternally(Uint8Array.of(8, 9))
+    })
+    await expect(file.commit([byteRange(0n, 8n)])).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    await file.abort()
+    expect([...handle.bytes]).toEqual([8, 9])
+    expect(await memory.getFile(session.taskId, 'large')).toMatchObject({
+      status: 'receiving', fsaPendingPublish: { ranges: [[0n, 2n]] },
+    })
+    await session.close()
+  })
+
   it('preserves a same-size edit between a disconnect cut and the next write', async () => {
     const { open, session, root } = await openFolderFixture()
     const file = await open('large')

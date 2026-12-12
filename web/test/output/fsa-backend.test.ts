@@ -52,11 +52,11 @@ describe('FSA backend safety boundaries', () => {
     await fileA.commit([byteRange(0n, 4n)])
     expect(session.transferOutput.safeRenamedSummary?.()?.count).toBe(1)
 
-    // Completed files must not pay extra getFile() I/O or persist a discard fingerprint.
+    // A direct publish needs one last check, without an extra IndexedDB round trip or discard fingerprint.
     const completedRow = await store.getFile('fsa-task-1', 'f1')
     expect(completedRow?.fsaDiskFingerprint).toBeUndefined()
     const physicalA = [...reserved.children.values()].find(entry => entry instanceof FakeFileHandle) as FakeFileHandle
-    expect(physicalA.getFileCalls).toBe(0)
+    expect(physicalA.getFileCalls).toBe(1)
     expect(store.events.filter(event => event.startsWith('putFile:f1:'))).toEqual(['putFile:f1:completed'])
 
     const closeIdx = store.events.findIndex(e => e.startsWith('writer.close:'))

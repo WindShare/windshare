@@ -8,7 +8,7 @@ import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { fileRecordId, fromRangeTuples, maxRangeEnd, toRangeTuples, type FSADiskFingerprint, type ReceiveFileRecord } from '../store/types'
 import {
-  inspectFSALeaf, matchesFSADiskFingerprint, readFSADiskFingerprint, readFSALeafFingerprint,
+  inspectFSALeaf, isUncommittedEmptyPlaceholder, matchesFSADiskFingerprint, readFSADiskFingerprint, readFSALeafFingerprint,
   removeUncommittedEmptyPlaceholder, removeVerifiedFSALeaf,
 } from './fsa-cleanup'
 
@@ -79,7 +79,6 @@ type UnrecordedFile =
   | Readonly<{ kind: 'published'; observed?: ObservedPublication }>
 
 type UnrecordedPlaceholder = Exclude<UnrecordedFile, { kind: 'published' }>
-type VerifiedPlaceholder = Extract<UnrecordedFile, { kind: 'reclaimed-placeholder' | 'reserved-placeholder' }>
 
 export class FSAOutputFile implements TransferOutputFile {
   readonly completedRanges: readonly ByteRange[]
@@ -124,14 +123,8 @@ export class FSAOutputFile implements TransferOutputFile {
     signal.throwIfAborted()
     try {
       if (this.#writer === undefined) {
-        if (this.#checkpoint !== undefined) {
-          await this.#verifyCurrent()
-        } else {
-          // Re-verify reclaimed or reserved placeholders before truncating in case the user edited them after openFile().
-          // Ordinary fresh placeholders skip this check to keep the hot path at zero extra getFile() calls.
-          const placeholder = this.#verifiedPlaceholder()
-          if (placeholder !== undefined) await this.#verifyPlaceholder(placeholder)
-        }
+        // Fresh writes are staged until close. Check adopted targets early too, before copying or resuming them.
+        if (this.#unrecorded?.kind !== 'fresh-placeholder') await this.#verifyCurrent()
         signal.throwIfAborted()
         this.#writer = await handle.createWritable({ keepExistingData: this.#savedBytes > 0n })
         // Copying a multi-GB prefix can outlive the lease or user action that requested this write.
@@ -257,19 +250,16 @@ export class FSAOutputFile implements TransferOutputFile {
     const { store, displayPath } = this.#options
     const row = this.#row(status, toRangeTuples(ranges))
     try {
+      // close() replaces the destination. Empty files skip the stream but still need proof before claiming success.
+      const before = await this.#verifyCurrent()
       if (this.#writer !== undefined) {
-        if (status === 'receiving' || this.#checkpoint !== undefined) await this.#recordIntent()
+        if (status === 'receiving' || this.#checkpoint !== undefined) await this.#recordIntent(before)
         await this.#closeForPublication(this.#writer, status)
-      } else if (this.#checkpoint !== undefined) {
-        await this.#verifyCurrent()
+      } else if (this.#checkpoint !== undefined && status === 'receiving') {
         // With no intervening write, pause and retry already have a durable checkpoint.
-        if (status === 'receiving') return
-      } else {
-        // Remote 0-byte files commit without calling writeAt(); verify adopted placeholders before marking complete.
-        const placeholder = this.#verifiedPlaceholder()
-        if (placeholder !== undefined) await this.#verifyPlaceholder(placeholder)
+        return
       }
-      const confirmed = await this.#confirmRow(row)
+      const confirmed = await this.#confirmRow(row, before)
       await store.putFile(confirmed)
       this.#checkpoint = confirmed
       this.#savedBytes = coveredBytes(ranges)
@@ -334,43 +324,43 @@ export class FSAOutputFile implements TransferOutputFile {
     }
   }
 
-  async #confirmRow(row: ReceiveFileRecord): Promise<ReceiveFileRecord> {
+  async #confirmRow(row: ReceiveFileRecord, before: FSADiskFingerprint): Promise<ReceiveFileRecord> {
     const { displayPath } = this.#options
-    if (row.status === 'completed' && !(this.#hasIntent && this.#unrecorded?.kind === 'published')) return row
-    const fingerprint = await this.#readCurrent()
+    const published = this.#unrecorded?.kind === 'published'
+    if (row.status === 'completed' && !(this.#hasIntent && published)) return row
+    const fingerprint = published ? await this.#readCurrent() : before
     verifyStoredExtent(fingerprint, row.completedRanges, row.size, displayPath)
     const confirmed = row.status === 'receiving' ? { ...row, fsaDiskFingerprint: fingerprint } : row
-    if (this.#unrecorded?.kind === 'published') this.#unrecorded = { kind: 'published', observed: { fingerprint, record: confirmed } }
+    if (published) this.#unrecorded = { kind: 'published', observed: { fingerprint, record: confirmed } }
     return confirmed
   }
 
-  async #recordIntent(): Promise<void> {
+  async #recordIntent(fingerprint: FSADiskFingerprint): Promise<void> {
     const { store, displayPath } = this.#options
-    const fingerprint = await this.#verifyCurrent()
-    const placeholder = this.#verifiedPlaceholder()
-    if (placeholder !== undefined) {
-      if (!matchesFSADiskFingerprint(fingerprint, placeholder.fingerprint)) throw destinationChanged(displayPath)
-    } else if (this.#checkpoint === undefined && fingerprint.size !== 0) {
-      throw destinationChanged(displayPath)
-    }
     // IndexedDB and the OS cannot share a commit. Recovery may trust the earlier version only if it still matches.
     const intent = { fingerprint, ranges: this.#checkpoint?.completedRanges ?? [] }
     await store.putFile({ ...this.#row('receiving', []), fsaPendingPublish: intent })
     this.#hasIntent = true
+    // The intent write can block behind unrelated transactions while the target is still editable.
+    if (!matchesFSADiskFingerprint(await this.#readCurrent(), fingerprint)) {
+      this.#traceRecovery('destination_changed_during_intent')
+      throw destinationChanged(displayPath)
+    }
   }
 
-  #verifiedPlaceholder(): VerifiedPlaceholder | undefined {
-    const file = this.#unrecorded
-    if (file === undefined || file.kind === 'fresh-placeholder' || file.kind === 'published') return undefined
-    return file
-  }
-
-  async #verifyPlaceholder(placeholder: VerifiedPlaceholder): Promise<void> {
+  async #verifyPlaceholder(placeholder: UnrecordedPlaceholder): Promise<FSADiskFingerprint> {
+    const { handle, displayPath } = this.#options
     try {
-      const disk = await this.#readCurrent()
-      if (!matchesFSADiskFingerprint(disk, placeholder.fingerprint)) {
-        throw destinationChanged(this.#options.displayPath)
-      }
+      // A fresh handle has no earlier fingerprint. Use the same creation window as abort cleanup
+      // and avoid a second directory lookup for every new file in a tree.
+      const disk = placeholder.kind === 'fresh-placeholder'
+        ? await readExistingFingerprint(handle, displayPath)
+        : await this.#readCurrent()
+      const matches = placeholder.kind === 'fresh-placeholder'
+        ? isUncommittedEmptyPlaceholder(disk, placeholder.openedAtMs, placeholder.acquiredAtMs)
+        : matchesFSADiskFingerprint(disk, placeholder.fingerprint)
+      if (!matches) throw destinationChanged(displayPath)
+      return disk
     } catch (error) {
       if (error instanceof FileDestinationConflictError) {
         emitOutputTrace(this.#options.diagnostics?.trace, 'output_write', {
@@ -386,9 +376,11 @@ export class FSAOutputFile implements TransferOutputFile {
   }
 
   async #verifyCurrent(): Promise<FSADiskFingerprint> {
-    const disk = await this.#readCurrent()
+    const file = this.#unrecorded
+    if (file !== undefined && file.kind !== 'published') return this.#verifyPlaceholder(file)
     const checkpoint = this.#checkpoint
-    if (checkpoint === undefined) return disk
+    if (checkpoint === undefined) throw destinationChanged(this.#options.displayPath)
+    const disk = await this.#readCurrent()
     const matches = checkpoint.status === 'completed' ? BigInt(disk.size) === checkpoint.size :
       matchesFSADiskFingerprint(disk, checkpoint.fsaDiskFingerprint)
     if (!matches) throw destinationChanged(this.#options.displayPath)
