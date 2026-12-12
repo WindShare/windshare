@@ -52,6 +52,7 @@ func (s *RevisionStore) invalidateIdentityLocked(identity revisionIdentity, orig
 			cleanups = append(cleanups, cleanup)
 		}
 	}
+	s.refreshExpiryLocked()
 	return cleanups
 }
 

@@ -50,6 +50,7 @@ type RevisionStore struct {
 	leases           map[LeaseID]*leaseState
 	opening          map[catalog.FileID]*openAttempt
 	idle             idleList
+	expiry           revisionExpiry
 	sessions         map[*RevisionSession]struct{}
 	sessionByID      map[SessionID]*RevisionSession
 	leaseTombstones  map[LeaseID]leaseStatus
@@ -273,6 +274,7 @@ func (s *RevisionStore) Close() error {
 func (s *RevisionStore) closeStore() error {
 	s.pool.mu.Lock()
 	s.closed = true
+	s.scheduleExpiryLocked(time.Time{})
 	attempts := make([]*openAttempt, 0, len(s.opening))
 	for _, attempt := range s.opening {
 		attempts = append(attempts, attempt)

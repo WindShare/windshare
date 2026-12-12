@@ -390,6 +390,7 @@ func (p *HandlePool) detachIdleVictimLocked(
 ) *evictedRevision {
 	victimStore := victim.store
 	p.unlinkIdleLocked(victim)
+	victimStore.refreshExpiryLocked()
 	if victimStore.revisions[victim.descriptor.FileID()] == victim {
 		delete(victimStore.revisions, victim.descriptor.FileID())
 	}

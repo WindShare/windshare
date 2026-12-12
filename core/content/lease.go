@@ -140,6 +140,7 @@ func (s *RevisionStore) RenewLease(id LeaseID) (RevisionLease, error) {
 		return RevisionLease{}, ErrLeaseLifetime
 	}
 	state.expiresAt = next
+	s.refreshExpiryLocked()
 	state.lease.ttl = LeaseTTL
 	state.lease.renewAfter = LeaseTTL - LeaseRenewWindow
 	return state.lease, nil
@@ -171,6 +172,7 @@ func (s *RevisionStore) EndLease(id LeaseID, kind LeaseEndKind) error {
 	delete(state.revision.leases, id)
 	s.rememberLeaseTombstoneLocked(id, leaseEnded)
 	cleanup, retire, retired := s.retireRevisionIfIdleLocked(state.revision, now)
+	s.refreshExpiryLocked()
 	identity := state.revision.identity()
 	// Pin store.Close() until detached StableFile close, handleHold release,
 	// cache retirement, and traces complete outside pool.mu. Checking s.closed
@@ -252,9 +254,6 @@ func (s *RevisionStore) endLeaseLocked(state *leaseState, kind LeaseEndKind, end
 
 func (s *RevisionStore) retireRevisionIfIdleLocked(revision *revisionState, now time.Time) (revisionCleanup, revisionIdentity, bool) {
 	if revision == nil || revision.lifecycle != revisionLifecycleActive || revision.activeLeases != 0 {
-		return revisionCleanup{}, revisionIdentity{}, false
-	}
-	if attempt := s.opening[revision.descriptor.FileID()]; attempt != nil && attempt.revision == revision {
 		return revisionCleanup{}, revisionIdentity{}, false
 	}
 	if !s.closed && !revision.recoveryUntil.IsZero() && now.Before(revision.recoveryUntil) {
@@ -440,7 +439,10 @@ func (s *RevisionStore) finishRead(revision *revisionState, comparison RevisionC
 	if invalidate {
 		cleanups = s.invalidateIdentityLocked(revision.identity(), revision)
 	} else {
-		cleanup, retiredID, _ := s.retireRevisionIfIdleLocked(revision, s.clock.Now())
+		cleanup, retiredID, retired := s.retireRevisionIfIdleLocked(revision, s.clock.Now())
+		if retired {
+			s.refreshExpiryLocked()
+		}
 		if cleanup.source != nil || cleanup.handleHold.Units() != 0 {
 			cleanups = append(cleanups, cleanup)
 		}
@@ -515,7 +517,7 @@ func (s *RevisionStore) reap(now time.Time) {
 }
 
 func (s *RevisionStore) reapLocked(now time.Time, effects *reapEffects) bool {
-	if s.closed {
+	if s.closed || (!s.expiry.deadline.IsZero() && now.Before(s.expiry.deadline)) {
 		return false
 	}
 	beforeCleanups := len(effects.cleanups)
@@ -548,6 +550,7 @@ func (s *RevisionStore) reapLocked(now time.Time, effects *reapEffects) bool {
 			}
 		}
 	}
+	s.refreshExpiryLocked()
 	reaped := len(effects.cleanups) > beforeCleanups ||
 		len(effects.retired) > beforeRetired ||
 		len(effects.detached) > beforeDetached

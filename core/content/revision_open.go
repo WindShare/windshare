@@ -21,7 +21,6 @@ type openAttempt struct {
 	ownerAbandoned bool
 	ownerSession   *RevisionSession
 	ownerLease     RevisionLease
-	revision       *revisionState
 	err            error
 }
 
@@ -436,39 +435,26 @@ func (s *RevisionStore) completeOpen(attempt *openAttempt, result openWorkResult
 		)
 		if publishErr == nil {
 			s.revisions[attempt.file] = revision
-			attempt.revision = revision
 			attempt.ownerLease = lease
-			result.stable = nil
-			result.reserved = false
 			attempt.ownerSession.pending--
 			s.pool.cond.Broadcast()
 		} else {
 			result.err = publishErr
 		}
 	}
-	var toClose StableFile
+	// Publish the lease and retire its opening attempt atomically so a
+	// concurrent cancellation cannot encounter a half-published revision.
 	if result.err != nil {
-		toClose = result.stable
-		result.stable = nil
-		if toClose == nil && result.reserved {
-			result.reservation.releaseLocked(s.pool)
-			result.reserved = false
-		}
-	}
-	s.pool.mu.Unlock()
-
-	if toClose != nil {
-		// Close the file before releasing handleHold so live OS handles never exceed limits.
-		result.err = errors.Join(result.err, closeStableFile(toClose))
-		if result.reserved {
-			s.pool.mu.Lock()
-			result.reservation.releaseLocked(s.pool)
-			result.reserved = false
+		if result.stable != nil {
+			// Keep the handle charged until the file is physically closed.
 			s.pool.mu.Unlock()
+			result.err = errors.Join(result.err, closeStableFile(result.stable))
+			s.pool.mu.Lock()
+		}
+		if result.reserved {
+			result.reservation.releaseLocked(s.pool)
 		}
 	}
-
-	s.pool.mu.Lock()
 	attempt.err = result.err
 	if s.opening[attempt.file] == attempt {
 		delete(s.opening, attempt.file)
@@ -497,7 +483,7 @@ func (s *RevisionStore) traceOpenCompletion(result openWorkResult, attempt *open
 	default:
 		return
 	}
-	if attempt.revision != nil {
+	if !attempt.ownerLease.ID().IsZero() {
 		s.traceRevision(RevisionTraceStageOpenHandleBound, RevisionTraceCauseUnknown, result.identity.file, result.identity.revision)
 	}
 }
