@@ -24,7 +24,8 @@ var
   Rejection: String;
 begin
   RequestedMode := EffectiveIntegrationMode;
-  Result := DestinationError(ExpandConstant('{app}'));
+  Existing := InspectDirectory;
+  Result := DestinationError(ExpandConstant('{app}'), Existing);
   if Result <> '' then
   begin
     ReportFailure('prepare', 'destination_rejected', 'not_needed');
@@ -38,7 +39,7 @@ begin
     Exit;
   end;
 #endif
-  if not InspectInstallation(False) then
+  if not InspectInstallation then
   begin
     ReportFailure('prepare', 'unsafe_destination', 'not_needed');
     Result := CustomMessage('InstallRecordError');
@@ -54,6 +55,13 @@ begin
       Result := CustomMessage('VersionUnknown');
     Exit;
   end;
+  if (Existing.Ownership = owMissing) and not ReplacementRequested and
+    (SuppressibleMsgBox(FmtMessage(CustomMessage('ConfirmReplacement'), [Existing.Root]),
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES) then
+  begin
+    Result := FmtMessage(CustomMessage('LocationMissing'), [Existing.Root]);
+    Exit;
+  end;
   if not WaitForInstallation(CustomMessage('CloseToInstall'), WizardSilent()) then
   begin
     ReportFailure('prepare', 'files_busy', 'not_needed');
@@ -64,8 +72,8 @@ begin
   // An interrupted update may have left a broken launcher. A verified fresh
   // candidate can repair it even when the previous files cannot be restored.
   if FileExists(PendingFile) then
-    RestorePrevious;
-  if Installation <> isNew then
+    RestorePrevious(rcInterruption);
+  if Existing.Ownership <> owUnregistered then
   begin
     RegQueryStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
     RegQueryStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
@@ -130,10 +138,13 @@ begin
     if CommitFailure <> cfNone then
     begin
       ReportFailure('activation', CommitReason, RecoveryName);
-      // Inno persists the requested choices before activation can fail.
-      if Installation <> isNew then
+      // Inno has already advertised this build. A failed first install has
+      // an uninstaller for cleanup, but no version that can block a retry.
+      RecordPublication(PublicationHistory);
+      RecordIntegration;
+      RegWriteStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
+      if Existing.Ownership <> owUnregistered then
       begin
-        RegWriteStringValue(HKCU, UninstallKey, 'DisplayVersion', PreviousDisplayVersion);
         RegWriteStringValue(HKCU, UninstallKey, SelectedTasks, PreviousSelected);
         RegWriteStringValue(HKCU, UninstallKey, DeselectedTasks, PreviousDeselected);
       end;
@@ -142,9 +153,12 @@ begin
     else
     begin
       Phase := spPublished;
+      PublishIntegration;
+      ClearPending;
       PublishShortcuts;
       PreserveContextMenuOptOut;
-      Sweep(Candidate);
+      if IntegrationOutcome <> ioRecoveryFailed then
+        Sweep(Candidate, IntegratedGeneration);
     end;
   end;
 end;
@@ -164,7 +178,8 @@ end;
 function InitializeUninstall: Boolean;
 begin
   BeginOperation('uninstall');
-  Result := InspectInstallation(True);
+  Existing := InspectDirectory;
+  Result := OwnsDestination and InspectInstallation;
   if not Result then
   begin
     ReportFailure('prepare', 'ownership_unverified', 'not_needed');
@@ -190,7 +205,7 @@ begin
     RemoveShortcuts;
     DeleteFile(ActiveFile);
     ClearPending;
-    Sweep('');
+    Sweep('', '');
   end
   else if CurUninstallStep = usDone then
     Trace('removed', OperationContext);

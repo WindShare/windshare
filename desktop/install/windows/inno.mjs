@@ -203,6 +203,7 @@ const
 #include "${installerSources}destination.iss"
 #include "${installerSources}installation.iss"
 #include "${installerSources}activation.iss"
+#include "${installerSources}integration.iss"
 #include "${installerSources}shortcuts.iss"
 #include "${installerSources}lifecycle.iss"
 #include "${installerSources}wizard.iss"

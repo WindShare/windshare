@@ -7,7 +7,7 @@ begin
   // entry points again, including /DIR, /LOADINF and unattended installs.
   if WizardSilent or ((CurPageID <> wpSelectDir) and (CurPageID <> wpSelectTasks)) then
     Exit;
-  Problem := DestinationError(WizardDirValue);
+  Problem := DestinationError(WizardDirValue, InspectDirectory);
   if Problem <> '' then
   begin
     MsgBox(Problem, mbError, MB_OK);
@@ -37,7 +37,7 @@ var
   Caption, ClickFinish: String;
   Delta: Integer;
 begin
-  if WizardSilent() or (not IsWindows11OrNewer) or (GenerationMode(Candidate) <> 'classic') then
+  if WizardSilent() or (not IsWindows11OrNewer) or (IntegrationOutcome <> ioEnabled) then
     Exit;
   Caption := WizardForm.FinishedLabel.Caption;
   if Pos(CustomMessage('ClassicHint'), Caption) > 0 then
@@ -62,11 +62,18 @@ end;
 #endif
 
 function ShouldSkipPage(PageID: Integer): Boolean;
+var
+  Directory: TDirectoryRecord;
 begin
   // The native picker sits before the options page. Only navigate to it via
   // Change location, keeping Inno's path validation and folder browser intact.
-  Result := (PageID = wpSelectDir) and
-    ((WizardForm.CurPageID <> wpSelectTasks) or (InstalledDirectory <> ''));
+  Result := False;
+  if PageID = wpSelectDir then
+  begin
+    Directory := InspectDirectory;
+    Result := (WizardForm.CurPageID <> wpSelectTasks) or
+      not (Directory.Ownership in [owUnregistered, owMissing]);
+  end;
   if (PageID = wpFinished) and (CommitFailure <> cfNone) then
     Result := True;
 end;

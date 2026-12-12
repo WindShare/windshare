@@ -84,14 +84,16 @@ begin
   Result := True;
 end;
 
-function ReadActive(var Name: String): Boolean;
+function ReadActiveAt(const Root: String; var Name: String): Boolean;
 var
   Data: AnsiString;
+  Selector: String;
 begin
   Name := '';
   Result := False;
-  if ((GetFileAttributesW(ActiveFile) and REPARSE_POINT) = 0) and
-    LoadStringFromFile(ActiveFile, Data) and ValidGeneration(String(Data)) then
+  Selector := AddBackslash(Root) + 'windshare-active';
+  if ((GetFileAttributesW(Selector) and REPARSE_POINT) = 0) and
+    LoadStringFromFile(Selector, Data) and ValidGeneration(String(Data)) then
   begin
     Name := String(Data);
     Result := True;
@@ -319,7 +321,7 @@ begin
   end;
 end;
 
-procedure Sweep(const Keep: String);
+procedure Sweep(const Active, Integrated: String);
 var
   Entry: TFindRec;
 begin
@@ -329,7 +331,7 @@ begin
   begin
     try
       repeat
-        if (Entry.Name <> Keep) and ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+        if (Entry.Name <> Active) and (Entry.Name <> Integrated) and ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
           Retire(Entry.Name);
       until not FindNext(Entry);
     finally

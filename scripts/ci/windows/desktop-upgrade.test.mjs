@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, rmdirSync, unlinkSync, writeFileSync,
+  readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -50,7 +50,9 @@ function stageProbe(staging, identity) {
     using System.IO;
     class Probe {
       static int Main() {
-        return File.ReadAllText("windshare_host.dll") == "invalid" ? 7 : 0;
+        var content = File.ReadAllText("windshare_host.dll");
+        if (content == "missing-shell") File.Delete("windshare_shell.dll");
+        return content == "invalid" ? 7 : 0;
       }
     }`);
   execFileSync(join(process.env.SystemRoot, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),
@@ -91,8 +93,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
   const diagnostic = join(root, name + '-last-failure.log');
   const pending = join(app, 'windshare-pending');
 
-  function assertMenuRegistered() {
-    const payload = dir();
+  function assertMenuRegistered(payload = dir()) {
     assert.ok(payload.endsWith('-classic'));
     const server = execFileSync('reg.exe', ['query', serverKey, '/ve', '/reg:64'], quiet);
     assert.ok(server.toString().includes(join(payload, 'windshare_shell.dll')), server.toString());
@@ -186,7 +187,7 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
   verifyNoMenu();
 });
 
-test('failed Classic registration leaves no shortcuts and a retry can publish them', {
+test('optional registration failure keeps the app launchable and preserves the last working provider', {
   skip: process.platform !== 'win32',
 }, t => {
   const {
@@ -205,31 +206,33 @@ test('failed Classic registration leaves no shortcuts and a retry can publish th
   `], quiet);
   const setup = build('1.0.0.0', 'app');
   const enableBoth = '/MERGETASKS=contextmenu,desktopicon';
-  const failed = install(setup, setupFailed, enableBoth);
-  assert.match(failed, /reason=registration_failed\b.*recovery=removed\b/u);
+  const partial = install(setup, 0, enableBoth);
+  assert.match(partial, /stage=integration reason=registration_failed\b/u);
   assertMenuUnregistered();
-  for (const file of [pending, selector, join(app, 'windshare.exe'), startShortcut, desktopShortcut]) {
-    assert.equal(existsSync(file), false, file);
+  assert.ok(!existsSync(pending));
+  for (const file of [selector, join(app, 'windshare.exe'), startShortcut, desktopShortcut]) {
+    assert.ok(existsSync(file), file);
   }
 
-  install(setup, 0, '/MERGETASKS=!contextmenu,!desktopicon');
-  const original = readFileSync(startShortcut);
-  const active = readFileSync(selector, 'utf8');
-  const next = build('1.1.0.0', 'update');
-  const upgrade = install(next, setupFailed, enableBoth);
-  assert.match(upgrade, /reason=registration_failed\b.*recovery=restored\b/u);
-  assert.equal(readFileSync(selector, 'utf8'), active);
-  assert.deepEqual(readFileSync(startShortcut), original);
-  assert.equal(existsSync(desktopShortcut), false);
-  assertMenuUnregistered();
-
   execFileSync('reg.exe', ['delete', parent, '/f', '/reg:64'], quiet);
-  // A successful retry without /DIR must repair the missing Start link in the same installation.
   unlinkSync(startShortcut);
-  run(next, [enableBoth], log);
+  run(setup, [enableBoth], log);
   assertMenuRegistered();
   assert.ok(existsSync(startShortcut));
-  assert.ok(existsSync(desktopShortcut));
+  const previous = join(app, 'versions', readFileSync(selector, 'utf8'));
+  const next = build('1.1.0.0', 'missing-shell');
+  // Two failures require remembering the applied provider independently of
+  // the requested mode encoded in each newly published generation.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const failed = install(next, 0, enableBoth);
+    assert.match(failed, /event=desktop_integration_result\b.*outcome=restored\b/u);
+    assert.match(readFileSync(selector, 'utf8'), /^1\.1\.0\.0-/u);
+    assertMenuRegistered(previous);
+    assert.ok(existsSync(join(previous, 'windshare_shell.dll')));
+  }
+  install(build('1.1.0.0', 'fixed'));
+  assertMenuRegistered();
+  assert.ok(!existsSync(previous));
 });
 
 test('failed file copy, host validation and publication preserve the installed generation', {
@@ -283,7 +286,7 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.match(failedCheck, /reason=verification_failed\b/u);
   assert.equal(existsSync(pending), false);
   verify(initial, 'old');
-  // Prevent the commit only after registration has changed, forcing compensation.
+  // Fail the selector swap after launcher replacement, before changing Explorer.
   chmodSync(selector, 0o444);
   try {
     const rollback = install(next, setupFailed, '/MERGETASKS=desktopicon');
@@ -321,10 +324,12 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.equal(existsSync(selector), false);
   assert.ok(existsSync(join(current, 'windshare.exe')));
   const uninstallKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
-  execFileSync('reg.exe', ['delete', uninstallKey, '/v', 'DisplayVersion', '/f', '/reg:64'], quiet);
+  const published = 'WindSharePublishedGeneration';
+  execFileSync('reg.exe', ['delete', uninstallKey, '/v', published, '/f', '/reg:64'], quiet);
+  // Inno's display metadata can belong to a build that never passed verification.
   assert.match(install(old, preflightRejected), /reason=version_unknown\b/u);
-  // A stamped release uses a three-part display version.
-  execFileSync('reg.exe', ['add', uninstallKey, '/v', 'DisplayVersion', '/d', '1.10.0', '/f', '/reg:64'], quiet);
+  execFileSync('reg.exe', ['add', uninstallKey, '/v', published, '/d', basename(current), '/f', '/reg:64'], quiet);
+  execFileSync('reg.exe', ['delete', uninstallKey, '/v', 'DisplayVersion', '/f', '/reg:64'], quiet);
   writeFileSync(selector, 'bad-record');
   assert.match(install(old, preflightRejected), /reason=downgrade\b/u);
   const receipt = join(app, 'desktop.id');
@@ -358,6 +363,65 @@ test('failed file copy, host validation and publication preserve the installed g
   assert.equal(existsSync(selector), false);
   assert.equal(existsSync(state), false);
   assert.equal(existsSync(join(app, 'versions')), false);
+});
+
+test('failed first publication, lost receipt and missing selector have distinct recovery policies', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, root, build, install, log, selector, identity, uninstall } = fixture(t);
+  const key = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + identity + '}_is1';
+  const invalid = build('2.0.0.0', 'invalid');
+  const good = build('1.0.0.0', 'good');
+  const older = build('0.9.0.0', 'older');
+  const receipt = join(app, 'desktop.id');
+  assert.match(install(invalid, setupFailed), /reason=verification_failed\b/u);
+  assert.ok(!existsSync(selector));
+  assert.doesNotMatch(execFileSync('reg.exe', ['query', key, '/v', 'DisplayVersion', '/reg:64'], quiet).toString(), /2\.0\.0/u);
+  assert.match(install(good), /action=install\b.*publication=never\b/u);
+
+  const second = join(root, 'elsewhere');
+  const alternate = ['/DIR=' + second, '/REPLACEUNAVAILABLE=1', '/ALLOWDOWNGRADE=1'];
+  const selected = readFileSync(selector);
+  unlinkSync(receipt);
+  try {
+    assert.match(run(older, alternate, log, preflightRejected), /ownership=receipt_missing\b/u);
+    assert.match(install(older, preflightRejected), /reason=downgrade\b/u);
+    unlinkSync(selector);
+    try {
+      assert.match(install(good, preflightRejected), /ownership=conflict\b/u);
+    } finally { writeFileSync(selector, selected); }
+    assert.ok(!existsSync(join(second, 'windshare.exe')));
+    assert.match(install(good), /action=repair\b/u);
+    assert.equal(readFileSync(receipt, 'utf8'), identity);
+  } finally {
+    if (!existsSync(receipt)) writeFileSync(receipt, identity);
+  }
+
+  unlinkSync(receipt);
+  assert.match(run(uninstall, [], log), /ownership=receipt_missing\b/u);
+  assert.ok(!existsSync(selector));
+});
+
+test('a missing drive requires deliberate replacement and preserves downgrade protection', {
+  skip: process.platform !== 'win32',
+}, t => {
+  const { app, root, build, install, log, startShortcut, assertMenuRegistered } = fixture(t);
+  const setup = build('2.0.0.0', 'current');
+  const original = join(root, 'original');
+  const detached = join(root, 'detached');
+  run(setup, ['/DIR=' + original], log);
+  const oldLink = readFileSync(startShortcut);
+  // Both paths are children of this fixture's private temporary directory.
+  renameSync(original, detached);
+  const replace = '/REPLACEUNAVAILABLE=1';
+  assert.match(install(setup, preflightRejected), /ownership=location_missing\b/u);
+  assert.match(install(build('1.0.0.0', 'older'), preflightRejected, replace), /reason=downgrade\b/u);
+  assert.deepEqual(readFileSync(startShortcut), oldLink);
+  assert.match(install(setup, 0, replace), /ownership=location_missing\b.*publication=record_only\b/u);
+  assertMenuRegistered();
+  assert.notDeepEqual(readFileSync(startShortcut), oldLink);
+  assert.ok(existsSync(join(app, 'windshare.exe')));
+  assert.ok(existsSync(join(detached, 'windshare.exe')));
 });
 
 test('cleanup follows installed files across Explorer opt-out and package changes', {

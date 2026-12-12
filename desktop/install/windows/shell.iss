@@ -81,6 +81,9 @@ var
   Server: String;
 begin
   // Publish the verb last so a new registration never points at an incomplete server.
+  Result := False;
+  if not FileExists(Dir + '\windshare_shell.dll') then
+    Exit;
   Server := ClassPath + '\InprocServer32';
   Result := RegWriteStringValue(HKCU, ClassPath, '', 'WindShare Explorer Command') and
     RegWriteStringValue(HKCU, Server, 'ThreadingModel', 'Apartment') and

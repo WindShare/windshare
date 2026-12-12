@@ -39,11 +39,11 @@ begin
     Result := Result + ' requested=' + PackageVersion + ' mode=' + RequestedMode;
 end;
 
-procedure ReportFailure(const Stage, Reason, Recovery: String);
+procedure ReportProblem(const Event, Stage, Reason, Recovery: String);
 var
   Line, Temp, Dest: String;
 begin
-  Line := EventLine('failed', OperationContext + ' stage=' + Stage +
+  Line := EventLine(Event, OperationContext + ' stage=' + Stage +
     ' reason=' + Reason + ' recovery=' + Recovery);
   Log(Line);
   // A normal double-click has no /LOG. Keep only the latest path-free failure
@@ -60,4 +60,9 @@ begin
     // Diagnostics must never change the outcome of an install or removal.
   end;
   Trace('diagnostic_skipped', 'stage=' + Stage);
+end;
+
+procedure ReportFailure(const Stage, Reason, Recovery: String);
+begin
+  ReportProblem('failed', Stage, Reason, Recovery);
 end;

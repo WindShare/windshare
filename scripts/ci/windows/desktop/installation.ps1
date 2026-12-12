@@ -121,8 +121,8 @@ function Test-ClassicUpgradeRollback($Scope, [string]$Installer, [string]$Instal
     $log = Join-Path (Split-Path -Parent $InstallDir) 'rollback.log'
     Write-Output "event=desktop_smoke_rollback_start channel=$($Scope.Channel) generation=$generation"
 
-    # Keep the selector readable but deny replacement. The candidate removes the Explorer
-    # command before publication, so rollback must actively restore it.
+    # Deny replacement after the launcher swap. Explorer must keep the original
+    # provider until a successful publication allows the requested opt-out.
     $selector = [IO.File]::Open((Join-Path $InstallDir 'windshare-active'), 'Open', 'Read', 'Read')
     try {
         $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!contextmenu,desktopicon', "/LOG=`"$log`"")

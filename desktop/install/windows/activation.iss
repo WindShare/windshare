@@ -1,5 +1,6 @@
 type
-  TCommitFailure = (cfNone, cfIncomplete, cfVerification, cfBusy, cfPending, cfShell, cfLauncher, cfSelector);
+  TCommitFailure = (cfNone, cfIncomplete, cfVerification, cfBusy, cfPending, cfRecord, cfLauncher, cfSelector);
+  TRecoveryCause = (rcInterruption, rcPublishFailure);
   TRecovery = (rrNone, rrRestored, rrRemoved, rrShell, rrLauncher, rrBoth, rrNoSelector);
 
 var
@@ -31,17 +32,17 @@ begin
     Trace('pending_retained', 'reason=delete_failed');
 end;
 
-procedure RestorePrevious;
+procedure RestorePrevious(Cause: TRecoveryCause);
 var
   ShellOK, LauncherOK: Boolean;
 begin
-  // The selector, never a pending intent or a directory listing, authorizes
-  // running a previous generation's registration code.
-  if Installation = isDamaged then
+  // Integration runs only after publication. A failed launcher/selector swap
+  // leaves the previous provider untouched, even if it cannot be registered again.
+  if OwnsDestination and (Publication in [pubRecorded, pubUnknown]) then
     Recovery := rrNoSelector
   else
   begin
-    ShellOK := ApplyIntegration(Previous);
+    ShellOK := (Cause = rcPublishFailure) or ApplyIntegration(IntegratedGeneration);
     LauncherOK := InstallLauncher(Previous);
     if not ShellOK and not LauncherOK then
       Recovery := rrBoth
@@ -49,7 +50,7 @@ begin
       Recovery := rrShell
     else if not LauncherOK then
       Recovery := rrLauncher
-    else if Installation = isNew then
+    else if (Publication = pubNever) or not OwnsDestination then
       Recovery := rrRemoved
     else
       Recovery := rrRestored;
@@ -65,8 +66,7 @@ var
   Code: Integer;
 begin
   Dir := Payload(Candidate);
-  Result := FileExists(Dir + '\windshare.exe') and FileExists(Dir + '\windshare_host.dll') and
-    FileExists(Dir + '\windshare_shell.dll') and FileExists(Dir + '\windshare.ico');
+  Result := ApplicationFilesPresent(Dir);
   if not Result then
   begin
     Trace('verification', 'reason=missing_payload');
@@ -89,20 +89,24 @@ begin
   Result := cfPending;
   if not WriteSelector(Candidate, PendingFile) then
     Exit;
-  if not ApplyIntegration(Candidate) then
-    Result := cfShell
-  else if not InstallLauncher(Candidate) then
+  Result := cfRecord;
+  if not RecordPublication(PublicationInProgress) then
+  begin
+    ClearPending;
+    Exit;
+  end;
+  if not InstallLauncher(Candidate) then
     Result := cfLauncher
   else if not WriteSelector(Candidate, ActiveFile) then
     Result := cfSelector
   else
   begin
-    ClearPending;
+    RecordPublication(Candidate);
     Trace('committed', 'previous=' + Previous + ' active=' + Candidate);
     Result := cfNone;
     Exit;
   end;
-  RestorePrevious;
+  RestorePrevious(rcPublishFailure);
 end;
 
 function CommitReason: String;
@@ -111,7 +115,7 @@ begin
     cfVerification: Result := 'verification_failed';
     cfBusy: Result := 'files_busy';
     cfPending: Result := 'pending_write_failed';
-    cfShell: Result := 'registration_failed';
+    cfRecord: Result := 'publication_record_failed';
     cfLauncher: Result := 'launcher_replace_failed';
     cfSelector: Result := 'selector_replace_failed';
   else
@@ -124,12 +128,11 @@ begin
   case CommitFailure of
     cfVerification: Result := CustomMessage('VerifyFailed');
     cfBusy: Result := CustomMessage('CloseToInstall');
-    cfShell: Result := CustomMessage('CannotRegister');
   else
     Result := CustomMessage('PublishFailed');
   end;
   case Recovery of
-    rrNone: if Installation = isPublished then
+    rrNone: if Publication = pubSelected then
       Result := Result + #13#10 + CustomMessage('PreviousUnchanged');
     rrRestored: Result := Result + #13#10 + CustomMessage('PreviousRestored');
     rrLauncher: Result := Result + #13#10 + CustomMessage('LauncherRecoveryFailed');
