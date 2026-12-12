@@ -9,6 +9,9 @@ select_installation uninstall "$@"
 peer="$(other_installation)"
 if [[ -d "$SUPPORT" && ! -L "$SUPPORT" && ! -L "$SUPPORT_ROOT" ]]; then
   lock_installation
+  if exists "$JOURNAL"; then
+    fail "Interrupted upgrade in $SUPPORT. Re-run the archive installer with --$MODE before uninstalling."
+  fi
 fi
 inspect_installation
 if [[ "$RECORD" != managed ]]; then
@@ -52,9 +55,8 @@ if [[ "$MODE" == user && -z "$peer" && "$APP_STATE" != unmanaged &&
   fi
 fi
 for file in "${SUPPORT_FILES[@]}" receipt; do rm -f -- "$SUPPORT/$file"; done
-unlock_installation
-trap - EXIT
 rmdir "$SUPPORT" "$SUPPORT_ROOT" 2>/dev/null || true
+unlock_installation
 if [[ -z "$SYSTEM_ROOT" && "$APP_STATE" == managed && -x "$PBS" ]]; then run_for_gui_user "$PBS" -flush; fi
 trace "action=removed app=$APP_STATE launcher=$CLI_STATE"
 echo "Removed WindShare ($CHANNEL) installation records and managed components from the $MODE scope."

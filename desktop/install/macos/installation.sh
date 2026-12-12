@@ -81,6 +81,7 @@ set_paths() {
   APP="$SYSTEM_ROOT$APP_PARENT/$APP_NAME"
   CLI="$SYSTEM_ROOT$BIN_DIR/$BIN_NAME"
   RECEIPT="$SUPPORT/receipt"
+  JOURNAL="$SUPPORT/.upgrade"
 }
 
 # macOS ships shasum. GNU hosts also exercise the staged lifecycle in CI.
@@ -158,12 +159,19 @@ inspect_installation() {
 }
 
 lock_installation() {
-  mkdir "$SUPPORT/.lock" 2>/dev/null || fail "Cannot lock $SUPPORT. Check for another installer or an interrupted operation."
-  trap unlock_installation EXIT
+  # The directory stays in place across all component renames. The shell and
+  # its children share this open description, even if the shell dies during mv.
+  command -v perl >/dev/null || fail "Perl is required for the installation lock."
+  exec 9<"$SUPPORT"
+  perl -MFcntl=:flock -e 'flock(STDIN, LOCK_EX | LOCK_NB) or die "$!\n"' <&9 ||
+    fail "Cannot lock $SUPPORT. Check for another installer and retry."
+  if exists "$SUPPORT/.lock"; then
+    fail "Earlier installer lock at $SUPPORT/.lock. Check for an active installation and preserve any backups before moving the old lock aside."
+  fi
 }
 
 unlock_installation() {
-  rmdir "$SUPPORT/.lock"
+  exec 9<&-
 }
 
 trace() {

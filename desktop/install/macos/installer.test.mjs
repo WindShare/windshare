@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -26,10 +26,20 @@ async function fixture(t) {
   const tools = join(root, 'tools');
   // CI separately runs the signed package through the real macOS tools.
   const stub = (name, body) => put(join(tools, name), '#!/bin/sh\nset -eu\n' + body + '\n', 0o755);
-  await stub('ditto', '[ "${FAIL_AT:-}" != copy ] && cp -R "$1" "$2"');
+  await stub('ditto', `if [ -n "\${CONTENDER:-}" ]; then
+    installer="$CONTENDER"
+    unset CONTENDER
+    if bash "$installer" --user; then exit 1; fi
+  fi
+  [ "\${FAIL_AT:-}" != copy ] && cp -R "$1" "$2"`);
   await stub('codesign', '[ "${FAIL_AT:-}" != signature ]');
   await stub('plutil', 'cat "$6"');
-  await stub('mv', `case "$1" in
+  await stub('mv', `if [ "$1" = "\${KILL_FROM:-}" ] || [ "$2" = "\${KILL_TO:-}" ]; then
+    /bin/mv "$@"
+    kill -KILL "$PPID"
+    exit 0
+  fi
+  case "$1" in
     */new/*)
       if [ "$2" = "\${FAIL_AT:-}" ]; then exit 1; fi
       if [ "$2" = "\${INTERRUPT_AFTER:-}" ]; then
@@ -40,14 +50,22 @@ async function fixture(t) {
   esac
   exec /bin/mv "$@"`);
 
+  await stub('rm', `if [ "\${KILL_CLEANUP:-}" = 1 ] && [ "$1" = -rf ]; then
+    /bin/rm "$@"
+    kill -KILL "$PPID"
+    exit 0
+  fi
+  exec /bin/rm "$@"`);
+
   function run(script, args = [], overrides = {}, succeeds = true) {
     const env = {
       ...process.env, HOME: home, DESTDIR: dest, SUDO_USER: '', INSTALL_MODE: 'system',
-      FAIL_AT: '', INTERRUPT_AFTER: '',
+      FAIL_AT: '', INTERRUPT_AFTER: '', KILL_FROM: '', KILL_TO: '', KILL_CLEANUP: '', CONTENDER: '',
       PATH: tools + ':' + process.env.PATH, ...overrides,
     };
     const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 10_000 });
     assert.ifError(result.error);
+    if (env.KILL_FROM || env.KILL_TO || env.KILL_CLEANUP) assert.equal(result.signal, 'SIGKILL', result.stderr);
     assert.equal(result.status === 0, succeeds, [script, result.stdout, result.stderr].join('\n'));
     return result.stdout + result.stderr;
   }
@@ -73,7 +91,7 @@ printf '%s|%s|%s\\n' "$WINDSHARE_MACOS_CLI_LAUNCH" "$1" "$2"
     const data = join(base, 'Library/Application Support/windshare');
     const support = join(data, id.channel);
     return {
-      app, cli, support, exe: join(app, 'Contents/MacOS/windshare'),
+      app, cli, support, journal: join(support, '.upgrade'), exe: join(app, 'Contents/MacOS/windshare'),
       uninstall: join(support, 'uninstall.sh'), receipt: join(support, 'receipt'),
       activation: join(data, 'desktop', id.channel, 'supershare'),
     };
@@ -226,4 +244,104 @@ test('macOS prepares upgrades before replacement and restores all components on 
   assert.ok(existsSync(user.exe));
   run(user.uninstall);
   assert.equal(existsSync(user.app), false);
+});
+
+async function assertClean(scope) {
+  for (const path of [scope.support, dirname(scope.cli), dirname(scope.app)]) {
+    const leftovers = (await readdir(path)).filter(name => /^\.(windshare\.|upgrade\b|lock$)/u.test(name));
+    assert.deepEqual(leftovers, [], path);
+  }
+}
+
+test('macOS excludes a concurrent install and resumes an interrupted rollback before staging', posix, async t => {
+  const { run, archive, user } = await fixture(t);
+  const old = await archive();
+  const next = await archive(macosIdentity({ version: '0.2.0' }));
+  const install = (overrides) => run(next.install, ['--user'], overrides, false);
+  assert.match(run(old.install, ['--user'], { CONTENDER: next.install }), /Cannot lock/);
+  await put(user.activation, 'active');
+  const snapshot = () => Promise.all([user.exe, user.cli, user.receipt, user.uninstall, user.activation,
+    join(user.support, 'installation.sh'), join(user.support, 'install.meta')].map(read));
+  const original = await snapshot();
+
+  install({ KILL_FROM: user.app });
+  assert.equal(existsSync(user.app), false);
+  assert.match(run(user.uninstall, [], {}, false), /Interrupted upgrade/);
+  // Fail the new attempt independently so a successful reinstall cannot mask a failed restore.
+  install({ FAIL_AT: 'copy' });
+  assert.deepEqual(await snapshot(), original);
+  await assertClean(user);
+
+  install({ KILL_FROM: user.receipt });
+  install({ KILL_TO: user.app });
+  install({ FAIL_AT: 'signature' });
+  assert.deepEqual(await snapshot(), original);
+  await assertClean(user);
+
+  install({ KILL_CLEANUP: '1' });
+  install({ FAIL_AT: 'copy' });
+  assert.equal(await read(user.exe), await read(next.executable));
+  assert.equal(await read(user.activation), 'active');
+  await assertClean(user);
+});
+
+test('macOS preserves user changes and backups until interrupted files can be identified', posix, async t => {
+  const { run, archive, user } = await fixture(t);
+  const old = await archive();
+  const next = await archive(macosIdentity({ version: '0.2.0' }));
+  run(old.install, ['--user']);
+  run(next.install, ['--user'], { KILL_TO: user.cli }, false);
+  const wrapper = await read(user.cli);
+  const journal = await read(user.journal);
+  await put(user.journal, 'unrecognized\n');
+  assert.match(run(next.install, ['--user'], {}, false), /Invalid upgrade record/);
+  assert.equal(await read(user.journal), 'unrecognized\n');
+  await put(user.journal, journal);
+
+  const parent = dirname(user.app);
+  const stage = join(parent, (await readdir(parent)).find(name => name.startsWith('.windshare.')));
+  const moved = join(parent, 'moved');
+  await rename(stage, moved);
+  await symlink(moved, stage);
+  assert.match(run(next.install, ['--user'], {}, false), /retained backups/);
+  assert.equal(await readlink(stage), moved);
+  await remove(stage);
+  await rename(moved, stage);
+
+  await put(user.cli, 'custom');
+  assert.match(run(next.install, ['--user'], {}, false), /retained backups/);
+  assert.equal(await read(user.cli), 'custom');
+  assert.equal(await read(user.journal), journal);
+  await put(user.cli, wrapper);
+  run(next.install, ['--user'], { FAIL_AT: 'copy' }, false);
+  assert.equal(await read(user.exe), await read(old.executable));
+  await assertClean(user);
+});
+
+test('macOS retries an interrupted first install without claiming a skipped command', posix, async t => {
+  const { run, archive, system } = await fixture(t);
+  const pkg = await archive();
+  await put(system.cli, 'mine');
+  run(pkg.install, ['--system'], { KILL_TO: system.app }, false);
+  run(pkg.install, ['--system']);
+  assert.equal(await read(system.exe), await read(pkg.executable));
+  assert.equal(await read(system.cli), 'mine');
+  await assertClean(system);
+  run(system.uninstall);
+  assert.equal(await read(system.cli), 'mine');
+});
+
+test('macOS identifies pre-receipt development installs before changing any component', posix, async t => {
+  const { run, archive, user } = await fixture(t);
+  const pkg = await archive();
+  const meta = join(user.support, 'install-meta.sh');
+  await put(meta, 'previous install');
+  await put(user.exe, 'old app');
+  await put(user.cli, 'custom command');
+  await put(user.activation, 'active');
+  const message = run(pkg.install, ['--user'], {}, false);
+  for (const path of [user.app, user.cli, user.support]) assert.ok(message.includes(path));
+  assert.deepEqual(await Promise.all([meta, user.exe, user.cli, user.activation].map(read)),
+    ['previous install', 'old app', 'custom command', 'active']);
+  await assertClean(user);
 });

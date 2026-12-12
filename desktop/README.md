@@ -47,7 +47,8 @@ Installation keeps binaries, visual assets and `resources.pri` together in immut
 `make desktop-package` requires macOS 13.0+ and Xcode Command Line Tools (`install_name_tool`, `iconutil`, `plutil`, `codesign`), and produces a tarball containing `WindShare.app` (or `WindShare Dev.app`), `install.sh`, and `uninstall.sh`. Bundles are signed inside-out ad-hoc (`-`) by default, or with hardened runtime and timestamp when `WINDSHARE_MACOS_SIGN_IDENTITY` is set (`WINDSHARE_INSTALL_CHANNEL=release` requires `WINDSHARE_PACKAGE_VERSION`).
 
 - Run `./install.sh` for `~/Applications` and `~/.local/bin`, or `sudo ./install.sh --system` for `/Applications` and `/usr/local/bin`. Both refresh Finder Services and warn about another installation of the same channel.
-- Re-run to upgrade. The installer verifies the staged bundle before replacing the managed copy. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.
+- Re-run to upgrade or recover an interrupted install in the same scope. The installer verifies the staged bundle before replacement. If files changed during recovery, it preserves the backups and reports their locations. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.
+- For early development installs with `install-meta.sh` and no `receipt`, move the app, its channel directory under `Library/Application Support/windshare/`, and the original WindShare launcher aside once before installing. Leave custom commands, settings and `desktop/` activation data in place.
 - Run the installed `uninstall.sh` in `~/Library/Application Support/windshare/<channel>` (system scope uses `/Library` and `sudo`). It removes only matching managed components, including a leftover launcher after the app was trashed. Settings are preserved.
 
 ## Behavior

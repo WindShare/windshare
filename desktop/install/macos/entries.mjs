@@ -180,7 +180,7 @@ export async function writeMacosMeta(directory, id) {
 
 export async function stageMacosInstaller(directory, id) {
   await writeMacosMeta(directory, id);
-  for (const script of ['install.sh', 'uninstall.sh', 'installation.sh', 'upgrade.sh']) {
+  for (const script of ['install.sh', 'uninstall.sh', 'installation.sh', 'recovery.sh', 'upgrade.sh']) {
     const destination = join(directory, script);
     await copyFile(new URL(script, import.meta.url), destination);
     await chmod(destination, 0o755);

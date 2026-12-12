@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=installation.sh
 source "$SCRIPT_DIR/installation.sh"
+# shellcheck source=recovery.sh
+source "$SCRIPT_DIR/recovery.sh"
 # shellcheck source=upgrade.sh
 source "$SCRIPT_DIR/upgrade.sh"
 select_installation install "$@"
@@ -12,6 +14,10 @@ select_installation install "$@"
 [[ ! -L "$SUPPORT_ROOT" && ! -L "$SUPPORT" ]] || fail "Refusing linked installation directory: $SUPPORT"
 mkdir -p "$SYSTEM_ROOT$APP_PARENT" "$SUPPORT"
 lock_installation
+recover_upgrade
+if ! exists "$RECEIPT" && exists "$SUPPORT/install-meta.sh"; then
+  fail "Older installation without a receipt. Back up and move aside $APP, $SUPPORT and the old WindShare launcher at $CLI if present. Keep custom commands and personal data. Then retry."
+fi
 inspect_installation
 if [[ "$APP_STATE" == unmanaged ]]; then
   fail "Cannot confirm ownership of $APP. Move it aside before installing. No application was replaced."
@@ -28,6 +34,7 @@ prepare_support
 inspect_installation
 [[ "$previous" == "$RECORD $APP_STATE $CLI_STATE" ]] || fail "Installation changed while staging. Retry installation."
 publish_upgrade
+unlock_installation
 
 if [[ -z "$SYSTEM_ROOT" ]]; then
   if [[ -x "$LSREGISTER" ]]; then run_for_gui_user "$LSREGISTER" -f "$APP"; fi

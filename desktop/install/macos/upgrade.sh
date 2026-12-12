@@ -1,58 +1,32 @@
 #!/usr/bin/env bash
-# Each component is staged beside its destination, even if Applications and
-# the user's home are on different volumes. Keep the old files until the
-# receipt is published so ordinary failures and handled signals can roll back.
 
 begin_upgrade() {
-  APP_STAGE=""
-  CLI_STAGE=""
-  SUPPORT_STAGE=""
-  CHANGE_COUNT=0
-  COMMITTED=0
-  trap 'finish_upgrade; unlock_installation' EXIT
-  trap 'exit 1' HUP INT TERM
-  APP_STAGE="$(mktemp -d "$SYSTEM_ROOT$APP_PARENT/.windshare.XXXXXXXX")"
-  SUPPORT_STAGE="$(mktemp -d "$SUPPORT/.upgrade.XXXXXXXX")"
-  mkdir "$APP_STAGE/new" "$APP_STAGE/old" "$SUPPORT_STAGE/new" "$SUPPORT_STAGE/old"
+  local stage
+  LAUNCHER_PLAN=skip
   if [[ "$CLI_STATE" != unmanaged ]]; then
     mkdir -p "$SYSTEM_ROOT$BIN_DIR"
-    CLI_STAGE="$(mktemp -d "$SYSTEM_ROOT$BIN_DIR/.windshare.XXXXXXXX")"
-    mkdir "$CLI_STAGE/new" "$CLI_STAGE/old"
+    LAUNCHER_PLAN=install
   fi
-}
+  SUPPORT_STAGE="$(mktemp -d "$SUPPORT/.upgrade.XXXXXXXX")"
+  TOKEN="${SUPPORT_STAGE##*.}"
+  upgrade_paths
+  if exists "$APP_STAGE" || { [[ -n "$CLI_STAGE" ]] && exists "$CLI_STAGE"; }; then
+    rmdir "$SUPPORT_STAGE"
+    fail "Staging path already in use. Retry installation."
+  fi
+  IDENTITY="$(upgrade_identity)"
 
-publish() {
-  local stage="$1" target="$2" name="${2##*/}"
-  STAGES[CHANGE_COUNT]="$stage"
-  TARGETS[CHANGE_COUNT]="$target"
-  CHANGE_COUNT=$((CHANGE_COUNT + 1))
-  if exists "$target"; then mv "$target" "$stage/old/$name"; fi
-  mv "$stage/new/$name" "$target"
-}
-
-finish_upgrade() {
-  local i stage target name failed=0
-  trap - HUP INT TERM
-  if [[ "$COMMITTED" == 0 ]]; then
-    trace "action=rollback changes=$CHANGE_COUNT"
-    for ((i=CHANGE_COUNT-1; i>=0; i--)); do
-      stage="${STAGES[i]}"
-      target="${TARGETS[i]}"
-      name="${target##*/}"
-      if ! exists "$stage/new/$name" && exists "$target"; then
-        mv "$target" "$stage/new/$name" || { failed=1; continue; }
-      fi
-      if exists "$stage/old/$name"; then
-        mv "$stage/old/$name" "$target" || failed=1
-      fi
-    done
-  fi
-  if [[ "$failed" == 1 ]]; then
-    echo "Rollback incomplete. Backups retained in: $APP_STAGE $CLI_STAGE $SUPPORT_STAGE" >&2
-    return
-  fi
-  for stage in "$APP_STAGE" "$CLI_STAGE" "$SUPPORT_STAGE"; do
-    if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi
+  # Record the intent before creating the sibling directories. A full volume
+  # or an unwritable bin directory can fail even before copying begins.
+  write_journal cleanup
+  trap 'trap - HUP INT TERM; recover_upgrade' EXIT
+  trap 'exit 1' HUP INT TERM
+  trace "action=staging transaction=$TOKEN"
+  for stage in "$SUPPORT_STAGE" "$APP_STAGE" "$CLI_STAGE"; do
+    [[ -n "$stage" ]] || continue
+    if [[ "$stage" != "$SUPPORT_STAGE" ]]; then mkdir -m 0700 "$stage"; fi
+    printf '%s\n' "$IDENTITY" > "$stage/owner"
+    mkdir "$stage/new" "$stage/old"
   done
 }
 
@@ -100,12 +74,20 @@ prepare_support() {
 }
 
 publish_upgrade() {
-  local file
-  publish "$APP_STAGE" "$APP"
-  if [[ "$NEW_CLI_HASH" != skipped ]]; then publish "$CLI_STAGE" "$CLI"; fi
-  for file in "${SUPPORT_FILES[@]}" receipt; do
-    publish "$SUPPORT_STAGE" "$SUPPORT/$file"
+  local i stage target name snapshot
+  snapshot="$(upgrade_digest prepare)" || fail "Cannot verify staged upgrade."
+  write_journal rollback "$snapshot"
+  trace "action=publishing transaction=$TOKEN"
+  for i in "${!TARGETS[@]}"; do
+    stage="${STAGES[i]}"
+    target="${TARGETS[i]}"
+    name="${target##*/}"
+    if exists "$target"; then mv "$target" "$stage/old/$name"; fi
+    mv "$stage/new/$name" "$target"
   done
-  COMMITTED=1
-  trace "action=committed version=$VERSION launcher=$CLI_STATE"
+  # Only switch to cleanup once the receipt and everything it covers are live.
+  write_journal cleanup
+  trap - EXIT HUP INT TERM
+  trace "action=committed transaction=$TOKEN version=$VERSION launcher=$CLI_STATE"
+  clear_upgrade
 }
