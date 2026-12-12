@@ -81,7 +81,7 @@ begin
       begin
         if (Dir = Attempt.Versions) and (Path <> Attempt.Payload) then
         begin
-          // A permitted deferred uninstall predates this attempt. Leave it to Sweep.
+          // A permitted deferred uninstall predates this attempt. Retire it after publication.
           if ValidGeneration(Entry.Name) and OnlyRetiredPayload(Path) then
             Continue;
           Exit;

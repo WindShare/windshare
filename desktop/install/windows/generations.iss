@@ -329,33 +329,20 @@ begin
     RetireFile(Name, AssetList, Deferred);
 end;
 
-procedure Retire(const Name: String);
+procedure RetireContents(const Name, Dir, Kind: String; var Deferred: Boolean);
 var
-  Dir, Kind, Marker: String;
   Files: TStringList;
   I: Integer;
-  Deferred: Boolean;
 begin
-  if not ValidGeneration(Name) or not PlainDirectory(Versions) then
-    Exit;
-  Dir := Payload(Name);
-  Marker := PayloadMarker;
-  Kind := PayloadKind(Dir);
-  if Kind = '' then
+  // A sharing violation cannot tell us which sibling files a process still needs.
+  Deferred := HasBusyRuntimeFiles(Dir);
+  if Deferred then
   begin
-    Marker := RetiredMarker;
-    Kind := MarkedPayloadKind(Dir, Marker);
-    if Kind = '' then
-      Exit;
-  end;
-  if HasRunningAppFiles(Dir) then
-  begin
-    Trace('retire_deferred', 'generation=' + Name + ' reason=running recovery=close_and_retry');
+    Trace('retire_deferred', 'generation=' + Name + ' reason=runtime_files_busy recovery=retry_on_next_setup');
     Exit;
   end;
   Files := TStringList.Create;
   try
-    Deferred := False;
     CollectPayloadFiles(Dir, Kind, Files);
     for I := 0 to Files.Count - 1 do
       RetireFile(Name, Files[I], Deferred);
@@ -372,6 +359,27 @@ begin
     end;
     RetireAssets(Name, Dir, Deferred);
   end;
+end;
+
+procedure Retire(const Name: String);
+var
+  Dir, Kind, Marker, Source: String;
+  Deferred: Boolean;
+  Code: DWORD;
+begin
+  if not ValidGeneration(Name) or not PlainDirectory(Versions) then
+    Exit;
+  Dir := Payload(Name);
+  Marker := PayloadMarker;
+  Kind := PayloadKind(Dir);
+  if Kind = '' then
+  begin
+    Marker := RetiredMarker;
+    Kind := MarkedPayloadKind(Dir, Marker);
+    if Kind = '' then
+      Exit;
+  end;
+  RetireContents(Name, Dir, Kind, Deferred);
   if not Deferred then
   begin
     RetireFile(Name, Marker, Deferred);
@@ -380,14 +388,34 @@ begin
   end
   else if IsUninstaller and (Marker = PayloadMarker) and not OnlyRetiredPayload(Dir) then
   begin
-    // Once Inno removes its registration, distinguish deferred payloads from
-    // copied live generations. Never overwrite a pre-existing retirement marker.
-    if not RenameFile(AddBackslash(Dir) + Marker, AddBackslash(Dir) + RetiredMarker) then
-      Trace('retirement_record_failed', 'generation=' + Name + ' recovery=check_access');
+    // After unregistration only this receipt distinguishes the remaining files
+    // from a copied application. Never overwrite an existing marker.
+    Source := AddBackslash(Dir) + Marker;
+    if not MoveFileExW(Source, AddBackslash(Dir) + RetiredMarker, MOVE_WRITE_THROUGH) then
+    begin
+      Code := DLLGetLastError;
+      RecordRemovalFailed(Source, 'retirement_record_failed generation=' + Name + ' win32=' + IntToStr(Code));
+    end;
+    Trace('retirement_recorded', 'generation=' + Name + ' recovery=retry_on_next_setup');
   end;
 end;
 
-procedure Sweep(const Active, Integrated: String);
+procedure CheckRetirementAccess(const Name: String);
+var
+  Dir, Marker, Failure: String;
+begin
+  Dir := Payload(Name);
+  Marker := AddBackslash(Dir) + PayloadMarker;
+  // Only busy runtimes are known in advance to require a receipt rename.
+  // A mapped Explorer extension can keep the ordinary receipt.
+  if (PayloadKind(Dir) <> '') and HasBusyRuntimeFiles(Dir) and not CanDeleteInstalledFile(Marker, Failure) then
+    RecordRemovalFailed(Marker, 'retirement_record_failed generation=' + Name + ' cause=' + Failure);
+end;
+
+type
+  TGenerationAction = procedure(const Name: String);
+
+procedure ForEachOtherGeneration(const Active, Integrated: String; Action: TGenerationAction);
 var
   Entry: TFindRec;
 begin
@@ -397,12 +425,12 @@ begin
   begin
     try
       repeat
-        if (Entry.Name <> Active) and (Entry.Name <> Integrated) and ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
-          Retire(Entry.Name);
+        if (Entry.Name <> Active) and (Entry.Name <> Integrated) and
+          ((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and ValidGeneration(Entry.Name) then
+          Action(Entry.Name);
       until not FindNext(Entry);
     finally
       FindClose(Entry);
     end;
   end;
-  RemoveDir(Versions);
 end;

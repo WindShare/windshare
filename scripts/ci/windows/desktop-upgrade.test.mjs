@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
@@ -742,10 +743,85 @@ test('failed first publication, lost receipt and missing selector have distinct 
   assert.ok(!existsSync(selector));
 });
 
+async function waitForUninstaller(app) {
+  // The Inno child finishes removing its own executable after its parent exits.
+  const deadline = Date.now() + quiet.timeout;
+  while (existsSync(app) && readdirSync(app).some(name => name.startsWith('unins000.'))) {
+    assert.ok(Date.now() < deadline, 'uninstaller did not finish removing itself');
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+async function withReadLock(path, action) {
+  // Node shares write and delete access. OpenRead denies both until stdin closes.
+  const holder = spawn('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+    $ErrorActionPreference = 'Stop'
+    $file = [IO.File]::OpenRead($env:LOCK_PATH)
+    try { [Console]::WriteLine('ready'); [void][Console]::ReadLine() }
+    finally { $file.Dispose() }
+  `], { ...quiet, env: { ...process.env, LOCK_PATH: path }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = once(holder, 'exit');
+  try {
+    const [ready] = await Promise.race([once(holder.stdout, 'data'), exited]);
+    assert.equal(ready?.toString().trim(), 'ready', path);
+    await action();
+  } finally {
+    holder.stdin.end();
+    assert.equal((await exited)[0], 0);
+  }
+}
+
+test('a busy previous Explorer provider can be retired and reinstalled in place', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { app, build, dir, install, log, uninstall, assertMenuRegistered, problem } = fixture(t);
+  const good = build('1.0.0.0', 'valid');
+  install(good);
+  const previous = dir();
+  install(build('1.1.0.0', 'broken-shell'));
+  const active = dir();
+  assert.notEqual(active, previous);
+  assertMenuRegistered(previous);
+
+  const receipt = join(previous, '.windshare');
+  const retired = join(previous, '.windshare-retired');
+  await withReadLock(join(previous, 'windshare_host.dll'), async () => {
+    await withReadLock(receipt, () => {
+      const failure = problem(run(uninstall, [], log, uninstallAborted));
+      assert.equal(failure.reason, 'retirement_record_failed');
+      assert.equal(failure.generation, basename(previous));
+      assert.equal(failure.win32, '32');
+      assert.equal(failure.recovery, 'check_access_and_retry_uninstall');
+      assertMenuRegistered(previous);
+      assert.equal(dir(), active);
+      assert.ok(existsSync(join(app, 'windshare.exe')));
+      assert.ok(existsSync(receipt));
+    });
+
+    const removal = run(uninstall, [], log);
+    assert.match(removal, /event=desktop_retire_deferred\b.*reason=runtime_files_busy recovery=retry_on_next_setup/u);
+    await waitForUninstaller(app);
+    assert.ok(existsSync(retired));
+    assert.ok(!existsSync(receipt));
+    assert.ok(!existsSync(active));
+
+    const foreign = join(previous, 'personal.txt');
+    writeFileSync(foreign, 'mine');
+    install(good, preflightRejected);
+    assert.equal(readFileSync(foreign, 'utf8'), 'mine');
+    unlinkSync(foreign);
+    install(good);
+    assertMenuRegistered();
+    assert.ok(existsSync(retired));
+  });
+  install(good);
+  assert.ok(!existsSync(previous));
+});
+
 test('reinstall accepts only the files left by a deferred uninstall', {
   skip: process.platform !== 'win32',
 }, async t => {
-  const { app, build, install, log, dir, uninstall } = fixture(t);
+  const { app, build, install, log, dir, uninstall, problem } = fixture(t);
   const setup = build('1.0.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
   const classic = build('2.0.0.0', 'classic');
   install(setup, 0, '/MERGETASKS=!contextmenu');
@@ -754,16 +830,20 @@ test('reinstall accepts only the files left by a deferred uninstall', {
   writeFileSync(join(app, 'desktop.id'), '');
   for (const path of files) chmodSync(path, 0o444);
   try {
+    // The image deletion failures only become known during cleanup. Even with
+    // a truncated desktop.id, a failed rename must allow another uninstall.
+    await withReadLock(join(retired, '.windshare'), () => {
+      const failure = problem(run(uninstall, [], log, uninstallAborted));
+      assert.equal(failure.reason, 'retirement_record_failed');
+      assert.equal(failure.generation, basename(retired));
+      assert.equal(failure.win32, '32');
+      assert.equal(dir(), retired);
+    });
     const removal = run(uninstall, [], log);
     assert.match(removal, /reason=truncated ownership=corroborated\b/u);
     assert.match(removal, /event=desktop_retire_deferred\b.*file=windshare\.ico\b/u);
     for (const path of files) assert.ok(existsSync(path));
-    // The Inno child finishes removing its own executable after its parent exits.
-    const cleanupDeadline = Date.now() + quiet.timeout;
-    while (readdirSync(app).some(name => name.startsWith('unins000.'))) {
-      assert.ok(Date.now() < cleanupDeadline, 'uninstaller did not finish removing itself');
-      await new Promise(resolve => setTimeout(resolve, 100));
-    }
+    await waitForUninstaller(app);
     const foreign = join(retired, 'Assets', 'mine.png');
     writeFileSync(foreign, 'personal');
     install(classic, preflightRejected);

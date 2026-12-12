@@ -124,6 +124,13 @@ begin
     Failure := DeletionFailure(Code);
 end;
 
+procedure RecordRemovalFailed(const Path, Failure: String);
+begin
+  ReportFailure('remove_state', Failure + ' file=' + ExtractFileName(Path), 'check_access_and_retry_uninstall');
+  SuppressibleMsgBox(CustomMessage('CannotRemoveState'), mbError, MB_OK, IDOK);
+  Abort;
+end;
+
 function HasSharingViolation(const FilePath: String): Boolean;
 var
   Handle: LongInt;
@@ -155,19 +162,19 @@ begin
     Trace('files_busy', 'file=' + ExtractFileName(FilePath) + ' reason=sharing_violation');
 end;
 
-function HasRunningAppFiles(const AppDir: String): Boolean;
+function HasBusyRuntimeFiles(const AppDir: String): Boolean;
 begin
   Result := IsFileInUse(AddBackslash(AppDir) + 'windshare.exe') or
     IsFileInUse(AddBackslash(AppDir) + 'windshare_desktop.dll') or
     IsFileInUse(AddBackslash(AppDir) + 'windshare_host.dll');
 end;
 
-function WaitForRunningAppFiles(const AppDir, Prompt: String; const Silent: Boolean): Boolean;
+function WaitForRuntimeFiles(const AppDir, Prompt: String; const Silent: Boolean): Boolean;
 var
   Answer: Integer;
 begin
   Result := True;
-  while HasRunningAppFiles(AppDir) do
+  while HasBusyRuntimeFiles(AppDir) do
   begin
     if Silent then
     begin

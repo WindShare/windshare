@@ -142,7 +142,7 @@ begin
   begin
     ClearPending;
     if Provider.Source <> psUnknown then
-      Sweep(Candidate, Provider.Generation);
+      ForEachOtherGeneration(Candidate, Provider.Generation, @Retire);
   end;
   if not Recorded or not ShortcutsOK or (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
     Outcome := 'partial'
@@ -267,41 +267,54 @@ begin
     ReportFailure('prepare', 'files_busy', 'not_needed');
 end;
 
-procedure RecordRemovalFailed(const Path, Failure: String);
+procedure CheckRemovalAccess(const Paths: TArrayOfString);
+var
+  I: Integer;
+  Failure: String;
 begin
-  ReportFailure('remove_state', Failure + ' file=' + ExtractFileName(Path), 'check_access_and_retry_uninstall');
-  SuppressibleMsgBox(CustomMessage('CannotRemoveState'), mbError, MB_OK, IDOK);
-  Abort;
+  for I := 0 to GetArrayLength(Paths) - 1 do
+    if not CanDeleteInstalledFile(Paths[I], Failure) then
+      RecordRemovalFailed(Paths[I], Failure);
+end;
+
+procedure RemoveRecords(const Paths: TArrayOfString);
+var
+  I: Integer;
+  Failure: String;
+begin
+  for I := 0 to GetArrayLength(Paths) - 1 do
+    if not DeleteInstalledFile(Paths[I], Failure) then
+      RecordRemovalFailed(Paths[I], Failure);
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Records: TArrayOfString;
+  EntryPoints, OwnershipRecords: TArrayOfString;
   RemovalFailure: TFailureDetail;
-  Failure: String;
-  I: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    // Preflight the same ordered set we will remove. Keep ownership evidence
-    // until last so an interrupted uninstall can still be retried.
-    Records := [PendingFile, IntegrationFile, ExpandConstant('{app}\windshare.exe'),
-      ActiveFile, AddBackslash(Existing.Root) + ReceiptFile];
-    for I := 0 to GetArrayLength(Records) - 1 do
-      if not CanDeleteInstalledFile(Records[I], Failure) then
-        RecordRemovalFailed(Records[I], Failure);
+    EntryPoints := [PendingFile, IntegrationFile, ExpandConstant('{app}\windshare.exe')];
+    OwnershipRecords := [ActiveFile, AddBackslash(Existing.Root) + ReceiptFile];
+    CheckRemovalAccess(EntryPoints);
+    CheckRemovalAccess(OwnershipRecords);
+    ForEachOtherGeneration(Previous, '', @CheckRetirementAccess);
     if not UnregisterSparsePackageForUninstall(RemovalFailure) or not RemoveClassic(RemovalFailure) then
     begin
       ReportFailure('unregister', 'registration_removal_failed' + FailureFields(RemovalFailure, ''), 'not_needed');
       SuppressibleMsgBox(CustomMessage('CannotUnregister'), mbError, MB_OK, IDOK);
       Abort;
     end;
-    for I := 0 to GetArrayLength(Records) - 1 do
-      if not DeleteInstalledFile(Records[I], Failure) then
-        RecordRemovalFailed(Records[I], Failure);
+    // A blocked retirement must leave a retryable installation. With a damaged
+    // desktop.id, only the selected generation can corroborate ownership.
+    ForEachOtherGeneration(Previous, '', @Retire);
+    RemoveRecords(EntryPoints);
+    if Previous <> '' then
+      Retire(Previous);
+    RemoveDir(Versions);
+    RemoveRecords(OwnershipRecords);
     ForgetFirstInstall;
     RemoveShortcuts;
-    Sweep('', '');
   end
   else if CurUninstallStep = usDone then
     Trace('removed', OperationContext);

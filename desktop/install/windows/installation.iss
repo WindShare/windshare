@@ -142,12 +142,12 @@ function WaitForInstallation(const Prompt: String; Silent: Boolean): Boolean;
 var
   Entry: TFindRec;
 begin
-  Result := WaitForRunningAppFiles(ExpandConstant('{app}'), Prompt, Silent);
+  Result := WaitForRuntimeFiles(ExpandConstant('{app}'), Prompt, Silent);
   if not Result or not OwnsDestination then
     Exit;
   if (Publication = pubSelected) and (PreviousHealth = phPresent) then
   begin
-    Result := WaitForRunningAppFiles(Payload(Previous), Prompt, Silent);
+    Result := WaitForRuntimeFiles(Payload(Previous), Prompt, Silent);
     Exit;
   end;
   // With a damaged selector we cannot assume which copy is serving a share.
@@ -156,7 +156,7 @@ begin
   try
     repeat
       if ValidGeneration(Entry.Name) and (PayloadKind(Payload(Entry.Name)) <> '') and
-        not WaitForRunningAppFiles(Payload(Entry.Name), Prompt, Silent) then
+        not WaitForRuntimeFiles(Payload(Entry.Name), Prompt, Silent) then
       begin
         Result := False;
         Exit;
