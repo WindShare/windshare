@@ -152,6 +152,12 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
     return Object.fromEntries(summary.split(' ').map(field => field.split('=')));
   }
 
+  function assertDesktopTask(selected) {
+    const field = selected ? 'Inno Setup: Selected Tasks' : 'Inno Setup: Deselected Tasks';
+    const tasks = execFileSync('reg.exe', ['query', uninstallKey, '/v', field, '/reg:64'], quiet);
+    assert.match(tasks.toString(), /\bdesktopicon\b/u);
+  }
+
   function assertMenuRegistered(payload = dir()) {
     assert.ok(payload.endsWith('-classic'));
     const server = execFileSync('reg.exe', ['query', serverKey, '/ve', '/reg:64'], quiet);
@@ -215,7 +221,7 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
 
   return {
     root, app, build, dir, problem, identity, name, install, log, pending, selector, serverKey, state, uninstall,
-    attemptKey, uninstallKey,
+    attemptKey, uninstallKey, assertDesktopTask,
     startShortcut, desktopShortcut, assertMenuRegistered, assertMenuUnregistered, verbKey,
     verifyLinks: (...paths) => assertLaunchers(app, name, paths),
   };
@@ -1038,6 +1044,7 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
 }, t => {
   const {
     app, root, build, install, log, problem, startShortcut, desktopShortcut, assertMenuRegistered, verifyLinks,
+    assertDesktopTask,
   } = fixture(t);
   const setup = build('2.0.0.0', 'current');
   const drive = join(root, 'drive');
@@ -1065,6 +1072,7 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
   assert.deepEqual(readFileSync(desktopShortcut), oldDesktop);
   assert.match(install(setup), /ownership=verified\b.*publication=record_only\b/u);
   assertMenuRegistered();
+  assertDesktopTask(true);
   verifyLinks(startShortcut, desktopShortcut);
   assert.ok(existsSync(join(detached, 'original', 'windshare.exe')));
   renameSync(detached, drive);
@@ -1076,7 +1084,7 @@ test('a missing drive requires deliberate replacement and preserves downgrade pr
 test('user commands survive opt-out and uninstall, with one usable Start menu alternative', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { build, install, log, uninstall, startShortcut, desktopShortcut, verifyLinks } = fixture(t);
+  const { build, install, log, uninstall, startShortcut, desktopShortcut, verifyLinks, assertDesktopTask } = fixture(t);
   const setup = build('1.0.0.0', 'app');
   install(setup, 0, '/TASKS=desktopicon');
   execFileSync('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
@@ -1098,7 +1106,15 @@ test('user commands survive opt-out and uninstall, with one usable Start menu al
   const alternate = join(folder, alternatives[0]);
   verifyLinks(alternate);
   const published = readFileSync(alternate);
-  install(setup);
+  assert.match(install(setup), /event=desktop_completed\b.*outcome=success\b/u);
+  assertDesktopTask(false);
+
+  const conflict = install(setup, 0, '/MERGETASKS=desktopicon');
+  assert.match(conflict, /event=desktop_shortcut_occupied\b.*link=desktop\b/u);
+  assert.match(conflict, /event=desktop_shortcut_failed\b.*start_menu=1 desktop=0\b/u);
+  assert.match(conflict, /event=desktop_completed\b.*outcome=partial\b/u);
+  assert.deepEqual(readdirSync(dirname(desktopShortcut)), [basename(desktopShortcut)]);
+  assert.deepEqual(readFileSync(desktopShortcut), desktop);
   assert.equal(readdirSync(folder).length, 2);
   assert.deepEqual(readFileSync(alternate), published);
   run(uninstall, [], log);
@@ -1112,7 +1128,7 @@ test('user commands survive opt-out and uninstall, with one usable Start menu al
 test('cleanup follows installed files across Explorer opt-out and package changes', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { build, dir, install, log, uninstall, startShortcut, desktopShortcut } = fixture(t);
+  const { build, dir, install, log, uninstall, startShortcut, desktopShortcut, assertDesktopTask } = fixture(t);
   const next = build('1.10.0.0', 'classic');
   install(next);
   // Opting out of Explorer does not change the files installed by a sparse build.
@@ -1139,6 +1155,7 @@ test('cleanup follows installed files across Explorer opt-out and package change
   writeFileSync(classicFile, 'mine');
   const sparseSetup = build('1.10.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
   install(sparseSetup, 0, '/MERGETASKS=!contextmenu');
+  assertDesktopTask(true);
   assert.equal(readFileSync(classicFile, 'utf8'), 'mine');
   const sparse = dir();
   const image = join(sparse, 'Assets', 'logo-44.png');
@@ -1148,7 +1165,8 @@ test('cleanup follows installed files across Explorer opt-out and package change
   const outside = join(sparse, 'logo-outside.png');
   writeFileSync(outside, 'mine');
   writeFileSync(join(sparse, 'resources.resfiles'), 'Assets\\..\\logo-outside.png\r\n', { flag: 'a' });
-  install(next, 0, '/MERGETASKS=contextmenu');
+  const repair = install(next, 0, '/MERGETASKS=contextmenu,desktopicon');
+  assert.match(repair, /event=desktop_completed\b.*outcome=success\b/u);
   assert.deepEqual(readdirSync(dirname(startShortcut)), [basename(startShortcut)]);
   assert.equal(existsSync(image), false);
   assert.equal(readFileSync(personal, 'utf8'), 'mine');

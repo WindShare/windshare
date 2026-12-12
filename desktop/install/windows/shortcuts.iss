@@ -8,8 +8,9 @@ const
   ShortcutKey = 'Software\' + IdentityName + '.Shortcuts';
 
 type
-  TDesktopDefault = (ddPending, ddAbsent, ddPresent, ddExplicit);
+  TDesktopDefault = (ddPending, ddUnchecked, ddChecked, ddExplicit);
   TShortcutIntent = (siPreserve, siCreate, siRemove);
+  TShortcutState = (scNotFile, scUnmanaged, scModified, scManaged);
   TShortcutResult = (srDone, srOccupied, srFailed);
   TShortcutIdentity = (siUnpackaged, siPackaged, siUnknown);
 
@@ -33,10 +34,50 @@ begin
     (Pos(',*' + DesktopTask + ',', Merged) > 0);
 end;
 
-function DesktopIconPresent: Boolean;
+function TargetsLauncher(const Path: String): Boolean;
+var
+  Shell, Link: Variant;
+  Target, Arguments: String;
+begin
+  // A previous failed relocation can leave a verified installation directory
+  // with shortcuts still pointing at the old launcher.
+  Shell := CreateOleObject('WScript.Shell');
+  Link := Shell.CreateShortcut(Path);
+  Target := Link.TargetPath;
+  Arguments := Link.Arguments;
+  Result := (CompareText(Target, ExpandConstant('{app}\windshare.exe')) = 0) and (Trim(Arguments) = '');
+end;
+
+function InspectShortcut(const Path, Kind: String): TShortcutState;
+var
+  Attr: DWORD;
+  Receipt: String;
+begin
+  Attr := GetFileAttributesW(Path);
+  if (Attr = INVALID_ATTRIBUTES) or ReplacedFile(Attr) then
+    Result := scNotFile
+  else if not RegQueryStringValue(HKCU, ShortcutKey, Kind, Receipt) then
+    Result := scUnmanaged
+  else if GetSHA256OfFile(Path) <> Receipt then
+    Result := scModified
+  else
+    Result := scManaged;
+end;
+
+function ShouldSelectDesktopTask: Boolean;
+var
+  Path: String;
 begin
   try
-    Result := FileExists(ExpandConstant(DesktopShortcut));
+    Path := ExpandConstant(DesktopShortcut);
+    // Setup can retarget its own icon after a move. A personal link counts
+    // only if it already supplies the requested launch command.
+    case InspectShortcut(Path, DesktopLink) of
+      scManaged: Result := True;
+      scUnmanaged, scModified: Result := TargetsLauncher(Path);
+    else
+      Result := False;
+    end;
   except
     // An unavailable redirected desktop must not block the options page.
     Trace('shortcut_preserved', 'link=' + DesktopLink + ' reason=desktop_unavailable');
@@ -51,14 +92,14 @@ begin
     Exit;
   if DesktopTaskSpecified then
     DesktopDefault := ddExplicit
-  else if DesktopIconPresent then
+  else if ShouldSelectDesktopTask then
   begin
-    DesktopDefault := ddPresent;
+    DesktopDefault := ddChecked;
     WizardSelectTasks(DesktopTask);
   end
   else
   begin
-    DesktopDefault := ddAbsent;
+    DesktopDefault := ddUnchecked;
     WizardSelectTasks('!' + DesktopTask);
   end;
 end;
@@ -68,25 +109,23 @@ begin
   Result := siPreserve;
   if WizardIsTaskSelected(DesktopTask) then
   begin
-    if DesktopDefault in [ddAbsent, ddExplicit] then
+    if DesktopDefault in [ddUnchecked, ddExplicit] then
       Result := siCreate;
   end
-  else if DesktopDefault in [ddPresent, ddExplicit] then
+  else if DesktopDefault in [ddChecked, ddExplicit] then
     Result := siRemove;
 end;
 
 function ManagedShortcut(const Path, Kind: String): Boolean;
 var
-  Receipt: String;
+  State: TShortcutState;
 begin
-  Result := False;
-  if ReplacedFile(GetFileAttributesW(Path)) or
-    not RegQueryStringValue(HKCU, ShortcutKey, Kind, Receipt) then
-    Trace('shortcut_preserved', 'link=' + Kind + ' reason=unmanaged')
-  else if GetSHA256OfFile(Path) <> Receipt then
+  State := InspectShortcut(Path, Kind);
+  Result := State = scManaged;
+  if State = scModified then
     Trace('shortcut_preserved', 'link=' + Kind + ' reason=modified')
-  else
-    Result := True;
+  else if not Result then
+    Trace('shortcut_preserved', 'link=' + Kind + ' reason=unmanaged');
 end;
 
 procedure ForgetShortcut(const Kind: String);
@@ -138,20 +177,6 @@ begin
   Item := Folder.ParseName(ExtractFileName(Path));
   Id := Item.ExtendedProperty('System.AppUserModel.ID');
   Result := not VarIsNull(Id) and not VarIsEmpty(Id) and (Id = ShortcutAppUserModelId);
-end;
-
-function TargetsLauncher(const Path: String): Boolean;
-var
-  Shell, Link: Variant;
-  Target, Arguments: String;
-begin
-  // A previous failed relocation can leave a verified installation directory
-  // with shortcuts still pointing at the old launcher.
-  Shell := CreateOleObject('WScript.Shell');
-  Link := Shell.CreateShortcut(Path);
-  Target := Link.TargetPath;
-  Arguments := Link.Arguments;
-  Result := (CompareText(Target, ExpandConstant('{app}\windshare.exe')) = 0) and (Trim(Arguments) = '');
 end;
 
 function ReplaceShortcut(const Staged, Path, Kind: String): Boolean;
@@ -244,8 +269,11 @@ begin
         ((ShortcutIdentity <> siUnknown) and not MatchesTaskbarIdentity(Path)) then
         Result := WriteShortcut(Path, Kind, True);
     end
-    else if (Kind <> DesktopLink) and (ReplacedFile(Attr) or not TargetsLauncher(Path)) then
+    else if (Intent = siCreate) and (ReplacedFile(Attr) or not TargetsLauncher(Path)) then
+    begin
+      Trace('shortcut_occupied', 'link=' + Kind + ' intent=create');
       Result := srOccupied;
+    end;
   except
     Result := srFailed;
     Trace('shortcut_preserved', 'link=' + Kind + ' reason=inspection_failed recovery=review_manually');
@@ -276,20 +304,26 @@ end;
 
 function PublishShortcuts: Boolean;
 var
-  StartOK, DesktopOK: Boolean;
+  StartOK: Boolean;
+  DesktopResult: TShortcutResult;
+  Notice: String;
 begin
   ShortcutIdentity := ResolveShortcutIdentity;
   if ShortcutIdentity <> siUnknown then
     Trace('shortcut_identity', 'app_user_model_id=' + ShortcutAppUserModelId);
   StartOK := PublishStartMenu;
-  DesktopOK := ReconcileShortcut(DesktopShortcut, DesktopLink, DesktopIntent) = srDone;
+  DesktopResult := ReconcileShortcut(DesktopShortcut, DesktopLink, DesktopIntent);
   // A redirected or unwritable desktop must not undo a usable installation.
-  Result := StartOK and DesktopOK;
+  Result := StartOK and (DesktopResult = srDone);
   if not Result then
   begin
-    Trace('shortcut_failed', 'start_menu=' + IntToStr(Ord(StartOK)) + ' desktop=' + IntToStr(Ord(DesktopOK)));
-    SuppressibleMsgBox(FmtMessage(CustomMessage('ShortcutFailed'), [ExpandConstant('{app}\windshare.exe')]),
-      mbInformation, MB_OK, IDOK);
+    Trace('shortcut_failed', 'start_menu=' + IntToStr(Ord(StartOK)) +
+      ' desktop=' + IntToStr(Ord(DesktopResult = srDone)));
+    if StartOK and (DesktopResult = srOccupied) then
+      Notice := CustomMessage('DesktopOccupied')
+    else
+      Notice := FmtMessage(CustomMessage('ShortcutFailed'), [ExpandConstant('{app}\windshare.exe')]);
+    SuppressibleMsgBox(Notice, mbInformation, MB_OK, IDOK);
   end;
 end;
 
