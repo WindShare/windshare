@@ -90,7 +90,7 @@ The root `go.mod` owns WindShare's production Go packages; the pinned Pion SCTP 
 │   ├── crates/windshare-ui/       UI components, themes, icons, typography, native input
 │   ├── crates/windshare-activation/ Native share intents, instance election/IPC, and Windows Share acquisition
 │   ├── crates/windshare-shell/    Windows Explorer Share with WindShare COM command
-│   └── install/                  Windows package identity, installation, and uninstallation scripts
+│   └── install/                  Platform-specific desktop packaging, metadata, and installer scripts (linux/, macos/, windows/)
 ├── web/                          React/TypeScript landing portal and browser receiver
 │   ├── src/                      Protocol/crypto, session/connectivity, transfer/output, network/document, preview, and UI
 │   └── scripts/, test/, e2e/     Boundary/evidence scripts, unit/contract tests, and Playwright scenarios

@@ -1,5 +1,6 @@
 pub mod dispatch;
 mod handles;
+pub mod installation;
 mod instance;
 pub mod picker;
 mod picker_cancel;
@@ -11,12 +12,14 @@ mod security;
 #[path = "server_tests.rs"]
 mod server_tests;
 pub mod share_target;
+mod taskbar;
 #[cfg(test)]
 #[path = "pipe_tests.rs"]
 mod tests;
 pub mod window;
 
 pub use instance::{InstanceOwner, Scope};
+pub use taskbar::TaskbarIdentity;
 
 /// # Errors
 /// Fails if this executable has not acquired the registered package identity.

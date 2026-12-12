@@ -372,14 +372,112 @@ jobs:
           cmd-format: rustup run stable {0}
       - name: Check desktop formatting, Clippy, and native build
         run: make desktop-check
-      - name: Verify relocated desktop package and native host shutdown
-        run: node desktop/package.mjs debug
+      - name: Verify Windows upgrade rollback and repair
+        run: node --test scripts/ci/windows/desktop-upgrade.test.mjs
+      - name: Package and smoke-test Windows classic installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
+          $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
+          $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
+          node desktop/package.mjs debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/windows/smoke-desktop-installer.ps1 `
+            -AssetsDir dist/desktop `
+            -Channel development `
+            -RegistrationMode classic `
+            -Profile debug `
+            -Arch amd64
+      - name: Package Windows development sparse-msix and signed installers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'sparse-msix'
+          $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
+          node desktop/package.mjs debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST -ErrorAction SilentlyContinue
+
+          # Merge both per-mode manifests into one artifact-wide SHA256SUMS file after the
+          # classic smoke test (which strictly expects a single-entry manifest) has completed.
+          $classicManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64'
+          $sparseManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
+          $combined = @(
+            Get-Content -LiteralPath $classicManifest
+            Get-Content -LiteralPath $sparseManifest
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Sort-Object { ($_ -split '  ', 2)[1] }
+          $installers = @(Get-ChildItem -LiteralPath 'dist/desktop' -Filter '*.exe' -File)
+          if ($combined.Count -ne 2 -or $installers.Count -ne $combined.Count) {
+            throw "Expected 2 desktop installer checksum entries matching dist/desktop/*.exe (entries=$($combined.Count), installers=$($installers.Count))"
+          }
+          [IO.File]::WriteAllText(
+            (Resolve-Path -LiteralPath $classicManifest).Path,
+            ($combined -join "`n") + "`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Remove-Item -LiteralPath $sparseManifest -Force
+
+          # Exercise both signed sparse-msix and signed classic packaging pipelines (signtool on
+          # binaries, identity.msix where applicable, and setup .exe) in an isolated temp dir
+          # without uploading untrusted cert builds.
+          $signedOut = Join-Path ([IO.Path]::GetTempPath()) ('windshare-ci-signed-' + [Guid]::NewGuid().ToString('N'))
+          $ciPublisher = 'CN=WindShare CI Test'
+          $ciCert = $null
+          try {
+            $ciCert = New-SelfSignedCertificate -Type Custom -Subject $ciPublisher `
+              -KeyUsage DigitalSignature -KeyExportPolicy NonExportable `
+              -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddHours(2) `
+              -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3')
+            $env:WINDSHARE_DESKTOP_OUT = $signedOut
+            $env:WINDSHARE_PACKAGE_PUBLISHER = $ciPublisher
+            $env:WINDSHARE_SIGNING_THUMBPRINT = $ciCert.Thumbprint
+            node desktop/package.mjs debug
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signedSparseExe = Join-Path $signedOut 'windshare-desktop-windows-amd64-debug-sparse-msix.exe'
+            $sparseSig = Get-AuthenticodeSignature -LiteralPath $signedSparseExe
+            if (-not $sparseSig.SignerCertificate -or $sparseSig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint -or $sparseSig.Status -eq 'HashMismatch') {
+              throw "Expected signed sparse-msix installer signed by $($ciCert.Thumbprint), got $($sparseSig.Status) / $($sparseSig.SignerCertificate.Thumbprint)"
+            }
+
+            Remove-Item Env:WINDSHARE_PACKAGE_PUBLISHER -ErrorAction SilentlyContinue
+            $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
+            node desktop/package.mjs debug
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $signedClassicExe = Join-Path $signedOut 'windshare-desktop-windows-amd64-debug.exe'
+            $classicSig = Get-AuthenticodeSignature -LiteralPath $signedClassicExe
+            if (-not $classicSig.SignerCertificate -or $classicSig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint -or $classicSig.Status -eq 'HashMismatch') {
+              throw "Expected signed classic installer signed by $($ciCert.Thumbprint), got $($classicSig.Status) / $($classicSig.SignerCertificate.Thumbprint)"
+            }
+          } finally {
+            Remove-Item Env:WINDSHARE_DESKTOP_OUT, Env:WINDSHARE_PACKAGE_PUBLISHER, Env:WINDSHARE_SIGNING_THUMBPRINT -ErrorAction SilentlyContinue
+            if ($ciCert) {
+              Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($ciCert.Thumbprint)" -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $signedOut) {
+              Remove-Item -LiteralPath $signedOut -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+      - name: Verify Windows Classic channels side by side
+        shell: pwsh
+        env:
+          WINDSHARE_INSTALL_CHANNEL: release
+          WINDSHARE_WINDOWS_REGISTRATION_MODE: classic
+          WINDSHARE_PACKAGE_VERSION: '1.0.0.0'
+          WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}\desktop-release-channel
+        run: |
+          # Exercise release identity with cached debug dependencies, outside the uploaded artifacts.
+          node desktop/package.mjs debug
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/ci/windows/desktop/smoke-channels.ps1 `
+            -DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe `
+            -ReleaseInstaller "$env:WINDSHARE_DESKTOP_OUT\windshare-desktop-release-windows-amd64-debug-classic.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-windows
           path: |
-            dist/desktop/*.tar.gz
-            dist/desktop/*.sha256
+            dist/desktop/*.exe
+            dist/desktop/SHA256SUMS-desktop-windows-amd64
 
   desktop-macos:
     name: Rust desktop (macos-15)

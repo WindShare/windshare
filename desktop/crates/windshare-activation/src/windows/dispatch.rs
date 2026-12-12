@@ -1,11 +1,13 @@
-use super::{InstanceOwner, Scope, pipe::Pipe};
+use super::{InstanceOwner, Scope, installation, pipe::Pipe};
 use crate::{
-    Activation, ActivationToken, DispatchEnvelope, DispatchHandoff, ForegroundPresentation,
-    OwnerLaunch,
+    Activation, ActivationToken, DispatchAck, DispatchEnvelope, DispatchHandoff,
+    ForegroundPresentation, OwnerLaunch,
     handoff::{self, RECEIPT_TIMEOUT, REJECT_REAP_GRACE, SendError, wait_child_exit_until},
-    transport::{AcceptOutcome, Transport},
+    transport::{AcceptOutcome, Channel, Transport},
 };
+use anyhow::Context as _;
 use std::{
+    io,
     os::windows::process::CommandExt,
     path::Path,
     process::{Child, Command},
@@ -13,6 +15,8 @@ use std::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const HANDOFF_FAILED: &str =
+    "Could not contact WindShare. Try opening WindShare and sharing again.";
 
 impl Transport for Scope {
     type Owner = InstanceOwner;
@@ -92,7 +96,7 @@ impl Transport for Scope {
         launch: OwnerLaunch<'_>,
         _activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process> {
-        Ok(owner_command(launch).spawn()?)
+        owner_command(launch).spawn().map_err(owner_launch_error)
     }
 
     fn foreground_after_spawn(&self) -> ForegroundPresentation {
@@ -112,6 +116,15 @@ pub(super) fn owner_command(launch: OwnerLaunch<'_>) -> Command {
     command
 }
 
+fn owner_launch_error(error: io::Error) -> anyhow::Error {
+    let advice = if installation::needs_repair(&error) {
+        installation::REPAIR_MESSAGE
+    } else {
+        "Could not start WindShare. Try opening it from the Start menu."
+    };
+    anyhow::Error::new(error).context(advice)
+}
+
 /// Hands ownership to a `--dispatch` process before returning to Explorer.
 /// # Errors
 /// Returns launch, capacity, or dispatcher receipt errors.
@@ -120,13 +133,15 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         activation: activation.clone(),
         activation_token: None,
     })?;
-    let scope = Scope::current()?;
+    let scope = Scope::current().context(HANDOFF_FAILED)?;
     let endpoint = uuid::Uuid::new_v4().to_string();
-    let pipe = Pipe::listen(&scope.dispatch_pipe(&endpoint)?, &scope.sid)?;
+    let pipe =
+        Pipe::listen(&scope.dispatch_pipe(&endpoint)?, &scope.sid).context(HANDOFF_FAILED)?;
     let mut child = Command::new(executable)
         .args(["--dispatch", &endpoint])
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()?;
+        .spawn()
+        .map_err(owner_launch_error)?;
     let deadline = Instant::now() + RECEIPT_TIMEOUT;
     let result = (|| -> Result<(), SendError> {
         pipe.accept(deadline)
@@ -159,9 +174,22 @@ pub fn from_shell(executable: &Path, activation: &Activation) -> anyhow::Result<
         Err(SendError::Transport(error)) => {
             let _ = child.kill();
             let _ = child.wait();
-            Err(error)
+            Err(error.context(HANDOFF_FAILED))
         }
     }
+}
+
+/// Reports a startup failure before the desktop runtime can receive the handoff.
+///
+/// # Errors
+/// Returns connection or receipt errors if Explorer cannot be notified.
+pub fn reject(endpoint: &str, reason: String) -> anyhow::Result<()> {
+    let pipe = Pipe::connect(&Scope::current()?.dispatch_pipe(endpoint)?)?;
+    let deadline = Instant::now() + RECEIPT_TIMEOUT;
+    // Explorer finishes writing the entire selection before reading the receipt.
+    // Drain even a multi-buffer request without materializing paths we cannot share.
+    pipe.receive::<serde::de::IgnoredAny>(deadline)?;
+    pipe.send(&DispatchAck::rejected(reason), deadline)
 }
 
 /// Receives and acknowledges a `--dispatch <endpoint>` shell handoff from Explorer.

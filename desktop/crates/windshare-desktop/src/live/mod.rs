@@ -14,6 +14,8 @@ pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
 
 use crate::desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+#[cfg(windows)]
+use windshare_activation::windows::TaskbarIdentity;
 use windshare_activation::{
     Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope,
     launch::{Invocation, LaunchOrigin},
@@ -189,6 +191,17 @@ fn run_owner(
     #[cfg(target_os = "macos")]
     register_macos_app_callbacks(&app, &application);
     app.run(move |cx| {
+        // GPUI preserves a Windows-granted package identity and applies this
+        // fallback only to unpackaged processes, including Explorer cold starts.
+        #[cfg(windows)]
+        if let Some(identity) = TaskbarIdentity::INSTALLED {
+            cx.set_app_identity(identity.unpackaged_id, identity.display_name);
+            tracing::info!(
+                event = "desktop.taskbar_identity",
+                session = std::process::id(),
+                unpackaged_id = identity.unpackaged_id,
+            );
+        }
         windshare_ui::init::<Desktop>(cx);
         crate::preferences::init(cx);
         crate::artwork::Artwork::preload();

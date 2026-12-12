@@ -95,14 +95,18 @@ desktop:
 desktop-preview:
 	node desktop/build.mjs $(DESKTOP_BUILD) -- --preview $(DESKTOP_ARGS)
 
+ifeq ($(OS),Windows_NT)
+# The dispatch regression test needs the installed bootstrap as its child process.
+desktop-check: DESKTOP_TEST_FEATURES := --features windshare-desktop/windows-installer
+endif
 desktop-check: export MAKEFLAGS :=
 desktop-check: export MFLAGS :=
 desktop-check: export CARGO_MAKEFLAGS :=
 desktop-check:
 	$(RUST_CARGO) fmt --manifest-path desktop/Cargo.toml --all -- --check
 	$(RUST_CARGO) clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --all-features --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings
-	$(RUST_CARGO) test --manifest-path desktop/Cargo.toml --workspace --locked --jobs $(RUST_BUILD_JOBS)
-	node --test desktop/build.test.mjs
+	$(RUST_CARGO) test --manifest-path desktop/Cargo.toml --workspace --locked --jobs $(RUST_BUILD_JOBS) $(DESKTOP_TEST_FEATURES)
+	node --test "desktop/*.test.mjs" "desktop/install/**/*.test.mjs"
 	node desktop/build.mjs $(DESKTOP_BUILD)
 
 $(PLATFORM_TARGETS):
