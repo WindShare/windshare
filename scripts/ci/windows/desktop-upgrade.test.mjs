@@ -13,14 +13,23 @@ import { renderInnoScript } from '../../../desktop/install/windows/inno.mjs';
 import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/plan.mjs';
 
 const quiet = { windowsHide: true, timeout: 30_000 };
+const setupFailed = 20;
+const rollbackFailed = 21;
+const preflightRejected = 7;
 const silent = ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'];
 
-function run(exe, args, log, success = true) {
+function run(exe, args, log, expected = 0) {
   const result = spawnSync(exe, [...silent, ...args, '/LOG=' + log], quiet);
   if (result.error) throw result.error;
-  if ((result.status === 0) !== success) {
-    assert.fail(`Setup exit ${result.status}\n` + readFileSync(log, 'utf8').slice(-2500));
-  }
+  const trace = readFileSync(log, 'utf8');
+  assert.equal(result.status, expected, trace.slice(-2500));
+  return trace;
+}
+
+function operation(trace) {
+  const ids = new Set(Array.from(trace.matchAll(/\boperation=([\w-]+)/gu), match => match[1]));
+  assert.equal(ids.size, 1);
+  return [...ids][0];
 }
 
 function fixture(t, { simulateArm64 = false } = {}) {
@@ -89,16 +98,19 @@ function fixture(t, { simulateArm64 = false } = {}) {
   const selector = join(app, 'windshare-active');
   const state = join(root, 'activation');
   const dir = () => join(app, 'versions', readFileSync(selector, 'utf8'));
-  const install = (exe, success = true, ...extra) => run(exe, ['/DIR=' + app, ...extra], log, success);
+  const install = (exe, expected = 0, ...extra) => run(exe, ['/DIR=' + app, ...extra], log, expected);
+  const diagnostic = join(process.env.TEMP, name + '-last-failure.log');
+  const pending = join(app, 'windshare-pending');
   t.after(async () => {
-    if (existsSync(uninstall)) run(uninstall, [], log);
+    if (existsSync(uninstall) && existsSync(selector)) run(uninstall, [], log);
+    await rm(diagnostic, { force: true });
     // The uninstaller's temporary child finishes deleting its own log after the parent exits.
     spawnSync('reg.exe', ['delete', 'HKCU\\Software\\' + name, '/f', '/reg:64'], quiet);
     await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
   });
   const serverKey = 'HKCU\\Software\\' + name + '\\{' + identity + '}\\InprocServer32';
   const verbKey = 'HKCU\\Software\\' + name + '\\' + name;
-  return { root, app, build, dir, identity, install, log, name, selector, serverKey, state, verbKey };
+  return { root, app, build, dir, diagnostic, identity, install, log, name, pending, selector, serverKey, state, uninstall, verbKey };
 }
 
 test('Arm64 Windows keeps Classic registration native and remembers explicit choices across emulated installs', {
@@ -122,7 +134,7 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
     execFileSync('reg.exe', ['query', verbKey, '/v', 'ExplorerCommandHandler', '/reg:64'], quiet);
   }
 
-  install(x64, true, '/TASKS=contextmenu');
+  install(x64, 0, '/TASKS=contextmenu');
   verifyNoMenu();
   assert.match(readFileSync(log, 'utf8'), /reason=architecture_mismatch shell=x64 os=arm64/u);
   install(arm64);
@@ -130,13 +142,13 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
 
   // A failed switch must restore the native generation even from an x64 installer.
   chmodSync(selector, 0o444);
-  try { install(x64, false); } finally { chmodSync(selector, 0o666); }
+  try { install(x64, setupFailed); } finally { chmodSync(selector, 0o666); }
   verifyNativeMenu();
-  install(x64, true, '/MERGETASKS=contextmenu');
+  install(x64, 0, '/MERGETASKS=contextmenu');
   verifyNoMenu();
 
-  install(arm64, true, '/MERGETASKS=!contextmenu');
-  install(x64, true, '/MERGETASKS=desktopicon');
+  install(arm64, 0, '/MERGETASKS=!contextmenu');
+  install(x64, 0, '/MERGETASKS=desktopicon');
   install(arm64);
   verifyNoMenu();
 });
@@ -144,7 +156,8 @@ test('Arm64 Windows keeps Classic registration native and remembers explicit cho
 test('failed file copy, host validation and publication preserve the installed generation', {
   skip: process.platform !== 'win32',
 }, t => {
-  const { root, app, build, dir, identity, install, name, selector, serverKey, state } = fixture(t);
+  const { root, app, build, dir, diagnostic, identity, install, log, name,
+    pending, selector, serverKey, state, uninstall } = fixture(t);
   const old = build('1.9.0.0', 'old');
   const next = build('1.10.0.0', 'new');
   const invalid = build('1.11.0.0', 'invalid');
@@ -156,10 +169,10 @@ test('failed file copy, host validation and publication preserve the installed g
   writeFileSync(join(retired, 'windshare_shell.dll'), 'retired');
   const foreign = join(retired, 'unrelated');
   writeFileSync(foreign, 'preserve');
-  install(old, false);
+  install(old, preflightRejected);
   assert.equal(readFileSync(foreign, 'utf8'), 'preserve');
   unlinkSync(foreign);
-  install(old);
+  const first = operation(install(old));
   assert.equal(existsSync(retired), false);
   const initial = dir();
   writeFileSync(state, 'active');
@@ -178,33 +191,77 @@ test('failed file copy, host validation and publication preserve the installed g
   const conflict = join(app, 'LICENSE');
   unlinkSync(conflict);
   mkdirSync(conflict);
-  install(next, false);
+  install(next, 5);
   rmdirSync(conflict);
   verify(initial, 'old');
   // Simulate interruption between COM registration and publishing the selector.
   execFileSync('reg.exe', ['add', serverKey, '/ve', '/d', 'interrupted', '/f', '/reg:64'], quiet);
-  writeFileSync(join(app, 'windshare-pending'), 'interrupted');
-  install(invalid, false, '/MERGETASKS=!contextmenu');
-  assert.equal(existsSync(join(app, 'windshare-pending')), false);
+  writeFileSync(pending, 'interrupted');
+  const failedCheck = install(invalid, setupFailed, '/MERGETASKS=!contextmenu');
+  assert.notEqual(operation(failedCheck), first);
+  assert.match(failedCheck, /reason=verification_failed\b/u);
+  assert.equal(existsSync(pending), false);
   verify(initial, 'old');
   // Prevent the commit only after registration has changed, forcing compensation.
   chmodSync(selector, 0o444);
-  try { install(next, false); } finally { chmodSync(selector, 0o666); }
+  try {
+    const rollback = install(next, setupFailed);
+    assert.match(rollback, /reason=selector_replace_failed\b.*recovery=restored\b/u);
+  } finally { chmodSync(selector, 0o666); }
   verify(initial, 'old');
-  install(next);
+
+  // A damaged old launcher cannot be a prerequisite for installing its replacement.
+  unlinkSync(join(initial, 'windshare-launcher.exe'));
+  chmodSync(selector, 0o444);
+  try {
+    const failed = install(next, rollbackFailed, '/LANG=english');
+    const summary = readFileSync(diagnostic, 'utf8');
+    assert.equal(operation(failed), operation(summary));
+    assert.match(summary, /reason=selector_replace_failed\b.*recovery=launcher_failed\b/u);
+    assert.ok(!summary.includes(root));
+    assert.ok(existsSync(pending));
+  } finally { chmodSync(selector, 0o666); }
+  verify(initial, 'old');
+
+  const retiredDll = join(initial, 'windshare_shell.dll');
+  chmodSync(retiredDll, 0o444);
+  try {
+    const retried = install(next);
+    assert.match(retried, /event=desktop_retire_deferred\b.*reason=access_denied\b/u);
+    assert.equal(existsSync(pending), false);
+  } finally { chmodSync(retiredDll, 0o666); }
   const current = dir();
   verify(current, 'new');
+  writeFileSync(selector, 'bad-record');
+  assert.match(install(old, preflightRejected), /reason=downgrade\b/u);
+  const receipt = join(app, 'desktop.id');
+  writeFileSync(receipt, 'foreign');
+  try {
+    install(next, preflightRejected);
+    assert.equal(readFileSync(receipt, 'utf8'), 'foreign');
+  } finally { writeFileSync(receipt, identity); }
+  assert.match(install(next), /action=repair\b/u);
+  verify(dir(), 'new');
   assert.equal(existsSync(initial), false);
-  install(old, false);
-  verify(current, 'new');
-  unlinkSync(join(current, 'windshare_host.dll'));
+  assert.equal(existsSync(current), false);
+  install(old, preflightRejected);
+  const repaired = dir();
+  verify(repaired, 'new');
+  unlinkSync(join(repaired, 'windshare_host.dll'));
   install(next);
-  assert.notEqual(dir(), current);
+  assert.notEqual(dir(), repaired);
   verify(dir(), 'new');
   assert.deepEqual(readdirSync(join(app, 'versions')), [basename(dir())]);
-  install(old, true, '/ALLOWDOWNGRADE=1');
+  install(old, 0, '/ALLOWDOWNGRADE=1');
   verify(dir(), 'old');
   install(next);
   install(build('1.9.0.0', 'development', { channel: 'development' }));
   verify(dir(), 'development');
+  writeFileSync(selector, 'invalid');
+  const removal = run(uninstall, [], log);
+  assert.match(removal, /action=uninstall\b/u);
+  assert.notEqual(operation(removal), first);
+  assert.equal(existsSync(selector), false);
+  assert.equal(existsSync(state), false);
+  assert.equal(existsSync(join(app, 'versions')), false);
 });

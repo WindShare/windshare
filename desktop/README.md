@@ -37,6 +37,10 @@ Windows packaging requires the Windows SDK (`rc`, `mt`; `signtool` when signing;
 
 For unattended installation, `/DIR="D:\Apps\WindShare Desktop"` selects a dedicated folder. `/MERGETASKS="!contextmenu"` disables Explorer integration. The installer follows the Windows display language (English or Simplified Chinese).
 
+Rerun Setup to repair a damaged installation. Setup returns `0` on success, `20` if activation fails, or `21` if recovery is also incomplete. Other failures retain Inno Setup's native exit codes. Old extensions awaiting cleanup do not block success.
+
+Use `/LOG` for detailed setup or removal traces. WindShare keeps one local failure summary per channel in `%TEMP%\WindShare.Desktop-last-failure.log` or `%TEMP%\WindShare.Desktop.Development-last-failure.log`. The operation ID links the summary to its trace.
+
 Release and development builds use separate directories under `%LOCALAPPDATA%\Programs` (`WindShare Desktop` and `WindShare Desktop Dev`), Inno Setup AppIds, COM CLSIDs, package names, and instance scopes. The [standalone CLI](../docs/installation.md#release-archives) shares account and relay settings. Older clients reject unknown fields, so update both clients when the configuration format changes. Official network provisioning remains a separate [release dependency](../deploy/network/README.md).
 
 ## Linux installation

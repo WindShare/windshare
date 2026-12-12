@@ -169,16 +169,23 @@ ${uninstallDeleteEntries.join('\n')}
 ${isSparseMsix ? '#define SparsePackage' : ''}
 #define InstallerVersion "${config.version}"
 #define InstallerMode "${isSparseMsix ? (useDevelopmentRegistration ? 'manifest' : 'msix') : 'classic'}"
-#define IsRelease "${config.channel === 'release' ? 'True' : 'False'}"
+#define InstallChannel "${config.channel}"
 const
   DesktopAppId = '{#DesktopId}';
+  PackageVersion = '{#InstallerVersion}';
+  PackageMode = '{#InstallerMode}';
+  InstallChannel = '{#InstallChannel}';
+  IdentityName = '{#PackageName}';
   ShellArchitecture = '${config.architecture}';
   UninstallKey = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{' + DesktopAppId + '}_is1';
 
+#include "${installerSources}diagnostics.iss"
 #include "${installerSources}running-files.iss"
 #include "${installerSources}generations.iss"
 #include "${installerSources}shell.iss"
 #include "${installerSources}destination.iss"
+#include "${installerSources}installation.iss"
+#include "${installerSources}activation.iss"
 #include "${installerSources}lifecycle.iss"
 `;
 }

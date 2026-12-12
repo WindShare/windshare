@@ -40,7 +40,11 @@ begin
     0
   );
   if Handle = INVALID_HANDLE then
-    Result := (DLLGetLastError = ERROR_SHARING_VIOLATION_CODE)
+  begin
+    Result := DLLGetLastError = ERROR_SHARING_VIOLATION_CODE;
+    if Result then
+      Trace('files_busy', 'file=' + ExtractFileName(FilePath) + ' reason=sharing_violation');
+  end
   else
     CloseHandle(Handle);
 end;
@@ -58,7 +62,6 @@ begin
   Result := True;
   while HasRunningAppFiles(AppDir) do
   begin
-    Log('event=desktop_files_busy app=' + DesktopAppId + ' dir=' + AppDir);
     if Silent then
     begin
       Result := False;

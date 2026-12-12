@@ -1,6 +1,4 @@
 const
-  IdentityName = '{#PackageName}';
-  PackageMode = '{#InstallerMode}';
   ContextMenuTask = 'contextmenu';
   CommandId = '{{#ShellClass}}';
   ClassPath = 'Software\Classes\CLSID\{{#ShellClass}}';
@@ -30,8 +28,7 @@ begin
   // selection even if the installer performing recovery has a different architecture.
   Result := 'none';
   if not CanOfferContextMenu then
-    Log('event=desktop_integration_skipped app=' + DesktopAppId +
-      ' mode=classic reason=architecture_mismatch shell=' + ShellArchitecture + ' os=' + NativeWindowsArchitecture)
+    Trace('integration_skipped', 'mode=classic reason=architecture_mismatch shell=' + ShellArchitecture + ' os=' + NativeWindowsArchitecture)
   else if WizardIsTaskSelected(ContextMenuTask) then
     Result := PackageMode;
 end;
@@ -99,7 +96,7 @@ begin
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive ' + Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
   if not Result then
-    Log('event=desktop_package_failed code=' + IntToStr(Code));
+    Trace('package_failed', 'code=' + IntToStr(Code));
 end;
 
 function RemoveSparse: Boolean;
@@ -120,7 +117,7 @@ var
   Mode: String;
 begin
   Mode := GenerationMode(Name);
-  Log('event=desktop_integration generation=' + Name + ' mode=' + Mode);
+  Trace('integration', 'generation=' + Name + ' mode=' + Mode);
   if Mode = 'classic' then
     Result := RegisterClassic(Payload(Name)) and RemoveSparse
   else if Mode = 'none' then
@@ -132,17 +129,6 @@ end;
 function PendingFile: String;
 begin
   Result := ExpandConstant('{app}\windshare-pending');
-end;
-
-function RestoreIntegration: Boolean;
-begin
-  // The selector, not the interrupted installer's intent, determines ownership.
-  Result := ApplyIntegration(Previous);
-  if not InstallLauncher(Previous) then
-    Result := False;
-  Log('event=desktop_integration_recovery generation=' + Previous + ' success=' + IntToStr(Ord(Result)));
-  if Result then
-    DeleteFile(PendingFile);
 end;
 
 function UnregisterSparsePackageForUninstall: Boolean;
@@ -164,7 +150,7 @@ begin
       Continue;
     if Answer = IDIGNORE then
     begin
-      Log('event=desktop_shell_removal_skipped app=' + DesktopAppId);
+      Trace('shell_removal_skipped', 'reason=user_choice');
       Exit;
     end;
     Result := False;
@@ -197,7 +183,7 @@ begin
     if WizardForm.RunList.Height > Delta then
       WizardForm.RunList.Height := WizardForm.RunList.Height - Delta;
   end;
-  Log('Displayed Windows 11 classic context menu hint on completion page.');
+  Trace('classic_hint', 'shown=1');
 end;
 
 #endif

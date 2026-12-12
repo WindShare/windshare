@@ -1,17 +1,18 @@
 const
-  PackageVersion = '{#InstallerVersion}';
-  ReleaseChannel = {#IsRelease};
-  MOVE_REPLACE = 1;
-  MOVE_WRITE_THROUGH = 8;
+  ERROR_FILE_NOT_FOUND_CODE = 2;
+  ERROR_PATH_NOT_FOUND_CODE = 3;
+  ERROR_ACCESS_DENIED_CODE = 5;
+  ERROR_LOCK_VIOLATION_CODE = 33;
+  ERROR_USER_MAPPED_FILE_CODE = 1224;
   REPARSE_POINT = $400;
   INVALID_ATTRIBUTES = $FFFFFFFF;
 
 var
   Previous, Candidate: String;
-  Verified, PublicationFailed: Boolean;
+  Verified: Boolean;
 
-function MoveFileExW(FromPath, ToPath: String; Flags: DWORD): BOOL;
-  external 'MoveFileExW@kernel32.dll stdcall';
+function DeleteFileW(Path: String): BOOL;
+  external 'DeleteFileW@kernel32.dll stdcall';
 
 function GetFileAttributesW(Path: String): DWORD;
   external 'GetFileAttributesW@kernel32.dll stdcall';
@@ -89,10 +90,9 @@ var
   Data: AnsiString;
 begin
   Name := '';
-  Result := not FileExists(ActiveFile);
-  if Result then
-    Exit;
-  if LoadStringFromFile(ActiveFile, Data) and ValidGeneration(String(Data)) then
+  Result := False;
+  if ((GetFileAttributesW(ActiveFile) and REPARSE_POINT) = 0) and
+    LoadStringFromFile(ActiveFile, Data) and ValidGeneration(String(Data)) then
   begin
     Name := String(Data);
     Result := True;
@@ -117,26 +117,16 @@ begin
     DeleteFile(Temp);
 end;
 
-function Publish(const Name: String): Boolean;
+function WriteSelector(const Name, Destination: String): Boolean;
 var
   Temp: String;
 begin
   // A reader sees either complete generation. Never truncate the live selector in place.
   Temp := Payload(Name) + '\active.tmp';
   Result := SaveStringToFile(Temp, AnsiString(Name), False) and
-    Boolean(MoveFileExW(Temp, ActiveFile, MOVE_REPLACE or MOVE_WRITE_THROUGH));
+    Boolean(MoveFileExW(Temp, Destination, MOVE_REPLACE or MOVE_WRITE_THROUGH));
   if not Result then
     DeleteFile(Temp);
-end;
-
-function IsDowngrade(const Existing: String): Boolean;
-var
-  Installed, Requested: Int64;
-begin
-  Result := (Existing <> '') and ReleaseChannel and
-    StrToVersion(GenerationVersion(Existing), Installed) and StrToVersion(PackageVersion, Requested) and
-    (ComparePackedVersion(Installed, Requested) > 0) and
-    (ExpandConstant('{param:ALLOWDOWNGRADE|0}') <> '1');
 end;
 
 function NewGeneration(const Mode: String): String;
@@ -152,7 +142,8 @@ function OwnedPayload(const Dir: String): Boolean;
 var
   Owner: AnsiString;
 begin
-  Result := PlainDirectory(Dir) and LoadStringFromFile(Dir + '\.windshare', Owner) and
+  Result := PlainDirectory(Dir) and ((GetFileAttributesW(Dir + '\.windshare') and REPARSE_POINT) = 0) and
+    LoadStringFromFile(Dir + '\.windshare', Owner) and
     (String(Owner) = DesktopAppId);
 end;
 
@@ -202,9 +193,33 @@ begin
   end;
 end;
 
+// A remaining file is not evidence of a lock. Capture the failure from
+// DeleteFileW itself, before any other call can change the Windows error.
+procedure RetireFile(const Name, FileName: String; var Deferred: Boolean);
+var
+  Code: DWORD;
+  Reason: String;
+begin
+  if DeleteFileW(AddBackslash(Payload(Name)) + FileName) then
+    Exit;
+  Code := DLLGetLastError;
+  case Code of
+    ERROR_FILE_NOT_FOUND_CODE, ERROR_PATH_NOT_FOUND_CODE: Exit;
+    ERROR_SHARING_VIOLATION_CODE, ERROR_LOCK_VIOLATION_CODE,
+      ERROR_USER_MAPPED_FILE_CODE: Reason := 'locked';
+    ERROR_ACCESS_DENIED_CODE: Reason := 'access_denied';
+  else
+    Reason := 'delete_failed';
+  end;
+  Deferred := True;
+  Trace('retire_deferred', 'generation=' + Name + ' file=' + FileName +
+    ' reason=' + Reason + ' win32=' + IntToStr(Code));
+end;
+
 procedure Retire(const Name: String);
 var
   Dir, Marker: String;
+  Deferred: Boolean;
 begin
   if not ValidGeneration(Name) or not PlainDirectory(Versions) then
     Exit;
@@ -214,25 +229,26 @@ begin
     Exit;
   if HasRunningAppFiles(Dir) then
   begin
-    Log('event=desktop_retire_deferred reason=running generation=' + Name);
+    Trace('retire_deferred', 'generation=' + Name + ' reason=running');
     Exit;
   end;
   // Only generation-owned files may be removed. Explorer can retain the DLL long after
   // registration switches, so keep the ownership marker until the next sweep.
-  DeleteFile(Dir + '\active.tmp');
-  DeleteFile(Dir + '\launcher.tmp');
-  DeleteFile(Dir + '\windshare.exe');
-  DeleteFile(Dir + '\windshare-launcher.exe');
-  DeleteFile(Dir + '\windshare_host.dll');
-  DeleteFile(Dir + '\windshare_shell.dll');
-  DeleteFile(Dir + '\windshare.ico');
-  DeleteFile(Dir + '\resources.pri');
-  DeleteFile(Dir + '\identity.msix');
-  DeleteFile(Dir + '\register-identity.ps1');
+  Deferred := False;
+  RetireFile(Name, 'active.tmp', Deferred);
+  RetireFile(Name, 'launcher.tmp', Deferred);
+  RetireFile(Name, 'windshare.exe', Deferred);
+  RetireFile(Name, 'windshare-launcher.exe', Deferred);
+  RetireFile(Name, 'windshare_host.dll', Deferred);
+  RetireFile(Name, 'windshare_shell.dll', Deferred);
+  RetireFile(Name, 'windshare.ico', Deferred);
+  RetireFile(Name, 'resources.pri', Deferred);
+  RetireFile(Name, 'identity.msix', Deferred);
+  RetireFile(Name, 'register-identity.ps1', Deferred);
   if PlainDirectory(Dir + '\identity') then
   begin
-    DeleteFile(Dir + '\identity\identity.json');
-    DeleteFile(Dir + '\identity\AppxManifest.xml');
+    RetireFile(Name, 'identity\identity.json', Deferred);
+    RetireFile(Name, 'identity\AppxManifest.xml', Deferred);
     if PlainDirectory(Dir + '\identity\microsoft.system.package.metadata') then
       DelTree(Dir + '\identity\microsoft.system.package.metadata', True, True, True);
     RemoveDir(Dir + '\identity');
@@ -242,10 +258,7 @@ begin
     DelTree(Dir + '\Assets\logo-*.png', False, True, False);
     RemoveDir(Dir + '\Assets');
   end;
-  if FileExists(Dir + '\windshare_shell.dll') or FileExists(Dir + '\windshare.exe') or
-    FileExists(Dir + '\windshare_host.dll') then
-    Log('event=desktop_retire_deferred reason=locked generation=' + Name)
-  else
+  if not Deferred then
   begin
     DeleteFile(Marker);
     RemoveDir(Dir);

@@ -7,7 +7,8 @@ begin
   // Require both the per-user installation record and this channel's local receipt.
   // An old registry entry or a copied application directory alone cannot establish ownership.
   if RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Dir) and
-     (Dir <> '') and LoadStringFromFile(AddBackslash(Dir) + 'desktop.id', Identity) and
+     (Dir <> '') and ((GetFileAttributesW(AddBackslash(Dir) + 'desktop.id') and REPARSE_POINT) = 0) and
+     LoadStringFromFile(AddBackslash(Dir) + 'desktop.id', Identity) and
      (String(Identity) = DesktopAppId) then
     Result := RemoveBackslashUnlessRoot(Dir);
 end;
@@ -54,7 +55,7 @@ begin
   else if not IsAvailableDirectory(Dir) then
     Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
   if Result <> '' then
-    Log('event=desktop_destination_rejected app=' + DesktopAppId + ' dir=' + Dir + ' installed=' + Installed);
+    Trace('destination_rejected', 'reason=folder_conflict');
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
