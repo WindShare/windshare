@@ -151,6 +151,32 @@ fn verify_early_exit(root: &Path) {
     assert_eq!(report, "ok");
 }
 
+fn verify_startup_failure(app: &StagedApp, scope: &Scope, root: &Path) {
+    // In this isolated development session a directory at the socket path
+    // makes the real app fail before it can answer even the first probe.
+    let blocker = tempfile::Builder::new()
+        .prefix(scope.socket.file_name().unwrap())
+        .rand_bytes(0)
+        .tempdir_in(&scope.directory)
+        .unwrap();
+    assert_eq!(blocker.path(), scope.socket);
+    let message = invoke(launcher(root, "windshare-cli-wrapper"), 1, EARLY_EXIT_LIMIT);
+    assert!(
+        message.contains(&*scope.socket.to_string_lossy()),
+        "{message}"
+    );
+
+    // Receiving the cause alone is insufficient if the app still waits on a modal.
+    let deadline = Instant::now() + CLEANUP_LIMIT;
+    for process in app.processes() {
+        let mut watch = ExitWatch::attach(process.processIdentifier());
+        while !watch.exited() {
+            assert!(Instant::now() < deadline, "failed app did not exit");
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+}
+
 fn verify_secondary_bundle_launch(app: &StagedApp, scope: &Scope, root: &Path) {
     // An unbundled owner (such as cargo run) holds the channel lock but cannot
     // receive Apple events addressed to the installed bundle. No host is needed.
@@ -216,6 +242,7 @@ fn packaged_cli_handoff() {
 
     let app = StagedApp(bundle);
     verify_secondary_bundle_launch(&app, &scope, &root);
+    verify_startup_failure(&app, &scope, &root);
     let mut cold = launcher(&root, "windshare-cli-wrapper");
     cold.env("WINDSHARE_CONFIG_FILE", SETTINGS)
         .args(["--live-share", SELECTION]);

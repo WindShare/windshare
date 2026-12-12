@@ -30,7 +30,7 @@ use desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use std::{ffi::OsStr, io::IsTerminal, time::Duration};
 use windshare_activation::launch::{
-    self, Invocation, Launch, LaunchKind, LaunchOrigin, StandardArgs, StartupMode,
+    self, Invocation, Launch, LaunchKind, LaunchOrigin, StandardArgs, StartupMode, StartupReporter,
 };
 use windshare_ui::Assets as DesktopAssets;
 
@@ -54,10 +54,10 @@ enum MainError {
     /// Pre-handoff `--dispatch` receipt failed while the invoking file manager
     /// still owns user-visible error reporting.
     PreHandoff(String),
-    /// Launch or shutdown failure owned by this process.
-    Owned {
+    /// The reporter is selected before startup, even if the IPC listener never binds.
+    Run {
         error: live::RunError,
-        origin: LaunchOrigin,
+        reporter: StartupReporter,
         kind: LaunchKind,
     },
 }
@@ -68,9 +68,9 @@ impl MainError {
         // desktop launch can need a native alert before a window exists.
         matches!(
             self,
-            Self::Owned {
+            Self::Run {
                 error: live::RunError::Launch(_),
-                origin: LaunchOrigin::Desktop,
+                reporter: StartupReporter::Local(LaunchOrigin::Desktop),
                 kind: LaunchKind::UserFacing,
             }
         ) && !running_in_ci
@@ -102,26 +102,31 @@ fn main() -> std::process::ExitCode {
                 handoff.envelope.activation_token,
                 false,
             );
-            finish_launch(origin, LaunchKind::UserFacing, result)
+            finish_launch(
+                StartupReporter::Local(origin),
+                LaunchKind::UserFacing,
+                result,
+            )
         }
         StartupMode::Standard(arguments) => {
             let kind = arguments.kind();
+            let reporter = arguments.reporter(origin);
             let _logs = logging::start();
-            finish_launch(origin, kind, run(invocation, arguments))
+            finish_launch(reporter, kind, run(invocation, arguments))
         }
     }
 }
 
 fn finish_launch(
-    origin: LaunchOrigin,
+    reporter: StartupReporter,
     kind: LaunchKind,
     result: Result<(), live::RunError>,
 ) -> std::process::ExitCode {
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => report_main_error(&MainError::Owned {
+        Err(error) => report_main_error(&MainError::Run {
             error,
-            origin,
+            reporter,
             kind,
         }),
     }
@@ -140,27 +145,33 @@ fn report_main_error(error: &MainError) -> std::process::ExitCode {
             );
             eprintln!("windshare: {message}");
         }
-        MainError::Owned {
+        MainError::Run {
             error: live::RunError::Launch(message),
-            origin,
+            reporter,
             kind,
         } => {
             tracing::error!(
                 event = "desktop.launch_failed",
                 session = std::process::id(),
-                ?origin,
+                ?reporter,
                 ?kind,
                 show_dialog,
                 stderr_is_terminal,
                 running_in_ci,
                 error = %message
             );
-            eprintln!("windshare: {message}");
-            if show_dialog {
-                windshare_activation::show_failure_before_exit(message);
+            match reporter {
+                StartupReporter::Local(_) => {
+                    eprintln!("windshare: {message}");
+                    if show_dialog {
+                        windshare_activation::show_failure_before_exit(message);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                StartupReporter::Launcher(endpoint) => endpoint.report(message),
             }
         }
-        MainError::Owned {
+        MainError::Run {
             error: live::RunError::Shutdown(message),
             ..
         } => {

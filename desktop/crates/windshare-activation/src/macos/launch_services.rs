@@ -1,4 +1,8 @@
-use super::{bundle::LaunchServicesRequest, exit_watch::ExitWatch};
+use super::{
+    bundle::LaunchServicesRequest,
+    exit_watch::ExitWatch,
+    startup::{FailureEndpoint, FailureInbox},
+};
 use crate::{
     launch::LaunchOrigin,
     transport::{ExitOutcome, OwnerProcess},
@@ -16,6 +20,7 @@ mod tests;
 
 pub struct BundleLaunch {
     state: LaunchState,
+    failures: Option<FailureInbox>,
 }
 
 enum LaunchState {
@@ -33,7 +38,7 @@ impl BundleLaunch {
         autoreleasepool(|_| {
             let url = NSURL::from_directory_path(&request.bundle)
                 .context("Invalid WindShare bundle URL")?;
-            let config = configuration(request)?;
+            let (config, failures) = configuration(request)?;
             let workspace = NSWorkspace::sharedWorkspace();
             let (tx, rx) = mpsc::channel();
             let requested = NSDate::timeIntervalSinceReferenceDate_class();
@@ -61,6 +66,7 @@ impl BundleLaunch {
             );
             Ok(Self {
                 state: LaunchState::Pending(rx),
+                failures,
             })
         })
     }
@@ -68,6 +74,22 @@ impl BundleLaunch {
 
 impl OwnerProcess for BundleLaunch {
     fn poll_exit(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
+        // Read after observing exit: an app can send its cause and exit between
+        // polls, or report before Launch Services has even returned a PID.
+        let observation = self.poll_launch();
+        if let Some(message) = self.failures.as_ref().and_then(FailureInbox::receive) {
+            tracing::warn!(
+                event = "activation.macos_startup_failure_received",
+                session = std::process::id()
+            );
+            anyhow::bail!("{message}");
+        }
+        observation
+    }
+}
+
+impl BundleLaunch {
+    fn poll_launch(&mut self) -> anyhow::Result<Option<ExitOutcome>> {
         if let LaunchState::Pending(rx) = &self.state {
             self.state = LaunchState::Completed(match rx.try_recv() {
                 Ok(result) => result?,
@@ -134,20 +156,33 @@ fn launch_result(
 
 fn configuration(
     request: &LaunchServicesRequest,
-) -> anyhow::Result<Retained<NSWorkspaceOpenConfiguration>> {
+) -> anyhow::Result<(Retained<NSWorkspaceOpenConfiguration>, Option<FailureInbox>)> {
     let config = NSWorkspaceOpenConfiguration::configuration();
-    // AppKit delays completion until prompts are dismissed. The installed CLI
-    // owns error reporting on stderr, including when a script redirects it.
-    if matches!(request.origin, LaunchOrigin::InstalledCli(_)) {
+    let mut arguments = Vec::new();
+    let failures = if matches!(request.origin, LaunchOrigin::InstalledCli(_)) {
+        // Neither AppKit nor the new owner should wait for an alert dismissal.
+        // Keep the launcher's reporting role even if only exit tracking works.
         config.setPromptsUserIfNeeded(false);
-    }
+        let launcher = FailureEndpoint::new();
+        arguments.push(NSString::from_str(&launcher.argument()));
+        FailureInbox::open(launcher)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    event = "activation.macos_startup_inbox_unavailable",
+                    session = std::process::id(),
+                    %error
+                );
+            })
+            .ok()
+    } else {
+        None
+    };
     // Reuse the selected bundle, never an identically named installation elsewhere.
     config.setAllowsRunningApplicationSubstitution(false);
     if request.compact {
-        config.setArguments(&NSArray::from_retained_slice(&[NSString::from_str(
-            crate::launch::COMPACT_FLAG,
-        )]));
+        arguments.push(NSString::from_str(crate::launch::COMPACT_FLAG));
     }
+    config.setArguments(&NSArray::from_retained_slice(&arguments));
     let variables = NSMutableDictionary::<NSString, NSString>::new();
     for (key, value) in &request.environment {
         let value = value
@@ -156,5 +191,5 @@ fn configuration(
         variables.insert(&*NSString::from_str(key), &NSString::from_str(value));
     }
     config.setEnvironment(&variables);
-    Ok(config)
+    Ok((config, failures))
 }

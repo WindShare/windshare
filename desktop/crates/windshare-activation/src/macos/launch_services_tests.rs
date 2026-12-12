@@ -17,16 +17,19 @@ fn request(origin: LaunchOrigin) -> LaunchServicesRequest {
 #[test]
 fn only_installed_commands_suppress_launch_services_prompts() {
     for launcher in [CliLauncher::Wrapper, CliLauncher::ExternalSymlink] {
-        let config = configuration(&request(LaunchOrigin::InstalledCli(launcher))).unwrap();
+        let (config, failures) =
+            configuration(&request(LaunchOrigin::InstalledCli(launcher))).unwrap();
+        assert!(failures.is_some());
         assert!(!config.promptsUserIfNeeded(), "{launcher:?}");
     }
-    let desktop = configuration(&request(LaunchOrigin::Desktop)).unwrap();
+    let (desktop, failures) = configuration(&request(LaunchOrigin::Desktop)).unwrap();
+    assert!(failures.is_none());
     assert!(desktop.promptsUserIfNeeded());
 }
 
 #[test]
 fn configuration_targets_the_selected_copy_and_keeps_values_intact() {
-    let config = configuration(&LaunchServicesRequest {
+    let (config, _inbox) = configuration(&LaunchServicesRequest {
         compact: true,
         environment: vec![("RUST_LOG", "windshare=debug,app=info".into())],
         ..request(LaunchOrigin::InstalledCli(CliLauncher::Wrapper))
@@ -35,15 +38,16 @@ fn configuration_targets_the_selected_copy_and_keeps_values_intact() {
     assert!(!config.createsNewApplicationInstance());
     assert!(!config.allowsRunningApplicationSubstitution());
     let args = config.arguments();
-    assert_eq!(args.count(), 1);
-    assert_eq!(
-        args.objectAtIndex(0).to_string(),
-        crate::launch::COMPACT_FLAG
-    );
+    let args = args
+        .iter()
+        .map(|arg| arg.to_string().into())
+        .collect::<Vec<_>>();
+    let (_, compact) = FailureEndpoint::parse(&args).unwrap();
+    assert!(compact);
     let env = config.environment();
     let value = env.objectForKey(&NSString::from_str("RUST_LOG")).unwrap();
     assert_eq!(value.to_string(), "windshare=debug,app=info");
-    let regular = configuration(&request(LaunchOrigin::Desktop)).unwrap();
+    let (regular, _) = configuration(&request(LaunchOrigin::Desktop)).unwrap();
     assert_eq!(regular.arguments().count(), 0);
 }
 
@@ -69,6 +73,7 @@ fn launch_error_reaches_the_cli_with_its_original_domain_and_code() {
     let (tx, rx) = mpsc::channel();
     let mut launch = BundleLaunch {
         state: LaunchState::Pending(rx),
+        failures: None,
     };
     assert_eq!(launch.poll_exit().unwrap(), None);
     let domain = NSString::from_str("WindShareTest");
@@ -83,6 +88,38 @@ fn launch_error_reaches_the_cli_with_its_original_domain_and_code() {
 }
 
 #[test]
+fn explicit_failure_wins_before_the_launch_callback_and_after_exit() {
+    for exited in [false, true] {
+        let (config, failures) =
+            configuration(&request(LaunchOrigin::InstalledCli(CliLauncher::Wrapper))).unwrap();
+        let args = config
+            .arguments()
+            .iter()
+            .map(|arg| arg.to_string().into())
+            .collect::<Vec<_>>();
+        let (launcher, _) = FailureEndpoint::parse(&args).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut launch = BundleLaunch {
+            state: LaunchState::Pending(rx),
+            failures,
+        };
+        assert_eq!(launch.poll_exit().unwrap(), None);
+        launcher.report("listener unavailable");
+        if exited {
+            tx.send(Ok(LaunchObservation::Instance {
+                watch: ExitWatch::Exited,
+                preexisting: false,
+            }))
+            .unwrap();
+        }
+        assert_eq!(
+            launch.poll_exit().unwrap_err().to_string(),
+            "listener unavailable"
+        );
+    }
+}
+
+#[test]
 fn missing_pid_or_lost_callback_cannot_establish_an_exit() {
     for pid in [-1, 0] {
         assert!(!ExitWatch::attach(pid).exited());
@@ -90,6 +127,7 @@ fn missing_pid_or_lost_callback_cannot_establish_an_exit() {
     let (tx, rx) = mpsc::channel();
     let mut launch = BundleLaunch {
         state: LaunchState::Pending(rx),
+        failures: None,
     };
     drop(tx);
     assert_eq!(launch.poll_exit().unwrap(), None);
@@ -108,6 +146,7 @@ fn exit_watch_observes_only_the_returned_process_even_without_a_run_loop() {
     let (tx, rx) = mpsc::channel();
     let mut launch = BundleLaunch {
         state: LaunchState::Pending(rx),
+        failures: None,
     };
     tx.send(Ok(LaunchObservation::Instance {
         watch,

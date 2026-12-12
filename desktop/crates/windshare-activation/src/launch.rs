@@ -7,6 +7,15 @@ use std::{
 mod invocation;
 pub use invocation::{Invocation, LaunchOrigin};
 
+/// Opening the bundle on behalf of a command changes who reports startup
+/// errors, while the new process still participates in desktop election.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupReporter {
+    Local(LaunchOrigin),
+    #[cfg(any(target_os = "macos", test))]
+    Launcher(crate::macos::FailureEndpoint),
+}
+
 pub enum Launch {
     Application {
         activation: Activation,
@@ -41,13 +50,30 @@ enum StandardArgsState {
     // `--dispatch` or leaving an unreachable `Ok` branch in `parse_standard`.
     MalformedDispatch(ParseError),
     Arguments(Vec<OsString>),
+    #[cfg(any(target_os = "macos", test))]
+    Bundle {
+        launcher: crate::macos::FailureEndpoint,
+        compact: bool,
+    },
 }
 
 impl StandardArgs {
+    pub const fn reporter(&self, origin: LaunchOrigin) -> StartupReporter {
+        #[cfg(any(target_os = "macos", test))]
+        if matches!(origin, LaunchOrigin::Desktop)
+            && let StandardArgsState::Bundle { launcher, .. } = self.state
+        {
+            return StartupReporter::Launcher(launcher);
+        }
+        StartupReporter::Local(origin)
+    }
+
     pub fn kind(&self) -> LaunchKind {
         match &self.state {
             StandardArgsState::MalformedDispatch(error) => error.kind,
             StandardArgsState::Arguments(arguments) => classify(arguments),
+            #[cfg(any(target_os = "macos", test))]
+            StandardArgsState::Bundle { .. } => LaunchKind::UserFacing,
         }
     }
 
@@ -58,6 +84,11 @@ impl StandardArgs {
         match self.state {
             StandardArgsState::MalformedDispatch(error) => Err(error),
             StandardArgsState::Arguments(arguments) => parse_standard(arguments, cwd),
+            #[cfg(any(target_os = "macos", test))]
+            StandardArgsState::Bundle { compact, .. } => Ok(Launch::Application {
+                activation: Activation::ShowWindow,
+                compact,
+            }),
         }
     }
 }
@@ -125,6 +156,12 @@ const FILE_MANAGER_NON_LOCAL_ERROR: &str = "One or more selected items are not l
 /// stay on [`StartupMode::Standard`] so they receive normal logged error reporting.
 pub fn inspect(arguments: impl IntoIterator<Item = OsString>) -> StartupMode {
     let arguments = filter_platform_args(arguments);
+    #[cfg(any(target_os = "macos", test))]
+    if let Some((launcher, compact)) = crate::macos::FailureEndpoint::parse(&arguments) {
+        return StartupMode::Standard(StandardArgs {
+            state: StandardArgsState::Bundle { launcher, compact },
+        });
+    }
     if let Some((first, rest)) = arguments.split_first()
         && first == "--dispatch"
     {

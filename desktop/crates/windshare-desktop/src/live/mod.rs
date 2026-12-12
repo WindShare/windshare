@@ -160,7 +160,7 @@ fn run_owner(
     let _server = {
         let receiver = application.clone();
         windshare_activation::Server::start(scope, move |request| receiver.receive(request))
-            .map_err(|error| RunError::Launch(error.to_string()))?
+            .map_err(|error| RunError::Launch(format!("{error:#}")))?
     };
     let controller = Controller::start().map_err(|error| RunError::Launch(error.to_string()))?;
     application.attach_owner(controller.clone());

@@ -23,7 +23,6 @@ use std::{
 
 // macOS `sockaddr_un.sun_path` holds 104 bytes including the NUL terminator.
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
-const FALLBACK_TMP_ROOT: &str = "/private/tmp";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
@@ -69,8 +68,7 @@ impl Scope {
                 return Self::in_dir(candidate, namespace);
             }
         }
-        let fallback = Path::new(FALLBACK_TMP_ROOT).join(format!("windshare-runtime-{uid}"));
-        Self::in_dir(fallback, namespace)
+        Self::in_dir(super::short_runtime_directory(), namespace)
     }
 
     pub(super) fn in_dir(directory: PathBuf, namespace: &str) -> anyhow::Result<Self> {
