@@ -201,6 +201,10 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
     const plan = resolveWindowsPackagingPlan({ channel, registrationMode, packageVersion: version });
     const { config } = plan.forTarget(architecture);
     const outputBaseName = 'setup-' + content + '-' + channel;
+    const probe = join(staging, 'windshare-probe.exe');
+    if (content === 'invalid-probe') writeFileSync(probe, 'broken');
+    else copyFileSync(join(staging, 'windshare.exe'), probe);
+    for (const file of ['windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const script = renderInnoScript({
       config: {
         ...config, innoAppId: identity, clsid, name, displayName: name, verbKey: name,
@@ -208,10 +212,6 @@ function fixture(t, { nativeArchitecture = process.arch } = {}) {
       },
       environment, displayVersion: plan.displayVersion, stagingDir: staging, outputDir: root, outputBaseName, compression: 'none',
     });
-    const probe = join(staging, 'windshare-probe.exe');
-    if (content === 'invalid-probe') writeFileSync(probe, 'broken');
-    else copyFileSync(join(staging, 'windshare.exe'), probe);
-    for (const file of ['windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const path = join(root, 'test.iss');
     // /DIR isolates only the binaries. A reintroduced profile deletion must hit the fixture.
     writeFileSync(path, '\uFEFF' + script.replaceAll('{localappdata}', () => profile));
@@ -920,6 +920,94 @@ async function withReadLock(path, action) {
     assert.equal((await exited)[0], 0);
   }
 }
+
+test('a lost payload marker does not strand a verified install after repair, upgrade or removal', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { app, build, dir, install, log, uninstall, uninstallKey } = fixture(t);
+  const original = build('1.0.0.0', 'good');
+  const newer = build('1.1.0.0', 'new');
+  install(original);
+  // A same-package repair can use its own digest. The subsequent upgrade
+  // needs the fingerprint saved by the successful repair.
+  execFileSync('reg.exe', ['delete', uninstallKey, '/v', 'WindSharePublishedPayload', '/f', '/reg:64'], quiet);
+  for (const setup of [original, newer]) {
+    const previous = dir();
+    unlinkSync(join(previous, '.windshare'));
+    const trace = install(setup);
+    assert.match(trace, /event=desktop_retirement_recovered\b/u);
+    assert.notEqual(dir(), previous);
+    assert.ok(!existsSync(previous));
+  }
+  const active = dir();
+  unlinkSync(join(active, '.windshare'));
+  assert.match(run(uninstall, [], log), /event=desktop_retirement_recovered\b/u);
+  await waitForUninstaller(app);
+  assert.ok(!existsSync(active));
+  install(newer);
+});
+
+test('missing receipts do not authorize deleting modified files, unknown folders or conflicting identities', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { app, build, dir, install, log, uninstall, uninstallKey } = fixture(t);
+  const setup = build('1.0.0.0', 'good');
+  install(setup);
+  const modified = dir();
+  unlinkSync(join(modified, '.windshare'));
+  const icon = join(modified, 'windshare.ico');
+  const copy = join(app, 'versions', '1.0.0.0-123-classic');
+  mkdirSync(copy);
+  for (const file of readdirSync(modified)) copyFileSync(join(modified, file), join(copy, file));
+  writeFileSync(icon, 'my icon');
+  const trace = install(setup);
+  assert.match(trace, /event=desktop_generation_preserved\b.*reason=content_mismatch\b/u);
+  assert.match(trace, /event=desktop_completed\b.*outcome=partial\b/u);
+
+  const mixed = dir();
+  unlinkSync(join(mixed, '.windshare'));
+  const personal = join(mixed, 'personal.txt');
+  writeFileSync(personal, 'mine');
+  assert.match(install(setup), /event=desktop_generation_preserved\b.*reason=unexpected_contents\b/u);
+
+  const disputed = dir();
+  unlinkSync(join(disputed, '.windshare'));
+  execFileSync('reg.exe', ['add', uninstallKey, '/v', 'WindSharePublishedGeneration', '/d', basename(copy), '/f', '/reg:64'], quiet);
+  assert.doesNotMatch(install(setup), /event=desktop_retirement_recovered\b/u);
+  const marker = join(dir(), '.windshare');
+  const other = randomUUID() + ':classic';
+  writeFileSync(marker, other);
+  assert.match(run(uninstall, [], log), /event=desktop_generation_preserved\b/u);
+  await waitForUninstaller(app);
+  assert.equal(readFileSync(icon, 'utf8'), 'my icon');
+  assert.equal(readFileSync(personal, 'utf8'), 'mine');
+  assert.ok(existsSync(join(mixed, 'windshare_host.dll')));
+  assert.ok(existsSync(join(disputed, 'windshare_host.dll')));
+  assert.equal(readFileSync(marker, 'utf8'), other);
+  assert.ok(existsSync(join(copy, 'windshare_host.dll')));
+  install(setup, preflightRejected);
+});
+
+test('an unmarked sparse package with integration disabled retains only a cleanup receipt while locked', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { app, build, dir, install, log, uninstall } = fixture(t);
+  const setup = build('1.0.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
+  const classic = build('2.0.0.0', 'classic');
+  install(setup, 0, '/MERGETASKS=!contextmenu');
+  const previous = dir();
+  const marker = join(previous, '.windshare');
+  unlinkSync(marker);
+  await withReadLock(join(previous, 'Assets', 'logo-44.png'), async () => {
+    const removal = run(uninstall, [], log);
+    await waitForUninstaller(app);
+    assert.match(removal, /event=desktop_retirement_recovered\b.*kind=manifest\b/u);
+    assert.ok(!existsSync(marker));
+    assert.ok(existsSync(join(previous, '.windshare-retired')));
+  });
+  install(classic);
+  assert.ok(!existsSync(previous));
+});
 
 test('a busy previous Explorer provider can be retired and reinstalled in place', {
   skip: process.platform !== 'win32',

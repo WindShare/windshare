@@ -8,6 +8,7 @@ function render({ architecture = 'x64', ...options }) {
   const { config } = plan.forTarget(architecture);
   return renderInnoScript({
     config,
+    readPayload: () => Buffer.from('Assets\\logo-44.png\r\n'),
     displayVersion: plan.displayVersion,
     stagingDir: 'C:\\stage',
     outputDir: 'C:\\out',

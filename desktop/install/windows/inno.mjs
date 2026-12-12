@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { packagedAppUserModelId } from './metadata.mjs';
 
@@ -42,6 +45,43 @@ function windowsEnvironment(architecture) {
   };
 }
 
+const assetList = 'resources.resfiles';
+const assetPattern = 'Assets\\*.png';
+
+function payloadSources(kind) {
+  const files = [
+    'windshare.exe', 'windshare-probe.exe', 'windshare_desktop.dll',
+    'windshare_host.dll', 'windshare_shell.dll', 'windshare.ico',
+  ];
+  if (kind !== 'classic') {
+    files.push('resources.pri', 'register-identity.ps1', 'identity\\identity.json',
+      kind === 'msix' ? 'identity.msix' : 'identity\\AppxManifest.xml', assetList, assetPattern);
+  }
+  return files;
+}
+
+// Hash the final staged bytes once at build time. Recovery uses the same
+// package order, including MakePRI's asset order, independent of directory order.
+function payloadDigest(sources, read) {
+  const digest = createHash('sha256');
+  function include(name, bytes) {
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    digest.update(name + ':' + hash + '\n', 'utf16le');
+  }
+  for (const name of sources) {
+    if (name === assetPattern) continue;
+    const bytes = read(name);
+    include(name, bytes);
+    if (name === assetList) {
+      for (const asset of bytes.toString('utf8').replace(/^\uFEFF/u, '').trimEnd().split(/\r?\n/u)) {
+        if (!/^Assets\\[^\\/:]+\.png$/u.test(asset)) throw new Error('Invalid Windows payload asset');
+        include(asset, read(asset));
+      }
+    }
+  }
+  return digest.digest('hex');
+}
+
 export function renderInnoScript({
   config,
   stagingDir,
@@ -51,6 +91,7 @@ export function renderInnoScript({
   compression = 'lzma2',
   environment = windowsEnvironment(config.architecture),
   setupIconFile = null,
+  readPayload = name => readFileSync(join(stagingDir, name)),
 }) {
   if (!INNO_OUTPUT_BASE_SAFE_PATTERN.test(outputBaseName)) {
     throw new Error(`Unsafe Inno Setup OutputBaseFilename "${outputBaseName}"`);
@@ -73,34 +114,19 @@ export function renderInnoScript({
   const isSparseMsix = config.payloadKind !== 'classic';
   const contextMenuMessage = isSparseMsix ? 'ExplorerAndShare' : 'ExplorerMenu';
 
+  const payload = payloadSources(config.payloadKind);
   const files = [
     `Source: "${escapedStaging}\\identity\\desktop.id"; DestDir: "{app}"; Flags: ignoreversion`,
     // Setup retires generations separately from Inno's append-only uninstall log.
-    `Source: "${escapedStaging}\\windshare-probe.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-    `Source: "${escapedStaging}\\windshare_desktop.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-    `Source: "${escapedStaging}\\windshare.exe"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-    `Source: "${escapedStaging}\\windshare_host.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-    `Source: "${escapedStaging}\\windshare_shell.dll"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-    `Source: "${escapedStaging}\\windshare.ico"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
+    ...payload.map(name => {
+      const subdir = name.includes('\\') ? '\\' + name.split('\\')[0] : '';
+      return `Source: "${escapedStaging}\\${name}"; DestDir: "{code:CandidateDir}${subdir}"; Flags: ignoreversion uninsneveruninstall`;
+    }),
     `Source: "${escapedStaging}\\LICENSE"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\NOTICE"; DestDir: "{app}"; Flags: ignoreversion`,
     `Source: "${escapedStaging}\\THIRD_PARTY_LICENSES\\*"; DestDir: "{app}\\THIRD_PARTY_LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs`,
     `Source: "${escapedStaging}\\README.txt"; DestDir: "{app}"; Flags: ignoreversion`,
   ];
-  if (isSparseMsix) {
-    files.push(
-      `Source: "${escapedStaging}\\resources.resfiles"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-      `Source: "${escapedStaging}\\resources.pri"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-      `Source: "${escapedStaging}\\register-identity.ps1"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`,
-      `Source: "${escapedStaging}\\identity\\identity.json"; DestDir: "{code:CandidateDir}\\identity"; Flags: ignoreversion uninsneveruninstall`,
-      `Source: "${escapedStaging}\\Assets\\*.png"; DestDir: "{code:CandidateDir}\\Assets"; Flags: ignoreversion uninsneveruninstall`,
-    );
-    if (config.payloadKind === 'msix') {
-      files.push(`Source: "${escapedStaging}\\identity.msix"; DestDir: "{code:CandidateDir}"; Flags: ignoreversion uninsneveruninstall`);
-    } else {
-      files.push(`Source: "${escapedStaging}\\identity\\AppxManifest.xml"; DestDir: "{code:CandidateDir}\\identity"; Flags: ignoreversion uninsneveruninstall`);
-    }
-  }
 
   // The live shortcuts remain owned by shortcuts.iss. Only the private templates
   // use [Icons] because CreateShellLink cannot set System.AppUserModel.ID.
@@ -184,6 +210,7 @@ const
   DesktopAppId = '{#DesktopId}';
   PackageVersion = '{#InstallerVersion}';
   PackageMode = '{#InstallerMode}';
+  PackageDigest = '${payloadDigest(payload, readPayload)}';
   InstallChannel = '{#InstallChannel}';
   IdentityName = '{#PackageName}';
   PackagedAppUserModelId = '${packagedId}';
@@ -198,6 +225,7 @@ const
 #include "${installerSources}generations.iss"
 #include "${installerSources}shell.iss"
 #include "${installerSources}destination.iss"
+#include "${installerSources}recovery/retirement.iss"
 #include "${installerSources}installation.iss"
 #include "${installerSources}install-record.iss"
 #include "${installerSources}recovery/extraction.iss"

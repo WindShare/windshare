@@ -140,6 +140,8 @@ begin
   Phase := spPublished;
   Trace('committed', 'previous=' + Previous + ' active=' + Candidate);
   Recorded := RecordPublication(Candidate);
+  if Recorded then
+    RecordPayload(Candidate);
   PreserveContextMenuOptOut;
   PublishIntegration;
   ShortcutsOK := PublishShortcuts;
@@ -149,7 +151,9 @@ begin
     if Provider.Source <> psUnknown then
       ForEachOtherGeneration(Candidate, Provider.Generation, @Retire);
   end;
-  if not Recorded or not ShortcutsOK or (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
+  NotifyPreservedGenerations(WizardSilent());
+  if GenerationsPreserved or not Recorded or not ShortcutsOK or
+    (IntegrationOutcome in [ioRestored, ioFailed, ioRecoveryFailed]) then
     Outcome := 'partial'
   else
     Outcome := 'success';
@@ -324,6 +328,8 @@ begin
     ForgetFirstInstall;
     RemoveShortcuts;
   end
+  else if CurUninstallStep = usPostUninstall then
+    NotifyPreservedGenerations(UninstallSilent())
   else if CurUninstallStep = usDone then
     Trace('removed', OperationContext);
 end;

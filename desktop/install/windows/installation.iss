@@ -38,6 +38,8 @@ procedure InspectPublication;
 var
   Selected: String;
 begin
+  UnverifiedSelection := '';
+  RetirementProof.Generation := '';
   Previous := '';
   PreviousHealth := phUnselected;
   PreviousDisplayVersion := '';
@@ -64,11 +66,16 @@ begin
     end;
     Exit;
   end;
+  UnverifiedSelection := Selected;
   PublicationHistory := 'unknown';
   if RegQueryStringValue(HKCU, UninstallKey, PublishedValue, PublicationHistory) then
   begin
     if ValidGeneration(PublicationHistory) then
     begin
+      // Inno replaces the uninstall key before activation. Keep evidence for
+      // cleanup separate from the selector used for launch and rollback.
+      if (Existing.Ownership = owVerified) and (Selected = PublicationHistory) then
+        CaptureRetirementProof(Selected);
       Publication := pubRecorded;
       InstalledVersion := GenerationVersion(PublicationHistory);
       Exit;

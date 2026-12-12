@@ -93,20 +93,27 @@ end;
 
 // A sparse build can have shell integration disabled. The registration mode
 // in the selector cannot tell us which files that build installed.
+function MatchesPackage(const Name, Kind: String): Boolean;
+var
+  Mode: String;
+begin
+  Mode := GenerationMode(Name);
+  Result := ((Mode = 'none') or (Mode = Kind)) and
+    ((Kind = 'classic') or (Kind = 'manifest') or (Kind = 'msix'));
+end;
+
 function MarkedPayloadKind(const Dir, FileName: String): String;
 var
   Receipt: AnsiString;
-  Marker, Kind, Mode: String;
+  Marker, Kind: String;
 begin
   Result := '';
   Marker := AddBackslash(Dir) + FileName;
   if not PlainDirectory(Dir) or ((GetFileAttributesW(Marker) and REPARSE_POINT) <> 0) or
     not LoadStringFromFile(Marker, Receipt) then
     Exit;
-  Mode := GenerationMode(ExtractFileName(Dir));
   Kind := Copy(String(Receipt), Length(DesktopAppId) + 2, Length(Receipt));
-  if ((Mode = 'none') or (Mode = Kind)) and (String(Receipt) = DesktopAppId + ':' + Kind) and
-    ((Kind = 'classic') or (Kind = 'manifest') or (Kind = 'msix')) then
+  if MatchesPackage(ExtractFileName(Dir), Kind) and (String(Receipt) = DesktopAppId + ':' + Kind) then
     Result := Kind;
 end;
 
@@ -115,13 +122,10 @@ begin
   Result := MarkedPayloadKind(Dir, PayloadMarker);
 end;
 
-// Removal and admission of a retired directory must agree on the exact files
-// owned by each package.
-procedure CollectPayloadFiles(const Dir, Kind: String; Files: TStringList);
+// This order is part of the package digest in inno.mjs. Staging files
+// are never evidence that an unmarked directory is an intact package.
+procedure CollectPackageFiles(const Dir, Kind: String; Files: TStringList);
 begin
-  Files.Add('active.tmp');
-  Files.Add(LauncherStage);
-  Files.Add(LauncherBackup);
   Files.Add('windshare.exe');
   Files.Add('windshare-probe.exe');
   Files.Add('windshare_desktop.dll');
@@ -132,14 +136,22 @@ begin
     Exit;
   Files.Add('resources.pri');
   Files.Add('register-identity.ps1');
-  if Kind = 'msix' then
-    Files.Add('identity.msix');
   if PlainDirectory(Dir + '\identity') then
   begin
     Files.Add('identity\identity.json');
     if Kind = 'manifest' then
       Files.Add('identity\AppxManifest.xml');
   end;
+  if Kind = 'msix' then
+    Files.Add('identity.msix');
+end;
+
+procedure CollectPayloadFiles(const Dir, Kind: String; Files: TStringList);
+begin
+  Files.Add('active.tmp');
+  Files.Add(LauncherStage);
+  Files.Add(LauncherBackup);
+  CollectPackageFiles(Dir, Kind, Files);
 end;
 
 // The writable MakePRI list can only name direct PNG children of Assets.
@@ -342,6 +354,8 @@ begin
   end;
 end;
 
+function RecoverRetirement(const Name, Dir: String): String; forward;
+
 procedure Retire(const Name: String);
 var
   Dir, Kind, Marker, Source: String;
@@ -357,6 +371,8 @@ begin
   begin
     Marker := RetiredMarker;
     Kind := MarkedPayloadKind(Dir, Marker);
+    if Kind = '' then
+      Kind := RecoverRetirement(Name, Dir);
     if Kind = '' then
       Exit;
   end;
