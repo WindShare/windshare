@@ -4,6 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod invocation;
+pub use invocation::{Invocation, LaunchOrigin};
+
 pub enum Launch {
     Application {
         activation: Activation,

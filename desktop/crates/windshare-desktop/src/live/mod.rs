@@ -14,7 +14,10 @@ pub use session::{PREVIEW_DEFAULT_FRONTEND, Runtime};
 
 use crate::desktop::Desktop;
 use gpui::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use windshare_activation::{Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope};
+use windshare_activation::{
+    Activation, ActivationToken, InstanceOwner, OwnerLaunch, Scope,
+    launch::{Invocation, LaunchOrigin},
+};
 use windshare_host::Controller;
 
 #[cfg(test)]
@@ -24,14 +27,13 @@ mod tests;
 #[derive(Debug, PartialEq, Eq)]
 pub enum RunError {
     Launch(String),
-    /// The installed CLI must exit even when a script redirects stderr.
-    CliHandoff(String),
     Shutdown(String),
 }
 
-pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
+pub fn run(invocation: Invocation, activation: Activation, compact: bool) -> Result<(), RunError> {
     let scope = Scope::current().map_err(|error| RunError::Launch(error.to_string()))?;
     run_in_scope(
+        invocation,
         scope,
         activation,
         windshare_activation::startup_activation_token(),
@@ -39,144 +41,49 @@ pub fn run(activation: Activation, compact: bool) -> Result<(), RunError> {
     )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupOwnership {
-    ElectInPlace,
-    #[cfg_attr(
-        not(any(target_os = "macos", test)),
-        expect(
-            dead_code,
-            reason = "only macOS bundle handoffs construct DeliverOnly outside tests"
-        )
-    )]
-    DeliverOnly,
-}
-
 pub fn run_in_scope(
+    invocation: Invocation,
     scope: Scope,
     activation: Activation,
     activation_token: Option<ActivationToken>,
     compact: bool,
 ) -> Result<(), RunError> {
-    let ownership = startup_ownership(&activation, compact)?;
-    run_with_ownership(
-        ownership,
+    let origin = invocation.origin();
+    run_or_deliver(
+        origin,
         scope,
         activation,
         activation_token,
         Scope::elect,
-        |scope, activation, token| deliver_to_owner(scope, activation, token, compact),
+        |scope, activation, token| {
+            let executable = invocation
+                .into_executable()
+                .map_err(|error| error.to_string())?;
+            if let LaunchOrigin::InstalledCli(reason) = origin {
+                tracing::info!(
+                    event = "activation.macos_cli_bundle_handoff",
+                    executable = %executable.display(),
+                    reason = reason.as_str(),
+                    source = ?activation.source(),
+                    compact
+                );
+            }
+            windshare_activation::deliver(
+                scope,
+                activation,
+                token,
+                OwnerLaunch::new(&executable).with_compact(compact),
+            )
+            .map_err(|error| error.to_string())
+        },
         |scope, owner, activation, token| {
             run_owner(scope, owner, activation, token.as_ref(), compact)
         },
     )
 }
 
-// On macOS this inspects the current executable and can fail; keep one
-// uniform startup-ownership helper across platforms.
-#[cfg_attr(
-    not(target_os = "macos"),
-    allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)
-)]
-fn startup_ownership(activation: &Activation, compact: bool) -> Result<StartupOwnership, RunError> {
-    #[cfg(target_os = "macos")]
-    {
-        let raw = std::env::current_exe().map_err(|error| RunError::Launch(error.to_string()))?;
-        let canonical = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
-        let cli_wrapper_launch =
-            std::env::var_os(windshare_activation::macos::bundle::CLI_LAUNCH_ENV)
-                .is_some_and(|value| !value.is_empty());
-        match windshare_activation::macos::bundle::plan_bundle_handoff(
-            &raw,
-            &canonical,
-            cli_wrapper_launch,
-        ) {
-            windshare_activation::macos::bundle::BundleHandoffPlan::ElectInPlace => {
-                Ok(StartupOwnership::ElectInPlace)
-            }
-            windshare_activation::macos::bundle::BundleHandoffPlan::DeliverToBundle {
-                bundle,
-                reason,
-            } => {
-                tracing::info!(
-                    event = "activation.macos_cli_bundle_handoff",
-                    bundle = %bundle.display(),
-                    reason = reason.as_str(),
-                    source = ?activation.source(),
-                    compact
-                );
-                Ok(StartupOwnership::DeliverOnly)
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (activation, compact);
-        Ok(StartupOwnership::ElectInPlace)
-    }
-}
-
-fn deliver_to_owner(
-    scope: &Scope,
-    activation: &Activation,
-    token: Option<ActivationToken>,
-    compact: bool,
-) -> Result<(), String> {
-    let executable = current_executable_for_handoff()?;
-    windshare_activation::deliver(
-        scope,
-        activation,
-        token,
-        OwnerLaunch::new(&executable).with_compact(compact),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn current_executable_for_handoff() -> Result<std::path::PathBuf, String> {
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    #[cfg(target_os = "macos")]
-    {
-        // On macOS `_NSGetExecutablePath` keeps symlink paths (such as a manual or Homebrew
-        // symlink); canonicalize so owner handoffs resolve the real `.app` bundle.
-        Ok(std::fs::canonicalize(&executable).unwrap_or(executable))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(executable)
-    }
-}
-
-fn run_with_ownership<S, Owner, ElectErr, DeliverErr, Elect, Deliver, RunOwner>(
-    ownership: StartupOwnership,
-    scope: S,
-    activation: Activation,
-    activation_token: Option<ActivationToken>,
-    elect: Elect,
-    deliver: Deliver,
-    run_owner: RunOwner,
-) -> Result<(), RunError>
-where
-    ElectErr: std::fmt::Display,
-    DeliverErr: std::fmt::Display,
-    Elect: FnOnce(&S) -> Result<Option<Owner>, ElectErr>,
-    Deliver: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), DeliverErr>,
-    RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
-{
-    match ownership {
-        StartupOwnership::DeliverOnly => deliver(&scope, &activation, activation_token)
-            .map_err(|error| RunError::CliHandoff(error.to_string())),
-        StartupOwnership::ElectInPlace => run_or_deliver(
-            scope,
-            activation,
-            activation_token,
-            elect,
-            deliver,
-            run_owner,
-        ),
-    }
-}
-
 fn run_or_deliver<S, Owner, ElectErr, DeliverErr, Elect, Deliver, RunOwner>(
+    origin: LaunchOrigin,
     scope: S,
     activation: Activation,
     activation_token: Option<ActivationToken>,
@@ -191,21 +98,23 @@ where
     Deliver: FnOnce(&S, &Activation, Option<ActivationToken>) -> Result<(), DeliverErr>,
     RunOwner: FnOnce(S, Owner, Activation, Option<ActivationToken>) -> Result<(), RunError>,
 {
-    let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? else {
+    if origin == LaunchOrigin::Desktop {
+        if let Some(owner) = elect(&scope).map_err(|error| RunError::Launch(error.to_string()))? {
+            tracing::info!(
+                event = "activation.claimed_in_place_owner",
+                source = ?activation.source(),
+                has_token = activation_token.is_some()
+            );
+            return run_owner(scope, owner, activation, activation_token);
+        }
         tracing::info!(
             event = "activation.forwarding_to_existing_owner",
             source = ?activation.source(),
             has_token = activation_token.is_some()
         );
-        return deliver(&scope, &activation, activation_token)
-            .map_err(|error| RunError::Launch(error.to_string()));
-    };
-    tracing::info!(
-        event = "activation.claimed_in_place_owner",
-        source = ?activation.source(),
-        has_token = activation_token.is_some()
-    );
-    run_owner(scope, owner, activation, activation_token)
+    }
+    deliver(&scope, &activation, activation_token)
+        .map_err(|error| RunError::Launch(error.to_string()))
 }
 
 // On Linux this configures `GraphicalEnvironment` for Wayland startup activation;

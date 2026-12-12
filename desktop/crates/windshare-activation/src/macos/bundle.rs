@@ -23,34 +23,20 @@ pub const FORWARDED_ENV_VARS: &[&str] = &[
 
 const PATH_ENV_VARS: &[&str] = &[CONFIG_FILE_ENV, "WINDSHARE_MOTION_PROFILE"];
 
-/// Why a macOS launch resolved to a Launch Services `.app` handoff instead of
-/// claiming single-instance ownership in-place.
+/// How an installed command reached the bundle executable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BundleHandoffReason {
-    CliWrapper,
-    UnbundledSymlink,
+pub enum CliLauncher {
+    Wrapper,
+    ExternalSymlink,
 }
 
-impl BundleHandoffReason {
+impl CliLauncher {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::CliWrapper => "cli_wrapper",
-            Self::UnbundledSymlink => "unbundled_symlink",
+            Self::Wrapper => "cli_wrapper",
+            Self::ExternalSymlink => "unbundled_symlink",
         }
     }
-}
-
-/// Startup ownership decision for macOS desktop launches.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BundleHandoffPlan {
-    /// Claim single-instance ownership in-place when uncontested.
-    ElectInPlace,
-    /// Deliver through single-instance IPC so an installed `.app` owner is always
-    /// started and tracked by macOS Launch Services.
-    DeliverToBundle {
-        bundle: PathBuf,
-        reason: BundleHandoffReason,
-    },
 }
 
 /// Concrete owner spawn plan for macOS cold starts and closing-owner handoffs.
@@ -87,33 +73,22 @@ pub fn app_bundle_root(executable: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Plans whether a macOS application invocation should hand off to a Launch Services
-/// `.app` owner or claim single-instance ownership in-place.
-///
-/// Checking `app_bundle_root(raw_executable).is_none()` rather than comparing
-/// `raw_executable != canonical_executable` avoids false positives when a `.app`
-/// bundle lives under a symlinked parent directory (such as `/tmp` -> `/private/tmp`).
-pub fn plan_bundle_handoff(
+/// A symlinked parent (such as `/tmp` -> `/private/tmp`) still leaves the
+/// executable inside a bundle. Only a link outside it acts as a launcher.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn cli_entry(
     raw_executable: &Path,
     canonical_executable: &Path,
     cli_wrapper_launch: bool,
-) -> BundleHandoffPlan {
-    let Some(bundle) = app_bundle_root(canonical_executable) else {
-        return BundleHandoffPlan::ElectInPlace;
-    };
+) -> Option<CliLauncher> {
+    app_bundle_root(canonical_executable)?;
     if cli_wrapper_launch {
-        return BundleHandoffPlan::DeliverToBundle {
-            bundle,
-            reason: BundleHandoffReason::CliWrapper,
-        };
+        Some(CliLauncher::Wrapper)
+    } else if app_bundle_root(raw_executable).is_none() {
+        Some(CliLauncher::ExternalSymlink)
+    } else {
+        None
     }
-    if app_bundle_root(raw_executable).is_none() {
-        return BundleHandoffPlan::DeliverToBundle {
-            bundle,
-            reason: BundleHandoffReason::UnbundledSymlink,
-        };
-    }
-    BundleHandoffPlan::ElectInPlace
 }
 
 /// Builds the owner spawn specification for a macOS canonical executable path.

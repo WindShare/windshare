@@ -1,15 +1,17 @@
 use super::{
-    RunError, StartupOwnership,
+    RunError,
     application::{ActivationError, Application, ForegroundRequest, ShareOwner, SubmissionError},
     format_macos_service_selection_error, handle_macos_open_urls_result,
     handle_macos_service_selection,
     presentation::{DeferredPresentation, FallbackPresentation, resolve_presentation},
-    run_or_deliver, run_with_ownership,
+    run_or_deliver,
 };
 use crate::localization::{ActiveLanguage, Language};
 use std::path::PathBuf;
 use windshare_activation::{
-    Activation, ActivationToken, EntrySource, ShareIntent, macos::SelectionUrlError,
+    Activation, ActivationToken, EntrySource, ShareIntent,
+    launch::LaunchOrigin,
+    macos::{SelectionUrlError, bundle::CliLauncher},
 };
 
 fn sample_share() -> Activation {
@@ -27,6 +29,7 @@ fn cold_start_claims_owner_in_place_without_forwarding_and_propagates_launch_err
     let mut captured = None;
 
     let result = run_or_deliver(
+        LaunchOrigin::Desktop,
         "scope-a",
         activation.clone(),
         Some(token.clone()),
@@ -63,6 +66,7 @@ fn warm_start_forwards_activation_and_token_without_running_owner() {
     let mut forwarded = None;
 
     let result = run_or_deliver(
+        LaunchOrigin::Desktop,
         "scope-b",
         activation.clone(),
         Some(token.clone()),
@@ -87,6 +91,7 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
     let mut forwarded = false;
     let mut owner_started = false;
     let elect_error = run_or_deliver(
+        LaunchOrigin::Desktop,
         "scope-err",
         Activation::ShowWindow,
         None,
@@ -108,6 +113,7 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
     );
 
     let forward_error = run_or_deliver(
+        LaunchOrigin::Desktop,
         "scope-warm-err",
         Activation::ShowWindow,
         None,
@@ -122,14 +128,14 @@ fn election_and_forwarding_errors_surface_as_launch_errors() {
 }
 
 #[test]
-fn deliver_only_ownership_forwards_without_claiming_lock_or_running_owner() {
+fn installed_cli_forwards_without_claiming_lock_or_running_owner() {
     let activation = sample_share();
     let mut elected = false;
     let mut owner_started = false;
     let mut forwarded = None;
 
-    let result = run_with_ownership(
-        StartupOwnership::DeliverOnly,
+    let result = run_or_deliver(
+        LaunchOrigin::InstalledCli(CliLauncher::Wrapper),
         "scope-bundle-handoff",
         activation.clone(),
         None,
@@ -154,28 +160,12 @@ fn deliver_only_ownership_forwards_without_claiming_lock_or_running_owner() {
     assert!(!owner_started);
     assert_eq!(result, Ok(()));
     assert_eq!(forwarded, Some(("scope-bundle-handoff", activation, None)));
-
-    let mut in_place_owner_started = false;
-    let in_place = run_with_ownership(
-        StartupOwnership::ElectInPlace,
-        "scope-in-place",
-        sample_share(),
-        None,
-        |_| Ok::<Option<()>, &str>(Some(())),
-        |_, _, _| -> Result<(), &str> { panic!("in-place election must not forward") },
-        |_, (), _, _| {
-            in_place_owner_started = true;
-            Ok(())
-        },
-    );
-    assert!(in_place_owner_started);
-    assert_eq!(in_place, Ok(()));
 }
 
 #[test]
-fn failed_bundle_handoff_belongs_to_the_invoking_cli() {
-    let result = run_with_ownership(
-        StartupOwnership::DeliverOnly,
+fn failed_bundle_handoff_surfaces_as_a_launch_error() {
+    let result = run_or_deliver(
+        LaunchOrigin::InstalledCli(CliLauncher::ExternalSymlink),
         (),
         Activation::ShowWindow,
         None,
@@ -183,7 +173,7 @@ fn failed_bundle_handoff_belongs_to_the_invoking_cli() {
         |(), _, _| Err("app exited"),
         |(), (), _, _| panic!("unexpected owner"),
     );
-    assert_eq!(result, Err(RunError::CliHandoff("app exited".into())));
+    assert_eq!(result, Err(RunError::Launch("app exited".into())));
 }
 
 #[test]

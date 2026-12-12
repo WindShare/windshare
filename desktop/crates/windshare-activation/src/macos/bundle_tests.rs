@@ -1,6 +1,6 @@
 use super::{
-    BundleHandoffPlan, BundleHandoffReason, CLI_LAUNCH_ENV, OwnerLaunchSpec, app_bundle_root,
-    build_owner_launch_spec, plan_bundle_handoff,
+    CLI_LAUNCH_ENV, CliLauncher, OwnerLaunchSpec, app_bundle_root, build_owner_launch_spec,
+    cli_entry,
 };
 use std::{
     collections::HashMap,
@@ -38,49 +38,36 @@ fn app_bundle_root_recognizes_bundle_executables_and_rejects_non_bundles() {
 }
 
 #[test]
-fn plan_bundle_handoff_separates_cli_launches_from_bundle_and_dev_launches() {
+fn cli_entry_separates_cli_launches_from_bundle_and_dev_launches() {
     let bundle_exe = Path::new("/Applications/WindShare.app/Contents/MacOS/windshare");
-    let expected_bundle = PathBuf::from("/Applications/WindShare.app");
 
     // Installed CLI wrapper invokes the canonical executable with CLI_LAUNCH_ENV set.
     assert_eq!(
-        plan_bundle_handoff(bundle_exe, bundle_exe, true),
-        BundleHandoffPlan::DeliverToBundle {
-            bundle: expected_bundle.clone(),
-            reason: BundleHandoffReason::CliWrapper,
-        }
+        cli_entry(bundle_exe, bundle_exe, true),
+        Some(CliLauncher::Wrapper)
     );
 
     // Manual or Homebrew symlink outside the bundle still hands off automatically.
     assert_eq!(
-        plan_bundle_handoff(Path::new("/opt/homebrew/bin/windshare"), bundle_exe, false),
-        BundleHandoffPlan::DeliverToBundle {
-            bundle: expected_bundle,
-            reason: BundleHandoffReason::UnbundledSymlink,
-        }
+        cli_entry(Path::new("/opt/homebrew/bin/windshare"), bundle_exe, false),
+        Some(CliLauncher::ExternalSymlink)
     );
 
     // Direct Launch Services launch (including under symlinked parents like /tmp -> /private/tmp)
     // must claim ownership in-place without looping.
+    assert_eq!(cli_entry(bundle_exe, bundle_exe, false), None);
     assert_eq!(
-        plan_bundle_handoff(bundle_exe, bundle_exe, false),
-        BundleHandoffPlan::ElectInPlace
-    );
-    assert_eq!(
-        plan_bundle_handoff(
+        cli_entry(
             Path::new("/tmp/WindShare.app/Contents/MacOS/windshare"),
             Path::new("/private/tmp/WindShare.app/Contents/MacOS/windshare"),
             false,
         ),
-        BundleHandoffPlan::ElectInPlace
+        None
     );
 
     // Unbundled `cargo run` binaries stay in-place even if CLI_LAUNCH_ENV is set in the shell.
     let cargo_exe = Path::new("/Users/alice/repo/desktop/.target/debug/windshare");
-    assert_eq!(
-        plan_bundle_handoff(cargo_exe, cargo_exe, true),
-        BundleHandoffPlan::ElectInPlace
-    );
+    assert_eq!(cli_entry(cargo_exe, cargo_exe, true), None);
 }
 
 #[test]

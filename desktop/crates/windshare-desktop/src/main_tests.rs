@@ -1,55 +1,50 @@
-use super::{
-    FailureDialogContext, MainError, is_ci_env, live::RunError, should_show_failure_dialog,
-};
+use super::{MainError, is_ci_env, live::RunError};
 use std::ffi::OsStr;
-use windshare_activation::launch::LaunchKind;
+use windshare_activation::{
+    launch::{LaunchKind, LaunchOrigin},
+    macos::bundle::CliLauncher,
+};
 
 #[test]
 fn failure_dialog_decouples_diagnostic_commands_from_runtime_environment() {
-    let launch = RunError::Launch("failed to initialize".into());
-    let shutdown = RunError::Shutdown("engine cleanup failed".into());
-    let user_facing = FailureDialogContext {
-        kind: LaunchKind::UserFacing,
-        stderr_is_terminal: false,
-        running_in_ci: false,
+    let desktop = |kind, error| MainError::Owned {
+        origin: LaunchOrigin::Desktop,
+        kind,
+        error,
     };
+    let launch = desktop(
+        LaunchKind::UserFacing,
+        RunError::Launch("host unavailable".into()),
+    );
+    assert!(launch.should_show_dialog(false, false));
+    assert!(!launch.should_show_dialog(false, true));
+    assert_eq!(launch.should_show_dialog(true, false), cfg!(windows));
 
-    assert!(should_show_failure_dialog(&launch, user_facing));
-    assert!(!should_show_failure_dialog(
-        &RunError::CliHandoff("app exited".into()),
-        user_facing
-    ));
-    assert!(!should_show_failure_dialog(
-        &launch,
-        FailureDialogContext {
-            kind: LaunchKind::Diagnostic,
-            ..user_facing
-        }
-    ));
-    assert!(!should_show_failure_dialog(
-        &launch,
-        FailureDialogContext {
-            running_in_ci: true,
-            ..user_facing
-        }
-    ));
-    assert!(!should_show_failure_dialog(&shutdown, user_facing));
-    assert!(!should_show_failure_dialog(
-        &shutdown,
-        FailureDialogContext {
-            kind: LaunchKind::Diagnostic,
-            ..user_facing
-        }
-    ));
+    let diagnostic = desktop(
+        LaunchKind::Diagnostic,
+        RunError::Launch("probe failed".into()),
+    );
+    let shutdown = desktop(
+        LaunchKind::UserFacing,
+        RunError::Shutdown("cleanup failed".into()),
+    );
+    for terminal in [false, true] {
+        assert!(!diagnostic.should_show_dialog(terminal, false));
+        assert!(!shutdown.should_show_dialog(terminal, false));
+    }
+}
 
-    let terminal = FailureDialogContext {
-        stderr_is_terminal: true,
-        ..user_facing
-    };
-    #[cfg(windows)]
-    assert!(should_show_failure_dialog(&launch, terminal));
-    #[cfg(not(windows))]
-    assert!(!should_show_failure_dialog(&launch, terminal));
+#[test]
+fn installed_cli_never_waits_for_a_dialog_on_startup_errors() {
+    for reason in [CliLauncher::Wrapper, CliLauncher::ExternalSymlink] {
+        let failure = MainError::Owned {
+            error: RunError::Launch("scope unavailable".into()),
+            origin: LaunchOrigin::InstalledCli(reason),
+            kind: LaunchKind::UserFacing,
+        };
+        assert!(!failure.should_show_dialog(false, false));
+        assert!(!failure.should_show_dialog(true, false));
+    }
 }
 
 #[test]
@@ -80,11 +75,4 @@ fn pre_handoff_dispatch_failures_suppress_competing_failure_dialogs() {
             "pre-handoff errors belong to the invoking shell"
         );
     }
-
-    let owned_launch = MainError::Owned {
-        error: RunError::Launch("host start failed".into()),
-        kind: LaunchKind::UserFacing,
-    };
-    assert!(owned_launch.should_show_dialog(false, false));
-    assert!(!owned_launch.should_show_dialog(false, true));
 }

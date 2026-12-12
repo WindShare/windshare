@@ -421,6 +421,20 @@ jobs:
           printf '#!/bin/sh\nexport WINDSHARE_MACOS_CLI_LAUNCH=1\nexec "%s" "$@"\n' "$app_bundle/Contents/MacOS/windshare" > "$cli_wrapper"
           chmod 0755 "$cli_wrapper"
           "$cli_wrapper" --host-check
+          # CI suppresses native alerts. Exercise redirected errors as a normal caller.
+          env -u CI node --input-type=module - "$cli_wrapper" "$cli_symlink" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { spawnSync } from 'node:child_process';
+          const startupTimeoutMs = 10_000;
+          for (const launcher of process.argv.slice(2)) {
+            const result = spawnSync(launcher, ['--live-share'], {
+              encoding: 'utf8', timeout: startupTimeoutMs, killSignal: 'SIGKILL',
+            });
+            assert.ifError(result.error);
+            assert.equal(result.status, 1, launcher);
+            assert.ok(result.stderr.trim(), launcher);
+          }
+          NODE
           DESTDIR="$work_dir/destdir" bash "$work_dir/install.sh" --system
           test -x "$work_dir/destdir/Applications/WindShare Dev.app/Contents/MacOS/windshare"
           installed_wrapper="$work_dir/destdir/usr/local/bin/windshare-dev"
