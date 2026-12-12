@@ -164,6 +164,12 @@ fn run_owner(
         let _ = controller.join();
         return Err(RunError::Launch(error.to_string()));
     }
+    #[cfg(target_os = "macos")]
+    let termination = quit::macos::Registration::install(application.clone()).map_err(|error| {
+        application.begin_shutdown();
+        let _ = controller.join();
+        RunError::Launch(error)
+    })?;
     // A forwarding process can inherit the owner's CSV path. Open it only
     // once this process is ready to run GPUI, before the first frame.
     #[cfg(feature = "motion-profile")]
@@ -173,7 +179,12 @@ fn run_owner(
     let app = apply_startup_activation_token(
         gpui_platform::application()
             .with_assets(crate::DesktopAssets)
-            .with_quit_mode(gpui::QuitMode::LastWindowClosed),
+            .with_quit_mode(if cfg!(target_os = "macos") {
+                // Keep the event loop available until the host join resolves.
+                gpui::QuitMode::Explicit
+            } else {
+                gpui::QuitMode::LastWindowClosed
+            }),
         activation_token,
     );
     #[cfg(target_os = "macos")]
@@ -192,8 +203,8 @@ fn run_owner(
         cx.on_app_quit(move |_| {
             #[cfg(target_os = "macos")]
             drop(macos_services.take());
-            // OS quit paths also seal admission. Joining belongs after the event
-            // loop so network cleanup cannot exhaust GPUI's short quit budget.
+            // Final notification only. The decision and any AppKit reply must
+            // precede this callback, which cannot veto termination.
             quit_application.begin_shutdown();
             std::future::ready(())
         })
@@ -220,20 +231,25 @@ fn run_owner(
             ),
             ..Default::default()
         };
-        cx.open_window(options, |window, cx| {
-            cx.new(|cx| {
-                let runtime =
-                    Runtime::native(application_controller, event_application, window, cx);
-                let mut desktop = Desktop::new(window, runtime, cx);
-                desktop.consume_activations_or_present(
-                    presentation::FallbackPresentation::ColdStart,
-                    window,
-                    cx,
-                );
-                desktop
+        let window = cx
+            .open_window(options, |window, cx| {
+                cx.new(|cx| {
+                    let runtime =
+                        Runtime::native(application_controller, event_application, window, cx);
+                    let mut desktop = Desktop::new(window, runtime, cx);
+                    desktop.consume_activations_or_present(
+                        presentation::FallbackPresentation::ColdStart,
+                        window,
+                        cx,
+                    );
+                    desktop
+                })
             })
-        })
-        .expect("open WindShare window");
+            .expect("open WindShare window");
+        #[cfg(target_os = "macos")]
+        termination.bind(window, cx);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
         // Activates the `NSApplication` on macOS; GPUI's Windows and Linux backends
         // treat `App::activate` as a no-op and rely on native window presentation above.
         cx.activate(true);
@@ -242,7 +258,8 @@ fn run_owner(
         event = "desktop.event_loop_stopped",
         session = std::process::id()
     );
-    // Keep process ownership until cleanup settles, without keeping a window open.
+    // Windows and Linux return here. AppKit normally terminates the process
+    // directly, so the macOS quit path already waited for the host.
     application.begin_shutdown();
     controller.join().map_err(RunError::Shutdown)
 }

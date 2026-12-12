@@ -56,7 +56,7 @@ pub enum Runtime {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QuitState {
     Running,
-    Confirming,
+    Confirming { generation: u64 },
     Exiting,
 }
 

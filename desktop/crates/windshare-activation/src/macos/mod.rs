@@ -13,6 +13,8 @@ pub mod open_urls;
 mod scope;
 #[cfg(target_os = "macos")]
 pub mod services;
+#[cfg(all(target_os = "macos", feature = "window"))]
+pub mod termination;
 mod urls;
 #[cfg(all(target_os = "macos", feature = "window"))]
 pub(crate) mod window;

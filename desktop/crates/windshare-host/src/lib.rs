@@ -670,7 +670,7 @@ impl Controller {
         let _ = self.shared.wake.notify();
     }
 
-    /// Must be called off the GUI executor. Main also joins after the event loop.
+    /// Must be called off the GUI executor. On macOS the host must join before `AppKit` terminates.
     /// # Panics
     /// Panics if a worker or application model mutex is poisoned.
     /// # Errors
