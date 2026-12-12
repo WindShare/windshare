@@ -1,10 +1,7 @@
-use super::{
-    ParsedSelection,
-    urls::{SelectionUrlError, parse_file_url_bytes},
-};
-use crate::MAX_SELECTED_ROOTS;
+use super::{ParsedSelection, SelectionUrlError};
+use crate::{MAX_SELECTED_ROOTS, file_url::local_file_path};
 use objc2_foundation::{NSArray, NSString, NSURL};
-use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+use std::path::PathBuf;
 
 /// Parses local `file://` and Finder file-reference URLs from `application:openURLs:`.
 ///
@@ -44,8 +41,7 @@ pub(super) fn resolve_file_url(raw_url: &str) -> Result<PathBuf, SelectionUrlErr
     {
         return resolve_file_reference_url(&url);
     }
-    let bytes = parse_file_url_bytes(raw_url)?;
-    Ok(PathBuf::from(OsString::from_vec(bytes)))
+    local_file_path(raw_url)
 }
 
 fn resolve_file_reference_url(url: &NSURL) -> Result<PathBuf, SelectionUrlError> {
@@ -71,6 +67,5 @@ fn resolve_file_reference_url(url: &NSURL) -> Result<PathBuf, SelectionUrlError>
         .absoluteString()
         .ok_or(SelectionUrlError::Malformed)?
         .to_string();
-    let bytes = parse_file_url_bytes(&resolved)?;
-    Ok(PathBuf::from(OsString::from_vec(bytes)))
+    local_file_path(&resolved)
 }

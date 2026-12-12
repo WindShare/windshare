@@ -280,6 +280,12 @@ struct UiFlags {
 }
 
 fn parse_standard(arguments: Vec<OsString>, cwd: &Path) -> Result<Launch, ParseError> {
+    #[cfg(target_os = "linux")]
+    if let [mode, selection @ ..] = arguments.as_slice()
+        && mode == "--nautilus-share"
+    {
+        return nautilus_share(selection).map_err(ParseError::user_facing);
+    }
     let mut arguments = arguments.into_iter().peekable();
     if let Some(diagnostic) = arguments
         .peek()
@@ -368,6 +374,47 @@ fn share_launch(
     let roots = arguments
         .map(|path| absolute(PathBuf::from(path), cwd, source))
         .collect::<Result<Vec<_>, _>>()?;
+    selection_launch(source, roots, flags.compact)
+}
+
+#[cfg(target_os = "linux")]
+fn nautilus_share(arguments: &[OsString]) -> Result<Launch, String> {
+    use crate::file_url::{SelectionUrlError, local_file_path};
+
+    const INVALID_SELECTION: &str =
+        "Could not read the selection from Files. Select local files or folders and try again.";
+    let [list] = arguments else {
+        return Err(INVALID_SELECTION.into());
+    };
+    let list = list.to_str().ok_or(INVALID_SELECTION)?;
+    // Only the URI list escapes embedded newlines. Split before decoding and
+    // consume just the final delimiter so a missing item rejects the whole batch.
+    let roots = list
+        .split_terminator('\n')
+        .enumerate()
+        .map(|(index, uri)| {
+            local_file_path(uri).map_err(|error| {
+                tracing::warn!(
+                    event = "activation.nautilus_selection_rejected",
+                    session = std::process::id(),
+                    index,
+                    reason = error.reason(),
+                );
+                match error {
+                    SelectionUrlError::NonLocal => FILE_MANAGER_NON_LOCAL_ERROR,
+                    _ => INVALID_SELECTION,
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    selection_launch(EntrySource::FileManager, roots, false)
+}
+
+fn selection_launch(
+    source: EntrySource,
+    roots: Vec<PathBuf>,
+    compact: bool,
+) -> Result<Launch, String> {
     // File managers using unquoted `%F` (such as Thunar) expand to zero arguments
     // when none of the selected items resolve to a local filesystem path.
     if roots.is_empty() && source == EntrySource::FileManager {
@@ -377,7 +424,7 @@ fn share_launch(
     intent.validate().map_err(|error| error.to_string())?;
     Ok(Launch::Application {
         activation: Activation::ShareSelection(intent),
-        compact: flags.compact,
+        compact,
     })
 }
 

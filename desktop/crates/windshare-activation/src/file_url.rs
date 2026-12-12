@@ -1,8 +1,8 @@
 #[cfg(test)]
-#[path = "urls_tests.rs"]
+#[path = "file_url_tests.rs"]
 mod tests;
 
-/// Categorized rejection reasons for macOS `openURLs` and `NSServices` selections.
+/// Rejection reasons for file manager selections supplied as URLs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionUrlError {
     Empty,
@@ -32,19 +32,26 @@ impl std::fmt::Display for SelectionUrlError {
 
 impl std::error::Error for SelectionUrlError {}
 
-/// Decodes a macOS `file://` URL into raw POSIX path bytes without lossy UTF-8 conversion.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn local_file_path(raw: &str) -> Result<std::path::PathBuf, SelectionUrlError> {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
+
+    parse_file_url_bytes(raw).map(|bytes| PathBuf::from(OsString::from_vec(bytes)))
+}
+
+/// Decodes a local `file://` URL into raw POSIX path bytes without lossy UTF-8 conversion.
 ///
 /// Accepts empty (`file:///...`) and `localhost` (`file://localhost/...`) authorities,
 /// rejects non-`file` schemes (with or without `//`), remote hosts (with or without a
-/// trailing slash), query/fragment components, invalid percent escapes, `%00` NUL bytes,
-/// and parent-directory (`..`) traversal segments, and trims trailing slashes on non-root
-/// paths so folders match picker and CLI selections.
+/// trailing slash), query/fragment components, unescaped controls, invalid escapes,
+/// encoded separators, NUL bytes, and parent-directory (`..`) traversal segments.
+/// Trailing slashes on non-root paths are trimmed to match picker and CLI selections.
 ///
 /// # Errors
 /// Returns [`SelectionUrlError::NonLocal`] for non-local schemes or hosts, or
 /// [`SelectionUrlError::Malformed`] for malformed, NUL-containing, or traversal URLs.
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlError> {
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlError> {
     let (scheme, after_scheme) = raw.split_once(':').ok_or(SelectionUrlError::Malformed)?;
     if !is_valid_uri_scheme(scheme) {
         return Err(SelectionUrlError::Malformed);
@@ -64,7 +71,10 @@ pub(super) fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlErr
         return Err(SelectionUrlError::NonLocal);
     }
     let raw_path = &rest[authority_end..];
-    if !raw_path.starts_with('/') || raw_path.contains(['?', '#']) {
+    if !raw_path.starts_with('/')
+        || raw_path.contains(['?', '#'])
+        || raw_path.bytes().any(|b| b.is_ascii_control())
+    {
         return Err(SelectionUrlError::Malformed);
     }
     let mut decoded =
@@ -84,7 +94,7 @@ pub(super) fn parse_file_url_bytes(raw: &str) -> Result<Vec<u8>, SelectionUrlErr
     Ok(decoded)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_valid_uri_scheme(scheme: &str) -> bool {
     let mut bytes = scheme.bytes();
     let Some(first) = bytes.next() else {
@@ -94,7 +104,7 @@ fn is_valid_uri_scheme(scheme: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn percent_decode_bytes(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len());
     let mut index = 0;
@@ -102,7 +112,12 @@ fn percent_decode_bytes(input: &[u8]) -> Option<Vec<u8>> {
         if input[index] == b'%' {
             let high = hex_value(*input.get(index + 1)?)?;
             let low = hex_value(*input.get(index + 2)?)?;
-            out.push((high << 4) | low);
+            // An escaped slash would turn one file name into a different path.
+            let byte = (high << 4) | low;
+            if byte == b'/' {
+                return None;
+            }
+            out.push(byte);
             index += 3;
         } else {
             out.push(input[index]);
@@ -112,7 +127,7 @@ fn percent_decode_bytes(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 const fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),

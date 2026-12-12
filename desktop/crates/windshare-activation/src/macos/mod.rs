@@ -19,10 +19,10 @@ pub mod services;
 mod startup;
 #[cfg(any(target_os = "macos", test))]
 pub use startup::FailureEndpoint;
-mod urls;
 #[cfg(all(target_os = "macos", feature = "window"))]
 pub(crate) mod window;
 
+pub use crate::file_url::SelectionUrlError;
 #[cfg(target_os = "macos")]
 pub use crate::unix::scope::InstanceOwner;
 #[cfg(target_os = "macos")]
@@ -31,7 +31,6 @@ pub use open_urls::parse_open_urls;
 pub use scope::Scope;
 #[cfg(target_os = "macos")]
 pub use secondary::forward_bundle_launch;
-pub use urls::SelectionUrlError;
 
 #[cfg(target_os = "macos")]
 fn short_runtime_directory() -> std::path::PathBuf {

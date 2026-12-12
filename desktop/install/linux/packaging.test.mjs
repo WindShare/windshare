@@ -76,12 +76,7 @@ test('Linux channel identities and file manager integration entries stay isolate
   assert.match(nemo, /^Exec="\/opt\/Wind Share\/windshare" --file-manager-share %F$/mu);
 
   const script = nautilusScript(dev, exe);
-  assert.match(script, /NAUTILUS_SCRIPT_SELECTED_FILE_PATHS/u);
-  assert.match(script, /NAUTILUS_SCRIPT_SELECTED_URIS/u);
-  assert.doesNotMatch(script, /--no-wrap/u);
-  assert.match(script, /--no-markup/u);
-  assert.match(script, /exit 1/u);
-  assert.match(script, /exec '\/opt\/Wind Share\/windshare' --file-manager-share "\$\{paths\[@\]\}"/u);
+  assert.ok(script.includes("exec '/opt/Wind Share/windshare' --nautilus-share"));
 
   const stage = await mkdtemp(join(tmpdir(), 'windshare-linux-entries-'));
   try {
@@ -102,7 +97,7 @@ test('Linux channel identities and file manager integration entries stay isolate
     assert.match(kf5Template, /^X-KDE-ServiceTypes=KonqPopupMenu\/Plugin$/mu);
     assert.match(kf5Template, /^X-KDE-Protocols=file,recentlyused,desktop$/mu);
     assert.match(nemoTemplate, /^Quote=double$/mu);
-    assert.ok(scriptTemplate.includes(`exec ${EXEC_SHELL_PLACEHOLDER} --file-manager-share`));
+    assert.ok(scriptTemplate.includes(`exec ${EXEC_SHELL_PLACEHOLDER} --nautilus-share`));
     assert.equal(shadowTemplate, shadowCheckScript(rel));
 
     const shareDir = join(stage, 'share');
@@ -639,76 +634,45 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
   }
 });
 
-test('Nautilus script ignores positional args when Nautilus supplies only non-local URIs', async t => {
+test('Nautilus forwards the intact URI list and reserves positional paths for manual use', async t => {
   if (process.platform !== 'linux') {
     t.skip('Nautilus script execution requires Linux bash');
     return;
   }
-  const id = linuxIdentity({ channel: 'development', version: '0.1.0' });
   const root = await mkdtemp(join(tmpdir(), 'windshare-nautilus-script-'));
   try {
-    const fakeBin = join(root, 'bin');
-    await mkdir(fakeBin, { recursive: true });
-    const invokedLog = join(root, 'windshare-args.txt');
-    const zenityLog = join(root, 'zenity-args.txt');
-    const fakeWindshare = join(fakeBin, 'windshare');
-    await writeFile(fakeWindshare, `#!/bin/sh\nprintf '%s\\n' "$@" > '${invokedLog}'\n`);
-    await chmod(fakeWindshare, 0o755);
-    const fakeZenity = join(fakeBin, 'zenity');
-    await writeFile(fakeZenity, `#!/bin/sh\nprintf '%s\\n' "$@" > '${zenityLog}'\n`);
-    await chmod(fakeZenity, 0o755);
+    const fakeWindshare = join(root, 'Wind Share');
+    // A line-based recorder would erase the same boundaries as the original bug.
+    await writeFile(fakeWindshare, "#!/bin/sh\nprintf '%s\\0' \"$@\"\n", { mode: 0o755 });
+    const script = nautilusScript(linuxIdentity(), fakeWindshare);
+    function invoke(env, ...args) {
+      const res = spawnSync('bash', ['-s', '--', ...args], {
+        env: { PATH: process.env.PATH, HOME: root, ...env },
+        input: script,
+        encoding: 'utf8',
+      });
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(res.stdout.endsWith('\0'));
+      return res.stdout.slice(0, -1).split('\0');
+    }
 
-    const scriptPath = join(root, 'share.sh');
-    await writeFile(scriptPath, nautilusScript(id, fakeWindshare));
-    await chmod(scriptPath, 0o755);
-
-    const baseEnv = {
-      PATH: `${fakeBin}:${process.env.PATH ?? '/usr/bin:/bin'}`,
-      HOME: root,
-    };
-
-    // Non-local Nautilus selection: SELECTED_FILE_PATHS is empty while SELECTED_URIS is non-empty,
-    // so bogus positional args (e.g. remote/recent relative names) must not reach windshare.
-    let res = spawnSync('bash', [scriptPath, 'synthetic-recent-id'], {
-      env: {
-        ...baseEnv,
-        NAUTILUS_SCRIPT_SELECTED_FILE_PATHS: '',
-        NAUTILUS_SCRIPT_SELECTED_URIS: 'recent:///synthetic-recent-id\n',
-      },
-      encoding: 'utf8',
-    });
-    assert.equal(res.status, 1);
-    assert.equal(existsSync(invokedLog), false);
-    const zenityArgs = (await readFile(zenityLog, 'utf8')).trim().split('\n');
-    assert.ok(zenityArgs.includes('--error'));
-    assert.ok(zenityArgs.includes('--no-markup'));
-    assert.ok(!zenityArgs.includes('--no-wrap'));
-
-    // Normal Nautilus local selection forwards SELECTED_FILE_PATHS.
-    res = spawnSync('bash', [scriptPath, 'ignored-basename'], {
-      env: {
-        ...baseEnv,
-        NAUTILUS_SCRIPT_SELECTED_FILE_PATHS: '/tmp/a file.txt\n/tmp/b.txt\n',
-        NAUTILUS_SCRIPT_SELECTED_URIS: 'file:///tmp/a%20file.txt\nfile:///tmp/b.txt\n',
-      },
-      encoding: 'utf8',
-    });
-    assert.equal(res.status, 0, res.stderr);
+    const paths = '/tmp/report.txt\n/tmp/report.txt\n\n/tmp/a file.txt\n/tmp/b%0A\n';
+    const uris = 'file:///tmp/report.txt\nfile:///tmp/report.txt%0A\nfile:///tmp/a%20file.txt\nfile:///tmp/b%250A\n';
     assert.deepEqual(
-      (await readFile(invokedLog, 'utf8')).trim().split('\n'),
-      ['--file-manager-share', '/tmp/a file.txt', '/tmp/b.txt'],
+      invoke({ NAUTILUS_SCRIPT_SELECTED_FILE_PATHS: paths, NAUTILUS_SCRIPT_SELECTED_URIS: uris }, 'ignored'),
+      ['--nautilus-share', uris],
     );
 
-    // Manual invocation outside Nautilus (no NAUTILUS_SCRIPT_* vars) keeps positional "$@" fallback.
-    res = spawnSync('bash', [scriptPath, '/tmp/manual.txt'], {
-      env: baseEnv,
-      encoding: 'utf8',
-    });
-    assert.equal(res.status, 0, res.stderr);
-    assert.deepEqual(
-      (await readFile(invokedLog, 'utf8')).trim().split('\n'),
-      ['--file-manager-share', '/tmp/manual.txt'],
-    );
+    // The native parser must see invalid selections too, never a guessed basename.
+    for (const selection of ['', 'recent:///synthetic-recent-id\n', 'file:///tmp/a\nsftp://host/b\n']) {
+      assert.deepEqual(
+        invoke({ NAUTILUS_SCRIPT_SELECTED_URIS: selection }, 'ignored'),
+        ['--nautilus-share', selection],
+      );
+    }
+    assert.deepEqual(invoke({ NAUTILUS_SCRIPT_SELECTED_FILE_PATHS: paths }, 'ignored'), ['--nautilus-share', '']);
+    assert.deepEqual(invoke({ NAUTILUS_SCRIPT_CURRENT_URI: 'file:///tmp' }, 'ignored'), ['--nautilus-share', '']);
+    assert.deepEqual(invoke({}, '/tmp/a\nb', '/tmp/c'), ['--file-manager-share', '/tmp/a\nb', '/tmp/c']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
