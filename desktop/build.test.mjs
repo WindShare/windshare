@@ -900,6 +900,7 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
         NSMenuItem: { default: id.actionLabelEn },
         NSMessage: MACOS_SERVICE_SELECTOR,
         NSPortName: id.bundleName,
+        NSRestricted: true,
         NSRequiredContext: {},
         NSSendFileTypes: [...MACOS_SERVICE_SEND_FILE_TYPES],
         NSSendTypes: [...MACOS_SERVICE_SEND_TYPES],

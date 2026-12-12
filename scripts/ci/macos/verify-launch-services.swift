@@ -7,7 +7,7 @@ import Foundation
 // Verifies both the structured Info.plist contract and live macOS Launch Services
 // behavior for a registered WindShare .app bundle:
 //   1. CFBundleDocumentTypes declares Viewer + LSHandlerRank=None for public.item and public.folder.
-//   2. NSServices matches the bundle's CFBundleName / NSPortName and shareSelection selector.
+//   2. NSServices restricts shareSelection and binds its NSPortName to CFBundleName.
 //   3. Launch Services actually indexes the registered bundle (prevents vacuous negative checks).
 //   4. Dock drops / `open -a` accept files, unknown extensions, and folders (`LSCanURLAcceptURL`).
 //   5. WindShare is never selected as a default opener or listed in "Open With" candidates.
@@ -106,15 +106,17 @@ private func validateInfoPlist(bundleURL: URL) throws -> BundleContract {
     guard let services = plist["NSServices"] as? [[String: Any]], !services.isEmpty else {
         throw VerificationError(description: "Info.plist missing non-empty NSServices")
     }
-    let hasExpectedService = services.contains { entry in
-        let selector = entry["NSMessage"] as? String
+    let shareServices = services.filter { ($0["NSMessage"] as? String) == expectedServiceSelector }
+    guard shareServices.allSatisfy({ ($0["NSRestricted"] as? Bool) == true }) else {
+        throw VerificationError(description: "Every \(expectedServiceSelector) service must set NSRestricted to true")
+    }
+    let hasExpectedService = shareServices.contains { entry in
         let portName = entry["NSPortName"] as? String
         let sendFileTypes = Set(entry["NSSendFileTypes"] as? [String] ?? [])
         let sendTypes = Set(entry["NSSendTypes"] as? [String] ?? [])
         let menuItem = entry["NSMenuItem"] as? [String: Any]
         let defaultLabel = menuItem?["default"] as? String
-        return selector == expectedServiceSelector
-            && portName == bundleName
+        return portName == bundleName
             && expectedServiceSendFileTypes.allSatisfy { sendFileTypes.contains($0) }
             && expectedServiceSendTypes.allSatisfy { sendTypes.contains($0) }
             && !(defaultLabel ?? "").isEmpty

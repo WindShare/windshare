@@ -147,6 +147,9 @@ export function appInfoPlist(id) {
     `      <string>${xml(MACOS_SERVICE_SELECTOR)}</string>`,
     '      <key>NSPortName</key>',
     `      <string>${xml(id.bundleName)}</string>`,
+    // Sharing uses WindShare's file permissions, which may exceed those of a sandboxed caller.
+    '      <key>NSRestricted</key>',
+    '      <true/>',
     '      <key>NSRequiredContext</key>',
     '      <dict/>',
     '      <key>NSSendFileTypes</key>',
