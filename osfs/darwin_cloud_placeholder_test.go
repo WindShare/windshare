@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/content"
 	diag "github.com/windshare/windshare/core/diagnostics"
 )
 
@@ -114,6 +115,141 @@ func TestDarwinScanChecksPublishedDirectoriesBeforeOpen(t *testing.T) {
 				t.Fatalf("returned directory is not usable: %v", err)
 			}
 		})
+	}
+}
+
+// The simulated eviction is independent of APFS, so every host can verify that
+// neither metadata inspection nor revalidation walks through a dataless directory.
+func TestDarwinRevisionChecksAncestorsBeforeFileAccess(t *testing.T) {
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "a", "b"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "a", "b", "report.pdf"), []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	for _, tc := range []struct {
+		name              string
+		failAt            int
+		kind              sourceEntryKind
+		probeErr, wantErr error
+		wantChecks        []string
+	}{
+		{"ancestor evicted", 1, sourceEntryCloudPlaceholder, nil, content.ErrRevisionStale, []string{"a"}},
+		{"parent evicted", 2, sourceEntryCloudPlaceholder, nil, content.ErrRevisionStale, []string{"a", "b"}},
+		{"link substituted", 2, sourceEntrySymbolicLink, nil, content.ErrRevisionStale, []string{"a", "b"}},
+		{"unavailable metadata", 1, 0, fs.ErrClosed, fs.ErrClosed, []string{"a"}},
+		{"access denied", 2, 0, fs.ErrPermission, fs.ErrPermission, []string{"a", "b"}},
+		{"evicted on recheck", 4, sourceEntryCloudPlaceholder, nil, content.ErrRevisionStale, []string{"a", "b", "report.pdf", "a"}},
+		{"local", 0, 0, nil, nil, []string{"a", "b", "report.pdf", "a", "b", "report.pdf"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks []string
+			var parents []*os.Root
+			lookup := revisionLookup{
+				inspectDirectory: func(parent *os.Root, name string) (sourceEntryKind, error) {
+					checks = append(checks, name)
+					if len(checks) == tc.failAt {
+						return tc.kind, tc.probeErr
+					}
+					return inspectRootSegmentKind(parent, name)
+				},
+				inspectFile: func(parent *os.Root, name string) (sourceObjectIdentity, bool, error) {
+					checks = append(checks, name)
+					parents = append(parents, parent)
+					return inspectRevisionTestFile(parent, name)
+				},
+			}
+			locator := sourceLocation{path: "a/b/report.pdf"}
+			opened, err := lookup.open(root, locator.path)
+			if err != nil {
+				err = (&RootedRevisionSource{}).revisionOpenError(catalog.FileID{1}, locator, err)
+				if errors.Is(err, errSourceCloudPlaceholder) {
+					t.Fatal("published revision reported a selection-time placeholder")
+				}
+			}
+			if opened.file != nil {
+				defer opened.file.Close()
+			}
+			if !errors.Is(err, tc.wantErr) || (opened.file != nil) != (tc.wantErr == nil) {
+				t.Fatalf("open = (%v, %v), want %v", opened.file, err, tc.wantErr)
+			}
+			if !slices.Equal(checks, tc.wantChecks) {
+				t.Fatalf("inspected %v, want %v", checks, tc.wantChecks)
+			}
+			for _, parent := range parents {
+				if _, err := parent.Stat("."); !errors.Is(err, fs.ErrClosed) {
+					t.Fatalf("revision parent still open: %v", err)
+				}
+			}
+			if tc.probeErr != nil && (errors.Is(err, content.ErrRevisionStale) || content.RevisionComparisonOf(err) != content.RevisionComparisonUnavailable) {
+				t.Fatalf("unavailable metadata reported as drift: %v", err)
+			}
+		})
+	}
+}
+
+// Give the injected Darwin walk a leaf inspector anchored at the actual parent,
+// including on Windows where inspectors hold private handles indexed by slot.
+func inspectRevisionTestFile(parent *os.Root, name string) (sourceObjectIdentity, bool, error) {
+	inspector, err := newRootInspector([]*os.Root{parent})
+	if err != nil {
+		return sourceObjectIdentity{}, false, err
+	}
+	defer inspector.Close()
+	return inspector.inspectRelativeRegularFile(parent, 0, name)
+}
+
+func TestDarwinRevisionOpensPinnedParentAndRechecksOriginalPath(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "docs")
+	makeFile := func() {
+		t.Helper()
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "item"), []byte("same size"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeFile()
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	replaced := false
+	lookup := revisionLookup{
+		inspectDirectory: inspectRootSegmentKind,
+		inspectFile: func(parent *os.Root, name string) (sourceObjectIdentity, bool, error) {
+			id, regular, err := inspectRevisionTestFile(parent, name)
+			if !replaced {
+				replaced = true
+				if err := os.Rename(dir, filepath.Join(base, "moved")); err != nil {
+					t.Fatal(err)
+				}
+				makeFile()
+			}
+			return id, regular, err
+		},
+	}
+	result, err := lookup.open(root, "docs/item")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer result.file.Close()
+	opened, err := inspectOpenedSourceHandle(result.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.before.sameObject(opened.identity) || result.after.sameObject(opened.identity) {
+		t.Fatal("expected the original handle and a different identity on reinspection")
 	}
 }
 

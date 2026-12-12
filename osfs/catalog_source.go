@@ -391,7 +391,7 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	if path == "" {
 		path = "."
 	}
-	directory, err := openScanDirectory(selected.authority, path)
+	directory, err := sourceDirectoryChecks().open(selected.authority, path)
 	if err != nil {
 		source.traceDirectoryEviction(request, locator, err)
 		return catalog.ScanResult{}, classifyDirectoryOpenError(selected.authority, path, err)

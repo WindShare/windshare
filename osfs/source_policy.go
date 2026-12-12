@@ -177,13 +177,34 @@ func classifyDirectoryScanError(err error) error {
 	return catalog.NewTransientScanError(err, 0)
 }
 
-func openScanDirectory(authority *os.Root, path string) (*os.Root, error) {
-	// A published child may have been evicted long before its first listing.
-	// Other platforms keep their single OpenRoot and only probe on failure.
+type directorySegmentInspector func(*os.Root, string) (sourceEntryKind, error)
+
+// Only Darwin needs to check each ancestor before a successful lookup.
+// Other platforms keep their direct root-relative operations.
+func sourceDirectoryChecks() directorySegmentInspector {
 	if runtime.GOOS == "darwin" {
-		return walkLocalDirectory(authority, path, inspectRootSegmentKind, (*os.Root).OpenRoot)
+		return inspectRootSegmentKind
 	}
-	return authority.OpenRoot(path)
+	return nil
+}
+
+func (inspect directorySegmentInspector) open(authority *os.Root, path string) (*os.Root, error) {
+	if inspect == nil {
+		return authority.OpenRoot(path)
+	}
+	return walkLocalDirectory(authority, path, inspect, (*os.Root).OpenRoot)
+}
+
+// Source references already have validated, slash-separated native components.
+// Borrow the authority for direct lookups, including selected single files.
+func (inspect directorySegmentInspector) fileParent(authority *os.Root, relative string) (*os.Root, string, error) {
+	if inspect != nil {
+		if split := strings.LastIndexByte(relative, '/'); split >= 0 {
+			parent, err := inspect.open(authority, relative[:split])
+			return parent, relative[split+1:], err
+		}
+	}
+	return authority, relative, nil
 }
 
 // Go's os.Root.OpenRoot reports some genuine replacements with unexported
@@ -257,8 +278,6 @@ func matchesAnyError(err error, targets []error) bool {
 	}
 	return false
 }
-
-type directorySegmentInspector func(*os.Root, string) (sourceEntryKind, error)
 
 // A lookup through a dataless ancestor can materialize it even for Lstat (Apple
 // TN3150). Check one component at a time from the last pinned directory. The
