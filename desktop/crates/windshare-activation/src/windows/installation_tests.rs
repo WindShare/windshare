@@ -88,6 +88,49 @@ fn cargo_and_sparse_activation_locate_their_respective_owners() {
 }
 
 #[test]
+fn share_owner_only_recommends_repair_for_a_missing_or_invalid_selector() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let root = tempfile::tempdir().unwrap();
+    let generation = "1.0.0.0-123-msix";
+    let selector = root.path().join(ACTIVE);
+    let target = root
+        .path()
+        .join(VERSIONS)
+        .join(generation)
+        .join("windshare.exe");
+    fs::write(&selector, generation).unwrap();
+    let owner = share_owner_executable(&target).unwrap();
+
+    // A selector can become inaccessible while Windows acquires the selection.
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&selector)
+        .unwrap();
+    let busy = share_owner_executable(&target).unwrap_err();
+    let cause = busy.downcast_ref::<io::Error>().unwrap();
+    assert_eq!(
+        cause.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION.0.cast_signed())
+    );
+    assert_eq!(busy.to_string(), cause.to_string());
+    drop(lock);
+    assert_eq!(share_owner_executable(&target).unwrap(), owner);
+
+    let assert_repair = |kind| {
+        let error = share_owner_executable(&target).unwrap_err();
+        assert_eq!(error.to_string(), REPAIR_MESSAGE);
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), kind);
+    };
+    fs::write(&selector, "invalid").unwrap();
+    assert_repair(io::ErrorKind::InvalidData);
+    fs::remove_file(&selector).unwrap();
+    assert_repair(io::ErrorKind::NotFound);
+}
+
+#[test]
 fn repair_requires_evidence_of_a_missing_or_invalid_component() {
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_BAD_EXE_FORMAT, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,

@@ -20,7 +20,7 @@ use windows::{
     core::{BOOL, GUID, PCWSTR, PWSTR, Ref, implement},
 };
 use windshare_activation::windows::installation::{
-    REPAIR_MESSAGE, application_executable, module_path, shell_icon_resource,
+    module_path, share_owner_executable, shell_icon_resource,
 };
 use windshare_activation::{
     Activation, EntrySource, InstallChannel, MAX_SELECTED_ROOTS, ShareIntent,
@@ -112,8 +112,8 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
     }
     let intent = ShareIntent::new(EntrySource::FileManager, roots);
     intent.validate()?;
-    let module = module_path().context(REPAIR_MESSAGE)?;
-    let executable = application_executable(&module).context(REPAIR_MESSAGE)?;
+    let module = module_path().context("Could not locate the WindShare Explorer extension.")?;
+    let executable = share_owner_executable(&module)?;
     windshare_activation::windows::dispatch::from_shell(
         &executable,
         &Activation::ShareSelection(intent),

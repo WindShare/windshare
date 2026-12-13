@@ -1,5 +1,6 @@
 use super::{
     Scope,
+    installation::share_owner_executable,
     provenance::{AcquisitionContext, Provenance, SAVE_LOCALLY},
 };
 use crate::{Activation, EntrySource, IntentId, MAX_SELECTED_ROOTS, ShareIntent};
@@ -76,6 +77,7 @@ fn finish_share(
     };
     let report = report_error(&format!("{error:#}"));
     tracing::error!(event = "activation.system_share_failed", %intent_id, %error,
+        os_error = error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error),
         reported = report.is_ok(), report_error = ?report.as_ref().err());
     report.map(|()| ExitCode::FAILURE).map_err(|_| error)
 }
@@ -112,13 +114,13 @@ fn acquire_and_handoff(operation: &ShareOperation, intent_id: IntentId) -> anyho
     operation.ReportDataRetrieved()?;
     tracing::info!(event = "activation.system_data_retrieved", intent_id = %intent.id, count,
         elapsed_ms = started.elapsed().as_millis());
+    let scope = Scope::current()?;
+    let executable = share_owner_executable(&std::env::current_exe()?)?;
     crate::delivery::deliver(
-        &Scope::current()?,
+        &scope,
         &Activation::ShareSelection(intent.clone()),
         None,
-        crate::OwnerLaunch::new(&super::installation::application_executable(
-            &std::env::current_exe()?,
-        )?),
+        crate::OwnerLaunch::new(&executable),
     )?;
     operation.ReportCompleted()?;
     tracing::info!(event = "activation.system_share_completed", intent_id = %intent.id,

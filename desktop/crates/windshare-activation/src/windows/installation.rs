@@ -138,6 +138,21 @@ pub fn application_executable(module: &Path) -> io::Result<PathBuf> {
     Ok(directory.join("windshare.exe"))
 }
 
+/// Share entry points can offer repair advice. Setup uses [`application_executable`]
+/// directly because its diagnostics need the original OS status.
+///
+/// # Errors
+/// Preserves the OS reason as the local fallback for temporary failures.
+pub fn share_owner_executable(module: &Path) -> anyhow::Result<PathBuf> {
+    application_executable(module).map_err(|error| {
+        if needs_repair(&error) {
+            anyhow::Error::new(error).context(REPAIR_MESSAGE)
+        } else {
+            error.into()
+        }
+    })
+}
+
 /// # Errors
 /// Returns an error if neither the Explorer artwork nor the application icon is available.
 pub fn shell_icon_resource(module: &Path) -> io::Result<OsString> {
