@@ -6,13 +6,18 @@ use chrono::{DateTime, Datelike, Months, NaiveDate};
 // of unused credit, but restarting cannot spend it twice.
 const RESERVATION_BYTES: u64 = 1024 * 1024;
 
-#[derive(Default)]
 pub(super) struct Ledger {
     record: Option<BudgetRecord>,
     credit: u64,
     // Cache the UTC boundary so even an overdue public ledger cannot put
     // calendar arithmetic on the owner's socket path.
     period_end: i64,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Self::restore(None)
+    }
 }
 
 impl Ledger {
