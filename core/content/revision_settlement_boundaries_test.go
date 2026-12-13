@@ -74,7 +74,7 @@ func TestRevisionInvalidationRemainsIdempotentAcrossActiveReaders(t *testing.T) 
 	}
 	delete(store.readingRevisions, revision)
 	revision.readers = 0
-	cleanup, ready := store.invalidateStateLocked(revision, store.clock.Now())
+	cleanup, ready := store.invalidateStateLocked(revision, store.now())
 	store.pool.mu.Unlock()
 	if !ready {
 		t.Fatal("last reader did not release invalidated physical state")

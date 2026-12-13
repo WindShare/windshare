@@ -2,6 +2,13 @@ package content
 
 import "time"
 
+func (s *RevisionStore) now() time.Time {
+	if s.manualClock != nil {
+		return s.manualClock.Now()
+	}
+	return time.Now()
+}
+
 // A share can outlive its last receiver. One wakeup per store bounds idle
 // retention without polling or giving timers authority over individual files.
 // All changes, including the callback's handoff, are serialized by pool.mu.
@@ -39,6 +46,12 @@ func (s *RevisionStore) scheduleExpiryLocked(next time.Time) {
 	if next.Equal(expiry.deadline) {
 		return
 	}
+	// A manual deadline still lets reapLocked skip scans, but runtime timers
+	// cannot predict when the caller will advance that clock.
+	if s.manualClock != nil {
+		expiry.deadline = next
+		return
+	}
 	if !expiry.deadline.IsZero() {
 		if !expiry.timer.Stop() {
 			// The callback already owns the wakeup and its closeWG pin.
@@ -52,7 +65,7 @@ func (s *RevisionStore) scheduleExpiryLocked(next time.Time) {
 		return
 	}
 	s.closeWG.Add(1)
-	delay := next.Sub(s.clock.Now())
+	delay := time.Until(next)
 	if expiry.timer == nil {
 		expiry.timer = time.AfterFunc(delay, s.expire)
 	} else {
@@ -65,7 +78,7 @@ func (s *RevisionStore) expire() {
 	var effects reapEffects
 	s.pool.mu.Lock()
 	s.expiry.deadline = time.Time{}
-	s.reapLocked(s.clock.Now(), &effects)
+	s.reapLocked(s.now(), &effects)
 	s.pool.mu.Unlock()
 	effects.run()
 }

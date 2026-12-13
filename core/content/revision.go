@@ -120,13 +120,10 @@ type RevisionCache interface {
 	RetireRevision(catalog.FileID, FileRevision)
 }
 
+// Clock supplies time for manually driven expiry. Now must be safe for concurrent use.
 type Clock interface {
 	Now() time.Time
 }
-
-type wallClock struct{}
-
-func (wallClock) Now() time.Time { return time.Now() }
 
 type RevisionIDGenerator interface {
 	NewFileRevision() (FileRevision, error)

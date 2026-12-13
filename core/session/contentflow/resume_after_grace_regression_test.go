@@ -153,7 +153,7 @@ func TestResumeWithinGraceReusesResidentCacheAndReopenMatchesMetadata(t *testing
 		Source:        source,
 		HandlePool:    pool,
 		ShareLimits:   content.DefaultShareCapacityLimits(),
-		Clock:         clock,
+		ManualClock:   clock,
 		LeaseIDs:      &runtimeIDs{},
 		Cache:         cache,
 	})
@@ -429,7 +429,7 @@ func TestCrossShareReclaimFreesRetiredCacheForPeerShareBudget(t *testing.T) {
 		Source:        &resumeAfterGraceSource{data: data, modified: modified},
 		HandlePool:    pool,
 		ShareLimits:   content.CapacityLimits{StableHandles: 1, ActiveLeases: 4},
-		Clock:         clock,
+		ManualClock:   clock,
 		LeaseIDs:      &runtimeIDs{},
 		Cache:         cacheA,
 	})
@@ -463,7 +463,7 @@ func TestCrossShareReclaimFreesRetiredCacheForPeerShareBudget(t *testing.T) {
 		Source:        &resumeAfterGraceSource{data: data, modified: modified},
 		HandlePool:    pool,
 		ShareLimits:   content.CapacityLimits{StableHandles: 1, ActiveLeases: 4},
-		Clock:         clock,
+		ManualClock:   clock,
 		LeaseIDs:      &runtimeIDs{},
 		Cache:         cacheB,
 	})

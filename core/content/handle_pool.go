@@ -280,7 +280,7 @@ func (e *evictedRevision) close() error {
 func (p *HandlePool) reapAllStoresLocked(effects *reapEffects) bool {
 	reaped := false
 	for store := range p.stores {
-		if store.reapLocked(store.clock.Now(), effects) {
+		if store.reapLocked(store.now(), effects) {
 			reaped = true
 		}
 	}

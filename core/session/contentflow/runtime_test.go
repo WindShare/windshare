@@ -168,7 +168,7 @@ func newRuntimeFixture(t *testing.T, blocks int) runtimeFixture {
 		Catalog: runtimeCatalog{records: map[catalog.NodeID]catalog.NodeRecord{file.NodeID(): record}},
 		Source:  runtimeSource{file: stable}, HandlePool: handlePool,
 		ShareLimits: content.DefaultShareCapacityLimits(),
-		Clock:       clock, LeaseIDs: &runtimeIDs{}, Cache: cache,
+		ManualClock: clock, LeaseIDs: &runtimeIDs{}, Cache: cache,
 	})
 	if err != nil {
 		_ = handlePool.Close()

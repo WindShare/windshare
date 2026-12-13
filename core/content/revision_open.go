@@ -48,7 +48,7 @@ func (s *RevisionStore) OpenRevision(
 	if file.IsZero() || session == nil {
 		return RevisionLease{}, errors.New("open revision requires a file identity and revision session")
 	}
-	s.reap(s.clock.Now())
+	s.reap(s.now())
 
 	reapedPool := false
 	for {
@@ -169,7 +169,7 @@ func (s *RevisionStore) openResidentLocked(
 		return RevisionLease{}, nil, false, err
 	}
 	pool.unlinkIdleLocked(revision)
-	lease, err := s.publishLeaseLocked(revision, session, s.clock.Now(), leaseID, leaseHold, fileHold)
+	lease, err := s.publishLeaseLocked(revision, session, s.now(), leaseID, leaseHold, fileHold)
 	if err != nil {
 		leaseHold.Release()
 		fileHold.Release()
@@ -430,7 +430,7 @@ func (s *RevisionStore) completeOpen(attempt *openAttempt, result openWorkResult
 			lifecycle:      revisionLifecycleActive,
 		}
 		lease, publishErr := s.publishLeaseLocked(
-			revision, attempt.ownerSession, s.clock.Now(), result.leaseID,
+			revision, attempt.ownerSession, s.now(), result.leaseID,
 			result.reservation.leaseHold, result.reservation.fileHold,
 		)
 		if publishErr == nil {
