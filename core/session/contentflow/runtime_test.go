@@ -46,7 +46,7 @@ func (c runtimeCatalog) Node(_ context.Context, id catalog.NodeID) (catalog.Node
 type runtimeStableFile struct {
 	mu        sync.Mutex
 	data      []byte
-	drifted   bool
+	verifyErr error
 	reads     []uint64
 	readGate  chan struct{}
 	readStart chan struct{}
@@ -59,10 +59,7 @@ func (f *runtimeStableFile) Close() error                       { f.closed.Add(1
 func (f *runtimeStableFile) Verify(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.drifted {
-		return content.ErrSourceDrift
-	}
-	return nil
+	return f.verifyErr
 }
 func (f *runtimeStableFile) ReadAt(ctx context.Context, destination []byte, offset uint64) (int, error) {
 	f.mu.Lock()
@@ -92,9 +89,9 @@ func (f *runtimeStableFile) ReadAt(ctx context.Context, destination []byte, offs
 	return count, nil
 }
 
-func (f *runtimeStableFile) setDrifted() {
+func (f *runtimeStableFile) setVerifyError(err error) {
 	f.mu.Lock()
-	f.drifted = true
+	f.verifyErr = err
 	f.mu.Unlock()
 }
 
@@ -320,7 +317,7 @@ func TestSenderServiceDriftRetiresEveryOwnedLeaseAndCache(t *testing.T) {
 	if _, err := fixture.service.ServeBlocks(context.Background(), protocolsession.OperationID(61), blockRequest, func(context.Context, protocolsession.Message) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	fixture.stable.setDrifted()
+	fixture.stable.setVerifyError(content.ErrSourceDrift)
 	secondRequest, _ := NewBlockRequest(second.ID(), []uint64{1})
 	if _, err := fixture.service.ServeBlocks(context.Background(), protocolsession.OperationID(62), secondRequest, func(context.Context, protocolsession.Message) error { return nil }); !errors.Is(err, content.ErrRevisionDrift) {
 		t.Fatalf("drift error=%v", err)
@@ -332,6 +329,50 @@ func TestSenderServiceDriftRetiresEveryOwnedLeaseAndCache(t *testing.T) {
 	}
 	if fixture.cache.UsedBytes() != 0 {
 		t.Fatal("drifted revision remained cached")
+	}
+}
+
+func TestUnavailableVerificationPreservesCachedBlocksAndLeaseOwnership(t *testing.T) {
+	fixture := newRuntimeFixture(t, 2)
+	defer fixture.close(t)
+	ctx := t.Context()
+	request, err := NewOpenRequest([]OpenItem{{FileID: fixture.file}, {FileID: fixture.file}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := fixture.service.Open(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := results.Items()
+	first, second := items[0].Lease, items[1].Lease
+	cached, err := NewBlockRequest(first.ID(), []uint64{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emit := func(context.Context, protocolsession.Message) error { return nil }
+	if _, err := fixture.service.ServeBlocks(ctx, 1, cached, emit); err != nil {
+		t.Fatal(err)
+	}
+	reads := fixture.stable.readCount()
+
+	fixture.stable.setVerifyError(content.WithRevisionComparison(content.ErrSourceDrift, content.RevisionComparisonUnavailable))
+	checkBlockRevisionFailure(t, fixture.service, second.ID(), 1, RevisionCodeUnavailable)
+
+	fixture.stable.setVerifyError(nil)
+	if _, err := fixture.service.ServeBlocks(ctx, 3, cached, emit); err != nil {
+		t.Errorf("sibling lease lost its cached block: %v", err)
+	}
+	if fixture.stable.readCount() != reads {
+		t.Error("unavailable verification forced a reload of a verified block")
+	}
+	for _, lease := range []content.RevisionLease{first, second} {
+		if err := fixture.service.Release(lease.ID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if used := fixture.handlePool.Snapshot().Used(); used != (content.CapacityUsage{}) {
+		t.Errorf("explicit release left resources in use: %+v", used)
 	}
 }
 
@@ -394,7 +435,7 @@ func TestRevisionInvalidationCancelsActiveCachedDelivery(t *testing.T) {
 		done <- serveErr
 	}()
 	<-started
-	fixture.stable.setDrifted()
+	fixture.stable.setVerifyError(content.ErrSourceDrift)
 	driftRequest, _ := NewBlockRequest(lease.ID(), []uint64{1})
 	if _, err := fixture.service.ServeBlocks(
 		context.Background(), protocolsession.OperationID(67), driftRequest,
@@ -947,7 +988,7 @@ func TestBlockHandlerKeepsRevisionFailuresOutOfTheBlockErrorDomain(t *testing.T)
 	defer base.close(t)
 	store := &stubRevisionStore{
 		results:     []content.OpenRevisionResult{{FileID: base.file, Lease: lease}},
-		validateErr: content.ErrRevisionDrift,
+		validateErr: content.WithRevisionComparison(content.ErrSourceDrift, content.RevisionComparisonUnavailable),
 	}
 	service, cache := stubService(t, lease.Descriptor(), store, stubRecordEncoder{revision: []byte("revision")})
 	defer cache.Close()
@@ -955,34 +996,33 @@ func TestBlockHandlerKeepsRevisionFailuresOutOfTheBlockErrorDomain(t *testing.T)
 	if _, err := service.Open(context.Background(), mustOpenRequest(t, base.file)); err != nil {
 		t.Fatal(err)
 	}
+	checkBlockRevisionFailure(t, service, lease.ID(), 0, RevisionCodeUnavailable)
+	store.validateErr = content.ErrRevisionDrift
+	checkBlockRevisionFailure(t, service, lease.ID(), 0, RevisionCodeDrift)
+	checkBlockRevisionFailure(t, service, flowID[content.LeaseID](185), 0, RevisionCodeInvalidLease)
+}
+
+func checkBlockRevisionFailure(t *testing.T, service *SenderService, lease content.LeaseID, index uint64, want uint16) {
+	t.Helper()
 	outbound := newRecordingOutbound()
 	handler, err := NewSenderHandler(SenderHandlerConfig{Service: service, Outbound: outbound})
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, _ := NewBlockRequest(lease.ID(), []uint64{0})
-	body, _ := EncodeBlockRequest(request)
-	id184 := protocolsession.OperationID(184)
-	handler.process(context.Background(), testActiveOperation(id184), operationMessage(t, protocolsession.MessageRequestBlocks, id184, body))
-	select {
-	case failure := <-outbound.failures:
-		if failure.Scope != RevisionErrorScope || failure.Code != RevisionCodeDrift {
-			t.Fatalf("drift failure=%+v", failure)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("revision drift produced no operation error")
+	request, err := NewBlockRequest(lease, []uint64{index})
+	if err != nil {
+		t.Fatal(err)
 	}
-	unknownLease := flowID[content.LeaseID](185)
-	unknownRequest, _ := NewBlockRequest(unknownLease, []uint64{0})
-	unknownBody, _ := EncodeBlockRequest(unknownRequest)
-	id186 := protocolsession.OperationID(186)
-	handler.process(context.Background(), testActiveOperation(id186), operationMessage(t, protocolsession.MessageRequestBlocks, id186, unknownBody))
-	select {
-	case failure := <-outbound.failures:
-		if failure.Scope != RevisionErrorScope || failure.Code != RevisionCodeInvalidLease {
-			t.Fatalf("unknown lease failure=%+v", failure)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("unknown lease produced no operation error")
+	body, err := EncodeBlockRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const op protocolsession.OperationID = 2
+	handler.process(t.Context(), testActiveOperation(op), operationMessage(t, protocolsession.MessageRequestBlocks, op, body))
+	if len(outbound.fragments) != 0 || len(outbound.failures) != 1 {
+		t.Fatalf("rejected block: fragments=%d failures=%d", len(outbound.fragments), len(outbound.failures))
+	}
+	if failure := <-outbound.failures; failure.Scope != RevisionErrorScope || failure.Code != want {
+		t.Errorf("block failure=%+v, want revision code %#x", failure, want)
 	}
 }

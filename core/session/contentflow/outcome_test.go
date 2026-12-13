@@ -286,7 +286,7 @@ func TestRenewFailureRetiresOnlyTerminalLeaseState(t *testing.T) {
 	driftLease := baseOpen.Items()[0].Lease
 	store := &stubRevisionStore{
 		results:  []content.OpenRevisionResult{{FileID: base.file, Lease: driftLease}},
-		renewErr: content.ErrRevisionDrift,
+		renewErr: content.WithRevisionComparison(content.ErrSourceDrift, content.RevisionComparisonUnavailable),
 	}
 	service, cache := stubService(t, driftLease.Descriptor(), store, stubRecordEncoder{revision: []byte("revision")})
 	defer cache.Close()
@@ -294,6 +294,10 @@ func TestRenewFailureRetiresOnlyTerminalLeaseState(t *testing.T) {
 	if _, err := service.Open(context.Background(), mustOpenRequest(t, base.file)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := service.Renew(driftLease.ID()); !content.IsRevisionUnavailable(err) {
+		t.Fatalf("unverified renewal error=%v", err)
+	}
+	store.renewErr = content.ErrRevisionDrift
 	if _, err := service.Renew(driftLease.ID()); !errors.Is(err, content.ErrRevisionDrift) {
 		t.Fatalf("drift renew error=%v", err)
 	}
