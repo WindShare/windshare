@@ -1,6 +1,7 @@
-import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { LICENSE_FILES } from '../licenses.mjs';
 import { warnShadowingUserInstallSh, writeDesktopIntegrationFiles } from './entries.mjs';
 
 // Complete fallback matching `gpui-pre-linux` (Wayland + X11 + font-kit + Vulkan)
@@ -122,6 +123,19 @@ export function debPostinstScript(id) {
   ].join('\n');
 }
 
+// Debian tools look for one uncompressed file. Keep the original notices
+// intact and identify the component even when its license text is generic.
+async function writeDebCopyright(staging, shareDir, packageName) {
+  const directory = join(shareDir, 'doc', packageName);
+  const sections = [];
+  for (const name of LICENSE_FILES) {
+    const text = await readFile(join(staging, name), 'utf8');
+    sections.push(`${name}\n\n${text}`);
+  }
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'copyright'), sections.join('\n\n'));
+}
+
 export async function buildDebPackage({ staging, outputDir, id }) {
   const debRoot = await mkdtemp(join(outputDir, 'deb-'));
   const shlibWork = await mkdtemp(join(outputDir, 'shlibs-'));
@@ -140,7 +154,8 @@ export async function buildDebPackage({ staging, outputDir, id }) {
       mkdir(debianDir, { recursive: true }),
     ]);
 
-    for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
+    await writeDebCopyright(staging, shareDir, id.packageName);
+    for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'README.txt']) {
       await copyFile(join(staging, file), join(appDir, file));
     }
     const elfBinaries = [

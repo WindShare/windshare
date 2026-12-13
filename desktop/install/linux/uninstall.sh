@@ -44,7 +44,7 @@ if [[ "$RECEIPT_STATE" != absent ]]; then
     fi
   done
   rm -- "$RECEIPT"
-  rmdir -- "$TARGET_APP_DIR" 2>/dev/null || true
+  rmdir -- "$TARGET_APP_DIR/THIRD_PARTY_LICENSES" "$TARGET_APP_DIR" 2>/dev/null || true
 fi
 
 # Activation is shared by all installations of this channel for this user.

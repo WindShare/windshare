@@ -1,5 +1,6 @@
 import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { LICENSE_FILES } from '../licenses.mjs';
 
 const CHANNELS = new Set(['development', 'release']);
 const ARCHITECTURES = new Set(['x64', 'arm64']);
@@ -321,6 +322,7 @@ export async function writeLinuxMeta(directory, id) {
     `THUNAR_UNIQUE_ID=${quoteShellArg(id.thunarUniqueId)}`,
     `MULTIARCH=${quoteShellArg(id.multiarch)}`,
     `ICON_SIZES=(${LINUX_ICON_SIZES.map(quoteShellArg).join(' ')})`,
+    `LICENSE_FILES=(${LICENSE_FILES.map(quoteShellArg).join(' ')})`,
     '',
   ].join('\n');
   await writeFile(join(directory, 'install-meta.sh'), envLines);

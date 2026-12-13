@@ -127,7 +127,7 @@ plan_archive() {
   for name in windshare libwindshare_host.so libwindshare_shell.so uninstall.sh thunar-uca.py; do
     archive_file "$APP_DIR/$name" "$SCRIPT_DIR/$name" 0755
   done
-  for name in LICENSE README.txt installation.sh; do
+  for name in "${LICENSE_FILES[@]}" README.txt installation.sh; do
     archive_file "$APP_DIR/$name" "$SCRIPT_DIR/$name" 0644
   done
   archive_file "$APP_DIR/install-meta.sh" "$generated/install-meta.sh" 0644
@@ -166,7 +166,7 @@ check_parents() {
     while [[ -n "$parent" ]]; do
       if [[ -z "$SYSTEM_ROOT" ]]; then
         [[ "$parent" != "$SHARE_DIR" && "$parent" != "$BIN_DIR" ]] || break
-        [[ "$parent" == "$APP_DIR" || "$parent" == "$SHARE_DIR/"* ]] || break
+        [[ "$parent" == "$APP_DIR" || "$parent" == "$APP_DIR/"* || "$parent" == "$SHARE_DIR/"* ]] || break
       fi
       if [[ -L "$SYSTEM_ROOT$parent" || ( -e "$SYSTEM_ROOT$parent" && ! -d "$SYSTEM_ROOT$parent" ) ]]; then
         fail "Refusing redirected or invalid directory at $SYSTEM_ROOT$parent."

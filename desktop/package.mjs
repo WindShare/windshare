@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
+import { stageLicenses } from './install/licenses.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
 import { prepareWindowsPayload } from './install/windows/build/payload.mjs';
 import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
@@ -246,15 +247,7 @@ async function packageDesktop(plan) {
         await copyFile(source, join(staging, basename(source)));
       }
     }
-    await copyFile(join(root, 'LICENSE'), join(staging, 'LICENSE'));
-    await copyFile(join(root, 'NOTICE'), join(staging, 'NOTICE'));
-    const thirdPartyLicenses = join(staging, 'THIRD_PARTY_LICENSES');
-    await mkdir(thirdPartyLicenses, { recursive: true });
-    await copyFile(join(root, 'third_party', 'pion', 'sctp', 'LICENSE'), join(thirdPartyLicenses, 'pion-sctp-LICENSE'));
-    await copyFile(
-      join(desktop, 'crates', 'windshare-ui', 'assets', 'fonts', 'OFL.txt'),
-      join(thirdPartyLicenses, 'manrope-OFL.txt'),
-    );
+    await stageLicenses(staging);
     await writeFile(join(staging, 'README.txt'), buildPackageReadme(platform));
 
     if (windows) {

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { LICENSE_FILES, stageLicenses } from '../licenses.mjs';
 import { FALLBACK_DEB_DEPENDS, buildDebPackage, debPostinstScript, hasDpkgDeb, parseShlibDeps } from './build-deb.mjs';
 import {
   DOLPHIN_LOCAL_PROTOCOLS,
@@ -444,7 +445,8 @@ test('Thunar uca.py preserves system defaults, quotes paths, refuses corrupt XML
 async function stageFixture(root, id) {
   const staging = join(root, 'staging');
   await stageLinuxInstaller(staging, id);
-  for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
+  await stageLicenses(staging);
+  for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'README.txt']) {
     await writeFile(join(staging, file), `fixture:${file}\n`);
   }
   for (const size of LINUX_ICON_SIZES) {
@@ -460,6 +462,14 @@ async function stageFixture(root, id) {
   await writeFile(svgPath, '<svg/>');
   await chmod(svgPath, 0o600);
   return staging;
+}
+
+async function assertInstalledLicenses(staging, app) {
+  for (const name of LICENSE_FILES) {
+    const installed = join(app, name);
+    assert.deepEqual(await readFile(installed), await readFile(join(staging, name)), name);
+    assert.equal((await stat(installed)).mode & 0o777, 0o644);
+  }
 }
 
 const linuxOnly = { skip: process.platform !== 'linux' };
@@ -662,6 +672,8 @@ test('Archive upgrades use the previous receipt and uninstall preserves unknown 
   await writeFile(launcher, 'local wrapper');
   await writeFile(menu, 'custom menu');
   await writeFile(join(app, 'README.txt'), 'local documentation');
+  const modifiedLicense = join(app, 'THIRD_PARTY_LICENSES', 'manrope-OFL.txt');
+  await appendFile(modifiedLicense, 'local note');
   await rm(desktop);
   await symlink(backup, desktop);
   await writeFile(join(staging, 'windshare'), 'v3');
@@ -676,6 +688,8 @@ test('Archive upgrades use the previous receipt and uninstall preserves unknown 
   assert.equal(await readFile(menu, 'utf8'), 'custom menu');
   assert.equal(await readFile(join(app, 'README.txt'), 'utf8'), 'local documentation');
   assert.equal(await readFile(launcher, 'utf8'), 'local wrapper');
+  assert.ok((await readFile(modifiedLicense, 'utf8')).endsWith('local note'));
+  assert.equal(existsSync(join(app, 'THIRD_PARTY_LICENSES', 'pion-sctp-LICENSE')), false);
   if (!existsSync(join('/usr/lib', id.installSubdir, 'windshare'))) assert.equal(existsSync(activation), false);
 });
 
@@ -699,6 +713,13 @@ test('Archive cleanup respects redirects, independent links and shared activatio
   assert.equal(await readlink(launcher), join(app, 'windshare'));
   await rm(app);
   await rename(moved, app);
+  const licenses = join(app, 'THIRD_PARTY_LICENSES');
+  await rename(licenses, moved);
+  await symlink(moved, licenses);
+  refuse(install, '--user');
+  refuse(uninstall, '--user');
+  await rm(licenses);
+  await rename(moved, licenses);
   const receipt = app + '.receipt';
   const proof = await readFile(receipt);
   await writeFile(receipt, 'unrelated');
@@ -714,7 +735,7 @@ test('Archive cleanup respects redirects, independent links and shared activatio
   assert.equal(await readFile(activation, 'utf8'), 'active');
 });
 
-test('System archive refuses dpkg paths even after an overlay leaves its own receipt behind', linuxOnly, async t => {
+test('Debian packages carry all notices and retain ownership over an archive overlay', linuxOnly, async t => {
   if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
   const { root, id, staging, install, uninstall, system, sysApp, run, refuse } = await archiveFixture(t);
   const deb = await buildDebPackage({ staging, outputDir: root, id });
@@ -731,6 +752,10 @@ test('System archive refuses dpkg paths even after an overlay leaves its own rec
   run(install, '--system');
   refuse(preinst, 'install');
   unpack('-x', deb, system);
+  const copyright = await readFile(join(system, 'usr/share/doc', id.packageName, 'copyright'));
+  for (const name of LICENSE_FILES) {
+    assert.ok(copyright.includes(await readFile(join(staging, name))), name);
+  }
   run(preinst, 'upgrade');
   // Only one path is registered, so dpkg-query prints a match but exits 1.
   const db = join(system, 'var/lib/dpkg');
@@ -781,6 +806,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     });
     assert.equal(run.status, 0, run.stderr);
     const systemApp = join(destdir, 'usr', 'lib', id.installSubdir);
+    await assertInstalledLicenses(staging, systemApp);
     assert.equal((await stat(join(systemApp, '.archive-receipt'))).mode & 0o777, 0o600);
     const remove = `DESTDIR=${bashWord(destdir)} ${bashWord(join(systemApp, 'uninstall.sh'))} --system`;
     assert.ok(run.stdout.includes(remove), run.stdout);
@@ -839,6 +865,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     });
     assert.equal(run.status, 0, run.stderr);
     assert.match(run.stdout, /WindShare \(release\) installed to/u);
+    await assertInstalledLicenses(staging, join(home, '.local', 'lib', 'windshare', id.channel));
     if (hasPython3) {
       assert.match(run.stderr, /Warning: skipped XFCE Thunar integration/u);
       assert.ok(run.stderr.includes(thunarUca));

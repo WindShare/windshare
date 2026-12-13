@@ -1,6 +1,7 @@
 import { chmod, copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { stageLicenses } from '../licenses.mjs';
 import {
   appInfoPlist,
   servicesMenuStrings,
@@ -77,6 +78,9 @@ export async function buildMacosAppBundle({
     'iconutil',
   );
   await rm(iconsetDir, { recursive: true, force: true });
+
+  // Finder may copy just the app. Seal its own notices with the other resources.
+  await stageLicenses(join(resourcesDir, 'Licenses'));
 
   const appPlistPath = join(contentsDir, 'Info.plist');
   await writeFile(appPlistPath, appInfoPlist(id));
