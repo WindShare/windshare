@@ -210,4 +210,4 @@ fi
 refresh_caches
 
 echo "WindShare (${CHANNEL}) installed to ${TARGET_APP_DIR}."
-echo "Remove with: ${APP_DIR}/uninstall.sh --${MODE}"
+echo "Remove with: $(archive_command "$TARGET_APP_DIR/uninstall.sh")"

@@ -146,7 +146,7 @@ function buildPackageReadme(platform) {
   } else if (platform === 'linux') {
     lines.push(
       'Linux: ./install.sh (current user, including XFCE Thunar and Nautilus Scripts fallback) or sudo ./install.sh --system / .deb package (top-level GNOME Nautilus 43+ extension, Dolphin, and Nemo; no Thunar).',
-      'Remove a .deb with apt. For an archive installation, run its installed uninstall.sh.',
+      'Remove a .deb with apt. For archives, run the installed uninstall.sh with sudo only for system installs.',
     );
   } else if (platform === 'darwin') {
     lines.push(

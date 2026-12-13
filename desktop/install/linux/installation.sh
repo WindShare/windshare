@@ -41,6 +41,7 @@ select_installation() {
     SYSTEM_ROOT="${DESTDIR:-}"
     SYSTEM_ROOT="${SYSTEM_ROOT%/}"
     [[ -z "$SYSTEM_ROOT" || "$SYSTEM_ROOT" == /* ]] || fail "Expected an absolute DESTDIR."
+    if [[ "$SYSTEM_ROOT" -ef / ]]; then SYSTEM_ROOT=""; fi
     APP_DIR="/usr/lib/$INSTALL_SUBDIR"
     BIN_DIR=/usr/bin
     SHARE_DIR=/usr/share
@@ -62,6 +63,18 @@ select_installation() {
     fail "This uninstaller belongs to $SCRIPT_DIR, not $TARGET_APP_DIR."
   fi
   trace "operation=$OPERATION source=$INSTALL_SCOPE"
+}
+
+live_system() { [[ "$MODE" == system && -z "$SYSTEM_ROOT" ]]; }
+
+# A staged uninstall must target the same tree, even if the host also has WindShare.
+archive_command() {
+  if live_system; then
+    printf 'sudo '
+  elif [[ -n "$SYSTEM_ROOT" ]]; then
+    printf 'DESTDIR=%q ' "$SYSTEM_ROOT"
+  fi
+  printf '%q --%s' "$1" "$MODE"
 }
 
 detect_nautilus_ext_dir() {
@@ -197,6 +210,10 @@ inspect_archive() {
   local header
   check_parents
   check_package_ownership
+  if live_system && (( EUID != 0 )); then
+    trace "operation=$OPERATION decision=refuse reason=root_required euid=$EUID"
+    fail "System $OPERATION requires root privileges. Run: $(archive_command "$SCRIPT_DIR/${0##*/}")"
+  fi
   command -v sha256sum >/dev/null || fail "Cannot verify the archive without sha256sum."
   command -v flock >/dev/null || fail "Cannot serialize archive operations without flock."
   lock_archive

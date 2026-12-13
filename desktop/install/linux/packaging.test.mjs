@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -464,6 +464,10 @@ async function stageFixture(root, id) {
 
 const linuxOnly = { skip: process.platform !== 'linux' };
 
+function bashWord(value) {
+  return execFileSync('bash', ['-c', 'printf %q "$1"', 'test', value], { encoding: 'utf8' });
+}
+
 async function archiveFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'windshare-archive-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -501,6 +505,31 @@ async function archiveFixture(t) {
     activation: join(share, 'windshare', 'desktop', id.channel, 'supershare'),
   };
 }
+
+test('Live system archives require root before locking or creating installation files', linuxOnly, async t => {
+  if (process.geteuid() === 0) return t.skip('requires an unprivileged caller');
+  const { staging, install, uninstall, invoke, tools } = await archiveFixture(t);
+  // Ignore any local WindShare package and stop before host writes even if the check regresses.
+  const query = join(tools, 'dpkg-query');
+  await writeFile(query, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await appendFile(join(staging, 'installation.sh'), '\nlock_archive() { exit 2; }\n');
+
+  const live = (script, destdir = '') => invoke('-c', 'DESTDIR="$1" exec bash "$0" --system', script, destdir);
+  for (const [script, destdir] of [[install, ''], [uninstall, '/'], [install, '/.']]) {
+    const result = live(script, destdir);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /requires root/u);
+    assert.ok(result.stderr.includes(`sudo ${bashWord(script)} --system`), result.stderr);
+  }
+
+  if (existsSync('/var/lib/dpkg')) {
+    await writeFile(query, '#!/bin/sh\necho "windshare-desktop: /usr/bin/windshare"\n');
+    const result = live(uninstall);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /package manager/u);
+    assert.doesNotMatch(result.stderr, /sudo/u);
+  }
+});
 
 async function interruptArchive(tools, command, script) {
   const hook = join(tools, command);
@@ -727,7 +756,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     const staging = await stageFixture(root, id);
 
     // System mode: install only WindShare's 7 icons with 0644 and leave unrelated hicolor directories untouched.
-    const destdir = join(root, 'destdir');
+    const destdir = join(root, 'staging root');
     const unrelatedDir = join(destdir, 'usr', 'share', 'icons', 'hicolor', 'unrelated');
     const existingAppsDir = join(destdir, 'usr', 'share', 'icons', 'hicolor', '16x16', 'apps');
     await mkdir(unrelatedDir, { recursive: true });
@@ -743,6 +772,10 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);
+    const systemApp = join(destdir, 'usr', 'lib', id.installSubdir);
+    assert.equal((await stat(join(systemApp, '.archive-receipt'))).mode & 0o777, 0o600);
+    const remove = `DESTDIR=${bashWord(destdir)} ${bashWord(join(systemApp, 'uninstall.sh'))} --system`;
+    assert.ok(run.stdout.includes(remove), run.stdout);
     assert.equal((await stat(unrelatedDir)).mode & 0o777, 0o750);
     assert.equal((await stat(existingAppsDir)).mode & 0o777, 0o700);
     assert.equal((await stat(unrelatedIcon)).mode & 0o777, 0o600);
