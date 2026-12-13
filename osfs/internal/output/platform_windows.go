@@ -295,8 +295,8 @@ func verifyOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInfor
 	return info, nil
 }
 
-// Keep metadata query failures distinct from an observed unsafe entry. Only
-// the latter proves that a stage has been displaced during publication.
+// A failed metadata query cannot prove displacement. Publication and
+// cleanup need an observed unsafe entry to justify blocking the file.
 func inspectOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInformation, error) {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
@@ -475,20 +475,7 @@ func removeChild(parent *Dir, name string, isDir bool) error {
 }
 
 func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
-	h, err := ntCreateAt(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, windowsSyncFileOpts)
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(h)
-	info, err := inspectOpenHandle(h, false)
-	if err != nil {
-		return err
-	}
-	defer runtime.KeepAlive(expected)
-	if err := requireSameWindowsFile(windows.Handle(expected.Fd()), h, info); err != nil {
-		return err
-	}
-	return deleteOpenHandle(h)
+	return withVerifiedWindowsEntry(dir, name, expected, deleteOpenHandle)
 }
 
 func deleteOpenHandle(h windows.Handle) error {

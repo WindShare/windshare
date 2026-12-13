@@ -222,23 +222,62 @@ func TestPublicationRetryFailedFirstWrite(t *testing.T) {
 }
 
 func TestPublicationRetryDisplacedBeforeRetirement(t *testing.T) {
-	ctx := t.Context()
-	d := displaceDownload(t)
-	tx := d.begin(t, 0)
-	if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(d.part, filepath.Join(d.root, "moved-again.bin")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(d.part, []byte("replacement"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if settled, err := tx.Retire(ctx); err != nil || settled.Kind() != transfer.FileItemBlocked {
-		t.Fatalf("retire = %v, %v", settled.Kind(), err)
-	}
-	if got, err := os.ReadFile(d.part); err != nil || string(got) != "replacement" {
-		t.Fatalf("replacement = %q, %v", got, err)
+	for _, entry := range []string{"missing", "file", "directory", "symlink"} {
+		t.Run(entry, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			tx := d.begin(t, 0)
+			if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			// A durable checkpoint would otherwise allow reuse or cleanup on restart.
+			if _, err := tx.Checkpoint(ctx); err != nil {
+				t.Fatal(err)
+			}
+			moved := filepath.Join(d.root, "moved-again.bin")
+			if err := os.Rename(d.part, moved); err != nil {
+				t.Fatal(err)
+			}
+			switch entry {
+			case "file":
+				if err := os.WriteFile(d.part, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(d.part, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				// Following this link would make even the identity check succeed.
+				if err := os.Symlink(moved, d.part); err != nil {
+					t.Skipf("symlink creation unavailable: %v", err)
+				}
+			}
+
+			settled, err := tx.Retire(ctx)
+			if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+				t.Fatalf("retire = %v, %v, %v", settled.Kind(), reason, err)
+			}
+			if entry == "missing" {
+				if err := os.WriteFile(d.part, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.reopen(t, 1)
+			start, err := d.session.BeginFile(ctx, d.file)
+			blocked, _ := start.ImmediateSettlement()
+			if _, reason, ok := blocked.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+				t.Fatalf("reopen = %v, %v, %v", blocked.Kind(), reason, err)
+			}
+			if entry == "file" || entry == "missing" {
+				if got, err := os.ReadFile(d.part); err != nil || string(got) != "replacement" {
+					t.Fatalf("replacement = %q, %v", got, err)
+				}
+			}
+			if got, err := os.ReadFile(moved); err != nil || !bytes.Equal(got, []byte{1}) {
+				t.Fatalf("moved stage = %v, %v", got, err)
+			}
+		})
 	}
 }
 

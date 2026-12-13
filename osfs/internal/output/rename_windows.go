@@ -155,32 +155,38 @@ func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
 }
 
 func (s *stagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
-	original := windows.Handle(s.file.Fd())
-	defer runtime.KeepAlive(s.file)
 	return retryWindowsRename(func() error {
-		// Do not follow the writer to a new name. Pin the current entry against
-		// further moves only for this attempt, including the identity check.
-		h, err := ntCreateAtShared(s.dir, s.name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-			windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-				return errors.Join(errStageDisplaced, err)
-			}
-			return wrapAtError("openat", s.dir, s.name, err, false)
-		}
-		defer windows.CloseHandle(h)
-		candidate, err := inspectOpenHandle(h, false)
-		if err != nil {
-			if errors.Is(err, ErrUnsafeNamespace) {
-				return errors.Join(errStageDisplaced, err)
-			}
-			return err
-		}
-		if err := requireSameWindowsFile(original, h, candidate); err != nil {
-			return err
-		}
-		return renameHandle(h, parent, name, false)
+		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
+			return renameHandle(h, parent, name, false)
+		})
 	}, wait)
+}
+
+// Rename and deletion must never follow the writer to a new name. Deny
+// concurrent moves from the identity check through the mutation, releasing
+// the handle before any retry so the next attempt verifies the entry anew.
+func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate func(windows.Handle) error) error {
+	defer runtime.KeepAlive(expected)
+	h, err := ntCreateAtShared(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+			return errors.Join(errStageDisplaced, err)
+		}
+		return wrapAtError("openat", dir, name, err, false)
+	}
+	defer windows.CloseHandle(h)
+	candidate, err := inspectOpenHandle(h, false)
+	if err != nil {
+		if errors.Is(err, ErrUnsafeNamespace) {
+			return errors.Join(errStageDisplaced, err)
+		}
+		return err
+	}
+	if err := requireSameWindowsFile(windows.Handle(expected.Fd()), h, candidate); err != nil {
+		return err
+	}
+	return mutate(h)
 }
 
 // FILE_ID_INFO preserves all 128 bits on ReFS. A legacy index is useful
