@@ -4,13 +4,13 @@ use super::{
 };
 use crate::protocol::{self, EncodedMessage, MAX_MESSAGE_BYTES};
 use serde::de::DeserializeOwned;
-use std::time::Instant;
+use std::{os::windows::io::AsRawHandle, process::Child, time::Instant};
 use windows::{
     Win32::{
         Foundation::{
             ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
-            ERROR_PIPE_NOT_CONNECTED, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0,
-            WAIT_TIMEOUT,
+            ERROR_PIPE_NOT_CONNECTED, ERROR_PROCESS_ABORTED, ERROR_TIMEOUT, GENERIC_READ,
+            GENERIC_WRITE, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
@@ -23,13 +23,43 @@ use windows::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
                 PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
             },
-            Threading::{CreateEventW, WaitForSingleObject},
+            Threading::{CreateEventW, WaitForMultipleObjects, WaitForSingleObject},
         },
     },
     core::PCWSTR,
 };
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
+
+const CHILD_EXITED: WAIT_EVENT = WAIT_EVENT(WAIT_OBJECT_0.0 + 1);
+
+enum WaitFor<'a> {
+    Io,
+    IoOrChildExit(&'a Child),
+}
+
+impl WaitFor<'_> {
+    fn wait(self, event: &Handle, deadline: Instant) -> WAIT_EVENT {
+        let remaining = u32::try_from(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        )
+        .unwrap_or(u32::MAX - 1);
+        // SAFETY: both owners outlive the wait. Put I/O first so a completed
+        // connection wins when the process is also signalled.
+        unsafe {
+            match self {
+                Self::Io => WaitForSingleObject(event.raw(), remaining),
+                Self::IoOrChildExit(child) => WaitForMultipleObjects(
+                    &[event.raw(), HANDLE(child.as_raw_handle())],
+                    false,
+                    remaining,
+                ),
+            }
+        }
+    }
+}
 
 pub struct Pipe {
     handle: Handle,
@@ -78,7 +108,19 @@ impl Pipe {
     }
 
     pub fn accept(&self, deadline: Instant) -> windows::core::Result<()> {
-        match self.perform(deadline, |overlapped| {
+        self.accept_with(WaitFor::Io, deadline)
+    }
+
+    pub(super) fn accept_until_child_exit(
+        &self,
+        child: &Child,
+        deadline: Instant,
+    ) -> windows::core::Result<()> {
+        self.accept_with(WaitFor::IoOrChildExit(child), deadline)
+    }
+
+    fn accept_with(&self, wait_for: WaitFor<'_>, deadline: Instant) -> windows::core::Result<()> {
+        match self.perform(wait_for, deadline, |overlapped| {
             // SAFETY: perform keeps the OVERLAPPED alive through completion/cancellation.
             unsafe { ConnectNamedPipe(self.handle.raw(), Some(overlapped)) }
         }) {
@@ -130,7 +172,7 @@ impl Pipe {
 
     fn read(&self, mut bytes: &mut [u8], deadline: Instant) -> anyhow::Result<()> {
         while !bytes.is_empty() {
-            let read = self.perform(deadline, |overlapped| {
+            let read = self.perform(WaitFor::Io, deadline, |overlapped| {
                 // SAFETY: the slice and OVERLAPPED live until IO has settled.
                 unsafe { ReadFile(self.handle.raw(), Some(bytes), None, Some(overlapped)) }
             })?;
@@ -142,7 +184,7 @@ impl Pipe {
 
     fn write(&self, mut bytes: &[u8], deadline: Instant) -> anyhow::Result<()> {
         while !bytes.is_empty() {
-            let written = self.perform(deadline, |overlapped| {
+            let written = self.perform(WaitFor::Io, deadline, |overlapped| {
                 // SAFETY: the slice and OVERLAPPED live until IO has settled.
                 unsafe { WriteFile(self.handle.raw(), Some(bytes), None, Some(overlapped)) }
             })?;
@@ -154,6 +196,7 @@ impl Pipe {
 
     fn perform(
         &self,
+        wait_for: WaitFor<'_>,
         deadline: Instant,
         start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
     ) -> windows::core::Result<usize> {
@@ -171,19 +214,14 @@ impl Pipe {
         }
         let mut transferred = 0;
         if result.is_err() {
-            let remaining = u32::try_from(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u32::MAX - 1);
-            // SAFETY: the event and OVERLAPPED are retained until the kernel completes.
-            let wait = unsafe { WaitForSingleObject(event.raw(), remaining) };
+            let wait = wait_for.wait(&event, deadline);
             if wait != WAIT_OBJECT_0 {
-                let error = if wait == WAIT_TIMEOUT {
-                    windows::core::Error::from_hresult(ERROR_TIMEOUT.to_hresult())
-                } else {
-                    windows::core::Error::from_thread()
+                let error = match wait {
+                    WAIT_TIMEOUT => windows::core::Error::from_hresult(ERROR_TIMEOUT.to_hresult()),
+                    CHILD_EXITED => {
+                        windows::core::Error::from_hresult(ERROR_PROCESS_ABORTED.to_hresult())
+                    }
+                    _ => windows::core::Error::from_thread(),
                 };
                 // Cancellation must settle before stack buffers can be released.
                 // SAFETY: both operations refer to this still-live pending request.
@@ -196,7 +234,7 @@ impl Pipe {
                         true,
                     )
                 };
-                if wait == WAIT_TIMEOUT {
+                if matches!(wait, WAIT_TIMEOUT | CHILD_EXITED) {
                     // Completion can beat cancellation. Preserve an accepted client or
                     // transferred bytes, and never hide a broken pipe as an idle poll.
                     match completion {
