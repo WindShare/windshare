@@ -313,25 +313,43 @@ describe('FSA publication and recovery', () => {
     await reopened.close()
   })
 
-  it('rejects foreign or post-reopen 0-byte files while still rejecting unexpected files in a fresh session', async () => {
-    const { root, session, store } = await openFolderFixture()
-    // Fresh session must never reclaim an unexpected 0-byte entry created externally.
-    root.putUserFile('fresh', new Uint8Array(0), Date.now())
-    await expect(session.transferOutput.openFile({ ...request, fileId: 'fresh', path: ['fresh'] }, signal))
-      .rejects.toMatchObject({ fault: { code: 'target-collision' } })
-    expect(root.children.has('fresh')).toBe(true)
+  it('preserves an empty file already present at the first lookup in a fresh session', async () => {
+    const { root, session, open } = await openFolderFixture()
+    onTestFinished(() => session.close())
+    const existing = root.putUserFile('large', new Uint8Array(0), Date.now())
+    await expect(open('large')).rejects.toMatchObject({ fault: { code: 'target-collision' } })
+    expect(await root.getFileHandle('large')).toBe(existing)
+  })
 
+  it('allows one coarse timestamp tick before reservation but no grace period after reopen', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const { open, root, session, store } = await openFolderFixture()
+    const earliestMs = Date.now() - 2_000
+    await open('large')
+    const placeholder = await root.getFileHandle('large')
+    placeholder.lastModified = earliestMs
+    const older = root.putUserFile('older', new Uint8Array(0), earliestMs - 1)
+
+    vi.setSystemTime(Date.now() + 10_000)
     const reopened = await reopen(session, store)
-    // A 0-byte file created after reopenFSASession acquired the task lock cannot be a prior session's placeholder.
-    root.putUserFile('newer', new Uint8Array(0), Date.now() + 1_000)
-    await expect(reopened.transferOutput.openFile({ ...request, fileId: 'newer', path: ['newer'] }, signal))
-      .rejects.toMatchObject({ fault: { code: 'target-collision' } })
-    expect(root.children.has('newer')).toBe(true)
-    await reopened.close()
+    onTestFinished(() => reopened.close())
+    const newer = root.putUserFile('newer', new Uint8Array(0), Date.now() + 1)
+    for (const existing of [older, newer]) {
+      const { name } = existing
+      await expect(reopened.transferOutput.openFile({ ...request, fileId: name, path: [name] }, signal))
+        .rejects.toMatchObject({ fault: { code: 'target-collision' } })
+      expect(await root.getFileHandle(name)).toBe(existing)
+    }
+    const reclaimed = await reopened.transferOutput.openFile(request, signal)
+    await reclaimed.abort()
+    expect(root.children.has('large')).toBe(false)
   })
 })
 
 describe('FSA directory file creation', () => {
+  const TEN_MINUTES_MS = 10 * 60 * 1_000
+
   async function openFolderWithDiskTime(offsetMs: number, bytes = new Uint8Array(0)) {
     vi.useFakeTimers({ toFake: ['Date'] })
     onTestFinished(() => { vi.useRealTimers() })
@@ -347,7 +365,7 @@ describe('FSA directory file creation', () => {
     return fixture
   }
 
-  it.each([1_000, 2_000, -2_000])('publishes unchanged files with a %i ms disk offset', async offsetMs => {
+  it.each([5_000, TEN_MINUTES_MS, -TEN_MINUTES_MS])('publishes unchanged files with a %i ms disk offset', async offsetMs => {
     const { open, root, session, memory } = await openFolderWithDiskTime(offsetMs)
     const file = await open('large')
     await file.writeAt(0n, new Uint8Array(8).fill(7))
@@ -359,8 +377,8 @@ describe('FSA directory file creation', () => {
     expect(await memory.getFile(session.taskId, 'empty')).toMatchObject({ status: 'completed', size: 0n })
   })
 
-  it('keeps the first checkpoint resumable and removes only the cancelled placeholder on a fast disk', async () => {
-    const { open, root, session, store } = await openFolderWithDiskTime(1_000)
+  it('keeps the first checkpoint resumable and removes only the cancelled placeholder when disk time is ahead', async () => {
+    const { open, root, session, store } = await openFolderWithDiskTime(TEN_MINUTES_MS)
     const file = await open('large')
     await file.writeAt(0n, Uint8Array.of(1, 2))
     expect(await file.checkpoint(prefix, 'disconnect')).toBe('saved')
@@ -375,13 +393,9 @@ describe('FSA directory file creation', () => {
     expect([...(await root.getFileHandle('large')).bytes]).toEqual([1, 2])
   })
 
-  it.each([
-    { offsetMs: -2_001, size: 0 },
-    { offsetMs: 2_001, size: 0 },
-    { offsetMs: 0, size: 1 },
-  ])('refuses to adopt a competing file at create ($offsetMs ms, $size bytes)', async ({ offsetMs, size }) => {
-    const bytes = new Uint8Array(size).fill(9)
-    const { open, root, session, memory } = await openFolderWithDiskTime(offsetMs, bytes)
+  it('preserves non-empty files that appear between the missing-name probe and creation', async () => {
+    const bytes = Uint8Array.of(9)
+    const { open, root, session, memory } = await openFolderWithDiskTime(0, bytes)
     await expect(open('large')).rejects.toMatchObject({ fault: { code: 'target-collision' } })
     const physical = await root.getFileHandle('large')
     expect(physical.bytes).toEqual(bytes)
@@ -389,8 +403,8 @@ describe('FSA directory file creation', () => {
     expect(await memory.getFile(session.taskId, 'large')).toBeUndefined()
   })
 
-  it('protects an empty file edited inside the creation window on publish and abort', async () => {
-    const { open, root, session, memory } = await openFolderWithDiskTime(0)
+  it('detects a 1 ms change to a clock-skewed placeholder on publish and abort', async () => {
+    const { open, root, session, memory } = await openFolderWithDiskTime(-TEN_MINUTES_MS)
     const file = await open('large')
     await file.writeAt(0n, new Uint8Array(8))
     const physical = await root.getFileHandle('large')
@@ -493,7 +507,7 @@ describe('FSA placeholder verification', () => {
     await clean.session.close()
   })
 
-  it('preserves an empty file modified after the fresh reservation window', async () => {
+  it('preserves a fresh empty file whose modification time advanced during the write', async () => {
     const { session, memory, container, physical, writer } = await openPlaceholder('fresh', 'newer-empty', 2n)
     await writer.writeAt(0n, Uint8Array.of(1, 2))
     physical.overwriteExternally(new Uint8Array(0))

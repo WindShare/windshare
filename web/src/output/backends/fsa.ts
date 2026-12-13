@@ -40,9 +40,9 @@ import {
 import { destinationChanged, FSAOutputFile, readDestinationFingerprint, verifyExistingFSAFile, type FSAFileOrigin } from './fsa-file'
 import { FSAFileRecords } from './fsa-records'
 import {
-  buildFSATargetRecord, canClaimFSAPlaceholder, collectFSATopLevelClaims, ensureFSAPermission, openFSADirectory,
-  openFSAFile, openOrCreateFSAFile, reopenFSARootDirectory, reserveFSATarget, retainsFSAReservationClaim,
-  rollbackFSATaskTarget, rollbackReservedTarget, type FSADirectory, type FSAFileEntry,
+  buildFSATargetRecord, canReclaimFSAPlaceholder, collectFSATopLevelClaims, ensureFSAPermission, isEmptyFSAPlaceholder,
+  openFSADirectory, openFSAFile, openOrCreateFSAFile, reopenFSARootDirectory, reserveFSATarget,
+  retainsFSAReservationClaim, rollbackFSATaskTarget, rollbackReservedTarget, type FSADirectory, type FSAFileEntry,
 } from './fsa-reservation'
 import { nextFSALifecycle } from './fsa-settlement'
 import {
@@ -469,18 +469,19 @@ class FSASessionHandle implements OutputSessionHandle {
     const candidatePath = this.#displayPath(physicalPath)
     const releaseReserved = () => { this.#reservedPlaceholderActive = false }
     if (entry.kind === 'create-requested') {
+      if (target.singleFile && entry.handle.name !== target.reservedName) throw destinationChanged(candidatePath)
+      const fingerprint = await readDestinationFingerprint(entry.handle, candidatePath)
+      if (!isEmptyFSAPlaceholder(fingerprint)) {
+        emitOutputTrace(this.#diagnostics?.trace, 'output_reservation', {
+          backend: 'file_system_access', task_id: this.taskId, file_id: request.fileId,
+          transition: 'placeholder_conflict', reason: 'nonempty',
+        })
+        throw destinationChanged(candidatePath)
+      }
       if (!target.singleFile) {
-        const fingerprint = await readDestinationFingerprint(entry.handle, candidatePath)
-        if (!canClaimFSAPlaceholder(fingerprint, entry)) {
-          emitOutputTrace(this.#diagnostics?.trace, 'output_reservation', {
-            backend: 'file_system_access', task_id: this.taskId, file_id: request.fileId,
-            transition: 'placeholder_conflict', reason: fingerprint.size === 0 ? 'outside_creation_window' : 'nonempty',
-          })
-          throw destinationChanged(candidatePath)
-        }
         return { kind: 'placeholder', handle: entry.handle, origin: { kind: 'fresh-placeholder', fingerprint } }
       }
-      const fingerprint = await this.#refreshReservedFile(entry.handle, candidatePath)
+      await this.#refreshReservedFile({ handle: entry.handle, fingerprint })
       this.#reservedPlaceholderActive = true
       return {
         kind: 'placeholder',
@@ -574,7 +575,7 @@ class FSASessionHandle implements OutputSessionHandle {
     const reopenedAtMs = this.#reopenedAtMs
     return this.#serializePlaceholderClaim(async () => {
       const disk = await readDestinationFingerprint(handle, displayPath)
-      if (!canClaimFSAPlaceholder(disk, { kind: 'reopen', reservedAtMs, reopenedAtMs })) {
+      if (!canReclaimFSAPlaceholder(disk, { reservedAtMs, reopenedAtMs })) {
         throw destinationChanged(displayPath)
       }
       const ownerKind = await this.#files.findOwnerKind(handle, physicalPath).catch((cause: unknown) => {
@@ -622,23 +623,16 @@ class FSASessionHandle implements OutputSessionHandle {
     return matchesFSADiskFingerprint(disk, reserved.fingerprint)
   }
 
-  async #refreshReservedFile(handle: FileSystemFileHandle, displayPath: string): Promise<FSADiskFingerprint> {
+  async #refreshReservedFile(reservedFile: FSAReservedFile): Promise<void> {
     const target = this.#record.target
     if (!target.singleFile) throw new TypeError('Cannot refresh reserved file on a directory FSA task')
-    if (handle.name !== target.reservedName) throw destinationChanged(displayPath)
-    const fingerprint = await readDestinationFingerprint(handle, displayPath)
-    if (fingerprint.size !== 0) throw destinationChanged(displayPath)
     const nextRecord: FSATaskRecord = Object.freeze({
       ...this.#record,
-      target: Object.freeze({
-        ...target,
-        reservedFile: Object.freeze({ handle, fingerprint }),
-      }),
+      target: Object.freeze({ ...target, reservedFile: Object.freeze(reservedFile) }),
       updatedAt: Date.now(),
     })
     await this.#store.putTask(nextRecord)
     this.#record = nextRecord
-    return fingerprint
   }
 
   async #locateRecordedFile(parent: FSADirectory, leaf: string, record: ReceiveFileRecord): Promise<FileSystemFileHandle | undefined> {

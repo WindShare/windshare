@@ -13,8 +13,8 @@ import {
 } from './fsa-cleanup'
 import { SafeNameRegistry, decideCollisionName, deterministicSafeCandidates } from './safe-name'
 
-// Allow one coarse filesystem timestamp tick around creation on the storage device.
-const PLACEHOLDER_MTIME_SKEW_MS = 2_000
+// Coarse filesystem timestamps may round down to the tick before the task was reserved.
+const RECLAIM_MTIME_TOLERANCE_MS = 2_000
 const MAX_COLLISION_ATTEMPTS = 1_000
 const EMPTY_CLAIMED_NAMES: ReadonlySet<string> = new Set()
 
@@ -219,20 +219,22 @@ export async function openFSADirectory(
   }
 }
 
-type CreateRequest = Readonly<{ kind: 'create-requested'; requestedAtMs: number; acquiredAtMs: number }>
+export type FSAFileEntry = Readonly<{ kind: 'existing' | 'create-requested'; handle: FileSystemFileHandle }>
 
-export type FSAFileEntry = Readonly<{ handle: FileSystemFileHandle }> & (Readonly<{ kind: 'existing' }> | CreateRequest)
+// FSA creation is non-exclusive. After a missing-name probe, a racing empty file is
+// indistinguishable from our own on a skewed storage clock. Keep the exact fingerprint for later checks.
+export function isEmptyFSAPlaceholder(disk: FSADiskFingerprint): boolean {
+  return disk.size === 0
+}
 
-export function canClaimFSAPlaceholder(
+export function canReclaimFSAPlaceholder(
   disk: FSADiskFingerprint,
-  claim: CreateRequest | Readonly<{ kind: 'reopen'; reservedAtMs: number; reopenedAtMs: number }>,
+  { reservedAtMs, reopenedAtMs }: Readonly<{ reservedAtMs: number; reopenedAtMs: number }>,
 ): boolean {
-  if (disk.size !== 0) return false
-  // A create request can race another writer. On recovery, the task lock gives a strict cutoff:
-  // extending it could claim a user file added after this session reopened.
-  const earliest = claim.kind === 'reopen' ? claim.reservedAtMs : claim.requestedAtMs
-  const latest = claim.kind === 'reopen' ? claim.reopenedAtMs : claim.acquiredAtMs + PLACEHOLDER_MTIME_SKEW_MS
-  return disk.lastModified >= earliest - PLACEHOLDER_MTIME_SKEW_MS && disk.lastModified <= latest
+  // The task lock gives recovery a strict upper bound. A later file may belong to the user.
+  return isEmptyFSAPlaceholder(disk) &&
+    disk.lastModified >= reservedAtMs - RECLAIM_MTIME_TOLERANCE_MS &&
+    disk.lastModified <= reopenedAtMs
 }
 
 export async function openFSAFile(
@@ -259,9 +261,7 @@ export async function openOrCreateFSAFile(
   } catch (error) {
     if (!isMissingFSAEntry(error)) throw error
   }
-  const requestedAtMs = Date.now()
-  const handle = await parent.getFileHandle(name, { create: true })
-  return { kind: 'create-requested', handle, requestedAtMs, acquiredAtMs: Date.now() }
+  return { kind: 'create-requested', handle: await parent.getFileHandle(name, { create: true }) }
 }
 
 async function openSafeFSAFile(
@@ -421,8 +421,7 @@ async function reserveRootEntry(
     throw error
   }
   const fingerprint = await readFSADiskFingerprint(handle)
-  // An external writer can populate the same path after entryExists; never adopt non-empty bytes.
-  if (fingerprint.size !== 0) return 'exists'
+  if (!isEmptyFSAPlaceholder(fingerprint)) return 'exists'
   return { kind: 'file', handle, fingerprint }
 }
 
