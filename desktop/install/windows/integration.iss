@@ -77,12 +77,14 @@ begin
 end;
 
 function SaveProvider(const Name: String; var Failure: TFailureDetail): Boolean;
+var
+  Temp: String;
 begin
   Result := False;
   if ReplacedFile(GetFileAttributesW(IntegrationFile)) then
     Failure := FailureAt('check_integration_record')
-  else
-    Result := WriteSelector(Name, IntegrationFile, Failure);
+  else if StageSelector(Name, Temp, Failure) then
+    Result := ReplaceSelector(Temp, IntegrationFile, Failure);
   if Result then
   begin
     Provider.Source := psReceipt;

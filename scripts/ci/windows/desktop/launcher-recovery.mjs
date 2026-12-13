@@ -1,32 +1,36 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
-  appendFileSync, chmodSync, existsSync, readFileSync, readdirSync, unlinkSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { findInnoCompiler } from '../../../../desktop/install/windows/build-installer.mjs';
 import { fixture, preflightRejected, quiet, rollbackFailed, setupFailed } from './installer-fixture.mjs';
 
-function interruptPublication(root, install, name = 'interrupted') {
+const abruptExit = 89;
+
+function buildInterruptedSetup(root, name = 'interrupted') {
   const script = join(root, 'test.iss');
-  const crash = join(root, name + '.exe');
-  const abruptExit = 89;
   // Bypass normal cleanup to exercise the actual journal on both sides of the selector switch.
   const source = readFileSync(script, 'utf8').replace(/^OutputBaseFilename=.*$/mu, 'OutputBaseFilename=' + name);
   writeFileSync(script, source.replace(/#include "([^"]+activation\.iss)"/u, (_, path) =>
     "procedure ExitFixture(Code: LongWord); external 'ExitProcess@kernel32.dll stdcall';\n" +
+    "procedure InterruptAt(Point: String);\nbegin\n" +
+    "  if ExpandConstant('{param:CUT|}') = Point then ExitFixture(" + abruptExit + ");\nend;\n" +
     readFileSync(path, 'utf8')
-      .replace('Result := cfSelector;', "$& if ExpandConstant('{param:CUT|}') = 'before' then ExitFixture(" + abruptExit + ');')
-      .replace('Result := cfNone;', 'ExitFixture(' + abruptExit + '); $&')));
+      .replace('Result := SwitchRuntime(Failure);', "InterruptAt('launcher'); $&")
+      .replace('RecordPublication(PublicationInProgress)', "((ExpandConstant('{param:CUT|}') <> 'record') and $&)")
+      .replace('if ReplaceSelector(', "InterruptAt('before'); $&")
+      .replace('Result := cfNone;', "begin InterruptAt('after'); $& end;")));
   execFileSync(findInnoCompiler(), ['/Q', script], quiet);
-  return point => install(crash, abruptExit, '/CUT=' + point);
+  return join(root, name + '.exe');
 }
 
 export function verifyInterruptedLauncher(t) {
   const { app, root, build, dir, install, pending, problem, selector } = fixture(t);
   const invalid = build('2.1.0.0', 'invalid');
   const next = build('2.0.0.0', 'good');
-  const interrupt = interruptPublication(root, install);
+  const interrupted = buildInterruptedSetup(root);
 
   install(build('1.0.0.0', 'initial'));
   const previous = dir();
@@ -35,7 +39,14 @@ export function verifyInterruptedLauncher(t) {
   const original = Buffer.concat([replacement, Buffer.from('old launcher')]);
   writeFileSync(launcher, original);
   unlinkSync(join(previous, 'windshare.exe'));
-  interrupt('before');
+  const denied = problem(install(interrupted, setupFailed, '/CUT=record'));
+  assert.equal(denied.reason, 'publication_record_failed');
+  assert.equal(denied.recovery, 'restored');
+  assert.deepEqual(readFileSync(launcher), original);
+  assert.equal(dir(), previous);
+  assert.ok(!existsSync(pending));
+
+  install(interrupted, abruptExit, '/CUT=before');
   assert.equal(dir(), previous);
   assert.deepEqual(readFileSync(launcher), replacement);
   const snapshot = readFileSync(pending, 'utf8');
@@ -82,32 +93,36 @@ export function verifyLauncherRepairs(t) {
   const initial = build('1.0.0.0', 'initial');
   appendFileSync(staged, 'second launcher');
   const next = build('2.0.0.0', 'next');
-  const interrupt = interruptPublication(root, install);
+  const interrupted = buildInterruptedSetup(root);
   appendFileSync(staged, 'third launcher');
   const third = build('3.0.0.0', 'third');
-  const interruptThird = interruptPublication(root, install, 'interrupted-third');
+  const interruptedThird = buildInterruptedSetup(root, 'interrupted-third');
   const invalid = build('3.1.0.0', 'invalid');
 
   install(initial);
   const previous = dir();
   const original = readFileSync(launcher);
-  interrupt('before');
+  install(interrupted, abruptExit, '/CUT=before');
   const replacement = readFileSync(launcher);
   assert.notDeepEqual(replacement, original);
   const versions = join(app, 'versions');
-  const interrupted = readdirSync(versions);
+  const retainedVersions = readdirSync(versions);
 
   // Block both recovery and publication. Neither a no-op nor a failed rename
   // may promote the interrupted launcher to the rollback target.
   chmodSync(launcher, 0o444);
   chmodSync(selector, 0o444);
   try {
-    for (const [setup, reason] of [[next, 'selector_replace_failed'], [third, 'launcher_replace_failed']]) {
-      const failure = problem(install(setup, rollbackFailed));
+    for (const [setup, reason, ...args] of [
+      [interrupted, 'publication_record_failed', '/CUT=record'],
+      [next, 'selector_replace_failed'],
+      [third, 'launcher_replace_failed'],
+    ]) {
+      const failure = problem(install(setup, rollbackFailed, ...args));
       assert.equal(failure.reason, reason);
       assert.equal(failure.recovery, 'launcher_failed');
       assert.ok(existsSync(pending));
-      assert.deepEqual(readdirSync(versions), interrupted);
+      assert.deepEqual(readdirSync(versions), retainedVersions);
     }
   } finally {
     chmodSync(launcher, 0o666);
@@ -117,7 +132,7 @@ export function verifyLauncherRepairs(t) {
   assert.deepEqual(readFileSync(launcher), original);
   assert.ok(!existsSync(pending));
 
-  interrupt('before');
+  install(interrupted, abruptExit, '/CUT=before');
   const backup = join(app, 'versions', readFileSync(pending, 'utf8').split(/\r?\n/u)[1], 'launcher.previous');
   writeFileSync(backup, 'damaged');
   chmodSync(selector, 0o444);
@@ -130,7 +145,7 @@ export function verifyLauncherRepairs(t) {
   } finally { chmodSync(selector, 0o666); }
 
   // A second crash leaves both swaps to undo once the original backup is available.
-  interruptThird('before');
+  install(interruptedThird, abruptExit, '/CUT=before');
   assert.deepEqual(readFileSync(launcher), readFileSync(staged));
   writeFileSync(backup, original);
   assert.equal(problem(install(invalid, setupFailed)).recovery, 'restored');
@@ -139,9 +154,9 @@ export function verifyLauncherRepairs(t) {
 
   // An unchanged launcher can still commit a fresh generation. A crash before
   // registry mirroring must replay that publication even with recovery blocked.
-  interrupt('before');
+  install(interrupted, abruptExit, '/CUT=before');
   chmodSync(launcher, 0o444);
-  try { interrupt('after'); } finally { chmodSync(launcher, 0o666); }
+  try { install(interrupted, abruptExit, '/CUT=after'); } finally { chmodSync(launcher, 0o666); }
   assert.notEqual(dir(), previous);
   install(initial, preflightRejected);
   const published = execFileSync('reg.exe', ['query', uninstallKey, '/v', 'WindSharePublishedGeneration', '/reg:64'], quiet);
@@ -150,4 +165,45 @@ export function verifyLauncherRepairs(t) {
   assert.deepEqual(readFileSync(launcher), replacement);
   assert.ok(!existsSync(pending));
   assert.deepEqual(readdirSync(versions), [basename(dir())]);
+}
+
+export function verifySelectorRecovery(t) {
+  const { app, root, build, install, selector, pending, assertDesktopTask } = fixture(t);
+  const older = build('1.0.0.0', 'older');
+  const setup = build('2.0.0.0', 'good');
+  const interrupted = buildInterruptedSetup(root);
+  const launcher = join(app, 'windshare.exe');
+
+  install(interrupted, abruptExit, '/CUT=launcher', '/MERGETASKS=desktopicon');
+  assert.ok(!existsSync(selector) && existsSync(launcher));
+  const first = install(setup);
+  assert.match(first, /event=desktop_recovery\b.*recovery=removed\b/u);
+  assert.match(first, /event=desktop_completed\b.*action=install\b/u);
+  assertDesktopTask(false);
+
+  unlinkSync(selector);
+  appendFileSync(launcher, 'installed launcher');
+  install(interrupted, abruptExit, '/CUT=launcher', '/MERGETASKS=desktopicon');
+  assert.match(install(older, preflightRejected), /reason=downgrade\b/u);
+  assertDesktopTask(false);
+  assert.match(install(setup), /event=desktop_completed\b.*action=repair\b/u);
+  assert.ok(!existsSync(pending));
+
+  // Rebuilding a missing folder also starts from registry history alone.
+  install(older, 0, '/ALLOWDOWNGRADE=1');
+  const backup = join(root, 'original');
+  renameSync(app, backup);
+  try {
+    install(interrupted, abruptExit, '/CUT=launcher', '/REPLACEUNAVAILABLE=1');
+    assert.ok(!existsSync(selector));
+    assert.match(install(interrupted, abruptExit, '/CUT=after'), /action=upgrade\b.*installed=1\.0\.0\.0\b/u);
+    assert.match(readFileSync(selector, 'utf8'), /^2\.0\.0\.0-/u);
+
+    // Losing the selector after a switch must not authorize rollback to 1.0.
+    unlinkSync(selector);
+    assert.match(install(older, preflightRejected), /reason=version_unknown\b/u);
+    assert.ok(existsSync(pending));
+  } finally {
+    if (!existsSync(app)) renameSync(backup, app);
+  }
 }

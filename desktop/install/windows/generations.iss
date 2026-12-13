@@ -66,19 +66,23 @@ begin
     Failure := Win32Failure(Step, DLLGetLastError);
 end;
 
-function WriteSelector(const Name, Destination: String; var Failure: TFailureDetail): Boolean;
-var
-  Temp: String;
+function StageSelector(const Name: String; var Temp: String; var Failure: TFailureDetail): Boolean;
 begin
-  // A reader sees either complete generation. Never truncate the live selector in place.
   // A recovered Explorer provider may live in an older, user-modified folder.
   // Always stage writes in the fresh candidate directory.
   Temp := Payload(Candidate) + '\active.tmp';
   Result := SaveStringToFile(Temp, AnsiString(Name), False);
   if not Result then
-    Failure := FailureAt('stage_selector')
-  else
-    Result := ReplaceStagedFile(Temp, Destination, 'replace_selector', Failure);
+  begin
+    Failure := FailureAt('stage_selector');
+    DeleteFile(Temp);
+  end;
+end;
+
+function ReplaceSelector(const Temp, Destination: String; var Failure: TFailureDetail): Boolean;
+begin
+  // A reader must always see a complete generation, even during a repair.
+  Result := ReplaceStagedFile(Temp, Destination, 'replace_selector', Failure);
   if not Result then
     DeleteFile(Temp);
 end;

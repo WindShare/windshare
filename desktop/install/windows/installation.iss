@@ -102,8 +102,6 @@ begin
   Result := True;
 end;
 
-// A process exit between the selector swap and its history update must never
-// leave an old "never published" exemption for a subsequently damaged install.
 function RecordPublication(const Value: String): Boolean;
 begin
   Result := RegWriteStringValue(HKCU, UninstallKey, PublishedValue, Value);

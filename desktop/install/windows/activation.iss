@@ -44,7 +44,7 @@ begin
   Result := (Pending.CandidateGeneration <> Candidate) or not FileExists(PendingFile);
   // A pending selector alone does not pin another full payload on every retry.
   // Keep the candidate on an ambiguous commit or while it holds a needed backup.
-  if Result or not (CommitFailure in [cfLauncher, cfSelector]) or
+  if Result or not (CommitFailure in [cfRecord, cfLauncher, cfSelector]) or
     (Pending.Rollback.BackupGeneration = Candidate) then
     Exit;
   Result := (Pending.Repair.BackupGeneration <> Candidate) or
@@ -72,8 +72,36 @@ begin
     Trace('verification', 'candidate=' + Candidate + FailureFields(Failure, ''));
 end;
 
+function SwitchRuntime(var Failure: TFailureDetail): TCommitFailure;
+var
+  Temp: String;
+begin
+  Result := cfSelector;
+  if not StageSelector(Candidate, Temp, Failure) then
+    Exit;
+  // Only the rename can publish the runtime. Invalidate the old history at
+  // that boundary in case the new selector is lost before we can record it.
+  if not RecordPublication(PublicationInProgress) then
+  begin
+    DeleteFile(Temp);
+    Result := cfRecord;
+    Exit;
+  end;
+  if ReplaceSelector(Temp, ActiveFile, Failure) then
+    Result := cfNone;
+end;
+
 function CommitCandidate(var Failure: TFailureDetail): TCommitFailure;
 begin
+  // Inno rebuilt the uninstall key. Without a live selector, recovery needs
+  // the previous generation to corroborate the journal even during the probe.
+  if Publication = pubRecorded then
+  begin
+    Result := cfRecord;
+    if not RecordPublication(BeforeInstall.History) then
+      Exit;
+    Trace('publication_history_preserved', 'generation=' + BeforeInstall.History);
+  end;
   Result := cfVerification;
   if not VerifyCandidate(Failure) then
     Exit;
@@ -81,20 +109,14 @@ begin
   Result := cfBusy;
   if not WaitForInstallation('', True) then
     Exit;
-  Result := cfRecord;
-  if not RecordPublication(PublicationInProgress) then
-    Exit;
   Result := cfLauncher;
   if not PublishLauncher(Failure) then
     Exit;
-  Result := cfSelector;
-  if not WriteSelector(Candidate, ActiveFile, Failure) then
-  begin
+  Result := SwitchRuntime(Failure);
+  if Result = cfNone then
+    DiscardLauncherBackups
+  else
     RestoreLauncher;
-    Exit;
-  end;
-  Result := cfNone;
-  DiscardLauncherBackups;
 end;
 
 function CommitReason: String;

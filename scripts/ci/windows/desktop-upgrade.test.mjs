@@ -17,7 +17,7 @@ import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/pl
 import {
   assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
-import { verifyInterruptedLauncher, verifyLauncherRepairs } from './desktop/launcher-recovery.mjs';
+import { verifyInterruptedLauncher, verifyLauncherRepairs, verifySelectorRecovery } from './desktop/launcher-recovery.mjs';
 
 test('Setup accepts the same generation names as the launcher', { skip: process.platform !== 'win32' }, t => {
   const root = mkdtempSync(join(tmpdir(), 'windshare-generations-'));
@@ -482,6 +482,10 @@ test('interrupted launcher replacement only rolls back verified transaction file
 test('launcher recovery survives failed repairs until rollback or a committed switch', {
   skip: process.platform !== 'win32',
 }, verifyLauncherRepairs);
+
+test('interrupted activation without a selector preserves the last published version', {
+  skip: process.platform !== 'win32',
+}, verifySelectorRecovery);
 
 test('interrupted first extraction can be retried, uninstalled and installed again in place', {
   skip: process.platform !== 'win32',
