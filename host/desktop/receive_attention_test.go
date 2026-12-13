@@ -903,6 +903,8 @@ func TestReceiveNonIdleNonRetryableProjectionRetainsCheckpointsWithoutAutoDiscar
 			var opID receivecontract.OperationID
 			opID[0] = 0xeb
 			tc.input.Operation = opID
+			// A known instance makes share-stop propagation visit the settling transfer too.
+			tc.input.ShareInstance = catalog.ShareInstance{0xec}
 			tc.input.Destination = filepath.Join(destRoot, "photo.jpg")
 			settled, settleErr := engine.SettleReceive(tc.input)
 			if settleErr != nil {

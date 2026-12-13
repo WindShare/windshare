@@ -584,16 +584,16 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 }
 
 func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot) {
-	// Until an explicit resume acquires its operation, the attempt has no
-	// progress of its own. Zero counters must not erase the last checkpoint
-	// or turn the next retry into automatic selection of a sibling task.
+	// Until a resume opens the selected operation, zero counters describe only
+	// this attempt. Even when retry is impossible, the previous checkpoint
+	// still needs inspection or cleanup unless lookup found no match.
 	if tr.activeAdmission == engine.ReceiveResumeExisting && tr.hasRetainedCheckpoint && snap.Operation.IsZero() {
 		if snap.Result == nil {
 			return
 		}
 		rec := snap.Result.Value.Recovery
 		failure, _ := errors.AsType[engine.ReceiveFailure](snap.Result.Err)
-		if rec.Retention == engine.ReceiveRetentionNone && rec.Retryable() && failure.Code != engine.ReceiveFailureRetainedOutputMissing {
+		if rec.Retention == engine.ReceiveRetentionNone && failure.Code != engine.ReceiveFailureRetainedOutputMissing {
 			return
 		}
 	}
@@ -617,12 +617,8 @@ func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot
 }
 
 func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
-	// Terminal settlement: detach from session exactly once and freeze terminal flags.
-	tr.task = nil
-	tr.activeAdmission = 0
-	tr.bytesPerSecond = 0
-	a.detachTransferSessionLocked(tr)
-
+	// Share-stop propagation retires idle checkpoints. Keep this task active
+	// until its own inspection and cleanup verdicts are known.
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	tr.hasSourceDrift = rec.HasSourceDrift()
@@ -649,13 +645,18 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	cleanupErr := receiveCleanupFailure(result)
 
 	a.applyReceiveOutcomeLocked(tr, result, primaryErr, cleanupErr)
+	tr.task = nil
+	tr.activeAdmission = 0
+	tr.bytesPerSecond = 0
+	a.detachTransferSessionLocked(tr)
+
 	if tr.continuation == ReceiveContinuationSourceChanged &&
 		tr.state != ReceiveTransferCancelled &&
 		tr.state != ReceiveTransferCompleted &&
 		a.isSingleFileTransferLocked(tr) {
 		a.markSingleFileSourceChangedLocked(tr.shareInstance, tr.sessionID, "transfer")
 	}
-	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" {
+	if tr.continuation == ReceiveContinuationShareStopped {
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
 	a.scheduleRetainedRefreshLocked()

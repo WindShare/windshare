@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -67,6 +68,102 @@ func TestResumeAfterBusyPreparationKeepsSelectedOperation(t *testing.T) {
 	if req.Admission != engine.ReceiveResumeExisting || req.OperationID != id {
 		t.Fatalf("retry would fall back to a different download: admission=%v id=%x", req.Admission, req.OperationID)
 	}
+}
+
+func TestResumePreparationSettlesExistingCheckpoint(t *testing.T) {
+	const published, staged = 30 << 20, 20 << 20
+	root := t.TempDir()
+	id := receivecontract.OperationID{0x46}
+	destination := filepath.Join(root, "photos-2")
+	settle := func(t *testing.T, result engine.TaskResult[engine.ReceiveResult]) (ReceiveView, int32) {
+		t.Helper()
+		var discards atomic.Int32
+		app := newApplication("sess", dependencies{
+			defaultFrontend: "https://front.example",
+			log:             func(string, any) {},
+			close:           func(context.Context) error { return nil },
+			discardReceive: func(_ context.Context, dir string, op receivecontract.OperationID) (recovery.DiscardReport, error) {
+				if dir != root || op != id {
+					t.Errorf("discard targeted %q / %x, want %q / %x", dir, op, root, id)
+				}
+				discards.Add(1)
+				return recovery.DiscardReport{ID: op, Status: recovery.Discarded}, nil
+			},
+		})
+		t.Cleanup(func() { _ = app.close() })
+		tr := newReceiveTransferFromRetained(&retainedReceiveRecord{
+			root: root, opID: id, shareInstance: catalog.ShareInstance{1},
+			physicalName: "photos-2", publishedFiles: 2, publishedBytes: published, stagedBytes: staged,
+		})
+		task := newFakeReceiveTask("resume", root)
+		tr.task, tr.activeAdmission, tr.state = task, engine.ReceiveResumeExisting, ReceiveTransferPreparing
+		task.finish(result)
+		app.mu.Lock()
+		app.receives[tr.id] = tr
+		app.applyReceiveTaskSnapshotLocked(tr, task, task.Snapshot())
+		app.mu.Unlock()
+		app.work.Wait()
+		return projectReceiveView(tr), discards.Load()
+	}
+
+	var stopped engine.TaskResult[engine.ReceiveResult]
+	stopped.Outcome = engine.OutcomeFailed
+	stopped.FailureClass = engine.FailureNetwork
+	stopped.Err = engine.ReceiveFailure{Code: engine.ReceiveFailureShareStopped}
+	stopped.Value.Recovery = engine.ReceiveRecoveryOutcome{
+		Reason: engine.ReceiveRecoveryTransferFailure, ShareStop: engine.ReceiveShareStopSender,
+	}
+
+	t.Run("share stopped retires only unfinished data", func(t *testing.T) {
+		view, discards := settle(t, stopped)
+		if discards != 1 || view.State != ReceiveTransferPartial || view.Continuation != ReceiveContinuationShareStopped ||
+			view.Destination != destination || view.PublishedFiles != 2 || view.PublishedBytes != published ||
+			view.CompletedBytes != published || view.RestartReusableBytes != 0 ||
+			view.CanResume || view.CanRedownload || view.CanDiscard || !view.CanDismiss {
+			t.Fatalf("discards=%d, want one retirement and only published progress: %+v", discards, view)
+		}
+	})
+
+	t.Run("output inspection takes precedence over share stop", func(t *testing.T) {
+		result := stopped
+		result.CleanupError = errors.New("output close failed")
+		result.CleanupClass = engine.FailureLocal
+		result.Value.CleanupScope = engine.ReceiveCleanupOutput
+		result.Value.Recovery = result.Value.Recovery.WithInspectionRequired()
+		view, discards := settle(t, result)
+		if discards != 0 || view.State != ReceiveTransferFailed || view.Continuation != ReceiveContinuationShareStopped ||
+			view.CleanupError == nil || view.CompletedBytes != published+staged || view.RestartReusableBytes != 0 ||
+			view.CanResume || view.CanRedownload || !view.CanDiscard || view.CanDismiss {
+			t.Fatalf("discards=%d, want inspection without retirement: %+v", discards, view)
+		}
+	})
+
+	t.Run("inspection retains the selected operation", func(t *testing.T) {
+		var result engine.TaskResult[engine.ReceiveResult]
+		result.Outcome = engine.OutcomeFailed
+		result.FailureClass = engine.FailureLocal
+		result.Err = engine.ReceiveFailure{Code: engine.ReceiveFailureOutputNeedsAttention}
+		result.Value.BlockingOperation = id
+		result.Value.Recovery.Reason = engine.ReceiveRecoveryOutputAttention
+		view, discards := settle(t, result)
+		if discards != 0 || view.ReceiveOperationID != encodeIdentity(id[:]) || view.Destination != destination ||
+			view.PublishedFiles != 2 || view.CompletedBytes != published+staged || view.RestartReusableBytes != 0 ||
+			view.CanResume || !view.CanRedownload || !view.CanDiscard || view.CanDismiss {
+			t.Fatalf("discards=%d, want owned checkpoint pending inspection: %+v", discards, view)
+		}
+	})
+
+	t.Run("no matching operation releases the checkpoint claim", func(t *testing.T) {
+		var result engine.TaskResult[engine.ReceiveResult]
+		result.Outcome = engine.OutcomeFailed
+		result.FailureClass = engine.FailureLocal
+		result.Err = errors.Join(engine.ReceiveFailure{Code: engine.ReceiveFailureRetainedOutputMissing}, errors.New("no matching operation"))
+		result.Value.Recovery.Reason = engine.ReceiveRecoveryTransferFailure
+		view, discards := settle(t, result)
+		if discards != 0 || view.CanDiscard || !view.CanDismiss || view.CompletedBytes != 0 || view.PublishedFiles != 0 {
+			t.Fatalf("discards=%d, want no claim on missing checkpoint: %+v", discards, view)
+		}
+	})
 }
 
 func TestBlockedPreparationSettlesFailedHonestlyAndDefersSubsequentDownloadToRetained(t *testing.T) {
