@@ -546,7 +546,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          archives=(dist/desktop/windshare-darwin-*-debug.tar.gz)
+          archives=(dist/desktop/windshare-desktop-dev-darwin-*-debug.tar.gz)
           test "${#archives[@]}" -eq 1
           archive="${archives[0]}"
           expected_sha="$(tr -d '[:space:]' < "${archive}.sha256")"

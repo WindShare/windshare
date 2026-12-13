@@ -7,7 +7,7 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 - Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user without administrator privileges. Use **Location** to choose an empty folder on another drive. Updates reuse your folder and options.
 - Install the [CLI](#release-archives) separately. Both apps share account and relay settings by default. Updating or uninstalling Desktop leaves the CLI, PATH and firewall settings intact.
 - On x64 Windows, Classic enables **Share with WindShare** for files, folders, and mixed selections by default. Find it in the right-click menu on Windows 10 or under **Show more options** on Windows 11.
-- On Windows 11 Arm64, the x64 installer keeps an existing native menu but can?t add one. You can always drag files or folders into WindShare.
+- On Windows 11 Arm64, the x64 installer keeps an existing native menu but can't add one. You can always drag files or folders into WindShare.
 - Signed Sparse Package builds provide the Windows 11 top-level menu and Windows Share.
 - Run the same installer to repair Desktop without losing settings or SuperShare activation. If the installed version is newer or cannot be verified, release installers require `/ALLOWDOWNGRADE=1` to replace it.
 - If the installation folder was deleted and its parent is still available, confirm reinstallation at the same path.

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { desktopArtifacts, windowsInstallerArtifacts } from './build.mjs';
@@ -11,6 +14,24 @@ const compilerArtifact = (packageId, name, kind, executable, isTest = false) => 
 const hostArtifact = compilerArtifact(hostPackage, 'windshare_host', 'lib', null);
 const hostBuild = outDir => ({
   reason: 'build-script-executed', package_id: hostPackage, out_dir: outDir,
+});
+
+test('desktop commands run through a linked checkout', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'windshare-entry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const link = join(dir, 'desktop');
+  await symlink(import.meta.dirname, link, process.platform === 'win32' ? 'junction' : 'dir');
+
+  // Invalid arguments reach each command's own validation without starting a native build.
+  for (const [entry, args, expected] of [
+    ['build.mjs', [], /Expected a Cargo build command/u],
+    ['package.mjs', ['invalid'], /Expected debug or release profile/u],
+  ]) {
+    const result = spawnSync(process.execPath, [join(link, entry), ...args], { encoding: 'utf8' });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, entry);
+    assert.match(result.stderr, expected);
+  }
 });
 
 test('Explorer DLL selection follows matching Cargo artifact, excluding tests and import libraries', () => {

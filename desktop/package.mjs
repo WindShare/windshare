@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
 import { stageLicenses } from './install/licenses.mjs';
@@ -19,8 +18,10 @@ import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs'
 
 const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
+const HOST_CHECK_TIMEOUT_MS = 60_000;
+const HOST_CHECK_STDERR_TAIL_CHARS = 4096;
 
-const desktop = dirname(fileURLToPath(import.meta.url));
+const desktop = import.meta.dirname;
 const root = dirname(desktop);
 
 function parseBooleanEnv(name, raw, defaultValue) {
@@ -38,6 +39,19 @@ function parseChecksumManifestName(raw) {
     throw new Error(`Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST filename: "${trimmed}"`);
   }
   return trimmed;
+}
+
+function archiveFilename(platform, profile, identity) {
+  if (!identity) throw new Error(`Unsupported desktop platform: ${platform}`);
+  const target = `${platform}-${identity.architecture}`;
+  // Generated development versions change every two seconds. Local rebuilds replace one archive.
+  if (identity.channel === 'development') {
+    return `windshare-desktop-dev-${target}-${profile}.tar.gz`;
+  }
+  // The macOS display version omits the optional fourth component.
+  const version = platform === 'darwin' ? identity.bundleVersion : identity.version;
+  const suffix = profile === 'debug' ? '-debug' : '';
+  return `windshare-desktop-v${version}-${target}${suffix}.tar.gz`;
 }
 
 export function resolveDesktopPackagingPlan({
@@ -120,11 +134,10 @@ export function resolveDesktopPackagingPlan({
 
   return {
     platform,
-    arch,
     profile,
     cargo,
     outDir,
-    includeArchive,
+    archiveName: includeArchive ? archiveFilename(platform, profile, linuxConfig ?? macosConfig?.appIdentity) : null,
     includeDeb,
     checksumManifestName,
     windows,
@@ -163,14 +176,29 @@ function buildPackageReadme(platform) {
   return lines.join('\n') + '\n';
 }
 
+export function verifyPackagedHost(executable, staging, run = spawnSync) {
+  const { error, status, signal, stderr } = run(executable, ['--host-check'], {
+    cwd: staging, timeout: HOST_CHECK_TIMEOUT_MS, encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  if (!error && status === 0) return;
+
+  const reason = [
+    error?.message,
+    status != null && `exit ${status}`,
+    signal && `signal ${signal}`,
+  ].filter(Boolean).join(', ');
+  const detail = stderr?.trim().slice(-HOST_CHECK_STDERR_TAIL_CHARS);
+  const message = `Packaged --host-check failed (${reason})`;
+  throw new Error(detail ? `${message}\n${detail}` : message, error && { cause: error });
+}
+
 async function packageDesktop(plan) {
   const {
     platform,
-    arch,
     profile,
     cargo,
     outDir,
-    includeArchive,
+    archiveName,
     includeDeb,
     checksumManifestName,
     windows,
@@ -289,12 +317,15 @@ async function packageDesktop(plan) {
       await stageLinuxInstaller(staging, linuxConfig);
     }
 
-    const check = spawnSync(hostCheckExecutable, ['--host-check'], { cwd: staging, timeout: 60_000 });
-    if (check.error || check.status !== 0) throw check.error ?? new Error('Packaged host check failed');
+    verifyPackagedHost(hostCheckExecutable, staging);
 
-    if (includeArchive) {
-      archive = join(outDir, `windshare-${platform}-${arch}-${profile}.tar.gz`);
-      const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], { stdio: 'inherit' });
+    if (archiveName) {
+      archive = join(outDir, archiveName);
+      // Keep AppleDouble metadata out of the archive without changing the signing environment.
+      const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], {
+        stdio: 'inherit',
+        env: platform === 'darwin' ? { ...process.env, COPYFILE_DISABLE: '1' } : process.env,
+      });
       if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
       hash = await recordArtifactChecksum(archive);
     }
@@ -338,13 +369,6 @@ async function packageDesktop(plan) {
   }));
 }
 
-function isEntrypoint(metaUrl) {
-  if (!process.argv[1]) return false;
-  const entry = resolve(process.argv[1]);
-  const self = fileURLToPath(metaUrl);
-  return process.platform === 'win32' ? entry.toLowerCase() === self.toLowerCase() : entry === self;
-}
-
-if (isEntrypoint(import.meta.url)) {
+if (import.meta.main) {
   await packageDesktop(resolveDesktopPackagingPlan());
 }

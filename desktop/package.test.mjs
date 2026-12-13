@@ -1,6 +1,38 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveDesktopPackagingPlan } from './package.mjs';
+import { resolveDesktopPackagingPlan, verifyPackagedHost } from './package.mjs';
+
+test('development archives replace local builds while releases distinguish versions and debug builds', () => {
+  const archive = (platform, arch, channel, profile, version) => resolveDesktopPackagingPlan({
+    platform, arch, argv: [profile], hasDpkgDebFn: () => false,
+    env: { WINDSHARE_INSTALL_CHANNEL: channel, WINDSHARE_PACKAGE_VERSION: version },
+  }).archiveName;
+  for (const version of [undefined, '1.2.3.4', '1.2.3.5']) {
+    assert.equal(archive('darwin', 'arm64', 'development', 'debug', version),
+      'windshare-desktop-dev-darwin-arm64-debug.tar.gz');
+  }
+  assert.equal(archive('darwin', 'arm64', 'release', 'release', 'v1.2.3.4'),
+    'windshare-desktop-v1.2.3.4-darwin-arm64.tar.gz');
+  assert.equal(archive('linux', 'x64', 'release', 'release', '1.2.3'),
+    'windshare-desktop-v1.2.3-linux-x64.tar.gz');
+  assert.equal(archive('linux', 'x64', 'release', 'debug', '1.2.3'),
+    'windshare-desktop-v1.2.3-linux-x64-debug.tar.gz');
+});
+
+test('packaged host failures retain exit context and only the tail of stderr', () => {
+  const verify = result => verifyPackagedHost('windshare', 'stage', () => result);
+  verify({ status: 0, stderr: 'warning' });
+  assert.throws(() => verify({ status: 7, stderr: `start${'x'.repeat(8192)}missing library\n` }), error => {
+    assert.match(error.message, /--host-check.*exit 7/u);
+    assert.ok(error.message.endsWith('missing library'));
+    assert.ok(error.message.length < 8192);
+    return true;
+  });
+  const timeout = new Error('spawnSync windshare ETIMEDOUT');
+  assert.throws(() => verify({ error: timeout, status: null, signal: 'SIGTERM' }), {
+    message: /ETIMEDOUT.*SIGTERM/u, cause: timeout,
+  });
+});
 
 test('macOS packaging uses ad hoc signing for blank identities and trims explicit identities', () => {
   const certificate = 'Developer ID Application: WindShare (TEAMID)';
@@ -35,7 +67,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
   assert.equal(winDefault.profile, 'debug');
-  assert.equal(winDefault.includeArchive, false);
+  assert.equal(winDefault.archiveName, null);
   assert.equal(winDefault.includeDeb, false);
   assert.equal(winDefault.windows.isccPath, iscc);
   assert.equal(winDefault.windows.plan.payloadKind, 'classic');
@@ -52,7 +84,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     findInnoCompilerFn: () => iscc,
     resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
-  assert.equal(winWithManifest.includeArchive, false);
+  assert.equal(winWithManifest.archiveName, null);
   assert.deepEqual(winWithManifest.cargo, ['cargo']);
   assert.equal(winWithManifest.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
 
@@ -83,7 +115,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     rootDir: '/repo',
     hasDpkgDebFn: () => false,
   });
-  assert.equal(linuxDefault.includeArchive, true);
+  assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-x64-release.tar.gz');
   assert.equal(linuxDefault.includeDeb, false);
 
   const linuxDebOnly = resolveDesktopPackagingPlan({
@@ -94,7 +126,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     rootDir: '/repo',
     hasDpkgDebFn: () => true,
   });
-  assert.equal(linuxDebOnly.includeArchive, false);
+  assert.equal(linuxDebOnly.archiveName, null);
   assert.equal(linuxDebOnly.includeDeb, true);
 
   for (const [platform, env, hasDpkgDebFn, pattern] of [
