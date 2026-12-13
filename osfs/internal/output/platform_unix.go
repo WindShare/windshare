@@ -51,12 +51,7 @@ func openDirHandle(path string) (*Dir, error) {
 		}
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	handle := os.NewFile(uintptr(fd), path)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
-	}
-	return &Dir{path: path, handle: handle, info: info}, nil
+	return openedDir(os.NewFile(uintptr(fd), path))
 }
 
 func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
@@ -85,7 +80,7 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 		}
 		return nil, &os.PathError{Op: "openat", Path: filepath.Join(parent.path, name), Err: err}
 	}
-	dir, err := openedChildDir(os.NewFile(uintptr(fd), filepath.Join(parent.path, name)))
+	dir, err := openedDir(os.NewFile(uintptr(fd), filepath.Join(parent.path, name)))
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +99,9 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 	// O_CREATE|O_EXCL can only create a fresh regular file, avoiding the extra
 	// fcntl toggle on the per-file staging hot path.
 	exclusiveCreate := flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL
-	openFlags := flags | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	// Truncation during openat would destroy an existing identity before
+	// fstat can confirm that the handle is safe to use for repair.
+	openFlags := flags&^unix.O_TRUNC | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	clearNonblock := !exclusiveCreate && flags&unix.O_NONBLOCK == 0
 	if clearNonblock {
 		openFlags |= unix.O_NONBLOCK
@@ -121,9 +118,8 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 		}
 		return nil, &os.PathError{Op: "openat", Path: childPath, Err: err}
 	}
-	var st unix.Stat_t
-	if statErr := unix.Fstat(fd, &st); statErr != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, errors.Join(ErrUnsafeNamespace, statErr, unix.Close(fd))
+	if err := inspectOpenFile(fd, childPath); err != nil {
+		return nil, errors.Join(err, unix.Close(fd))
 	}
 	if clearNonblock {
 		// Restore blocking mode before os.NewFile so Go does not treat the
@@ -133,7 +129,23 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 			return nil, errors.Join(&os.PathError{Op: "fcntl", Path: childPath, Err: nonblockErr}, unix.Close(fd))
 		}
 	}
+	if flags&os.O_TRUNC != 0 {
+		if err := unix.Ftruncate(fd, 0); err != nil {
+			return nil, errors.Join(&os.PathError{Op: "ftruncate", Path: childPath, Err: err}, unix.Close(fd))
+		}
+	}
 	return os.NewFile(uintptr(fd), childPath), nil
+}
+
+func inspectOpenFile(fd int, path string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return ErrUnsafeNamespace
+	}
+	return nil
 }
 
 func openJournalHeaderFile(opDir *Dir) (*os.File, error) {
@@ -401,7 +413,7 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 		return NativeErrorInvalidHandle, true
 	case errors.Is(err, unix.ENOTSUP), errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.ENOSYS):
 		return NativeErrorUnsupported, true
-	case errors.Is(err, unix.EIO):
+	case errors.Is(err, unix.EIO), errors.Is(err, unix.ESTALE):
 		return NativeErrorIO, true
 	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT):
 		return NativeErrorNoSpace, true

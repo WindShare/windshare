@@ -130,7 +130,7 @@ func (a *Authority) createOrClaimUnderDirLock(
 		return nil, claimedTask{}, err
 	}
 
-	authorityRef, err := ensureAuthorityRef(ctrlDir, a.random)
+	authorityRef, err := a.ensureAuthorityRef(ctrlDir)
 	if err != nil {
 		return nil, claimedTask{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "load authority ref", err)
 	}
@@ -658,28 +658,34 @@ func ensureControlDir(root *Dir) (*Dir, error) {
 	return openChildDir(root, ControlDirName)
 }
 
-func ensureAuthorityRef(ctrlDir *Dir, random io.Reader) (receivecontract.AuthorityRef, error) {
-	if f, err := openChildFile(ctrlDir, authorityIDFile, os.O_RDONLY, 0); err == nil {
+func (a *Authority) ensureAuthorityRef(ctrlDir *Dir) (receivecontract.AuthorityRef, error) {
+	// Only a complete read can justify repairing an existing identity. A file
+	// that appears after a missing lookup must survive the concurrent create.
+	flags := os.O_RDWR | os.O_CREATE | os.O_EXCL
+	f, err := a.openReadOnly(ctrlDir, authorityIDFile)
+	switch {
+	case err == nil:
 		raw, readErr := io.ReadAll(io.LimitReader(f, receivecontract.AuthorityRefBytes+1))
-		_ = f.Close()
-		if readErr == nil && len(raw) == receivecontract.AuthorityRefBytes {
-			if ref, err := receivecontract.AuthorityRefFromBytes(raw); err == nil {
-				return ref, nil
-			}
+		if err := errors.Join(readErr, f.Close()); err != nil {
+			return receivecontract.AuthorityRef{}, err
 		}
-	} else if errors.Is(err, ErrUnsafeNamespace) {
+		if ref, err := receivecontract.AuthorityRefFromBytes(raw); err == nil {
+			return ref, nil
+		}
+		flags = os.O_RDWR | os.O_TRUNC
+	case !errors.Is(err, fs.ErrNotExist):
 		return receivecontract.AuthorityRef{}, err
 	}
 	for range maxIdentityAttempts {
 		var raw [receivecontract.AuthorityRefBytes]byte
-		if _, err := io.ReadFull(random, raw[:]); err != nil {
+		if _, err := io.ReadFull(a.random, raw[:]); err != nil {
 			return receivecontract.AuthorityRef{}, err
 		}
 		ref, err := receivecontract.AuthorityRefFromBytes(raw[:])
 		if err != nil {
 			continue
 		}
-		f, err := openChildFile(ctrlDir, authorityIDFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, privateFileMode)
+		f, err := openChildFile(ctrlDir, authorityIDFile, flags, privateFileMode)
 		if err != nil {
 			return receivecontract.AuthorityRef{}, err
 		}

@@ -153,6 +153,21 @@ func (s *Session) identifyFile(file *os.File) (publicationIdentity, error) {
 	return nativePublicationIdentity(file)
 }
 
+// A transient metadata failure can otherwise force a new transfer attempt
+// before the source is even opened. Retry only this read-only open once.
+// The returned file still needs both identity and fingerprint checks.
+func (s *Session) openPublishedFile(ctx context.Context, fileID catalog.FileID, parent *Dir, name string) (*os.File, error) {
+	file, err := s.authority.openReadOnly(parent, name)
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrUnsafeNamespace) {
+		return file, err
+	}
+	if class, _ := ClassifyNativeError(err); class != NativeErrorIO {
+		return nil, err
+	}
+	s.traceCheckpointDecision(fileID, "retry", "open_published_file", err)
+	return s.authority.openReadOnly(parent, name)
+}
+
 func (s *Session) LookupDelivery(
 	ctx context.Context,
 	fileID catalog.FileID,

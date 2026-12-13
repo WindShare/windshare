@@ -271,8 +271,12 @@ func publishResultMarker(opDir, resultDir *Dir, res receivecontract.DestinationR
 	return stage.publish(resultDir, name)
 }
 
+func openReadOnlyChild(dir *Dir, name string) (*os.File, error) {
+	return openChildFile(dir, name, os.O_RDONLY, 0)
+}
+
 func openResultMarker(dir *Dir, res receivecontract.DestinationReservation) (*os.File, error) {
-	f, err := openChildFile(dir, resultMarkerName(res), os.O_RDONLY, 0)
+	f, err := openReadOnlyChild(dir, resultMarkerName(res))
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +328,7 @@ func removeResultMarker(
 	return false, errors.Join(restoreErr, closeErr)
 }
 
-func openedChildDir(handle *os.File) (*Dir, error) {
+func openedDir(handle *os.File) (*Dir, error) {
 	info, err := handle.Stat()
 	if err != nil {
 		// An unavailable attribute query says nothing about a replacement.

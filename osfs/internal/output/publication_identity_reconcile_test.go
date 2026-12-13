@@ -107,35 +107,8 @@ func volatileFileIdentity(*os.File) (publicationIdentity, error) { return "", ni
 func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	ctx := t.Context()
 	const size = 32 << 10
-	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
 	data := makePatternPayload(size, retrySeed)
-	tx := d.begin(t, 0)
-	if err := tx.WriteRange(ctx, 0, data); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tx.Checkpoint(ctx); err != nil {
-		t.Fatal(err)
-	}
-	lost := errors.New("lost receipt")
-	j := d.session.op.journal
-	j.appendHook = func(kind string) error {
-		if kind == "delivered" {
-			return lost
-		}
-		return nil
-	}
-	_, err := tx.Commit(ctx)
-	j.appendHook = nil
-	if !errors.Is(err, lost) {
-		t.Fatalf("commit = %v", err)
-	}
-	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
-	if !ok {
-		t.Fatal("missing publishing record")
-	}
-	if pub.PublicationIdentity == "" {
-		t.Skip("test filesystem does not provide persistent native file identities")
-	}
+	d := publishWithoutReceipt(t, data)
 	original := filepath.Join(d.root, "original")
 	if err := os.Rename(d.final, original); err != nil {
 		t.Fatal(err)
@@ -180,11 +153,10 @@ func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	}
 }
 
-func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
+func publishWithoutReceipt(t *testing.T, data []byte) *displacedDownload {
+	t.Helper()
 	ctx := t.Context()
-	const size = 32 << 10
-	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
-	data := makePatternPayload(size, retrySeed)
+	d := newPublicationIdentityDownload(t, uint64(len(data)), nil, diagnostics.Sink{})
 	tx := d.begin(t, 0)
 	if err := tx.WriteRange(ctx, 0, data); err != nil {
 		t.Fatal(err)
@@ -205,10 +177,59 @@ func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
 	}
 	j.appendHook = nil
 	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
-	if !ok || pub.PublicationIdentity == "" {
+	if !ok {
+		t.Fatal("missing publishing record")
+	}
+	if pub.PublicationIdentity == "" {
 		t.Skip("test filesystem does not provide persistent native file identities")
 	}
+	return d
+}
 
+func TestInferredDeliveryRetriesTransientOpenOnce(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := publishWithoutReceipt(t, makePatternPayload(size, retrySeed))
+	d.reopen(t, size)
+	id, path := d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()
+	attempts := 0
+	cause := os.ErrPermission
+	d.auth.openReadOnly = func(*Dir, string) (*os.File, error) {
+		attempts++
+		return nil, &os.PathError{Op: "stat", Path: d.final, Err: cause}
+	}
+	if _, found, err := d.session.LookupDelivery(ctx, id, path); found || !errors.Is(err, os.ErrPermission) || attempts != 1 {
+		t.Fatalf("permission failure: found=%v err=%v attempts=%d", found, err, attempts)
+	}
+	attempts = 0
+	cause = testMetadataIO
+	if _, found, err := d.session.LookupDelivery(ctx, id, path); found || !errors.Is(err, testMetadataIO) || attempts != 2 {
+		t.Fatalf("persistent I/O failure: found=%v err=%v attempts=%d", found, err, attempts)
+	}
+	attempts = 0
+	if _, err := d.session.BeginFile(ctx, d.file); !errors.Is(err, testMetadataIO) || attempts != 2 {
+		t.Fatalf("admission: err=%v attempts=%d", err, attempts)
+	}
+	if _, ok := d.session.op.journal.lookupPublishing(path); !ok {
+		t.Fatal("lost publishing evidence after I/O failure")
+	}
+	attempts = 0
+	d.auth.openReadOnly = func(dir *Dir, name string) (*os.File, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, testMetadataIO
+		}
+		return openReadOnlyChild(dir, name)
+	}
+	if _, found, err := d.session.LookupDelivery(ctx, id, path); !found || err != nil || attempts != 2 {
+		t.Fatalf("transient I/O failure: found=%v err=%v attempts=%d", found, err, attempts)
+	}
+}
+
+func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := publishWithoutReceipt(t, makePatternPayload(size, retrySeed))
 	injected := errors.New("transient identity query failure")
 	reopenWithIdentity(t, d, size, func(*os.File) (publicationIdentity, error) {
 		return "", injected

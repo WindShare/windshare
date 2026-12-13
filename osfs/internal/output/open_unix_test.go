@@ -16,6 +16,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const testMetadataIO = unix.ESTALE
+
+func TestUnixFileQueryFailureDoesNotProveUnsafeEntry(t *testing.T) {
+	if err := inspectOpenFile(-1, "closed"); !errors.Is(err, unix.EBADF) || errors.Is(err, ErrUnsafeNamespace) {
+		t.Fatalf("inspect invalid descriptor = %v", err)
+	}
+}
+
 func TestUnixPublicationChecksDestinationAfterRename(t *testing.T) {
 	path := t.TempDir()
 	dir, _, err := OpenContainer(path, false)

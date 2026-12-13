@@ -200,12 +200,7 @@ func openDirHandle(path string) (*Dir, error) {
 	if _, err := verifyOpenHandle(h, true); err != nil {
 		return nil, err
 	}
-	handle := os.NewFile(uintptr(h), path)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
-	}
-	return &Dir{path: path, handle: handle, info: info}, nil
+	return openedDir(os.NewFile(uintptr(h), path))
 }
 
 func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
@@ -289,8 +284,7 @@ func ntStatusToError(err error, options uint32) error {
 func verifyOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInformation, error) {
 	info, err := inspectOpenHandle(h, wantDir)
 	if err != nil {
-		_ = windows.CloseHandle(h)
-		return windows.ByHandleFileInformation{}, errors.Join(ErrUnsafeNamespace, err)
+		return windows.ByHandleFileInformation{}, errors.Join(err, windows.CloseHandle(h))
 	}
 	return info, nil
 }
@@ -371,11 +365,11 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 	if err != nil {
 		return nil, wrapAtError("openat", parent, name, err, true)
 	}
-	info, err := inspectOpenHandle(h, true)
+	info, err := verifyOpenHandle(h, true)
 	if err != nil {
-		return nil, errors.Join(err, windows.CloseHandle(h))
+		return nil, err
 	}
-	dir, err := openedChildDir(os.NewFile(uintptr(h), filepath.Join(parent.Path(), name)))
+	dir, err := openedDir(os.NewFile(uintptr(h), filepath.Join(parent.Path(), name)))
 	if err != nil {
 		return nil, err
 	}

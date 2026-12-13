@@ -59,6 +59,7 @@ type Authority struct {
 	random       io.Reader
 	now          func() time.Time
 	openJournal  func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	openReadOnly func(*Dir, string) (*os.File, error)
 	identifyFile func(*os.File) (publicationIdentity, error)
 
 	mu          sync.Mutex
@@ -131,6 +132,7 @@ func New(cfg Config) (*Authority, error) {
 		random:       rand.Reader,
 		now:          time.Now,
 		openJournal:  openTaskJournal,
+		openReadOnly: openReadOnlyChild,
 		identifyFile: nativePublicationIdentity,
 		stage:        stageConstructed,
 	}, nil

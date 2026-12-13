@@ -265,7 +265,7 @@ func (s *Session) tryReconcilePublished(
 		s.traceCheckpointDecision(pub.FileID, "collision", "publication_identity_unavailable", nil)
 		return false, true, nil
 	}
-	destFile, openErr := openChildFile(parentDir, physLeaf, os.O_RDONLY, 0)
+	destFile, openErr := s.openPublishedFile(ctx, pub.FileID, parentDir, physLeaf)
 	if errors.Is(openErr, fs.ErrNotExist) {
 		return false, false, nil
 	}
