@@ -131,7 +131,7 @@ Cloudflare credentials), `npm run test:managed-turn:browser` in
 `relay-rust/crates/relay-cloudflare` runs the isolated local-Worker discovery, credential
 issuance, and Chromium transfer check without a Cloudflare account.
 
-CI calls the reusable [native output workflow](../.github/workflows/native-output.yml) on every pull request and `main` push. It also supports manual reruns. Each macOS architecture caches the Go toolchain from `go.mod` and its Cargo dependencies.
+CI calls the reusable [native output workflow](../.github/workflows/native-output.yml) on every pull request and `main` push. Manual runs can enable `macos_fat32` to check destination admission and file identity on a disposable FAT32 image. Each macOS architecture caches the Go toolchain from `go.mod` and its Cargo dependencies.
 
 ## Weekly CI
 

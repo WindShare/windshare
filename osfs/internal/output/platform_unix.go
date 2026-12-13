@@ -329,6 +329,7 @@ func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int
 	// the destination or issuing a delivery receipt.
 	err := rename(int(s.dir.handle.Fd()), s.name, int(parent.handle.Fd()), name)
 	runtime.KeepAlive(s.dir.handle)
+	runtime.KeepAlive(parent.handle)
 	if errors.Is(err, unix.ENOENT) {
 		return errors.Join(errStageDisplaced, err)
 	}

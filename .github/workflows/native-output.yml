@@ -9,6 +9,11 @@ on:
         required: false
         default: ""
   workflow_dispatch:
+    inputs:
+      macos_fat32:
+        description: Check file identity on a disposable macOS FAT32 image
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -131,6 +136,12 @@ jobs:
             --wind "$RUNNER_TEMP/wind-native" --relay "$CARGO_TARGET_DIR/debug/relay-native" \
             --evidence "$RUNNER_TEMP/native-output-evidence" \
             2>&1 | tee "$RUNNER_TEMP/native-output-evidence/cli.log"
+      - name: Verify macOS FAT32 publication
+        if: inputs.macos_fat32
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/native-output/macos/fat32.sh 2>&1 | tee "$RUNNER_TEMP/native-output-evidence/fat32.log"
       - name: Preserve native evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
