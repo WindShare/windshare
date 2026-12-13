@@ -34,6 +34,39 @@ fn retained_extension_follows_the_icon_but_always_dispatches_to_the_stable_owner
 }
 
 #[test]
+fn loader_path_casing_does_not_change_the_owner_or_selected_icon() {
+    let root = tempfile::tempdir().unwrap();
+    let active = "2.0.0.0-456-classic";
+    let payload = root.path().join(VERSIONS).join(active);
+    fs::create_dir_all(&payload).unwrap();
+    fs::write(root.path().join(ACTIVE), active).unwrap();
+    let icon = payload.join("windshare.ico");
+    fs::write(&icon, "").unwrap();
+
+    let launcher = root.path().join("windshare.exe");
+    for (versions, generation) in [
+        ("Versions", "1.0.0.0-123-classic"),
+        ("versions", "1.0.0.0-123-CLASSIC"),
+        ("VERSIONS", "1.0.0.0-123-Msix"),
+    ] {
+        let directory = root.path().join(versions).join(generation);
+        let module = directory.join("windshare_shell.dll");
+        assert_eq!(application_executable(&module).unwrap(), launcher);
+        assert_eq!(shell_icon_resource(&module).unwrap(), icon.as_os_str());
+        assert!(matches!(
+            entry_point(&directory.join("windshare.exe"), false),
+            Ok(EntryPoint::ShareTarget { owner }) if owner == launcher
+        ));
+    }
+
+    fs::write(root.path().join(ACTIVE), active.to_ascii_uppercase()).unwrap();
+    assert_eq!(
+        active_payload(root.path()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
 fn cargo_and_sparse_activation_locate_their_respective_owners() {
     let root = tempfile::tempdir().unwrap();
     let cargo = root.path().join("debug");

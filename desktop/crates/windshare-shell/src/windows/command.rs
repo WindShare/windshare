@@ -2,7 +2,11 @@
 #![allow(clippy::ref_as_ptr, clippy::inline_always)]
 
 use anyhow::Context as _;
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
+use std::{
+    ffi::{OsStr, OsString},
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::PathBuf,
+};
 use windows::{
     Win32::{
         Foundation::E_NOTIMPL,
@@ -24,12 +28,12 @@ use windshare_activation::{
 
 #[implement(IExplorerCommand)]
 pub struct ShareCommand {
-    _lifetime: super::factory::Lifetime,
+    _lifetime: super::factory::ObjectLifetime,
 }
 impl ShareCommand {
     pub fn new() -> Self {
         Self {
-            _lifetime: super::factory::Lifetime::new(),
+            _lifetime: super::factory::ObjectLifetime::new(),
         }
     }
 }
@@ -48,11 +52,7 @@ impl IExplorerCommand_Impl for ShareCommand_Impl {
     fn GetIcon(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
         let resource = shell_icon_resource(&module_path()?)
             .map_err(|_| windows::core::Error::from(E_NOTIMPL))?;
-        duplicate(
-            resource
-                .to_str()
-                .ok_or_else(|| windows::core::Error::from(E_NOTIMPL))?,
-        )
+        duplicate(resource)
     }
     fn GetToolTip(&self, _: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
         Err(E_NOTIMPL.into())
@@ -120,8 +120,12 @@ fn invoke(items: &Ref<IShellItemArray>) -> anyhow::Result<()> {
     )
 }
 
-fn duplicate(text: &str) -> windows::core::Result<PWSTR> {
-    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+fn duplicate(text: impl AsRef<OsStr>) -> windows::core::Result<PWSTR> {
+    let text: Vec<u16> = text.as_ref().encode_wide().chain(Some(0)).collect();
     // SAFETY: SHStrDup allocates the terminated string with the allocator required by COM.
     unsafe { SHStrDupW(PCWSTR(text.as_ptr())) }
 }
+
+#[cfg(test)]
+#[path = "command_tests.rs"]
+mod tests;
