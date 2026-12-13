@@ -99,6 +99,27 @@ func TestMarkerConflictPreservesUnownedEntryAndJournal(t *testing.T) {
 	}
 }
 
+func TestDiscardOperationRemovesOwnedMarkerWithoutTaskLock(t *testing.T) {
+	owner, op, marker := openMarkerReservation(t)
+	root, id := owner.root.Path(), op.intent.OperationID()
+	lockPath := filepath.Join(op.opDir.Path(), taskLockFileName)
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A partial cleanup can remove task.lock while leaving state.log for retry.
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := DiscardOperation(t.Context(), root, id)
+	if err != nil || summary.State() != RecoveryOperationDiscarded {
+		t.Fatalf("discard = %v, %v", summary.State(), err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("discard left an owned marker: %v", err)
+	}
+}
+
 func TestAbortedRetirementKeepsMarkerUntilDiscard(t *testing.T) {
 	owner, op, marker := openMarkerReservation(t)
 	root, id := owner.root.Path(), op.intent.OperationID()

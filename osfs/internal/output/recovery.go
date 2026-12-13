@@ -512,7 +512,7 @@ func DiscardOperation(
 		closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, ErrOperationChanged), closeErr)
 	}
-	if taskLock != nil && readErr == nil && state.hasMeta && state.meta.ResultRoot.Method == rootByMarker {
+	if readErr == nil && state.hasMeta && state.meta.ResultRoot.Method == rootByMarker {
 		if err := discardResultMarker(root, state.meta); err != nil {
 			closeErr := errors.Join(taskLock.Close(), opDir.Close(), ctrlDir.Close(), dirLock.Close())
 			return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureDurability, err), closeErr)
