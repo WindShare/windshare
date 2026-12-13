@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
 #[test]
 fn locale_matching_selects_chinese_english_and_channel_suffix() {
@@ -82,6 +82,36 @@ fn symlinked_extension_resolves_sibling_executable_in_package_directory() {
 
     let resolved = resolve_executable(InstallChannel::Release, None, Some(&link_so), None).unwrap();
     assert_eq!(resolved, fs::canonicalize(&exe).unwrap());
+}
+
+#[test]
+fn inaccessible_sibling_is_skipped_only_for_automatic_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let sibling = dir.path().join(EXECUTABLE_NAME);
+    fs::write(&sibling, b"bin").unwrap();
+    // The owner lacks execute permission even though others have it. Root can
+    // bypass that distinction when any execute bit is set.
+    if fs::metadata(&sibling).unwrap().uid() == 0 {
+        return;
+    }
+    fs::set_permissions(&sibling, fs::Permissions::from_mode(0o601)).unwrap();
+    let module = dir.path().join("libwindshare_shell.so");
+    let install = dir.path().join(".local/lib/windshare/development");
+    fs::create_dir_all(&install).unwrap();
+    let fallback = install.join(EXECUTABLE_NAME);
+    fs::write(&fallback, b"bin").unwrap();
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let resolve = |explicit| {
+        resolve_executable(
+            InstallChannel::Development,
+            explicit,
+            Some(&module),
+            Some(dir.path()),
+        )
+    };
+    assert_eq!(resolve(None).unwrap(), fallback);
+    assert!(resolve(Some(sibling)).is_err());
 }
 
 #[test]

@@ -1,11 +1,12 @@
 use std::{
     ffi::{CStr, OsString},
     fs,
-    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
+    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
 };
 use windshare_activation::{
     Activation, ActivationToken, EntrySource, InstallChannel, MAX_SELECTED_ROOTS, ShareIntent,
+    linux::is_executable_file,
 };
 
 #[cfg(test)]
@@ -14,7 +15,6 @@ mod tests;
 
 const EXECUTABLE_OVERRIDE_ENV: &str = "WINDSHARE_DESKTOP_EXECUTABLE";
 const EXECUTABLE_NAME: &str = "windshare";
-const EXECUTABLE_BIT_MASK: u32 = 0o111;
 
 pub const fn menu_item_name(channel: InstallChannel) -> &'static CStr {
     match channel {
@@ -184,12 +184,6 @@ pub fn resolve_executable(
         .ok_or_else(|| {
             anyhow::anyhow!("Could not locate the installed WindShare desktop executable")
         })
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|metadata| {
-        metadata.is_file() && metadata.permissions().mode() & EXECUTABLE_BIT_MASK != 0
-    })
 }
 
 fn module_path() -> Option<PathBuf> {
