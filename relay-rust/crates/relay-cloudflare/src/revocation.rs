@@ -2,6 +2,28 @@
 //! Request order can differ from socket allocation order and response order.
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+
+#[derive(Default)]
+pub struct Authorizations {
+    in_flight: Cell<usize>,
+}
+
+#[must_use = "hold until the kernel consumes the registration decision"]
+pub struct PendingAuthorization<'a>(&'a Cell<usize>);
+
+impl Authorizations {
+    pub fn begin(&self) -> PendingAuthorization<'_> {
+        self.in_flight.set(self.in_flight.get() + 1);
+        PendingAuthorization(&self.in_flight)
+    }
+}
+
+impl Drop for PendingAuthorization<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Index {
@@ -42,10 +64,14 @@ impl Index {
         })
     }
 
-    pub const fn retirement(self, in_flight: usize, owner: Option<[u8; 16]>) -> Option<Retirement> {
+    pub const fn retirement(
+        self,
+        authorizations: &Authorizations,
+        owner: Option<[u8; 16]>,
+    ) -> Option<Retirement> {
         // Only the kernel knows which grant won. A competing attempt may have
         // used the same credential, and an outstanding grant may still win.
-        if in_flight != 0 {
+        if authorizations.in_flight.get() != 0 {
             return None;
         }
         match (self, owner) {

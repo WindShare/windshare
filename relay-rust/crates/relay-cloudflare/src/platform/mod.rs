@@ -21,7 +21,6 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use storage::{IMAGE, api};
 use windshare_relay_core::{
-    access::RegistrationDecision,
     ingress::{Control, FrameKind},
     share::Input,
 };
@@ -283,31 +282,7 @@ impl DurableObject for ShareRelayObject {
                     Control::Ready(input) => {
                         self.with_runtime(|runtime, host| runtime.event(host, input))
                     }
-                    Control::Authorize(request) => {
-                        let decision = self.registration_access(&ws, &request).await;
-                        self.with_runtime(|runtime, host| {
-                            let decision = match decision {
-                                RegistrationDecision::Granted(
-                                    windshare_relay_core::access::Attribution::Credential {
-                                        credential,
-                                        ..
-                                    },
-                                ) if host
-                                    .database
-                                    .get::<bool>(&format!(
-                                        "access-stop:{}",
-                                        windshare_relay_console::text_id(&credential)
-                                    ))?
-                                    .unwrap_or(false) =>
-                                {
-                                    RegistrationDecision::Denied
-                                }
-                                decision => decision,
-                            };
-                            let authorization = request.resolve(decision, host.now());
-                            runtime.event(host, Input::Register(authorization))
-                        })
-                    }
+                    Control::Authorize(request) => self.register(&ws, request).await,
                 }
             }
             WebSocketIncomingMessage::String(_) => self.with_runtime(|runtime, host| {
@@ -347,6 +322,7 @@ impl DurableObject for ShareRelayObject {
             api(Response::empty())
         })();
         if result.is_ok() {
+            // Let the platform retry a failed alarm without sending healthy sockets into recovery.
             self.retire_registrations().await?;
         }
         self.finish(result).await
