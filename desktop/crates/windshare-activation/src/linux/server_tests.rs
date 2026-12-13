@@ -82,7 +82,7 @@ fn non_listening_socket_accept_einval_reports_fatal_and_stops_server() {
 
     let dir = tempfile::tempdir().unwrap();
     let scope = Scope::in_dir(dir.path().to_path_buf(), "einval").unwrap();
-    std::fs::write(&scope.socket, b"").unwrap();
+    let mut listener = Listener::bind(&scope.socket).unwrap();
     // SAFETY: creates a fresh, owned AF_UNIX descriptor that is immediately
     // transferred to `UnixListener` so it is closed exactly once on drop.
     let raw_fd = unsafe {
@@ -99,7 +99,7 @@ fn non_listening_socket_accept_einval_reports_fatal_and_stops_server() {
     );
     // SAFETY: `raw_fd` is a freshly created owned socket descriptor.
     let unix_listener = unsafe { UnixListener::from_raw_fd(raw_fd) };
-    let listener = Listener::from_raw_for_test(unix_listener, scope.socket.clone());
+    listener.replace_descriptor_for_test(unix_listener);
 
     assert!(matches!(
         listener.accept_outcome(Instant::now() + RECOVERY_TIMEOUT),
