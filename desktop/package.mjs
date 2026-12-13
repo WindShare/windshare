@@ -87,7 +87,7 @@ export function resolveDesktopPackagingPlan({
   const packageIdentity = {
     channel,
     version: env.WINDSHARE_PACKAGE_VERSION,
-    architecture: arch === 'arm64' ? 'arm64' : 'x64',
+    architecture: arch,
   };
   const linuxConfig = platform === 'linux' ? linuxIdentity(packageIdentity) : null;
   const macosConfig = platform === 'darwin'

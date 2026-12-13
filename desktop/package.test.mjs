@@ -71,6 +71,10 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     }), /Unsupported Windows SDK host architecture/u);
   }
 
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'linux', arch: 'riscv64', argv: ['release'], env: {},
+  }), /Unsupported Linux architecture/u);
+
   const linuxDefault = resolveDesktopPackagingPlan({
     platform: 'linux',
     arch: 'x64',

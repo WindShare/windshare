@@ -32,15 +32,6 @@ export function parseShlibDeps(stdout) {
   return null;
 }
 
-function detectMultiarch(fallback) {
-  const result = spawnSync('dpkg-architecture', ['-qDEB_HOST_MULTIARCH'], { encoding: 'utf8' });
-  if (!result.error && result.status === 0) {
-    const value = result.stdout.trim();
-    if (value) return value;
-  }
-  return fallback;
-}
-
 async function resolveDebDepends(workDir, binaries, id) {
   const debianDir = join(workDir, 'debian');
   await mkdir(debianDir, { recursive: true });
@@ -140,10 +131,9 @@ export async function buildDebPackage({ staging, outputDir, id }) {
   const debRoot = await mkdtemp(join(outputDir, 'deb-'));
   const shlibWork = await mkdtemp(join(outputDir, 'shlibs-'));
   try {
-    const multiarch = detectMultiarch(id.multiarch);
     const appDir = join(debRoot, 'usr', 'lib', id.installSubdir);
     const binDir = join(debRoot, 'usr', 'bin');
-    const nautilusExtDir = join(debRoot, 'usr', 'lib', multiarch, 'nautilus', 'extensions-4');
+    const nautilusExtDir = join(debRoot, 'usr', 'lib', id.multiarch, 'nautilus', 'extensions-4');
     const shareDir = join(debRoot, 'usr', 'share');
     const debianDir = join(debRoot, 'DEBIAN');
     await Promise.all([
