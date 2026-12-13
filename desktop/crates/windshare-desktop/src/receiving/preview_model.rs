@@ -320,20 +320,19 @@ pub struct PreparedPreviewText {
 }
 
 pub fn prepare_preview_text(raw: &str, source_truncated: bool) -> PreparedPreviewText {
-    let mut clipboard = normalize_preview_text(raw);
-    let (display, displayed_end) = render_preview_text(&clipboard, MAX_RENDERED_TEXT_BYTES);
-    // A prefix cannot offer full-text copy. For complete files, layout limits
-    // must not silently drop rows or invalidate JSON on the clipboard.
+    // The host bounds the loaded text. Layout must never shorten the clipboard
+    // when tabs or soft breaks consume the display budget.
+    let clipboard = normalize_preview_text(raw);
+    let rendered = render_preview_text(&clipboard, MAX_RENDERED_TEXT_BYTES);
     let extent = if source_truncated {
-        clipboard.truncate(displayed_end);
         TextPreviewExtent::SourceTruncated
-    } else if displayed_end < clipboard.len() {
+    } else if rendered.truncated {
         TextPreviewExtent::DisplayTruncated
     } else {
         TextPreviewExtent::Complete
     };
     PreparedPreviewText {
-        display: display.into(),
+        display: rendered.text.into(),
         clipboard,
         extent,
     }
@@ -363,12 +362,15 @@ fn normalize_preview_text(raw: &str) -> String {
     out
 }
 
-/// The returned offset belongs to the normalized UTF-8 input, before tab
-/// expansion and soft breaks change its byte positions.
-fn render_preview_text(text: &str, byte_limit: usize) -> (String, usize) {
+struct RenderedText {
+    text: String,
+    truncated: bool,
+}
+
+fn render_preview_text(text: &str, byte_limit: usize) -> RenderedText {
     let mut display = String::with_capacity(text.len().min(byte_limit));
     let mut column = 0;
-    for (offset, ch) in text.char_indices() {
+    for ch in text.chars() {
         let start = display.len();
         let (glyph, count) = if ch == '\t' {
             (' ', TAB_WIDTH)
@@ -380,7 +382,10 @@ fn render_preview_text(text: &str, byte_limit: usize) -> (String, usize) {
             if display.len() + usize::from(wrap) + glyph.len_utf8() > byte_limit {
                 // A tab and any wrap inside it must fit as one source character.
                 display.truncate(start);
-                return (display, offset);
+                return RenderedText {
+                    text: display,
+                    truncated: true,
+                };
             }
             if wrap {
                 display.push('\n');
@@ -390,7 +395,10 @@ fn render_preview_text(text: &str, byte_limit: usize) -> (String, usize) {
             column = if glyph == '\n' { 0 } else { column + 1 };
         }
     }
-    (display, text.len())
+    RenderedText {
+        text: display,
+        truncated: false,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

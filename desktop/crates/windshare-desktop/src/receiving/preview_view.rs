@@ -231,7 +231,7 @@ impl Desktop {
             match text.extent {
                 TextPreviewExtent::Complete => Text::CopyContent,
                 TextPreviewExtent::DisplayTruncated => Text::CopyFullContent,
-                TextPreviewExtent::SourceTruncated => Text::CopyPreviewContent,
+                TextPreviewExtent::SourceTruncated => Text::CopyLoadedContent,
             }
         };
         Some(
@@ -259,7 +259,7 @@ impl Desktop {
         let note = match text.extent {
             TextPreviewExtent::Complete => None,
             TextPreviewExtent::DisplayTruncated => Some(Text::PreviewPartialNote),
-            TextPreviewExtent::SourceTruncated => Some(Text::PreviewTruncatedNote),
+            TextPreviewExtent::SourceTruncated => Some(Text::PreviewPrefixNote),
         };
         let content_view = if text.display.is_empty() && note.is_none() {
             div()
