@@ -57,9 +57,17 @@ function defaultDevVersion() {
   return `0.1.${Math.max(0, days)}.${tick}`;
 }
 
-// Desktop Entry Specification Exec quoting for path arguments.
-// Field code escaping (`%` -> `%%`) applies unconditionally, quoted or not.
+// Readers decode the desktop string before parsing Exec, so encode in reverse order.
 export function quoteDesktopArg(value) {
+  return quoteExecArg(value)
+    .replaceAll('\\', '\\\\')
+    .replaceAll('\n', '\\n')
+    .replaceAll('\r', '\\r')
+    .replaceAll('\t', '\\t');
+}
+
+// Field code escaping (`%` -> `%%`) applies unconditionally, quoted or not.
+function quoteExecArg(value) {
   const percentEscaped = value.replaceAll('%', '%%');
   if (!/[\s"'`\\$<>~|&;*?#()]/u.test(percentEscaped)) return percentEscaped;
   const escaped = percentEscaped

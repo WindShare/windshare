@@ -19,10 +19,15 @@ quote_desktop() {
     value="${value//\"/\\\"}"
     value="${value//\$/\\\$}"
     value="${value//\`/\\\`}"
-    printf '"%s"' "$value"
-  else
-    printf '%s' "$value"
+    value="\"$value\""
   fi
+
+  # The desktop string decoder runs first. Preserve Exec escapes through that pass.
+  value="${value//\\/\\\\}"
+  value="${value//$'\n'/\\n}"
+  value="${value//$'\r'/\\r}"
+  value="${value//$'\t'/\\t}"
+  printf '%s' "$value"
 }
 
 quote_shell() {

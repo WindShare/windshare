@@ -32,6 +32,22 @@ import {
 
 const linuxInstallDir = dirname(fileURLToPath(import.meta.url));
 
+const desktopEscapes = [
+  ['\\', String.raw`\\\\`],
+  ['$', String.raw`\\$`],
+  ['"', String.raw`\\"`],
+  ['`', '\\\\`'],
+  ['\n', String.raw`\n`],
+  ['\r', String.raw`\r`],
+  ['\t', String.raw`\t`],
+];
+
+test('Desktop entries encode quoted Exec arguments as single-line strings', () => {
+  for (const [literal, encoded] of desktopEscapes) {
+    assert.equal(quoteDesktopArg(`/home/a${literal}b/app`), `"/home/a${encoded}b/app"`);
+  }
+});
+
 test('Linux channel identities and file manager integration entries stay isolated and valid', async () => {
   const dev = linuxIdentity({ version: '0.1.0' });
   const rel = linuxIdentity({ channel: 'release', version: '1.2.3', architecture: 'arm64' });
@@ -478,12 +494,12 @@ function bashWord(value) {
   return execFileSync('bash', ['-c', 'printf %q "$1"', 'test', value], { encoding: 'utf8' });
 }
 
-async function archiveFixture(t) {
+async function archiveFixture(t, homeName = 'home') {
   const root = await mkdtemp(join(tmpdir(), 'windshare-archive-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const id = linuxIdentity({ channel: 'release', version: '1.2.3' });
   const staging = await stageFixture(root, id);
-  const home = join(root, 'home');
+  const home = join(root, homeName);
   const system = join(root, 'system');
   const share = join(home, '.local', 'share');
   const app = join(home, '.local', 'lib', 'windshare', id.channel);
@@ -515,6 +531,23 @@ async function archiveFixture(t) {
     activation: join(share, 'windshare', 'desktop', id.channel, 'supershare'),
   };
 }
+
+test('User archive launchers match packaged entries for special executable paths', linuxOnly, async t => {
+  const home = '100% & ' + desktopEscapes.map(([literal]) => literal).join('x');
+  const { id, app, share, install, run } = await archiveFixture(t, home);
+  run(install, '--user');
+  const exe = join(app, 'windshare');
+  const entries = [
+    [join('applications', `${id.appId}.desktop`), desktopEntry(id, exe)],
+    [join('kio', 'servicemenus', id.serviceMenuName), dolphinServiceMenu(id, exe)],
+    [join('kservices5', 'ServiceMenus', id.serviceMenuName), dolphinServiceMenu(id, exe, { plasma5: true })],
+    [join('nemo', 'actions', id.nemoActionName), nemoAction(id, exe)],
+    [join('nautilus', 'scripts', id.scriptName), nautilusScript(id, exe)],
+  ];
+  for (const [path, expected] of entries) {
+    assert.equal(await readFile(join(share, path), 'utf8'), expected, path);
+  }
+});
 
 test('User archives reject a home made entirely of slashes', linuxOnly, async t => {
   const { staging, refuse } = await archiveFixture(t);
