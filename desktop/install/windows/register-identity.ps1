@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$InstallDir)
 $ErrorActionPreference = 'Stop'
-$InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+$InstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath
 $metadata = Get-Content -LiteralPath (Join-Path $InstallDir 'identity\identity.json') -Raw | ConvertFrom-Json
 $expectedName = switch -CaseSensitive ($metadata.channel) {
     'development' { 'WindShare.Desktop.Development' }
