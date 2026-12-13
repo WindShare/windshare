@@ -1,4 +1,8 @@
-use gpui::{App, FocusHandle, Window};
+use gpui::{App, FocusHandle, Keystroke, Window};
+
+pub fn is_plain_escape(key: &Keystroke) -> bool {
+    key.key == "escape" && !key.modifiers.modified()
+}
 
 pub fn advance_focus(scope: &FocusHandle, backwards: bool, window: &mut Window, cx: &mut App) {
     let advance = |window: &mut Window, cx: &mut App| {

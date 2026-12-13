@@ -1,4 +1,4 @@
-use crate::{Button, ButtonStyle, Icon, Theme, Tone, UI_FONT, column, row};
+use crate::{Button, ButtonStyle, Icon, Theme, Tone, UI_FONT, column, is_plain_escape, row};
 use gpui::{
     App, AppContext, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     PromptButton, PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, Role,
@@ -20,7 +20,7 @@ const PROMPT_ACTION_MIN_WIDTH: f32 = 104.;
 /// so a rejection can arrive, change, or clear without resolving the prompt.
 pub trait PromptHost: Render + Sized {
     fn prompt_alert(&self, theme: Theme, cx: &Context<Self>) -> Option<gpui::AnyElement>;
-    fn dismiss_alert_on_escape(&mut self, key: &gpui::Keystroke, cx: &mut Context<Self>) -> bool;
+    fn dismiss_active_alert(&mut self, cx: &mut Context<Self>) -> bool;
 }
 
 struct ActivePrompts<Host: PromptHost>(Vec<WeakEntity<PromptDialog<Host>>>);
@@ -97,19 +97,16 @@ impl<Host: PromptHost> PromptDialog<Host> {
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event.keystroke.key.as_str() {
-            "tab" => self.cycle_focus(event.keystroke.modifiers.shift, window, cx),
-            "escape" => {
-                let dismissed = self.host().is_some_and(|host| {
-                    host.update(cx, |host, cx| {
-                        host.dismiss_alert_on_escape(&event.keystroke, cx)
-                    })
-                });
-                if !dismissed {
-                    self.dismiss(cx);
-                }
+        let key = &event.keystroke;
+        if key.key == "tab" {
+            self.cycle_focus(key.modifiers.shift, window, cx);
+        } else if is_plain_escape(key) {
+            let dismissed = self
+                .host()
+                .is_some_and(|host| host.update(cx, Host::dismiss_active_alert));
+            if !dismissed {
+                self.dismiss(cx);
             }
-            _ => {}
         }
         // A confirmation must not pass page shortcuts through to the obscured view.
         cx.stop_propagation();

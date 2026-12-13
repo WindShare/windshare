@@ -7,8 +7,8 @@ use crate::{
     motion::lerp,
 };
 use gpui::{
-    Animation, AnimationExt, Context, Div, Keystroke, MouseButton, Role, Window, ease_out_quint,
-    prelude::*, px,
+    Animation, AnimationExt, Context, Div, MouseButton, Role, Window, ease_out_quint, prelude::*,
+    px,
 };
 use std::time::Duration;
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, Tone, column, icon, row};
@@ -355,15 +355,7 @@ impl windshare_ui::PromptHost for Desktop {
         self.error_alert_banner(AlertHost::Prompt, theme, cx)
     }
 
-    fn dismiss_alert_on_escape(&mut self, key: &Keystroke, cx: &mut Context<Self>) -> bool {
-        if key.key != "escape"
-            || key.modifiers.control
-            || key.modifiers.alt
-            || key.modifiers.platform
-            || key.modifiers.shift
-        {
-            return false;
-        }
+    fn dismiss_active_alert(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(id) = self.feedback.dismiss_active_error() else {
             return false;
         };
