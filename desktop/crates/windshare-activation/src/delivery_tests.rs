@@ -537,8 +537,7 @@ fn cold_start_preserves_ipc_focus_when_transport_grants_foreground_on_activate()
     assert_eq!(locked.connect_allow_foreground, vec![false, true]);
 }
 
-#[test]
-fn oversized_selection_fails_after_probe_without_contacting_the_owner_again() {
+fn oversized_selection() -> Activation {
     // Each 'x' costs four bytes ("120,") in the native path array on both platforms.
     const PATH_PADDING: usize = MAX_MESSAGE_BYTES / crate::MAX_SELECTED_ROOTS / 4;
     let directory = std::env::current_dir()
@@ -549,12 +548,59 @@ fn oversized_selection_fails_after_probe_without_contacting_the_owner_again() {
         .collect();
     let intent = ShareIntent::new(EntrySource::FileManager, roots);
     intent.validate().unwrap();
+    Activation::ShareSelection(intent)
+}
+
+#[test]
+fn oversized_selection_fails_before_launching_an_owner_or_handing_off_its_token() {
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            make_running_after_spawn: true,
+            ..base_state(false)
+        })),
+    };
+    let activation = oversized_selection();
+    let config = crate::ConfigRequirement::File("/tmp/settings.json".into());
+    let error = deliver_with_options(
+        &transport,
+        &activation,
+        Some(ActivationToken::parse("tok-single-use").unwrap()),
+        OwnerLaunch::new(Path::new("windshare")),
+        &config,
+        Duration::from_secs(2),
+        Duration::from_millis(1),
+    )
+    .unwrap_err();
+
+    let state = transport.state.lock().unwrap();
+    assert_eq!(state.spawned_launches, vec![]);
+    assert_eq!(state.spawned_tokens, vec![]);
+    assert_eq!(state.activate_attempts, 0);
+    let instance = state.instance;
+    drop(state);
+
+    // The token belongs to the child's environment, not to the follow-up request.
+    let expected = serde_json::to_vec(&Request::Activate {
+        instance,
+        activation,
+        config,
+        foreground: ForegroundPresentation::AlreadyHandled,
+    })
+    .unwrap();
+    assert!(matches!(
+        error.downcast_ref::<EncodeError>(),
+        Some(EncodeError::TooLarge { bytes }) if *bytes == expected.len()
+    ));
+}
+
+#[test]
+fn oversized_selection_fails_after_probe_without_contacting_the_owner_again() {
     let transport = FakeTransport {
         state: Arc::new(Mutex::new(base_state(true))),
     };
     let error = deliver_with_options(
         &transport,
-        &Activation::ShareSelection(intent),
+        &oversized_selection(),
         None,
         OwnerLaunch::new(Path::new("windshare")),
         &crate::ConfigRequirement::Unspecified,

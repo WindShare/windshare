@@ -98,7 +98,7 @@ pub trait Transport: Clone + Send + 'static {
         launch: OwnerLaunch<'_>,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process>;
-    /// Foreground behavior for the follow-up `Activate` request after this
-    /// transport spawns a fresh owner process.
+    /// Delivery needs the follow-up `Activate` mode before spawning the owner
+    /// so it can check the wire size without spending a single-use token.
     fn foreground_after_spawn(&self) -> ForegroundPresentation;
 }

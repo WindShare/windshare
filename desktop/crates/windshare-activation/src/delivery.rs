@@ -1,6 +1,7 @@
 use crate::{
-    Activation, ActivationToken, EntrySource, ForegroundPresentation, IntentId, OwnerLaunch, Phase,
-    Reply, Request,
+    Activation, ActivationToken, ConfigRequirement, EntrySource, ForegroundPresentation, IntentId,
+    OwnerLaunch, Phase, Reply, Request,
+    protocol::{self, EncodeError},
     server::{ExchangeFailure, exchange},
     transport::{OwnerProcess, Transport},
 };
@@ -30,7 +31,7 @@ pub fn deliver<T: Transport>(
         activation,
         activation_token,
         launch,
-        &crate::ConfigRequirement::current()?,
+        &ConfigRequirement::current()?,
         DELIVERY_TIMEOUT,
         RETRY_INTERVAL,
     )
@@ -41,12 +42,13 @@ fn deliver_with_options<T: Transport>(
     activation: &Activation,
     activation_token: Option<ActivationToken>,
     launch: OwnerLaunch<'_>,
-    config: &crate::ConfigRequirement,
+    config: &ConfigRequirement,
     timeout: Duration,
     retry_interval: Duration,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let deadline = started + timeout;
+    let pending = PendingActivation { activation, config };
     let mut foreground = ForegroundPresentation::from_token(activation_token);
     let mut state = DeliveryState::<T::Process>::default();
     loop {
@@ -58,11 +60,8 @@ fn deliver_with_options<T: Transport>(
             anyhow::bail!("{}", delivery_error(activation, failure));
         }
         let instance = state.target.instance();
-        let request = instance.map_or(Request::Probe, |instance| Request::Activate {
-            instance,
-            activation: activation.clone(),
-            config: config.clone(),
-            foreground: foreground.clone(),
+        let request = instance.map_or(Request::Probe, |instance| {
+            pending.request(instance, &foreground)
         });
         let mut retry_after = retry_interval;
         match exchange(transport, &request, deadline) {
@@ -119,7 +118,7 @@ fn deliver_with_options<T: Transport>(
             Err(failure) => {
                 handle_exchange_failure(
                     transport,
-                    activation,
+                    &pending,
                     &mut foreground,
                     launch,
                     failure,
@@ -128,6 +127,41 @@ fn deliver_with_options<T: Transport>(
             }
         }
         std::thread::sleep(retry_after);
+    }
+}
+
+struct PendingActivation<'a> {
+    activation: &'a Activation,
+    config: &'a ConfigRequirement,
+}
+
+impl PendingActivation<'_> {
+    fn request(&self, instance: IntentId, foreground: &ForegroundPresentation) -> Request {
+        Request::Activate {
+            instance,
+            activation: self.activation.clone(),
+            config: self.config.clone(),
+            foreground: foreground.clone(),
+        }
+    }
+
+    fn check_before_spawn(&self, foreground: &ForegroundPresentation) -> anyhow::Result<()> {
+        // All instance UUIDs have the same wire length. Discard this encoding so
+        // only the instance returned by a running owner's probe can receive it.
+        let request = self.request(IntentId::new(), foreground);
+        protocol::encode(&request)
+            .map_err(|error| self.encoding_failure(DeliveryTarget::Discovering, error))?;
+        Ok(())
+    }
+
+    fn encoding_failure(&self, target: DeliveryTarget, error: EncodeError) -> anyhow::Error {
+        tracing::warn!(
+            event = "activation.request_encoding_failed",
+            intent = ?activation_id(self.activation),
+            ?target,
+            ?error,
+        );
+        error.into()
     }
 }
 
@@ -165,21 +199,16 @@ impl<P> Default for DeliveryState<P> {
 
 fn handle_exchange_failure<T: Transport>(
     transport: &T,
-    activation: &Activation,
+    pending: &PendingActivation<'_>,
     foreground: &mut ForegroundPresentation,
     launch: OwnerLaunch<'_>,
     failure: ExchangeFailure,
     state: &mut DeliveryState<T::Process>,
 ) -> anyhow::Result<()> {
+    let activation = pending.activation;
     let error = match failure {
         ExchangeFailure::Encode(error) => {
-            tracing::warn!(
-                event = "activation.request_encoding_failed",
-                intent = ?activation_id(activation),
-                target = ?state.target,
-                ?error,
-            );
-            return Err(error.into());
+            return Err(pending.encoding_failure(state.target, error));
         }
         ExchangeFailure::NotConnected(error) => error,
         ExchangeFailure::DeliveryUncertain(error) => {
@@ -229,9 +258,10 @@ fn handle_exchange_failure<T: Transport>(
         // cold-started owner's environment (consumed by GPUI on initial window
         // creation) and transition to the transport's post-spawn foreground mode
         // so Activate neither replays a spent token nor fights initial startup.
-        let spawn_token = foreground.token().cloned();
-        state.child = Some(transport.spawn_owner(launch, spawn_token.as_ref())?);
-        *foreground = transport.foreground_after_spawn();
+        let after_spawn = transport.foreground_after_spawn();
+        pending.check_before_spawn(&after_spawn)?;
+        state.child = Some(transport.spawn_owner(launch, foreground.token())?);
+        *foreground = after_spawn;
         state.launches += 1;
         tracing::info!(
             event = "activation.owner_launched",
