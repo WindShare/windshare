@@ -257,9 +257,6 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if len(data) == 0 {
 		return nil
 	}
-	if err := tx.stage.writeAt(data, int64(offset)); err != nil {
-		return wrapFileFault(ctx, transferfault.OutputStateIO, "write staged file range", err)
-	}
 	added, err := content.NewRangeSet([]content.Range{{Offset: offset, End: offset + uint64(len(data))}})
 	if err != nil {
 		return err
@@ -268,9 +265,34 @@ func (tx *fileTransaction) WriteRange(ctx context.Context, offset uint64, data [
 	if err != nil {
 		return err
 	}
+	firstRetryWrite := tx.stage.pendingRetry()
+	if err := tx.stage.writeAt(data, int64(offset)); err != nil {
+		return wrapFileFault(ctx, transferfault.OutputStateIO, "write staged file range", err)
+	}
 	tx.accepted = merged
 	tx.unpersistedBytes += uint64(len(data))
+	if firstRetryWrite {
+		// Waiting for Accept or Commit would leave our own file occupying a
+		// slot that recovery must still treat as unowned after a restart.
+		if err := tx.persistLocked(); err != nil {
+			cause := tx.abortRetryCreationLocked(err)
+			return DiagnoseFailure(FailureCheckpoint, wrapFileFaultError(transferfault.OutputStateIO, "checkpoint first retry range", cause))
+		}
+		tx.session.traceCheckpointDecision(tx.binding.FileID(), "persisted", "retry_first_range", nil)
+	}
 	return nil
+}
+
+func (tx *fileTransaction) abortRetryCreationLocked(cause error) error {
+	// Before the first durable record, only the original writer can roll
+	// back the create. Preserve a replacement or externally resized file.
+	if err := verifyStagedFileSize(tx.stage.file, maxRangeEnd(tx.accepted.Ranges())); err != nil {
+		cause = errors.Join(cause, err, tx.stage.close())
+	} else {
+		cause = errors.Join(cause, tx.stage.abortCreation())
+	}
+	tx.session.traceCheckpointDecision(tx.binding.FileID(), "failed", "retry_creation", cause)
+	return cause
 }
 
 func (tx *fileTransaction) Accept(ctx context.Context) (transfer.FileProgress, error) {
@@ -381,26 +403,33 @@ func (tx *fileTransaction) Commit(ctx context.Context) (transfer.FileSettlement,
 		return transfer.FileSettlement{}, transfer.ErrIncompleteMaterializationFile
 	}
 
-	// A zero-length retry reaches publication without a WriteRange call.
+	// Empty retries have no first range. The publishing intent itself can
+	// replace their guard without a redundant empty checkpoint.
+	emptyRetry := tx.stage.pendingRetry()
 	if err := tx.stage.ensureWriter(); err != nil {
 		return transfer.FileSettlement{}, wrapFileFault(ctx, transferfault.OutputStateIO, "create empty retry stage", err)
 	}
 	isLarge := tx.exactSize >= SmallFileThreshold
-	// Only large files and files that already hold a durable partial entry pay
-	// the pre-publish intent cost; one-shot small files keep the 0-fsync path.
-	durablePublish := isLarge || tx.persistedGen > 0
+	durablePublish := isLarge || tx.persistedGen > 0 || emptyRetry
 
 	pubEntry, warnings, err := tx.prepareStageForPublishLocked(ctx, durablePublish)
 	if err != nil {
+		if emptyRetry && !tx.stage.closed() {
+			err = tx.abortRetryCreationLocked(err)
+		}
 		return transfer.FileSettlement{}, err
 	}
 
 	if durablePublish {
-		// Persist the publishing intent and fingerprint before rename so a
-		// journal write failure or crash after rename can reconcile the
-		// published file instead of redownloading from zero and colliding.
+		// A crash between rename and receipt can only be reconciled with a
+		// durable publishing intent and fingerprint.
 		if err := tx.session.op.journal.recordPublishing(pubEntry, true); err != nil {
-			return transfer.FileSettlement{}, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record publishing intent", errors.Join(err, tx.stage.close())))
+			if emptyRetry {
+				err = tx.abortRetryCreationLocked(err)
+			} else {
+				err = errors.Join(err, tx.stage.close())
+			}
+			return transfer.FileSettlement{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record publishing intent", err))
 		}
 	}
 

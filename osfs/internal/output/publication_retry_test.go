@@ -293,6 +293,150 @@ func TestPublicationRetryEmptyFile(t *testing.T) {
 	}
 }
 
+func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size uint64
+	}{
+		{"small", 2},
+		{"large", SmallFileThreshold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			d.reopen(t, tc.size)
+			tx := d.begin(t, 0).(*fileTransaction)
+			if err := tx.WriteRange(ctx, 1, []byte{2}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			// Lose the writer before Accept or Pause can flush any more bytes.
+			// Reopen must use the first range, not the uncheckpointed prefix.
+			if err := tx.stage.close(); err != nil {
+				t.Fatal(err)
+			}
+			d.reopen(t, tc.size)
+			start, err := d.session.BeginFile(ctx, d.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, verified, ok := start.Transaction()
+			ranges := verified.Ranges().Ranges()
+			if !ok || len(ranges) != 1 || ranges[0].Offset != 1 || ranges[0].End != 2 {
+				t.Fatalf("reopened ranges = %v, want only [1,2)", ranges)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryAfterPublishFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"empty", ""},
+		{"small", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			size := uint64(len(tc.data))
+			d := displaceDownload(t)
+			d.reopen(t, size)
+			tx := d.begin(t, 0).(*fileTransaction)
+			if size != 0 {
+				if err := tx.WriteRange(ctx, 0, []byte(tc.data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Fail at the publish boundary without depending on OS lock timing.
+			tx.physLeaf = ""
+			if _, err := tx.Commit(ctx); err == nil {
+				t.Fatal("expected publication to fail")
+			}
+			d.reopen(t, size)
+			retry := d.begin(t, size)
+			if settled, err := retry.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+				t.Fatalf("retry commit = %v, %v", settled.Kind(), err)
+			}
+			if got, err := os.ReadFile(d.final); err != nil || string(got) != tc.data {
+				t.Fatalf("result = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryFirstRecordFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    uint64
+		replace bool
+	}{
+		{"first range", 1, false},
+		{"empty publish", 0, false},
+		{"displaced first range", 1, true},
+		{"displaced empty publish", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			d.reopen(t, tc.size)
+			tx := d.begin(t, 0)
+			injected := errors.New("retry journal unavailable")
+			d.session.op.journal.appendHook = func(string) error {
+				if tc.replace {
+					if err := os.Rename(d.part, d.part+".moved"); err != nil {
+						return err
+					}
+					if err := os.WriteFile(d.part, []byte("keep"), 0600); err != nil {
+						return err
+					}
+				}
+				return injected
+			}
+			var err error
+			if tc.size == 0 {
+				_, err = tx.Commit(ctx)
+			} else {
+				err = tx.WriteRange(ctx, 0, []byte{1})
+			}
+			d.session.op.journal.appendHook = nil
+			if !errors.Is(err, injected) {
+				t.Fatalf("retry error = %v, want journal failure", err)
+			}
+			d.reopen(t, tc.size)
+			if !tc.replace {
+				d.begin(t, 0)
+				return
+			}
+			start, err := d.session.BeginFile(ctx, d.file)
+			settled, _ := start.ImmediateSettlement()
+			if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+				t.Fatalf("replacement = %v, %v, %v", settled.Kind(), reason, err)
+			}
+			if got, err := os.ReadFile(d.part); err != nil || string(got) != "keep" {
+				t.Fatalf("replacement = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
+	d := displaceDownload(t)
+	d.reopen(t, 0)
+	tx := d.begin(t, 0)
+	injected := errors.New("cannot identify writer")
+	d.auth.identifyFile = func(*os.File) (publicationIdentity, error) { return "", injected }
+	if _, err := tx.Commit(t.Context()); !errors.Is(err, injected) {
+		t.Fatalf("commit error = %v, want identity failure", err)
+	}
+	d.reopen(t, 0)
+	if settled, err := d.begin(t, 0).Commit(t.Context()); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("empty retry = %v, %v", settled.Kind(), err)
+	}
+}
+
 func TestPublicationRetryJournalFailure(t *testing.T) {
 	d := displaceDownload(t)
 	injected := errors.New("journal unavailable")

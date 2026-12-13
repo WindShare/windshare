@@ -88,6 +88,10 @@ func (id publicationIdentity) valid() bool {
 // invalidates the directory as well, so a failed commit cannot reopen a writer.
 func (s *stagedFile) closed() bool { return s.file == nil && s.dir == nil }
 
+// Only a guarded retry enters a transaction without an open writer. Its first
+// successful create must replace the journal guard before the writer is lost.
+func (s *stagedFile) pendingRetry() bool { return s.dir != nil && s.file == nil }
+
 func (s *stagedFile) ensureWriter() error {
 	if s.file != nil {
 		return nil
