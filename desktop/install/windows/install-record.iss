@@ -10,15 +10,24 @@ const
   SnapshotSelected = 4;
   SnapshotDeselected = 5;
   SnapshotSize = SnapshotDeselected + 1;
-  SnapshotOriginal = SnapshotSize;
-  SnapshotReplacement = SnapshotOriginal + 1;
-  PreparedSize = SnapshotReplacement + 1;
+  AbsentLauncher = 'absent';
+  BackupGenerationField = 0;
+  OriginalField = 1;
+  ReplacementField = 2;
+  LauncherChangeSize = ReplacementField + 1;
+  PreparedSize = SnapshotSize + LauncherChangeSize;
+  RepairSize = PreparedSize + LauncherChangeSize;
 
 type
   TRecovery = (rrNone, rrUnchanged, rrRestored, rrRemoved, rrLauncher, rrRecord, rrShell, rrNoSelector);
   TInterruption = (ipNone, ipStaged, ipLauncherPrepared, ipAfterSwitch);
+  TLauncherChange = record
+    BackupGeneration, Original, Replacement: String;
+  end;
   TPendingPublication = record
-    Generation, Original, Replacement: String;
+    CandidateGeneration: String;
+    // A repair can displace a launcher whose original backup is still needed.
+    Rollback, Repair: TLauncherChange;
   end;
   TSetupRecord = record
     History, Version, Selected, Deselected: String;
@@ -57,6 +66,23 @@ begin
   BeforeInstall := SetupRecord(PublicationHistory, PreviousDisplayVersion);
 end;
 
+procedure EncodeLauncherChange(var Data: TArrayOfString; Offset: Integer; const Change: TLauncherChange);
+begin
+  Data[Offset + BackupGenerationField] := Change.BackupGeneration;
+  Data[Offset + OriginalField] := Change.Original;
+  Data[Offset + ReplacementField] := Change.Replacement;
+end;
+
+function DecodeLauncherChange(const Data: TArrayOfString; Offset: Integer; var Change: TLauncherChange): Boolean;
+begin
+  Change.BackupGeneration := Data[Offset + BackupGenerationField];
+  Change.Original := Data[Offset + OriginalField];
+  Change.Replacement := Data[Offset + ReplacementField];
+  Result := ValidGeneration(Change.BackupGeneration) and (Change.Original <> '') and
+    (Change.Replacement <> '') and (Change.Replacement <> AbsentLauncher) and
+    (Change.Original <> Change.Replacement);
+end;
+
 // Inno persists its choices and version before ssPostInstall. Keep the previous
 // values across process exits, including an exit inside the host probe.
 function WritePending(const Change: TPendingPublication; var Failure: TFailureDetail): Boolean;
@@ -64,16 +90,21 @@ var
   Data: TArrayOfString;
   Temp: String;
 begin
-  if Change.Original = Change.Replacement then
+  if Change.Rollback.BackupGeneration = '' then
     SetArrayLength(Data, SnapshotSize)
   else
   begin
-    SetArrayLength(Data, PreparedSize);
-    Data[SnapshotOriginal] := Change.Original;
-    Data[SnapshotReplacement] := Change.Replacement;
+    if Change.Repair.BackupGeneration = '' then
+      SetArrayLength(Data, PreparedSize)
+    else
+    begin
+      SetArrayLength(Data, RepairSize);
+      EncodeLauncherChange(Data, PreparedSize, Change.Repair);
+    end;
+    EncodeLauncherChange(Data, SnapshotSize, Change.Rollback);
   end;
   Data[SnapshotApp] := DesktopAppId;
-  Data[SnapshotCandidate] := Change.Generation;
+  Data[SnapshotCandidate] := Change.CandidateGeneration;
   Data[SnapshotHistory] := BeforeInstall.History;
   Data[SnapshotVersion] := BeforeInstall.Version;
   Data[SnapshotSelected] := BeforeInstall.Selected;
@@ -94,7 +125,7 @@ function BeginPublication(var Failure: TFailureDetail): Boolean;
 var
   Staged: TPendingPublication;
 begin
-  Staged.Generation := Candidate;
+  Staged.CandidateGeneration := Candidate;
   Result := WritePending(Staged, Failure);
 end;
 
@@ -158,15 +189,14 @@ begin
   Path := AddBackslash(Root) + PendingName;
   if ((GetFileAttributesW(Path) and REPARSE_POINT) <> 0) or
     not LoadStringsFromFile(Path, Data) or
-    ((GetArrayLength(Data) <> SnapshotSize) and (GetArrayLength(Data) <> PreparedSize)) or
+    not (GetArrayLength(Data) in [SnapshotSize, PreparedSize, RepairSize]) or
     (Data[SnapshotApp] <> DesktopAppId) or not ValidGeneration(Data[SnapshotCandidate]) then
     Exit;
-  Pending.Generation := Data[SnapshotCandidate];
-  if GetArrayLength(Data) = PreparedSize then
-  begin
-    Pending.Original := Data[SnapshotOriginal];
-    Pending.Replacement := Data[SnapshotReplacement];
-  end;
+  Pending.CandidateGeneration := Data[SnapshotCandidate];
+  if (GetArrayLength(Data) >= PreparedSize) and not DecodeLauncherChange(Data, SnapshotSize, Pending.Rollback) then
+    Exit;
+  if (GetArrayLength(Data) = RepairSize) and not DecodeLauncherChange(Data, PreparedSize, Pending.Repair) then
+    Exit;
   // A completed switch wins even if setup was interrupted before it could
   // mirror the selector in the registry. A pending file cannot select code.
   if ReadActiveAt(Root, Active) then
@@ -201,7 +231,7 @@ begin
     else if not ValidGeneration(History) or (History <> Data[SnapshotHistory]) then
       Exit;
   end;
-  if GetArrayLength(Data) = PreparedSize then
+  if GetArrayLength(Data) >= PreparedSize then
     Interruption := ipLauncherPrepared
   else
     Interruption := ipStaged;

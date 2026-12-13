@@ -15,8 +15,9 @@ import { findInnoCompiler } from '../../../desktop/install/windows/build-install
 import { packagedAppUserModelId } from '../../../desktop/install/windows/metadata.mjs';
 import { resolveWindowsPackagingPlan } from '../../../desktop/install/windows/plan.mjs';
 import {
-  assertLaunchers, fixture, operation, preflightRejected, quiet, rollbackFailed, run, setupFailed, uninstallAborted,
+  assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
+import { verifyInterruptedLauncher, verifyLauncherRepairs } from './desktop/launcher-recovery.mjs';
 
 test('Setup accepts the same generation names as the launcher', { skip: process.platform !== 'win32' }, t => {
   const root = mkdtempSync(join(tmpdir(), 'windshare-generations-'));
@@ -476,67 +477,11 @@ test('failed file copy, host validation and publication preserve the installed g
 
 test('interrupted launcher replacement only rolls back verified transaction files', {
   skip: process.platform !== 'win32',
-}, t => {
-  const { app, root, build, dir, install, pending, problem, selector } = fixture(t);
-  const invalid = build('2.1.0.0', 'invalid');
-  const next = build('2.0.0.0', 'good');
-  const script = join(root, 'test.iss');
-  const crash = join(root, 'interrupted.exe');
-  const abruptExit = 89;
-  // Stop after the real swap, bypassing cleanup. Use the exact journal that
-  // Setup persisted so the test also exercises crash ordering and replay.
-  const source = readFileSync(script, 'utf8').replace(/^OutputBaseFilename=.*$/mu, 'OutputBaseFilename=interrupted');
-  writeFileSync(script, source.replace(/#include "([^"]+activation\.iss)"/u, (_, path) =>
-    "procedure ExitFixture(Code: LongWord); external 'ExitProcess@kernel32.dll stdcall';\n" +
-    readFileSync(path, 'utf8').replace('Result := cfSelector;', '$& ExitFixture(' + abruptExit + ');')));
-  execFileSync(findInnoCompiler(), ['/Q', script], quiet);
+}, verifyInterruptedLauncher);
 
-  install(build('1.0.0.0', 'initial'));
-  const previous = dir();
-  const launcher = join(app, 'windshare.exe');
-  const replacement = readFileSync(launcher);
-  const original = Buffer.concat([replacement, Buffer.from('old launcher')]);
-  writeFileSync(launcher, original);
-  unlinkSync(join(previous, 'windshare.exe'));
-  install(crash, abruptExit);
-  assert.equal(dir(), previous);
-  assert.deepEqual(readFileSync(launcher), replacement);
-  const snapshot = readFileSync(pending, 'utf8');
-  const backup = join(app, 'versions', snapshot.split(/\r?\n/u)[1], 'launcher.previous');
-  assert.deepEqual(readFileSync(backup), original);
-
-  // A later failed probe must not consume the outstanding rollback.
-  writeFileSync(backup, 'damaged');
-  const damaged = problem(install(invalid, rollbackFailed));
-  assert.equal(damaged.recovery, 'launcher_failed');
-  assert.equal(damaged.recovery_step, 'verify_launcher_backup');
-  assert.deepEqual(readFileSync(launcher), replacement);
-  assert.equal(readFileSync(pending, 'utf8'), snapshot);
-  writeFileSync(backup, original);
-  writeFileSync(launcher, 'external edit');
-  assert.equal(problem(install(invalid, rollbackFailed)).recovery_step, 'launcher_changed');
-  assert.equal(readFileSync(launcher, 'utf8'), 'external edit');
-
-  writeFileSync(launcher, replacement);
-  assert.equal(problem(install(invalid, setupFailed)).recovery, 'restored');
-  assert.deepEqual(readFileSync(launcher), original);
-  assert.ok(!existsSync(pending));
-  // A second interruption between restoring the file and clearing the journal
-  // must leave the already recovered launcher alone.
-  writeFileSync(pending, snapshot);
-  assert.equal(problem(install(invalid, setupFailed)).recovery, 'unchanged');
-  assert.deepEqual(readFileSync(launcher), original);
-
-  unlinkSync(launcher);
-  chmodSync(selector, 0o444);
-  try {
-    assert.equal(problem(install(next, setupFailed)).recovery, 'removed');
-    assert.ok(!existsSync(launcher));
-  } finally { chmodSync(selector, 0o666); }
-  install(next);
-  assert.deepEqual(readFileSync(launcher), replacement);
-  assert.ok(!existsSync(backup));
-});
+test('launcher recovery survives failed repairs until rollback or a committed switch', {
+  skip: process.platform !== 'win32',
+}, verifyLauncherRepairs);
 
 test('interrupted first extraction can be retried, uninstalled and installed again in place', {
   skip: process.platform !== 'win32',

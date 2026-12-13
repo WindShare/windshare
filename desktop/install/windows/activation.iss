@@ -33,7 +33,22 @@ begin
   Recovery := RollbackLauncher(Pending, RecoveryFailure);
   if (Recovery <> rrLauncher) and OwnsDestination and (Publication in [pubRecorded, pubUnknown]) then
     Recovery := rrNoSelector;
-  Trace('recovery', 'generation=' + Previous + ' candidate=' + Pending.Generation + ' recovery=' + RecoveryFields);
+  Trace('recovery', 'generation=' + Previous + ' candidate=' + Pending.CandidateGeneration +
+    ' backup=' + Pending.Rollback.BackupGeneration + ' recovery=' + RecoveryFields);
+end;
+
+function CanRetireFailedCandidate: Boolean;
+var
+  Failure: TFailureDetail;
+begin
+  Result := (Pending.CandidateGeneration <> Candidate) or not FileExists(PendingFile);
+  // A pending selector alone does not pin another full payload on every retry.
+  // Keep the candidate on an ambiguous commit or while it holds a needed backup.
+  if Result or not (CommitFailure in [cfLauncher, cfSelector]) or
+    (Pending.Rollback.BackupGeneration = Candidate) then
+    Exit;
+  Result := (Pending.Repair.BackupGeneration <> Candidate) or
+    VerifyLauncher(LauncherPath, Pending.Repair.Original, 'check_repair_undo', Failure);
 end;
 
 function VerifyCandidate(var Failure: TFailureDetail): Boolean;
@@ -79,7 +94,7 @@ begin
     Exit;
   end;
   Result := cfNone;
-  DiscardLauncherBackup(Pending);
+  DiscardLauncherBackups;
 end;
 
 function CommitReason: String;

@@ -1,6 +1,3 @@
-const
-  AbsentLauncher = 'absent';
-
 function LauncherPath: String;
 begin
   Result := ExpandConstant('{app}\windshare.exe');
@@ -59,10 +56,63 @@ begin
     Result := VerifyLauncher(Dest, Expected, 'verify_' + Step, Failure);
 end;
 
+function SetFileAttributesW(Path: String; Attributes: DWORD): BOOL;
+  external 'SetFileAttributesW@kernel32.dll stdcall';
+
+function BackupLauncher(const Expected: String; var Failure: TFailureDetail): Boolean;
+var
+  Backup: String;
+  Attr: DWORD;
+begin
+  Result := Expected = AbsentLauncher;
+  if Result then
+    Exit;
+  Backup := LauncherFile(Candidate, LauncherBackup);
+  Result := CopyLauncher(LauncherPath, Backup, Expected, 'backup_launcher', Failure);
+  if not Result then
+    Exit;
+  // CopyFileW inherits the read-only bit that can block the swap itself.
+  // Only the new private copy must remain removable after a failed attempt.
+  Attr := GetFileAttributesW(Backup);
+  if (Attr <> INVALID_ATTRIBUTES) and not ReplacedFile(Attr) and ((Attr and FILE_ATTRIBUTE_READONLY) <> 0) then
+  begin
+    Result := Boolean(SetFileAttributesW(Backup, Attr and not FILE_ATTRIBUTE_READONLY));
+    if not Result then
+      Failure := Win32Failure('prepare_launcher_backup', DLLGetLastError);
+  end;
+end;
+
+function PrepareLauncher(const Change: TLauncherChange; var Failure: TFailureDetail): Boolean;
+var
+  Next: TPendingPublication;
+begin
+  Next := Pending;
+  Next.CandidateGeneration := Candidate;
+  if Change.Original = Change.Replacement then
+  begin
+    // The selector can still commit a new generation. Preserve the outstanding
+    // undo while making that switch recognizable on restart.
+    Result := (Pending.CandidateGeneration = Candidate) or WritePending(Next, Failure);
+    Exit;
+  end;
+
+  if Next.Rollback.BackupGeneration = '' then
+    Next.Rollback := Change
+  else
+  begin
+    // If even the last repair could not be undone, collapse only a verified
+    // sequence of our own replacements. Never adopt an unrelated live edit.
+    if (Next.Repair.Original = Next.Rollback.Replacement) and (Next.Repair.Replacement = Change.Original) then
+      Next.Rollback.Replacement := Change.Original;
+    Next.Repair := Change;
+  end;
+  Result := WritePending(Next, Failure);
+end;
+
 function PublishLauncher(var Failure: TFailureDetail): Boolean;
 var
-  Change: TPendingPublication;
-  Source, Staged, Backup: String;
+  Change: TLauncherChange;
+  Source, Staged: String;
 begin
   Result := False;
   Source := LauncherFile(Candidate, 'windshare.exe');
@@ -80,22 +130,19 @@ begin
   if Change.Original = Change.Replacement then
   begin
     Trace('launcher_unchanged', 'candidate=' + Candidate);
-    Result := (Pending.Generation = Candidate) or BeginPublication(Failure);
+    Result := PrepareLauncher(Change, Failure);
     Exit;
   end;
 
   Staged := LauncherFile(Candidate, LauncherStage);
-  Backup := LauncherFile(Candidate, LauncherBackup);
-  if not CopyLauncher(Source, Staged, Change.Replacement, 'copy_launcher', Failure) then
-    Exit;
-  if (Change.Original <> AbsentLauncher) and
-    not CopyLauncher(LauncherPath, Backup, Change.Original, 'backup_launcher', Failure) then
+  if not CopyLauncher(Source, Staged, Change.Replacement, 'copy_launcher', Failure) or
+    not BackupLauncher(Change.Original, Failure) then
     Exit;
 
   // Persist both sides before the rename. A process exit cannot be recorded
   // atomically with the swap, so recovery compares the live file with both.
-  Change.Generation := Candidate;
-  if not WritePending(Change, Failure) then
+  Change.BackupGeneration := Candidate;
+  if not PrepareLauncher(Change, Failure) then
     Exit;
   Trace('launcher_prepared', 'candidate=' + Candidate + ' original_absent=' +
     IntToStr(Ord(Change.Original = AbsentLauncher)));
@@ -109,26 +156,30 @@ begin
     Result := ReplaceStagedFile(Staged, LauncherPath, 'replace_launcher', Failure);
 end;
 
-procedure DiscardLauncherBackup(const Change: TPendingPublication);
+procedure DiscardLauncherBackup(const Change: TLauncherChange);
 var
   Deferred: Boolean;
 begin
-  if (Change.Original = Change.Replacement) or (Change.Original = AbsentLauncher) then
+  if (Change.BackupGeneration = '') or (Change.Original = AbsentLauncher) or
+    (PayloadKind(Payload(Change.BackupGeneration)) = '') then
     Exit;
   Deferred := False;
-  RetireFile(Change.Generation, LauncherBackup, Deferred);
+  RetireFile(Change.BackupGeneration, LauncherBackup, Deferred);
 end;
 
-function RollbackLauncher(const Change: TPendingPublication; var Failure: TFailureDetail): TRecovery;
+procedure DiscardLauncherBackups;
+begin
+  DiscardLauncherBackup(Pending.Repair);
+  DiscardLauncherBackup(Pending.Rollback);
+end;
+
+function UndoLauncherChange(const Change: TLauncherChange; const Live: String; var Failure: TFailureDetail): TRecovery;
 var
-  Live, Backup: String;
+  Backup: String;
 begin
   Result := rrUnchanged;
-  if Change.Original = Change.Replacement then
-    Exit;
-  Live := LauncherDigest(LauncherPath, 'inspect_current_launcher', Failure);
   // Covers both a crash before the rename and a retry after a successful undo.
-  if (Live <> '') and (Live = Change.Original) then
+  if Live = Change.Original then
     Exit;
   Result := rrLauncher;
   if Live = '' then
@@ -138,7 +189,7 @@ begin
     Failure := FailureAt('launcher_changed');
     Exit;
   end;
-  if PayloadKind(Payload(Change.Generation)) = '' then
+  if PayloadKind(Payload(Change.BackupGeneration)) = '' then
   begin
     Failure := FailureAt('check_launcher_payload');
     Exit;
@@ -154,7 +205,7 @@ begin
   end
   else
   begin
-    Backup := LauncherFile(Change.Generation, LauncherBackup);
+    Backup := LauncherFile(Change.BackupGeneration, LauncherBackup);
     if not VerifyLauncher(Backup, Change.Original, 'verify_launcher_backup', Failure) then
       Exit;
     if not ReplaceStagedFile(Backup, LauncherPath, 'restore_launcher', Failure) then
@@ -166,4 +217,29 @@ begin
     Result := rrRemoved
   else
     Result := rrRestored;
+end;
+
+function RollbackLauncher(const Journal: TPendingPublication; var Failure: TFailureDetail): TRecovery;
+var
+  Live: String;
+begin
+  Result := rrUnchanged;
+  if Journal.Rollback.BackupGeneration = '' then
+    Exit;
+  Live := LauncherDigest(LauncherPath, 'inspect_current_launcher', Failure);
+  if Live = Journal.Rollback.Original then
+    Exit;
+
+  // Restoring the file displaced by a repair does not settle the earlier
+  // rollback. Both operations can be interrupted and replayed independently.
+  if (Journal.Repair.BackupGeneration <> '') and (Live = Journal.Repair.Replacement) then
+  begin
+    Result := UndoLauncherChange(Journal.Repair, Live, Failure);
+    Trace('repair_rollback', 'candidate=' + Journal.CandidateGeneration +
+      ' backup=' + Journal.Repair.BackupGeneration + ' failed=' + IntToStr(Ord(Result = rrLauncher)));
+    if Result = rrLauncher then
+      Exit;
+    Live := Journal.Repair.Original;
+  end;
+  Result := UndoLauncherChange(Journal.Rollback, Live, Failure);
 end;

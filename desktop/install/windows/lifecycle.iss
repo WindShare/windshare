@@ -81,7 +81,7 @@ begin
       ipLauncherPrepared: RestoreLauncher;
       ipAfterSwitch:
         begin
-          DiscardLauncherBackup(Pending);
+          DiscardLauncherBackups;
           if (Publication = pubSelected) and not RecoverInterruptedIntegration(RecoveryFailure) then
           begin
             Recovery := rrShell;
@@ -259,8 +259,7 @@ begin
     if not RecoveryIncomplete then
       ClearPending;
   end;
-  if (Phase = spExtracting) or
-    ((Phase = spActivating) and ((Pending.Generation <> Candidate) or not FileExists(PendingFile))) then
+  if (Phase = spExtracting) or ((Phase = spActivating) and CanRetireFailedCandidate) then
   begin
     Retire(Candidate);
     RemoveDir(Versions);
