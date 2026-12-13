@@ -84,9 +84,6 @@ func (s *Session) BeginFile(
 
 	// 3. Check existing partial progress in the journal.
 	if partial, hasPartial := s.op.journal.lookupPartial(canonicalPath); hasPartial {
-		if partial.requiresExclusiveCreate() {
-			return s.retryPublicationLocked(ctx, binding, parent, physLeaf, partial)
-		}
 		return s.resumePartialFileLocked(ctx, file, binding, parent, physLeaf, partial)
 	}
 
@@ -133,44 +130,46 @@ func (s *Session) retryPublicationLocked(
 	binding transfer.MaterializedFileBinding,
 	parent fileParent,
 	physLeaf string,
-	partial partialEntry,
+	reason transfer.ItemBlockReason,
 ) (transfer.FileStart, error) {
-	// Never adopt or unlink a replacement just because its name or samples
-	// match. Only an empty slot permits a new exclusive create on retry.
-	kind, _, err := lstatChild(s.op.opDir, partial.PartName)
+	// Inspect exactly the slot we will create, even if another file previously
+	// occupied this logical path. A name or matching samples cannot prove ownership.
+	target := binding.Target()
+	path := target.Locator().CanonicalPath()
+	stage := stagedFile{dir: s.op.opDir, name: partFileName(target.FileID(), target.Locator().Digest())}
+	pending := newPartialEntry(binding, path, stage.name)
+	kind, _, err := lstatChild(stage.dir, stage.name)
 	if err != nil {
 		return transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "inspect blocked stage", err)
 	}
-	target := binding.Target()
 	if kind != EntryAbsent {
-		if partial.BlockedReason == 0 {
-			partial.BlockedReason = transfer.ItemBlockOwnedObjectUnknown
-			if err := s.op.journal.recordPartial(partial, true); err != nil {
+		if reason == 0 {
+			reason = transfer.ItemBlockOwnedObjectUnknown
+			pending.BlockedReason = reason
+			if err := s.op.journal.recordPartial(pending, true); err != nil {
 				return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record displaced retry", err))
 			}
 		}
-		return s.blockFileLocked(partial.Path, target, partial.BlockedReason)
+		return s.blockFileLocked(path, target, reason)
 	}
 	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
 	if err != nil {
 		return transfer.FileStart{}, err
 	}
 	if occupied {
-		if partial.BlockedReason == transfer.ItemBlockPublicationAmbiguous {
-			return s.blockFileLocked(partial.Path, target, partial.BlockedReason)
+		if reason == transfer.ItemBlockPublicationAmbiguous {
+			return s.blockFileLocked(path, target, reason)
 		}
-		return s.settleCollisionLocked(partial.Path, target)
+		return s.settleCollisionLocked(path, target)
 	}
 	// A cleared block grants permission to create, never to adopt a pathname.
 	// Until data arrives there is no stage to lose on pause or process exit.
-	stage := stagedFile{dir: s.op.opDir, name: partFileName(target.FileID(), target.Locator().Digest())}
-	pending := newPartialEntry(binding, partial.Path, stage.name)
 	if err := s.op.journal.recordPartial(pending, true); err != nil {
 		s.traceCheckpointDecision(pending.FileID, "failed", "retry_pending", err)
 		return transfer.FileStart{}, DiagnoseFailure(FailureDurability, wrapFileFaultError(transferfault.OutputStateIO, "record pending retry", err))
 	}
 	s.traceCheckpointDecision(pending.FileID, "reconciled", "retry_pending", nil)
-	return s.startEmptyFileLocked(binding, partial.Path, parent, physLeaf, stage)
+	return s.startEmptyFileLocked(binding, path, parent, physLeaf, stage)
 }
 
 func (s *Session) startEmptyFileLocked(
@@ -652,7 +651,7 @@ func (s *Session) reconcilePublishedWithoutStageLocked(
 	}
 	// A new entry can appear after the last absence check. Only an exclusive
 	// create can start a fresh download without unlinking it.
-	return s.retryPublicationLocked(ctx, binding, parent, physLeaf, newPartialEntry(binding, canonicalPath, pub.PartName))
+	return s.retryPublicationLocked(ctx, binding, parent, physLeaf, 0)
 }
 
 func validatePartialStage(part *os.File, size, exactSize uint64, ranges []content.Range, fingerprint [stageFingerprintBytes]byte) (bool, error) {
@@ -680,9 +679,19 @@ func (s *Session) resumePartialFileLocked(
 	desc := file.Descriptor()
 	canonicalPath := file.MaterializationRelativePath().String()
 
+	guarded := partial.requiresExclusiveCreate()
 	if partial.FileID != desc.FileID() {
+		s.traceCheckpointDecision(desc.FileID(), "rejected", "partial_file_id_mismatch", nil)
+		if guarded {
+			// Keep exclusive creation without inheriting the old file's block.
+			// Retiring the guard first would expose the new slot to cleanup after a crash.
+			return s.retryPublicationLocked(ctx, binding, parent, physLeaf, 0)
+		}
 		_ = s.op.journal.recordRetired(partial.FileID, canonicalPath)
 		return s.beginFreshFileLocked(ctx, file, binding, parent, physLeaf)
+	}
+	if guarded {
+		return s.retryPublicationLocked(ctx, binding, parent, physLeaf, partial.BlockedReason)
 	}
 
 	prevEvidence := content.RevisionSourceEvidence{
