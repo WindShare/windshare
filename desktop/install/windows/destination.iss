@@ -8,6 +8,7 @@ const
 type
   TOwnership = (owUnregistered, owVerified, owRecoverable, owMissing, owRebuilding, owUnavailable, owUnverified, owConflict);
   TAttemptOrigin = (aoFirstInstall, aoRebuild);
+  TRebuildCheck = (rcNoRecord, rcMatch, rcMismatch, rcUnavailable);
   TDirectoryRecord = record
     Ownership: TOwnership;
     Root: String;
@@ -98,11 +99,12 @@ begin
     (CompareText(Dir, ExpandConstant('{localappdata}\Programs\WindShare')) <> 0);
 end;
 
-function IsRebuildRoot(const Root: String): Boolean; forward;
+function ReadRebuild(const Root: String; var Name, Digest: String): TRebuildCheck; forward;
 
 function InspectOwnership(var Registered: String): TOwnership;
 var
   Attr, Code, Handle: DWORD;
+  Name, Digest: String;
 begin
   Registered := '';
   Result := owConflict;
@@ -138,10 +140,13 @@ begin
     Exit;
   // Inno extracts desktop.id before it commits the uninstaller. A partial
   // rebuild must not be mistaken for a published installation at that point.
-  if IsRebuildRoot(Registered) then
-    Result := owRebuilding
+  case ReadRebuild(Registered, Name, Digest) of
+    rcMatch: Result := owRebuilding;
+    rcUnavailable: Result := owUnavailable;
   else
+    // A different directory may be the original installation restored from backup.
     Result := InspectReceipt(Registered);
+  end;
 end;
 
 function InspectDirectory: TDirectoryRecord;

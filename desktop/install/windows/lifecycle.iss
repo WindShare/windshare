@@ -160,13 +160,40 @@ begin
   Trace('completed', OperationContext + ' active=' + Candidate + ' outcome=' + Outcome + ' exit=0');
 end;
 
+procedure AbortPreparation(const Reason, RecoveryHint, Message: String);
+begin
+  ReportFailure('prepare', Reason, RecoveryHint);
+  SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
+  Abort;
+end;
+
+procedure RecreateRoot(const Root: String);
+var
+  Identity, Context: String;
+  Failure: TFailureDetail;
+begin
+  Context := ' candidate=' + Candidate;
+  if not StageRebuildRoot(Root, Identity, Failure) then
+    AbortPreparation('rebuild_failed' + Context + FailureFields(Failure, ''), 'check_destination',
+      CustomMessage('PrepareFailed'));
+  // Once renamed, neither path is safe to delete on failed verification.
+  // A later retry can still match the witness if this lookup was interrupted.
+  case VerifyRebuildRoot(Root, Identity, Failure) of
+    rcMatch: TrackExtraction;
+    rcUnavailable:
+      AbortPreparation('identity_unavailable' + Context + FailureFields(Failure, ''), 'check_access_and_retry',
+        FmtMessage(CustomMessage('RebuildUnavailable'), [Root]));
+  else
+    AbortPreparation('identity_mismatch' + Context + FailureFields(Failure, ''), 'check_destination',
+      FmtMessage(CustomMessage('RebuildMismatch'), [Root]));
+  end;
+end;
+
 function PrepareVersions: Boolean;
 begin
   if IsInPlaceRecovery(ExpandConstant('{app}'), Existing) then
   begin
-    Result := RecreateRoot(Existing.Root);
-    if not Result then
-      Exit;
+    RecreateRoot(Existing.Root);
     Result := CreateDir(Versions);
     if not Result then
     begin
@@ -188,28 +215,18 @@ begin
   if CurStep = ssInstall then
   begin
     if (Existing.Ownership = owUnregistered) and not BeginFirstInstall then
-    begin
-      ReportFailure('prepare', 'attempt_write_failed', 'check_registry_access');
-      SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
-      Abort;
-    end;
+      AbortPreparation('attempt_write_failed', 'check_registry_access', CustomMessage('PrepareFailed'));
     if not PrepareVersions or not PlainDirectory(Versions) or
       not CreateDir(Payload(Candidate)) or
       not SaveStringToFile(AddBackslash(Payload(Candidate)) + PayloadMarker, DesktopAppId + ':' + PackageMode, False) then
-    begin
-      ReportFailure('prepare', 'create_payload_failed', RecoveryFields);
-      SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
-      Abort;
-    end;
+      AbortPreparation('create_payload_failed', RecoveryFields, CustomMessage('PrepareFailed'));
     // A failed undo still owns the journal. Its setup snapshot remains valid
     // until a verified repair is ready to publish, even across another crash.
     if (Recovery <> rrLauncher) and not BeginPublication(Failure) then
     begin
       Retire(Candidate);
       RemoveDir(Versions);
-      ReportFailure('prepare', 'pending_write_failed' + FailureFields(Failure, ''), RecoveryFields);
-      SuppressibleMsgBox(CustomMessage('PrepareFailed'), mbError, MB_OK, IDOK);
-      Abort;
+      AbortPreparation('pending_write_failed' + FailureFields(Failure, ''), RecoveryFields, CustomMessage('PrepareFailed'));
     end;
     Phase := spExtracting;
   end

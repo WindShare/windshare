@@ -16,7 +16,7 @@ begin
   if Origin = aoRebuild then
   begin
     Attempt.Snapshot := RegisteredSnapshot;
-    if not ReadRebuild(Root, Attempt.Name, Digest) then
+    if ReadRebuild(Root, Attempt.Name, Digest) <> rcMatch then
       Exit;
     if Digest <> RegistrationDigest(Attempt.Snapshot) then
     begin

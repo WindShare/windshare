@@ -18,6 +18,7 @@ import {
   assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
 import { verifyInterruptedLauncher, verifyLauncherRepairs, verifySelectorRecovery } from './desktop/launcher-recovery.mjs';
+import { verifyInterruptedRebuild } from './desktop/rebuild-recovery.mjs';
 
 test('Setup accepts the same generation names as the launcher', { skip: process.platform !== 'win32' }, t => {
   const root = mkdtempSync(join(tmpdir(), 'windshare-generations-'));
@@ -908,105 +909,7 @@ test('recreating the registered folder requires an explicit destination and pres
 
 test('interrupted recreation keeps the previous registration and only reclaims its own extraction', {
   skip: process.platform !== 'win32',
-}, async t => {
-  const {
-    app, root, build, install, log, pending, selector, uninstall, uninstallKey, attemptKey,
-    assertDesktopTask, assertMenuRegistered,
-  } = fixture(t);
-  const older = build('1.0.0.0', 'older');
-  const setup = build('2.0.0.0', 'current');
-  const script = join(root, 'test.iss');
-  const crash = join(root, 'interrupted.exe');
-  const abruptExit = 89;
-  const replace = '/REPLACEUNAVAILABLE=1';
-  // Kill the real Setup process at deterministic boundaries, without rollback or cleanup hooks.
-  const source = readFileSync(script, 'utf8').replace(/^OutputBaseFilename=.*$/mu, 'OutputBaseFilename=interrupted')
-    .replace(/#include "([^"]+lifecycle\.iss)"/u, (_, path) =>
-      "procedure ExitFixture(Code: LongWord); external 'ExitProcess@kernel32.dll stdcall';\n" +
-      "procedure InterruptAt(Point: String);\nbegin\n" +
-      "  if ExpandConstant('{param:CUT|}') = Point then ExitFixture(" + abruptExit + ");\nend;\n" +
-      readFileSync(path, 'utf8')
-        .replace('Phase := spRecreated;', "$& InterruptAt('versions');")
-        .replace('Phase := spExtracting;', "$& InterruptAt('pending');"))
-    .replace('BeforeInstall: BeginExtractFile; AfterInstall: EndExtractFile',
-      'BeforeInstall: BeforeReceipt; AfterInstall: AfterReceipt');
-  writeFileSync(script, source + `
-procedure BeforeReceipt;
-begin
-  InterruptAt('before');
-  BeginExtractFile;
-  if ExpandConstant('{param:CUT|}') = 'rollback' then CreateDir(AddBackslash(SetupRoot) + 'LICENSE');
-end;
-procedure AfterReceipt;
-begin
-  EndExtractFile;
-  InterruptAt('after');
-end;
-`);
-  execFileSync(findInnoCompiler(), ['/Q', script], quiet);
-
-  install(setup, 0, '/MERGETASKS=desktopicon');
-  const history = readFileSync(selector, 'utf8');
-  const backup = join(root, 'original');
-  renameSync(app, backup);
-  try {
-    const interrupt = point => install(crash, abruptExit, replace, '/CUT=' + point);
-    interrupt('versions');
-    assert.deepEqual(readdirSync(app), ['versions']);
-    install(setup, preflightRejected);
-    run(setup, [replace], log, preflightRejected);
-    assert.match(install(older, preflightRejected, replace), /reason=downgrade\b/u);
-
-    // A replacement directory with the same layout is not the one Setup created.
-    const moved = join(root, 'moved');
-    renameSync(app, moved);
-    try {
-      mkdirSync(join(app, 'versions'), { recursive: true });
-      install(setup, preflightRejected, replace);
-      rmdirSync(join(app, 'versions'));
-      rmdirSync(app);
-    } finally { renameSync(moved, app); }
-
-    assert.match(interrupt('pending'), /event=desktop_attempt_recovered\b/u);
-    const snapshot = readFileSync(pending, 'utf8');
-    assert.ok(snapshot.includes(history));
-    writeFileSync(pending, snapshot.replace(history, 'unpublished'));
-    install(setup, preflightRejected, replace);
-    writeFileSync(pending, snapshot);
-    const setPublished = value => execFileSync('reg.exe',
-      ['add', uninstallKey, '/v', 'WindSharePublishedGeneration', '/d', value, '/f', '/reg:64'], quiet);
-    setPublished('unpublished');
-    try { install(setup, preflightRejected, replace); } finally { setPublished(history); }
-    assert.equal(readFileSync(pending, 'utf8'), snapshot);
-
-    // A normal Inno abort runs rollback and DeinitializeSetup, unlike ExitProcess.
-    const extractionFailed = 5;
-    install(crash, extractionFailed, replace, '/CUT=rollback');
-    rmdirSync(join(app, 'LICENSE'));
-    interrupt('before');
-    assert.ok(existsSync(uninstall));
-    assert.ok(!existsSync(join(app, 'desktop.id')));
-    interrupt('after');
-    assert.ok(existsSync(join(app, 'desktop.id')));
-    const foreign = join(app, 'notes.txt');
-    writeFileSync(foreign, 'mine');
-    install(setup, preflightRejected, replace);
-    assert.equal(readFileSync(foreign, 'utf8'), 'mine');
-    unlinkSync(foreign);
-    assert.match(install(setup, 0, replace), /event=desktop_completed\b.*action=repair\b/u);
-    assertDesktopTask(true);
-    assertMenuRegistered();
-    assert.ok(!existsSync(join(app, 'unins001.exe')));
-    assert.ok(existsSync(join(backup, 'windshare.exe')));
-    assert.equal(spawnSync('reg.exe', ['query', attemptKey, '/reg:64'], quiet).status, 1);
-    run(uninstall, [], log);
-    const deadline = Date.now() + quiet.timeout;
-    while (existsSync(uninstall) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
-    assert.match(install(setup), /action=install\b/u);
-  } finally {
-    if (!existsSync(app)) renameSync(backup, app);
-  }
-});
+}, verifyInterruptedRebuild);
 
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
   skip: process.platform !== 'win32',
