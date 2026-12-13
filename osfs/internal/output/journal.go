@@ -231,11 +231,35 @@ func (j *taskJournal) recordRetired(fileID catalog.FileID, path string) error {
 	if !hasPartial && !hasPublishing {
 		return nil
 	}
-	return j.appendLocked(journalRecord{
-		Kind:   "retired",
-		FileID: hex.EncodeToString(fileID.Bytes()),
-		Path:   path,
-	}, false)
+	return j.appendLocked(retiredRecord(fileID, path), false)
+}
+
+func retiredRecord(fileID catalog.FileID, path string) journalRecord {
+	return journalRecord{Kind: "retired", FileID: hex.EncodeToString(fileID.Bytes()), Path: path}
+}
+
+// A recovery update changes the status of existing evidence. Retry a rejected
+// append once while it still owns the journal lock. After apply, a failed Sync
+// leaves the record dirty for the next flush and must never replay the append.
+func (j *taskJournal) updateRecovery(rec journalRecord) (retryCause, err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if err := j.writeRecordLocked(rec); err != nil {
+		if journalUnavailable(err) {
+			return nil, err
+		}
+		retryCause = err
+		if err := j.writeRecordLocked(rec); err != nil {
+			return retryCause, err
+		}
+	}
+	return retryCause, j.finishAppendLocked(rec.Kind != "retired")
+}
+
+func journalUnavailable(err error) bool {
+	class, _ := ClassifyNativeError(err)
+	return class == NativeErrorNoSpace || class == NativeErrorInvalidHandle ||
+		errors.Is(err, fs.ErrClosed) || errors.Is(err, errJournalTailDirty) || errors.Is(err, errJournalCorrupt)
 }
 
 func (j *taskJournal) flush() error {
@@ -271,6 +295,13 @@ func (j *taskJournal) close() error {
 }
 
 func (j *taskJournal) appendLocked(rec journalRecord, syncNow bool) error {
+	if err := j.writeRecordLocked(rec); err != nil {
+		return err
+	}
+	return j.finishAppendLocked(syncNow)
+}
+
+func (j *taskJournal) writeRecordLocked(rec journalRecord) error {
 	if j.file == nil {
 		return fs.ErrClosed
 	}
@@ -300,6 +331,10 @@ func (j *taskJournal) appendLocked(rec journalRecord, syncNow bool) error {
 	j.state.lineCount++
 	j.dirty = true
 	j.unflushedCount++
+	return nil
+}
+
+func (j *taskJournal) finishAppendLocked(syncNow bool) error {
 	if syncNow || j.unflushedCount >= journalSyncBatchSize || j.now().Sub(j.lastSync) >= journalSyncInterval {
 		if err := j.file.Sync(); err != nil {
 			return err
@@ -313,7 +348,7 @@ func (j *taskJournal) appendLocked(rec journalRecord, syncNow bool) error {
 		// already written (and synced when requested), so a transient
 		// compaction failure must not fail the append as long as j.file stays open.
 		if err := j.compactLocked(); err != nil && j.file == nil {
-			return err
+			return errors.Join(err, fs.ErrClosed)
 		}
 	}
 	return nil
@@ -326,7 +361,7 @@ func (j *taskJournal) appendLocked(rec journalRecord, syncNow bool) error {
 func (j *taskJournal) rollbackAppendLocked(cause error) error {
 	if truncErr := j.file.Truncate(j.offset); truncErr != nil {
 		j.tailDirty = true
-		return errors.Join(cause, truncErr)
+		return errors.Join(cause, truncErr, errJournalTailDirty)
 	}
 	return cause
 }
