@@ -409,8 +409,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST -ErrorAction SilentlyContinue
 
-          # Merge both per-mode manifests into one artifact-wide SHA256SUMS file after the
-          # classic smoke test (which strictly expects a single-entry manifest) has completed.
+          # The downloaded development artifact carries both installers in one manifest.
           $classicManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64'
           $sparseManifest = Join-Path 'dist/desktop' 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
           $combined = @(
@@ -490,6 +489,30 @@ jobs:
           path: |
             dist/desktop/*.exe
             dist/desktop/SHA256SUMS-desktop-windows-amd64
+
+  desktop-windows-sparse:
+    name: Windows Sparse installation and removal
+    if: github.event_name == 'workflow_dispatch'
+    needs: desktop-windows
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: windshare-desktop-windows
+          path: dist/desktop
+      - name: Exercise loose manifest registration on a fresh runner
+        shell: pwsh
+        run: |
+          # Only the disposable runner needs Developer Mode for the unsigned package.
+          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key | Out-Null }
+          New-ItemProperty -Path $key -Name AllowDevelopmentWithoutDevLicense -PropertyType DWord -Value 1 -Force | Out-Null
+          ./scripts/ci/windows/smoke-desktop-installer.ps1 `
+            -AssetsDir dist/desktop -Channel development -RegistrationMode sparse-msix -Profile debug -Arch amd64
 
   desktop-macos:
     name: Rust desktop (macos-15)

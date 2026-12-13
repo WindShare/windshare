@@ -89,7 +89,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Rust relay (Linux) | Full `make rust` gate. |
 | Rust relay (Windows) | `cargo test -p windshare-relay-native --locked`: native unit and process integration tests, without workspace coverage or Wasm builds. |
 | Desktop integration (Linux) | Strict Clippy and all-feature tests for `windshare-activation` and `windshare-shell`, including instance election, process handoff, and Nautilus integration. Node tests cover packaging, installation, upgrades, and removal. |
-| Rust desktop (Windows) | `make desktop-check`, then package the executable with its Go library and verify authenticated host startup and joined shutdown from the relocated package. |
+| Rust desktop (Windows) | `make desktop-check`, relocated host startup and shutdown, installer recovery, signing, Classic upgrades, removal and channel isolation. Manual CI runs also verify Sparse registration and removal on a fresh Windows runner. |
 | Rust desktop (macOS) | `make desktop-check`, signed archive and `--host-check`, staged install/uninstall, Launch Services file associations, and packaged CLI handoff (cold/warm, configuration, early exit, environment, profiler output). |
 | Web | Lint, build, and unit tests (Web and Consoles). |
 | Go E2E | The critical sender/relay/receiver process test. |

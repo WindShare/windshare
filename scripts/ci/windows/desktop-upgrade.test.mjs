@@ -754,9 +754,12 @@ test('manifest recovery and deferred reinstall accept only an empty Windows meta
   skip: process.platform !== 'win32',
 }, async t => {
   const { app, build, dir, install, log, root, uninstall } = fixture(t);
-  const setup = build('1.0.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
+  const sparse = { channel: 'development', registrationMode: 'sparse-msix' };
+  const setup = build('1.0.0.0', 'sparse', sparse);
+  const next = build('1.1.0.0', 'sparse', sparse);
   install(setup, 0, '/MERGETASKS=!contextmenu');
   const previous = dir();
+  assert.ok(basename(previous).startsWith('1.0.0.0-'));
   // Loose registration leaves this directory after unregistration. Reproduce
   // its footprint without requiring Developer Mode or touching Explorer.
   const metadata = join(previous, 'identity', 'microsoft.system.package.metadata');
@@ -785,7 +788,8 @@ test('manifest recovery and deferred reinstall accept only an empty Windows meta
     unlinkSync(metadata);
   }
   mkdirSync(metadata);
-  install(setup, 0, '/MERGETASKS=!contextmenu');
+  install(next, 0, '/MERGETASKS=!contextmenu');
+  assert.ok(basename(dir()).startsWith('1.1.0.0-'));
   assert.ok(!existsSync(previous));
 });
 

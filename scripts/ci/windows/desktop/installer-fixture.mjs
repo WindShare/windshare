@@ -23,6 +23,9 @@ export function run(exe, args, log, expected = 0) {
     ...quiet, env: { ...process.env, TEMP: dirname(log), TMP: dirname(log) },
   });
   if (result.error) throw result.error;
+  if (!existsSync(log)) {
+    throw new Error(`Installer ${exe} exited with ${result.status ?? result.signal} before writing ${log}`);
+  }
   const trace = readFileSync(log, 'utf8');
   assert.equal(result.status, expected, trace.slice(-2500));
   return trace;
@@ -187,19 +190,21 @@ export function fixture(t, { nativeArchitecture = process.arch } = {}) {
     }
   });
   stageProbe(staging, identity, clsid);
+  let buildNumber = 0;
 
   function build(version, content, {
     channel = 'release', registrationMode = 'classic', architecture = process.arch, signTool,
   } = {}) {
     if (registrationMode === 'sparse-msix') {
-      mkdirSync(join(staging, 'Assets'));
+      mkdirSync(join(staging, 'Assets'), { recursive: true });
       for (const file of ['resources.pri', 'identity/identity.json', 'identity/AppxManifest.xml',
         'register-identity.ps1', 'Assets/logo-44.png']) writeFileSync(join(staging, file), 'fixture');
       writeFileSync(join(staging, 'resources.resfiles'), '\uFEFFAssets\\logo-44.png\r\n');
     }
     const plan = resolveWindowsPackagingPlan({ channel, registrationMode, packageVersion: version });
     const { config } = plan.forTarget(architecture);
-    const outputBaseName = 'setup-' + content + '-' + channel;
+    // A reinstall can reuse identical payload bytes while testing two distinct installers.
+    const outputBaseName = `setup-${++buildNumber}-${content}-${channel}`;
     const probe = join(staging, 'windshare-probe.exe');
     if (content === 'invalid-probe') writeFileSync(probe, 'broken');
     else copyFileSync(join(staging, 'windshare.exe'), probe);

@@ -8,21 +8,19 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/installation.ps1"
 
 function Invoke-ChannelSetup($App, [ValidateSet('install', 'repair', 'uninstall')][string]$Operation) {
+    Write-Output "event=desktop_channel_setup channel=$($App.Scope.Channel) operation=$Operation"
+    if ($Operation -eq 'uninstall') {
+        Invoke-DesktopUninstall $App.Scope $App.Root 'classic'
+        return
+    }
     $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-    $file = $App.Installer
     switch ($Operation) {
         'install' { $options += "/DIR=`"$($App.Root)`"" }
         'repair' { $options += '/MERGETASKS=desktopicon' }
-        'uninstall' { $file = Join-Path $App.Root 'unins000.exe' }
     }
-    Write-Output "event=desktop_channel_setup channel=$($App.Scope.Channel) operation=$Operation"
-    $setup = Start-Process -FilePath $file -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
+    $setup = Start-Process -FilePath $App.Installer -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
     if ($setup.ExitCode -ne 0) {
         throw "$($App.Scope.Channel) $Operation failed with exit code $($setup.ExitCode)"
-    }
-    if ($Operation -eq 'uninstall') {
-        Wait-Until { -not (Test-Path -LiteralPath $App.Scope.UninstallKey) } 30 'uninstall registry cleanup'
-        Assert-DesktopScopeClean $App.Scope
     }
 }
 
@@ -89,10 +87,7 @@ try {
     Write-Output 'event=desktop_channel_isolation_passed'
 } finally {
     foreach ($app in $development, $release) {
-        if (Test-Path -LiteralPath (Join-Path $app.Root 'unins000.exe')) {
-            try { Invoke-ChannelSetup $app uninstall }
-            catch { Write-Warning "Smoke cleanup failed: $_" }
-        }
+        Undo-DesktopSmokeInstall $app.Scope $app.Root 'classic'
     }
-    Remove-Item -LiteralPath $root -Recurse -Force
+    Remove-DesktopSmokeRoot $root
 }
