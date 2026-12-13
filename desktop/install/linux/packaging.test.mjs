@@ -506,6 +506,12 @@ async function archiveFixture(t) {
   };
 }
 
+test('User archives reject a home made entirely of slashes', linuxOnly, async t => {
+  const { staging, refuse } = await archiveFixture(t);
+  // Exercise selection alone so a regression cannot write to the filesystem root.
+  refuse('-c', 'SCRIPT_DIR="$0"; source "$SCRIPT_DIR/installation.sh"; HOME=/// select_installation install --user', staging);
+});
+
 test('Live system archives require root before locking or creating installation files', linuxOnly, async t => {
   if (process.geteuid() === 0) return t.skip('requires an unprivileged caller');
   const { staging, install, uninstall, invoke, tools } = await archiveFixture(t);
@@ -644,7 +650,9 @@ test('Archive upgrades use the previous receipt and uninstall preserves unknown 
   assert.equal(existsSync(desktop), false);
   await rm(exe);
 
-  run(install, '--user');
+  // The default XDG roots must match their explicit equivalents on upgrade.
+  run('-c', 'HOME="$HOME///" XDG_DATA_HOME= XDG_CONFIG_HOME= exec bash "$0" --user', install);
+  assert.equal(await readlink(launcher), exe);
   await writeFile(join(staging, 'windshare'), 'v2');
   run(install, '--user');
   assert.equal(await readFile(exe, 'utf8'), 'v2');
@@ -824,8 +832,9 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
       await writeFile(thunarUca, brokenUcaContent);
     }
 
+    // Reinstall and remove with different spellings of the same XDG directories.
     run = spawnSync('bash', [join(staging, 'install.sh'), '--user'], {
-      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData + '///', XDG_CONFIG_HOME: xdgConfig + '/' },
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);
@@ -869,7 +878,7 @@ test('Linux install.sh and uninstall.sh preserve unrelated hicolor modes and ins
     );
 
     run = spawnSync('bash', [join(home, '.local', 'lib', 'windshare', id.channel, 'uninstall.sh'), '--user'], {
-      env: { ...process.env, HOME: home, XDG_DATA_HOME: xdgData, XDG_CONFIG_HOME: xdgConfig },
+      env: { ...process.env, HOME: home + '/', XDG_DATA_HOME: xdgData + '//', XDG_CONFIG_HOME: xdgConfig },
       encoding: 'utf8',
     });
     assert.equal(run.status, 0, run.stderr);

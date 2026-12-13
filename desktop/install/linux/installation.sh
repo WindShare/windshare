@@ -14,6 +14,15 @@ trace() {
   fi
 }
 
+# Receipts and launcher targets compare path text. Keep symlinks and literal
+# directory names intact, including newlines that command substitution would drop.
+trim_trailing_slashes() {
+  local -n directory="$1"
+  while [[ "$directory" == */ && "$directory" != / ]]; do
+    directory="${directory%/}"
+  done
+}
+
 select_installation() {
   OPERATION="$1"
   shift
@@ -47,12 +56,17 @@ select_installation() {
     SHARE_DIR=/usr/share
     RECEIPT="$SYSTEM_ROOT$APP_DIR/.archive-receipt"
   else
-    [[ "$HOME" == /* && "$HOME" != / ]] || fail "Expected an absolute user home."
-    APP_DIR="$HOME/.local/lib/windshare/$CHANNEL"
-    BIN_DIR="$HOME/.local/bin"
-    SHARE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
-    THUNAR_UCA="${XDG_CONFIG_HOME:-$HOME/.config}/Thunar/uca.xml"
-    [[ "$SHARE_DIR" == /* && "$THUNAR_UCA" == /* ]] || fail "Expected absolute XDG paths."
+    local home="${HOME:-}" config_dir
+    trim_trailing_slashes home
+    [[ "$home" == /* && "$home" != / ]] || fail "Expected an absolute user home."
+    APP_DIR="$home/.local/lib/windshare/$CHANNEL"
+    BIN_DIR="$home/.local/bin"
+    SHARE_DIR="${XDG_DATA_HOME:-$home/.local/share}"
+    config_dir="${XDG_CONFIG_HOME:-$home/.config}"
+    trim_trailing_slashes SHARE_DIR
+    trim_trailing_slashes config_dir
+    [[ "$SHARE_DIR" == /* && "$config_dir" == /* ]] || fail "Expected absolute XDG paths."
+    THUNAR_UCA="$config_dir/Thunar/uca.xml"
     # Keep evidence for menu cleanup even if the user has already deleted the app.
     RECEIPT="$APP_DIR.receipt"
     [[ ! -L "${APP_DIR%/*}" ]] || fail "Refusing redirected installation at ${APP_DIR%/*}."
