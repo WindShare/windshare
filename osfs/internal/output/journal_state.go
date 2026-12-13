@@ -18,7 +18,6 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 const (
@@ -56,17 +55,17 @@ type journalRecord struct {
 	Directory         bool   `json:"dir,omitempty"`
 
 	// File state records ("partial", "publishing", "delivered", "retired")
-	FileID        string           `json:"fid,omitempty"`
-	Path          string           `json:"path,omitempty"`
-	Revision      string           `json:"rev,omitempty"`
-	Metadata      string           `json:"meta,omitempty"`
-	ExactSize     uint64           `json:"size,omitempty"`
-	PartName      string           `json:"part,omitempty"`
-	Ranges        []content.Range  `json:"ranges,omitempty"`
-	CheckpointGen uint64           `json:"cgen,omitempty"`
-	BlockedReason uint16           `json:"blk,omitempty"`
-	Fingerprint   string           `json:"fp,omitempty"`
-	Proof         stageproof.Proof `json:"proof,omitempty"`
+	FileID              string              `json:"fid,omitempty"`
+	Path                string              `json:"path,omitempty"`
+	Revision            string              `json:"rev,omitempty"`
+	Metadata            string              `json:"meta,omitempty"`
+	ExactSize           uint64              `json:"size,omitempty"`
+	PartName            string              `json:"part,omitempty"`
+	Ranges              []content.Range     `json:"ranges,omitempty"`
+	CheckpointGen       uint64              `json:"cgen,omitempty"`
+	BlockedReason       uint16              `json:"blk,omitempty"`
+	Fingerprint         string              `json:"fp,omitempty"`
+	PublicationIdentity publicationIdentity `json:"pub_id,omitempty"`
 }
 
 // taskHeader holds the immutable creation fields persisted on the first record
@@ -98,7 +97,6 @@ type partialEntry struct {
 	CheckpointGen uint64
 	BlockedReason transfer.ItemBlockReason
 	Fingerprint   [stageFingerprintBytes]byte
-	Proof         stageproof.Proof
 }
 
 func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName string) partialEntry {
@@ -113,9 +111,7 @@ func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName st
 // evidence that any file found there belongs to this download.
 func (p partialEntry) requiresExclusiveCreate() bool {
 	switch p.BlockedReason {
-	case transfer.ItemBlockOwnedObjectUnknown:
-		return p.Proof == ""
-	case transfer.ItemBlockPublicationAmbiguous:
+	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
 		return true
 	case 0:
 		return p.CheckpointGen == 0 && len(p.Ranges) == 0
@@ -128,16 +124,16 @@ func (p partialEntry) requiresExclusiveCreate() bool {
 // rename so restart recovery can reconcile a lost delivery receipt without
 // re-downloading or overwriting a foreign destination file.
 type publishingEntry struct {
-	FileID        catalog.FileID
-	Path          string
-	Revision      content.FileRevision
-	Metadata      content.SourceMetadata
-	ExactSize     uint64
-	PartName      string
-	CheckpointGen uint64
-	BlockedReason transfer.ItemBlockReason
-	Fingerprint   [stageFingerprintBytes]byte
-	Proof         stageproof.Proof
+	FileID              catalog.FileID
+	Path                string
+	Revision            content.FileRevision
+	Metadata            content.SourceMetadata
+	ExactSize           uint64
+	PartName            string
+	CheckpointGen       uint64
+	BlockedReason       transfer.ItemBlockReason
+	Fingerprint         [stageFingerprintBytes]byte
+	PublicationIdentity publicationIdentity
 }
 
 type deliveredEntry struct {
@@ -299,16 +295,18 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 		CheckpointGen: rec.CheckpointGen,
 		BlockedReason: transfer.ItemBlockReason(rec.BlockedReason),
 		Fingerprint:   fp,
-		Proof:         rec.Proof,
 	}
-	// Guarded slots have no writer. A displaced checkpoint may still name
-	// the original file and is eligible only after native re-verification.
+	if rec.PublicationIdentity != "" {
+		return fmt.Errorf("%w: partial record with publication identity", errJournalCorrupt)
+	}
+	// Guarded slots hold no writer or stage data; non-guarded checkpoints must
+	// carry a positive generation.
 	if entry.requiresExclusiveCreate() {
-		if rec.Proof != "" || len(rec.Ranges) != 0 || rec.Fingerprint != "" {
+		if len(rec.Ranges) != 0 || rec.Fingerprint != "" {
 			return fmt.Errorf("%w: guarded slot with stage data", errJournalCorrupt)
 		}
-	} else if rec.CheckpointGen == 0 || !rec.Proof.Valid() || (entry.BlockedReason == transfer.ItemBlockOwnedObjectUnknown && rec.Proof.ByContent()) {
-		return fmt.Errorf("%w: missing or invalid partial proof", errJournalCorrupt)
+	} else if rec.CheckpointGen == 0 {
+		return fmt.Errorf("%w: partial record missing checkpoint generation", errJournalCorrupt)
 	}
 	delete(s.publishing, rec.Path)
 	s.partials[rec.Path] = entry
@@ -324,21 +322,22 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 	if err != nil {
 		return err
 	}
-	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 || !rec.Proof.Valid() {
+	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 ||
+		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
 	delete(s.partials, rec.Path)
 	s.publishing[rec.Path] = publishingEntry{
-		FileID:        fid,
-		Path:          rec.Path,
-		Revision:      rev,
-		Metadata:      meta,
-		ExactSize:     rec.ExactSize,
-		PartName:      rec.PartName,
-		CheckpointGen: rec.CheckpointGen,
-		BlockedReason: transfer.ItemBlockReason(rec.BlockedReason),
-		Fingerprint:   fp,
-		Proof:         rec.Proof,
+		FileID:              fid,
+		Path:                rec.Path,
+		Revision:            rev,
+		Metadata:            meta,
+		ExactSize:           rec.ExactSize,
+		PartName:            rec.PartName,
+		CheckpointGen:       rec.CheckpointGen,
+		BlockedReason:       transfer.ItemBlockReason(rec.BlockedReason),
+		Fingerprint:         fp,
+		PublicationIdentity: rec.PublicationIdentity,
 	}
 	return nil
 }
@@ -462,7 +461,6 @@ func partialToRecord(entry partialEntry) journalRecord {
 		Metadata:      metaHex,
 		ExactSize:     entry.ExactSize,
 		PartName:      entry.PartName,
-		Proof:         entry.Proof,
 		Ranges:        entry.Ranges,
 		CheckpointGen: entry.CheckpointGen,
 		BlockedReason: uint16(entry.BlockedReason),
@@ -476,17 +474,17 @@ func publishingToRecord(entry publishingEntry) journalRecord {
 		metaHex = hex.EncodeToString(entry.Metadata.Bytes())
 	}
 	return journalRecord{
-		Kind:          "publishing",
-		FileID:        hex.EncodeToString(entry.FileID.Bytes()),
-		Path:          entry.Path,
-		Revision:      hex.EncodeToString(entry.Revision.Bytes()),
-		Metadata:      metaHex,
-		ExactSize:     entry.ExactSize,
-		PartName:      entry.PartName,
-		Proof:         entry.Proof,
-		CheckpointGen: entry.CheckpointGen,
-		BlockedReason: uint16(entry.BlockedReason),
-		Fingerprint:   hex.EncodeToString(entry.Fingerprint[:]),
+		Kind:                "publishing",
+		FileID:              hex.EncodeToString(entry.FileID.Bytes()),
+		Path:                entry.Path,
+		Revision:            hex.EncodeToString(entry.Revision.Bytes()),
+		Metadata:            metaHex,
+		ExactSize:           entry.ExactSize,
+		PartName:            entry.PartName,
+		PublicationIdentity: entry.PublicationIdentity,
+		CheckpointGen:       entry.CheckpointGen,
+		BlockedReason:       uint16(entry.BlockedReason),
+		Fingerprint:         hex.EncodeToString(entry.Fingerprint[:]),
 	}
 }
 

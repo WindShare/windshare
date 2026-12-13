@@ -3,6 +3,7 @@ package output
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 const (
@@ -57,10 +57,31 @@ var (
 // The open file pins identity for this transaction only. Paths remain relative
 // to pinned directories, even when the user moves the destination tree.
 type stagedFile struct {
-	witness stageproof.Witness
-	dir     *Dir
-	name    string
-	file    *os.File
+	dir  *Dir
+	name string
+	file *os.File
+}
+
+const publicationIdentityPrefix = "native-v1:"
+
+// publicationIdentity binds a pending publication record to the open staging
+// writer's persistent native file object so restart recovery infers a missing
+// delivery receipt only for that exact file. Empty means the destination
+// filesystem does not provide persistent, rename-stable file identities.
+type publicationIdentity string
+
+func formatPublicationIdentity(key string) publicationIdentity {
+	sum := sha256.Sum256([]byte(key))
+	return publicationIdentity(publicationIdentityPrefix + hex.EncodeToString(sum[:]))
+}
+
+func (id publicationIdentity) valid() bool {
+	digest, ok := strings.CutPrefix(string(id), publicationIdentityPrefix)
+	if !ok || len(digest) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
 }
 
 // A retry can hold an exclusive-create intent without owning a file. Closing

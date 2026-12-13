@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"unsafe"
 
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 	"github.com/windshare/windshare/osfs/internal/pathfailure"
 	"golang.org/x/sys/unix"
 	"golang.org/x/text/unicode/norm"
@@ -17,15 +16,25 @@ import (
 
 const darwinPathBufferBytes = 1024
 
-func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
+func stablePublicationFilesystem(fsType string) bool {
+	// Allowlist local filesystems with persistent, rename-stable file numbers
+	// so network mounts, FAT/exFAT, and FUSE volumes never emit volatile IDs.
+	switch fsType {
+	case "apfs", "hfs":
+		return true
+	default:
+		return false
+	}
+}
+
+func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
 	defer runtime.KeepAlive(file)
 	fd := int(file.Fd())
 	var volume unix.Statfs_t
 	if err := unix.Fstatfs(fd, &volume); err != nil {
 		return "", os.NewSyscallError("fstatfs", err)
 	}
-	switch unix.ByteSliceToString(volume.Fstypename[:]) {
-	case "msdos", "exfat":
+	if !stablePublicationFilesystem(unix.ByteSliceToString(volume.Fstypename[:])) {
 		return "", nil
 	}
 	var st unix.Stat_t
@@ -36,7 +45,7 @@ func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
 		return "", nil
 	}
 	// On macOS setting an older modification date may also move birth time.
-	return stageproof.Native(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
+	return formatPublicationIdentity(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
 }
 
 func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {

@@ -337,25 +337,25 @@ func TestPublishInterruptedBeforeRenameResumesWithoutRedownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	partial, ok := op.journal.lookupPartial(f.MaterializationRelativePath().String())
-	if !ok {
-		t.Fatal("missing checkpoint")
-	}
 	fp, err := samplePublicationFingerprint(partHandle, uint64(len(payload)))
+	pubID, idErr := nativePublicationIdentity(partHandle)
 	_ = partHandle.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if idErr != nil {
+		t.Fatal(idErr)
+	}
 	if err := op.journal.recordPublishing(publishingEntry{
-		FileID:        f.Descriptor().FileID(),
-		Path:          f.MaterializationRelativePath().String(),
-		Revision:      f.Descriptor().FileRevision(),
-		Metadata:      f.Descriptor().SourceMetadata(),
-		ExactSize:     uint64(len(payload)),
-		PartName:      partName,
-		CheckpointGen: 2,
-		Fingerprint:   fp,
-		Proof:         partial.Proof,
+		FileID:              f.Descriptor().FileID(),
+		Path:                f.MaterializationRelativePath().String(),
+		Revision:            f.Descriptor().FileRevision(),
+		Metadata:            f.Descriptor().SourceMetadata(),
+		ExactSize:           uint64(len(payload)),
+		PartName:            partName,
+		CheckpointGen:       2,
+		Fingerprint:         fp,
+		PublicationIdentity: pubID,
 	}, true); err != nil {
 		t.Fatal(err)
 	}

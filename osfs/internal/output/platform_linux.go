@@ -12,21 +12,42 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 	"github.com/windshare/windshare/osfs/internal/pathfailure"
 	"golang.org/x/sys/unix"
 )
 
-const procFileDescriptorDirectory = "/proc/self/fd"
+const (
+	procFileDescriptorDirectory = "/proc/self/fd"
+	// OpenZFS on Linux magic; omitted from golang.org/x/sys/unix.
+	linuxZFSSuperMagic uint32 = 0x2fc12fc1
+)
 
-func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
+func stablePublicationFilesystem(fsType uint32) bool {
+	// Allowlist local filesystems with rename-stable inodes so FUSE mounts
+	// (such as exfat-fuse/ntfs-3g) and network shares never emit volatile IDs.
+	switch fsType {
+	case unix.EXT4_SUPER_MAGIC,
+		unix.XFS_SUPER_MAGIC,
+		unix.BTRFS_SUPER_MAGIC,
+		unix.F2FS_SUPER_MAGIC,
+		unix.BCACHEFS_SUPER_MAGIC,
+		unix.TMPFS_MAGIC,
+		unix.OVERLAYFS_SUPER_MAGIC,
+		linuxZFSSuperMagic:
+		return true
+	default:
+		return false
+	}
+}
+
+func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
 	defer runtime.KeepAlive(file)
 	fd := int(file.Fd())
 	var volume unix.Statfs_t
 	if err := unix.Fstatfs(fd, &volume); err != nil {
 		return "", os.NewSyscallError("fstatfs", err)
 	}
-	if volatileFileNumbers(&volume) {
+	if !stablePublicationFilesystem(uint32(volume.Type)) {
 		return "", nil
 	}
 	// Device numbers may change across mounts. Birth time distinguishes a
@@ -42,7 +63,13 @@ func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
 	if st.Mask&unix.STATX_INO == 0 || st.Ino == 0 {
 		return "", nil
 	}
-	return stageproof.Native(fmt.Sprintf("linux:%x:%x:%x:%x", volume.Fsid.Val, st.Ino, st.Btime.Sec, st.Btime.Nsec)), nil
+	var btimeSec int64
+	var btimeNsec uint32
+	if st.Mask&unix.STATX_BTIME != 0 {
+		btimeSec = st.Btime.Sec
+		btimeNsec = st.Btime.Nsec
+	}
+	return formatPublicationIdentity(fmt.Sprintf("linux:%x:%x:%x:%x", volume.Fsid.Val, st.Ino, btimeSec, btimeNsec)), nil
 }
 
 func volatileFileNumbers(volume *unix.Statfs_t) bool {

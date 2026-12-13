@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
 	"sync"
 	"time"
 
@@ -52,12 +53,13 @@ const (
 // Authority owns one caller-selected destination container across destination
 // binding, operation lookup/creation, and active receive session lifecycle.
 type Authority struct {
-	rootPath    string
-	createRoot  bool
-	diagnostics diagnostics.Sink
-	random      io.Reader
-	now         func() time.Time
-	openJournal func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	rootPath     string
+	createRoot   bool
+	diagnostics  diagnostics.Sink
+	random       io.Reader
+	now          func() time.Time
+	openJournal  func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	identifyFile func(*os.File) (publicationIdentity, error)
 
 	mu          sync.Mutex
 	stage       authorityStage
@@ -123,13 +125,14 @@ func (l ActiveLookup) BlockingOperation() receivecontract.OperationID {
 
 func New(cfg Config) (*Authority, error) {
 	return &Authority{
-		rootPath:    cfg.RootPath,
-		createRoot:  cfg.CreateRoot,
-		diagnostics: cfg.Diagnostics,
-		random:      rand.Reader,
-		now:         time.Now,
-		openJournal: openTaskJournal,
-		stage:       stageConstructed,
+		rootPath:     cfg.RootPath,
+		createRoot:   cfg.CreateRoot,
+		diagnostics:  cfg.Diagnostics,
+		random:       rand.Reader,
+		now:          time.Now,
+		openJournal:  openTaskJournal,
+		identifyFile: nativePublicationIdentity,
+		stage:        stageConstructed,
 	}, nil
 }
 

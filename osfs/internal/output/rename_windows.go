@@ -13,8 +13,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 // windowsFileRenameInformationEx is NT FILE_INFORMATION_CLASS value 65
@@ -214,27 +212,35 @@ func windowsVolumeType(h windows.Handle) (string, error) {
 	return windows.UTF16ToString(filesystem[:]), nil
 }
 
-func nativeStageIdentity(file *os.File) (stageproof.Proof, error) {
+func stablePublicationFilesystem(filesystem string) bool {
+	// Only local NTFS/ReFS volumes guarantee persistent, rename-stable 128-bit
+	// file IDs across restarts; FAT/exFAT and network/virtual mounts do not.
+	switch strings.ToUpper(filesystem) {
+	case "NTFS", "REFS":
+		return true
+	default:
+		return false
+	}
+}
+
+func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
 	defer runtime.KeepAlive(file)
 	h := windows.Handle(file.Fd())
 	filesystem, err := windowsVolumeType(h)
 	if err != nil {
 		return "", err
 	}
-	// A successful ID query alone says nothing about rename stability on FAT.
-	switch strings.ToUpper(filesystem) {
-	case "NTFS", "REFS":
-	default:
+	if !stablePublicationFilesystem(filesystem) {
 		return "", nil
 	}
 	id, err := readPublicationFileID(h)
-	if windowsFileIDUnsupported(err) {
+	if windowsFileIDUnsupported(err) || errors.Is(err, ErrUnsupportedOutput) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return stageproof.Native(fmt.Sprintf("windows:%x:%x", id.volume, id.id)), nil
+	return formatPublicationIdentity(fmt.Sprintf("windows:%x:%x", id.volume, id.id)), nil
 }
 
 func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHandleFileInformation) error {

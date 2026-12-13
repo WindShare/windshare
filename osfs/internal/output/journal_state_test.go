@@ -19,7 +19,6 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 func TestReopenTruncatesValidTrailingRecordMissingNewline(t *testing.T) {
@@ -672,7 +671,8 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 
 	if err := op.journal.recordPublishing(publishingEntry{
 		FileID: fid, Path: filePath, Revision: rev,
-		ExactSize: 1024, PartName: "guarded.part", CheckpointGen: 2, Fingerprint: pubFP, Proof: stageproof.Native("publish"),
+		ExactSize: 1024, PartName: "guarded.part", CheckpointGen: 2, Fingerprint: pubFP,
+		PublicationIdentity: formatPublicationIdentity("publish"),
 	}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -681,7 +681,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 	// leave the existing publishing record intact.
 	err = op.journal.recordPartial(partialEntry{
 		FileID: fid, Path: filePath, Revision: rev,
-		ExactSize: 1024, PartName: "guarded.part", Proof: stageproof.Native("guarded"),
+		ExactSize: 1024, PartName: "guarded.part",
 		Ranges: []content.Range{{Offset: 0, End: 1024}}, CheckpointGen: 3,
 	}, true)
 	if !errors.Is(err, errJournalCorrupt) {
@@ -697,7 +697,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 	// Empty-range partials (0-byte files / pre-write checkpoints) remain valid with a zero fingerprint.
 	if err := op.journal.recordPartial(partialEntry{
 		FileID: testID16[catalog.FileID](seed + 4), Path: "windshare-selection/empty.bin", Revision: rev,
-		ExactSize: 0, PartName: "empty.part", CheckpointGen: 1, Proof: stageproof.Native("empty"),
+		ExactSize: 0, PartName: "empty.part", CheckpointGen: 1,
 	}, true); err != nil {
 		t.Fatalf("empty-range recordPartial failed: %v", err)
 	}
@@ -724,7 +724,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 	// A persisted non-empty partial record missing fp must be rejected on replay.
 	badLine, err := encodeJournalLine(partialToRecord(partialEntry{
 		FileID: fid, Path: filePath, Revision: rev,
-		ExactSize: 1024, PartName: "guarded.part", Proof: stageproof.Native("guarded"),
+		ExactSize: 1024, PartName: "guarded.part",
 		Ranges: []content.Range{{Offset: 0, End: 512}}, CheckpointGen: 4,
 	}))
 	if err != nil {
@@ -997,7 +997,6 @@ func TestReadJournalStateAllowsLargeLogsAndMultiBufferLines(t *testing.T) {
 			Ranges:        ranges,
 			CheckpointGen: 1,
 			Fingerprint:   [stageFingerprintBytes]byte{0x42},
-			Proof:         stageproof.Native("fragmented"),
 		}))
 		if err != nil {
 			t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"strings"
 	"sync"
 
@@ -144,6 +145,13 @@ func newSession(a *Authority, op *Operation) (*Session, error) {
 
 func (s *Session) SessionID() transfer.OutputSessionID           { return s.sessionID }
 func (s *Session) Capabilities() transfer.DirectTreeCapabilities { return s.capabilities }
+
+func (s *Session) identifyFile(file *os.File) (publicationIdentity, error) {
+	if s.authority != nil && s.authority.identifyFile != nil {
+		return s.authority.identifyFile(file)
+	}
+	return nativePublicationIdentity(file)
+}
 
 func (s *Session) LookupDelivery(
 	ctx context.Context,

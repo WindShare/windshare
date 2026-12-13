@@ -6,15 +6,15 @@ import (
 	"io/fs"
 	"os"
 	"time"
-
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 func resolveContainerTarget(string, os.FileInfo, func(string) (os.FileInfo, error)) (string, os.FileInfo, error) {
 	return "", nil, ErrUnsupportedOutput
 }
 
-func nativeStageIdentity(*os.File) (stageproof.Proof, error) { return "", ErrUnsupportedOutput }
+func nativePublicationIdentity(*os.File) (publicationIdentity, error) {
+	return "", ErrUnsupportedOutput
+}
 
 func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
 	return resultRootIdentity{}, ErrUnsupportedOutput

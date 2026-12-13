@@ -1,0 +1,467 @@
+//go:build windows || linux || darwin
+
+package output
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+)
+
+func newPublicationIdentityDownload(
+	t *testing.T,
+	size uint64,
+	identify func(*os.File) (publicationIdentity, error),
+	sink diagnostics.Sink,
+) *displacedDownload {
+	t.Helper()
+	ctx := t.Context()
+	root := t.TempDir()
+	auth, err := New(Config{RootPath: root, CreateRoot: true, Diagnostics: sink})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identify != nil {
+		auth.identifyFile = identify
+	}
+	if err := auth.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
+	if err != nil || lookup.Kind() != LookupCreateReady {
+		t.Fatalf("select = (%v, %v)", lookup.Kind(), err)
+	}
+	art, err := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := auth.CreateOperation(ctx, lookup, art)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, _ := op.ReceiveIntent()
+	s, err := auth.OpenOperation(ctx, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := testAdmitRoot(t, s, intent, retrySeed+1)
+	f := testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, size, dir)
+	d := &displacedDownload{
+		root: root, auth: auth, session: s.(*Session), file: f,
+		part:  filepath.Join(op.opDir.Path(), partFileName(f.Descriptor().FileID(), f.Target().Locator().Digest())),
+		final: filepath.Join(op.resultDir.Path(), retryLeaf),
+	}
+	t.Cleanup(func() { d.session.PauseTree(t.Context()); d.auth.Close() })
+	return d
+}
+
+func reopenWithIdentity(
+	t *testing.T,
+	d *displacedDownload,
+	size uint64,
+	identify func(*os.File) (publicationIdentity, error),
+	sink diagnostics.Sink,
+) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := d.session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := New(Config{RootPath: d.root, Diagnostics: sink})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identify != nil {
+		auth.identifyFile = identify
+	}
+	d.auth = auth
+	if err := auth.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
+	if err != nil || lookup.Kind() != LookupReopened {
+		t.Fatalf("reopen = (%v, %v)", lookup.Kind(), err)
+	}
+	intent, _ := lookup.Operation().ReceiveIntent()
+	s, err := auth.OpenOperation(ctx, lookup.Operation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.session = s.(*Session)
+	dir := testAdmitRoot(t, s, intent, retrySeed+1)
+	d.file = testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, size, dir)
+}
+
+func volatileFileIdentity(*os.File) (publicationIdentity, error) { return "", nil }
+
+func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+	data := makePatternPayload(size, retrySeed)
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("lost receipt")
+	j := d.session.op.journal
+	j.appendHook = func(kind string) error {
+		if kind == "delivered" {
+			return lost
+		}
+		return nil
+	}
+	_, err := tx.Commit(ctx)
+	j.appendHook = nil
+	if !errors.Is(err, lost) {
+		t.Fatalf("commit = %v", err)
+	}
+	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
+	if !ok {
+		t.Fatal("missing publishing record")
+	}
+	if pub.PublicationIdentity == "" {
+		t.Skip("test filesystem does not provide persistent native file identities")
+	}
+	original := filepath.Join(d.root, "original")
+	if err := os.Rename(d.final, original); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate a byte strictly outside the three 4 KiB sample windows.
+	foreign := bytes.Clone(data)
+	foreign[5<<10] ^= 1
+	if err := os.WriteFile(d.final, foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, size)
+	lookup := func() bool {
+		t.Helper()
+		_, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found
+	}
+	if lookup() {
+		t.Fatal("inferred delivery from a different file with identical samples")
+	}
+	start, err := d.session.BeginFile(ctx, d.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, ok := start.ImmediateSettlement(); !ok || result.Kind() != transfer.FileCollision {
+		t.Fatalf("expected destination collision, got %+v", start)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, foreign) {
+		t.Fatalf("destination changed: %v", err)
+	}
+	if err := os.Remove(d.final); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(original, d.final); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, size)
+	if !lookup() {
+		t.Fatal("original publication no longer recoverable")
+	}
+}
+
+func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+	data := makePatternPayload(size, retrySeed)
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("lost receipt")
+	j := d.session.op.journal
+	j.appendHook = func(kind string) error {
+		if kind == "delivered" {
+			return lost
+		}
+		return nil
+	}
+	if _, err := tx.Commit(ctx); !errors.Is(err, lost) {
+		t.Fatalf("commit = %v", err)
+	}
+	j.appendHook = nil
+	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
+	if !ok || pub.PublicationIdentity == "" {
+		t.Skip("test filesystem does not provide persistent native file identities")
+	}
+
+	injected := errors.New("transient identity query failure")
+	reopenWithIdentity(t, d, size, func(*os.File) (publicationIdentity, error) {
+		return "", injected
+	}, diagnostics.Sink{})
+	if _, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()); found || !errors.Is(err, injected) {
+		t.Fatalf("LookupDelivery = (found=%t, err=%v), want injected error", found, err)
+	}
+	if _, err := d.session.BeginFile(ctx, d.file); !errors.Is(err, injected) {
+		t.Fatalf("BeginFile = %v, want injected error", err)
+	}
+}
+
+func TestVolatileVolumeRefusesInferredDeliveryWithoutRereading(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	data := makePatternPayload(size, retrySeed)
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lost := errors.New("lost receipt")
+	j := d.session.op.journal
+	j.appendHook = func(kind string) error {
+		if kind == "delivered" {
+			return lost
+		}
+		return nil
+	}
+	if _, err := tx.Commit(ctx); !errors.Is(err, lost) {
+		t.Fatalf("commit = %v", err)
+	}
+	j.appendHook = nil
+	pub, ok := j.lookupPublishing(d.file.MaterializationRelativePath().String())
+	if !ok || pub.PublicationIdentity != "" {
+		t.Fatalf("volatile volume recorded unexpected publication identity: %+v", pub)
+	}
+
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenWithIdentity(t, d, size, volatileFileIdentity, stream.Sink())
+	if _, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()); err != nil || found {
+		t.Fatalf("LookupDelivery on volatile volume = (found=%t, err=%v), want false/nil", found, err)
+	}
+	start, err := d.session.BeginFile(ctx, d.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, ok := start.ImmediateSettlement(); !ok || result.Kind() != transfer.FileCollision {
+		t.Fatalf("volatile lost receipt = %+v, want FileCollision", start)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("published file altered: %v", err)
+	}
+	sawUnavailable := false
+	for {
+		select {
+		case rec := <-stream.Records():
+			if rec.Payload().Get("checkpoint_decision").Text() == "publication_identity_unavailable" {
+				sawUnavailable = true
+			}
+		default:
+			goto checked
+		}
+	}
+checked:
+	if !sawUnavailable {
+		t.Fatal("expected publication_identity_unavailable trace event")
+	}
+}
+
+func TestPartialResumeToleratesIdenticalContentWithNewFileIdentity(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	const half = size / 2
+	data := makePatternPayload(size, retrySeed)
+	d := newPublicationIdentityDownload(t, size, nil, diagnostics.Sink{})
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data[:half]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Pause(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Recreate the .part file via write+rename to allocate a brand-new native
+	// file identity while preserving 100% identical bytes (e.g. backup restore,
+	// sync tool, or cross-volume copy).
+	recreated := d.part + ".copy"
+	if err := os.WriteFile(recreated, data[:half], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(d.part); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(recreated, d.part); err != nil {
+		t.Fatal(err)
+	}
+
+	d.reopen(t, size)
+	tx = d.begin(t, half)
+	if err := tx.WriteRange(ctx, half, data[half:]); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("commit after recreated identical stage = (%v, %v)", settled.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("final content mismatch: %v", err)
+	}
+}
+
+func TestVolatileVolumeRecoversCorruptedStageByRedownloading(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	const half = size / 2
+	data := makePatternPayload(size, retrySeed)
+	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data[:half]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Pause(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate power-loss / dirty-unmount corruption on FAT/exFAT.
+	if err := os.WriteFile(d.part, make([]byte, half/2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
+	tx = d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("commit after volatile stage corruption = (%v, %v)", settled.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("final content mismatch: %v", err)
+	}
+}
+
+func TestJournalValidatesPublicationIdentity(t *testing.T) {
+	for _, good := range []publicationIdentity{
+		formatPublicationIdentity("sample"),
+	} {
+		if !good.valid() {
+			t.Fatalf("valid identity rejected: %q", good)
+		}
+	}
+	for _, bad := range []publicationIdentity{
+		"",
+		publicationIdentity("coverage-v1:" + strings.Repeat("a", 64)),
+		"native-v1:abcd",
+		publicationIdentity("native-v1:" + strings.Repeat("z", 64)),
+	} {
+		if bad.valid() {
+			t.Fatalf("malformed identity accepted: %q", bad)
+		}
+	}
+
+	d := newPublicationIdentityDownload(t, 4, nil, diagnostics.Sink{})
+	ctx := t.Context()
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, []byte("test")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := d.file.MaterializationRelativePath().String()
+	p, ok := d.session.op.journal.lookupPartial(path)
+	if !ok {
+		t.Fatal("missing partial")
+	}
+
+	// Partial records must never carry a publication identity.
+	partialWithID := partialToRecord(p)
+	partialWithID.PublicationIdentity = formatPublicationIdentity("unexpected")
+	state := newJournalState()
+	if err := state.apply(partialWithID); !errors.Is(err, errJournalCorrupt) {
+		t.Fatalf("partial with pub_id = %v, want errJournalCorrupt", err)
+	}
+
+	// Publishing records allow empty pub_id (volatile volumes) and valid pub_id,
+	// but must reject malformed non-empty values.
+	pubRec := partialToRecord(p)
+	pubRec.Kind = "publishing"
+	pubRec.Ranges = nil
+	pubRec.PublicationIdentity = ""
+	state = newJournalState()
+	if err := state.apply(pubRec); err != nil {
+		t.Fatalf("publishing with empty pub_id failed: %v", err)
+	}
+	pubRec.PublicationIdentity = formatPublicationIdentity("ok")
+	state = newJournalState()
+	if err := state.apply(pubRec); err != nil {
+		t.Fatalf("publishing with valid pub_id failed: %v", err)
+	}
+	pubRec.PublicationIdentity = "native-v1:bad"
+	state = newJournalState()
+	if err := state.apply(pubRec); !errors.Is(err, errJournalCorrupt) {
+		t.Fatalf("publishing with malformed pub_id = %v, want errJournalCorrupt", err)
+	}
+}
+
+func TestVolatileVolumePendingPublishBeforeRenameResumes(t *testing.T) {
+	ctx := t.Context()
+	const size = 32 << 10
+	data := makePatternPayload(size, retrySeed)
+	d := newPublicationIdentityDownload(t, size, volatileFileIdentity, diagnostics.Sink{})
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	partHandle, err := openChildFile(d.session.op.opDir, filepath.Base(d.part), os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp, err := samplePublicationFingerprint(partHandle, size)
+	_ = partHandle.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.session.op.journal.recordPublishing(publishingEntry{
+		FileID:        d.file.Descriptor().FileID(),
+		Path:          d.file.MaterializationRelativePath().String(),
+		Revision:      d.file.Descriptor().FileRevision(),
+		Metadata:      d.file.Descriptor().SourceMetadata(),
+		ExactSize:     size,
+		PartName:      filepath.Base(d.part),
+		CheckpointGen: 2,
+		Fingerprint:   fp,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	reopenWithIdentity(t, d, size, volatileFileIdentity, diagnostics.Sink{})
+	tx = d.begin(t, size)
+	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("commit resumed pending publish on volatile volume = (%v, %v)", settled.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("final content mismatch: %v", err)
+	}
+}

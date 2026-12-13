@@ -11,7 +11,6 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
-	"github.com/windshare/windshare/osfs/internal/output/stageproof"
 )
 
 func (s *Session) BeginFile(
@@ -260,6 +259,13 @@ func (s *Session) tryReconcilePublished(
 	if kind != EntryRegularFile || size != pub.ExactSize {
 		return false, true, nil
 	}
+	if pub.PublicationIdentity == "" {
+		// Volumes without persistent file identities cannot prove in O(1) that
+		// an existing public destination entry is this task's renamed stage.
+		// Report collision rather than adopting an unverified file or rereading.
+		s.traceCheckpointDecision(pub.FileID, "collision", "publication_identity_unavailable", nil)
+		return false, true, nil
+	}
 	destFile, openErr := openChildFile(parentDir, physLeaf, os.O_RDONLY, 0)
 	if errors.Is(openErr, fs.ErrNotExist) {
 		return false, false, nil
@@ -271,16 +277,19 @@ func (s *Session) tryReconcilePublished(
 		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "open published file", openErr)
 	}
 	defer destFile.Close()
-	ranges, err := fullRangeSet(pub.ExactSize)
-	if err != nil {
-		return false, false, err
+	actualID, idErr := s.identifyFile(destFile)
+	if idErr != nil {
+		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "identify published file", idErr)
 	}
-	expected := pub.expectation(ranges)
-	_, decision, err := expected.inspect(ctx, destFile)
-	if err != nil {
-		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "verify published file", err)
+	if actualID == "" || actualID != pub.PublicationIdentity {
+		s.traceCheckpointDecision(pub.FileID, "collision", "publication_mismatch", nil)
+		return false, true, nil
 	}
-	if decision != stageReusable {
+	actualFP, fpErr := samplePublicationFingerprint(destFile, pub.ExactSize)
+	if fpErr != nil {
+		return false, false, wrapFileFault(ctx, transferfault.OutputStateIO, "verify published file", fpErr)
+	}
+	if actualFP != pub.Fingerprint {
 		s.traceCheckpointDecision(pub.FileID, "collision", "publication_mismatch", nil)
 		return false, true, nil
 	}
@@ -433,7 +442,9 @@ func (s *Session) reconcilePublishingFileLocked(
 	if err != nil {
 		return transfer.FileStart{}, err
 	}
-	stage, start, err := s.recoverStageLocked(ctx, file, binding, parent, physLeaf, pub.expectation(fullSet))
+	stage, start, err := s.recoverStageLocked(
+		ctx, file, binding, parent, physLeaf, pub.PartName, pub.CheckpointGen, pub.matchesStage,
+	)
 	if stage.file == nil {
 		return start, err
 	}
@@ -455,88 +466,52 @@ func (s *Session) reconcilePublishingFileLocked(
 	)
 }
 
-type stageExpectation struct {
-	name    string
-	proof   stageproof.Proof
-	ranges  []content.Range
-	matches func(*os.File, uint64) (bool, error)
-}
-
-func (pub publishingEntry) expectation(full content.RangeSet) stageExpectation {
-	return stageExpectation{name: pub.PartName, proof: pub.Proof, ranges: full.Ranges(), matches: pub.matchesStage}
-}
-
-type stageDecision uint8
-
-const (
-	stageUnknown stageDecision = iota
-	stageReusable
-	stageOwnedInvalid
-)
-
-// Only a matching native identity can authorize removing an invalid stage.
-// Portable digests establish byte equivalence only for the recorded ranges.
-func (e stageExpectation) inspect(ctx context.Context, part *os.File) (stageproof.Witness, stageDecision, error) {
+func inspectStageFile(part *os.File, matches func(*os.File, uint64) (bool, error)) (bool, error) {
 	info, err := part.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() < 0 {
-		return stageproof.Witness{}, stageUnknown, err
-	}
-	size := uint64(info.Size())
-	if e.proof.ByContent() && size < maxRangeEnd(e.ranges) {
-		return stageproof.Witness{}, stageUnknown, nil
-	}
-	w, same, err := e.proof.Verify(ctx, part, e.ranges, nativeStageIdentity)
-	if err != nil || !same {
-		return stageproof.Witness{}, stageUnknown, err
-	}
-	valid, err := e.matches(part, size)
 	if err != nil {
-		return stageproof.Witness{}, stageUnknown, err
+		return false, err
 	}
-	if valid {
-		return w, stageReusable, nil
+	if !info.Mode().IsRegular() || info.Size() < 0 {
+		return false, nil
 	}
-	if e.proof.ByContent() {
-		return stageproof.Witness{}, stageUnknown, nil
-	}
-	return stageproof.Witness{}, stageOwnedInvalid, nil
+	return matches(part, uint64(info.Size()))
 }
 
-// A foreign object leaves the checkpoint intact so restoring the original
-// file can recover its ranges without trusting a compensating journal append.
+// recoverStageLocked validates an existing private .part checkpoint using O(1)
+// size and sample checks across all filesystems. I/O failures leave the stage
+// intact for retry, while invalid or missing stages preflight destination
+// collisions before retiring and starting fresh.
 func (s *Session) recoverStageLocked(
-	ctx context.Context, file transfer.MaterializationFile, binding transfer.MaterializedFileBinding,
-	parent fileParent, physLeaf string, expected stageExpectation,
+	ctx context.Context,
+	file transfer.MaterializationFile,
+	binding transfer.MaterializedFileBinding,
+	parent fileParent,
+	physLeaf, partName string,
+	prevCheckpointGen uint64,
+	matches func(*os.File, uint64) (bool, error),
 ) (stagedFile, transfer.FileStart, error) {
 	target := file.Target()
 	path := file.MaterializationRelativePath().String()
-	part, err := openChildFile(s.op.opDir, expected.name, os.O_RDWR, publicFileMode)
+	part, err := openChildFile(s.op.opDir, partName, os.O_RDWR, publicFileMode)
 	missing := errors.Is(err, fs.ErrNotExist)
 	if err != nil && !missing {
 		return stagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "open staged file", err)
 	}
-	stage := stagedFile{dir: s.op.opDir, name: expected.name, file: part}
+	stage := stagedFile{dir: s.op.opDir, name: partName, file: part}
 	if !missing {
-		witness, decision, verifyErr := expected.inspect(ctx, part)
+		valid, verifyErr := inspectStageFile(part, matches)
 		if verifyErr != nil {
 			_ = stage.close()
 			s.traceCheckpointDecision(target.FileID(), "retained", "unverified", verifyErr)
 			return stagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "verify staged file", verifyErr)
 		}
-		switch decision {
-		case stageReusable:
-			stage.witness = witness
+		if valid {
 			return stage, transfer.FileStart{}, nil
-		case stageOwnedInvalid:
-			s.traceCheckpointDecision(target.FileID(), "rejected", "invalid", nil)
-		default:
-			_ = stage.close()
-			_, recordErr := s.op.journal.recordDisplaced(path)
-			s.traceCheckpointDecision(target.FileID(), "blocked", "foreign_stage", recordErr)
-			start, err := s.blockFileLocked(path, target, transfer.ItemBlockOwnedObjectUnknown)
-			return stagedFile{}, start, err
 		}
+		s.traceCheckpointDecision(target.FileID(), "rejected", "invalid", nil)
 	}
+	// Preflight destination collision before discarding or recreating .part so
+	// an already-occupied destination path never triggers a wasted download.
 	occupied, err := destinationOccupied(ctx, parent.dir, physLeaf)
 	if err != nil || occupied {
 		_ = stage.close()
@@ -550,19 +525,43 @@ func (s *Session) recoverStageLocked(
 		return stagedFile{}, start, collisionErr
 	}
 	if !missing {
-		if err := errors.Join(stage.retire(), stage.close()); err != nil {
-			if errors.Is(err, errStageDisplaced) {
-				start, blockErr := s.blockFileLocked(path, target, transfer.ItemBlockOwnedObjectUnknown)
-				return stagedFile{}, start, blockErr
-			}
-			return stagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "remove invalid staged file", err)
+		if start, blocked, err := s.retireInvalidStageLocked(ctx, binding, path, &stage, prevCheckpointGen); blocked || err != nil {
+			return stagedFile{}, start, err
 		}
 	}
 	if err := s.op.journal.recordRetired(target.FileID(), path); err != nil {
 		return stagedFile{}, transfer.FileStart{}, wrapFileFault(ctx, transferfault.OutputStateIO, "retire invalid checkpoint", err)
 	}
-	start, err := s.createStageLocked(ctx, binding, path, parent, physLeaf, expected.name)
+	start, err := s.createStageLocked(ctx, binding, path, parent, physLeaf, partName)
 	return stagedFile{}, start, err
+}
+
+func (s *Session) retireInvalidStageLocked(
+	ctx context.Context,
+	binding transfer.MaterializedFileBinding,
+	path string,
+	stage *stagedFile,
+	prevCheckpointGen uint64,
+) (transfer.FileStart, bool, error) {
+	removeErr := stage.retire()
+	closeErr := stage.close()
+	if errors.Is(removeErr, errStageDisplaced) {
+		guarded := newPartialEntry(binding, path, stage.name)
+		guarded.CheckpointGen = prevCheckpointGen + 1
+		guarded.BlockedReason = transfer.ItemBlockOwnedObjectUnknown
+		recordErr := s.op.journal.recordPartial(guarded, true)
+		err := errors.Join(recordErr, closeErr)
+		s.traceCheckpointDecision(binding.FileID(), "blocked", "stage_displaced", err)
+		if err != nil {
+			return transfer.FileStart{}, false, DiagnoseFailure(FailureDurability, wrapFileFault(ctx, transferfault.OutputStateIO, "record displaced stage", err))
+		}
+		start, blockErr := s.blockFileLocked(path, binding.Target(), transfer.ItemBlockOwnedObjectUnknown)
+		return start, true, blockErr
+	}
+	if err := errors.Join(removeErr, closeErr); err != nil {
+		return transfer.FileStart{}, false, wrapFileFault(ctx, transferfault.OutputStateIO, "remove invalid staged file", err)
+	}
+	return transfer.FileStart{}, false, nil
 }
 
 func (pub publishingEntry) matchesStage(part *os.File, size uint64) (bool, error) {
@@ -706,9 +705,9 @@ func (s *Session) resumePartialFileLocked(
 		}
 		return validatePartialStage(part, size, desc.ExactSize(), partial.Ranges, partial.Fingerprint)
 	}
-	stage, start, err := s.recoverStageLocked(ctx, file, binding, parent, physLeaf, stageExpectation{
-		name: partial.PartName, proof: partial.Proof, ranges: partial.Ranges, matches: matches,
-	})
+	stage, start, err := s.recoverStageLocked(
+		ctx, file, binding, parent, physLeaf, partial.PartName, partial.CheckpointGen, matches,
+	)
 	if stage.file == nil {
 		return start, err
 	}
