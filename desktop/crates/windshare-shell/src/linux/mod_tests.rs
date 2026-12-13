@@ -201,10 +201,7 @@ fn fake_symbols(with_activation_fallback: bool) -> ffi::Symbols {
             g_app_launch_context_get_startup_notify_id: None,
             g_desktop_app_info_new: None,
         },
-        watch: ffi::ChildWatchSymbols {
-            child_watch_add: None,
-            source_remove: None,
-        },
+        watch: None,
     }
 }
 
