@@ -36,7 +36,7 @@ function remoteRevisionError(code: number): RemoteRevisionError {
 }
 
 describe('TransferJob unverified revisions', () => {
-  it('finishes healthy siblings before pausing and requests only missing ranges once the source returns', async () => {
+  it.each([false, true])('finishes healthy siblings before pausing and resumes only missing ranges (partialOutput=%s)', async partialOutput => {
     const fixture = makeShareFixture([
       { seed: 10, name: 'first.bin', bytes: FILE_PAYLOAD },
       { seed: 11, name: 'second.bin', bytes: FILE_PAYLOAD },
@@ -54,7 +54,7 @@ describe('TransferJob unverified revisions', () => {
       },
       output: {
         sessionId: 'resume-after-lookup',
-        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput: true },
+        capabilities: { maxConcurrentFiles: 1, resumable: true, partialOutput },
         checkCompleted: async fileId => delivered.get(fileId),
         openFile: async request => outputFile({
           completedRanges: request.fileId === firstId ? [byteRange(0n, 2n)] : [],
