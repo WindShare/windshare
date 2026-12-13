@@ -36,13 +36,12 @@ export function resolveWindowsSdk(plan, env = process.env, hostArch = process.ar
   const arches = hostArchitectures(hostArch);
   const tools = requiredTools(plan);
   const preferred = env.WindowsSDKVersion?.trim().replace(/[\\/]+$/u, '');
-  const roots = new Set([
-    env.WindowsSdkDir,
+  const bins = new Set([
+    env.WindowsSdkDir?.trim(),
     env['ProgramFiles(x86)'] && join(env['ProgramFiles(x86)'], 'Windows Kits', '10'),
-  ].filter(Boolean));
+  ].filter(Boolean).map(root => join(root, 'bin')));
   const candidates = [];
-  for (const root of roots) {
-    const bin = join(root, 'bin');
+  for (const bin of bins) {
     if (!statSync(bin, { throwIfNoEntry: false })?.isDirectory()) continue;
     for (const entry of readdirSync(bin, { withFileTypes: true })) {
       if (entry.isDirectory() && sdkVersion.test(entry.name)) {

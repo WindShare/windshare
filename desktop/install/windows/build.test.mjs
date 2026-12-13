@@ -15,7 +15,7 @@ async function workspace(t) {
 
 test('SDK selection requires the complete toolset for this build, respecting the preferred version', async t => {
   const root = await workspace(t);
-  const env = { WindowsSdkDir: root };
+  const env = { WindowsSdkDir: '  ' + root + '/  ' };
   const classic = resolveWindowsPackagingPlan();
   const signed = { signingThumbprint: 'ab'.repeat(20) };
   const sparse = { registrationMode: 'sparse-msix' };

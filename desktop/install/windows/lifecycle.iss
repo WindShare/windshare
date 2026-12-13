@@ -1,17 +1,68 @@
 const
+  ERROR_ALREADY_EXISTS_CODE = 183;
   // Inno owns its native failures. These codes apply only after file extraction.
   ExitActivationFailed = 20;
   ExitRecoveryFailed = 21;
 
 type
-  TSetupPhase = (spPreparing, spRecreated, spExtracting, spActivating, spPublished);
+  TSetupPhase = (spPreparing, spExtracting, spActivating, spPublished);
 
 var
   Phase: TSetupPhase;
 
+function CreateMutexW(Attributes: LongInt; InitialOwner: BOOL; Name: String): LongInt;
+  external 'CreateMutexW@kernel32.dll stdcall';
+
+function BeginMaintenance(const Action: String; Silent: Boolean): Boolean;
+var
+  Handle: LongInt;
+  Code: DWORD;
+  MutexName: String;
+begin
+  BeginOperation(Action);
+  // Setup and Uninstall share HKCU across sessions, even when the destination
+  // changes. The channel AppId and the user's profile stay fixed across repairs.
+  MutexName := 'Global\WindShare-Maintenance-' + DesktopAppId + '-' +
+    GetSHA256OfUnicodeString(Lowercase(ExpandConstant('{localappdata}')));
+  Result := False;
+  repeat
+    Handle := CreateMutexW(0, False, MutexName);
+    Code := DLLGetLastError;
+    if Handle = 0 then
+    begin
+      ReportFailure('prepare', 'maintenance_unavailable win32=' + IntToStr(Code), 'retry');
+      if not Silent then
+        SuppressibleMsgBox(CustomMessage('MaintenanceUnavailable'), mbError, MB_OK, IDOK);
+      Exit;
+    end;
+    if Code <> ERROR_ALREADY_EXISTS_CODE then
+    begin
+      // Keep the non-inheritable handle until process exit. Native rollback and
+      // uninstaller cleanup can outlive the final script callback.
+      Trace('maintenance_acquired', 'app_id=' + DesktopAppId);
+      Result := True;
+      Exit;
+    end;
+    CloseHandle(Handle);
+    Trace('maintenance_busy', 'app_id=' + DesktopAppId);
+    if Silent then
+      Break;
+    // Uninstall has already loaded its own removal log. A concurrent upgrade
+    // can replace it, so only Setup may retry in this process.
+    if IsUninstaller then
+    begin
+      SuppressibleMsgBox(CustomMessage('MaintenanceBusy'), mbError, MB_OK, IDOK);
+      Break;
+    end;
+  until SuppressibleMsgBox(CustomMessage('MaintenanceBusy'), mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY;
+  ReportFailure('prepare', 'maintenance_busy', 'retry_after_completion');
+end;
+
 function InitializeSetup: Boolean;
 begin
-  BeginOperation('setup');
+  Result := BeginMaintenance('setup', WizardSilent());
+  if not Result then
+    Exit;
   Result := RecoverSetupRecord;
   if not Result then
   begin
@@ -195,14 +246,8 @@ begin
   begin
     RecreateRoot(Existing.Root);
     Result := CreateDir(Versions);
-    if not Result then
-    begin
-      if RemoveDir(Existing.Root) then
-        ForgetAttempt;
-      Exit;
-    end;
-    Phase := spRecreated;
-    Trace('location_recreated', 'ownership=' + OwnershipName(Existing.Ownership));
+    if Result then
+      Trace('location_recreated', 'ownership=' + OwnershipName(Existing.Ownership));
   end
   else
     Result := ForceDirectories(Versions);
@@ -224,6 +269,8 @@ begin
     // until a verified repair is ready to publish, even across another crash.
     if (Recovery <> rrLauncher) and not BeginPublication(Failure) then
     begin
+      // A failed write can leave a truncated snapshot that a future attempt
+      // cannot verify. The freshly marked payload is still ours to retire.
       Retire(Candidate);
       RemoveDir(Versions);
       AbortPreparation('pending_write_failed' + FailureFields(Failure, ''), RecoveryFields, CustomMessage('PrepareFailed'));
@@ -256,42 +303,30 @@ end;
 
 procedure DeinitializeSetup;
 begin
-  // A completed publication must survive a subsequent failure to read the selector.
   if Phase = spExtracting then
-  begin
     ReportFailure('extract', 'extraction_incomplete', RecoveryFields);
-    // A native rollback can leave some extracted files behind. Keep their
-    // witnesses until the same checks as a restart have succeeded.
-    if ExtractionStage <> esInactive then
-    begin
-      if Existing.Ownership = owUnregistered then
-      begin
-        if CleanAttempt(SetupRoot, aoFirstInstall) or IsAvailableDirectory(SetupRoot) then
-          ForgetAttempt;
-      end
-      else if CleanAttempt(SetupRoot, aoRebuild) or CanRecreateLocation(SetupRoot) then
-        ForgetAttempt;
-      Exit;
-    end;
-    if not RecoveryIncomplete then
-      ClearPending;
+  // Tracking can start during preparation. A failed directory identity
+  // check or a second wizard never acquired this attempt.
+  if ExtractionStage <> esInactive then
+  begin
+    RollbackAttempt(SetupRoot);
+    Exit;
   end;
+  if (Phase = spExtracting) and not RecoveryIncomplete then
+    ClearPending;
+  // A completed publication must survive a subsequent failure to read the selector.
   if (Phase = spExtracting) or ((Phase = spActivating) and CanRetireFailedCandidate) then
   begin
     Retire(Candidate);
     RemoveDir(Versions);
   end;
-  if Phase = spRecreated then
-  begin
-    RemoveDir(Versions);
-    if RemoveDir(Existing.Root) then
-      ForgetAttempt;
-  end;
 end;
 
 function InitializeUninstall: Boolean;
 begin
-  BeginOperation('uninstall');
+  Result := BeginMaintenance('uninstall', UninstallSilent());
+  if not Result then
+    Exit;
   Existing := InspectDirectory;
   Result := OwnsDestination and InspectInstallation;
   if not Result then

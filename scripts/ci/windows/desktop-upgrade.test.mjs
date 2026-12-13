@@ -18,6 +18,7 @@ import {
   assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
 import { verifyInterruptedLauncher, verifyLauncherRepairs, verifySelectorRecovery } from './desktop/launcher-recovery.mjs';
+import { verifyMaintenance } from './desktop/maintenance.mjs';
 import { verifyInterruptedRebuild, verifyRebuildRelocation } from './desktop/rebuild-recovery.mjs';
 
 test('Setup accepts the same generation names as the launcher', { skip: process.platform !== 'win32' }, t => {
@@ -487,6 +488,10 @@ test('launcher recovery survives failed repairs until rollback or a committed sw
 test('interrupted activation without a selector preserves the last published version', {
   skip: process.platform !== 'win32',
 }, verifySelectorRecovery);
+
+test('maintenance preserves retry evidence and excludes overlapping installation and removal', {
+  skip: process.platform !== 'win32',
+}, verifyMaintenance);
 
 test('interrupted first extraction can be retried, uninstalled and installed again in place', {
   skip: process.platform !== 'win32',

@@ -215,10 +215,27 @@ begin
     else
       Result := IsAvailableDirectory(Root);
     if Result then
+    begin
+      // The old receipts must expire even if Setup stops before the next attempt starts.
+      ForgetAttempt;
       Trace('attempt_recovered', 'candidate=' + Attempt.Name);
+    end;
   finally
     Files.Free;
   end;
+end;
+
+procedure RollbackAttempt(const Root: String);
+begin
+  // Native rollback may already have removed everything. Otherwise keep the
+  // witnesses until the same ownership checks as a restart succeed.
+  if Existing.Ownership = owUnregistered then
+  begin
+    if not CleanAttempt(Root, aoFirstInstall) and IsAvailableDirectory(Root) then
+      ForgetAttempt;
+  end
+  else if not CleanAttempt(Root, aoRebuild) and CanRecreateLocation(Root) then
+    ForgetAttempt;
 end;
 
 function PrepareDestination(const Root: String): Boolean;

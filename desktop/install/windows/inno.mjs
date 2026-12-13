@@ -170,7 +170,6 @@ Compression=${assertInnoSafe(compression, 'compression')}
 SolidCompression=yes
 WizardStyle=modern
 ChangesAssociations=yes
-SetupMutex=WindShare-Setup-${innoAppId}
 CloseApplications=no
 RestartApplications=no
 ShowLanguageDialog=no

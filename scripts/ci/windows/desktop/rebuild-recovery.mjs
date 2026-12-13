@@ -35,7 +35,7 @@ end;
       "procedure InterruptAt(Point: String);\nbegin\n" +
       "  if ExpandConstant('{param:CUT|}') = Point then ExitFixture(" + abruptExit + ");\nend;\n" +
       readFileSync(path, 'utf8')
-        .replace('Phase := spRecreated;', "$& InterruptAt('versions');")
+        .replace('Result := CreateDir(Versions);', "$& InterruptAt('versions');")
         .replace('Phase := spExtracting;', "$& InterruptAt('pending');"))
     .replace('BeforeInstall: BeginExtractFile; AfterInstall: EndExtractFile',
       'BeforeInstall: BeforeReceipt; AfterInstall: AfterReceipt');
