@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync,
+  readdirSync, renameSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { release, tmpdir } from 'node:os';
@@ -742,6 +742,45 @@ test('an unmarked sparse package with integration disabled retains only a cleanu
     assert.ok(existsSync(join(previous, '.windshare-retired')));
   });
   install(classic);
+  assert.ok(!existsSync(previous));
+});
+
+test('manifest recovery and deferred reinstall accept only an empty Windows metadata directory', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  const { app, build, dir, install, log, root, uninstall } = fixture(t);
+  const setup = build('1.0.0.0', 'sparse', { channel: 'development', registrationMode: 'sparse-msix' });
+  install(setup, 0, '/MERGETASKS=!contextmenu');
+  const previous = dir();
+  // Loose registration leaves this directory after unregistration. Reproduce
+  // its footprint without requiring Developer Mode or touching Explorer.
+  const metadata = join(previous, 'identity', 'microsoft.system.package.metadata');
+  mkdirSync(metadata);
+  unlinkSync(join(previous, '.windshare'));
+  await withReadLock(join(previous, 'windshare_host.dll'), async () => {
+    const removal = run(uninstall, [], log);
+    await waitForUninstaller(app);
+    assert.match(removal, /event=desktop_retirement_recovered\b.*kind=manifest\b/u);
+    assert.match(removal, /event=desktop_retire_deferred\b.*reason=runtime_files_busy\b/u);
+    assert.ok(existsSync(metadata));
+  });
+
+  const personal = join(metadata, 'notes.txt');
+  writeFileSync(personal, 'mine');
+  install(setup, preflightRejected);
+  assert.equal(readFileSync(personal, 'utf8'), 'mine');
+  unlinkSync(personal);
+  rmdirSync(metadata);
+  const outside = join(root, 'empty');
+  mkdirSync(outside);
+  symlinkSync(outside, metadata, 'junction');
+  try {
+    install(setup, preflightRejected);
+  } finally {
+    unlinkSync(metadata);
+  }
+  mkdirSync(metadata);
+  install(setup, 0, '/MERGETASKS=!contextmenu');
   assert.ok(!existsSync(previous));
 });
 

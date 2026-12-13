@@ -4,6 +4,7 @@ const
   ShellLibrary = 'windshare_shell.dll';
   ShellIcon = 'windshare.ico';
   AssetList = 'resources.resfiles';
+  ManifestMetadataDir = 'identity\microsoft.system.package.metadata';
   LauncherStage = 'launcher.tmp';
   LauncherBackup = 'launcher.previous';
 
@@ -182,7 +183,7 @@ begin
   end;
 end;
 
-function HasListedChildren(const Folder: String; Files: TStringList): Boolean;
+function AllowedPayloadDirectory(const Folder, Kind: String; Files: TStringList): Boolean;
 var
   I: Integer;
 begin
@@ -190,10 +191,12 @@ begin
   for I := 0 to Files.Count - 1 do
     if ExtractFileDir(Files[I]) = Folder then
       Exit;
-  Result := False;
+  // Windows can leave this directory after loose registration. It has no
+  // packaged children, so the recursive check below requires it to be empty.
+  Result := (Kind = 'manifest') and (Folder = ManifestMetadataDir);
 end;
 
-function OnlyListedFiles(const Dir, Prefix: String; Files: TStringList): Boolean;
+function OnlyListedFiles(const Dir, Prefix, Kind: String; Files: TStringList): Boolean;
 var
   Entry: TFindRec;
   Relative: String;
@@ -210,8 +213,8 @@ begin
       Relative := Prefix + Entry.Name;
       if (Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then
       begin
-        if not HasListedChildren(Relative, Files) or
-          not OnlyListedFiles(AddBackslash(Dir) + Entry.Name, Relative + '\', Files) then
+        if not AllowedPayloadDirectory(Relative, Kind, Files) or
+          not OnlyListedFiles(AddBackslash(Dir) + Entry.Name, Relative + '\', Kind, Files) then
           Exit;
       end
       else if Files.IndexOf(Relative) < 0 then
@@ -252,7 +255,7 @@ begin
       Files.Add(PayloadMarker);
       Files.Add(ShellLibrary);
     end;
-    Result := OnlyListedFiles(Dir, '', Files);
+    Result := OnlyListedFiles(Dir, '', Kind, Files);
   finally
     Files.Free;
   end;
@@ -346,8 +349,8 @@ begin
   begin
     if PlainDirectory(Dir + '\identity') then
     begin
-      if (Kind = 'manifest') and PlainDirectory(Dir + '\identity\microsoft.system.package.metadata') then
-        RemoveDir(Dir + '\identity\microsoft.system.package.metadata');
+      if (Kind = 'manifest') and PlainDirectory(AddBackslash(Dir) + ManifestMetadataDir) then
+        RemoveDir(AddBackslash(Dir) + ManifestMetadataDir);
       RemoveDir(Dir + '\identity');
     end;
     RetireAssets(Name, Dir, Deferred);

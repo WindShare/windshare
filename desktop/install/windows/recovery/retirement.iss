@@ -64,7 +64,7 @@ begin
     end;
     // Reject redirected directories and unlisted files before reading any
     // executable. The digest also covers the exact MakePRI list and its PNGs.
-    if not OnlyListedFiles(Dir, '', Files) then
+    if not OnlyListedFiles(Dir, '', RetirementProof.Kind, Files) then
       Exit;
     Result := 'content_mismatch';
     Data := '';
