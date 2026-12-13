@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -13,9 +14,10 @@ import (
 )
 
 const (
-	channelReceiveFrames = 256
-	channelSendFrames    = 64
-	connectionSendFrames = 1_024
+	channelReceiveFrames     = 256
+	maxPendingAcceptChannels = maxReceiveSessions
+	channelSendFrames        = 64
+	connectionSendFrames     = 1_024
 )
 
 var (
@@ -63,12 +65,27 @@ type terminalReservation struct {
 	admitted    bool
 }
 
+type channelOwnership uint8
+
+const (
+	// ownershipPending marks a dynamically created channel not yet queued for Accept.
+	ownershipPending channelOwnership = iota
+	// ownershipQueued marks an open channel currently waiting in link.acceptQueue.
+	ownershipQueued
+	// ownershipAccepted marks a channel handed off to an application consumer
+	// (either via Accept or installFixed).
+	ownershipAccepted
+	// ownershipDiscarded marks an unaccepted channel retired before Accept handoff.
+	ownershipDiscarded
+)
+
 type retirementTransition struct {
-	applied     bool
-	deferred    bool
-	record      retirementRecord
-	consequence retirementRecord
-	terminal    bool
+	applied             bool
+	deferred            bool
+	discardedUnaccepted bool
+	record              retirementRecord
+	consequence         retirementRecord
+	terminal            bool
 }
 
 func (l *link) requestChannelRetirement(
@@ -111,6 +128,15 @@ func (l *link) requestChannelRetirement(
 	}
 	l.traceTransition(channel, transition)
 	l.unlockChannel(channel)
+	if transition.applied && transition.discardedUnaccepted {
+		slog.Debug("relay unaccepted channel discarded on retirement",
+			"link_id", l.id,
+			"session_id", channel.id,
+			"operation_id", transition.record.operationID,
+			"source", transition.record.source,
+			"cause", lifecycleCause(transition.record.cause),
+		)
+	}
 	return done
 }
 
@@ -139,12 +165,25 @@ func (l *link) closeChannelLocked(
 	stored := record
 	channel.retirement = &stored
 	channel.pendingNatural = nil
-	l.receives.retire(channel.receive, record.source == LifecycleRetirementLocalClose ||
-		record.source == LifecycleRetirementLinkClose || record.source == LifecycleRetirementTerminal ||
-		record.source == LifecycleRetirementIngressFailure)
+	unaccepted := channel.ownership != ownershipAccepted
+	if unaccepted {
+		if channel.ownership == ownershipQueued {
+			l.removePendingAcceptLocked(channel)
+		}
+		channel.ownership = ownershipDiscarded
+	}
+	// Unaccepted channels never gain an application reader because Accept only
+	// hands out open channels. Discard their buffered frames immediately so
+	// settlement completes without waiting on Accept scheduling.
+	discard := unaccepted ||
+		record.source == LifecycleRetirementLocalClose ||
+		record.source == LifecycleRetirementLinkClose ||
+		record.source == LifecycleRetirementTerminal ||
+		record.source == LifecycleRetirementIngressFailure
+	l.receives.retire(channel.receive, discard)
 	l.drainQueueLocked(channel.id, consequence.drainError())
 	return retirementTransition{
-		applied: true, record: record, consequence: consequence,
+		applied: true, discardedUnaccepted: unaccepted, record: record, consequence: consequence,
 		terminal: channel.terminal != nil,
 	}
 }
@@ -197,11 +236,12 @@ func (l *link) settleTerminal(
 }
 
 type Channel struct {
-	id                v2.RelaySessionID
-	link              *link
-	recv              chan framechannel.Frame
-	receive           *receiveFlow
-	announced         bool
+	id      v2.RelaySessionID
+	link    *link
+	recv    chan framechannel.Frame
+	receive *receiveFlow
+	// ownership tracks transport-to-application handoff and is guarded by link.channelMu.
+	ownership         channelOwnership
 	capacityUntil     [2]time.Time
 	capacityCleared   bool
 	capacityClearance chan struct{}
