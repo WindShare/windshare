@@ -49,16 +49,12 @@ func (owner *Candidate) Recv() <-chan framechannel.Frame {
 	return owner.receive
 }
 
-// Discard ends a failed admission after the handshake reader has stopped.
-// Refused admission must not start a fresh transport subscription during cleanup.
+// Discard owns the receive stream once admission has failed. The transport
+// may already need queue space for a final frame even before the first read.
 func (owner *Candidate) Discard() {
 	owner.closeOnce.Do(func() {
-		owner.subscribe.Do(func() {})
-		if owner.receive == nil {
-			owner.closeErr = owner.FrameChannel.Close()
-			return
-		}
-		owner.closeErr = framechannel.CloseAndDrain(HandOff(owner.FrameChannel, owner.receive))
+		// Closing through owner would re-enter closeOnce.
+		owner.closeErr = framechannel.CloseAndDrain(HandOff(owner.FrameChannel, owner.Recv()))
 	})
 }
 

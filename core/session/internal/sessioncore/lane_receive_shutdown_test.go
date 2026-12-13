@@ -87,24 +87,27 @@ func TestLaneShutdownDrainsAfterReceiveOwnershipEnds(t *testing.T) {
 	}
 }
 
-func TestCandidateDiscardRespectsHandshakeSubscription(t *testing.T) {
-	t.Run("refused before handshake", func(t *testing.T) {
-		channel := newMemoryChannel(t)
-		NewCandidate(channel).Discard()
-		if channel.recvCalls.Load() != 0 || channel.State() != framechannel.Closed {
-			t.Fatal("refused candidate must close without subscribing")
-		}
-	})
-	t.Run("failed after subscribing", func(t *testing.T) {
-		channel := newPendingFinalFrameChannel(t)
-		candidate := NewCandidate(channel)
-		_ = candidate.Recv()
-		close(channel.publish)
-		close(channel.release)
-		candidate.Discard()
-		candidate.Discard()
-		if calls := channel.recvCalls.Load(); calls != 1 {
-			t.Errorf("receive subscriptions = %d, want one", calls)
-		}
-	})
+func TestCandidateDiscardDrainsPendingFinalFrame(t *testing.T) {
+	for _, stage := range []string{"before handshake", "after subscribing", "after receive handoff"} {
+		t.Run(stage, func(t *testing.T) {
+			channel := newPendingFinalFrameChannel(t)
+			candidate := NewCandidate(channel)
+			switch stage {
+			case "after subscribing":
+				_ = candidate.Recv()
+			case "after receive handoff":
+				candidate = NewCandidateWithReceive(channel, channel.Recv())
+			}
+			close(channel.publish)
+			close(channel.release)
+			candidate.Discard()
+			candidate.Discard()
+			if channel.State() != framechannel.Closed {
+				t.Fatal("discard left the candidate open")
+			}
+			if calls := channel.recvCalls.Load(); calls != 1 {
+				t.Errorf("receive subscriptions = %d, want one", calls)
+			}
+		})
+	}
 }
