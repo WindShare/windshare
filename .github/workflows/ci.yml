@@ -459,6 +459,8 @@ jobs:
             if (-not $classicSig.SignerCertificate -or $classicSig.SignerCertificate.Thumbprint -ne $ciCert.Thumbprint -or $classicSig.Status -eq 'HashMismatch') {
               throw "Expected signed classic installer signed by $($ciCert.Thumbprint), got $($classicSig.Status) / $($classicSig.SignerCertificate.Thumbprint)"
             }
+            node scripts/ci/windows/desktop/signed-recovery.mjs $ciCert.Thumbprint
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item Env:WINDSHARE_DESKTOP_OUT, Env:WINDSHARE_PACKAGE_PUBLISHER, Env:WINDSHARE_SIGNING_THUMBPRINT -ErrorAction SilentlyContinue
             if ($ciCert) {

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
+import { prepareWindowsPayload } from './install/windows/build/payload.mjs';
 import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
 import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
@@ -78,6 +79,7 @@ export function resolveDesktopPackagingPlan({
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
       signingThumbprint: env.WINDSHARE_SIGNING_THUMBPRINT,
+      timestampUrl: env.WINDSHARE_SIGNING_TIMESTAMP_URL,
       publisher: env.WINDSHARE_PACKAGE_PUBLISHER,
     })
     : null;
@@ -275,18 +277,7 @@ async function packageDesktop(plan) {
           join(staging, 'register-identity.ps1'),
         );
       }
-      const payloadPrepArgs = [
-        '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', join(desktop, 'install', 'windows', 'prepare-payload.ps1'),
-        '-Directory', staging, '-SdkBin', windows.sdk.directory,
-      ];
-      if (windows.plan.signingThumbprint) {
-        payloadPrepArgs.push('-SigningThumbprint', windows.plan.signingThumbprint);
-      }
-      const payloadPrep = spawnSync('powershell.exe', payloadPrepArgs, { stdio: 'inherit' });
-      if (payloadPrep.error || payloadPrep.status !== 0) {
-        throw payloadPrep.error ?? new Error('Windows payload preparation failed');
-      }
+      prepareWindowsPayload(windows, staging);
     }
 
     if (platform === 'linux') {
@@ -340,7 +331,8 @@ async function packageDesktop(plan) {
       installerSha256,
       architecture: windowsTarget.config.architecture,
       payloadKind: windows.plan.payloadKind,
-      signed: Boolean(windows.plan.signingThumbprint),
+      signed: Boolean(windows.plan.signing),
+      timestamped: Boolean(windows.plan.signing?.timestampUrl),
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),

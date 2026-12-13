@@ -95,13 +95,16 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
       WINDSHARE_INSTALL_CHANNEL: 'release',
       WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic',
       WINDSHARE_RELEASE_VERSION: 'v0.3.2',
-      WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234',
+      WINDSHARE_SIGNING_THUMBPRINT: 'ab'.repeat(20),
+      WINDSHARE_SIGNING_TIMESTAMP_URL: 'https://tsa.example.com/rfc3161',
     },
     findInnoCompilerFn: () => iscc,
     resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
   assert.equal(winRelease.windows.plan.releaseVersion, 'v0.3.2');
-  assert.equal(winRelease.windows.plan.signingThumbprint, 'ABCDEF1234');
+  assert.deepEqual(winRelease.windows.plan.signing, {
+    thumbprint: 'ab'.repeat(20), timestampUrl: 'https://tsa.example.com/rfc3161',
+  });
 
   for (const [argv, env, pattern] of [
     [['invalid'], {}, /debug or release/u],
@@ -109,7 +112,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     [['release'], { WINDSHARE_DESKTOP_ARCHIVE: '0' }, /WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows/u],
     [['release'], { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' }, /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u],
     [['release'], { WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_SIGNING_THUMBPRINT: 'ABCDEF1234', WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_SIGNING_THUMBPRINT: 'ab'.repeat(20), WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
     [['debug'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires the "release" profile/u],
   ]) {
     assert.throws(() => resolveDesktopPackagingPlan({

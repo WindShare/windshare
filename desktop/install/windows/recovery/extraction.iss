@@ -97,6 +97,16 @@ begin
   ExtractingDir := '';
 end;
 
+function PrepareUninstallRegistration: Boolean;
+begin
+  // Inno finalizes the signed uninstaller's detached messages after [Files],
+  // just before evaluating CreateUninstallRegKey. Bind the exact bytes to
+  // this attempt without making registration depend on cleanup evidence.
+  if ExtractionStage = esFiles then
+    RememberFile(ChangeFileExt(UninstallerPath, '.msg'));
+  Result := True;
+end;
+
 procedure BeginExtractFile;
 begin
   if ExtractionStage = esInactive then

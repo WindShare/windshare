@@ -9,11 +9,11 @@ function hostArchitectures(hostArch) {
   throw new Error('Unsupported Windows SDK host architecture "' + hostArch + '"');
 }
 
-function requiredTools({ payloadKind, signingThumbprint }) {
+function requiredTools({ payloadKind, signing }) {
   const tools = ['rc.exe', 'mt.exe'];
   if (payloadKind !== 'classic') tools.push('makepri.exe');
   if (payloadKind === 'msix') tools.push('makeappx.exe');
-  if (signingThumbprint) tools.push('signtool.exe');
+  if (signing) tools.push('signtool.exe');
   return tools;
 }
 

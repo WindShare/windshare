@@ -188,7 +188,9 @@ export function fixture(t, { nativeArchitecture = process.arch } = {}) {
   });
   stageProbe(staging, identity, clsid);
 
-  function build(version, content, { channel = 'release', registrationMode = 'classic', architecture = process.arch } = {}) {
+  function build(version, content, {
+    channel = 'release', registrationMode = 'classic', architecture = process.arch, signTool,
+  } = {}) {
     if (registrationMode === 'sparse-msix') {
       mkdirSync(join(staging, 'Assets'));
       for (const file of ['resources.pri', 'identity/identity.json', 'identity/AppxManifest.xml',
@@ -203,6 +205,7 @@ export function fixture(t, { nativeArchitecture = process.arch } = {}) {
     else copyFileSync(join(staging, 'windshare.exe'), probe);
     for (const file of ['windshare_desktop.dll', 'windshare_host.dll', 'windshare_shell.dll']) writeFileSync(join(staging, file), content);
     const script = renderInnoScript({
+      signTool: signTool?.name,
       config: {
         ...config, innoAppId: identity, clsid, name, displayName: name, verbKey: name,
         installSubdir: name,
@@ -212,7 +215,7 @@ export function fixture(t, { nativeArchitecture = process.arch } = {}) {
     const path = join(root, 'test.iss');
     // /DIR isolates only the binaries. A reintroduced profile deletion must hit the fixture.
     writeFileSync(path, '\uFEFF' + script.replaceAll('{localappdata}', () => profile));
-    execFileSync(compiler, ['/Q', path], quiet);
+    execFileSync(compiler, ['/Q', ...(signTool ? [signTool.option] : []), path], quiet);
     return join(root, outputBaseName + '.exe');
   }
 

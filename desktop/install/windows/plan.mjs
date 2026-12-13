@@ -1,3 +1,4 @@
+import { resolveSigning } from './build/signing.mjs';
 import { windowsChannelIdentity } from './metadata.mjs';
 
 const INSTALL_CHANNELS = ['development', 'release'];
@@ -78,6 +79,7 @@ export function resolveWindowsPackagingPlan({
   releaseVersion,
   packageVersion,
   signingThumbprint,
+  timestampUrl,
   publisher,
 } = {}) {
   if (!INSTALL_CHANNELS.includes(channel)) throw new Error(`Unknown installation channel "${channel}"`);
@@ -108,7 +110,7 @@ export function resolveWindowsPackagingPlan({
     explicitVersion: explicitVersion !== null,
     releaseVersion: tag,
     displayVersion: tag ? tag.slice(1) : version,
-    signingThumbprint: thumbprint,
+    signing: resolveSigning(thumbprint, timestampUrl, tag),
     forTarget(architecture) {
       if (architecture !== 'x64' && architecture !== 'arm64') throw new Error('Unsupported Explorer architecture');
       const goArch = architecture === 'arm64' ? 'arm64' : 'amd64';
