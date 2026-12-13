@@ -264,6 +264,11 @@ func TestInterruptedRelaySetupHintMatchesWhatWasSaved(t *testing.T) {
 			// Explicit cancellation is a new operation with its own storage access.
 			app.engineConfig.RelaySetup.Store = store.Store
 			stderr.Reset()
+			if code := app.Run(t.Context(), []string{"relay", "cancel", "relay.example:443"}); code != ExitUsage ||
+				!strings.Contains(stderr.String(), relayconfig.ErrRelayURL.Error()) || cancelled.Load() {
+				t.Fatalf("invalid cancel target: exit=%d cancelled=%v stderr=%q", code, cancelled.Load(), stderr.String())
+			}
+			stderr.Reset()
 			if code := app.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitOK || !cancelled.Load() {
 				t.Fatalf("following the hint: exit=%d cancelled=%v stderr=%q", code, cancelled.Load(), stderr.String())
 			}
