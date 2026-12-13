@@ -21,8 +21,10 @@ function Invoke-Sdk([string]$Tool, [string[]]$Arguments) {
 function Invoke-PayloadSigning([string]$Thumbprint, [string]$ExpectedPublisher = '') {
     Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
     $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$Thumbprint"
-    if ($ExpectedPublisher -and ($certificate.Subject -ne $ExpectedPublisher)) {
-        throw 'Signing certificate does not match the package publisher'
+    # Even -cne can equate distinct Unicode sequences that hash to different publisher IDs.
+    if ($ExpectedPublisher -and
+        -not [string]::Equals($certificate.Subject, $ExpectedPublisher, [StringComparison]::Ordinal)) {
+        throw 'WINDSHARE_PACKAGE_PUBLISHER must exactly match the signing certificate Subject, including case and whitespace.'
     }
     foreach ($binary in $requiredPayloadBinaries) {
         Invoke-Sdk 'signtool.exe' @('sign', '/fd', 'SHA256', '/sha1', $Thumbprint, '/s', 'My', (Join-Path $Directory $binary))
