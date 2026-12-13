@@ -314,7 +314,7 @@ jobs:
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
   desktop-linux:
-    name: Rust desktop activation (ubuntu-latest)
+    name: Desktop integration (ubuntu-latest)
     if: *ci-run
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -329,12 +329,22 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-      - name: Lint Linux activation and process tests
+      - name: Lint Linux activation and Nautilus integration
         working-directory: desktop
-        run: rustup run stable cargo clippy -p windshare-activation --all-targets --all-features --locked -- -D warnings
-      - name: Test Linux activation and process handoff
+        run: rustup run stable cargo clippy -p windshare-activation -p windshare-shell --all-targets --all-features --locked -- -D warnings
+      - name: Test Linux activation and Nautilus integration
         working-directory: desktop
-        run: rustup run stable cargo test -p windshare-activation --all-features --locked
+        run: rustup run stable cargo test -p windshare-activation -p windshare-shell --all-features --locked
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Test Linux packaging and installer lifecycle
+        run: |
+          # Local tests skip Debian and Thunar checks when these tools are unavailable.
+          dpkg-deb --version
+          dpkg-query --version
+          python3 --version
+          node --test "desktop/*.test.mjs" "desktop/install/linux/*.test.mjs"
 
   desktop-windows:
     name: Rust desktop (windows-latest)
