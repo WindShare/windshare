@@ -59,7 +59,9 @@ describe('selection specification', () => {
     draft.set(directory, [root, shared], true)
     draft.set(excluded, [root, shared, directory.idText], false)
     const single = draft.snapshot()
-    expect(selectionForResume(selectionSpecFromPolicy('share', root, single), single).parentIdHints).toBeUndefined()
+    expect(selectionForResume(selectionSpecFromPolicy('share', root, single), single).parentIdHints).toEqual({
+      [directory.idText]: shared, [shared]: root,
+    })
 
     draft.set(file, [root, shared], true)
     const policy = draft.snapshot()

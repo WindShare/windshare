@@ -162,6 +162,41 @@ function makeStaleHintPolicy(
 }
 
 describe('path-hinted cold resume resolution with real CatalogClient', () => {
+  it.each([false, true])('resumes one file without an artifact path (defaultSelected=%s)', async defaultSelected => {
+    const fixture = createSignedCatalogFixture()
+    const { descriptor } = fixture
+    const { syntheticRoot, syntheticRootId, shareInstanceId } = descriptor
+    const parent = makeDirEntry(43, 1, 'photos')
+    const unrelated = makeDirEntry(44, 1, 'archive')
+    const file = makeFileEntry(45, 1, 'cover.jpg')
+    const pages = new Map([
+      [syntheticRootId, await sealPages(fixture, syntheticRoot, signedCatalogIdentity(0x63), [[parent]])],
+      [parent.idText, await sealPages(fixture, parent.id, signedCatalogIdentity(0x64), [[unrelated], [file]])],
+    ])
+    const client = new CatalogClient({
+      descriptor,
+      operations: makeWireOperations(pages, []),
+      store: new MemoryCatalogPageStore(),
+    })
+    try {
+      const draft = new SelectionPolicy(defaultSelected)
+      if (defaultSelected) draft.set(parent, [syntheticRootId], false)
+      draft.set(file, [syntheticRootId, parent.idText], true)
+      const selection = draft.snapshot()
+      const spec = selectionSpecFromPolicy(shareInstanceId, syntheticRootId, selection)
+      const restored = policyFromSelectionSpec(structuredClone(selectionForResume(spec, selection)))
+      const failures: unknown[] = []
+      // Only the target's parent fits. Claiming its unrelated child would exhaust the budget before page two.
+      const items = await collectDiscovery(descriptor, client, restored, [], new AbortController().signal,
+        { onDirectoryFailed: (_, error) => failures.push(error) }, { maxUnselectedDirectories: 1 })
+      expect(failures).toEqual([])
+      expect(items.map(item => item.relativePath)).toEqual([['photos', 'cover.jpg']])
+    } finally {
+      client.close()
+      fixture.close()
+    }
+  })
+
   it('resumes two files without charging unrelated folders against either discovery budget', async () => {
     const fixture = createSignedCatalogFixture()
     const { descriptor } = fixture
