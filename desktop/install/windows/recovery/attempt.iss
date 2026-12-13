@@ -7,7 +7,7 @@ type
 
 function ReadAttempt(const Root: String; Origin: TAttemptOrigin; var Attempt: TInstallationAttempt): Boolean;
 var
-  Saved, Digest: String;
+  Saved: String;
 begin
   Result := False;
   if not DedicatedLocation(Root) or not PlainDirectory(Root) then
@@ -15,14 +15,8 @@ begin
   Attempt.Origin := Origin;
   if Origin = aoRebuild then
   begin
-    Attempt.Snapshot := RegisteredSnapshot;
-    if ReadRebuild(Root, Attempt.Name, Digest) <> rcMatch then
+    if ReadRebuild(Root, Attempt.Name, Attempt.Snapshot) <> rcMatch then
       Exit;
-    if Digest <> RegistrationDigest(Attempt.Snapshot) then
-    begin
-      Trace('attempt_preserved', 'candidate=' + Attempt.Name + ' reason=registration_changed');
-      Exit;
-    end;
   end
   else
   begin

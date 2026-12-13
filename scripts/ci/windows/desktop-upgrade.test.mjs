@@ -18,7 +18,7 @@ import {
   assertLaunchers, fixture, operation, preflightRejected, quiet, run, setupFailed, uninstallAborted,
 } from './desktop/installer-fixture.mjs';
 import { verifyInterruptedLauncher, verifyLauncherRepairs, verifySelectorRecovery } from './desktop/launcher-recovery.mjs';
-import { verifyInterruptedRebuild } from './desktop/rebuild-recovery.mjs';
+import { verifyInterruptedRebuild, verifyRebuildRelocation } from './desktop/rebuild-recovery.mjs';
 
 test('Setup accepts the same generation names as the launcher', { skip: process.platform !== 'win32' }, t => {
   const root = mkdtempSync(join(tmpdir(), 'windshare-generations-'));
@@ -910,6 +910,10 @@ test('recreating the registered folder requires an explicit destination and pres
 test('interrupted recreation keeps the previous registration and only reclaims its own extraction', {
   skip: process.platform !== 'win32',
 }, verifyInterruptedRebuild);
+
+test('an interrupted rebuild can relocate without reclaiming the original folder or losing version history', {
+  skip: process.platform !== 'win32',
+}, verifyRebuildRelocation);
 
 test('a missing drive requires deliberate replacement and preserves downgrade protection', {
   skip: process.platform !== 'win32',

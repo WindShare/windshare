@@ -76,7 +76,7 @@ begin
   Result := SetupRecord(History, Version);
 end;
 
-function ReadRebuild(const Root: String; var Name, Digest: String): TRebuildCheck;
+function ReadRebuild(const Root: String; var Name: String; var Snapshot: TSetupRecord): TRebuildCheck;
 var
   Saved, Prefix: String;
   Separator: Integer;
@@ -96,10 +96,27 @@ begin
   if Separator < 2 then
     Exit;
   Result := VerifyRebuildRoot(Root, Copy(Saved, 1, Separator - 1), Failure);
-  if Result = rcMatch then
-    Digest := Copy(Saved, Separator + 1, Length(Saved))
-  else
+  if Result <> rcMatch then
+  begin
     Trace('rebuild_unverified', 'candidate=' + Name + FailureFields(Failure, ''));
+    Exit;
+  end;
+  // Relocation inherits the published version and task choices even though
+  // it leaves the interrupted extraction untouched.
+  Snapshot := RegisteredSnapshot;
+  if RegistrationDigest(Snapshot) <> Copy(Saved, Separator + 1, Length(Saved)) then
+  begin
+    Trace('attempt_preserved', 'candidate=' + Name + ' reason=registration_changed');
+    Result := rcRegistrationChanged;
+  end;
+end;
+
+function InspectRebuild(const Root: String): TRebuildCheck;
+var
+  Name: String;
+  Snapshot: TSetupRecord;
+begin
+  Result := ReadRebuild(Root, Name, Snapshot);
 end;
 
 function StageRebuildRoot(const Root: String; var Identity: String; var Failure: TFailureDetail): Boolean;

@@ -56,6 +56,49 @@ end;
   return join(root, 'interrupted.exe');
 }
 
+function setPublished(uninstallKey, value) {
+  execFileSync('reg.exe',
+    ['add', uninstallKey, '/v', 'WindSharePublishedGeneration', '/d', value, '/f', '/reg:64'], quiet);
+}
+
+export function verifyRebuildRelocation(t) {
+  const {
+    root, build, install, log, uninstallKey, assertDesktopTask, assertMenuRegistered,
+    verifyLinks, startShortcut, desktopShortcut,
+  } = fixture(t);
+  const older = build('1.0.0.0', 'older');
+  const setup = build('2.0.0.0', 'current');
+  const crash = buildRebuildProbe(root);
+  const original = join(root, 'original');
+  const inPlace = '/DIR=' + original;
+  run(setup, [inPlace, '/MERGETASKS=desktopicon'], log);
+  const history = readFileSync(join(original, 'windshare-active'), 'utf8');
+  const backup = join(root, 'backup');
+  renameSync(original, backup);
+  run(crash, [inPlace, replace, '/CUT=after'], log, abruptExit);
+
+  // Even with desktop.id extracted, a changed registration cannot turn a downgrade into a first install.
+  setPublished(uninstallKey, 'unpublished');
+  try {
+    assert.match(install(older, preflightRejected, replace), /reason=registration_changed\b/u);
+  } finally { setPublished(uninstallKey, history); }
+
+  const foreign = join(original, 'notes.txt');
+  writeFileSync(foreign, 'mine');
+  const originalFiles = () => readdirSync(original, { recursive: true }).sort();
+  const before = originalFiles();
+  assert.match(run(setup, [inPlace, replace], log, preflightRejected), /reason=unexpected_file\b/u);
+  install(setup, preflightRejected);
+  run(setup, ['/DIR=' + backup, replace], log, preflightRejected);
+  assert.match(install(older, preflightRejected, replace), /reason=downgrade\b/u);
+  assert.match(install(setup, 0, replace), /event=desktop_completed\b.*action=repair\b/u);
+  assert.deepEqual(originalFiles(), before);
+  assert.equal(readFileSync(foreign, 'utf8'), 'mine');
+  assertDesktopTask(true);
+  assertMenuRegistered();
+  verifyLinks(startShortcut, desktopShortcut);
+}
+
 export async function verifyInterruptedRebuild(t) {
   const {
     app, root, build, install, log, pending, selector, uninstall, uninstallKey, attemptKey,
@@ -111,10 +154,8 @@ export async function verifyInterruptedRebuild(t) {
     writeFileSync(pending, snapshot.replace(history, 'unpublished'));
     install(setup, preflightRejected, replace);
     writeFileSync(pending, snapshot);
-    const setPublished = value => execFileSync('reg.exe',
-      ['add', uninstallKey, '/v', 'WindSharePublishedGeneration', '/d', value, '/f', '/reg:64'], quiet);
-    setPublished('unpublished');
-    try { install(setup, preflightRejected, replace); } finally { setPublished(history); }
+    setPublished(uninstallKey, 'unpublished');
+    try { install(setup, preflightRejected, replace); } finally { setPublished(uninstallKey, history); }
     assert.equal(readFileSync(pending, 'utf8'), snapshot);
 
     // A normal Inno abort runs rollback and DeinitializeSetup, unlike ExitProcess.

@@ -8,7 +8,7 @@ const
 type
   TOwnership = (owUnregistered, owVerified, owRecoverable, owMissing, owRebuilding, owUnavailable, owUnverified, owConflict);
   TAttemptOrigin = (aoFirstInstall, aoRebuild);
-  TRebuildCheck = (rcNoRecord, rcMatch, rcMismatch, rcUnavailable);
+  TRebuildCheck = (rcNoRecord, rcMatch, rcMismatch, rcUnavailable, rcRegistrationChanged);
   TDirectoryRecord = record
     Ownership: TOwnership;
     Root: String;
@@ -99,12 +99,11 @@ begin
     (CompareText(Dir, ExpandConstant('{localappdata}\Programs\WindShare')) <> 0);
 end;
 
-function ReadRebuild(const Root: String; var Name, Digest: String): TRebuildCheck; forward;
+function InspectRebuild(const Root: String): TRebuildCheck; forward;
 
 function InspectOwnership(var Registered: String): TOwnership;
 var
   Attr, Code, Handle: DWORD;
-  Name, Digest: String;
 begin
   Registered := '';
   Result := owConflict;
@@ -140,12 +139,12 @@ begin
     Exit;
   // Inno extracts desktop.id before it commits the uninstaller. A partial
   // rebuild must not be mistaken for a published installation at that point.
-  case ReadRebuild(Registered, Name, Digest) of
+  case InspectRebuild(Registered) of
     rcMatch: Result := owRebuilding;
+    rcRegistrationChanged: Result := owConflict;
     rcUnavailable: Result := owUnavailable;
-  else
     // A different directory may be the original installation restored from backup.
-    Result := InspectReceipt(Registered);
+    rcNoRecord, rcMismatch: Result := InspectReceipt(Registered);
   end;
 end;
 
@@ -248,12 +247,12 @@ begin
     owMissing, owRebuilding:
       if WizardSilent and not ReplacementRequested(Dir, Existing) then
         Result := OwnershipProblem(Existing)
-      else if (Existing.Ownership = owRebuilding) and not CanRetryAttempt(Existing.Root, aoRebuild) then
-        Result := OwnershipProblem(Existing)
       else if IsInPlaceRecovery(Dir, Existing) then
       begin
         if (Existing.Ownership = owMissing) and not CanRecreateLocation(Dir) then
-          Result := OwnershipProblem(Existing);
+          Result := OwnershipProblem(Existing)
+        else if (Existing.Ownership = owRebuilding) and not CanRetryAttempt(Existing.Root, aoRebuild) then
+          Result := FmtMessage(CustomMessage('RebuildBlocked'), [Existing.Root]);
       end
       else if not IsAvailableDirectory(Dir) then
         Result := FmtMessage(CustomMessage('FolderConflict'), [Dir]);
