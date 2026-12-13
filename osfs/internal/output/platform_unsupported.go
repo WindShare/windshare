@@ -16,7 +16,7 @@ func nativePublicationIdentity(*os.File) (publicationIdentity, error) {
 	return "", ErrUnsupportedOutput
 }
 
-func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+func resultIdentityFor(*Dir) (resultRootIdentity, error) {
 	return resultRootIdentity{}, ErrUnsupportedOutput
 }
 

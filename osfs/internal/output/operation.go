@@ -298,14 +298,12 @@ func (a *Authority) initializeOperationDirLocked(
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock new operation", err)
 	}
 	meta := taskMeta{
-		taskHeader: taskHeader{
-			Intent:          intent,
-			SelectionDigest: a.admission.selection.Digest(),
-			Redownload:      a.admission.redownload,
-			ResultRoot:      identity,
-		},
-		Lifecycle: journalLifecycleActive,
-		StateGen:  initialStateGeneration,
+		Intent:          intent,
+		SelectionDigest: a.admission.selection.Digest(),
+		Redownload:      a.admission.redownload,
+		ResultRoot:      identity,
+		Lifecycle:       journalLifecycleActive,
+		StateGen:        initialStateGeneration,
 	}
 	journal, err := createTaskJournal(opDir, meta, a.now)
 	if err == nil && identity.Method == rootByMarker {
