@@ -596,3 +596,38 @@ func TestGetDescriptorAuthSeparatesInitialKeyMismatchFromPostAuthReplacement(t *
 		}
 	})
 }
+
+// A relay that accepts TCP but never answers (or a sender that never answers its
+// relay) leaves the first join attempt pending until the wait expires, so no
+// per-route diagnosis exists. The command error must still say what to check.
+func TestGetFirstJoinUnansweredWaitExpiryExplainsWaitTimeout(t *testing.T) {
+	output := testoutputroot.New(t)
+	errorsOutput := &lockedTestBuffer{}
+	var dials atomic.Int32
+	app := &App{
+		Stdout: &lockedTestBuffer{}, Stderr: errorsOutput, Stdin: strings.NewReader(""),
+		receiverRecoveryOptions: engine.ReceiveRecoverySettings{
+			TimeoutContext: func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+				return context.WithTimeout(ctx, 20*time.Millisecond)
+			},
+		},
+		receiverDial: func(ctx context.Context, _ engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+			dials.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	code := app.Run(t.Context(), []string{"get", validGetTestLink(t), "-o", output.RootPath, "--wait-timeout", "2s"})
+	if code != ExitNetwork {
+		t.Fatalf("exit=%d stderr=%q", code, errorsOutput.String())
+	}
+	if dials.Load() == 0 {
+		t.Fatal("receiver never dialed")
+	}
+	got := errorsOutput.String()
+	want := "Error: The operation timed out. The sender could not be reached through its relay in time. " +
+		"Check that the sender is still sharing, then retry, or allow more time with --wait-timeout <duration>."
+	if !strings.Contains(got, want) {
+		t.Fatalf("stderr = %q, want %q", got, want)
+	}
+}

@@ -263,3 +263,34 @@ func TestCleanupFailureReasonRespectsCleanupScope(t *testing.T) {
 		})
 	}
 }
+
+func TestReceiveDeadlineCommandFailureExplainsWaitTimeout(t *testing.T) {
+	t.Parallel()
+	deadline := engine.Failure{Code: engine.FailureDeadline}
+	for _, command := range []CommandKind{CommandGet, CommandResumeRetry} {
+		got := commandFailureMessage(command, deadline)
+		want := "The operation timed out. The sender could not be reached through its relay in time. " +
+			"Check that the sender is still sharing, then retry, or allow more time with --wait-timeout <duration>."
+		if got != want {
+			t.Errorf("command %d deadline = %q, want %q", command, got, want)
+		}
+		if !strings.Contains(got, "still sharing") || !strings.Contains(got, "--wait-timeout <duration>") {
+			t.Errorf("command %d deadline lacks sender check or wait option: %q", command, got)
+		}
+		for _, code := range []engine.FailureCode{
+			engine.FailureRelayUnavailable, engine.FailureShareNotReady,
+			engine.FailureRelayNotFound, engine.FailureCanceled,
+		} {
+			if other := commandFailureMessage(command, engine.Failure{Code: code}); strings.Contains(other, "--wait-timeout") {
+				t.Errorf("command %d %v gained wait-timeout guidance: %q", command, code, other)
+			}
+		}
+	}
+	// share has no --wait-timeout; its deadline wording and transfer reasons stay unchanged.
+	if got := commandFailureMessage(CommandShare, deadline); got != "The operation timed out." {
+		t.Errorf("share deadline = %q", got)
+	}
+	if got := failureMessage(deadline); got != "The operation timed out." {
+		t.Errorf("transfer reason deadline = %q", got)
+	}
+}

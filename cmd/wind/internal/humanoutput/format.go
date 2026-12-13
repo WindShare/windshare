@@ -95,6 +95,14 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
+// receiveWaitTimeoutGuidance follows the command error of a get or resume retry
+// whose connection wait (the first join, or a reconnect before any transfer
+// result exists) expired. A relay that never answers and a sender that never
+// answers look the same here, so the advice names the sender check and the
+// option that lengthens the wait. Paused transfer results keep their own reason.
+const receiveWaitTimeoutGuidance = "The sender could not be reached through its relay in time. " +
+	"Check that the sender is still sharing, then retry, or allow more time with --wait-timeout <duration>."
+
 // Sub-second RetryAfter values (such as relay-core's 250ms lifecycle and
 // admission polling hints) pace automatic client retries rather than human
 // action; rounding them up to "Retry after 1s." distorts the delay and misleads
@@ -185,6 +193,9 @@ func commandFailureMessage(command CommandKind, failure engine.Failure) string {
 	message := failureMessage(failure)
 	if command == CommandShare && (failure.Code == engine.FailureNetworkUnavailable || failure.Code == engine.FailureAccountStorageError) {
 		message += " Alternatively, " + ConfigureRelaysGuidance + "."
+	}
+	if (command == CommandGet || command == CommandResumeRetry) && failure.Code == engine.FailureDeadline {
+		message += " " + receiveWaitTimeoutGuidance
 	}
 	return message
 }
