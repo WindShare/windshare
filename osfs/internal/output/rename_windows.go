@@ -189,15 +189,19 @@ func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate f
 	return mutate(h)
 }
 
-// FILE_ID_INFO preserves all 128 bits on ReFS. A legacy index is useful
-// only while both handles remain open and the volume uses 64-bit IDs.
-type publicationFileID struct {
+// FILE_ID_INFO includes the volume serial and all 128 bits of a ReFS ID.
+// Live handle comparisons use the struct directly, journals store its digest.
+type windowsFileID struct {
 	volume uint64
 	id     [16]byte
 }
 
-func readPublicationFileID(h windows.Handle) (publicationFileID, error) {
-	var id publicationFileID
+func (id windowsFileID) nativeID() nativeObjectID {
+	return formatNativeObjectID(fmt.Sprintf("windows:%x:%x", id.volume, id.id))
+}
+
+func readWindowsFileID(h windows.Handle) (windowsFileID, error) {
+	var id windowsFileID
 	err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)))
 	if err == nil && id.id == [16]byte{} {
 		return id, ErrUnsupportedOutput
@@ -229,7 +233,7 @@ func stablePublicationFilesystem(filesystem string) bool {
 	}
 }
 
-func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
+func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
 	defer runtime.KeepAlive(file)
 	h := windows.Handle(file.Fd())
 	filesystem, err := windowsVolumeType(h)
@@ -239,20 +243,20 @@ func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
 	if !stablePublicationFilesystem(filesystem) {
 		return "", nil
 	}
-	id, err := readPublicationFileID(h)
+	id, err := readWindowsFileID(h)
 	if windowsFileIDUnsupported(err) || errors.Is(err, ErrUnsupportedOutput) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return formatPublicationIdentity(fmt.Sprintf("windows:%x:%x", id.volume, id.id)), nil
+	return id.nativeID(), nil
 }
 
 func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHandleFileInformation) error {
-	expected, err := readPublicationFileID(original)
+	expected, err := readWindowsFileID(original)
 	if err == nil {
-		current, err := readPublicationFileID(h)
+		current, err := readWindowsFileID(h)
 		if err != nil {
 			return err
 		}

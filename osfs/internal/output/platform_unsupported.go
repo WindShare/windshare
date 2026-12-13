@@ -12,7 +12,7 @@ func resolveContainerTarget(string, os.FileInfo, func(string) (os.FileInfo, erro
 	return "", nil, ErrUnsupportedOutput
 }
 
-func nativePublicationIdentity(*os.File) (publicationIdentity, error) {
+func nativePublicationIdentity(*os.File) (nativeObjectID, error) {
 	return "", ErrUnsupportedOutput
 }
 

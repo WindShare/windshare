@@ -18,6 +18,7 @@ import (
 
 const (
 	procFileDescriptorDirectory = "/proc/self/fd"
+	publicationStatxMask        = unix.STATX_INO | unix.STATX_BTIME
 	// OpenZFS on Linux magic; omitted from golang.org/x/sys/unix.
 	linuxZFSSuperMagic uint32 = 0x2fc12fc1
 )
@@ -40,7 +41,7 @@ func stablePublicationFilesystem(fsType uint32) bool {
 	}
 }
 
-func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
+func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
 	defer runtime.KeepAlive(file)
 	fd := int(file.Fd())
 	var volume unix.Statfs_t
@@ -53,23 +54,23 @@ func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
 	// Device numbers may change across mounts. Birth time distinguishes a
 	// recycled inode without treating a chmod, rename, or later write as a swap.
 	var st unix.Statx_t
-	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, unix.STATX_INO|unix.STATX_BTIME, &st)
+	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, publicationStatxMask, &st)
 	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) {
 		return "", nil
 	}
 	if err != nil {
 		return "", os.NewSyscallError("statx", err)
 	}
-	if st.Mask&unix.STATX_INO == 0 || st.Ino == 0 {
-		return "", nil
+	return linuxPublicationIdentity(volume.Fsid, &st), nil
+}
+
+func linuxPublicationIdentity(fsid unix.Fsid, st *unix.Statx_t) nativeObjectID {
+	// statx may succeed with only a subset of the requested fields. Without
+	// birth time an unrelated file can inherit the same inode after deletion.
+	if st.Mask&publicationStatxMask != publicationStatxMask || st.Ino == 0 {
+		return ""
 	}
-	var btimeSec int64
-	var btimeNsec uint32
-	if st.Mask&unix.STATX_BTIME != 0 {
-		btimeSec = st.Btime.Sec
-		btimeNsec = st.Btime.Nsec
-	}
-	return formatPublicationIdentity(fmt.Sprintf("linux:%x:%x:%x:%x", volume.Fsid.Val, st.Ino, btimeSec, btimeNsec)), nil
+	return formatNativeObjectID(fmt.Sprintf("linux:%x:%x:%x:%x", fsid.Val, st.Ino, st.Btime.Sec, st.Btime.Nsec))
 }
 
 func volatileFileNumbers(volume *unix.Statfs_t) bool {
@@ -92,7 +93,7 @@ func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
 	if volatileFileNumbers(&stat) {
 		return resultRootIdentity{Method: rootByMarker}, nil
 	}
-	return nativeRootIdentity(dir.fileNumber), nil
+	return numberedRootIdentity(dir.fileNumber), nil
 }
 
 func setDirModifiedTime(d *Dir, t time.Time) error {

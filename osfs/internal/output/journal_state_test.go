@@ -672,7 +672,7 @@ func TestJournalRejectsZeroFingerprintNonEmptyPartialWithoutClobberingPublishing
 	if err := op.journal.recordPublishing(publishingEntry{
 		FileID: fid, Path: filePath, Revision: rev,
 		ExactSize: 1024, PartName: "guarded.part", CheckpointGen: 2, Fingerprint: pubFP,
-		PublicationIdentity: formatPublicationIdentity("publish"),
+		PublicationIdentity: formatNativeObjectID("publish"),
 	}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -849,7 +849,7 @@ func mustEncodeTestMetaLine(t *testing.T, seed byte) []byte {
 		t.Fatal(err)
 	}
 	rec, err := metaToRecord(taskMeta{
-		ResultRoot:      nativeRootIdentity(1),
+		ResultRoot:      numberedRootIdentity(1),
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Lifecycle:       journalLifecycleActive,

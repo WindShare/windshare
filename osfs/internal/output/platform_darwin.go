@@ -27,7 +27,7 @@ func stablePublicationFilesystem(fsType string) bool {
 	}
 }
 
-func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
+func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
 	defer runtime.KeepAlive(file)
 	fd := int(file.Fd())
 	var volume unix.Statfs_t
@@ -45,11 +45,11 @@ func nativePublicationIdentity(file *os.File) (publicationIdentity, error) {
 		return "", nil
 	}
 	// On macOS setting an older modification date may also move birth time.
-	return formatPublicationIdentity(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
+	return formatNativeObjectID(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
 }
 
 func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
-	return nativeRootIdentity(dir.fileNumber), nil
+	return numberedRootIdentity(dir.fileNumber), nil
 }
 
 func renameNoReplace(from int, old string, to int, name string) error {

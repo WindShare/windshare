@@ -18,7 +18,7 @@ import (
 func newPublicationIdentityDownload(
 	t *testing.T,
 	size uint64,
-	identify func(*os.File) (publicationIdentity, error),
+	identify func(*os.File) (nativeObjectID, error),
 	sink diagnostics.Sink,
 ) *displacedDownload {
 	t.Helper()
@@ -66,7 +66,7 @@ func reopenWithIdentity(
 	t *testing.T,
 	d *displacedDownload,
 	size uint64,
-	identify func(*os.File) (publicationIdentity, error),
+	identify func(*os.File) (nativeObjectID, error),
 	sink diagnostics.Sink,
 ) {
 	t.Helper()
@@ -102,7 +102,7 @@ func reopenWithIdentity(
 	d.file = testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, size, dir)
 }
 
-func volatileFileIdentity(*os.File) (publicationIdentity, error) { return "", nil }
+func volatileFileIdentity(*os.File) (nativeObjectID, error) { return "", nil }
 
 func TestRecoveryDoesNotInferDeliveryForAnotherFile(t *testing.T) {
 	ctx := t.Context()
@@ -231,7 +231,7 @@ func TestInferredDeliveryPropagatesIdentityReadFailure(t *testing.T) {
 	const size = 32 << 10
 	d := publishWithoutReceipt(t, makePatternPayload(size, retrySeed))
 	injected := errors.New("transient identity query failure")
-	reopenWithIdentity(t, d, size, func(*os.File) (publicationIdentity, error) {
+	reopenWithIdentity(t, d, size, func(*os.File) (nativeObjectID, error) {
 		return "", injected
 	}, diagnostics.Sink{})
 	if _, found, err := d.session.LookupDelivery(ctx, d.file.Descriptor().FileID(), d.file.MaterializationRelativePath().String()); found || !errors.Is(err, injected) {
@@ -380,18 +380,18 @@ func TestVolatileVolumeRecoversCorruptedStageByRedownloading(t *testing.T) {
 }
 
 func TestJournalValidatesPublicationIdentity(t *testing.T) {
-	for _, good := range []publicationIdentity{
-		formatPublicationIdentity("sample"),
+	for _, good := range []nativeObjectID{
+		formatNativeObjectID("sample"),
 	} {
 		if !good.valid() {
 			t.Fatalf("valid identity rejected: %q", good)
 		}
 	}
-	for _, bad := range []publicationIdentity{
+	for _, bad := range []nativeObjectID{
 		"",
-		publicationIdentity("coverage-v1:" + strings.Repeat("a", 64)),
+		nativeObjectID("coverage-v1:" + strings.Repeat("a", 64)),
 		"native-v1:abcd",
-		publicationIdentity("native-v1:" + strings.Repeat("z", 64)),
+		nativeObjectID("native-v1:" + strings.Repeat("z", 64)),
 	} {
 		if bad.valid() {
 			t.Fatalf("malformed identity accepted: %q", bad)
@@ -415,7 +415,7 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 
 	// Partial records must never carry a publication identity.
 	partialWithID := partialToRecord(p)
-	partialWithID.PublicationIdentity = formatPublicationIdentity("unexpected")
+	partialWithID.PublicationIdentity = formatNativeObjectID("unexpected")
 	state := newJournalState()
 	if err := state.apply(partialWithID); !errors.Is(err, errJournalCorrupt) {
 		t.Fatalf("partial with pub_id = %v, want errJournalCorrupt", err)
@@ -431,7 +431,7 @@ func TestJournalValidatesPublicationIdentity(t *testing.T) {
 	if err := state.apply(pubRec); err != nil {
 		t.Fatalf("publishing with empty pub_id failed: %v", err)
 	}
-	pubRec.PublicationIdentity = formatPublicationIdentity("ok")
+	pubRec.PublicationIdentity = formatNativeObjectID("ok")
 	state = newJournalState()
 	if err := state.apply(pubRec); err != nil {
 		t.Fatalf("publishing with valid pub_id failed: %v", err)

@@ -62,21 +62,20 @@ type stagedFile struct {
 	file *os.File
 }
 
-const publicationIdentityPrefix = "native-v1:"
+const nativeObjectIDPrefix = "native-v1:"
 
-// publicationIdentity binds a pending publication record to the open staging
-// writer's persistent native file object so restart recovery infers a missing
-// delivery receipt only for that exact file. Empty means the destination
-// filesystem does not provide persistent, rename-stable file identities.
-type publicationIdentity string
+// A nativeObjectID fingerprints every component of the platform's identity.
+// The directory reservation and the pending publication independently decide
+// when that evidence is sufficient to authorize recovery.
+type nativeObjectID string
 
-func formatPublicationIdentity(key string) publicationIdentity {
+func formatNativeObjectID(key string) nativeObjectID {
 	sum := sha256.Sum256([]byte(key))
-	return publicationIdentity(publicationIdentityPrefix + hex.EncodeToString(sum[:]))
+	return nativeObjectID(nativeObjectIDPrefix + hex.EncodeToString(sum[:]))
 }
 
-func (id publicationIdentity) valid() bool {
-	digest, ok := strings.CutPrefix(string(id), publicationIdentityPrefix)
+func (id nativeObjectID) valid() bool {
+	digest, ok := strings.CutPrefix(string(id), nativeObjectIDPrefix)
 	if !ok || len(digest) != sha256.Size*2 {
 		return false
 	}
@@ -205,33 +204,33 @@ type Dir struct {
 // name and authority. Only filesystems with volatile numbers need to put that
 // evidence inside the result root itself.
 type resultRootIdentity struct {
-	Method rootIdentityMethod
-	Number uint64
+	Method   rootIdentityMethod `json:"method"`
+	NativeID nativeObjectID     `json:"native_id,omitempty"`
 }
 
 type rootIdentityMethod string
 
 const (
-	rootByNumber      rootIdentityMethod = "file-number"
+	rootByNativeID    rootIdentityMethod = "native-id"
 	rootByMarker      rootIdentityMethod = "reservation-marker"
 	rootByReservation rootIdentityMethod = "reservation-only"
 )
 
-func nativeRootIdentity(number uint64) resultRootIdentity {
+func numberedRootIdentity(number uint64) resultRootIdentity {
 	if number == 0 {
 		return resultRootIdentity{Method: rootByReservation}
 	}
-	return resultRootIdentity{Method: rootByNumber, Number: number}
+	return resultRootIdentity{Method: rootByNativeID, NativeID: formatNativeObjectID(fmt.Sprintf("file-number:%x", number))}
 }
 
 func (id resultRootIdentity) verify(dir *Dir, res receivecontract.DestinationReservation) error {
 	switch id.Method {
-	case rootByNumber:
+	case rootByNativeID:
 		current, err := resultIdentityFor(dir)
-		if err != nil || current.Method != rootByNumber {
+		if err != nil || current.Method != rootByNativeID {
 			return errors.Join(errResultDirectoryUnverified, err)
 		}
-		if current.Number != id.Number {
+		if current.NativeID != id.NativeID {
 			return ErrUnsafeNamespace
 		}
 	case rootByMarker:

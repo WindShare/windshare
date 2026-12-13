@@ -524,7 +524,7 @@ func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
 	d.reopen(t, 0)
 	tx := d.begin(t, 0)
 	injected := errors.New("cannot identify writer")
-	d.auth.identifyFile = func(*os.File) (publicationIdentity, error) { return "", injected }
+	d.auth.identifyFile = func(*os.File) (nativeObjectID, error) { return "", injected }
 	if _, err := tx.Commit(t.Context()); !errors.Is(err, injected) {
 		t.Fatalf("commit error = %v, want identity failure", err)
 	}

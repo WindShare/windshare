@@ -60,7 +60,7 @@ type Authority struct {
 	now          func() time.Time
 	openJournal  func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
 	openReadOnly func(*Dir, string) (*os.File, error)
-	identifyFile func(*os.File) (publicationIdentity, error)
+	identifyFile func(*os.File) (nativeObjectID, error)
 
 	mu          sync.Mutex
 	stage       authorityStage
@@ -647,7 +647,7 @@ func (a *Authority) rejectResultDirectoryLocked(
 // reason, and no mere name match, grants permission to revive a task.
 func (meta taskMeta) canRecheckDestination() bool {
 	return meta.Lifecycle == journalLifecycleAttn && meta.Attention == AttentionDestination &&
-		(meta.ResultRoot.Method == rootByNumber || meta.ResultRoot.Method == rootByMarker)
+		(meta.ResultRoot.Method == rootByNativeID || meta.ResultRoot.Method == rootByMarker)
 }
 
 func openReservedResult(root *Dir, meta taskMeta) (*Dir, bool, error) {

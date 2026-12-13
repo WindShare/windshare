@@ -37,3 +37,28 @@ func TestStablePublicationFilesystemAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxPublicationIdentityRequiresInodeAndBirthTime(t *testing.T) {
+	var fsid unix.Fsid
+	st := unix.Statx_t{Mask: unix.STATX_INO | unix.STATX_BTIME, Ino: 42}
+	st.Btime = unix.StatxTimestamp{Sec: 10, Nsec: 100}
+	first := linuxPublicationIdentity(fsid, &st)
+	if !first.valid() {
+		t.Fatal("missing identity with both statx fields available")
+	}
+	st.Btime.Nsec++
+	if next := linuxPublicationIdentity(fsid, &st); !next.valid() || next == first {
+		t.Fatal("recycled inode retained its previous identity")
+	}
+	for _, field := range []uint32{unix.STATX_INO, unix.STATX_BTIME} {
+		incomplete := st
+		incomplete.Mask &^= field
+		if id := linuxPublicationIdentity(fsid, &incomplete); id != "" {
+			t.Fatalf("statx without field %#x produced %q", field, id)
+		}
+	}
+	st.Ino = 0
+	if id := linuxPublicationIdentity(fsid, &st); id != "" {
+		t.Fatalf("zero inode produced %q", id)
+	}
+}

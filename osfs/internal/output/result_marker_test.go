@@ -19,20 +19,22 @@ import (
 func TestResultRootEvidenceIsExclusive(t *testing.T) {
 	const root = receivecontract.ContainerEntryResultRoot
 	const file = receivecontract.ContainerEntrySingleFile
+	native := numberedRootIdentity(42)
 	for _, tc := range []struct {
-		kind     receivecontract.ContainerEntryKind
-		number   uint64
-		fallback rootIdentityMethod
+		kind receivecontract.ContainerEntryKind
+		id   resultRootIdentity
 	}{
-		{root, 0, ""},
-		{root, 42, rootByMarker},
-		{root, 42, rootByReservation},
-		{root, 0, "unknown"},
-		{file, 0, rootByMarker},
-		{file, 42, ""},
+		{root, resultRootIdentity{}},
+		{root, resultRootIdentity{Method: rootByNativeID}},
+		{root, resultRootIdentity{Method: rootByNativeID, NativeID: "native-v1:bad"}},
+		{root, resultRootIdentity{Method: rootByMarker, NativeID: native.NativeID}},
+		{root, resultRootIdentity{Method: rootByReservation, NativeID: native.NativeID}},
+		{root, resultRootIdentity{Method: "unknown"}},
+		{file, resultRootIdentity{Method: rootByMarker}},
+		{file, native},
 	} {
-		if _, err := decodeRootIdentity(tc.kind, tc.number, tc.fallback); !errors.Is(err, errJournalCorrupt) {
-			t.Fatalf("accepted invalid evidence %+v: %v", tc, err)
+		if tc.id.validFor(tc.kind) {
+			t.Fatalf("accepted invalid evidence %+v", tc)
 		}
 	}
 }

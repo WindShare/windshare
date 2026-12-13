@@ -354,7 +354,31 @@ func ntFileAccessAndDisposition(flags int) (access, disposition uint32) {
 }
 
 func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
-	return nativeRootIdentity(dir.fileNumber), nil
+	// Only reserved roots need a persistent identity. Keep ordinary subdirectory
+	// traversal free of extra metadata queries.
+	defer runtime.KeepAlive(dir.handle)
+	h := windows.Handle(dir.handle.Fd())
+	id, err := readWindowsFileID(h)
+	if err == nil {
+		return resultRootIdentity{Method: rootByNativeID, NativeID: id.nativeID()}, nil
+	}
+	if !windowsFileIDUnsupported(err) && !errors.Is(err, ErrUnsupportedOutput) {
+		return resultRootIdentity{}, err
+	}
+	filesystem, err := windowsVolumeType(h)
+	if err != nil {
+		return resultRootIdentity{}, err
+	}
+	return windowsFallbackRootIdentity(filesystem, dir.fileNumber), nil
+}
+
+func windowsFallbackRootIdentity(filesystem string, number uint64) resultRootIdentity {
+	// A legacy index can alias a different directory on ReFS. If the provider
+	// cannot supply a full directory ID, bind the reservation inside the root.
+	if filesystem == "" || strings.EqualFold(filesystem, "ReFS") || number == 0 {
+		return resultRootIdentity{Method: rootByMarker}
+	}
+	return numberedRootIdentity(number)
 }
 
 func openChildDir(parent *Dir, name string) (*Dir, error) {
