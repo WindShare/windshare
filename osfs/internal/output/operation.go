@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
@@ -599,13 +600,31 @@ func (op *Operation) closeResources() error {
 }
 
 func (op *Operation) retirementHooks() operationRetirementHooks {
+	return op.retirementHooksWith(setDirModifiedTime)
+}
+
+func (op *Operation) retirementHooksWith(restoreTime func(*Dir, time.Time) error) operationRetirementHooks {
 	hooks := operationRetirementHooks{
 		markCleanupPending: op.markCleanupPendingBestEffort,
 		release:            op.closeResources,
 	}
 	if op.ownsRes && op.journal != nil && op.journal.meta().ResultRoot.Method == rootByMarker {
 		res, _ := op.intent.MaterializationPlan().DestinationReservation()
-		hooks.removeMarker = func() error { return removeResultMarker(op.resultDir, res) }
+		hooks.removeMarker = func() error {
+			mtimeDenied, err := removeResultMarker(op.resultDir, res, restoreTime)
+			if mtimeDenied {
+				emitTrace(op.authority.diagnostics, traceEvent{
+					component:    "session",
+					operation:    "remove_result_marker",
+					decision:     "mtime_restore_denied",
+					nativeClass:  NativeErrorAccessDenied,
+					bindingID:    op.authority.bindingID,
+					operationID:  op.intent.OperationID(),
+					intentDigest: op.intent.Digest(),
+				})
+			}
+			return err
+		}
 	}
 	return hooks
 }

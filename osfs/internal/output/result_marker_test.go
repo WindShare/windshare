@@ -8,9 +8,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
@@ -118,6 +120,54 @@ func TestAbortedRetirementKeepsMarkerUntilDiscard(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("cleanup left a marker: %v", err)
+	}
+}
+
+func TestMarkerRetirementToleratesOnlyTimePermissionErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		restoreErr error
+		wantDenied bool
+	}{
+		{"non-owner", syscall.EPERM, true},
+		{"access denied", &os.PathError{Op: "utimensat", Err: syscall.EACCES}, true},
+		{"storage failure", syscall.EIO, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, op, marker := openMarkerReservation(t)
+			scratch := op.opDir.Path()
+			stream, err := diagnostics.NewStream(8, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner.diagnostics = stream.Sink()
+			hooks := op.retirementHooksWith(func(*Dir, time.Time) error {
+				if _, statErr := os.Lstat(marker); !errors.Is(statErr, fs.ErrNotExist) {
+					t.Errorf("marker still present at time restoration: %v", statErr)
+				}
+				return tc.restoreErr
+			})
+			retired, err := retireControlDir(owner.root, op.opDirName, hooks)
+			stream.Close()
+			var denied bool
+			for rec := range stream.Records() {
+				if rec.Payload().Get("runtime_decision").Text() == "mtime_restore_denied" &&
+					rec.Correlation().Get("receive_operation_id").Text() == diagnostics.Identity(op.intent.OperationID().Bytes()).Text() {
+					denied = true
+				}
+			}
+			if denied != tc.wantDenied {
+				t.Errorf("mtime denial trace = %t, want %t", denied, tc.wantDenied)
+			}
+			_, statErr := os.Stat(scratch)
+			if tc.wantDenied {
+				if !retired || err != nil || !errors.Is(statErr, fs.ErrNotExist) {
+					t.Fatalf("permission error blocked cleanup: retired=%t err=%v scratch=%v", retired, err, statErr)
+				}
+			} else if retired || !errors.Is(err, tc.restoreErr) || statErr != nil {
+				t.Fatalf("storage failure lost: retired=%t err=%v scratch=%v", retired, err, statErr)
+			}
+		})
 	}
 }
 

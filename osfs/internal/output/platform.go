@@ -289,27 +289,39 @@ func openResultMarker(dir *Dir, res receivecontract.DestinationReservation) (*os
 
 // A marker may have been moved or replaced by the user. Only the exact
 // reservation can authorize cleanup outside the operation's private directory.
-func removeResultMarker(dir *Dir, res receivecontract.DestinationReservation) (resultErr error) {
+func removeResultMarker(
+	dir *Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*Dir, time.Time) error,
+) (mtimeDenied bool, err error) {
 	f, err := openResultMarker(dir, res)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer func() { resultErr = errors.Join(resultErr, f.Close()) }()
 	// The root may already have its final source timestamp.
 	info, err := dir.handle.Stat()
 	if err != nil {
-		return err
+		return false, errors.Join(err, f.Close())
 	}
-	if err := unlinkVerifiedFile(dir, resultMarkerName(res), f); err != nil {
-		if errors.Is(err, errStageDisplaced) || errors.Is(err, fs.ErrNotExist) {
-			return nil
+	unlinkErr := unlinkVerifiedFile(dir, resultMarkerName(res), f)
+	closeErr := f.Close()
+	if unlinkErr != nil {
+		if errors.Is(unlinkErr, errStageDisplaced) || errors.Is(unlinkErr, fs.ErrNotExist) {
+			return false, closeErr
 		}
-		return err
+		return false, errors.Join(unlinkErr, closeErr)
 	}
-	return setDirModifiedTime(dir, info.ModTime())
+
+	// FAT can allow unlink but deny explicit timestamps. Once the marker is
+	// gone, retrying cleanup cannot recover the previous directory time.
+	restoreErr := restoreTime(dir, info.ModTime())
+	if errors.Is(restoreErr, fs.ErrPermission) {
+		return true, closeErr
+	}
+	return false, errors.Join(restoreErr, closeErr)
 }
 
 func openedChildDir(handle *os.File) (*Dir, error) {

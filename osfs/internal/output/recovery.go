@@ -557,7 +557,8 @@ func discardResultMarker(root *Dir, meta taskMeta) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(removeResultMarker(dir, res), dir.Close())
+	_, err = removeResultMarker(dir, res, setDirModifiedTime)
+	return errors.Join(err, dir.Close())
 }
 
 // operationRetirementHooks coordinates releasing an active operation's open
