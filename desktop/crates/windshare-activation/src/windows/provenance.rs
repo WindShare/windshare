@@ -1,4 +1,7 @@
-use super::{handles::wide, share_target::wait};
+use super::{
+    handles::wide,
+    share_target::{AcquisitionError, wait},
+};
 use std::{
     ffi::OsString,
     os::windows::ffi::{OsStrExt, OsStringExt},
@@ -34,9 +37,6 @@ mod tests;
 const CLOUD_PLACEHOLDER_ATTRIBUTES: u32 =
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0 | FILE_ATTRIBUTE_OFFLINE.0;
 const EPHEMERAL_ATTRIBUTE: u32 = FILE_ATTRIBUTE_TEMPORARY.0;
-
-pub const SAVE_LOCALLY: &str = "Save these items to a regular local folder first, then share them again. You can also select files directly in Explorer.";
-pub const CLOUD_PLACEHOLDER: &str = "This item isn’t fully downloaded on this device. Make it available on this device, then share it again.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AcquisitionContext {
@@ -355,12 +355,13 @@ fn check_durable_path(
     let (durability, attributes) = check_attribute_durability(checked);
     match durability {
         AttributeDurability::Durable => Ok(()),
-        AttributeDurability::CloudPlaceholder => Err(reject_cloud_placeholder(
+        AttributeDurability::CloudPlaceholder => Err(reject_with(
             context,
             cloud_reason,
             RejectionDetail::Attributes(attributes),
             raw_path,
             canonical,
+            AcquisitionError::CloudPlaceholder,
         )),
         AttributeDurability::NonDurable => Err(reject(
             context,
@@ -379,17 +380,14 @@ fn reject(
     path: &Path,
     canonical: Option<&Path>,
 ) -> anyhow::Error {
-    reject_with(context, reason, detail, path, canonical, SAVE_LOCALLY)
-}
-
-fn reject_cloud_placeholder(
-    context: AcquisitionContext,
-    reason: &'static str,
-    detail: RejectionDetail<'_>,
-    path: &Path,
-    canonical: Option<&Path>,
-) -> anyhow::Error {
-    reject_with(context, reason, detail, path, canonical, CLOUD_PLACEHOLDER)
+    reject_with(
+        context,
+        reason,
+        detail,
+        path,
+        canonical,
+        AcquisitionError::SaveLocally,
+    )
 }
 
 fn reject_with(
@@ -398,7 +396,7 @@ fn reject_with(
     detail: RejectionDetail<'_>,
     path: &Path,
     canonical: Option<&Path>,
-    message: &'static str,
+    error: AcquisitionError,
 ) -> anyhow::Error {
     let (attributes, error_kind, ephemeral_root, provider) = match detail {
         RejectionDetail::None => (None, None, None, None),
@@ -428,7 +426,7 @@ fn reject_with(
         path = ?path,
         canonical = ?canonical,
     );
-    anyhow::anyhow!(message)
+    error.into()
 }
 
 fn check_attribute_durability(path: &Path) -> (AttributeDurability, u32) {

@@ -1,7 +1,16 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[path = "localization/locale.rs"]
+mod locale;
+#[cfg(windows)]
+#[path = "localization/startup.rs"]
+mod localization;
+#[cfg(windows)]
 mod logging;
+#[cfg(windows)]
+#[path = "preferences/reader.rs"]
+mod preferences;
 #[cfg(windows)]
 mod private_fs;
 
@@ -87,12 +96,9 @@ fn main() -> ExitCode {
     let result = env::current_exe()
         .map_err(BootstrapError::Launch)
         .and_then(|exe| {
-            start(
-                &exe,
-                diagnostic,
-                logging::start,
-                share_target::handle_activation,
-            )
+            start(&exe, diagnostic, logging::start, || {
+                share_target::handle_activation(localization::localize_failure)
+            })
         });
     result.unwrap_or_else(|error| {
         let pid = std::process::id();

@@ -1,56 +1,20 @@
-use super::{Language, LanguageSettings};
+use super::{Language, startup};
 use crate::{feedback::ErrorMessage, live::SubmissionError};
-use windshare_activation::{
-    IntentValidationError, macos::SelectionUrlError, protocol::EncodeError,
-};
+use windshare_activation::macos::SelectionUrlError;
 use windshare_host::{AdmissionError, RepeatError, SelectionError};
 
 #[cfg(test)]
 #[path = "activation_tests.rs"]
 mod tests;
 
-// Secondary processes have no window or active language. Only read preferences
-// when an error needs localizing, never on a successful handoff.
 pub fn activation_failure(error: &(dyn std::error::Error + 'static)) -> String {
     if let Some(reason) = error.downcast_ref::<SelectionUrlError>() {
-        return LanguageSettings::load()
-            .language()
-            .selection_url_error(*reason)
-            .to_owned();
+        return Language::load().selection_url_error(*reason).to_owned();
     }
-    if let Some(reason) = error.downcast_ref::<EncodeError>() {
-        return match (LanguageSettings::load().language(), reason) {
-            (Language::English, _) => reason.to_string(),
-            (Language::SimplifiedChinese, EncodeError::TooLarge { .. }) => {
-                "所选文件和文件夹的路径总长度超出限制，请减少选择数量后重试。".to_owned()
-            }
-            (Language::SimplifiedChinese, EncodeError::Serialize(_)) => {
-                "无法编码分享请求。".to_owned()
-            }
-        };
-    }
-    error.to_string()
+    startup::localize_failure(error).unwrap_or_else(|| error.to_string())
 }
 
 impl Language {
-    const fn share_selection_too_large_text(self) -> &'static str {
-        match self {
-            Self::English => {
-                "This selection is too large. Select fewer files or folders and try again."
-            }
-            Self::SimplifiedChinese => "所选内容超出限制，请减少文件或文件夹数量后重试。",
-        }
-    }
-
-    const fn invalid_selection_paths_text(self) -> &'static str {
-        match self {
-            Self::English => {
-                "One or more selected file paths are invalid. Please select local files or folders and try again."
-            }
-            Self::SimplifiedChinese => "所选文件路径无效。请选择有效的本地文件或文件夹后重试。",
-        }
-    }
-
     pub const fn selection_url_error(self, error: SelectionUrlError) -> &'static str {
         match (self, error) {
             (Self::English, SelectionUrlError::Empty) => {
@@ -73,17 +37,6 @@ impl Language {
                 "无法定位所选文件或文件夹。请选择本地文件或文件夹后重试。"
             }
             (_, SelectionUrlError::Malformed) => self.invalid_selection_paths_text(),
-        }
-    }
-
-    pub const fn intent_validation_error(self, error: IntentValidationError) -> &'static str {
-        match (self, error) {
-            (Self::English, IntentValidationError::Empty) => "Select at least one file or folder.",
-            (Self::SimplifiedChinese, IntentValidationError::Empty) => {
-                "请至少选择一个文件或文件夹。"
-            }
-            (_, IntentValidationError::TooManyRoots) => self.share_selection_too_large_text(),
-            (_, IntentValidationError::RelativePath) => self.invalid_selection_paths_text(),
         }
     }
 
