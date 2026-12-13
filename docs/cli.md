@@ -108,7 +108,7 @@ CLI and desktop senders use the same `config.json`. Configure up to eight servic
 ## Resume
 
 ```text
-wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... <link>
+wind resume retry [-o <directory>] [--operation <id>] [--only <path>]... [--wait-timeout <duration>] <link>
 wind resume list -o <directory>
 wind resume discard -o <directory> --item <N>
 ```
