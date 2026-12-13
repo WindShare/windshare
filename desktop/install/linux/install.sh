@@ -71,14 +71,17 @@ prepare_assets() {
     "$(quote_shell "$APP_DIR/windshare")" "$GENERATED/nautilus"
 }
 
-# Check the entire installation before replacing even the first file. A
-# customized launcher must not leave a half-upgraded application behind.
+# Only carry forward files that still match on disk. Retrying with a newer
+# archive must neither lose evidence of a half-upgrade nor trust all past plans.
 check_destinations() {
-  local path
+  local path fingerprint
+  command -v cmp >/dev/null || fail "Cannot verify staged files without cmp."
   for path in "${!FILE_SOURCE[@]}"; do
     regular "${FILE_SOURCE[$path]}" || fail "Missing archive file: ${FILE_SOURCE[$path]}"
-    if exists "$SYSTEM_ROOT$path" && ! matches_file "$path"; then
-      fail "Cannot confirm ownership of $SYSTEM_ROOT$path. Move it aside before installing."
+    if exists "$SYSTEM_ROOT$path"; then
+      fingerprint="$(owned_fingerprint "$path")" ||
+        fail "Cannot confirm ownership of $SYSTEM_ROOT$path. Move it aside before installing."
+      PREVIOUS+=("$fingerprint")
     fi
   done
   for path in "${!LINK_TARGET[@]}"; do
@@ -88,41 +91,93 @@ check_destinations() {
   done
 }
 
+write_receipt() {
+  local state="$1" header="$RECORD" next
+  shift
+  if [[ "$state" == pending ]]; then
+    STAGED_FILE="$(mktemp -- "$RECEIPT.$TOKEN_TEMPLATE")"
+    TRANSACTION="${STAGED_FILE##*.}"
+    header="$RECORD pending $TRANSACTION"
+  else
+    # A kill just before the commit rename must leave a discoverable sibling.
+    next="$(stage_path "$RECEIPT")"
+    (umask 077; set -C; : > "$next") || fail "Cannot stage receipt at $next."
+    STAGED_FILE="$next"
+  fi
+  {
+    printf '%s\n' "$header"
+    if (( $# )); then printf '%s\n' "$@"; fi
+  } > "$STAGED_FILE"
+  mv -fT -- "$STAGED_FILE" "$RECEIPT"
+  STAGED_FILE=""
+  RECEIPT_STATE="$state"
+}
+
+publish_file() {
+  local path="$1" source="${FILE_SOURCE[$1]}" stage fingerprint
+  stage="$(stage_path "$path")"
+  if exists "$SYSTEM_ROOT$stage"; then fail "Staging file already exists at $SYSTEM_ROOT$stage."; fi
+  STAGED_FILE="$SYSTEM_ROOT$stage"
+  install -DT -m "${FILE_MODE[$path]}" -- "$source" "$STAGED_FILE"
+  cmp -s -- "$source" "$STAGED_FILE" || fail "Incomplete copy of $source."
+  fingerprint="$(cd "${SYSTEM_ROOT:-/}" && sha256sum -- "${stage#/}")"
+  # Only the controlled basename changes on rename. Keep sha256sum's escaping
+  # of the parent, including any newlines or backslashes in HOME.
+  fingerprint="${fingerprint%/*}/${path##*/}"
+  # Append before rename so even a process killed immediately after publication
+  # leaves proof of the new bytes. No unprepared destination gets a fingerprint.
+  printf '%s\n' "$fingerprint" >> "$RECEIPT"
+  mv -fT -- "$STAGED_FILE" "$SYSTEM_ROOT$path"
+  STAGED_FILE=""
+  PUBLISHED+=("$fingerprint")
+}
+
 install_archive() {
   local path
-  local -a installed=()
+  write_receipt pending "${PREVIOUS[@]}" "${RETIRING[@]}"
+  trace "action=publishing transaction=$TRANSACTION files=${#FILE_SOURCE[@]}"
   for path in "${!FILE_SOURCE[@]}"; do
-    install -DT -m "${FILE_MODE[$path]}" -- "${FILE_SOURCE[$path]}" "$SYSTEM_ROOT$path"
-    installed+=("${path#/}")
+    publish_file "$path"
   done
   for path in "${!LINK_TARGET[@]}"; do
+    if matches_link "$path"; then continue; fi
     mkdir -p -- "$SYSTEM_ROOT${path%/*}"
-    ln -sfnT -- "${LINK_TARGET[$path]}" "$SYSTEM_ROOT$path"
+    ln -sT -- "${LINK_TARGET[$path]}" "$SYSTEM_ROOT$path"
   done
-  PENDING="$(mktemp -- "$RECEIPT.XXXXXXXX")"
-  {
-    printf '%s\n' "$RECORD"
-    (cd "${SYSTEM_ROOT:-/}" && sha256sum -- "${installed[@]}")
-  } > "$PENDING"
-  mv -fT -- "$PENDING" "$RECEIPT"
-  PENDING=""
-  trace "action=installed files=${#installed[@]} links=${#LINK_TARGET[@]}"
+  # Keep the old fallback's proof through commit so an interrupted retirement
+  # can be finished by a later install or uninstall.
+  write_receipt committed "${PUBLISHED[@]}" "${RETIRING[@]}"
+  trace "action=installed transaction=$TRANSACTION files=${#PUBLISHED[@]} links=${#LINK_TARGET[@]}"
+  if (( ${#RETIRING[@]} )); then
+    if matches_file "$NAUTILUS_SCRIPT"; then rm -- "$NAUTILUS_SCRIPT"; fi
+    write_receipt committed "${PUBLISHED[@]}"
+  fi
+}
+
+cleanup_install() {
+  if [[ -n "$STAGED_FILE" ]]; then rm -f -- "$STAGED_FILE"; fi
+  if [[ "${RECEIPT_STATE:-}" == pending ]]; then
+    trace "action=interrupted transaction=$TRANSACTION"
+  fi
+  rm -f -- "$GENERATED"/*
+  rmdir -- "$GENERATED"
 }
 
 GENERATED="$(mktemp -d)"
-PENDING=""
-trap 'rm -f -- "$GENERATED"/*; rmdir -- "$GENERATED"; if [[ -n "$PENDING" ]]; then rm -f -- "$PENDING"; fi' EXIT
+STAGED_FILE=""
+trap cleanup_install EXIT
+declare -a PREVIOUS=() PUBLISHED=() RETIRING=()
 plan_archive "$GENERATED"
 inspect_archive
 prepare_assets
 # The system extension supersedes the per-user Scripts entry on an upgrade.
 if [[ "$MODE" == user && -e "$NAUTILUS_EXT_DIR/$NAUTILUS_LIB_NAME" ]]; then
   unset 'FILE_SOURCE[$NAUTILUS_SCRIPT]'
+  if fingerprint="$(owned_fingerprint "$NAUTILUS_SCRIPT")"; then
+    RETIRING+=("$fingerprint")
+  fi
 fi
 check_destinations
-if [[ "$MODE" == user && -z "${FILE_SOURCE[$NAUTILUS_SCRIPT]:-}" ]] && matches_file "$NAUTILUS_SCRIPT"; then
-  rm -f -- "$NAUTILUS_SCRIPT"
-fi
 install_archive
 
 if [[ "$MODE" == system ]]; then

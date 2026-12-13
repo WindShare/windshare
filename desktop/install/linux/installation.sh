@@ -15,7 +15,7 @@ trace() {
 }
 
 select_installation() {
-  local operation="$1"
+  OPERATION="$1"
   shift
   MODE=""
   while [[ $# -gt 0 ]]; do
@@ -61,7 +61,7 @@ select_installation() {
   if [[ "$INSTALL_SCOPE" != archive && ! "$SCRIPT_DIR" -ef "$TARGET_APP_DIR" ]]; then
     fail "This uninstaller belongs to $SCRIPT_DIR, not $TARGET_APP_DIR."
   fi
-  trace "operation=$operation source=$INSTALL_SCOPE"
+  trace "operation=$OPERATION source=$INSTALL_SCOPE"
 }
 
 detect_nautilus_ext_dir() {
@@ -96,7 +96,7 @@ archive_file() {
 }
 
 plan_archive() {
-  local name size menu_mode=0644 generated="${1:-$SCRIPT_DIR}"
+  local name size menu_mode=0644 generated="$1"
   for name in windshare libwindshare_host.so libwindshare_shell.so uninstall.sh thunar-uca.py; do
     archive_file "$APP_DIR/$name" "$SCRIPT_DIR/$name" 0755
   done
@@ -164,28 +164,73 @@ check_package_ownership() {
   (( status <= 1 )) || fail "Could not check package ownership in $db."
 }
 
+# Serializing on a directory keeps the lock stable across receipt renames, and
+# prevents recovery from collecting a live writer's staging file.
+lock_archive() {
+  local dir="${RECEIPT%/*}"
+  if [[ "$OPERATION" == install ]]; then mkdir -p -- "$dir"; fi
+  [[ -d "$dir" ]] || return 0
+  exec {ARCHIVE_LOCK}<"$dir"
+  flock -n "$ARCHIVE_LOCK" || fail "Cannot lock $dir. Retry after any installation or removal finishes."
+}
+
+readonly TOKEN_TEMPLATE=XXXXXXXXXXXX
+
+stage_path() {
+  printf '%s/.%s.install.%s\n' "${1%/*}" "$APP_ID" "$TRANSACTION"
+}
+
+# Only one sibling can be in flight. Reconstruct its possible locations from
+# the checked inventory, never from path data supplied by an interrupted run.
+discard_stage() {
+  local path stage
+  for path in "${!FILE_SOURCE[@]}" "${RECEIPT#"$SYSTEM_ROOT"}"; do
+    stage="$(stage_path "$SYSTEM_ROOT$path")"
+    if regular "$stage"; then
+      rm -- "$stage"
+      trace "action=discard_stage transaction=$TRANSACTION"
+    fi
+  done
+}
+
 inspect_archive() {
   local header
   check_parents
   check_package_ownership
   command -v sha256sum >/dev/null || fail "Cannot verify the archive without sha256sum."
+  command -v flock >/dev/null || fail "Cannot serialize archive operations without flock."
+  lock_archive
   RECORD="WindShare archive $APP_ID $MODE"
-  MANAGED=0
+  RECEIPT_STATE=absent
   if exists "$RECEIPT"; then
-    if ! regular "$RECEIPT" || ! IFS= read -r header < "$RECEIPT" || [[ "$header" != "$RECORD" ]]; then
+    if ! regular "$RECEIPT" || ! IFS= read -r header < "$RECEIPT"; then
+      fail "Unreadable installation record at $RECEIPT. Existing files preserved."
+    fi
+    if [[ "$header" == "$RECORD" ]]; then
+      RECEIPT_STATE=committed
+    elif [[ "$header" == "$RECORD pending "* ]]; then
+      TRANSACTION="${header#"$RECORD pending "}"
+      [[ "${#TRANSACTION}" == "${#TOKEN_TEMPLATE}" && "$TRANSACTION" =~ ^[a-zA-Z0-9]+$ ]] ||
+        fail "Invalid pending installation at $RECEIPT. Existing files preserved."
+      RECEIPT_STATE=pending
+      trace "action=recover transaction=$TRANSACTION"
+      discard_stage
+    else
       fail "Unrecognized installation record at $RECEIPT. Existing files preserved."
     fi
-    MANAGED=1
   fi
-  trace "action=inspect managed=$MANAGED"
+  trace "action=inspect state=$RECEIPT_STATE"
 }
 
-matches_file() {
+owned_fingerprint() {
   local fingerprint
-  [[ "$MANAGED" == 1 ]] && regular "$SYSTEM_ROOT$1" || return 1
+  [[ "$RECEIPT_STATE" != absent ]] && regular "$SYSTEM_ROOT$1" || return 1
   fingerprint="$(cd "${SYSTEM_ROOT:-/}" && sha256sum -- "${1#/}")" || return 1
-  grep -Fxq -- "$fingerprint" "$RECEIPT"
+  grep -Fxq -- "$fingerprint" "$RECEIPT" || return 1
+  printf '%s\n' "$fingerprint"
 }
+
+matches_file() { owned_fingerprint "$1" >/dev/null; }
 
 matches_link() {
   [[ -L "$SYSTEM_ROOT$1" && "$(readlink -- "$SYSTEM_ROOT$1")" == "${LINK_TARGET[$1]}" ]]

@@ -5,10 +5,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=installation.sh
 source "$SCRIPT_DIR/installation.sh"
 select_installation uninstall "$@"
-plan_archive
+plan_archive "$SCRIPT_DIR"
 inspect_archive
 
-if [[ "$MANAGED" == 0 ]] && exists "$TARGET_APP_DIR/windshare"; then
+if [[ "$RECEIPT_STATE" == absent ]] && exists "$TARGET_APP_DIR/windshare"; then
   fail "No matching archive record for $TARGET_APP_DIR. Existing files preserved."
 fi
 
@@ -32,7 +32,7 @@ for path in "${!LINK_TARGET[@]}"; do
     echo "Kept changed command or extension at $SYSTEM_ROOT$path." >&2
   fi
 done
-if [[ "$MANAGED" == 1 ]]; then
+if [[ "$RECEIPT_STATE" != absent ]]; then
   for path in "${!FILE_SOURCE[@]}"; do
     exists "$SYSTEM_ROOT$path" || continue
     if matches_file "$path"; then

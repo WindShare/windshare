@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -480,24 +480,126 @@ async function archiveFixture(t) {
   await mkdir(extension);
   await writeFile(join(tools, 'pkg-config'), '#!/bin/sh\necho "$EXTENSION"\n', { mode: 0o755 });
   const env = {
-    ...process.env, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: join(home, '.config'),
+    ...process.env, HOME: home, TMPDIR: root, XDG_DATA_HOME: share, XDG_CONFIG_HOME: join(home, '.config'),
     DESTDIR: system, DPKG_ROOT: system, EXTENSION: extension, PATH: tools + ':' + process.env.PATH,
   };
+  function invoke(script, ...args) {
+    return spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 10_000 });
+  }
   function run(script, ...args) {
-    const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
+    const result = invoke(script, ...args);
     assert.equal(result.status, 0, result.stderr);
   }
   function refuse(script, ...args) {
-    const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8' });
+    const result = invoke(script, ...args);
     assert.equal(result.status, 1, result.stderr);
   }
   return {
-    root, id, staging, home, app, system, sysApp, share, extension, run, refuse,
+    root, id, staging, home, app, system, sysApp, share, extension, tools, invoke, run, refuse,
     install: join(staging, 'install.sh'), uninstall: join(staging, 'uninstall.sh'),
     launcher: join(home, '.local', 'bin', id.binName),
     activation: join(share, 'windshare', 'desktop', id.channel, 'supershare'),
   };
 }
+
+async function interruptArchive(tools, command, script) {
+  const hook = join(tools, command);
+  await writeFile(hook, ['#!/bin/bash', 'set -eu', script, 'exec /usr/bin/' + command + ' "$@"', ''].join('\n'), { mode: 0o755 });
+  return () => rm(hook);
+}
+
+test('An interrupted fresh archive can be retried or removed from the extracted package', linuxOnly, async t => {
+  const { app, sysApp, tools, install, uninstall, run, refuse, launcher, invoke } = await archiveFixture(t);
+  const resume = await interruptArchive(tools, 'ln', 'exit 1');
+  for (const mode of ['--user', '--system']) refuse(install, mode);
+  await resume();
+  assert.ok(existsSync(join(app, 'windshare')));
+  assert.ok(existsSync(join(sysApp, 'windshare')));
+  // Recovery must not collect an active writer's partial copy.
+  const busy = invoke('-c', 'flock "$DESTDIR/usr/lib/windshare" bash "$1" --system', 'test', uninstall);
+  assert.equal(busy.status, 1, busy.stderr);
+  assert.ok(existsSync(join(sysApp, 'windshare')));
+  run(uninstall, '--system');
+  assert.equal(existsSync(sysApp), false);
+  run(install, '--user');
+  assert.equal(await readlink(launcher), join(app, 'windshare'));
+  run(join(app, 'uninstall.sh'));
+  assert.equal(existsSync(app), false);
+});
+
+test('A killed copy leaves the old executable intact and no partial file after retry', linuxOnly, async t => {
+  const { staging, sysApp, tools, install, uninstall, run, invoke } = await archiveFixture(t);
+  run(install, '--system');
+  const exe = join(sysApp, 'windshare');
+  await writeFile(join(staging, 'windshare'), 'complete replacement');
+  const resume = await interruptArchive(tools, 'install', [
+    'if [[ "${@: -2:1}" == */windshare ]]; then',
+    '  printf partial > "${!#}"',
+    '  kill -KILL "$PPID"',
+    '  exit 1',
+    'fi',
+  ].join('\n'));
+  const result = invoke(install, '--system');
+  assert.equal(result.signal, 'SIGKILL', result.stderr);
+  assert.equal(await readFile(exe, 'utf8'), 'fixture:windshare\n');
+  await resume();
+  run(install, '--system');
+  assert.equal(await readFile(exe, 'utf8'), 'complete replacement');
+  run(uninstall, '--system');
+  assert.equal(existsSync(sysApp), false);
+});
+
+test('Uninstall recovers a killed receipt commit without removing a customized file', linuxOnly, async t => {
+  const { staging, sysApp, tools, install, uninstall, run, invoke } = await archiveFixture(t);
+  run(install, '--system');
+  await writeFile(join(staging, 'windshare'), 'v2');
+  const resume = await interruptArchive(tools, 'mv', [
+    'target="$DESTDIR/usr/lib/windshare"',
+    'if [[ "${!#}" == "$target/.archive-receipt" && "$(<"$target/windshare")" == v2 ]]; then',
+    '  kill -KILL "$PPID"',
+    '  exit 1',
+    'fi',
+  ].join('\n'));
+  const result = invoke(install, '--system');
+  assert.equal(result.signal, 'SIGKILL', result.stderr);
+  await resume();
+  const notes = join(sysApp, 'README.txt');
+  await writeFile(notes, 'personal');
+  run(uninstall, '--system');
+  assert.equal(await readFile(notes, 'utf8'), 'personal');
+  assert.deepEqual(await readdir(sysApp), ['README.txt']);
+});
+
+test('Repeated upgrade interruptions preserve customized files and retire the fallback only after commit', linuxOnly, async t => {
+  const { id, staging, app, share, tools, extension, install, run, refuse } = await archiveFixture(t);
+  const script = join(share, 'nautilus', 'scripts', id.scriptName);
+  const menu = join(share, 'kio', 'servicemenus', id.serviceMenuName);
+  const exe = join(app, 'windshare');
+  run(install, '--user');
+  const originalMenu = await readFile(menu);
+  const fallback = await readFile(script);
+  await writeFile(join(extension, id.nautilusLibName), 'system extension');
+  for (const version of ['v2', 'v3']) {
+    await writeFile(join(staging, 'windshare'), version);
+    const resume = await interruptArchive(tools, 'mv', [
+      'app="$HOME/.local/lib/windshare/release"',
+      'if [[ "${!#}" == "$app.receipt" && "$(<"$app/windshare")" == ' + version + ' ]]; then exit 1; fi',
+    ].join('\n'));
+    refuse(install, '--user');
+    await resume();
+    assert.equal(await readFile(exe, 'utf8'), version);
+    assert.deepEqual(await readFile(script), fallback);
+    await writeFile(menu, 'personal menu');
+    refuse(install, '--user');
+    assert.equal(await readFile(menu, 'utf8'), 'personal menu');
+    await writeFile(menu, originalMenu);
+  }
+  run(install, '--user');
+  assert.equal(existsSync(script), false);
+  await writeFile(exe, 'v2');
+  run(join(app, 'uninstall.sh'));
+  assert.equal(await readFile(exe, 'utf8'), 'v2');
+});
 
 test('Archive upgrades use the previous receipt and uninstall preserves unknown and replaced files', linuxOnly, async t => {
   const { id, app, share, launcher, staging, install, run, refuse, activation } = await archiveFixture(t);
