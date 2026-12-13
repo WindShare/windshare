@@ -63,6 +63,11 @@ prepare_assets() {
   exe="$(quote_desktop "$APP_DIR/windshare")"
   cat "$SCRIPT_DIR/install-meta.sh" > "$GENERATED/install-meta.sh"
   printf 'INSTALL_SCOPE=%s\n' "$MODE" >> "$GENERATED/install-meta.sh"
+  if [[ "$MODE" == system ]]; then
+    # Publish both locations before creating any links. A retry can then
+    # recover every live destination even if the next probe changes again.
+    printf '%s\n' "$NAUTILUS_EXT_DIR" "${RETIRING_EXT_DIRS[@]}" > "${FILE_SOURCE[$NAUTILUS_RECORD]}"
+  fi
   render_template "$templates/app.desktop.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/app"
   render_template "$templates/dolphin-kf6.desktop.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/kf6"
   render_template "$templates/dolphin-kf5.desktop.in" @WINDSHARE_EXEC@ "$exe" "$GENERATED/kf5"
@@ -85,7 +90,7 @@ check_destinations() {
     fi
   done
   for path in "${!LINK_TARGET[@]}"; do
-    if exists "$SYSTEM_ROOT$path" && ! matches_link "$path"; then
+    if exists "$SYSTEM_ROOT$path" && ! matches_link "$path" "${LINK_TARGET[$path]}"; then
       fail "Existing command or extension at $SYSTEM_ROOT$path. Move it aside before installing."
     fi
   done
@@ -129,7 +134,23 @@ publish_file() {
   printf '%s\n' "$fingerprint" >> "$RECEIPT"
   mv -fT -- "$STAGED_FILE" "$SYSTEM_ROOT$path"
   STAGED_FILE=""
-  PUBLISHED+=("$fingerprint")
+  PUBLISHED["$path"]="$fingerprint"
+}
+
+retire_extensions() {
+  local dir path
+  for dir in "${RETIRING_EXT_DIRS[@]}"; do
+    path="$dir/$NAUTILUS_LIB_NAME"
+    if matches_link "$path" "$NAUTILUS_TARGET"; then
+      rm -- "$SYSTEM_ROOT$path"
+      trace "action=retire_extension transaction=$TRANSACTION"
+    elif exists "$SYSTEM_ROOT$path"; then
+      echo "Kept changed extension at $SYSTEM_ROOT$path." >&2
+    fi
+  done
+  # The pending receipt covers either version across this final rename.
+  printf '%s\n' "$NAUTILUS_EXT_DIR" > "${FILE_SOURCE[$NAUTILUS_RECORD]}"
+  publish_file "$NAUTILUS_RECORD"
 }
 
 install_archive() {
@@ -140,10 +161,11 @@ install_archive() {
     publish_file "$path"
   done
   for path in "${!LINK_TARGET[@]}"; do
-    if matches_link "$path"; then continue; fi
+    if matches_link "$path" "${LINK_TARGET[$path]}"; then continue; fi
     mkdir -p -- "$SYSTEM_ROOT${path%/*}"
     ln -sT -- "${LINK_TARGET[$path]}" "$SYSTEM_ROOT$path"
   done
+  if (( ${#RETIRING_EXT_DIRS[@]} )); then retire_extensions; fi
   # Keep the old fallback's proof through commit so an interrupted retirement
   # can be finished by a later install or uninstall.
   write_receipt committed "${PUBLISHED[@]}" "${RETIRING[@]}"
@@ -166,7 +188,8 @@ cleanup_install() {
 GENERATED="$(mktemp -d)"
 STAGED_FILE=""
 trap cleanup_install EXIT
-declare -a PREVIOUS=() PUBLISHED=() RETIRING=()
+declare -a PREVIOUS=() RETIRING=()
+declare -A PUBLISHED=()
 plan_archive "$GENERATED"
 inspect_archive
 prepare_assets

@@ -735,6 +735,74 @@ test('Archive cleanup respects redirects, independent links and shared activatio
   assert.equal(await readFile(activation, 'utf8'), 'active');
 });
 
+test('Both system uninstallers follow the original Nautilus directory after relocation', linuxOnly, async t => {
+  const { id, system, install, uninstall, run, extension } = await archiveFixture(t);
+  const old = join(system, extension, id.nautilusLibName);
+  const other = join(system, 'usr/lib', id.multiarch, 'nautilus/extensions-4', id.nautilusLibName);
+  const target = '/usr/lib/' + id.installSubdir + '/libwindshare_shell.so';
+  await mkdir(dirname(other), { recursive: true });
+  await symlink(target, other);
+  const moved = system + ' moved';
+  for (const script of [join(moved, 'usr/lib', id.installSubdir, 'uninstall.sh'), uninstall]) {
+    run(install, '--system');
+    assert.equal(await readlink(old), target);
+    await rename(system, moved);
+    run('-c', 'DESTDIR="$1" EXTENSION="" exec bash "$0" --system', script, moved);
+    await rename(moved, system);
+    await assert.rejects(readlink(old), { code: 'ENOENT' });
+    assert.equal(await readlink(other), target);
+  }
+});
+
+test('Nautilus migrations survive interrupted retirement and forget retired destinations', linuxOnly, async t => {
+  const { id, system, install, uninstall, run, tools, invoke, extension } = await archiveFixture(t);
+  const old = join(system, extension, id.nautilusLibName);
+  const next = join(system, 'opt/gnome apps/nautilus/extensions-4', id.nautilusLibName);
+  const upgrade = 'EXTENSION="/opt/gnome apps/nautilus/extensions-4/" exec bash "$0" --system';
+  run(install, '--system');
+  const target = await readlink(old);
+  const resume = await interruptArchive(tools, 'rm', 'if [[ "${!#}" == ' + bashWord(old) + ' ]]; then exit 1; fi');
+  const interrupted = invoke('-c', upgrade, install);
+  await resume();
+  assert.equal(interrupted.status, 1, interrupted.stderr);
+  assert.equal(await readlink(old), target);
+  assert.equal(await readlink(next), target);
+  run('-c', upgrade, install);
+  await assert.rejects(readlink(old), { code: 'ENOENT' });
+  await symlink(target, old);
+  run(uninstall, '--system');
+  assert.equal(await readlink(old), target);
+  await assert.rejects(readlink(next), { code: 'ENOENT' });
+});
+
+test('Only verified Nautilus locations and unchanged archive links can be retired', linuxOnly, async t => {
+  const { id, system, sysApp, install, uninstall, run, refuse, extension } = await archiveFixture(t);
+  const old = join(system, extension, id.nautilusLibName);
+  const record = join(sysApp, '.nautilus-dirs');
+  const drift = 'EXTENSION="" exec bash "$0" --system';
+  run(install, '--system');
+  const target = await readlink(old);
+  const elsewhere = join(system, 'elsewhere');
+  await rename(dirname(old), elsewhere);
+  await symlink(elsewhere, dirname(old));
+  refuse('-c', drift, uninstall);
+  assert.equal(await readlink(old), target);
+  await rm(dirname(old));
+  await rename(elsewhere, dirname(old));
+
+  // A changed target must survive even when command substitution would strip its suffix.
+  await rm(old);
+  await symlink(target + '\n', old);
+  run('-c', drift, install);
+  assert.equal(await readlink(old), target + '\n');
+  await rm(old);
+  await symlink(target, old);
+  await writeFile(record, extension + '\n');
+  run(uninstall, '--system');
+  assert.equal(await readlink(old), target);
+  assert.equal(await readFile(record, 'utf8'), extension + '\n');
+});
+
 test('Debian control and Nautilus extension use the same package architecture', linuxOnly, async t => {
   if (!hasDpkgDeb()) return t.skip('requires dpkg-deb');
   const root = await mkdtemp(join(tmpdir(), 'windshare-deb-'));
@@ -752,7 +820,7 @@ test('Debian control and Nautilus extension use the same package architecture', 
 
 test('Debian packages carry all notices and retain ownership over an archive overlay', linuxOnly, async t => {
   if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
-  const { root, id, staging, install, uninstall, system, sysApp, run, refuse } = await archiveFixture(t);
+  const { root, id, staging, install, uninstall, system, sysApp, extension, run, refuse, invoke } = await archiveFixture(t);
   const deb = await buildDebPackage({ staging, outputDir: root, id });
   const control = join(root, 'control');
   const preinst = join(control, 'preinst');
@@ -779,7 +847,15 @@ test('Debian packages carry all notices and retain ownership over an archive ove
     'Package: ' + id.packageName, 'Status: install ok installed', 'Architecture: all',
     'Version: 1.2.3', 'Maintainer: Fixture <test@example.invalid>', 'Description: Fixture', '',
   ].join('\n'));
-  await writeFile(join(db, 'info', id.packageName + '.list'), '/usr/lib/' + id.installSubdir + '/windshare\n');
+  const list = join(db, 'info', id.packageName + '.list');
+  // Even an extension outside the new plan remains subject to package ownership.
+  await writeFile(list, join(extension, id.nautilusLibName) + '\n');
+  for (const script of [install, uninstall]) {
+    const result = invoke('-c', 'EXTENSION="" exec bash "$0" --system', script);
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /package manager/u);
+  }
+  await writeFile(list, '/usr/lib/' + id.installSubdir + '/windshare\n');
   const packageLink = await readlink(launcher);
   refuse(join(sysApp, 'uninstall.sh'), '--system');
   refuse(uninstall, '--system');

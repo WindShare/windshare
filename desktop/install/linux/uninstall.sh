@@ -25,7 +25,7 @@ removed=0
 removed_app=0
 for path in "${!LINK_TARGET[@]}"; do
   exists "$SYSTEM_ROOT$path" || continue
-  if matches_link "$path"; then
+  if matches_link "$path" "${LINK_TARGET[$path]}"; then
     rm -- "$SYSTEM_ROOT$path"
     ((++removed))
   else

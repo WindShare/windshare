@@ -113,9 +113,18 @@ detect_nautilus_ext_dir() {
   printf '/usr/lib/%s/nautilus/extensions-4\n' "$MULTIARCH"
 }
 
-# Logical paths keep staged installs relocatable. Only these destinations can
-# ever be modified. The receipt contributes fingerprints, never path arguments.
+# Logical paths keep staged installs relocatable. The receipt contributes
+# fingerprints only. A verified directory list can locate a fixed link name.
 declare -A FILE_SOURCE=() FILE_MODE=() LINK_TARGET=()
+declare -a RETIRING_EXT_DIRS=()
+
+validate_extension_dir() {
+  # Each directory occupies one line. Reject path aliases before comparing
+  # planned and previously published links or applying the staging prefix.
+  [[ "$1" == /* && "$1" != */ && "$1" != *//* && "$1/" != */../* &&
+     "$1/" != */./* && "$1" != *[[:cntrl:]]* ]] ||
+    fail "Invalid Nautilus extension directory."
+}
 
 archive_file() {
   FILE_SOURCE["$1"]="$2"
@@ -147,10 +156,22 @@ plan_archive() {
   archive_file "$SHARE_DIR/kservices5/ServiceMenus/$SERVICE_MENU_NAME" "$generated/kf5" "$menu_mode"
   archive_file "$SHARE_DIR/nemo/actions/$NEMO_ACTION_NAME" "$generated/nemo" 0644
 
-  NAUTILUS_EXT_DIR="$(detect_nautilus_ext_dir)"
-  [[ "$NAUTILUS_EXT_DIR" == /* && "$NAUTILUS_EXT_DIR/" != */../* ]] || fail "Expected an absolute Nautilus extension directory."
+  if [[ "$MODE" == user || "$OPERATION" == install ]]; then
+    NAUTILUS_EXT_DIR="$(detect_nautilus_ext_dir)"
+    [[ "$NAUTILUS_EXT_DIR" == /* && "$NAUTILUS_EXT_DIR/" != */../* ]] || fail "Expected an absolute Nautilus extension directory."
+  fi
   if [[ "$MODE" == system ]]; then
-    LINK_TARGET["$NAUTILUS_EXT_DIR/$NAUTILUS_LIB_NAME"]="$APP_DIR/libwindshare_shell.so"
+    NAUTILUS_RECORD="$APP_DIR/.nautilus-dirs"
+    NAUTILUS_TARGET="$APP_DIR/libwindshare_shell.so"
+    archive_file "$NAUTILUS_RECORD" "$generated/nautilus-dirs" 0644
+    if [[ "$OPERATION" == install ]]; then
+      # Pin distribution aliases like lib64 on a live host. A staging tree
+      # must never resolve its logical paths against the host's symlinks.
+      if live_system; then NAUTILUS_EXT_DIR="$(readlink -m -- "$NAUTILUS_EXT_DIR")"; fi
+      trim_trailing_slashes NAUTILUS_EXT_DIR
+      validate_extension_dir "$NAUTILUS_EXT_DIR"
+      LINK_TARGET["$NAUTILUS_EXT_DIR/$NAUTILUS_LIB_NAME"]="$NAUTILUS_TARGET"
+    fi
   else
     NAUTILUS_SCRIPT="$SHARE_DIR/nautilus/scripts/$SCRIPT_NAME"
     archive_file "$NAUTILUS_SCRIPT" "$generated/nautilus" 0755
@@ -161,10 +182,10 @@ plan_archive() {
 # A staging tree must never route operations back to the host filesystem.
 check_parents() {
   local path parent
-  for path in "${!FILE_SOURCE[@]}" "${!LINK_TARGET[@]}"; do
+  for path in "$@"; do
     parent="${path%/*}"
     while [[ -n "$parent" ]]; do
-      if [[ -z "$SYSTEM_ROOT" ]]; then
+      if [[ -z "$SYSTEM_ROOT" && "$path" != */"$NAUTILUS_LIB_NAME" ]]; then
         [[ "$parent" != "$SHARE_DIR" && "$parent" != "$BIN_DIR" ]] || break
         [[ "$parent" == "$APP_DIR" || "$parent" == "$APP_DIR/"* || "$parent" == "$SHARE_DIR/"* ]] || break
       fi
@@ -183,12 +204,43 @@ check_package_ownership() {
   command -v dpkg-query >/dev/null || fail "Cannot check system package ownership in $db without dpkg-query."
   # A mixed query returns 1 even when some paths have owners. Stale archive
   # metadata may survive a .deb overlay, so package ownership always wins.
-  owners="$(dpkg-query --admindir="$db" -S "${!FILE_SOURCE[@]}" "${!LINK_TARGET[@]}" 2>/dev/null)" || status=$?
+  owners="$(dpkg-query --admindir="$db" -S "$@" 2>/dev/null)" || status=$?
   if [[ -n "$owners" ]]; then
     trace "decision=refuse reason=package_owned"
     fail "Use the package manager for this installation. Package-owned path: ${owners%%$'\n'*}"
   fi
   (( status <= 1 )) || fail "Could not check package ownership in $db."
+}
+
+check_paths() {
+  check_parents "$@"
+  check_package_ownership "$@"
+}
+
+# Re-extracted installers can recover custom pkg-config locations without
+# sourcing installed code. Only a file covered by this transaction is evidence.
+load_extension_dirs() {
+  [[ "$MODE" == system ]] || return 0
+  matches_file "$NAUTILUS_RECORD" || return 0
+  local dir path
+  local -a previous=()
+  while IFS= read -r dir; do
+    validate_extension_dir "$dir"
+    path="$dir/$NAUTILUS_LIB_NAME"
+    if [[ "$OPERATION" == uninstall ]]; then
+      LINK_TARGET["$path"]="$NAUTILUS_TARGET"
+    elif [[ "$dir" == "$NAUTILUS_EXT_DIR" || "$SYSTEM_ROOT$dir" -ef "$SYSTEM_ROOT$NAUTILUS_EXT_DIR" ]]; then
+      # A bind mount can make two distinct names refer to the same live link.
+      continue
+    else
+      RETIRING_EXT_DIRS+=("$dir")
+    fi
+    previous+=("$path")
+  done < "$SYSTEM_ROOT$NAUTILUS_RECORD"
+  if (( ${#previous[@]} )); then
+    check_paths "${previous[@]}"
+    trace "action=restore_extensions count=${#previous[@]}"
+  fi
 }
 
 # Serializing on a directory keeps the lock stable across receipt renames, and
@@ -222,8 +274,7 @@ discard_stage() {
 
 inspect_archive() {
   local header
-  check_parents
-  check_package_ownership
+  check_paths "${!FILE_SOURCE[@]}" "${!LINK_TARGET[@]}"
   if live_system && (( EUID != 0 )); then
     trace "operation=$OPERATION decision=refuse reason=root_required euid=$EUID"
     fail "System $OPERATION requires root privileges. Run: $(archive_command "$SCRIPT_DIR/${0##*/}")"
@@ -245,11 +296,12 @@ inspect_archive() {
         fail "Invalid pending installation at $RECEIPT. Existing files preserved."
       RECEIPT_STATE=pending
       trace "action=recover transaction=$TRANSACTION"
-      discard_stage
     else
       fail "Unrecognized installation record at $RECEIPT. Existing files preserved."
     fi
   fi
+  load_extension_dirs
+  if [[ "$RECEIPT_STATE" == pending ]]; then discard_stage; fi
   trace "action=inspect state=$RECEIPT_STATE"
 }
 
@@ -264,7 +316,9 @@ owned_fingerprint() {
 matches_file() { owned_fingerprint "$1" >/dev/null; }
 
 matches_link() {
-  [[ -L "$SYSTEM_ROOT$1" && "$(readlink -- "$SYSTEM_ROOT$1")" == "${LINK_TARGET[$1]}" ]]
+  local target
+  [[ -L "$SYSTEM_ROOT$1" ]] && IFS= read -r -d '' target < <(readlink -z -- "$SYSTEM_ROOT$1") &&
+    [[ "$target" == "$2" ]]
 }
 
 refresh_caches() {
