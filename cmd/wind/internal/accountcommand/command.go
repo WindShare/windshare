@@ -310,7 +310,7 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 		return "", usageError{message: "Account: use --password-stdin when input is redirected"}
 	}
 	runner.writeLines("Password:")
-	secret, err := commandinput.Read(ctx, func() ([]byte, error) { return term.ReadPassword(int(input.Fd())) })
+	secret, err := commandinput.ReadTerminalPassword(ctx, int(input.Fd()))
 	defer clear(secret)
 	if err != nil {
 		return "", err
