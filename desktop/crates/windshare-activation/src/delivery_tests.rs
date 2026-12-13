@@ -53,13 +53,13 @@ impl OwnerProcess for FakeProcess {
 enum OwnerBehavior {
     Accept,
     RequireConfig(crate::ConfigRequirement),
-    LoseFirstReceipt,
     DropAndExitOwner,
     DropThenRestartOwner(IntentId),
     StartingThenReady,
     ExitWhileStarting,
     CloseOnProbe(IntentId),
     CloseOnActivate(IntentId),
+    ExitOnActivate(Reply),
 }
 
 struct FakeState {
@@ -76,6 +76,7 @@ struct FakeState {
     connect_failures_after_spawn: u32,
     owner_behavior: OwnerBehavior,
     activate_attempts: u32,
+    lost_receipts: u32,
     accepted: Vec<(IntentId, Activation)>,
 }
 
@@ -167,6 +168,10 @@ impl Transport for FakeTransport {
                     state.activate_foregrounds.push(foreground);
                     state.activate_attempts += 1;
                     assert_eq!(instance, state.instance, "must probe the new owner");
+                    if state.activate_attempts <= state.lost_receipts {
+                        state.accepted.push((instance, activation));
+                        return None;
+                    }
                     let reply = match state.owner_behavior {
                         OwnerBehavior::Accept => Some(Reply::Accepted { instance }),
                         OwnerBehavior::StartingThenReady
@@ -186,10 +191,12 @@ impl Transport for FakeTransport {
                                 })
                             }
                         }
-                        OwnerBehavior::LoseFirstReceipt => {
-                            state.accepted.push((instance, activation));
+                        OwnerBehavior::ExitOnActivate(ref reply) => {
+                            let reply = reply.clone();
+                            state.owner_running = false;
+                            state.instance = IntentId::new();
                             state.owner_behavior = OwnerBehavior::Accept;
-                            return None;
+                            Some(reply)
                         }
                         OwnerBehavior::DropAndExitOwner => {
                             state.owner_running = false;
@@ -266,6 +273,7 @@ fn base_state(owner_running: bool) -> FakeState {
         connect_failures_after_spawn: 0,
         owner_behavior: OwnerBehavior::Accept,
         activate_attempts: 0,
+        lost_receipts: 0,
         accepted: Vec::new(),
     }
 }
@@ -567,25 +575,31 @@ fn oversized_selection_fails_after_probe_without_contacting_the_owner_again() {
     drop(state);
 }
 
+fn deliver_without_backoff(
+    transport: &FakeTransport,
+    activation: &Activation,
+) -> anyhow::Result<()> {
+    deliver_with_options(
+        transport,
+        activation,
+        None,
+        OwnerLaunch::new(Path::new("windshare")),
+        &crate::ConfigRequirement::Unspecified,
+        Duration::from_secs(1),
+        Duration::ZERO,
+    )
+}
+
 #[test]
 fn lost_receipt_retries_the_same_intent_in_the_same_session() {
     let transport = FakeTransport {
         state: Arc::new(Mutex::new(FakeState {
-            owner_behavior: OwnerBehavior::LoseFirstReceipt,
+            lost_receipts: 1,
             ..base_state(true)
         })),
     };
     let activation = sample_activation();
-    deliver_with_options(
-        &transport,
-        &activation,
-        None,
-        OwnerLaunch::new(Path::new("windshare")),
-        &crate::ConfigRequirement::Unspecified,
-        Duration::from_secs(2),
-        Duration::from_millis(1),
-    )
-    .unwrap();
+    deliver_without_backoff(&transport, &activation).unwrap();
 
     let state = transport.state.lock().unwrap();
     assert_eq!(
@@ -597,6 +611,55 @@ fn lost_receipt_retries_the_same_intent_in_the_same_session() {
     );
     assert_eq!(state.spawned_launches, vec![]);
     drop(state);
+}
+
+#[test]
+fn lost_share_receipt_prevents_handoff_when_the_original_owner_stops_accepting() {
+    for owner_behavior in [
+        OwnerBehavior::CloseOnActivate(IntentId::new()),
+        OwnerBehavior::ExitOnActivate(Reply::Closing),
+        OwnerBehavior::ExitOnActivate(Reply::Starting),
+    ] {
+        let original = IntentId::new();
+        let share = sample_activation();
+        let transport = FakeTransport {
+            state: Arc::new(Mutex::new(FakeState {
+                instance: original,
+                lost_receipts: 1,
+                owner_behavior,
+                make_running_after_spawn: true,
+                ..base_state(true)
+            })),
+        };
+        let result = deliver_without_backoff(&transport, &share);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            delivery_error(&share, DeliveryFailure::AcceptanceUnconfirmed)
+        );
+        let state = transport.state.lock().unwrap();
+        assert_eq!(state.accepted, [(original, share)]);
+        assert_eq!(state.activate_attempts, 2);
+        assert_eq!(state.spawned_launches, vec![]);
+        drop(state);
+    }
+}
+
+#[test]
+fn lost_window_receipt_still_allows_reopening_after_closing() {
+    let replacement = IntentId::new();
+    let transport = FakeTransport {
+        state: Arc::new(Mutex::new(FakeState {
+            lost_receipts: 1,
+            owner_behavior: OwnerBehavior::CloseOnActivate(replacement),
+            ..base_state(true)
+        })),
+    };
+    deliver_without_backoff(&transport, &Activation::ShowWindow).unwrap();
+    let state = transport.state.lock().unwrap();
+    assert_eq!(
+        state.accepted.last(),
+        Some(&(replacement, Activation::ShowWindow))
+    );
 }
 
 #[test]
