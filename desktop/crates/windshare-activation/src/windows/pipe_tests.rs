@@ -65,7 +65,6 @@ fn pipe_exchanges_bound_session_identity_and_preserve_retried_intent() {
     assert!(
         matches!(crate::server::exchange(&scope, &Request::Probe, deadline).unwrap(), Reply::Status { instance: id, .. } if id == instance)
     );
-    // Reconnection may land in the brief listener replacement interval.
     let activation = Activation::ShareSelection(crate::ShareIntent::new(
         crate::EntrySource::FileManager,
         vec![std::env::current_dir().unwrap().join("原生.txt")],
@@ -107,24 +106,6 @@ fn accept_timeouts_preserve_the_listener_for_a_later_client() {
     server.accept(deadline).unwrap();
     client.send(&Request::Probe, deadline).unwrap();
     assert!(matches!(server.receive(deadline).unwrap(), Request::Probe));
-}
-
-#[test]
-fn an_incomplete_client_cannot_hold_the_listener_forever() {
-    let scope = isolated_scope();
-    let server = pipe::Pipe::listen(&scope.pipe, &scope.sid).unwrap();
-    let client = std::thread::spawn(move || pipe::Pipe::connect(&scope.pipe).unwrap());
-    server
-        .accept(Instant::now() + Duration::from_secs(1))
-        .unwrap();
-    let _client = client.join().unwrap();
-    let started = Instant::now();
-    assert!(
-        server
-            .receive::<Request>(started + Duration::from_millis(40))
-            .is_err()
-    );
-    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]

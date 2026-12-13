@@ -76,18 +76,20 @@ pub trait Transport: Clone + Send + 'static {
     type Owner;
     type Listener: Send + 'static;
     type Conn: Channel;
+    // Unix accepts a new socket. On Windows the session borrows the listening
+    // pipe exclusively until the server disconnects that client.
+    type Session<'a>: std::borrow::Borrow<Self::Conn>;
     type Process: OwnerProcess;
 
     fn endpoint_label(&self) -> String;
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>>;
     fn bind_owner(&self) -> anyhow::Result<Self::Listener>;
-    fn accept(&self, listener: &mut Self::Listener, deadline: Instant)
-    -> AcceptOutcome<Self::Conn>;
-    fn after_serve(
+    fn accept<'a>(
         &self,
-        _listener: &mut Self::Listener,
-        _connection: Self::Conn,
-    ) -> anyhow::Result<()> {
+        listener: &'a mut Self::Listener,
+        deadline: Instant,
+    ) -> AcceptOutcome<Self::Session<'a>>;
+    fn end_session(&self, _session: Self::Session<'_>) -> anyhow::Result<()> {
         Ok(())
     }
     fn connect_owner(&self, allow_foreground: bool) -> anyhow::Result<Self::Conn>;

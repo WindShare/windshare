@@ -20,6 +20,7 @@ impl Transport for Scope {
     type Owner = InstanceOwner;
     type Listener = Listener;
     type Conn = Connection;
+    type Session<'a> = Self::Conn;
     type Process = Child;
 
     fn endpoint_label(&self) -> String {

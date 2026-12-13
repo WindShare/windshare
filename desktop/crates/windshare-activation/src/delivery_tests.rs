@@ -88,6 +88,7 @@ impl Transport for FakeTransport {
     type Owner = ();
     type Listener = ();
     type Conn = FakeChannel;
+    type Session<'a> = Self::Conn;
     type Process = FakeProcess;
 
     fn endpoint_label(&self) -> String {

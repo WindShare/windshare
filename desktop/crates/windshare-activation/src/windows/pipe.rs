@@ -8,8 +8,9 @@ use std::time::Instant;
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_TIMEOUT,
-            GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED,
+            ERROR_PIPE_NOT_CONNECTED, ERROR_TIMEOUT, GENERIC_READ, GENERIC_WRITE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
@@ -19,8 +20,8 @@ use windows::{
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_TYPE_BYTE, PIPE_WAIT,
+                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
             },
             Threading::{CreateEventW, WaitForSingleObject},
         },
@@ -84,6 +85,17 @@ impl Pipe {
             // A client can connect before accept; no overlapped operation exists then.
             Err(error) if error.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(()),
             result => result.map(|_| ()),
+        }
+    }
+
+    pub(super) fn disconnect(&mut self) -> anyhow::Result<()> {
+        // The protocol waits for the client's ACK within the exchange deadline.
+        // Flushing here would let an unresponsive client block the entire listener.
+        // SAFETY: perform settles all I/O before returning the server pipe for reuse.
+        match unsafe { DisconnectNamedPipe(self.handle.raw()) } {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERROR_PIPE_NOT_CONNECTED.to_hresult() => Ok(()),
+            Err(error) => Err(anyhow::Error::new(error).context("disconnect activation pipe")),
         }
     }
 

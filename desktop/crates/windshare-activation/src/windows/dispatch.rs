@@ -13,6 +13,7 @@ use std::{
     process::{Child, Command},
     time::Instant,
 };
+use windows::Win32::Foundation::ERROR_TIMEOUT;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HANDOFF_FAILED: &str =
@@ -20,8 +21,9 @@ const HANDOFF_FAILED: &str =
 
 impl Transport for Scope {
     type Owner = InstanceOwner;
-    type Listener = Option<Pipe>;
+    type Listener = Pipe;
     type Conn = Pipe;
+    type Session<'a> = &'a mut Pipe;
     type Process = Child;
 
     fn endpoint_label(&self) -> String {
@@ -33,54 +35,31 @@ impl Transport for Scope {
     }
 
     fn bind_owner(&self) -> anyhow::Result<Self::Listener> {
-        Pipe::listen(&self.pipe, &self.sid).map(Some)
+        Pipe::listen(&self.pipe, &self.sid)
     }
 
-    fn accept(
+    fn accept<'a>(
         &self,
-        listener: &mut Self::Listener,
+        listener: &'a mut Self::Listener,
         deadline: Instant,
-    ) -> AcceptOutcome<Self::Conn> {
-        let Some(pipe) = listener.take() else {
-            return match Pipe::listen(&self.pipe, &self.sid) {
-                Ok(next) => {
-                    *listener = Some(next);
-                    AcceptOutcome::TimedOut
+    ) -> AcceptOutcome<Self::Session<'a>> {
+        match listener.accept(deadline) {
+            Ok(()) => AcceptOutcome::Accepted(listener),
+            // A client can arrive just after cancellation of an idle poll.
+            Err(error) if error.code() == ERROR_TIMEOUT.to_hresult() => AcceptOutcome::TimedOut,
+            // A client can connect and close before ConnectNamedPipe runs.
+            // Windows still requires disconnecting that session before reuse.
+            Err(error) => match listener.disconnect() {
+                Ok(()) => AcceptOutcome::Retryable(error.into()),
+                Err(reset) => {
+                    AcceptOutcome::Fatal(reset.context(format!("accept failed: {error}")))
                 }
-                Err(error) => AcceptOutcome::Fatal(error),
-            };
-        };
-        match pipe.accept(deadline) {
-            Ok(()) => AcceptOutcome::Accepted(pipe),
-            Err(error)
-                if error.code() == windows::Win32::Foundation::ERROR_TIMEOUT.to_hresult() =>
-            {
-                // Only an idle poll can safely retain the pipe instance for the next client.
-                *listener = Some(pipe);
-                AcceptOutcome::TimedOut
-            }
-            Err(error) => {
-                // A disconnected client leaves the instance unusable even if accept failed.
-                drop(pipe);
-                match Pipe::listen(&self.pipe, &self.sid) {
-                    Ok(next) => {
-                        *listener = Some(next);
-                        AcceptOutcome::Retryable(error.into())
-                    }
-                    Err(listen_error) => AcceptOutcome::Fatal(listen_error),
-                }
-            }
+            },
         }
     }
 
-    fn after_serve(
-        &self,
-        listener: &mut Self::Listener,
-        connection: Self::Conn,
-    ) -> anyhow::Result<()> {
-        drop(connection);
-        *listener = Some(Pipe::listen(&self.pipe, &self.sid)?);
-        Ok(())
+    fn end_session(&self, session: Self::Session<'_>) -> anyhow::Result<()> {
+        session.disconnect()
     }
 
     fn connect_owner(&self, allow_foreground: bool) -> anyhow::Result<Self::Conn> {

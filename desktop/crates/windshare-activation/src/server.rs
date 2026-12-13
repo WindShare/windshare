@@ -4,6 +4,7 @@ use crate::{
     transport::{AcceptOutcome, Channel, Transport},
 };
 use std::{
+    borrow::Borrow as _,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -67,13 +68,17 @@ fn run<T: Transport>(
     let _entered = span.enter();
     while !stop.load(Ordering::Acquire) {
         match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
-            AcceptOutcome::Accepted(connection) => {
+            AcceptOutcome::Accepted(session) => {
                 let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-                if let Err(error) = serve(&connection, deadline, receive) {
+                if let Err(error) = serve(session.borrow(), deadline, receive) {
                     tracing::warn!(event = "activation.connection_failed", %error);
                 }
-                if let Err(error) = transport.after_serve(listener, connection) {
-                    tracing::error!(event = "activation.listener_failed", %error);
+                if let Err(error) = transport.end_session(session) {
+                    tracing::error!(
+                        event = "activation.listener_failed",
+                        stage = "end_session",
+                        error = %format_args!("{error:#}")
+                    );
                     break;
                 }
             }
@@ -89,7 +94,11 @@ fn run<T: Transport>(
                 }
             }
             AcceptOutcome::Fatal(error) => {
-                tracing::error!(event = "activation.listener_failed", %error);
+                tracing::error!(
+                    event = "activation.listener_failed",
+                    stage = "accept",
+                    error = %format_args!("{error:#}")
+                );
                 break;
             }
         }
