@@ -6,6 +6,8 @@ import {
   servicesMenuStrings,
 } from './entries.mjs';
 
+export const AD_HOC_SIGNING_IDENTITY = '-';
+
 const LOCALES = ['en', 'zh-Hans'];
 
 function runTool(command, args, label) {
@@ -23,7 +25,7 @@ export async function buildMacosAppBundle({
   executable,
   hostLibrary,
   id,
-  signIdentity = process.env.WINDSHARE_MACOS_SIGN_IDENTITY ?? '-',
+  signingIdentity,
 }) {
   const appDir = join(staging, id.appName);
   const contentsDir = join(appDir, 'Contents');
@@ -95,8 +97,12 @@ export async function buildMacosAppBundle({
     runTool('plutil', ['-lint', '-s', plistFile], `plutil lint (${plistFile})`);
   }
 
-  const isAdHoc = signIdentity === '-';
-  const signBase = ['--force', '--sign', signIdentity, ...(isAdHoc ? [] : ['--options', 'runtime', '--timestamp'])];
+  const isAdHoc = signingIdentity === AD_HOC_SIGNING_IDENTITY;
+  const signBase = ['--force', '--sign', signingIdentity, ...(isAdHoc ? [] : ['--options', 'runtime', '--timestamp'])];
+  console.log(JSON.stringify({
+    event: 'macos_bundle_signing', bundleId: id.bundleId, version: id.bundleVersion,
+    architecture: id.architecture, mode: isAdHoc ? 'ad-hoc' : 'certificate',
+  }));
   // Sign inside-out per Apple bundle sealing rules: embedded dylib -> outer app.
   runTool('codesign', [...signBase, bundledLibrary], 'codesign host dylib');
   runTool('codesign', [...signBase, appDir], 'codesign WindShare.app');

@@ -13,7 +13,7 @@ import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
 import { linuxIdentity, stageLinuxInstaller } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
-import { buildMacosAppBundle } from './install/macos/bundle.mjs';
+import { AD_HOC_SIGNING_IDENTITY, buildMacosAppBundle } from './install/macos/bundle.mjs';
 import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
 
 const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
@@ -89,7 +89,12 @@ export function resolveDesktopPackagingPlan({
     architecture: arch === 'arm64' ? 'arm64' : 'x64',
   };
   const linuxConfig = platform === 'linux' ? linuxIdentity(packageIdentity) : null;
-  const macosConfig = platform === 'darwin' ? macosIdentity(packageIdentity) : null;
+  const macosConfig = platform === 'darwin'
+    ? {
+      appIdentity: macosIdentity(packageIdentity),
+      signingIdentity: env.WINDSHARE_MACOS_SIGN_IDENTITY?.trim() || AD_HOC_SIGNING_IDENTITY,
+    }
+    : null;
 
   // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
   // prerequisites fail immediately rather than after a full build.
@@ -230,9 +235,10 @@ async function packageDesktop(plan) {
         cargo,
         executable: artifacts.executable,
         hostLibrary: artifacts.library,
-        id: macosConfig,
+        id: macosConfig.appIdentity,
+        signingIdentity: macosConfig.signingIdentity,
       });
-      await stageMacosInstaller(staging, macosConfig);
+      await stageMacosInstaller(staging, macosConfig.appIdentity);
       hostCheckExecutable = bundle.executablePath;
     } else {
       await copyFile(artifacts.executable, hostCheckExecutable);

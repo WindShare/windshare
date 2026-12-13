@@ -2,6 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveDesktopPackagingPlan } from './package.mjs';
 
+test('macOS packaging uses ad hoc signing for blank identities and trims explicit identities', () => {
+  const certificate = 'Developer ID Application: WindShare (TEAMID)';
+  for (const [raw, expected] of [
+    [undefined, '-'],
+    ['', '-'],
+    [' \t\n', '-'],
+    ['-', '-'],
+    [' - ', '-'],
+    [`  ${certificate}\n`, certificate],
+    ['unknown identity', 'unknown identity'],
+  ]) {
+    const { macosConfig } = resolveDesktopPackagingPlan({
+      platform: 'darwin',
+      arch: 'arm64',
+      argv: ['release'],
+      env: { WINDSHARE_MACOS_SIGN_IDENTITY: raw },
+    });
+    assert.equal(macosConfig.signingIdentity, expected, `input: ${JSON.stringify(raw)}`);
+  }
+});
+
 test('desktop packaging planner enforces installer-only Windows packaging and fails fast on invalid outputs or missing ISCC', () => {
   const iscc = 'C:\\Inno\\ISCC.exe';
   const winDefault = resolveDesktopPackagingPlan({

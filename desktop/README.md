@@ -58,7 +58,7 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 
 ## macOS installation
 
-`make desktop-package` requires macOS 13.0+ and Xcode Command Line Tools (`install_name_tool`, `iconutil`, `plutil`, `codesign`), and produces a tarball containing `WindShare.app` (or `WindShare Dev.app`), `install.sh`, and `uninstall.sh`. Bundles are signed inside-out ad-hoc (`-`) by default, or with hardened runtime and timestamp when `WINDSHARE_MACOS_SIGN_IDENTITY` is set (`WINDSHARE_INSTALL_CHANNEL=release` requires `WINDSHARE_PACKAGE_VERSION`).
+`make desktop-package` requires macOS 13.0+ and Xcode Command Line Tools (`install_name_tool`, `iconutil`, `plutil`, `codesign`), and produces a tarball containing `WindShare.app` (or `WindShare Dev.app`), `install.sh`, and `uninstall.sh`. Signing is ad hoc when `WINDSHARE_MACOS_SIGN_IDENTITY` is unset, blank, or `-`. Any other identity enables hardened runtime and timestamping. Signing failures stop the build. `WINDSHARE_INSTALL_CHANNEL=release` requires `WINDSHARE_PACKAGE_VERSION`.
 
 - Run `./install.sh` for `~/Applications` and `~/.local/bin`, or `sudo ./install.sh --system` for `/Applications` and `/usr/local/bin`. Both refresh Finder Services and warn about another installation of the same channel.
 - Re-run to upgrade or recover an interrupted install in the same scope. The installer verifies the staged bundle before replacement. If files changed during recovery, it preserves the backups and reports their locations. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.
