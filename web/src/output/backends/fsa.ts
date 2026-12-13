@@ -14,7 +14,7 @@ import type {
   TransferOutputFile,
   TransferOutputSession,
 } from '../../transfer/output-port'
-import { transitionReceiveState, type SafeRenamedSummary } from '../../transfer/state'
+import type { SafeRenamedSummary } from '../../transfer/state'
 import { emitOutputTrace, type OutputDiagnosticsPorts } from '../diagnostics'
 import type { ReceiveStore } from '../store/database'
 import { acquireTaskLock, withFSAReservationLock, type TaskLock } from '../store/tab-lock'
@@ -27,6 +27,7 @@ import {
   type ReceiveTaskRecord,
 } from '../store/types'
 import {
+  beginDownloadAttempt,
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   restoreReopenedTaskRecord,
@@ -95,18 +96,16 @@ export async function openNewFSASession(input: Readonly<{
         const display = input.task.display === undefined
           ? undefined
           : Object.freeze({ ...input.task.display, destinationLabel: input.parentHandle.name })
-        const downloading = transitionReceiveState(input.task.lifecycle, { kind: 'downloading' })
-        const record: FSATaskRecord = Object.freeze({
+        const record = beginDownloadAttempt({
           taskId: input.task.taskId,
           shareInstance: input.task.selection.shareInstance,
           selectionKey: input.task.selectionKey,
           selection: input.task.selection,
           artifact: input.task.artifact,
           backend: 'fsa',
-          lifecycle: downloading,
+          lifecycle: input.task.lifecycle,
           target,
           ...(display === undefined ? {} : { display }),
-          updatedAt: Date.now(),
         })
         // Persist inside the reservation lock so concurrent opens observe freshly claimed names
         // and failed writes roll back before another tab can claim the same slot.
@@ -168,8 +167,7 @@ export async function reopenFSASession(input: Readonly<{
     const rootHandle = target.singleFile
       ? target.parentHandle
       : await reopenFSARootDirectory(target.parentHandle, target.reservedName)
-    const downloading = transitionReceiveState(current.lifecycle, { kind: 'downloading' })
-    const updated: FSATaskRecord = Object.freeze({ ...current, target, lifecycle: downloading, updatedAt: Date.now() })
+    const updated = beginDownloadAttempt(current)
     const priorFiles = await input.store.listTaskFiles(updated.taskId)
     input.signal?.throwIfAborted()
     await input.store.putTask(updated)

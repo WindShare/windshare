@@ -441,6 +441,21 @@ export function mergeSourceOmittedEntries(
   return total > 0n ? total : undefined
 }
 
+export function beginDownloadAttempt<Target extends TaskTargetRecord>(
+  task: Omit<ReceiveTaskRecord, 'target' | 'updatedAt'> & { readonly target: Target },
+  now = Date.now(),
+): ReceiveTaskRecord & { readonly target: Target } {
+  // A tab can close before settlement. Persist only this attempt's warnings and
+  // replacement candidates, keeping the original record intact for startup rollback.
+  const next = {
+    ...task,
+    lifecycle: transitionReceiveState(task.lifecycle, { kind: 'downloading', contentWarning: null }, now),
+    updatedAt: now,
+  }
+  delete next.sourceRevisionFailures
+  return Object.freeze(next)
+}
+
 /**
  * Persisted lifecycle states eligible to reopen once the caller holds the task Web Lock.
  * Includes `downloading` and `preparing` because a crashed tab releases its Web Lock
