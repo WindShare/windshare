@@ -147,6 +147,18 @@ test('macOS installs a standalone, scope-bound uninstaller and a runnable launch
   }
 });
 
+test('macOS requires a usable home only for a user installation target', posix, async t => {
+  const { run, archive, system } = await fixture(t);
+  const pkg = await archive();
+  run(pkg.install, ['--system']);
+  // DESTDIR skips post-install registration. Uninstall runs the same peer probe even when staged.
+  for (const HOME of ['/', '///', 'relative', '']) {
+    assert.match(run(pkg.install, ['--user'], { HOME }, false), /absolute user home/);
+    run(pkg.uninstall, ['--system'], { HOME });
+  }
+  assert.equal(existsSync(system.app), false);
+});
+
 test('macOS keeps foreign applications, dangling links and custom commands', posix, async t => {
   const { root, run, archive, user } = await fixture(t);
   const pkg = await archive();
@@ -268,7 +280,7 @@ test('macOS system upgrades and repeated removal preserve the user installation 
   run(system.uninstall);
   await assertOnlyUserRemains();
   // Only the archive uninstaller survives removal of the system installation.
-  assert.match(run(next.uninstall, ['--system']), /nothing to remove/);
+  assert.match(run(next.uninstall, ['--system']), /nothing to remove[\s\S]*user installation exists/);
   await assertOnlyUserRemains();
 });
 

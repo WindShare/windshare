@@ -64,12 +64,15 @@ select_installation() {
   trace "operation=$operation auto=$AUTO version=$VERSION"
 }
 
+# A slash-only home would alias user applications and receipts with system ones.
+valid_user_home() { [[ "$1" =~ ^/+[^/] ]]; }
+
 # DESTDIR relocates filesystem operations, never the executable embedded in a launcher.
 set_paths() {
   local prefix=""
   MODE="$1"
   if [[ "$MODE" == user ]]; then
-    [[ "$2" == /* && "$2" != / ]] || fail "Expected an absolute user home."
+    valid_user_home "$2" || fail "Expected an absolute user home."
     prefix="${2%/}"
     BIN_DIR="$prefix/.local/bin"
   else
@@ -207,7 +210,10 @@ other_installation() (
     set_paths system ""
   else
     home="$(resolve_user_home)"
-    [[ -n "$home" ]] || return 0
+    if ! valid_user_home "$home"; then
+      trace "action=skip_peer_check reason=invalid_user_home"
+      return 0
+    fi
     set_paths user "$home"
   fi
   if exists "$APP" || exists "$RECEIPT"; then printf '%s\n' "$APP"; fi
