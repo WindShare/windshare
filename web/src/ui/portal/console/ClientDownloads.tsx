@@ -1,26 +1,23 @@
+import { useEffect, useState } from 'react'
+import { createDownloadVisitor } from './download-visitor'
+import { planClientDownloads, type DownloadGroup } from './download-options'
 import { PortalIcon } from '../PortalIcon'
 import { PORTAL_LINKS } from '../navigation'
 import { usePortalCopy } from '../locales/use-portal-copy'
 import { QuickInstallBar } from './QuickInstallBar'
 import { useOfficialDownloadsState } from './official-downloads'
 import {
-  buildQuickInstallCommand,
-  detectVisitorEnvironment,
-  featuredMacDownloads,
   formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
-  groupReleaseAssets,
   hasMultipleArchesForTarget,
   hasMultipleFormatsForAsset,
   isUnnotarizedMacImage,
-  macInstallGuidance,
-  selectDownloadTarget,
   type FeaturedMacDownloads,
   type MacInstallGuidance,
-  type ReleaseAssetGroup,
   type ReleaseDownloadAsset,
   type ReleaseDownloadsManifest,
+  type VisitorEnvironment,
 } from './release-downloads'
 
 const CLIENT_PLATFORM_GROUPS = [
@@ -30,26 +27,28 @@ const CLIENT_PLATFORM_GROUPS = [
 
 const SKELETON_ROWS = ['windows', 'macos', 'linux'] as const
 
-export function ClientDownloads() {
+function useDownloadVisitor(active: boolean, manifest: ReleaseDownloadsManifest | undefined) {
+  const [source] = useState(() => createDownloadVisitor())
+  const [resolved, setResolved] = useState<VisitorEnvironment>()
+  const needsChip = source.resolve !== undefined && manifest?.assets.some(asset => asset.format === 'dmg')
+  useEffect(() => {
+    if (active && needsChip && !resolved) void source.resolve?.().then(setResolved)
+  }, [active, needsChip, resolved, source])
+  return needsChip ? resolved : source.visitor
+}
+
+export function ClientDownloads({ active }: { readonly active: boolean }) {
   const t = usePortalCopy()
   const downloadsState = useOfficialDownloadsState()
-  const visitor = detectVisitorEnvironment()
-  const isPending = downloadsState.status === 'idle' || downloadsState.status === 'loading'
   const releaseDownloads = downloadsState.status === 'ready' ? downloadsState.manifest : undefined
-  const target = releaseDownloads === undefined
-    ? undefined
-    : selectDownloadTarget(releaseDownloads, visitor, {
-        preferredKind: 'desktop',
-        allowOtherKind: true,
-      })
-  const single = target?.kind === 'single' ? target.asset : undefined
-  const macDownloads = featuredMacDownloads(target)
-  // Unix CLI downloads keep the native installer shortcut even on CLI-only releases.
-  const quickInstallCommand = single?.kind === 'cli' ? buildQuickInstallCommand(visitor) : undefined
-  const directDownload = quickInstallCommand === undefined && single?.format !== 'dmg' ? single : undefined
+  const visitor = useDownloadVisitor(active, releaseDownloads)
+  const isPending = downloadsState.status === 'idle' || downloadsState.status === 'loading' || !visitor
+  const options = releaseDownloads && visitor ? planClientDownloads(releaseDownloads, visitor) : undefined
+  const primary = options?.primary
+  const directDownload = primary?.kind === 'direct' ? primary.asset : undefined
 
   return (
-    <div className="portal-client-downloads" aria-busy={downloadsState.status === 'loading' || undefined}>
+    <div className="portal-client-downloads" aria-busy={isPending || undefined}>
       <div className="portal-panel-heading">
         <h2>{t.clientsTitle}</h2>
         <p>{t.clientsDescription}</p>
@@ -58,12 +57,12 @@ export function ClientDownloads() {
         <ClientDownloadsSkeleton />
       ) : (
         <>
-          {macDownloads.assets.length > 0 && releaseDownloads !== undefined && (
-            <MacDownloads downloads={macDownloads} manifest={releaseDownloads}
-              showChipHint={target?.kind === 'architecture-choice'} />
+          {primary?.kind === 'macos' && releaseDownloads !== undefined && (
+            <MacDownloads downloads={primary.downloads} manifest={releaseDownloads}
+              showChipHint={primary.showChipHint} />
           )}
-          {quickInstallCommand !== undefined && (
-            <QuickInstallBar command={quickInstallCommand} />
+          {primary?.kind === 'quick-install' && (
+            <QuickInstallBar command={primary.command} />
           )}
           {directDownload !== undefined && releaseDownloads !== undefined && (
             <a className="portal-btn-primary portal-client-download" href={directDownload.href} download={directDownload.filename}>
@@ -78,8 +77,8 @@ export function ClientDownloads() {
           )}
           {releaseDownloads === undefined
             ? <PlatformOverview />
-            : <ReleaseAssetList manifest={releaseDownloads} featured={macDownloads} />}
-          {target === undefined && (
+            : <ReleaseAssetList manifest={releaseDownloads} groups={options?.groups ?? []} />}
+          {primary === undefined && (
             <a className="portal-btn-primary portal-client-download" href={PORTAL_LINKS.releases}
               target="_blank" rel="noopener noreferrer">
               <PortalIcon name="download" size={18} />
@@ -89,7 +88,7 @@ export function ClientDownloads() {
         </>
       )}
       <div className="portal-client-resources">
-        {(target !== undefined || isPending) && (
+        {(primary !== undefined || isPending) && (
           <a className="portal-text-link" href={PORTAL_LINKS.releases} target="_blank" rel="noopener noreferrer">
             <span>{t.allReleases}</span><PortalIcon name="arrow" size={14} />
           </a>
@@ -215,12 +214,11 @@ function MacDownloads({ downloads, manifest, showChipHint }: {
   )
 }
 
-function ReleaseAssetList({ manifest, featured }: {
+function ReleaseAssetList({ manifest, groups }: {
   readonly manifest: ReleaseDownloadsManifest
-  readonly featured: FeaturedMacDownloads
+  readonly groups: readonly DownloadGroup[]
 }) {
   const t = usePortalCopy()
-  const groups = groupReleaseAssets({ ...manifest, assets: manifest.assets.filter(asset => !featured.assets.includes(asset)) })
   if (groups.length === 0) return null
   return (
     <div className="portal-release-list">
@@ -230,28 +228,25 @@ function ReleaseAssetList({ manifest, featured }: {
       </div>
       <ul className="portal-release-assets">
         {groups.map(group => (
-          <ReleaseAssetRow key={group.key} group={group} manifest={manifest} featuredGuidance={featured.guidance} />
+          <ReleaseAssetRow key={group.key} group={group} manifest={manifest} />
         ))}
       </ul>
     </div>
   )
 }
 
-function ReleaseAssetRow({ group, manifest, featuredGuidance }: {
-  readonly group: ReleaseAssetGroup
+function ReleaseAssetRow({ group, manifest }: {
+  readonly group: DownloadGroup
   readonly manifest: ReleaseDownloadsManifest
-  readonly featuredGuidance: MacInstallGuidance | undefined
 }) {
   const t = usePortalCopy()
-  const guidance = macInstallGuidance(group.assets)
   const includeArch = hasMultipleArchesForTarget(manifest, group)
-  // Keep the status next to every alternative, but explain the same first-launch restriction only once.
-  const warningExplained = featuredGuidance === 'warn-group' || featuredGuidance === 'warn-per-asset'
+  const { guidance } = group
   return (
     <li className="portal-release-group">
       <span className="portal-release-group-label">
         {formatAssetLabel(t, group)}
-        {warningExplained && guidance === 'warn-group' && (
+        {group.notice === 'status' && (
           <span className="portal-release-status">{t.macNotarizationLabel}</span>
         )}
       </span>
@@ -267,7 +262,7 @@ function ReleaseAssetRow({ group, manifest, featuredGuidance }: {
           </a>
         ))}
       </span>
-      {!warningExplained && guidance && (
+      {group.notice === 'guide' && guidance && (
         <MacInstallGuide guidance={guidance} checksumsHref={manifest.checksumsHref} placement="list" />
       )}
     </li>

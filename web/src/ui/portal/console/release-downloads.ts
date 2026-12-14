@@ -33,12 +33,6 @@ export interface VisitorEnvironment {
   readonly arch: ReleaseDownloadArch | undefined
 }
 
-export interface VisitorEnvironmentInput {
-  readonly userAgent?: string
-  readonly platform?: string
-  readonly userAgentDataPlatform?: string
-}
-
 export interface DownloadCopy {
   readonly downloadDesktopTarget: string
   readonly downloadCliTarget: string
@@ -58,13 +52,6 @@ const MAX_MANIFEST_FILES = 128
 
 const DEFAULT_INSTALL_ORIGIN = 'https://ws.ourworld.top'
 const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/u
-const MOBILE_PATTERN = /android|iphone|ipad|ipod|mobile/i
-const WINDOWS_PATTERN = /\bwin/i
-const MACOS_PATTERN = /mac|darwin/i
-const LINUX_PATTERN = /linux|x11/i
-const ARM64_PATTERN = /arm64|aarch64/i
-const AMD64_PATTERN = /x86_64|x64|win64|wow64|amd64/i
-
 const UNNOTARIZED_DMG_SUFFIX = '-unnotarized.dmg'
 
 const PLATFORM_ALIASES: Readonly<Record<string, ReleaseDownloadPlatform>> = {
@@ -111,10 +98,6 @@ function architectureLabel(asset: ReleaseDownloadAsset): string {
     return asset.arch === 'arm64' ? 'Apple Silicon' : 'Intel'
   }
   return ARCH_LABELS[asset.arch]
-}
-
-interface NavigatorWithUAData extends Navigator {
-  readonly userAgentData?: { readonly platform?: string }
 }
 
 export function isOfficialDownloadsEnabled(): boolean {
@@ -196,19 +179,6 @@ export function parseReleaseDownloadAsset(
 
 function releaseFileHref(version: string, filename: string): string {
   return `${DOWNLOADS_ROUTE_PREFIX}/${version}/${filename}`
-}
-
-export function detectVisitorEnvironment(source?: VisitorEnvironmentInput): VisitorEnvironment {
-  const input = source ?? readNavigatorEnvironment()
-  const userAgent = input.userAgent ?? ''
-  const platformText = `${input.userAgentDataPlatform ?? ''} ${input.platform ?? ''} ${userAgent}`
-  // Mobile browsers often include "Linux" (Android) or "Mac OS X" (iOS) in userAgent;
-  // bail out first so mobile visitors are never offered a desktop/CLI binary.
-  if (MOBILE_PATTERN.test(platformText)) {
-    return { platform: undefined, arch: undefined }
-  }
-  const platform = detectDesktopPlatform(platformText)
-  return { platform, arch: detectArch(userAgent) }
 }
 
 interface DownloadPreference {
@@ -421,28 +391,4 @@ function readWindowOrigin(): string | undefined {
   if (typeof window === 'undefined') return undefined
   if (window.location.protocol !== 'https:' && window.location.protocol !== 'http:') return undefined
   return normalizeInstallOrigin(window.location.origin)
-}
-
-function readNavigatorEnvironment(): VisitorEnvironmentInput {
-  if (typeof navigator === 'undefined') return {}
-  const nav = navigator as NavigatorWithUAData
-  const userAgentDataPlatform = nav.userAgentData?.platform
-  return {
-    userAgent: nav.userAgent,
-    platform: nav.platform,
-    ...(userAgentDataPlatform === undefined ? {} : { userAgentDataPlatform }),
-  }
-}
-
-function detectDesktopPlatform(text: string): ReleaseDownloadPlatform | undefined {
-  if (WINDOWS_PATTERN.test(text)) return 'windows'
-  if (MACOS_PATTERN.test(text)) return 'macos'
-  if (LINUX_PATTERN.test(text)) return 'linux'
-  return undefined
-}
-
-function detectArch(userAgent: string): ReleaseDownloadArch | undefined {
-  if (ARM64_PATTERN.test(userAgent)) return 'arm64'
-  if (AMD64_PATTERN.test(userAgent)) return 'amd64'
-  return undefined
 }

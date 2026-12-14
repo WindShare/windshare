@@ -14,7 +14,6 @@ import {
 import {
   buildQuickInstallCommand,
   collectReleaseDownloads,
-  detectVisitorEnvironment,
   featuredMacDownloads,
   formatAssetChipLabel,
   formatAssetLabel,
@@ -28,6 +27,7 @@ import {
   selectDownloadTarget,
   selectRecommendedAsset,
 } from '../../src/ui/portal/console/release-downloads'
+import { detectVisitorEnvironment } from '../../src/ui/portal/console/download-visitor'
 import { en } from '../../src/ui/portal/locales/en'
 import { zh } from '../../src/ui/portal/locales/zh'
 
