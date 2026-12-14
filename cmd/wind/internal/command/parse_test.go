@@ -27,7 +27,7 @@ func TestHelpFlagClassification(t *testing.T) {
 			t.Fatalf("%q was not recognized as a help flag", token)
 		}
 	}
-	for _, token := range []string{"", "help", "status", "-v", "--json", "--"} {
+	for _, token := range []string{"", "help", "status", "-v", "--json", "--", "--h", "-h=1", "-help=1", "--help=1", "--help=false"} {
 		if IsHelpFlag(token) {
 			t.Fatalf("%q was misclassified as a help flag", token)
 		}
@@ -108,7 +108,7 @@ func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T
 	})
 
 	t.Run("help before and after positional", func(t *testing.T) {
-		for _, args := range [][]string{{"-h"}, {"--help"}, {"-help"}, {"--h"}, {"--help=1"}, {"pos", "--help"}, {"--help", "pos"}} {
+		for _, args := range [][]string{{"-h"}, {"--help"}, {"-help"}, {"pos", "--help"}, {"--help", "pos"}} {
 			fs := NewFlagSet("example")
 			if _, err := ParseInterleaved(fs, args); !errors.Is(err, ErrHelp) || ParseExitCode(err) != ExitOK {
 				t.Fatalf("args=%q err=%v exit=%v", args, err, ParseExitCode(err))
@@ -126,6 +126,14 @@ func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T
 			{"unknown long option", []string{"--nope"}, ExitUsage, `unknown option "--nope"`},
 			{"unknown short option", []string{"-x"}, ExitUsage, `unknown option "-x"`},
 			{"unknown option drops attached value", []string{"--nope=secret"}, ExitUsage, `unknown option "--nope"`},
+			{"double-dash short help is unknown", []string{"--h"}, ExitUsage, `unknown option "--h"`},
+			{"double-dash short help drops attached value", []string{"--h=secret"}, ExitUsage, `unknown option "--h"`},
+			{"short help rejects attached value", []string{"-h=secret"}, ExitUsage, `-h does not take a value`},
+			{"short help rejects empty value", []string{"-h="}, ExitUsage, `-h does not take a value`},
+			{"single-dash help rejects attached value", []string{"-help=secret"}, ExitUsage, `-help does not take a value`},
+			{"long help rejects false value", []string{"--help=false"}, ExitUsage, `--help does not take a value`},
+			{"long help rejects attached value", []string{"--help=secret"}, ExitUsage, `--help does not take a value`},
+			{"long help rejects empty value", []string{"--help="}, ExitUsage, `--help does not take a value`},
 			{"missing long value", []string{"--count"}, ExitUsage, `--count requires a value`},
 			{"missing short value", []string{"-c"}, ExitUsage, `-c requires a value`},
 			{"invalid int value", []string{"--count", "abc"}, ExitUsage, `invalid value "abc" for --count: parse error`},

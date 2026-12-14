@@ -1,6 +1,9 @@
 package command
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 type helpTargetKind uint8
 
@@ -103,7 +106,7 @@ func (group HelpGroup) resolveLeaf(topic string, args []string, terminated bool,
 		return ExitUsage
 	}
 	switch {
-	case isHelpOption(args[0]), args[0] == "--" && len(args) == 1:
+	case IsHelpFlag(args[0]), args[0] == "--" && len(args) == 1:
 		return group.showLeaf(show)
 	case args[0] == "--":
 		group.writeError(fmt.Sprintf("%s has no subcommands", topic))
@@ -131,14 +134,15 @@ func consumeLeadingHelpArgs(args []string, terminated bool) ([]string, bool, boo
 		}
 	}
 	if !terminated && isOptionToken(args[0]) {
-		prefix, name, _, _, err := parseOptionHeader(args[0])
+		prefix, name, _, hasValue, err := parseOptionHeader(args[0])
 		if err != nil {
 			return nil, terminated, false, err
 		}
-		if isHelpOptionName(name) {
+		err = classifyUnregisteredOption(prefix, name, hasValue)
+		if errors.Is(err, ErrHelp) {
 			return nil, terminated, true, nil
 		}
-		return nil, terminated, false, fmt.Errorf("unknown option %q", prefix+RedactToken(name))
+		return nil, terminated, false, err
 	}
 	return args, terminated, false, nil
 }
@@ -177,16 +181,4 @@ func (group HelpGroup) writeError(detail string) {
 
 func isOptionToken(arg string) bool {
 	return len(arg) >= 2 && arg[0] == '-'
-}
-
-func isHelpOption(arg string) bool {
-	if !isOptionToken(arg) || arg == "--" {
-		return false
-	}
-	_, name, _, _, err := parseOptionHeader(arg)
-	return err == nil && isHelpOptionName(name)
-}
-
-func isHelpOptionName(name string) bool {
-	return name == "h" || name == "help"
 }

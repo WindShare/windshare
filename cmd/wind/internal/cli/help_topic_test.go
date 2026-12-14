@@ -129,6 +129,7 @@ func TestHelpVerbGroupEquivalence(t *testing.T) {
 		{"help"},
 		{"help", "extra"},
 		{"--unknown"},
+		{"--h"},
 		{"--help=" + secret},
 		{"nosuch"},
 		{"nosuch", "--help"},
@@ -204,11 +205,8 @@ func TestHelpVerbSelfFormsAndOptionTerminator(t *testing.T) {
 		{"help", "help", "--help"},
 		{"help", "help", "--"},
 		{"help", "-h"},
-		{"help", "--h"},
 		{"help", "-help"},
 		{"help", "--help"},
-		{"help", "--help=1"},
-		{"help", "-h=1"},
 		{"help", "-h", "extra"},
 		{"help", "--"},
 		{"help", "--", "help"},
@@ -312,8 +310,17 @@ func TestHelpVerbRejectsUnknownTopicsOptionsAndLeafExtraArguments(t *testing.T) 
 			{[]string{"help", "-V"}, "help: unknown option \"-V\"\n"},
 			{[]string{"help", "--version"}, "help: unknown option \"--version\"\n"},
 			{[]string{"help", "--unknown"}, "help: unknown option \"--unknown\"\n"},
+			{[]string{"help", "--h"}, "help: unknown option \"--h\"\n"},
+			{[]string{"help", "--help=false"}, "help: --help does not take a value\n"},
+			{[]string{"help", "-h=1"}, "help: -h does not take a value\n"},
+			{[]string{"help", "-help=1"}, "help: -help does not take a value\n"},
 			{[]string{"help", "share", "--split-key"}, "help: unexpected option after \"share\"\n"},
+			{[]string{"help", "get", "--h"}, "help: unexpected option after \"get\"\n"},
+			{[]string{"help", "get", "--help=false"}, "help: unexpected option after \"get\"\n"},
 			{[]string{"help", "relay", "--unknown"}, "relay help: unknown option \"--unknown\"\n"},
+			{[]string{"help", "relay", "--h"}, "relay help: unknown option \"--h\"\n"},
+			{[]string{"help", "relay", "--help=false"}, "relay help: --help does not take a value\n"},
+			{[]string{"relay", "help", "--help=false"}, "relay help: --help does not take a value\n"},
 			{[]string{"help", "relay", "add", "--no-browser"}, "relay help: unexpected option after \"add\"\n"},
 			{[]string{"relay", "help", "add", "--no-browser"}, "relay help: unexpected option after \"add\"\n"},
 			{[]string{"help", "doctor", "network", "--json"}, "doctor help: unexpected option after \"network\"\n"},
@@ -396,31 +403,29 @@ func TestHelpAndUnknownCommandsRedactCapabilitiesAndAttachedSecrets(t *testing.T
 		{"doctor", "--flag=" + secret},
 		{"setup", "--flag=" + secret},
 		{"help", "--key=" + secret},
+		{"help", "--h=" + secret},
+		{"help", "--help=" + secret},
+		{"help", "-h=" + secret},
+		{"help", "-help=" + secret},
 		{"help", "get", "--key=" + secret},
+		{"help", "get", "--help=" + secret},
 		{"help", "get", "--", "--key=" + secret},
 		{"help", "relay", "--access-key=" + secret},
+		{"help", "relay", "--help=" + secret},
 		{"help", "relay", "--", "--access-key=" + secret},
 		{"help", "--", "relay", "--access-key=" + secret},
 		{"help", "relay", "add", "--access-key=" + secret},
 		{"relay", "help", "--access-key=" + secret},
+		{"relay", "help", "--help=" + secret},
 		{"relay", "help", "--", "--access-key=" + secret},
+		{"share", "--h=" + secret},
+		{"share", "--help=" + secret},
+		{"share", "-h=" + secret},
+		{"get", "--help=" + secret},
+		{"relay", "add", "--help=" + secret},
 	} {
 		stdout, stderr, code := runHelpTopicCase(t, args)
 		if code != ExitUsage || stdout != "" || strings.Contains(stderr, secret) {
-			t.Fatalf("args=%q exit=%d stdout=%q stderr=%q", args, code, stdout, stderr)
-		}
-	}
-
-	// Help options with attached values stay consistent with FlagSet parsing and never echo values.
-	for _, args := range [][]string{
-		{"help", "--help=" + secret},
-		{"help", "-h=" + secret},
-		{"help", "get", "--help=" + secret},
-		{"help", "relay", "--help=" + secret},
-		{"relay", "help", "--help=" + secret},
-	} {
-		stdout, stderr, code := runHelpTopicCase(t, args)
-		if code != ExitOK || stdout != "" || strings.Contains(stderr, secret) {
 			t.Fatalf("args=%q exit=%d stdout=%q stderr=%q", args, code, stdout, stderr)
 		}
 	}

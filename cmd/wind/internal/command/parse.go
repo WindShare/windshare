@@ -148,6 +148,22 @@ func parseOptionHeader(arg string) (prefix, name, value string, hasValue bool, e
 	return arg[:numMinuses], name, value, hasValue, nil
 }
 
+// classifyUnregisteredOption interprets an option header that does not match a
+// registered flag. Only exact standard help flags (-h, -help, --help) stop
+// parsing with ErrHelp; attaching "=" to a help flag fails without echoing the
+// value so inputs like --help=false or --help=<secret> never print help or
+// leak secrets, and all other names (including --h) report an unknown option.
+func classifyUnregisteredOption(prefix, name string, hasValue bool) error {
+	option := prefix + name
+	if IsHelpFlag(option) {
+		if hasValue {
+			return fmt.Errorf("%s does not take a value", option)
+		}
+		return ErrHelp
+	}
+	return fmt.Errorf("unknown option %q", prefix+RedactToken(name))
+}
+
 func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
 	prefix, name, value, hasValue, err := parseOptionHeader(args[0])
 	if err != nil {
@@ -155,10 +171,7 @@ func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
 	}
 	registered := fs.Lookup(name)
 	if registered == nil {
-		if isHelpOptionName(name) {
-			return 0, ErrHelp
-		}
-		return 0, fmt.Errorf("unknown option %q", prefix+RedactToken(name))
+		return 0, classifyUnregisteredOption(prefix, name, hasValue)
 	}
 	option := formatOptionName(registered.Name)
 	if candidate, ok := registered.Value.(boolFlag); ok && candidate.IsBoolFlag() {

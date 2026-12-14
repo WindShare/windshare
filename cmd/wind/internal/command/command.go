@@ -88,9 +88,10 @@ func writePrimaryBytes(dst io.Writer, payload []byte) error {
 	return nil
 }
 
-// IsHelpFlag reports whether token is a standard flag-style help spelling.
-// Help flags always print the current command's usage without consuming
-// following tokens; the "help" verb is resolved separately via HelpGroup.
+// IsHelpFlag is the single CLI-wide predicate for standard flag-style help
+// spellings (-h, -help, --help). Help flags do not accept values and always
+// print the current command's usage without consuming following tokens; the
+// "help" verb is resolved separately via HelpGroup.
 func IsHelpFlag(token string) bool {
 	return token == "-h" || token == "-help" || token == "--help"
 }

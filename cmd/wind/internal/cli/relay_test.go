@@ -104,7 +104,7 @@ func TestRelayCommandsInstallThroughEngineWithoutAdministratorAuthority(t *testi
 func TestRelayHelpCompletesBeforeOperation(t *testing.T) {
 	const relayURL = "https://relay.example"
 	for _, operation := range []string{"add", "onboard", "cancel"} {
-		for _, help := range []string{"-h", "-help", "--h", "--help", "--help=1"} {
+		for _, help := range []string{"-h", "-help", "--help"} {
 			for _, args := range [][]string{
 				{operation, help},
 				{operation, relayURL, help},
@@ -169,12 +169,17 @@ func TestRelayArgumentErrorsCompleteBeforeOperation(t *testing.T) {
 		{[]string{"add", "--no-browser=maybe"}, `--no-browser requires a boolean value (true or false)`},
 		{[]string{"onboard", "--unknown-flag"}, `unknown option "--unknown-flag"`},
 		{[]string{"cancel", "--no-browser"}, `unknown option "--no-browser"`},
+		{[]string{"add", "--h"}, `unknown option "--h"`},
+		{[]string{"add", "--h=secret-canary"}, `unknown option "--h"`},
+		{[]string{"add", "--help=false"}, `--help does not take a value`},
+		{[]string{"onboard", "--help=secret-canary"}, `--help does not take a value`},
+		{[]string{"cancel", "-h=secret-canary"}, `-h does not take a value`},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
 			var stderr bytes.Buffer
 			app := &App{Stderr: &stderr}
 			t.Cleanup(app.closeTerminalOutput)
-			if code := app.runRelay(t.Context(), tc.args); code != ExitUsage || !strings.Contains(stderr.String(), tc.want) {
+			if code := app.runRelay(t.Context(), tc.args); code != ExitUsage || !strings.Contains(stderr.String(), tc.want) || strings.Contains(stderr.String(), "secret-canary") {
 				t.Fatalf("exit=%d stderr=%q want=%q", code, stderr.String(), tc.want)
 			}
 		})
