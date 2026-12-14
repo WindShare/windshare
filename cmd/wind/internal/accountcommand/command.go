@@ -61,74 +61,131 @@ func Parse(args []string, output command.LineOutput) (Request, command.ExitCode,
 	if len(args) == 0 {
 		return Request{action: "status"}, command.ExitOK, true
 	}
-	if command.IsHelpToken(args[0]) {
+	if command.IsHelpFlag(args[0]) {
 		command.WriteLines(output, Usage)
 		return Request{}, command.ExitOK, false
 	}
-	action := args[0]
-	rest := args[1:]
+	if args[0] == "help" {
+		return Request{}, parseAccountHelp(args[1:], output), false
+	}
+	parser, ok := lookupAccountAction(args[0])
+	if !ok {
+		return Request{}, unknownAccountAction(args[0], output), false
+	}
+	return parser(args[0], args[1:], output)
+}
+
+type accountActionParser func(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool)
+
+func lookupAccountAction(action string) (accountActionParser, bool) {
 	switch action {
 	case "status":
-		var req Request
-		req.action = action
-		flags := command.NewFlagSet("account status")
-		flags.BoolVar(&req.jsonOutput, "json", false, "write account status as JSON")
-		if code, ok := projectAccountFlagParse(output, "account status", command.ParseNoPositionals(flags, rest)); !ok {
-			return Request{}, code, false
-		}
-		return req, command.ExitOK, true
+		return parseAccountStatus, true
 	case "register", "refresh":
-		flags := command.NewFlagSet("account " + action)
-		if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
-			return Request{}, code, false
-		}
-		return Request{action: action}, command.ExitOK, true
+		return parseAccountNoArgs, true
 	case "login", "password":
-		var req Request
-		req.action = action
-		flags := command.NewFlagSet("account " + action)
-		flags.BoolVar(&req.passwordStdin, "password-stdin", false, "read password from standard input")
-		positionals, err := command.ParseInterleaved(flags, rest)
-		if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
-			return Request{}, code, false
-		}
-		if len(positionals) != 1 || positionals[0] == "" {
-			command.WriteLines(output, Usage)
-			return Request{}, command.ExitUsage, false
-		}
-		req.value = positionals[0]
-		return req, command.ExitOK, true
+		return parseAccountPasswordAction, true
 	case "email", "verify":
-		flags := command.NewFlagSet("account " + action)
-		positionals, err := command.ParseInterleaved(flags, rest)
-		if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
-			return Request{}, code, false
-		}
-		if len(positionals) != 1 || positionals[0] == "" {
-			command.WriteLines(output, Usage)
-			return Request{}, command.ExitUsage, false
-		}
-		return Request{action: action, value: positionals[0]}, command.ExitOK, true
+		return parseAccountValueAction, true
 	case "revoke":
-		positionals, err := parseRevokePositionals(rest)
-		if code, ok := projectAccountFlagParse(output, "account revoke", err); !ok {
-			return Request{}, code, false
-		}
-		if len(positionals) != 1 || positionals[0] == "" {
-			command.WriteLines(output, Usage)
-			return Request{}, command.ExitUsage, false
-		}
-		raw, err := base64.RawURLEncoding.Strict().DecodeString(positionals[0])
-		if err != nil || len(raw) != 16 {
-			command.WriteLines(output, "Account: invalid credential ID")
-			return Request{}, command.ExitUsage, false
-		}
-		return Request{action: action, credential: [16]byte(raw)}, command.ExitOK, true
+		return parseAccountRevoke, true
 	default:
-		command.WriteLinef(output, "account: unknown action %q", command.RedactToken(action))
+		return nil, false
+	}
+}
+
+func parseAccountStatus(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	var req Request
+	req.action = action
+	flags := command.NewFlagSet("account status")
+	flags.BoolVar(&req.jsonOutput, "json", false, "write account status as JSON")
+	if code, ok := projectAccountFlagParse(output, "account status", command.ParseNoPositionals(flags, rest)); !ok {
+		return Request{}, code, false
+	}
+	return req, command.ExitOK, true
+}
+
+func parseAccountNoArgs(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	flags := command.NewFlagSet("account " + action)
+	if code, ok := projectAccountFlagParse(output, "account "+action, command.ParseNoPositionals(flags, rest)); !ok {
+		return Request{}, code, false
+	}
+	return Request{action: action}, command.ExitOK, true
+}
+
+func parseAccountPasswordAction(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	var req Request
+	req.action = action
+	flags := command.NewFlagSet("account " + action)
+	flags.BoolVar(&req.passwordStdin, "password-stdin", false, "read password from standard input")
+	positionals, err := command.ParseInterleaved(flags, rest)
+	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
+		return Request{}, code, false
+	}
+	if len(positionals) != 1 || positionals[0] == "" {
 		command.WriteLines(output, Usage)
 		return Request{}, command.ExitUsage, false
 	}
+	req.value = positionals[0]
+	return req, command.ExitOK, true
+}
+
+func parseAccountValueAction(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	flags := command.NewFlagSet("account " + action)
+	positionals, err := command.ParseInterleaved(flags, rest)
+	if code, ok := projectAccountFlagParse(output, "account "+action, err); !ok {
+		return Request{}, code, false
+	}
+	if len(positionals) != 1 || positionals[0] == "" {
+		command.WriteLines(output, Usage)
+		return Request{}, command.ExitUsage, false
+	}
+	return Request{action: action, value: positionals[0]}, command.ExitOK, true
+}
+
+func parseAccountRevoke(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {
+	positionals, err := parseRevokePositionals(rest)
+	if code, ok := projectAccountFlagParse(output, "account revoke", err); !ok {
+		return Request{}, code, false
+	}
+	if len(positionals) != 1 || positionals[0] == "" {
+		command.WriteLines(output, Usage)
+		return Request{}, command.ExitUsage, false
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(positionals[0])
+	if err != nil || len(raw) != 16 {
+		command.WriteLines(output, "Account: invalid credential ID")
+		return Request{}, command.ExitUsage, false
+	}
+	return Request{action: action, credential: [16]byte(raw)}, command.ExitOK, true
+}
+
+func unknownAccountAction(action string, output command.LineOutput) command.ExitCode {
+	command.WriteLinef(output, "account: unknown action %q", command.RedactCommandToken(action))
+	command.WriteLines(output, Usage)
+	return command.ExitUsage
+}
+
+func parseAccountHelp(args []string, output command.LineOutput) command.ExitCode {
+	req, err := command.ParseHelpRequest("account help", args)
+	if err != nil {
+		command.WriteLinef(output, "account help: %v", err)
+		return command.ParseExitCode(err)
+	}
+	if req.Kind == command.HelpTopicSelf {
+		command.WriteLines(output, Usage)
+		return command.ExitOK
+	}
+	parser, ok := lookupAccountAction(req.Topic)
+	if !ok {
+		return unknownAccountAction(req.Topic, output)
+	}
+	if len(req.Rest) > 0 {
+		command.WriteLinef(output, "account help: account %s has no subcommands", req.Topic)
+		return command.ExitUsage
+	}
+	_, code, _ := parser(req.Topic, []string{"--help"}, output)
+	return code
 }
 
 // parseRevokePositionals enforces revoke's option-free positional contract:

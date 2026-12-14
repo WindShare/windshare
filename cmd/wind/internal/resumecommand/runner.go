@@ -72,9 +72,12 @@ func parseRequest(
 		writeUsage(usage())
 		return Request{}, command.ExitUsage, false
 	}
-	if command.IsHelpToken(args[0]) {
+	if command.IsHelpFlag(args[0]) {
 		writeUsage(usage())
 		return Request{}, command.ExitOK, false
+	}
+	if args[0] == "help" {
+		return Request{}, parseResumeHelp(args[1:], usage, writeUsage, logger), false
 	}
 	switch args[0] {
 	case "list":
@@ -90,9 +93,39 @@ func parseRequest(
 		}
 		return Request{action: "discard", rootPath: parsed.rootPath, itemNumber: parsed.itemNumber}, command.ExitOK, true
 	default:
-		logger.Logf("resume: unknown action %q", command.RedactToken(args[0]))
+		logger.Logf("resume: unknown action %q", command.RedactCommandToken(args[0]))
 		writeUsage(usage())
 		return Request{}, command.ExitUsage, false
+	}
+}
+
+func parseResumeHelp(
+	args []string,
+	usage func() string,
+	writeUsage func(string),
+	logger resumeLogger,
+) command.ExitCode {
+	req, err := command.ParseHelpRequest("resume help", args)
+	if err != nil {
+		logger.Logf("resume help: %v", err)
+		return command.ParseExitCode(err)
+	}
+	if req.Kind == command.HelpTopicSelf {
+		writeUsage(usage())
+		return command.ExitOK
+	}
+	switch req.Topic {
+	case "list", "discard":
+		if len(req.Rest) > 0 {
+			logger.Logf("resume help: resume %s has no subcommands", req.Topic)
+			return command.ExitUsage
+		}
+		writeUsage(usage())
+		return command.ExitOK
+	default:
+		logger.Logf("resume: unknown action %q", command.RedactCommandToken(req.Topic))
+		writeUsage(usage())
+		return command.ExitUsage
 	}
 }
 

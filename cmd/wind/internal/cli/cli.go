@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"time"
 
@@ -42,7 +41,10 @@ const (
 	ExitDrift   = int(command.ExitDrift)
 )
 
-const versionSynopsis = command.Name + " version | --version | -V"
+const (
+	versionSynopsis = command.Name + " version | --version | -V"
+	helpSynopsis    = command.Name + " help [command [subcommand]]"
+)
 
 const usageText = `Usage:
   ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--block-size <bytes>] [--split-key] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
@@ -95,6 +97,7 @@ const usageText = `Usage:
       Published and unrelated files in the destination are always preserved.
 
   ` + versionSynopsis + `
+  ` + helpSynopsis + `
 `
 
 // App 是一次 CLI 调用的执行环境;字段即全部外部依赖。
@@ -171,52 +174,89 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		a.usage()
 		return ExitUsage
 	}
-	if command.IsHelpToken(args[0]) {
-		if len(args) > 1 {
-			return a.runHelpTopic(ctx, args[1])
-		}
+	if command.IsHelpFlag(args[0]) {
 		a.usage()
 		return ExitOK
 	}
-	if command.IsVersionToken(args[0]) {
+	if args[0] == "help" {
+		return a.runHelp(ctx, args[1:])
+	}
+	if command.IsVersionFlag(args[0]) {
 		return a.runVersion(args[1:])
 	}
-	switch args[0] {
+	target, ok := a.lookupCommand(args[0])
+	if !ok {
+		return a.unknownCommand(args[0])
+	}
+	return target.run(ctx, args[1:])
+}
+
+type topLevelCommand struct {
+	hasSubcommands bool
+	run            func(ctx context.Context, args []string) int
+}
+
+// lookupCommand is the single command table shared by normal execution and
+// "wind help <command>" so help routing can never drift from command dispatch.
+func (a *App) lookupCommand(name string) (topLevelCommand, bool) {
+	switch name {
 	case "share", "s":
-		return a.runShare(ctx, args[1:])
+		return topLevelCommand{run: a.runShare}, true
 	case "get":
-		return a.runGet(ctx, args[1:])
+		return topLevelCommand{run: a.runGet}, true
 	case "relay":
-		return a.runRelay(ctx, args[1:])
+		return topLevelCommand{hasSubcommands: true, run: a.runRelay}, true
 	case "account":
-		return a.runAccount(ctx, args[1:])
+		return topLevelCommand{hasSubcommands: true, run: a.runAccount}, true
 	case "config":
-		return a.runConfig(ctx, args[1:])
+		return topLevelCommand{hasSubcommands: true, run: a.runConfig}, true
 	case "doctor", "setup":
-		return a.runNetwork(ctx, args[0], args[1:])
+		return topLevelCommand{hasSubcommands: true, run: func(ctx context.Context, args []string) int {
+			return a.runNetwork(ctx, name, args)
+		}}, true
 	case "resume":
-		return a.runResume(ctx, args[1:])
+		return topLevelCommand{hasSubcommands: true, run: a.runResume}, true
+	case "version":
+		return topLevelCommand{run: func(_ context.Context, args []string) int {
+			return a.runVersion(args)
+		}}, true
 	default:
-		a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactToken(args[0]))
-		a.usage()
-		return ExitUsage
+		return topLevelCommand{}, false
 	}
 }
 
-// runHelpTopic answers "wind help <command>" with that command's own help, the
-// same text "wind <command> --help" prints, by dispatching through Run so the
-// help verb can never drift from the command table. Only the topic token is
-// forwarded: later tokens could be positionals that a command would act on
-// instead of reading as help. An empty or dash-led topic that is not a version
-// token cannot name a command, so it keeps the top-level usage instead of
-// reporting (and echoing) it as an unknown command.
-func (a *App) runHelpTopic(ctx context.Context, topic string) int {
-	if command.IsHelpToken(topic) || (!command.IsVersionToken(topic) && (topic == "" || strings.HasPrefix(topic, "-"))) {
+func (a *App) unknownCommand(name string) int {
+	a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactCommandToken(name))
+	a.usage()
+	return ExitUsage
+}
+
+// runHelp resolves "wind help [command [subcommand]]" without ever invoking a
+// command's execution path: single topics dispatch with "--help", group
+// commands delegate nested topics to their own help verb, and unexpected extra
+// topics on leaf commands fail without echoing user arguments.
+func (a *App) runHelp(ctx context.Context, args []string) int {
+	req, err := command.ParseHelpRequest("help", args)
+	if err != nil {
+		a.writeCompleteLine("help: %v", err)
+		return command.ParseExitCode(err).Int()
+	}
+	if req.Kind == command.HelpTopicSelf {
 		a.usage()
 		return ExitOK
 	}
-	// topic is not a help token, so this cannot re-enter runHelpTopic.
-	return a.Run(ctx, []string{topic, "--help"})
+	target, ok := a.lookupCommand(req.Topic)
+	if !ok {
+		return a.unknownCommand(req.Topic)
+	}
+	if len(req.Rest) == 0 {
+		return target.run(ctx, []string{"--help"})
+	}
+	if !target.hasSubcommands {
+		a.writeCompleteLine("help: %s has no subcommands", req.Topic)
+		return ExitUsage
+	}
+	return target.run(ctx, command.ForwardHelpArgs(req.Rest[0], req.Rest[1:]...))
 }
 
 func (a *App) runVersion(args []string) int {

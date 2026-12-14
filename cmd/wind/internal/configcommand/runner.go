@@ -215,16 +215,19 @@ func (err configParseError) Error() string {
 func (err configParseError) Unwrap() error { return err.cause }
 
 func parse(args []string) (importRequest, error) {
-	if len(args) > 0 && command.IsHelpToken(args[0]) {
-		return importRequest{}, command.ErrHelp
-	}
 	if len(args) == 0 {
 		return importRequest{}, configParseError{showUsage: true}
+	}
+	if command.IsHelpFlag(args[0]) {
+		return importRequest{}, command.ErrHelp
+	}
+	if args[0] == "help" {
+		return importRequest{}, parseConfigHelp(args[1:])
 	}
 	if args[0] != "import" {
 		return importRequest{}, configParseError{
 			label:     "config",
-			cause:     fmt.Errorf("unknown action %q", command.RedactToken(args[0])),
+			cause:     fmt.Errorf("unknown action %q", command.RedactCommandToken(args[0])),
 			showUsage: true,
 		}
 	}
@@ -256,4 +259,28 @@ func parse(args []string) (importRequest, error) {
 	}
 	request.source = paths[0]
 	return request, nil
+}
+
+func parseConfigHelp(args []string) error {
+	req, err := command.ParseHelpRequest("config help", args)
+	if err != nil {
+		return configParseError{label: "config help", cause: err}
+	}
+	if req.Kind == command.HelpTopicSelf {
+		return command.ErrHelp
+	}
+	if req.Topic != "import" {
+		return configParseError{
+			label:     "config",
+			cause:     fmt.Errorf("unknown action %q", command.RedactCommandToken(req.Topic)),
+			showUsage: true,
+		}
+	}
+	if len(req.Rest) > 0 {
+		return configParseError{
+			label: "config help",
+			cause: errors.New("config import has no subcommands"),
+		}
+	}
+	return command.ErrHelp
 }

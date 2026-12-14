@@ -50,6 +50,75 @@ func RedactToken(token string) string {
 	return prefix + "#<redacted>"
 }
 
+// RedactCommandToken prepares an unrecognized command, action, or target token
+// for error output. In addition to RedactToken's URL fragment stripping, it
+// omits any value attached with "=" on a dash-led token so mistyped flags like
+// "--key=<secret>" or "--password-stdin=<secret>" never echo their secret.
+func RedactCommandToken(token string) string {
+	if strings.HasPrefix(token, "-") {
+		if prefix, _, hasEquals := strings.Cut(token, "="); hasEquals {
+			return RedactToken(prefix) + "=<redacted>"
+		}
+	}
+	return RedactToken(token)
+}
+
+// HelpTopicKind classifies the result of parsing arguments after a "help" verb.
+type HelpTopicKind uint8
+
+const (
+	// HelpTopicSelf reports that the caller asked for this command's own help
+	// ("help", "help -h", "help --help", "help --", or "help help").
+	HelpTopicSelf HelpTopicKind = iota
+	// HelpTopicTarget reports that the caller named a subcommand topic
+	// (Topic followed by any Rest tokens).
+	HelpTopicTarget
+)
+
+// HelpRequest is the parsed outcome of a "help" verb invocation.
+type HelpRequest struct {
+	Kind  HelpTopicKind
+	Topic string
+	Rest  []string
+}
+
+// ParseHelpRequest parses arguments following a "help" verb (for example, the
+// tokens after "wind help" or "wind relay help"). Help accepts only standard
+// help flags (-h/-help/--help), "--", and positional topic names. Unknown
+// options fail without echoing attached secret values.
+func ParseHelpRequest(label string, args []string) (HelpRequest, error) {
+	topics, err := ParseInterleaved(NewFlagSet(label), args)
+	if err != nil {
+		if errors.Is(err, ErrHelp) {
+			return HelpRequest{Kind: HelpTopicSelf}, nil
+		}
+		return HelpRequest{}, err
+	}
+	if len(topics) == 0 {
+		return HelpRequest{Kind: HelpTopicSelf}, nil
+	}
+	if topics[0] == "help" {
+		if len(topics) > 1 {
+			return HelpRequest{}, OptionError("help has no subcommands")
+		}
+		return HelpRequest{Kind: HelpTopicSelf}, nil
+	}
+	return HelpRequest{
+		Kind:  HelpTopicTarget,
+		Topic: topics[0],
+		Rest:  topics[1:],
+	}, nil
+}
+
+// ForwardHelpArgs packages already-parsed subcommand topic tokens for a nested
+// "help" verb. The leading "--" ensures tokens that survived an outer "--"
+// cannot be reinterpreted as options by the child help parser.
+func ForwardHelpArgs(topic string, rest ...string) []string {
+	forwarded := make([]string, 0, len(rest)+3)
+	forwarded = append(forwarded, "help", "--", topic)
+	return append(forwarded, rest...)
+}
+
 // NewFlagSet creates a FlagSet with a discard-only output sink because all wind
 // diagnostics flow through LineOutput and TerminalCanvas rather than raw stderr.
 func NewFlagSet(name string) *flag.FlagSet {

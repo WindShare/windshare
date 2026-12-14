@@ -169,19 +169,22 @@ func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
 	if cmd != "doctor" && cmd != "setup" {
 		return options, networkParseError{
 			label: command.Name,
-			cause: fmt.Errorf("unknown command %q", command.RedactToken(cmd)),
+			cause: fmt.Errorf("unknown command %q", command.RedactCommandToken(cmd)),
 		}
 	}
 	if len(args) == 0 {
 		return options, networkParseError{}
 	}
-	if command.IsHelpToken(args[0]) {
+	if command.IsHelpFlag(args[0]) {
 		return options, command.ErrHelp
+	}
+	if args[0] == "help" {
+		return options, parseNetworkHelp(cmd, args[1:])
 	}
 	if args[0] != "network" {
 		return options, networkParseError{
 			label: cmd,
-			cause: fmt.Errorf("unknown target %q", command.RedactToken(args[0])),
+			cause: fmt.Errorf("unknown target %q", command.RedactCommandToken(args[0])),
 		}
 	}
 	label := cmd + " network"
@@ -205,6 +208,30 @@ func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
 		}
 	}
 	return options, nil
+}
+
+func parseNetworkHelp(cmd string, args []string) error {
+	label := cmd + " help"
+	req, err := command.ParseHelpRequest(label, args)
+	if err != nil {
+		return networkParseError{label: label, cause: err}
+	}
+	if req.Kind == command.HelpTopicSelf {
+		return command.ErrHelp
+	}
+	if req.Topic != "network" {
+		return networkParseError{
+			label: cmd,
+			cause: fmt.Errorf("unknown target %q", command.RedactCommandToken(req.Topic)),
+		}
+	}
+	if len(req.Rest) > 0 {
+		return networkParseError{
+			label: label,
+			cause: fmt.Errorf("%s network has no subcommands", cmd),
+		}
+	}
+	return command.ErrHelp
 }
 
 func IsInteractive(input io.Reader, output io.Writer) bool {

@@ -89,22 +89,14 @@ func writePrimaryBytes(dst io.Writer, payload []byte) error {
 }
 
 // IsHelpFlag reports whether token is a standard flag-style help spelling.
+// Help flags always print the current command's usage without consuming
+// following tokens; the "help" verb is parsed separately via ParseHelpRequest.
 func IsHelpFlag(token string) bool {
 	return token == "-h" || token == "-help" || token == "--help"
-}
-
-// IsHelpToken reports whether token is a help verb or flag spelling.
-func IsHelpToken(token string) bool {
-	return token == "help" || IsHelpFlag(token)
 }
 
 // IsVersionFlag reports whether token is a standard flag-style version spelling.
 // Lowercase -v is intentionally excluded because subcommands reserve it for --verbose.
 func IsVersionFlag(token string) bool {
 	return token == "-V" || token == "-version" || token == "--version"
-}
-
-// IsVersionToken reports whether token is a version verb or flag spelling.
-func IsVersionToken(token string) bool {
-	return token == "version" || IsVersionFlag(token)
 }

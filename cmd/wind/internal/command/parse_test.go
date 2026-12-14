@@ -21,34 +21,28 @@ func (output *recordedLines) String() string {
 	return strings.Join(output.lines, "\n")
 }
 
-func TestHelpTokenClassification(t *testing.T) {
+func TestHelpFlagClassification(t *testing.T) {
 	for _, token := range []string{"-h", "-help", "--help"} {
-		if !IsHelpFlag(token) || !IsHelpToken(token) {
+		if !IsHelpFlag(token) {
 			t.Fatalf("%q was not recognized as a help flag", token)
 		}
 	}
-	if IsHelpFlag("help") || !IsHelpToken("help") {
-		t.Fatal("help verb classification was wrong")
-	}
-	for _, token := range []string{"", "status", "-v", "--json", "--"} {
-		if IsHelpFlag(token) || IsHelpToken(token) {
-			t.Fatalf("%q was misclassified as help", token)
+	for _, token := range []string{"", "help", "status", "-v", "--json", "--"} {
+		if IsHelpFlag(token) {
+			t.Fatalf("%q was misclassified as a help flag", token)
 		}
 	}
 }
 
-func TestVersionTokenClassification(t *testing.T) {
+func TestVersionFlagClassification(t *testing.T) {
 	for _, token := range []string{"-V", "-version", "--version"} {
-		if !IsVersionFlag(token) || !IsVersionToken(token) {
+		if !IsVersionFlag(token) {
 			t.Fatalf("%q was not recognized as a version flag", token)
 		}
 	}
-	if IsVersionFlag("version") || !IsVersionToken("version") {
-		t.Fatal("version verb classification was wrong")
-	}
-	for _, token := range []string{"", "-v", "--verbose", "--version=1", "help", "--"} {
-		if IsVersionFlag(token) || IsVersionToken(token) {
-			t.Fatalf("%q was misclassified as version", token)
+	for _, token := range []string{"", "version", "-v", "--verbose", "--version=1", "help", "--"} {
+		if IsVersionFlag(token) {
+			t.Fatalf("%q was misclassified as a version flag", token)
 		}
 	}
 }
@@ -69,6 +63,86 @@ func TestRedactTokenStripsURLFragments(t *testing.T) {
 		if got := RedactToken(tc.input); got != tc.want {
 			t.Fatalf("RedactToken(%q) = %q, want %q", tc.input, got, tc.want)
 		}
+	}
+}
+
+func TestRedactCommandTokenStripsAttachedFlagSecretsAndFragments(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"not-a-command", "not-a-command"},
+		{"-v", "-v"},
+		{"--key=SECRET_VALUE", "--key=<redacted>"},
+		{"-k=SECRET_VALUE", "-k=<redacted>"},
+		{"--=SECRET_VALUE", "--=<redacted>"},
+		{"--flag#frag=SECRET_VALUE", "--flag#<redacted>=<redacted>"},
+		{"--flag=val#SECRET_FRAG", "--flag=<redacted>"},
+		{"https://ws.example/id?a=1#secret", "https://ws.example/id?a=1#<redacted>"},
+	}
+	for _, tc := range tests {
+		if got := RedactCommandToken(tc.input); got != tc.want {
+			t.Fatalf("RedactCommandToken(%q) = %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestParseHelpRequest(t *testing.T) {
+	for _, args := range [][]string{
+		nil,
+		{"-h"},
+		{"-help"},
+		{"--help"},
+		{"help"},
+		{"--"},
+		{"--", "help"},
+		{"get", "--help"},
+	} {
+		req, err := ParseHelpRequest("help", args)
+		if err != nil || req.Kind != HelpTopicSelf {
+			t.Fatalf("args=%q got (%+v, %v), want HelpTopicSelf", args, req, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		args      []string
+		wantTopic string
+		wantRest  []string
+	}{
+		{[]string{"get"}, "get", nil},
+		{[]string{"--", "get"}, "get", nil},
+		{[]string{"relay", "add"}, "relay", []string{"add"}},
+		{[]string{"--", "-V"}, "-V", nil},
+		{[]string{""}, "", nil},
+		{[]string{"-"}, "-", nil},
+	} {
+		req, err := ParseHelpRequest("help", tc.args)
+		if err != nil || req.Kind != HelpTopicTarget || req.Topic != tc.wantTopic || !slices.Equal(req.Rest, tc.wantRest) {
+			t.Fatalf("args=%q got (%+v, %v), want topic=%q rest=%q", tc.args, req, err, tc.wantTopic, tc.wantRest)
+		}
+	}
+
+	for _, tc := range []struct {
+		args    []string
+		wantErr string
+	}{
+		{[]string{"-v"}, `unknown option "-v"`},
+		{[]string{"--version"}, `unknown option "--version"`},
+		{[]string{"--key=SECRET_CANARY"}, `unknown option "--key"`},
+		{[]string{"---bad=SECRET_CANARY"}, `invalid option syntax "---bad="`},
+		{[]string{"help", "extra"}, "help has no subcommands"},
+	} {
+		_, err := ParseHelpRequest("help", tc.args)
+		if err == nil || ParseExitCode(err) != ExitUsage || err.Error() != tc.wantErr {
+			t.Fatalf("args=%q err=%v exit=%v want=%q", tc.args, err, ParseExitCode(err), tc.wantErr)
+		}
+		if strings.Contains(err.Error(), "SECRET_CANARY") {
+			t.Fatalf("args=%q leaked secret: %v", tc.args, err)
+		}
+	}
+
+	if got := ForwardHelpArgs("relay", "add"); !slices.Equal(got, []string{"help", "--", "relay", "add"}) {
+		t.Fatalf("ForwardHelpArgs = %q", got)
 	}
 }
 
