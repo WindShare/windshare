@@ -620,4 +620,42 @@ describe('portal release download recommendation', () => {
       .toBe('curl -fsSL https://ws.ourworld.top/get-wind.sh | sh')
     expect(buildQuickInstallCommand({ platform: 'windows', arch: 'amd64' })).toBeUndefined()
   })
+
+  it('deduplicates canonical extensions when checking whether an asset target has multiple formats', () => {
+    const linuxTarget = { kind: 'desktop', platform: 'linux', arch: 'amd64' } as const
+    const sameFormatVariants = collectReleaseDownloads('v0.2.0', [
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
+      'windshare-desktop-v0.2.0-linux-x64.DEB',
+    ])
+    expect(sameFormatVariants.assets).toHaveLength(2)
+    expect(hasMultipleFormatsForAsset(sameFormatVariants.assets, linuxTarget)).toBe(false)
+
+    const macCliSameFormat = collectReleaseDownloads('v0.2.0', [
+      'windshare-v0.2.0-darwin-arm64.tar.gz',
+      'windshare-v0.2.0-macos-arm64.TAR.GZ',
+    ])
+    expect(macCliSameFormat.assets).toHaveLength(2)
+    expect(hasMultipleFormatsForAsset(macCliSameFormat.assets, {
+      kind: 'cli',
+      platform: 'macos',
+      arch: 'arm64',
+    })).toBe(false)
+
+    expect(hasMultipleFormatsForAsset([
+      ...sameFormatVariants.assets,
+      {
+        kind: 'desktop',
+        platform: 'linux',
+        arch: 'amd64',
+        filename: 'windshare-desktop-v0.2.0-linux-amd64',
+        href: '/downloads/v0.2.0/windshare-desktop-v0.2.0-linux-amd64',
+      },
+    ], linuxTarget)).toBe(false)
+
+    const distinctFormats = collectReleaseDownloads('v0.2.0', [
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
+      'windshare-desktop-v0.2.0-linux-AMD64.TAR.GZ',
+    ])
+    expect(hasMultipleFormatsForAsset(distinctFormats.assets, linuxTarget)).toBe(true)
+  })
 })

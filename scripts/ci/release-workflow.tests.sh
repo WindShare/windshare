@@ -147,9 +147,16 @@ assert_job_precedes "$workflow" desktop-linux \
 assert_contains "$ci" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_contains "$ci" './scripts/ci/windows/smoke-desktop-installer.ps1'
 assert_contains "$ci" 'linux-desktop-build-image-v1-'
+assert_contains "$ci" "if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'"
 assert_contains "$ci" 'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
 assert_contains "$ci" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$ci" '--deb-images ubuntu:22.04'
+assert_job_precedes "$ci" desktop-linux \
+  'Save Linux desktop baseline Docker image' \
+  'Remove temporary Linux desktop baseline Docker image archive'
+assert_job_precedes "$ci" desktop-linux \
+  'Remove temporary Linux desktop baseline Docker image archive' \
+  'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
 assert_job_precedes "$ci" desktop-linux \
   'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check' \
   'bash scripts/ci/linux/desktop/smoke-installer.sh'
