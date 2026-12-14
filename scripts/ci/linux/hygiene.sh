@@ -63,6 +63,9 @@ bash .github/actions/setup-browser/install-dependencies.tests.sh
 echo "-- Linux desktop container proxy and Go environment contracts"
 bash scripts/ci/linux/desktop/image.tests.sh
 
+echo "-- Linux desktop installer smoke audit contracts"
+bash scripts/ci/linux/desktop/smoke-installer.tests.sh
+
 echo "-- Frozen Unicode Go tables"
 node scripts/unicode15/generate-go.mjs --check
 

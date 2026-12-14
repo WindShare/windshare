@@ -172,14 +172,22 @@ version_le() {
   [[ "$(printf '%s\n%s\n' "$lhs" "$rhs" | sort -V | tail -n 1)" == "$rhs" ]]
 }
 
-# Check any libc6 (>= X.Y) lower bound declared by dpkg-shlibdeps, including Debian revisions.
+# Require at least one versioned libc6 (>= X.Y) lower bound from dpkg-shlibdeps so
+# silent fallback to unversioned FALLBACK_DEB_DEPENDS cannot slip past PR CI, and
+# enforce max-glibc (including Debian revisions).
+libc6_bounds=0
 while IFS= read -r bound; do
   [[ -n "$bound" ]] || continue
+  libc6_bounds=$((libc6_bounds + 1))
   if ! version_le "$bound" "$max_glibc"; then
     echo "DEBIAN/control libc6 bound ($bound) exceeds max-glibc ($max_glibc): $actual_deps" >&2
     exit 1
   fi
-done < <({ grep -oE 'libc6 \(>= [0-9]+\.[0-9]+(\.[0-9]+)?([~+-][^)]+)?\)' <<< "$actual_deps" || true; } | sed -E 's/.*>= ([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')
+done < <({ grep -oE '(^|[,|][[:space:]]*)libc6(:[a-z0-9-]+)? \(>= [0-9]+\.[0-9]+(\.[0-9]+)?([~+-][^)]+)?\)' <<< "$actual_deps" || true; } | sed -E 's/.*>= ([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')
+if (( libc6_bounds == 0 )); then
+  echo "DEBIAN/control missing versioned libc6 (>= ...) bound (dpkg-shlibdeps may have fallen back): $actual_deps" >&2
+  exit 1
+fi
 
 unpack_dir="$(mktemp -d)"
 trap 'rm -rf -- "$unpack_dir"' EXIT

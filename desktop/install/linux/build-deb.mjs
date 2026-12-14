@@ -9,14 +9,13 @@ import { normalizeDirectoryPermissions, warnShadowingUserInstallSh, writeDesktop
 const SAFE_DEB_FILENAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,175}\.deb$/u;
 const HOMEPAGE_URL = 'https://github.com/WindShare/windshare';
 
-// Complete fallback matching `gpui-pre-linux` (Wayland + X11 + font-kit + Vulkan)
-// used when `dpkg-shlibdeps` is unavailable on the packaging host.
+// Runtime fallback matching `gpui-pre-linux` (X11/xkbcommon + Vulkan; text rendering
+// uses pure-Rust `cosmic-text` and Wayland stays optionally dlopen'd) when
+// `dpkg-shlibdeps` is unavailable on the packaging host.
 export const FALLBACK_DEB_DEPENDS = [
   'libc6',
   'libgcc-s1',
   'libvulkan1',
-  'libfontconfig1',
-  'libfreetype6',
   'libxkbcommon0',
   'libxkbcommon-x11-0',
   'libxcb1',
@@ -69,6 +68,9 @@ async function resolveDebDepends(workDir, binaries, id, { requireShlibDeps = fal
     const parsed = parseShlibDeps(result.stdout ?? '');
     if (parsed) {
       // `libvulkan1` is dlopen'd by wgpu/ash rather than DT_NEEDED, so ensure it stays listed.
+      // `libwayland-client0` stays intentionally optional via dlopen (so pure-X11 installs
+      // do not pull Wayland), and `gpui-pre-linux` renders text via pure-Rust `cosmic-text`
+      // without loading `libfontconfig1` or `libfreetype6` at runtime.
       const depends = /\blibvulkan1\b/u.test(parsed) ? parsed : `${parsed}, libvulkan1`;
       console.log(JSON.stringify({
         event: 'linux_deb_depends_resolved',

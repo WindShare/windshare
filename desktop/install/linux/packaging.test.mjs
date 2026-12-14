@@ -135,10 +135,11 @@ test('Debian shlibdeps parser and fallback cover GPUI Linux runtime libraries', 
     'libc6 (>= 2.34), libxcb1',
   );
   assert.equal(parseShlibDeps('other=value\n'), null);
-  for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1', 'libfontconfig1', 'libfreetype6',
+  for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1',
     'libxkbcommon0', 'libxkbcommon-x11-0', 'libxcb1']) {
     assert.ok(FALLBACK_DEB_DEPENDS.includes(pkg), `missing fallback dependency ${pkg}`);
   }
+  assert.doesNotMatch(FALLBACK_DEB_DEPENDS, /\b(libfontconfig1|libfreetype6)\b/u);
 });
 
 test('Unified shadow checks cover deb postinst and install.sh without eval or variable leakage', async () => {
