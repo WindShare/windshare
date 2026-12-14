@@ -26,17 +26,17 @@ require (
 	// TerminalCanvas clips only at grapheme boundaries and measures combining,
 	// East Asian wide, and emoji clusters in terminal display cells.
 	github.com/rivo/uniseg v0.4.7
-	golang.org/x/mod v0.38.0
+	golang.org/x/mod v0.42.0
 	// Capability and relay hosts share IDNA compatibility mapping; pinning x/net
 	// directly also holds the audited security floor.
-	golang.org/x/net v0.57.0
+	golang.org/x/net v0.64.0
 	// The Windows test runner verifies handle-owned leases and named-pipe guards at
 	// the OS boundary; this dependency is test-harness-only and already in the graph.
-	golang.org/x/sys v0.47.0
+	golang.org/x/sys v0.50.0
 	// Destructive resume confirmation must distinguish a real terminal from pipes,
 	// files, and other redirected character devices on every supported platform.
-	golang.org/x/term v0.45.0
-	golang.org/x/text v0.40.0
+	golang.org/x/term v0.48.0
+	golang.org/x/text v0.44.0
 )
 
 require (
@@ -54,6 +54,6 @@ require (
 	github.com/pion/turn/v5 v5.1.3 // indirect
 	github.com/wlynxg/anet v0.0.5 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
-	golang.org/x/crypto v0.54.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
 )
