@@ -25,8 +25,8 @@ type Config struct {
 }
 
 // Canvas serializes complete lines around at most one dynamic progress line.
-// Writer failures are observable through Err but deliberately never returned
-// from rendering calls, so diagnostics cannot become transfer authority.
+// Diagnostic failures are observable through Err and never decide transfers.
+// Prompt also returns delivery failures because input depends on the prompt.
 type Canvas struct {
 	mu           sync.Mutex
 	writer       io.Writer
@@ -95,7 +95,10 @@ func (canvas *Canvas) Insert(lines []Line) {
 	if canvas.disabledLocked() || len(lines) == 0 {
 		return
 	}
+	canvas.insertLocked(lines, canvas.writer.Write)
+}
 
+func (canvas *Canvas) insertLocked(lines []Line, write func([]byte) (int, error)) {
 	capabilities := canvas.capabilities.Snapshot()
 	dynamic := dynamicAvailable(capabilities)
 	var output bytes.Buffer
@@ -114,7 +117,7 @@ func (canvas *Canvas) Insert(lines []Line) {
 		output.WriteString(clearTerminalLine)
 		canvas.renderProgressLocked(&output, canvas.active, capabilities)
 	}
-	if canvas.writeLocked(output.Bytes()) && !dynamic {
+	if canvas.commitLocked(output.Bytes(), write) && !dynamic {
 		canvas.hasActive = false
 	}
 }
@@ -195,10 +198,14 @@ func renderSpans(output *bytes.Buffer, spans []Span, capabilities Capabilities) 
 }
 
 func (canvas *Canvas) writeLocked(payload []byte) bool {
+	return canvas.commitLocked(payload, canvas.writer.Write)
+}
+
+func (canvas *Canvas) commitLocked(payload []byte, write func([]byte) (int, error)) bool {
 	if len(payload) == 0 {
 		return true
 	}
-	written, err := canvas.writer.Write(payload)
+	written, err := write(payload)
 	if err != nil {
 		canvas.err = err
 		return false

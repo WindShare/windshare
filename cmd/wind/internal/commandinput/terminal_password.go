@@ -20,7 +20,7 @@ type fileTerminal struct{ *os.File }
 // ReadTerminalPassword invokes prompt with echo already disabled. On cancellation,
 // the caller must stop using input as for Read. A pending read may outlive the
 // prompt, but it never changes terminal settings.
-func ReadTerminalPassword(ctx context.Context, input *os.File, prompt func()) ([]byte, error) {
+func ReadTerminalPassword(ctx context.Context, input *os.File, prompt func() error) ([]byte, error) {
 	if input == nil {
 		return nil, ErrInputUnavailable
 	}
@@ -29,7 +29,7 @@ func ReadTerminalPassword(ctx context.Context, input *os.File, prompt func()) ([
 	return readTerminalPassword(ctx, fileTerminal{input}, prompt)
 }
 
-func readTerminalPassword(ctx context.Context, terminal passwordTerminal, prompt func()) (secret []byte, err error) {
+func readTerminalPassword(ctx context.Context, terminal passwordTerminal, prompt func() error) (secret []byte, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -47,9 +47,15 @@ func readTerminalPassword(ctx context.Context, terminal passwordTerminal, prompt
 
 	// Only the caller owns the mode. Read can return before its worker even starts.
 	if prompt != nil {
-		prompt()
+		if err := prompt(); err != nil {
+			return nil, fmt.Errorf("display password prompt: %w", err)
+		}
 	}
-	return Read(ctx, func() ([]byte, error) { return readPasswordLine(ctx, terminal) })
+	secret, err = Read(ctx, func() ([]byte, error) { return readPasswordLine(ctx, terminal) })
+	if errors.Is(err, io.EOF) {
+		return nil, errors.New("password entry canceled")
+	}
+	return secret, err
 }
 
 // Read one byte at a time so a paste cannot consume the next command. Unix
@@ -63,9 +69,8 @@ func readPasswordLine(ctx context.Context, input io.Reader) ([]byte, error) {
 			return nil, err
 		}
 		if _, err := io.ReadFull(input, key[:]); err != nil {
-			if errors.Is(err, io.EOF) && len(secret) > 0 {
-				return secret, nil
-			}
+			// Only Enter confirms an interactive password. EOF can follow
+			// a partial line, including during a password change.
 			clear(secret)
 			return nil, err
 		}

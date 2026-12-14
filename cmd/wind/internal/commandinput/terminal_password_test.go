@@ -63,12 +63,26 @@ func TestTerminalPasswordSetupFailuresDoNotPrompt(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	terminal := &testTerminal{prepareErr: errors.New("get mode failed")}
-	unexpected := func() { t.Fatal("prompt shown without password mode") }
+	unexpected := func() error {
+		t.Fatal("prompt shown without password mode")
+		return nil
+	}
 	if _, err := readTerminalPassword(ctx, terminal, unexpected); !errors.Is(err, context.Canceled) || terminal.entries != 0 {
 		t.Fatalf("pre-cancelled prompt err=%v, entries=%d", err, terminal.entries)
 	}
 	if _, err := readTerminalPassword(t.Context(), terminal, unexpected); !errors.Is(err, terminal.prepareErr) || terminal.restores != 0 {
 		t.Fatalf("setup failure err=%v, restores=%d", err, terminal.restores)
+	}
+}
+
+func TestTerminalPasswordPromptFailure(t *testing.T) {
+	promptErr := errors.New("prompt unavailable")
+	restoreErr := errors.New("restore failed")
+	// No reader: a failed prompt must not start a read, even with a live context.
+	terminal := &testTerminal{restoreErr: restoreErr}
+	secret, err := readTerminalPassword(t.Context(), terminal, func() error { return promptErr })
+	if secret != nil || !errors.Is(err, promptErr) || !errors.Is(err, restoreErr) || terminal.restores != 1 {
+		t.Fatalf("failed prompt returned %d bytes, err=%v, restores=%d", len(secret), err, terminal.restores)
 	}
 }
 
@@ -89,10 +103,11 @@ func TestTerminalPasswordRestoreFailure(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			terminal := &testTerminal{Reader: tc.input, restoreErr: restoreErr}
-			secret, err := readTerminalPassword(ctx, terminal, func() {
+			secret, err := readTerminalPassword(ctx, terminal, func() error {
 				if tc.cancel {
 					cancel()
 				}
+				return nil
 			})
 			if secret != nil || !errors.Is(err, restoreErr) || terminal.restores != 1 {
 				t.Fatalf("restore failure returned %d bytes, err=%v, restores=%d", len(secret), err, terminal.restores)
@@ -113,7 +128,7 @@ func TestPasswordLine(t *testing.T) {
 		{"empty", enter, "", "", nil},
 		{"preserve spaces and next line", " a b " + enter + "next", " a b ", "next", nil},
 		{"backspace", "\bA你\bB" + enter, "AB", "", nil},
-		{"partial EOF", "abc", "abc", "", nil},
+		{"partial EOF", "abc", "", "", io.EOF},
 		{"empty EOF", "", "", "", io.EOF},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

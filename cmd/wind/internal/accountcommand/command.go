@@ -39,10 +39,17 @@ type Service interface {
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 
+// Output keeps diagnostics best-effort. A password prompt must reach the
+// user before we accept input and must not delay terminal restoration.
+type Output interface {
+	command.LineOutput
+	WritePrompt(context.Context, string) error
+}
+
 type Runner struct {
 	Service    Service
 	Input      io.Reader
-	Output     command.LineOutput
+	Output     Output
 	JSONOutput io.Writer
 }
 
@@ -309,8 +316,11 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if !ok || !term.IsTerminal(int(input.Fd())) {
 		return "", usageError{message: "Account: use --password-stdin when input is redirected"}
 	}
-	secret, err := commandinput.ReadTerminalPassword(ctx, input, func() {
-		runner.writeLines("Password:")
+	if runner.Output == nil {
+		return "", command.ErrOutputUnavailable
+	}
+	secret, err := commandinput.ReadTerminalPassword(ctx, input, func() error {
+		return runner.Output.WritePrompt(ctx, "Password:")
 	})
 	defer clear(secret)
 	if err != nil {

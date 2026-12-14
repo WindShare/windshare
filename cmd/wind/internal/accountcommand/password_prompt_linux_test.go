@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/engine/account"
 	"golang.org/x/sys/unix"
 )
 
@@ -54,7 +55,12 @@ func terminalMode(t *testing.T, terminal *os.File) unix.Termios {
 
 type onPasswordPrompt func()
 
-func (prompt onPasswordPrompt) WriteLines(...string) { prompt() }
+func (onPasswordPrompt) WriteLines(...string) {}
+
+func (prompt onPasswordPrompt) WritePrompt(context.Context, string) error {
+	prompt()
+	return nil
+}
 
 func TestPasswordPromptCancellationRestoresTerminalEcho(t *testing.T) {
 	_, slave := openPTY(t)
@@ -111,6 +117,29 @@ func TestPasswordPromptImmediateCancellation(t *testing.T) {
 	}
 	if terminalMode(t, slave) != original {
 		t.Fatal("terminal mode changed after immediate cancellation")
+	}
+}
+
+func TestPasswordPromptEOFDoesNotSubmitPartialPassword(t *testing.T) {
+	master, slave := openPTY(t)
+	original := terminalMode(t, slave)
+	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
+	runner := Runner{Service: service, Input: slave, Output: onPasswordPrompt(func() {
+		// In canonical mode the first EOF releases the pending bytes. The
+		// second makes the next read return EOF without an Enter key.
+		eof := original.Cc[unix.VEOF]
+		if _, err := master.Write(append([]byte("unfinished password"), eof, eof)); err != nil {
+			t.Fatal(err)
+		}
+	})}
+	ctx, cancel := context.WithTimeout(t.Context(), promptDeadline)
+	defer cancel()
+	err := runner.setPassword(ctx, "alice", false)
+	if err == nil || ctx.Err() != nil || service.action != "" {
+		t.Fatalf("partial password err=%v, ctx=%v, action=%q", err, ctx.Err(), service.action)
+	}
+	if terminalMode(t, slave) != original {
+		t.Fatal("terminal mode changed after EOF")
 	}
 }
 
