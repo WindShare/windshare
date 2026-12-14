@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=installation.sh
 source "$SCRIPT_DIR/installation.sh"
 select_installation uninstall "$@"
@@ -20,9 +20,9 @@ if [[ "$RECORD" != managed ]]; then
   fi
   if [[ -n "$peer" ]]; then
     if [[ "$MODE" == user ]]; then
-      note="a system installation exists at $peer. Run: sudo \"$0\" --system"
+      note="a system installation exists at $peer. Run: $(installation_command "$SCRIPT_DIR/uninstall.sh" system)"
     else
-      note="a user installation exists at $peer. Run without sudo: \"$0\" --user"
+      note="a user installation exists at $peer. Run without sudo: $(installation_command "$SCRIPT_DIR/uninstall.sh" user)"
     fi
     if [[ "$AUTO" == 1 ]]; then fail "No $MODE installation of WindShare ($CHANNEL) found, but $note"; fi
     echo "Note: $note" >&2

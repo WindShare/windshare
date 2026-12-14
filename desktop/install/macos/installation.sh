@@ -22,6 +22,31 @@ read_identity() {
      "$BIN_NAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ && "$INSTALL_MODE" =~ ^(archive|user|system)$ ]]
 }
 
+set_system_root() {
+  SYSTEM_ROOT="${DESTDIR:-}"
+  [[ -z "$SYSTEM_ROOT" || "$SYSTEM_ROOT" == /* ]] || fail "Expected an absolute DESTDIR."
+  while [[ "$SYSTEM_ROOT" == */ ]]; do SYSTEM_ROOT="${SYSTEM_ROOT%/}"; done
+  # mkdir -p can make a missing component followed by .. resolve back to /
+  # after the privilege check. Only the suffix after the last .. may be new.
+  local path="$SYSTEM_ROOT/"
+  if [[ "$path" == */../* && ! -d "${path%/../*}/.." ]]; then
+    fail "Cannot resolve parent directories in DESTDIR: $SYSTEM_ROOT"
+  fi
+  if [[ "$SYSTEM_ROOT" -ef / ]]; then SYSTEM_ROOT=""; fi
+}
+
+# A command copied to a new terminal must retain the target even without the
+# original environment. Only a live system installation calls for sudo.
+installation_command() {
+  local script="$1" scope="$2"
+  if [[ -n "$SYSTEM_ROOT" ]]; then
+    printf 'DESTDIR=%q ' "$SYSTEM_ROOT"
+  elif [[ "$scope" == system ]]; then
+    printf 'sudo '
+  fi
+  printf '%q --%s' "$script" "$scope"
+}
+
 select_installation() {
   local operation="$1" requested="" uid
   shift
@@ -50,18 +75,23 @@ select_installation() {
     if [[ "$uid" -eq 0 ]]; then MODE=system; else MODE=user; fi
   fi
 
-  SYSTEM_ROOT="${DESTDIR:-}"
-  SYSTEM_ROOT="${SYSTEM_ROOT%/}"
+  set_system_root
+  set_paths "$MODE" "${HOME:-}"
+  trace "operation=$operation source=$INSTALL_MODE auto=$AUTO version=$VERSION"
+  # A valid receipt proves ownership of the target, even if this script came
+  # from a backup. Check the directory before suggesting a privileged retry.
+  if [[ "$INSTALL_MODE" != archive && ! "$SCRIPT_DIR" -ef "$SUPPORT" ]]; then
+    trace "operation=$operation action=refused reason=uninstaller_directory_mismatch"
+    fail "This uninstaller belongs to $SCRIPT_DIR. Refusing to uninstall from $SUPPORT. Check HOME and DESTDIR."
+  fi
   if [[ -z "$SYSTEM_ROOT" ]]; then
     if [[ "$MODE" == system && "$uid" -ne 0 ]]; then
-      fail "System $operation requires root privileges. Run: sudo \"$0\" --system"
+      fail "System $operation requires root privileges. Run: $(installation_command "$SCRIPT_DIR/$operation.sh" "$MODE")"
     elif [[ "$MODE" == user && "$uid" -eq 0 ]]; then
-      fail "User $operation must be run as your user account, not with sudo. Run: \"$0\" --user"
+      fail "User $operation must be run as your user account, not with sudo. Run: $(installation_command "$SCRIPT_DIR/$operation.sh" "$MODE")"
     fi
   fi
   if [[ "$MODE" == system ]]; then umask 022; fi
-  set_paths "$MODE" "${HOME:-}"
-  trace "operation=$operation auto=$AUTO version=$VERSION"
 }
 
 # A slash-only home would alias user applications and receipts with system ones.
@@ -100,7 +130,7 @@ digest() { "${SHA256[@]}" | cut -d ' ' -f 1; }
 # Include new files and empty directories, but ignore timestamps and quarantine metadata.
 bundle_digest() (
   [[ -d "$1" && ! -L "$1" ]] || return 1
-  cd "$1" || return 1
+  cd -P -- "$1" || return 1
   export LC_ALL=C
   local unsupported
   unsupported="$(find . ! -type f ! -type d -print)" || return 1
@@ -113,7 +143,7 @@ bundle_digest() (
 
 SUPPORT_FILES=(install.meta installation.sh uninstall.sh)
 support_digest() (
-  cd "$1" || return 1
+  cd -P -- "$1" || return 1
   local file
   for file in "${SUPPORT_FILES[@]}"; do regular "$file" || return 1; done
   "${SHA256[@]}" "${SUPPORT_FILES[@]}" | digest

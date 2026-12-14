@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -40,7 +40,7 @@ async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'windshare-macos-'));
   t.after(() => remove(root));
   const home = join(root, "user's home");
-  const dest = join(root, 'dest');
+  const dest = join(root, "packager's stage");
   const tools = join(root, 'tools');
   // CI separately runs the signed package through the real macOS tools.
   const stub = (name, body) => put(join(tools, name), '#!/bin/sh\nset -eu\n' + body + '\n', 0o755);
@@ -81,7 +81,7 @@ async function fixture(t) {
       FAIL_AT: '', INTERRUPT_AFTER: '', KILL_FROM: '', KILL_TO: '', KILL_CLEANUP: '', CONTENDER: '',
       PATH: tools + ':' + process.env.PATH, ...overrides,
     };
-    const result = spawnSync('bash', [script, ...args], { env, encoding: 'utf8', timeout: 10_000 });
+    const result = spawnSync('bash', [script, ...args], { cwd: root, env, encoding: 'utf8', timeout: 10_000 });
     assert.ifError(result.error);
     if (env.KILL_FROM || env.KILL_TO || env.KILL_CLEANUP) assert.equal(result.signal, 'SIGKILL', result.stderr);
     assert.equal(result.status === 0, succeeds, [script, result.stdout, result.stderr].join('\n'));
@@ -113,21 +113,20 @@ printf '%s|%s|%s\\n' "$WINDSHARE_MACOS_CLI_LAUNCH" "$1" "$2"
       activation: join(data, 'desktop', id.channel, 'supershare'),
     };
   }
-  return { root, home, run, archive, user: paths('user'), system: paths('system'), paths };
+  return { root, home, dest, run, archive, user: paths('user'), system: paths('system'), paths };
 }
 
 test('macOS installs a standalone, scope-bound uninstaller and a runnable launcher', posix, async t => {
   const { home, run, archive, user, system } = await fixture(t);
   const pkg = await archive();
-  run(pkg.install, ['--system']);
-  run(pkg.install, ['--user']);
+  const systemInstall = run(pkg.install, ['--system']);
+  const userInstall = run(pkg.install, ['--user']);
   assert.match(run(system.uninstall, ['--user'], {}, false), /Refusing --user.*system installation/);
   assert.match(run(user.uninstall, ['--system'], {}, false), /Refusing --system.*user installation/);
-  if (process.getuid() === 0) {
-    assert.match(run(user.uninstall, [], { DESTDIR: '' }, false), /not with sudo/);
-  } else {
-    assert.match(run(system.uninstall, [], { DESTDIR: '' }, false), /System uninstall requires root/);
-    assert.match(run(pkg.install, ['--system'], { DESTDIR: '' }, false), /System install requires root/);
+  for (const scope of [system, user]) {
+    const message = run(scope.uninstall, [], { DESTDIR: '' }, false);
+    assert.match(message, /DESTDIR/);
+    assert.doesNotMatch(message, /Run: sudo/);
   }
   // The generated launcher must use the real home, without the staging prefix.
   const runnable = bundleFiles(join(home, 'Applications', development.appName)).exe;
@@ -140,10 +139,63 @@ test('macOS installs a standalone, scope-bound uninstaller and a runnable launch
   assert.match(await read(system.cli), /exec '\/Applications\/WindShare Dev\.app\/Contents\/MacOS\/windshare'/);
   await remove(pkg.dir);
   await remove(system.app);
-  run(system.uninstall);
-  run(user.uninstall);
+  // A copied command must work in a fresh terminal, even when the staging root needs quoting.
+  for (const output of [systemInstall, userInstall]) {
+    const command = output.match(/^Remove with: (.+)$/m)?.[1];
+    assert.match(command, /^DESTDIR=/);
+    run('-c', [command], { DESTDIR: '' });
+  }
   for (const scope of [user, system]) {
     for (const path of [scope.cli, scope.app, scope.support]) assert.equal(existsSync(path), false, path);
+  }
+});
+
+test('macOS refuses a backup uninstaller but accepts aliases of the installed directory', posix, async t => {
+  const { root, dest, run, archive, user } = await fixture(t);
+  const pkg = await archive();
+  run(pkg.install, ['--user']);
+  await put(user.activation, 'active');
+  const original = await snapshotUserInstallation(user);
+  const backup = join(root, 'backup');
+  await cp(user.support, backup, { recursive: true });
+  // The kernel follows a symlink before resolving .., even if Bash's logical
+  // working directory would place the script back in the live installation.
+  await mkdir(join(backup, 'child'));
+  const link = join(user.support, 'linked-child');
+  await symlink(join(backup, 'child'), link);
+  for (const script of [join(backup, 'uninstall.sh'), `${link}/../uninstall.sh`]) {
+    const message = run(script, [], {}, false);
+    assert.ok(message.includes(backup) && message.includes(user.support), message);
+    assert.deepEqual(await snapshotUserInstallation(user), original);
+  }
+  await rm(link);
+
+  const alias = join(root, 'stage-alias');
+  await symlink(dest, alias);
+  run(user.uninstall, [], { DESTDIR: `${alias}///` });
+  assert.equal(existsSync(user.app), false);
+  assert.equal(existsSync(user.receipt), false);
+});
+
+test('macOS requires absolute staging paths and applies live privileges to root aliases', posix, async t => {
+  const { root, run, archive } = await fixture(t);
+  const pkg = await archive();
+  // Stop before any writes to the live system even if a privilege check regresses.
+  await remove(join(pkg.dir, development.appName));
+  for (const DESTDIR of ['relative', '-option']) {
+    assert.match(run(pkg.install, ['--user'], { DESTDIR }, false), /absolute DESTDIR/);
+    assert.match(run(pkg.uninstall, ['--system'], { DESTDIR }, false), /absolute DESTDIR/);
+  }
+  const unresolved = `${root}/missing/../stage`;
+  assert.match(run(pkg.install, ['--user'], { DESTDIR: unresolved }, false), /Cannot resolve.*DESTDIR/);
+  const alias = join(root, 'root-alias');
+  await symlink('/', alias);
+  const isRoot = process.getuid() === 0;
+  for (const DESTDIR of ['', '/', '///', '/.', '/..', alias]) {
+    for (const [script, operation] of [[pkg.install, 'install'], [pkg.uninstall, 'uninstall']]) {
+      const message = run(script, [isRoot ? '--user' : '--system'], { DESTDIR }, false);
+      assert.match(message, isRoot ? /not with sudo/ : new RegExp(`System ${operation} requires root`));
+    }
   }
 });
 
@@ -242,11 +294,12 @@ test('macOS activation follows the user and channel, independent of installation
   if (process.getuid() !== 0) {
     assert.match(run(pkg.uninstall, [], {}, false), /No user installation.*system installation exists/);
   }
-  assert.match(run(pkg.uninstall, ['--user']), /nothing to remove[\s\S]*system installation exists/);
+  assert.match(run(pkg.uninstall, ['--user']), /nothing to remove[\s\S]*system installation exists.*Run: DESTDIR=/);
   assert.equal(await read(user.activation), 'active');
   run(pkg.install, ['--user']);
   run(rel.install, ['--user']);
-  run(user.uninstall);
+  run(pkg.uninstall, ['--user']);
+  assert.equal(existsSync(user.app), false);
   assert.equal(await read(user.activation), 'active');
   assert.ok(existsSync(system.app));
   run(system.uninstall);
