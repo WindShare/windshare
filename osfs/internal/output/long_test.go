@@ -33,7 +33,7 @@ func TestLongNativeOrdinaryRestartResumesLargeStreamingFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -94,7 +94,7 @@ func TestLongNativeOrdinaryRestartResumesLargeStreamingFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -149,7 +149,7 @@ func TestLongNativeOrdinaryRestartReusesPublishedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -191,7 +191,7 @@ func TestLongNativeOrdinaryRestartReusesPublishedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())

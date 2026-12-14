@@ -636,10 +636,10 @@ func TestPreparationReplacementFailureClassifiesNetworkAndShareStopPrecedence(t 
 	}
 
 	observation := getObservation{observationState: &observationState{}}
-	if step := reportGetOutputAdmissionFailure(observation, transferfault.Wrap(sessionTransport, relayset.ErrReceiverWaitExpired)); step != stepNetworkFailure {
+	if step := reportGetOutputAdmissionFailure(observation, "", transferfault.Wrap(sessionTransport, relayset.ErrReceiverWaitExpired)); step != stepNetworkFailure {
 		t.Fatalf("session transport admission step = %v, want stepNetworkFailure", step)
 	}
-	if step := reportGetOutputAdmissionFailure(observation, transferfault.Wrap(outputIO, errors.New("disk full"))); step != stepLocalFailure {
+	if step := reportGetOutputAdmissionFailure(observation, "", transferfault.Wrap(outputIO, errors.New("disk full"))); step != stepLocalFailure {
 		t.Fatalf("output admission step = %v, want stepLocalFailure", step)
 	}
 
@@ -865,7 +865,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 		for _, tc := range causes {
 			t.Run(tc.name, func(t *testing.T) {
 				observation := getObservation{observationState: &observationState{}}
-				step := reportGetOutputAdmissionFailure(observation, tc.err)
+				step := reportGetOutputAdmissionFailure(observation, "", tc.err)
 				if step != stepSourceDrift {
 					t.Fatalf("step = %v, want stepSourceDrift", step)
 				}
@@ -897,7 +897,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 
 	t.Run("non-stale catalog fault remains local retryable preparation failure", func(t *testing.T) {
 		observation := getObservation{observationState: &observationState{}}
-		step := reportGetOutputAdmissionFailure(observation, transferfault.Wrap(catalogUnavailable, errors.New("permission")))
+		step := reportGetOutputAdmissionFailure(observation, "", transferfault.Wrap(catalogUnavailable, errors.New("permission")))
 		if step != stepLocalFailure {
 			t.Fatalf("step = %v, want stepLocalFailure", step)
 		}
@@ -913,7 +913,7 @@ func TestPreparationSourceChangedPreservesDriftAndNonRetryability(t *testing.T) 
 
 	t.Run("share stop and cleanup failures stay orthogonal to preparation source drift", func(t *testing.T) {
 		observation := getObservation{observationState: &observationState{}}
-		step := reportGetOutputAdmissionFailure(observation, transferfault.Wrap(catalogStale, errors.New("stale")))
+		step := reportGetOutputAdmissionFailure(observation, "", transferfault.Wrap(catalogStale, errors.New("stale")))
 		step, enriched := enrichPreparationFailure(step, observation.failureSnapshot(), preparationFailureEvidence{
 			peerStop: peerStop,
 		})

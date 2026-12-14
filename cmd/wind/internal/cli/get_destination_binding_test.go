@@ -22,7 +22,7 @@ type failingBindOutputAuthority struct {
 	err error
 }
 
-func (authority failingBindOutputAuthority) BindDestination(context.Context) error {
+func (authority failingBindOutputAuthority) PrepareDestination(context.Context) error {
 	return authority.err
 }
 
@@ -232,6 +232,18 @@ func TestReceiveRendersSealedDestinationBindingReasons(t *testing.T) {
 			want:       `Error: Output directory "` + outDir + `" is in use by another program. Close the program using it and retry.`,
 		},
 		{
+			name:       "get destination changed",
+			command:    []string{"get", "-o", outDir},
+			diagnostic: output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: output.DestinationBindingChanged, Fault: ownershipFault},
+			want:       `Error: Output directory "` + outDir + `" changed before it could be used. Verify the path and retry, or choose another directory with -o.`,
+		},
+		{
+			name:       "get invalid path",
+			command:    []string{"get", "-o", outDir},
+			diagnostic: output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: output.DestinationBindingInvalidPath, Fault: ownershipFault},
+			want:       `Error: Output directory "` + outDir + `" is not a valid directory path. Choose a valid directory path with -o.`,
+		},
+		{
 			name:       "get unclassified probe failure avoids not-found claim",
 			command:    []string{"get", "-o", outDir},
 			diagnostic: output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: ownershipFault},
@@ -251,5 +263,45 @@ func TestReceiveRendersSealedDestinationBindingReasons(t *testing.T) {
 				t.Fatalf("stderr=%q, want %q", stderr, tc.want)
 			}
 		})
+	}
+}
+
+func TestGetDoesNotCreateMissingOutputDirWhenConnectFails(t *testing.T) {
+	base := t.TempDir()
+	outDir := filepath.Join(base, "never-created", "nested")
+	capability := newGetOutputPreparationCapability(t, "wss://relay.example")
+	encoded, err := capability.URL("https://app.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dialed bool
+	var stderr bytes.Buffer
+	app := &App{Stderr: &stderr}
+	app.receiverDial = func(context.Context, engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+		dialed = true
+		return nil, errors.New("relay unavailable")
+	}
+	code := app.Run(t.Context(), []string{"get", "--wait-timeout", "1ms", "-o", outDir, encoded})
+	if code == ExitOK || !dialed {
+		t.Fatalf("exit=%d dialed=%t stderr=%q; want failure after preflight and dial attempt", code, dialed, stderr.String())
+	}
+	if _, err := os.Lstat(filepath.Join(base, "never-created")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed get left missing -o directory behind: err=%v", err)
+	}
+}
+
+func TestGetRejectsInvalidWindowsDeferredOutputPathBeforeDialing(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific reserved/colon path rules")
+	}
+	base := t.TempDir()
+	outDir := filepath.Join(base, "never-created", "backup-16:30")
+	stderr := runReceiveWithUnusableOutput(t, []string{"get", "-o", outDir}, nil)
+	want := `Error: Output directory "` + outDir + `" is not a valid directory path. Choose a valid directory path with -o.`
+	if !strings.Contains(stderr, want) {
+		t.Fatalf("stderr=%q, want %q", stderr, want)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "never-created")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("invalid deferred -o created parent directory: err=%v", err)
 	}
 }

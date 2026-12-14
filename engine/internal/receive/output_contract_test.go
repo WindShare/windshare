@@ -41,7 +41,7 @@ func TestPortableOutputDestinationIsOnlyAnOpaqueDisplayLabel(t *testing.T) {
 func TestOutputAdmissionFailureClassifiesOwnedStatesWithoutNetworkSideEffects(t *testing.T) {
 	for _, cause := range []error{errGetOutputOperationAlreadyRunning, errGetOutputOperationNeedsAttention, errGetOutputOperationAmbiguous, errGetOutputReservationContract, context.Canceled} {
 		observation, _ := newTestObservation(t)
-		code := reportGetOutputAdmissionFailure(observation, cause)
+		code := reportGetOutputAdmissionFailure(observation, "", cause)
 		failure := observation.failureSnapshot()
 		if code == stepReady || (failure.Cause == nil && failure.Code == 0) {
 			t.Fatalf("cause=%v code=%v failure=%+v", cause, code, failure)

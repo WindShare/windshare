@@ -18,6 +18,7 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -192,7 +193,7 @@ func (id resultRootIdentity) validFor(kind receivecontract.ContainerEntryKind) b
 	case receivecontract.ContainerEntryResultRoot:
 		switch id.Method {
 		case rootByNativeID:
-			return id.NativeID.valid()
+			return id.NativeID.Valid()
 		case rootByMarker, rootByReservation:
 			return id.NativeID == ""
 		}
@@ -319,7 +320,7 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 		return err
 	}
 	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 ||
-		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.valid()) {
+		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.Valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
 	delete(s.partials, rec.Path)
@@ -560,8 +561,8 @@ func readBoundedJournalLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
 // replaying file-level progress entries. Callers that need mutable lifecycle
 // state, full integrity validation, or per-file checkpoints must use
 // readJournalState.
-func readJournalHeader(opDir *Dir) (taskHeader, error) {
-	f, err := openJournalHeaderFile(opDir)
+func readJournalHeader(opDir *containerfs.Dir) (taskHeader, error) {
+	f, err := containerfs.OpenChildFileRetry(opDir, journalFileName, os.O_RDONLY, 0, containerfs.OpenRetryShort)
 	if err != nil {
 		return taskHeader{}, err
 	}
@@ -597,7 +598,7 @@ func readJournalHeader(opDir *Dir) (taskHeader, error) {
 // enforces that its OperationID matches the enclosing scratch directory name.
 // Binding directory identity and journal OperationID together ensures each
 // per-directory task.lock protects only its own public output reservation.
-func readVerifiedJournalHeader(opDir *Dir, expectedOpID receivecontract.OperationID) (taskHeader, error) {
+func readVerifiedJournalHeader(opDir *containerfs.Dir, expectedOpID receivecontract.OperationID) (taskHeader, error) {
 	header, err := readJournalHeader(opDir)
 	if err != nil {
 		return taskHeader{}, err
@@ -613,8 +614,8 @@ func readVerifiedJournalHeader(opDir *Dir, expectedOpID receivecontract.Operatio
 // mid-write crash, even if the JSON payload and CRC happen to be intact) are
 // treated as an uncommitted torn tail to be truncated before appending.
 // Corruption in earlier lines or a missing meta header returns errJournalCorrupt.
-func readJournalState(opDir *Dir) (journalState, int64, error) {
-	f, err := openChildFile(opDir, journalFileName, os.O_RDONLY, 0)
+func readJournalState(opDir *containerfs.Dir) (journalState, int64, error) {
+	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDONLY, 0)
 	if err != nil {
 		return newJournalState(), 0, err
 	}

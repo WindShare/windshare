@@ -27,6 +27,8 @@ func TestUnixPlatformDestinationBindingClassification(t *testing.T) {
 		{"probe EDQUOT", bindingStepProbeDestination, unix.EDQUOT, DestinationBindingNoSpace},
 		{"probe ENOENT (procfs)", bindingStepProbeDestination, unix.ENOENT, 0},
 		{"open EACCES", bindingStepOpenContainer, unix.EACCES, DestinationBindingAccessDenied},
+		{"open ENAMETOOLONG", bindingStepOpenContainer, unix.ENAMETOOLONG, DestinationBindingInvalidPath},
+		{"probe ENAMETOOLONG stays unclassified", bindingStepProbeDestination, unix.ENAMETOOLONG, 0},
 		{"probe EIO", bindingStepProbeDestination, unix.EIO, DestinationBindingIO},
 	}
 	for _, tc := range cases {

@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -38,7 +39,7 @@ type journalFile interface {
 // taskJournal owns append-only persistence and compaction for one operation.
 type taskJournal struct {
 	mu             sync.Mutex
-	opDir          *Dir
+	opDir          *containerfs.Dir
 	file           journalFile
 	offset         int64
 	tailDirty      bool
@@ -50,11 +51,11 @@ type taskJournal struct {
 	appendHook     func(kind string) error
 }
 
-func createTaskJournal(opDir *Dir, meta taskMeta, now func() time.Time) (*taskJournal, error) {
+func createTaskJournal(opDir *containerfs.Dir, meta taskMeta, now func() time.Time) (*taskJournal, error) {
 	if now == nil {
 		now = time.Now
 	}
-	f, err := openChildFile(opDir, journalFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +78,7 @@ func createTaskJournal(opDir *Dir, meta taskMeta, now func() time.Time) (*taskJo
 	return j, nil
 }
 
-func openTaskJournal(opDir *Dir, expectedOpID receivecontract.OperationID, now func() time.Time) (*taskJournal, error) {
+func openTaskJournal(opDir *containerfs.Dir, expectedOpID receivecontract.OperationID, now func() time.Time) (*taskJournal, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -90,7 +91,7 @@ func openTaskJournal(opDir *Dir, expectedOpID receivecontract.OperationID, now f
 	if state.meta.Intent.OperationID() != expectedOpID {
 		return nil, errJournalOperationMismatch
 	}
-	f, err := openChildFile(opDir, journalFileName, os.O_RDWR, privateFileMode)
+	f, err := containerfs.OpenChildFile(opDir, journalFileName, os.O_RDWR, privateFileMode)
 	if err != nil {
 		return nil, err
 	}
@@ -417,39 +418,41 @@ func (j *taskJournal) compactLocked() error {
 	}
 
 	const tmpName = "state.log.compact"
-	_ = removeChild(j.opDir, tmpName, false)
-	tmp, err := openChildFile(j.opDir, tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	_ = containerfs.RemoveChild(j.opDir, tmpName, false)
+	tmp, err := containerfs.OpenChildFile(j.opDir, tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		return err
 	}
 	if _, err := tmp.Write(buf.Bytes()); err != nil {
 		_ = tmp.Close()
-		_ = removeChild(j.opDir, tmpName, false)
+		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		_ = removeChild(j.opDir, tmpName, false)
+		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = removeChild(j.opDir, tmpName, false)
+		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
 		return err
 	}
 	// Close old file handle before replacing so Windows permits overwrite rename.
 	if err := j.file.Close(); err != nil {
 		j.file = nil
-		_ = removeChild(j.opDir, tmpName, false)
+		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
 		return err
 	}
 	j.file = nil
-	renameErr := replaceChild(j.opDir, tmpName, journalFileName)
+	renameErr := containerfs.ReplaceChild(j.opDir, tmpName, journalFileName)
 	if renameErr != nil {
-		_ = removeChild(j.opDir, tmpName, false)
+		_ = containerfs.RemoveChild(j.opDir, tmpName, false)
 	} else {
 		_ = j.opDir.Sync()
 	}
-	reopened, reopenErr := reopenJournalFile(j.opDir)
+	reopened, reopenErr := containerfs.OpenChildFileRetry(
+		j.opDir, journalFileName, os.O_RDWR, privateFileMode, containerfs.OpenRetryStandard,
+	)
 	if reopenErr != nil {
 		return errors.Join(renameErr, reopenErr)
 	}
@@ -490,31 +493,31 @@ func partFileName(fileID catalog.FileID, locatorDigest transfer.MaterializationL
 // last ensures a transient lock on a .part file leaves the operation
 // identifiable for CLI retry, while inspectOperationDir recognizes an empty
 // leftover <opID> directory as cleanup-pending if the final rmdir fails.
-func removeOperationDirectory(ctrlDir *Dir, opDirName string) error {
+func removeOperationDirectory(ctrlDir *containerfs.Dir, opDirName string) error {
 	return removeChildTreeDeferred(ctrlDir, opDirName, journalFileName)
 }
 
-func isEmptyDir(dir *Dir) (bool, error) {
-	names, err := readDirNames(dir)
+func isEmptyDir(dir *containerfs.Dir) (bool, error) {
+	names, err := containerfs.ReadDirNames(dir)
 	if err != nil {
 		return false, err
 	}
 	return len(names) == 0, nil
 }
 
-func removeChildTree(parent *Dir, name string) error {
+func removeChildTree(parent *containerfs.Dir, name string) error {
 	return removeChildTreeDeferred(parent, name, "")
 }
 
-func removeChildTreeDeferred(parent *Dir, name, deferChild string) error {
-	dir, err := openChildDir(parent, name)
+func removeChildTreeDeferred(parent *containerfs.Dir, name, deferChild string) error {
+	dir, err := containerfs.OpenChildDir(parent, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	names, err := readDirNames(dir)
+	names, err := containerfs.ReadDirNames(dir)
 	if err != nil {
 		return errors.Join(err, dir.Close())
 	}
@@ -536,30 +539,30 @@ func removeChildTreeDeferred(parent *Dir, name, deferChild string) error {
 	if removeErr != nil {
 		return removeErr
 	}
-	return removeChild(parent, name, true)
+	return containerfs.RemoveChild(parent, name, true)
 }
 
-func removeChildEntry(dir *Dir, child string) error {
-	kind, _, statErr := lstatChild(dir, child)
+func removeChildEntry(dir *containerfs.Dir, child string) error {
+	kind, _, statErr := containerfs.LstatChild(dir, child)
 	if statErr != nil {
 		return statErr
 	}
 	switch kind {
-	case EntryAbsent:
+	case containerfs.EntryAbsent:
 		return nil
-	case EntryDirectory:
+	case containerfs.EntryDirectory:
 		return removeChildTree(dir, child)
-	case EntryOther:
+	case containerfs.EntryOther:
 		// On Windows a directory junction reports EntryOther but requires
 		// FILE_DIRECTORY_FILE deletion; try non-directory first, then directory.
-		if err := removeChild(dir, child, false); err != nil {
+		if err := containerfs.RemoveChild(dir, child, false); err != nil {
 			if errors.Is(err, ErrUnsafeNamespace) {
-				return removeChild(dir, child, true)
+				return containerfs.RemoveChild(dir, child, true)
 			}
 			return err
 		}
 		return nil
 	default:
-		return removeChild(dir, child, false)
+		return containerfs.RemoveChild(dir, child, false)
 	}
 }

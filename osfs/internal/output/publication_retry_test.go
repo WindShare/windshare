@@ -12,6 +12,7 @@ import (
 
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const retrySeed = 0x51
@@ -68,7 +69,7 @@ func (d *displacedDownload) reopen(t *testing.T, size uint64) {
 		t.Fatal(err)
 	}
 	d.auth = auth
-	if err = auth.BindDestination(ctx); err != nil {
+	if err = auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
@@ -201,7 +202,7 @@ func TestPublicationRetryFileIDChange(t *testing.T) {
 		if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.(*fileTransaction).stage.close(); err != nil {
+		if err := tx.(*fileTransaction).stage.Close(); err != nil {
 			t.Fatal(err)
 		}
 		d.reopen(t, 2)
@@ -311,7 +312,7 @@ func TestPublicationRetryFailedFirstWrite(t *testing.T) {
 	tx := d.begin(t, 0).(*fileTransaction)
 	// A negative offset fails deterministically after the exclusive create,
 	// without requiring a full disk or platform-specific error injection.
-	if err := tx.stage.writeAt([]byte{1}, -1); err == nil {
+	if err := tx.stage.WriteAt([]byte{1}, -1, privateFileMode); err == nil {
 		t.Fatal("invalid write succeeded")
 	}
 	d.reopen(t, 1)
@@ -411,7 +412,7 @@ func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
 			}
 			// Lose the writer before Accept or Pause can flush any more bytes.
 			// Reopen must use the first range, not the uncheckpointed prefix.
-			if err := tx.stage.close(); err != nil {
+			if err := tx.stage.Close(); err != nil {
 				t.Fatal(err)
 			}
 			d.reopen(t, tc.size)
@@ -524,7 +525,7 @@ func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
 	d.reopen(t, 0)
 	tx := d.begin(t, 0)
 	injected := errors.New("cannot identify writer")
-	d.auth.identifyFile = func(*os.File) (nativeObjectID, error) { return "", injected }
+	d.auth.identifyFile = func(*os.File) (containerfs.NativeObjectID, error) { return "", injected }
 	if _, err := tx.Commit(t.Context()); !errors.Is(err, injected) {
 		t.Fatalf("commit error = %v, want identity failure", err)
 	}

@@ -643,6 +643,8 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         "unsupported_filesystem",
         "in_use",
         "io",
+        "changed",
+        "invalid_path",
     ] {
         let failure = Failure {
             destination_binding: Some(reason.into()),

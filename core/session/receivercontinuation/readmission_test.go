@@ -50,7 +50,7 @@ func testTransferReadmission(t *testing.T, changeStage func(string) error) {
 		t.Fatal(err)
 	}
 	defer output.Close()
-	if err := output.BindDestination(ctx); err != nil {
+	if err := output.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	rules, _ := transfer.NewSelectionRules(true, nil)

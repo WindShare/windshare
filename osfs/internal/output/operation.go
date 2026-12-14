@@ -14,6 +14,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 // OperationRetirement reports the on-disk retirement state of an operation's
@@ -38,10 +39,10 @@ type Operation struct {
 	authority *Authority
 	intent    transfer.ReceiveIntent
 	opDirName string
-	opDir     *Dir
-	resultDir *Dir // container root for SingleFile; reserved dir for ResultRoot
-	ownsRes   bool // true when resultDir is distinct from authority.root and must be closed
-	taskLock  *FileLock
+	opDir     *containerfs.Dir
+	resultDir *containerfs.Dir // container root for SingleFile; reserved dir for ResultRoot
+	ownsRes   bool             // true when resultDir is distinct from authority.root and must be closed
+	taskLock  *containerfs.FileLock
 	journal   *taskJournal
 
 	summaryMu       sync.Mutex
@@ -96,7 +97,11 @@ func (a *Authority) createOrClaimUnderDirLock(
 	artifact receivecontract.ArtifactSpec,
 	layout receivecontract.DirectoryTreeLayout,
 ) (*Operation, claimedTask, error) {
-	dirLock, err := acquireDirLock(a.root)
+	if err := a.materializeRootLocked(ctx); err != nil {
+		a.stopDeferredBindingLocked()
+		return nil, claimedTask{}, err
+	}
+	dirLock, err := containerfs.AcquireDirLock(a.root)
 	if err != nil {
 		return nil, claimedTask{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "lock destination directory", err)
 	}
@@ -143,7 +148,7 @@ func (a *Authority) createOrClaimUnderDirLock(
 	rollbackReservation := func() {
 		if ownsRes {
 			_ = resDir.Close()
-			_ = removeChild(a.root, reservation.PhysicalName(), true)
+			_ = containerfs.RemoveChild(a.root, reservation.PhysicalName(), true)
 		}
 	}
 	plan, err := receivecontract.NewDirectTreePlan(artifact, reservation)
@@ -170,7 +175,7 @@ func (a *Authority) createOrClaimUnderDirLock(
 
 func (a *Authority) recheckAutomaticCreateUnderDirLock(
 	ctx context.Context,
-	ctrlDir *Dir,
+	ctrlDir *containerfs.Dir,
 	selection transfer.SelectionSpec,
 ) (claimedTask, error) {
 	matches, err := a.findAutomaticMatchesLocked(ctrlDir, selection.Digest(), "create_operation", FailureCreate)
@@ -269,9 +274,9 @@ func (a *Authority) settleCreateRecheckLookupLocked(lookup ActiveLookup) error {
 
 func (a *Authority) initializeOperationDirLocked(
 	ctx context.Context,
-	ctrlDir *Dir,
+	ctrlDir *containerfs.Dir,
 	intent transfer.ReceiveIntent,
-	resDir *Dir,
+	resDir *containerfs.Dir,
 	ownsRes bool,
 ) (*Operation, error) {
 	var identity resultRootIdentity
@@ -283,15 +288,15 @@ func (a *Authority) initializeOperationDirLocked(
 		}
 	}
 	opDirName := hex.EncodeToString(intent.OperationID().Bytes())
-	if err := mkdirChild(ctrlDir, opDirName, privateDirMode); err != nil {
+	if err := containerfs.MkdirChild(ctrlDir, opDirName, privateDirMode); err != nil {
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "create operation directory", err)
 	}
-	opDir, err := openChildDir(ctrlDir, opDirName)
+	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
 		_ = removeOperationDirectory(ctrlDir, opDirName)
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "open operation directory", err)
 	}
-	taskLock, _, err := acquireLockFile(opDir, taskLockFileName, false)
+	taskLock, _, err := containerfs.AcquireLockFile(opDir, taskLockFileName, false)
 	if err != nil {
 		_ = opDir.Close()
 		_ = removeOperationDirectory(ctrlDir, opDirName)
@@ -346,8 +351,8 @@ func (a *Authority) reserveTopLevelLocked(
 	artifact receivecontract.ArtifactSpec,
 	layout receivecontract.DirectoryTreeLayout,
 	authorityRef receivecontract.AuthorityRef,
-	ctrlDir *Dir,
-) (receivecontract.DestinationReservation, *Dir, bool, error) {
+	ctrlDir *containerfs.Dir,
+) (receivecontract.DestinationReservation, *containerfs.Dir, bool, error) {
 	switch layout.Kind() {
 	case receivecontract.DirectoryTreeResultRoot:
 		rootLayout, ok := layout.ResultRoot()
@@ -377,10 +382,10 @@ func (a *Authority) reserveNamedEntryLocked(
 	resID receivecontract.DestinationReservationID,
 	artifact receivecontract.ArtifactSpec,
 	authorityRef receivecontract.AuthorityRef,
-	ctrlDir *Dir,
+	ctrlDir *containerfs.Dir,
 	entryKind receivecontract.ContainerEntryKind,
 	requestedName string,
-) (receivecontract.DestinationReservation, *Dir, bool, error) {
+) (receivecontract.DestinationReservation, *containerfs.Dir, bool, error) {
 	claimed, err := a.existingTopLevelClaimsLocked(ctrlDir)
 	if err != nil {
 		return receivecontract.DestinationReservation{}, nil, false, err
@@ -413,7 +418,7 @@ func (a *Authority) reserveNamedEntryLocked(
 		if err != nil {
 			if ownsRes {
 				_ = resDir.Close()
-				_ = removeChild(a.root, physical, true)
+				_ = containerfs.RemoveChild(a.root, physical, true)
 			}
 			return receivecontract.DestinationReservation{}, nil, false, err
 		}
@@ -435,28 +440,28 @@ func (a *Authority) reserveNamedEntryLocked(
 func (a *Authority) claimPublicEntryLocked(
 	entryKind receivecontract.ContainerEntryKind,
 	physical string,
-) (resDir *Dir, ownsRes bool, collided bool, err error) {
+) (resDir *containerfs.Dir, ownsRes bool, collided bool, err error) {
 	switch entryKind {
 	case receivecontract.ContainerEntryResultRoot:
-		err = mkdirChild(a.root, physical, publicDirMode)
+		err = containerfs.MkdirChild(a.root, physical, publicDirMode)
 		if errors.Is(err, ErrNamespaceCollision) || errors.Is(err, fs.ErrExist) {
 			return nil, false, true, nil
 		}
 		if err != nil {
 			return nil, false, false, err
 		}
-		resDir, err = openChildDir(a.root, physical)
+		resDir, err = containerfs.OpenChildDir(a.root, physical)
 		if err != nil {
-			_ = removeChild(a.root, physical, true)
+			_ = containerfs.RemoveChild(a.root, physical, true)
 			return nil, false, false, err
 		}
 		return resDir, true, false, nil
 	case receivecontract.ContainerEntrySingleFile:
-		kind, _, err := lstatChild(a.root, physical)
+		kind, _, err := containerfs.LstatChild(a.root, physical)
 		if err != nil {
 			return nil, false, false, err
 		}
-		if kind != EntryAbsent {
+		if kind != containerfs.EntryAbsent {
 			return nil, false, true, nil
 		}
 		return a.root, false, false, nil
@@ -471,7 +476,7 @@ func (a *Authority) claimPublicEntryLocked(
 // resume; checking every retained reservation prevents another file or folder
 // task from claiming the same top-level name (including case-folded aliases on
 // Windows/macOS).
-func (a *Authority) existingTopLevelClaimsLocked(ctrlDir *Dir) (map[string]struct{}, error) {
+func (a *Authority) existingTopLevelClaimsLocked(ctrlDir *containerfs.Dir) (map[string]struct{}, error) {
 	claimed := make(map[string]struct{})
 	err := a.scanOperationHeadersLocked(ctrlDir, "create_operation", FailureCreate, func(_ receivecontract.OperationID, header taskHeader) {
 		if res, ok := header.Intent.MaterializationPlan().DestinationReservation(); ok && !res.IsZero() {
@@ -598,10 +603,10 @@ func (op *Operation) closeResources() error {
 }
 
 func (op *Operation) retirementHooks() operationRetirementHooks {
-	return op.retirementHooksWith(setDirModifiedTime)
+	return op.retirementHooksWith(containerfs.SetDirModifiedTime)
 }
 
-func (op *Operation) retirementHooksWith(restoreTime func(*Dir, time.Time) error) operationRetirementHooks {
+func (op *Operation) retirementHooksWith(restoreTime func(*containerfs.Dir, time.Time) error) operationRetirementHooks {
 	hooks := operationRetirementHooks{
 		markCleanupPending: op.markCleanupPendingBestEffort,
 		release:            op.closeResources,
@@ -650,15 +655,15 @@ func (op *Operation) markCleanupPendingBestEffort() {
 	}
 }
 
-func ensureControlDir(root *Dir) (*Dir, error) {
-	if err := mkdirChild(root, ControlDirName, privateDirMode); err != nil &&
+func ensureControlDir(root *containerfs.Dir) (*containerfs.Dir, error) {
+	if err := containerfs.MkdirChild(root, ControlDirName, privateDirMode); err != nil &&
 		!errors.Is(err, ErrNamespaceCollision) && !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
-	return openChildDir(root, ControlDirName)
+	return containerfs.OpenChildDir(root, ControlDirName)
 }
 
-func (a *Authority) ensureAuthorityRef(ctrlDir *Dir) (receivecontract.AuthorityRef, error) {
+func (a *Authority) ensureAuthorityRef(ctrlDir *containerfs.Dir) (receivecontract.AuthorityRef, error) {
 	// Only a complete read can justify repairing an existing identity. A file
 	// that appears after a missing lookup must survive the concurrent create.
 	flags := os.O_RDWR | os.O_CREATE | os.O_EXCL
@@ -685,7 +690,7 @@ func (a *Authority) ensureAuthorityRef(ctrlDir *Dir) (receivecontract.AuthorityR
 		if err != nil {
 			continue
 		}
-		f, err := openChildFile(ctrlDir, authorityIDFile, flags, privateFileMode)
+		f, err := containerfs.OpenChildFile(ctrlDir, authorityIDFile, flags, privateFileMode)
 		if err != nil {
 			return receivecontract.AuthorityRef{}, err
 		}

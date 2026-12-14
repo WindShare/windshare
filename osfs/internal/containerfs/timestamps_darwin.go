@@ -1,6 +1,6 @@
 //go:build darwin
 
-package output
+package containerfs
 
 import (
 	"io/fs"
@@ -16,7 +16,7 @@ import (
 // Darwin's sys/stat.h defines UTIME_OMIT as -2; x/sys does not export it.
 const darwinUtimeOmit = -2
 
-func setFileModifiedTime(handle *os.File, t time.Time) error {
+func SetFileModifiedTime(handle *os.File, t time.Time) error {
 	if handle == nil {
 		return fs.ErrClosed
 	}
@@ -35,7 +35,7 @@ func setFileModifiedTime(handle *os.File, t time.Time) error {
 	return nil
 }
 
-func setDirModifiedTime(d *Dir, t time.Time) error {
+func SetDirModifiedTime(d *Dir, t time.Time) error {
 	if d == nil || d.handle == nil {
 		return fs.ErrClosed
 	}
@@ -89,5 +89,5 @@ var (
 	fsetattrlistAddress uintptr
 )
 
-//go:cgo_import_dynamic windshare_output_futimens futimens "/usr/lib/libSystem.B.dylib"
-//go:cgo_import_dynamic windshare_output_fsetattrlist fsetattrlist "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic windshare_containerfs_futimens futimens "/usr/lib/libSystem.B.dylib"
+//go:cgo_import_dynamic windshare_containerfs_fsetattrlist fsetattrlist "/usr/lib/libSystem.B.dylib"

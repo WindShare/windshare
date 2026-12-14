@@ -115,9 +115,9 @@ func TestPOSIXStabilityPlatformConstructorsAndBinderEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewOutputAuthority error = %v", err)
 	}
-	if err := outputAuth.BindDestination(context.Background()); err != nil {
+	if err := outputAuth.PrepareDestination(context.Background()); err != nil {
 		_ = outputAuth.Close()
-		t.Fatalf("BindDestination error = %v", err)
+		t.Fatalf("PrepareDestination error = %v", err)
 	}
 	_ = outputAuth.Close()
 

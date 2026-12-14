@@ -6,6 +6,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const identitySchemePortableV1 = "portable-witness-v1"
@@ -26,7 +27,7 @@ type traceEvent struct {
 	intentDigest             transfer.ReceiveIntentDigest
 	sessionID                transfer.OutputSessionID
 	fileID                   catalog.FileID
-	capabilities             DestinationCapabilities
+	capabilities             containerfs.Capabilities
 	previousRevision         content.FileRevision
 	currentRevision          content.FileRevision
 	recoveryReason           content.RevisionComparisonReason
@@ -78,8 +79,8 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 				"reason":    diagnostics.Text(ev.capabilities.SafePublishReason),
 			}),
 			"operation_recovery": diagnostics.Object(diagnostics.Fields{
-				"supported": diagnostics.Bool(ev.capabilities.OperationRecovery),
-				"reason":    diagnostics.Text(ev.capabilities.OperationRecoveryReason),
+				"supported": diagnostics.Bool(ev.capabilities.SafePublish),
+				"reason":    diagnostics.Text(ev.capabilities.SafePublishReason),
 			}),
 		})
 	}

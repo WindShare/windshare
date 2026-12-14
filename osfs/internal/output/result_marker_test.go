@@ -14,12 +14,13 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestResultRootEvidenceIsExclusive(t *testing.T) {
 	const root = receivecontract.ContainerEntryResultRoot
 	const file = receivecontract.ContainerEntrySingleFile
-	native := numberedRootIdentity(42)
+	native := resultRootIdentity{Method: rootByNativeID, NativeID: containerfs.NumberedDirIdentity(42).NativeID}
 	for _, tc := range []struct {
 		kind receivecontract.ContainerEntryKind
 		id   resultRootIdentity
@@ -164,7 +165,7 @@ func TestMarkerRetirementToleratesOnlyTimePermissionErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			owner.diagnostics = stream.Sink()
-			hooks := op.retirementHooksWith(func(*Dir, time.Time) error {
+			hooks := op.retirementHooksWith(func(*containerfs.Dir, time.Time) error {
 				if _, statErr := os.Lstat(marker); !errors.Is(statErr, fs.ErrNotExist) {
 					t.Errorf("marker still present at time restoration: %v", statErr)
 				}
@@ -198,7 +199,7 @@ func TestOwnedMarkerRetirementPreservesRootTime(t *testing.T) {
 	_, op, marker := openMarkerReservation(t)
 	path := op.resultDir.Path()
 	when := time.Date(2022, time.April, 8, 10, 0, 0, 0, time.UTC)
-	if err := setDirModifiedTime(op.resultDir, when); err != nil {
+	if err := containerfs.SetDirModifiedTime(op.resultDir, when); err != nil {
 		t.Fatal(err)
 	}
 	if err := op.Discard(t.Context()); err != nil {

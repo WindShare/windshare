@@ -17,6 +17,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestSummarizeNameAdjustmentsFiltersUnpublishedAndCapsDeterministically(t *testing.T) {
@@ -99,7 +100,7 @@ func TestNameAdjustmentsSurviveRestartAndControlDirRetirement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -246,7 +247,7 @@ func TestNameAdjustmentsSurviveRestartAndControlDirRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -338,7 +339,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 	t.Run("failed create skips persist and trace", func(t *testing.T) {
 		t.Parallel()
 		rootPath := t.TempDir()
-		rootDir, _, err := OpenContainer(rootPath, false)
+		rootDir, err := containerfs.OpenExistingContainer(rootPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -358,7 +359,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 		mapper.claims[claimedPhys] = claimedLogical
 
 		boom := errors.New("injected mkdir failure")
-		_, err = mapper.bindDirectory(aliasLogical, rootDir, func(*Dir, string) (*Dir, error) {
+		_, err = mapper.bindDirectory(aliasLogical, rootDir, func(*containerfs.Dir, string) (*containerfs.Dir, error) {
 			return nil, boom
 		}, ensureSubdirNoAlias)
 		if !errors.Is(err, boom) {
@@ -374,7 +375,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 	t.Run("create race advances to next repair attempt", func(t *testing.T) {
 		t.Parallel()
 		rootPath := t.TempDir()
-		rootDir, _, err := OpenContainer(rootPath, false)
+		rootDir, err := containerfs.OpenExistingContainer(rootPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,7 +399,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 		mapper.claims[claimedPhys] = claimedLogical
 
 		calls := 0
-		dir, err := mapper.bindDirectory(aliasLogical, rootDir, func(parent *Dir, name string) (*Dir, error) {
+		dir, err := mapper.bindDirectory(aliasLogical, rootDir, func(parent *containerfs.Dir, name string) (*containerfs.Dir, error) {
 			calls++
 			if calls == 1 {
 				return nil, ErrNamespaceCollision
@@ -425,7 +426,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 	t.Run("persist failure rolls back newly created directory", func(t *testing.T) {
 		t.Parallel()
 		rootPath := t.TempDir()
-		rootDir, _, err := OpenContainer(rootPath, false)
+		rootDir, err := containerfs.OpenExistingContainer(rootPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -464,7 +465,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 	t.Run("reused mapping traces only after reopen succeeds", func(t *testing.T) {
 		t.Parallel()
 		rootPath := t.TempDir()
-		rootDir, _, err := OpenContainer(rootPath, false)
+		rootDir, err := containerfs.OpenExistingContainer(rootPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -489,7 +490,7 @@ func TestBindDirectoryPersistsMappingOnlyAfterCreationAndRollsBack(t *testing.T)
 		}
 
 		openErr := errors.New("injected reopen failure")
-		if _, err := mapper.bindDirectory(aliasLogical, rootDir, createFreshSubdir, func(*Dir, string) (*Dir, error) {
+		if _, err := mapper.bindDirectory(aliasLogical, rootDir, createFreshSubdir, func(*containerfs.Dir, string) (*containerfs.Dir, error) {
 			return nil, openErr
 		}); !errors.Is(err, openErr) {
 			t.Fatalf("failed reopen error = %v, want %v", err, openErr)
@@ -523,7 +524,7 @@ func TestAdmitDirectoryFailureExcludesUncreatedDirectoryFromNameAdjustments(t *t
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
