@@ -95,14 +95,9 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
-// receiveWaitTimeoutGuidance follows the command error of a get or resume retry
-// whose connection wait (the first join, or a reconnect before any transfer
-// result exists) expired. A relay that never answers and a sender that never
-// answers look the same here, so the advice names both checks and offers the
-// wait option only for slow networks. Paused transfer results keep their own reason.
-const receiveWaitTimeoutGuidance = "The relay or the sender did not answer in time. " +
-	"Check that the sender is still sharing and the relay is reachable, then retry; " +
-	"on a slow network, allow more time with --wait-timeout <duration>."
+// A reconnect can time out even when every relay replied to every attempt.
+const ReceiveWaitTimeoutMessage = "Connection timed out. Check that the sender is still sharing and the relay is reachable, then retry. " +
+	"--wait-timeout <duration> sets the wait limit for the first connection and each reconnection."
 
 // Sub-second RetryAfter values (such as relay-core's 250ms lifecycle and
 // admission polling hints) pace automatic client retries rather than human
@@ -194,13 +189,6 @@ func commandFailureMessage(command CommandKind, failure engine.Failure) string {
 	message := failureMessage(failure)
 	if command == CommandShare && (failure.Code == engine.FailureNetworkUnavailable || failure.Code == engine.FailureAccountStorageError) {
 		message += " Alternatively, " + ConfigureRelaysGuidance + "."
-	}
-	// FailureDeadline can come from any context.DeadlineExceeded. Today only the
-	// receiver connection wait reaches this single-line command error before a
-	// transfer job starts; later expiries surface in the paused result's reason.
-	// Revisit this guidance if another deadline can end get or resume retry here.
-	if (command == CommandGet || command == CommandResumeRetry) && failure.Code == engine.FailureDeadline {
-		message += " " + receiveWaitTimeoutGuidance
 	}
 	return message
 }

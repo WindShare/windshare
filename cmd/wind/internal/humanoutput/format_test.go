@@ -34,30 +34,28 @@ func TestDurationFormattersAreDeterministic(t *testing.T) {
 	}
 }
 
-// allFailureCodes is the closed vocabulary that human output must describe.
-var allFailureCodes = []engine.FailureCode{
-	engine.FailureUnexpected, engine.FailureCanceled, engine.FailureDeadline,
-	engine.FailureInvalidInput, engine.FailureNetworkUnavailable, engine.FailureCapabilityInvalid,
-	engine.FailureSelectionMissing, engine.FailureSelectionCollision, engine.FailurePublication,
-	engine.FailureAccountStorageError, engine.FailureRelayRejected, engine.FailureRelayUnavailable,
-	engine.FailureRelayNotFound, engine.FailureRelayStopped, engine.FailureRelayAccessDenied,
-	engine.FailureRelayAnonymousDisallowed,
-	engine.FailureRelayRouteNotFound, engine.FailureShareNotReady, engine.FailureShareStopped, engine.FailureDirectUnavailable,
-	engine.FailureDirectPolicy, engine.FailureDirectBusy,
-	engine.FailureSourceUnavailable, engine.FailureSourceChanged, engine.FailureSourceMissing,
-	engine.FailureSourceAccessDenied, engine.FailureSourceUnsupported, engine.FailureSourceCloudPlaceholder,
-	engine.FailureSourceOmitted, engine.FailureSourceInvalidName, engine.FailureSourceFilesystemRoot,
-	engine.FailureCatalogUnavailable, engine.FailureSessionFailed, engine.FailureOutputFailed,
-	engine.FailureOutputNoSpace, engine.FailureDestinationBinding,
-	engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
-	engine.FailureOutputNeedsAttention, engine.FailureRetainedOutputMissing, engine.FailureDestinationCollision,
-	engine.FailureCheckpointFailed, engine.FailureCheckpointRevisionConflict, engine.FailureCheckpointInvalid,
-	engine.FailureOwnedObjectUnknown,
-}
-
 func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 	t.Parallel()
-	for _, code := range allFailureCodes {
+	codes := []engine.FailureCode{
+		engine.FailureUnexpected, engine.FailureCanceled, engine.FailureDeadline,
+		engine.FailureInvalidInput, engine.FailureNetworkUnavailable, engine.FailureCapabilityInvalid,
+		engine.FailureSelectionMissing, engine.FailureSelectionCollision, engine.FailurePublication,
+		engine.FailureAccountStorageError, engine.FailureRelayRejected, engine.FailureRelayUnavailable,
+		engine.FailureRelayNotFound, engine.FailureRelayStopped, engine.FailureRelayAccessDenied,
+		engine.FailureRelayAnonymousDisallowed,
+		engine.FailureRelayRouteNotFound, engine.FailureShareNotReady, engine.FailureShareStopped, engine.FailureDirectUnavailable,
+		engine.FailureDirectPolicy, engine.FailureDirectBusy,
+		engine.FailureSourceUnavailable, engine.FailureSourceChanged, engine.FailureSourceMissing,
+		engine.FailureSourceAccessDenied, engine.FailureSourceUnsupported, engine.FailureSourceCloudPlaceholder,
+		engine.FailureSourceOmitted, engine.FailureSourceInvalidName, engine.FailureSourceFilesystemRoot,
+		engine.FailureCatalogUnavailable, engine.FailureSessionFailed, engine.FailureOutputFailed,
+		engine.FailureOutputNoSpace, engine.FailureDestinationBinding,
+		engine.FailureOutputBusy, engine.FailureOutputOperationAlreadyRunning,
+		engine.FailureOutputNeedsAttention, engine.FailureRetainedOutputMissing, engine.FailureDestinationCollision,
+		engine.FailureCheckpointFailed, engine.FailureCheckpointRevisionConflict, engine.FailureCheckpointInvalid,
+		engine.FailureOwnedObjectUnknown,
+	}
+	for _, code := range codes {
 		for _, pair := range []struct {
 			name string
 			got  string
@@ -266,40 +264,12 @@ func TestCleanupFailureReasonRespectsCleanupScope(t *testing.T) {
 	}
 }
 
-func TestReceiveDeadlineCommandFailureExplainsWaitTimeout(t *testing.T) {
+func TestGenericDeadlineHasNoConnectionAdvice(t *testing.T) {
 	t.Parallel()
-	const cause = "The operation timed out."
-	const guidance = "The relay or the sender did not answer in time. " +
-		"Check that the sender is still sharing and the relay is reachable, then retry; " +
-		"on a slow network, allow more time with --wait-timeout <duration>."
 	deadline := engine.Failure{Code: engine.FailureDeadline}
-	for _, command := range []struct {
-		name string
-		kind CommandKind
-	}{{"get", CommandGet}, {"resume retry", CommandResumeRetry}} {
-		t.Run(command.name, func(t *testing.T) {
-			t.Parallel()
-			if got, want := commandFailureMessage(command.kind, deadline), cause+" "+guidance; got != want {
-				t.Errorf("deadline = %q, want %q", got, want)
-			}
-			for _, code := range allFailureCodes {
-				if code == engine.FailureDeadline {
-					continue
-				}
-				if got := commandFailureMessage(command.kind, engine.Failure{Code: code}); strings.Contains(got, "--wait-timeout") {
-					t.Errorf("%v gained wait-timeout guidance: %q", code, got)
-				}
-			}
-		})
+	for _, command := range []CommandKind{CommandGet, CommandResumeRetry, CommandShare} {
+		if got := commandFailureMessage(command, deadline); got != failureReason(deadline) {
+			t.Errorf("command %v added advice without connection context: %q", command, got)
+		}
 	}
-	t.Run("share and transfer reasons are unchanged", func(t *testing.T) {
-		t.Parallel()
-		// share has no --wait-timeout; paused and failed transfer panels keep their own reason line.
-		if got := commandFailureMessage(CommandShare, deadline); got != cause {
-			t.Errorf("share deadline = %q, want %q", got, cause)
-		}
-		if got := failureMessage(deadline); got != cause {
-			t.Errorf("transfer reason deadline = %q, want %q", got, cause)
-		}
-	})
 }

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -184,9 +185,8 @@ func TestGetFirstJoinWaitTimeoutAndCancellation(t *testing.T) {
 					if clock.Now() != time.Unix(3, 0) || dials.Load() < 2 {
 						t.Fatal(clock.Now(), dials.Load(), errorsOutput.String())
 					}
-					if !strings.Contains(errorsOutput.String(), "not currently available") || !strings.Contains(errorsOutput.String(), "original link") {
-						t.Fatal(errorsOutput.String())
-					}
+					assertContainsAndExcludes(t, errorsOutput.String(),
+						[]string{"not currently available", "original link"}, []string{"--wait-timeout"})
 				}
 			})
 		}
@@ -308,19 +308,16 @@ func TestGetSessionReplacementPreservesRecoveryFailureEndToEnd(t *testing.T) {
 				}
 				got := errorsOutput.String()
 				if stage.expectTransferJob {
-					if !strings.Contains(got, "Reason: "+tc.wantReason) {
-						t.Fatalf("mid-transfer stderr = %q, want transfer result reason %q", got, tc.wantReason)
-					}
-					if !strings.Contains(got, tc.wantFileLine) {
-						t.Fatalf("mid-transfer stderr = %q, want file line %q", got, tc.wantFileLine)
-					}
-					if strings.Contains(got, "transfer or output failure") || strings.Contains(got, outputFailureFileReason) {
-						t.Fatalf("mid-transfer stderr = %q, unexpectedly blamed local output", got)
-					}
+					assertContainsAndExcludes(t, got,
+						[]string{"Reason: " + tc.wantReason, tc.wantFileLine},
+						[]string{"--wait-timeout", "transfer or output failure", outputFailureFileReason},
+					)
+				} else if tc.waitTimeout != "" {
+					// Every replacement dial received a not-found reply before the
+					// wait expired. A timeout cannot establish that nobody answered.
+					assertContainsAndExcludes(t, got, []string{"timed out", "--wait-timeout"}, []string{"did not answer"})
 				} else {
-					if !strings.Contains(got, "Error: "+tc.wantReason) {
-						t.Fatalf("preparation stderr = %q, want command error %q", got, tc.wantReason)
-					}
+					assertContainsAndExcludes(t, got, []string{"Error: " + tc.wantReason}, []string{"--wait-timeout"})
 				}
 				if strings.Contains(got, "The transfer session failed.") {
 					t.Fatalf("replacement failure collapsed into generic session_failed: %q", got)
@@ -597,43 +594,44 @@ func TestGetDescriptorAuthSeparatesInitialKeyMismatchFromPostAuthReplacement(t *
 	})
 }
 
-// A relay that accepts TCP but never answers (or a sender that never answers its
-// relay) leaves the first join attempt pending until the wait expires, so no
-// per-route diagnosis exists. The command error must still say what to check.
-func TestReceiveFirstJoinUnansweredWaitExpiryExplainsWaitTimeout(t *testing.T) {
+func TestReceiveUnrelatedDeadlineKeepsGenericReason(t *testing.T) {
+	code, stderr := reportReceiveCompletion(t, engine.TaskCompletion[engine.ReceiveResult]{
+		Outcome:      engine.OutcomeFailed,
+		FailureClass: engine.FailureNetwork,
+		Err:          engine.ReceiveFailure{Cause: context.DeadlineExceeded},
+	}, receiveSelection{})
+	if code != ExitNetwork {
+		t.Fatalf("exit=%d stderr=%q", code, stderr)
+	}
+	assertContainsAndExcludes(t, stderr, []string{"timed out"}, []string{"--wait-timeout", "sender", "relay"})
+}
+
+func TestReceiveFirstJoinWaitLimit(t *testing.T) {
+	const wait = 2 * time.Second
 	for _, command := range [][]string{{"get"}, {"resume", "retry"}} {
 		t.Run(strings.Join(command, " "), func(t *testing.T) {
-			// resume retry never creates -o, so give both commands an existing directory.
-			outputDir := t.TempDir()
-			errorsOutput := &lockedTestBuffer{}
-			var dials atomic.Int32
-			app := &App{
-				Stdout: &lockedTestBuffer{}, Stderr: errorsOutput, Stdin: strings.NewReader(""),
-				receiverRecoveryOptions: engine.ReceiveRecoverySettings{
-					TimeoutContext: func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-						return context.WithTimeout(ctx, 20*time.Millisecond)
+			// Retry requires an existing output directory even before the first dial.
+			args := append(command, validGetTestLink(t), "-o", t.TempDir(), "--wait-timeout", wait.String())
+			synctest.Test(t, func(t *testing.T) {
+				stderr := &lockedTestBuffer{}
+				var dials atomic.Int32
+				app := &App{
+					Stdout: &lockedTestBuffer{}, Stderr: stderr, Stdin: strings.NewReader(""),
+					receiverDial: func(ctx context.Context, _ engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
+						dials.Add(1)
+						<-ctx.Done()
+						return nil, ctx.Err()
 					},
-				},
-				receiverDial: func(ctx context.Context, _ engine.ReceiveDialRequest) (engine.ReceiveConnection, error) {
-					dials.Add(1)
-					<-ctx.Done()
-					return nil, ctx.Err()
-				},
-			}
-			args := append(append([]string(nil), command...), validGetTestLink(t), "-o", outputDir, "--wait-timeout", "2s")
-			code := app.Run(t.Context(), args)
-			if code != ExitNetwork {
-				t.Fatalf("exit=%d stderr=%q", code, errorsOutput.String())
-			}
-			if dials.Load() == 0 {
-				t.Fatal("receiver never dialed")
-			}
-			want := "Error: The operation timed out. The relay or the sender did not answer in time. " +
-				"Check that the sender is still sharing and the relay is reachable, then retry; " +
-				"on a slow network, allow more time with --wait-timeout <duration>."
-			if got := errorsOutput.String(); !strings.Contains(got, want) {
-				t.Fatalf("stderr = %q, want %q", got, want)
-			}
+				}
+				// Keep the real wait and dial timers so a lost --wait-timeout would
+				// advance virtual time to the default deadline instead.
+				start := time.Now()
+				code := app.Run(t.Context(), args)
+				if elapsed := time.Since(start); code != ExitNetwork || dials.Load() != 1 || elapsed != wait {
+					t.Fatalf("exit=%d dials=%d elapsed=%v, want network failure after %v on the first dial, stderr=%q", code, dials.Load(), elapsed, wait, stderr.String())
+				}
+				assertContainsAndExcludes(t, stderr.String(), []string{"--wait-timeout", "sender", "relay"}, nil)
+			})
 		})
 	}
 }
