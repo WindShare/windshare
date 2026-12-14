@@ -263,3 +263,13 @@ func TestCleanupFailureReasonRespectsCleanupScope(t *testing.T) {
 		})
 	}
 }
+
+func TestGenericDeadlineHasNoConnectionAdvice(t *testing.T) {
+	t.Parallel()
+	deadline := engine.Failure{Code: engine.FailureDeadline}
+	for _, command := range []CommandKind{CommandGet, CommandResumeRetry, CommandShare} {
+		if got := commandFailureMessage(command, deadline); got != failureReason(deadline) {
+			t.Errorf("command %v added advice without connection context: %q", command, got)
+		}
+	}
+}

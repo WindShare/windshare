@@ -66,7 +66,11 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 	a.reportReceiveRecovery(result.Value, report)
 	if result.Value.Job.IsZero() {
 		if hasFailure {
-			runtime.stageCommandFailure(code, failure, "", cleanupFailure, cleanupScope)
+			var detail string
+			if failure.Code == engine.FailureDeadline && engine.IsReceiveWaitExpired(primaryErr) {
+				detail = humanoutput.ReceiveWaitTimeoutMessage(result.Value.Recovery)
+			}
+			runtime.stageCommandFailure(code, failure, detail, cleanupFailure, cleanupScope)
 			return code
 		}
 		if cleanupFailure != nil {
