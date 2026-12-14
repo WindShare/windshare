@@ -82,25 +82,42 @@ test('a timeout and a network interruption resume the same signed bytes and orig
   assert.notEqual(hash, receipt.signedImageSha256);
 });
 
-test('a failed post-staple check emits no release files and preserves the next retry', async t => {
-  const { directory, output, signed } = await submission(t);
-  let attempts = 0;
-  const run = (command, args) => {
-    if (args[0] === 'notarytool') {
-      assert.deepEqual(args.slice(1, 3), ['wait', id]);
-      attempts++;
-      return JSON.stringify({ id, status: 'Accepted' });
-    }
-    if (args[1] === 'staple') appendFileSync(args[2], '+ticket');
-    if (command === 'codesign' && attempts === 1) throw new Error('verification failed');
-  };
-  await assert.rejects(finalizeDiskImage({ plan, image: signed, outputDir: output }, run), /requires an Apple submission/u);
-  await assert.rejects(completeReleaseImage(plan, directory, output, notary, run), /verification failed/u);
-  assert.deepEqual(await readdir(output), []);
-  await completeReleaseImage(plan, directory, output, notary, run);
-  assert.equal(await readFile(join(output, plan.imageName), 'utf8'), 'signed+ticket');
-  assert.equal(await readFile(signed, 'utf8'), 'signed');
+test('a notarized image cannot be finalized without a submission', async t => {
+  const { output, signed } = await submission(t);
+  await assert.rejects(
+    finalizeDiskImage({ plan, image: signed, outputDir: output }, assert.fail),
+    /requires an Apple submission/u,
+  );
 });
+
+for (const failure of ['stapler staple', 'stapler validate', 'codesign', 'hdiutil']) {
+  test(`${failure} failure leaves no release files and retries the original submission`, async t => {
+    const { directory, output, signed } = await submission(t);
+    let waits = 0;
+    const run = (command, args) => {
+      if (args[0] === 'notarytool') {
+        assert.deepEqual(args.slice(1, 3), ['wait', id]);
+        waits++;
+        return JSON.stringify({ id, status: 'Accepted' });
+      }
+      const step = command === 'xcrun' ? args.slice(0, 2).join(' ') : command;
+      // Even a failed staple may have modified its input before returning an error.
+      if (step === 'stapler staple') appendFileSync(args[2], '+ticket');
+      if (step === failure && waits === 1) throw new Error('injected failure');
+    };
+    const complete = () => completeReleaseImage(plan, directory, output, notary, run);
+    await assert.rejects(complete(), /injected failure/u);
+    assert.deepEqual(await readdir(output), []);
+    assert.equal(await readFile(signed, 'utf8'), 'signed');
+
+    await complete();
+    assert.equal(waits, 2);
+    assert.equal(await readFile(signed, 'utf8'), 'signed');
+    const final = join(output, plan.imageName);
+    assert.equal(await readFile(final, 'utf8'), 'signed+ticket');
+    await verifyArtifactChecksum(final, plan.checksumManifestName);
+  });
+}
 
 test('wrong release, workflow, CPU, submission ID or image is rejected before contacting Apple', async t => {
   const { directory, output, path, receipt, signed } = await submission(t);

@@ -99,9 +99,14 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | FAT/exFAT (Linux) | Disposable image remounts verify partial reuse, publication, and owned cleanup after native IDs change. |
 | macOS (arm64 and amd64) | Each runner builds its native CLI and relay, runs the output/recovery suites, and captures APFS evidence for CLI file/folder downloads and SIGKILL recovery. |
 
-**Manual macOS check** — CI verifies IPC acceptance. On a Mac, start a share via the
-installed `windshare --live-share <file>`, begin a browser download, then close Terminal.
-Verify the download finishes, the original link still works, and a Finder share reaches the same app.
+**Manual macOS checks**
+
+- **Tarball launcher.** Start a share with the installed `windshare --live-share <file>`, begin a browser download, then close Terminal. Verify the download finishes, the original link still works, and a Finder share reaches the same app.
+- **DMG.** Before the first DMG release and after changes to installation or signing, check the matching candidate on Apple Silicon and Intel. Record the version, macOS version, chip, notarization status and results.
+
+  1. On a clean Mac, download the DMG in a browser, verify its checksum, drag WindShare to Applications and eject the image. Launch from Applications without manually registering the app. A notarized build should open without a security override. Compare any unnotarized warning with the [first launch guide](installation.md#macos-desktop-macos-13).
+  2. Start a share and download it in a browser. Send files and folders via Finder **Services**, a Dock drop and `open -a WindShare ./MyFolder`. Each selection should reach the same instance intact and the first download should finish.
+  3. Separately, start with an earlier build, a saved preference and a time-limited SuperShare activation. Quit and replace the app with the candidate. After checking the upgrade, quit, move the app to Trash and reinstall. On both launches, verify the same user and channel retain the preference and original expiry date.
 
 **Private relay verification** checks the embedded console, deployment scripts, prebuilt bundle
 packaging/dry-run smoke, and local Miniflare access and managed TURN contracts on relay-related
