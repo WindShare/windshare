@@ -94,6 +94,8 @@ const (
 	ReasonRepeatedCaseInsensitive FailureReason = "repeated_case_insensitive"
 	ReasonRelayNumericHost        FailureReason = "relay_numeric_host"
 	ReasonRelayWhitespace         FailureReason = "relay_whitespace"
+	ReasonRelayEmptyPort          FailureReason = "relay_empty_port"
+	ReasonRelayDiscoveryQuery     FailureReason = "relay_discovery_query"
 	ReasonRelayURLFormat          FailureReason = "relay_url_format"
 	ReasonRelayReservedQuery      FailureReason = "relay_reserved_query"
 	ReasonDuplicateRelayIdentity  FailureReason = "duplicate_relay_identity"

@@ -20,8 +20,10 @@ func TestRelaySetupRejectsMalformedAddressWithDetailAndUsageExit(t *testing.T) {
 			{"127.0.0.1:8484", "relay setup: invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL"},
 			{"ftp://relay.example", "relay setup: invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL"},
 			{"https://relay.example ", "relay setup: invalid relay URL: contains whitespace or invisible spacing"},
+			{"https://my relay.example", "relay setup: invalid relay URL: contains whitespace or invisible spacing"},
 			{"https://relay.example/my team", "relay setup: invalid relay URL: contains whitespace or invisible spacing"},
 			{"https://relay.example:", `relay setup: invalid relay URL: port cannot be empty`},
+			{"https://relay.example:?share_id=1", `relay setup: invalid relay URL: port cannot be empty`},
 			{"https://relay.example?x=1", "relay setup: invalid relay URL: relay discovery does not accept query parameters; use the relay base URL"},
 			{"https://relay.example?share_id=1", "relay setup: invalid relay URL: relay discovery does not accept query parameters; use the relay base URL"},
 			{"https://relay.0", `relay setup: invalid relay URL: host "relay.0" ends in a number`},
@@ -46,7 +48,7 @@ func TestRelaySetupRejectsMalformedAddressWithDetailAndUsageExit(t *testing.T) {
 		}
 	}
 
-	t.Run("add --access-key keeps routing query and rejects share_id", func(t *testing.T) {
+	t.Run("add --access-key keeps routing query and rejects share_id and empty port", func(t *testing.T) {
 		store := relayconfig.FileStore{Path: filepath.Join(t.TempDir(), "config.json")}
 		var stdout, stderr bytes.Buffer
 		app := &App{Stdout: &stdout, Stderr: &stderr, engineConfig: engine.Config{RelaySetup: relaysetup.Dependencies{
@@ -55,9 +57,23 @@ func TestRelaySetupRejectsMalformedAddressWithDetailAndUsageExit(t *testing.T) {
 		t.Cleanup(app.closeTerminalOutput)
 
 		code := app.Run(t.Context(), []string{"relay", "add", "https://relay.example?share_id=1", "--access-key", "secret"})
-		const want = `relay setup: invalid relay URL: cannot include reserved "share_id" query parameter`
-		if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), want) {
-			t.Fatalf("share_id exit=%d stdout=%q stderr=%q, want ExitUsage and prefix %q", code, stdout.String(), stderr.String(), want)
+		const wantShareID = `relay setup: invalid relay URL: cannot include reserved "share_id" query parameter`
+		if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), wantShareID) {
+			t.Fatalf("share_id exit=%d stdout=%q stderr=%q, want ExitUsage and prefix %q", code, stdout.String(), stderr.String(), wantShareID)
+		}
+
+		stderr.Reset()
+		code = app.Run(t.Context(), []string{"relay", "add", "https://relay.example:", "--access-key", "secret"})
+		const wantEmptyPort = `relay setup: invalid relay URL: port cannot be empty`
+		if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), wantEmptyPort) {
+			t.Fatalf("empty port exit=%d stdout=%q stderr=%q, want ExitUsage and prefix %q", code, stdout.String(), stderr.String(), wantEmptyPort)
+		}
+
+		stderr.Reset()
+		code = app.Run(t.Context(), []string{"relay", "cancel", "https://relay.example:"})
+		const wantCancelEmptyPort = `relay cancel: invalid relay URL: port cannot be empty`
+		if code != ExitUsage || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), wantCancelEmptyPort) {
+			t.Fatalf("cancel empty port exit=%d stdout=%q stderr=%q, want ExitUsage and prefix %q", code, stdout.String(), stderr.String(), wantCancelEmptyPort)
 		}
 
 		stderr.Reset()

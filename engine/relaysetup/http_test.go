@@ -23,6 +23,7 @@ import (
 
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayconfig"
+	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 type interruptedBody struct{}
@@ -483,15 +484,18 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 		wantFormat     = "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
 	)
 	for _, test := range []struct {
-		name    string
-		entered string
-		want    string
+		name           string
+		entered        string
+		want           string
+		wantWhitespace bool
 	}{
-		{name: "embedded space", entered: "https://relay.example/my team", want: wantWhitespace},
-		{name: "trailing space in path", entered: "ws://relay.example/team ", want: wantWhitespace},
-		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b", want: wantWhitespace},
-		{name: "BOM at end of path", entered: "wss://relay.example/\ufeff", want: wantWhitespace},
-		{name: "BOM inside path", entered: "wss://relay.example/\ufeff/team", want: wantWhitespace},
+		{name: "embedded space", entered: "https://relay.example/my team", want: wantWhitespace, wantWhitespace: true},
+		{name: "trailing space in path", entered: "ws://relay.example/team ", want: wantWhitespace, wantWhitespace: true},
+		{name: "space in host", entered: "https://my relay.example", want: wantWhitespace, wantWhitespace: true},
+		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b", want: wantWhitespace, wantWhitespace: true},
+		{name: "BOM in host", entered: "https://\ufeffrelay.example", want: wantWhitespace, wantWhitespace: true},
+		{name: "BOM at end of path", entered: "wss://relay.example/\ufeff", want: wantWhitespace, wantWhitespace: true},
+		{name: "BOM inside path", entered: "wss://relay.example/\ufeff/team", want: wantWhitespace, wantWhitespace: true},
 		{name: "backslash in path", entered: `https://relay.example/a\b`, want: wantFormat},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -509,6 +513,9 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 			}
 			if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
 				t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
+			}
+			if errors.Is(err, v2.ErrRelayEndpointWhitespace) != test.wantWhitespace {
+				t.Fatalf("whitespace sentinel = %v, want %v for %v", errors.Is(err, v2.ErrRelayEndpointWhitespace), test.wantWhitespace, err)
 			}
 		})
 	}

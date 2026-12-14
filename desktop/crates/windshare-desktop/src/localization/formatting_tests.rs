@@ -333,6 +333,22 @@ fn config_failure_localizes_validation_reasons_and_sanitizes_paths() {
     assert!(zh_relay.contains("主机名“relay.123”以数字结尾"));
     assert!(!zh_relay.contains("invalid relay URL"));
 
+    let relay_empty_port = ConfigFailure {
+        reason: Some(ConfigFailureReason::RelayEmptyPort),
+        reason_arg: None,
+        ..relay_numeric
+    };
+    assert!(
+        Language::English
+            .config_failure_error(&relay_empty_port)
+            .contains("Port cannot be empty")
+    );
+    assert!(
+        Language::SimplifiedChinese
+            .config_failure_error(&relay_empty_port)
+            .contains("端口不能为空")
+    );
+
     let repeated = ConfigFailure {
         operation: ConfigAccessOp::Load,
         kind: ConfigFailureKind::RepeatedMember,

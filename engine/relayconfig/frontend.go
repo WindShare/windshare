@@ -13,7 +13,10 @@ import (
 
 var ErrFrontURL = errors.New("invalid frontend URL")
 
-const maximumPort = 65535
+const (
+	maximumPort         = 65535
+	urlWhitespaceDetail = "contains whitespace or invisible spacing; remove it from the address"
+)
 
 // frontURLError marks a frontend validation diagnostic authored by relayconfig
 // so external wrappers around ErrFrontURL cannot inject arbitrary text.
@@ -29,9 +32,9 @@ func (err frontURLError) Is(target error) bool { return target == ErrFrontURL }
 // construction trims some copied characters and encodes others into the path.
 // Explicitly escaped path characters remain part of the configured address.
 func ValidateFrontURL(raw string) error {
-	if strings.IndexFunc(raw, forbiddenFrontURLRune) >= 0 {
+	if strings.ContainsFunc(raw, forbiddenURLWhitespaceRune) {
 		return frontURLError{
-			detail: "contains whitespace or invisible spacing; remove it from the address",
+			detail: urlWhitespaceDetail,
 			reason: ReasonFrontendWhitespace,
 		}
 	}
@@ -66,7 +69,7 @@ func ValidateFrontURL(raw string) error {
 	return nil
 }
 
-func forbiddenFrontURLRune(r rune) bool {
+func forbiddenURLWhitespaceRune(r rune) bool {
 	// Copied-link parsing trims BOM even though Unicode does not classify it as whitespace.
 	return unicode.IsSpace(r) || r == '\ufeff'
 }

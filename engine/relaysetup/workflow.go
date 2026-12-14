@@ -37,8 +37,7 @@ func validateSetupRequest(request Request) error {
 	if request.AccessKey != "" {
 		return relayconfig.ValidateRelayURL(request.URL)
 	}
-	_, err := discoveryBaseURL(request.URL)
-	return err
+	return relayconfig.ValidateDiscoveryRelayURL(request.URL)
 }
 
 func (run *workflow) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
