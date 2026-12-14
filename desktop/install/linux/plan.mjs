@@ -36,8 +36,6 @@ export function resolveLinuxPackagingPlan({
   packageVersion,
   architecture = 'x64',
   includeArchive = true,
-  hasDpkgDeb = false,
-  hasDpkgShlibDeps = false,
 } = {}) {
   if (!INSTALL_CHANNELS.includes(channel)) {
     throw new Error(`Unknown installation channel "${channel}"`);
@@ -70,20 +68,8 @@ export function resolveLinuxPackagingPlan({
     architecture,
   });
 
-  if (tag && !hasDpkgDeb) {
-    throw new Error('dpkg-deb is required for stamped Linux release packaging');
-  }
-  if (tag && !hasDpkgShlibDeps) {
-    throw new Error('dpkg-shlibdeps is required for stamped Linux release packaging (install dpkg-dev)');
-  }
-  const includeDeb = Boolean(hasDpkgDeb);
-  if (!includeArchive && !includeDeb) {
-    throw new Error(
-      'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb',
-    );
-  }
-
   const base = artifactBaseName(tag, channel, profile, identity);
+  const stampedRelease = tag !== null;
   return {
     identity,
     channel,
@@ -91,7 +77,8 @@ export function resolveLinuxPackagingPlan({
     releaseVersion: tag,
     explicitVersion: explicitVersion !== null,
     archiveFilename: includeArchive ? `${base}.tar.gz` : null,
-    debFilename: includeDeb ? `${base}.deb` : null,
-    requireShlibDeps: tag !== null,
+    debFilename: `${base}.deb`,
+    requireDeb: stampedRelease,
+    requireShlibDeps: stampedRelease,
   };
 }

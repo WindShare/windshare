@@ -55,6 +55,17 @@ done
 [[ "$profile" == "release" || "$profile" == "debug" ]] || { echo "Unsupported --profile: $profile" >&2; exit 2; }
 [[ "$max_glibc" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid --max-glibc: $max_glibc" >&2; exit 2; }
 
+IFS=',' read -r -a raw_deb_images <<< "$deb_images_csv"
+deb_images=()
+for image in "${raw_deb_images[@]}"; do
+  [[ -n "$image" ]] || continue
+  deb_images+=("$image")
+done
+if (( ${#deb_images[@]} == 0 )); then
+  echo "Missing --deb-images: specify at least one container image" >&2
+  exit 2
+fi
+
 if [[ -n "$version" ]]; then
   [[ "$channel" == "release" ]] || { echo "--version is only valid when --channel is release" >&2; exit 2; }
   [[ "$profile" == "release" ]] || { echo "--version requires --profile release" >&2; exit 2; }
@@ -149,7 +160,7 @@ else
 fi
 [[ "$actual_size" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid Installed-Size: $actual_size" >&2; exit 1; }
 grep -Eq '(^|, )libvulkan1([ ,]|$)' <<< "$actual_deps" || { echo "Depends missing libvulkan1: $actual_deps" >&2; exit 1; }
-if grep -Eq '(^|, |\| )[a-z0-9.+-]*t64([ ,|]|$)' <<< "$actual_deps"; then
+if grep -Eq '(^|, |\| )[a-z0-9.+-]*t64([ ,|:]|$)' <<< "$actual_deps"; then
   echo "Depends leaked Ubuntu 24.04 t64 package name (breaks Ubuntu 22.04 / Debian 12): $actual_deps" >&2
   exit 1
 fi
@@ -159,14 +170,14 @@ version_le() {
   [[ "$(printf '%s\n%s\n' "$lhs" "$rhs" | sort -V | tail -n 1)" == "$rhs" ]]
 }
 
-# Check any libc6 (>= X.Y) lower bound declared by dpkg-shlibdeps.
+# Check any libc6 (>= X.Y) lower bound declared by dpkg-shlibdeps, including Debian revisions.
 while IFS= read -r bound; do
   [[ -n "$bound" ]] || continue
   if ! version_le "$bound" "$max_glibc"; then
     echo "DEBIAN/control libc6 bound ($bound) exceeds max-glibc ($max_glibc): $actual_deps" >&2
     exit 1
   fi
-done < <(grep -oE 'libc6 \(>= [0-9]+\.[0-9]+(\.[0-9]+)?\)' <<< "$actual_deps" | sed -E 's/.*>= ([0-9.]+)\)/\1/')
+done < <({ grep -oE 'libc6 \(>= [0-9]+\.[0-9]+(\.[0-9]+)?([~+-][^)]+)?\)' <<< "$actual_deps" || true; } | sed -E 's/.*>= ([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/')
 
 unpack_dir="$(mktemp -d)"
 trap 'rm -rf -- "$unpack_dir"' EXIT
@@ -175,7 +186,10 @@ dpkg-deb -x "$deb_file" "$unpack_dir"
 app_dir="$unpack_dir/usr/lib/$install_subdir"
 for bin in "$app_dir/windshare" "$app_dir/libwindshare_host.so" "$app_dir/libwindshare_shell.so"; do
   test -f "$bin" || { echo "Missing ELF binary in .deb: $bin" >&2; exit 1; }
-  max_sym="$(readelf --version-info "$bin" | grep -oE 'GLIBC_[0-9.]+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)"
+  # Capture readelf separately so corrupt/non-ELF files fail immediately instead of
+  # being masked by `|| true` when tolerating an empty GLIBC match.
+  version_info="$(readelf --version-info "$bin")"
+  max_sym="$(grep -oE 'GLIBC_[0-9.]+' <<< "$version_info" | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)"
   if [[ -n "$max_sym" ]] && ! version_le "$max_sym" "$max_glibc"; then
     echo "ELF $bin requires GLIBC_$max_sym which exceeds max-glibc $max_glibc" >&2
     exit 1
@@ -184,24 +198,27 @@ for bin in "$app_dir/windshare" "$app_dir/libwindshare_host.so" "$app_dir/libwin
 done
 
 shell_so="$app_dir/libwindshare_shell.so"
+defined_syms="$(nm -D --defined-only "$shell_so" | awk '{ print $3 }')"
 for sym in nautilus_module_initialize nautilus_module_list_types nautilus_module_shutdown; do
-  nm -D --defined-only "$shell_so" | awk '{ print $3 }' | grep -Fxq "$sym" || {
+  grep -Fxq "$sym" <<< "$defined_syms" || {
     echo "libwindshare_shell.so missing exported Nautilus symbol: $sym" >&2
     exit 1
   }
 done
-if readelf -d "$shell_so" | grep -Fq 'libnautilus-extension'; then
+dynamic_deps="$(readelf -d "$shell_so")"
+if grep -Fq 'libnautilus-extension' <<< "$dynamic_deps"; then
   echo "libwindshare_shell.so must not hard-link libnautilus-extension" >&2
   exit 1
 fi
 
 # Verify tarball omits a root `.` entry (which would clobber target directory modes)
 # and normalizes all entry ownership to numeric root (0/0).
-if tar -tzf "$archive_file" | grep -Eq '^\./?$'; then
+tar_entries="$(tar -tzf "$archive_file")"
+if grep -Eq '^\./?$' <<< "$tar_entries"; then
   echo "Archive $archive_file contains a root dot directory entry" >&2
   exit 1
 fi
-bad_owner="$(tar --numeric-owner -tvzf "$archive_file" | awk '$2 != "0/0" { print; exit }')"
+bad_owner="$(tar --numeric-owner -tvzf "$archive_file" | awk '$2 != "0/0" && !found { print; found = 1 }')"
 if [[ -n "$bad_owner" ]]; then
   echo "Archive $archive_file contains non-root ownership entry: $bad_owner" >&2
   exit 1
@@ -284,9 +301,7 @@ EOF
 smoke_proxy_args=()
 append_docker_proxy_args -e smoke_proxy_args
 
-IFS=',' read -r -a deb_images <<< "$deb_images_csv"
 for image in "${deb_images[@]}"; do
-  [[ -n "$image" ]] || continue
   printf 'event=linux_desktop_smoke_deb_start image=%s deb=%s\n' "$image" "$deb_name"
   docker run --rm --platform "linux/${arch}" "${smoke_proxy_args[@]}" -v "$resolved_assets:/assets:ro" "$image" \
     bash -c "$deb_install_script" _ \

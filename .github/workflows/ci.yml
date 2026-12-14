@@ -337,6 +337,38 @@ jobs:
           cache-bin: false
           cmd-format: rustup run stable {0}
           key: ${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Restore Linux desktop baseline Docker image
+        id: linux-desktop-image-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: linux-desktop-build-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Load or build Linux desktop baseline Docker image
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+          CACHE_HIT: ${{ steps.linux-desktop-image-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          source scripts/ci/linux/desktop/image.sh
+          dockerfile=scripts/ci/linux/desktop/build.Dockerfile
+          image_tag="$(linux_desktop_build_image_tag amd64 "$dockerfile")"
+          if [[ -f "$IMAGE_TAR" ]]; then
+            if ! docker load -i "$IMAGE_TAR"; then
+              printf 'event=linux_desktop_build_image_cache_corrupt action=rebuild\n' >&2
+            fi
+            rm -f -- "$IMAGE_TAR"
+          fi
+          ensure_linux_desktop_build_image "$image_tag" amd64 "$dockerfile"
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            docker save -o "$IMAGE_TAR" "$image_tag"
+          fi
+      # Save immediately after a cold build so the baseline image stays cached even if a later check fails.
+      - name: Save Linux desktop baseline Docker image
+        if: steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: ${{ steps.linux-desktop-image-cache.outputs.cache-primary-key }}
       - name: Check desktop formatting, Clippy, tests, and native Linux build
         run: bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check
       - name: Package Linux development .deb and .tar.gz

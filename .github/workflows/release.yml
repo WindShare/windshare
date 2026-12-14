@@ -597,6 +597,7 @@ jobs:
           --channel release
           --profile release
           --version "$RELEASE_VERSION"
+          --deb-images ubuntu:22.04,ubuntu:24.04,debian:12
       - uses: actions/upload-artifact@v7
         with:
           name: release-desktop-linux-${{ matrix.arch }}

@@ -16,14 +16,13 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     releaseVersion: 'v0.4.1',
     architecture: 'x64',
     includeArchive: true,
-    hasDpkgDeb: true,
-    hasDpkgShlibDeps: true,
   });
   assert.equal(stampedAmd64.releaseVersion, 'v0.4.1');
   assert.equal(stampedAmd64.identity.version, '0.4.1');
   assert.equal(stampedAmd64.identity.debArchitecture, 'amd64');
   assert.equal(stampedAmd64.archiveFilename, 'windshare-desktop-v0.4.1-linux-amd64.tar.gz');
   assert.equal(stampedAmd64.debFilename, 'windshare-desktop-v0.4.1-linux-amd64.deb');
+  assert.equal(stampedAmd64.requireDeb, true);
   assert.equal(stampedAmd64.requireShlibDeps, true);
 
   const matchingBothVersions = resolveLinuxPackagingPlan({
@@ -33,8 +32,6 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     packageVersion: '0.4.1',
     architecture: 'arm64',
     includeArchive: true,
-    hasDpkgDeb: true,
-    hasDpkgShlibDeps: true,
   });
   assert.equal(matchingBothVersions.archiveFilename, 'windshare-desktop-v0.4.1-linux-arm64.tar.gz');
   assert.equal(matchingBothVersions.debFilename, 'windshare-desktop-v0.4.1-linux-arm64.deb');
@@ -44,12 +41,12 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     profile: 'debug',
     architecture: 'x64',
     includeArchive: true,
-    hasDpkgDeb: true,
   });
   assert.equal(devDebug.releaseVersion, null);
   assert.equal(devDebug.explicitVersion, false);
   assert.equal(devDebug.archiveFilename, 'windshare-desktop-dev-linux-amd64-debug.tar.gz');
   assert.equal(devDebug.debFilename, 'windshare-desktop-dev-linux-amd64-debug.deb');
+  assert.equal(devDebug.requireDeb, false);
   assert.equal(devDebug.requireShlibDeps, false);
 
   const localRelease = resolveLinuxPackagingPlan({
@@ -58,10 +55,10 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     packageVersion: '1.2.3',
     architecture: 'x64',
     includeArchive: true,
-    hasDpkgDeb: true,
   });
   assert.equal(localRelease.archiveFilename, 'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
   assert.equal(localRelease.debFilename, 'windshare-desktop-v1.2.3-linux-amd64.deb');
+  assert.equal(localRelease.requireDeb, false);
   assert.equal(localRelease.requireShlibDeps, false);
 
   const localReleaseDebug = resolveLinuxPackagingPlan({
@@ -69,25 +66,22 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     profile: 'debug',
     packageVersion: '1.2.3~rc1',
     architecture: 'x64',
-    includeArchive: true,
-    hasDpkgDeb: true,
+    includeArchive: false,
   });
-  assert.equal(localReleaseDebug.archiveFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.tar.gz');
+  assert.equal(localReleaseDebug.archiveFilename, null);
   assert.equal(localReleaseDebug.debFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb');
+  assert.equal(localReleaseDebug.requireDeb, false);
   assert.equal(localReleaseDebug.requireShlibDeps, false);
 
   for (const [input, pattern] of [
     [{ channel: 'staging' }, /Unknown installation channel/u],
     [{ profile: 'opt' }, /Unsupported desktop profile/u],
-    [{ channel: 'development', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [{ channel: 'release', profile: 'debug', releaseVersion: 'v1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /requires the "release" profile/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: '1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /expected canonical vX\.Y\.Z/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v01.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /expected canonical vX\.Y\.Z/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', packageVersion: '1.0.1', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /Conflicting WINDSHARE_PACKAGE_VERSION/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: false, hasDpkgShlibDeps: true }, /dpkg-deb is required/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: false }, /dpkg-shlibdeps is required/u],
-    [{ channel: 'release', profile: 'release', hasDpkgDeb: true }, /explicit package version/u],
-    [{ channel: 'development', profile: 'release', includeArchive: false, hasDpkgDeb: false }, /no enabled outputs/u],
+    [{ channel: 'development', profile: 'release', releaseVersion: 'v1.0.0' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [{ channel: 'release', profile: 'debug', releaseVersion: 'v1.0.0' }, /requires the "release" profile/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: '1.0.0' }, /expected canonical vX\.Y\.Z/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: 'v01.0.0' }, /expected canonical vX\.Y\.Z/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', packageVersion: '1.0.1' }, /Conflicting WINDSHARE_PACKAGE_VERSION/u],
+    [{ channel: 'release', profile: 'release' }, /explicit package version/u],
   ]) {
     assert.throws(() => resolveLinuxPackagingPlan(input), pattern);
   }
@@ -114,6 +108,10 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
   await mkdir(scalable, { recursive: true });
   await writeFile(join(scalable, `${id.appId}.svg`), '<svg/>');
 
+  await assert.rejects(
+    () => buildDebPackage({ staging, outputDir: root, id }),
+    /Invalid Debian package filename/u,
+  );
   await assert.rejects(
     () => buildDebPackage({ staging, outputDir: root, id, filename: '../escape.deb' }),
     /Invalid Debian package filename/u,
@@ -142,7 +140,6 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     packageVersion: '1.2.3~rc1',
     architecture: 'x64',
     includeArchive: false,
-    hasDpkgDeb: true,
   });
   await assert.rejects(
     () => buildDebPackage({

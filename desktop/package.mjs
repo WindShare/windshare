@@ -108,9 +108,6 @@ export function resolveDesktopPackagingPlan({
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
       architecture: arch,
       includeArchive,
-      hasDpkgDeb: hasDpkgDebFn(),
-      // Avoid spawning dpkg-shlibdeps during unstamped local builds where it is optional.
-      hasDpkgShlibDeps: env.WINDSHARE_RELEASE_VERSION?.trim() ? hasDpkgShlibDepsFn() : false,
     })
     : null;
   const macosConfig = platform === 'darwin'
@@ -136,12 +133,30 @@ export function resolveDesktopPackagingPlan({
     }
     windows = { plan: windowsPlan, isccPath, sdk: resolveWindowsSdkFn(windowsPlan, env, arch) };
   }
-  const archiveName = linuxPlan
-    ? linuxPlan.archiveFilename
+  let linux = null;
+  if (linuxPlan) {
+    const hasDebTool = hasDpkgDebFn();
+    if (linuxPlan.requireDeb && !hasDebTool) {
+      throw new Error('dpkg-deb is required for stamped Linux release packaging');
+    }
+    if (linuxPlan.requireShlibDeps && !hasDpkgShlibDepsFn()) {
+      throw new Error('dpkg-shlibdeps is required for stamped Linux release packaging (install dpkg-dev)');
+    }
+    linux = {
+      plan: linuxPlan,
+      debFilename: hasDebTool ? linuxPlan.debFilename : null,
+    };
+  }
+  const archiveName = linux
+    ? linux.plan.archiveFilename
     : (includeArchive && macosConfig ? macosArchiveFilename(profile, macosConfig.appIdentity) : null);
-  const includeDeb = Boolean(linuxPlan?.debFilename);
+  const includeDeb = Boolean(linux?.debFilename);
   if (!archiveName && !windows && !includeDeb) {
-    throw new Error('Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1');
+    throw new Error(
+      platform === 'linux'
+        ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
+        : 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1',
+    );
   }
 
   return {
@@ -153,7 +168,7 @@ export function resolveDesktopPackagingPlan({
     includeDeb,
     checksumManifestName,
     windows,
-    linuxPlan,
+    linux,
     macosConfig,
   };
 }
@@ -225,7 +240,7 @@ async function packageDesktop(plan) {
     includeDeb,
     checksumManifestName,
     windows,
-    linuxPlan,
+    linux,
     macosConfig,
   } = plan;
 
@@ -330,14 +345,14 @@ async function packageDesktop(plan) {
       prepareWindowsPayload(windows, staging);
     }
 
-    if (linuxPlan) {
+    if (linux) {
       if (!artifacts.shell) throw new Error('Cargo did not report the Linux Nautilus shell extension');
       const iconDirectory = join(staging, 'icons');
       const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-        '--linux', linuxPlan.identity.appId, iconDirectory], { stdio: 'inherit', env: buildEnv });
+        '--linux', linux.plan.identity.appId, iconDirectory], { stdio: 'inherit', env: buildEnv });
       if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
-      await stageLinuxInstaller(staging, linuxPlan.identity);
+      await stageLinuxInstaller(staging, linux.plan.identity);
       await normalizeLinuxStagingPermissions(staging);
     }
 
@@ -367,15 +382,15 @@ async function packageDesktop(plan) {
       installerSha256 = await recordArtifactChecksum(installer, built.filename);
     }
 
-    if (includeDeb && linuxPlan) {
+    if (includeDeb && linux) {
       deb = await buildDebPackage({
         staging,
         outputDir: outDir,
-        id: linuxPlan.identity,
-        filename: linuxPlan.debFilename,
-        requireShlibDeps: linuxPlan.requireShlibDeps,
+        id: linux.plan.identity,
+        filename: linux.debFilename,
+        requireShlibDeps: linux.plan.requireShlibDeps,
       });
-      debSha256 = await recordArtifactChecksum(deb, linuxPlan.debFilename);
+      debSha256 = await recordArtifactChecksum(deb, linux.debFilename);
     }
 
     if (!archive && !installer && !deb) {
@@ -402,10 +417,10 @@ async function packageDesktop(plan) {
       timestamped: Boolean(windows.plan.signing?.timestampUrl),
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
-    ...(linuxPlan ? {
-      architecture: linuxPlan.identity.debArchitecture,
-      channel: linuxPlan.channel,
-      version: linuxPlan.identity.version,
+    ...(linux ? {
+      architecture: linux.plan.identity.debArchitecture,
+      channel: linux.plan.channel,
+      version: linux.plan.identity.version,
     } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
   }));

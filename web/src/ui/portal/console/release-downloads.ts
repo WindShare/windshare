@@ -249,6 +249,24 @@ export function hasMultipleArchesForTarget(
   return false
 }
 
+export function hasMultipleFormatsForAsset(
+  assets: readonly ReleaseDownloadAsset[],
+  asset: Pick<ReleaseDownloadAsset, 'kind' | 'platform' | 'arch'>,
+): boolean {
+  let count = 0
+  for (const candidate of assets) {
+    if (
+      candidate.kind === asset.kind
+      && candidate.platform === asset.platform
+      && candidate.arch === asset.arch
+    ) {
+      count += 1
+      if (count > 1) return true
+    }
+  }
+  return false
+}
+
 export function buildQuickInstallCommand(
   visitor: VisitorEnvironment,
   origin?: string,
@@ -261,11 +279,17 @@ export function buildQuickInstallCommand(
 export function formatDownloadAction(
   copy: DownloadCopy,
   asset: ReleaseDownloadAsset,
-  options?: { readonly includeArch?: boolean },
+  options?: { readonly includeArch?: boolean; readonly includeFormat?: boolean },
 ): string {
   const template = asset.kind === 'desktop' ? copy.downloadDesktopTarget : copy.downloadCliTarget
   const base = template.replace('{platform}', PLATFORM_LABELS[asset.platform])
-  return options?.includeArch === true ? `${base} (${ARCH_LABELS[asset.arch]})` : base
+  const qualifiers: string[] = []
+  if (options?.includeArch === true) qualifiers.push(ARCH_LABELS[asset.arch])
+  if (options?.includeFormat === true) {
+    const extension = extractArchiveExtension(asset.filename.toLowerCase())
+    if (extension !== undefined) qualifiers.push(extension)
+  }
+  return qualifiers.length > 0 ? `${base} (${qualifiers.join(' · ')})` : base
 }
 
 export function formatAssetLabel(copy: DownloadCopy, asset: Pick<ReleaseDownloadAsset, 'kind' | 'platform'>): string {
@@ -278,8 +302,7 @@ export function formatAssetChipLabel(
   siblings: readonly ReleaseDownloadAsset[],
 ): string {
   const archLabel = ARCH_LABELS[asset.arch]
-  const sameArchCount = siblings.filter(candidate => candidate.arch === asset.arch).length
-  if (sameArchCount <= 1) return archLabel
+  if (!hasMultipleFormatsForAsset(siblings, asset)) return archLabel
   const extension = extractArchiveExtension(asset.filename.toLowerCase())
   return extension === undefined ? archLabel : `${archLabel} · ${extension}`
 }

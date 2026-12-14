@@ -170,11 +170,11 @@ export async function buildDebPackage({
   staging,
   outputDir,
   id,
-  filename = `${id.packageName}_${id.version}_${id.debArchitecture}.deb`,
+  filename,
   requireShlibDeps = false,
   runShlibDeps = spawnSync,
 }) {
-  if (!SAFE_DEB_FILENAME_PATTERN.test(filename)) {
+  if (typeof filename !== 'string' || !SAFE_DEB_FILENAME_PATTERN.test(filename)) {
     throw new Error(`Invalid Debian package filename: "${filename}"`);
   }
   const debRoot = await mkdtemp(join(tmpdir(), 'windshare-deb-'));

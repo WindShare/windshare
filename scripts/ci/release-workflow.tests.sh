@@ -140,12 +140,13 @@ assert_job_precedes "$workflow" desktop-windows \
   './scripts/ci/windows/smoke-desktop-installer.ps1'
 assert_contains "$workflow" 'bash scripts/ci/linux/desktop/run-in-container.sh --clean-room'
 assert_contains "$workflow" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
-assert_not_contains "$workflow" '--deb-images'
+assert_contains "$workflow" '--deb-images ubuntu:22.04,ubuntu:24.04,debian:12'
 assert_job_precedes "$workflow" desktop-linux \
   'node desktop/package.mjs release rustup run stable cargo' \
   'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$ci" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_contains "$ci" './scripts/ci/windows/smoke-desktop-installer.ps1'
+assert_contains "$ci" 'linux-desktop-build-image-v1-'
 assert_contains "$ci" 'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
 assert_contains "$ci" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$ci" '--deb-images ubuntu:22.04'

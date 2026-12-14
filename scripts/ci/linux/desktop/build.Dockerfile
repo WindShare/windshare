@@ -1,4 +1,4 @@
-# Reproducible Ubuntu 22.04 (glibc 2.35, pre-t64) build environment for WindShare's
+# Ubuntu 22.04 (glibc 2.35, pre-t64) ABI baseline build environment for WindShare's
 # Linux desktop packages so produced .deb and .tar.gz binaries run across Ubuntu 22.04+,
 # Debian 12+, and newer distributions without inheriting newer runner glibc or t64 names.
 FROM ubuntu:22.04

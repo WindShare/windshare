@@ -19,6 +19,7 @@ import {
   formatDownloadAction,
   groupReleaseAssets,
   hasMultipleArchesForTarget,
+  hasMultipleFormatsForAsset,
   parseReleaseDownloadAsset,
   parseReleaseDownloadsPayload,
   selectRecommendedAsset,
@@ -546,6 +547,28 @@ describe('portal release download recommendation', () => {
     const linuxDesktopGroup = groupReleaseAssets(withDesktop).find(group => group.key === 'desktop:linux')
     expect(linuxDesktopGroup?.assets.map(asset => formatAssetChipLabel(asset, linuxDesktopGroup.assets)))
       .toEqual(['x64 · deb', 'x64 · tar.gz'])
+    expect(linuxDesktopGroup?.assets.map(asset => formatDownloadAction(en, asset, {
+      includeArch: hasMultipleArchesForTarget(withDesktop, linuxDesktopGroup),
+      includeFormat: hasMultipleFormatsForAsset(withDesktop.assets, asset),
+    }))).toEqual(['Download for Linux (deb)', 'Download for Linux (tar.gz)'])
+    const multiArchLinux = collectReleaseDownloads('v0.2.0', [
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
+      'windshare-desktop-v0.2.0-linux-amd64.tar.gz',
+      'windshare-desktop-v0.2.0-linux-arm64.deb',
+      'windshare-desktop-v0.2.0-linux-arm64.tar.gz',
+    ])
+    const recommendedLinux = selectRecommendedAsset(multiArchLinux, { platform: 'linux', arch: 'amd64' }, {
+      preferredKind: 'desktop',
+      allowOtherKind: true,
+    })
+    expect(recommendedLinux && formatDownloadAction(en, recommendedLinux, {
+      includeArch: hasMultipleArchesForTarget(multiArchLinux, recommendedLinux),
+      includeFormat: hasMultipleFormatsForAsset(multiArchLinux.assets, recommendedLinux),
+    })).toBe('Download for Linux (x64 · deb)')
+    expect(recommendedLinux && formatDownloadAction(zh, recommendedLinux, {
+      includeArch: hasMultipleArchesForTarget(multiArchLinux, recommendedLinux),
+      includeFormat: hasMultipleFormatsForAsset(multiArchLinux.assets, recommendedLinux),
+    })).toBe('下载 Linux 版 (x64 · deb)')
     expect(selectRecommendedAsset(withDesktop, winVisitor, {
       preferredKind: 'cli',
       allowOtherKind: false,

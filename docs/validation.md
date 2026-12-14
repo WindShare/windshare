@@ -88,7 +88,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Core Go | Vet, short race tests, coverage, and protocol vectors. |
 | Rust relay (Linux) | Full `make rust` gate. |
 | Rust relay (Windows) | `cargo test -p windshare-relay-native --locked`: native unit and process integration tests, without workspace coverage or Wasm builds. |
-| Rust desktop (Linux) | Reproducible Ubuntu 22.04 baseline container running `make desktop-check`, packaging development `.deb` and `.tar.gz`, auditing ELF GLIBC/Nautilus ABI and tarball layout/ownership, and smoke-testing real `apt` install/reinstall/remove plus user/system archive lifecycles on Ubuntu 22.04. |
+| Rust desktop (Linux) | Ubuntu 22.04 (`glibc 2.35`) baseline container running `make desktop-check`, packaging development `.deb` and `.tar.gz`, auditing ELF GLIBC/Nautilus ABI and tarball layout/ownership, and smoke-testing real `apt` install/reinstall/remove plus user/system archive lifecycles on Ubuntu 22.04. |
 | Rust desktop (Windows) | `make desktop-check`, relocated host startup and shutdown, installer recovery, signing, Classic upgrades, removal and channel isolation. Manual CI runs also verify Sparse registration and removal on a fresh Windows runner. |
 | Rust desktop (macOS) | `make desktop-check`, signed archive and `--host-check`, staged install/uninstall, Launch Services file associations, and packaged CLI handoff (cold/warm, configuration, early exit, environment, profiler output). |
 | Web | Lint, build, and unit tests (Web and Consoles). |

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs a desktop check or packaging command inside the reproducible Ubuntu 22.04
-# baseline container while reusing the host runner's Go, Node.js, and Rust toolchains.
+# Runs a desktop check or packaging command inside the Ubuntu 22.04 (glibc 2.35)
+# ABI baseline container while reusing the host runner's Go, Node.js, and Rust toolchains.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
@@ -155,7 +155,7 @@ docker_args=(
   -e GOROOT=/opt/toolchain/go
   -e RUSTUP_HOME=/opt/toolchain/rustup
   -e CARGO_HOME=/opt/toolchain/cargo
-  -e "PATH=/opt/toolchain/rustup-bin:${stable_bin_container}:/opt/toolchain/cargo/bin:/opt/toolchain/go/bin:/opt/toolchain/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  -e "PATH=/opt/toolchain/rustup-bin:${stable_bin_container}:/opt/toolchain/go/bin:/opt/toolchain/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   -e GOTOOLCHAIN=local
   -e GOWORK=off
   -e GIT_CONFIG_COUNT=1
@@ -177,13 +177,21 @@ if (( clean_room == 1 )); then
   )
 else
   cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-  mkdir -p -- "$cargo_home"
-  cargo_home="$(cd -- "$cargo_home" && pwd -P)"
+  mkdir -p -- "$cargo_home/registry" "$cargo_home/git"
+  cargo_registry="$(cd -- "$cargo_home/registry" && pwd -P)"
+  cargo_git="$(cd -- "$cargo_home/git" && pwd -P)"
+  # Pre-create mountpoints as the invoking user so Docker never creates root-owned
+  # subdirectories that fail unprivileged cleanup on EXIT.
+  mkdir -p -- "$container_tmp/cargo/registry" "$container_tmp/cargo/git"
   go_mod_cache="$(go env GOMODCACHE)"
   go_build_cache="$(go env GOCACHE)"
   mkdir -p -- "$go_mod_cache" "$go_build_cache"
+  # Mount only Cargo's registry/git caches rather than wholesale CARGO_HOME so host
+  # config.toml (e.g. mold/sccache/host target-dir) and host-glibc binaries never leak in.
   docker_args+=(
-    -v "$cargo_home:/opt/toolchain/cargo"
+    -v "$container_tmp/cargo:/opt/toolchain/cargo"
+    -v "$cargo_registry:/opt/toolchain/cargo/registry"
+    -v "$cargo_git:/opt/toolchain/cargo/git"
     -v "$go_mod_cache:/opt/toolchain/gomodcache"
     -v "$go_build_cache:/opt/toolchain/gocache"
     -e GOMODCACHE=/opt/toolchain/gomodcache
@@ -192,8 +200,20 @@ else
   # Forward GOENV only for the sentinel `off`; host file paths are not mounted in the container.
   if [[ "${GOENV:-}" == "off" ]]; then
     docker_args+=(-e GOENV=off)
-  elif [[ -n "${GOENV:-}" ]]; then
-    printf 'event=linux_desktop_container_goenv_skipped reason=host_path_unmounted\n' >&2
+  else
+    if [[ -n "${GOENV:-}" ]]; then
+      printf 'event=linux_desktop_container_goenv_skipped reason=host_path_unmounted\n' >&2
+    fi
+    # Container HOME is isolated under /tmp, so preserve developer `go env -w` proxy/sumdb
+    # settings unless the caller already passed explicit environment overrides.
+    for go_var in GOPROXY GONOSUMDB GOPRIVATE; do
+      if [[ ! -v "$go_var" ]]; then
+        go_val="$(go env "$go_var" 2>/dev/null || true)"
+        if [[ -n "$go_val" ]]; then
+          docker_args+=(-e "${go_var}=${go_val}")
+        fi
+      fi
+    done
   fi
 fi
 
@@ -263,8 +283,8 @@ docker "${docker_args[@]}" "$image_tag" bash -euo pipefail -c '
     echo "Host node binary cannot execute inside Ubuntu 22.04 container (likely dynamically linked against newer host libraries). Use an official Node.js 24 tarball (e.g. via nvm/fnm/mise) or set WINDSHARE_LINUX_DESKTOP_NODE_BIN." >&2
     exit 1
   fi
-  if ! go version >/dev/null 2>&1; then
-    echo "Host go binary cannot execute inside Ubuntu 22.04 container (likely dynamically linked against newer host glibc). Use an official Go tarball." >&2
+  if ! go version >/dev/null 2>&1 || [[ ! -f /opt/toolchain/go/src/go.mod ]]; then
+    echo "Host go installation cannot execute inside Ubuntu 22.04 container (likely dynamically linked against newer host glibc or using distro symlinks outside GOROOT). Use an official Go tarball." >&2
     exit 1
   fi
   exec "$@"
