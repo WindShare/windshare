@@ -135,3 +135,61 @@ func TestCollidingSiblingsJoinSkippedItemSamplesInNameOrder(t *testing.T) {
 		t.Fatalf("count=%d samples=%v want %v", report.Count, got, want)
 	}
 }
+
+// When enumeration samples and colliding siblings together exceed the sample
+// limit, the listed examples are the first ones by name across both groups.
+func TestMergedSkippedItemSamplesBeyondTheLimitKeepTheFirstByName(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("creating siblings that differ only by letter case needs a case-sensitive filesystem")
+	}
+	root := t.TempDir()
+	const links = 14
+	for index := range links {
+		symlinkOrSkip(t, "target", filepath.Join(root, fmt.Sprintf("m-%02d", index)))
+	}
+	for _, name := range []string{"Alpha", "alpha", "Beta", "beta"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reports []catalog.SourceOmissions
+	synthetic := catalog.DirectoryID{1}
+	source, err := NewSelectedCatalogSource(SelectedCatalogSourceConfig{
+		Paths: []string{root}, SyntheticRoot: synthetic,
+		Omissions: catalog.SourceOmissionObserverFunc(func(value catalog.SourceOmissions) {
+			reports = append(reports, value)
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = source.Close() })
+	commitSourceDirectory(t, source, synthetic)
+	if len(reports) != 1 {
+		t.Fatalf("reports=%+v", reports)
+	}
+	report := reports[0]
+	want := []string{"Alpha", "alpha", "Beta", "beta"}
+	for index := range catalog.MaxSourceOmissionSamples - 4 {
+		want = append(want, fmt.Sprintf("m-%02d", index))
+	}
+	if got := sampleNames(report); report.Count != links+4 || !slices.Equal(got, want) {
+		t.Fatalf("count=%d samples=%v want %v", report.Count, got, want)
+	}
+}
+
+func TestLargeDirectoryListsTheFirstSkippedItemsByName(t *testing.T) {
+	root := t.TempDir()
+	const omitted = 3000
+	for index := omitted - 1; index >= 0; index-- {
+		symlinkOrSkip(t, "target", filepath.Join(root, fmt.Sprintf("Ñandú-é-%04d-Ω", index)))
+	}
+	report := scanOmissionsForTest(t, root)
+	var want []string
+	for index := range catalog.MaxSourceOmissionSamples {
+		want = append(want, fmt.Sprintf("Ñandú-é-%04d-Ω", index))
+	}
+	if got := sampleNames(report); report.Count != omitted || !slices.Equal(got, want) {
+		t.Fatalf("count=%d samples=%v want %v", report.Count, got, want)
+	}
+}

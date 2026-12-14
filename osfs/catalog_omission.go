@@ -16,12 +16,16 @@ import (
 type sampledOmission struct {
 	omission catalog.SourceOmission
 	audit    sourceEntryAudit
+	key      string
 }
 
 type catalogOmissions struct {
 	count   uint64
 	samples []catalog.SourceOmission
 	audits  []sourceEntryAudit
+	// keys[i] is catalog.SiblingNameKey(samples[i].Name), cached so ordering a
+	// new omission against the retained samples never folds a retained name again.
+	keys []string
 }
 
 // retainSample keeps the MaxSourceOmissionSamples omitted children whose names
@@ -31,29 +35,131 @@ type catalogOmissions struct {
 // the same key that decides name collisions), then by raw name and reason, so
 // colliding siblings stay next to each other and equal names (possible only for
 // repeated directory records) still order deterministically.
+//
+// Computing the sibling key folds and normalizes the name, which allocates for
+// names with uppercase or non-ASCII characters. Once the list is full, most new
+// omissions sort after the last retained sample and are dropped, so that case is
+// decided first, without folding whenever a cheaper comparison is conclusive.
 func (result *catalogOmissions) retainSample(omission catalog.SourceOmission, audit sourceEntryAudit) {
-	index, _ := slices.BinarySearchFunc(result.samples, omission, compareSourceOmissions)
+	if len(result.samples) == catalog.MaxSourceOmissionSamples {
+		last := catalog.MaxSourceOmissionSamples - 1
+		if order, decided := compareSourceOmissionToKey(omission, result.samples[last], result.keys[last]); decided {
+			if order >= 0 {
+				return
+			}
+			result.insertSample(omission, audit, catalog.SiblingNameKey(omission.Name))
+			return
+		}
+		key := catalog.SiblingNameKey(omission.Name)
+		if compareSourceOmissionsWithKeys(omission, key, result.samples[last], result.keys[last]) >= 0 {
+			return
+		}
+		result.insertSample(omission, audit, key)
+		return
+	}
+	result.insertSample(omission, audit, catalog.SiblingNameKey(omission.Name))
+}
+
+// insertSample places an omission at its sorted position and drops the last
+// retained sample when the list exceeds its bound. The caller has already
+// established that the omission belongs among the retained samples.
+func (result *catalogOmissions) insertSample(omission catalog.SourceOmission, audit sourceEntryAudit, key string) {
+	index, _ := slices.BinarySearchFunc(result.keys, key, cmp.Compare)
+	// Entries sharing the new key are contiguous, and the search may land on any
+	// of them; find the exact position among them.
+	for index > 0 && result.keys[index-1] == key {
+		index--
+	}
+	for index < len(result.samples) && result.keys[index] == key &&
+		compareSourceOmissionsWithKeys(result.samples[index], result.keys[index], omission, key) < 0 {
+		index++
+	}
 	if index >= catalog.MaxSourceOmissionSamples {
 		return
 	}
 	if len(result.samples) < catalog.MaxSourceOmissionSamples {
 		result.samples = append(result.samples, catalog.SourceOmission{})
 		result.audits = append(result.audits, sourceEntryAudit{})
+		result.keys = append(result.keys, "")
 	}
 	copy(result.samples[index+1:], result.samples[index:len(result.samples)-1])
 	copy(result.audits[index+1:], result.audits[index:len(result.audits)-1])
+	copy(result.keys[index+1:], result.keys[index:len(result.keys)-1])
 	result.samples[index] = omission
 	result.audits[index] = audit
+	result.keys[index] = key
 }
 
-func compareSourceOmissions(left, right catalog.SourceOmission) int {
-	if order := cmp.Compare(catalog.SiblingNameKey(left.Name), catalog.SiblingNameKey(right.Name)); order != 0 {
+// compareSourceOmissionToKey orders omission against a retained sample whose
+// sibling key is known, without computing the omission's own sibling key when
+// the result is already determined. decided is false when the omission's key is
+// needed.
+func compareSourceOmissionToKey(omission catalog.SourceOmission, sample catalog.SourceOmission, sampleKey string) (int, bool) {
+	if omission.Name == sample.Name {
+		// Equal names share a sibling key.
+		return cmp.Compare(omission.Reason, sample.Reason), true
+	}
+	if isASCIIName(omission.Name) && isASCIIName(sample.Name) {
+		// ASCII sibling keys are the ASCII-lowercased names, so comparing
+		// byte by byte without regard to ASCII case compares the keys.
+		limit := min(len(omission.Name), len(sample.Name))
+		for index := range limit {
+			if order := cmp.Compare(asciiLower(omission.Name[index]), asciiLower(sample.Name[index])); order != 0 {
+				return order, true
+			}
+		}
+		if order := cmp.Compare(len(omission.Name), len(sample.Name)); order != 0 {
+			return order, true
+		}
+		if order := cmp.Compare(omission.Name, sample.Name); order != 0 {
+			return order, true
+		}
+		return cmp.Compare(omission.Reason, sample.Reason), true
+	}
+	if isASCIIName(omission.Name) && isLowerASCIIName(omission.Name) {
+		// The omission's sibling key is the name itself.
+		return compareSourceOmissionsWithKeys(omission, omission.Name, sample, sampleKey), true
+	}
+	return 0, false
+}
+
+func isASCIIName(name string) bool {
+	for index := 0; index < len(name); index++ {
+		if name[index] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerASCIIName(name string) bool {
+	for index := 0; index < len(name); index++ {
+		if name[index] >= 'A' && name[index] <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(octet byte) byte {
+	if octet >= 'A' && octet <= 'Z' {
+		return octet + ('a' - 'A')
+	}
+	return octet
+}
+
+func compareSourceOmissionsWithKeys(left catalog.SourceOmission, leftKey string, right catalog.SourceOmission, rightKey string) int {
+	if order := cmp.Compare(leftKey, rightKey); order != 0 {
 		return order
 	}
 	if order := cmp.Compare(left.Name, right.Name); order != 0 {
 		return order
 	}
 	return cmp.Compare(left.Reason, right.Reason)
+}
+
+func compareSourceOmissions(left, right catalog.SourceOmission) int {
+	return compareSourceOmissionsWithKeys(left, catalog.SiblingNameKey(left.Name), right, catalog.SiblingNameKey(right.Name))
 }
 
 // A denied child must not hide readable siblings. Permission fixes take effect
@@ -95,8 +201,11 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 			// Both inputs are bounded and ordered by name, but they come from different
 			// stages (enumeration and sibling admission), so merge them into one name
 			// order before keeping the first MaxSourceOmissionSamples.
+			for index := range merged {
+				merged[index].key = catalog.SiblingNameKey(merged[index].omission.Name)
+			}
 			slices.SortStableFunc(merged, func(left, right sampledOmission) int {
-				return compareSourceOmissions(left.omission, right.omission)
+				return compareSourceOmissionsWithKeys(left.omission, left.key, right.omission, right.key)
 			})
 			merged = merged[:min(len(merged), catalog.MaxSourceOmissionSamples)]
 			samples := make([]catalog.SourceOmission, 0, len(merged))
