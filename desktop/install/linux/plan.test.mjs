@@ -17,6 +17,7 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     architecture: 'x64',
     includeArchive: true,
     hasDpkgDeb: true,
+    hasDpkgShlibDeps: true,
   });
   assert.equal(stampedAmd64.releaseVersion, 'v0.4.1');
   assert.equal(stampedAmd64.identity.version, '0.4.1');
@@ -33,6 +34,7 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     architecture: 'arm64',
     includeArchive: true,
     hasDpkgDeb: true,
+    hasDpkgShlibDeps: true,
   });
   assert.equal(matchingBothVersions.archiveFilename, 'windshare-desktop-v0.4.1-linux-arm64.tar.gz');
   assert.equal(matchingBothVersions.debFilename, 'windshare-desktop-v0.4.1-linux-arm64.deb');
@@ -50,6 +52,18 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
   assert.equal(devDebug.debFilename, 'windshare-desktop-dev-linux-amd64-debug.deb');
   assert.equal(devDebug.requireShlibDeps, false);
 
+  const localRelease = resolveLinuxPackagingPlan({
+    channel: 'release',
+    profile: 'release',
+    packageVersion: '1.2.3',
+    architecture: 'x64',
+    includeArchive: true,
+    hasDpkgDeb: true,
+  });
+  assert.equal(localRelease.archiveFilename, 'windshare-desktop-release-v1.2.3-linux-amd64.tar.gz');
+  assert.equal(localRelease.debFilename, 'windshare-desktop-release-v1.2.3-linux-amd64.deb');
+  assert.equal(localRelease.requireShlibDeps, false);
+
   const localReleaseDebug = resolveLinuxPackagingPlan({
     channel: 'release',
     profile: 'debug',
@@ -58,19 +72,20 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     includeArchive: true,
     hasDpkgDeb: true,
   });
-  assert.equal(localReleaseDebug.archiveFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.tar.gz');
-  assert.equal(localReleaseDebug.debFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb');
+  assert.equal(localReleaseDebug.archiveFilename, 'windshare-desktop-release-v1.2.3~rc1-linux-amd64-debug.tar.gz');
+  assert.equal(localReleaseDebug.debFilename, 'windshare-desktop-release-v1.2.3~rc1-linux-amd64-debug.deb');
   assert.equal(localReleaseDebug.requireShlibDeps, false);
 
   for (const [input, pattern] of [
     [{ channel: 'staging' }, /Unknown installation channel/u],
     [{ profile: 'opt' }, /Unsupported desktop profile/u],
-    [{ channel: 'development', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: true }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
-    [{ channel: 'release', profile: 'debug', releaseVersion: 'v1.0.0', hasDpkgDeb: true }, /requires the "release" profile/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: '1.0.0', hasDpkgDeb: true }, /expected canonical vX\.Y\.Z/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v01.0.0', hasDpkgDeb: true }, /expected canonical vX\.Y\.Z/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', packageVersion: '1.0.1', hasDpkgDeb: true }, /Conflicting WINDSHARE_PACKAGE_VERSION/u],
-    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: false }, /dpkg-deb is required/u],
+    [{ channel: 'development', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [{ channel: 'release', profile: 'debug', releaseVersion: 'v1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /requires the "release" profile/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: '1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /expected canonical vX\.Y\.Z/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: 'v01.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /expected canonical vX\.Y\.Z/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', packageVersion: '1.0.1', hasDpkgDeb: true, hasDpkgShlibDeps: true }, /Conflicting WINDSHARE_PACKAGE_VERSION/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: false, hasDpkgShlibDeps: true }, /dpkg-deb is required/u],
+    [{ channel: 'release', profile: 'release', releaseVersion: 'v1.0.0', hasDpkgDeb: true, hasDpkgShlibDeps: false }, /dpkg-shlibdeps is required/u],
     [{ channel: 'release', profile: 'release', hasDpkgDeb: true }, /explicit package version/u],
     [{ channel: 'development', profile: 'release', includeArchive: false, hasDpkgDeb: false }, /no enabled outputs/u],
   ]) {
@@ -120,6 +135,27 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     /dpkg-shlibdeps is required.*missing symbols/u,
   );
 
+  // Verify Debian tilde pre-release filenames pass filename validation and reach packaging.
+  const preReleasePlan = resolveLinuxPackagingPlan({
+    channel: 'release',
+    profile: 'debug',
+    packageVersion: '1.2.3~rc1',
+    architecture: 'x64',
+    includeArchive: false,
+    hasDpkgDeb: true,
+  });
+  await assert.rejects(
+    () => buildDebPackage({
+      staging,
+      outputDir: root,
+      id: preReleasePlan.identity,
+      filename: preReleasePlan.debFilename,
+      requireShlibDeps: true,
+      runShlibDeps: () => ({ status: 1, stdout: '', stderr: 'reached-shlibdeps' }),
+    }),
+    /dpkg-shlibdeps is required.*reached-shlibdeps/u,
+  );
+
   if (process.platform !== 'linux' || !hasDpkgDeb()) {
     return;
   }
@@ -144,4 +180,14 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
   );
   const installedSize = Number(execFileSync('dpkg-deb', ['-f', debPath, 'Installed-Size'], { encoding: 'utf8' }).trim());
   assert.ok(Number.isInteger(installedSize) && installedSize >= 1, `unexpected Installed-Size: ${installedSize}`);
+
+  const preReleaseDeb = await buildDebPackage({
+    staging,
+    outputDir: outDir,
+    id: preReleasePlan.identity,
+    filename: preReleasePlan.debFilename,
+    runShlibDeps: () => ({ status: 0, stdout: 'shlibs:Depends=libc6 (>= 2.35)\n', stderr: '' }),
+  });
+  assert.equal(preReleaseDeb, join(outDir, 'windshare-desktop-release-v1.2.3~rc1-linux-amd64-debug.deb'));
+  assert.equal(execFileSync('dpkg-deb', ['-f', preReleaseDeb, 'Version'], { encoding: 'utf8' }).trim(), '1.2.3~rc1');
 });

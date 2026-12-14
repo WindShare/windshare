@@ -336,6 +336,7 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
+          key: ${{ hashFiles('scripts/ci/linux/desktop-build.Dockerfile') }}
       - name: Check desktop formatting, Clippy, tests, and native Linux build
         run: bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check
       - name: Package Linux development .deb and .tar.gz

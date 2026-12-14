@@ -583,7 +583,7 @@ jobs:
           WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH" \
           GOENV=off \
           CARGO_BUILD_JOBS=2 \
-            bash scripts/ci/linux/run-desktop-in-container.sh \
+            bash scripts/ci/linux/run-desktop-in-container.sh --clean-room \
             node desktop/package.mjs release rustup run stable cargo
       - name: Smoke-test packaged Linux desktop .deb and .tar.gz
         env:

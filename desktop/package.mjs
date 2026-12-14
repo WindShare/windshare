@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -11,8 +11,8 @@ import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
 import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
-import { stageLinuxInstaller } from './install/linux/entries.mjs';
-import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
+import { normalizeDirectoryPermissions, stageLinuxInstaller } from './install/linux/entries.mjs';
+import { buildDebPackage, hasDpkgDeb, hasDpkgShlibDeps } from './install/linux/build-deb.mjs';
 import { resolveLinuxPackagingPlan } from './install/linux/plan.mjs';
 import { AD_HOC_SIGNING_IDENTITY, buildMacosAppBundle } from './install/macos/bundle.mjs';
 import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
@@ -61,6 +61,7 @@ export function resolveDesktopPackagingPlan({
   findInnoCompilerFn = findInnoCompiler,
   resolveWindowsSdkFn = resolveWindowsSdk,
   hasDpkgDebFn = hasDpkgDeb,
+  hasDpkgShlibDepsFn = hasDpkgShlibDeps,
 } = {}) {
   if (!['win32', 'linux', 'darwin'].includes(platform)) {
     throw new Error(`Unsupported desktop platform: ${platform}`);
@@ -108,6 +109,7 @@ export function resolveDesktopPackagingPlan({
       architecture: arch,
       includeArchive,
       hasDpkgDeb: hasDpkgDebFn(),
+      hasDpkgShlibDeps: hasDpkgShlibDepsFn(),
     })
     : null;
   const macosConfig = platform === 'darwin'
@@ -160,30 +162,14 @@ async function sha256File(filePath) {
 }
 
 async function normalizeLinuxStagingPermissions(staging) {
-  const executables = new Set([
+  await normalizeDirectoryPermissions(staging, new Set([
     join(staging, 'windshare'),
     join(staging, 'libwindshare_host.so'),
     join(staging, 'libwindshare_shell.so'),
     join(staging, 'install.sh'),
     join(staging, 'uninstall.sh'),
     join(staging, 'thunar-uca.py'),
-  ]);
-  await chmod(staging, 0o755);
-  const walk = async directory => {
-    const entries = await readdir(directory);
-    for (const entry of entries) {
-      const fullPath = join(directory, entry);
-      const stats = await lstat(fullPath);
-      if (stats.isSymbolicLink()) continue;
-      if (stats.isDirectory()) {
-        await chmod(fullPath, 0o755);
-        await walk(fullPath);
-      } else {
-        await chmod(fullPath, executables.has(fullPath) ? 0o755 : 0o644);
-      }
-    }
-  };
-  await walk(staging);
+  ]));
 }
 
 function buildPackageReadme(platform) {

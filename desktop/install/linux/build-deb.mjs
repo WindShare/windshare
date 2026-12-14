@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { LICENSE_FILES } from '../licenses.mjs';
-import { warnShadowingUserInstallSh, writeDesktopIntegrationFiles } from './entries.mjs';
+import { normalizeDirectoryPermissions, warnShadowingUserInstallSh, writeDesktopIntegrationFiles } from './entries.mjs';
 
-const SAFE_DEB_FILENAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,175}\.deb$/u;
+// Allow `~` so valid Debian pre-release versions (e.g. `1.2.3~rc1`) remain packageable.
+const SAFE_DEB_FILENAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._+~-]{0,175}\.deb$/u;
 const HOMEPAGE_URL = 'https://github.com/WindShare/windshare';
 
 // Complete fallback matching `gpui-pre-linux` (Wayland + X11 + font-kit + Vulkan)
@@ -23,6 +24,11 @@ export const FALLBACK_DEB_DEPENDS = [
 
 export function hasDpkgDeb() {
   const result = spawnSync('dpkg-deb', ['--version'], { stdio: 'ignore' });
+  return !result.error && result.status === 0;
+}
+
+export function hasDpkgShlibDeps() {
+  const result = spawnSync('dpkg-shlibdeps', ['--version'], { stdio: 'ignore' });
   return !result.error && result.status === 0;
 }
 
@@ -102,25 +108,6 @@ async function computeInstalledSizeKiB(root) {
   };
   await walk(root);
   return Math.max(1, Math.ceil(bytes / 1024));
-}
-
-async function normalizeDebPermissions(root, executables) {
-  await chmod(root, 0o755);
-  const walk = async directory => {
-    const entries = await readdir(directory);
-    for (const entry of entries) {
-      const fullPath = join(directory, entry);
-      const stats = await lstat(fullPath);
-      if (stats.isSymbolicLink()) continue;
-      if (stats.isDirectory()) {
-        await chmod(fullPath, 0o755);
-        await walk(fullPath);
-      } else {
-        await chmod(fullPath, executables.has(fullPath) ? 0o755 : 0o644);
-      }
-    }
-  };
-  await walk(root);
 }
 
 // dpkg cannot see files placed by the standalone installer. Check before
@@ -261,7 +248,7 @@ export async function buildDebPackage({
     await writeFile(join(debianDir, 'postinst'), postinst);
     await writeFile(join(debianDir, 'postrm'), postrm);
 
-    await normalizeDebPermissions(debRoot, new Set([
+    await normalizeDirectoryPermissions(debRoot, new Set([
       ...elfBinaries,
       join(debianDir, 'preinst'),
       join(debianDir, 'postinst'),

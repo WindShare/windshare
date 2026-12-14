@@ -138,7 +138,7 @@ assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
 assert_job_precedes "$workflow" desktop-windows \
   'node desktop/package.mjs release rustup run stable cargo' \
   './scripts/ci/windows/smoke-desktop-installer.ps1'
-assert_contains "$workflow" 'bash scripts/ci/linux/run-desktop-in-container.sh'
+assert_contains "$workflow" 'bash scripts/ci/linux/run-desktop-in-container.sh --clean-room'
 assert_contains "$workflow" 'bash scripts/ci/linux/smoke-desktop-installer.sh'
 assert_job_precedes "$workflow" desktop-linux \
   'node desktop/package.mjs release rustup run stable cargo' \

@@ -19,13 +19,16 @@ EOF
   exit 2
 }
 
+repo_root="$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)"
+dockerfile="$repo_root/scripts/ci/linux/desktop-build.Dockerfile"
+
 assets_dir=""
 arch=""
 channel="release"
 profile="release"
 version=""
 max_glibc="2.35"
-deb_images_csv="ubuntu:22.04,ubuntu:24.04"
+deb_images_csv="ubuntu:22.04,ubuntu:24.04,debian:12"
 archive_image="ubuntu:22.04"
 
 while (( $# > 0 )); do
@@ -115,16 +118,17 @@ printf 'event=linux_desktop_smoke_checksums_start manifest=%s\n' "$checksum_name
   sha256sum -c "$checksum_name"
 )
 
-# Audit Debian metadata, GLIBC version ceiling, and Nautilus extension ABI using host
-# tools when available, or inside the baseline build image otherwise.
+# Audit Debian metadata, GLIBC version ceiling, Nautilus extension ABI, and tarball
+# structure/ownership using host tools when available, or inside the baseline image otherwise.
 audit_script='
 set -euo pipefail
 deb_file="$1"
-pkg_name="$2"
-arch="$3"
-expected_version="$4"
-max_glibc="$5"
-install_subdir="$6"
+archive_file="$2"
+pkg_name="$3"
+arch="$4"
+expected_version="$5"
+max_glibc="$6"
+install_subdir="$7"
 
 actual_pkg="$(dpkg-deb -f "$deb_file" Package)"
 actual_arch="$(dpkg-deb -f "$deb_file" Architecture)"
@@ -186,17 +190,34 @@ if readelf -d "$shell_so" | grep -Fq "libnautilus-extension"; then
   echo "libwindshare_shell.so must not hard-link libnautilus-extension" >&2
   exit 1
 fi
+
+# Verify tarball omits a root `.` entry (which would clobber target directory modes)
+# and normalizes all entry ownership to numeric root (0/0).
+if tar -tzf "$archive_file" | grep -Eq "^\./?$"; then
+  echo "Archive $archive_file contains a root dot directory entry" >&2
+  exit 1
+fi
+bad_owner="$(tar -tvzf "$archive_file" --numeric-owner | awk "\$2 != \"0/0\" { print; exit }")"
+if [[ -n "$bad_owner" ]]; then
+  echo "Archive $archive_file contains non-root ownership entry: $bad_owner" >&2
+  exit 1
+fi
+
 printf "event=linux_desktop_smoke_audit_passed package=%s version=%s arch=%s depends=%q\n" \
   "$actual_pkg" "$actual_ver" "$actual_arch" "$actual_deps"
 '
 
-printf 'event=linux_desktop_smoke_audit_start deb=%s max_glibc=%s\n' "$deb_name" "$max_glibc"
+printf 'event=linux_desktop_smoke_audit_start deb=%s archive=%s max_glibc=%s\n' "$deb_name" "$archive_name" "$max_glibc"
 if command -v dpkg-deb >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
-  bash -c "$audit_script" _ "$deb_path" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
+  bash -c "$audit_script" _ "$deb_path" "$archive_path" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
 else
-  audit_image="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${arch}}"
+  dockerfile_hash="$(sha256sum "$dockerfile" | awk '{ print substr($1, 1, 12) }')"
+  audit_image="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${arch}-${dockerfile_hash}}"
+  if ! docker image inspect "$audit_image" >/dev/null 2>&1; then
+    docker build --platform "linux/${arch}" -f "$dockerfile" -t "$audit_image" "$(dirname -- "$dockerfile")"
+  fi
   docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$audit_image" \
-    bash -c "$audit_script" _ "/assets/$deb_name" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
+    bash -c "$audit_script" _ "/assets/$deb_name" "/assets/$archive_name" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
 fi
 
 # Verify real apt-get installation, unprivileged --host-check, file integration layout,
@@ -246,6 +267,12 @@ grep -Fq "NOTICE" "$copyright"
 grep -Fq "pion-sctp-LICENSE" "$copyright"
 grep -Fq "manrope-OFL.txt" "$copyright"
 
+# Exercise the real `preinst upgrade` + `postinst configure` reinstall lifecycle.
+# Use `dpkg -i` directly because `apt-get --reinstall` requires a repo source for already-installed versions;
+# dependencies were already resolved by `apt-get install` above.
+dpkg -i "$deb_file"
+su -l -s /bin/bash smokeuser -c "/usr/bin/$bin_name --host-check"
+
 apt-get remove -y -qq "$pkg_name"
 test ! -e "/usr/bin/$bin_name"
 test ! -e "$app_dir/windshare"
@@ -287,6 +314,10 @@ extract_dir="/tmp/windshare-archive-extract"
 mkdir -p "$extract_dir"
 chmod 0755 "$extract_dir"
 tar -xzf "$archive_file" -C "$extract_dir"
+test "$(stat -c '%a' "$extract_dir")" = "755" || {
+  echo "Archive extraction changed $extract_dir mode to $(stat -c '%a' "$extract_dir")" >&2
+  exit 1
+}
 for f in windshare libwindshare_host.so libwindshare_shell.so install.sh uninstall.sh README.txt LICENSE NOTICE THIRD_PARTY_LICENSES/pion-sctp-LICENSE THIRD_PARTY_LICENSES/manrope-OFL.txt; do
   test -f "$extract_dir/$f"
 done

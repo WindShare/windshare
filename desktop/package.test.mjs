@@ -14,11 +14,11 @@ test('development archives replace local builds while releases distinguish versi
   assert.equal(archive('darwin', 'arm64', 'release', 'release', 'v1.2.3.4'),
     'windshare-desktop-v1.2.3.4-darwin-arm64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'release', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
+    'windshare-desktop-release-v1.2.3-linux-amd64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'debug', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-amd64-debug.tar.gz');
+    'windshare-desktop-release-v1.2.3-linux-amd64-debug.tar.gz');
   assert.equal(archive('linux', 'arm64', 'release', 'release', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-arm64.tar.gz');
+    'windshare-desktop-release-v1.2.3-linux-arm64.tar.gz');
 });
 
 test('packaged host failures retain exit context and only the tail of stderr', () => {
@@ -144,6 +144,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     },
     rootDir: '/repo',
     hasDpkgDebFn: () => true,
+    hasDpkgShlibDepsFn: () => true,
   });
   assert.equal(linuxStampedRelease.archiveName, 'windshare-desktop-v0.3.2-linux-arm64.tar.gz');
   assert.equal(linuxStampedRelease.includeDeb, true);
@@ -162,7 +163,21 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     },
     rootDir: '/repo',
     hasDpkgDebFn: () => false,
+    hasDpkgShlibDepsFn: () => true,
   }), /dpkg-deb is required/u);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: {
+      WINDSHARE_INSTALL_CHANNEL: 'release',
+      WINDSHARE_RELEASE_VERSION: 'v0.3.2',
+    },
+    rootDir: '/repo',
+    hasDpkgDebFn: () => true,
+    hasDpkgShlibDepsFn: () => false,
+  }), /dpkg-shlibdeps is required/u);
 
   assert.throws(() => resolveDesktopPackagingPlan({
     platform: 'freebsd',

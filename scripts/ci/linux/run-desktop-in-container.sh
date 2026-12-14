@@ -6,9 +6,46 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)"
 dockerfile="$repo_root/scripts/ci/linux/desktop-build.Dockerfile"
 
-if (( $# < 1 )); then
-  echo "usage: scripts/ci/linux/run-desktop-in-container.sh <command> [args...]" >&2
+usage() {
+  echo "usage: scripts/ci/linux/run-desktop-in-container.sh [--clean-room] [--] <command> [args...]" >&2
   exit 2
+}
+
+clean_room=0
+case "${WINDSHARE_LINUX_DESKTOP_CLEAN_ROOM:-}" in
+  1|true|TRUE|yes|YES) clean_room=1 ;;
+  ""|0|false|FALSE|no|NO) ;;
+  *)
+    echo "Invalid WINDSHARE_LINUX_DESKTOP_CLEAN_ROOM: ${WINDSHARE_LINUX_DESKTOP_CLEAN_ROOM}" >&2
+    exit 2
+    ;;
+esac
+
+while (( $# > 0 )); do
+  case "$1" in
+    --clean-room)
+      clean_room=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -h|--help)
+      usage
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      usage
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if (( $# < 1 )); then
+  usage
 fi
 
 case "$(uname -m)" in
@@ -20,7 +57,9 @@ case "$(uname -m)" in
     ;;
 esac
 
-image_tag="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${docker_arch}}"
+# Content-hash the Dockerfile into the default tag so edits never silently reuse a stale image.
+dockerfile_hash="$(sha256sum "$dockerfile" | awk '{ print substr($1, 1, 12) }')"
+image_tag="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${docker_arch}-${dockerfile_hash}}"
 if ! docker image inspect "$image_tag" >/dev/null 2>&1; then
   printf 'event=linux_desktop_build_image_start image=%s arch=%s\n' "$image_tag" "$docker_arch"
   docker build --platform "linux/${docker_arch}" -f "$dockerfile" -t "$image_tag" "$(dirname -- "$dockerfile")"
@@ -31,20 +70,44 @@ if [[ -z "$go_root" || ! -x "$go_root/bin/go" ]]; then
   echo "Could not resolve host GOROOT with a go executable" >&2
   exit 1
 fi
+go_root="$(cd -- "$go_root" && pwd -P)"
 
-node_bin="$(readlink -f -- "$(command -v node)")"
+# Query process.execPath so version-manager shims (volta, mise, asdf, fnm, nvm) resolve to the
+# real standalone Node.js binary rather than a shim script that expects host HOME paths.
+if [[ -n "${WINDSHARE_LINUX_DESKTOP_NODE_BIN:-}" ]]; then
+  node_bin="$(readlink -f -- "$WINDSHARE_LINUX_DESKTOP_NODE_BIN")"
+else
+  node_exec="$(node -p 'process.execPath' 2>/dev/null || true)"
+  node_bin=""
+  if [[ -n "$node_exec" ]]; then
+    node_bin="$(readlink -f -- "$node_exec")"
+  fi
+fi
 if [[ -z "$node_bin" || ! -x "$node_bin" ]]; then
-  echo "Could not resolve host node executable" >&2
+  echo "Could not resolve host node executable (set WINDSHARE_LINUX_DESKTOP_NODE_BIN if needed)" >&2
   exit 1
 fi
 
 rustup_home="$(rustup show home)"
-rustup_bin="$(readlink -f -- "$(command -v rustup)")"
-if [[ ! -d "$rustup_home" || ! -x "$rustup_bin" ]]; then
-  echo "Could not resolve host Rustup toolchain (RUSTUP_HOME=$rustup_home rustup=$rustup_bin)" >&2
+if [[ ! -d "$rustup_home" ]]; then
+  echo "Could not resolve host RUSTUP_HOME ($rustup_home)" >&2
   exit 1
 fi
 rustup_home="$(cd -- "$rustup_home" && pwd -P)"
+
+# Resolve the official glibc-2.17-compatible stable toolchain binaries inside RUSTUP_HOME directly,
+# avoiding any dependency on the host rustup executable's shared libraries or glibc version.
+stable_cargo_host="$(rustup +stable which cargo 2>/dev/null || true)"
+if [[ -z "$stable_cargo_host" || ! -x "$stable_cargo_host" ]]; then
+  echo "Could not resolve rustup stable toolchain (install with: rustup toolchain install stable)" >&2
+  exit 1
+fi
+stable_bin_host="$(cd -- "$(dirname -- "$stable_cargo_host")" && pwd -P)"
+if [[ "$stable_bin_host" != "$rustup_home/"* ]]; then
+  echo "Expected rustup stable toolchain inside RUSTUP_HOME ($rustup_home), got: $stable_bin_host" >&2
+  exit 1
+fi
+stable_bin_container="/opt/toolchain/rustup/${stable_bin_host#"$rustup_home/"}"
 
 # Keep host ownership on mounted directories and isolate container HOME under /tmp.
 container_tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-linux-desktop-container.XXXXXXXX")"
@@ -54,9 +117,23 @@ cleanup() {
   rm -rf -- "$container_tmp"
 }
 trap cleanup EXIT
-mkdir -p -- "$container_tmp/home" "$container_tmp/tmp"
+mkdir -p -- "$container_tmp/home" "$container_tmp/tmp" "$container_tmp/bin"
 
-# Mount only the resolved rustup and node executables so host /usr/bin tools never
+# Dispatch `rustup run stable <cmd>` directly onto the mounted stable toolchain without running
+# the host rustup binary (which may link host-only libraries on Arch/Fedora/newer distros).
+cat > "$container_tmp/bin/rustup" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "${1:-}" = "run" ] && [ "${2:-}" = "stable" ] && [ "$#" -ge 3 ]; then
+  shift 2
+  exec "$@"
+fi
+echo "Container rustup shim only supports 'rustup run stable <command> ...' (got: $*)" >&2
+exit 2
+EOF
+chmod 0755 "$container_tmp/bin/rustup"
+
+# Mount only the resolved node binary and rustup toolchain so host /usr/bin tools never
 # shadow the Ubuntu 22.04 compiler, linker, or dpkg-shlibdeps inside the container.
 docker_args=(
   run --rm
@@ -67,7 +144,7 @@ docker_args=(
   -v "$go_root:/opt/toolchain/go:ro"
   -v "$node_bin:/opt/toolchain/node/bin/node:ro"
   -v "$rustup_home:/opt/toolchain/rustup:ro"
-  -v "$rustup_bin:/opt/toolchain/rustup-bin/rustup:ro"
+  -v "$container_tmp/bin/rustup:/opt/toolchain/rustup-bin/rustup:ro"
   -v "$container_tmp/home:/tmp/container-home"
   -v "$container_tmp/tmp:/tmp/container-tmp"
   -e HOME=/tmp/container-home
@@ -75,7 +152,7 @@ docker_args=(
   -e GOROOT=/opt/toolchain/go
   -e RUSTUP_HOME=/opt/toolchain/rustup
   -e CARGO_HOME=/opt/toolchain/cargo
-  -e PATH=/opt/toolchain/rustup-bin:/opt/toolchain/cargo/bin:/opt/toolchain/go/bin:/opt/toolchain/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  -e "PATH=/opt/toolchain/rustup-bin:${stable_bin_container}:/opt/toolchain/cargo/bin:/opt/toolchain/go/bin:/opt/toolchain/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   -e GOTOOLCHAIN=local
   -e GOWORK=off
   -e GIT_CONFIG_COUNT=1
@@ -83,9 +160,26 @@ docker_args=(
   -e GIT_CONFIG_VALUE_0=*
 )
 
-# Clean-room release builds set GOENV=off and isolate Go and Cargo caches per run;
-# CI builds reuse the runner's cached Cargo and Go directories.
-if [[ "${GOENV:-}" == "off" ]]; then
+# Mount the shared git common dir at the same path when running inside a git worktree so
+# `go build` (-buildvcs) and git commands can resolve `.git` pointers inside `/work`.
+if [[ -f "$repo_root/.git" ]]; then
+  git_common_raw="$(git -C "$repo_root" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "$git_common_raw" ]]; then
+    if [[ "$git_common_raw" != /* ]]; then
+      git_common_raw="$repo_root/$git_common_raw"
+    fi
+    if [[ -d "$git_common_raw" ]]; then
+      git_common_dir="$(cd -- "$git_common_raw" && pwd -P)"
+      if [[ "$git_common_dir" != "$repo_root" && "$git_common_dir" != "$repo_root/"* ]]; then
+        docker_args+=(-v "$git_common_dir:$git_common_dir:ro")
+      fi
+    fi
+  fi
+fi
+
+# Clean-room release builds isolate Cargo and Go caches per run and enforce GOENV=off;
+# cached CI and local builds reuse the caller's Cargo and Go directories.
+if (( clean_room == 1 )); then
   mkdir -p -- "$container_tmp/cargo" "$container_tmp/go-mod" "$container_tmp/go-build"
   docker_args+=(
     -v "$container_tmp/cargo:/opt/toolchain/cargo"
@@ -109,14 +203,28 @@ else
     -e GOMODCACHE=/opt/toolchain/gomodcache
     -e GOCACHE=/opt/toolchain/gocache
   )
+  if [[ -v GOENV ]]; then
+    docker_args+=(-e "GOENV=${GOENV}")
+  fi
 fi
 
 if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   mkdir -p -- "$CARGO_TARGET_DIR"
+  resolved_target="$(cd -- "$CARGO_TARGET_DIR" && pwd -P)"
   docker_args+=(
-    -v "$CARGO_TARGET_DIR:/opt/toolchain/target"
+    -v "$resolved_target:/opt/toolchain/target"
     -e CARGO_TARGET_DIR=/opt/toolchain/target
   )
+elif (( clean_room == 1 )); then
+  mkdir -p -- "$container_tmp/target"
+  docker_args+=(
+    -v "$container_tmp/target:/opt/toolchain/target"
+    -e CARGO_TARGET_DIR=/opt/toolchain/target
+  )
+elif [[ -z "${CI:-}" || "${CI,,}" == "false" || "${CI}" == "0" ]]; then
+  # Keep local container artifacts separated from native host `desktop/target/{debug,release}`
+  # so switching between host and container builds never invalidates Cargo caches.
+  docker_args+=(-e CARGO_TARGET_DIR=/work/desktop/target/linux-container)
 fi
 
 if [[ -n "${WINDSHARE_DESKTOP_OUT:-}" ]]; then
@@ -136,7 +244,17 @@ fi
 passthrough_vars=(
   CI
   CARGO_BUILD_JOBS
+  CARGO_NET_OFFLINE
   CARGO_TERM_COLOR
+  GOPROXY
+  GONOSUMDB
+  GOPRIVATE
+  HTTP_PROXY
+  HTTPS_PROXY
+  NO_PROXY
+  http_proxy
+  https_proxy
+  no_proxy
   RUST_BACKTRACE
   RUST_LOG
   WINDSHARE_DESKTOP_ARCHIVE
@@ -152,5 +270,16 @@ for var_name in "${passthrough_vars[@]}"; do
   fi
 done
 
-printf 'event=linux_desktop_container_exec image=%s arch=%s command=%s\n' "$image_tag" "$docker_arch" "$1"
-docker "${docker_args[@]}" "$image_tag" "$@"
+printf 'event=linux_desktop_container_exec image=%s arch=%s clean_room=%d command=%s\n' \
+  "$image_tag" "$docker_arch" "$clean_room" "$1"
+docker "${docker_args[@]}" "$image_tag" bash -euo pipefail -c '
+  if ! node --version >/dev/null 2>&1; then
+    echo "Host node binary cannot execute inside Ubuntu 22.04 container (likely dynamically linked against newer host libraries). Use an official Node.js 24 tarball (e.g. via nvm/fnm/mise) or set WINDSHARE_LINUX_DESKTOP_NODE_BIN." >&2
+    exit 1
+  fi
+  if ! go version >/dev/null 2>&1; then
+    echo "Host go binary cannot execute inside Ubuntu 22.04 container (likely dynamically linked against newer host glibc). Use an official Go tarball." >&2
+    exit 1
+  fi
+  exec "$@"
+' _ "$@"
