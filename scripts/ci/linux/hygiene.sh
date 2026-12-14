@@ -60,6 +60,9 @@ python3 -B -m unittest scripts/deploy/network_authority_test.py
 echo "-- Browser dependency installation recovery"
 bash .github/actions/setup-browser/install-dependencies.tests.sh
 
+echo "-- Linux desktop container proxy and Go environment contracts"
+bash scripts/ci/linux/desktop/image.tests.sh
+
 echo "-- Frozen Unicode Go tables"
 node scripts/unicode15/generate-go.mjs --check
 

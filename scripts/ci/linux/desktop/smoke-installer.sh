@@ -55,6 +55,8 @@ done
 [[ "$profile" == "release" || "$profile" == "debug" ]] || { echo "Unsupported --profile: $profile" >&2; exit 2; }
 [[ "$max_glibc" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid --max-glibc: $max_glibc" >&2; exit 2; }
 
+use_host_network="$(resolve_linux_desktop_docker_host_network)"
+
 IFS=',' read -r -a raw_deb_images <<< "$deb_images_csv"
 deb_images=()
 for image in "${raw_deb_images[@]}"; do
@@ -298,12 +300,13 @@ test ! -e "$nautilus_link"
 test ! -e "/usr/share/applications/${app_id}.desktop"
 EOF
 
-smoke_proxy_args=()
-append_docker_proxy_args -e smoke_proxy_args
+smoke_docker_args=()
+append_docker_network_args smoke_docker_args
+append_docker_proxy_args -e smoke_docker_args
 
 for image in "${deb_images[@]}"; do
-  printf 'event=linux_desktop_smoke_deb_start image=%s deb=%s\n' "$image" "$deb_name"
-  docker run --rm --platform "linux/${arch}" "${smoke_proxy_args[@]}" -v "$resolved_assets:/assets:ro" "$image" \
+  printf 'event=linux_desktop_smoke_deb_start image=%s deb=%s host_network=%d\n' "$image" "$deb_name" "$use_host_network"
+  docker run --rm --platform "linux/${arch}" "${smoke_docker_args[@]}" -v "$resolved_assets:/assets:ro" "$image" \
     bash -c "$deb_install_script" _ \
     "/assets/$deb_name" "$pkg_name" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
     "$nautilus_lib" "$service_menu" "$nemo_action"
@@ -367,8 +370,8 @@ test ! -e "$nautilus_link"
 test ! -e "/usr/share/applications/${app_id}.desktop"
 EOF
 
-printf 'event=linux_desktop_smoke_archive_start image=%s archive=%s\n' "$archive_image" "$archive_name"
-docker run --rm --platform "linux/${arch}" "${smoke_proxy_args[@]}" -v "$resolved_assets:/assets:ro" "$archive_image" \
+printf 'event=linux_desktop_smoke_archive_start image=%s archive=%s host_network=%d\n' "$archive_image" "$archive_name" "$use_host_network"
+docker run --rm --platform "linux/${arch}" "${smoke_docker_args[@]}" -v "$resolved_assets:/assets:ro" "$archive_image" \
   bash -c "$archive_install_script" _ \
   "/assets/$archive_name" "$channel" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
   "$nautilus_lib" "$service_menu" "$nemo_action" "$script_name"

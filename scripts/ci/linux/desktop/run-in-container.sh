@@ -24,6 +24,8 @@ case "${WINDSHARE_LINUX_DESKTOP_CLEAN_ROOM:-}" in
     ;;
 esac
 
+use_host_network="$(resolve_linux_desktop_docker_host_network)"
+
 while (( $# > 0 )); do
   case "$1" in
     --clean-room)
@@ -206,7 +208,7 @@ else
     fi
     # Container HOME is isolated under /tmp, so preserve developer `go env -w` proxy/sumdb
     # settings unless the caller already passed explicit environment overrides.
-    for go_var in GOPROXY GONOSUMDB GOPRIVATE; do
+    for go_var in GOPROXY GOSUMDB GONOSUMDB GOPRIVATE; do
       if [[ ! -v "$go_var" ]]; then
         go_val="$(go env "$go_var" 2>/dev/null || true)"
         if [[ -n "$go_val" ]]; then
@@ -258,6 +260,7 @@ passthrough_vars=(
   CARGO_NET_OFFLINE
   CARGO_TERM_COLOR
   GOPROXY
+  GOSUMDB
   GONOSUMDB
   GOPRIVATE
   RUST_BACKTRACE
@@ -274,10 +277,11 @@ for var_name in "${passthrough_vars[@]}"; do
     docker_args+=(-e "${var_name}=${!var_name}")
   fi
 done
+append_docker_network_args docker_args
 append_docker_proxy_args -e docker_args
 
-printf 'event=linux_desktop_container_exec image=%s arch=%s clean_room=%d command=%s\n' \
-  "$image_tag" "$docker_arch" "$clean_room" "$1"
+printf 'event=linux_desktop_container_exec image=%s arch=%s clean_room=%d host_network=%d command=%s\n' \
+  "$image_tag" "$docker_arch" "$clean_room" "$use_host_network" "$1"
 docker "${docker_args[@]}" "$image_tag" bash -euo pipefail -c '
   if ! node --version >/dev/null 2>&1; then
     echo "Host node binary cannot execute inside Ubuntu 22.04 container (likely dynamically linked against newer host libraries). Use an official Node.js 24 tarball (e.g. via nvm/fnm/mise) or set WINDSHARE_LINUX_DESKTOP_NODE_BIN." >&2
