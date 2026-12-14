@@ -20,34 +20,51 @@ func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []t
 		unsampled := summary.Count - uint64(len(summary.Samples))
 		lines = append(lines, terminalcanvas.Plain("  "+exactCountedNoun(unsampled, "more skipped item", "more skipped items")+"; examples above are limited."))
 	}
-	switch {
-	case sourceOmissionsMayIncludeDirectory(summary):
+	switch sourceOmissionsSubtreeNote(summary) {
+	case subtreeNoteFlat:
 		lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; none of its contents are shared. Fix the source and share again to include it."))
-	case summary.Count > 1 || len(summary.Samples) > 1:
-		lines = append(lines, terminalcanvas.Plain("  Fix the source and share again to include them."))
-	default:
-		lines = append(lines, terminalcanvas.Plain("  Fix the source and share again to include it."))
+	case subtreeNoteHedged:
+		lines = append(lines, terminalcanvas.Plain("  If a skipped item is a directory, it counts as one item; none of its contents are shared. Fix the source and share again to include them."))
+	case subtreeNoteNone:
+		if summary.Count > 1 || len(summary.Samples) > 1 {
+			lines = append(lines, terminalcanvas.Plain("  Fix the source and share again to include them."))
+		} else {
+			lines = append(lines, terminalcanvas.Plain("  Fix the source and share again to include it."))
+		}
 	}
 	return lines
 }
 
-// sourceOmissionsMayIncludeDirectory reports whether the subtree note can apply.
-// Links, reparse points, and special files are never traversed as directories,
-// so the note is dropped only when every skipped item is listed with one of
-// those reasons. Other reasons (names, collisions, access, cloud placeholders)
-// and unlisted items can be directories, so they keep the note.
-func sourceOmissionsMayIncludeDirectory(summary catalog.SourceOmissions) bool {
-	if summary.Count > uint64(len(summary.Samples)) {
-		return true
-	}
+type subtreeNote int
+
+const (
+	// subtreeNoteNone: every skipped item is listed and none can be a directory.
+	subtreeNoteNone subtreeNote = iota
+	// subtreeNoteHedged: every listed item is a link or special file, but
+	// unlisted items may be directories.
+	subtreeNoteHedged
+	// subtreeNoteFlat: a listed item was skipped for a reason that can apply
+	// to a directory.
+	subtreeNoteFlat
+)
+
+// sourceOmissionsSubtreeNote chooses the subtree note. Links, reparse points,
+// and special files are never traversed as directories. Other reasons (names,
+// collisions, access, cloud placeholders) can be directories, so a listed one
+// keeps the flat note. When only unlisted items could be directories, the note
+// is hedged because the listed samples show no directory.
+func sourceOmissionsSubtreeNote(summary catalog.SourceOmissions) subtreeNote {
 	for _, sample := range summary.Samples {
 		switch sample.Reason {
 		case catalog.SourceOmissionSymbolicLink, catalog.SourceOmissionReparsePoint, catalog.SourceOmissionSpecialFile:
 		default:
-			return true
+			return subtreeNoteFlat
 		}
 	}
-	return false
+	if summary.Count > uint64(len(summary.Samples)) {
+		return subtreeNoteHedged
+	}
+	return subtreeNoteNone
 }
 
 func sourceOmissionReason(sample catalog.SourceOmission) string {
