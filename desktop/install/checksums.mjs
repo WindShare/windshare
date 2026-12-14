@@ -55,3 +55,20 @@ export async function verifyArtifactChecksum(path, manifestName) {
   if (expected !== await sha256File(path)) throw new Error(`Checksum mismatch: ${filename}`);
   return { hash: expected, filename };
 }
+
+// A sidecar describes one finished artifact even if another package fails later.
+// A manifest describes the entire build and can be published only after it succeeds.
+export function createArtifactRecorder(directory, manifestName) {
+  const entries = [];
+  return {
+    async record(path) {
+      const entry = { hash: await sha256File(path), filename: basename(path) };
+      if (manifestName) entries.push(entry);
+      else await writeArtifactChecksums(directory, null, [entry]);
+      return entry.hash;
+    },
+    async finish() {
+      if (manifestName) await writeArtifactChecksums(directory, manifestName, entries);
+    },
+  };
+}

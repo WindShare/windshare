@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
-import { parseChecksumManifestName, sha256File, writeArtifactChecksums } from './install/checksums.mjs';
+import { createArtifactRecorder, parseChecksumManifestName } from './install/checksums.mjs';
 import { stageLicenses } from './install/licenses.mjs';
 import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
@@ -282,13 +282,7 @@ async function packageDesktop(plan) {
   let installerSha256 = null;
   let deb = null;
   let debSha256 = null;
-  const manifestEntries = [];
-
-  async function recordArtifactChecksum(filePath, filename = basename(filePath)) {
-    const digest = await sha256File(filePath);
-    manifestEntries.push({ hash: digest, filename });
-    return digest;
-  }
+  const checksums = createArtifactRecorder(outDir, checksumManifestName);
 
   try {
     if (staging !== stagingParent) {
@@ -365,13 +359,13 @@ async function packageDesktop(plan) {
       });
       const tar = spawnSync('tar', tarArgs, { stdio: 'inherit', env: tarEnv });
       if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
-      hash = await recordArtifactChecksum(archive);
+      hash = await checksums.record(archive);
     }
 
     if (windows) {
       const built = await buildWindowsInstaller({ ...windows, ...windowsTarget, staging, outputDir: outDir });
       installer = built.installerPath;
-      installerSha256 = await recordArtifactChecksum(installer, built.filename);
+      installerSha256 = await checksums.record(installer);
     }
 
     if (linux?.debFilename) {
@@ -382,14 +376,14 @@ async function packageDesktop(plan) {
         filename: linux.debFilename,
         requireShlibDeps: linux.plan.requireShlibDeps,
       });
-      debSha256 = await recordArtifactChecksum(deb, linux.debFilename);
+      debSha256 = await checksums.record(deb);
     }
 
     if (!archive && !installer && !deb) {
       throw new Error('Desktop packaging produced no output artifacts');
     }
 
-    await writeArtifactChecksums(outDir, checksumManifestName, manifestEntries);
+    await checksums.finish();
   } finally {
     await rm(stagingParent, { recursive: true, force: true });
   }

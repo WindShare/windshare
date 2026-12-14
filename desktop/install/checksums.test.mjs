@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { resolveDesktopPackagingPlan } from '../package.mjs';
 import { resolveMacosDiskImagePlan } from './macos/plan.mjs';
-import { sha256File, verifyArtifactChecksum, writeArtifactChecksums } from './checksums.mjs';
+import { createArtifactRecorder, sha256File, verifyArtifactChecksum, writeArtifactChecksums } from './checksums.mjs';
 
 test('both macOS stages agree on the checksum source even with stale outputs', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'windshare-checksums-'));
@@ -51,4 +51,31 @@ test('local DMGs retain independent checksums across versions and distribution m
   for (const file of files) await verifyArtifactChecksum(join(dir, file), 'SHA256SUMS');
   await assert.rejects(writeArtifactChecksums(dir, files[0], entries), /overwrite/u);
   assert.equal(await readFile(join(dir, files[0]), 'utf8'), files[0]);
+});
+
+test('a failed second package leaves the new archive sidecar valid and no partial manifest', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'windshare-recorder-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const archive = join(directory, 'desktop.tar.gz');
+  const deb = join(directory, 'desktop.deb');
+  const initial = createArtifactRecorder(directory, null);
+  await writeFile(archive, 'first build');
+  await initial.record(archive);
+  await initial.finish();
+
+  await writeFile(archive, 'second build');
+  const sidecars = createArtifactRecorder(directory, null);
+  await sidecars.record(archive);
+  await assert.rejects(sidecars.record(deb), { code: 'ENOENT' });
+  await verifyArtifactChecksum(archive, null);
+
+  const manifest = createArtifactRecorder(directory, 'SHA256SUMS');
+  await manifest.record(archive);
+  await assert.rejects(manifest.record(deb), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(directory, 'SHA256SUMS')), { code: 'ENOENT' });
+  await writeFile(deb, 'deb');
+  await manifest.record(deb);
+  await manifest.finish();
+  await verifyArtifactChecksum(archive, 'SHA256SUMS');
+  await verifyArtifactChecksum(deb, 'SHA256SUMS');
 });
