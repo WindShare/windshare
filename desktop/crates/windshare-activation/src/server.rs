@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{
     borrow::Borrow as _,
+    ops::ControlFlow,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -67,7 +68,7 @@ fn run<T: Transport>(
     );
     let _entered = span.enter();
     while !stop.load(Ordering::Acquire) {
-        if !poll_once(transport, listener, stop, receive) {
+        if poll_once(transport, listener, stop, receive).is_break() {
             break;
         }
     }
@@ -78,10 +79,10 @@ fn poll_once<T: Transport>(
     listener: &mut T::Listener,
     stop: &AtomicBool,
     receive: &impl Fn(Request) -> Reply,
-) -> bool {
+) -> ControlFlow<()> {
     match transport.accept(listener, Instant::now() + ACCEPT_POLL) {
         AcceptOutcome::Accepted(session) => handle_accepted(transport, session, receive),
-        AcceptOutcome::TimedOut => true,
+        AcceptOutcome::TimedOut => ControlFlow::Continue(()),
         AcceptOutcome::Retryable(error) => {
             tracing::warn!(
                 event = "activation.accept_failed",
@@ -91,7 +92,7 @@ fn poll_once<T: Transport>(
             if !stop.load(Ordering::Acquire) {
                 std::thread::sleep(ACCEPT_RETRY_BACKOFF);
             }
-            true
+            ControlFlow::Continue(())
         }
         AcceptOutcome::Fatal(error) => {
             tracing::error!(
@@ -99,7 +100,7 @@ fn poll_once<T: Transport>(
                 stage = "accept",
                 error = %format_args!("{error:#}")
             );
-            false
+            ControlFlow::Break(())
         }
     }
 }
@@ -108,7 +109,7 @@ fn handle_accepted<T: Transport>(
     transport: &T,
     session: T::Session<'_>,
     receive: &impl Fn(Request) -> Reply,
-) -> bool {
+) -> ControlFlow<()> {
     let deadline = Instant::now() + EXCHANGE_TIMEOUT;
     if let Err(error) = serve(session.borrow(), deadline, receive) {
         tracing::warn!(event = "activation.connection_failed", %error);
@@ -119,9 +120,9 @@ fn handle_accepted<T: Transport>(
             stage = "end_session",
             error = %format_args!("{error:#}")
         );
-        return false;
+        return ControlFlow::Break(());
     }
-    true
+    ControlFlow::Continue(())
 }
 
 fn serve<C: Channel>(
