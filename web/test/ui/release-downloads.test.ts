@@ -531,13 +531,21 @@ describe('portal release download recommendation', () => {
     const withDesktop = collectReleaseDownloads('v0.2.0', [
       'windshare-v0.2.0-windows-amd64.zip',
       'windshare-desktop-v0.2.0-windows-amd64.msi',
-      'windshare-desktop-v0.2.0-linux-amd64.AppImage',
+      'windshare-desktop-v0.2.0-linux-amd64.tar.gz',
+      'windshare-desktop-v0.2.0-linux-amd64.deb',
       'windshare-v0.2.0-linux-arm64.zip',
     ])
     expect(selectRecommendedAsset(withDesktop, winVisitor, {
       preferredKind: 'desktop',
       allowOtherKind: true,
     })?.filename).toBe('windshare-desktop-v0.2.0-windows-amd64.msi')
+    expect(selectRecommendedAsset(withDesktop, { platform: 'linux', arch: 'amd64' }, {
+      preferredKind: 'desktop',
+      allowOtherKind: true,
+    })?.filename).toBe('windshare-desktop-v0.2.0-linux-amd64.deb')
+    const linuxDesktopGroup = groupReleaseAssets(withDesktop).find(group => group.key === 'desktop:linux')
+    expect(linuxDesktopGroup?.assets.map(asset => formatAssetChipLabel(asset, linuxDesktopGroup.assets)))
+      .toEqual(['x64 · deb', 'x64 · tar.gz'])
     expect(selectRecommendedAsset(withDesktop, winVisitor, {
       preferredKind: 'cli',
       allowOtherKind: false,

@@ -13,6 +13,10 @@ test('release downloads metadata generator filters client packages from SHA256SU
     `${sha}  windshare-v0.1.9-windows-amd64.zip`,
     `${sha}  windshare-v0.1.9-darwin-arm64.tar.gz`,
     `${sha}  windshare-desktop-v0.1.9-darwin-arm64.dmg`,
+    `${sha}  windshare-desktop-v0.1.9-linux-amd64.deb`,
+    `${sha}  windshare-desktop-v0.1.9-linux-amd64.tar.gz`,
+    `${sha}  windshare-desktop-v0.1.9-linux-arm64.deb`,
+    `${sha}  windshare-desktop-v0.1.9-linux-arm64.tar.gz`,
   ].join('\n') + '\n';
 
   const manifest = buildDownloadsManifest('v0.1.9', checksums);
@@ -20,6 +24,10 @@ test('release downloads metadata generator filters client packages from SHA256SU
     version: 'v0.1.9',
     files: [
       'windshare-desktop-v0.1.9-darwin-arm64.dmg',
+      'windshare-desktop-v0.1.9-linux-amd64.deb',
+      'windshare-desktop-v0.1.9-linux-amd64.tar.gz',
+      'windshare-desktop-v0.1.9-linux-arm64.deb',
+      'windshare-desktop-v0.1.9-linux-arm64.tar.gz',
       'windshare-v0.1.9-darwin-arm64.tar.gz',
       'windshare-v0.1.9-windows-amd64.zip',
     ],

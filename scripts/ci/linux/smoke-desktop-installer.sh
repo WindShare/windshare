@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+# End-to-end verification for packaged Linux desktop .deb and .tar.gz artifacts:
+# verifies SHA-256 manifests, Debian metadata, ELF GLIBC ceiling and Nautilus ABI,
+# real apt-get install/remove across target Linux distros, and archive user/system lifecycles.
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage: scripts/ci/linux/smoke-desktop-installer.sh \
+  --assets-dir <dir> \
+  --arch <amd64|arm64> \
+  [--channel <release|development>] \
+  [--profile <release|debug>] \
+  [--version <vX.Y.Z>] \
+  [--max-glibc <X.Y>] \
+  [--deb-images <img1,img2,...>] \
+  [--archive-image <img>]
+EOF
+  exit 2
+}
+
+assets_dir=""
+arch=""
+channel="release"
+profile="release"
+version=""
+max_glibc="2.35"
+deb_images_csv="ubuntu:22.04,ubuntu:24.04"
+archive_image="ubuntu:22.04"
+
+while (( $# > 0 )); do
+  case "$1" in
+    --assets-dir) assets_dir="${2:-}"; shift 2 ;;
+    --arch) arch="${2:-}"; shift 2 ;;
+    --channel) channel="${2:-}"; shift 2 ;;
+    --profile) profile="${2:-}"; shift 2 ;;
+    --version) version="${2:-}"; shift 2 ;;
+    --max-glibc) max_glibc="${2:-}"; shift 2 ;;
+    --deb-images) deb_images_csv="${2:-}"; shift 2 ;;
+    --archive-image) archive_image="${2:-}"; shift 2 ;;
+    -h|--help) usage ;;
+    *) echo "Unknown argument: $1" >&2; usage ;;
+  esac
+done
+
+[[ -n "$assets_dir" && -d "$assets_dir" ]] || { echo "Missing --assets-dir: $assets_dir" >&2; exit 2; }
+[[ "$arch" == "amd64" || "$arch" == "arm64" ]] || { echo "Unsupported --arch: $arch" >&2; exit 2; }
+[[ "$channel" == "release" || "$channel" == "development" ]] || { echo "Unsupported --channel: $channel" >&2; exit 2; }
+[[ "$profile" == "release" || "$profile" == "debug" ]] || { echo "Unsupported --profile: $profile" >&2; exit 2; }
+[[ "$max_glibc" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid --max-glibc: $max_glibc" >&2; exit 2; }
+
+if [[ -n "$version" ]]; then
+  [[ "$channel" == "release" ]] || { echo "--version is only valid when --channel is release" >&2; exit 2; }
+  [[ "$profile" == "release" ]] || { echo "--version requires --profile release" >&2; exit 2; }
+  [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || {
+    echo "Invalid release version: $version" >&2
+    exit 2
+  }
+  expected_deb_version="${version#v}"
+  artifact_base="windshare-desktop-${version}-linux-${arch}"
+else
+  [[ "$channel" == "development" ]] || { echo "Release smoke verification requires --version" >&2; exit 2; }
+  expected_deb_version=""
+  artifact_base="windshare-desktop-dev-linux-${arch}-${profile}"
+fi
+
+deb_name="${artifact_base}.deb"
+archive_name="${artifact_base}.tar.gz"
+checksum_name="SHA256SUMS-desktop-linux-${arch}"
+
+if [[ "$channel" == "release" ]]; then
+  pkg_name="windshare-desktop"
+  install_subdir="windshare"
+  bin_name="windshare"
+  app_id="top.ourworld.WindShare"
+  nautilus_lib="libwindshare-nautilus.so"
+  service_menu="windshare-servicemenu.desktop"
+  nemo_action="windshare.nemo_action"
+  script_name="Share with WindShare"
+else
+  pkg_name="windshare-desktop-dev"
+  install_subdir="windshare-dev"
+  bin_name="windshare-dev"
+  app_id="top.ourworld.WindShare.Development"
+  nautilus_lib="libwindshare-nautilus-dev.so"
+  service_menu="windshare-dev-servicemenu.desktop"
+  nemo_action="windshare-dev.nemo_action"
+  script_name="Share with WindShare (Dev)"
+fi
+
+if [[ "$arch" == "arm64" ]]; then
+  multiarch="aarch64-linux-gnu"
+else
+  multiarch="x86_64-linux-gnu"
+fi
+
+resolved_assets="$(cd -- "$assets_dir" && pwd -P)"
+deb_path="$resolved_assets/$deb_name"
+archive_path="$resolved_assets/$archive_name"
+checksum_path="$resolved_assets/$checksum_name"
+
+test -f "$deb_path" || { echo "Missing Linux desktop .deb: $deb_path" >&2; exit 1; }
+test -f "$archive_path" || { echo "Missing Linux desktop archive: $archive_path" >&2; exit 1; }
+test -f "$checksum_path" || { echo "Missing Linux desktop checksum manifest: $checksum_path" >&2; exit 1; }
+
+printf 'event=linux_desktop_smoke_checksums_start manifest=%s\n' "$checksum_name"
+(
+  cd -- "$resolved_assets"
+  mapfile -t actual_files < <(awk 'NF == 2 { print $2 }' "$checksum_name" | LC_ALL=C sort)
+  mapfile -t expected_files < <(printf '%s\n' "$deb_name" "$archive_name" | LC_ALL=C sort)
+  if [[ "${#actual_files[@]}" -ne 2 || "${actual_files[0]}" != "${expected_files[0]}" || "${actual_files[1]}" != "${expected_files[1]}" ]]; then
+    echo "Unexpected entries in $checksum_path: ${actual_files[*]}" >&2
+    exit 1
+  fi
+  sha256sum -c "$checksum_name"
+)
+
+# Audit Debian metadata, GLIBC version ceiling, and Nautilus extension ABI using host
+# tools when available, or inside the baseline build image otherwise.
+audit_script='
+set -euo pipefail
+deb_file="$1"
+pkg_name="$2"
+arch="$3"
+expected_version="$4"
+max_glibc="$5"
+install_subdir="$6"
+
+actual_pkg="$(dpkg-deb -f "$deb_file" Package)"
+actual_arch="$(dpkg-deb -f "$deb_file" Architecture)"
+actual_ver="$(dpkg-deb -f "$deb_file" Version)"
+actual_size="$(dpkg-deb -f "$deb_file" Installed-Size)"
+actual_deps="$(dpkg-deb -f "$deb_file" Depends)"
+
+test "$actual_pkg" = "$pkg_name" || { echo "Package=$actual_pkg, want $pkg_name" >&2; exit 1; }
+test "$actual_arch" = "$arch" || { echo "Architecture=$actual_arch, want $arch" >&2; exit 1; }
+if [[ -n "$expected_version" ]]; then
+  test "$actual_ver" = "$expected_version" || { echo "Version=$actual_ver, want $expected_version" >&2; exit 1; }
+else
+  test -n "$actual_ver" || { echo "Missing Version in DEBIAN/control" >&2; exit 1; }
+fi
+[[ "$actual_size" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid Installed-Size: $actual_size" >&2; exit 1; }
+grep -Eq "(^|, )libvulkan1([ ,]|$)" <<< "$actual_deps" || { echo "Depends missing libvulkan1: $actual_deps" >&2; exit 1; }
+if grep -Eq "t64([ ,]|$)" <<< "$actual_deps"; then
+  echo "Depends leaked Ubuntu 24.04 t64 package name (breaks Ubuntu 22.04 / Debian 12): $actual_deps" >&2
+  exit 1
+fi
+
+version_le() {
+  local lhs="$1" rhs="$2"
+  [[ "$(printf "%s\n%s\n" "$lhs" "$rhs" | sort -V | tail -n 1)" == "$rhs" ]]
+}
+
+# Check any libc6 (>= X.Y) lower bound declared by dpkg-shlibdeps.
+while IFS= read -r bound; do
+  [[ -n "$bound" ]] || continue
+  if ! version_le "$bound" "$max_glibc"; then
+    echo "DEBIAN/control libc6 bound ($bound) exceeds max-glibc ($max_glibc): $actual_deps" >&2
+    exit 1
+  fi
+done < <(grep -oE "libc6 \(>= [0-9]+\.[0-9]+(\.[0-9]+)?\)" <<< "$actual_deps" | sed -E "s/.*>= ([0-9.]+)\)/\1/")
+
+unpack_dir="$(mktemp -d)"
+trap "rm -rf -- \"$unpack_dir\"" EXIT
+dpkg-deb -x "$deb_file" "$unpack_dir"
+
+app_dir="$unpack_dir/usr/lib/$install_subdir"
+for bin in "$app_dir/windshare" "$app_dir/libwindshare_host.so" "$app_dir/libwindshare_shell.so"; do
+  test -f "$bin" || { echo "Missing ELF binary in .deb: $bin" >&2; exit 1; }
+  max_sym="$(readelf --version-info "$bin" | grep -oE "GLIBC_[0-9.]+" | sed "s/^GLIBC_//" | sort -Vu | tail -n 1 || true)"
+  if [[ -n "$max_sym" ]] && ! version_le "$max_sym" "$max_glibc"; then
+    echo "ELF $bin requires GLIBC_$max_sym which exceeds max-glibc $max_glibc" >&2
+    exit 1
+  fi
+  printf "event=linux_desktop_smoke_elf_ok binary=%s max_glibc=%s\n" "$(basename -- "$bin")" "${max_sym:-none}"
+done
+
+shell_so="$app_dir/libwindshare_shell.so"
+for sym in nautilus_module_initialize nautilus_module_list_types nautilus_module_shutdown; do
+  nm -D --defined-only "$shell_so" | awk "{ print \$3 }" | grep -Fxq "$sym" || {
+    echo "libwindshare_shell.so missing exported Nautilus symbol: $sym" >&2
+    exit 1
+  }
+done
+if readelf -d "$shell_so" | grep -Fq "libnautilus-extension"; then
+  echo "libwindshare_shell.so must not hard-link libnautilus-extension" >&2
+  exit 1
+fi
+printf "event=linux_desktop_smoke_audit_passed package=%s version=%s arch=%s depends=%q\n" \
+  "$actual_pkg" "$actual_ver" "$actual_arch" "$actual_deps"
+'
+
+printf 'event=linux_desktop_smoke_audit_start deb=%s max_glibc=%s\n' "$deb_name" "$max_glibc"
+if command -v dpkg-deb >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
+  bash -c "$audit_script" _ "$deb_path" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
+else
+  audit_image="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${arch}}"
+  docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$audit_image" \
+    bash -c "$audit_script" _ "/assets/$deb_name" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
+fi
+
+# Verify real apt-get installation, unprivileged --host-check, file integration layout,
+# copyright notices, and clean apt-get removal on each target Debian/Ubuntu distro image.
+deb_install_script='
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+deb_file="$1"
+pkg_name="$2"
+install_subdir="$3"
+bin_name="$4"
+app_id="$5"
+multiarch="$6"
+nautilus_lib="$7"
+service_menu="$8"
+nemo_action="$9"
+
+apt-get -o Acquire::Retries=5 update -qq
+apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends "$deb_file"
+
+useradd -m -s /bin/bash smokeuser
+su -l -s /bin/bash smokeuser -c "/usr/bin/$bin_name --host-check"
+
+app_dir="/usr/lib/$install_subdir"
+for f in windshare libwindshare_host.so libwindshare_shell.so README.txt; do
+  test -f "$app_dir/$f"
+done
+test "$(readlink -f "/usr/bin/$bin_name")" = "$app_dir/windshare"
+nautilus_link="/usr/lib/$multiarch/nautilus/extensions-4/$nautilus_lib"
+test -L "$nautilus_link"
+test "$(readlink -f "$nautilus_link")" = "$app_dir/libwindshare_shell.so"
+
+test -f "/usr/share/applications/${app_id}.desktop"
+grep -Fq "Exec=$app_dir/windshare" "/usr/share/applications/${app_id}.desktop"
+test -f "/usr/share/kio/servicemenus/$service_menu"
+test -f "/usr/share/kservices5/ServiceMenus/$service_menu"
+test -f "/usr/share/nemo/actions/$nemo_action"
+for size in 16x16 24x24 32x32 48x48 128x128 256x256; do
+  test -f "/usr/share/icons/hicolor/$size/apps/${app_id}.png"
+done
+test -f "/usr/share/icons/hicolor/scalable/apps/${app_id}.svg"
+
+copyright="/usr/share/doc/$pkg_name/copyright"
+test -f "$copyright"
+grep -Fq "LICENSE" "$copyright"
+grep -Fq "NOTICE" "$copyright"
+grep -Fq "pion-sctp-LICENSE" "$copyright"
+grep -Fq "manrope-OFL.txt" "$copyright"
+
+apt-get remove -y -qq "$pkg_name"
+test ! -e "/usr/bin/$bin_name"
+test ! -e "$app_dir/windshare"
+test ! -e "$nautilus_link"
+test ! -e "/usr/share/applications/${app_id}.desktop"
+'
+
+IFS=',' read -r -a deb_images <<< "$deb_images_csv"
+for image in "${deb_images[@]}"; do
+  [[ -n "$image" ]] || continue
+  printf 'event=linux_desktop_smoke_deb_start image=%s deb=%s\n' "$image" "$deb_name"
+  docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$image" \
+    bash -c "$deb_install_script" _ \
+    "/assets/$deb_name" "$pkg_name" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
+    "$nautilus_lib" "$service_menu" "$nemo_action"
+  printf 'event=linux_desktop_smoke_deb_passed image=%s deb=%s\n' "$image" "$deb_name"
+done
+
+# Verify .tar.gz extraction, --user install/host-check/uninstall, and --system install/host-check/uninstall.
+archive_install_script='
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+archive_file="$1"
+channel="$2"
+install_subdir="$3"
+bin_name="$4"
+app_id="$5"
+multiarch="$6"
+nautilus_lib="$7"
+service_menu="$8"
+nemo_action="$9"
+script_name="${10}"
+
+apt-get -o Acquire::Retries=5 update -qq
+apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends \
+  libvulkan1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 python3
+
+extract_dir="/tmp/windshare-archive-extract"
+mkdir -p "$extract_dir"
+chmod 0755 "$extract_dir"
+tar -xzf "$archive_file" -C "$extract_dir"
+for f in windshare libwindshare_host.so libwindshare_shell.so install.sh uninstall.sh README.txt LICENSE NOTICE THIRD_PARTY_LICENSES/pion-sctp-LICENSE THIRD_PARTY_LICENSES/manrope-OFL.txt; do
+  test -f "$extract_dir/$f"
+done
+
+useradd -m -s /bin/bash smokeuser
+su -l -s /bin/bash smokeuser -c "bash \"$extract_dir/install.sh\" --user"
+su -l -s /bin/bash smokeuser -c "\"\$HOME/.local/bin/$bin_name\" --host-check"
+test -f "/home/smokeuser/.local/share/applications/${app_id}.desktop"
+test -x "/home/smokeuser/.local/share/kio/servicemenus/$service_menu"
+test -x "/home/smokeuser/.local/share/kservices5/ServiceMenus/$service_menu"
+test -f "/home/smokeuser/.local/share/nemo/actions/$nemo_action"
+test -x "/home/smokeuser/.local/share/nautilus/scripts/$script_name"
+su -l -s /bin/bash smokeuser -c "\"\$HOME/.local/lib/windshare/$channel/uninstall.sh\" --user"
+test ! -e "/home/smokeuser/.local/bin/$bin_name"
+test ! -e "/home/smokeuser/.local/lib/windshare/$channel"
+test ! -e "/home/smokeuser/.local/share/applications/${app_id}.desktop"
+
+bash "$extract_dir/install.sh" --system
+su -l -s /bin/bash smokeuser -c "/usr/bin/$bin_name --host-check"
+test -f "/usr/share/applications/${app_id}.desktop"
+nautilus_link="/usr/lib/$multiarch/nautilus/extensions-4/$nautilus_lib"
+test -L "$nautilus_link"
+test "$(readlink -f "$nautilus_link")" = "/usr/lib/$install_subdir/libwindshare_shell.so"
+"/usr/lib/$install_subdir/uninstall.sh" --system
+test ! -e "/usr/bin/$bin_name"
+test ! -e "/usr/lib/$install_subdir"
+test ! -e "$nautilus_link"
+test ! -e "/usr/share/applications/${app_id}.desktop"
+'
+
+printf 'event=linux_desktop_smoke_archive_start image=%s archive=%s\n' "$archive_image" "$archive_name"
+docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$archive_image" \
+  bash -c "$archive_install_script" _ \
+  "/assets/$archive_name" "$channel" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
+  "$nautilus_lib" "$service_menu" "$nemo_action" "$script_name"
+printf 'event=linux_desktop_smoke_archive_passed image=%s archive=%s\n' "$archive_image" "$archive_name"
+printf 'event=linux_desktop_smoke_passed channel=%s version=%s arch=%s\n' "$channel" "${version:-dev}" "$arch"

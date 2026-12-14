@@ -314,37 +314,50 @@ jobs:
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
   desktop-linux:
-    name: Desktop integration (ubuntu-latest)
+    name: Rust desktop (ubuntu-latest)
     if: *ci-run
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install stable Rust and Clippy
-        run: rustup toolchain install stable --profile minimal --component clippy
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Install stable Rust and desktop validation components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-      - name: Lint Linux activation and Nautilus integration
-        working-directory: desktop
-        run: rustup run stable cargo clippy -p windshare-activation -p windshare-shell --all-targets --all-features --locked -- -D warnings
-      - name: Test Linux activation and Nautilus integration
-        working-directory: desktop
-        run: rustup run stable cargo test -p windshare-activation -p windshare-shell --all-features --locked
-      - uses: actions/setup-node@v7
+      - name: Check desktop formatting, Clippy, tests, and native Linux build
+        run: bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check
+      - name: Package Linux development .deb and .tar.gz
+        env:
+          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
+          CARGO_BUILD_JOBS: "2"
+        run: bash scripts/ci/linux/run-desktop-in-container.sh node desktop/package.mjs debug rustup run stable cargo
+      - name: Smoke-test packaged Linux desktop .deb and .tar.gz
+        run: >-
+          bash scripts/ci/linux/smoke-desktop-installer.sh
+          --assets-dir dist/desktop
+          --arch amd64
+          --channel development
+          --profile debug
+      - uses: actions/upload-artifact@v7
         with:
-          node-version: 24
-      - name: Test Linux packaging and installer lifecycle
-        run: |
-          # Local tests skip Debian and Thunar checks when these tools are unavailable.
-          dpkg-deb --version
-          dpkg-query --version
-          python3 --version
-          node --test "desktop/*.test.mjs" "desktop/install/linux/*.test.mjs"
+          name: windshare-desktop-linux
+          path: |
+            dist/desktop/*.deb
+            dist/desktop/*.tar.gz
+            dist/desktop/SHA256SUMS-desktop-linux-amd64
 
   desktop-windows:
     name: Rust desktop (windows-latest)

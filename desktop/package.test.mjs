@@ -14,9 +14,11 @@ test('development archives replace local builds while releases distinguish versi
   assert.equal(archive('darwin', 'arm64', 'release', 'release', 'v1.2.3.4'),
     'windshare-desktop-v1.2.3.4-darwin-arm64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'release', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-x64.tar.gz');
+    'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'debug', '1.2.3'),
-    'windshare-desktop-v1.2.3-linux-x64-debug.tar.gz');
+    'windshare-desktop-v1.2.3-linux-amd64-debug.tar.gz');
+  assert.equal(archive('linux', 'arm64', 'release', 'release', '1.2.3'),
+    'windshare-desktop-v1.2.3-linux-arm64.tar.gz');
 });
 
 test('packaged host failures retain exit context and only the tail of stderr', () => {
@@ -115,8 +117,9 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     rootDir: '/repo',
     hasDpkgDebFn: () => false,
   });
-  assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-x64-release.tar.gz');
+  assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
   assert.equal(linuxDefault.includeDeb, false);
+  assert.equal(linuxDefault.linuxPlan.debFilename, null);
 
   const linuxDebOnly = resolveDesktopPackagingPlan({
     platform: 'linux',
@@ -128,6 +131,45 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
   });
   assert.equal(linuxDebOnly.archiveName, null);
   assert.equal(linuxDebOnly.includeDeb, true);
+  assert.equal(linuxDebOnly.linuxPlan.debFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
+
+  const linuxStampedRelease = resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'arm64',
+    argv: ['release'],
+    env: {
+      WINDSHARE_INSTALL_CHANNEL: 'release',
+      WINDSHARE_RELEASE_VERSION: 'v0.3.2',
+      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS-desktop-linux-arm64',
+    },
+    rootDir: '/repo',
+    hasDpkgDebFn: () => true,
+  });
+  assert.equal(linuxStampedRelease.archiveName, 'windshare-desktop-v0.3.2-linux-arm64.tar.gz');
+  assert.equal(linuxStampedRelease.includeDeb, true);
+  assert.equal(linuxStampedRelease.linuxPlan.debFilename, 'windshare-desktop-v0.3.2-linux-arm64.deb');
+  assert.equal(linuxStampedRelease.linuxPlan.identity.version, '0.3.2');
+  assert.equal(linuxStampedRelease.linuxPlan.requireShlibDeps, true);
+  assert.equal(linuxStampedRelease.checksumManifestName, 'SHA256SUMS-desktop-linux-arm64');
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: {
+      WINDSHARE_INSTALL_CHANNEL: 'release',
+      WINDSHARE_RELEASE_VERSION: 'v0.3.2',
+    },
+    rootDir: '/repo',
+    hasDpkgDebFn: () => false,
+  }), /dpkg-deb is required/u);
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'freebsd',
+    arch: 'x64',
+    argv: ['release'],
+    env: {},
+  }), /Unsupported desktop platform/u);
 
   for (const [platform, env, hasDpkgDebFn, pattern] of [
     ['linux', { WINDSHARE_DESKTOP_ARCHIVE: '0' }, () => false, /no enabled outputs/u],

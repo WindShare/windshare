@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -11,8 +11,9 @@ import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
 import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
-import { linuxIdentity, stageLinuxInstaller } from './install/linux/entries.mjs';
+import { stageLinuxInstaller } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb } from './install/linux/build-deb.mjs';
+import { resolveLinuxPackagingPlan } from './install/linux/plan.mjs';
 import { AD_HOC_SIGNING_IDENTITY, buildMacosAppBundle } from './install/macos/bundle.mjs';
 import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
 
@@ -41,17 +42,14 @@ function parseChecksumManifestName(raw) {
   return trimmed;
 }
 
-function archiveFilename(platform, profile, identity) {
-  if (!identity) throw new Error(`Unsupported desktop platform: ${platform}`);
-  const target = `${platform}-${identity.architecture}`;
+function macosArchiveFilename(profile, identity) {
+  const target = `darwin-${identity.architecture}`;
   // Generated development versions change every two seconds. Local rebuilds replace one archive.
   if (identity.channel === 'development') {
     return `windshare-desktop-dev-${target}-${profile}.tar.gz`;
   }
-  // The macOS display version omits the optional fourth component.
-  const version = platform === 'darwin' ? identity.bundleVersion : identity.version;
   const suffix = profile === 'debug' ? '-debug' : '';
-  return `windshare-desktop-v${version}-${target}${suffix}.tar.gz`;
+  return `windshare-desktop-v${identity.bundleVersion}-${target}${suffix}.tar.gz`;
 }
 
 export function resolveDesktopPackagingPlan({
@@ -64,6 +62,9 @@ export function resolveDesktopPackagingPlan({
   resolveWindowsSdkFn = resolveWindowsSdk,
   hasDpkgDebFn = hasDpkgDeb,
 } = {}) {
+  if (!['win32', 'linux', 'darwin'].includes(platform)) {
+    throw new Error(`Unsupported desktop platform: ${platform}`);
+  }
   const profile = argv[0] ?? 'release';
   if (!['debug', 'release'].includes(profile)) {
     throw new Error('Expected debug or release profile');
@@ -98,15 +99,24 @@ export function resolveDesktopPackagingPlan({
       publisher: env.WINDSHARE_PACKAGE_PUBLISHER,
     })
     : null;
-  const packageIdentity = {
-    channel,
-    version: env.WINDSHARE_PACKAGE_VERSION,
-    architecture: arch,
-  };
-  const linuxConfig = platform === 'linux' ? linuxIdentity(packageIdentity) : null;
+  const linuxPlan = platform === 'linux'
+    ? resolveLinuxPackagingPlan({
+      channel,
+      profile,
+      releaseVersion: env.WINDSHARE_RELEASE_VERSION,
+      packageVersion: env.WINDSHARE_PACKAGE_VERSION,
+      architecture: arch,
+      includeArchive,
+      hasDpkgDeb: hasDpkgDebFn(),
+    })
+    : null;
   const macosConfig = platform === 'darwin'
     ? {
-      appIdentity: macosIdentity(packageIdentity),
+      appIdentity: macosIdentity({
+        channel,
+        version: env.WINDSHARE_PACKAGE_VERSION,
+        architecture: arch,
+      }),
       signingIdentity: env.WINDSHARE_MACOS_SIGN_IDENTITY?.trim() || AD_HOC_SIGNING_IDENTITY,
     }
     : null;
@@ -123,13 +133,12 @@ export function resolveDesktopPackagingPlan({
     }
     windows = { plan: windowsPlan, isccPath, sdk: resolveWindowsSdkFn(windowsPlan, env, arch) };
   }
-  const includeDeb = platform === 'linux' && hasDpkgDebFn();
-  if (!includeArchive && !windows && !includeDeb) {
-    throw new Error(
-      platform === 'linux'
-        ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
-        : 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1',
-    );
+  const archiveName = linuxPlan
+    ? linuxPlan.archiveFilename
+    : (includeArchive && macosConfig ? macosArchiveFilename(profile, macosConfig.appIdentity) : null);
+  const includeDeb = Boolean(linuxPlan?.debFilename);
+  if (!archiveName && !windows && !includeDeb) {
+    throw new Error('Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1');
   }
 
   return {
@@ -137,17 +146,44 @@ export function resolveDesktopPackagingPlan({
     profile,
     cargo,
     outDir,
-    archiveName: includeArchive ? archiveFilename(platform, profile, linuxConfig ?? macosConfig?.appIdentity) : null,
+    archiveName,
     includeDeb,
     checksumManifestName,
     windows,
-    linuxConfig,
+    linuxPlan,
     macosConfig,
   };
 }
 
 async function sha256File(filePath) {
   return createHash('sha256').update(await readFile(filePath)).digest('hex');
+}
+
+async function normalizeLinuxStagingPermissions(staging) {
+  const executables = new Set([
+    join(staging, 'windshare'),
+    join(staging, 'libwindshare_host.so'),
+    join(staging, 'libwindshare_shell.so'),
+    join(staging, 'install.sh'),
+    join(staging, 'uninstall.sh'),
+    join(staging, 'thunar-uca.py'),
+  ]);
+  await chmod(staging, 0o755);
+  const walk = async directory => {
+    const entries = await readdir(directory);
+    for (const entry of entries) {
+      const fullPath = join(directory, entry);
+      const stats = await lstat(fullPath);
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        await chmod(fullPath, 0o755);
+        await walk(fullPath);
+      } else {
+        await chmod(fullPath, executables.has(fullPath) ? 0o755 : 0o644);
+      }
+    }
+  };
+  await walk(staging);
 }
 
 function buildPackageReadme(platform) {
@@ -202,7 +238,7 @@ async function packageDesktop(plan) {
     includeDeb,
     checksumManifestName,
     windows,
-    linuxConfig,
+    linuxPlan,
     macosConfig,
   } = plan;
 
@@ -307,22 +343,30 @@ async function packageDesktop(plan) {
       prepareWindowsPayload(windows, staging);
     }
 
-    if (platform === 'linux') {
+    if (linuxPlan) {
       if (!artifacts.shell) throw new Error('Cargo did not report the Linux Nautilus shell extension');
       const iconDirectory = join(staging, 'icons');
       const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-        '--linux', linuxConfig.appId, iconDirectory], { stdio: 'inherit' });
+        '--linux', linuxPlan.identity.appId, iconDirectory], { stdio: 'inherit', env: buildEnv });
       if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
-      await stageLinuxInstaller(staging, linuxConfig);
+      await stageLinuxInstaller(staging, linuxPlan.identity);
+      await normalizeLinuxStagingPermissions(staging);
     }
 
     verifyPackagedHost(hostCheckExecutable, staging);
 
     if (archiveName) {
       archive = join(outDir, archiveName);
+      // Archive explicit top-level entries instead of `.` so extracting never overwrites
+      // the target directory's permissions with mkdtemp's 0700 mode.
+      const entries = (await readdir(staging)).sort((left, right) => left.localeCompare(right, 'en'));
+      const tarArgs = [
+        ...(platform === 'linux' ? ['--owner=0', '--group=0', '--numeric-owner'] : []),
+        '-czf', archive, '-C', staging, '--', ...entries,
+      ];
       // Keep AppleDouble metadata out of the archive without changing the signing environment.
-      const tar = spawnSync('tar', ['-czf', archive, '-C', staging, '.'], {
+      const tar = spawnSync('tar', tarArgs, {
         stdio: 'inherit',
         env: platform === 'darwin' ? { ...process.env, COPYFILE_DISABLE: '1' } : process.env,
       });
@@ -336,9 +380,15 @@ async function packageDesktop(plan) {
       installerSha256 = await recordArtifactChecksum(installer, built.filename);
     }
 
-    if (includeDeb) {
-      deb = await buildDebPackage({ staging, outputDir: outDir, id: linuxConfig });
-      debSha256 = await recordArtifactChecksum(deb);
+    if (includeDeb && linuxPlan) {
+      deb = await buildDebPackage({
+        staging,
+        outputDir: outDir,
+        id: linuxPlan.identity,
+        filename: linuxPlan.debFilename,
+        requireShlibDeps: linuxPlan.requireShlibDeps,
+      });
+      debSha256 = await recordArtifactChecksum(deb, linuxPlan.debFilename);
     }
 
     if (!archive && !installer && !deb) {
@@ -365,6 +415,11 @@ async function packageDesktop(plan) {
       timestamped: Boolean(windows.plan.signing?.timestampUrl),
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
+    ...(linuxPlan ? {
+      architecture: linuxPlan.identity.debArchitecture,
+      channel: linuxPlan.channel,
+      version: linuxPlan.identity.version,
+    } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
   }));
 }

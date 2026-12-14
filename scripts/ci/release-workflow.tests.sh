@@ -36,6 +36,21 @@ assert_precedes() {
     fail "$file_path runs '$earlier' after '$later'"
 }
 
+assert_job_precedes() {
+  local file_path="$1"
+  local job_id="$2"
+  local earlier="$3"
+  local later="$4"
+  awk -v job="$job_id" -v e="$earlier" -v l="$later" '
+    $0 ~ ("^  " job ":$") { in_job = 1; next }
+    in_job && /^  [A-Za-z0-9_-]+:$/ { in_job = 0 }
+    in_job && index($0, e) > 0 && !e_line { e_line = NR }
+    in_job && index($0, l) > 0 && !l_line { l_line = NR }
+    END { exit !(e_line && l_line && e_line < l_line) }
+  ' "$file_path" ||
+    fail "$file_path job '\''$job_id'\'' must run '\''$earlier'\'' before '\''$later'\''"
+}
+
 workflow=.github/workflows/release.yml
 official_network=.github/workflows/official-network.yml
 console_bundle=.github/workflows/console-bundle.yml
@@ -81,6 +96,7 @@ assert_contains "$workflow" 'group: release-cli-macos-smoke-${{ matrix.arch }}-$
 assert_contains "$workflow" 'group: release-relay-binaries-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-cloudflare-bundle-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-desktop-windows-${{ needs.release.outputs.version }}'
+assert_contains "$workflow" 'group: release-desktop-linux-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-publish-${{ needs.release.outputs.version }}'
 assert_contains "$workflow" 'group: release-homebrew'
 assert_not_contains "$workflow" 'group: release-homebrew-${{ needs.release.outputs.version }}'
@@ -88,6 +104,7 @@ assert_contains "$workflow" '- cli-binaries'
 assert_contains "$workflow" '- relay-binaries'
 assert_contains "$workflow" '- cloudflare-bundle'
 assert_contains "$workflow" '- desktop-windows'
+assert_contains "$workflow" '- desktop-linux'
 assert_contains "$workflow" 'runner: macos-15'
 assert_contains "$workflow" 'runner: macos-15-intel'
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
@@ -106,15 +123,33 @@ assert_contains "$workflow" 'windshare-cloudflare-$RELEASE_VERSION.tar.gz'
 assert_contains "$workflow" 'SHA256SUMS-cloudflare'
 assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-windows-amd64.exe'
 assert_contains "$workflow" 'SHA256SUMS-desktop-windows-amd64'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.deb'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.deb'
+assert_contains "$workflow" 'windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz'
+assert_contains "$workflow" 'SHA256SUMS-desktop-linux-amd64'
+assert_contains "$workflow" 'SHA256SUMS-desktop-linux-arm64'
 assert_contains "$workflow" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_not_contains "$workflow" "WINDSHARE_DESKTOP_ARCHIVE"
 assert_contains "$workflow" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'"
+assert_contains "$workflow" 'WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH"'
 assert_contains "$workflow" 'node desktop/package.mjs release rustup run stable cargo'
 assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
-assert_precedes "$workflow" 'node desktop/package.mjs release rustup run stable cargo' \
+assert_job_precedes "$workflow" desktop-windows \
+  'node desktop/package.mjs release rustup run stable cargo' \
   './scripts/ci/windows/smoke-desktop-installer.ps1'
+assert_contains "$workflow" 'bash scripts/ci/linux/run-desktop-in-container.sh'
+assert_contains "$workflow" 'bash scripts/ci/linux/smoke-desktop-installer.sh'
+assert_job_precedes "$workflow" desktop-linux \
+  'node desktop/package.mjs release rustup run stable cargo' \
+  'bash scripts/ci/linux/smoke-desktop-installer.sh'
 assert_contains "$ci" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_contains "$ci" './scripts/ci/windows/smoke-desktop-installer.ps1'
+assert_contains "$ci" 'bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check'
+assert_contains "$ci" 'bash scripts/ci/linux/smoke-desktop-installer.sh'
+assert_job_precedes "$ci" desktop-linux \
+  'bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check' \
+  'bash scripts/ci/linux/smoke-desktop-installer.sh'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
 assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'
@@ -226,6 +261,8 @@ for cf_test_runner in \
   assert_contains "$cf_test_runner" "node --test 'scripts/deploy/cloudflare/**/*.test.mjs'"
 done
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.exe'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.deb'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'
 assert_contains "$workflow" 'id: attest'

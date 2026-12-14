@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Runs a desktop check or packaging command inside the reproducible Ubuntu 22.04
+# baseline container while reusing the host runner's Go, Node.js, and Rust toolchains.
+set -euo pipefail
+
+repo_root="$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)"
+dockerfile="$repo_root/scripts/ci/linux/desktop-build.Dockerfile"
+
+if (( $# < 1 )); then
+  echo "usage: scripts/ci/linux/run-desktop-in-container.sh <command> [args...]" >&2
+  exit 2
+fi
+
+case "$(uname -m)" in
+  x86_64|amd64) docker_arch="amd64" ;;
+  aarch64|arm64) docker_arch="arm64" ;;
+  *)
+    echo "Unsupported Linux host architecture for desktop container build: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+image_tag="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${docker_arch}}"
+if ! docker image inspect "$image_tag" >/dev/null 2>&1; then
+  printf 'event=linux_desktop_build_image_start image=%s arch=%s\n' "$image_tag" "$docker_arch"
+  docker build --platform "linux/${docker_arch}" -f "$dockerfile" -t "$image_tag" "$(dirname -- "$dockerfile")"
+fi
+
+go_root="$(go env GOROOT)"
+if [[ -z "$go_root" || ! -x "$go_root/bin/go" ]]; then
+  echo "Could not resolve host GOROOT with a go executable" >&2
+  exit 1
+fi
+
+node_bin="$(readlink -f -- "$(command -v node)")"
+if [[ -z "$node_bin" || ! -x "$node_bin" ]]; then
+  echo "Could not resolve host node executable" >&2
+  exit 1
+fi
+
+rustup_home="$(rustup show home)"
+rustup_bin="$(readlink -f -- "$(command -v rustup)")"
+if [[ ! -d "$rustup_home" || ! -x "$rustup_bin" ]]; then
+  echo "Could not resolve host Rustup toolchain (RUSTUP_HOME=$rustup_home rustup=$rustup_bin)" >&2
+  exit 1
+fi
+rustup_home="$(cd -- "$rustup_home" && pwd -P)"
+
+# Keep host ownership on mounted directories and isolate container HOME under /tmp.
+container_tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-linux-desktop-container.XXXXXXXX")"
+cleanup() {
+  # Go marks downloaded GOMODCACHE directories 0555; make them writable before removal.
+  chmod -R u+w -- "$container_tmp" 2>/dev/null || true
+  rm -rf -- "$container_tmp"
+}
+trap cleanup EXIT
+mkdir -p -- "$container_tmp/home" "$container_tmp/tmp"
+
+# Mount only the resolved rustup and node executables so host /usr/bin tools never
+# shadow the Ubuntu 22.04 compiler, linker, or dpkg-shlibdeps inside the container.
+docker_args=(
+  run --rm
+  --platform "linux/${docker_arch}"
+  --user "$(id -u):$(id -g)"
+  -v "$repo_root:/work"
+  -w /work
+  -v "$go_root:/opt/toolchain/go:ro"
+  -v "$node_bin:/opt/toolchain/node/bin/node:ro"
+  -v "$rustup_home:/opt/toolchain/rustup:ro"
+  -v "$rustup_bin:/opt/toolchain/rustup-bin/rustup:ro"
+  -v "$container_tmp/home:/tmp/container-home"
+  -v "$container_tmp/tmp:/tmp/container-tmp"
+  -e HOME=/tmp/container-home
+  -e TMPDIR=/tmp/container-tmp
+  -e GOROOT=/opt/toolchain/go
+  -e RUSTUP_HOME=/opt/toolchain/rustup
+  -e CARGO_HOME=/opt/toolchain/cargo
+  -e PATH=/opt/toolchain/rustup-bin:/opt/toolchain/cargo/bin:/opt/toolchain/go/bin:/opt/toolchain/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  -e GOTOOLCHAIN=local
+  -e GOWORK=off
+  -e GIT_CONFIG_COUNT=1
+  -e GIT_CONFIG_KEY_0=safe.directory
+  -e GIT_CONFIG_VALUE_0=*
+)
+
+# Clean-room release builds set GOENV=off and isolate Go and Cargo caches per run;
+# CI builds reuse the runner's cached Cargo and Go directories.
+if [[ "${GOENV:-}" == "off" ]]; then
+  mkdir -p -- "$container_tmp/cargo" "$container_tmp/go-mod" "$container_tmp/go-build"
+  docker_args+=(
+    -v "$container_tmp/cargo:/opt/toolchain/cargo"
+    -v "$container_tmp/go-mod:/opt/toolchain/gomodcache"
+    -v "$container_tmp/go-build:/opt/toolchain/gocache"
+    -e GOENV=off
+    -e GOMODCACHE=/opt/toolchain/gomodcache
+    -e GOCACHE=/opt/toolchain/gocache
+  )
+else
+  cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+  mkdir -p -- "$cargo_home"
+  cargo_home="$(cd -- "$cargo_home" && pwd -P)"
+  go_mod_cache="$(go env GOMODCACHE)"
+  go_build_cache="$(go env GOCACHE)"
+  mkdir -p -- "$go_mod_cache" "$go_build_cache"
+  docker_args+=(
+    -v "$cargo_home:/opt/toolchain/cargo"
+    -v "$go_mod_cache:/opt/toolchain/gomodcache"
+    -v "$go_build_cache:/opt/toolchain/gocache"
+    -e GOMODCACHE=/opt/toolchain/gomodcache
+    -e GOCACHE=/opt/toolchain/gocache
+  )
+fi
+
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  mkdir -p -- "$CARGO_TARGET_DIR"
+  docker_args+=(
+    -v "$CARGO_TARGET_DIR:/opt/toolchain/target"
+    -e CARGO_TARGET_DIR=/opt/toolchain/target
+  )
+fi
+
+if [[ -n "${WINDSHARE_DESKTOP_OUT:-}" ]]; then
+  mkdir -p -- "$WINDSHARE_DESKTOP_OUT"
+  resolved_out="$(cd -- "$WINDSHARE_DESKTOP_OUT" && pwd -P)"
+  if [[ "$resolved_out" == "$repo_root" || "$resolved_out" == "$repo_root/"* ]]; then
+    rel_out="${resolved_out#"$repo_root"}"
+    docker_args+=(-e "WINDSHARE_DESKTOP_OUT=/work${rel_out}")
+  else
+    docker_args+=(
+      -v "$resolved_out:/out"
+      -e WINDSHARE_DESKTOP_OUT=/out
+    )
+  fi
+fi
+
+passthrough_vars=(
+  CI
+  CARGO_BUILD_JOBS
+  CARGO_TERM_COLOR
+  RUST_BACKTRACE
+  RUST_LOG
+  WINDSHARE_DESKTOP_ARCHIVE
+  WINDSHARE_DESKTOP_CHECKSUM_MANIFEST
+  WINDSHARE_INSTALL_CHANNEL
+  WINDSHARE_PACKAGE_VERSION
+  WINDSHARE_RELEASE_VERSION
+  WINDSHARE_SUPERSHARE_ORIGIN
+)
+for var_name in "${passthrough_vars[@]}"; do
+  if [[ -v "$var_name" ]]; then
+    docker_args+=(-e "${var_name}=${!var_name}")
+  fi
+done
+
+printf 'event=linux_desktop_container_exec image=%s arch=%s command=%s\n' "$image_tag" "$docker_arch" "$1"
+docker "${docker_args[@]}" "$image_tag" "$@"
