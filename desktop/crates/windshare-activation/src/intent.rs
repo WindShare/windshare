@@ -47,6 +47,39 @@ pub struct ShareIntent {
     pub roots: Vec<PathBuf>,
 }
 
+/// Categorized validation error for a [`ShareIntent`]'s selected paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntentValidationError {
+    Empty,
+    TooManyRoots,
+    RelativePath,
+}
+
+impl IntentValidationError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "empty_selection",
+            Self::TooManyRoots => "too_many_items",
+            Self::RelativePath => "relative_path",
+        }
+    }
+}
+
+impl std::fmt::Display for IntentValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("Select at least one file or folder"),
+            Self::TooManyRoots => write!(
+                formatter,
+                "Select at most {MAX_SELECTED_ROOTS} files or folders."
+            ),
+            Self::RelativePath => formatter.write_str("Selected paths must be absolute"),
+        }
+    }
+}
+
+impl std::error::Error for IntentValidationError {}
+
 impl ShareIntent {
     pub fn new(source: EntrySource, roots: Vec<PathBuf>) -> Self {
         Self::with_id(IntentId::new(), source, roots)
@@ -56,17 +89,21 @@ impl ShareIntent {
         Self { id, source, roots }
     }
 
+    // Windows must reject an invalid count before allocating or opening any items.
+    pub(crate) const fn validate_root_count(count: usize) -> Result<(), IntentValidationError> {
+        match count {
+            0 => Err(IntentValidationError::Empty),
+            1..=MAX_SELECTED_ROOTS => Ok(()),
+            _ => Err(IntentValidationError::TooManyRoots),
+        }
+    }
+
     /// # Errors
-    /// Rejects an empty, excessive, relative, or empty-path selection.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.roots.is_empty() {
-            return Err("Select at least one file or folder".into());
-        }
-        if self.roots.len() > MAX_SELECTED_ROOTS {
-            return Err("Too many selected paths; share their containing folder instead".into());
-        }
+    /// Rejects an empty, excessive, or relative-path selection.
+    pub fn validate(&self) -> Result<(), IntentValidationError> {
+        Self::validate_root_count(self.roots.len())?;
         if self.roots.iter().any(|path| !path.is_absolute()) {
-            return Err("Selected paths must be absolute".into());
+            return Err(IntentValidationError::RelativePath);
         }
         Ok(())
     }

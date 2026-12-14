@@ -33,6 +33,7 @@ import {
 } from './browser-handoff'
 import {
   MISSING_COMMITTED_FILE_MESSAGE,
+  beginDownloadAttempt,
   loadLockedReopenableTask,
   mergeSourceOmittedEntries,
   resolveZipEntryPath,
@@ -139,11 +140,7 @@ async function openOPFSSession(
     signal?.throwIfAborted()
     const zip = target.isZip ? await ProgressiveZipWriter.open(task.taskId, ports.store, io, ports.diagnostics?.trace) : undefined
     signal?.throwIfAborted()
-    const record: ReceiveTaskRecord = Object.freeze({
-      ...task,
-      lifecycle: transitionReceiveState(task.lifecycle, { kind: 'downloading' }),
-      updatedAt: Date.now(),
-    })
+    const record = beginDownloadAttempt(task)
     const session = new OPFSSessionHandle({
       ...ports, record, fileHandle, directory, io, zip, reopened, lock,
       ...(reopened ? { reopenedFrom: task } : {}),

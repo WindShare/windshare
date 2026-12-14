@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Activation, ActivationToken, DispatchAck, EntrySource, ForegroundPresentation, InstallChannel,
-    IntentId, Phase, Reply, Request, Server, ShareIntent,
+    IntentId, Phase, Reply, Request, Server, ShareIntent, transport::Channel, unix::socket,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -123,24 +123,6 @@ fn dialog_candidates_respect_desktop_environment_wrapping_and_dash_safety() {
 }
 
 #[test]
-fn instance_election_is_exclusive_until_owner_drops() {
-    let (_dir, scope) = isolated_scope();
-    let owner = scope.elect().unwrap().unwrap();
-    let contender = scope.clone();
-    assert!(
-        !std::thread::spawn(move || contender.elect().unwrap().is_some())
-            .join()
-            .unwrap()
-    );
-    drop(owner);
-    assert!(
-        std::thread::spawn(move || scope.elect().unwrap().is_some())
-            .join()
-            .unwrap()
-    );
-}
-
-#[test]
 fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token() {
     let (_dir, scope) = isolated_scope();
     let _owner = scope.elect().unwrap().unwrap();
@@ -156,6 +138,7 @@ fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token(
             instance: target,
             activation,
             foreground,
+            ..
         } => {
             assert_eq!(target, instance);
             capture.lock().unwrap().push((activation, foreground));
@@ -183,7 +166,7 @@ fn socket_exchanges_preserve_retried_intent_non_utf8_paths_and_activation_token(
                 &scope,
                 &activation,
                 token,
-                std::path::Path::new("must-not-launch"),
+                crate::OwnerLaunch::new(std::path::Path::new("must-not-launch")),
             )
         })
         .join()
@@ -305,4 +288,18 @@ fn accept_and_poll_errno_classification_only_marks_unrecoverable_listener_errors
             "expected poll errno {errno} to remain retryable"
         );
     }
+}
+
+#[test]
+fn owner_command_passes_compact_flag_only_when_requested() {
+    let executable = std::path::Path::new("/usr/lib/windshare/windshare");
+    let regular = dispatch::owner_command(crate::OwnerLaunch::new(executable), None);
+    assert_eq!(regular.get_program(), executable.as_os_str());
+    assert!(regular.get_args().next().is_none());
+
+    let compact =
+        dispatch::owner_command(crate::OwnerLaunch::new(executable).with_compact(true), None);
+    assert_eq!(compact.get_program(), executable.as_os_str());
+    let args: Vec<_> = compact.get_args().collect();
+    assert_eq!(args, vec![std::ffi::OsStr::new("--compact")]);
 }

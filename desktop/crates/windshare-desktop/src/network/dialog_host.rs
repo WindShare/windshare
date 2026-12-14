@@ -10,10 +10,36 @@ use crate::{
 };
 use gpui::{App, Context, Window};
 use windshare_host::{
-    Model, Operation, PreferenceEdit, RelayOperation, SelectedRoot, Setup, SetupSettlement,
-    ShareState as HostShareState,
+    Failure, Model, Operation, PreferenceEdit, RelayOperation, SelectedRoot, Setup,
+    SetupSettlement, ShareState as HostShareState,
 };
 use windshare_ui::Icon;
+
+pub(super) enum DialogFeedback {
+    Notice(Text),
+    Failure(Box<Failure>),
+    RevocationPending { setup_id: String },
+}
+
+impl DialogFeedback {
+    pub(super) fn from_failure(setup: &Setup, setup_id: &str, error: &Failure) -> Option<Self> {
+        if setup.unfinished() {
+            return None;
+        }
+        // A rejected command leaves the host's previous setup intact. Only its
+        // own settlement can offer a retry for that credential.
+        if revocation_pending_for(setup, setup_id) {
+            return Some(Self::RevocationPending {
+                setup_id: setup_id.to_owned(),
+            });
+        }
+        Some(Self::Failure(Box::new(error.clone())))
+    }
+}
+
+pub(super) fn revocation_pending_for(setup: &Setup, setup_id: &str) -> bool {
+    setup.revocation_pending() && setup.context().is_some_and(|ctx| ctx.id == setup_id)
+}
 
 pub struct ShareDisplay {
     pub name: String,
@@ -128,20 +154,15 @@ impl SetupDialog {
         }
     }
 
-    pub(super) fn cancel_setup(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_setup(&mut self, setup_id: &str, cx: &mut Context<Self>) {
         let SetupSource::Native { host, .. } = &self.source else {
             return;
         };
-        let store = host.read(cx);
-        if store.selection_disabled() {
+        if host.read(cx).selection_disabled() {
             return;
         }
-        let Some(setup_id) = store.model().setup.context().map(|ctx| ctx.id.clone()) else {
-            return;
-        };
-        let host = host.clone();
-        if host.update(cx, |host, cx| host.cancel_setup(&setup_id, cx)) {
-            self.in_flight_id = Some(setup_id);
+        if host.update(cx, |host, cx| host.cancel_setup(setup_id, cx)) {
+            self.in_flight_id = Some(setup_id.to_owned());
         }
         cx.notify();
     }
@@ -268,7 +289,10 @@ impl SetupDialog {
         let finished = self.settle_in_flight(model, cx);
         match dialog_close_action(self.target, previous_model, model, &op_id, finished) {
             DialogCloseAction::CompleteWithToast => {
-                let toast = self.feedback.take().and_then(Result::ok);
+                let toast = match self.feedback.take() {
+                    Some(DialogFeedback::Notice(label)) => Some(label),
+                    _ => None,
+                };
                 cx.emit(SetupDialogEvent::Completed(toast));
                 return;
             }
@@ -301,18 +325,26 @@ impl SetupDialog {
                 self.in_flight_id = None;
                 self.clear_access_key(cx);
                 self.page = SetupPage::Selection;
-                self.feedback = setup_finished_feedback(model).map(Ok);
+                self.feedback = setup_finished_feedback(model).map(DialogFeedback::Notice);
                 true
             }
             Some(SetupSettlement::Cancelled) => {
                 self.in_flight_id = None;
                 self.clear_access_key(cx);
-                self.feedback = Some(Ok(Text::SetupCancelled));
+                self.feedback = Some(DialogFeedback::Notice(Text::SetupCancelled));
                 false
             }
             Some(SetupSettlement::Failed(error)) => {
+                self.feedback = DialogFeedback::from_failure(&model.setup, tracked, error);
+                tracing::debug!(
+                    event = "desktop.setup_dialog_failed",
+                    session_id = ?model.session_id,
+                    setup_id = tracked,
+                    host_setup_id = model.setup.context().map(|ctx| ctx.id.as_str()),
+                    error_code = %error.code,
+                    retry_revocation = matches!(self.feedback, Some(DialogFeedback::RevocationPending { .. })),
+                );
                 self.in_flight_id = None;
-                self.feedback = (!model.setup.unfinished()).then(|| Err(Box::new(error.clone())));
                 false
             }
             None => false,

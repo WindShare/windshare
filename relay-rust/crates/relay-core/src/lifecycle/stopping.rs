@@ -235,37 +235,29 @@ impl<O: Observer> ShareLifecycle<O> {
     }
 
     pub(super) fn terminate(&mut self, credential: [u8; 16], stop_id: StopId) -> Action<'static> {
-        let (registration, attribution, connection, cleanup) = match self.state {
+        if !matches!(self.registration_attribution(), Some(crate::access::Attribution::Credential { credential: id, .. }) if id == credential)
+        {
+            return Action::None;
+        }
+        let (registration, connection, cleanup) = match self.state {
             State::Reserved(pending) => (
                 *pending.init.registration(),
-                pending.attribution,
                 pending.id.connection(),
                 StopCleanup::Reservation(pending.id),
             ),
             State::Published(published) => (
                 published.route.registration,
-                published.route.attribution,
                 published.owner.connection(),
                 StopCleanup::Owner(published.owner.connection()),
             ),
             State::Activating(commit) => (
                 commit.route.route.registration,
-                commit.route.route.attribution,
                 commit.route.owner,
                 StopCleanup::Owner(commit.route.owner),
             ),
-            State::Grace(grace) => (
-                grace.route.registration,
-                grace.route.attribution,
-                grace.owner,
-                StopCleanup::None,
-            ),
+            State::Grace(grace) => (grace.route.registration, grace.owner, StopCleanup::None),
             State::Vacant | State::Stopping(_) | State::Stopped(_) => return Action::None,
         };
-        if !matches!(attribution, crate::access::Attribution::Credential { credential: id, .. } if id == credential)
-        {
-            return Action::None;
-        }
         let Some(sequence) = self.next_sequence() else {
             return Action::Refused(Refusal::SequenceExhausted);
         };

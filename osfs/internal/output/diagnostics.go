@@ -101,3 +101,34 @@ func emitTrace(sink diagnostics.Sink, ev traceEvent) {
 	}
 	sink.Emit(diagnostics.New("filesystem_output", fields).Correlate(correlation))
 }
+
+func (s *Session) recoveryTrace(fileID catalog.FileID) traceEvent {
+	return traceEvent{
+		component:    "file",
+		operation:    "recover_file",
+		operationID:  s.intent.OperationID(),
+		intentDigest: s.intent.Digest(),
+		sessionID:    s.sessionID,
+		fileID:       fileID,
+	}
+}
+
+func (s *Session) revisionTrace(desc content.FileRevisionDescriptor, previous content.FileRevision, reason content.RevisionComparisonReason) traceEvent {
+	event := s.recoveryTrace(desc.FileID())
+	event.previousRevision = previous
+	event.currentRevision = desc.FileRevision()
+	event.recoveryReason = reason
+	return event
+}
+
+func (s *Session) traceCheckpointDecision(fileID catalog.FileID, decision, checkpointDecision string, err error) {
+	event := s.recoveryTrace(fileID)
+	event.decision = decision
+	event.checkpointDecision = checkpointDecision
+	if err != nil {
+		event.failed = true
+		event.failureStage = FailureCheckpoint
+		event.nativeClass, _ = ClassifyNativeError(err)
+	}
+	emitTrace(s.authority.diagnostics, event)
+}

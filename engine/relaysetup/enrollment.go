@@ -30,22 +30,14 @@ func encode(bytes []byte) string { return base64.RawURLEncoding.EncodeToString(b
 func claimant(pending *PendingSetup) map[string]string {
 	return map[string]string{"enrollment_id": pending.enrollment().ID, "claim_secret": pending.ClaimSecret}
 }
-func (run *workflow) continueEnrollment(ctx context.Context, saved Snapshot, progress func(Progress)) (Result, error) {
-	if saved.Pending.phase.stage() == (cancelling{}).stage() {
-		if err := run.finishCancellation(ctx, saved.Pending); err != nil {
-			return Result{}, err
-		}
-		return Result{}, ErrSetupSuperseded
-	}
-	return run.enroll(ctx, saved, progress)
-}
 
 func (run *workflow) enroll(ctx context.Context, saved Snapshot, progress func(Progress)) (result Result, resultErr error) {
 	pending := saved.Pending
 	defer func() {
 		if errors.Is(resultErr, ErrExpired) {
 			run.emit(progress, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: pending.enrollment().ID})
-			resultErr = errors.Join(resultErr, run.clearPending(ctx, pending))
+			_, clearErr := run.clearPending(ctx, pending)
+			resultErr = errors.Join(resultErr, clearErr)
 		}
 	}()
 	if pending.enrollment().ID == "" {

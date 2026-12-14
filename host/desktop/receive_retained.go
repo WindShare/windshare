@@ -275,9 +275,7 @@ func (a *Application) markShareInstanceStoppedLocked(instance catalog.ShareInsta
 		if tr.state == ReceiveTransferPaused {
 			tr.state = stoppedPausedTransferState(tr.publishedFiles, tr.hasLocalFault())
 		}
-		if tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" && !tr.hasOutputCleanupError() && !tr.receiveOpID.IsZero() && !tr.discarding() {
-			a.retireStoppedTransferCheckpointLocked(tr)
-		}
+		a.retireStoppedTransferCheckpointLocked(tr)
 	}
 	a.retireStoppedRetainedOpsLocked()
 }
@@ -371,6 +369,16 @@ func (a *Application) materializeStoppedRetainedLocked(ret *retainedReceiveRecor
 func (a *Application) retireStoppedTransferCheckpointLocked(tr *receiveTransferRecord) {
 	if a.deps.discardReceive == nil || tr.running() || tr.discarding() ||
 		!tr.hasRetainedCheckpoint || tr.receiveOpID.IsZero() {
+		return
+	}
+	if tr.needsInspection || tr.attention != "" || tr.hasOutputCleanupError() {
+		a.deps.log("host.receive_stopped_checkpoint_preserved", map[string]any{
+			"operation_id":         tr.id,
+			"receive_operation_id": encodeIdentity(tr.receiveOpID[:]),
+			"needs_inspection":     tr.needsInspection,
+			"attention":            tr.attention,
+			"output_cleanup_error": tr.hasOutputCleanupError(),
+		})
 		return
 	}
 	tr.discardKind = receiveDiscardAutoRetire

@@ -955,6 +955,7 @@ describe('R0 resource and state-machine contract', () => {
         drift: 0x3007,
         'invalid-lease': 0x3008,
         busy: 0x3009,
+        unavailable: 0x300a,
       },
       block: {
         'invalid-ref': 0x4001,

@@ -323,9 +323,9 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 	})
 }
 
-func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceCleared(t *testing.T) {
+func setupPendingPublication(t *testing.T, seed byte) (string, transfer.SelectionSpec, transfer.ReceiveIntent, []byte, string, string) {
+	t.Helper()
 	ctx := context.Background()
-	const seed byte = 0x51
 	root := t.TempDir()
 	auth, err := New(Config{RootPath: root, CreateRoot: true})
 	if err != nil {
@@ -369,19 +369,24 @@ func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceClear
 		t.Fatal(err)
 	}
 	fp, err := samplePublicationFingerprint(partHandle, uint64(len(payload)))
+	pubID, idErr := nativePublicationIdentity(partHandle)
 	_ = partHandle.Close()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if idErr != nil {
+		t.Fatal(idErr)
+	}
 	if err := op.journal.recordPublishing(publishingEntry{
-		FileID:        f.Descriptor().FileID(),
-		Path:          f.MaterializationRelativePath().String(),
-		Revision:      f.Descriptor().FileRevision(),
-		Metadata:      f.Descriptor().SourceMetadata(),
-		ExactSize:     uint64(len(payload)),
-		PartName:      partName,
-		CheckpointGen: 2,
-		Fingerprint:   fp,
+		FileID:              f.Descriptor().FileID(),
+		Path:                f.MaterializationRelativePath().String(),
+		Revision:            f.Descriptor().FileRevision(),
+		Metadata:            f.Descriptor().SourceMetadata(),
+		ExactSize:           uint64(len(payload)),
+		PartName:            partName,
+		CheckpointGen:       2,
+		Fingerprint:         fp,
+		PublicationIdentity: pubID,
 	}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -394,6 +399,14 @@ func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceClear
 
 	res, _ := intent.MaterializationPlan().DestinationReservation()
 	finalPath := filepath.Join(root, res.PhysicalName(), "pending.bin")
+	partPath := filepath.Join(root, ControlDirName, hex.EncodeToString(intent.OperationID().Bytes()), partName)
+	return root, sel, intent, payload, partPath, finalPath
+}
+
+func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceCleared(t *testing.T) {
+	ctx := context.Background()
+	const seed byte = 0x51
+	root, sel, _, payload, _, finalPath := setupPendingPublication(t, seed)
 	foreign := []byte("keep-foreign-pending")
 	if err := os.WriteFile(finalPath, foreign, 0o600); err != nil {
 		t.Fatal(err)

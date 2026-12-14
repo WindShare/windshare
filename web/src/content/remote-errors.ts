@@ -6,6 +6,7 @@ import {
   REVISION_CODE_DRIFT,
   REVISION_CODE_NOT_FOUND,
   REVISION_CODE_STALE,
+  REVISION_CODE_UNAVAILABLE,
 } from '../protocol/operation-codes'
 import { RemoteOperationError } from './session-operations'
 import {
@@ -86,6 +87,11 @@ export function isRemoteSourceRevisionChangedError(error: unknown): boolean {
     return error.comparison.kind === 'observed-change'
   }
   return matchesRemoteRevisionError(error, isSourceChangedRevisionCode, true)
+}
+
+export function isRemoteRevisionUnavailableError(error: unknown): boolean {
+  if (error instanceof RevisionReopenedDuringRecoveryError) return error.comparison.kind === 'unavailable'
+  return matchesRemoteRevisionError(error, code => code === REVISION_CODE_UNAVAILABLE, false)
 }
 
 /**

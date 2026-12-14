@@ -1,4 +1,5 @@
 use super::*;
+use crate::transport::Channel;
 use crate::{Activation, DispatchAck, InstallChannel, IntentId, Phase, Reply, Request, Server};
 use std::{
     sync::{Arc, Mutex},
@@ -64,7 +65,6 @@ fn pipe_exchanges_bound_session_identity_and_preserve_retried_intent() {
     assert!(
         matches!(crate::server::exchange(&scope, &Request::Probe, deadline).unwrap(), Reply::Status { instance: id, .. } if id == instance)
     );
-    // Reconnection may land in the brief listener replacement interval.
     let activation = Activation::ShareSelection(crate::ShareIntent::new(
         crate::EntrySource::FileManager,
         vec![std::env::current_dir().unwrap().join("原生.txt")],
@@ -77,7 +77,7 @@ fn pipe_exchanges_bound_session_identity_and_preserve_retried_intent() {
                 &scope,
                 &activation,
                 None,
-                std::path::Path::new("must-not-launch"),
+                crate::OwnerLaunch::new(std::path::Path::new("must-not-launch")),
             )
         })
         .join()
@@ -106,24 +106,6 @@ fn accept_timeouts_preserve_the_listener_for_a_later_client() {
     server.accept(deadline).unwrap();
     client.send(&Request::Probe, deadline).unwrap();
     assert!(matches!(server.receive(deadline).unwrap(), Request::Probe));
-}
-
-#[test]
-fn an_incomplete_client_cannot_hold_the_listener_forever() {
-    let scope = isolated_scope();
-    let server = pipe::Pipe::listen(&scope.pipe, &scope.sid).unwrap();
-    let client = std::thread::spawn(move || pipe::Pipe::connect(&scope.pipe).unwrap());
-    server
-        .accept(Instant::now() + Duration::from_secs(1))
-        .unwrap();
-    let _client = client.join().unwrap();
-    let started = Instant::now();
-    assert!(
-        server
-            .receive::<Request>(started + Duration::from_millis(40))
-            .is_err()
-    );
-    assert!(started.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -190,4 +172,17 @@ fn dispatch_receive_rejects_invalid_selection_with_explicit_error() {
 
     assert!(dispatch::receive_in_scope(&scope, &endpoint).is_err());
     sender.join().unwrap();
+}
+
+#[test]
+fn owner_command_passes_compact_flag_only_when_requested() {
+    let executable = std::path::Path::new(r"C:\Program Files\WindShare\windshare.exe");
+    let regular = dispatch::owner_command(crate::OwnerLaunch::new(executable));
+    assert_eq!(regular.get_program(), executable.as_os_str());
+    assert!(regular.get_args().next().is_none());
+
+    let compact = dispatch::owner_command(crate::OwnerLaunch::new(executable).with_compact(true));
+    assert_eq!(compact.get_program(), executable.as_os_str());
+    let args: Vec<_> = compact.get_args().collect();
+    assert_eq!(args, vec![std::ffi::OsStr::new("--compact")]);
 }

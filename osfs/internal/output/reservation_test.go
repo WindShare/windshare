@@ -128,6 +128,76 @@ func TestTopLevelReservationFoldsCaseAcrossFilesAndFolders(t *testing.T) {
 	finishPausedNamedSingleFileOp(t, root, fileSel, fileID, 0x51, "Photos")
 }
 
+func TestReopenRejectsReplacedResultDirectory(t *testing.T) {
+	for _, replacement := range []string{"missing", "file", "directory"} {
+		t.Run(replacement, func(t *testing.T) {
+			root := t.TempDir()
+			owner, op, intent := openActiveResultRootOp(t, root, 0x81, "photos")
+			defer owner.Close()
+			op.journal.mu.Lock()
+			compactErr := op.journal.compactLocked()
+			op.journal.mu.Unlock()
+			if compactErr != nil {
+				t.Fatal(compactErr)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "photos")
+			if err := os.Rename(path, path+".original"); err != nil {
+				t.Fatal(err)
+			}
+			switch replacement {
+			case "file":
+				if err := os.WriteFile(path, []byte("other"), privateFileMode); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(path, publicDirMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := newBoundAuthority(t, root)
+			defer a.Close()
+			lookup, err := a.SelectOperation(t.Context(), intent.SelectionSpec(), receivecontract.AutomaticOperation())
+			if err != nil || lookup.Kind() != LookupNeedsAttention || lookup.Attention() != AttentionDestination ||
+				lookup.BlockingOperation() != intent.OperationID() {
+				t.Fatalf("replaced result directory: lookup=%v attention=%v err=%v", lookup.Kind(), lookup.Attention(), err)
+			}
+			inv, err := ListOperations(t.Context(), root)
+			if rows := inv.Summaries(); err != nil || len(rows) != 1 || rows[0].State() != RecoveryOperationNeedsAttention ||
+				rows[0].NeedsAttentionReason() != AttentionDestination {
+				t.Fatalf("expected persistent conflict: %+v, %v", rows, err)
+			}
+			if replacement != "missing" {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Rename(path+".original", path); err != nil {
+				t.Fatal(err)
+			}
+			inv, err = ListOperations(t.Context(), root)
+			if rows := inv.Summaries(); err != nil || len(rows) != 1 || rows[0].State() == RecoveryOperationNeedsAttention {
+				t.Fatalf("restored reservation still blocked: %+v, %v", rows, err)
+			}
+			byID, err := receivecontract.SelectOperationID(intent.OperationID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			retry := newBoundAuthority(t, root)
+			defer retry.Close()
+			lookup, err = retry.SelectOperation(t.Context(), intent.SelectionSpec(), byID)
+			if err != nil || lookup.Kind() != LookupReopened {
+				t.Fatalf("restored result directory: lookup=%v attention=%v err=%v", lookup.Kind(), lookup.Attention(), err)
+			}
+			if meta := lookup.Operation().journal.meta(); meta.Lifecycle != journalLifecycleActive || meta.Attention != AttentionNone {
+				t.Fatalf("conflict not resolved in journal: %s %v", meta.Lifecycle, meta.Attention)
+			}
+		})
+	}
+}
+
 func TestRemovedPausedResultRootRemainsReservedUntilDiscarded(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

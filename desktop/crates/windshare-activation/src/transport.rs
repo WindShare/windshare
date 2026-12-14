@@ -1,9 +1,16 @@
-use crate::{ActivationToken, ForegroundPresentation};
+use crate::{
+    ActivationToken, ForegroundPresentation, OwnerLaunch,
+    protocol::{self, EncodedMessage},
+};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, process::Child, time::Instant};
+use std::{process::Child, time::Instant};
 
 pub trait Channel {
-    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()>;
+    fn send<T: Serialize>(&self, value: &T, deadline: Instant) -> anyhow::Result<()> {
+        self.send_encoded(protocol::encode(value)?, deadline)
+    }
+
+    fn send_encoded(&self, message: EncodedMessage, deadline: Instant) -> anyhow::Result<()>;
     fn receive<T: DeserializeOwned>(&self, deadline: Instant) -> anyhow::Result<T>;
 }
 
@@ -11,6 +18,23 @@ pub trait Channel {
 pub enum ExitOutcome {
     Success,
     Failed(Option<i32>),
+    /// Launch Services can return an existing instance that is already closing.
+    /// Neither it nor a new GUI process is our child, so neither has a wait status.
+    #[cfg(any(target_os = "macos", test))]
+    StatusUnavailable {
+        preexisting: bool,
+    },
+}
+
+impl ExitOutcome {
+    pub const fn permits_retry(self) -> bool {
+        match self {
+            Self::Success => true,
+            Self::Failed(_) => false,
+            #[cfg(any(target_os = "macos", test))]
+            Self::StatusUnavailable { preexisting } => preexisting,
+        }
+    }
 }
 
 impl std::fmt::Display for ExitOutcome {
@@ -19,6 +43,8 @@ impl std::fmt::Display for ExitOutcome {
             Self::Success => formatter.write_str("0"),
             Self::Failed(Some(code)) => write!(formatter, "exit code {code}"),
             Self::Failed(None) => formatter.write_str("terminated by signal"),
+            #[cfg(any(target_os = "macos", test))]
+            Self::StatusUnavailable { .. } => formatter.write_str("exit status unavailable"),
         }
     }
 }
@@ -50,27 +76,29 @@ pub trait Transport: Clone + Send + 'static {
     type Owner;
     type Listener: Send + 'static;
     type Conn: Channel;
+    // Unix accepts a new socket. On Windows the session borrows the listening
+    // pipe exclusively until the server disconnects that client.
+    type Session<'a>: std::borrow::Borrow<Self::Conn>;
     type Process: OwnerProcess;
 
     fn endpoint_label(&self) -> String;
     fn elect(&self) -> anyhow::Result<Option<Self::Owner>>;
     fn bind_owner(&self) -> anyhow::Result<Self::Listener>;
-    fn accept(&self, listener: &mut Self::Listener, deadline: Instant)
-    -> AcceptOutcome<Self::Conn>;
-    fn after_serve(
+    fn accept<'a>(
         &self,
-        _listener: &mut Self::Listener,
-        _connection: Self::Conn,
-    ) -> anyhow::Result<()> {
+        listener: &'a mut Self::Listener,
+        deadline: Instant,
+    ) -> AcceptOutcome<Self::Session<'a>>;
+    fn end_session(&self, _session: Self::Session<'_>) -> anyhow::Result<()> {
         Ok(())
     }
     fn connect_owner(&self, allow_foreground: bool) -> anyhow::Result<Self::Conn>;
     fn spawn_owner(
         &self,
-        executable: &Path,
+        launch: OwnerLaunch<'_>,
         activation_token: Option<&ActivationToken>,
     ) -> anyhow::Result<Self::Process>;
-    /// Foreground behavior for the follow-up `Activate` request after this
-    /// transport spawns a fresh owner process.
+    /// Delivery needs the follow-up `Activate` mode before spawning the owner
+    /// so it can check the wire size without spending a single-use token.
     fn foreground_after_spawn(&self) -> ForegroundPresentation;
 }

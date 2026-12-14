@@ -11,7 +11,6 @@ import (
 
 	"github.com/coder/websocket"
 
-	framechannel "github.com/windshare/windshare/core/framechannel"
 	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
@@ -202,17 +201,26 @@ func (connection *SenderConnection) Accept(ctx context.Context) (*Channel, error
 	if connection == nil || connection.link == nil {
 		return nil, ErrClosed
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for {
+		// Pending retired channels are evicted atomically on retirement, so any
+		// dequeued channel is open and transfers consumer ownership here.
+		if channel := connection.link.dequeueAccepted(); channel != nil {
+			return channel, nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-connection.link.done:
 			return nil, errors.Join(ErrClosed, connection.link.Err())
-		case channel := <-connection.link.accept:
-			// Retirement can race the application accepting the first routed
-			// frame. Do not materialize a runtime for an already closed channel.
-			if channel.State() == framechannel.Open {
-				return channel, nil
+		case <-connection.link.acceptWake:
+			if err := ctx.Err(); err != nil {
+				// Relay the wake signal to sibling Accept callers when a concurrently
+				// canceled caller consumes the single coalesced notification token.
+				connection.link.wakeAcceptIfPending()
+				return nil, err
 			}
 		}
 	}

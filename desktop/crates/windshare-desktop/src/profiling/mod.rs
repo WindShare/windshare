@@ -26,12 +26,27 @@ pub struct Capture {
     worker: Option<JoinHandle<()>>,
 }
 
-pub fn start() -> Capture {
+pub fn start() -> Option<Capture> {
     let output = std::env::var_os("WINDSHARE_MOTION_PROFILE").map_or_else(
         || std::env::temp_dir().join(format!("windshare-motion-{}.csv", std::process::id())),
         PathBuf::from,
     );
-    let file = File::create(&output).expect("motion profile output must be writable");
+    // The owner may already have accepted a share. A diagnostic output
+    // failure must not tear down that session.
+    let file = File::create(&output)
+        .inspect_err(|error| {
+            tracing::error!(
+                event = "desktop.motion_profile_failed",
+                session = std::process::id(),
+                output = %output.display(),
+                %error,
+            );
+            eprintln!(
+                "windshare: cannot start motion profile at {}: {error}",
+                output.display()
+            );
+        })
+        .ok()?;
     let (sender, receiver) = mpsc::sync_channel(MARKER_CAPACITY);
     MARKERS
         .set(sender)
@@ -45,9 +60,9 @@ pub fn start() -> Capture {
             tracing::error!(event = "desktop.motion_profile_failed", session = std::process::id(), %error);
         }
     });
-    Capture {
+    Some(Capture {
         worker: Some(worker),
-    }
+    })
 }
 
 pub fn mark(operation: usize, phase: impl Into<String>) {

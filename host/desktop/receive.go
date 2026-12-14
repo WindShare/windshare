@@ -245,56 +245,81 @@ const (
 	receiveDiscardForRedownload
 )
 
-// receiveDownloadReceipts retains a bounded FIFO ring of accepted receive_download
-// request digests so WebSocket reconnect replays stay idempotent even when the
-// original command was deduplicated onto another transfer or later dismissed,
-// without ever blocking capacity reclamation in Application.receives.
-type receiveDownloadReceipts struct {
+// Receipts outlive transfer rows, including dismissed and coalesced downloads.
+// Separate FIFOs keep operation IDs and request IDs in their own namespaces.
+// The control client replays outstanding requests in order before new commands,
+// so each window only needs to cover its bounded in-flight batch.
+type receiveReceipts[T any] struct {
 	limit   int
 	order   []string
 	head    int
-	digests map[string][32]byte
+	entries map[string]T
 }
 
-func newReceiveDownloadReceipts(limit int) receiveDownloadReceipts {
-	return receiveDownloadReceipts{
-		limit:   limit,
-		digests: make(map[string][32]byte),
-	}
+func newReceiveReceipts[T any](limit int) receiveReceipts[T] {
+	return receiveReceipts[T]{limit: limit, entries: make(map[string]T)}
 }
 
-func (r *receiveDownloadReceipts) lookup(operationID string) ([32]byte, bool) {
-	digest, ok := r.digests[operationID]
-	return digest, ok
+func (r *receiveReceipts[T]) lookup(id string) (T, bool) {
+	receipt, ok := r.entries[id]
+	return receipt, ok
 }
 
-func (r *receiveDownloadReceipts) record(operationID string, digest [32]byte) {
+func (r *receiveReceipts[T]) record(id string, receipt T) {
 	if r.limit <= 0 {
 		return
 	}
-	if r.digests == nil {
-		r.digests = make(map[string][32]byte)
+	if _, exists := r.entries[id]; !exists {
+		if len(r.order) < r.limit {
+			r.order = append(r.order, id)
+		} else {
+			delete(r.entries, r.order[r.head])
+			r.order[r.head] = id
+			r.head = (r.head + 1) % r.limit
+		}
 	}
-	if _, exists := r.digests[operationID]; exists {
-		r.digests[operationID] = digest
-		return
-	}
-	if len(r.order) < r.limit {
-		r.order = append(r.order, operationID)
-		r.digests[operationID] = digest
-		return
-	}
-	evicted := r.order[r.head]
-	delete(r.digests, evicted)
-	r.order[r.head] = operationID
-	r.head = (r.head + 1) % r.limit
-	r.digests[operationID] = digest
+	r.entries[id] = receipt
 }
 
-func receiveDownloadDigest(input *ReceiveInput) ([32]byte, error) {
-	encoded, err := json.Marshal(input)
+type downloadDigest [sha256.Size]byte
+
+type redownloadReceipt struct {
+	digest    downloadDigest
+	rejection error
+}
+
+func (a *Application) receiveRedownloadLocked(request Request) error {
+	digest, err := receiveDownloadDigest(request)
 	if err != nil {
-		return [32]byte{}, err
+		return errors.New("invalid receive payload")
+	}
+	if previous, seen := a.redownloadReceipts.lookup(request.ID); seen {
+		if previous.digest != digest {
+			return requestError{code: "request_id_conflict", err: errors.New("request ID already belongs to another redownload")}
+		}
+		a.deps.log("host.receive_redownload_replayed", map[string]any{
+			"request_id":   request.ID,
+			"operation_id": request.OperationID,
+			"accepted":     previous.rejection == nil,
+		})
+		return previous.rejection
+	}
+
+	// A single confirmation cannot authorize discarding a later checkpoint.
+	// Freeze the admission decision (even a rejection) under the application
+	// lock. execute still projects the latest snapshot for an accepted replay.
+	err = a.admitReceiveRedownloadLocked(request)
+	a.redownloadReceipts.record(request.ID, redownloadReceipt{digest: digest, rejection: err})
+	return err
+}
+
+func receiveDownloadDigest(request Request) (downloadDigest, error) {
+	encoded, err := json.Marshal(struct {
+		OperationID string
+		Receive     *ReceiveInput
+	}{request.OperationID, request.Receive})
+	if err != nil {
+		return downloadDigest{}, err
 	}
 	digest := sha256.Sum256(encoded)
 	clear(encoded)

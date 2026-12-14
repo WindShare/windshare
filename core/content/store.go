@@ -19,11 +19,14 @@ type RevisionStoreConfig struct {
 	HandlePool     *HandlePool
 	ShareLimits    CapacityLimits
 	CapacityTracer CapacityTracer
-	Clock          Clock
 	RevisionIDs    RevisionIDGenerator
 	LeaseIDs       LeaseIDGenerator
 	Cache          RevisionCache
 	Tracer         RevisionTracer
+
+	// ManualClock leaves expiry to store operations. With nil, runtime timers
+	// also reclaim idle resources when no receiver is active.
+	ManualClock Clock
 }
 
 type RevisionStore struct {
@@ -37,7 +40,7 @@ type RevisionStore struct {
 	handleLedger   *capacityledger.Ledger
 	leaseLedger    *capacityledger.Ledger
 	capacityTracer CapacityTracer
-	clock          Clock
+	manualClock    Clock
 	revisionIDs    RevisionIDGenerator
 	leaseIDs       LeaseIDGenerator
 	cache          RevisionCache
@@ -50,6 +53,7 @@ type RevisionStore struct {
 	leases           map[LeaseID]*leaseState
 	opening          map[catalog.FileID]*openAttempt
 	idle             idleList
+	expiry           revisionExpiry
 	sessions         map[*RevisionSession]struct{}
 	sessionByID      map[SessionID]*RevisionSession
 	leaseTombstones  map[LeaseID]leaseStatus
@@ -172,9 +176,6 @@ func NewRevisionStore(config RevisionStoreConfig) (*RevisionStore, error) {
 	if limits == (CapacityLimits{}) {
 		limits = DefaultShareCapacityLimits()
 	}
-	if config.Clock == nil {
-		config.Clock = wallClock{}
-	}
 	if config.RevisionIDs == nil {
 		config.RevisionIDs = randomRevisionIDs{}
 	}
@@ -188,7 +189,7 @@ func NewRevisionStore(config RevisionStoreConfig) (*RevisionStore, error) {
 		source:           config.Source,
 		pool:             config.HandlePool,
 		capacityTracer:   config.CapacityTracer,
-		clock:            config.Clock,
+		manualClock:      config.ManualClock,
 		revisionIDs:      config.RevisionIDs,
 		leaseIDs:         config.LeaseIDs,
 		cache:            config.Cache,
@@ -273,6 +274,7 @@ func (s *RevisionStore) Close() error {
 func (s *RevisionStore) closeStore() error {
 	s.pool.mu.Lock()
 	s.closed = true
+	s.scheduleExpiryLocked(time.Time{})
 	attempts := make([]*openAttempt, 0, len(s.opening))
 	for _, attempt := range s.opening {
 		attempts = append(attempts, attempt)

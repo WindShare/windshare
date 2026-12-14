@@ -212,7 +212,7 @@ func newRevisionStore(t *testing.T, source RevisionSource, clock Clock, cache Re
 	store, err := NewRevisionStore(RevisionStoreConfig{
 		ShareInstance: catalogID[catalog.ShareInstance](1), ChunkSize: catalog.MinChunkSize,
 		Catalog: testCatalog{records: map[catalog.NodeID]catalog.NodeRecord{file.NodeID(): record}},
-		Source:  source, Clock: clock,
+		Source:  source, ManualClock: clock,
 		HandlePool:  pool,
 		ShareLimits: CapacityLimits{StableHandles: 100, ActiveLeases: 100},
 		LeaseIDs:    &sequenceIDs{}, Cache: cache,

@@ -397,7 +397,7 @@ func TestRevisionStoreRetiresCacheOnCapacityReclaimAndGuardsCallbackPanic(t *tes
 		ChunkSize:     catalog.MinChunkSize,
 		Catalog:       testCatalog{records: map[catalog.NodeID]catalog.NodeRecord{firstID.NodeID(): firstRecord, secondID.NodeID(): secondRecord}},
 		Source:        source,
-		Clock:         clock,
+		ManualClock:   clock,
 		LeaseIDs:      &sequenceIDs{},
 		Cache:         panicCache,
 		HandlePool:    pool,

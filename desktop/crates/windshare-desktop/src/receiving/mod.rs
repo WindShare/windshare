@@ -55,6 +55,12 @@ enum NativeReceiveStage {
     Terminal { stopped: bool },
 }
 
+impl NativeReceiveStage {
+    const fn is_link_entry(self) -> bool {
+        matches!(self, Self::LinkEntry { .. })
+    }
+}
+
 fn classify_native_receive_stage(session: Option<&ReceiveSession>) -> NativeReceiveStage {
     let Some(session) = session else {
         return NativeReceiveStage::LinkEntry { needs_key: false };

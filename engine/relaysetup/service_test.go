@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
 )
 
@@ -20,6 +22,7 @@ type memoryStore struct {
 }
 
 func clone(config Snapshot) Snapshot {
+	config.revocations = maps.Clone(config.revocations)
 	config.Profiles = slices.Clone(config.Profiles)
 	config.ActiveRelays = slices.Clone(config.ActiveRelays)
 	if config.Pending != nil {
@@ -30,7 +33,7 @@ func clone(config Snapshot) Snapshot {
 }
 func (store *memoryStore) Load() (Snapshot, error) { return clone(store.saved), nil }
 func (store *memoryStore) Save(config Snapshot) error {
-	if store.failInstall && config.Pending == nil {
+	if store.failInstall && config.Pending == nil && len(config.revocations) == 0 {
 		return errors.New("disk unavailable")
 	}
 	if config.SettingsRevision() != store.saved.SettingsRevision() {
@@ -229,20 +232,27 @@ func TestCancelledRequestKeepsPriorConfigurationAndCanBeExplicitlyAbandoned(t *t
 	if store.saved.Pending == nil || len(store.saved.Profiles) != 1 {
 		t.Fatal("interruption lost transaction or changed configuration")
 	}
-	if err := service.Cancel(t.Context(), "https://private.example"); err != nil || store.saved.Pending != nil || len(store.saved.Profiles) != 1 {
-		t.Fatal(err)
+	if err := service.Cancel(t.Context(), "https://other.example"); !errors.Is(err, ErrPendingSetup) {
+		t.Fatalf("cancel a different relay: %v", err)
+	}
+	if err := service.Cancel(t.Context(), "wss://PRIVATE.example:443/"); err != nil || store.saved.Pending != nil || len(store.saved.Profiles) != 1 {
+		t.Fatalf("cancel an equivalent relay URL: %v", err)
 	}
 }
 
-func TestCancelWithoutPendingSetupReportsNothingToCancel(t *testing.T) {
+func TestCancelDistinguishesInvalidURLFromMissingSetup(t *testing.T) {
 	store := &memoryStore{saved: prior()}
 	service := New(Dependencies{Store: store, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
 		t.Fatalf("cancellation without pending setup contacted %s", req.URL)
 		return nil, nil
 	})})
-	for _, address := range []string{"https://private.example", "not a relay"} {
-		if err := service.Cancel(t.Context(), address); !errors.Is(err, ErrNoPendingSetup) {
-			t.Fatalf("Cancel(%q) = %v, want ErrNoPendingSetup", address, err)
+	if err := service.Cancel(t.Context(), "https://private.example"); !errors.Is(err, ErrNoPendingSetup) {
+		t.Fatalf("valid URL without pending setup: %v", err)
+	}
+	for _, address := range []string{"not a relay", "private.example:443", "https://private.example?share_id=1"} {
+		err := service.Cancel(t.Context(), address)
+		if !errors.Is(err, relayconfig.ErrRelayURL) || errors.Is(err, ErrNoPendingSetup) {
+			t.Fatalf("Cancel(%q) = %v, want invalid relay URL", address, err)
 		}
 	}
 	if store.saved.Pending != nil || !slices.Equal(store.saved.Profiles, prior().Profiles) {
@@ -264,6 +274,9 @@ func TestCancelInterruptingDiscoveryBeforePendingIsSaved(t *testing.T) {
 		result <- err
 	}()
 	<-discovering
+	if err := service.Cancel(t.Context(), "private.example:443"); !errors.Is(err, relayconfig.ErrRelayURL) {
+		t.Fatalf("invalid target during discovery: %v", err)
+	}
 	if err := service.Cancel(t.Context(), "https://private.example"); err != nil {
 		t.Fatalf("cancelling an unsaved running setup: %v", err)
 	}

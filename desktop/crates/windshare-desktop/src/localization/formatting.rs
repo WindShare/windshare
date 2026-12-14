@@ -50,7 +50,6 @@ impl Language {
                     Text::RelayAnonymousDisallowed
                 })
                 .into(),
-            ShareError::SelectionTooLarge => self.share_selection_too_large_text().into(),
             ShareError::Config(config) => self.config_failure_error(config),
             ShareError::Message(message) => message.clone(),
         }

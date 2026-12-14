@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
+	"strings"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -144,6 +146,28 @@ func newSession(a *Authority, op *Operation) (*Session, error) {
 func (s *Session) SessionID() transfer.OutputSessionID           { return s.sessionID }
 func (s *Session) Capabilities() transfer.DirectTreeCapabilities { return s.capabilities }
 
+func (s *Session) identifyFile(file *os.File) (nativeObjectID, error) {
+	if s.authority != nil && s.authority.identifyFile != nil {
+		return s.authority.identifyFile(file)
+	}
+	return nativePublicationIdentity(file)
+}
+
+// A transient metadata failure can otherwise force a new transfer attempt
+// before the source is even opened. Retry only this read-only open once.
+// The returned file still needs both identity and fingerprint checks.
+func (s *Session) openPublishedFile(ctx context.Context, fileID catalog.FileID, parent *Dir, name string) (*os.File, error) {
+	file, err := s.authority.openReadOnly(parent, name)
+	if err == nil || ctx.Err() != nil || errors.Is(err, ErrUnsafeNamespace) {
+		return file, err
+	}
+	if class, _ := ClassifyNativeError(err); class != NativeErrorIO {
+		return nil, err
+	}
+	s.traceCheckpointDecision(fileID, "retry", "open_published_file", err)
+	return s.authority.openReadOnly(parent, name)
+}
+
 func (s *Session) LookupDelivery(
 	ctx context.Context,
 	fileID catalog.FileID,
@@ -252,6 +276,59 @@ func (s *Session) AdmitDirectory(
 	}
 	s.dirsByLogical[logicalPath] = state
 	return admission, nil
+}
+
+type fileParent struct {
+	state *dirState
+	dir   *Dir
+}
+
+func (s *Session) resolveFileParentLocked(file transfer.MaterializationFile) (fileParent, error) {
+	parent := file.Parent()
+	if parent.Kind() == transfer.MaterializationFileParentReference {
+		return fileParent{dir: s.op.resultDir}, nil
+	}
+	state, ok := s.dirsByLogical[parent.Admission().Path()]
+	if !ok || !state.admission.Equal(parent.Admission()) || !state.materialized {
+		return fileParent{}, transfer.ErrInvalidOutputBinding
+	}
+	if state.dir != nil {
+		return fileParent{state: state, dir: state.dir}, nil
+	}
+	// Parent directory was already finalized or evicted; reopen from resultDir.
+	reopened, err := s.reopenLogicalDirLocked(state.logicalPath)
+	if err != nil {
+		return fileParent{}, err
+	}
+	state.dir = reopened
+	return fileParent{state: state, dir: reopened}, nil
+}
+
+func (s *Session) reopenLogicalDirLocked(logicalPath string) (*Dir, error) {
+	phys, err := s.names.resolve(logicalPath)
+	if err != nil {
+		return nil, err
+	}
+	dir, _, err := s.openRelativeDir(phys)
+	return dir, err
+}
+
+func (s *Session) openRelativeDir(physRel string) (*Dir, bool, error) {
+	if physRel == "" {
+		return s.op.resultDir, false, nil
+	}
+	cur := s.op.resultDir
+	for seg := range strings.SplitSeq(physRel, "/") {
+		next, err := openChildDir(cur, seg)
+		if cur != s.op.resultDir {
+			_ = cur.Close()
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		cur = next
+	}
+	return cur, true, nil
 }
 
 func (s *Session) openAdmittedDirLocked(

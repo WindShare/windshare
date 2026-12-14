@@ -37,9 +37,8 @@ impl Storage {
     }
 
     pub fn local_install() -> Self {
-        // Keep SuperShare activation scoped to the local install channel (separate from
-        // roaming sharing settings) so development and release installs stay isolated and
-        // uninstallation cleanly resets SuperShare without deleting user relay configs.
+        // Activation stays local to the user and channel, independent of the install
+        // directory and the roaming settings shared with the CLI.
         Self::from_local_dir(dirs::data_local_dir(), InstallChannel::current())
     }
 

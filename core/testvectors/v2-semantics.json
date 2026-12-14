@@ -70,6 +70,7 @@
         "not-found": 12290,
         "quota": 12293,
         "stale": 12289,
+        "unavailable": 12298,
         "unreadable": 12291,
         "unsupported-stability": 12292
       },

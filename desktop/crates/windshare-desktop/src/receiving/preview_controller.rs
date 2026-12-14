@@ -1,9 +1,10 @@
 pub use super::preview_model::PreviewFailureReason;
 use super::preview_model::{
-    AUTO_PREVIEW_TIMEOUT_MS, DownloadPreviewAction, OverlayDismissAction, PreviewLoadState,
-    PreviewOrigin, adjacent_preview_entry, can_expand_inline_preview, download_preview_action,
-    file_preview_capability, oriented_dimensions_match, preview_overlay_dismiss_action,
-    sanitize_copy_text, sanitize_preview_text, should_clear_inline_preview_on_source_drift,
+    AUTO_PREVIEW_TIMEOUT_MS, DownloadPreviewAction, OverlayDismissAction, PreparedPreviewText,
+    PreviewLoadState, PreviewOrigin, adjacent_preview_entry, can_expand_inline_preview,
+    download_preview_action, file_preview_capability, oriented_dimensions_match,
+    prepare_preview_text, preview_overlay_dismiss_action,
+    should_clear_inline_preview_on_source_drift,
 };
 use super::preview_payload_guard::validate_image_payload_before_decode;
 use crate::{
@@ -12,9 +13,7 @@ use crate::{
     live::Runtime,
     model::Overlay,
 };
-use gpui::{
-    App, ClipboardItem, Context, Image, ImageFormat, RenderImage, SharedString, SvgRenderer, Window,
-};
+use gpui::{App, ClipboardItem, Context, Image, ImageFormat, RenderImage, SvgRenderer, Window};
 use std::{sync::Arc, time::Duration};
 use windshare_host::{
     PreviewCancelToken, ReceiveEntry, ReceivePreviewData, ReceivePreviewError,
@@ -44,10 +43,8 @@ pub enum PreviewContent {
         file_size: u64,
     },
     Text {
-        text: SharedString,
-        copy_text: SharedString,
+        text: PreparedPreviewText,
         file_size: u64,
-        truncated: bool,
     },
     Failed {
         reason: PreviewFailureReason,
@@ -96,6 +93,13 @@ impl ActiveReceivePreview {
         )
     }
 
+    pub(super) const fn copyable_text(&self) -> Option<&PreparedPreviewText> {
+        match &self.content {
+            PreviewContent::Text { text, .. } if !text.clipboard.is_empty() => Some(text),
+            _ => None,
+        }
+    }
+
     pub fn render_image(&self) -> Option<Arc<RenderImage>> {
         if let PreviewContent::Image { image, .. } = &self.content {
             Some(Arc::clone(image))
@@ -123,10 +127,8 @@ enum DecodedPreview {
         file_size: u64,
     },
     Text {
-        text: SharedString,
-        copy_text: SharedString,
+        text: PreparedPreviewText,
         file_size: u64,
-        truncated: bool,
     },
 }
 
@@ -164,16 +166,10 @@ fn fetch_and_decode_preview(
             file_size,
             truncated,
             text,
-        }) => {
-            let copy_text = sanitize_copy_text(&text);
-            let clean = sanitize_preview_text(&text);
-            FetchOutcome::Ready(DecodedPreview::Text {
-                text: SharedString::from(clean.text),
-                copy_text: SharedString::from(copy_text),
-                file_size,
-                truncated,
-            })
-        }
+        }) => FetchOutcome::Ready(DecodedPreview::Text {
+            text: prepare_preview_text(&text, truncated),
+            file_size,
+        }),
         Err(error) => map_preview_error(error),
     }
 }
@@ -288,20 +284,17 @@ impl Desktop {
         }
     }
 
-    pub fn copy_active_preview_text(&mut self, cx: &mut Context<Self>) {
-        let Some((generation, copy_text)) = self.receive_ui.active_preview().and_then(|active| {
-            if let PreviewContent::Text { copy_text, .. } = &active.content
-                && !copy_text.is_empty()
-            {
-                Some((active.generation, copy_text.to_string()))
-            } else {
-                None
-            }
-        }) else {
-            return;
+    pub(super) fn copy_active_preview_text(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(active) = self.receive_ui.active_preview() else {
+            return false;
         };
-        let bytes = copy_text.len();
-        cx.write_to_clipboard(ClipboardItem::new_string(copy_text));
+        let Some(text) = active.copyable_text() else {
+            return false;
+        };
+        let generation = active.generation;
+        let extent = text.extent;
+        let bytes = text.clipboard.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clipboard.clone()));
         let revision = self.next_operation();
         self.copy_feedback = CopyFeedback::Copied {
             target: CopyTarget::ReceivePreviewText { generation },
@@ -311,10 +304,12 @@ impl Desktop {
             event = "desktop.receive_preview_text_copied",
             session = std::process::id(),
             generation,
+            ?extent,
             bytes,
         );
         Self::schedule_copy_feedback_reset(revision, cx);
         cx.notify();
+        true
     }
 
     pub fn toggle_receive_preview_zoom(&mut self, cx: &mut Context<Self>) {
@@ -577,19 +572,17 @@ impl Desktop {
                     active.task = None;
                 }
             }
-            FetchOutcome::Ready(DecodedPreview::Text {
-                text,
-                copy_text,
-                file_size,
-                truncated,
-            }) => {
+            FetchOutcome::Ready(DecodedPreview::Text { text, file_size }) => {
                 if let Some(active) = self.receive_ui.active_preview_mut() {
-                    active.content = PreviewContent::Text {
-                        text,
-                        copy_text,
-                        file_size,
-                        truncated,
-                    };
+                    tracing::debug!(
+                        event = "desktop.receive_preview_text_ready",
+                        session = std::process::id(),
+                        generation,
+                        extent = ?text.extent,
+                        display_bytes = text.display.len(),
+                        clipboard_bytes = text.clipboard.len(),
+                    );
+                    active.content = PreviewContent::Text { text, file_size };
                     active.task = None;
                 }
             }
@@ -700,14 +693,7 @@ impl Desktop {
             && !key.modifiers.alt
             && !key.modifiers.shift;
         if command && key.key == "c" {
-            let has_text = self.receive_ui.active_preview().is_some_and(|p| {
-                matches!(&p.content, PreviewContent::Text { copy_text, .. } if !copy_text.is_empty())
-            });
-            if has_text {
-                self.copy_active_preview_text(cx);
-                return true;
-            }
-            return false;
+            return self.copy_active_preview_text(cx);
         }
         if key.modifiers.control
             || key.modifiers.alt

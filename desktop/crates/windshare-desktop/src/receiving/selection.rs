@@ -7,6 +7,12 @@ mod tests;
 
 pub const MAX_SELECTION_RULE_OVERRIDES: usize = 4_096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionLimitExceeded {
+    pub required_rules: usize,
+    pub target_selected: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EntrySelectionState {
     #[default]
@@ -130,10 +136,16 @@ impl SelectionState {
         self.directories.len() + self.files.len()
     }
 
-    fn contains_override(&self, kind: ReceiveEntryKind, node_id: &str) -> bool {
-        match kind {
-            ReceiveEntryKind::Directory => self.directories.contains_key(node_id),
-            ReceiveEntryKind::File => self.files.contains_key(node_id),
+    fn subtree_rule_count(&self, entry: &ReceiveEntry) -> usize {
+        let id = &entry.node_id;
+        match entry.kind {
+            ReceiveEntryKind::File => usize::from(self.files.contains_key(id)),
+            ReceiveEntryKind::Directory => {
+                let descendants = self.descendant_counts.get(id).copied().unwrap_or_default();
+                usize::from(self.directories.contains_key(id))
+                    + descendants.selected
+                    + descendants.unselected
+            }
         }
     }
 
@@ -235,41 +247,65 @@ impl SelectionState {
         }
     }
 
-    pub fn set<S: AsRef<str>>(
+    fn set_siblings<S: AsRef<str>>(
+        &mut self,
+        entries: &[ReceiveEntry],
+        parent_ancestry: &[S],
+        selected: bool,
+    ) -> Result<(), SelectionLimitExceeded> {
+        let inherited = match entries {
+            [entry] => self.inherited_selected(parent_ancestry, Some(&entry.node_id)),
+            _ => self.inherited_selected(parent_ancestry, None),
+        };
+        let needs_override = selected != inherited;
+        let upper_bound = self.explicit_rule_count() + entries.len();
+        if needs_override && upper_bound > MAX_SELECTION_RULE_OVERRIDES {
+            // A catalog page contains distinct siblings. Each replaces its entire, disjoint
+            // subtree with one rule, even when the folder freeing space sorts last.
+            let replaced: usize = entries
+                .iter()
+                .map(|entry| self.subtree_rule_count(entry))
+                .sum();
+            let required_rules = upper_bound - replaced;
+            if required_rules > MAX_SELECTION_RULE_OVERRIDES {
+                return Err(SelectionLimitExceeded {
+                    required_rules,
+                    target_selected: selected,
+                });
+            }
+        }
+
+        // Reclaim slots before inserting any siblings so even the intermediate set stays bounded.
+        for entry in entries {
+            if entry.kind == ReceiveEntryKind::Directory {
+                self.clear_descendant_overrides(&entry.node_id);
+            }
+        }
+        for entry in entries {
+            if !needs_override {
+                self.remove_override(entry.kind, &entry.node_id);
+                continue;
+            }
+            self.insert_override(SelectionOverride {
+                kind: entry.kind,
+                node_id: entry.node_id.clone(),
+                canonical_path: entry.canonical_path.clone(),
+                name: entry.name.clone(),
+                size: entry.size,
+                selected,
+                parent_ancestry: normalize_parent_ancestry(&entry.node_id, parent_ancestry),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn toggle<S: AsRef<str>>(
         &mut self,
         entry: &ReceiveEntry,
         parent_ancestry: &[S],
-        selected: bool,
-    ) -> bool {
-        if entry.kind == ReceiveEntryKind::Directory {
-            self.clear_descendant_overrides(&entry.node_id);
-        }
-        let inherited = self.inherited_selected(parent_ancestry, Some(entry.node_id.as_str()));
-        if selected == inherited {
-            self.remove_override(entry.kind, &entry.node_id);
-            return true;
-        }
-        if !self.contains_override(entry.kind, &entry.node_id)
-            && self.explicit_rule_count() >= MAX_SELECTION_RULE_OVERRIDES
-        {
-            return false;
-        }
-        let normalized_ancestry = normalize_parent_ancestry(&entry.node_id, parent_ancestry);
-        self.insert_override(SelectionOverride {
-            kind: entry.kind,
-            node_id: entry.node_id.clone(),
-            canonical_path: entry.canonical_path.clone(),
-            name: entry.name.clone(),
-            size: entry.size,
-            selected,
-            parent_ancestry: normalized_ancestry,
-        });
-        true
-    }
-
-    pub fn toggle<S: AsRef<str>>(&mut self, entry: &ReceiveEntry, parent_ancestry: &[S]) -> bool {
+    ) -> Result<(), SelectionLimitExceeded> {
         let target = self.entry_state(entry, parent_ancestry) != EntrySelectionState::Selected;
-        self.set(entry, parent_ancestry, target)
+        self.set_siblings(std::slice::from_ref(entry), parent_ancestry, target)
     }
 
     pub fn page_state<S: AsRef<str>>(
@@ -302,20 +338,21 @@ impl SelectionState {
         }
     }
 
-    pub fn toggle_page<S: AsRef<str>>(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[S]) {
-        if entries.is_empty() {
-            return;
-        }
+    pub fn toggle_page<S: AsRef<str>>(
+        &mut self,
+        entries: &[ReceiveEntry],
+        parent_ancestry: &[S],
+    ) -> Result<(), SelectionLimitExceeded> {
         let target = self.page_state(entries, parent_ancestry) != EntrySelectionState::Selected;
-        for entry in entries {
-            let _ = self.set(entry, parent_ancestry, target);
-        }
+        self.set_siblings(entries, parent_ancestry, target)
     }
 
-    pub fn select_page<S: AsRef<str>>(&mut self, entries: &[ReceiveEntry], parent_ancestry: &[S]) {
-        for entry in entries {
-            let _ = self.set(entry, parent_ancestry, true);
-        }
+    pub fn select_page<S: AsRef<str>>(
+        &mut self,
+        entries: &[ReceiveEntry],
+        parent_ancestry: &[S],
+    ) -> Result<(), SelectionLimitExceeded> {
+        self.set_siblings(entries, parent_ancestry, true)
     }
 
     pub fn summary(&self) -> SelectionSummary {

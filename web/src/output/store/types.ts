@@ -11,10 +11,7 @@ import type { ZipCrcRange } from '../zip/crc-ranges'
 
 export type CompletedRangeTuple = readonly [bigint, bigint]
 
-/**
- * Local OS file metadata captured immediately after reserving a single-file
- * placeholder or flushing an unfinished FSA write, used to verify ownership.
- */
+/** Detects changes to a placeholder or checkpoint. Matching metadata alone cannot prove ownership. */
 export interface FSADiskFingerprint {
   readonly size: number
   readonly lastModified: number

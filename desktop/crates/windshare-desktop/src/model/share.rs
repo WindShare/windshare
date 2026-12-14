@@ -122,7 +122,6 @@ pub enum ShareError {
     RelayAnonymousDisallowed {
         has_account: bool,
     },
-    SelectionTooLarge,
     Config(windshare_host::ConfigFailure),
     Message(String),
 }
@@ -131,9 +130,6 @@ impl ShareError {
     pub fn from_failure(failure: &windshare_host::Failure, has_account: bool) -> Self {
         if let Some(config) = failure.config_failure.as_deref() {
             return Self::Config(config.clone());
-        }
-        if failure.code == windshare_host::Failure::CODE_SHARE_SELECTION_TOO_LARGE {
-            return Self::SelectionTooLarge;
         }
         let source_path = || {
             failure
@@ -198,7 +194,6 @@ impl ShareError {
             Self::SourceInvalidName { .. }
                 | Self::SourceFilesystemRoot { .. }
                 | Self::SelectionCollision { .. }
-                | Self::SelectionTooLarge
                 | Self::SourceUnsupported { .. }
         )
     }

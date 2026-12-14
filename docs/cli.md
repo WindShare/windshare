@@ -42,7 +42,7 @@ wind config import <file|-> [--front-url <url>] [-v|--verbose]
 
 - `relay add` opens owner pairing for a native relay with a console. Use `--anonymous` for guest access to an open relay, or `--access-key` for a manual credential. `relay onboard` explicitly pairs this device through the owner or service account.
 - New relays are enabled while a slot is free. `relay community off` keeps the official network available in automatic mode. `relay list` shows the shared CLI and desktop settings.
-- `relay cancel` abandons an unfinished enrollment and revokes its issued credential; it fails when nothing is pending for that relay.
+- `relay cancel` abandons an unfinished pairing locally. If revoking a credential is still pending, retry `relay cancel <url>` when that relay is reachable. Other relays remain available.
 - `config import` validates and replaces the saved sharing configuration from a JSON file or stdin (`-`).
 - Settings live in `windshare/config.json` under the user configuration directory (or `WINDSHARE_CONFIG_FILE`). `bootstrap_nodes` accepts independent HTTPS gossip seeds. `config.json.state/` holds enrollment, network rollback protection and the signed peer cache.
 
@@ -116,7 +116,7 @@ wind resume discard -o <directory> --item <N>
 - `get` automatically reopens matching progress. `resume retry` searches an existing `-o` directory (default `.`) for the same link and selection, optionally choosing `--operation`, and refuses to create a directory or start a new download when none matches.
 - Recoverable interactive failures offer retry, discard, or exit. Retry keeps the operation and verified ranges. Missing `--only` paths are listed as typed (up to 20), exiting with status 2; when every matched file is published, its empty `.windshare-tmp/<op>/` scratch directory is removed while keeping completed files, and unfinished matched files keep their saved operation. Ctrl+C exits; unattended runs report retained progress and printed `resume` commands naming `-o` without prompting.
 - `get --redownload` starts a separate task in a collision-safe destination. The original task and its automatic continuation remain intact; `resume retry --operation <id>` selects either task.
-- Delivered files stay completed within a task even after being moved or deleted. Saved partials resume only when their source revision matches. Checkpoints survive normal exit; a crash may lose the latest unsaved ranges. See [native output](native-output.md).
+- Delivered files stay completed within a task even after being moved or deleted. If the sender cannot verify a file's revision, its saved ranges stay on disk. Retry with the same link once the source is available. Only matching revisions can reuse those ranges. Checkpoints survive normal exit; a crash may lose the latest unsaved ranges. See [native output](native-output.md).
 - Items whose source changed after the link was created are listed as `changed at the source` and need a new link; when nothing else is unfinished, the download stops and automatically removes its unfinished `.windshare-tmp/<op>/` scratch directory while keeping completed files.
 - When a share has stopped, ask for a new link; once confirmed while owning the operation, unfinished `.windshare-tmp/<op>/` scratch data is automatically removed while keeping completed files.
 - `resume list` shows recovery state and blocked items.

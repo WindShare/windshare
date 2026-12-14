@@ -331,7 +331,7 @@ describe('receive admission and coordinator', () => {
     if (offers?.kind !== 'ready') throw new Error('expected ready offers')
     expect(coordinator.startDownload(offers.primary.choiceId)).toBe(true)
     const capturedSelection = await jobSelection.promise
-    expect(capturedSelection?.draftRules?.[0]?.ancestry).toEqual(['root-1', 'sub-1'])
+    expect(capturedSelection?.parentAncestryHint(fileIdText)).toEqual(['root-1', 'sub-1'])
 
     await coordinator.dispose()
   })

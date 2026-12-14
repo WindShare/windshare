@@ -205,6 +205,9 @@ func TestClassifyContentAndSessionTerminal(t *testing.T) {
 	}{
 		{content.ErrRevisionDrift, fault.SourceRevisionInvalidated},
 		{content.ErrRevisionStale, fault.SourceRevisionChanged},
+		{content.ErrRevisionUnavailable, fault.SourceUnavailable},
+		{content.WithRevisionComparison(content.ErrRevisionStale, content.RevisionComparisonUnavailable), fault.SourceUnavailable},
+		{content.WithRevisionComparison(content.ErrSourceDrift, content.RevisionComparisonUnavailable), fault.SourceUnavailable},
 		{content.ErrSourceDrift, fault.SourceRevisionChanged},
 		{content.ErrRevisionNotFound, fault.SourcePermanent},
 		{content.ErrUnsupportedStability, fault.SourcePermanent},

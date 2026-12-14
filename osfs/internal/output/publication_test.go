@@ -36,10 +36,9 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 		_ = staged.Close()
 		t.Fatal(err)
 	}
-	if err := staged.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := renameFileNoReplace(root, "staged.part", root, "final.txt", false); err != nil {
+	firstStage := stagedFile{dir: root, name: "staged.part", file: staged}
+	publishErr := firstStage.publish(root, "final.txt")
+	if err := errors.Join(publishErr, firstStage.close()); err != nil {
 		t.Fatalf("publish to absent target failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(path, "staged.part")); !errors.Is(err, fs.ErrNotExist) {
@@ -59,10 +58,11 @@ func TestOrdinaryFilesPublishWithoutLinksAndNeverOverwrite(t *testing.T) {
 		_ = second.Close()
 		t.Fatal(err)
 	}
-	if err := second.Close(); err != nil {
+	secondStage := stagedFile{dir: root, name: "second.part", file: second}
+	collisionErr := secondStage.publish(root, "final.txt")
+	if err := secondStage.close(); err != nil {
 		t.Fatal(err)
 	}
-	collisionErr := renameFileNoReplace(root, "second.part", root, "final.txt", false)
 	if !errors.Is(collisionErr, ErrNamespaceCollision) && !errors.Is(collisionErr, fs.ErrExist) {
 		t.Fatalf("no-replace publish over existing target = %v, want collision", collisionErr)
 	}

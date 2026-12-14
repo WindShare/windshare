@@ -269,6 +269,11 @@ func TestInterruptedRelaySetupHintMatchesWhatWasSaved(t *testing.T) {
 			// Explicit cancellation is a new operation with its own storage access.
 			app.engineConfig.RelaySetup.Store = store.Store
 			stderr.Reset()
+			if code := app.Run(t.Context(), []string{"relay", "cancel", "relay.example:443"}); code != ExitUsage ||
+				!strings.Contains(stderr.String(), relayconfig.ErrRelayURL.Error()) || cancelled.Load() {
+				t.Fatalf("invalid cancel target: exit=%d cancelled=%v stderr=%q", code, cancelled.Load(), stderr.String())
+			}
+			stderr.Reset()
 			if code := app.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitOK || !cancelled.Load() {
 				t.Fatalf("following the hint: exit=%d cancelled=%v stderr=%q", code, cancelled.Load(), stderr.String())
 			}
@@ -878,14 +883,14 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			cancelHTTP: func() relaysetup.HTTPClient {
 				return failingHTTPClient{err: &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}}
 			},
-			wantErr: "relay cancel: relay refused the connection\n",
+			wantErr: "relay refused the connection",
 		},
 		{
 			name: "unreachable relay",
 			cancelHTTP: func() relaysetup.HTTPClient {
 				return failingHTTPClient{err: errors.New("dial tcp 192.0.2.1:443: connect: network is unreachable")}
 			},
-			wantErr: "relay cancel: could not reach relay\n",
+			wantErr: "could not reach relay",
 		},
 		{
 			name: "server 503",
@@ -894,7 +899,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 					writer.WriteHeader(http.StatusServiceUnavailable)
 				})).Client()
 			},
-			wantErr: "relay cancel: relay is temporarily unavailable (HTTP 503)\n",
+			wantErr: "relay is temporarily unavailable (HTTP 503)",
 		},
 		{
 			name: "coded refusal",
@@ -904,7 +909,7 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 					_, _ = writer.Write([]byte(`{"error":"invalid_request"}`))
 				})).Client()
 			},
-			wantErr: "relay cancel: relay reported invalid_request\n",
+			wantErr: "relay reported invalid_request",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -924,9 +929,12 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 						"interval_ms":               5000,
 					}
 				case "/api/enrollments/claim":
+					resp = map[string]any{"credential_id": "device", "access_key": "installing-key"}
+				case "/api/enrollments/installed":
+					// Only a possibly activated credential makes remote failure actionable.
 					cancel()
-					writer.WriteHeader(http.StatusAccepted)
-					resp = map[string]any{"error": "authorization_pending", "retry_after_ms": 5000}
+					writer.WriteHeader(http.StatusServiceUnavailable)
+					return
 				default:
 					t.Errorf("unexpected endpoint %s", request.URL.Path)
 					writer.WriteHeader(http.StatusNotFound)
@@ -954,8 +962,11 @@ func TestRelayCancelFailureNamesCancelOnce(t *testing.T) {
 			if code := cancelApp.Run(t.Context(), []string{"relay", "cancel", relayURL}); code != ExitFailure {
 				t.Fatalf("cancel exit=%d stderr=%q", code, stderr.String())
 			}
-			if stdout.Len() != 0 || stderr.String() != test.wantErr {
-				t.Fatalf("stdout=%q stderr=%q, want stderr %q", stdout.String(), stderr.String(), test.wantErr)
+			diagnostic := test.wantErr
+			output := stderr.String()
+			if stdout.Len() != 0 || strings.Count(output, "relay cancel: ") != 1 ||
+				!strings.Contains(output, diagnostic) || !strings.Contains(output, "wind relay cancel "+relayURL) {
+				t.Fatalf("stdout=%q stderr=%q, want one failure with %q and a retry command", stdout.String(), output, diagnostic)
 			}
 		})
 	}

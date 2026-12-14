@@ -1,6 +1,5 @@
 use crate::{
-    localization::Text,
-    model::{Action, ShareContents},
+    model::ShareContents,
     motion::{
         ShareAnimation,
         whirl::{Wind, seconds_between},
@@ -10,13 +9,6 @@ use crate::{
 use std::time::{Duration, Instant};
 use windshare_ui::{Icon, Tone};
 pub const COPY_FEEDBACK_MS: u64 = 2400;
-
-#[derive(Clone, Copy)]
-pub struct Toast {
-    pub id: usize,
-    pub message: Text,
-    pub action: Option<(Text, Icon, Action)>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CopyTarget {

@@ -3,6 +3,8 @@
 package output
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,7 +16,85 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const procFileDescriptorDirectory = "/proc/self/fd"
+const (
+	procFileDescriptorDirectory = "/proc/self/fd"
+	publicationStatxMask        = unix.STATX_INO | unix.STATX_BTIME
+	// OpenZFS on Linux magic; omitted from golang.org/x/sys/unix.
+	linuxZFSSuperMagic uint32 = 0x2fc12fc1
+)
+
+func stablePublicationFilesystem(fsType uint32) bool {
+	// Allowlist local filesystems with rename-stable inodes so FUSE mounts
+	// (such as exfat-fuse/ntfs-3g) and network shares never emit volatile IDs.
+	switch fsType {
+	case unix.EXT4_SUPER_MAGIC,
+		unix.XFS_SUPER_MAGIC,
+		unix.BTRFS_SUPER_MAGIC,
+		unix.F2FS_SUPER_MAGIC,
+		unix.BCACHEFS_SUPER_MAGIC,
+		unix.TMPFS_MAGIC,
+		unix.OVERLAYFS_SUPER_MAGIC,
+		linuxZFSSuperMagic:
+		return true
+	default:
+		return false
+	}
+}
+
+func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
+	defer runtime.KeepAlive(file)
+	fd := int(file.Fd())
+	var volume unix.Statfs_t
+	if err := unix.Fstatfs(fd, &volume); err != nil {
+		return "", os.NewSyscallError("fstatfs", err)
+	}
+	if !stablePublicationFilesystem(uint32(volume.Type)) {
+		return "", nil
+	}
+	// Device numbers may change across mounts. Birth time distinguishes a
+	// recycled inode without treating a chmod, rename, or later write as a swap.
+	var st unix.Statx_t
+	err := unix.Statx(fd, "", unix.AT_EMPTY_PATH, publicationStatxMask, &st)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EOPNOTSUPP) {
+		return "", nil
+	}
+	if err != nil {
+		return "", os.NewSyscallError("statx", err)
+	}
+	return linuxPublicationIdentity(volume.Fsid, &st), nil
+}
+
+func linuxPublicationIdentity(fsid unix.Fsid, st *unix.Statx_t) nativeObjectID {
+	// statx may succeed with only a subset of the requested fields. Without
+	// birth time an unrelated file can inherit the same inode after deletion.
+	if st.Mask&publicationStatxMask != publicationStatxMask || st.Ino == 0 {
+		return ""
+	}
+	return formatNativeObjectID(fmt.Sprintf("linux:%x:%x:%x:%x", fsid.Val, st.Ino, st.Btime.Sec, st.Btime.Nsec))
+}
+
+func volatileFileNumbers(volume *unix.Statfs_t) bool {
+	switch volume.Type {
+	case unix.MSDOS_SUPER_MAGIC, unix.EXFAT_SUPER_MAGIC:
+		return true
+	}
+	return false
+}
+
+func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+	// Query only a reserved result root. FAT drivers assign inode numbers
+	// dynamically, even when the directory on disk has never changed.
+	var stat unix.Statfs_t
+	err := unix.Fstatfs(int(dir.handle.Fd()), &stat)
+	runtime.KeepAlive(dir.handle)
+	if err != nil {
+		return resultRootIdentity{}, os.NewSyscallError("fstatfs", err)
+	}
+	if volatileFileNumbers(&stat) {
+		return resultRootIdentity{Method: rootByMarker}, nil
+	}
+	return numberedRootIdentity(dir.fileNumber), nil
+}
 
 func setDirModifiedTime(d *Dir, t time.Time) error {
 	if d == nil || d.handle == nil {

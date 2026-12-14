@@ -3,7 +3,7 @@ use super::Language;
 // One declaration defines the key and every translation, so missing entries fail to compile.
 macro_rules! messages {
     ($($key:ident => ($english:literal, $chinese:literal)),* $(,)?) => {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Text { $($key),* }
 
         impl Language {
@@ -205,6 +205,8 @@ messages! {
     FrontendSaved => ("Receiver website saved", "接收网页已保存"),
     CancelSetup => ("Cancel setup", "取消设置"),
     CancellingSetup => ("Cancelling setup…", "正在取消设置…"),
+    RevocationPending => ("Pairing cancelled locally. Credential revocation is pending.", "已在本机取消配对，远端凭据仍待撤销。"),
+    RetryRevocation => ("Retry revocation", "重试撤销"),
     RetrySetupCancellation => ("Retry cancellation", "重试取消"),
     SetupCancelled => ("Setup cancelled", "设置已取消"),
     RelayUnavailable => ("Relay admission ended · Existing transfers may continue", "中转已无法接入 · 已连接的传输可能仍在继续"),
@@ -404,6 +406,8 @@ messages! {
     DownloadFile => ("Download file", "下载此文件"),
     DownloadThisFolder => ("Download folder", "下载此文件夹"),
     SelectPage => ("Select page", "全选本页"),
+    ReceiveSelectionLimit => ("This would exceed the selection limit. Your selection is unchanged. Receive in smaller batches.", "本次选择超出上限，已保留原选择。请分批接收。"),
+    ReceiveExclusionLimit => ("Excluding these items would exceed the selection limit. They remain selected. Receive in smaller batches.", "取消勾选会超出选择上限，已保留原选择。请分批接收。"),
     Refresh => ("Refresh", "刷新"),
     DownloadingBadge => ("Downloading", "下载中"),
     DownloadedBadge => ("Downloaded", "已下载"),
@@ -472,7 +476,8 @@ messages! {
     HidePreview => ("Hide preview", "收起预览"),
     ExpandPreview => ("Expand", "放大查看"),
     LoadingPreview => ("Loading preview…", "正在加载预览…"),
-    PreviewTruncatedNote => ("Showing first 256 KB · Download for full file", "仅显示前 256 KB · 下载可查看完整文件"),
+    PreviewPartialNote => ("Showing part of the file", "仅显示部分内容"),
+    PreviewPrefixNote => ("Only the beginning is loaded · Download for the full file", "仅加载文件开头部分 · 下载可查看全文"),
     PreviewEmptyFile => ("This file is empty.", "此文件为空。"),
     PreviewDownloadFallbackHint => ("You can still download the original file.", "仍可直接下载原文件。"),
     PreviewUnsupportedError => ("This file format cannot be previewed here.", "暂不支持预览此文件格式。"),
@@ -496,6 +501,8 @@ messages! {
     NoMatchingTransfers => ("No transfers in this view", "当前分类下暂无传输"),
     ShowAllTransfers => ("Show all", "查看全部"),
     CopyContent => ("Copy content", "复制内容"),
+    CopyFullContent => ("Copy full text", "复制全文"),
+    CopyLoadedContent => ("Copy loaded text", "复制已加载内容"),
     PreviewActualSize => ("Actual size", "原始大小"),
     PreviewFitWindow => ("Fit to window", "适应窗口"),
     ParentFolder => ("Parent folder", "返回上一级"),

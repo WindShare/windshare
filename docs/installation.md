@@ -1,5 +1,21 @@
 # Install WindShare
 
+## Windows desktop installer
+
+Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, verify it against `SHA256SUMS`, and run the installer.
+
+- Installs under `%LOCALAPPDATA%\Programs\WindShare Desktop` for the current user without administrator privileges. Use **Location** to choose an empty folder on another drive. Updates reuse your folder and options.
+- Install the [CLI](#release-archives) separately. Both apps share account and relay settings by default. Updating or uninstalling Desktop leaves the CLI, PATH and firewall settings intact.
+- On x64 Windows, Classic enables **Share with WindShare** for files, folders, and mixed selections by default. Find it in the right-click menu on Windows 10 or under **Show more options** on Windows 11.
+- On Windows 11 Arm64, the x64 installer keeps an existing native menu but can't add one. You can always drag files or folders into WindShare.
+- Signed Sparse Package builds provide the Windows 11 top-level menu and Windows Share.
+- Run the same installer to repair Desktop without losing settings or SuperShare activation. If the installed version is newer or cannot be verified, release installers require `/ALLOWDOWNGRADE=1` to replace it.
+- If the installation folder was deleted and its parent is still available, confirm reinstallation at the same path.
+- If the drive is missing, reconnect it to update. If it is permanently lost, choose a new empty folder and confirm replacement. Setup leaves the original folder untouched.
+- For unattended recovery, specify the destination explicitly with `/REPLACEUNAVAILABLE=1 /DIR="D:\Apps\WindShare Desktop"`.
+- If Explorer registration fails, Setup keeps the previous menu when possible. You can start WindShare immediately and rerun Setup to retry.
+- Uninstall from Windows Settings (**Installed apps**). Personal settings and SuperShare activation stay on this device. Reinstall the same channel under the same Windows user to keep the remaining activation time.
+
 ## macOS and Linux (quick install)
 
 Download, SHA-256 verify against `SHA256SUMS`, install `wind` into `~/.local/bin`, and add it to your shell `PATH`:
@@ -43,7 +59,7 @@ If macOS Gatekeeper blocks a manually downloaded browser archive before notarize
 
 The standalone Linux relay server is published separately as `wsrelay-vX.Y.Z-linux-amd64.tar.gz` and `wsrelay-vX.Y.Z-linux-arm64.tar.gz` (Windows relay builds are source-only). For server operation see [wsrelay deployment](../scripts/deploy/wsrelay/README.md). The source bundle contains its deployment scripts and templates.
 
-## Windows first setup
+## Windows CLI network setup
 
 ```powershell
 wind doctor network            # Inspect this executable's inbound rules; never elevates
@@ -57,7 +73,9 @@ at their original privilege level. Explicit diagnostics inspect executable-speci
 rules and active profile settings. Global rules are excluded; a present rule does
 not prove effective permission or a direct connection.
 
-The installer uses these same commands. Choices live in
+The Windows CLI installer defaults to `%LOCALAPPDATA%\Programs\WindShare`.
+Add that directory to your user PATH to run `wind` from any terminal.
+The installer uses the same network commands. Choices live in
 `%LOCALAPPDATA%/WindShare/network-preference.json`. Successful setup records the
 canonical executable path; moving the executable offers setup again. Skip persists
 across paths, and cancelling UAC preserves the previous choice.

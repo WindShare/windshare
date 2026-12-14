@@ -17,6 +17,10 @@ func platformMutationToken(file *os.File) (posixMutationToken, error) {
 	if !ok {
 		return posixMutationToken{}, errors.New("file info does not expose syscall.Stat_t on Darwin")
 	}
+	// Catch eviction still visible on the opened directory before either ReadDir pass.
+	if information.IsDir() && isDarwinDatalessFlags(stat.Flags) {
+		return posixMutationToken{}, errSourceCloudPlaceholder
+	}
 	return posixMutationToken{
 		device: uint64(stat.Dev), inode: stat.Ino, size: stat.Size,
 		modifiedSec: stat.Mtimespec.Sec, modifiedNS: stat.Mtimespec.Nsec,

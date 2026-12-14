@@ -51,8 +51,7 @@ type Call struct {
 	maximumContinuations int
 	hasContinuationLimit bool
 
-	authenticatedViolation protocolsession.AuthenticatedOperationViolation
-	peerOperation          OperationObserver
+	onViolation func(protocolsession.AuthenticatedOperationViolation)
 }
 
 func (call *Call) ID() protocolsession.OperationID { return call.id }
@@ -116,42 +115,12 @@ func (call *Call) acceptResponse(response operationResponse) (protocolsession.Me
 	return response.message, true
 }
 
-func (call *Call) observeAuthenticatedOperationViolation(
-	violation protocolsession.AuthenticatedOperationViolation,
-) {
-	if call == nil || !violation.Valid() {
-		return
-	}
-	call.stateMu.Lock()
-	if call.authenticatedViolation.Valid() {
-		call.stateMu.Unlock()
-		return
-	}
-	call.authenticatedViolation = violation
-	operation := call.peerOperation
-	call.stateMu.Unlock()
-	if operation != nil {
-		operation.ObserveAuthenticatedOperationViolation(violation)
-	}
-}
-
-func (call *Call) BindOperationObserver(operation OperationObserver) error {
-	if call == nil || operation == nil {
-		return session.ErrOperationMissing
-	}
-	call.stateMu.Lock()
-	if call.peerOperation != nil {
-		call.stateMu.Unlock()
-		return session.ErrOperationMissing
-	}
-	call.peerOperation = operation
-	operation.BindTerminalOwner(call.claimProtocolTerminationLocked())
-	violation := call.authenticatedViolation
-	call.stateMu.Unlock()
-	if violation.Valid() {
-		operation.ObserveAuthenticatedOperationViolation(violation)
-	}
-	return nil
+// BindPeerOwner must run on the prepared call before BeginCall publishes it.
+// The operation table delivers the first violation synchronously, before the
+// inbound pump can shut down the session and close the RPC sink.
+func (call *Call) BindPeerOwner(onViolation func(protocolsession.AuthenticatedOperationViolation)) *TerminalOwner {
+	call.onViolation = onViolation
+	return call.ClaimProtocolTermination()
 }
 
 func (call *Call) acquireCandidateSend(

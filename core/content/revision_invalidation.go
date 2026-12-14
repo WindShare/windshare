@@ -45,13 +45,14 @@ func (s *RevisionStore) invalidateIdentityLocked(identity revisionIdentity, orig
 	if origin != nil {
 		states[origin] = struct{}{}
 	}
-	now := s.clock.Now()
+	now := s.now()
 	cleanups := make([]revisionCleanup, 0, len(states))
 	for revision := range states {
 		if cleanup, ok := s.invalidateStateLocked(revision, now); ok {
 			cleanups = append(cleanups, cleanup)
 		}
 	}
+	s.refreshExpiryLocked()
 	return cleanups
 }
 

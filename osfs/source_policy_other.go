@@ -40,22 +40,33 @@ func (rootInspector) inspectRelativeRegularFile(
 	if err != nil {
 		return sourceObjectIdentity{}, false, err
 	}
-	return sourceObjectIdentity{info: info}, classifyPOSIXFileInfo(info) == sourceEntryRegularFile, nil
+	kind, _, err := inspectPOSIXPath(info, relative, root.OpenFile)
+	return sourceObjectIdentity{info: info}, kind == sourceEntryRegularFile, err
 }
 
-func classifyPOSIXFileInfo(info fs.FileInfo) sourceEntryKind {
+type posixOpenFile func(string, int, fs.FileMode) (*os.File, error)
+
+func posixEntryKind(mode fs.FileMode) sourceEntryKind {
 	switch {
-	case info.Mode()&fs.ModeSymlink != 0:
+	case mode&fs.ModeSymlink != 0:
 		return sourceEntrySymbolicLink
-	case info.IsDir():
+	case mode.IsDir():
 		return sourceEntryDirectory
-	case info.Mode().IsRegular():
+	case mode.IsRegular():
 		return sourceEntryRegularFile
 	default:
 		return sourceEntrySpecialFile
 	}
 }
 
+// openRootObjectNoRecall matches the Windows helper signature. POSIX has no
+// per-open equivalent to Windows FILE_FLAG_OPEN_NO_RECALL, and os.Root.Open
+// intentionally does not toggle Darwin's thread-scoped dataless I/O policy
+// (setiopolicy_np / IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES). On Darwin,
+// avoiding hydration of evicted cloud placeholders is therefore best-effort
+// via pre-open checks (SF_DATALESS and legacy iCloud metadata):
+// if an item dehydrates in the Lstat-to-open window under default macOS policy,
+// root.Open may materialize it and clear SF_DATALESS before post-open fstat runs.
 func openRootObjectNoRecall(root *os.Root, name string) (*os.File, error) {
 	return root.Open(name)
 }
@@ -65,7 +76,8 @@ func inspectSelectedRootKind(absolute string) (sourceObjectIdentity, sourceEntry
 	if err != nil {
 		return sourceObjectIdentity{}, 0, sourceEntryAudit{}, err
 	}
-	return sourceObjectIdentity{info: before}, classifyPOSIXFileInfo(before), sourceEntryAudit{}, nil
+	kind, audit, err := inspectPOSIXPath(before, absolute, os.OpenFile)
+	return sourceObjectIdentity{info: before}, kind, audit, err
 }
 
 func isSelectedRootLink(kind sourceEntryKind, _ sourceEntryAudit) bool {
@@ -88,12 +100,16 @@ func resolveSelectedRootLinkWith(
 	if err != nil {
 		return selectedLinkResolution{}, classifyPOSIXLinkResolveError("resolve selected root link", absolute, err)
 	}
-	kind := classifyPOSIXFileInfo(target)
+	kind, audit, err := inspectPOSIXPath(target, resolved, os.OpenFile)
+	if err != nil {
+		return selectedLinkResolution{}, pathfailure.Filesystem("inspect selected link target", absolute, err)
+	}
 	if kind != sourceEntryDirectory && kind != sourceEntryRegularFile {
 		return selectedLinkResolution{
 			disposition: selectedLinkRejected,
 			identity:    sourceObjectIdentity{info: target},
 			kind:        kind,
+			audit:       audit,
 		}, nil
 	}
 	return selectedLinkResolution{
@@ -101,6 +117,7 @@ func resolveSelectedRootLinkWith(
 		openPath:    resolved,
 		identity:    sourceObjectIdentity{info: target},
 		kind:        kind,
+		audit:       audit,
 	}, nil
 }
 
@@ -124,7 +141,8 @@ func inspectRootChildKind(
 	if err != nil {
 		return sourceObjectIdentity{}, 0, sourceEntryAudit{}, err
 	}
-	return sourceObjectIdentity{info: before}, classifyPOSIXFileInfo(before), sourceEntryAudit{}, nil
+	kind, audit, err := inspectPOSIXPath(before, entry.Name(), directory.OpenFile)
+	return sourceObjectIdentity{info: before}, kind, audit, err
 }
 
 func inspectOpenedSourceHandle(handle *os.File) (openedSourceHandle, error) {
@@ -139,7 +157,10 @@ func inspectOpenedSourceHandle(handle *os.File) (openedSourceHandle, error) {
 	if err != nil {
 		return openedSourceHandle{}, err
 	}
-	kind := classifyPOSIXFileInfo(info)
+	kind, audit, err := inspectPOSIXHandle(info, handle)
+	if err != nil {
+		return openedSourceHandle{}, err
+	}
 	var size uint64
 	if kind == sourceEntryRegularFile && info.Size() > 0 {
 		size = uint64(info.Size())
@@ -147,6 +168,7 @@ func inspectOpenedSourceHandle(handle *os.File) (openedSourceHandle, error) {
 	return openedSourceHandle{
 		identity: sourceObjectIdentity{info: info},
 		kind:     kind,
+		audit:    audit,
 		size:     size,
 		modified: modified,
 	}, nil
@@ -192,5 +214,6 @@ func inspectRootSegmentKind(current *os.Root, name string) (sourceEntryKind, err
 	if err != nil {
 		return 0, err
 	}
-	return classifyPOSIXFileInfo(info), nil
+	kind, _, err := inspectPOSIXPath(info, name, current.OpenFile)
+	return kind, err
 }

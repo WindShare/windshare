@@ -94,25 +94,28 @@ type directoryCursor struct {
 
 func (c *directoryCursor) open(ctx context.Context) error {
 	for {
-		c.runtime = c.owner.Runtime()
-		dependencies, err := c.runtime.TransferDependencies()
+		runtime := c.owner.Runtime()
+		dependencies, err := runtime.TransferDependencies()
 		if err != nil {
 			return err
 		}
-		c.cursor, err = dependencies.OpenDirectoryPagesWithPolicy(
+		cursor, err := dependencies.OpenDirectoryPagesWithPolicy(
 			ctx, c.directory, c.mode, c.policy.cachePolicy(),
 		)
 		if err == nil {
+			// Close still needs the previous cursor and its owning runtime if reopening fails.
+			c.runtime, c.cursor = runtime, cursor
 			return nil
 		}
-		if !c.runtime.AwaitPathRetirement(ctx) {
+		if !runtime.AwaitPathRetirement(ctx) {
 			return err
 		}
-		if err = c.owner.recover(ctx, c.runtime); err != nil {
+		if err = c.owner.recover(ctx, runtime); err != nil {
 			return err
 		}
 	}
 }
+
 func (c *directoryCursor) Next(ctx context.Context) (catalog.CatalogPage, bool, error) {
 	if c.closed {
 		return catalog.CatalogPage{}, false, session.ErrRuntimeClosed

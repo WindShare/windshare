@@ -195,6 +195,7 @@ func TestInterruptedRelaySetupHintQuotesRelayURLWithoutGluedPunctuation(t *testi
 		relaysetup.RecoveryContinue,
 		relaysetup.RecoveryCancel,
 		relaysetup.RecoveryRetryCancel,
+		relaysetup.RecoveryRevoke,
 		relaysetup.RecoveryBlocked,
 	}
 	cases := []struct {
@@ -297,7 +298,7 @@ func TestRelayOutputBoundariesPreserveMultiLineUsageAndEscapeSingleLineFields(t 
 
 	t.Run("interrupted blocked hint stays one escaped line", func(t *testing.T) {
 		app, stderr := newApp()
-		app.writeInterruptedRelaySetupHint(&relaysetup.SetupError{
+		app.writeRelaySetupHint(&relaysetup.SetupError{
 			Recovery: relaysetup.Recovery{
 				Action:   relaysetup.RecoveryBlocked,
 				RelayURL: "https://relay.example\r\nFAKE\x1b[31m\u202e",

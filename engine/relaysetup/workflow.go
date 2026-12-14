@@ -23,10 +23,40 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 		progress(event)
 	}
 }
-func (run *workflow) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
+
+var (
+	errUnknownOperation        = errors.New("unknown relay setup operation")
+	errGuestRequiresKeylessAdd = errors.New("guest access requires adding a relay without a key")
+)
+
+// IsUsageError reports whether err is a caller input or configuration usage
+// failure that cannot succeed by retrying the unchanged setup request.
+func IsUsageError(err error) bool {
+	return errors.Is(err, ErrInvalidDeviceName) ||
+		errors.Is(err, ErrDiscoveryQuery) ||
+		errors.Is(err, errUnknownOperation) ||
+		errors.Is(err, errGuestRequiresKeylessAdd) ||
+		relayconfig.IsUsageError(err)
+}
+
+// validateSetupRequest checks static request invariants before acquiring
+// service locks or matching saved pending checkpoints, so a malformed URL never
+// masquerades as a different relay or mutates expired pending state.
+func validateSetupRequest(request Request) error {
 	if request.Operation != AddProfile && request.Operation != AuthorizeDevice {
-		return Result{}, errors.New("unknown relay setup operation")
+		return errUnknownOperation
 	}
+	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
+		return errGuestRequiresKeylessAdd
+	}
+	if request.AccessKey != "" {
+		return relayconfig.ValidateRelayURL(request.URL)
+	}
+	_, err := discoveryBaseURL(request.URL)
+	return err
+}
+
+func (run *workflow) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
@@ -34,29 +64,24 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 	if err != nil {
 		return Result{}, err
 	}
-	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
-		return Result{}, errors.New("guest access requires adding a relay without a key")
-	}
-	if saved.Pending != nil && request.Anonymous {
-		if !saved.Pending.matches(request) || !saved.Pending.GuestAvailable {
-			return Result{}, ErrPendingSetup
+	if pending := saved.Pending; pending != nil {
+		if !request.Anonymous && pending.matches(request) {
+			return run.enroll(ctx, saved, progress)
 		}
-		if err := run.cancelPending(ctx, saved.Pending); err != nil {
-			return Result{}, err
-		}
-		saved, err = run.dependencies.Store.Load()
+		saved, err = run.releaseForReplacement(ctx, pending, request)
 		if err != nil {
 			return Result{}, err
 		}
 	}
-	if saved.Pending != nil {
-		if !saved.Pending.matches(request) {
-			return Result{}, ErrPendingSetup
-		}
-		return run.continueEnrollment(ctx, saved, progress)
-	}
 	if request.AccessKey != "" {
 		return run.installManualKey(ctx, saved, request)
+	}
+	if work, ok := saved.revocationFor(request.URL); ok {
+		if err := run.revoke(ctx, work); err != nil {
+			return Result{}, err
+		}
+		// A replay after cancellation must never launch a replacement approval.
+		return Result{}, ErrSetupSuperseded
 	}
 	discovery, err := run.discover(ctx, request.URL)
 	if err != nil {
@@ -75,6 +100,25 @@ func (run *workflow) execute(ctx context.Context, request Request, progress func
 		return run.install(ctx, saved.SettingsRevision(), candidate, update)
 	}
 	return run.startEnrollment(ctx, saved, request, discovery, progress)
+}
+
+func (run *workflow) releaseForReplacement(ctx context.Context, pending *PendingSetup, request Request) (Snapshot, error) {
+	// Interrupted approvals can expire with no client running. Reap them
+	// before rejecting an unrelated setup, including an offline key import.
+	if approval, ok := pending.phase.(awaiting); ok && run.dependencies.Now().UnixMilli() >= approval.Enrollment.ExpiresAt {
+		saved, err := run.clearPending(ctx, pending)
+		if err == nil {
+			run.emit(nil, Progress{Stage: "expired", OperationID: pending.OperationID, EnrollmentID: approval.Enrollment.ID})
+		}
+		return saved, err
+	}
+	if !request.Anonymous || !pending.matches(request) || !pending.GuestAvailable {
+		return Snapshot{}, ErrPendingSetup
+	}
+	if err := run.cancelPending(ctx, pending); err != nil {
+		return Snapshot{}, err
+	}
+	return run.dependencies.Store.Load()
 }
 
 func (run *workflow) installManualKey(ctx context.Context, saved Snapshot, request Request) (Result, error) {
@@ -123,6 +167,12 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 		if current.Pending != nil {
 			return ErrPendingSetup
 		}
+		if work, exists := current.revocationFor(pending.RelayURL); exists {
+			return work.failure(ErrSetupSuperseded)
+		}
+		if _, exists := current.revocations[pending.OperationID]; exists {
+			return ErrSetupSuperseded
+		}
 		if current.SettingsRevision() != pending.SettingsRevision {
 			return errSettingsChangedBeforePending
 		}
@@ -136,5 +186,5 @@ func (run *workflow) startEnrollment(ctx context.Context, saved Snapshot, reques
 	if err != nil {
 		return Result{}, err
 	}
-	return run.continueEnrollment(ctx, saved, progress)
+	return run.enroll(ctx, saved, progress)
 }

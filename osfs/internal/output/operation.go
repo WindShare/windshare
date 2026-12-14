@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
@@ -129,7 +130,7 @@ func (a *Authority) createOrClaimUnderDirLock(
 		return nil, claimedTask{}, err
 	}
 
-	authorityRef, err := ensureAuthorityRef(ctrlDir, a.random)
+	authorityRef, err := a.ensureAuthorityRef(ctrlDir)
 	if err != nil {
 		return nil, claimedTask{}, wrapOutputFault(ctx, transferfault.OutputOwnership, "load authority ref", err)
 	}
@@ -273,6 +274,14 @@ func (a *Authority) initializeOperationDirLocked(
 	resDir *Dir,
 	ownsRes bool,
 ) (*Operation, error) {
+	var identity resultRootIdentity
+	if ownsRes {
+		var err error
+		identity, err = resultIdentityFor(resDir)
+		if err != nil {
+			return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "identify result directory", err)
+		}
+	}
 	opDirName := hex.EncodeToString(intent.OperationID().Bytes())
 	if err := mkdirChild(ctrlDir, opDirName, privateDirMode); err != nil {
 		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "create operation directory", err)
@@ -292,15 +301,28 @@ func (a *Authority) initializeOperationDirLocked(
 		Intent:          intent,
 		SelectionDigest: a.admission.selection.Digest(),
 		Redownload:      a.admission.redownload,
+		ResultRoot:      identity,
 		Lifecycle:       journalLifecycleActive,
-		Attention:       AttentionNone,
-		StateGen:        1,
+		StateGen:        initialStateGeneration,
 	}
 	journal, err := createTaskJournal(opDir, meta, a.now)
+	if err == nil && identity.Method == rootByMarker {
+		res, _ := intent.MaterializationPlan().DestinationReservation()
+		if err = publishResultMarker(opDir, resDir, res); err != nil {
+			err = errors.Join(err, journal.close())
+		}
+	}
 	if err != nil {
 		_ = errors.Join(taskLock.Close(), opDir.Close())
 		_ = removeOperationDirectory(ctrlDir, opDirName)
-		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "create task journal", err)
+		return nil, wrapOutputFault(ctx, transferfault.OutputOwnership, "initialize task reservation", err)
+	}
+	if ownsRes {
+		emitTrace(a.diagnostics, traceEvent{
+			component: "session", operation: "bind_result_directory",
+			decision: string(identity.Method), bindingID: a.bindingID,
+			operationID: intent.OperationID(), intentDigest: intent.Digest(),
+		})
 	}
 	_ = ctrlDir.Sync()
 
@@ -576,10 +598,33 @@ func (op *Operation) closeResources() error {
 }
 
 func (op *Operation) retirementHooks() operationRetirementHooks {
-	return operationRetirementHooks{
+	return op.retirementHooksWith(setDirModifiedTime)
+}
+
+func (op *Operation) retirementHooksWith(restoreTime func(*Dir, time.Time) error) operationRetirementHooks {
+	hooks := operationRetirementHooks{
 		markCleanupPending: op.markCleanupPendingBestEffort,
 		release:            op.closeResources,
 	}
+	if op.ownsRes && op.journal != nil && op.journal.meta().ResultRoot.Method == rootByMarker {
+		res, _ := op.intent.MaterializationPlan().DestinationReservation()
+		hooks.removeMarker = func() error {
+			mtimeDenied, err := removeResultMarker(op.resultDir, res, restoreTime)
+			if mtimeDenied {
+				emitTrace(op.authority.diagnostics, traceEvent{
+					component:    "session",
+					operation:    "remove_result_marker",
+					decision:     "mtime_restore_denied",
+					nativeClass:  NativeErrorAccessDenied,
+					bindingID:    op.authority.bindingID,
+					operationID:  op.intent.OperationID(),
+					intentDigest: op.intent.Digest(),
+				})
+			}
+			return err
+		}
+	}
+	return hooks
 }
 
 func (op *Operation) markCleanupPendingBestEffort() {
@@ -613,28 +658,34 @@ func ensureControlDir(root *Dir) (*Dir, error) {
 	return openChildDir(root, ControlDirName)
 }
 
-func ensureAuthorityRef(ctrlDir *Dir, random io.Reader) (receivecontract.AuthorityRef, error) {
-	if f, err := openChildFile(ctrlDir, authorityIDFile, os.O_RDONLY, 0); err == nil {
+func (a *Authority) ensureAuthorityRef(ctrlDir *Dir) (receivecontract.AuthorityRef, error) {
+	// Only a complete read can justify repairing an existing identity. A file
+	// that appears after a missing lookup must survive the concurrent create.
+	flags := os.O_RDWR | os.O_CREATE | os.O_EXCL
+	f, err := a.openReadOnly(ctrlDir, authorityIDFile)
+	switch {
+	case err == nil:
 		raw, readErr := io.ReadAll(io.LimitReader(f, receivecontract.AuthorityRefBytes+1))
-		_ = f.Close()
-		if readErr == nil && len(raw) == receivecontract.AuthorityRefBytes {
-			if ref, err := receivecontract.AuthorityRefFromBytes(raw); err == nil {
-				return ref, nil
-			}
+		if err := errors.Join(readErr, f.Close()); err != nil {
+			return receivecontract.AuthorityRef{}, err
 		}
-	} else if errors.Is(err, ErrUnsafeNamespace) {
+		if ref, err := receivecontract.AuthorityRefFromBytes(raw); err == nil {
+			return ref, nil
+		}
+		flags = os.O_RDWR | os.O_TRUNC
+	case !errors.Is(err, fs.ErrNotExist):
 		return receivecontract.AuthorityRef{}, err
 	}
 	for range maxIdentityAttempts {
 		var raw [receivecontract.AuthorityRefBytes]byte
-		if _, err := io.ReadFull(random, raw[:]); err != nil {
+		if _, err := io.ReadFull(a.random, raw[:]); err != nil {
 			return receivecontract.AuthorityRef{}, err
 		}
 		ref, err := receivecontract.AuthorityRefFromBytes(raw[:])
 		if err != nil {
 			continue
 		}
-		f, err := openChildFile(ctrlDir, authorityIDFile, os.O_RDWR|os.O_CREATE|os.O_TRUNC, privateFileMode)
+		f, err := openChildFile(ctrlDir, authorityIDFile, flags, privateFileMode)
 		if err != nil {
 			return receivecontract.AuthorityRef{}, err
 		}

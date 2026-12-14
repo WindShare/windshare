@@ -1,8 +1,10 @@
 import { CatalogPageStoreError } from '../catalog/page-store'
 import { DIRECTORY_FAILURE_CODE_RESOURCE_LIMIT } from '../protocol/operation-codes'
 import { BlockLaneAttemptsError } from '../content/broker'
+import { RevisionEvidenceUnavailableError } from '../content/revision-comparison'
 import {
   isPermanentDirectoryError,
+  isRemoteRevisionUnavailableError,
   isRemoteSourceRevisionChangedError,
   isRetryableDirectoryError,
   isSourceBusyError,
@@ -229,6 +231,10 @@ export function storagePauseReason(error: unknown): 'storage-full' | 'permission
 }
 
 export { isRetryableDirectoryError, isSourceBusyError, isStaleDirectoryError }
+
+export function isRevisionUnavailableError(error: unknown): boolean {
+  return error instanceof RevisionEvidenceUnavailableError || isRemoteRevisionUnavailableError(error)
+}
 
 export type SourceChangeScope = 'directory' | 'file'
 

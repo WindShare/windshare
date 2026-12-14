@@ -120,6 +120,15 @@ impl<O: Observer> Runtime<O> {
         self.flush(host)
     }
 
+    pub const fn registration_credential(&self) -> Option<[u8; 16]> {
+        match self.relay.registration_attribution() {
+            Some(windshare_relay_core::access::Attribution::Credential { credential, .. }) => {
+                Some(credential)
+            }
+            _ => None,
+        }
+    }
+
     pub fn deadline(&self) -> Option<UnixMillis> {
         self.relay.deadline()
     }

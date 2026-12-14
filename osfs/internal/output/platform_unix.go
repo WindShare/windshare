@@ -51,12 +51,7 @@ func openDirHandle(path string) (*Dir, error) {
 		}
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
-	handle := os.NewFile(uintptr(fd), path)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
-	}
-	return &Dir{path: path, handle: handle, info: info}, nil
+	return openedDir(os.NewFile(uintptr(fd), path))
 }
 
 func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
@@ -85,13 +80,14 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 		}
 		return nil, &os.PathError{Op: "openat", Path: filepath.Join(parent.path, name), Err: err}
 	}
-	childPath := filepath.Join(parent.path, name)
-	handle := os.NewFile(uintptr(fd), childPath)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
+	dir, err := openedDir(os.NewFile(uintptr(fd), filepath.Join(parent.path, name)))
+	if err != nil {
+		return nil, err
 	}
-	return &Dir{path: childPath, handle: handle, info: info}, nil
+	if stat, ok := dir.info.Sys().(*syscall.Stat_t); ok {
+		dir.fileNumber = stat.Ino
+	}
+	return dir, nil
 }
 
 func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.File, error) {
@@ -103,7 +99,9 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 	// O_CREATE|O_EXCL can only create a fresh regular file, avoiding the extra
 	// fcntl toggle on the per-file staging hot path.
 	exclusiveCreate := flags&(os.O_CREATE|os.O_EXCL) == os.O_CREATE|os.O_EXCL
-	openFlags := flags | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	// Truncation during openat would destroy an existing identity before
+	// fstat can confirm that the handle is safe to use for repair.
+	openFlags := flags&^unix.O_TRUNC | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	clearNonblock := !exclusiveCreate && flags&unix.O_NONBLOCK == 0
 	if clearNonblock {
 		openFlags |= unix.O_NONBLOCK
@@ -120,9 +118,8 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 		}
 		return nil, &os.PathError{Op: "openat", Path: childPath, Err: err}
 	}
-	var st unix.Stat_t
-	if statErr := unix.Fstat(fd, &st); statErr != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, errors.Join(ErrUnsafeNamespace, statErr, unix.Close(fd))
+	if err := inspectOpenFile(fd, childPath); err != nil {
+		return nil, errors.Join(err, unix.Close(fd))
 	}
 	if clearNonblock {
 		// Restore blocking mode before os.NewFile so Go does not treat the
@@ -132,7 +129,23 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 			return nil, errors.Join(&os.PathError{Op: "fcntl", Path: childPath, Err: nonblockErr}, unix.Close(fd))
 		}
 	}
+	if flags&os.O_TRUNC != 0 {
+		if err := unix.Ftruncate(fd, 0); err != nil {
+			return nil, errors.Join(&os.PathError{Op: "ftruncate", Path: childPath, Err: err}, unix.Close(fd))
+		}
+	}
 	return os.NewFile(uintptr(fd), childPath), nil
+}
+
+func inspectOpenFile(fd int, path string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "fstat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return ErrUnsafeNamespace
+	}
+	return nil
 }
 
 func openJournalHeaderFile(opDir *Dir) (*os.File, error) {
@@ -285,22 +298,76 @@ func noReplaceError(err error) error {
 	return err
 }
 
-func renameFileNoReplace(srcDir *Dir, srcName string, dstDir *Dir, dstName string, replace bool) error {
+func replaceChild(dir *Dir, srcName, dstName string) error {
 	if err := validName(srcName); err != nil {
 		return err
 	}
 	if err := validName(dstName); err != nil {
 		return err
 	}
-	var err error
-	if replace {
-		err = unix.Renameat(int(srcDir.handle.Fd()), srcName, int(dstDir.handle.Fd()), dstName)
-	} else {
-		err = renameNoReplace(int(srcDir.handle.Fd()), srcName, int(dstDir.handle.Fd()), dstName)
-	}
-	runtime.KeepAlive(srcDir.handle)
-	runtime.KeepAlive(dstDir.handle)
+	fd := int(dir.handle.Fd())
+	err := unix.Renameat(fd, srcName, fd, dstName)
+	runtime.KeepAlive(dir.handle)
 	return err
+}
+
+func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
+	return s.publishWithRename(parent, name, renameNoReplace)
+}
+
+func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int, string, int, string) error) error {
+	var original unix.Stat_t
+	if err := unix.Fstat(int(s.file.Fd()), &original); err != nil {
+		return err
+	}
+	defer runtime.KeepAlive(s.file)
+	if err := requireStageEntry(s.dir, s.name, &original); err != nil {
+		return err
+	}
+	// renameat operates on names. Check both sides of the syscall while the
+	// inode is pinned. A post-rename mismatch must never authorize unlinking
+	// the destination or issuing a delivery receipt.
+	err := rename(int(s.dir.handle.Fd()), s.name, int(parent.handle.Fd()), name)
+	runtime.KeepAlive(s.dir.handle)
+	runtime.KeepAlive(parent.handle)
+	if errors.Is(err, unix.ENOENT) {
+		return errors.Join(errStageDisplaced, err)
+	}
+	if err != nil {
+		return err
+	}
+	if err := requireStageEntry(parent, name, &original); err != nil {
+		return errors.Join(errPublicationUnverified, err)
+	}
+	return nil
+}
+
+func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+	var original unix.Stat_t
+	if err := unix.Fstat(int(expected.Fd()), &original); err != nil {
+		return err
+	}
+	defer runtime.KeepAlive(expected)
+	if err := requireStageEntry(dir, name, &original); err != nil {
+		return err
+	}
+	return removeChild(dir, name, false)
+}
+
+func requireStageEntry(dir *Dir, name string, original *unix.Stat_t) error {
+	var entry unix.Stat_t
+	err := unix.Fstatat(int(dir.handle.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW)
+	runtime.KeepAlive(dir.handle)
+	if errors.Is(err, unix.ENOENT) {
+		return errStageDisplaced
+	}
+	if err != nil {
+		return &os.PathError{Op: "fstatat", Path: filepath.Join(dir.path, name), Err: err}
+	}
+	if entry.Mode&unix.S_IFMT != unix.S_IFREG || entry.Dev != original.Dev || entry.Ino != original.Ino {
+		return errStageDisplaced
+	}
+	return nil
 }
 
 func directoryEntryMatchesSpelling(parent *Dir, name string, observed unix.Stat_t) (exact bool, resultErr error) {
@@ -347,7 +414,7 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 		return NativeErrorInvalidHandle, true
 	case errors.Is(err, unix.ENOTSUP), errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.ENOSYS):
 		return NativeErrorUnsupported, true
-	case errors.Is(err, unix.EIO):
+	case errors.Is(err, unix.EIO), errors.Is(err, unix.ESTALE):
 		return NativeErrorIO, true
 	case errors.Is(err, unix.ENOSPC), errors.Is(err, unix.EDQUOT):
 		return NativeErrorNoSpace, true

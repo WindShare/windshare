@@ -1,6 +1,7 @@
 use crate::localization::{LanguageSettings, Text};
 use crate::{
     desktop::Desktop,
+    feedback::ErrorScope,
     flow_state::{
         COPY_FEEDBACK_MS, CopyFeedback, CopyTarget, LinkFeedback, RECEIVE_OPEN_MS, RECEIVE_SAVE_MS,
         ReceiveFlow, SampleBundle, ShareFlow,
@@ -56,9 +57,15 @@ impl Desktop {
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
         if let Some(text) = pasted {
+            self.clear_error_for(ErrorScope::ClipboardPaste, "clipboard_pasted", cx);
             input.update(cx, |field, cx| field.set_value(text, cx));
         } else {
-            self.notify(Text::ClipboardEmpty, cx);
+            self.report_error(
+                ErrorScope::ClipboardPaste,
+                "paste_clipboard",
+                Text::ClipboardEmpty,
+                cx,
+            );
         }
         let focus = input.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
@@ -74,6 +81,7 @@ impl Desktop {
                     self.choose_return_sequence += 1;
                 }
                 self.share_flow = ShareFlow::Choose;
+                self.clear_error_for(ErrorScope::Share, "new_share_started", cx);
                 self.navigate(Page::Share, window, cx);
             }
             Action::Receive => self.navigate(Page::Receive, window, cx),
@@ -169,17 +177,12 @@ impl Desktop {
             Action::ChooseSaveDirectory => self.choose_save_directory(window, cx),
             Action::ResetSaveDirectory => {
                 crate::preferences::reset_download_directory(cx);
-                self.refresh_retained_receives(cx);
+                self.on_download_directory_changed("download_directory_reset", cx);
             }
             Action::RetrySaveDirectory => {
                 crate::preferences::retry_download_directory_save(cx);
             }
-            Action::OpenDownloadDirectory => {
-                let path = cx
-                    .global::<crate::preferences::DownloadDirectorySettings>()
-                    .effective_path();
-                self.reveal_path(&path, cx);
-            }
+            Action::OpenDownloadDirectory => self.open_download_directory(cx),
             Action::SetReceiveConnectivity(choice) => {
                 crate::preferences::select_receive_connectivity(choice, cx);
             }
@@ -281,7 +284,7 @@ impl Desktop {
     }
 
     fn share_again(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.toast = None;
+        self.clear_toast();
         if self.runtime.is_preview() {
             if let Some(share) = self.shares.iter_mut().find(|share| share.id == id) {
                 share.state = ShareState::Live {
@@ -394,6 +397,7 @@ impl Desktop {
         }
         let operation = self.next_operation();
         self.receive_flow = ReceiveFlow::Opening { operation };
+        self.on_receive_link_entry_exit(cx);
         self.focus_task(window, cx);
         tracing::info!(
             event = "receive.opening",

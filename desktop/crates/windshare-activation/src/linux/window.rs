@@ -174,46 +174,49 @@ fn wayland_activate(
     use wayland_backend::sys::client::{Backend, ObjectId};
     use wayland_client::{
         Connection, Dispatch, Proxy, QueueHandle,
+        globals::{GlobalListContents, registry_queue_init},
         protocol::{wl_registry, wl_surface},
     };
     use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 
-    struct RegistryState {
-        activation: Option<XdgActivationV1>,
-    }
+    struct ActivationDiscovery;
 
-    impl Dispatch<wl_registry::WlRegistry, ()> for RegistryState {
-        fn event(
-            state: &mut Self,
-            registry: &wl_registry::WlRegistry,
-            event: wl_registry::Event,
-            (): &(),
-            _: &Connection,
-            qh: &QueueHandle<Self>,
-        ) {
-            if let wl_registry::Event::Global {
-                name,
-                interface,
-                version,
-            } = event
-                && interface == XdgActivationV1::interface().name
-                && state.activation.is_none()
-            {
-                state.activation = Some(registry.bind(name, version.min(1), qh, ()));
-            }
-        }
-    }
-
-    impl Dispatch<XdgActivationV1, ()> for RegistryState {
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ActivationDiscovery {
         fn event(
             _: &mut Self,
-            _: &XdgActivationV1,
-            _: wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::Event,
-            (): &(),
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
+            // Discovery only uses the initial snapshot, never later global changes.
         }
+    }
+
+    wayland_client::delegate_noop!(ActivationDiscovery: XdgActivationV1);
+
+    fn discover_activation(connection: &Connection) -> anyhow::Result<Option<XdgActivationV1>> {
+        let (globals, queue) = registry_queue_init::<ActivationDiscovery>(connection)?;
+        let activation = globals
+            .bind::<XdgActivationV1, _, _>(&queue.handle(), 1..=1, ())
+            .ok();
+
+        // The cached foreign backend outlives this queue. Without wl_fixes the server
+        // keeps the registry, so retire its local proxy to discard future hotplug events.
+        let registry = globals.registry().clone();
+        globals.destroy();
+        let used_wl_fixes = !registry.is_alive();
+        if !used_wl_fixes {
+            connection.backend().destroy_object(&registry.id())?;
+        }
+        tracing::debug!(
+            event = "activation.wayland_discovery_complete",
+            session = std::process::id(),
+            available = activation.is_some(),
+            used_wl_fixes,
+        );
+        Ok(activation)
     }
 
     struct CachedActivation {
@@ -222,11 +225,9 @@ fn wayland_activate(
         activation: Option<XdgActivationV1>,
     }
 
-    // Bind `wl_registry` + `xdg_activation_v1` at most once per foreign `wl_display`:
-    // Wayland has no `wl_registry.destroy` request, so re-binding on every warm
-    // activation would both block the UI thread in a roundtrip and permanently leak
-    // compositor-side registry object IDs. `ManuallyDrop` ensures thread-local teardown
-    // after GPUI disconnects its `wl_display` never calls into a freed display pointer.
+    // Cache both presence and absence per display to avoid another UI-thread roundtrip
+    // and another server-side registry on older compositors. GPUI may disconnect the
+    // display before thread-local teardown, so the borrowed backend must not drop then.
     thread_local! {
         static CACHE: RefCell<Option<ManuallyDrop<CachedActivation>>> = const { RefCell::new(None) };
     }
@@ -243,15 +244,11 @@ fn wayland_activate(
             // disconnect the display.
             let backend = unsafe { Backend::from_foreign_display(display.cast()) };
             let connection = Connection::from_backend(backend);
-            let mut queue = connection.new_event_queue::<RegistryState>();
-            let qh = queue.handle();
-            let _registry = connection.display().get_registry(&qh, ());
-            let mut state = RegistryState { activation: None };
-            queue.roundtrip(&mut state)?;
+            let activation = discover_activation(&connection)?;
             *cache = Some(ManuallyDrop::new(CachedActivation {
                 display_key,
                 connection,
-                activation: state.activation.take(),
+                activation,
             }));
         }
         let Some(entry) = cache.as_ref() else {

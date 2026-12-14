@@ -1,6 +1,7 @@
-import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { LICENSE_FILES } from '../licenses.mjs';
 import { warnShadowingUserInstallSh, writeDesktopIntegrationFiles } from './entries.mjs';
 
 // Complete fallback matching `gpui-pre-linux` (Wayland + X11 + font-kit + Vulkan)
@@ -29,15 +30,6 @@ export function parseShlibDeps(stdout) {
     }
   }
   return null;
-}
-
-function detectMultiarch(fallback) {
-  const result = spawnSync('dpkg-architecture', ['-qDEB_HOST_MULTIARCH'], { encoding: 'utf8' });
-  if (!result.error && result.status === 0) {
-    const value = result.stdout.trim();
-    if (value) return value;
-  }
-  return fallback;
 }
 
 async function resolveDebDepends(workDir, binaries, id) {
@@ -84,6 +76,25 @@ async function normalizeDebPermissions(root, executables) {
   await walk(root);
 }
 
+// dpkg cannot see files placed by the standalone installer. Check before
+// unpacking, while the archive uninstaller still has its original payload.
+export function debPreinstScript(id) {
+  return [
+    '#!/bin/sh',
+    'set -e',
+    `app_dir="\${DPKG_ROOT:-}/usr/lib/${id.installSubdir}"`,
+    'if [ "$1" = install ]; then',
+    '  for path in "$app_dir/.archive-receipt" "$app_dir/windshare"; do',
+    '    if [ -e "$path" ] || [ -L "$path" ]; then',
+    '      echo "An existing WindShare installation was found in $app_dir. Remove it before installing this package." >&2',
+    '      exit 1',
+    '    fi',
+    '  done',
+    'fi',
+    '',
+  ].join('\n');
+}
+
 export function debPostinstScript(id) {
   return [
     '#!/bin/sh',
@@ -103,14 +114,26 @@ export function debPostinstScript(id) {
   ].join('\n');
 }
 
+// Debian tools look for one uncompressed file. Keep the original notices
+// intact and identify the component even when its license text is generic.
+async function writeDebCopyright(staging, shareDir, packageName) {
+  const directory = join(shareDir, 'doc', packageName);
+  const sections = [];
+  for (const name of LICENSE_FILES) {
+    const text = await readFile(join(staging, name), 'utf8');
+    sections.push(`${name}\n\n${text}`);
+  }
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'copyright'), sections.join('\n\n'));
+}
+
 export async function buildDebPackage({ staging, outputDir, id }) {
   const debRoot = await mkdtemp(join(outputDir, 'deb-'));
   const shlibWork = await mkdtemp(join(outputDir, 'shlibs-'));
   try {
-    const multiarch = detectMultiarch(id.multiarch);
     const appDir = join(debRoot, 'usr', 'lib', id.installSubdir);
     const binDir = join(debRoot, 'usr', 'bin');
-    const nautilusExtDir = join(debRoot, 'usr', 'lib', multiarch, 'nautilus', 'extensions-4');
+    const nautilusExtDir = join(debRoot, 'usr', 'lib', id.multiarch, 'nautilus', 'extensions-4');
     const shareDir = join(debRoot, 'usr', 'share');
     const debianDir = join(debRoot, 'DEBIAN');
     await Promise.all([
@@ -121,7 +144,8 @@ export async function buildDebPackage({ staging, outputDir, id }) {
       mkdir(debianDir, { recursive: true }),
     ]);
 
-    for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'LICENSE', 'README.txt']) {
+    await writeDebCopyright(staging, shareDir, id.packageName);
+    for (const file of ['windshare', 'libwindshare_host.so', 'libwindshare_shell.so', 'README.txt']) {
       await copyFile(join(staging, file), join(appDir, file));
     }
     const elfBinaries = [
@@ -170,11 +194,13 @@ export async function buildDebPackage({ staging, outputDir, id }) {
       'fi',
       '',
     ].join('\n');
+    await writeFile(join(debianDir, 'preinst'), debPreinstScript(id));
     await writeFile(join(debianDir, 'postinst'), postinst);
     await writeFile(join(debianDir, 'postrm'), postrm);
 
     await normalizeDebPermissions(debRoot, new Set([
       ...elfBinaries,
+      join(debianDir, 'preinst'),
       join(debianDir, 'postinst'),
       join(debianDir, 'postrm'),
     ]));

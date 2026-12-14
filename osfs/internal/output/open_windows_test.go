@@ -18,6 +18,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const testMetadataIO = windows.ERROR_IO_DEVICE
+
+func TestWindowsHandleQueryFailureDoesNotProveUnsafeEntry(t *testing.T) {
+	if _, err := verifyOpenHandle(0, false); !errors.Is(err, windows.ERROR_INVALID_HANDLE) || errors.Is(err, ErrUnsafeNamespace) {
+		t.Fatalf("verify invalid handle = %v", err)
+	}
+}
+
 func TestWindowsCreateFilePathAndNormalizeFinalPath(t *testing.T) {
 	longSeg := strings.Repeat("a", 70)
 	longDrive := filepath.Join(`C:\base`, longSeg, longSeg, longSeg, longSeg)

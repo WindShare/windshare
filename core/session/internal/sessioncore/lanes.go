@@ -73,12 +73,15 @@ func (lane *RuntimeLane) closeChannel() {
 }
 
 func (lane *RuntimeLane) closeChannelReference(channel protocolsession.FrameChannel) {
-	if lane == nil {
+	if lane == nil || channel == nil {
 		return
 	}
 	lane.closeOnce.Do(func() {
-		if channel != nil {
+		// Once started, the pump retains sole read ownership through Close.
+		if lane.started {
 			_ = channel.Close()
+		} else {
+			_ = framechannel.CloseAndDrain(channel)
 		}
 	})
 }
@@ -297,19 +300,27 @@ type laneRunResult struct {
 func (lanes *runtimeLanes) run(lane *RuntimeLane) {
 	defer lanes.wait.Done()
 	results := make(chan laneRunResult, 2)
+	closed := make(chan struct{})
+	drained := make(chan struct{})
 	go func() { results <- laneRunResult{component: "writer", err: lane.writer.Run(lane.ctx)} }()
-	go func() { results <- laneRunResult{component: "pump", err: lanes.runPump(lane.ctx, lane)} }()
+	go func() {
+		defer close(drained)
+		receive := lane.channel.Recv()
+		err := lanes.runPump(lane.ctx, lane, receive)
+		// Publish the pump result before waiting for Close. The writer may
+		// itself need transport shutdown to finish an in-flight send.
+		results <- laneRunResult{component: "pump", err: err}
+		framechannel.DrainUntilClosed(receive, closed)
+	}()
 	first := <-results
 	// Cancel runtime lifetime as soon as a fatal inbound pump result arrives
 	// instead of waiting for an in-flight lane writer send to unwind first.
 	lanes.terminateFatalPump(first)
 	lanes.markClosing(lane)
 	lane.cancel()
-	channel := lane.channel
-	drained := make(chan struct{})
 	go func() {
-		defer close(drained)
-		lane.closeChannelReference(channel)
+		defer close(closed)
+		lane.closeChannel()
 	}()
 	second := <-results
 	lanes.retireRun(lane, first, second)
@@ -317,8 +328,7 @@ func (lanes *runtimeLanes) run(lane *RuntimeLane) {
 	lanes.completeLane(lane)
 }
 
-func (lanes *runtimeLanes) runPump(ctx context.Context, lane *RuntimeLane) error {
-	receive := lane.channel.Recv()
+func (lanes *runtimeLanes) runPump(ctx context.Context, lane *RuntimeLane, receive <-chan framechannel.Frame) error {
 	for {
 		select {
 		case <-ctx.Done():

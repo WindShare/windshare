@@ -70,3 +70,61 @@ fn null_results_never_reach_the_deallocator() {
     assert!(result.is_err());
     assert_eq!(RELEASED_BUFFERS.get(), released);
 }
+
+#[test]
+fn macos_bundle_prefers_contents_frameworks_and_falls_back_to_sibling() {
+    use std::path::Path;
+
+    let bundle_exe = Path::new("/Applications/WindShare.app/Contents/MacOS/windshare");
+    let expected_framework =
+        Path::new("/Applications/WindShare.app/Contents/Frameworks/libwindshare_host.dylib");
+    let expected_sibling =
+        Path::new("/Applications/WindShare.app/Contents/MacOS/libwindshare_host.dylib");
+
+    assert_eq!(
+        resolve_library_path(bundle_exe, true, "libwindshare_host.dylib", |path| {
+            path == expected_framework
+        })
+        .unwrap(),
+        expected_framework
+    );
+    assert_eq!(
+        resolve_library_path(bundle_exe, true, "libwindshare_host.dylib", |_| false).unwrap(),
+        expected_sibling
+    );
+    assert_eq!(
+        resolve_library_path(
+            Path::new("/target/debug/windshare"),
+            true,
+            "libwindshare_host.dylib",
+            |_| true,
+        )
+        .unwrap(),
+        Path::new("/target/debug/libwindshare_host.dylib")
+    );
+    assert_eq!(
+        resolve_library_path(bundle_exe, false, "libwindshare_host.so", |_| true).unwrap(),
+        Path::new("/Applications/WindShare.app/Contents/MacOS/libwindshare_host.so")
+    );
+
+    let cli_symlink = Path::new("/usr/local/bin/windshare");
+    let canonical_exe = resolve_executable_path(cli_symlink, true, |path| {
+        assert_eq!(path, cli_symlink);
+        Some(bundle_exe.to_path_buf())
+    });
+    assert_eq!(
+        resolve_library_path(&canonical_exe, true, "libwindshare_host.dylib", |path| {
+            path == expected_framework
+        })
+        .unwrap(),
+        expected_framework
+    );
+    assert_eq!(
+        resolve_executable_path(cli_symlink, true, |_| None),
+        cli_symlink
+    );
+    assert_eq!(
+        resolve_executable_path(cli_symlink, false, |_| Some(bundle_exe.to_path_buf())),
+        cli_symlink
+    );
+}

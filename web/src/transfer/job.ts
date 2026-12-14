@@ -12,7 +12,14 @@ import {
 } from './discovery'
 import type { ActiveFileWrite } from './active-file-write'
 import { FaultScope, FileDestinationConflictError, TransferFaultError, catalogCapacityReason, isRecoverableTransferInterruption, isStaleDirectoryError, storagePauseReason, transferFailureReason } from './fault'
-import { transferSingleFile, type FileTransferContext, type SingleFileTransferOutcome, type TransferExit, type TransferPause } from './file-transfer'
+import {
+  isMemberFailureOutcome,
+  transferSingleFile,
+  type FileTransferContext,
+  type SingleFileTransferOutcome,
+  type TransferExit,
+  type TransferPause,
+} from './file-transfer'
 import type { TransferOutputSession } from './output-port'
 import { TransferProgressTracker, type TransferProgress } from './progress'
 import { createTaskId } from './selection'
@@ -104,6 +111,7 @@ export class TransferJob {
   #discoveryError = false
   #sourceChangedCount = 0n
   #sourceUnavailableCount = 0n
+  #deferredSourceFiles = 0n
   #sourceBusyCount = 0n
   readonly #sourceFailures: SourceRevisionFailure[] = []
   readonly #missingFiles: MissingFileWarning[] = []
@@ -255,6 +263,11 @@ export class TransferJob {
       externalSignal?.removeEventListener('abort', onExternalAbort)
     }
 
+    // A file whose source could not be verified must keep its checkpoints.
+    // Delay the pause until siblings finish and let explicit stop or detach win.
+    if (this.#exit === undefined && this.#deferredSourceFiles > 0n) {
+      this.#exit = { kind: 'paused', reason: 'interrupted' }
+    }
     return this.#buildResult()
   }
 
@@ -465,41 +478,36 @@ export class TransferJob {
         this.stop()
         return
       case 'source-changed':
-        this.#failedFiles += 1n
         this.#sourceChangedCount += 1n
-        this.#tracker.observeFileFailed()
         this.#recordSourceFailure(file, 'source-changed')
         this.#recordMissing({ path: file.relativePath, reason: 'source-changed' })
-        this.#abortAllOrNothing()
-        return
+        break
+      case 'source-deferred':
       case 'source-unavailable':
-        this.#failedFiles += 1n
-        this.#sourceUnavailableCount += 1n
+        if (outcome.kind === 'source-deferred') this.#deferredSourceFiles += 1n
+        else this.#sourceUnavailableCount += 1n
         this.#firstError ??= outcome.error
-        this.#tracker.observeFileFailed()
         this.#recordSourceFailure(file, 'source-unavailable')
         this.#recordMissing({ path: file.relativePath, reason: 'source-unavailable' })
-        this.#abortAllOrNothing()
-        return
+        break
       case 'source-busy':
-        this.#failedFiles += 1n
         this.#sourceBusyCount += 1n
         this.#firstError ??= outcome.error
-        this.#tracker.observeFileFailed()
         this.#recordSourceFailure(file, 'source-busy')
         this.#recordMissing({ path: file.relativePath, reason: 'source-busy' })
-        this.#abortAllOrNothing()
-        return
+        break
       case 'failed':
-        this.#failedFiles += 1n
         this.#recordFailure(outcome.error)
-        this.#tracker.observeFileFailed()
         this.#recordMissing(outcome.error instanceof FileDestinationConflictError
           ? { path: file.relativePath, reason: 'destination-conflict', destinationPath: outcome.error.destinationPath }
           : { path: file.relativePath, reason: 'file-failed' })
-        this.#abortAllOrNothing()
-        return
+        break
     }
+
+    // Deferred files count as missing for this run but can still complete on resume.
+    this.#failedFiles += 1n
+    this.#tracker.observeFileFailed()
+    if (isMemberFailureOutcome(outcome)) this.#abortAllOrNothing()
   }
 
   #recordFailure(error: unknown): void {
@@ -531,7 +539,7 @@ export class TransferJob {
 
   #buildResult(): TransferJobResult {
     const safeRenamed = this.#options.output.safeRenamedSummary?.()
-    const sourceFailureCount = this.#sourceChangedCount + this.#sourceUnavailableCount + this.#sourceBusyCount
+    const sourceFailureCount = this.#sourceChangedCount + this.#sourceUnavailableCount + this.#deferredSourceFiles + this.#sourceBusyCount
     const sourceRevisionFailures: SourceRevisionFailures | undefined = sourceFailureCount === 0n
       ? undefined
       : Object.freeze({

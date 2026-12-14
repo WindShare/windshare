@@ -1,4 +1,7 @@
-use super::{browser::ExplorerScope, state::EntrySelectionState};
+use super::{
+    browser::ExplorerScope,
+    state::{EntrySelectionState, SelectionAction},
+};
 use crate::{
     desktop::Desktop,
     localization::{Text, language},
@@ -24,6 +27,17 @@ const ACTION_COLUMN: f32 = 40.;
 const HEADER_HEIGHT: f32 = 40.;
 // Align the visible check with the title and footer while giving it a larger hit target.
 pub(super) const LIST_INSET: f32 = GUTTER - (CHECK_COLUMN - CHECK_SIZE) / 2.;
+
+pub(super) fn list_toast(toast: impl IntoElement) -> Div {
+    const FOOTER_GAP: f32 = 16.;
+    row()
+        .absolute()
+        .bottom(px(FOOTER_GAP))
+        .left(px(LIST_INSET + CHECK_COLUMN))
+        .right(px(LIST_INSET + ACTION_COLUMN))
+        .justify_center()
+        .child(toast)
+}
 
 pub(super) fn columns(check: Stateful<Div>, name: Div, size: Div, action: impl IntoElement) -> Div {
     row()
@@ -181,8 +195,6 @@ impl Desktop {
         if !caps.can_download {
             return;
         }
-        let ancestry = rendered.ancestry_ids();
-        self.receive_ui.toggle_page(&rendered.entries, &ancestry);
-        cx.notify();
+        self.change_receive_selection(rendered, SelectionAction::TogglePage, cx);
     }
 }

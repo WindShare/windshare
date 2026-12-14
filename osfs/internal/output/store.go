@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
 	"sync"
 	"time"
 
@@ -52,12 +53,14 @@ const (
 // Authority owns one caller-selected destination container across destination
 // binding, operation lookup/creation, and active receive session lifecycle.
 type Authority struct {
-	rootPath    string
-	createRoot  bool
-	diagnostics diagnostics.Sink
-	random      io.Reader
-	now         func() time.Time
-	openJournal func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	rootPath     string
+	createRoot   bool
+	diagnostics  diagnostics.Sink
+	random       io.Reader
+	now          func() time.Time
+	openJournal  func(*Dir, receivecontract.OperationID, func() time.Time) (*taskJournal, error)
+	openReadOnly func(*Dir, string) (*os.File, error)
+	identifyFile func(*os.File) (nativeObjectID, error)
 
 	mu          sync.Mutex
 	stage       authorityStage
@@ -123,13 +126,15 @@ func (l ActiveLookup) BlockingOperation() receivecontract.OperationID {
 
 func New(cfg Config) (*Authority, error) {
 	return &Authority{
-		rootPath:    cfg.RootPath,
-		createRoot:  cfg.CreateRoot,
-		diagnostics: cfg.Diagnostics,
-		random:      rand.Reader,
-		now:         time.Now,
-		openJournal: openTaskJournal,
-		stage:       stageConstructed,
+		rootPath:     cfg.RootPath,
+		createRoot:   cfg.CreateRoot,
+		diagnostics:  cfg.Diagnostics,
+		random:       rand.Reader,
+		now:          time.Now,
+		openJournal:  openTaskJournal,
+		openReadOnly: openReadOnlyChild,
+		identifyFile: nativePublicationIdentity,
+		stage:        stageConstructed,
 	}, nil
 }
 
@@ -556,7 +561,7 @@ func (a *Authority) reopenClaimedLocked(
 		})
 		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionCleanup}, nil
 	}
-	if meta.Lifecycle == journalLifecycleAttn {
+	if meta.Lifecycle == journalLifecycleAttn && !meta.canRecheckDestination() {
 		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
 		a.stage = stageStopped
 		reason := meta.Attention
@@ -566,12 +571,20 @@ func (a *Authority) reopenClaimedLocked(
 		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: reason}, nil
 	}
 
-	resDir, ownsRes, err := a.reopenResultDirLocked(meta.Intent)
+	resDir, ownsRes, err := openReservedResult(a.root, meta)
 	if err != nil {
-		_ = journal.recordLifecycle(journalLifecycleAttn, AttentionDestination)
-		_ = errors.Join(journal.close(), taskLock.Close(), opDir.Close())
-		a.stage = stageStopped
-		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: opID, attention: AttentionDestination}, nil
+		return a.rejectResultDirectoryLocked(ctx, claimed, journal, meta, err)
+	}
+	if meta.canRecheckDestination() {
+		if err := journal.recordLifecycle(journalLifecycleActive, AttentionNone); err != nil {
+			a.stage = stageStopped
+			failure := DiagnoseFailure(FailureDurability, wrapOutputFault(ctx, transferfault.OutputStateIO, "restore result reservation", err))
+			return ActiveLookup{}, freezeFailure(failure, errors.Join(resDir.Close(), journal.close(), taskLock.Close(), opDir.Close()))
+		}
+		emitTrace(a.diagnostics, traceEvent{
+			component: "session", operation: "reopen_result_directory", decision: "destination_restored",
+			bindingID: a.bindingID, operationID: opID, intentDigest: meta.Intent.Digest(),
+		})
 	}
 	op := &Operation{
 		authority: a,
@@ -589,18 +602,69 @@ func (a *Authority) reopenClaimedLocked(
 	return ActiveLookup{authority: a, kind: LookupReopened, operation: op}, nil
 }
 
-func (a *Authority) reopenResultDirLocked(intent transfer.ReceiveIntent) (*Dir, bool, error) {
-	res, ok := intent.MaterializationPlan().DestinationReservation()
+func (a *Authority) rejectResultDirectoryLocked(
+	ctx context.Context, claimed claimedTask, journal *taskJournal, meta taskMeta, cause error,
+) (ActiveLookup, error) {
+	a.stage = stageStopped
+	native, _ := ClassifyNativeError(cause)
+	event := traceEvent{
+		component:    "session",
+		operation:    "reopen_result_directory",
+		failed:       true,
+		failureStage: FailureOpen,
+		nativeClass:  native,
+		bindingID:    a.bindingID,
+		operationID:  claimed.opID,
+		intentDigest: meta.Intent.Digest(),
+	}
+	// Only observed loss of the reservation changes the task. An I/O failure
+	// rejects this attempt, leaving the next opener free to verify it again.
+	if errors.Is(cause, fs.ErrNotExist) || errors.Is(cause, ErrUnsafeNamespace) {
+		event.decision = "destination_conflict"
+		emitTrace(a.diagnostics, event)
+		if !meta.canRecheckDestination() {
+			if err := journal.recordLifecycle(journalLifecycleAttn, AttentionDestination); err != nil {
+				event.decision = "record_attention_failed"
+				event.failureStage = FailureDurability
+				event.nativeClass, _ = ClassifyNativeError(err)
+				emitTrace(a.diagnostics, event)
+			}
+		}
+		_ = errors.Join(journal.close(), claimed.taskLock.Close(), claimed.opDir.Close())
+		return ActiveLookup{authority: a, kind: LookupNeedsAttention, operationID: claimed.opID, attention: AttentionDestination}, nil
+	}
+	event.decision = "destination_unavailable"
+	code := transferfault.OutputStateIO
+	if native == NativeErrorSharingViolation {
+		code = transferfault.OutputFileAlreadyActive
+	}
+	emitTrace(a.diagnostics, event)
+	failure := DiagnoseFailure(FailureOpen, wrapOutputFault(ctx, code, "reopen result directory", cause))
+	return ActiveLookup{}, freezeFailure(failure, errors.Join(journal.close(), claimed.taskLock.Close(), claimed.opDir.Close()))
+}
+
+// A restored directory can resolve a destination conflict. No other attention
+// reason, and no mere name match, grants permission to revive a task.
+func (meta taskMeta) canRecheckDestination() bool {
+	return meta.Lifecycle == journalLifecycleAttn && meta.Attention == AttentionDestination &&
+		(meta.ResultRoot.Method == rootByNativeID || meta.ResultRoot.Method == rootByMarker)
+}
+
+func openReservedResult(root *Dir, meta taskMeta) (*Dir, bool, error) {
+	res, ok := meta.Intent.MaterializationPlan().DestinationReservation()
 	if !ok || res.IsZero() {
 		return nil, false, ErrUnsafeNamespace
 	}
 	switch res.EntryKind() {
 	case receivecontract.ContainerEntrySingleFile:
-		return a.root, false, nil
+		return root, false, nil
 	case receivecontract.ContainerEntryResultRoot:
-		dir, err := openChildDir(a.root, res.PhysicalName())
+		dir, err := openChildDir(root, res.PhysicalName())
 		if err != nil {
 			return nil, false, err
+		}
+		if err := meta.ResultRoot.verify(dir, res); err != nil {
+			return nil, false, errors.Join(err, dir.Close())
 		}
 		return dir, true, nil
 	default:

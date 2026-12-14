@@ -31,7 +31,7 @@ func (a *Application) receiveDownloadLocked(request Request) error {
 	if request.Receive == nil {
 		return errors.New("receive payload is required")
 	}
-	digest, err := receiveDownloadDigest(request.Receive)
+	digest, err := receiveDownloadDigest(request)
 	if err != nil {
 		return errors.New("invalid receive payload")
 	}

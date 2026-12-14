@@ -4,9 +4,11 @@ package output
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -127,7 +129,7 @@ func isTransientWindowsRenameError(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
-func renameFileNoReplace(srcDir *Dir, srcName string, dstDir *Dir, dstName string, replace bool) error {
+func replaceChild(dir *Dir, srcName, dstName string) error {
 	if err := validName(srcName); err != nil {
 		return err
 	}
@@ -135,17 +137,155 @@ func renameFileNoReplace(srcDir *Dir, srcName string, dstDir *Dir, dstName strin
 		return err
 	}
 	return retryWindowsRename(func() error {
-		h, err := ntCreateAt(srcDir, srcName, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		h, err := ntCreateAt(dir, srcName, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
 			windows.FILE_OPEN, windowsSyncFileOpts)
 		if err != nil {
-			return wrapAtError("openat", srcDir, srcName, err, false)
+			return wrapAtError("openat", dir, srcName, err, false)
 		}
 		if _, err := verifyOpenHandle(h, false); err != nil {
 			return err
 		}
 		defer windows.CloseHandle(h)
-		return renameHandle(h, dstDir, dstName, replace)
+		return renameHandle(h, dir, dstName, true)
 	}, time.Sleep)
+}
+
+func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
+	return s.publishWithBackoff(parent, name, time.Sleep)
+}
+
+func (s *stagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
+	return retryWindowsRename(func() error {
+		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
+			return renameHandle(h, parent, name, false)
+		})
+	}, wait)
+}
+
+// Rename and deletion must never follow the writer to a new name. Deny
+// concurrent moves from the identity check through the mutation, releasing
+// the handle before any retry so the next attempt verifies the entry anew.
+func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate func(windows.Handle) error) error {
+	defer runtime.KeepAlive(expected)
+	h, err := ntCreateAtShared(dir, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+			return errors.Join(errStageDisplaced, err)
+		}
+		return wrapAtError("openat", dir, name, err, false)
+	}
+	defer windows.CloseHandle(h)
+	candidate, err := inspectOpenHandle(h, false)
+	if err != nil {
+		if errors.Is(err, ErrUnsafeNamespace) {
+			return errors.Join(errStageDisplaced, err)
+		}
+		return err
+	}
+	if err := requireSameWindowsFile(windows.Handle(expected.Fd()), h, candidate); err != nil {
+		return err
+	}
+	return mutate(h)
+}
+
+// FILE_ID_INFO includes the volume serial and all 128 bits of a ReFS ID.
+// Live handle comparisons use the struct directly, journals store its digest.
+type windowsFileID struct {
+	volume uint64
+	id     [16]byte
+}
+
+func (id windowsFileID) nativeID() nativeObjectID {
+	return formatNativeObjectID(fmt.Sprintf("windows:%x:%x", id.volume, id.id))
+}
+
+func readWindowsFileID(h windows.Handle) (windowsFileID, error) {
+	var id windowsFileID
+	err := windows.GetFileInformationByHandleEx(h, windows.FileIdInfo, (*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)))
+	if err == nil && id.id == [16]byte{} {
+		return id, ErrUnsupportedOutput
+	}
+	return id, err
+}
+
+func windowsFileIDUnsupported(err error) bool {
+	return errors.Is(err, windows.ERROR_INVALID_PARAMETER) || errors.Is(err, windows.ERROR_NOT_SUPPORTED) ||
+		errors.Is(err, windows.ERROR_INVALID_FUNCTION) || errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED)
+}
+
+func windowsVolumeType(h windows.Handle) (string, error) {
+	var filesystem [32]uint16
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &filesystem[0], uint32(len(filesystem))); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(filesystem[:]), nil
+}
+
+func stablePublicationFilesystem(filesystem string) bool {
+	// Only local NTFS/ReFS volumes guarantee persistent, rename-stable 128-bit
+	// file IDs across restarts; FAT/exFAT and network/virtual mounts do not.
+	switch strings.ToUpper(filesystem) {
+	case "NTFS", "REFS":
+		return true
+	default:
+		return false
+	}
+}
+
+func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
+	defer runtime.KeepAlive(file)
+	h := windows.Handle(file.Fd())
+	filesystem, err := windowsVolumeType(h)
+	if err != nil {
+		return "", err
+	}
+	if !stablePublicationFilesystem(filesystem) {
+		return "", nil
+	}
+	id, err := readWindowsFileID(h)
+	if windowsFileIDUnsupported(err) || errors.Is(err, ErrUnsupportedOutput) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return id.nativeID(), nil
+}
+
+func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHandleFileInformation) error {
+	expected, err := readWindowsFileID(original)
+	if err == nil {
+		current, err := readWindowsFileID(h)
+		if err != nil {
+			return err
+		}
+		if current != expected {
+			return errStageDisplaced
+		}
+		return nil
+	}
+	if !windowsFileIDUnsupported(err) {
+		return err
+	}
+	filesystem, err := windowsVolumeType(original)
+	if err != nil {
+		return err
+	}
+	if filesystem == "" || strings.EqualFold(filesystem, "ReFS") {
+		return ErrUnsupportedOutput
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(original, &info); err != nil {
+		return err
+	}
+	if info.FileIndexHigh == 0 && info.FileIndexLow == 0 {
+		return ErrUnsupportedOutput
+	}
+	if info.VolumeSerialNumber != candidate.VolumeSerialNumber || info.FileIndexHigh != candidate.FileIndexHigh || info.FileIndexLow != candidate.FileIndexLow {
+		return errStageDisplaced
+	}
+	return nil
 }
 
 // Header scans run under dirLock without each task's task.lock; a short bounded

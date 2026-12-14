@@ -21,10 +21,9 @@ import {
   SelectionDiscoveryTracker,
   shouldTraverseDirectory,
   stripDiscoveryRootPath,
-  type DeferredDirectoryScan,
+  type DiscoveryFrame,
   type DirectoryChainNode,
   type MissingSelectionTarget,
-  type QueueableDiscoveryFrame,
 } from './discovery-traversal'
 import { catalogCapacityReason, isBrowserCatalogStoreExhausted } from './fault'
 import type { DiscoveryPathHint } from './selection'
@@ -84,11 +83,6 @@ export const DEFAULT_MAX_DISCOVERY_UNSELECTED_DIRECTORIES = DEFAULT_MAX_DISCOVER
 
 type CommittedDir = Awaited<ReturnType<CatalogClient['loadDirectory']>>
 
-interface DiscoveryFrame extends QueueableDiscoveryFrame {
-  readonly node: DirectoryChainNode
-  readonly resume?: DeferredDirectoryScan
-}
-
 interface DiscoveryState {
   readonly syntheticRoot: Uint8Array<ArrayBuffer>
   readonly syntheticRootId: string
@@ -96,7 +90,7 @@ interface DiscoveryState {
   readonly tracker: SelectionDiscoveryTracker
   readonly visitedDirectories: Set<string>
   readonly emittedSelectedNodes: Set<string>
-  readonly queues: DiscoveryQueues<DiscoveryFrame>
+  readonly queues: DiscoveryQueues
   readonly rootPath: readonly string[]
   readonly signal: AbortSignal
   readonly callbacks: DiscoveryCallbacks
@@ -142,10 +136,7 @@ export async function* discoverSelection(
 
   const session = catalog.createDiscoverySession()
   const tracker = new SelectionDiscoveryTracker(selection, descriptor.syntheticRootId)
-  const queues = new DiscoveryQueues<DiscoveryFrame>({
-    fallbackOrder: 'lifo',
-    ancestryOf: frame => directoryChainAncestry(frame.node),
-  })
+  const queues = new DiscoveryQueues('lifo')
   const rootNode = createRootChainNode(descriptor.syntheticRootId)
   const rootSelected = selection.directorySelected(descriptor.syntheticRootId, [])
 
@@ -476,7 +467,7 @@ function deferUnselectedDirectory(
   node: DirectoryChainNode,
   scannedPages: Set<number>,
   pageCount: number,
-  queues: DiscoveryQueues<DiscoveryFrame>,
+  queues: DiscoveryQueues,
 ): boolean {
   if (scannedPages.size >= pageCount) return false
   queues.deferFallback({

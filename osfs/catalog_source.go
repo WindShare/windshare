@@ -391,20 +391,18 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	if path == "" {
 		path = "."
 	}
-	directory, err := selected.authority.OpenRoot(path)
+	directory, err := sourceDirectoryChecks().open(selected.authority, path)
 	if err != nil {
+		source.traceDirectoryEviction(request, locator, err)
 		return catalog.ScanResult{}, classifyDirectoryOpenError(selected.authority, path, err)
 	}
 	defer directory.Close()
-	handle, err := openRootObjectNoRecall(directory, ".")
+	handle, beforeIdentity, beforeCandidate, err := source.openDirectoryPass(directory)
 	if err != nil {
+		source.traceDirectoryEviction(request, locator, err)
 		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	defer handle.Close()
-	beforeIdentity, beforeCandidate, err := source.catalogBaseline(handle)
-	if err != nil {
-		return catalog.ScanResult{}, classifyDirectoryScanError(err)
-	}
 	if !bytes.Equal(beforeIdentity.Bytes(), request.Directory.SourceIdentity().Bytes()) {
 		return catalog.ScanResult{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
@@ -414,14 +412,13 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 	if err != nil {
 		return catalog.ScanResult{}, err
 	}
-	afterHandle, err := openRootObjectNoRecall(directory, ".")
+	afterHandle, afterIdentity, afterCandidate, err := source.openDirectoryPass(directory)
 	if err != nil {
+		source.traceDirectoryEviction(request, locator, err)
 		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
-	afterIdentity, afterCandidate, baselineErr := source.catalogBaseline(afterHandle)
 	afterEntries, snapshotErr := catalogDirectoryFingerprint(ctx, afterHandle)
-	closeErr := afterHandle.Close()
-	if err := errors.Join(baselineErr, snapshotErr, closeErr); err != nil {
+	if err := errors.Join(snapshotErr, afterHandle.Close()); err != nil {
 		return catalog.ScanResult{}, classifyDirectoryScanError(err)
 	}
 	if !bytes.Equal(beforeIdentity.Bytes(), afterIdentity.Bytes()) ||
@@ -433,6 +430,20 @@ func (source *SelectedCatalogSource) ScanDirectory(ctx context.Context, request 
 		OmittedCount: result.count,
 		Omissions:    source.newScanOmissionReporter(request, locator, filepath.Join(selected.displayPath, path), result),
 	}, nil
+}
+
+// Neither enumeration nor fingerprinting may call ReadDir if the opened
+// handle's baseline shows eviction. Even listing names can trigger a recall.
+func (source *SelectedCatalogSource) openDirectoryPass(directory *os.Root) (*os.File, catalog.SourceIdentity, catalog.VersionCandidate, error) {
+	handle, err := openRootObjectNoRecall(directory, ".")
+	if err != nil {
+		return nil, catalog.SourceIdentity{}, catalog.VersionCandidate{}, err
+	}
+	identity, candidate, err := source.catalogBaseline(handle)
+	if err != nil {
+		return nil, catalog.SourceIdentity{}, catalog.VersionCandidate{}, errors.Join(err, handle.Close())
+	}
+	return handle, identity, candidate, nil
 }
 
 func (source *SelectedCatalogSource) enumerateCatalogChildren(

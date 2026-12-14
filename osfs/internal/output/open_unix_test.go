@@ -16,6 +16,122 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const testMetadataIO = unix.ESTALE
+
+func TestUnixFileQueryFailureDoesNotProveUnsafeEntry(t *testing.T) {
+	if err := inspectOpenFile(-1, "closed"); !errors.Is(err, unix.EBADF) || errors.Is(err, ErrUnsafeNamespace) {
+		t.Fatalf("inspect invalid descriptor = %v", err)
+	}
+}
+
+// The macOS image harness puts t.TempDir on FAT32. Exercise admission separately
+// so a failed empty-file probe doesn't hide how real cross-directory moves behave.
+func TestUnixPublicationIdentity(t *testing.T) {
+	t.Run("admission", func(t *testing.T) {
+		if err := newBoundAuthority(t, t.TempDir()).Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, payload string
+		crossDir      bool
+	}{
+		{"empty/same", "", false},
+		{"empty/cross", "", true},
+		{"nonempty/same", "data", false},
+		{"nonempty/cross", "data", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src, _, err := OpenContainer(t.TempDir(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			dst := src
+			if tc.crossDir {
+				dst, _, err = OpenContainer(t.TempDir(), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dst.Close()
+			}
+
+			stage := stagedFile{dir: src, name: "download.part"}
+			if err := stage.ensureWriter(); err != nil {
+				t.Fatal(err)
+			}
+			defer stage.close()
+			if _, err := stage.file.WriteString(tc.payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dst.path, "other"), []byte(tc.payload), privateFileMode); err != nil {
+				t.Fatal(err)
+			}
+
+			// A constant ID for every empty file survives rename but cannot
+			// distinguish our download from a different file of the same size.
+			var original unix.Stat_t
+			if err := unix.Fstat(int(stage.file.Fd()), &original); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("writer dev=%d ino=%d", original.Dev, original.Ino)
+			checkEntry := func(dir *Dir, name string, wantSame bool) {
+				t.Helper()
+				var entry unix.Stat_t
+				if err := unix.Fstatat(int(dir.handle.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+					t.Fatalf("stat %s: %v", name, err)
+				}
+				t.Logf("%s dev=%d ino=%d", name, entry.Dev, entry.Ino)
+				if same := entry.Dev == original.Dev && entry.Ino == original.Ino; same != wantSame {
+					t.Errorf("%s matches writer = %t, want %t", name, same, wantSame)
+				}
+			}
+			checkEntry(src, stage.name, true)
+			checkEntry(dst, "other", false)
+			if err := stage.publish(dst, "final"); err != nil {
+				t.Errorf("publish: %v", err)
+				if !errors.Is(err, errPublicationUnverified) {
+					return
+				}
+			}
+			checkEntry(dst, "final", true)
+		})
+	}
+}
+
+func TestUnixPublicationChecksDestinationAfterRename(t *testing.T) {
+	path := t.TempDir()
+	dir, _, err := OpenContainer(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "stage.part"
+	f, err := openChildFile(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	stage := stagedFile{dir: dir, name: name, file: f}
+	final := filepath.Join(path, "final")
+	err = stage.publishWithRename(dir, "final", func(from int, old string, to int, newName string) error {
+		if err := renameNoReplace(from, old, to, newName); err != nil {
+			return err
+		}
+		if err := os.Rename(final, final+".moved"); err != nil {
+			return err
+		}
+		return os.WriteFile(final, []byte("replacement"), privateFileMode)
+	})
+	if !errors.Is(err, errPublicationUnverified) {
+		t.Fatalf("post-rename identity mismatch: %v", err)
+	}
+	if data, err := os.ReadFile(final); err != nil || string(data) != "replacement" {
+		t.Fatalf("replacement changed: %q, %v", data, err)
+	}
+}
+
 func TestOpenChildFileRejectsNonRegularWithoutBlockingAndRestoresBlockingMode(t *testing.T) {
 	dirPath := t.TempDir()
 	root, _, err := OpenContainer(dirPath, false)

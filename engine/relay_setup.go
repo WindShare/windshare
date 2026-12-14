@@ -23,15 +23,26 @@ func (engine *Engine) StartRelaySetup(ctx context.Context, request RelaySetupReq
 }
 
 func (engine *Engine) CancelRelaySetup(ctx context.Context, address string) error {
+	return engine.cancelRelaySetup(ctx, engine.relaySetup.Cancel, address)
+}
+
+// CancelRelaySetupOperation targets only the receipt returned by a joined setup.
+func (engine *Engine) CancelRelaySetupOperation(ctx context.Context, operationID string) error {
+	return engine.cancelRelaySetup(ctx, engine.relaySetup.CancelOperation, operationID)
+}
+
+func (engine *Engine) cancelRelaySetup(ctx context.Context, cancel func(context.Context, string) error, target string) error {
 	// Cancellation changes durable local and remote state, so shutdown must join
 	// it just as it joins enrollment instead of admitting work after Close.
 	current, err := start(engine, ctx, func(ctx context.Context, _ task.Control) task.Completion[struct{}] {
-		return task.Completion[struct{}]{Settlement: relaySetupSettlement(ctx, engine.relaySetup.Cancel(ctx, address))}
+		return task.Completion[struct{}]{Settlement: relaySetupSettlement(ctx, cancel(ctx, target))}
 	})
 	if err != nil {
 		return err
 	}
-	result, err := current.Wait(ctx)
+	// The task already inherits ctx. Join it so a timeout cannot mask the
+	// distinction between a failed local write and a deferred revocation.
+	result, err := current.Wait(context.Background())
 	return errors.Join(err, result.Err)
 }
 

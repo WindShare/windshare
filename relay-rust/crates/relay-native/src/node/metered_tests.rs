@@ -1,5 +1,7 @@
 use super::*;
-use std::time::Duration;
+use budget::WriteAttempt;
+use chrono::{DateTime, Months};
+use std::{task::Poll, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 impl WriteOrigin {
@@ -62,6 +64,16 @@ async fn pending_unlimited_write_cannot_spend_credit_after_budget_is_enabled() {
     reader.read_exact(&mut byte).await.unwrap();
     assert!(writer.write_all(b"over-budget").await.is_err());
     assert!(!node.available());
+}
+
+pub(super) fn next_billing_period(node: &Runtime) -> i64 {
+    let store = node.state.lock().unwrap().control.clone().unwrap();
+    let period = store.load_budgets().unwrap().monthly.unwrap().period;
+    DateTime::from_timestamp(period, 0)
+        .unwrap()
+        .checked_add_months(Months::new(1))
+        .unwrap()
+        .timestamp()
 }
 
 fn public_and_owner_node(
@@ -163,15 +175,20 @@ async fn public_exhaustion_spares_owner_registration_and_its_uncredentialed_rece
     assert!(!node.available());
 }
 
-#[tokio::test]
-async fn rejected_public_transaction_preserves_monthly_credit_for_owner() {
-    let (dir, node, public, owner) = public_and_owner_node(16, 16);
+fn reject_public_credit(dir: &tempfile::TempDir) -> rusqlite::Connection {
     let db = rusqlite::Connection::open(dir.path().join("node.sqlite")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER fail_public BEFORE INSERT ON public_relay_day
                       BEGIN SELECT RAISE(ABORT, 'rejected public credit'); END;",
     )
     .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn rejected_public_transaction_preserves_monthly_credit_for_owner() {
+    let (dir, node, public, owner) = public_and_owner_node(16, 16);
+    let db = reject_public_credit(&dir);
     let mut guest = Metered::new(tokio::io::sink(), node.clone(), node.epoch(), public);
     assert!(guest.write(b"x").await.is_err());
     let reserved: i64 = db
@@ -200,8 +217,6 @@ async fn pending_write_observes_removed_owner_status() {
 
 #[test]
 fn pending_public_write_cannot_spend_yesterdays_allowance_at_midnight() {
-    use budget::WriteAttempt;
-    use std::task::Poll;
     let (_dir, node, public, _) = public_and_owner_node(100, 4);
     let today = now();
     let tomorrow = today + chrono::TimeDelta::days(1).num_seconds();
@@ -222,6 +237,82 @@ fn pending_public_write_cannot_spend_yesterdays_allowance_at_midnight() {
         WriteAttempt::Socket(Poll::Ready(Ok(4)))
     ));
     assert!(write(tomorrow).is_err());
+}
+
+#[test]
+fn pending_owner_write_rolls_only_the_month_when_public_storage_fails() {
+    let (dir, node, public, owner) = public_and_owner_node(100, 4);
+    let reset = next_billing_period(&node);
+    let epoch = node.epoch();
+    let db = reject_public_credit(&dir);
+    node.refill_budgets(&owner, 8, reset - 1).unwrap();
+    let pending = node
+        .write_egress(epoch, &owner, 8, reset - 1, |_| Poll::Pending)
+        .unwrap();
+    assert!(matches!(pending, WriteAttempt::Socket(Poll::Pending)));
+    let write = |time| {
+        node.write_egress(epoch, &owner, 8, time, |n| Poll::Ready(Ok(n)))
+            .unwrap()
+    };
+    assert!(matches!(write(reset), WriteAttempt::Refill));
+    node.refill_budgets(&owner, 8, reset).unwrap();
+    assert!(matches!(
+        write(reset),
+        WriteAttempt::Socket(Poll::Ready(Ok(8)))
+    ));
+
+    // Public storage may stay unavailable after midnight. Owner writes must
+    // continue, and the eventual public rollover must preserve both debits.
+    let tomorrow = reset + chrono::TimeDelta::days(1).num_seconds();
+    assert!(matches!(
+        write(tomorrow),
+        WriteAttempt::Socket(Poll::Ready(Ok(8)))
+    ));
+    assert!(node.refill_budgets(&public, 4, tomorrow).is_err());
+    db.execute_batch("DROP TRIGGER fail_public").unwrap();
+    node.refill_budgets(&public, 4, tomorrow).unwrap();
+    let state = node.state.lock().unwrap();
+    assert_eq!(state.budgets.node_remaining(&state.settings), 100 - 2 * 8);
+    drop(state);
+    assert_eq!(node.epoch(), epoch);
+}
+
+#[test]
+fn month_only_write_rolls_before_rejecting_an_exhausted_period() {
+    let (_dir, node, public, _) = public_and_owner_node(8, 4);
+    let reset = next_billing_period(&node);
+    let mut settings = node.state.lock().unwrap().settings.clone();
+    settings.contribution.daily_bytes = None;
+    node.update(settings, reset - 1).unwrap();
+    let epoch = node.epoch();
+    let write = |time| {
+        node.write_egress(epoch, &public, 8, time, |n| Poll::Ready(Ok(n)))
+            .unwrap()
+    };
+    node.refill_budgets(&public, 8, reset - 1).unwrap();
+    assert!(matches!(
+        write(reset - 1),
+        WriteAttempt::Socket(Poll::Ready(Ok(8)))
+    ));
+    assert!(matches!(write(reset), WriteAttempt::Refill));
+    node.refill_budgets(&public, 8, reset).unwrap();
+    assert!(matches!(
+        write(reset),
+        WriteAttempt::Socket(Poll::Ready(Ok(8)))
+    ));
+    assert_eq!(node.epoch(), epoch);
+}
+
+#[test]
+fn owner_refill_crossing_the_billing_boundary_reserves_in_the_new_month() {
+    let (_dir, node, _, owner) = public_and_owner_node(100, 4);
+    let reset = next_billing_period(&node);
+    // A blocking refill scheduled just before midnight can start after midnight.
+    node.refill_budgets(&owner, 8, reset).unwrap();
+    let store = node.state.lock().unwrap().control.clone().unwrap();
+    let monthly = store.load_budgets().unwrap().monthly.unwrap();
+    assert_eq!(monthly.period, reset);
+    assert!(monthly.reserved >= 8);
 }
 
 #[tokio::test]

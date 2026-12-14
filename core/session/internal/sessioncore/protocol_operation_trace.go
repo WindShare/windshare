@@ -116,13 +116,6 @@ func (call *Call) ClaimProtocolTermination() *TerminalOwner {
 	}
 	call.stateMu.Lock()
 	defer call.stateMu.Unlock()
-	return call.claimProtocolTerminationLocked()
-}
-
-func (call *Call) claimProtocolTerminationLocked() *TerminalOwner {
-	if !call.traceEnabled {
-		return nil
-	}
 	owner := &TerminalOwner{call: call}
 	call.traceOwner = owner
 	return owner

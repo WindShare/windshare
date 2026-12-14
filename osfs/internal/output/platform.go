@@ -1,10 +1,13 @@
 package output
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -12,11 +15,11 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/catalog"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
 const (
-	// ControlDirName holds all private WindShare receive state inside the
-	// destination container so user output trees stay clean.
+	// ControlDirName keeps transfer state outside the public result tree.
 	ControlDirName   = ".windshare-tmp"
 	taskLockFileName = "task.lock"
 	journalFileName  = "state.log"
@@ -44,6 +47,126 @@ const (
 	EntryDirectory
 	EntryOther
 )
+
+var (
+	errStageDisplaced            = errors.New("osfs: staged name no longer identifies the downloaded file")
+	errPublicationUnverified     = errors.New("osfs: cannot confirm published file identity")
+	errResultDirectoryUnverified = errors.New("osfs: cannot verify reserved directory identity")
+)
+
+// The open file pins identity for this transaction only. Paths remain relative
+// to pinned directories, even when the user moves the destination tree.
+type stagedFile struct {
+	dir  *Dir
+	name string
+	file *os.File
+}
+
+const nativeObjectIDPrefix = "native-v1:"
+
+// A nativeObjectID fingerprints every component of the platform's identity.
+// The directory reservation and the pending publication independently decide
+// when that evidence is sufficient to authorize recovery.
+type nativeObjectID string
+
+func formatNativeObjectID(key string) nativeObjectID {
+	sum := sha256.Sum256([]byte(key))
+	return nativeObjectID(nativeObjectIDPrefix + hex.EncodeToString(sum[:]))
+}
+
+func (id nativeObjectID) valid() bool {
+	digest, ok := strings.CutPrefix(string(id), nativeObjectIDPrefix)
+	if !ok || len(digest) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
+}
+
+// A retry can hold an exclusive-create intent without owning a file. Closing
+// invalidates the directory as well, so a failed commit cannot reopen a writer.
+func (s *stagedFile) closed() bool { return s.file == nil && s.dir == nil }
+
+// Only a guarded retry enters a transaction without an open writer. Its first
+// successful create must replace the journal guard before the writer is lost.
+func (s *stagedFile) pendingRetry() bool { return s.dir != nil && s.file == nil }
+
+func (s *stagedFile) ensureWriter() error {
+	if s.file != nil {
+		return nil
+	}
+	if s.dir == nil {
+		return fs.ErrClosed
+	}
+	file, err := openChildFile(s.dir, s.name, os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	if err != nil {
+		return err
+	}
+	s.file = file
+	return nil
+}
+
+func (s *stagedFile) writeAt(data []byte, offset int64) error {
+	if s.file != nil {
+		_, err := s.file.WriteAt(data, offset)
+		return err
+	}
+	if err := s.ensureWriter(); err != nil {
+		return err
+	}
+	if _, err := s.file.WriteAt(data, offset); err != nil {
+		// A failed first write has no accepted ranges. Keep the guarded slot
+		// retryable, but never remove an entry that displaced our writer.
+		return errors.Join(err, s.abortCreation())
+	}
+	return nil
+}
+
+func (s *stagedFile) abortCreation() error {
+	if s.file == nil {
+		return s.close()
+	}
+	return errors.Join(unlinkVerifiedFile(s.dir, s.name, s.file), s.close())
+}
+
+// A pending retry owns no directory entry. Removing its guard while occupied
+// would allow a later fresh start to unlink the replacement.
+func (s *stagedFile) retire() error {
+	if s.file != nil {
+		return unlinkVerifiedFile(s.dir, s.name, s.file)
+	}
+	if s.dir == nil {
+		return fs.ErrClosed
+	}
+	kind, _, err := lstatChild(s.dir, s.name)
+	if err != nil {
+		return err
+	}
+	if kind != EntryAbsent {
+		return errStageDisplaced
+	}
+	return nil
+}
+
+func (s *stagedFile) close() error {
+	s.dir = nil
+	if s.file == nil {
+		return nil
+	}
+	err := s.file.Close()
+	s.file = nil
+	return err
+}
+
+func (s *stagedFile) publish(parent *Dir, name string) error {
+	if err := validName(s.name); err != nil {
+		return err
+	}
+	if err := validName(name); err != nil {
+		return err
+	}
+	return s.publishNoReplace(parent, name)
+}
 
 // DestinationCapabilities reports whether the destination supports atomic
 // no-replace publication required for safe resumable downloads.
@@ -73,6 +196,147 @@ type Dir struct {
 	path   string
 	handle *os.File
 	info   os.FileInfo
+	// A live handle's number is not necessarily persistent across mounts.
+	fileNumber uint64
+}
+
+// The reservation already carries a random ID and a digest binding the task,
+// name and authority. Only filesystems with volatile numbers need to put that
+// evidence inside the result root itself.
+type resultRootIdentity struct {
+	Method   rootIdentityMethod `json:"method"`
+	NativeID nativeObjectID     `json:"native_id,omitempty"`
+}
+
+type rootIdentityMethod string
+
+const (
+	rootByNativeID    rootIdentityMethod = "native-id"
+	rootByMarker      rootIdentityMethod = "reservation-marker"
+	rootByReservation rootIdentityMethod = "reservation-only"
+)
+
+func numberedRootIdentity(number uint64) resultRootIdentity {
+	if number == 0 {
+		return resultRootIdentity{Method: rootByReservation}
+	}
+	return resultRootIdentity{Method: rootByNativeID, NativeID: formatNativeObjectID(fmt.Sprintf("file-number:%x", number))}
+}
+
+func (id resultRootIdentity) verify(dir *Dir, res receivecontract.DestinationReservation) error {
+	switch id.Method {
+	case rootByNativeID:
+		current, err := resultIdentityFor(dir)
+		if err != nil || current.Method != rootByNativeID {
+			return errors.Join(errResultDirectoryUnverified, err)
+		}
+		if current.NativeID != id.NativeID {
+			return ErrUnsafeNamespace
+		}
+	case rootByMarker:
+		f, err := openResultMarker(dir, res)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	case rootByReservation:
+		// The no-follow directory open is the strongest evidence available.
+	default:
+		return errResultDirectoryUnverified
+	}
+	return nil
+}
+
+func resultMarkerName(res receivecontract.DestinationReservation) string {
+	return ControlDirName + "." + hex.EncodeToString(res.ID().Bytes()) + ".root"
+}
+
+func publishResultMarker(opDir, resultDir *Dir, res receivecontract.DestinationReservation) error {
+	// Stage privately so a short write or a crash cannot leave a partial
+	// credential in the user's tree. Publication never replaces another entry.
+	name := resultMarkerName(res)
+	f, err := openChildFile(opDir, name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, privateFileMode)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(res.Digest().Bytes()); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	stage := stagedFile{dir: opDir, name: name, file: f}
+	return stage.publish(resultDir, name)
+}
+
+func openReadOnlyChild(dir *Dir, name string) (*os.File, error) {
+	return openChildFile(dir, name, os.O_RDONLY, 0)
+}
+
+func openResultMarker(dir *Dir, res receivecontract.DestinationReservation) (*os.File, error) {
+	f, err := openReadOnlyChild(dir, resultMarkerName(res))
+	if err != nil {
+		return nil, err
+	}
+	digest := res.Digest()
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(digest)+1)))
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	if !bytes.Equal(data, digest[:]) {
+		return nil, errors.Join(ErrUnsafeNamespace, f.Close())
+	}
+	return f, nil
+}
+
+// A marker may have been moved or replaced by the user. Only the exact
+// reservation can authorize cleanup outside the operation's private directory.
+func removeResultMarker(
+	dir *Dir,
+	res receivecontract.DestinationReservation,
+	restoreTime func(*Dir, time.Time) error,
+) (mtimeDenied bool, err error) {
+	f, err := openResultMarker(dir, res)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// The root may already have its final source timestamp.
+	info, err := dir.handle.Stat()
+	if err != nil {
+		return false, errors.Join(err, f.Close())
+	}
+	unlinkErr := unlinkVerifiedFile(dir, resultMarkerName(res), f)
+	closeErr := f.Close()
+	if unlinkErr != nil {
+		if errors.Is(unlinkErr, errStageDisplaced) || errors.Is(unlinkErr, fs.ErrNotExist) {
+			return false, closeErr
+		}
+		return false, errors.Join(unlinkErr, closeErr)
+	}
+
+	// FAT can allow unlink but deny explicit timestamps. Once the marker is
+	// gone, retrying cleanup cannot recover the previous directory time.
+	restoreErr := restoreTime(dir, info.ModTime())
+	if errors.Is(restoreErr, fs.ErrPermission) {
+		return true, closeErr
+	}
+	return false, errors.Join(restoreErr, closeErr)
+}
+
+func openedDir(handle *os.File) (*Dir, error) {
+	info, err := handle.Stat()
+	if err != nil {
+		// An unavailable attribute query says nothing about a replacement.
+		return nil, errors.Join(err, handle.Close())
+	}
+	if !info.IsDir() {
+		return nil, errors.Join(ErrUnsafeNamespace, handle.Close())
+	}
+	return &Dir{path: handle.Name(), handle: handle, info: info}, nil
 }
 
 func (d *Dir) Path() string {
@@ -223,9 +487,8 @@ func ProbeDestination(root *Dir) (caps DestinationCapabilities, resultErr error)
 	if err != nil {
 		return DestinationCapabilities{}, err
 	}
-	if err := src.Close(); err != nil {
-		return DestinationCapabilities{}, err
-	}
+	stage := stagedFile{dir: probeDir, name: "src", file: src}
+	defer func() { resultErr = errors.Join(resultErr, stage.close()) }()
 	existing, err := openChildFile(probeDir, "existing", os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		return DestinationCapabilities{}, err
@@ -235,7 +498,7 @@ func ProbeDestination(root *Dir) (caps DestinationCapabilities, resultErr error)
 	}
 
 	// Verify no-replace fails with collision when target exists.
-	collisionErr := renameFileNoReplace(probeDir, "src", probeDir, "existing", false)
+	collisionErr := stage.publish(probeDir, "existing")
 	if errors.Is(collisionErr, ErrUnsupportedOutput) {
 		return DestinationCapabilities{
 			SafePublish:             false,
@@ -259,7 +522,7 @@ func ProbeDestination(root *Dir) (caps DestinationCapabilities, resultErr error)
 	}
 
 	// Verify no-replace succeeds when target is absent.
-	publishErr := renameFileNoReplace(probeDir, "src", probeDir, "published", false)
+	publishErr := stage.publish(probeDir, "published")
 	if errors.Is(publishErr, ErrUnsupportedOutput) {
 		return DestinationCapabilities{
 			SafePublish:             false,

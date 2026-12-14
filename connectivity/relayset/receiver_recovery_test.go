@@ -376,17 +376,17 @@ func TestReceiverRecoveryDescriptorAndDelayBounds(t *testing.T) {
 		t.Fatal("identity failure was reversible")
 	}
 	started := clock.Now()
-	delay, phase := recovery.localRetryDelay(started, 0, nil)
-	if delay != receiverRetryDelay/2 || phase != ReceiverRecoveryRetrying {
-		t.Fatal(delay, phase)
+	pace := recovery.retryPace(started, 0)
+	if pace.delay != receiverRetryDelay/2 || pace.phase != ReceiverRecoveryRetrying {
+		t.Fatal(pace)
 	}
 	clock.Wait(context.Background(), time.Hour)
 	err := &relayv2.RelayError{Code: v2.ErrorAdmission, RetryAfter: time.Hour}
 	recovery.recordFailure("one", err)
-	delay, phase = recovery.localRetryDelay(started, 100, err)
-	delay = recovery.scheduleEndpointRetry("one", phase, delay, nil, err)
-	if delay != receiverMaximumRetryDelay || phase != ReceiverRecoveryWaiting {
-		t.Fatal(delay, phase)
+	pace = recovery.retryPace(started, 100)
+	delay := recovery.scheduleEndpointRetry("one", pace, nil)
+	if delay != receiverMaximumRetryDelay || pace.phase != ReceiverRecoveryWaiting {
+		t.Fatal(delay, pace)
 	}
 	for _, options := range []ReceiverRecoveryOptions{{InitialWait: -1}, {FastWindow: -1}, {WaitTimeout: -1}} {
 		if _, err := NewReceiverRecovery(options); err == nil {

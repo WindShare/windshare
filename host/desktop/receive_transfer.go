@@ -31,7 +31,7 @@ type receiveRestartRequest struct {
 type receiveTransferRecord struct {
 	id                       string
 	hasRequestDigest         bool
-	requestDigest            [32]byte
+	requestDigest            downloadDigest
 	sessionID                string
 	shareInstance            catalog.ShareInstance
 	singleFileShare          bool
@@ -206,7 +206,7 @@ func (a *Application) receiveResumeLocked(request Request) error {
 	return nil
 }
 
-func (a *Application) receiveRedownloadLocked(request Request) error {
+func (a *Application) admitReceiveRedownloadLocked(request Request) error {
 	if a.closing {
 		return engine.ErrClosed
 	}
@@ -555,23 +555,10 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 		tr.receiveOpID = snap.Operation
 		a.evictSupersededReceiveOpLocked(tr)
 	}
-	if snap.Destination != "" {
-		tr.destination = snap.Destination
-		tr.destinationAdjusted = snap.DestinationAdjusted
-	}
 	if snap.ContentPath != "" {
 		tr.contentPath = snap.ContentPath
 	}
-	p := snap.Progress
-	tr.discoveredFiles = p.DiscoveredFiles
-	tr.discoveredBytes = p.DiscoveredBytes
-	tr.publishedFiles = p.PublishedFiles
-	tr.publishedBytes = p.PublishedBytes
-	tr.completedBytes = p.CompletedBytes()
-	tr.restartReusableBytes = p.RestartReusableBytes
-	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
-	tr.countersExact = p.CountersExact
-	tr.sourceOmittedEntries = p.SourceOmittedEntries
+	tr.applyOutputSnapshot(snap)
 
 	if snap.Result == nil {
 		tr.bytesPerSecond = snap.BytesPerSecond
@@ -596,13 +583,42 @@ func (a *Application) applyReceiveTaskSnapshotLocked(tr *receiveTransferRecord, 
 	a.settleReceiveTaskLocked(tr, snap.Result)
 }
 
-func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
-	// Terminal settlement: detach from session exactly once and freeze terminal flags.
-	tr.task = nil
-	tr.activeAdmission = 0
-	tr.bytesPerSecond = 0
-	a.detachTransferSessionLocked(tr)
+func (tr *receiveTransferRecord) applyOutputSnapshot(snap engine.ReceiveSnapshot) {
+	// Until a resume opens the selected operation, zero counters describe only
+	// this attempt. Even when retry is impossible, the previous checkpoint
+	// still needs inspection or cleanup unless lookup found no match.
+	if tr.activeAdmission == engine.ReceiveResumeExisting && tr.hasRetainedCheckpoint && snap.Operation.IsZero() {
+		if snap.Result == nil {
+			return
+		}
+		rec := snap.Result.Value.Recovery
+		failure, _ := errors.AsType[engine.ReceiveFailure](snap.Result.Err)
+		if rec.Retention == engine.ReceiveRetentionNone && failure.Code != engine.ReceiveFailureRetainedOutputMissing {
+			return
+		}
+	}
+	if snap.Result != nil {
+		tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && snap.Result.Value.Recovery.Retention.HasRetainedOutput()
+	}
+	if snap.Destination != "" {
+		tr.destination = snap.Destination
+		tr.destinationAdjusted = snap.DestinationAdjusted
+	}
+	p := snap.Progress
+	tr.discoveredFiles = p.DiscoveredFiles
+	tr.discoveredBytes = p.DiscoveredBytes
+	tr.publishedFiles = p.PublishedFiles
+	tr.publishedBytes = p.PublishedBytes
+	tr.completedBytes = p.CompletedBytes()
+	tr.restartReusableBytes = p.RestartReusableBytes
+	tr.discoveryComplete = p.Discovery == transfer.DiscoveryComplete
+	tr.countersExact = p.CountersExact
+	tr.sourceOmittedEntries = p.SourceOmittedEntries
+}
 
+func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result *engine.TaskResult[engine.ReceiveResult]) {
+	// Share-stop propagation retires idle checkpoints. Keep this task active
+	// until its own inspection and cleanup verdicts are known.
 	rec := result.Value.Recovery
 	tr.continuation = a.resolveTransferContinuationLocked(tr, rec.ShareStopped(), rec.SourceExhausted())
 	tr.hasSourceDrift = rec.HasSourceDrift()
@@ -613,7 +629,6 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 		(result.CleanupError != nil && result.Value.CleanupScope != engine.ReceiveCleanupRuntime)
 	tr.retryableAfterInspection = rec.RetryableAfterInspection()
 	tr.nameAdjustmentsCount = result.Value.NameAdjustments.Count
-	tr.hasRetainedCheckpoint = !tr.receiveOpID.IsZero() && rec.Retention.HasRetainedOutput()
 	tr.itemFailures, tr.omittedItemFailures = projectReceiveItemFailures(result.Value.ItemFailures)
 	if rec.Retention == engine.ReceiveRetentionDiscarded {
 		// Discarded scratch .part files no longer exist on disk; report only
@@ -630,13 +645,18 @@ func (a *Application) settleReceiveTaskLocked(tr *receiveTransferRecord, result 
 	cleanupErr := receiveCleanupFailure(result)
 
 	a.applyReceiveOutcomeLocked(tr, result, primaryErr, cleanupErr)
+	tr.task = nil
+	tr.activeAdmission = 0
+	tr.bytesPerSecond = 0
+	a.detachTransferSessionLocked(tr)
+
 	if tr.continuation == ReceiveContinuationSourceChanged &&
 		tr.state != ReceiveTransferCancelled &&
 		tr.state != ReceiveTransferCompleted &&
 		a.isSingleFileTransferLocked(tr) {
 		a.markSingleFileSourceChangedLocked(tr.shareInstance, tr.sessionID, "transfer")
 	}
-	if tr.continuation == ReceiveContinuationShareStopped && tr.hasRetainedCheckpoint && !tr.needsInspection && tr.attention == "" {
+	if tr.continuation == ReceiveContinuationShareStopped {
 		a.retireStoppedTransferCheckpointLocked(tr)
 	}
 	a.scheduleRetainedRefreshLocked()

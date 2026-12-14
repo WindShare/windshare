@@ -202,6 +202,18 @@ impl<O: Observer> ShareLifecycle<O> {
         }
     }
 
+    /// A reservation can already be stopped by an administrator, even though it
+    /// has no durable record yet. A detached owner keeps the same authority.
+    pub const fn registration_attribution(&self) -> Option<crate::access::Attribution> {
+        match &self.state {
+            State::Reserved(pending) => Some(pending.attribution),
+            State::Activating(commit) => Some(commit.route.route.attribution()),
+            State::Published(published) => Some(published.route.attribution()),
+            State::Grace(grace) => Some(grace.route.attribution()),
+            State::Vacant | State::Stopping(_) | State::Stopped(_) => None,
+        }
+    }
+
     /// Returns the next absolute deadline. Expiry never cancels an outstanding
     /// durable write; ordered grace/STOP work follows its exact confirmation.
     pub const fn deadline(&self) -> Option<UnixMillis> {

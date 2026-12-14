@@ -248,8 +248,7 @@ func (recovery *ReceiverRecovery) waitForRetryWave(
 	if err != nil {
 		return err
 	}
-	delay, phase := recovery.localRetryDelay(started, attempt, last)
-	delay = recovery.scheduleWave(eligible, phase, delay, last)
+	delay := recovery.scheduleWave(eligible, recovery.retryPace(started, attempt))
 	if spec.window > 0 {
 		delay = min(delay, max(0, started.Add(spec.window).Sub(recovery.options.Clock.Now())))
 	}
@@ -381,19 +380,35 @@ func (recovery *ReceiverRecovery) recordFailure(endpoint string, err error) {
 	if err == nil {
 		return
 	}
+	retryable := receiverEndpointRetryable(err)
+	var backoff endpointBackoff
+	if retryable {
+		backoff = recovery.failureBackoff(err)
+	}
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	route := recovery.routeLocked(endpoint)
 	route.failed = true
-	if !receiverEndpointRetryable(err) {
+	if !retryable {
 		route.disabled = err
 		return
 	}
-	if delay := min(relayv2.RetryAfter(err), receiverMaximumRetryDelay); delay > 0 {
-		if until := recovery.options.Clock.Now().Add(delay); until.After(route.backoff.until) {
-			route.backoff = endpointBackoff{until: until, cause: err}
-		}
+	if !backoff.until.Before(route.backoff.until) {
+		route.backoff = backoff
 	}
+}
+
+// Sample congestion backoff once per real failure. A sibling waking the race
+// must neither redial this route early nor renew its wait. Server deadlines
+// remain a floor independent of local jitter.
+func (recovery *ReceiverRecovery) failureBackoff(err error) endpointBackoff {
+	delay := min(relayv2.RetryAfter(err), receiverMaximumRetryDelay)
+	if pressure, ok := errors.AsType[*framechannel.BandwidthWaitError](err); ok {
+		delay = max(delay, recovery.jitteredDelay(max(receiverSlowRetryDelay, pressure.RetryAfter)))
+		// The recovery owner outlives the retired channel held by Pressure.
+		err = &framechannel.BandwidthWaitError{Cause: pressure.Cause, RetryAfter: pressure.RetryAfter}
+	}
+	return endpointBackoff{until: recovery.options.Clock.Now().Add(delay), cause: err}
 }
 
 func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
@@ -413,29 +428,36 @@ func (recovery *ReceiverRecovery) begin(endpoint string) (uint32, error) {
 	return route.attempts, nil
 }
 
-// A wave can retry as soon as any eligible route can dial. Its siblings keep
-// their own absolute deadlines across initial races and session replacement.
-func (recovery *ReceiverRecovery) scheduleWave(endpoints []string, phase ReceiverRecoveryPhase, delay time.Duration, cause error) time.Duration {
+type receiverRetryPace struct {
+	phase ReceiverRecoveryPhase
+	delay time.Duration
+}
+
+// Ordinary failures share the wave's jittered pace. Endpoint-specific waits
+// and observations depend only on that endpoint's own failure.
+func (recovery *ReceiverRecovery) scheduleWave(endpoints []string, pace receiverRetryPace) time.Duration {
 	earliest := receiverMaximumRetryDelay
 	for _, endpoint := range endpoints {
-		wait := recovery.scheduleEndpointRetry(endpoint, phase, delay, nil, cause)
-		earliest = min(earliest, wait)
+		earliest = min(earliest, recovery.scheduleEndpointRetry(endpoint, pace, nil))
 	}
 	return earliest
 }
 
-func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, phase ReceiverRecoveryPhase, delay time.Duration, runtime *receiversession.Runtime, cause error) time.Duration {
+func (recovery *ReceiverRecovery) scheduleEndpointRetry(endpoint string, pace receiverRetryPace, runtime *receiversession.Runtime) time.Duration {
 	recovery.mu.Lock()
 	route := recovery.routeLocked(endpoint)
-	ordinal := route.attempts
-	if backoff := route.backoff; backoff.cause != nil {
-		if remaining := backoff.until.Sub(recovery.options.Clock.Now()); remaining > 0 {
-			delay, cause = max(delay, remaining), backoff.cause
-		}
-	}
+	ordinal, backoff := route.attempts, route.backoff
 	recovery.mu.Unlock()
-	recovery.observe(endpoint, ordinal, phase, delay, runtime, cause)
-	return delay
+
+	remaining := backoff.until.Sub(recovery.options.Clock.Now())
+	if _, busy := errors.AsType[*framechannel.BandwidthWaitError](backoff.cause); busy {
+		pace.phase = ReceiverRecoveryWaiting
+		pace.delay = max(0, remaining)
+	} else {
+		pace.delay = max(pace.delay, remaining)
+	}
+	recovery.observe(endpoint, ordinal, pace.phase, pace.delay, runtime, backoff.cause)
+	return pace.delay
 }
 
 func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase ReceiverRecoveryPhase, delay time.Duration, runtime *receiversession.Runtime, err error) {
@@ -462,19 +484,17 @@ func (recovery *ReceiverRecovery) observe(endpoint string, attempt uint32, phase
 	recovery.options.Observe(observation)
 }
 
-func (recovery *ReceiverRecovery) localRetryDelay(started time.Time, attempt uint32, cause error) (time.Duration, ReceiverRecoveryPhase) {
-	phase := ReceiverRecoveryRetrying
-	delay := min(receiverRetryDelay*time.Duration(uint64(1)<<min(attempt, 5)), receiverMaximumFastDelay)
+func (recovery *ReceiverRecovery) retryPace(started time.Time, attempt uint32) receiverRetryPace {
 	if !recovery.options.Clock.Now().Before(started.Add(recovery.options.FastWindow)) {
-		phase = ReceiverRecoveryWaiting
-		delay = receiverSlowRetryDelay
+		return receiverRetryPace{phase: ReceiverRecoveryWaiting, delay: recovery.jitteredDelay(receiverSlowRetryDelay)}
 	}
-	if pressure, ok := errors.AsType[*framechannel.BandwidthWaitError](cause); ok {
-		phase = ReceiverRecoveryWaiting
-		delay = max(receiverSlowRetryDelay, pressure.RetryAfter)
-	}
+	delay := min(receiverRetryDelay*time.Duration(uint64(1)<<min(attempt, 5)), receiverMaximumFastDelay)
+	return receiverRetryPace{phase: ReceiverRecoveryRetrying, delay: recovery.jitteredDelay(delay)}
+}
+
+func (recovery *ReceiverRecovery) jitteredDelay(delay time.Duration) time.Duration {
 	delay = min(delay, receiverMaximumRetryDelay)
 	// A supplied jitter source cannot introduce an immediate busy loop or
 	// bypass the bounded retry interval.
-	return min(max(recovery.options.Jitter(delay), delay/2), receiverMaximumRetryDelay), phase
+	return min(max(recovery.options.Jitter(delay), delay/2), receiverMaximumRetryDelay)
 }

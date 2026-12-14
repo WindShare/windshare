@@ -1,15 +1,20 @@
 # Native output
 
-Windows, Linux, and macOS share one best-effort resume lifecycle in `osfs/internal/output`. All private scratch state lives under `<destination>/.windshare-tmp/<operation-id>/`, keeping user output trees free of sidecar identity files. Platform files supply atomic no-replace publication (`renameat2`/`renameatx_np`/`NtSetInformationFile`), exclusive OS locks (`flock`/`LockFileEx`), no-follow directory traversal, and handle-bound timestamps. Recovery does not require hard links, filesystem-specific object IDs, or extended attributes.
+Windows, Linux, and macOS share one best-effort resume lifecycle in `osfs/internal/output`. Partial data and the task journal live under `<destination>/.windshare-tmp/<operation-id>/`. Platform files supply atomic no-replace publication (`renameat2`/`renameatx_np`/`NtSetInformationFile`), exclusive OS locks (`flock`/`LockFileEx`), no-follow directory traversal, and handle-bound timestamps. Publication verifies the staging entry against the open writer. Windows renames the verified handle. Unix checks the entry before rename and the destination afterward. A displaced stage blocks that file without a receipt. Recovery requires no hard links or extended attributes. A busy or unreadable result folder leaves the task resumable.
+
+Reserved result folders use a native ID (on Windows, the volume serial and full 128-bit file ID when available). Linux FAT/exFAT and Windows directories without a usable ID, including ReFS with only a legacy index, use one temporary `.windshare-tmp.<reservation-id>.root` marker. Keep it with the folder until completion or discard. Restoring the original folder and evidence resolves a conflict. Cleanup removes only a matching marker.
 
 Two-level locking coordinates concurrent receivers: a short-lived destination-container lock (`flock` on the destination directory on Unix; a container-identity `Local\` named mutex on Windows) serializes `.windshare-tmp` lookup, creation, and removal without leaving lock files behind, while each active task holds an exclusive `<operation-id>/task.lock` that the kernel releases automatically on crash.
 
 Each operation keeps an append-only, CRC32-checksummed `state.log` (automatically compacted as records churn) recording the frozen intent, compatible-name mappings, partial range progress, and delivery receipts. Continuation skips files already delivered by that task even if their public copies were moved, deleted, replaced, or the source changed. Reopening a source file reuses partial ranges when comparison metadata agrees and blocks only affected files on observed change or unavailable evidence.
 
+Resuming a private `.part` checks size bounds and bounded content samples. Invalid stages are redownloaded without rereading the full payload. After a rename without a delivery receipt, recovery requires matching samples and a persistent native ID (on Linux, filesystem ID, inode and reported birth time). Without that evidence, an occupied destination is a collision.
+
 Durability is tiered by file size to avoid small-file I/O amplification while protecting large transfers across restarts:
 
-- **Small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, closed, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
+- **One-shot small files (`< 8 MiB`)**: staged in `.windshare-tmp/<op>/`, published via one atomic no-replace rename with zero per-file `fsync`, and logged to `state.log` (flushed in batches every 64 files / 2 seconds and on pause/exit).
 - **Large files (`>= 8 MiB`)**: range checkpoints flush `.part` data before updating `state.log` on `Accept` once 8 MiB accumulates or 2 seconds elapse since the previous checkpoint, and on explicit checkpoint/pause/commit (no background idle timer).
+- **Guarded retries** after a stage was displaced or a pending publication went missing require exclusive creation. The first write checkpoints the new stage immediately. Empty files use the publishing intent instead.
 
 `get` automatically continues a matching task. `get --redownload` reserves a separate collision-safe destination and leaves the original continuation target intact; `resume retry --operation <id>` selects either task. Completion or `resume discard` removes `.windshare-tmp/<op>/` (and `.windshare-tmp/` when empty) while preserving all published and unrelated files in the destination.
 

@@ -30,6 +30,7 @@ const (
 	RevisionCodeDrift                uint16 = 0x3007
 	RevisionCodeInvalidLease         uint16 = 0x3008
 	RevisionCodeBusy                 uint16 = 0x3009
+	RevisionCodeUnavailable          uint16 = protocolsession.RevisionOperationCodeUnavailable
 
 	BlockCodeInvalidRef       uint16 = 0x4001
 	BlockCodeOutOfRange       uint16 = 0x4002
@@ -130,7 +131,7 @@ type RevisionFailure struct {
 }
 
 func NewRevisionFailure(code uint16, retryable bool, retryAfter time.Duration) (RevisionFailure, error) {
-	if code < RevisionCodeStale || code > RevisionCodeBusy {
+	if code < RevisionCodeStale || code > RevisionCodeUnavailable {
 		return RevisionFailure{}, errors.New("revision failure code is outside its scope")
 	}
 	if retryable && (retryAfter < MinRevisionFailureRetryAfter ||

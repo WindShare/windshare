@@ -18,6 +18,7 @@ import { EMPTY_PROGRESS } from '../../src/ui/model'
 import { presentReceiveOutput } from '../../src/ui/output'
 import { FakeDirectoryHandle, FakeFileHandle, MemoryReceiveStore } from '../output/fsa-fixture'
 import { makeShareFixture } from '../transfer/share-fixture'
+import { makeFileEntry, waitForSnapshot } from './receive-coordinator-fixture'
 
 function gate() {
   let resolve!: () => void
@@ -25,12 +26,14 @@ function gate() {
   return { promise, resolve }
 }
 
-function fixture(picker?: () => Promise<FileSystemDirectoryHandle>) {
+function fixture(
+  picker?: () => Promise<FileSystemDirectoryHandle>,
+  source = makeShareFixture([{ seed: 42, name: 'data.bin', bytes: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8) }]),
+) {
   const memory = new MemoryReceiveStore()
   const close = vi.fn(() => { memory.events.push('db.close') })
   const store = Object.assign(memory, { close }) as unknown as ReceiveStore
   vi.spyOn(ReceiveStore, 'open').mockResolvedValue(store)
-  const source = makeShareFixture([{ seed: 42, name: 'data.bin', bytes: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8) }])
   const parent = new FakeDirectoryHandle('Downloads', memory.events)
   const connection = new ReceiverConnectionState()
   const waiting = gate()
@@ -361,6 +364,41 @@ describe('receive session shutdown', () => {
     const file = backend === 'fsa' ? await f.parent.getFileHandle('data.bin')
       : await (await root.getDirectoryHandle('windshare-tasks')).getFileHandle(task.taskId + '.part')
     expect([...file.bytes]).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+    await reopened.dispose()
+  })
+
+  it('reopens a multi-file task with its original discovery hints after the draft is gone', async () => {
+    const files = [42, 43].map(seed => ({ seed, name: seed + '.bin', bytes: new Uint8Array(8).fill(seed) }))
+    const f = fixture(undefined, makeShareFixture(files))
+    const root = f.source.descriptor.syntheticRootId
+    const selection = new SelectionPolicy(false)
+    const entries = files.map(file => makeFileEntry(file.seed, file.name, 8n))
+    for (const entry of entries) selection.set(entry, [root], true)
+    const share = {
+      ...f.share, selection,
+      inspectSelection: async () => ({
+        kind: 'tree', suggestedName: 'Pair', rootPath: [], knownFileCount: 2, knownBytes: 16n, complete: true,
+      }),
+    } as unknown as JoinedBrowserShare
+    const receive = f.coordinator({ currentJoinedShare: () => share })
+    receive.refreshOffers(share)
+    await waitForSnapshot(receive, s => s.offers?.kind === 'ready')
+    expect(receive.startDownload('fsa:tree')).toBe(true)
+    await f.waiting.promise
+    receive.performActiveAction('pause')
+    await receive.dispose()
+
+    f.reconnect()
+    const jobs = vi.spyOn(f.share, 'createTransferJob')
+    const reopened = f.coordinator()
+    await reopened.loadRetained()
+    const task = reopened.getSnapshot().retained.tasks[0]!
+    expect(task.lifecycle.kind).toBe('paused')
+    reopened.performRetainedAction(task, 'continue')
+    const finished = await waitForSnapshot(reopened, s => s.lifecycle?.kind === 'saved')
+    expect(finished.lifecycle).toMatchObject({ savedFiles: 2n, savedBytes: 16n })
+    const restored = jobs.mock.calls[0]?.[2]?.selection
+    for (const entry of entries) expect(restored?.parentAncestryHint(entry.idText)).toEqual([root])
     await reopened.dispose()
   })
 

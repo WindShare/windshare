@@ -796,7 +796,7 @@ describe('FSA completed-file verification conflict settlement', () => {
     const bundleDir = truncCase.parent.children.get('Bundle') as FakeDirectoryHandle
     const fileA = bundleDir.children.get('a.bin') as FakeFileHandle
     const writableBefore = fileA.writableCalls.length
-    // Truncate to 0 bytes with mtime inside [reservedAtMs, reopenedAtMs], which would otherwise match isUncommittedEmptyPlaceholder.
+    // Truncate to 0 bytes with mtime inside [reservedAtMs, reopenedAtMs], which would otherwise qualify for reclamation.
     fileA.overwriteExternally(new Uint8Array(0), Date.now())
 
     const run2 = await reopenFSASession({ task: truncCase.paused, store: truncCase.store, allowPermissionPrompt: false })

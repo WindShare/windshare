@@ -33,6 +33,7 @@ import {
   createTaskId,
   discoveryPathHintsForArtifact,
   policyFromSelectionSpec,
+  selectionForResume,
   selectionKey,
   selectionSpecFromPolicy,
   type SelectionSpec,
@@ -624,7 +625,8 @@ export class ReceiveCoordinator {
     const taskId = createTaskId()
     const initial = initialReceiveState(taskId)
     const taskInput: StartBackendTaskInput = Object.freeze({
-      taskId, selection: spec, selectionKey: key, artifact: choice.artifact, lifecycle: initial,
+      taskId, selectionKey: key, artifact: choice.artifact, lifecycle: initial,
+      selection: choice.resumeSupport === 'none' ? spec : selectionForResume(spec, selection),
       ...(display === undefined ? {} : { display }),
     })
 

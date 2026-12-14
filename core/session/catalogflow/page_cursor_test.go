@@ -386,6 +386,10 @@ func TestPageCursorRejectsMutatedIdentityAndSuccessfulFetchAfterClose(t *testing
 }
 
 func TestPageCursorSharesTheClientConcurrencyBudget(t *testing.T) {
+	synctest.Test(t, testPageCursorSharesTheClientConcurrencyBudget)
+}
+
+func testPageCursorSharesTheClientConcurrencyBudget(t *testing.T) {
 	instance := shareInstance(t, 77)
 	firstDirectory := directoryID(t, 78)
 	secondDirectory := directoryID(t, 79)
@@ -415,10 +419,28 @@ func TestPageCursorSharesTheClientConcurrencyBudget(t *testing.T) {
 		done <- nextErr
 	}()
 	<-started
-	if _, _, err := second.Next(context.Background()); !errors.Is(err, ErrClientBudget) {
-		t.Fatalf("second cursor admission = %v", err)
+	waitNext := func(ctx context.Context) <-chan error {
+		result := make(chan error, 1)
+		go func() { _, _, err := second.Next(ctx); result <- err }()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			t.Fatalf("second cursor did not wait: %v", err)
+		default:
+		}
+		return result
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	waiting := waitNext(ctx)
+	cancel()
+	if err := <-waiting; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled wait: %v", err)
+	}
+	waiting = waitNext(context.Background())
 	client.Stop()
+	if err := <-waiting; !errors.Is(err, ErrClientClosed) {
+		t.Fatalf("stopped wait: %v", err)
+	}
 	if err := <-done; !errors.Is(err, ErrClientClosed) || errors.Is(err, context.Canceled) {
 		t.Fatalf("stopped fetch = %v, want ErrClientClosed without context.Canceled", err)
 	}

@@ -188,6 +188,24 @@
           "accepted": false
         },
         {
+          "name": "escaped-space-path",
+          "relayBaseUrl": "https://relay.example/my%20team",
+          "accepted": true,
+          "dialEndpoint": "wss://relay.example/my%20team/v2/ws",
+          "relayIdentityEndpoint": "wss://relay.example/my%20team/v2/ws",
+          "relayIdentityB64": "DV28b/Gf88b99umC1018WWS/naoLWL0hQ2vHR2zakpk="
+        },
+        {
+          "name": "empty-port",
+          "relayBaseUrl": "https://relay.example:",
+          "accepted": false
+        },
+        {
+          "name": "empty-port-ipv6",
+          "relayBaseUrl": "https://[::1]:",
+          "accepted": false
+        },
+        {
           "name": "userinfo",
           "relayBaseUrl": "https://user:pass@relay.example/base",
           "accepted": false
@@ -205,6 +223,21 @@
         {
           "name": "boundary-whitespace",
           "relayBaseUrl": " https://relay.example",
+          "accepted": false
+        },
+        {
+          "name": "interior-space-path",
+          "relayBaseUrl": "https://relay.example/my team",
+          "accepted": false
+        },
+        {
+          "name": "interior-nbsp-path",
+          "relayBaseUrl": "https://relay.example/a b",
+          "accepted": false
+        },
+        {
+          "name": "interior-bom-path",
+          "relayBaseUrl": "https://relay.example/﻿/team",
           "accepted": false
         },
         {

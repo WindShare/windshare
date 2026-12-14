@@ -53,6 +53,19 @@ export class AccessObject extends DurableObject {
       )].map(row => row.name);
       return Response.json({ indexes, ddlCount: this.ddlCount });
     }
+    if (path === '/__test/registrations') {
+      return Response.json([...this.ctx.storage.sql.exec(
+        'SELECT credential,share,generation FROM credential_shares ORDER BY share,credential')]);
+    }
+    if (path === '/__test/hold-retirement') {
+      this.holdRetirement = true;
+      return new Response('ok');
+    }
+    if (path === '/internal/retire' && this.holdRetirement) {
+      this.held = await request.json();
+      return new Response('injected failure', { status: 503 });
+    }
+    if (path === '/__test/held') return Response.json(this.held ?? null);
     if (path === '/__test/queue') {
       return Response.json([...this.ctx.storage.sql.exec(
         'SELECT credential,share,next_attempt FROM termination_queue ORDER BY next_attempt,credential,share')]);
@@ -81,6 +94,10 @@ export class ShareRelayObject extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.rust = new RustShare(ctx, env); }
   async fetch(request) {
     const path = new URL(request.url).pathname;
+    if (path === '/__test/alarm') {
+      await this.ctx.storage.deleteAlarm();
+      return this.rust.alarm();
+    }
     if (path === '/__test/fail-termination') {
       await this.ctx.storage.put('fail_termination', true);
       return new Response('ok');

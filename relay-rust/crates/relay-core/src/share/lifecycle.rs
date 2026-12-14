@@ -10,6 +10,11 @@ use crate::{
 use alloc::{boxed::Box, vec::Vec};
 
 impl<O: Observer> ShareRelay<O> {
+    /// Which registration can still be affected by administrative termination.
+    pub const fn registration_attribution(&self) -> Option<crate::access::Attribution> {
+        self.lifecycle.registration_attribution()
+    }
+
     pub(super) fn lifecycle_event(
         &mut self,
         event: Event<'_>,

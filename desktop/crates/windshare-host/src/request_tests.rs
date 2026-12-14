@@ -1,4 +1,4 @@
-use super::{Command, SetupInput};
+use super::{Command, CommandValidationError, SetupInput};
 use crate::{AccountCommand, PreferenceEdit, RelayOperation, supershare::SuperShareInput};
 
 #[test]
@@ -335,16 +335,10 @@ fn oversized_validation_tailors_failure_code_and_message_to_command_kind() {
         operation_id: "share:1".into(),
         paths: oversized_paths.clone(),
     };
-    let create_error = create
-        .validate()
-        .expect_err("oversized create must fail")
-        .into_failure();
     assert_eq!(
-        create_error.code,
-        crate::Failure::CODE_SHARE_SELECTION_TOO_LARGE
+        create.validate(),
+        Err(CommandValidationError::RequestTooLarge)
     );
-    assert!(create_error.message.contains("share"));
-    assert!(!create_error.message.contains("download"));
 
     let receive_download = Command::ReceiveDownload {
         operation_id: "receive:1".into(),

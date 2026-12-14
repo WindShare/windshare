@@ -12,6 +12,16 @@ func resolveContainerTarget(string, os.FileInfo, func(string) (os.FileInfo, erro
 	return "", nil, ErrUnsupportedOutput
 }
 
+func nativePublicationIdentity(*os.File) (nativeObjectID, error) {
+	return "", ErrUnsupportedOutput
+}
+
+func resultIdentityFor(*Dir) (resultRootIdentity, error) {
+	return resultRootIdentity{}, ErrUnsupportedOutput
+}
+
+func unlinkVerifiedFile(*Dir, string, *os.File) error { return ErrUnsupportedOutput }
+
 func openDirHandle(string) (*Dir, error)                      { return nil, ErrUnsupportedOutput }
 func openVerifiedDirHandle(string, os.FileInfo) (*Dir, error) { return nil, ErrUnsupportedOutput }
 func openChildDir(*Dir, string) (*Dir, error)                 { return nil, ErrUnsupportedOutput }
@@ -31,6 +41,7 @@ func setFileModifiedTime(*os.File, time.Time) error                             
 func setDirModifiedTime(*Dir, time.Time) error                                  { return ErrUnsupportedOutput }
 func acquireDirLock(*Dir) (*DirLock, error)                                     { return nil, ErrUnsupportedOutput }
 func lockFile(*os.File) (func() error, error)                                   { return nil, ErrUnsupportedOutput }
-func renameFileNoReplace(*Dir, string, *Dir, string, bool) error                { return ErrUnsupportedOutput }
+func replaceChild(*Dir, string, string) error                                   { return ErrUnsupportedOutput }
+func (*stagedFile) publishNoReplace(*Dir, string) error                         { return ErrUnsupportedOutput }
 func classifyPlatformError(error) (NativeErrorClass, bool)                      { return 0, false }
 func classifyPlatformBindingError(error, bool) (DestinationBindingReason, bool) { return 0, false }

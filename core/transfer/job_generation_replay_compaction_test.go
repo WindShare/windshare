@@ -42,6 +42,66 @@ func pagedJobSnapshot(
 	return snapshot
 }
 
+func TestPendingChildDirectoriesBoundStorageWhileReturningEachDebit(t *testing.T) {
+	share := transferID[catalog.ShareInstance](0x71)
+	root := transferID[catalog.DirectoryID](0x72)
+	names := []string{"a", "bb", "ccc", "d", "ee", "fff", "g", "hh", "iii"}
+	var entries []catalog.Entry
+	var wantDebit uint64
+	for i, name := range names {
+		entries = append(entries, jobDirectoryEntry(t, transferID[catalog.DirectoryID](byte(i+1)), name))
+		wantDebit += retainedChildDirectoryMemoryBytes(retainedChildDirectory{name: name})
+	}
+	snapshot := pagedJobSnapshot(t, share, root, 1, entries[:4], entries[4:])
+	budget := snapshotRetainedBytes(snapshot)
+	rules, err := NewSelectionRules(true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := incrementalDirectoryDiscovery{
+		run:                     &jobRun{job: &TransferJob{rules: rules}},
+		request:                 incrementalDirectoryRequest{directory: root, selected: true},
+		retainedPages:           snapshot.Pages(),
+		debitedReplayCacheBytes: budget,
+	}
+	pending := discovery.compactRetainedDirectories()
+	if pending.remaining() != len(names) {
+		t.Fatalf("compacted %d children, want %d", pending.remaining(), len(names))
+	}
+
+	// Tracking the last slot detects reslicing or clipping, both of which can
+	// lower the visible capacity without releasing the original allocation.
+	last := &pending.entries[len(pending.entries)-1]
+	slots := cap(pending.entries)
+	for i, name := range names {
+		child := pending.pop()
+		if child.name != name {
+			t.Fatalf("child %d = %q, want %q", i, child.name, name)
+		}
+		wantDebit -= retainedChildDirectoryMemoryBytes(child)
+		if discovery.debitedReplayCacheBytes != wantDebit || discovery.run.replayCacheRemaining != budget-wantDebit {
+			t.Fatalf("after %q: debited=%d remaining=%d, want %d and %d", name,
+				discovery.debitedReplayCacheBytes, discovery.run.replayCacheRemaining, wantDebit, budget-wantDebit)
+		}
+		remaining := len(names) - i - 1
+		if pending.remaining() != remaining {
+			t.Fatalf("after %q: %d pending, want %d", name, pending.remaining(), remaining)
+		}
+		if remaining == 0 {
+			if pending.entries != nil {
+				t.Fatal("last child still pins the directory array")
+			}
+			break
+		}
+		if nextLast := &pending.entries[len(pending.entries)-1]; nextLast != last {
+			last, slots = nextLast, cap(pending.entries)
+		}
+		if slots > 2*remaining {
+			t.Fatalf("after %q: holding %d slots for %d pending children", name, slots, remaining)
+		}
+	}
+}
+
 func TestTransferJobReclaimsMixedPageDeadFilesBeforeDirectoryReplay(t *testing.T) {
 	share := transferID[catalog.ShareInstance](0xd8)
 	root := transferID[catalog.DirectoryID](0xd9)

@@ -123,12 +123,10 @@ export interface MissingSelectionTarget {
   readonly idText: string
 }
 
-export interface TraversableFrame {
-  readonly id: Uint8Array
-  readonly idText: string
-  readonly path: readonly string[]
-  readonly ancestry: readonly string[]
+export interface DiscoveryFrame {
+  readonly node: DirectoryChainNode
   readonly selected: boolean
+  readonly resume?: DeferredDirectoryScan
 }
 
 export interface DeferredDirectoryScan {
@@ -144,7 +142,7 @@ interface PositiveTarget {
 /**
  * Tracks unmatched positive (`selected: true`) overrides across authenticated pages.
  * Catalog node IDs are unique within a share, so once every positive override is
- * observed, no unselected directory can contain another selected node. Draft
+ * observed, no unselected directory can contain another selected node. Parent
  * ancestry paths act only as search-priority hints; every traversed edge is still
  * verified against authenticated pages and fallback directories remain eligible
  * while any target is unmatched.
@@ -153,15 +151,15 @@ export class SelectionDiscoveryTracker {
   readonly #remaining = new Map<string, PositiveTarget>()
 
   constructor(selection: FrozenSelectionPolicy, syntheticRootId: string) {
-    const hints = buildParentAncestryHints(selection, syntheticRootId)
     for (const rule of selection.canonicalRules) {
       if (!rule.selected) continue
       const idText = encodeBase64Url(rule.id)
       // Discovery always begins at the synthetic root itself.
       if (rule.kind === 'directory' && idText === syntheticRootId) continue
+      const hint = selection.parentAncestryHint(idText)
       this.#remaining.set(idText, {
         kind: rule.kind,
-        parentAncestry: hints.get(ruleHintKey(rule.kind, idText)),
+        parentAncestry: hint?.[0] === syntheticRootId ? hint : undefined,
       })
     }
   }
@@ -171,7 +169,7 @@ export class SelectionDiscoveryTracker {
   }
 
   /**
-   * Returns true when every unmatched positive override carries a draft
+   * Returns true when every unmatched positive override carries a
    * parent-ancestry hint so guided scans can defer unhinted sibling folders
    * unless a hint proves stale.
    */
@@ -253,15 +251,6 @@ export class SelectionDiscoveryTracker {
   }
 }
 
-export interface QueueableDiscoveryFrame {
-  readonly selected: boolean
-}
-
-export interface DiscoveryQueuesOptions<T extends QueueableDiscoveryFrame> {
-  readonly fallbackOrder?: 'fifo' | 'lifo'
-  readonly ancestryOf: (frame: T) => readonly string[]
-}
-
 const FIFO_COMPACT_HEAD_THRESHOLD = 64
 
 class FifoQueue<T> {
@@ -299,20 +288,18 @@ class FifoQueue<T> {
   }
 }
 
-export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
+export class DiscoveryQueues {
   readonly #fallbackOrder: 'fifo' | 'lifo'
-  readonly #ancestryOf: (frame: T) => readonly string[]
-  readonly #guided: T[] = []
-  readonly #selected = new FifoQueue<T>()
-  readonly #fallbackFifo = new FifoQueue<T>()
-  readonly #fallbackStack: T[] = []
+  readonly #guided: DiscoveryFrame[] = []
+  readonly #selected = new FifoQueue<DiscoveryFrame>()
+  readonly #fallbackFifo = new FifoQueue<DiscoveryFrame>()
+  readonly #fallbackStack: DiscoveryFrame[] = []
 
-  constructor(options: DiscoveryQueuesOptions<T>) {
-    this.#fallbackOrder = options.fallbackOrder ?? 'fifo'
-    this.#ancestryOf = options.ancestryOf
+  constructor(fallbackOrder: 'fifo' | 'lifo') {
+    this.#fallbackOrder = fallbackOrder
   }
 
-  enqueue(frame: T, hinted: boolean): void {
+  enqueue(frame: DiscoveryFrame, hinted: boolean): void {
     if (hinted) {
       this.#guided.push(frame)
     } else if (frame.selected) {
@@ -326,7 +313,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
    * Queues a directory's fallback children in canonical visit order while
    * keeping LIFO DFS stacks bounded to active tree depth rather than full width.
    */
-  enqueueFallbackBatch(frames: readonly T[]): void {
+  enqueueFallbackBatch(frames: readonly DiscoveryFrame[]): void {
     if (this.#fallbackOrder === 'lifo') {
       for (let index = frames.length - 1; index >= 0; index -= 1) {
         this.#fallbackStack.push(frames[index]!)
@@ -342,11 +329,11 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
    * Queues an incomplete directory scan strictly behind guided and selected work
    * so it only resumes if hints fail to resolve every positive target.
    */
-  deferFallback(frame: T): void {
+  deferFallback(frame: DiscoveryFrame): void {
     this.#pushFallback(frame)
   }
 
-  next(tracker: SelectionDiscoveryTracker): { readonly frame: T; readonly guided: boolean } | undefined {
+  next(tracker: SelectionDiscoveryTracker): { readonly frame: DiscoveryFrame; readonly guided: boolean } | undefined {
     const guided = this.#nextGuided(tracker)
     if (guided !== undefined) return { frame: guided, guided: true }
     const selected = this.#selected.shift()
@@ -362,7 +349,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
 
   forEachPendingFrame(
     tracker: SelectionDiscoveryTracker,
-    visit: (frame: T) => void,
+    visit: (frame: DiscoveryFrame) => void,
   ): void {
     for (const frame of this.#guided) {
       if (frame.selected || tracker.hasRemainingTargets) visit(frame)
@@ -377,7 +364,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
     }
   }
 
-  #pushFallback(frame: T): void {
+  #pushFallback(frame: DiscoveryFrame): void {
     if (this.#fallbackOrder === 'lifo') {
       this.#fallbackStack.push(frame)
     } else {
@@ -385,7 +372,7 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
     }
   }
 
-  #popFallback(): T | undefined {
+  #popFallback(): DiscoveryFrame | undefined {
     return this.#fallbackOrder === 'lifo'
       ? this.#fallbackStack.pop()
       : this.#fallbackFifo.shift()
@@ -396,10 +383,10 @@ export class DiscoveryQueues<T extends QueueableDiscoveryFrame> {
     this.#fallbackFifo.clear()
   }
 
-  #nextGuided(tracker: SelectionDiscoveryTracker): T | undefined {
+  #nextGuided(tracker: SelectionDiscoveryTracker): DiscoveryFrame | undefined {
     while (this.#guided.length > 0) {
       const frame = this.#guided.pop()!
-      if (tracker.isHintedDirectory(this.#ancestryOf(frame))) return frame
+      if (tracker.isHintedDirectory(directoryChainAncestry(frame.node))) return frame
       if (frame.selected) {
         this.#selected.push(frame)
       } else if (tracker.hasRemainingTargets) {
@@ -427,37 +414,4 @@ export function shouldTraverseDirectory(
 ): boolean {
   if (selected) return true
   return tracker.hasRemainingTargets && selection.shouldDiscover(directoryId, parentAncestry)
-}
-
-function ruleHintKey(kind: 'directory' | 'file', idText: string): string {
-  return `${kind}:${idText}`
-}
-
-function buildParentAncestryHints(
-  selection: FrozenSelectionPolicy,
-  syntheticRootId: string,
-): Map<string, readonly string[]> {
-  const hints = new Map<string, readonly string[]>()
-  if (selection.draftRules === undefined) return hints
-  for (const rule of selection.draftRules) {
-    if (!rule.selected) continue
-    const idText = encodeBase64Url(rule.id)
-    const parentAncestry = normalizeParentAncestry(rule.kind, idText, rule.ancestry, syntheticRootId)
-    if (parentAncestry !== undefined) {
-      hints.set(ruleHintKey(rule.kind, idText), parentAncestry)
-    }
-  }
-  return hints
-}
-
-function normalizeParentAncestry(
-  kind: 'directory' | 'file',
-  idText: string,
-  ancestry: readonly string[],
-  syntheticRootId: string,
-): readonly string[] | undefined {
-  if (ancestry.length === 0 || ancestry[0] !== syntheticRootId) return undefined
-  if (kind === 'file') return ancestry
-  if (ancestry.length < 2 || ancestry.at(-1) !== idText) return undefined
-  return ancestry.slice(0, -1)
 }

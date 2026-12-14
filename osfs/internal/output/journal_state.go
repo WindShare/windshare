@@ -39,12 +39,13 @@ type journalRecord struct {
 	Kind string `json:"k"`
 
 	// Meta record ("meta")
-	Intent          json.RawMessage `json:"intent,omitempty"`
-	SelectionDigest string          `json:"sel,omitempty"`
-	Redownload      bool            `json:"redl,omitempty"`
-	Lifecycle       string          `json:"life,omitempty"`
-	Attention       string          `json:"attn,omitempty"`
-	StateGen        uint64          `json:"sgen,omitempty"`
+	Intent          json.RawMessage    `json:"intent,omitempty"`
+	SelectionDigest string             `json:"sel,omitempty"`
+	Redownload      bool               `json:"redl,omitempty"`
+	ResultRoot      resultRootIdentity `json:"result_root,omitzero"`
+	Lifecycle       string             `json:"life,omitempty"`
+	Attention       string             `json:"attn,omitempty"`
+	StateGen        uint64             `json:"sgen,omitempty"`
 
 	// Name mapping record ("name")
 	LogicalPath       string `json:"lpath,omitempty"`
@@ -53,16 +54,17 @@ type journalRecord struct {
 	Directory         bool   `json:"dir,omitempty"`
 
 	// File state records ("partial", "publishing", "delivered", "retired")
-	FileID        string          `json:"fid,omitempty"`
-	Path          string          `json:"path,omitempty"`
-	Revision      string          `json:"rev,omitempty"`
-	Metadata      string          `json:"meta,omitempty"`
-	ExactSize     uint64          `json:"size,omitempty"`
-	PartName      string          `json:"part,omitempty"`
-	Ranges        []content.Range `json:"ranges,omitempty"`
-	CheckpointGen uint64          `json:"cgen,omitempty"`
-	BlockedReason uint16          `json:"blk,omitempty"`
-	Fingerprint   string          `json:"fp,omitempty"`
+	FileID              string          `json:"fid,omitempty"`
+	Path                string          `json:"path,omitempty"`
+	Revision            string          `json:"rev,omitempty"`
+	Metadata            string          `json:"meta,omitempty"`
+	ExactSize           uint64          `json:"size,omitempty"`
+	PartName            string          `json:"part,omitempty"`
+	Ranges              []content.Range `json:"ranges,omitempty"`
+	CheckpointGen       uint64          `json:"cgen,omitempty"`
+	BlockedReason       uint16          `json:"blk,omitempty"`
+	Fingerprint         string          `json:"fp,omitempty"`
+	PublicationIdentity nativeObjectID  `json:"pub_id,omitempty"`
 }
 
 // taskHeader holds the immutable creation fields persisted on the first record
@@ -70,18 +72,17 @@ type journalRecord struct {
 // fields (Lifecycle, Attention, StateGen) can be updated by later records and
 // are excluded here so header-only readers cannot observe stale state.
 type taskHeader struct {
+	ResultRoot      resultRootIdentity
 	Intent          transfer.ReceiveIntent
 	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
 	Redownload      bool
 }
 
 type taskMeta struct {
-	Intent          transfer.ReceiveIntent
-	SelectionDigest [transfer.SelectionSpecDigestBytes]byte
-	Redownload      bool
-	Lifecycle       string
-	Attention       AttentionReason
-	StateGen        uint64
+	taskHeader
+	Lifecycle string
+	Attention AttentionReason
+	StateGen  uint64
 }
 
 type partialEntry struct {
@@ -97,19 +98,41 @@ type partialEntry struct {
 	Fingerprint   [stageFingerprintBytes]byte
 }
 
+func newPartialEntry(binding transfer.MaterializedFileBinding, path, partName string) partialEntry {
+	desc := binding.Descriptor()
+	return partialEntry{
+		FileID: desc.FileID(), Path: path, PartName: partName,
+		Revision: desc.FileRevision(), Metadata: desc.SourceMetadata(), ExactSize: desc.ExactSize(),
+	}
+}
+
+// Generation zero has no checkpoint. Its part name is a guarded slot, not
+// evidence that any file found there belongs to this download.
+func (p partialEntry) requiresExclusiveCreate() bool {
+	switch p.BlockedReason {
+	case transfer.ItemBlockOwnedObjectUnknown, transfer.ItemBlockPublicationAmbiguous:
+		return true
+	case 0:
+		return p.CheckpointGen == 0 && len(p.Ranges) == 0
+	default:
+		return false
+	}
+}
+
 // publishingEntry records a completed staged file just before its no-replace
 // rename so restart recovery can reconcile a lost delivery receipt without
 // re-downloading or overwriting a foreign destination file.
 type publishingEntry struct {
-	FileID        catalog.FileID
-	Path          string
-	Revision      content.FileRevision
-	Metadata      content.SourceMetadata
-	ExactSize     uint64
-	PartName      string
-	CheckpointGen uint64
-	BlockedReason transfer.ItemBlockReason
-	Fingerprint   [stageFingerprintBytes]byte
+	FileID              catalog.FileID
+	Path                string
+	Revision            content.FileRevision
+	Metadata            content.SourceMetadata
+	ExactSize           uint64
+	PartName            string
+	CheckpointGen       uint64
+	BlockedReason       transfer.ItemBlockReason
+	Fingerprint         [stageFingerprintBytes]byte
+	PublicationIdentity nativeObjectID
 }
 
 type deliveredEntry struct {
@@ -160,6 +183,23 @@ func (s *journalState) apply(rec journalRecord) error {
 	}
 }
 
+// The chosen evidence is immutable. Reject mixed or absent methods rather
+// than letting a damaged header silently downgrade a directory reservation.
+func (id resultRootIdentity) validFor(kind receivecontract.ContainerEntryKind) bool {
+	switch kind {
+	case receivecontract.ContainerEntrySingleFile:
+		return id == (resultRootIdentity{})
+	case receivecontract.ContainerEntryResultRoot:
+		switch id.Method {
+		case rootByNativeID:
+			return id.NativeID.valid()
+		case rootByMarker, rootByReservation:
+			return id.NativeID == ""
+		}
+	}
+	return false
+}
+
 func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 	if rec.Kind != "meta" || len(rec.Intent) == 0 || rec.StateGen == 0 {
 		return taskHeader{}, fmt.Errorf("%w: missing meta header", errJournalCorrupt)
@@ -168,7 +208,12 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 	if err := json.Unmarshal(rec.Intent, &intent); err != nil {
 		return taskHeader{}, fmt.Errorf("%w: decode intent: %w", errJournalCorrupt, err)
 	}
+	res, _ := intent.MaterializationPlan().DestinationReservation()
+	if !rec.ResultRoot.validFor(res.EntryKind()) {
+		return taskHeader{}, fmt.Errorf("%w: invalid result root identity", errJournalCorrupt)
+	}
 	return taskHeader{
+		ResultRoot:      rec.ResultRoot,
 		Intent:          intent,
 		SelectionDigest: intent.SelectionSpec().Digest(),
 		Redownload:      rec.Redownload,
@@ -177,9 +222,7 @@ func decodeTaskHeader(rec journalRecord) (taskHeader, error) {
 
 func (s *journalState) applyMeta(rec journalRecord) error {
 	if len(rec.Intent) > 0 {
-		// Creation fields (Intent, SelectionDigest, Redownload) are immutable
-		// once established on the first record so header-only scans and full
-		// replays can never disagree about operation identity or reservations.
+		// Header-only scans and full replays must agree about ownership.
 		if s.hasMeta {
 			return fmt.Errorf("%w: duplicate meta intent", errJournalCorrupt)
 		}
@@ -187,9 +230,7 @@ func (s *journalState) applyMeta(rec journalRecord) error {
 		if err != nil {
 			return err
 		}
-		s.meta.Intent = header.Intent
-		s.meta.SelectionDigest = header.SelectionDigest
-		s.meta.Redownload = header.Redownload
+		s.meta.taskHeader = header
 		s.hasMeta = true
 	}
 	if rec.Lifecycle != "" {
@@ -239,8 +280,7 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 	if len(rec.Ranges) > 0 && fp == ([stageFingerprintBytes]byte{}) {
 		return fmt.Errorf("%w: partial record missing stage fingerprint", errJournalCorrupt)
 	}
-	delete(s.publishing, rec.Path)
-	s.partials[rec.Path] = partialEntry{
+	entry := partialEntry{
 		FileID:        fid,
 		Path:          rec.Path,
 		Revision:      rev,
@@ -252,6 +292,20 @@ func (s *journalState) applyPartial(rec journalRecord) error {
 		BlockedReason: transfer.ItemBlockReason(rec.BlockedReason),
 		Fingerprint:   fp,
 	}
+	if rec.PublicationIdentity != "" {
+		return fmt.Errorf("%w: partial record with publication identity", errJournalCorrupt)
+	}
+	// Guarded slots hold no writer or stage data; non-guarded checkpoints must
+	// carry a positive generation.
+	if entry.requiresExclusiveCreate() {
+		if len(rec.Ranges) != 0 || rec.Fingerprint != "" {
+			return fmt.Errorf("%w: guarded slot with stage data", errJournalCorrupt)
+		}
+	} else if rec.CheckpointGen == 0 {
+		return fmt.Errorf("%w: partial record missing checkpoint generation", errJournalCorrupt)
+	}
+	delete(s.publishing, rec.Path)
+	s.partials[rec.Path] = entry
 	return nil
 }
 
@@ -264,20 +318,22 @@ func (s *journalState) applyPublishing(rec journalRecord) error {
 	if err != nil {
 		return err
 	}
-	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 {
+	if rec.Path == "" || rec.PartName == "" || rec.CheckpointGen == 0 ||
+		(rec.PublicationIdentity != "" && !rec.PublicationIdentity.valid()) {
 		return fmt.Errorf("%w: invalid publishing record", errJournalCorrupt)
 	}
 	delete(s.partials, rec.Path)
 	s.publishing[rec.Path] = publishingEntry{
-		FileID:        fid,
-		Path:          rec.Path,
-		Revision:      rev,
-		Metadata:      meta,
-		ExactSize:     rec.ExactSize,
-		PartName:      rec.PartName,
-		CheckpointGen: rec.CheckpointGen,
-		BlockedReason: transfer.ItemBlockReason(rec.BlockedReason),
-		Fingerprint:   fp,
+		FileID:              fid,
+		Path:                rec.Path,
+		Revision:            rev,
+		Metadata:            meta,
+		ExactSize:           rec.ExactSize,
+		PartName:            rec.PartName,
+		CheckpointGen:       rec.CheckpointGen,
+		BlockedReason:       transfer.ItemBlockReason(rec.BlockedReason),
+		Fingerprint:         fp,
+		PublicationIdentity: rec.PublicationIdentity,
 	}
 	return nil
 }
@@ -366,6 +422,7 @@ func metaToRecord(meta taskMeta, includeIntent bool) (journalRecord, error) {
 		rec.Intent = encoded
 		rec.SelectionDigest = hex.EncodeToString(meta.SelectionDigest[:])
 		rec.Redownload = meta.Redownload
+		rec.ResultRoot = meta.ResultRoot
 	}
 	return rec, nil
 }
@@ -410,16 +467,17 @@ func publishingToRecord(entry publishingEntry) journalRecord {
 		metaHex = hex.EncodeToString(entry.Metadata.Bytes())
 	}
 	return journalRecord{
-		Kind:          "publishing",
-		FileID:        hex.EncodeToString(entry.FileID.Bytes()),
-		Path:          entry.Path,
-		Revision:      hex.EncodeToString(entry.Revision.Bytes()),
-		Metadata:      metaHex,
-		ExactSize:     entry.ExactSize,
-		PartName:      entry.PartName,
-		CheckpointGen: entry.CheckpointGen,
-		BlockedReason: uint16(entry.BlockedReason),
-		Fingerprint:   hex.EncodeToString(entry.Fingerprint[:]),
+		Kind:                "publishing",
+		FileID:              hex.EncodeToString(entry.FileID.Bytes()),
+		Path:                entry.Path,
+		Revision:            hex.EncodeToString(entry.Revision.Bytes()),
+		Metadata:            metaHex,
+		ExactSize:           entry.ExactSize,
+		PartName:            entry.PartName,
+		PublicationIdentity: entry.PublicationIdentity,
+		CheckpointGen:       entry.CheckpointGen,
+		BlockedReason:       uint16(entry.BlockedReason),
+		Fingerprint:         hex.EncodeToString(entry.Fingerprint[:]),
 	}
 }
 

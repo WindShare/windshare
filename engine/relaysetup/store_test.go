@@ -62,7 +62,6 @@ func TestCheckpointDecoderRejectsIllegalStagePayloads(t *testing.T) {
 	pending := expiredPending(time.Now())
 	for _, stage := range []setupPhase{
 		requesting{}, pending.phase, installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
-		cancelling{EnrollmentID: pending.enrollment().ID},
 	} {
 		value := pending.withPhase(stage)
 		encoded, err := json.Marshal(value)

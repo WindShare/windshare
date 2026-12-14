@@ -1,0 +1,554 @@
+//go:build windows || linux || darwin
+
+package output
+
+import (
+	"bytes"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/windshare/windshare/core/transfer"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
+)
+
+const retrySeed = 0x51
+const retryLeaf = "retry.bin"
+
+type displacedDownload struct {
+	root, part, final string
+	auth              *Authority
+	session           *Session
+	file              transfer.MaterializationFile
+}
+
+func displaceDownload(t *testing.T) *displacedDownload {
+	t.Helper()
+	ctx := t.Context()
+	root := t.TempDir()
+	auth, s, intent, dir := openTestResultRootSession(t, root, retrySeed)
+	file := testMaterializationFile(t, s, intent, retrySeed+2, retryLeaf, 1, dir)
+	d := &displacedDownload{
+		root: root, auth: auth, session: s, file: file,
+		part:  filepath.Join(s.op.opDir.Path(), partFileName(file.Descriptor().FileID(), file.Target().Locator().Digest())),
+		final: filepath.Join(s.op.resultDir.Path(), retryLeaf),
+	}
+	t.Cleanup(func() { d.session.PauseTree(ctx); d.auth.Close() })
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(d.part, filepath.Join(root, "displaced.bin")); err != nil {
+		t.Fatal(err)
+	}
+	settled, err := tx.Commit(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, reason, ok := settled.ItemBlock(); !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+		t.Fatalf("displacement = %v, %v", settled.Kind(), reason)
+	}
+	d.reopen(t, 1)
+	return d
+}
+
+func (d *displacedDownload) reopen(t *testing.T, size uint64) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := d.session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := New(Config{RootPath: d.root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.auth = auth
+	if err = auth.BindDestination(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lookup, err := auth.SelectOperation(ctx, testSelectionSpec(t, retrySeed), receivecontract.AutomaticOperation())
+	if err != nil || lookup.Kind() != LookupReopened {
+		t.Fatalf("reopen = %v, %v", lookup.Kind(), err)
+	}
+	intent, _ := lookup.Operation().ReceiveIntent()
+	session, err := auth.OpenOperation(ctx, lookup.Operation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.session = session.(*Session)
+	dir := testAdmitRoot(t, session, intent, retrySeed+1)
+	d.file = testMaterializationFile(t, session, intent, retrySeed+2, retryLeaf, size, dir)
+}
+
+func (d *displacedDownload) begin(t *testing.T, wantBytes uint64) transfer.FileTransaction {
+	t.Helper()
+	start, err := d.session.BeginFile(t.Context(), d.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, verified, ok := start.Transaction()
+	if !ok {
+		settled, _ := start.ImmediateSettlement()
+		_, reason, _ := settled.ItemBlock()
+		t.Fatalf("expected transaction, got %v, %s", settled.Kind(), reason.DiagnosticName())
+	}
+	if got := rangeTotalBytes(verified.Ranges().Ranges()); got != wantBytes {
+		t.Fatalf("resumed %d bytes, want %d", got, wantBytes)
+	}
+	return tx
+}
+
+func TestPublicationRetryBeforeFirstWrite(t *testing.T) {
+	ctx := t.Context()
+	d := displaceDownload(t)
+	tx := d.begin(t, 0)
+	if _, err := tx.Pause(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, 1)
+	items, resumable := projectJournalRecoveryItems(d.session.op.journal.state)
+	if resumable || len(items) != 1 || items[0].State() != RecoveryItemIncomplete {
+		t.Fatalf("recovery after empty pause = %+v, resumable=%t", items, resumable)
+	}
+	d.begin(t, 0)
+	d.reopen(t, 1)
+	tx = d.begin(t, 0)
+	if ranges, err := tx.Checkpoint(ctx); err != nil || !ranges.Ranges().IsEmpty() {
+		t.Fatalf("pre-write checkpoint = %v, %v", ranges.Ranges(), err)
+	}
+	// No previous plaintext needs to agree with the new source length.
+	d.reopen(t, 2)
+	tx = d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, []byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, 2)
+	tx = d.begin(t, 1)
+	if err := tx.WriteRange(ctx, 1, []byte{3}); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("commit = %v, %v", settled.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, []byte{2, 3}) {
+		t.Fatalf("result = %v, %v", got, err)
+	}
+}
+
+func TestPublicationRetryProtectsUnknownEntries(t *testing.T) {
+	ctx := t.Context()
+	d := displaceDownload(t)
+	tx := d.begin(t, 0)
+	if _, err := tx.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Pause(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.part, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, 1)
+	start, err := d.session.BeginFile(ctx, d.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settlement, _ := start.ImmediateSettlement()
+	if _, reason, ok := settlement.ItemBlock(); !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+		t.Fatal("adopted a foreign empty file")
+	}
+	if err := os.Rename(d.part, filepath.Join(d.root, "foreign.bin")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.final, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d.reopen(t, 1)
+	start, err = d.session.BeginFile(ctx, d.file)
+	settlement, _ = start.ImmediateSettlement()
+	if err != nil || settlement.Kind() != transfer.FileCollision {
+		t.Fatalf("destination collision = %v, %v", settlement.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || string(got) != "keep" {
+		t.Fatalf("destination = %q, %v", got, err)
+	}
+}
+
+func TestPublicationRetryFileIDChange(t *testing.T) {
+	replacement := func(t *testing.T, d *displacedDownload) transfer.MaterializationFile {
+		t.Helper()
+		return testMaterializationFile(t, d.session, d.session.intent, retrySeed+3, retryLeaf, 2, d.file.ParentMaterialization().Admission())
+	}
+
+	t.Run("old slot occupied", func(t *testing.T) {
+		ctx := t.Context()
+		d := displaceDownload(t)
+		// An interruption before the first write leaves a pending guard with no block reason.
+		if _, err := d.begin(t, 0).Pause(ctx); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, 1)
+		if err := os.WriteFile(d.part, []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d.file = replacement(t, d)
+		tx := d.begin(t, 0)
+		if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.(*fileTransaction).stage.close(); err != nil {
+			t.Fatal(err)
+		}
+		d.reopen(t, 2)
+		d.file = replacement(t, d)
+		tx = d.begin(t, 1)
+		if err := tx.WriteRange(ctx, 1, []byte{2}); err != nil {
+			t.Fatal(err)
+		}
+		if settled, err := tx.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+			t.Fatalf("commit = %v, %v", settled.Kind(), err)
+		}
+		if got, err := os.ReadFile(d.final); err != nil || !bytes.Equal(got, []byte{1, 2}) {
+			t.Fatalf("result = %v, %v", got, err)
+		}
+		if got, err := os.ReadFile(d.part); err != nil || string(got) != "other" {
+			t.Fatalf("old slot = %q, %v", got, err)
+		}
+	})
+
+	t.Run("new slot occupied", func(t *testing.T) {
+		d := displaceDownload(t)
+		file := replacement(t, d)
+		target := file.Target()
+		name := partFileName(target.FileID(), target.Locator().Digest())
+		part := filepath.Join(d.session.op.opDir.Path(), name)
+		if err := os.WriteFile(part, []byte("other"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		start, err := d.session.BeginFile(t.Context(), file)
+		settled, _ := start.ImmediateSettlement()
+		if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown || settled.Target() != target {
+			t.Fatalf("new slot = %v, %v, %v", settled.Kind(), reason, err)
+		}
+		d.reopen(t, 2)
+		guard, ok := d.session.op.journal.lookupPartial(file.MaterializationRelativePath().String())
+		if !ok || guard.FileID != target.FileID() || guard.PartName != name || guard.BlockedReason != transfer.ItemBlockOwnedObjectUnknown {
+			t.Fatalf("reopened guard = %+v", guard)
+		}
+		if got, err := os.ReadFile(part); err != nil || string(got) != "other" {
+			t.Fatalf("new slot = %q, %v", got, err)
+		}
+	})
+
+	t.Run("occupied destination after ambiguous publication", func(t *testing.T) {
+		d := displaceDownload(t)
+		guard, ok := d.session.op.journal.lookupPartial(d.file.MaterializationRelativePath().String())
+		if !ok {
+			t.Fatal("missing displaced stage guard")
+		}
+		guard.BlockedReason = transfer.ItemBlockPublicationAmbiguous
+		if err := d.session.op.journal.recordPartial(guard, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(d.final, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		start, err := d.session.BeginFile(t.Context(), d.file)
+		settled, _ := start.ImmediateSettlement()
+		if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockPublicationAmbiguous {
+			t.Fatalf("original publication = %v, %v, %v", settled.Kind(), reason, err)
+		}
+		d.reopen(t, 2)
+		file := replacement(t, d)
+		start, err = d.session.BeginFile(t.Context(), file)
+		settled, _ = start.ImmediateSettlement()
+		if err != nil || settled.Kind() != transfer.FileCollision || settled.Target() != file.Target() {
+			t.Fatalf("destination = %v, %v", settled.Kind(), err)
+		}
+		if got, err := os.ReadFile(d.final); err != nil || string(got) != "keep" {
+			t.Fatalf("destination = %q, %v", got, err)
+		}
+	})
+}
+
+func TestPublicationRetryExclusiveFirstWrite(t *testing.T) {
+	ctx := t.Context()
+	d := displaceDownload(t)
+	tx := d.begin(t, 0)
+	if err := tx.WriteRange(ctx, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Accept(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The slot may be occupied after admission but before any bytes arrive.
+	if err := os.WriteFile(d.part, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.WriteRange(ctx, 0, []byte{1}); err == nil {
+		t.Fatal("wrote to a foreign part")
+	}
+	if settled, err := tx.Retire(ctx); err != nil || settled.Kind() != transfer.FileItemBlocked {
+		t.Fatalf("retire = %v, %v", settled.Kind(), err)
+	}
+	d.reopen(t, 1)
+	start, err := d.session.BeginFile(ctx, d.file)
+	if settled, ok := start.ImmediateSettlement(); err != nil || !ok || settled.Kind() != transfer.FileItemBlocked {
+		t.Fatalf("unprotected retry after retirement = %v, %v", settled.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.part); err != nil || string(got) != "other" {
+		t.Fatalf("foreign part after retirement = %q, %v", got, err)
+	}
+}
+
+func TestPublicationRetryFailedFirstWrite(t *testing.T) {
+	d := displaceDownload(t)
+	tx := d.begin(t, 0).(*fileTransaction)
+	// A negative offset fails deterministically after the exclusive create,
+	// without requiring a full disk or platform-specific error injection.
+	if err := tx.stage.writeAt([]byte{1}, -1); err == nil {
+		t.Fatal("invalid write succeeded")
+	}
+	d.reopen(t, 1)
+	d.begin(t, 0)
+}
+
+func TestPublicationRetryDisplacedBeforeRetirement(t *testing.T) {
+	for _, entry := range []string{"missing", "file", "directory", "symlink"} {
+		t.Run(entry, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			tx := d.begin(t, 0)
+			if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			// A durable checkpoint would otherwise allow reuse or cleanup on restart.
+			if _, err := tx.Checkpoint(ctx); err != nil {
+				t.Fatal(err)
+			}
+			moved := filepath.Join(d.root, "moved-again.bin")
+			if err := os.Rename(d.part, moved); err != nil {
+				t.Fatal(err)
+			}
+			switch entry {
+			case "file":
+				if err := os.WriteFile(d.part, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "directory":
+				if err := os.Mkdir(d.part, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				// Following this link would make even the identity check succeed.
+				if err := os.Symlink(moved, d.part); err != nil {
+					t.Skipf("symlink creation unavailable: %v", err)
+				}
+			}
+
+			settled, err := tx.Retire(ctx)
+			if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+				t.Fatalf("retire = %v, %v, %v", settled.Kind(), reason, err)
+			}
+			if entry == "missing" {
+				if err := os.WriteFile(d.part, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			d.reopen(t, 1)
+			start, err := d.session.BeginFile(ctx, d.file)
+			blocked, _ := start.ImmediateSettlement()
+			if _, reason, ok := blocked.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+				t.Fatalf("reopen = %v, %v, %v", blocked.Kind(), reason, err)
+			}
+			if entry == "file" || entry == "missing" {
+				if got, err := os.ReadFile(d.part); err != nil || string(got) != "replacement" {
+					t.Fatalf("replacement = %q, %v", got, err)
+				}
+			}
+			if got, err := os.ReadFile(moved); err != nil || !bytes.Equal(got, []byte{1}) {
+				t.Fatalf("moved stage = %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryEmptyFile(t *testing.T) {
+	d := displaceDownload(t)
+	d.reopen(t, 0)
+	tx := d.begin(t, 0)
+	if settled, err := tx.Commit(t.Context()); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("empty commit = %v, %v", settled.Kind(), err)
+	}
+	if got, err := os.ReadFile(d.final); err != nil || len(got) != 0 {
+		t.Fatalf("result = %q, %v", got, err)
+	}
+}
+
+func TestPublicationRetryCheckpointsOnlyFirstWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size uint64
+	}{
+		{"small", 2},
+		{"large", SmallFileThreshold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			d.reopen(t, tc.size)
+			tx := d.begin(t, 0).(*fileTransaction)
+			if err := tx.WriteRange(ctx, 1, []byte{2}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.WriteRange(ctx, 0, []byte{1}); err != nil {
+				t.Fatal(err)
+			}
+			// Lose the writer before Accept or Pause can flush any more bytes.
+			// Reopen must use the first range, not the uncheckpointed prefix.
+			if err := tx.stage.close(); err != nil {
+				t.Fatal(err)
+			}
+			d.reopen(t, tc.size)
+			start, err := d.session.BeginFile(ctx, d.file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, verified, ok := start.Transaction()
+			ranges := verified.Ranges().Ranges()
+			if !ok || len(ranges) != 1 || ranges[0].Offset != 1 || ranges[0].End != 2 {
+				t.Fatalf("reopened ranges = %v, want only [1,2)", ranges)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryAfterPublishFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"empty", ""},
+		{"small", "x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			size := uint64(len(tc.data))
+			d := displaceDownload(t)
+			d.reopen(t, size)
+			tx := d.begin(t, 0).(*fileTransaction)
+			if size != 0 {
+				if err := tx.WriteRange(ctx, 0, []byte(tc.data)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Fail at the publish boundary without depending on OS lock timing.
+			tx.physLeaf = ""
+			if _, err := tx.Commit(ctx); err == nil {
+				t.Fatal("expected publication to fail")
+			}
+			d.reopen(t, size)
+			retry := d.begin(t, size)
+			if settled, err := retry.Commit(ctx); err != nil || settled.Kind() != transfer.FilePublished {
+				t.Fatalf("retry commit = %v, %v", settled.Kind(), err)
+			}
+			if got, err := os.ReadFile(d.final); err != nil || string(got) != tc.data {
+				t.Fatalf("result = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryFirstRecordFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		size    uint64
+		replace bool
+	}{
+		{"first range", 1, false},
+		{"empty publish", 0, false},
+		{"displaced first range", 1, true},
+		{"displaced empty publish", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			d := displaceDownload(t)
+			d.reopen(t, tc.size)
+			tx := d.begin(t, 0)
+			injected := errors.New("retry journal unavailable")
+			d.session.op.journal.appendHook = func(string) error {
+				if tc.replace {
+					if err := os.Rename(d.part, d.part+".moved"); err != nil {
+						return err
+					}
+					if err := os.WriteFile(d.part, []byte("keep"), 0600); err != nil {
+						return err
+					}
+				}
+				return injected
+			}
+			var err error
+			if tc.size == 0 {
+				_, err = tx.Commit(ctx)
+			} else {
+				err = tx.WriteRange(ctx, 0, []byte{1})
+			}
+			d.session.op.journal.appendHook = nil
+			if !errors.Is(err, injected) {
+				t.Fatalf("retry error = %v, want journal failure", err)
+			}
+			d.reopen(t, tc.size)
+			if !tc.replace {
+				d.begin(t, 0)
+				return
+			}
+			start, err := d.session.BeginFile(ctx, d.file)
+			settled, _ := start.ImmediateSettlement()
+			if _, reason, ok := settled.ItemBlock(); err != nil || !ok || reason != transfer.ItemBlockOwnedObjectUnknown {
+				t.Fatalf("replacement = %v, %v, %v", settled.Kind(), reason, err)
+			}
+			if got, err := os.ReadFile(d.part); err != nil || string(got) != "keep" {
+				t.Fatalf("replacement = %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestPublicationRetryEmptyPreparationFailure(t *testing.T) {
+	d := displaceDownload(t)
+	d.reopen(t, 0)
+	tx := d.begin(t, 0)
+	injected := errors.New("cannot identify writer")
+	d.auth.identifyFile = func(*os.File) (nativeObjectID, error) { return "", injected }
+	if _, err := tx.Commit(t.Context()); !errors.Is(err, injected) {
+		t.Fatalf("commit error = %v, want identity failure", err)
+	}
+	d.reopen(t, 0)
+	if settled, err := d.begin(t, 0).Commit(t.Context()); err != nil || settled.Kind() != transfer.FilePublished {
+		t.Fatalf("empty retry = %v, %v", settled.Kind(), err)
+	}
+}
+
+func TestPublicationRetryJournalFailure(t *testing.T) {
+	d := displaceDownload(t)
+	injected := errors.New("journal unavailable")
+	d.session.op.journal.appendHook = func(string) error { return injected }
+	_, err := d.session.BeginFile(t.Context(), d.file)
+	d.session.op.journal.appendHook = nil
+	if !errors.Is(err, injected) {
+		t.Fatalf("retry error = %v", err)
+	}
+	if diag, ok := DiagnosticFor(err); !ok || diag.Stage != FailureDurability {
+		t.Fatalf("missing durability diagnostic: %v", err)
+	}
+	if _, err = os.Stat(d.part); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("left an untracked stage: %v", err)
+	}
+	d.reopen(t, 1)
+	d.begin(t, 0)
+}

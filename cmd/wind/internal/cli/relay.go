@@ -106,6 +106,9 @@ func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
 	defer app.closeCommandApplication(closeApp, &code)
 	if err := app.application.CancelRelaySetup(ctx, address); err != nil {
 		app.writeCompleteLine("relay cancel: %v", err)
+		if errors.Is(err, relaysetup.ErrRevocationPending) {
+			app.writeRelaySetupHint(err)
+		}
 		return relayCancelExitCode(err)
 	}
 	app.writeCompleteLine("Pending relay setup cancelled.")
@@ -191,8 +194,8 @@ func (app *App) runRelaySetup(ctx context.Context, setup relaySetupCommand) (cod
 		code := app.writeRelaySetupFailure(result.Err)
 		// A concrete input error takes precedence over cancellation: retrying
 		// the unchanged command would fail again.
-		if code != ExitUsage && ctx.Err() != nil {
-			app.writeInterruptedRelaySetupHint(result.Err)
+		if code != ExitUsage && (ctx.Err() != nil || errors.Is(result.Err, relaysetup.ErrRevocationPending)) {
+			app.writeRelaySetupHint(result.Err)
 		}
 		return code
 	}
@@ -251,7 +254,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 		app.writeCompleteLine("Choose another device name with --name.")
 		return ExitUsage
 	}
-	if relayconfig.IsUsageError(err) {
+	if relaysetup.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure
@@ -282,7 +285,7 @@ func offeredFrontendHint(offered string, windows bool) (string, bool) {
 	return "Use your receiver website: " + relayActionCommand("frontend", target), true
 }
 
-func (app *App) writeInterruptedRelaySetupHint(err error) {
+func (app *App) writeRelaySetupHint(err error) {
 	var failure *relaysetup.SetupError
 	if !errors.As(err, &failure) {
 		return
@@ -299,6 +302,8 @@ func interruptedRelaySetupHint(recovery relaysetup.Recovery, windows bool) strin
 		return "Setup was saved. Run the same command to continue, or cancel it with: " + cancelCmd
 	case relaysetup.RecoveryCancel:
 		return "Run " + cancelCmd + " to cancel the saved setup, then run the same command again."
+	case relaysetup.RecoveryRevoke:
+		return "Other relays are available. Retry revocation with " + cancelCmd
 	case relaysetup.RecoveryRetryCancel:
 		return "Cancellation is unfinished; run " + cancelCmd + " to finish it."
 	case relaysetup.RecoveryBlocked:

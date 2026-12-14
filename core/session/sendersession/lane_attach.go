@@ -163,19 +163,19 @@ func (factory *Factory) Attach(
 	ctx context.Context,
 	channel protocolsession.FrameChannel,
 ) (session.LaneIdentity, error) {
-	if factory == nil || channel == nil || ctx == nil {
-		if channel != nil {
-			_ = channel.Close()
-		}
+	if channel == nil {
 		return session.LaneIdentity{}, session.ErrRuntimeConfig
 	}
 	owner := sessioncore.NewCandidate(channel)
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
+	if factory == nil || ctx == nil {
+		return session.LaneIdentity{}, session.ErrRuntimeConfig
+	}
 	admissionContext, endAdmission, ok := factory.beginAdmission(ctx)
 	if !ok {
 		return session.LaneIdentity{}, session.ErrRuntimeClosed
@@ -203,20 +203,17 @@ func (runtime *Runtime) AdmitPeerChannel(
 	channel protocolsession.FrameChannel,
 	control PeerAdmissionControl,
 ) (PeerAdmissionResult, error) {
-	if runtime == nil || channel == nil || ctx == nil {
-		if channel != nil {
-			_ = channel.Close()
-		}
+	if channel == nil {
 		return silentSenderPeerAdmission(), session.ErrRuntimeConfig
 	}
 	owner := sessioncore.NewCandidate(channel)
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
-	if control == nil {
+	if runtime == nil || ctx == nil || control == nil {
 		return silentSenderPeerAdmission(), session.ErrRuntimeConfig
 	}
 	admissionContext, endAdmission, err := runtime.core.BeginExternalAdmission(ctx)
@@ -248,7 +245,7 @@ func (factory *Factory) attachCandidate(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	result, err := factory.settleCandidate(ctx, owner, encoded)
@@ -298,7 +295,7 @@ func (runtime *Runtime) acceptCandidate(
 	transferred := false
 	defer func() {
 		if !transferred {
-			_ = owner.Close()
+			owner.Discard()
 		}
 	}()
 	channel = owner

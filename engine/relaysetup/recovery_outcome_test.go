@@ -34,7 +34,10 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 		{name: "approval", phase: pending.phase, action: RecoveryContinue, wantErr: context.Canceled},
 		{name: "installation", phase: installing{Enrollment: pending.enrollment(), Credential: credential{ID: "credential", AccessKey: "key"}},
 			action: RecoveryContinue, wantErr: context.Canceled},
-		{name: "cancelling", phase: cancelling{EnrollmentID: pending.enrollment().ID}, action: RecoveryRetryCancel, wantErr: context.Canceled},
+		{name: "revocation", action: RecoveryRevoke, wantErr: context.Canceled,
+			change: func(saved *Snapshot, _ *Request) {
+				saved.trackRevocation(revocation{claimAuthority: pending.claimAuthority, EnrollmentID: pending.enrollment().ID})
+			}},
 		{name: "changed settings", phase: pending.phase, action: RecoveryCancel, wantErr: ErrSettingsChanged,
 			change: func(saved *Snapshot, _ *Request) { saved.FrontURL = "https://changed.example" }},
 		{name: "other entry point", phase: pending.phase, action: RecoveryContinue, wantErr: context.Canceled,
@@ -73,6 +76,27 @@ func TestSetupRecoveryDescribesAvailableAction(t *testing.T) {
 				t.Fatal("restart would leave a blocking pending record")
 			}
 		})
+	}
+}
+
+func TestRecoveryCannotAdoptReplacementWhileClaimIsInFlight(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	saved := prior()
+	saved.Pending = expiredPending(now)
+	setExpiry(saved.Pending, now.Add(time.Minute).UnixMilli())
+	store := &memoryStore{saved: saved}
+	service := New(Dependencies{Store: store, Now: func() time.Time { return now }, HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/api/enrollments/claim" {
+			t.Fatal(req.URL)
+		}
+		replacement := *store.saved.Pending
+		replacement.OperationID = "replacement"
+		store.saved.Pending = &replacement
+		return response(http.StatusOK, credentialResponse{ID: "old", AccessKey: "old-key"})
+	})})
+	_, err := service.Run(t.Context(), Request{URL: saved.Pending.RelayURL, Operation: AddProfile}, nil)
+	if !errors.Is(err, ErrSetupSuperseded) || setupRecovery(t, err).Action != RecoveryBlocked {
+		t.Fatalf("late claim acquired cancellation authority over a replacement: %v", err)
 	}
 }
 

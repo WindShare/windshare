@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { resolveDesktopPackagingPlan, verifyPackagedHost } from './package.mjs';
+
+test('development archives replace local builds while releases distinguish versions and debug builds', () => {
+  const archive = (platform, arch, channel, profile, version) => resolveDesktopPackagingPlan({
+    platform, arch, argv: [profile], hasDpkgDebFn: () => false,
+    env: { WINDSHARE_INSTALL_CHANNEL: channel, WINDSHARE_PACKAGE_VERSION: version },
+  }).archiveName;
+  for (const version of [undefined, '1.2.3.4', '1.2.3.5']) {
+    assert.equal(archive('darwin', 'arm64', 'development', 'debug', version),
+      'windshare-desktop-dev-darwin-arm64-debug.tar.gz');
+  }
+  assert.equal(archive('darwin', 'arm64', 'release', 'release', 'v1.2.3.4'),
+    'windshare-desktop-v1.2.3.4-darwin-arm64.tar.gz');
+  assert.equal(archive('linux', 'x64', 'release', 'release', '1.2.3'),
+    'windshare-desktop-v1.2.3-linux-x64.tar.gz');
+  assert.equal(archive('linux', 'x64', 'release', 'debug', '1.2.3'),
+    'windshare-desktop-v1.2.3-linux-x64-debug.tar.gz');
+});
+
+test('packaged host failures retain exit context and only the tail of stderr', () => {
+  const verify = result => verifyPackagedHost('windshare', 'stage', () => result);
+  verify({ status: 0, stderr: 'warning' });
+  assert.throws(() => verify({ status: 7, stderr: `start${'x'.repeat(8192)}missing library\n` }), error => {
+    assert.match(error.message, /--host-check.*exit 7/u);
+    assert.ok(error.message.endsWith('missing library'));
+    assert.ok(error.message.length < 8192);
+    return true;
+  });
+  const timeout = new Error('spawnSync windshare ETIMEDOUT');
+  assert.throws(() => verify({ error: timeout, status: null, signal: 'SIGTERM' }), {
+    message: /ETIMEDOUT.*SIGTERM/u, cause: timeout,
+  });
+});
+
+test('macOS packaging uses ad hoc signing for blank identities and trims explicit identities', () => {
+  const certificate = 'Developer ID Application: WindShare (TEAMID)';
+  for (const [raw, expected] of [
+    [undefined, '-'],
+    ['', '-'],
+    [' \t\n', '-'],
+    ['-', '-'],
+    [' - ', '-'],
+    [`  ${certificate}\n`, certificate],
+    ['unknown identity', 'unknown identity'],
+  ]) {
+    const { macosConfig } = resolveDesktopPackagingPlan({
+      platform: 'darwin',
+      arch: 'arm64',
+      argv: ['release'],
+      env: { WINDSHARE_MACOS_SIGN_IDENTITY: raw },
+    });
+    assert.equal(macosConfig.signingIdentity, expected, `input: ${JSON.stringify(raw)}`);
+  }
+});
+
+test('desktop packaging planner enforces installer-only Windows packaging and fails fast on invalid outputs or missing ISCC', () => {
+  const iscc = 'C:\\Inno\\ISCC.exe';
+  const winDefault = resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['debug'],
+    env: {},
+    rootDir: 'C:\\repo',
+    findInnoCompilerFn: () => iscc,
+    resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
+  });
+  assert.equal(winDefault.profile, 'debug');
+  assert.equal(winDefault.archiveName, null);
+  assert.equal(winDefault.includeDeb, false);
+  assert.equal(winDefault.windows.isccPath, iscc);
+  assert.equal(winDefault.windows.plan.payloadKind, 'classic');
+
+  const winWithManifest = resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release', 'cargo'],
+    env: {
+      WINDSHARE_DESKTOP_ARCHIVE: '   ',
+      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS-desktop-windows-amd64',
+    },
+    rootDir: 'C:\\repo',
+    findInnoCompilerFn: () => iscc,
+    resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
+  });
+  assert.equal(winWithManifest.archiveName, null);
+  assert.deepEqual(winWithManifest.cargo, ['cargo']);
+  assert.equal(winWithManifest.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release'],
+    env: {},
+    rootDir: 'C:\\repo',
+    findInnoCompilerFn: () => null,
+  }), /ISCC\.exe.*required/u);
+
+  for (const arch of ['ia32', 'other']) {
+    assert.throws(() => resolveDesktopPackagingPlan({
+      platform: 'win32', arch, argv: ['debug'], env: {}, findInnoCompilerFn: () => iscc,
+    }), /Unsupported Windows SDK host architecture/u);
+  }
+
+  assert.throws(() => resolveDesktopPackagingPlan({
+    platform: 'linux', arch: 'riscv64', argv: ['release'], env: {},
+  }), /Unsupported Linux architecture/u);
+
+  const linuxDefault = resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: {},
+    rootDir: '/repo',
+    hasDpkgDebFn: () => false,
+  });
+  assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-x64-release.tar.gz');
+  assert.equal(linuxDefault.includeDeb, false);
+
+  const linuxDebOnly = resolveDesktopPackagingPlan({
+    platform: 'linux',
+    arch: 'x64',
+    argv: ['release'],
+    env: { WINDSHARE_DESKTOP_ARCHIVE: '0' },
+    rootDir: '/repo',
+    hasDpkgDebFn: () => true,
+  });
+  assert.equal(linuxDebOnly.archiveName, null);
+  assert.equal(linuxDebOnly.includeDeb, true);
+
+  for (const [platform, env, hasDpkgDebFn, pattern] of [
+    ['linux', { WINDSHARE_DESKTOP_ARCHIVE: '0' }, () => false, /no enabled outputs/u],
+    ['linux', { WINDSHARE_DESKTOP_ARCHIVE: 'maybe' }, () => true, /must be a boolean/u],
+    ['darwin', { WINDSHARE_DESKTOP_ARCHIVE: '0' }, undefined, /no enabled outputs/u],
+  ]) {
+    assert.throws(() => resolveDesktopPackagingPlan({
+      platform,
+      arch: platform === 'darwin' ? 'arm64' : 'x64',
+      argv: ['release'],
+      env,
+      rootDir: '/repo',
+      ...(hasDpkgDebFn ? { hasDpkgDebFn } : {}),
+    }), pattern);
+  }
+
+  const winRelease = resolveDesktopPackagingPlan({
+    platform: 'win32',
+    arch: 'x64',
+    argv: ['release'],
+    env: {
+      WINDSHARE_INSTALL_CHANNEL: 'release',
+      WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic',
+      WINDSHARE_RELEASE_VERSION: 'v0.3.2',
+      WINDSHARE_SIGNING_THUMBPRINT: 'ab'.repeat(20),
+      WINDSHARE_SIGNING_TIMESTAMP_URL: 'https://tsa.example.com/rfc3161',
+    },
+    findInnoCompilerFn: () => iscc,
+    resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
+  });
+  assert.equal(winRelease.windows.plan.releaseVersion, 'v0.3.2');
+  assert.deepEqual(winRelease.windows.plan.signing, {
+    thumbprint: 'ab'.repeat(20), timestampUrl: 'https://tsa.example.com/rfc3161',
+  });
+
+  for (const [argv, env, pattern] of [
+    [['invalid'], {}, /debug or release/u],
+    [['release'], { WINDSHARE_DESKTOP_ARCHIVE: '1' }, /WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows/u],
+    [['release'], { WINDSHARE_DESKTOP_ARCHIVE: '0' }, /WINDSHARE_DESKTOP_ARCHIVE is not supported on Windows/u],
+    [['release'], { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: '../escape' }, /Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST/u],
+    [['release'], { WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /WINDSHARE_INSTALL_CHANNEL="release"/u],
+    [['release'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2', WINDSHARE_SIGNING_THUMBPRINT: 'ab'.repeat(20), WINDSHARE_PACKAGE_PUBLISHER: 'CN=WindShare' }, /WINDSHARE_PACKAGE_PUBLISHER/u],
+    [['debug'], { WINDSHARE_INSTALL_CHANNEL: 'release', WINDSHARE_WINDOWS_REGISTRATION_MODE: 'classic', WINDSHARE_RELEASE_VERSION: 'v0.3.2' }, /requires the "release" profile/u],
+  ]) {
+    assert.throws(() => resolveDesktopPackagingPlan({
+      platform: 'win32',
+      arch: 'x64',
+      argv,
+      env,
+      findInnoCompilerFn: () => iscc,
+    }), pattern);
+  }
+});

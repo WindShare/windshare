@@ -78,6 +78,59 @@ func TestWindowsModifiedTimePreservesNativePrecisionAndHandleIdentity(t *testing
 	}
 }
 
+func TestWindowsPublicationRechecksIdentityAfterSharingViolation(t *testing.T) {
+	path := t.TempDir()
+	dir, _, err := OpenContainer(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "stage.part"
+	original, err := openChildFile(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer original.Close()
+	stage := stagedFile{dir: dir, name: name, file: original}
+	part := filepath.Join(path, name)
+	p, err := windows.UTF16PtrFromString(part)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if reader != windows.InvalidHandle {
+			windows.CloseHandle(reader)
+		}
+	}()
+	retried := false
+	err = stage.publishWithBackoff(dir, "final", func(time.Duration) {
+		if retried {
+			t.Fatal("unexpected retry after stage replacement")
+		}
+		retried = true
+		if err := windows.CloseHandle(reader); err != nil {
+			t.Fatal(err)
+		}
+		reader = windows.InvalidHandle
+		if err := os.Rename(part, part+".moved"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(part, []byte("replacement"), privateFileMode); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !retried || !errors.Is(err, errStageDisplaced) {
+		t.Fatalf("retried=%v err=%v", retried, err)
+	}
+	if _, err := os.Stat(filepath.Join(path, "final")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unexpected publication: %v", err)
+	}
+}
+
 func TestRetryWindowsRenameBoundedBackoffPolicy(t *testing.T) {
 	openSharing := &os.PathError{Op: "open", Path: "stage", Err: windows.ERROR_SHARING_VIOLATION}
 	accessDenied := windows.ERROR_ACCESS_DENIED
@@ -221,8 +274,13 @@ func TestWindowsChildOpsStayAnchoredAfterParentMovedAndReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := renameFileNoReplace(dir, "existing.txt", sub, "published.txt", false); err != nil {
-		t.Fatalf("renameFileNoReplace: %v", err)
+	original, err := openChildFile(dir, "existing.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := stagedFile{dir: dir, name: "existing.txt", file: original}
+	if err := errors.Join(stage.publish(sub, "published.txt"), stage.close()); err != nil {
+		t.Fatalf("publish: %v", err)
 	}
 	if err := removeChild(dir, "keep.txt", false); err != nil {
 		t.Fatalf("removeChild(keep.txt): %v", err)
@@ -459,11 +517,9 @@ func TestWindowsHandleOpsExceedMaxPathAndEnforceSafety(t *testing.T) {
 		_ = leafFile.Close()
 		t.Fatal(err)
 	}
-	if err := leafFile.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := renameFileNoReplace(cur, "stage.part", cur, "final.txt", false); err != nil {
-		t.Fatalf("renameFileNoReplace past MAX_PATH: %v", err)
+	stage := stagedFile{dir: cur, name: "stage.part", file: leafFile}
+	if err := errors.Join(stage.publish(cur, "final.txt"), stage.close()); err != nil {
+		t.Fatalf("publish past MAX_PATH: %v", err)
 	}
 	if kind, size, err := lstatChild(cur, "final.txt"); err != nil || kind != EntryRegularFile || size != 4 {
 		t.Fatalf("lstatChild past MAX_PATH = (%v, %d, %v)", kind, size, err)

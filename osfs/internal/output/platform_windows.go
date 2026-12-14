@@ -200,12 +200,7 @@ func openDirHandle(path string) (*Dir, error) {
 	if _, err := verifyOpenHandle(h, true); err != nil {
 		return nil, err
 	}
-	handle := os.NewFile(uintptr(h), path)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
-	}
-	return &Dir{path: path, handle: handle, info: info}, nil
+	return openedDir(os.NewFile(uintptr(h), path))
 }
 
 func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
@@ -223,15 +218,19 @@ func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
 // handle so child operations stay anchored across directory renames and bypass
 // intermediate path re-resolution and Win32 MAX_PATH limits.
 func ntCreateAt(dir *Dir, name string, access, disposition, options uint32) (windows.Handle, error) {
+	return ntCreateAtShared(dir, name, access, disposition, options, windowsShareAll)
+}
+
+func ntCreateAtShared(dir *Dir, name string, access, disposition, options, share uint32) (windows.Handle, error) {
 	if dir == nil || dir.handle == nil {
 		return windows.InvalidHandle, fs.ErrClosed
 	}
-	h, err := ntCreateRelative(windows.Handle(dir.handle.Fd()), name, access, disposition, options)
+	h, err := ntCreateRelative(windows.Handle(dir.handle.Fd()), name, access, disposition, options, share)
 	runtime.KeepAlive(dir.handle)
 	return h, err
 }
 
-func ntCreateRelative(root windows.Handle, name string, access, disposition, options uint32) (windows.Handle, error) {
+func ntCreateRelative(root windows.Handle, name string, access, disposition, options, share uint32) (windows.Handle, error) {
 	objName := &windows.NTUnicodeString{}
 	if name != "" {
 		var err error
@@ -249,7 +248,7 @@ func ntCreateRelative(root windows.Handle, name string, access, disposition, opt
 	var handle windows.Handle
 	var iosb windows.IO_STATUS_BLOCK
 	err := windows.NtCreateFile(&handle, access, &attrs, &iosb, nil, windows.FILE_ATTRIBUTE_NORMAL,
-		windowsShareAll, disposition, options|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
+		share, disposition, options|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_OPEN_REPARSE_POINT, 0, 0)
 	if err != nil {
 		return windows.InvalidHandle, ntStatusToError(err, options)
 	}
@@ -283,21 +282,31 @@ func ntStatusToError(err error, options uint32) error {
 }
 
 func verifyOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInformation, error) {
+	info, err := inspectOpenHandle(h, wantDir)
+	if err != nil {
+		return windows.ByHandleFileInformation{}, errors.Join(err, windows.CloseHandle(h))
+	}
+	return info, nil
+}
+
+// A failed metadata query cannot prove displacement. Publication and
+// cleanup need an observed unsafe entry to justify blocking the file.
+func inspectOpenHandle(h windows.Handle, wantDir bool) (windows.ByHandleFileInformation, error) {
 	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil ||
-		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		_ = windows.CloseHandle(h)
-		return windows.ByHandleFileInformation{}, errors.Join(ErrUnsafeNamespace, err)
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return info, err
 	}
 	isDir := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
-	if wantDir != isDir {
-		_ = windows.CloseHandle(h)
-		return windows.ByHandleFileInformation{}, ErrUnsafeNamespace
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || wantDir != isDir {
+		return info, ErrUnsafeNamespace
 	}
 	if !wantDir {
-		if fileType, err := windows.GetFileType(h); err != nil || fileType != windows.FILE_TYPE_DISK {
-			_ = windows.CloseHandle(h)
-			return windows.ByHandleFileInformation{}, errors.Join(ErrUnsafeNamespace, err)
+		fileType, err := windows.GetFileType(h)
+		if err != nil {
+			return info, err
+		}
+		if fileType != windows.FILE_TYPE_DISK {
+			return info, ErrUnsafeNamespace
 		}
 	}
 	return info, nil
@@ -344,6 +353,34 @@ func ntFileAccessAndDisposition(flags int) (access, disposition uint32) {
 	return access, disposition
 }
 
+func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+	// Only reserved roots need a persistent identity. Keep ordinary subdirectory
+	// traversal free of extra metadata queries.
+	defer runtime.KeepAlive(dir.handle)
+	h := windows.Handle(dir.handle.Fd())
+	id, err := readWindowsFileID(h)
+	if err == nil {
+		return resultRootIdentity{Method: rootByNativeID, NativeID: id.nativeID()}, nil
+	}
+	if !windowsFileIDUnsupported(err) && !errors.Is(err, ErrUnsupportedOutput) {
+		return resultRootIdentity{}, err
+	}
+	filesystem, err := windowsVolumeType(h)
+	if err != nil {
+		return resultRootIdentity{}, err
+	}
+	return windowsFallbackRootIdentity(filesystem, dir.fileNumber), nil
+}
+
+func windowsFallbackRootIdentity(filesystem string, number uint64) resultRootIdentity {
+	// A legacy index can alias a different directory on ReFS. If the provider
+	// cannot supply a full directory ID, bind the reservation inside the root.
+	if filesystem == "" || strings.EqualFold(filesystem, "ReFS") || number == 0 {
+		return resultRootIdentity{Method: rootByMarker}
+	}
+	return numberedRootIdentity(number)
+}
+
 func openChildDir(parent *Dir, name string) (*Dir, error) {
 	if err := validName(name); err != nil {
 		return nil, err
@@ -352,16 +389,16 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 	if err != nil {
 		return nil, wrapAtError("openat", parent, name, err, true)
 	}
-	if _, err := verifyOpenHandle(h, true); err != nil {
+	info, err := verifyOpenHandle(h, true)
+	if err != nil {
 		return nil, err
 	}
-	childPath := filepath.Join(parent.Path(), name)
-	handle := os.NewFile(uintptr(h), childPath)
-	info, err := handle.Stat()
-	if err != nil || !info.IsDir() {
-		return nil, errors.Join(ErrUnsafeNamespace, err, handle.Close())
+	dir, err := openedDir(os.NewFile(uintptr(h), filepath.Join(parent.Path(), name)))
+	if err != nil {
+		return nil, err
 	}
-	return &Dir{path: childPath, handle: handle, info: info}, nil
+	dir.fileNumber = uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)
+	return dir, nil
 }
 
 func openChildFile(parent *Dir, name string, flags int, _ fs.FileMode) (*os.File, error) {
@@ -455,6 +492,10 @@ func removeChild(parent *Dir, name string, isDir bool) error {
 	return nil
 }
 
+func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+	return withVerifiedWindowsEntry(dir, name, expected, deleteOpenHandle)
+}
+
 func deleteOpenHandle(h windows.Handle) error {
 	var iosb windows.IO_STATUS_BLOCK
 	ex := fileDispositionInfoEx{
@@ -478,7 +519,7 @@ func deleteOpenHandleFallback(h windows.Handle) error {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err == nil &&
 		info.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 {
-		wh, err := ntCreateRelative(h, "", windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, 0)
+		wh, err := ntCreateRelative(h, "", windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, 0, windowsShareAll)
 		if err != nil {
 			return err
 		}

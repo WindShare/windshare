@@ -9,14 +9,15 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dev-dependencies]
+anyhow.workspace = true
 resvg = { version = "0.46", default-features = false }
 
 [lints]
 workspace = true
 
-[dependencies]
-windshare-activation = { path = "../windshare-activation" }
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 anyhow.workspace = true
+windshare-activation = { path = "../windshare-activation" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -25,6 +26,8 @@ libc = "0.2"
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
+uuid = "1"
 windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
   "Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader",

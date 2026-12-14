@@ -44,7 +44,7 @@ func newObservedCapacityStore(
 		ChunkSize:     catalog.MinChunkSize,
 		Catalog:       testCatalog{records: records},
 		Source:        source,
-		Clock:         clock,
+		ManualClock:   clock,
 		LeaseIDs:      &sequenceIDs{},
 		HandlePool:    pool,
 		ShareLimits:   limits,
