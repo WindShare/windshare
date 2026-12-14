@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -32,8 +31,26 @@ type Runner struct {
 	Save         func(relayconfig.Config) error
 }
 
+// Command returns the config command node sharing execution dispatch and help
+// routing without touching input streams or saved storage on help requests.
+func (runner Runner) Command() command.Node {
+	return command.Group(command.GroupSpec{
+		Name:        "config",
+		UnknownNoun: "action",
+		Output:      runner.Output,
+		Usage:       func() { command.WriteLines(runner.Output, Usage) },
+		Subcommands: []command.Node{
+			command.Leaf(command.LeafSpec{Name: "import", Run: runner.runImport}),
+		},
+	})
+}
+
 func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
-	request, err := parse(args)
+	return runner.Command().Execute(ctx, args)
+}
+
+func (runner Runner) runImport(ctx context.Context, args []string) command.ExitCode {
+	request, err := parseImport(args)
 	if err != nil {
 		return runner.reportParseError(err)
 	}
@@ -214,26 +231,13 @@ func (err configParseError) Error() string {
 
 func (err configParseError) Unwrap() error { return err.cause }
 
-func parse(args []string) (importRequest, error) {
-	if len(args) > 0 && command.IsHelpToken(args[0]) {
-		return importRequest{}, command.ErrHelp
-	}
-	if len(args) == 0 {
-		return importRequest{}, configParseError{showUsage: true}
-	}
-	if args[0] != "import" {
-		return importRequest{}, configParseError{
-			label:     "config",
-			cause:     fmt.Errorf("unknown action %q", command.RedactToken(args[0])),
-			showUsage: true,
-		}
-	}
+func parseImport(args []string) (importRequest, error) {
 	var request importRequest
 	flags := command.NewFlagSet("config import")
 	flags.BoolVar(&request.verbose, "v", false, "emit structured import diagnostics")
 	flags.BoolVar(&request.verbose, "verbose", false, "emit structured import diagnostics")
 	flags.StringVar(&request.frontURL, "front-url", "", "save this frontend base URL for future shares")
-	paths, err := command.ParseInterleaved(flags, args[1:])
+	paths, err := command.ParseInterleaved(flags, args)
 	if err != nil {
 		if errors.Is(err, command.ErrHelp) {
 			return importRequest{}, command.ErrHelp

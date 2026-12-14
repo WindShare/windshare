@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -148,59 +149,93 @@ func receiveLinkDiagnostic(err error) string {
 	}
 }
 
-func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args []string) (receiveRequest, requestParseOutcome) {
+func receiveHelpSynopsis(cmd receiveCommand) string {
+	return string(cmd) + " [options] <link>"
+}
+
+type receiveFlagValues struct {
+	admission        engine.ReceiveOutputAdmission
+	redownload       bool
+	operation        string
+	outDir           string
+	waitTimeout      time.Duration
+	keyString        string
+	connectivityName string
+	only             command.RepeatedFlag
+	observation      observationOptions
+}
+
+// newReceiveFlagSet builds the receive FlagSet shared by argument parsing and
+// "wind help get" / "wind help resume retry" so help rendering never depends on
+// a context or interactive key prompting.
+func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, error) {
 	name := string(cmd)
 	flags := command.NewFlagSet(name)
-	admission := engine.ReceiveCreateOrResume
-	var redownload bool
-	var operation string
+	values := &receiveFlagValues{admission: engine.ReceiveCreateOrResume}
 	// The commands share transfer options, but expose only the operation choices
 	// their contracts allow. Retry can never silently become a new download.
 	switch cmd {
 	case receiveGet:
-		flags.BoolVar(&redownload, "redownload", false, "start a separate download in a new reserved destination; retain the original task")
+		flags.BoolVar(&values.redownload, "redownload", false, "start a separate download in a new reserved destination; retain the original task")
 	case receiveResumeRetry:
-		admission = engine.ReceiveResumeExisting
-		flags.StringVar(&operation, "operation", "", "retained operation ID")
+		values.admission = engine.ReceiveResumeExisting
+		flags.StringVar(&values.operation, "operation", "", "retained operation ID")
 	default:
-		return receiveRequest{}, requestParseInternalFailure
+		return nil, nil, command.ErrInternal
 	}
-	var observation observationOptions
-	if err := bindObservationOptions(flags, &observation); err != nil {
-		a.writeCompleteLine("%s: observation options are unavailable", name)
-		return receiveRequest{}, requestParseInternalFailure
+	if err := bindObservationOptions(flags, &values.observation); err != nil {
+		return nil, nil, err
 	}
 	outputHelp := "output directory"
 	if cmd == receiveResumeRetry {
 		outputHelp = "directory to search for saved downloads"
 	}
-	outDir := flags.String("o", defaultReceiveOutputDirectory, outputHelp)
-	var waitTimeout time.Duration
+	flags.StringVar(&values.outDir, "o", defaultReceiveOutputDirectory, outputHelp)
 	flags.Func("wait-timeout", "maximum `duration` to wait for initial connection or each reconnection; 0 uses the default (initial 10s, reconnection unlimited), and a bare integer is seconds", func(value string) error {
 		parsed, err := parseWaitTimeout(value)
 		if err != nil {
 			return err
 		}
-		waitTimeout = parsed
+		values.waitTimeout = parsed
 		return nil
 	})
-	keyString := flags.String("key", "", "separate key string when the link has no fragment")
-	connectivityName := flags.String(
+	flags.StringVar(&values.keyString, "key", "", "separate key string when the link has no fragment")
+	flags.StringVar(
+		&values.connectivityName,
 		"connectivity",
 		engine.ConnectivityAuto.String(),
 		"content connectivity policy: auto, relay-only, or p2p-only",
 	)
-	var only command.RepeatedFlag
-	flags.Var(&only, "only", "download only this catalog path; repeatable, directories include descendants")
+	flags.Var(&values.only, "only", "download only this catalog path; repeatable, directories include descendants")
+	return flags, values, nil
+}
+
+func (a *App) writeReceiveHelp(cmd receiveCommand) {
+	flags, _, err := newReceiveFlagSet(cmd)
+	if err != nil {
+		return
+	}
+	command.WriteFlagHelp(a.stderrLines(), flags, receiveHelpSynopsis(cmd))
+}
+
+func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args []string) (receiveRequest, requestParseOutcome) {
+	name := string(cmd)
+	flags, values, err := newReceiveFlagSet(cmd)
+	if err != nil {
+		if errors.Is(err, errObservationOptionsUnavailable) {
+			a.writeCompleteLine("%s: observation options are unavailable", name)
+		}
+		return receiveRequest{}, requestParseInternalFailure
+	}
 	positional, err := command.ParseInterleaved(flags, args)
-	if parse := a.projectFlagParse(name, flags, name+" [options] <link>", err); parse != requestParseReady {
+	if parse := a.projectFlagParse(name, flags, receiveHelpSynopsis(cmd), err); parse != requestParseReady {
 		return receiveRequest{}, parse
 	}
-	if err := observation.validate(); err != nil {
+	if err := values.observation.validate(); err != nil {
 		a.writeCompleteLine("%s: %s", name, observationOptionDiagnostic(err))
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	if *outDir == "" {
+	if values.outDir == "" {
 		a.writeCompleteLine("%s: -o must name an output directory", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
@@ -208,14 +243,14 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		a.writeCompleteLine("%s: exactly one link argument is required", name)
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	selection, err := normalizeReceiveSelection(only)
+	selection, err := normalizeReceiveSelection(values.only)
 	if err != nil {
 		a.writeCompleteLine("%s: %v", name, err)
 		return receiveRequest{}, requestParseUsageFailure
 	}
 	var operationID receivecontract.OperationID
-	if operation != "" {
-		raw, err := hex.DecodeString(operation)
+	if values.operation != "" {
+		raw, err := hex.DecodeString(values.operation)
 		if err == nil {
 			operationID, err = receivecontract.OperationIDFromBytes(raw)
 		}
@@ -224,12 +259,12 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 			return receiveRequest{}, requestParseUsageFailure
 		}
 	}
-	connectivity, err := engine.ParseConnectivityPolicy(*connectivityName)
+	connectivity, err := engine.ParseConnectivityPolicy(values.connectivityName)
 	if err != nil {
-		a.writeCompleteLine("%s: invalid value %q for --connectivity: must be auto, relay-only, or p2p-only", name, command.RedactToken(*connectivityName))
+		a.writeCompleteLine("%s: invalid value %q for --connectivity: must be auto, relay-only, or p2p-only", name, command.RedactToken(values.connectivityName))
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	capability, err := a.resolveLink(ctx, positional[0], *keyString)
+	capability, err := a.resolveLink(ctx, positional[0], values.keyString)
 	if ctx.Err() != nil {
 		a.writeCompleteLine("%s: cancelled", name)
 		return receiveRequest{}, requestParseCancelled
@@ -238,13 +273,14 @@ func (a *App) parseReceiveRequest(ctx context.Context, cmd receiveCommand, args 
 		a.writeCompleteLine("%s: %s", name, receiveLinkDiagnostic(err))
 		return receiveRequest{}, requestParseUsageFailure
 	}
-	if redownload {
+	admission := values.admission
+	if values.redownload {
 		admission = engine.ReceiveRedownload
 	}
 	return receiveRequest{
 		admission: admission, operationID: operationID,
-		outDir: *outDir, selection: selection, link: capability, connectivity: connectivity,
-		observation: observation, waitTimeout: waitTimeout,
+		outDir: values.outDir, selection: selection, link: capability, connectivity: connectivity,
+		observation: values.observation, waitTimeout: values.waitTimeout,
 	}, requestParseReady
 }
 

@@ -41,7 +41,10 @@ const (
 	ExitDrift   = int(command.ExitDrift)
 )
 
-const versionSynopsis = command.Name + " version | --version | -V"
+const (
+	versionSynopsis = command.Name + " version | --version | -V"
+	helpSynopsis    = command.Name + " help [command [subcommand]]"
+)
 
 const usageText = `Usage:
   ` + command.Name + ` share <path...> [--relay <url>]... [--configured-relays-only] [--block-size <bytes>] [--split-key] [--front-url <url>] [--browser-trace] [-v|--verbose] [--trace <file>|--trace-dir <directory>]
@@ -94,6 +97,7 @@ const usageText = `Usage:
       Published and unrelated files in the destination are always preserved.
 
   ` + versionSynopsis + `
+  ` + helpSynopsis + `
 `
 
 // App 是一次 CLI 调用的执行环境;字段即全部外部依赖。
@@ -166,44 +170,61 @@ func loadBuiltinNetwork() (*networkconfig.Config, error) {
 // Run dispatches top-level commands. Every command parses arguments and answers
 // help requests before acquiring transfer-engine or OS authority.
 func (a *App) Run(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		a.usage()
-		return ExitUsage
-	}
-	if command.IsHelpToken(args[0]) {
-		a.usage()
-		return ExitOK
-	}
-	if command.IsVersionToken(args[0]) {
+	if len(args) > 0 && command.IsVersionFlag(args[0]) {
 		return a.runVersion(args[1:])
 	}
-	switch args[0] {
-	case "share", "s":
-		return a.runShare(ctx, args[1:])
-	case "get":
-		return a.runGet(ctx, args[1:])
-	case "relay":
-		return a.runRelay(ctx, args[1:])
-	case "account":
-		return a.runAccount(ctx, args[1:])
-	case "config":
-		return a.runConfig(ctx, args[1:])
-	case "doctor", "setup":
-		return a.runNetwork(ctx, args[0], args[1:])
-	case "resume":
-		return a.runResume(ctx, args[1:])
-	default:
-		a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactToken(args[0]))
-		a.usage()
-		return ExitUsage
-	}
+	return a.rootCommand().Execute(ctx, args).Int()
+}
+
+// rootCommand is the single command tree shared by normal execution and
+// "wind help <command>" so help routing can never drift from command dispatch.
+func (a *App) rootCommand() command.Node {
+	network := a.networkRunner()
+	return command.Group(command.GroupSpec{
+		Output: a.stderrLines(),
+		Usage:  a.usage,
+		Subcommands: []command.Node{
+			command.Leaf(command.LeafSpec{
+				Name:    "share",
+				Aliases: []string{"s"},
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return command.ExitCode(a.runShare(ctx, args))
+				},
+				Help: a.writeShareHelp,
+			}),
+			command.Leaf(command.LeafSpec{
+				Name: "get",
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return command.ExitCode(a.runGet(ctx, args))
+				},
+				Help: func() { a.writeReceiveHelp(receiveGet) },
+			}),
+			a.relayCommand(),
+			accountcommand.Command(a.stderrLines(), a.executeAccount),
+			a.configRunner().Command(),
+			network.DoctorCommand(),
+			network.SetupCommand(),
+			a.resumeCommand(),
+			command.Leaf(command.LeafSpec{
+				Name: "version",
+				Run: func(_ context.Context, args []string) command.ExitCode {
+					return command.ExitCode(a.runVersion(args))
+				},
+				Help: a.writeVersionUsage,
+			}),
+		},
+	})
+}
+
+func (a *App) writeVersionUsage() {
+	a.writeCompleteLine("Usage: %s", versionSynopsis)
 }
 
 func (a *App) runVersion(args []string) int {
 	flags := command.NewFlagSet("version")
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		if errors.Is(err, command.ErrHelp) {
-			a.writeCompleteLine("Usage: %s", versionSynopsis)
+			a.writeVersionUsage()
 			return ExitOK
 		}
 		a.writeCompleteLine("version: %v", err)
@@ -223,12 +244,12 @@ func (a *App) resolveBuildInfo() buildinfo.Info {
 	return buildinfo.Current()
 }
 
-func (a *App) runNetwork(ctx context.Context, cmd string, args []string) int {
+func (a *App) networkRunner() networkcommand.Runner {
 	service := a.networkSetup
 	if service == nil {
 		service = platformsetup.New()
 	}
-	runner := networkcommand.Runner{
+	return networkcommand.Runner{
 		Service:    service,
 		Output:     a.stderrLines(),
 		JSONOutput: a.Stdout,
@@ -236,40 +257,34 @@ func (a *App) runNetwork(ctx context.Context, cmd string, args []string) int {
 			return networkcommand.IsInteractive(a.Stdin, a.Stderr)
 		},
 	}
-	return runner.Run(ctx, cmd, args).Int()
 }
 
-func (a *App) runConfig(ctx context.Context, args []string) int {
+func (a *App) configRunner() configcommand.Runner {
 	output := a.stderrLines()
-	runner := configcommand.Runner{
+	return configcommand.Runner{
 		Input:        a.Stdin,
 		Output:       output,
 		TraceHandler: output.jsonHandler(),
 		Save:         a.saveShareConfig,
 	}
-	return runner.Run(ctx, args).Int()
 }
 
-func (a *App) runAccount(ctx context.Context, args []string) int {
-	request, exit, ready := accountcommand.Parse(args, a.stderrLines())
-	if !ready {
-		return exit.Int()
-	}
+func (a *App) executeAccount(ctx context.Context, request accountcommand.Request) command.ExitCode {
 	service, closeService, err := a.ensureAccountService()
 	if err != nil {
 		if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
 			a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
-			return ExitUsage
+			return command.ExitUsage
 		}
 		a.writeCompleteLine("account: %v", err)
-		return ExitFailure
+		return command.ExitFailure
 	}
 	defer closeService()
 	runner := accountcommand.Runner{Input: a.Stdin, Output: a.stderrLines(), JSONOutput: a.Stdout}
 	if service != nil {
 		runner.Service = service
 	}
-	return runner.Execute(ctx, request).Int()
+	return runner.Execute(ctx, request)
 }
 
 // ensureAccountService resolves the official account service without starting
