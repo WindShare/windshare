@@ -53,6 +53,12 @@ const (
 	winErrConnRefused syscall.Errno = 10061
 )
 
+var (
+	errDiscoveryWhitespace = fmt.Errorf("%w: contains whitespace or invisible spacing; remove it from the address", relayconfig.ErrRelayURL)
+	errDiscoveryEmptyPort  = fmt.Errorf("%w: port cannot be empty; remove the trailing \":\" or specify a port", relayconfig.ErrRelayURL)
+	errDiscoveryQuery      = fmt.Errorf("%w: relay discovery does not accept query parameters; use the relay base URL", relayconfig.ErrRelayURL)
+)
+
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
 type transportError struct {
@@ -419,18 +425,54 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-// discoveryBaseURL validates the raw address after ws(s) scheme normalization
-// so spaces, BOMs, or backslashes cannot be masked by url.URL.String() escaping.
+// discoveryBaseURL validates address as a relay discovery base URL and maps
+// ws(s) schemes to http(s) for /.well-known/windshare requests.
+//
+// It delegates base relay-address rules to relayconfig.ValidateRelayURL so
+// malformed addresses report the same ErrRelayURL diagnostic and usage exit
+// code as share --relay and relay enable/disable/remove/cancel. Discovery
+// additionally rejects query parameters, empty trailing-colon ports, and raw
+// interior whitespace or BOMs that url.URL.String() escaping would hide.
 func discoveryBaseURL(address string) (*url.URL, error) {
-	normalized := normalizeDiscoveryScheme(address)
-	parsed, err := url.Parse(normalized)
-	if err != nil {
-		return nil, errors.New("invalid relay URL")
+	if err := relayconfig.ValidateRelayURL(address); err != nil {
+		if isDiscoveryQueryRejection(address, err) {
+			return nil, errDiscoveryQuery
+		}
+		return nil, err
 	}
-	if relayconfig.ValidateFrontURL(normalized) != nil {
-		return nil, errors.New("relay discovery requires an HTTP(S) base URL")
+	if strings.ContainsFunc(address, isForbiddenDiscoveryRune) {
+		return nil, errDiscoveryWhitespace
+	}
+	parsed, err := url.Parse(normalizeDiscoveryScheme(address))
+	if err != nil {
+		return nil, relayconfig.ErrRelayURL
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return nil, errDiscoveryEmptyPort
+	}
+	if parsed.RawQuery != "" {
+		return nil, errDiscoveryQuery
 	}
 	return parsed, nil
+}
+
+// isDiscoveryQueryRejection maps query-only ValidateRelayURL failures (such as
+// reserved share_id, a bare trailing "?", or invalid query bytes on an
+// otherwise valid base URL) onto the discovery no-query rule so discovery never
+// suggests that changing query parameters would succeed.
+func isDiscoveryQueryRejection(address string, err error) bool {
+	if errors.Is(err, v2.ErrRelayEndpointWhitespace) || strings.ContainsRune(address, '#') {
+		return false
+	}
+	if errors.Is(err, relayconfig.ErrReservedRelayQuery) {
+		return true
+	}
+	base, _, hasQuery := strings.Cut(address, "?")
+	return hasQuery && relayconfig.ValidateRelayURL(base) == nil
+}
+
+func isForbiddenDiscoveryRune(value rune) bool {
+	return unicode.IsSpace(value) || value == '\ufeff'
 }
 
 func normalizeDiscoveryScheme(raw string) string {
@@ -445,9 +487,8 @@ func normalizeDiscoveryScheme(raw string) string {
 }
 
 // validAdvertisedRelayURL enforces the same base-URL contract as discover() in
-// addition to relay endpoint normalization and display-character safety, so
-// echoing a remote relay_url never injects free-form text or suggests an
-// address that discovery itself rejects.
+// addition to display-character safety, so echoing a remote relay_url never
+// injects free-form text or suggests an address that discovery itself rejects.
 func validAdvertisedRelayURL(advertised string) bool {
 	if advertised == "" || len(advertised) > maximumAdvertisedRelayURLBytes || !utf8.ValidString(advertised) {
 		return false
@@ -455,10 +496,7 @@ func validAdvertisedRelayURL(advertised string) bool {
 	if strings.ContainsFunc(advertised, isUnsafeAdvertisedURLRune) {
 		return false
 	}
-	if _, err := discoveryBaseURL(advertised); err != nil {
-		return false
-	}
-	_, err := v2.NormalizeRelayEndpoint(advertised)
+	_, err := discoveryBaseURL(advertised)
 	return err == nil
 }
 

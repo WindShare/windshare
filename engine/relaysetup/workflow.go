@@ -23,19 +23,31 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 		progress(event)
 	}
 }
-func (run *workflow) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
+
+// validateSetupRequest checks static request invariants before acquiring
+// service locks or matching saved pending checkpoints, so a malformed URL never
+// masquerades as a different relay or mutates expired pending state.
+func validateSetupRequest(request Request) error {
 	if request.Operation != AddProfile && request.Operation != AuthorizeDevice {
-		return Result{}, errors.New("unknown relay setup operation")
+		return errors.New("unknown relay setup operation")
 	}
+	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
+		return errors.New("guest access requires adding a relay without a key")
+	}
+	if request.AccessKey != "" {
+		return relayconfig.ValidateRelayURL(request.URL)
+	}
+	_, err := discoveryBaseURL(request.URL)
+	return err
+}
+
+func (run *workflow) execute(ctx context.Context, request Request, progress func(Progress)) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	saved, err := run.dependencies.Store.Load()
 	if err != nil {
 		return Result{}, err
-	}
-	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
-		return Result{}, errors.New("guest access requires adding a relay without a key")
 	}
 	if pending := saved.Pending; pending != nil {
 		if !request.Anonymous && pending.matches(request) {

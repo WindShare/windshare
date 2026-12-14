@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/windshare/windshare/core/networkendpoint"
+	"github.com/windshare/windshare/engine/relayconfig"
 )
 
 type interruptedBody struct{}
@@ -477,15 +478,21 @@ func TestRelayIdentityMismatchOmitsUnusableAdvertisedRelayURL(t *testing.T) {
 
 func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 	t.Parallel()
+	const (
+		wantWhitespace = "invalid relay URL: contains whitespace or invisible spacing; remove it from the address"
+		wantFormat     = "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
+	)
 	for _, test := range []struct {
 		name    string
 		entered string
+		want    string
 	}{
-		{name: "embedded space", entered: "https://relay.example/my team"},
-		{name: "trailing space in path", entered: "ws://relay.example/team "},
-		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b"},
-		{name: "BOM in path", entered: "wss://relay.example/\ufeff"},
-		{name: "backslash in path", entered: `https://relay.example/a\b`},
+		{name: "embedded space", entered: "https://relay.example/my team", want: wantWhitespace},
+		{name: "trailing space in path", entered: "ws://relay.example/team ", want: wantWhitespace},
+		{name: "non-ASCII whitespace", entered: "https://relay.example/a\u00a0b", want: wantWhitespace},
+		{name: "BOM at end of path", entered: "wss://relay.example/\ufeff", want: wantWhitespace},
+		{name: "BOM inside path", entered: "wss://relay.example/\ufeff/team", want: wantWhitespace},
+		{name: "backslash in path", entered: `https://relay.example/a\b`, want: wantFormat},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -497,8 +504,11 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 				}),
 			})
 			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
-			if err == nil || err.Error() != "relay discovery requires an HTTP(S) base URL" {
-				t.Fatalf("error = %v, want base URL rejection", err)
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("error = %v, want %q", err, test.want)
+			}
+			if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
+				t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
 			}
 		})
 	}
