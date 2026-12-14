@@ -232,8 +232,7 @@ resolve_user_home() {
   printf '%s\n' "${HOME:-}"
 }
 
-# An uncertain peer must never cause loss of a shared activation. A stray
-# command or an empty support directory alone does not identify an installation.
+# A stray command or an empty support directory does not identify another installation.
 other_installation() (
   local home
   if [[ "$MODE" == user ]]; then

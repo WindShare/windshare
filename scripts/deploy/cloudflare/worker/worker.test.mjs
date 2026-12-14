@@ -15,6 +15,9 @@ test('frontend serves assets, refuses absent directory and redirects only versio
   const download = await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip'), env);
   assert.equal(download.status, 302);
   assert.equal(download.headers.get('Location'), 'https://github.com/WindShare/windshare/releases/download/v0.1.3/windshare-v0.1.3-windows-amd64.zip');
+  const checksums = await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/SHA256SUMS'), env);
+  assert.equal(checksums.status, 302);
+  assert.equal(checksums.headers.get('Location'), 'https://github.com/WindShare/windshare/releases/download/v0.1.3/SHA256SUMS');
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/latest/windshare-v0.1.3-windows-amd64.zip'), env)).status, 404);
   assert.equal((await worker.fetch(new Request('https://ws.ourworld.top/downloads/v0.1.3/https:%2F%2Fevil'), env)).status, 404);

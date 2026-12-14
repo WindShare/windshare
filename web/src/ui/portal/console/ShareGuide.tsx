@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react'
 import { PortalIcon } from '../PortalIcon'
 import { PORTAL_LINKS } from '../navigation'
 import { usePortalCopy, type PortalMessageKey } from '../locales/use-portal-copy'
+import { detectVisitorEnvironment } from './download-visitor'
 import { QuickInstallBar } from './QuickInstallBar'
 import { useOfficialDownloadsState } from './official-downloads'
 import {
   buildQuickInstallCommand,
-  detectVisitorEnvironment,
   formatDownloadAction,
   hasMultipleArchesForTarget,
   isOfficialDownloadsEnabled,

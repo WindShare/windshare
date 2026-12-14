@@ -13,10 +13,13 @@ import {
 } from './package.mjs';
 
 test('development archives replace local builds while releases distinguish versions and debug builds', () => {
-  const archive = (platform, arch, channel, profile, version) => resolveDesktopPackagingPlan({
-    platform, arch, argv: [profile], hasDpkgDebFn: () => false,
-    env: { WINDSHARE_INSTALL_CHANNEL: channel, WINDSHARE_PACKAGE_VERSION: version },
-  }).archiveName;
+  const archive = (platform, arch, channel, profile, version) => {
+    const plan = resolveDesktopPackagingPlan({
+      platform, arch, argv: [profile], hasDpkgDebFn: () => false,
+      env: { WINDSHARE_INSTALL_CHANNEL: channel, WINDSHARE_PACKAGE_VERSION: version },
+    });
+    return plan.linux?.archiveName ?? plan.macosConfig.forPayload({}, () => arch).archiveName;
+  };
   for (const version of [undefined, '1.2.3.4', '1.2.3.5']) {
     assert.equal(archive('darwin', 'arm64', 'development', 'debug', version),
       'windshare-desktop-dev-darwin-arm64-debug.tar.gz');
@@ -79,7 +82,6 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
   assert.equal(winDefault.profile, 'debug');
-  assert.equal(winDefault.archiveName, null);
   assert.equal(winDefault.linux, null);
   assert.equal(winDefault.windows.isccPath, iscc);
   assert.equal(winDefault.windows.plan.payloadKind, 'classic');
@@ -96,7 +98,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     findInnoCompilerFn: () => iscc,
     resolveWindowsSdkFn: () => ({ directory: 'C:\\sdk\\x64' }),
   });
-  assert.equal(winWithManifest.archiveName, null);
+  assert.equal(winWithManifest.macosConfig, null);
   assert.deepEqual(winWithManifest.cargo, ['cargo']);
   assert.equal(winWithManifest.checksumManifestName, 'SHA256SUMS-desktop-windows-amd64');
 
@@ -151,7 +153,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
       return false;
     },
   });
-  assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
+  assert.equal(linuxDefault.linux.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
   assert.equal(linuxDefault.linux.debFilename, null);
   assert.equal(linuxDefault.linux.plan.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
   assert.equal(linuxDefault.linux.plan.plannedDebFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
@@ -165,7 +167,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     rootDir: '/repo',
     hasDpkgDebFn: () => true,
   });
-  assert.equal(linuxDebOnly.archiveName, null);
+  assert.equal(linuxDebOnly.linux.archiveName, null);
   assert.equal(linuxDebOnly.linux.debFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
   assert.equal(linuxDebOnly.linux.plan.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
 
@@ -182,7 +184,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     hasDpkgDebFn: () => true,
     hasDpkgShlibDepsFn: () => true,
   });
-  assert.equal(linuxStampedRelease.archiveName, 'windshare-desktop-v0.3.2-linux-arm64.tar.gz');
+  assert.equal(linuxStampedRelease.linux.archiveName, 'windshare-desktop-v0.3.2-linux-arm64.tar.gz');
   assert.equal(linuxStampedRelease.linux.debFilename, 'windshare-desktop-v0.3.2-linux-arm64.deb');
   assert.equal(linuxStampedRelease.linux.plan.identity.version, '0.3.2');
   assert.equal(linuxStampedRelease.linux.plan.requireShlibDeps, true);

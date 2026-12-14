@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
+import { createArtifactRecorder, parseChecksumManifestName } from './install/checksums.mjs';
 import { stageLicenses } from './install/licenses.mjs';
 import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
@@ -15,10 +15,10 @@ import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build
 import { normalizeDirectoryPermissions, stageLinuxInstaller } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb, hasDpkgShlibDeps } from './install/linux/build-deb.mjs';
 import { resolveLinuxPackagingPlan } from './install/linux/plan.mjs';
-import { AD_HOC_SIGNING_IDENTITY, buildMacosAppBundle } from './install/macos/bundle.mjs';
-import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
+import { buildMacosAppBundle } from './install/macos/bundle.mjs';
+import { stageMacosInstaller } from './install/macos/entries.mjs';
+import { resolveMacosPackagingPlan } from './install/macos/plan.mjs';
 
-const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
 const HOST_CHECK_TIMEOUT_MS = 60_000;
 const HOST_CHECK_STDERR_TAIL_CHARS = 4096;
@@ -33,25 +33,6 @@ function parseBooleanEnv(name, raw, defaultValue) {
   if (['1', 'true', 'yes'].includes(normalized)) return true;
   if (['0', 'false', 'no'].includes(normalized)) return false;
   throw new Error(`${name} must be a boolean (0/1/true/false), got "${raw}"`);
-}
-
-function parseChecksumManifestName(raw) {
-  const trimmed = raw?.trim() || null;
-  if (!trimmed) return null;
-  if (!SAFE_MANIFEST_NAME_PATTERN.test(trimmed)) {
-    throw new Error(`Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST filename: "${trimmed}"`);
-  }
-  return trimmed;
-}
-
-function macosArchiveFilename(profile, identity) {
-  const target = `darwin-${identity.architecture}`;
-  // Generated development versions change every two seconds. Local rebuilds replace one archive.
-  if (identity.channel === 'development') {
-    return `windshare-desktop-dev-${target}-${profile}.tar.gz`;
-  }
-  const suffix = profile === 'debug' ? '-debug' : '';
-  return `windshare-desktop-v${identity.bundleVersion}-${target}${suffix}.tar.gz`;
 }
 
 export function resolveDesktopPackagingPlan({
@@ -112,14 +93,7 @@ export function resolveDesktopPackagingPlan({
     })
     : null;
   const macosConfig = platform === 'darwin'
-    ? {
-      appIdentity: macosIdentity({
-        channel,
-        version: env.WINDSHARE_PACKAGE_VERSION,
-        architecture: arch,
-      }),
-      signingIdentity: env.WINDSHARE_MACOS_SIGN_IDENTITY?.trim() || AD_HOC_SIGNING_IDENTITY,
-    }
+    ? resolveMacosPackagingPlan({ channel, profile, env })
     : null;
 
   // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
@@ -145,13 +119,11 @@ export function resolveDesktopPackagingPlan({
     }
     linux = {
       plan: linuxPlan,
+      archiveName: includeArchive ? linuxPlan.plannedArchiveFilename : null,
       debFilename: hasDebTool ? linuxPlan.plannedDebFilename : null,
     };
   }
-  const archiveName = linux
-    ? (includeArchive ? linux.plan.plannedArchiveFilename : null)
-    : (includeArchive && macosConfig ? macosArchiveFilename(profile, macosConfig.appIdentity) : null);
-  if (!archiveName && !windows && !linux?.debFilename) {
+  if (!includeArchive && !windows && !linux?.debFilename) {
     throw new Error(
       platform === 'linux'
         ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
@@ -164,16 +136,11 @@ export function resolveDesktopPackagingPlan({
     profile,
     cargo,
     outDir,
-    archiveName,
     checksumManifestName,
     windows,
     linux,
     macosConfig,
   };
-}
-
-async function sha256File(filePath) {
-  return createHash('sha256').update(await readFile(filePath)).digest('hex');
 }
 
 export async function normalizeLinuxStagingPermissions(staging) {
@@ -264,7 +231,6 @@ async function packageDesktop(plan) {
     profile,
     cargo,
     outDir,
-    archiveName,
     checksumManifestName,
     windows,
     linux,
@@ -297,6 +263,11 @@ async function packageDesktop(plan) {
   const windowsTarget = windows
     ? windows.plan.forTarget(await windowsPayloadArchitecture(artifacts))
     : null;
+  const macosTarget = macosConfig?.forPayload(artifacts);
+  const archiveName = macosTarget?.archiveName ?? linux?.archiveName;
+  if (macosTarget) {
+    console.log(JSON.stringify({ event: 'macos_payload_verified', arch: macosTarget.arch, archiveName }));
+  }
   const executable = windows ? 'windshare.exe' : basename(artifacts.executable);
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
@@ -311,17 +282,7 @@ async function packageDesktop(plan) {
   let installerSha256 = null;
   let deb = null;
   let debSha256 = null;
-  const manifestEntries = [];
-
-  async function recordArtifactChecksum(filePath, filename = basename(filePath)) {
-    const digest = await sha256File(filePath);
-    if (checksumManifestName) {
-      manifestEntries.push({ hash: digest, filename });
-    } else {
-      await writeFile(filePath + '.sha256', digest + '\n');
-    }
-    return digest;
-  }
+  const checksums = createArtifactRecorder(outDir, checksumManifestName);
 
   try {
     if (staging !== stagingParent) {
@@ -398,13 +359,13 @@ async function packageDesktop(plan) {
       });
       const tar = spawnSync('tar', tarArgs, { stdio: 'inherit', env: tarEnv });
       if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
-      hash = await recordArtifactChecksum(archive);
+      hash = await checksums.record(archive);
     }
 
     if (windows) {
       const built = await buildWindowsInstaller({ ...windows, ...windowsTarget, staging, outputDir: outDir });
       installer = built.installerPath;
-      installerSha256 = await recordArtifactChecksum(installer, built.filename);
+      installerSha256 = await checksums.record(installer);
     }
 
     if (linux?.debFilename) {
@@ -415,18 +376,14 @@ async function packageDesktop(plan) {
         filename: linux.debFilename,
         requireShlibDeps: linux.plan.requireShlibDeps,
       });
-      debSha256 = await recordArtifactChecksum(deb, linux.debFilename);
+      debSha256 = await checksums.record(deb);
     }
 
     if (!archive && !installer && !deb) {
       throw new Error('Desktop packaging produced no output artifacts');
     }
 
-    if (checksumManifestName) {
-      manifestEntries.sort((left, right) => left.filename.localeCompare(right.filename, 'en'));
-      const content = manifestEntries.map(entry => `${entry.hash}  ${entry.filename}\n`).join('');
-      await writeFile(join(outDir, checksumManifestName), content, 'utf8');
-    }
+    await checksums.finish();
   } finally {
     await rm(stagingParent, { recursive: true, force: true });
   }
