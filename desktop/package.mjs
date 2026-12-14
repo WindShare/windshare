@@ -109,7 +109,8 @@ export function resolveDesktopPackagingPlan({
       architecture: arch,
       includeArchive,
       hasDpkgDeb: hasDpkgDebFn(),
-      hasDpkgShlibDeps: hasDpkgShlibDepsFn(),
+      // Avoid spawning dpkg-shlibdeps during unstamped local builds where it is optional.
+      hasDpkgShlibDeps: env.WINDSHARE_RELEASE_VERSION?.trim() ? hasDpkgShlibDepsFn() : false,
     })
     : null;
   const macosConfig = platform === 'darwin'

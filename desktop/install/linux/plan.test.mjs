@@ -60,8 +60,8 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     includeArchive: true,
     hasDpkgDeb: true,
   });
-  assert.equal(localRelease.archiveFilename, 'windshare-desktop-release-v1.2.3-linux-amd64.tar.gz');
-  assert.equal(localRelease.debFilename, 'windshare-desktop-release-v1.2.3-linux-amd64.deb');
+  assert.equal(localRelease.archiveFilename, 'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
+  assert.equal(localRelease.debFilename, 'windshare-desktop-v1.2.3-linux-amd64.deb');
   assert.equal(localRelease.requireShlibDeps, false);
 
   const localReleaseDebug = resolveLinuxPackagingPlan({
@@ -72,8 +72,8 @@ test('Linux packaging plan normalizes stamped releases, local channels, and arti
     includeArchive: true,
     hasDpkgDeb: true,
   });
-  assert.equal(localReleaseDebug.archiveFilename, 'windshare-desktop-release-v1.2.3~rc1-linux-amd64-debug.tar.gz');
-  assert.equal(localReleaseDebug.debFilename, 'windshare-desktop-release-v1.2.3~rc1-linux-amd64-debug.deb');
+  assert.equal(localReleaseDebug.archiveFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.tar.gz');
+  assert.equal(localReleaseDebug.debFilename, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb');
   assert.equal(localReleaseDebug.requireShlibDeps, false);
 
   for (const [input, pattern] of [
@@ -156,6 +156,37 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     /dpkg-shlibdeps is required.*reached-shlibdeps/u,
   );
 
+  // Verify non-strict shlibdeps fallback emits diagnostic reason context.
+  const loggedEvents = [];
+  const originalLog = console.log;
+  console.log = (...args) => loggedEvents.push(args.join(' '));
+  try {
+    const fallbackOut = join(root, 'fallback-out');
+    await mkdir(fallbackOut, { recursive: true });
+    const runFallback = () => buildDebPackage({
+      staging,
+      outputDir: fallbackOut,
+      id,
+      filename: 'windshare-desktop-v0.4.1-linux-amd64.deb',
+      requireShlibDeps: false,
+      runShlibDeps: () => ({ status: 2, stdout: '', stderr: 'dpkg-shlibdeps: missing shlibs' }),
+    });
+    if (process.platform === 'linux' && hasDpkgDeb()) {
+      await runFallback();
+    } else {
+      await assert.rejects(runFallback);
+    }
+  } finally {
+    console.log = originalLog;
+  }
+  const fallbackEvent = loggedEvents
+    .map(line => {
+      try { return JSON.parse(line); } catch { return null; }
+    })
+    .find(entry => entry?.event === 'linux_deb_depends_resolved' && entry.source === 'fallback');
+  assert.ok(fallbackEvent, 'expected fallback linux_deb_depends_resolved log entry');
+  assert.match(fallbackEvent.reason, /exit 2.*missing shlibs/u);
+
   if (process.platform !== 'linux' || !hasDpkgDeb()) {
     return;
   }
@@ -188,6 +219,6 @@ test('buildDebPackage validates custom filenames, enforces shlibdeps for stamped
     filename: preReleasePlan.debFilename,
     runShlibDeps: () => ({ status: 0, stdout: 'shlibs:Depends=libc6 (>= 2.35)\n', stderr: '' }),
   });
-  assert.equal(preReleaseDeb, join(outDir, 'windshare-desktop-release-v1.2.3~rc1-linux-amd64-debug.deb'));
+  assert.equal(preReleaseDeb, join(outDir, 'windshare-desktop-v1.2.3~rc1-linux-amd64-debug.deb'));
   assert.equal(execFileSync('dpkg-deb', ['-f', preReleaseDeb, 'Version'], { encoding: 'utf8' }).trim(), '1.2.3~rc1');
 });

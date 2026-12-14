@@ -42,6 +42,14 @@ export function parseShlibDeps(stdout) {
   return null;
 }
 
+function shlibDepsFailureDetail(result) {
+  return [
+    result.error?.message,
+    result.status != null && `exit ${result.status}`,
+    result.stderr?.trim(),
+  ].filter(Boolean).join(': ') || 'no shlibs:Depends emitted';
+}
+
 async function resolveDebDepends(workDir, binaries, id, { requireShlibDeps = false, run = spawnSync } = {}) {
   const debianDir = join(workDir, 'debian');
   await mkdir(debianDir, { recursive: true });
@@ -72,19 +80,16 @@ async function resolveDebDepends(workDir, binaries, id, { requireShlibDeps = fal
       return depends;
     }
   }
+  const detail = shlibDepsFailureDetail(result);
   if (requireShlibDeps) {
-    const detail = [
-      result.error?.message,
-      result.status != null && `exit ${result.status}`,
-      result.stderr?.trim(),
-    ].filter(Boolean).join(': ');
-    throw new Error(`dpkg-shlibdeps is required for release .deb packaging (${detail || 'no shlibs:Depends emitted'})`);
+    throw new Error(`dpkg-shlibdeps is required for release .deb packaging (${detail})`);
   }
   console.log(JSON.stringify({
     event: 'linux_deb_depends_resolved',
     source: 'fallback',
     packageName: id.packageName,
     architecture: id.debArchitecture,
+    reason: detail,
     depends: FALLBACK_DEB_DEPENDS,
   }));
   return FALLBACK_DEB_DEPENDS;

@@ -583,7 +583,7 @@ jobs:
           WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH" \
           GOENV=off \
           CARGO_BUILD_JOBS=2 \
-            bash scripts/ci/linux/run-desktop-in-container.sh --clean-room \
+            bash scripts/ci/linux/desktop/run-in-container.sh --clean-room \
             node desktop/package.mjs release rustup run stable cargo
       - name: Smoke-test packaged Linux desktop .deb and .tar.gz
         env:
@@ -591,7 +591,7 @@ jobs:
           LINUX_ARCH: ${{ matrix.arch }}
           WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
         run: >-
-          bash scripts/ci/linux/smoke-desktop-installer.sh
+          bash scripts/ci/linux/desktop/smoke-installer.sh
           --assets-dir "$WINDSHARE_RELEASE_ASSETS"
           --arch "$LINUX_ARCH"
           --channel release

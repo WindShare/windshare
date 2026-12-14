@@ -138,18 +138,20 @@ assert_contains "$workflow" './scripts/ci/windows/smoke-desktop-installer.ps1'
 assert_job_precedes "$workflow" desktop-windows \
   'node desktop/package.mjs release rustup run stable cargo' \
   './scripts/ci/windows/smoke-desktop-installer.ps1'
-assert_contains "$workflow" 'bash scripts/ci/linux/run-desktop-in-container.sh --clean-room'
-assert_contains "$workflow" 'bash scripts/ci/linux/smoke-desktop-installer.sh'
+assert_contains "$workflow" 'bash scripts/ci/linux/desktop/run-in-container.sh --clean-room'
+assert_contains "$workflow" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
+assert_not_contains "$workflow" '--deb-images'
 assert_job_precedes "$workflow" desktop-linux \
   'node desktop/package.mjs release rustup run stable cargo' \
-  'bash scripts/ci/linux/smoke-desktop-installer.sh'
+  'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$ci" "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'"
 assert_contains "$ci" './scripts/ci/windows/smoke-desktop-installer.ps1'
-assert_contains "$ci" 'bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check'
-assert_contains "$ci" 'bash scripts/ci/linux/smoke-desktop-installer.sh'
+assert_contains "$ci" 'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
+assert_contains "$ci" 'bash scripts/ci/linux/desktop/smoke-installer.sh'
+assert_contains "$ci" '--deb-images ubuntu:22.04'
 assert_job_precedes "$ci" desktop-linux \
-  'bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check' \
-  'bash scripts/ci/linux/smoke-desktop-installer.sh'
+  'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check' \
+  'bash scripts/ci/linux/desktop/smoke-installer.sh'
 assert_contains "$workflow" 'run: worker-build --release --locked'
 assert_not_contains "$workflow" 'shared-key: relay-cloudflare-wasm'
 assert_contains "$workflow" 'scripts/deploy/cloudflare/release/package.mjs package'

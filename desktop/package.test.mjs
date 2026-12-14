@@ -14,11 +14,11 @@ test('development archives replace local builds while releases distinguish versi
   assert.equal(archive('darwin', 'arm64', 'release', 'release', 'v1.2.3.4'),
     'windshare-desktop-v1.2.3.4-darwin-arm64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'release', '1.2.3'),
-    'windshare-desktop-release-v1.2.3-linux-amd64.tar.gz');
+    'windshare-desktop-v1.2.3-linux-amd64.tar.gz');
   assert.equal(archive('linux', 'x64', 'release', 'debug', '1.2.3'),
-    'windshare-desktop-release-v1.2.3-linux-amd64-debug.tar.gz');
+    'windshare-desktop-v1.2.3-linux-amd64-debug.tar.gz');
   assert.equal(archive('linux', 'arm64', 'release', 'release', '1.2.3'),
-    'windshare-desktop-release-v1.2.3-linux-arm64.tar.gz');
+    'windshare-desktop-v1.2.3-linux-arm64.tar.gz');
 });
 
 test('packaged host failures retain exit context and only the tail of stderr', () => {
@@ -109,6 +109,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     platform: 'linux', arch: 'riscv64', argv: ['release'], env: {},
   }), /Unsupported Linux architecture/u);
 
+  let shlibDepsProbed = 0;
   const linuxDefault = resolveDesktopPackagingPlan({
     platform: 'linux',
     arch: 'x64',
@@ -116,10 +117,15 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     env: {},
     rootDir: '/repo',
     hasDpkgDebFn: () => false,
+    hasDpkgShlibDepsFn: () => {
+      shlibDepsProbed += 1;
+      return false;
+    },
   });
   assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
   assert.equal(linuxDefault.includeDeb, false);
   assert.equal(linuxDefault.linuxPlan.debFilename, null);
+  assert.equal(shlibDepsProbed, 0);
 
   const linuxDebOnly = resolveDesktopPackagingPlan({
     platform: 'linux',

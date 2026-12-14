@@ -131,12 +131,19 @@ fn main() {
     // Intentionally keep caller GOENV active so developer `go env -w` settings
     // (GOPROXY, module/build caches, CC, GOFLAGS) keep working in local builds;
     // outer release harnesses enforce GOENV=off via inherited environment.
+    // Disable VCS stamping because the host library does not embed buildinfo
+    // VCS metadata and `-buildvcs=auto` fails inside containerized worktrees.
     let mut go = Command::new("go");
     go.current_dir(root)
         .env("GOWORK", "off")
         .env("GOTOOLCHAIN", "local")
         .env("CGO_ENABLED", "1")
-        .args(["build", "-trimpath", "-buildmode=c-shared"]);
+        .args([
+            "build",
+            "-trimpath",
+            "-buildvcs=false",
+            "-buildmode=c-shared",
+        ]);
     host_target.apply(&mut go);
     if let Some(origin) = resolve_supershare_origin(root, host_target) {
         ensure_no_conflicting_overlay(root);

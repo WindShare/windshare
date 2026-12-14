@@ -336,22 +336,23 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
-          key: ${{ hashFiles('scripts/ci/linux/desktop-build.Dockerfile') }}
+          key: ${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
       - name: Check desktop formatting, Clippy, tests, and native Linux build
-        run: bash scripts/ci/linux/run-desktop-in-container.sh make desktop-check
+        run: bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check
       - name: Package Linux development .deb and .tar.gz
         env:
           # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
           WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
           CARGO_BUILD_JOBS: "2"
-        run: bash scripts/ci/linux/run-desktop-in-container.sh node desktop/package.mjs debug rustup run stable cargo
+        run: bash scripts/ci/linux/desktop/run-in-container.sh node desktop/package.mjs debug rustup run stable cargo
       - name: Smoke-test packaged Linux desktop .deb and .tar.gz
         run: >-
-          bash scripts/ci/linux/smoke-desktop-installer.sh
+          bash scripts/ci/linux/desktop/smoke-installer.sh
           --assets-dir dist/desktop
           --arch amd64
           --channel development
           --profile debug
+          --deb-images ubuntu:22.04
       - uses: actions/upload-artifact@v7
         with:
           name: windshare-desktop-linux

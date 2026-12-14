@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # End-to-end verification for packaged Linux desktop .deb and .tar.gz artifacts:
-# verifies SHA-256 manifests, Debian metadata, ELF GLIBC ceiling and Nautilus ABI,
-# real apt-get install/remove across target Linux distros, and archive user/system lifecycles.
+# verifies SHA-256 manifests, Debian metadata, ELF GLIBC ceiling, Nautilus ABI,
+# tarball ownership/layout, real apt install/upgrade/remove across target distros,
+# and archive user/system lifecycles.
 set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+dockerfile="$script_dir/build.Dockerfile"
+# shellcheck source=image.sh
+source "$script_dir/image.sh"
 
 usage() {
   cat >&2 <<'EOF'
-usage: scripts/ci/linux/smoke-desktop-installer.sh \
+usage: scripts/ci/linux/desktop/smoke-installer.sh \
   --assets-dir <dir> \
   --arch <amd64|arm64> \
   [--channel <release|development>] \
@@ -18,9 +24,6 @@ usage: scripts/ci/linux/smoke-desktop-installer.sh \
 EOF
   exit 2
 }
-
-repo_root="$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)"
-dockerfile="$repo_root/scripts/ci/linux/desktop-build.Dockerfile"
 
 assets_dir=""
 arch=""
@@ -120,7 +123,8 @@ printf 'event=linux_desktop_smoke_checksums_start manifest=%s\n' "$checksum_name
 
 # Audit Debian metadata, GLIBC version ceiling, Nautilus extension ABI, and tarball
 # structure/ownership using host tools when available, or inside the baseline image otherwise.
-audit_script='
+# Use single-quoted heredocs so embedded quotes remain literal and immune to escaping drift.
+read -r -d '' audit_script <<'EOF' || true
 set -euo pipefail
 deb_file="$1"
 archive_file="$2"
@@ -144,15 +148,15 @@ else
   test -n "$actual_ver" || { echo "Missing Version in DEBIAN/control" >&2; exit 1; }
 fi
 [[ "$actual_size" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid Installed-Size: $actual_size" >&2; exit 1; }
-grep -Eq "(^|, )libvulkan1([ ,]|$)" <<< "$actual_deps" || { echo "Depends missing libvulkan1: $actual_deps" >&2; exit 1; }
-if grep -Eq "t64([ ,]|$)" <<< "$actual_deps"; then
+grep -Eq '(^|, )libvulkan1([ ,]|$)' <<< "$actual_deps" || { echo "Depends missing libvulkan1: $actual_deps" >&2; exit 1; }
+if grep -Eq '(^|, |\| )[a-z0-9.+-]*t64([ ,|]|$)' <<< "$actual_deps"; then
   echo "Depends leaked Ubuntu 24.04 t64 package name (breaks Ubuntu 22.04 / Debian 12): $actual_deps" >&2
   exit 1
 fi
 
 version_le() {
   local lhs="$1" rhs="$2"
-  [[ "$(printf "%s\n%s\n" "$lhs" "$rhs" | sort -V | tail -n 1)" == "$rhs" ]]
+  [[ "$(printf '%s\n%s\n' "$lhs" "$rhs" | sort -V | tail -n 1)" == "$rhs" ]]
 }
 
 # Check any libc6 (>= X.Y) lower bound declared by dpkg-shlibdeps.
@@ -162,67 +166,64 @@ while IFS= read -r bound; do
     echo "DEBIAN/control libc6 bound ($bound) exceeds max-glibc ($max_glibc): $actual_deps" >&2
     exit 1
   fi
-done < <(grep -oE "libc6 \(>= [0-9]+\.[0-9]+(\.[0-9]+)?\)" <<< "$actual_deps" | sed -E "s/.*>= ([0-9.]+)\)/\1/")
+done < <(grep -oE 'libc6 \(>= [0-9]+\.[0-9]+(\.[0-9]+)?\)' <<< "$actual_deps" | sed -E 's/.*>= ([0-9.]+)\)/\1/')
 
 unpack_dir="$(mktemp -d)"
-trap "rm -rf -- \"$unpack_dir\"" EXIT
+trap 'rm -rf -- "$unpack_dir"' EXIT
 dpkg-deb -x "$deb_file" "$unpack_dir"
 
 app_dir="$unpack_dir/usr/lib/$install_subdir"
 for bin in "$app_dir/windshare" "$app_dir/libwindshare_host.so" "$app_dir/libwindshare_shell.so"; do
   test -f "$bin" || { echo "Missing ELF binary in .deb: $bin" >&2; exit 1; }
-  max_sym="$(readelf --version-info "$bin" | grep -oE "GLIBC_[0-9.]+" | sed "s/^GLIBC_//" | sort -Vu | tail -n 1 || true)"
+  max_sym="$(readelf --version-info "$bin" | grep -oE 'GLIBC_[0-9.]+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)"
   if [[ -n "$max_sym" ]] && ! version_le "$max_sym" "$max_glibc"; then
     echo "ELF $bin requires GLIBC_$max_sym which exceeds max-glibc $max_glibc" >&2
     exit 1
   fi
-  printf "event=linux_desktop_smoke_elf_ok binary=%s max_glibc=%s\n" "$(basename -- "$bin")" "${max_sym:-none}"
+  printf 'event=linux_desktop_smoke_elf_ok binary=%s max_glibc=%s\n' "$(basename -- "$bin")" "${max_sym:-none}"
 done
 
 shell_so="$app_dir/libwindshare_shell.so"
 for sym in nautilus_module_initialize nautilus_module_list_types nautilus_module_shutdown; do
-  nm -D --defined-only "$shell_so" | awk "{ print \$3 }" | grep -Fxq "$sym" || {
+  nm -D --defined-only "$shell_so" | awk '{ print $3 }' | grep -Fxq "$sym" || {
     echo "libwindshare_shell.so missing exported Nautilus symbol: $sym" >&2
     exit 1
   }
 done
-if readelf -d "$shell_so" | grep -Fq "libnautilus-extension"; then
+if readelf -d "$shell_so" | grep -Fq 'libnautilus-extension'; then
   echo "libwindshare_shell.so must not hard-link libnautilus-extension" >&2
   exit 1
 fi
 
 # Verify tarball omits a root `.` entry (which would clobber target directory modes)
 # and normalizes all entry ownership to numeric root (0/0).
-if tar -tzf "$archive_file" | grep -Eq "^\./?$"; then
+if tar -tzf "$archive_file" | grep -Eq '^\./?$'; then
   echo "Archive $archive_file contains a root dot directory entry" >&2
   exit 1
 fi
-bad_owner="$(tar -tvzf "$archive_file" --numeric-owner | awk "\$2 != \"0/0\" { print; exit }")"
+bad_owner="$(tar --numeric-owner -tvzf "$archive_file" | awk '$2 != "0/0" { print; exit }')"
 if [[ -n "$bad_owner" ]]; then
   echo "Archive $archive_file contains non-root ownership entry: $bad_owner" >&2
   exit 1
 fi
 
-printf "event=linux_desktop_smoke_audit_passed package=%s version=%s arch=%s depends=%q\n" \
+printf 'event=linux_desktop_smoke_audit_passed package=%s version=%s arch=%s depends=%q\n' \
   "$actual_pkg" "$actual_ver" "$actual_arch" "$actual_deps"
-'
+EOF
 
 printf 'event=linux_desktop_smoke_audit_start deb=%s archive=%s max_glibc=%s\n' "$deb_name" "$archive_name" "$max_glibc"
 if command -v dpkg-deb >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
   bash -c "$audit_script" _ "$deb_path" "$archive_path" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
 else
-  dockerfile_hash="$(sha256sum "$dockerfile" | awk '{ print substr($1, 1, 12) }')"
-  audit_image="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${arch}-${dockerfile_hash}}"
-  if ! docker image inspect "$audit_image" >/dev/null 2>&1; then
-    docker build --platform "linux/${arch}" -f "$dockerfile" -t "$audit_image" "$(dirname -- "$dockerfile")"
-  fi
+  audit_image="$(linux_desktop_build_image_tag "$arch" "$dockerfile")"
+  ensure_linux_desktop_build_image "$audit_image" "$arch" "$dockerfile"
   docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$audit_image" \
     bash -c "$audit_script" _ "/assets/$deb_name" "/assets/$archive_name" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
 fi
 
 # Verify real apt-get installation, unprivileged --host-check, file integration layout,
-# copyright notices, and clean apt-get removal on each target Debian/Ubuntu distro image.
-deb_install_script='
+# copyright notices, dpkg reinstall/upgrade, and clean apt-get removal on each target distro.
+read -r -d '' deb_install_script <<'EOF' || true
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 deb_file="$1"
@@ -262,10 +263,10 @@ test -f "/usr/share/icons/hicolor/scalable/apps/${app_id}.svg"
 
 copyright="/usr/share/doc/$pkg_name/copyright"
 test -f "$copyright"
-grep -Fq "LICENSE" "$copyright"
-grep -Fq "NOTICE" "$copyright"
-grep -Fq "pion-sctp-LICENSE" "$copyright"
-grep -Fq "manrope-OFL.txt" "$copyright"
+grep -Fq 'LICENSE' "$copyright"
+grep -Fq 'NOTICE' "$copyright"
+grep -Fq 'pion-sctp-LICENSE' "$copyright"
+grep -Fq 'manrope-OFL.txt' "$copyright"
 
 # Exercise the real `preinst upgrade` + `postinst configure` reinstall lifecycle.
 # Use `dpkg -i` directly because `apt-get --reinstall` requires a repo source for already-installed versions;
@@ -278,13 +279,16 @@ test ! -e "/usr/bin/$bin_name"
 test ! -e "$app_dir/windshare"
 test ! -e "$nautilus_link"
 test ! -e "/usr/share/applications/${app_id}.desktop"
-'
+EOF
+
+smoke_proxy_args=()
+append_docker_proxy_args -e smoke_proxy_args
 
 IFS=',' read -r -a deb_images <<< "$deb_images_csv"
 for image in "${deb_images[@]}"; do
   [[ -n "$image" ]] || continue
   printf 'event=linux_desktop_smoke_deb_start image=%s deb=%s\n' "$image" "$deb_name"
-  docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$image" \
+  docker run --rm --platform "linux/${arch}" "${smoke_proxy_args[@]}" -v "$resolved_assets:/assets:ro" "$image" \
     bash -c "$deb_install_script" _ \
     "/assets/$deb_name" "$pkg_name" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
     "$nautilus_lib" "$service_menu" "$nemo_action"
@@ -292,7 +296,7 @@ for image in "${deb_images[@]}"; do
 done
 
 # Verify .tar.gz extraction, --user install/host-check/uninstall, and --system install/host-check/uninstall.
-archive_install_script='
+read -r -d '' archive_install_script <<'EOF' || true
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 archive_file="$1"
@@ -346,10 +350,10 @@ test ! -e "/usr/bin/$bin_name"
 test ! -e "/usr/lib/$install_subdir"
 test ! -e "$nautilus_link"
 test ! -e "/usr/share/applications/${app_id}.desktop"
-'
+EOF
 
 printf 'event=linux_desktop_smoke_archive_start image=%s archive=%s\n' "$archive_image" "$archive_name"
-docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$archive_image" \
+docker run --rm --platform "linux/${arch}" "${smoke_proxy_args[@]}" -v "$resolved_assets:/assets:ro" "$archive_image" \
   bash -c "$archive_install_script" _ \
   "/assets/$archive_name" "$channel" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
   "$nautilus_lib" "$service_menu" "$nemo_action" "$script_name"

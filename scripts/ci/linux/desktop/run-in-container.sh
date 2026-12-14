@@ -3,11 +3,14 @@
 # baseline container while reusing the host runner's Go, Node.js, and Rust toolchains.
 set -euo pipefail
 
-repo_root="$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)"
-dockerfile="$repo_root/scripts/ci/linux/desktop-build.Dockerfile"
+script_dir="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+repo_root="$(cd -- "$script_dir/../../../.." && pwd -P)"
+dockerfile="$script_dir/build.Dockerfile"
+# shellcheck source=image.sh
+source "$script_dir/image.sh"
 
 usage() {
-  echo "usage: scripts/ci/linux/run-desktop-in-container.sh [--clean-room] [--] <command> [args...]" >&2
+  echo "usage: scripts/ci/linux/desktop/run-in-container.sh [--clean-room] [--] <command> [args...]" >&2
   exit 2
 }
 
@@ -48,6 +51,11 @@ if (( $# < 1 )); then
   usage
 fi
 
+if [[ "$(uname -s)" != "Linux" ]]; then
+  echo "scripts/ci/linux/desktop/run-in-container.sh requires a Linux host (got: $(uname -s))" >&2
+  exit 1
+fi
+
 case "$(uname -m)" in
   x86_64|amd64) docker_arch="amd64" ;;
   aarch64|arm64) docker_arch="arm64" ;;
@@ -57,13 +65,8 @@ case "$(uname -m)" in
     ;;
 esac
 
-# Content-hash the Dockerfile into the default tag so edits never silently reuse a stale image.
-dockerfile_hash="$(sha256sum "$dockerfile" | awk '{ print substr($1, 1, 12) }')"
-image_tag="${WINDSHARE_LINUX_DESKTOP_BUILD_IMAGE:-windshare-linux-desktop-build:${docker_arch}-${dockerfile_hash}}"
-if ! docker image inspect "$image_tag" >/dev/null 2>&1; then
-  printf 'event=linux_desktop_build_image_start image=%s arch=%s\n' "$image_tag" "$docker_arch"
-  docker build --platform "linux/${docker_arch}" -f "$dockerfile" -t "$image_tag" "$(dirname -- "$dockerfile")"
-fi
+image_tag="$(linux_desktop_build_image_tag "$docker_arch" "$dockerfile")"
+ensure_linux_desktop_build_image "$image_tag" "$docker_arch" "$dockerfile"
 
 go_root="$(go env GOROOT)"
 if [[ -z "$go_root" || ! -x "$go_root/bin/go" ]]; then
@@ -160,23 +163,6 @@ docker_args=(
   -e GIT_CONFIG_VALUE_0=*
 )
 
-# Mount the shared git common dir at the same path when running inside a git worktree so
-# `go build` (-buildvcs) and git commands can resolve `.git` pointers inside `/work`.
-if [[ -f "$repo_root/.git" ]]; then
-  git_common_raw="$(git -C "$repo_root" rev-parse --git-common-dir 2>/dev/null || true)"
-  if [[ -n "$git_common_raw" ]]; then
-    if [[ "$git_common_raw" != /* ]]; then
-      git_common_raw="$repo_root/$git_common_raw"
-    fi
-    if [[ -d "$git_common_raw" ]]; then
-      git_common_dir="$(cd -- "$git_common_raw" && pwd -P)"
-      if [[ "$git_common_dir" != "$repo_root" && "$git_common_dir" != "$repo_root/"* ]]; then
-        docker_args+=(-v "$git_common_dir:$git_common_dir:ro")
-      fi
-    fi
-  fi
-fi
-
 # Clean-room release builds isolate Cargo and Go caches per run and enforce GOENV=off;
 # cached CI and local builds reuse the caller's Cargo and Go directories.
 if (( clean_room == 1 )); then
@@ -203,22 +189,27 @@ else
     -e GOMODCACHE=/opt/toolchain/gomodcache
     -e GOCACHE=/opt/toolchain/gocache
   )
-  if [[ -v GOENV ]]; then
-    docker_args+=(-e "GOENV=${GOENV}")
+  # Forward GOENV only for the sentinel `off`; host file paths are not mounted in the container.
+  if [[ "${GOENV:-}" == "off" ]]; then
+    docker_args+=(-e GOENV=off)
+  elif [[ -n "${GOENV:-}" ]]; then
+    printf 'event=linux_desktop_container_goenv_skipped reason=host_path_unmounted\n' >&2
   fi
 fi
 
-if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+# Clean-room isolation always overrides any ambient CARGO_TARGET_DIR so release builds
+# can never silently reuse or mutate host Cargo artifacts.
+if (( clean_room == 1 )); then
+  mkdir -p -- "$container_tmp/target"
+  docker_args+=(
+    -v "$container_tmp/target:/opt/toolchain/target"
+    -e CARGO_TARGET_DIR=/opt/toolchain/target
+  )
+elif [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
   mkdir -p -- "$CARGO_TARGET_DIR"
   resolved_target="$(cd -- "$CARGO_TARGET_DIR" && pwd -P)"
   docker_args+=(
     -v "$resolved_target:/opt/toolchain/target"
-    -e CARGO_TARGET_DIR=/opt/toolchain/target
-  )
-elif (( clean_room == 1 )); then
-  mkdir -p -- "$container_tmp/target"
-  docker_args+=(
-    -v "$container_tmp/target:/opt/toolchain/target"
     -e CARGO_TARGET_DIR=/opt/toolchain/target
   )
 elif [[ -z "${CI:-}" || "${CI,,}" == "false" || "${CI}" == "0" ]]; then
@@ -249,12 +240,6 @@ passthrough_vars=(
   GOPROXY
   GONOSUMDB
   GOPRIVATE
-  HTTP_PROXY
-  HTTPS_PROXY
-  NO_PROXY
-  http_proxy
-  https_proxy
-  no_proxy
   RUST_BACKTRACE
   RUST_LOG
   WINDSHARE_DESKTOP_ARCHIVE
@@ -269,6 +254,7 @@ for var_name in "${passthrough_vars[@]}"; do
     docker_args+=(-e "${var_name}=${!var_name}")
   fi
 done
+append_docker_proxy_args -e docker_args
 
 printf 'event=linux_desktop_container_exec image=%s arch=%s clean_room=%d command=%s\n' \
   "$image_tag" "$docker_arch" "$clean_room" "$1"

@@ -25,11 +25,8 @@ function artifactBaseName(releaseVersion, channel, profile, identity) {
   if (channel === 'development') {
     return `windshare-desktop-dev-linux-${arch}-${profile}`;
   }
-  // Reserve canonical `windshare-desktop-vX.Y.Z-linux-<arch>` strictly for stamped releases
-  // that enforce dpkg-deb and dpkg-shlibdeps; unstamped local release builds stay distinct
-  // while still differentiating versions and debug/release profiles.
   const suffix = profile === 'debug' ? '-debug' : '';
-  return `windshare-desktop-release-v${identity.version}-linux-${arch}${suffix}`;
+  return `windshare-desktop-v${identity.version}-linux-${arch}${suffix}`;
 }
 
 export function resolveLinuxPackagingPlan({
