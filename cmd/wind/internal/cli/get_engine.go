@@ -436,7 +436,7 @@ func (a *App) reportMissingSelection(missing []string, selection receiveSelectio
 	if omitted := len(named) - maxReportedMissingSelections; omitted > 0 {
 		a.writeCompleteLine("  %d more omitted.", omitted)
 	}
-	a.writeCompleteLine("--only paths start with the shared file or folder name (<name>/...) and are case-sensitive.")
+	a.writeCompleteLine("%s and are case-sensitive.", selectionPathHint)
 }
 
 func receiveRecoveryChoices(pause engine.ReceivePause) (string, string) {

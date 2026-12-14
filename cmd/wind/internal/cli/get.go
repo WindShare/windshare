@@ -305,9 +305,15 @@ func normalizeReceiveSelection(requested []string) (receiveSelection, error) {
 	typed := make([]string, 0, cap(paths))
 	var totalBytes uint64
 	for _, raw := range requested {
-		path, err := catalog.CanonicalPath(strings.TrimSuffix(raw, "/"))
+		// Accept one trailing directory slash (e.g. "photos/"), but leave a
+		// bare "/" intact so it diagnoses as a leading "/" rather than empty.
+		candidate := raw
+		if len(candidate) > 1 {
+			candidate = strings.TrimSuffix(candidate, "/")
+		}
+		path, err := catalog.CanonicalPath(candidate)
 		if err != nil {
-			return receiveSelection{}, fmt.Errorf("--only %q: %w", command.RedactToken(raw), err)
+			return receiveSelection{}, selectionPathError{typed: command.RedactToken(raw), cause: err}
 		}
 		if _, duplicate := seen[path]; duplicate {
 			continue
@@ -324,6 +330,84 @@ func normalizeReceiveSelection(requested []string) (receiveSelection, error) {
 		typed = append(typed, raw)
 	}
 	return receiveSelection{paths: paths, typed: typed}, nil
+}
+
+// selectionPathHint is the --only path shape shared by syntax and not-found diagnostics.
+const selectionPathHint = "--only paths start with the shared file or folder name (<name>/...)"
+
+// selectionPathError renders structured catalog.InvalidPathError causes in CLI
+// terms while keeping the underlying catalog cause for errors.Is/errors.As callers.
+type selectionPathError struct {
+	typed string
+	cause error
+}
+
+func (err selectionPathError) Error() string {
+	return fmt.Sprintf("--only %q: %s", err.typed, selectionPathDiagnostic(err.cause))
+}
+
+func (err selectionPathError) Unwrap() error { return err.cause }
+
+func selectionPathDiagnostic(cause error) string {
+	pathErr, ok := errors.AsType[*catalog.InvalidPathError](cause)
+	if !ok || pathErr == nil {
+		if cause == nil {
+			return ""
+		}
+		return cause.Error()
+	}
+	switch pathErr.Reason {
+	case catalog.InvalidPathEmpty:
+		return "path cannot be empty; " + selectionPathHint
+	case catalog.InvalidPathLeadingSlash:
+		return `must not start with "/"; ` + selectionPathHint
+	case catalog.InvalidPathBackslash:
+		return `must use "/" instead of "\"; ` + selectionPathHint
+	case catalog.InvalidPathCurrentDir:
+		return `contains a "." segment; ` + selectionPathHint + ` without "." or ".." segments`
+	case catalog.InvalidPathParentDir:
+		return `contains a ".." segment; ` + selectionPathHint + ` without "." or ".." segments`
+	case catalog.InvalidPathEmptyComponent, catalog.InvalidPathTrailingSlash:
+		// normalizeReceiveSelection already trims one trailing "/", so any
+		// remaining trailing slash means the typed value ended with "//".
+		return `contains an empty segment (repeated "/"); ` + selectionPathHint + ` using a single "/" between names`
+	case catalog.InvalidPathInvalidUTF8:
+		return "must be valid UTF-8"
+	case catalog.InvalidPathTooLong:
+		if pathErr.ByteLength > 0 {
+			return fmt.Sprintf("path is %d UTF-8 bytes; limit is %d", pathErr.ByteLength, catalog.MaxPathBytes)
+		}
+		return fmt.Sprintf("path exceeds the %d-byte UTF-8 limit", catalog.MaxPathBytes)
+	case catalog.InvalidPathTooDeep:
+		if pathErr.Depth > 0 {
+			return fmt.Sprintf("path has %d segments; limit is %d", pathErr.Depth, catalog.MaxPathDepth)
+		}
+		return fmt.Sprintf("path exceeds the %d-segment depth limit", catalog.MaxPathDepth)
+	case catalog.InvalidPathInvalidName:
+		return selectionNameDiagnostic(pathErr.NameError)
+	default:
+		return pathErr.Error()
+	}
+}
+
+func selectionNameDiagnostic(nameErr *catalog.InvalidNameError) string {
+	if nameErr == nil {
+		return "contains an invalid path segment"
+	}
+	switch nameErr.Reason {
+	case catalog.InvalidNameControlOrFormat:
+		if nameErr.HasCharacter {
+			return fmt.Sprintf("contains an unsupported control or format character %U", nameErr.Character)
+		}
+		return "contains an unsupported control or format character"
+	case catalog.InvalidNameTooLong:
+		if nameErr.ByteLength > 0 {
+			return fmt.Sprintf("segment is %d UTF-8 bytes; limit is %d", nameErr.ByteLength, catalog.MaxNameBytes)
+		}
+		return fmt.Sprintf("segment exceeds the %d-byte UTF-8 limit", catalog.MaxNameBytes)
+	default:
+		return "contains an invalid path segment"
+	}
 }
 
 func (a *App) resolveLink(ctx context.Context, raw, keyString string) (link.Link, error) {
