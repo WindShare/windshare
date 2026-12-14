@@ -155,7 +155,7 @@ func parseFlagOccurrence(fs *flag.FlagSet, args []string) (int, error) {
 	}
 	registered := fs.Lookup(name)
 	if registered == nil {
-		if name == "h" || name == "help" {
+		if isHelpOptionName(name) {
 			return 0, ErrHelp
 		}
 		return 0, fmt.Errorf("unknown option %q", prefix+RedactToken(name))

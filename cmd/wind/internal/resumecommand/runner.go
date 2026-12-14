@@ -10,15 +10,22 @@ import (
 	"github.com/windshare/windshare/engine/output"
 )
 
-// Usage returns the shared resume command usage and state legend.
-func Usage() string {
-	return textRenderer{}.Usage()
-}
+const retryAction = "retry"
 
-// HasAction reports whether action is owned by resumecommand ("list" or "discard").
-func HasAction(action string) bool {
-	_, ok := lookupAction(action)
-	return ok
+// HelpGroup builds the shared help router for "wind resume help [action]" and
+// "wind help resume [action]". Callers that own "resume retry" (such as package
+// cli) provide retryHelp so retry displays its own flag options; when nil,
+// "retry" still resolves as a recognized action using the shared resume usage.
+func HelpGroup(output command.LineOutput, retryHelp func() command.ExitCode) command.HelpGroup {
+	logger := logFunc(func(format string, values ...any) {
+		command.WriteLinef(output, format, values...)
+	})
+	return newHelpGroup(
+		textRenderer{}.Usage,
+		func(usage string) { command.WriteLines(output, usage) },
+		logger,
+		retryHelp,
+	)
 }
 
 // Parse validates resume list/discard arguments before the caller acquires
@@ -88,7 +95,7 @@ func parseRequest(
 		return Request{}, command.ExitOK, false
 	}
 	if args[0] == "help" {
-		return Request{}, resumeHelpGroup(usage, writeUsage, logger).Resolve(command.HelpArgs{Args: args[1:]}), false
+		return Request{}, newHelpGroup(usage, writeUsage, logger, nil).Resolve(args[1:]), false
 	}
 	parseAction, ok := lookupAction(args[0])
 	if !ok {
@@ -128,16 +135,21 @@ func lookupAction(action string) (actionParser, bool) {
 	}
 }
 
-func resumeHelpGroup(
+func newHelpGroup(
 	usage func() string,
 	writeUsage func(string),
 	logger resumeLogger,
+	retryHelp func() command.ExitCode,
 ) command.HelpGroup {
 	return command.HelpGroup{
 		Label:     "resume help",
 		WriteSelf: func() { writeUsage(usage()) },
 		Lookup: func(topic string) (command.HelpTarget, bool) {
-			return command.HelpTarget{}, HasAction(topic)
+			if topic == retryAction {
+				return command.HelpLeaf(retryHelp), true
+			}
+			_, ok := lookupAction(topic)
+			return command.HelpGroupUsage(), ok
 		},
 		Unknown: func(topic string) {
 			logger.Logf("resume: unknown action %q", command.RedactCommandToken(topic))

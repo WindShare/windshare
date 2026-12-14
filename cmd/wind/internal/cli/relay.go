@@ -46,7 +46,7 @@ func (app *App) runRelay(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 	if args[0] == "help" {
-		return app.relayHelpGroup().Resolve(command.HelpArgs{Args: args[1:]}).Int()
+		return app.relayHelpGroup().Resolve(args[1:]).Int()
 	}
 	action, ok := app.lookupRelayAction(args[0])
 	if !ok {
@@ -66,24 +66,25 @@ func (app *App) lookupRelayAction(name string) (relayAction, bool) {
 				}
 				return app.runRelaySetup(ctx, request)
 			},
-			help: command.HelpTarget{Show: func() command.ExitCode {
+			help: command.HelpLeaf(func() command.ExitCode {
 				_, outcome := app.parseRelaySetupRequest(name, []string{"--help"})
 				return command.ExitCode(outcome.exitCode())
-			}},
+			}),
 		}, true
 	case "list", "mode", "enable", "disable", "remove", "frontend", "community":
 		return relayAction{
 			run: func(ctx context.Context, args []string) int {
 				return app.relayPreferences(ctx, append([]string{name}, args...))
 			},
+			help: command.HelpGroupUsage(),
 		}, true
 	case "cancel":
 		return relayAction{
 			run: app.runRelayCancel,
-			help: command.HelpTarget{Show: func() command.ExitCode {
+			help: command.HelpLeaf(func() command.ExitCode {
 				_, outcome := app.parseRelayCancelURL([]string{"--help"})
 				return command.ExitCode(outcome.exitCode())
-			}},
+			}),
 		}, true
 	default:
 		return relayAction{}, false

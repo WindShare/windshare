@@ -179,7 +179,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 	if args[0] == "help" {
-		return a.topLevelHelpGroup().Resolve(command.HelpArgs{Args: args[1:]}).Int()
+		return a.topLevelHelpGroup().Resolve(args[1:]).Int()
 	}
 	if command.IsVersionFlag(args[0]) {
 		return a.runVersion(args[1:])
@@ -204,61 +204,61 @@ func (a *App) lookupCommand(name string) (topLevelCommand, bool) {
 	case "share", "s":
 		return topLevelCommand{
 			run: a.runShare,
-			help: command.HelpTarget{Show: func() command.ExitCode {
+			help: command.HelpLeaf(func() command.ExitCode {
 				_, outcome := a.parseShareRequest([]string{"--help"})
 				return command.ExitCode(outcome.exitCode())
-			}},
+			}),
 		}, true
 	case "get":
 		return topLevelCommand{
 			run: a.runGet,
-			help: command.HelpTarget{Show: func() command.ExitCode {
+			help: command.HelpLeaf(func() command.ExitCode {
 				_, outcome := a.parseReceiveRequest(context.Background(), receiveGet, []string{"--help"})
 				return command.ExitCode(outcome.exitCode())
-			}},
+			}),
 		}, true
 	case "relay":
 		return topLevelCommand{
 			run:  a.runRelay,
-			help: command.HelpTarget{Subhelp: a.relayHelpGroup().Resolve},
+			help: command.HelpSubgroup(a.relayHelpGroup),
 		}, true
 	case "account":
 		return topLevelCommand{
 			run: a.runAccount,
-			help: command.HelpTarget{Subhelp: func(args command.HelpArgs) command.ExitCode {
-				return accountcommand.Help(args, a.stderrLines())
-			}},
+			help: command.HelpSubgroup(func() command.HelpGroup {
+				return accountcommand.HelpGroup(a.stderrLines())
+			}),
 		}, true
 	case "config":
 		return topLevelCommand{
 			run: a.runConfig,
-			help: command.HelpTarget{Subhelp: func(args command.HelpArgs) command.ExitCode {
-				return configcommand.Help(args, a.stderrLines())
-			}},
+			help: command.HelpSubgroup(func() command.HelpGroup {
+				return configcommand.HelpGroup(a.stderrLines())
+			}),
 		}, true
 	case "doctor", "setup":
 		return topLevelCommand{
 			run: func(ctx context.Context, args []string) int {
 				return a.runNetwork(ctx, name, args)
 			},
-			help: command.HelpTarget{Subhelp: func(args command.HelpArgs) command.ExitCode {
-				return networkcommand.Help(name, args, a.stderrLines())
-			}},
+			help: command.HelpSubgroup(func() command.HelpGroup {
+				return networkcommand.HelpGroup(name, a.stderrLines())
+			}),
 		}, true
 	case "resume":
 		return topLevelCommand{
 			run:  a.runResume,
-			help: command.HelpTarget{Subhelp: a.resumeHelpGroup().Resolve},
+			help: command.HelpSubgroup(a.resumeHelpGroup),
 		}, true
 	case "version":
 		return topLevelCommand{
 			run: func(_ context.Context, args []string) int {
 				return a.runVersion(args)
 			},
-			help: command.HelpTarget{Show: func() command.ExitCode {
+			help: command.HelpLeaf(func() command.ExitCode {
 				a.writeVersionUsage()
 				return command.ExitOK
-			}},
+			}),
 		}, true
 	default:
 		return topLevelCommand{}, false

@@ -34,7 +34,7 @@ type Runner struct {
 
 func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
 	if len(args) > 0 && args[0] == "help" {
-		return Help(command.HelpArgs{Args: args[1:]}, runner.Output)
+		return HelpGroup(runner.Output).Resolve(args[1:])
 	}
 	request, err := parse(args)
 	if err != nil {
@@ -261,14 +261,14 @@ func parse(args []string) (importRequest, error) {
 	return request, nil
 }
 
-// Help answers "wind config help [action]" and "wind help config [action]"
-// without touching input streams or saved configuration storage.
-func Help(args command.HelpArgs, output command.LineOutput) command.ExitCode {
+// HelpGroup builds the help router for "wind config help [action]" and
+// "wind help config [action]" without touching input streams or saved storage.
+func HelpGroup(output command.LineOutput) command.HelpGroup {
 	return command.HelpGroup{
 		Label:     "config help",
 		WriteSelf: func() { command.WriteLines(output, Usage) },
 		Lookup: func(topic string) (command.HelpTarget, bool) {
-			return command.HelpTarget{}, isConfigAction(topic)
+			return command.HelpGroupUsage(), isConfigAction(topic)
 		},
 		Unknown: func(topic string) {
 			command.WriteLinef(output, "config: unknown action %q", command.RedactCommandToken(topic))
@@ -277,7 +277,7 @@ func Help(args command.HelpArgs, output command.LineOutput) command.ExitCode {
 		WriteError: func(message string) {
 			command.WriteLines(output, message)
 		},
-	}.Resolve(args)
+	}
 }
 
 func isConfigAction(action string) bool {

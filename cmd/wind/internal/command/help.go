@@ -2,26 +2,47 @@ package command
 
 import "fmt"
 
-// HelpArgs carries the unparsed arguments following a "help" verb together with
-// whether an enclosing parser already consumed "--" (so remaining tokens must
-// stay positional and never be reinterpreted as options).
-type HelpArgs struct {
-	Args       []string
-	Terminated bool
-}
+type helpTargetKind uint8
+
+const (
+	helpTargetGroupUsage helpTargetKind = iota
+	helpTargetLeaf
+	helpTargetSubgroup
+)
 
 // HelpTarget describes how one named command or subcommand answers a "help" verb.
-// A target is either a nested command group (Subhelp != nil) or a leaf command
-// (Subhelp == nil). When a leaf's Show is nil, HelpGroup falls back to its own
-// WriteSelf usage.
+// Use HelpGroupUsage, HelpLeaf, or HelpSubgroup so leaf and subgroup targets
+// remain mutually exclusive. The zero value falls back to the group's own usage.
 type HelpTarget struct {
-	Show    func() ExitCode
-	Subhelp func(HelpArgs) ExitCode
+	kind     helpTargetKind
+	show     func() ExitCode
+	subgroup func() HelpGroup
+}
+
+// HelpGroupUsage marks a leaf subcommand whose help is its parent group's usage.
+func HelpGroupUsage() HelpTarget {
+	return HelpTarget{kind: helpTargetGroupUsage}
+}
+
+// HelpLeaf marks a leaf command with its own help renderer.
+// A nil show falls back to the parent group's usage.
+func HelpLeaf(show func() ExitCode) HelpTarget {
+	if show == nil {
+		return HelpGroupUsage()
+	}
+	return HelpTarget{kind: helpTargetLeaf, show: show}
+}
+
+// HelpSubgroup marks a nested command group that resolves further subcommand topics.
+func HelpSubgroup(build func() HelpGroup) HelpTarget {
+	if build == nil {
+		return HelpGroupUsage()
+	}
+	return HelpTarget{kind: helpTargetSubgroup, subgroup: build}
 }
 
 // HelpGroup resolves "<prefix> help [topic [subtopic...]]" consistently across
-// top-level and nested command groups without re-encoding arguments into fake
-// argv or re-entering command execution entrypoints.
+// top-level and nested command groups without re-entering command execution.
 type HelpGroup struct {
 	// Label prefixes help-verb diagnostics (for example "help" or "relay help").
 	Label string
@@ -38,25 +59,27 @@ type HelpGroup struct {
 }
 
 // Resolve answers a "help" verb invocation for this command group.
-//
-// Option scanning is intentionally leading-only (not interleaved): "help" has
-// no flags of its own, so scanning flags after a topic would intercept
-// "help <cmd> --help" as outer help and misattribute child options to the
-// outer group.
-func (group HelpGroup) Resolve(input HelpArgs) ExitCode {
-	next, self, err := consumeLeadingHelpArgs(input)
+func (group HelpGroup) Resolve(args []string) ExitCode {
+	return group.resolve(args, false)
+}
+
+// resolve scans options leading-only so trailing help flags on named topics
+// (such as "wind help get --help") stay on that topic instead of falling back
+// to outer usage, while outer "--" termination propagates to nested groups.
+func (group HelpGroup) resolve(args []string, terminated bool) ExitCode {
+	args, terminated, showSelf, err := consumeLeadingHelpArgs(args, terminated)
 	if err != nil {
 		group.writeError(err.Error())
 		return ExitUsage
 	}
-	if self {
+	if showSelf {
 		return group.showSelf()
 	}
 
-	topic := next.Args[0]
-	rest := HelpArgs{Args: next.Args[1:], Terminated: next.Terminated}
+	topic := args[0]
+	rest := args[1:]
 	if topic == "help" {
-		return group.resolveLeaf("help", rest, group.showSelf)
+		return group.resolveLeaf("help", rest, terminated, group.showSelf)
 	}
 	if group.Lookup == nil {
 		return group.reportUnknown(topic)
@@ -65,46 +88,59 @@ func (group HelpGroup) Resolve(input HelpArgs) ExitCode {
 	if !ok {
 		return group.reportUnknown(topic)
 	}
-	if target.Subhelp != nil {
-		return target.Subhelp(rest)
+	if target.kind == helpTargetSubgroup && target.subgroup != nil {
+		return target.subgroup().resolve(rest, terminated)
 	}
-	return group.resolveLeaf(topic, rest, target.Show)
+	return group.resolveLeaf(topic, rest, terminated, target.show)
 }
 
-func (group HelpGroup) resolveLeaf(topic string, rest HelpArgs, show func() ExitCode) ExitCode {
-	_, self, err := consumeLeadingHelpArgs(rest)
-	if err != nil {
-		group.writeError(err.Error())
-		return ExitUsage
-	}
-	if self {
+func (group HelpGroup) resolveLeaf(topic string, args []string, terminated bool, show func() ExitCode) ExitCode {
+	if len(args) == 0 {
 		return group.showLeaf(show)
 	}
-	group.writeError(fmt.Sprintf("%s has no subcommands", topic))
-	return ExitUsage
+	if terminated {
+		group.writeError(fmt.Sprintf("%s has no subcommands", topic))
+		return ExitUsage
+	}
+	switch {
+	case isHelpOption(args[0]), args[0] == "--" && len(args) == 1:
+		return group.showLeaf(show)
+	case args[0] == "--":
+		group.writeError(fmt.Sprintf("%s has no subcommands", topic))
+		return ExitUsage
+	case isOptionToken(args[0]):
+		// A dash-led token after a leaf command (such as "wind help share --split-key")
+		// may be a valid option of that command rather than an unknown option of help.
+		group.writeError(fmt.Sprintf("unexpected option after %q", topic))
+		return ExitUsage
+	default:
+		group.writeError(fmt.Sprintf("%s has no subcommands", topic))
+		return ExitUsage
+	}
 }
 
-func consumeLeadingHelpArgs(input HelpArgs) (HelpArgs, bool, error) {
-	args := input.Args
-	terminated := input.Terminated
-
+func consumeLeadingHelpArgs(args []string, terminated bool) ([]string, bool, bool, error) {
 	if len(args) == 0 {
-		return HelpArgs{}, true, nil
-	}
-	if !terminated && IsHelpFlag(args[0]) {
-		return HelpArgs{}, true, nil
+		return nil, terminated, true, nil
 	}
 	if !terminated && args[0] == "--" {
 		terminated = true
 		args = args[1:]
 		if len(args) == 0 {
-			return HelpArgs{}, true, nil
+			return nil, terminated, true, nil
 		}
 	}
 	if !terminated && isOptionToken(args[0]) {
-		return HelpArgs{}, false, helpOptionError(args[0])
+		prefix, name, _, _, err := parseOptionHeader(args[0])
+		if err != nil {
+			return nil, terminated, false, err
+		}
+		if isHelpOptionName(name) {
+			return nil, terminated, true, nil
+		}
+		return nil, terminated, false, fmt.Errorf("unknown option %q", prefix+RedactToken(name))
 	}
-	return HelpArgs{Args: args, Terminated: terminated}, false, nil
+	return args, terminated, false, nil
 }
 
 func (group HelpGroup) showSelf() ExitCode {
@@ -143,13 +179,14 @@ func isOptionToken(arg string) bool {
 	return len(arg) >= 2 && arg[0] == '-'
 }
 
-func helpOptionError(arg string) error {
-	prefix, name, _, hasValue, err := parseOptionHeader(arg)
-	if err != nil {
-		return err
+func isHelpOption(arg string) bool {
+	if !isOptionToken(arg) || arg == "--" {
+		return false
 	}
-	if hasValue && IsHelpFlag(prefix+name) {
-		return fmt.Errorf("%s does not take a value", prefix+name)
-	}
-	return fmt.Errorf("unknown option %q", prefix+RedactToken(name))
+	_, name, _, _, err := parseOptionHeader(arg)
+	return err == nil && isHelpOptionName(name)
+}
+
+func isHelpOptionName(name string) bool {
+	return name == "h" || name == "help"
 }

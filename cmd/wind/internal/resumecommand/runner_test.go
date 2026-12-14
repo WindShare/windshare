@@ -449,6 +449,13 @@ func TestResumeSurfaceHasNoLegacyGlobalOrTerminalHistoryCommands(t *testing.T) {
 			t.Fatalf("help=%q exposed=%q", help, forbidden)
 		}
 	}
+	// Direct resumecommand callers must recognize "retry" as a valid help topic matching Usage().
+	for _, args := range [][]string{{"help", "retry"}, {"help", "list"}, {"help", "discard"}} {
+		app, stdout, stderr := newResumeTestApp()
+		if result := app.Run(context.Background(), append([]string{"resume"}, args...)); result != command.ExitOK || stdout.Len() != 0 || stderr.String() != help {
+			t.Fatalf("args=%q result=%d stdout=%q stderr=%q", args, result, stdout.String(), stderr.String())
+		}
+	}
 }
 
 func TestStdioResumeConfirmationAndOutputBoundaries(t *testing.T) {
