@@ -39,8 +39,9 @@ type Service interface {
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 
-// Output keeps diagnostics best-effort. A password prompt must reach the
-// user before we accept input and must not delay terminal restoration.
+// Output keeps diagnostics best-effort. WritePrompt must complete the write
+// before input starts and honor cancellation so terminal mode can be restored.
+// A successful write to redirected stderr cannot guarantee visibility.
 type Output interface {
 	command.LineOutput
 	WritePrompt(context.Context, string) error
@@ -189,6 +190,11 @@ func (runner Runner) Execute(ctx context.Context, request Request) command.ExitC
 		return command.ExitOK
 	}
 	if err := runner.execute(ctx, request); err != nil {
+		// A pipe that accepted the prompt may have filled while we waited for
+		// input. Reporting cancellation synchronously could trap the CLI again.
+		if ctx.Err() != nil {
+			return command.ExitFailure
+		}
 		if usage, ok := errors.AsType[usageError](err); ok {
 			runner.writeLines(usage.message)
 			return command.ExitUsage

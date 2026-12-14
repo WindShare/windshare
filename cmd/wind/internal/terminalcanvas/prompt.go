@@ -5,28 +5,40 @@ import (
 	"io"
 )
 
-// Prompt requires delivery before accepting input. If cancellation abandons
-// a blocked write, the canvas must never reuse that writer, even to report
-// the cancellation or close a progress row.
+// Prompt requires a successful write before accepting input. Cancellation
+// while waiting for the canvas or rendering leaves the writer untouched.
 func (canvas *Canvas) Prompt(ctx context.Context, line Line) error {
-	canvas.mu.Lock()
-	defer canvas.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case canvas.mu <- struct{}{}:
+		defer canvas.mu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if canvas.err != nil {
 		return canvas.err
 	}
 	if canvas.closed {
 		return io.ErrClosedPipe
 	}
-	canvas.insertLocked([]Line{line}, func(payload []byte) (int, error) {
-		return writePrompt(ctx, canvas.writer, payload)
+	canvas.insertLocked([]Line{line}, func(payload []byte) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		// Once dispatched, a canceled write may still own the writer. Latch
+		// that failure so diagnostics and Close cannot race or wait behind it.
+		n, err := writePrompt(ctx, canvas.writer, payload)
+		return canvas.recordWriteLocked(len(payload), n, err)
 	})
-	return canvas.err
+	if canvas.err != nil {
+		return canvas.err
+	}
+	return ctx.Err()
 }
 
 func writePrompt(ctx context.Context, writer io.Writer, payload []byte) (int, error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
 	if ctx.Done() == nil {
 		return writePromptBytes(writer, payload)
 	}

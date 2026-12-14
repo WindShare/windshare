@@ -111,6 +111,28 @@ func TestAccountCommandsDispatchSecretsWithoutEcho(t *testing.T) {
 	}
 }
 
+func TestCanceledPasswordReadSkipsDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		defer writer.Close()
+		service := &commandService{}
+		output := &lines{}
+		runner := Runner{Service: service, Input: reader, Output: output}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan command.ExitCode, 1)
+		go func() {
+			done <- runner.Run(ctx, []string{"login", "alice", "--password-stdin"})
+		}()
+		synctest.Wait()
+		cancel()
+		if code := <-done; code != command.ExitFailure || service.action != "" || output.Len() != 0 {
+			t.Fatalf("canceled login returned %d, action=%q, diagnostic bytes=%d", code, service.action, output.Len())
+		}
+	})
+}
+
 func TestPasswordStdinAcceptsFinalLineWithoutEnter(t *testing.T) {
 	const password = "a local password"
 	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
