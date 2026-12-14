@@ -616,6 +616,11 @@ func (source *SelectedCatalogSource) scanChild(
 			Name: name, Reason: catalog.SourceOmissionName, Detail: err.Error(),
 		}, sourceEntryAudit{}, nil
 	}
+	// Omit instead of failing the scan: a too-deep child that reached the catalog
+	// would fail every receiver's whole transfer when it materializes the path.
+	if childCatalogDepth(parentLocator) > catalog.MaxPathDepth {
+		return catalog.ScannedChild{}, catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionPathTooDeep}, sourceEntryAudit{}, nil
+	}
 	locator, err := newChildSourceReference(parentLocator, name)
 	if err != nil {
 		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(err)

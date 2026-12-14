@@ -33,6 +33,14 @@ func TestSourceOmissionsCountNounsAgreeWithCounts(t *testing.T) {
 			summary: catalog.SourceOmissions{DirectoryPath: "/src", Count: 1001, Samples: []catalog.SourceOmission{symlink}},
 			want:    []string{"Sharing skipped 1,001 source items in /src", "  1,000 more skipped items; examples above are limited."},
 		},
+		{
+			name: "too deep item names the limit",
+			summary: catalog.SourceOmissions{DirectoryPath: "/src", Count: 1, Samples: []catalog.SourceOmission{
+				{Name: "deep", Reason: catalog.SourceOmissionPathTooDeep},
+			}},
+			want:   []string{"  deep: nested more than 256 levels deep, counting the shared folder; move it closer to the shared folder"},
+			reject: []string{"source item not included"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)

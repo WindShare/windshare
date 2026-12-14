@@ -93,6 +93,22 @@ func validateSourcePath(path string) error {
 	return nil
 }
 
+// childCatalogDepth is the component count of a child's public catalog path.
+// Native locators are relative to the selected root, but receivers see the
+// root's own name as the first component, so the public path is one deeper than
+// the locator the native bounds check measures. It mirrors the receiver's
+// catalog.CanonicalPath, which rejects paths with more than catalog.MaxPathDepth
+// components. The root name is always exactly one component: selected roots are
+// named by filepath.Base and checked by catalog.CanonicalName (no separators),
+// and filesystem roots such as C:\ or a UNC share root are refused outright.
+func childCatalogDepth(parent sourceLocation) int {
+	depth := 2
+	if parent.path != "" {
+		depth += strings.Count(parent.path, "/") + 1
+	}
+	return depth
+}
+
 func validateSourcePathBounds(path string, depth int) error {
 	if len(path) > maxNativeSourcePathBytes {
 		return fmt.Errorf("%w: native source path is %d bytes; limit is %d", catalog.ErrInvalidPath, len(path), maxNativeSourcePathBytes)

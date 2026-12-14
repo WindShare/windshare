@@ -1,6 +1,8 @@
 package humanoutput
 
 import (
+	"strconv"
+
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 )
@@ -38,6 +40,8 @@ func sourceOmissionReason(sample catalog.SourceOmission) string {
 		return escapedDisplay(sample.Detail) + "; rename this item"
 	case catalog.SourceOmissionNameCollision:
 		return escapedDisplay(sample.Detail) + " ignoring letter case or Unicode form; rename one of them"
+	case catalog.SourceOmissionPathTooDeep:
+		return "nested more than " + strconv.Itoa(catalog.MaxPathDepth) + " levels deep, counting the shared folder; move it closer to the shared folder"
 	case catalog.SourceOmissionAccessDenied:
 		return "access denied; grant this sender read access and directory traversal access, then share again"
 	default:

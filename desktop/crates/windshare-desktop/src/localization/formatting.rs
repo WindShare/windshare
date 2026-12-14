@@ -341,6 +341,8 @@ impl Language {
             (Self::SimplifiedChinese, "unrepresentable_name") => "名称不受支持",
             (Self::English, "name_collision") => "name conflict",
             (Self::SimplifiedChinese, "name_collision") => "名称冲突",
+            (Self::English, "path_too_deep") => "nested too deep",
+            (Self::SimplifiedChinese, "path_too_deep") => "目录层级过深",
             (Self::English, "access_denied") => "access denied",
             (Self::SimplifiedChinese, "access_denied") => "无访问权限",
             (Self::English, _) => "unavailable",

@@ -27,12 +27,17 @@ const (
 	// match under portable name matching; none can be preferred without guessing.
 	SourceOmissionNameCollision SourceOmissionReason = "name_collision"
 	SourceOmissionAccessDenied  SourceOmissionReason = "access_denied"
+	// SourceOmissionPathTooDeep marks an item whose public path, counting the
+	// selected root's own name, would exceed MaxPathDepth. Receivers reject such
+	// paths while materializing, so admitting the item would fail the whole share.
+	SourceOmissionPathTooDeep SourceOmissionReason = "path_too_deep"
 )
 
 func (reason SourceOmissionReason) Valid() bool {
 	switch reason {
 	case SourceOmissionSymbolicLink, SourceOmissionReparsePoint, SourceOmissionCloudPlaceholder,
-		SourceOmissionSpecialFile, SourceOmissionName, SourceOmissionNameCollision, SourceOmissionAccessDenied:
+		SourceOmissionSpecialFile, SourceOmissionName, SourceOmissionNameCollision, SourceOmissionAccessDenied,
+		SourceOmissionPathTooDeep:
 		return true
 	default:
 		return false

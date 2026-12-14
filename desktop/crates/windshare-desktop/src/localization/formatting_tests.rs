@@ -822,6 +822,28 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 }
 
 #[test]
+fn path_too_deep_omission_has_specific_labels_in_both_languages() {
+    let omissions = windshare_host::SourceOmissions {
+        count: 1,
+        samples: vec![windshare_host::SourceOmission {
+            name: "deep".into(),
+            reason: "path_too_deep".into(),
+            detail: String::new(),
+        }],
+    };
+    let en = Language::English.source_omissions_notice(&omissions);
+    let zh = Language::SimplifiedChinese.source_omissions_notice(&omissions);
+    assert!(
+        en.contains("deep (nested too deep)") && !en.contains("unavailable"),
+        "EN omissions notice = {en:?}"
+    );
+    assert!(
+        zh.contains("deep（目录层级过深）") && !zh.contains("暂不可用"),
+        "ZH omissions notice = {zh:?}"
+    );
+}
+
+#[test]
 fn invalid_name_error_preserves_posix_backslashes_and_omits_relative_dots() {
     for (raw_path, expected_name) in [
         (r"/tmp/dir/a\b.txt", r"a\b.txt"),
