@@ -22,8 +22,6 @@ var (
 	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
 )
 
-const emptyRelayPortDetail = `port cannot be empty; remove the trailing ":" or specify a port`
-
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
 	var candidates []relayprofile.Candidate
 	if len(override) > 0 || len(config.ActiveRelays) > 0 {
@@ -99,8 +97,8 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 }
 
 // ValidateRelayURL applies the saved profile rules without requiring a saved
-// relay. Invalid addresses, empty ports, whitespace, and reserved share_id
-// parameters match ErrRelayURL.
+// relay. Invalid addresses, invalid or empty ports, whitespace, and reserved
+// share_id parameters match ErrRelayURL.
 func ValidateRelayURL(address string) error {
 	_, err := validateRelayAddress(address)
 	return err
@@ -149,17 +147,19 @@ type relayAddressError struct{ cause error }
 
 func (err relayAddressError) Error() string {
 	var detail string
-	switch {
-	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
-		detail = urlWhitespaceDetail
-	case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
-		detail = emptyRelayPortDetail
-	case errors.Is(err.cause, ErrReservedRelayQuery):
-		detail = `cannot include reserved "` + v2.ShareRouteQuery + `" query parameter`
-	default:
-		if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
-			detail = fmt.Sprintf("host %q ends in a number; use a DNS name or a canonical IP address", host.Host)
-		} else {
+	if host, ok := errors.AsType[*networkendpoint.NumericHostError](err.cause); ok {
+		detail = fmt.Sprintf("host %q ends in a number; use a DNS name or a canonical IP address", host.Host)
+	} else {
+		switch {
+		case errors.Is(err.cause, networkendpoint.ErrWhitespace):
+			detail = urlWhitespaceDetail
+		case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
+			detail = emptyPortDetail
+		case errors.Is(err.cause, networkendpoint.ErrInvalidPort):
+			detail = invalidPortDetail
+		case errors.Is(err.cause, ErrReservedRelayQuery):
+			detail = `cannot include reserved "` + v2.ShareRouteQuery + `" query parameter`
+		default:
 			detail = "not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
 		}
 	}
@@ -171,10 +171,12 @@ func (err relayAddressError) structuredReason() (FailureReason, string) {
 		return ReasonRelayNumericHost, host.Host
 	}
 	switch {
-	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
+	case errors.Is(err.cause, networkendpoint.ErrWhitespace):
 		return ReasonRelayWhitespace, ""
 	case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
 		return ReasonRelayEmptyPort, ""
+	case errors.Is(err.cause, networkendpoint.ErrInvalidPort):
+		return ReasonRelayInvalidPort, ""
 	case errors.Is(err.cause, ErrReservedRelayQuery):
 		return ReasonRelayReservedQuery, ""
 	default:

@@ -30,6 +30,10 @@ var ErrWhitespace = fmt.Errorf("%w: relay whitespace", ErrInvalid)
 // (for example, "https://relay.example:" or "https://[::1]:").
 var ErrEmptyPort = fmt.Errorf("%w: relay empty port", ErrInvalid)
 
+// ErrInvalidPort identifies an explicit port outside 1..65535 (for example,
+// ":0" or ":65536").
+var ErrInvalidPort = fmt.Errorf("%w: relay port", ErrInvalid)
+
 type Relay struct {
 	DialURL     string
 	IdentityURL string
@@ -119,7 +123,7 @@ func canonicalizeRelayAuthority(parsed *url.URL) error {
 	if port != "" {
 		value, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || value == 0 {
-			return fmt.Errorf("%w: relay port", ErrInvalid)
+			return ErrInvalidPort
 		}
 		port = strconv.FormatUint(value, 10)
 	}

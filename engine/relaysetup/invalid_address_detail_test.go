@@ -9,20 +9,23 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-// Relay setup must explain malformed discovery URLs under ErrRelayURL before
-// contacting any relay, preserving base-URL diagnostics regardless of query text.
+// Relay setup must explain malformed discovery URLs before contacting any
+// relay, preserving base-URL diagnostics under ErrRelayURL regardless of query
+// text and classifying valid bases with queries under ErrDiscoveryQuery.
 func TestSetupReportsMalformedDiscoveryAddressDetail(t *testing.T) {
 	t.Parallel()
 	const (
-		wantFormat     = "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
-		wantWhitespace = "invalid relay URL: contains whitespace or invisible spacing; remove it from the address"
-		wantEmptyPort  = `invalid relay URL: port cannot be empty; remove the trailing ":" or specify a port`
-		wantQuery      = "invalid relay URL: relay discovery does not accept query parameters; use the relay base URL"
+		wantFormat      = "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
+		wantWhitespace  = "invalid relay URL: contains whitespace or invisible spacing; remove it from the address"
+		wantEmptyPort   = `invalid relay URL: port cannot be empty; remove the trailing ":" or specify a port`
+		wantInvalidPort = "invalid relay URL: port must be between 1 and 65535"
+		wantQuery       = "relay discovery does not accept query parameters; use the relay base URL"
 	)
 	for _, test := range []struct {
-		name    string
-		entered string
-		want    string
+		name           string
+		entered        string
+		want           string
+		discoveryQuery bool
 	}{
 		{name: "host and port", entered: "127.0.0.1:8484", want: wantFormat},
 		{name: "unsupported scheme", entered: "ftp://relay.example", want: wantFormat},
@@ -30,14 +33,17 @@ func TestSetupReportsMalformedDiscoveryAddressDetail(t *testing.T) {
 		{name: "empty port", entered: "https://relay.example:", want: wantEmptyPort},
 		{name: "empty port with query", entered: "https://relay.example:?x=1", want: wantEmptyPort},
 		{name: "empty port with backslash in query", entered: `https://relay.example:?x=a\b`, want: wantEmptyPort},
+		{name: "zero port", entered: "https://relay.example:0", want: wantInvalidPort},
+		{name: "out-of-range port", entered: "https://relay.example:65536", want: wantInvalidPort},
+		{name: "out-of-range port with query", entered: "https://relay.example:65536?x=1", want: wantInvalidPort},
 		{name: "numeric host with backslash in query", entered: `https://relay.0?x=a\b`, want: `invalid relay URL: host "relay.0" ends in a number; use a DNS name or a canonical IP address`},
 		{name: "base path space with query", entered: "https://relay.example/my team?x=1", want: wantWhitespace},
-		{name: "query parameter", entered: "https://relay.example?x=1", want: wantQuery},
-		{name: "reserved share_id query", entered: "https://relay.example?share_id=1", want: wantQuery},
-		{name: "bare trailing question mark", entered: "https://relay.example?", want: wantQuery},
-		{name: "query with space", entered: "https://relay.example?note=hello world", want: wantQuery},
-		{name: "query with backslash", entered: `https://relay.example?x=a\b`, want: wantQuery},
-		{name: "query with fragment", entered: "https://relay.example?x=1#f", want: wantQuery},
+		{name: "query parameter", entered: "https://relay.example?x=1", want: wantQuery, discoveryQuery: true},
+		{name: "reserved share_id query", entered: "https://relay.example?share_id=1", want: wantQuery, discoveryQuery: true},
+		{name: "bare trailing question mark", entered: "https://relay.example?", want: wantQuery, discoveryQuery: true},
+		{name: "query with space", entered: "https://relay.example?note=hello world", want: wantQuery, discoveryQuery: true},
+		{name: "query with backslash", entered: `https://relay.example?x=a\b`, want: wantQuery, discoveryQuery: true},
+		{name: "query with fragment", entered: "https://relay.example?x=1#f", want: wantQuery, discoveryQuery: true},
 	} {
 		for _, operation := range []Operation{AddProfile, AuthorizeDevice} {
 			t.Run(test.name+"/"+string(operation), func(t *testing.T) {
@@ -53,8 +59,17 @@ func TestSetupReportsMalformedDiscoveryAddressDetail(t *testing.T) {
 				if err == nil || err.Error() != test.want {
 					t.Fatalf("error = %v, want %q", err, test.want)
 				}
+				if test.discoveryQuery {
+					if !errors.Is(err, ErrDiscoveryQuery) || errors.Is(err, relayconfig.ErrRelayURL) || relayconfig.IsUsageError(err) {
+						t.Fatalf("discovery query error %v should match ErrDiscoveryQuery outside relayconfig.ErrRelayURL", err)
+					}
+					return
+				}
 				if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
 					t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
+				}
+				if diag, ok := relayconfig.ValidationDiagnostic(err); !ok || diag != test.want || relayconfig.SafeValidationMessage(err) != test.want {
+					t.Fatalf("relay URL error %v lost diagnostic contract: diag=%q ok=%v safe=%q", err, diag, ok, relayconfig.SafeValidationMessage(err))
 				}
 			})
 		}
@@ -127,20 +142,24 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 					return nil, errors.New("unexpected request")
 				}),
 			})
-			for _, req := range []Request{
-				{URL: "127.0.0.1:8484", Operation: AddProfile},
-				{URL: "https://relay.example?x=1", Operation: AddProfile, Anonymous: true},
-				{URL: "127.0.0.1:8484", AccessKey: "manual-key", Operation: AddProfile},
-				{URL: "https://relay.example:", AccessKey: "manual-key", Operation: AddProfile},
-				{URL: "https://relay.example/my team", AccessKey: "manual-key", Operation: AddProfile},
-				{URL: "https://relay.example?share_id=1", AccessKey: "manual-key", Operation: AddProfile},
+			for _, tc := range []struct {
+				req  Request
+				want error
+			}{
+				{Request{URL: "127.0.0.1:8484", Operation: AddProfile}, relayconfig.ErrRelayURL},
+				{Request{URL: "https://relay.example?x=1", Operation: AddProfile, Anonymous: true}, ErrDiscoveryQuery},
+				{Request{URL: "127.0.0.1:8484", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+				{Request{URL: "https://relay.example:", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+				{Request{URL: "https://relay.example:65536", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+				{Request{URL: "https://relay.example/my team", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
+				{Request{URL: "https://relay.example?share_id=1", AccessKey: "manual-key", Operation: AddProfile}, relayconfig.ErrRelayURL},
 			} {
-				_, err := service.Run(t.Context(), req, nil)
-				if !errors.Is(err, relayconfig.ErrRelayURL) || errors.Is(err, ErrPendingSetup) {
-					t.Fatalf("Run(%+v) = %v, want ErrRelayURL without ErrPendingSetup", req, err)
+				_, err := service.Run(t.Context(), tc.req, nil)
+				if !errors.Is(err, tc.want) || errors.Is(err, ErrPendingSetup) {
+					t.Fatalf("Run(%+v) = %v, want %v without ErrPendingSetup", tc.req, err, tc.want)
 				}
 				if store.saved.Pending == nil || store.saved.Pending.OperationID != test.pending.OperationID {
-					t.Fatalf("invalid request %+v mutated pending setup: %+v", req, store.saved.Pending)
+					t.Fatalf("invalid request %+v mutated pending setup: %+v", tc.req, store.saved.Pending)
 				}
 			}
 		})
@@ -176,5 +195,12 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 		t.Fatalf("manual key with empty port = %v, want ErrRelayURL", err)
 	} else if desc, ok := relayconfig.DescribeError(err); !ok || desc.Detail().Reason != relayconfig.ReasonRelayEmptyPort {
 		t.Fatalf("manual key empty port DescribeError = (%+v, %v), want %q", desc, ok, relayconfig.ReasonRelayEmptyPort)
+	}
+	if _, err := service.Run(t.Context(), Request{
+		URL: "https://relay.example:65536", AccessKey: "manual-key", Operation: AddProfile,
+	}, nil); !errors.Is(err, relayconfig.ErrRelayURL) {
+		t.Fatalf("manual key with out-of-range port = %v, want ErrRelayURL", err)
+	} else if desc, ok := relayconfig.DescribeError(err); !ok || desc.Detail().Reason != relayconfig.ReasonRelayInvalidPort {
+		t.Fatalf("manual key out-of-range port DescribeError = (%+v, %v), want %q", desc, ok, relayconfig.ReasonRelayInvalidPort)
 	}
 }

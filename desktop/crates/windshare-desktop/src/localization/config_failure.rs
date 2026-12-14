@@ -406,12 +406,14 @@ impl Language {
                 Self::SimplifiedChinese,
                 ConfigFailureReason::RelayWhitespace | ConfigFailureReason::FrontendWhitespace,
             ) => Some("请移除地址中的空格或不可见空白字符。".into()),
-            (Self::English, ConfigFailureReason::RelayEmptyPort) => {
-                Some("Port cannot be empty; remove the trailing “:” or specify a port.".into())
-            }
-            (Self::SimplifiedChinese, ConfigFailureReason::RelayEmptyPort) => {
-                Some("端口不能为空，请移除末尾的“:”或填写端口号。".into())
-            }
+            (
+                Self::English,
+                ConfigFailureReason::RelayEmptyPort | ConfigFailureReason::FrontendEmptyPort,
+            ) => Some("Port cannot be empty; remove the trailing “:” or specify a port.".into()),
+            (
+                Self::SimplifiedChinese,
+                ConfigFailureReason::RelayEmptyPort | ConfigFailureReason::FrontendEmptyPort,
+            ) => Some("端口不能为空，请移除末尾的“:”或填写端口号。".into()),
             (Self::English, ConfigFailureReason::RelayUrlFormat) => Some(
                 "Use an absolute http, https, ws, or wss URL without credentials or #fragment."
                     .into(),
@@ -450,12 +452,14 @@ impl Language {
             (Self::SimplifiedChinese, ConfigFailureReason::FrontendInvalidHost) => {
                 Some("网页主机名无效。".into())
             }
-            (Self::English, ConfigFailureReason::FrontendInvalidPort) => {
-                Some(format!("Port must be between 1 and {MAX_PORT}."))
-            }
-            (Self::SimplifiedChinese, ConfigFailureReason::FrontendInvalidPort) => {
-                Some(format!("端口号必须在 1 到 {MAX_PORT} 之间。"))
-            }
+            (
+                Self::English,
+                ConfigFailureReason::RelayInvalidPort | ConfigFailureReason::FrontendInvalidPort,
+            ) => Some(format!("Port must be between 1 and {MAX_PORT}.")),
+            (
+                Self::SimplifiedChinese,
+                ConfigFailureReason::RelayInvalidPort | ConfigFailureReason::FrontendInvalidPort,
+            ) => Some(format!("端口号必须在 1 到 {MAX_PORT} 之间。")),
             (Self::English, ConfigFailureReason::TooManyBootstrapNodes) => {
                 Some("Too many bootstrap nodes are configured.".into())
             }

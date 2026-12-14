@@ -133,7 +133,7 @@ func TestSelectRelaysReportsInvalidCopiedAddresses(t *testing.T) {
 		{name: "interior tab", address: "https://relay.example/a\tb", want: "whitespace or invisible spacing"},
 		{name: "space in host", address: "https://my relay.example", want: "whitespace or invisible spacing"},
 		{name: "space in path", address: "https://relay.example/a b", want: "whitespace or invisible spacing"},
-		{name: "invalid port with escaped path space", address: "https://relay.example:65536/a%20b", want: "not an accepted relay address"},
+		{name: "invalid port with escaped path space", address: "https://relay.example:65536/a%20b", want: "port must be between 1 and 65535"},
 		{name: "invalid scheme with escaped path spacing", address: "ftp://relay.example/a%C2%A0b", want: "not an accepted relay address"},
 		{name: "control byte with escaped path space", address: "https://relay.example/a%20b\x1b", want: "not an accepted relay address"},
 	} {

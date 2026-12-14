@@ -160,6 +160,17 @@ func TestNormalizeRelayClassifiesEmptyPortAndWhitespaceAcrossComponents(t *testi
 			t.Fatalf("NormalizeRelay(%q) = %v, want ErrEmptyPort", raw, err)
 		}
 	}
+	for _, raw := range []string{
+		"https://relay.example:0",
+		"https://relay.example:65536",
+		"https://[::1]:65536",
+		"https://bücher.example:65536",
+		"https://relay.example:0?route=eu",
+	} {
+		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) || !errors.Is(err, ErrInvalidPort) || errors.Is(err, ErrEmptyPort) {
+			t.Fatalf("NormalizeRelay(%q) = %v, want ErrInvalidPort without ErrEmptyPort", raw, err)
+		}
+	}
 	// Broken hosts keep their host diagnostics instead of collapsing into ErrEmptyPort.
 	for _, raw := range []string{"https://:", "https://[bad]:", "https://[192.0.2.1]:", "https://relay.0:"} {
 		_, err := NormalizeRelay(raw)

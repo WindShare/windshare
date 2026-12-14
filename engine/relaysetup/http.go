@@ -53,13 +53,11 @@ const (
 	winErrConnRefused syscall.Errno = 10061
 )
 
-// errDiscoveryQuery classifies query strings on discovery URLs under
-// ErrRelayURL without adding a discovery-only reason to relayconfig's saved
-// config.json FailureReason taxonomy (saved profiles allow routing queries).
-var errDiscoveryQuery = fmt.Errorf(
-	"%w: relay discovery does not accept query parameters; use the relay base URL",
-	relayconfig.ErrRelayURL,
-)
+// ErrDiscoveryQuery identifies a discovery address carrying query parameters.
+// Saved relay profiles allow routing queries (except reserved share_id), so
+// rejecting queries during discovery belongs to relaysetup rather than
+// relayconfig's saved-configuration ErrRelayURL diagnostic contract.
+var ErrDiscoveryQuery = errors.New("relay discovery does not accept query parameters; use the relay base URL")
 
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
@@ -430,14 +428,15 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 // discoveryBaseURL validates address as a relay discovery base URL and maps
 // ws(s) schemes to http(s) for /.well-known/windshare requests.
 // Base-URL validation runs before checking "?" so broken bases (such as empty
-// ports or numeric hosts) never change their diagnostic based on query text.
+// or out-of-range ports or numeric hosts) keep their base diagnostic, while a
+// valid base with any query suffix reports ErrDiscoveryQuery directly.
 func discoveryBaseURL(address string) (*url.URL, error) {
 	base, _, hasQuery := strings.Cut(address, "?")
 	if err := relayconfig.ValidateRelayURL(base); err != nil {
 		return nil, err
 	}
 	if hasQuery {
-		return nil, errDiscoveryQuery
+		return nil, ErrDiscoveryQuery
 	}
 	parsed, err := url.Parse(normalizeDiscoveryScheme(address))
 	if err != nil {

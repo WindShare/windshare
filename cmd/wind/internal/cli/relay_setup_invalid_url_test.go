@@ -21,7 +21,8 @@ func TestRelaySetupRejectsMalformedAddressWithDetailAndUsageExit(t *testing.T) {
 			{"https://relay.example/my team", "relay setup: invalid relay URL: contains whitespace or invisible spacing"},
 			{"https://relay.example:", "relay setup: invalid relay URL: port cannot be empty"},
 			{"https://relay.example:?share_id=1", "relay setup: invalid relay URL: port cannot be empty"},
-			{"https://relay.example?x=1", "relay setup: invalid relay URL: relay discovery does not accept query parameters; use the relay base URL"},
+			{"https://relay.example:65536", "relay setup: invalid relay URL: port must be between 1 and 65535"},
+			{"https://relay.example?x=1", "relay setup: relay discovery does not accept query parameters; use the relay base URL"},
 			{"https://relay.0", `relay setup: invalid relay URL: host "relay.0" ends in a number`},
 		} {
 			t.Run(strings.Join(operation, " ")+" "+test.address, func(t *testing.T) {
@@ -58,8 +59,10 @@ func TestRelaySetupRejectsMalformedAddressWithDetailAndUsageExit(t *testing.T) {
 		}{
 			{[]string{"relay", "add", "https://relay.example?share_id=1", "--access-key", "secret"}, `relay setup: invalid relay URL: cannot include reserved "share_id" query parameter`},
 			{[]string{"relay", "add", "https://relay.example:", "--access-key", "secret"}, "relay setup: invalid relay URL: port cannot be empty"},
+			{[]string{"relay", "add", "https://relay.example:0", "--access-key", "secret"}, "relay setup: invalid relay URL: port must be between 1 and 65535"},
 			{[]string{"relay", "add", "https://relay.example/my team", "--access-key", "secret"}, "relay setup: invalid relay URL: contains whitespace or invisible spacing"},
 			{[]string{"relay", "cancel", "https://relay.example:"}, "relay cancel: invalid relay URL: port cannot be empty"},
+			{[]string{"relay", "cancel", "https://relay.example:65536"}, "relay cancel: invalid relay URL: port must be between 1 and 65535"},
 		} {
 			stderr.Reset()
 			code := app.Run(t.Context(), tc.args)
