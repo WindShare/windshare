@@ -343,6 +343,29 @@ export function formatAssetChipLabel(
   return `${archLabel} · ${asset.format}`
 }
 
+export type MacInstallGuidance = 'standard' | 'warn-group' | 'warn-per-asset'
+
+export interface FeaturedMacDownloads {
+  readonly assets: readonly ReleaseDownloadAsset[]
+  readonly guidance: MacInstallGuidance | undefined
+}
+
+export function featuredMacDownloads(target: DownloadTarget | undefined): FeaturedMacDownloads {
+  if (target?.kind === 'architecture-choice') {
+    return { assets: target.assets, guidance: macInstallGuidance(target.assets) }
+  }
+  const assets = target?.asset.format === 'dmg' ? [target.asset] : []
+  return { assets, guidance: macInstallGuidance(assets) }
+}
+
+export function macInstallGuidance(assets: readonly ReleaseDownloadAsset[]): MacInstallGuidance | undefined {
+  // Only the options shown together can share a warning. Other formats may
+  // appear beside a DMG, but they carry no Apple notarization status.
+  if (!assets.some(asset => asset.format === 'dmg')) return undefined
+  if (!assets.some(isUnnotarizedMacImage)) return 'standard'
+  return assets.every(isUnnotarizedMacImage) ? 'warn-group' : 'warn-per-asset'
+}
+
 export function isUnnotarizedMacImage(asset: ReleaseDownloadAsset): boolean {
   return asset.format === 'dmg' && asset.notarization === 'unnotarized'
 }

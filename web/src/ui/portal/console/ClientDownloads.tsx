@@ -6,6 +6,7 @@ import { useOfficialDownloadsState } from './official-downloads'
 import {
   buildQuickInstallCommand,
   detectVisitorEnvironment,
+  featuredMacDownloads,
   formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
@@ -13,7 +14,11 @@ import {
   hasMultipleArchesForTarget,
   hasMultipleFormatsForAsset,
   isUnnotarizedMacImage,
+  macInstallGuidance,
   selectDownloadTarget,
+  type FeaturedMacDownloads,
+  type MacInstallGuidance,
+  type ReleaseAssetGroup,
   type ReleaseDownloadAsset,
   type ReleaseDownloadsManifest,
 } from './release-downloads'
@@ -38,8 +43,7 @@ export function ClientDownloads() {
         allowOtherKind: true,
       })
   const single = target?.kind === 'single' ? target.asset : undefined
-  const choices = target?.kind === 'architecture-choice' ? target.assets : undefined
-  const macDownloads = choices ?? (single?.format === 'dmg' ? [single] : [])
+  const macDownloads = featuredMacDownloads(target)
   // Unix CLI downloads keep the native installer shortcut even on CLI-only releases.
   const quickInstallCommand = single?.kind === 'cli' ? buildQuickInstallCommand(visitor) : undefined
   const directDownload = quickInstallCommand === undefined && single?.format !== 'dmg' ? single : undefined
@@ -54,8 +58,9 @@ export function ClientDownloads() {
         <ClientDownloadsSkeleton />
       ) : (
         <>
-          {macDownloads.length > 0 && releaseDownloads !== undefined && (
-            <MacDownloads assets={macDownloads} manifest={releaseDownloads} showChipHint={visitor.arch === undefined} />
+          {macDownloads.assets.length > 0 && releaseDownloads !== undefined && (
+            <MacDownloads downloads={macDownloads} manifest={releaseDownloads}
+              showChipHint={target?.kind === 'architecture-choice'} />
           )}
           {quickInstallCommand !== undefined && (
             <QuickInstallBar command={quickInstallCommand} />
@@ -139,14 +144,13 @@ function PlatformOverview() {
   )
 }
 
-function AssetChipLabel({ asset, group, manifest }: {
+function AssetChipLabel({ asset, guidance, manifest }: {
   readonly asset: ReleaseDownloadAsset
-  readonly group: readonly ReleaseDownloadAsset[]
+  readonly guidance: MacInstallGuidance | undefined
   readonly manifest: ReleaseDownloadsManifest
 }) {
   const t = usePortalCopy()
-  // Formats must stay distinct across sections. A shared warning applies only within its visible group.
-  const warnIndividually = isUnnotarizedMacImage(asset) && !group.every(isUnnotarizedMacImage)
+  const warnIndividually = guidance === 'warn-per-asset' && isUnnotarizedMacImage(asset)
   return (
     <span>
       {formatAssetChipLabel(asset, manifest.assets)}
@@ -155,13 +159,42 @@ function AssetChipLabel({ asset, group, manifest }: {
   )
 }
 
-function MacDownloads({ assets, manifest, showChipHint }: {
-  readonly assets: readonly ReleaseDownloadAsset[]
+function MacInstallGuide({ guidance, checksumsHref, placement }: {
+  readonly guidance: MacInstallGuidance
+  readonly checksumsHref: string
+  readonly placement: 'featured' | 'list'
+}) {
+  const t = usePortalCopy()
+  const warnings = {
+    standard: undefined,
+    'warn-group': t.macUnnotarized,
+    'warn-per-asset': t.macMarkedUnnotarized,
+  }
+  const warning = warnings[guidance]
+  const summary = placement === 'featured' ? t.macInstallTitle : warning
+  if (summary === undefined) return null
+  return (
+    <div className="portal-mac-install">
+      {placement === 'featured' && warning && <p>{warning}</p>}
+      <details>
+        <summary>{summary}<PortalIcon name="chevronDown" size={13} /></summary>
+        <p>{t.macInstallSteps}</p>
+        {warning && <p>{t.macFirstLaunch}</p>}
+        <a className="portal-text-link" href={checksumsHref} download="SHA256SUMS">
+          <PortalIcon name="download" size={13} /><span>{t.macChecksums}</span>
+        </a>
+      </details>
+    </div>
+  )
+}
+
+function MacDownloads({ downloads, manifest, showChipHint }: {
+  readonly downloads: FeaturedMacDownloads
   readonly manifest: ReleaseDownloadsManifest
   readonly showChipHint: boolean
 }) {
   const t = usePortalCopy()
-  const allUnnotarized = assets.every(isUnnotarizedMacImage)
+  const { assets, guidance } = downloads
   return (
     <div className="portal-mac-choice" role="group" aria-label="macOS">
       <div className="portal-mac-heading"><span>macOS 13+</span>{showChipHint && <span>{t.macChipHint}</span>}</div>
@@ -173,33 +206,21 @@ function MacDownloads({ assets, manifest, showChipHint }: {
               includeArch: true, includeFormat: hasMultipleFormatsForAsset(manifest.assets, asset),
             })}>
             <PortalIcon name="download" size={16} />
-            <AssetChipLabel asset={asset} group={assets} manifest={manifest} />
+            <AssetChipLabel asset={asset} guidance={guidance} manifest={manifest} />
           </a>
         ))}
       </div>
-      {assets.some(asset => asset.format === 'dmg') && (
-        <div className="portal-mac-install">
-          {allUnnotarized && <p>{t.macUnnotarized}</p>}
-          <details>
-            <summary>{t.macInstallTitle}<PortalIcon name="chevronDown" size={13} /></summary>
-            <p>{t.macInstallSteps}</p>
-            {manifest.assets.some(isUnnotarizedMacImage) && <p>{t.macFirstLaunch}</p>}
-            <a className="portal-text-link" href={manifest.checksumsHref} download="SHA256SUMS">
-              <PortalIcon name="download" size={13} /><span>{t.macChecksums}</span>
-            </a>
-          </details>
-        </div>
-      )}
+      {guidance && <MacInstallGuide guidance={guidance} checksumsHref={manifest.checksumsHref} placement="featured" />}
     </div>
   )
 }
 
 function ReleaseAssetList({ manifest, featured }: {
   readonly manifest: ReleaseDownloadsManifest
-  readonly featured: readonly ReleaseDownloadAsset[]
+  readonly featured: FeaturedMacDownloads
 }) {
   const t = usePortalCopy()
-  const groups = groupReleaseAssets({ ...manifest, assets: manifest.assets.filter(asset => !featured.includes(asset)) })
+  const groups = groupReleaseAssets({ ...manifest, assets: manifest.assets.filter(asset => !featured.assets.includes(asset)) })
   if (groups.length === 0) return null
   return (
     <div className="portal-release-list">
@@ -209,33 +230,46 @@ function ReleaseAssetList({ manifest, featured }: {
       </div>
       <ul className="portal-release-assets">
         {groups.map(group => (
-          <li key={group.key} className="portal-release-group">
-            <span className="portal-release-group-label">
-              {formatAssetLabel(t, group)}
-              {group.assets.every(isUnnotarizedMacImage) && (
-                <span className="portal-release-status">{t.macNotarizationLabel}</span>
-              )}
-            </span>
-            <span className="portal-release-chips">
-              {group.assets.map(asset => (
-                <a
-                  key={asset.filename}
-                  className="portal-release-chip"
-                  href={asset.href}
-                  download={asset.filename}
-                  aria-label={formatDownloadAction(t, asset, {
-                    includeArch: hasMultipleArchesForTarget(manifest, group),
-                    includeFormat: hasMultipleFormatsForAsset(manifest.assets, asset),
-                  })}
-                >
-                  <AssetChipLabel asset={asset} group={group.assets} manifest={manifest} />
-                  <PortalIcon name="download" size={13} />
-                </a>
-              ))}
-            </span>
-          </li>
+          <ReleaseAssetRow key={group.key} group={group} manifest={manifest} featuredGuidance={featured.guidance} />
         ))}
       </ul>
     </div>
+  )
+}
+
+function ReleaseAssetRow({ group, manifest, featuredGuidance }: {
+  readonly group: ReleaseAssetGroup
+  readonly manifest: ReleaseDownloadsManifest
+  readonly featuredGuidance: MacInstallGuidance | undefined
+}) {
+  const t = usePortalCopy()
+  const guidance = macInstallGuidance(group.assets)
+  const includeArch = hasMultipleArchesForTarget(manifest, group)
+  // Keep the status next to every alternative, but explain the same first-launch restriction only once.
+  const warningExplained = featuredGuidance === 'warn-group' || featuredGuidance === 'warn-per-asset'
+  return (
+    <li className="portal-release-group">
+      <span className="portal-release-group-label">
+        {formatAssetLabel(t, group)}
+        {warningExplained && guidance === 'warn-group' && (
+          <span className="portal-release-status">{t.macNotarizationLabel}</span>
+        )}
+      </span>
+      <span className="portal-release-chips">
+        {group.assets.map(asset => (
+          <a key={asset.filename} className="portal-release-chip"
+            href={asset.href} download={asset.filename}
+            aria-label={formatDownloadAction(t, asset, {
+              includeArch, includeFormat: hasMultipleFormatsForAsset(manifest.assets, asset),
+            })}>
+            <AssetChipLabel asset={asset} guidance={guidance} manifest={manifest} />
+            <PortalIcon name="download" size={13} />
+          </a>
+        ))}
+      </span>
+      {!warningExplained && guidance && (
+        <MacInstallGuide guidance={guidance} checksumsHref={manifest.checksumsHref} placement="list" />
+      )}
+    </li>
   )
 }

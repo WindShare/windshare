@@ -15,12 +15,14 @@ import {
   buildQuickInstallCommand,
   collectReleaseDownloads,
   detectVisitorEnvironment,
+  featuredMacDownloads,
   formatAssetChipLabel,
   formatAssetLabel,
   formatDownloadAction,
   groupReleaseAssets,
   hasMultipleArchesForTarget,
   hasMultipleFormatsForAsset,
+  macInstallGuidance,
   parseReleaseDownloadAsset,
   parseReleaseDownloadsPayload,
   selectDownloadTarget,
@@ -190,6 +192,32 @@ describe('runtime release downloads manifest parsing', () => {
       kind: 'architecture-choice', assets: [expect.objectContaining({ arch: 'arm64', notarization: 'unnotarized' })],
     })
     expect(selectDownloadTarget(partial, intel, preference)).toBeUndefined()
+  })
+
+  it('scopes first-launch warnings to the DMGs in each download group', () => {
+    const { version, images } = macosRelease
+    const manifest = collectReleaseDownloads(version, images.map(image => image.filename))
+    const target = selectDownloadTarget(manifest, { platform: 'macos', arch: undefined }, {
+      preferredKind: 'desktop', allowOtherKind: true,
+    })
+    const featured = featuredMacDownloads(target)
+    const alternatives = manifest.assets.filter(asset => !featured.assets.includes(asset))
+    expect(featured.guidance).toBe('standard')
+    expect(macInstallGuidance(alternatives)).toBe('warn-group')
+
+    const mixed = [
+      ...featured.assets.filter(asset => asset.arch === 'arm64'),
+      ...alternatives.filter(asset => asset.arch === 'amd64'),
+    ]
+    expect(macInstallGuidance(mixed)).toBe('warn-per-asset')
+    const single = selectDownloadTarget({ ...manifest, assets: mixed }, { platform: 'macos', arch: 'arm64' }, {
+      preferredKind: 'desktop', allowOtherKind: true,
+    })
+    expect(featuredMacDownloads(single).guidance).toBe('standard')
+
+    const archives = collectReleaseDownloads(version, [`windshare-desktop-${version}-darwin-arm64.tar.gz`])
+    expect(macInstallGuidance(archives.assets)).toBeUndefined()
+    expect(macInstallGuidance([...alternatives, ...archives.assets])).toBe('warn-per-asset')
   })
 
   it('prefers Apple Silicon for CLI-only macOS releases when the browser omits the CPU', () => {
