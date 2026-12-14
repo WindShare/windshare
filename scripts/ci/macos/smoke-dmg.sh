@@ -5,22 +5,17 @@ assets=${1:?missing image directory}
 arch=${2:?missing architecture}
 version=${3:?missing version or dev}
 distribution=${4:?missing macOS distribution}
-case "$distribution" in
-  notarized) suffix='' ;;
-  unnotarized) suffix='-unnotarized' ;;
-  *) echo "Unexpected macOS distribution: $distribution" >&2; exit 1 ;;
-esac
+source "$(dirname "$0")/dmg-assets.sh"
+image="$(expected_macos_dmg "$version" "$arch" "$distribution")"
 case "$arch" in
   arm64) cpu=arm64 ;;
   amd64) cpu=x86_64 ;;
   *) echo "Unexpected macOS architecture: $arch" >&2; exit 1 ;;
 esac
 if [[ "$version" == dev ]]; then
-  image="windshare-desktop-dev-darwin-$arch-debug${suffix}.dmg"
   app='WindShare Dev.app'
   bundle_id=top.ourworld.WindShare.Development
 else
-  image="windshare-desktop-$version-darwin-$arch${suffix}.dmg"
   app=WindShare.app
   bundle_id=top.ourworld.WindShare
 fi

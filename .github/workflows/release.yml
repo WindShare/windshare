@@ -844,8 +844,6 @@ jobs:
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
           (cd "$ASSET_ROOT/release-desktop-windows-amd64" && sha256sum -c SHA256SUMS-desktop-windows-amd64)
-          (cd "$ASSET_ROOT/release-desktop-macos-amd64" && sha256sum -c SHA256SUMS-desktop-macos-amd64)
-          (cd "$ASSET_ROOT/release-desktop-macos-arm64" && sha256sum -c SHA256SUMS-desktop-macos-arm64)
           (cd "$ASSET_ROOT/release-desktop-linux-amd64" && sha256sum -c SHA256SUMS-desktop-linux-amd64)
           (cd "$ASSET_ROOT/release-desktop-linux-arm64" && sha256sum -c SHA256SUMS-desktop-linux-arm64)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
@@ -865,19 +863,15 @@ jobs:
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
           cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
           desktop_windows_amd64="windshare-desktop-$RELEASE_VERSION-windows-amd64.exe"
-          case "$MACOS_DISTRIBUTION" in
-            notarized) dmg_suffix='' ;;
-            unnotarized) dmg_suffix='-unnotarized' ;;
-            *) echo "Invalid macOS distribution" >&2; exit 1 ;;
-          esac
-          desktop_macos_amd64="windshare-desktop-$RELEASE_VERSION-darwin-amd64${dmg_suffix}.dmg"
-          desktop_macos_arm64="windshare-desktop-$RELEASE_VERSION-darwin-arm64${dmg_suffix}.dmg"
           desktop_linux_amd64_deb="windshare-desktop-$RELEASE_VERSION-linux-amd64.deb"
           desktop_linux_amd64_tar="windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz"
           desktop_linux_arm64_deb="windshare-desktop-$RELEASE_VERSION-linux-arm64.deb"
           desktop_linux_arm64_tar="windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz"
 
           mkdir -p "$PUBLISH_ROOT"
+          source scripts/ci/macos/dmg-assets.sh
+          macos_names="$(stage_macos_dmgs "$ASSET_ROOT" "$PUBLISH_ROOT" "$RELEASE_VERSION" "$MACOS_DISTRIBUTION")"
+          mapfile -t macos_assets <<< "$macos_names"
           for name in "${cli_assets[@]}"; do
             cp -- "$ASSET_ROOT/release-cli/$name" "$PUBLISH_ROOT/$name"
           done
@@ -885,8 +879,6 @@ jobs:
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
           cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
           cp -- "$ASSET_ROOT/release-desktop-windows-amd64/$desktop_windows_amd64" "$PUBLISH_ROOT/$desktop_windows_amd64"
-          cp -- "$ASSET_ROOT/release-desktop-macos-amd64/$desktop_macos_amd64" "$PUBLISH_ROOT/$desktop_macos_amd64"
-          cp -- "$ASSET_ROOT/release-desktop-macos-arm64/$desktop_macos_arm64" "$PUBLISH_ROOT/$desktop_macos_arm64"
           cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_deb" "$PUBLISH_ROOT/$desktop_linux_amd64_deb"
           cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_tar" "$PUBLISH_ROOT/$desktop_linux_amd64_tar"
           cp -- "$ASSET_ROOT/release-desktop-linux-arm64/$desktop_linux_arm64_deb" "$PUBLISH_ROOT/$desktop_linux_arm64_deb"
@@ -901,8 +893,7 @@ jobs:
                 "$relay_arm64" \
                 "$cloudflare_bundle" \
                 "$desktop_windows_amd64" \
-                "$desktop_macos_amd64" \
-                "$desktop_macos_arm64" \
+                "${macos_assets[@]}" \
                 "$desktop_linux_amd64_deb" \
                 "$desktop_linux_amd64_tar" \
                 "$desktop_linux_arm64_deb" \

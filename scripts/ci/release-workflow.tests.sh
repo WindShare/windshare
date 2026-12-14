@@ -135,11 +135,8 @@ case "$mac_completion" in
     fail 'macOS completion must never sign or resubmit the image' ;;
 esac
 assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
-for arch in arm64 amd64; do
-  assert_contains "$workflow" "windshare-desktop-\$RELEASE_VERSION-darwin-$arch\${dmg_suffix}.dmg"
-  assert_contains "$workflow" "sha256sum -c SHA256SUMS-desktop-macos-$arch"
-  assert_contains "$workflow" "release-desktop-macos-$arch/\$desktop_macos_$arch"
-done
+assert_job_precedes "$workflow" publish 'stage_macos_dmgs' '> SHA256SUMS'
+bash scripts/ci/macos/dmg-assets.tests.sh
 assert_contains "$workflow" 'runner: macos-15'
 assert_contains "$workflow" 'runner: macos-15-intel'
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
