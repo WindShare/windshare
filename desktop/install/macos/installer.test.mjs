@@ -5,12 +5,16 @@ import { copyFile, cp, lstat, mkdir, mkdtemp, readdir, readFile, readlink, renam
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { macosIdentity, stageMacosInstaller } from './entries.mjs';
+import { stageMacosInstaller } from './entries.mjs';
+import { resolveMacosPackagingPlan } from './plan.mjs';
 
 const posix = { skip: process.platform === 'win32' };
-const development = macosIdentity({ version: '0.1.0' });
-const developmentUpgrade = macosIdentity({ version: '0.2.0' });
-const release = macosIdentity({ channel: 'release', version: '1.2.3' });
+const installation = (channel, version) => resolveMacosPackagingPlan({
+  channel, env: { WINDSHARE_PACKAGE_VERSION: version },
+}).appIdentity;
+const development = installation('development', '0.1.0');
+const developmentUpgrade = installation('development', '0.2.0');
+const release = installation('release', '1.2.3');
 const read = file => readFile(file, 'utf8');
 const remove = path => rm(path, { recursive: true, force: true });
 

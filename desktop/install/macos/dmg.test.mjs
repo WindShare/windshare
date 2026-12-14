@@ -63,18 +63,74 @@ test('DMG assembly selects exactly one matching archive independently of the Nod
   assert.equal(choose([intel, arm.replace('1.2.3', '1.2.2')]).arch, 'amd64');
 });
 
+function inspectArchive(image, archived, cpu = 'arm64') {
+  const plist = {
+    CFBundleIdentifier: archived.bundleId,
+    CFBundleVersion: archived.bundleVersion,
+    CFBundleShortVersionString: archived.version,
+  };
+  return verifyArchiveBundle(archived.appName, image, (command, args) => {
+    if (command === 'lipo') return cpu;
+    if (command === 'plutil') return plist[args[1]];
+    assert.equal(command, 'codesign');
+  });
+}
+
 test('a valid archive checksum cannot substitute for the extracted app CPU or release identity', () => {
   const archiveName = 'windshare-desktop-v1.2.3-darwin-arm64.tar.gz';
   const options = { channel: 'release', profile: 'release', env: release };
   const image = resolveMacosDiskImagePlan(options, 'notarized', [archiveName]);
-  const check = (cpu, version) => verifyArchiveBundle('WindShare.app', image, (command, args) => {
-    if (command === 'lipo') return cpu;
-    if (command === 'plutil') return args[1] === 'CFBundleIdentifier' ? image.appIdentity.bundleId : version;
-    assert.equal(command, 'codesign');
-  });
-  assert.throws(() => check('x86_64', '1.2.3'), /amd64 payload/u);
-  assert.throws(() => check('arm64', '1.2.2'), /Bundle identity/u);
-  check('arm64', '1.2.3');
+  const archived = plan('arm64').macosConfig.appIdentity;
+  assert.throws(() => inspectArchive(image, archived, 'x86_64'), /amd64 payload/u);
+  assert.throws(() => inspectArchive(image, { ...archived, bundleId: 'wrong' }), /CFBundleIdentifier/u);
+  assert.throws(() => inspectArchive(image, { ...archived, bundleVersion: '1.2.2' }), /CFBundleVersion/u);
+  assert.throws(() => inspectArchive(image, { ...archived, version: '1.2.2' }), /CFBundleShortVersionString/u);
+  assert.equal(inspectArchive(image, archived).arch, 'arm64');
+});
+
+test('repackaging an automatic development build keeps its original version across days', t => {
+  const clock = t.mock.method(Date, 'now', () => Date.UTC(2026, 0, 2, 0, 0, 4));
+  const { appIdentity, forPayload } = plan('arm64', {}, 'debug').macosConfig;
+  const { archiveName } = forPayload({}, () => 'arm64');
+  assert.equal(appIdentity.bundleVersion, '0.1.1.2');
+  assert.equal(appIdentity.version, '0.1.1');
+  clock.mock.mockImplementation(() => Date.UTC(2026, 0, 3));
+  const options = { profile: 'debug', env: {} };
+  const logs = [];
+  t.mock.method(console, 'log', line => logs.push(JSON.parse(line)));
+  for (const mode of ['unnotarized', 'notarized']) {
+    const image = resolveMacosDiskImagePlan(options, mode, [archiveName]);
+    assert.equal(image.expectedBundleVersion, null);
+    const verified = inspectArchive(image, appIdentity);
+    assert.equal(verified.bundleVersion, appIdentity.bundleVersion);
+    assert.equal(verified.version, appIdentity.version);
+    const signing = mode === 'notarized' ? { identity: 'test', keychain: 'test' } : null;
+    createDiskImage({ source, image: image.imageName, id: verified, signing }, () => {});
+  }
+  const signatures = logs.filter(entry => entry.event === 'macos_bundle_signing');
+  assert.deepEqual(signatures.map(entry => entry.version), [appIdentity.bundleVersion]);
+});
+
+test('an unpinned development archive still needs internally consistent plist versions', () => {
+  const { appIdentity, forPayload } = plan('arm64', { WINDSHARE_PACKAGE_VERSION: '1.2.3.4' }).macosConfig;
+  const { archiveName } = forPayload({}, () => 'arm64');
+  const image = resolveMacosDiskImagePlan({ profile: 'release', env: {} }, 'unnotarized', [archiveName]);
+  assert.equal(inspectArchive(image, appIdentity).bundleVersion, '1.2.3.4');
+  for (const bundleVersion of ['', 'v1.2.3', '1.2.3-beta']) {
+    assert.throws(() => inspectArchive(image, { ...appIdentity, bundleVersion }), /bundle version/u);
+  }
+  assert.throws(() => inspectArchive(image, { ...appIdentity, version: '1.2.4' }), /CFBundleShortVersionString/u);
+});
+
+test('a requested development build number must match even when the short version and filename agree', () => {
+  const env = { WINDSHARE_PACKAGE_VERSION: ' v1.2.3.4 ' };
+  const { appIdentity, forPayload } = plan('arm64', env).macosConfig;
+  const { archiveName } = forPayload({}, () => 'arm64');
+  assert.equal(archiveName, 'windshare-desktop-dev-darwin-arm64-release.tar.gz');
+  const image = resolveMacosDiskImagePlan({ profile: 'release', env }, 'unnotarized', [archiveName]);
+  assert.equal(inspectArchive(image, appIdentity).bundleVersion, '1.2.3.4');
+  assert.throws(() => inspectArchive(image, { ...appIdentity, bundleVersion: '1.2.3.5' }),
+    /CFBundleVersion.*1\.2\.3\.4.*1\.2\.3\.5/u);
 });
 
 const inputs = {
