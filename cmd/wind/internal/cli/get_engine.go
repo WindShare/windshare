@@ -68,7 +68,7 @@ func (a *App) reportEngineReceive(result engine.TaskCompletion[engine.ReceiveRes
 		if hasFailure {
 			var detail string
 			if failure.Code == engine.FailureDeadline && engine.IsReceiveWaitExpired(primaryErr) {
-				detail = humanoutput.ReceiveWaitTimeoutMessage
+				detail = humanoutput.ReceiveWaitTimeoutMessage(result.Value.Recovery)
 			}
 			runtime.stageCommandFailure(code, failure, detail, cleanupFailure, cleanupScope)
 			return code

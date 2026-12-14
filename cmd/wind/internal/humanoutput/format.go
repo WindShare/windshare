@@ -95,9 +95,17 @@ func statusLine(symbol, text string, style terminalcanvas.Style) terminalcanvas.
 
 const ConfigureRelaysGuidance = "add a relay with " + command.Name + " relay add <url>, or pass --relay for this share"
 
-// A reconnect can time out even when every relay replied to every attempt.
-const ReceiveWaitTimeoutMessage = "Connection timed out. Check that the sender is still sharing and the relay is reachable, then retry. " +
-	"--wait-timeout <duration> sets the wait limit for the first connection and each reconnection."
+// ReceiveWaitTimeoutMessage leaves recovery instructions to the existing
+// inspection or discard report when the same request cannot be retried.
+func ReceiveWaitTimeoutMessage(recovery engine.ReceiveRecoveryOutcome) string {
+	// A reconnect can time out even when every relay replied to every attempt.
+	const cause = "Connection timed out."
+	if !recovery.Retryable() {
+		return cause
+	}
+	return cause + " Check that the sender is still sharing and the relay is reachable, then retry. " +
+		"--wait-timeout <duration> applies to the first connection and each reconnection."
+}
 
 // Sub-second RetryAfter values (such as relay-core's 250ms lifecycle and
 // admission polling hints) pace automatic client retries rather than human
