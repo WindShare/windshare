@@ -3,8 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/windshare/windshare/cmd/wind/internal/command"
 )
 
 func runHelpTopicCase(t *testing.T, args []string) (string, string, int) {
@@ -27,32 +30,35 @@ func TestHelpVerbPrintsCommandAndSubcommandHelp(t *testing.T) {
 		t.Fatalf("top-level usage does not advertise help synopsis: %q", topLevel)
 	}
 
-	topics := [][]string{
-		{"share"},
-		{"s"},
-		{"get"},
-		{"relay"},
-		{"relay", "add"},
-		{"relay", "onboard"},
-		{"relay", "cancel"},
-		{"relay", "list"},
-		{"account"},
-		{"account", "login"},
-		{"config"},
-		{"config", "import"},
-		{"doctor"},
-		{"doctor", "network"},
-		{"setup"},
-		{"setup", "network"},
-		{"resume"},
-		{"resume", "retry"},
-		{"resume", "list"},
-		{"resume", "discard"},
-		{"version"},
+	// Walk every node declared on App.rootCommand() automatically so any future
+	// subcommand, alias, or leaf help update cannot silently drift between
+	// "wind help <path>", "wind <group> help <subcmd>", and "wind <path> --help".
+	probe := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
+	defer probe.closeTerminalOutput()
+	root := probe.rootCommand()
+
+	var topics [][]string
+	var walk func(node command.Node, prefix []string)
+	walk = func(node command.Node, prefix []string) {
+		for _, child := range node.Subcommands() {
+			names := append([]string{child.Name()}, child.Aliases()...)
+			for _, name := range names {
+				path := append(slices.Clone(prefix), name)
+				topics = append(topics, path)
+				if child.IsGroup() {
+					walk(child, path)
+				}
+			}
+		}
 	}
+	walk(root, nil)
+	if len(topics) < 20 {
+		t.Fatalf("unexpectedly few command topics discovered: %d (%v)", len(topics), topics)
+	}
+
 	for _, topic := range topics {
 		t.Run("wind help "+strings.Join(topic, " "), func(t *testing.T) {
-			equiv := append(append([]string(nil), topic...), "--help")
+			equiv := append(slices.Clone(topic), "--help")
 			_, want, wantCode := runHelpTopicCase(t, equiv)
 			stdout, stderr, code := runHelpTopicCase(t, append([]string{"help"}, topic...))
 			if code != ExitOK || wantCode != ExitOK || stdout != "" {
@@ -64,8 +70,8 @@ func TestHelpVerbPrintsCommandAndSubcommandHelp(t *testing.T) {
 			if stderr == topLevel {
 				t.Fatalf("help %v printed the top-level usage", topic)
 			}
-			if len(topic) == 2 {
-				nestedArgs := []string{topic[0], "help", topic[1]}
+			if len(topic) >= 2 {
+				nestedArgs := append(slices.Clone(topic[:len(topic)-1]), "help", topic[len(topic)-1])
 				nestedOut, nestedErr, nestedCode := runHelpTopicCase(t, nestedArgs)
 				if nestedCode != ExitOK || nestedOut != "" || nestedErr != want {
 					t.Fatalf("args=%v exit=%d stdout=%q stderr=%q want %q", nestedArgs, nestedCode, nestedOut, nestedErr, want)
@@ -271,6 +277,45 @@ func TestHelpVerbRejectsUnknownTopicsAndGroupOptionsAndIgnoresLeafTrailingArgs(t
 				if wantCode != ExitUsage || stderr != want {
 					t.Fatalf("args=%q stderr=%q want %q", tc.helpArgs, stderr, want)
 				}
+			}
+		}
+	})
+
+	t.Run("outer option terminator stays active across nested groups", func(t *testing.T) {
+		for _, tc := range []struct {
+			args       []string
+			wantPrefix string
+		}{
+			{[]string{"help", "--", "relay", "-h"}, "relay: unknown action \"-h\"\nUsage:\n"},
+			{[]string{"help", "--", "relay", "--unknown"}, "relay: unknown action \"--unknown\"\nUsage:\n"},
+			{[]string{"help", "--", "relay", "--", "add"}, "relay: unknown action \"--\"\nUsage:\n"},
+			{[]string{"help", "--", "relay", "--access-key=SECRET_OUTER_TERM"}, "relay: unknown action \"--access-key=<redacted>\"\nUsage:\n"},
+		} {
+			stdout, stderr, code := runHelpTopicCase(t, tc.args)
+			if code != ExitUsage || stdout != "" || !strings.HasPrefix(stderr, tc.wantPrefix) || strings.Contains(stderr, "SECRET_OUTER_TERM") {
+				t.Fatalf("args=%q exit=%d stdout=%q stderr=%q want prefix %q", tc.args, code, stdout, stderr, tc.wantPrefix)
+			}
+		}
+	})
+
+	t.Run("attached values on help flags fail uniformly at root and group execute positions", func(t *testing.T) {
+		for _, tc := range []struct {
+			args      []string
+			wantExact string
+		}{
+			{[]string{"--help=false"}, "wind: --help does not take a value\n"},
+			{[]string{"-h=1"}, "wind: -h does not take a value\n"},
+			{[]string{"-help=1"}, "wind: -help does not take a value\n"},
+			{[]string{"relay", "--help=false"}, "relay: --help does not take a value\n"},
+			{[]string{"account", "-h=1"}, "account: -h does not take a value\n"},
+			{[]string{"config", "--help=false"}, "config: --help does not take a value\n"},
+			{[]string{"doctor", "--help=false"}, "doctor: --help does not take a value\n"},
+			{[]string{"setup", "-help=1"}, "setup: -help does not take a value\n"},
+			{[]string{"resume", "--help=false"}, "resume: --help does not take a value\n"},
+		} {
+			stdout, stderr, code := runHelpTopicCase(t, tc.args)
+			if code != ExitUsage || stdout != "" || stderr != tc.wantExact {
+				t.Fatalf("args=%q exit=%d stdout=%q stderr=%q want %q", tc.args, code, stdout, stderr, tc.wantExact)
 			}
 		}
 	})

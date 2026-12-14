@@ -478,18 +478,17 @@ func TestResumeCommandSupportsOptionalRetryLeafAndLazyExecution(t *testing.T) {
 			executed = append(executed, req)
 			return command.ExitOK
 		},
-		command.Node{
+		command.Leaf(command.LeafSpec{
 			Name: "retry",
 			Run: func(_ context.Context, args []string) command.ExitCode {
 				retryRuns++
 				retryArgs = append([]string(nil), args...)
 				return command.ExitOK
 			},
-			Help: func() command.ExitCode {
+			Help: func() {
 				output.WriteLines("custom-retry-help")
-				return command.ExitOK
 			},
-		},
+		}),
 	)
 
 	if code := cmd.Execute(context.Background(), []string{"help", "retry", secret}); code != command.ExitOK || stderr.String() != "custom-retry-help\n" {

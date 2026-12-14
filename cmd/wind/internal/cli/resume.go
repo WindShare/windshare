@@ -13,16 +13,13 @@ func (a *App) runResume(ctx context.Context, args []string) int {
 }
 
 func (a *App) resumeCommand() command.Node {
-	retry := command.Node{
+	retry := command.Leaf(command.LeafSpec{
 		Name: "retry",
 		Run: func(ctx context.Context, args []string) command.ExitCode {
 			return command.ExitCode(a.runReceive(ctx, receiveResumeRetry, args))
 		},
-		Help: func() command.ExitCode {
-			_, outcome := a.parseReceiveRequest(context.Background(), receiveResumeRetry, []string{"--help"})
-			return command.ExitCode(outcome.exitCode())
-		},
-	}
+		Help: func() { a.writeReceiveHelp(receiveResumeRetry) },
+	})
 	return resumecommand.Command(a.stderrLines(), a.executeResume, retry)
 }
 

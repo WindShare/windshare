@@ -72,7 +72,7 @@ func Command(
 		name string,
 		parse func(string, []string, command.LineOutput) (Request, command.ExitCode, bool),
 	) command.Node {
-		return command.Node{
+		return command.Leaf(command.LeafSpec{
 			Name: name,
 			Run: func(ctx context.Context, args []string) command.ExitCode {
 				request, code, ready := parse(name, args, output)
@@ -81,9 +81,9 @@ func Command(
 				}
 				return run(ctx, request)
 			},
-		}
+		})
 	}
-	return command.Node{
+	return command.Group(command.GroupSpec{
 		Name:        "account",
 		UnknownNoun: "action",
 		Output:      output,
@@ -99,7 +99,7 @@ func Command(
 			action("verify", parseAccountSingleArgAction),
 			action("revoke", parseAccountRevoke),
 		},
-	}
+	})
 }
 
 func parseAccountStatus(action string, rest []string, output command.LineOutput) (Request, command.ExitCode, bool) {

@@ -24,46 +24,74 @@ type shareRequest struct {
 	observation  observationOptions
 }
 
-func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcome) {
+const shareHelpSynopsis = "share <path...> [options]"
+
+type shareFlagValues struct {
+	relayURLs      []string
+	blockSize      uint32
+	splitKey       bool
+	frontURL       string
+	configuredOnly bool
+	browserTrace   bool
+	observation    observationOptions
+}
+
+// newShareFlagSet builds the share FlagSet shared by argument parsing and
+// "wind help share" so help rendering cannot drift from or trigger request I/O.
+func newShareFlagSet() (*flag.FlagSet, *shareFlagValues, error) {
 	flags := command.NewFlagSet("share")
-	var relayURLs []string
+	values := &shareFlagValues{}
 	flags.Func("relay", "override saved relay selection; repeat to use multiple relays", func(value string) error {
 		if value == "" {
 			return command.OptionError("--relay URL must not be empty")
 		}
-		if slices.Contains(relayURLs, value) {
+		if slices.Contains(values.relayURLs, value) {
 			return nil
 		}
-		if len(relayURLs) >= relayprofile.MaximumEndpoints {
+		if len(values.relayURLs) >= relayprofile.MaximumEndpoints {
 			return command.OptionError(relayconfig.ErrTooManyRelays.Error())
 		}
-		relayURLs = append(relayURLs, value)
+		values.relayURLs = append(values.relayURLs, value)
 		return nil
 	})
-	var blockSize uint32
 	flags.Func("block-size", fmt.Sprintf("file-local block size in `bytes`; 0 uses the default, otherwise a power of two from %d to %d",
 		catalog.MinChunkSize, catalog.MaxChunkSize), func(value string) error {
 		parsed, err := parseBlockSize(value)
 		if err != nil {
 			return err
 		}
-		blockSize = parsed
+		values.blockSize = parsed
 		return nil
 	})
-	splitKey := flags.Bool("split-key", false, "print a bare link and separate key string")
-	frontURL := flags.String("front-url", "", "override the saved frontend base URL for this share")
-	configuredOnly := flags.Bool("configured-relays-only", false, "use only configured relays for this share")
-	browserTrace := flags.Bool("browser-trace", false, "enable browser diagnostics when the generated link is opened")
-	var observation observationOptions
-	if err := bindObservationOptions(flags, &observation); err != nil {
+	flags.BoolVar(&values.splitKey, "split-key", false, "print a bare link and separate key string")
+	flags.StringVar(&values.frontURL, "front-url", "", "override the saved frontend base URL for this share")
+	flags.BoolVar(&values.configuredOnly, "configured-relays-only", false, "use only configured relays for this share")
+	flags.BoolVar(&values.browserTrace, "browser-trace", false, "enable browser diagnostics when the generated link is opened")
+	if err := bindObservationOptions(flags, &values.observation); err != nil {
+		return nil, nil, err
+	}
+	return flags, values, nil
+}
+
+func (a *App) writeShareHelp() {
+	flags, _, err := newShareFlagSet()
+	if err != nil {
+		return
+	}
+	command.WriteFlagHelp(a.stderrLines(), flags, shareHelpSynopsis)
+}
+
+func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcome) {
+	flags, values, err := newShareFlagSet()
+	if err != nil {
 		a.writeCompleteLine("share: observation options are unavailable")
 		return shareRequest{}, requestParseInternalFailure
 	}
 	paths, err := command.ParseInterleaved(flags, args)
-	if parse := a.projectFlagParse("share", flags, "share <path...> [options]", err); parse != requestParseReady {
+	if parse := a.projectFlagParse("share", flags, shareHelpSynopsis, err); parse != requestParseReady {
 		return shareRequest{}, parse
 	}
-	if err := observation.validate(); err != nil {
+	if err := values.observation.validate(); err != nil {
 		a.writeCompleteLine("share: %s", observationOptionDiagnostic(err))
 		return shareRequest{}, requestParseUsageFailure
 	}
@@ -85,24 +113,24 @@ func (a *App) parseShareRequest(args []string) (shareRequest, requestParseOutcom
 			return shareRequest{}, requestParseInternalFailure
 		}
 	}
-	frontend, err := shareFrontend(flags, *frontURL, saved.FrontURL)
+	frontend, err := shareFrontend(flags, values.frontURL, saved.FrontURL)
 	if err != nil {
 		a.writeCompleteLine("share: %s", err)
 		return shareRequest{}, requestParseUsageFailure
 	}
 	effective := saved
-	if *configuredOnly {
+	if values.configuredOnly {
 		effective.ConfiguredOnly = true
 	}
-	intent, err := relayconfig.ShareIntent(effective, relayURLs)
+	intent, err := relayconfig.ShareIntent(effective, values.relayURLs)
 	if err != nil {
-		a.writeCompleteLine("share: %s", shareRelaySelectionFailure(err, saved, *configuredOnly))
+		a.writeCompleteLine("share: %s", shareRelaySelectionFailure(err, saved, values.configuredOnly))
 		return shareRequest{}, requestParseUsageFailure
 	}
 	return shareRequest{
 		paths: paths, relayIntent: intent, turnServices: saved.TURNServices,
-		link:      shareLinkPresentation{frontURL: frontend, splitKey: *splitKey, browserTrace: *browserTrace},
-		chunkSize: blockSize, observation: observation,
+		link:      shareLinkPresentation{frontURL: frontend, splitKey: values.splitKey, browserTrace: values.browserTrace},
+		chunkSize: values.blockSize, observation: values.observation,
 	}, requestParseReady
 }
 

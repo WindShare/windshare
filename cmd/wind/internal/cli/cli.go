@@ -180,49 +180,40 @@ func (a *App) Run(ctx context.Context, args []string) int {
 // "wind help <command>" so help routing can never drift from command dispatch.
 func (a *App) rootCommand() command.Node {
 	network := a.networkRunner()
-	return command.Node{
+	return command.Group(command.GroupSpec{
 		Output: a.stderrLines(),
 		Usage:  a.usage,
 		Subcommands: []command.Node{
-			{
+			command.Leaf(command.LeafSpec{
 				Name:    "share",
 				Aliases: []string{"s"},
 				Run: func(ctx context.Context, args []string) command.ExitCode {
 					return command.ExitCode(a.runShare(ctx, args))
 				},
-				Help: func() command.ExitCode {
-					_, outcome := a.parseShareRequest([]string{"--help"})
-					return command.ExitCode(outcome.exitCode())
-				},
-			},
-			{
+				Help: a.writeShareHelp,
+			}),
+			command.Leaf(command.LeafSpec{
 				Name: "get",
 				Run: func(ctx context.Context, args []string) command.ExitCode {
 					return command.ExitCode(a.runGet(ctx, args))
 				},
-				Help: func() command.ExitCode {
-					_, outcome := a.parseReceiveRequest(context.Background(), receiveGet, []string{"--help"})
-					return command.ExitCode(outcome.exitCode())
-				},
-			},
+				Help: func() { a.writeReceiveHelp(receiveGet) },
+			}),
 			a.relayCommand(),
 			accountcommand.Command(a.stderrLines(), a.executeAccount),
 			a.configRunner().Command(),
 			network.DoctorCommand(),
 			network.SetupCommand(),
 			a.resumeCommand(),
-			{
+			command.Leaf(command.LeafSpec{
 				Name: "version",
 				Run: func(_ context.Context, args []string) command.ExitCode {
 					return command.ExitCode(a.runVersion(args))
 				},
-				Help: func() command.ExitCode {
-					a.writeVersionUsage()
-					return command.ExitOK
-				},
-			},
+				Help: a.writeVersionUsage,
+			}),
 		},
-	}
+	})
 }
 
 func (a *App) writeVersionUsage() {

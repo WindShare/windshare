@@ -93,7 +93,7 @@ func buildCommand(
 	subcommands := make([]command.Node, 0, len(extra)+2)
 	subcommands = append(subcommands, extra...)
 	subcommands = append(subcommands,
-		command.Node{
+		command.Leaf(command.LeafSpec{
 			Name: "list",
 			Run: func(ctx context.Context, args []string) command.ExitCode {
 				parsed, err := parser.ParseRoot("resume list", args)
@@ -102,8 +102,8 @@ func buildCommand(
 				}
 				return run(ctx, Request{action: "list", rootPath: parsed.rootPath})
 			},
-		},
-		command.Node{
+		}),
+		command.Leaf(command.LeafSpec{
 			Name: "discard",
 			Run: func(ctx context.Context, args []string) command.ExitCode {
 				parsed, err := parser.ParseDiscard(args)
@@ -112,9 +112,9 @@ func buildCommand(
 				}
 				return run(ctx, Request{action: "discard", rootPath: parsed.rootPath, itemNumber: parsed.itemNumber})
 			},
-		},
+		}),
 	)
-	return command.Node{
+	return command.Group(command.GroupSpec{
 		Name:        "resume",
 		UnknownNoun: "action",
 		Output:      loggerLineOutput{logger: logger},
@@ -125,7 +125,7 @@ func buildCommand(
 			return command.ExitUsage
 		},
 		Subcommands: subcommands,
-	}
+	})
 }
 
 // unreadyRequest answers a request that cannot run. Help is answered before any

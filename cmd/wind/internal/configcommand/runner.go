@@ -34,15 +34,15 @@ type Runner struct {
 // Command returns the config command node sharing execution dispatch and help
 // routing without touching input streams or saved storage on help requests.
 func (runner Runner) Command() command.Node {
-	return command.Node{
+	return command.Group(command.GroupSpec{
 		Name:        "config",
 		UnknownNoun: "action",
 		Output:      runner.Output,
 		Usage:       func() { command.WriteLines(runner.Output, Usage) },
 		Subcommands: []command.Node{
-			{Name: "import", Run: runner.runImport},
+			command.Leaf(command.LeafSpec{Name: "import", Run: runner.runImport}),
 		},
-	}
+	})
 }
 
 func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {

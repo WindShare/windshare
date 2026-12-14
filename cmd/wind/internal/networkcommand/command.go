@@ -64,20 +64,20 @@ func (runner Runner) SetupCommand() command.Node {
 }
 
 func (runner Runner) command(cmd string) command.Node {
-	return command.Node{
+	return command.Group(command.GroupSpec{
 		Name:        cmd,
 		UnknownNoun: "target",
 		Output:      runner.Output,
 		Usage:       func() { command.WriteLines(runner.Output, networkUsage(cmd)) },
 		Subcommands: []command.Node{
-			{
+			command.Leaf(command.LeafSpec{
 				Name: "network",
 				Run: func(ctx context.Context, args []string) command.ExitCode {
 					return runner.runNetworkTarget(ctx, cmd, args)
 				},
-			},
+			}),
 		},
-	}
+	})
 }
 
 func (runner Runner) Run(ctx context.Context, cmd string, args []string) command.ExitCode {

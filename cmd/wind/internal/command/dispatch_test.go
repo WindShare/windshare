@@ -11,23 +11,20 @@ func TestNodeExecuteDispatchesSubcommandsAliasesFlagsAndEmptyArgs(t *testing.T) 
 	var out recordedLines
 	var calls []string
 
-	root := Node{
+	root := Group(GroupSpec{
 		Output: &out,
 		Usage:  func() { out.WriteLines("root-usage") },
 		Subcommands: []Node{
-			{
+			Leaf(LeafSpec{
 				Name:    "share",
 				Aliases: []string{"s"},
 				Run: func(_ context.Context, args []string) ExitCode {
 					calls = append(calls, "share:"+strings.Join(args, ","))
 					return ExitOK
 				},
-				Help: func() ExitCode {
-					out.WriteLines("share-help")
-					return ExitOK
-				},
-			},
-			{
+				Help: func() { out.WriteLines("share-help") },
+			}),
+			Group(GroupSpec{
 				Name:        "account",
 				UnknownNoun: "action",
 				Output:      &out,
@@ -37,32 +34,32 @@ func TestNodeExecuteDispatchesSubcommandsAliasesFlagsAndEmptyArgs(t *testing.T) 
 					return ExitOK
 				},
 				Subcommands: []Node{
-					{
+					Leaf(LeafSpec{
 						Name: "status",
 						Run: func(_ context.Context, args []string) ExitCode {
 							calls = append(calls, "account-status:"+strings.Join(args, ","))
 							return ExitOK
 						},
-					},
+					}),
 				},
-			},
-			{
+			}),
+			Group(GroupSpec{
 				Name:        "doctor",
 				UnknownNoun: "target",
 				Output:      &out,
 				Usage:       func() { out.WriteLines("doctor-usage") },
 				Subcommands: []Node{
-					{
+					Leaf(LeafSpec{
 						Name: "network",
 						Run: func(_ context.Context, args []string) ExitCode {
 							calls = append(calls, "doctor-network:"+strings.Join(args, ","))
 							return ExitOK
 						},
-					},
+					}),
 				},
-			},
+			}),
 		},
-	}
+	})
 
 	tests := []struct {
 		name      string
@@ -75,11 +72,18 @@ func TestNodeExecuteDispatchesSubcommandsAliasesFlagsAndEmptyArgs(t *testing.T) 
 		{"leading help flag prints usage and ignores secret", []string{"-h", "--key=" + secret}, ExitOK, "root-usage", ""},
 		{"single-dash help flag", []string{"-help", "share"}, ExitOK, "root-usage", ""},
 		{"long help flag", []string{"--help", "share"}, ExitOK, "root-usage", ""},
+		{"root --help=false rejects attached value cleanly", []string{"--help=false"}, ExitUsage, "wind: --help does not take a value", ""},
+		{"root -h=secret rejects attached value without echo", []string{"-h=" + secret}, ExitUsage, "wind: -h does not take a value", ""},
+		{"root -help=secret rejects attached value without echo", []string{"-help=" + secret}, ExitUsage, "wind: -help does not take a value", ""},
+		{"root --h stays unknown command", []string{"--h"}, ExitUsage, "wind: unknown command \"--h\"\nroot-usage", ""},
+		{"root --h=secret redacts secret", []string{"--h=" + secret}, ExitUsage, "wind: unknown command \"--h=<redacted>\"\nroot-usage", ""},
 		{"primary command name", []string{"share", "a.txt"}, ExitOK, "", "share:a.txt"},
 		{"command alias", []string{"s", "b.txt"}, ExitOK, "", "share:b.txt"},
 		{"help verb on alias", []string{"help", "s", secret}, ExitOK, "share-help", ""},
 		{"group custom OnEmpty", []string{"account"}, ExitOK, "", "account:default-status"},
 		{"group help flag", []string{"account", "--help", secret}, ExitOK, "account-usage", ""},
+		{"group --help=false rejects attached value cleanly", []string{"account", "--help=false"}, ExitUsage, "account: --help does not take a value", ""},
+		{"group -h=secret rejects attached value without echo", []string{"doctor", "-h=" + secret}, ExitUsage, "doctor: -h does not take a value", ""},
 		{"group nested action", []string{"account", "status", "--json"}, ExitOK, "", "account-status:--json"},
 		{"group unknown action redacts secret", []string{"account", "--token=" + secret}, ExitUsage, "account: unknown action \"--token=<redacted>\"\naccount-usage", ""},
 		{"group unknown target", []string{"doctor", "firewall"}, ExitUsage, "doctor: unknown target \"firewall\"\ndoctor-usage", ""},
@@ -104,21 +108,40 @@ func TestNodeExecuteDispatchesSubcommandsAliasesFlagsAndEmptyArgs(t *testing.T) 
 		})
 	}
 
-	// Direct leaf execution and zero-value safety must not panic.
+	// Direct leaf execution, empty group, immutability, and zero-value safety.
 	if code := (Node{}).Execute(context.Background(), nil); code != ExitFailure {
 		t.Fatalf("zero leaf Execute exit=%d, want %d", code, ExitFailure)
 	}
 	if code := (Node{}).ResolveHelp([]string{"anything"}); code != ExitOK {
 		t.Fatalf("zero leaf ResolveHelp exit=%d, want %d", code, ExitOK)
 	}
+	emptyGroupOut := &recordedLines{}
+	emptyGroup := Group(GroupSpec{
+		Name:   "empty",
+		Output: emptyGroupOut,
+		Usage:  func() { emptyGroupOut.WriteLines("empty-usage") },
+	})
+	if !emptyGroup.IsGroup() || emptyGroup.Name() != "empty" {
+		t.Fatalf("empty group metadata = (%t, %q)", emptyGroup.IsGroup(), emptyGroup.Name())
+	}
+	if code := emptyGroup.Execute(context.Background(), nil); code != ExitUsage || emptyGroupOut.String() != "empty-usage" {
+		t.Fatalf("empty group Execute got (%d, %q)", code, emptyGroupOut.String())
+	}
+
+	aliases := []string{"l"}
 	leafOut := &recordedLines{}
-	leaf := Node{
-		Name: "leaf",
-		Help: func() ExitCode { leafOut.WriteLines("direct-leaf-help"); return ExitOK },
+	leaf := Leaf(LeafSpec{
+		Name:    "leaf",
+		Aliases: aliases,
+		Help:    func() { leafOut.WriteLines("direct-leaf-help") },
 		Run: func(_ context.Context, args []string) ExitCode {
 			leafOut.WriteLines("run:" + strings.Join(args, ","))
 			return ExitOK
 		},
+	})
+	aliases[0] = "mutated"
+	if got := leaf.Aliases(); len(got) != 1 || got[0] != "l" {
+		t.Fatalf("Leaf did not clone aliases: %q", got)
 	}
 	if code := leaf.Execute(context.Background(), []string{"x"}); code != ExitOK || leafOut.String() != "run:x" {
 		t.Fatalf("direct leaf Execute got (%d, %q)", code, leafOut.String())
@@ -127,46 +150,55 @@ func TestNodeExecuteDispatchesSubcommandsAliasesFlagsAndEmptyArgs(t *testing.T) 
 	if code := leaf.ResolveHelp([]string{"--ignored", secret}); code != ExitOK || leafOut.String() != "direct-leaf-help" {
 		t.Fatalf("direct leaf ResolveHelp got (%d, %q)", code, leafOut.String())
 	}
+
+	children := root.Subcommands()
+	if len(children) != 3 {
+		t.Fatalf("root Subcommands len=%d, want 3", len(children))
+	}
+	children[0] = Node{}
+	if root.Subcommands()[0].Name() != "share" {
+		t.Fatal("mutating returned Subcommands slice affected Node")
+	}
 }
 
 func TestNodeResolveHelpMatchesGroupEquivalenceAndPermissiveLeafSemantics(t *testing.T) {
 	const secret = "SECRET_CANARY_9911"
 
 	buildTree := func(out *recordedLines, executed *bool) Node {
-		group := Node{
+		group := Group(GroupSpec{
 			Name:        "group",
 			UnknownNoun: "action",
 			Output:      out,
 			Usage:       func() { out.WriteLines("group-self") },
 			Subcommands: []Node{
-				{
+				Leaf(LeafSpec{
 					Name: "sub",
 					Run:  func(context.Context, []string) ExitCode { *executed = true; return ExitFailure },
-					Help: func() ExitCode { out.WriteLines("group-sub"); return ExitOK },
-				},
-				{
+					Help: func() { out.WriteLines("group-sub") },
+				}),
+				Leaf(LeafSpec{
 					Name: "shared",
 					Run:  func(context.Context, []string) ExitCode { *executed = true; return ExitFailure },
-				},
+				}),
 			},
-		}
-		return Node{
+		})
+		return Group(GroupSpec{
 			Output: out,
 			Usage:  func() { out.WriteLines("root-self") },
 			Subcommands: []Node{
-				{
+				Leaf(LeafSpec{
 					Name:    "leaf",
 					Aliases: []string{"l"},
 					Run:     func(context.Context, []string) ExitCode { *executed = true; return ExitFailure },
-					Help:    func() ExitCode { out.WriteLines("leaf-help"); return ExitOK },
-				},
-				{
+					Help:    func() { out.WriteLines("leaf-help") },
+				}),
+				Leaf(LeafSpec{
 					Name: "defaultleaf",
 					Run:  func(context.Context, []string) ExitCode { *executed = true; return ExitFailure },
-				},
+				}),
 				group,
 			},
-		}
+		})
 	}
 
 	tests := []struct {
@@ -218,6 +250,14 @@ func TestNodeResolveHelpMatchesGroupEquivalenceAndPermissiveLeafSemantics(t *tes
 		{"group unknown topic with trailing --help still fails", []string{"group", "nosuch", "--help"}, ExitUsage, "group: unknown action \"nosuch\"\ngroup-self"},
 		{"group terminated unknown option redacts secret", []string{"group", "--", "--key=" + secret}, ExitUsage, "group: unknown action \"--key=<redacted>\"\ngroup-self"},
 
+		// Outer "--" stays terminated across nested groups.
+		{"terminated group self", []string{"--", "group"}, ExitOK, "group-self"},
+		{"terminated group sub", []string{"--", "group", "sub", "--opt=" + secret}, ExitOK, "group-sub"},
+		{"terminated group treats -h as unknown action", []string{"--", "group", "-h"}, ExitUsage, "group: unknown action \"-h\"\ngroup-self"},
+		{"terminated group treats --unknown as unknown action", []string{"--", "group", "--unknown"}, ExitUsage, "group: unknown action \"--unknown\"\ngroup-self"},
+		{"terminated group treats second -- as literal unknown action", []string{"--", "group", "--", "sub"}, ExitUsage, "group: unknown action \"--\"\ngroup-self"},
+		{"terminated group redacts attached secret as unknown action", []string{"--", "group", "--key=" + secret}, ExitUsage, "group: unknown action \"--key=<redacted>\"\ngroup-self"},
+
 		// Leading option errors at group positions and secret redaction (Decision 2A).
 		{"unknown short option", []string{"-v"}, ExitUsage, `help: unknown option "-v"`},
 		{"unknown option drops attached secret", []string{"--key=" + secret}, ExitUsage, `help: unknown option "--key"`},
@@ -230,7 +270,7 @@ func TestNodeResolveHelpMatchesGroupEquivalenceAndPermissiveLeafSemantics(t *tes
 		{"malformed triple dash drops attached secret", []string{"---bad=" + secret}, ExitUsage, `help: invalid option syntax "---bad="`},
 		{"malformed equals drops attached secret", []string{"--=" + secret}, ExitUsage, `help: invalid option syntax "--="`},
 
-		// Unknown topics and single-level "--" literal lookup.
+		// Unknown topics and terminated literal lookups.
 		{"empty topic", []string{""}, ExitUsage, "wind: unknown command \"\"\nroot-self"},
 		{"single dash topic", []string{"-"}, ExitUsage, "wind: unknown command \"-\"\nroot-self"},
 		{"unknown topic with trailing --help fails", []string{"nosuch", "--help"}, ExitUsage, "wind: unknown command \"nosuch\"\nroot-self"},
