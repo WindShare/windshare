@@ -67,6 +67,11 @@ func (output *lines) WriteLines(values ...string) {
 	}
 }
 
+func (output *lines) WritePrompt(_ context.Context, text string) error {
+	output.WriteLines(text)
+	return nil
+}
+
 func TestAccountCommandsDispatchSecretsWithoutEcho(t *testing.T) {
 	const activeAccount = "active-account"
 	id := [16]byte{17}
@@ -103,6 +108,38 @@ func TestAccountCommandsDispatchSecretsWithoutEcho(t *testing.T) {
 				t.Fatal("secret echoed to output")
 			}
 		})
+	}
+}
+
+func TestCanceledPasswordReadSkipsDiagnostics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		defer writer.Close()
+		service := &commandService{}
+		output := &lines{}
+		runner := Runner{Service: service, Input: reader, Output: output}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan command.ExitCode, 1)
+		go func() {
+			done <- runner.Run(ctx, []string{"login", "alice", "--password-stdin"})
+		}()
+		synctest.Wait()
+		cancel()
+		if code := <-done; code != command.ExitFailure || service.action != "" || output.Len() != 0 {
+			t.Fatalf("canceled login returned %d, action=%q, diagnostic bytes=%d", code, service.action, output.Len())
+		}
+	})
+}
+
+func TestPasswordStdinAcceptsFinalLineWithoutEnter(t *testing.T) {
+	const password = "a local password"
+	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
+	runner := Runner{Service: service, Input: strings.NewReader(password)}
+	code := runner.Run(t.Context(), []string{"password", "alice", "--password-stdin"})
+	if code != command.ExitOK || service.action != "password" || service.secret != password {
+		t.Fatalf("unterminated stdin line returned %d, action=%q", code, service.action)
 	}
 }
 

@@ -39,10 +39,18 @@ type Service interface {
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 
+// Output keeps diagnostics best-effort. WritePrompt must complete the write
+// before input starts and honor cancellation so terminal mode can be restored.
+// A successful write to redirected stderr cannot guarantee visibility.
+type Output interface {
+	command.LineOutput
+	WritePrompt(context.Context, string) error
+}
+
 type Runner struct {
 	Service    Service
 	Input      io.Reader
-	Output     command.LineOutput
+	Output     Output
 	JSONOutput io.Writer
 }
 
@@ -215,6 +223,11 @@ func (runner Runner) Execute(ctx context.Context, request Request) command.ExitC
 		return command.ExitOK
 	}
 	if err := runner.execute(ctx, request); err != nil {
+		// A pipe that accepted the prompt may have filled while we waited for
+		// input. Reporting cancellation synchronously could trap the CLI again.
+		if ctx.Err() != nil {
+			return command.ExitFailure
+		}
 		if usage, ok := errors.AsType[usageError](err); ok {
 			runner.writeLines(usage.message)
 			return command.ExitUsage
@@ -342,8 +355,12 @@ func (runner Runner) password(ctx context.Context, stdin bool) (string, error) {
 	if !ok || !term.IsTerminal(int(input.Fd())) {
 		return "", usageError{message: "Account: use --password-stdin when input is redirected"}
 	}
-	runner.writeLines("Password:")
-	secret, err := commandinput.Read(ctx, func() ([]byte, error) { return term.ReadPassword(int(input.Fd())) })
+	if runner.Output == nil {
+		return "", command.ErrOutputUnavailable
+	}
+	secret, err := commandinput.ReadTerminalPassword(ctx, input, func() error {
+		return runner.Output.WritePrompt(ctx, "Password:")
+	})
 	defer clear(secret)
 	if err != nil {
 		return "", err
