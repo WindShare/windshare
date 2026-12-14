@@ -10,7 +10,15 @@ dockerfile="$script_dir/build.Dockerfile"
 source "$script_dir/image.sh"
 
 usage() {
-  echo "usage: scripts/ci/linux/desktop/run-in-container.sh [--clean-room] [--] <command> [args...]" >&2
+  cat >&2 <<'EOF'
+usage: scripts/ci/linux/desktop/run-in-container.sh [--clean-room] [--] <command> [args...]
+
+env:
+  WINDSHARE_LINUX_DESKTOP_CLEAN_ROOM=1          isolate Go/Cargo caches and target dir per run
+  WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=1 use host networking (required for loopback proxies)
+  WINDSHARE_LINUX_DESKTOP_NODE_BIN=<path>       override host standalone node binary
+  GOPROXY/GOSUMDB/CARGO_SOURCE_*/CARGO_REGISTRIES_* forwarded when explicitly set
+EOF
   exit 2
 }
 
@@ -67,10 +75,9 @@ case "$(uname -m)" in
     ;;
 esac
 
-image_tag="$(linux_desktop_build_image_tag "$docker_arch" "$dockerfile")"
-ensure_linux_desktop_build_image "$image_tag" "$docker_arch" "$dockerfile"
-
-go_root="$(go env GOROOT)"
+# Validate host toolchains before building or pulling the container image so missing
+# local prerequisites fail immediately instead of after a cold Docker build.
+go_root="$(go env GOROOT 2>/dev/null || true)"
 if [[ -z "$go_root" || ! -x "$go_root/bin/go" ]]; then
   echo "Could not resolve host GOROOT with a go executable" >&2
   exit 1
@@ -80,12 +87,12 @@ go_root="$(cd -- "$go_root" && pwd -P)"
 # Query process.execPath so version-manager shims (volta, mise, asdf, fnm, nvm) resolve to the
 # real standalone Node.js binary rather than a shim script that expects host HOME paths.
 if [[ -n "${WINDSHARE_LINUX_DESKTOP_NODE_BIN:-}" ]]; then
-  node_bin="$(readlink -f -- "$WINDSHARE_LINUX_DESKTOP_NODE_BIN")"
+  node_bin="$(readlink -f -- "$WINDSHARE_LINUX_DESKTOP_NODE_BIN" 2>/dev/null || true)"
 else
   node_exec="$(node -p 'process.execPath' 2>/dev/null || true)"
   node_bin=""
   if [[ -n "$node_exec" ]]; then
-    node_bin="$(readlink -f -- "$node_exec")"
+    node_bin="$(readlink -f -- "$node_exec" 2>/dev/null || true)"
   fi
 fi
 if [[ -z "$node_bin" || ! -x "$node_bin" ]]; then
@@ -93,8 +100,8 @@ if [[ -z "$node_bin" || ! -x "$node_bin" ]]; then
   exit 1
 fi
 
-rustup_home="$(rustup show home)"
-if [[ ! -d "$rustup_home" ]]; then
+rustup_home="$(rustup show home 2>/dev/null || true)"
+if [[ -z "$rustup_home" || ! -d "$rustup_home" ]]; then
   echo "Could not resolve host RUSTUP_HOME ($rustup_home)" >&2
   exit 1
 fi
@@ -113,6 +120,9 @@ if [[ "$stable_bin_host" != "$rustup_home/"* ]]; then
   exit 1
 fi
 stable_bin_container="/opt/toolchain/rustup/${stable_bin_host#"$rustup_home/"}"
+
+image_tag="$(linux_desktop_build_image_tag "$docker_arch" "$dockerfile")"
+ensure_linux_desktop_build_image "$image_tag" "$docker_arch" "$dockerfile"
 
 # Keep host ownership on mounted directories and isolate container HOME under /tmp.
 container_tmp="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-linux-desktop-container.XXXXXXXX")"
@@ -257,7 +267,14 @@ fi
 passthrough_vars=(
   CI
   CARGO_BUILD_JOBS
+  CARGO_HTTP_CHECK_REVOKE
+  CARGO_HTTP_DEBUG
+  CARGO_HTTP_MULTIPLEXING
+  CARGO_HTTP_TIMEOUT
+  CARGO_NET_GIT_FETCH_WITH_CLI
   CARGO_NET_OFFLINE
+  CARGO_NET_RETRY
+  CARGO_REGISTRY_DEFAULT
   CARGO_TERM_COLOR
   GOPROXY
   GOSUMDB
@@ -277,6 +294,24 @@ for var_name in "${passthrough_vars[@]}"; do
     docker_args+=(-e "${var_name}=${!var_name}")
   fi
 done
+# Forward explicit Cargo mirror/registry source settings (excluding host paths such as
+# *_DIRECTORY, *_CAINFO, or host linker/wrapper variables) because host config.toml is not mounted.
+while IFS= read -r var_name; do
+  case "$var_name" in
+    CARGO_SOURCE_*_REPLACE_WITH|CARGO_SOURCE_*_REGISTRY|CARGO_REGISTRIES_*_INDEX|CARGO_REGISTRIES_*_PROTOCOL)
+      if [[ "$var_name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ && -n "${!var_name}" ]]; then
+        docker_args+=(-e "${var_name}=${!var_name}")
+      fi
+      ;;
+  esac
+done < <(compgen -e | LC_ALL=C sort)
+if [[ -v CARGO_HTTP_PROXY && -n "$CARGO_HTTP_PROXY" ]]; then
+  if (( use_host_network == 0 )) && is_loopback_proxy_url "$CARGO_HTTP_PROXY"; then
+    printf 'event=linux_desktop_container_proxy_skipped var=CARGO_HTTP_PROXY reason=loopback_unreachable_in_bridge hint="set WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=1 to use host loopback proxy"\n' >&2
+  else
+    docker_args+=(-e "CARGO_HTTP_PROXY=${CARGO_HTTP_PROXY}")
+  fi
+fi
 append_docker_network_args docker_args
 append_docker_proxy_args -e docker_args
 

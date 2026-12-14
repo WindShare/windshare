@@ -263,4 +263,18 @@ if [[ -n "$real_tar" ]] && "$real_tar" --version 2>/dev/null | grep -Fq 'GNU tar
   fi
 fi
 
+# 15. CLI argument validation and missing checksum manifest hint.
+status=0
+err="$(bash "$smoke_script" --assets-dir 2>&1 >/dev/null)" || status=$?
+if [[ "$status" -ne 2 ]]; then
+  fail "expected missing --assets-dir value to exit 2, got $status: $err"
+fi
+assert_contains "missing option value prints usage" "$err" "usage: scripts/ci/linux/desktop/smoke-installer.sh"
+
+rm -f -- "$assets_dir/$checksum_name"
+if output="$(run_smoke "$valid_depends")"; then
+  fail "expected missing checksum manifest to fail, but smoke succeeded: $output"
+fi
+assert_contains "missing checksum manifest gives actionable hint" "$output" "WINDSHARE_DESKTOP_CHECKSUM_MANIFEST=$checksum_name"
+
 echo "linux desktop smoke tests: PASS"

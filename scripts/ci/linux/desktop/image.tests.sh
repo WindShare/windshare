@@ -283,6 +283,73 @@ EOF
   GOSUMDB="sum.golang.google.cn" bash "$script_dir/run-in-container.sh" --clean-room echo ok >/dev/null
   captured="$(cat "$capture_file")"
   assert_contains "clean-room forwards explicit GOSUMDB" "$captured" "GOSUMDB=sum.golang.google.cn"
+
+  # 6d. Cargo mirror/registry and safe network variables are forwarded without leaking host
+  # paths, linkers, wrappers, or tokens; CARGO_HTTP_PROXY follows the same loopback rules.
+  : > "$capture_file"
+  CARGO_SOURCE_CRATES_IO_REPLACE_WITH="rsproxy-sparse" \
+    CARGO_SOURCE_USTC_REGISTRY="sparse+https://mirrors.ustc.edu.cn/crates.io-index/" \
+    CARGO_REGISTRIES_RSPROXY_SPARSE_INDEX="sparse+https://rsproxy.cn/index/" \
+    CARGO_REGISTRIES_CRATES_IO_PROTOCOL="sparse" \
+    CARGO_REGISTRIES_EMPTY_INDEX="" \
+    CARGO_NET_GIT_FETCH_WITH_CLI="true" \
+    CARGO_NET_RETRY="5" \
+    CARGO_HTTP_TIMEOUT="60" \
+    CARGO_HTTP_PROXY="http://127.0.0.1:7890" \
+    CARGO_SOURCE_VENDOR_DIRECTORY="/host/vendor" \
+    CARGO_REGISTRIES_PRIVATE_TOKEN="secret-token" \
+    CARGO_HTTP_CAINFO="/host/ca.pem" \
+    CARGO_BUILD_RUSTC_WRAPPER="/usr/bin/sccache" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="mold" \
+    bash "$script_dir/run-in-container.sh" echo ok >/dev/null 2>"$tmp_root/stderr.txt"
+  captured="$(cat "$capture_file")"
+  stderr_text="$(cat "$tmp_root/stderr.txt")"
+  assert_contains "forwards CARGO_SOURCE_*_REPLACE_WITH" "$captured" "CARGO_SOURCE_CRATES_IO_REPLACE_WITH=rsproxy-sparse"
+  assert_contains "forwards CARGO_SOURCE_*_REGISTRY" "$captured" "CARGO_SOURCE_USTC_REGISTRY=sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
+  assert_contains "forwards CARGO_REGISTRIES_*_INDEX" "$captured" "CARGO_REGISTRIES_RSPROXY_SPARSE_INDEX=sparse+https://rsproxy.cn/index/"
+  assert_contains "forwards CARGO_REGISTRIES_*_PROTOCOL" "$captured" "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
+  assert_not_contains "skips empty Cargo mirror var" "$captured" "CARGO_REGISTRIES_EMPTY_INDEX="
+  assert_contains "forwards CARGO_NET_GIT_FETCH_WITH_CLI" "$captured" "CARGO_NET_GIT_FETCH_WITH_CLI=true"
+  assert_contains "forwards CARGO_NET_RETRY" "$captured" "CARGO_NET_RETRY=5"
+  assert_contains "forwards CARGO_HTTP_TIMEOUT" "$captured" "CARGO_HTTP_TIMEOUT=60"
+  assert_not_contains "skips loopback CARGO_HTTP_PROXY in bridge" "$captured" "CARGO_HTTP_PROXY="
+  assert_contains "logs loopback CARGO_HTTP_PROXY skip" "$stderr_text" "var=CARGO_HTTP_PROXY"
+  assert_not_contains "isolates host CARGO_SOURCE_*_DIRECTORY" "$captured" "CARGO_SOURCE_VENDOR_DIRECTORY="
+  assert_not_contains "isolates CARGO_REGISTRIES_*_TOKEN" "$captured" "CARGO_REGISTRIES_PRIVATE_TOKEN="
+  assert_not_contains "isolates host CARGO_HTTP_CAINFO" "$captured" "CARGO_HTTP_CAINFO="
+  assert_not_contains "isolates host CARGO_BUILD_RUSTC_WRAPPER" "$captured" "CARGO_BUILD_RUSTC_WRAPPER="
+  assert_not_contains "isolates host linker" "$captured" "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="
+
+  : > "$capture_file"
+  CARGO_HTTP_PROXY="http://127.0.0.1:7890" \
+    WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK="1" \
+    bash "$script_dir/run-in-container.sh" echo ok >/dev/null 2>"$tmp_root/stderr.txt"
+  captured="$(cat "$capture_file")"
+  stderr_text="$(cat "$tmp_root/stderr.txt")"
+  assert_contains "forwards loopback CARGO_HTTP_PROXY in host network" "$captured" "CARGO_HTTP_PROXY=http://127.0.0.1:7890"
+  assert_eq "host network CARGO_HTTP_PROXY emits no warnings" "$stderr_text" ""
+
+  : > "$capture_file"
+  CARGO_HTTP_PROXY="http://192.168.1.5:7890" \
+    bash "$script_dir/run-in-container.sh" echo ok >/dev/null 2>"$tmp_root/stderr.txt"
+  captured="$(cat "$capture_file")"
+  assert_contains "forwards non-loopback CARGO_HTTP_PROXY in bridge" "$captured" "CARGO_HTTP_PROXY=http://192.168.1.5:7890"
+
+  # 6e. Missing host toolchains fail fast before invoking docker build/inspect.
+  docker_called="$tmp_root/docker-called"
+  cat > "$stub_bin/docker" <<EOF
+#!/usr/bin/env bash
+touch "$docker_called"
+exit 99
+EOF
+  chmod 0755 "$stub_bin/docker"
+  status=0
+  err="$(WINDSHARE_LINUX_DESKTOP_NODE_BIN="$tmp_root/does-not-exist" bash "$script_dir/run-in-container.sh" echo ok 2>&1 >/dev/null)" || status=$?
+  assert_eq "missing node fails fast with exit 1" "$status" "1"
+  assert_contains "missing node error message" "$err" "Could not resolve host node executable"
+  if [[ -e "$docker_called" ]]; then
+    fail "expected host toolchain validation to fail before invoking docker"
+  fi
 )
 
 # 7. Both container entry scripts reject invalid WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK fast with exit 2.

@@ -21,6 +21,9 @@ usage: scripts/ci/linux/desktop/smoke-installer.sh \
   [--max-glibc <X.Y>] \
   [--deb-images <img1,img2,...>] \
   [--archive-image <img>]
+
+env:
+  WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=1 use host networking (required for loopback proxies)
 EOF
   exit 2
 }
@@ -36,14 +39,14 @@ archive_image="ubuntu:22.04"
 
 while (( $# > 0 )); do
   case "$1" in
-    --assets-dir) assets_dir="${2:-}"; shift 2 ;;
-    --arch) arch="${2:-}"; shift 2 ;;
-    --channel) channel="${2:-}"; shift 2 ;;
-    --profile) profile="${2:-}"; shift 2 ;;
-    --version) version="${2:-}"; shift 2 ;;
-    --max-glibc) max_glibc="${2:-}"; shift 2 ;;
-    --deb-images) deb_images_csv="${2:-}"; shift 2 ;;
-    --archive-image) archive_image="${2:-}"; shift 2 ;;
+    --assets-dir) (( $# >= 2 )) || usage; assets_dir="$2"; shift 2 ;;
+    --arch) (( $# >= 2 )) || usage; arch="$2"; shift 2 ;;
+    --channel) (( $# >= 2 )) || usage; channel="$2"; shift 2 ;;
+    --profile) (( $# >= 2 )) || usage; profile="$2"; shift 2 ;;
+    --version) (( $# >= 2 )) || usage; version="$2"; shift 2 ;;
+    --max-glibc) (( $# >= 2 )) || usage; max_glibc="$2"; shift 2 ;;
+    --deb-images) (( $# >= 2 )) || usage; deb_images_csv="$2"; shift 2 ;;
+    --archive-image) (( $# >= 2 )) || usage; archive_image="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "Unknown argument: $1" >&2; usage ;;
   esac
@@ -121,7 +124,10 @@ checksum_path="$resolved_assets/$checksum_name"
 
 test -f "$deb_path" || { echo "Missing Linux desktop .deb: $deb_path" >&2; exit 1; }
 test -f "$archive_path" || { echo "Missing Linux desktop archive: $archive_path" >&2; exit 1; }
-test -f "$checksum_path" || { echo "Missing Linux desktop checksum manifest: $checksum_path" >&2; exit 1; }
+test -f "$checksum_path" || {
+  echo "Missing Linux desktop checksum manifest: $checksum_path (set WINDSHARE_DESKTOP_CHECKSUM_MANIFEST=$checksum_name when packaging)" >&2
+  exit 1
+}
 
 printf 'event=linux_desktop_smoke_checksums_start manifest=%s\n' "$checksum_name"
 (
