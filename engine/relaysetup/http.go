@@ -24,7 +24,6 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/relayconfig"
 	"github.com/windshare/windshare/engine/relayprofile"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 const (
@@ -425,35 +424,32 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 	return result, nil
 }
 
-// discoveryBaseURL validates address as a relay discovery base URL and maps
-// ws(s) schemes to http(s) for /.well-known/windshare requests.
+// discoveryBaseURL validates address as a relay discovery base URL and returns
+// its canonical HTTP(S) origin ("http(s)://<host[:port]>") for
+// /.well-known/windshare requests.
 // Base-URL validation runs before checking "?" so broken bases (such as empty
 // or out-of-range ports or numeric hosts) keep their base diagnostic, while a
 // valid base with any query suffix reports ErrDiscoveryQuery directly.
 func discoveryBaseURL(address string) (*url.URL, error) {
 	base, _, hasQuery := strings.Cut(address, "?")
-	if err := relayconfig.ValidateRelayURL(base); err != nil {
+	endpoint, err := relayconfig.NormalizeRelayURL(base)
+	if err != nil {
 		return nil, err
 	}
 	if hasQuery {
 		return nil, ErrDiscoveryQuery
 	}
-	parsed, err := url.Parse(normalizeDiscoveryScheme(address))
+	parsed, err := url.Parse(endpoint.IdentityURL)
 	if err != nil {
-		return nil, relayconfig.ErrRelayURL
+		return nil, err
 	}
+	if parsed.Scheme == "wss" {
+		parsed.Scheme = "https"
+	} else {
+		parsed.Scheme = "http"
+	}
+	parsed.Path, parsed.RawPath = "", ""
 	return parsed, nil
-}
-
-func normalizeDiscoveryScheme(raw string) string {
-	switch {
-	case len(raw) >= len("wss://") && strings.EqualFold(raw[:len("wss://")], "wss://"):
-		return "https://" + raw[len("wss://"):]
-	case len(raw) >= len("ws://") && strings.EqualFold(raw[:len("ws://")], "ws://"):
-		return "http://" + raw[len("ws://"):]
-	default:
-		return raw
-	}
 }
 
 // validAdvertisedRelayURL enforces the same base-URL contract as discover() in
@@ -484,8 +480,8 @@ func isUnsafeAdvertisedURLRune(value rune) bool {
 }
 
 func sameRelay(left, right string) bool {
-	a, errA := v2.NormalizeRelayEndpoint(left)
-	b, errB := v2.NormalizeRelayEndpoint(right)
+	a, errA := networkendpoint.NormalizeRelay(left)
+	b, errB := networkendpoint.NormalizeRelay(right)
 	return errA == nil && errB == nil && a.DialURL == b.DialURL
 }
 func secureEndpoint(address string) bool {

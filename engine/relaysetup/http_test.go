@@ -23,7 +23,6 @@ import (
 
 	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayconfig"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 type interruptedBody struct{}
@@ -514,8 +513,8 @@ func TestDiscoveryRejectsRawWhitespaceAndBackslashBeforeNetwork(t *testing.T) {
 			if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
 				t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
 			}
-			if errors.Is(err, v2.ErrRelayEndpointWhitespace) != test.wantWhitespace {
-				t.Fatalf("whitespace sentinel = %v, want %v for %v", errors.Is(err, v2.ErrRelayEndpointWhitespace), test.wantWhitespace, err)
+			if errors.Is(err, networkendpoint.ErrWhitespace) != test.wantWhitespace {
+				t.Fatalf("whitespace sentinel = %v, want %v for %v", errors.Is(err, networkendpoint.ErrWhitespace), test.wantWhitespace, err)
 			}
 		})
 	}

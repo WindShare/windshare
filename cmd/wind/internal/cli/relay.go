@@ -205,7 +205,7 @@ func (app *App) writeRelaySetupFailure(err error) int {
 		app.writeCompleteLine("Choose another device name with --name.")
 		return ExitUsage
 	}
-	if errors.Is(err, relaysetup.ErrDiscoveryQuery) || relayconfig.IsUsageError(err) {
+	if relaysetup.IsUsageError(err) {
 		return ExitUsage
 	}
 	return ExitFailure

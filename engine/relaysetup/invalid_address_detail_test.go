@@ -60,12 +60,12 @@ func TestSetupReportsMalformedDiscoveryAddressDetail(t *testing.T) {
 					t.Fatalf("error = %v, want %q", err, test.want)
 				}
 				if test.discoveryQuery {
-					if !errors.Is(err, ErrDiscoveryQuery) || errors.Is(err, relayconfig.ErrRelayURL) || relayconfig.IsUsageError(err) {
-						t.Fatalf("discovery query error %v should match ErrDiscoveryQuery outside relayconfig.ErrRelayURL", err)
+					if !errors.Is(err, ErrDiscoveryQuery) || !IsUsageError(err) || errors.Is(err, relayconfig.ErrRelayURL) || relayconfig.IsUsageError(err) {
+						t.Fatalf("discovery query error %v should match ErrDiscoveryQuery and IsUsageError outside relayconfig.ErrRelayURL", err)
 					}
 					return
 				}
-				if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
+				if !errors.Is(err, relayconfig.ErrRelayURL) || !IsUsageError(err) || !relayconfig.IsUsageError(err) {
 					t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
 				}
 				if diag, ok := relayconfig.ValidationDiagnostic(err); !ok || diag != test.want || relayconfig.SafeValidationMessage(err) != test.want {
@@ -102,7 +102,7 @@ func TestDiscoveryRejectsMalformedRemoteRelayURLAsServerMismatch(t *testing.T) {
 			if err == nil || err.Error() != relayIdentityMismatchMessage {
 				t.Fatalf("error = %v, want %q", err, relayIdentityMismatchMessage)
 			}
-			if errors.Is(err, relayconfig.ErrRelayURL) || relayconfig.IsUsageError(err) {
+			if errors.Is(err, relayconfig.ErrRelayURL) || IsUsageError(err) {
 				t.Fatalf("server discovery mismatch was misclassified as user error: %v", err)
 			}
 			if len(store.saved.Profiles) != 0 {
@@ -202,5 +202,50 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 		t.Fatalf("manual key with out-of-range port = %v, want ErrRelayURL", err)
 	} else if desc, ok := relayconfig.DescribeError(err); !ok || desc.Detail().Reason != relayconfig.ReasonRelayInvalidPort {
 		t.Fatalf("manual key out-of-range port DescribeError = (%+v, %v), want %q", desc, ok, relayconfig.ReasonRelayInvalidPort)
+	}
+}
+
+func TestDiscoveryUsesCanonicalOriginAndClassifiesRequestUsageErrors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		entered    string
+		wantTarget string
+	}{
+		{"https://m\u00fcnchen.de/team", "https://xn--mnchen-3ya.de/.well-known/windshare"},
+		{"https://ex\u3002com", "https://ex.com/.well-known/windshare"},
+		{"wss://RELAY.EXAMPLE:443/team", "https://relay.example/.well-known/windshare"},
+		{"ws://127.0.0.1:80/team", "http://127.0.0.1/.well-known/windshare"},
+	} {
+		t.Run(tc.entered, func(t *testing.T) {
+			t.Parallel()
+			var gotURL string
+			service := New(Dependencies{
+				Store: &memoryStore{},
+				HTTP: fakeHTTP(func(req *http.Request) (*http.Response, error) {
+					gotURL = req.URL.String()
+					return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": tc.entered})
+				}),
+			})
+			if _, err := service.Run(t.Context(), Request{URL: tc.entered, Operation: AddProfile, Anonymous: true}, nil); err != nil {
+				t.Fatalf("Run(%q) = %v", tc.entered, err)
+			}
+			if gotURL != tc.wantTarget {
+				t.Fatalf("discovery request URL = %q, want %q", gotURL, tc.wantTarget)
+			}
+		})
+	}
+
+	service := New(Dependencies{Store: &memoryStore{}})
+	for _, req := range []Request{
+		{URL: "https://relay.example", Operation: Operation("bogus")},
+		{URL: "https://relay.example", Operation: AddProfile, Anonymous: true, AccessKey: "secret"},
+		{URL: "https://relay.example", Operation: AuthorizeDevice, Anonymous: true},
+	} {
+		if _, err := service.Run(t.Context(), req, nil); err == nil || !IsUsageError(err) {
+			t.Fatalf("Run(%+v) = %v, want IsUsageError", req, err)
+		}
+	}
+	if !IsUsageError(ErrInvalidDeviceName) || IsUsageError(ErrPendingSetup) {
+		t.Fatal("IsUsageError misclassified setup sentinels")
 	}
 }

@@ -154,6 +154,7 @@ func TestNormalizeRelayClassifiesEmptyPortAndWhitespaceAcrossComponents(t *testi
 		"https://[2001:db8::]:",
 		"https://bücher.example:",
 		"https://relay.example:?route=eu",
+		"https://relay.example:?",
 		"https://relay.example:/team",
 	} {
 		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) || !errors.Is(err, ErrEmptyPort) {
@@ -166,6 +167,7 @@ func TestNormalizeRelayClassifiesEmptyPortAndWhitespaceAcrossComponents(t *testi
 		"https://[::1]:65536",
 		"https://bücher.example:65536",
 		"https://relay.example:0?route=eu",
+		"https://relay.example:65536?",
 	} {
 		if _, err := NormalizeRelay(raw); !errors.Is(err, ErrInvalid) || !errors.Is(err, ErrInvalidPort) || errors.Is(err, ErrEmptyPort) {
 			t.Fatalf("NormalizeRelay(%q) = %v, want ErrInvalidPort without ErrEmptyPort", raw, err)

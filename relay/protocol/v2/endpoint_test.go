@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+
+	"github.com/windshare/windshare/core/networkendpoint"
 )
 
 func TestRelayEndpointWhitespaceCauseMatchesRejectedSpelling(t *testing.T) {
@@ -28,7 +30,7 @@ func TestRelayEndpointWhitespaceCauseMatchesRejectedSpelling(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := NormalizeRelayEndpoint(test.address)
-			if !errors.Is(err, ErrIdentity) || errors.Is(err, ErrRelayEndpointWhitespace) != test.whitespace {
+			if !errors.Is(err, ErrIdentity) || errors.Is(err, networkendpoint.ErrWhitespace) != test.whitespace {
 				t.Fatalf("NormalizeRelayEndpoint(%q) = %v; whitespace cause = %t", test.address, err, test.whitespace)
 			}
 		})

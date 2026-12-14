@@ -65,7 +65,7 @@ func NormalizeRelay(raw string) (Relay, error) {
 		return Relay{}, fmt.Errorf("%w: relay fragment", ErrInvalid)
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" || parsed.Opaque != "" || parsed.User != nil || parsed.ForceQuery {
+	if err != nil || parsed.Host == "" || parsed.Opaque != "" || parsed.User != nil {
 		return Relay{}, fmt.Errorf("%w: relay base URL", ErrInvalid)
 	}
 	switch strings.ToLower(parsed.Scheme) {
@@ -86,7 +86,7 @@ func NormalizeRelay(raw string) (Relay, error) {
 			return Relay{}, fmt.Errorf("%w: relay base path", ErrInvalid)
 		}
 	}
-	if !validRelayQuery(parsed.RawQuery) {
+	if parsed.ForceQuery || !validRelayQuery(parsed.RawQuery) {
 		return Relay{}, fmt.Errorf("%w: relay query", ErrInvalid)
 	}
 	path := parsed.Path

@@ -201,9 +201,6 @@ func canonicalizeV2RelayAuthority(u *url.URL) error {
 	if err := urlhost.Normalize(u); err != nil {
 		return fmt.Errorf("relay host is invalid")
 	}
-	if emptyPort {
-		return fmt.Errorf("relay port is empty")
-	}
 	hostname := u.Hostname()
 	port := u.Port()
 	if port != "" {
@@ -218,6 +215,9 @@ func canonicalizeV2RelayAuthority(u *url.URL) error {
 		canonicalHost = strings.ToLower(ip.String())
 	} else if !validV2RelayDNSName(canonicalHost) || relayHostEndsInNumber(canonicalHost) {
 		return fmt.Errorf("relay host is invalid")
+	}
+	if emptyPort {
+		return fmt.Errorf("relay port is empty")
 	}
 	if (u.Scheme == "ws" && port == "80") || (u.Scheme == "wss" && port == "443") {
 		port = ""

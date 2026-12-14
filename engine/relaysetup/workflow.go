@@ -24,15 +24,30 @@ func (run *workflow) emit(progress func(Progress), event Progress) {
 	}
 }
 
+var (
+	errUnknownOperation        = errors.New("unknown relay setup operation")
+	errGuestRequiresKeylessAdd = errors.New("guest access requires adding a relay without a key")
+)
+
+// IsUsageError reports whether err is a caller input or configuration usage
+// failure that cannot succeed by retrying the unchanged setup request.
+func IsUsageError(err error) bool {
+	return errors.Is(err, ErrInvalidDeviceName) ||
+		errors.Is(err, ErrDiscoveryQuery) ||
+		errors.Is(err, errUnknownOperation) ||
+		errors.Is(err, errGuestRequiresKeylessAdd) ||
+		relayconfig.IsUsageError(err)
+}
+
 // validateSetupRequest checks static request invariants before acquiring
 // service locks or matching saved pending checkpoints, so a malformed URL never
 // masquerades as a different relay or mutates expired pending state.
 func validateSetupRequest(request Request) error {
 	if request.Operation != AddProfile && request.Operation != AuthorizeDevice {
-		return errors.New("unknown relay setup operation")
+		return errUnknownOperation
 	}
 	if request.Anonymous && (request.AccessKey != "" || request.Operation != AddProfile) {
-		return errors.New("guest access requires adding a relay without a key")
+		return errGuestRequiresKeylessAdd
 	}
 	if request.AccessKey != "" {
 		return relayconfig.ValidateRelayURL(request.URL)

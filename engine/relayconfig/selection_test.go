@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/windshare/windshare/core/networkendpoint"
 	"github.com/windshare/windshare/engine/relayprofile"
-	v2 "github.com/windshare/windshare/relay/protocol/v2"
 )
 
 func TestShareIntentRejectsEmptyConfiguredSelectionAcrossCallers(t *testing.T) {
@@ -234,10 +234,12 @@ func TestValidateRelayURLReportsStructuredDiagnostics(t *testing.T) {
 		{name: "empty port", address: "https://relay.example:", wantReason: ReasonRelayEmptyPort},
 		{name: "empty port on ipv6", address: "https://[::1]:", wantReason: ReasonRelayEmptyPort},
 		{name: "empty port with query", address: "https://relay.example:?route=eu", wantReason: ReasonRelayEmptyPort},
+		{name: "empty port with bare query marker", address: "https://relay.example:?", wantReason: ReasonRelayEmptyPort},
 		{name: "empty port with share_id", address: "https://relay.example:?share_id=1", wantReason: ReasonRelayEmptyPort},
 		{name: "zero port", address: "https://relay.example:0", wantReason: ReasonRelayInvalidPort},
 		{name: "out-of-range port", address: "https://relay.example:65536", wantReason: ReasonRelayInvalidPort},
 		{name: "out-of-range port with query", address: "https://relay.example:65536?route=eu", wantReason: ReasonRelayInvalidPort},
+		{name: "out-of-range port with bare query marker", address: "https://relay.example:65536?", wantReason: ReasonRelayInvalidPort},
 		{name: "reserved share_id query", address: "https://relay.example?share_id=1", wantReason: ReasonRelayReservedQuery},
 		{name: "numeric host", address: "https://relay.0", wantReason: ReasonRelayNumericHost, wantArg: "relay.0"},
 		{name: "missing scheme", address: "127.0.0.1:8484", wantReason: ReasonRelayURLFormat},
@@ -247,8 +249,8 @@ func TestValidateRelayURLReportsStructuredDiagnostics(t *testing.T) {
 			if !errors.Is(err, ErrRelayURL) || !IsUsageError(err) {
 				t.Fatalf("ValidateRelayURL(%q) = %v, want ErrRelayURL usage error", test.address, err)
 			}
-			if errors.Is(err, v2.ErrRelayEndpointWhitespace) != test.wantWhitespace {
-				t.Fatalf("ValidateRelayURL(%q) whitespace sentinel = %v, want %v (%v)", test.address, errors.Is(err, v2.ErrRelayEndpointWhitespace), test.wantWhitespace, err)
+			if errors.Is(err, networkendpoint.ErrWhitespace) != test.wantWhitespace {
+				t.Fatalf("ValidateRelayURL(%q) whitespace sentinel = %v, want %v (%v)", test.address, errors.Is(err, networkendpoint.ErrWhitespace), test.wantWhitespace, err)
 			}
 			desc, ok := DescribeError(err)
 			if !ok || desc.Kind != FailureInvalidRelay || desc.Detail().Reason != test.wantReason || desc.Detail().ReasonArg != test.wantArg {
