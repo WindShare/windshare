@@ -274,7 +274,7 @@ unsafe fn collect_local_paths(
         let file = node.data.cast::<NautilusFileInfo>();
         // SAFETY: `file` is a live `NautilusFileInfo*` element from Nautilus's `GList`.
         let path = unsafe {
-            resolve_location_local_path(syms, file)
+            resolve_native_location_path(syms, file)
                 .or_else(|| resolve_activation_local_path(syms, file))
         };
         let path = path.ok_or_else(|| {
@@ -286,7 +286,14 @@ unsafe fn collect_local_paths(
     Ok(roots)
 }
 
-unsafe fn resolve_location_local_path(
+/// Resolves a `NautilusFileInfo`'s direct location only when GIO reports it as native.
+///
+/// `g_file_get_path` maps non-native `GVfs` backends (`smb://`, `sftp://`, `mtp://`, cloud
+/// drives) onto `gvfsd-fuse` paths whose random-read and stability guarantees vary by
+/// backend, and may query mount metadata on Nautilus's GTK main thread. Gating on
+/// `g_file_is_native` keeps local storage and OS-mounted filesystems working while letting
+/// virtual views (such as `recent:///`) fall through to `resolve_activation_local_path`.
+unsafe fn resolve_native_location_path(
     syms: &Symbols,
     file: *mut NautilusFileInfo,
 ) -> Option<PathBuf> {
@@ -295,8 +302,14 @@ unsafe fn resolve_location_local_path(
     if location.is_null() {
         return None;
     }
-    // SAFETY: `location` is a live `GFile*`; `raw` is owned by the caller when non-null.
-    let raw = unsafe { (syms.gobject.file_get_path)(location) };
+    // SAFETY: `location` is a live `GFile*`; `g_file_is_native` performs no I/O and prevents
+    // `g_file_get_path` from resolving non-native GVfs locations through `gvfsd-fuse`.
+    let raw = if unsafe { (syms.gobject.file_is_native)(location) } != 0 {
+        // SAFETY: `location` is a live native `GFile*`; `raw` is owned by the caller when non-null.
+        unsafe { (syms.gobject.file_get_path)(location) }
+    } else {
+        std::ptr::null_mut()
+    };
     // SAFETY: Release the `GFile` reference obtained from `nautilus_file_info_get_location`.
     unsafe { (syms.gobject.object_unref)(location.cast()) };
     if raw.is_null() {
@@ -308,9 +321,9 @@ unsafe fn resolve_location_local_path(
 }
 
 /// Resolves virtual views such as GNOME Files Recent (`recent:///`) whose `GFile`
-/// location has no direct local path but whose activation URI targets a local `file://`
-/// resource. Uses `g_filename_from_uri` instead of `g_file_new_for_uri` so remote
-/// activation URIs never resolve through `GVfs` FUSE mounts.
+/// location is non-native (or has no direct path) but whose activation URI targets a
+/// local `file://` resource. Uses `g_filename_from_uri` instead of `g_file_new_for_uri`
+/// so remote activation URIs never resolve through `GVfs` FUSE mounts.
 unsafe fn resolve_activation_local_path(
     syms: &Symbols,
     file: *mut NautilusFileInfo,

@@ -129,11 +129,12 @@ fn executable_override_fails_loudly_when_missing_or_non_executable() {
 #[test]
 fn gobject_and_nautilus_abi_layouts_match_linux_headers() {
     use super::super::ffi::{
-        GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeInterface,
+        GBoolean, GInterfaceInfo, GList, GPid, GType, GTypeInfo, GTypeInterface,
         NautilusMenuProviderInterface,
     };
     use std::mem::{offset_of, size_of};
     assert_eq!(size_of::<GPid>(), size_of::<libc::pid_t>());
+    assert_eq!(size_of::<GBoolean>(), size_of::<libc::c_int>());
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(size_of::<GType>(), 8);

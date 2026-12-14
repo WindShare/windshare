@@ -9,15 +9,18 @@ use std::{
 thread_local! {
     static LIVE_STRINGS: Cell<usize> = const { Cell::new(0) };
     static LIVE_GFILES: Cell<usize> = const { Cell::new(0) };
+    static GET_PATH_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 struct FakeFile {
+    is_native: bool,
     location_path: Option<CString>,
     activation_uri: Option<CString>,
     activation_calls: Cell<usize>,
 }
 
 struct FakeGFile {
+    is_native: bool,
     path: Option<CString>,
 }
 
@@ -117,12 +120,20 @@ unsafe extern "C" fn fake_file_info_get_location(
     let fake = unsafe { &*file.cast::<FakeFile>() };
     LIVE_GFILES.with(|count| count.set(count.get() + 1));
     Box::into_raw(Box::new(FakeGFile {
+        is_native: fake.is_native,
         path: fake.location_path.clone(),
     }))
     .cast::<ffi::GFile>()
 }
 
+unsafe extern "C" fn fake_file_is_native(location: *mut ffi::GFile) -> ffi::GBoolean {
+    // SAFETY: `location` was created by `fake_file_info_get_location`.
+    let gfile = unsafe { &*location.cast::<FakeGFile>() };
+    ffi::GBoolean::from(gfile.is_native)
+}
+
 unsafe extern "C" fn fake_file_get_path(location: *mut ffi::GFile) -> *mut c_char {
+    GET_PATH_CALLS.with(|count| count.set(count.get() + 1));
     // SAFETY: `location` was created by `fake_file_info_get_location`.
     let gfile = unsafe { &*location.cast::<FakeGFile>() };
     gfile
@@ -181,6 +192,7 @@ fn fake_symbols(with_activation_fallback: bool) -> ffi::Symbols {
             list_append: stub_list_append,
             free: fake_free,
             object_unref: fake_object_unref,
+            file_is_native: fake_file_is_native,
             file_get_path: fake_file_get_path,
             filename_from_uri: with_activation_fallback
                 .then_some(fake_filename_from_uri as unsafe extern "C" fn(_, _, _) -> _),
@@ -208,6 +220,7 @@ fn fake_symbols(with_activation_fallback: bool) -> ffi::Symbols {
 fn run_collect(syms: &ffi::Symbols, files: &mut [FakeFile]) -> anyhow::Result<Vec<PathBuf>> {
     LIVE_STRINGS.with(|count| count.set(0));
     LIVE_GFILES.with(|count| count.set(0));
+    GET_PATH_CALLS.with(|count| count.set(0));
     let mut nodes: Vec<ffi::GList> = files
         .iter_mut()
         .map(|file| ffi::GList {
@@ -232,8 +245,18 @@ fn run_collect(syms: &ffi::Symbols, files: &mut [FakeFile]) -> anyhow::Result<Ve
     result
 }
 
-fn fake_file(location_path: Option<&str>, activation_uri: Option<&str>) -> FakeFile {
+fn native_file(location_path: Option<&str>, activation_uri: Option<&str>) -> FakeFile {
     FakeFile {
+        is_native: true,
+        location_path: location_path.map(|value| CString::new(value).unwrap()),
+        activation_uri: activation_uri.map(|value| CString::new(value).unwrap()),
+        activation_calls: Cell::new(0),
+    }
+}
+
+fn non_native_file(location_path: Option<&str>, activation_uri: Option<&str>) -> FakeFile {
+    FakeFile {
+        is_native: false,
         location_path: location_path.map(|value| CString::new(value).unwrap()),
         activation_uri: activation_uri.map(|value| CString::new(value).unwrap()),
         activation_calls: Cell::new(0),
@@ -241,27 +264,39 @@ fn fake_file(location_path: Option<&str>, activation_uri: Option<&str>) -> FakeF
 }
 
 #[test]
-fn collect_local_paths_prefers_direct_location_without_calling_activation_uri() {
+fn collect_local_paths_prefers_direct_native_location_without_calling_activation_uri() {
     let syms = fake_symbols(true);
-    let mut files = [fake_file(
-        Some("/home/alice/Desktop/app.desktop"),
-        Some("file:///usr/bin/should-not-be-used"),
-    )];
+    let mut files = [
+        native_file(
+            Some("/home/alice/Desktop/app.desktop"),
+            Some("file:///usr/bin/should-not-be-used"),
+        ),
+        native_file(Some("/mnt/nas/movie.mkv"), None),
+    ];
 
     let roots = run_collect(&syms, &mut files).unwrap();
     assert_eq!(
         roots,
-        vec![PathBuf::from("/home/alice/Desktop/app.desktop")]
+        vec![
+            PathBuf::from("/home/alice/Desktop/app.desktop"),
+            PathBuf::from("/mnt/nas/movie.mkv"),
+        ]
     );
+    assert_eq!(GET_PATH_CALLS.with(Cell::get), 2);
     assert_eq!(files[0].activation_calls.get(), 0);
+    assert_eq!(files[1].activation_calls.get(), 0);
 }
 
 #[test]
 fn collect_local_paths_falls_back_to_local_activation_uri_for_recent_items() {
     let syms = fake_symbols(true);
     let mut files = [
-        fake_file(None, Some("file:///home/alice/report.pdf")),
-        fake_file(None, Some("file://localhost/home/alice/notes.txt")),
+        non_native_file(None, Some("file:///home/alice/report.pdf")),
+        non_native_file(None, Some("file://localhost/home/alice/notes.txt")),
+        non_native_file(
+            Some("/run/user/1000/gvfs/synthetic/ignored"),
+            Some("file:///home/alice/summary.md"),
+        ),
     ];
 
     let roots = run_collect(&syms, &mut files).unwrap();
@@ -270,10 +305,63 @@ fn collect_local_paths_falls_back_to_local_activation_uri_for_recent_items() {
         vec![
             PathBuf::from("/home/alice/report.pdf"),
             PathBuf::from("/home/alice/notes.txt"),
+            PathBuf::from("/home/alice/summary.md"),
         ]
     );
+    assert_eq!(GET_PATH_CALLS.with(Cell::get), 0);
     assert_eq!(files[0].activation_calls.get(), 1);
     assert_eq!(files[1].activation_calls.get(), 1);
+    assert_eq!(files[2].activation_calls.get(), 1);
+}
+
+#[test]
+fn collect_local_paths_rejects_non_native_gvfs_fuse_paths_without_calling_get_path() {
+    let syms = fake_symbols(true);
+    for (fuse_path, activation_uri) in [
+        (
+            "/run/user/1000/gvfs/smb-share:server=nas,share=videos/movie.mp4",
+            Some("smb://nas/videos/movie.mp4"),
+        ),
+        (
+            "/run/user/1000/gvfs/sftp:host=files.example/home/alice/doc.pdf",
+            Some("sftp://files.example/home/alice/doc.pdf"),
+        ),
+        (
+            "/run/user/1000/gvfs/mtp:host=Pixel_8/Internal/photo.jpg",
+            Some("mtp://Pixel_8/Internal/photo.jpg"),
+        ),
+        (
+            "/run/user/1000/gvfs/google-drive:host=example.com,user=alice/deck.pdf",
+            None,
+        ),
+    ] {
+        let mut files = [non_native_file(Some(fuse_path), activation_uri)];
+        let error = run_collect(&syms, &mut files).unwrap_err();
+        assert!(
+            error.to_string().contains("not local files or folders"),
+            "unexpected error for {fuse_path}: {error:#}"
+        );
+        assert_eq!(GET_PATH_CALLS.with(Cell::get), 0);
+    }
+}
+
+#[test]
+fn collect_local_paths_rejects_mixed_native_and_gvfs_selection_as_a_whole() {
+    let syms = fake_symbols(true);
+    let mut files = [
+        native_file(Some("/home/alice/report.pdf"), None),
+        non_native_file(
+            Some("/run/user/1000/gvfs/smb-share:server=nas,share=media/clip.mp4"),
+            Some("smb://nas/media/clip.mp4"),
+        ),
+    ];
+
+    let error = run_collect(&syms, &mut files).unwrap_err();
+    assert!(
+        error.to_string().contains("not local files or folders"),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(GET_PATH_CALLS.with(Cell::get), 1);
 }
 
 #[test]
@@ -285,24 +373,34 @@ fn collect_local_paths_rejects_remote_schemes_and_remote_file_uri_hosts_without_
         "trash:///deleted.txt",
         "file://remote-host/etc/passwd",
     ] {
-        let mut files = [fake_file(None, Some(uri))];
+        let mut files = [non_native_file(None, Some(uri))];
         let error = run_collect(&syms, &mut files).unwrap_err();
         assert!(
             error.to_string().contains("not local files or folders"),
             "unexpected error for {uri}: {error:#}"
         );
+        assert_eq!(GET_PATH_CALLS.with(Cell::get), 0);
     }
 }
 
 #[test]
 fn collect_local_paths_degrades_gracefully_when_optional_fallback_symbols_are_absent() {
     let syms = fake_symbols(false);
-    let mut local = [fake_file(Some("/tmp/local.txt"), None)];
+    let mut local = [native_file(Some("/tmp/local.txt"), None)];
     assert_eq!(
         run_collect(&syms, &mut local).unwrap(),
         vec![PathBuf::from("/tmp/local.txt")]
     );
+    assert_eq!(GET_PATH_CALLS.with(Cell::get), 1);
 
-    let mut recent = [fake_file(None, Some("file:///tmp/recent.txt"))];
+    let mut recent = [non_native_file(None, Some("file:///tmp/recent.txt"))];
     assert!(run_collect(&syms, &mut recent).is_err());
+    assert_eq!(GET_PATH_CALLS.with(Cell::get), 0);
+
+    let mut gvfs = [non_native_file(
+        Some("/run/user/1000/gvfs/smb-share:server=nas,share=media/clip.mp4"),
+        None,
+    )];
+    assert!(run_collect(&syms, &mut gvfs).is_err());
+    assert_eq!(GET_PATH_CALLS.with(Cell::get), 0);
 }
