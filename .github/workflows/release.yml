@@ -567,6 +567,8 @@ jobs:
       group: release-desktop-macos-build-${{ matrix.arch }}-${{ needs.release.outputs.version }}
       cancel-in-progress: false
     env: &macos-release-env
+      ARCH: ${{ matrix.arch }}
+      RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
       WINDSHARE_INSTALL_CHANNEL: release
       WINDSHARE_RELEASE_VERSION: ${{ needs.release.outputs.version }}
       WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-macos-${{ matrix.arch }}
@@ -609,8 +611,6 @@ jobs:
       # notarization should reuse the same app without rebuilding Go and Rust.
       - name: Check archive for the requested CPU
         working-directory: ${{ runner.temp }}/macos-app
-        env:
-          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           test -f "windshare-desktop-$WINDSHARE_RELEASE_VERSION-darwin-$ARCH.tar.gz"
@@ -624,9 +624,54 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  desktop-macos:
-    name: macOS desktop disk image (${{ matrix.arch }})
+  desktop-macos-image:
+    name: Prepare macOS disk image (${{ matrix.arch }})
     needs: [release, desktop-macos-build]
+    strategy:
+      fail-fast: false
+      matrix: *macos-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: release-desktop-macos-image-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env: *macos-release-env
+    steps:
+      - *macos-checkout
+      - *macos-check-sha
+      - *macos-node
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-app-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-app
+      - name: Create unnotarized macOS disk image
+        if: inputs.macos_distribution == 'unnotarized'
+        run: node desktop/install/macos/dmg.mjs release "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/macos-image" "$MACOS_DISTRIBUTION"
+      - name: Sign macOS disk image and submit to Apple
+        if: inputs.macos_distribution == 'notarized'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: node desktop/install/macos/notary-release.mjs submit "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/macos-image"
+      # Keep this checkpoint outside publish's release-* selection. Export only the image and
+      # its submission receipt (or the final checksum for explicitly unnotarized releases).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-image-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/macos-image/*.dmg
+            ${{ runner.temp }}/macos-image/submission.json
+            ${{ runner.temp }}/macos-image/SHA256SUMS-desktop-macos-${{ matrix.arch }}
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  desktop-macos:
+    name: Complete and verify macOS disk image (${{ matrix.arch }})
+    needs: [release, desktop-macos-image]
     strategy:
       fail-fast: false
       matrix: *macos-runners
@@ -642,20 +687,16 @@ jobs:
       - *macos-node
       - uses: actions/download-artifact@v8
         with:
-          name: macos-app-${{ matrix.arch }}
-          path: ${{ runner.temp }}/macos-app
-      # Keep distribution credentials out of compilation, app execution, and artifact upload.
-      - name: Create macOS disk image for the requested distribution
+          name: macos-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ inputs.macos_distribution == 'notarized' && 'macos-submission' || 'release-assets' }}
+      - name: Wait for original Apple submission and staple the ticket
+        if: inputs.macos_distribution == 'notarized'
         env:
-          MACOS_CERTIFICATE_P12_BASE64: ${{ inputs.macos_distribution == 'notarized' && secrets.MACOS_CERTIFICATE_P12_BASE64 || '' }}
-          MACOS_CERTIFICATE_PASSWORD: ${{ inputs.macos_distribution == 'notarized' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
-          MACOS_NOTARY_KEY_BASE64: ${{ inputs.macos_distribution == 'notarized' && secrets.MACOS_NOTARY_KEY_BASE64 || '' }}
-          MACOS_NOTARY_KEY_ID: ${{ inputs.macos_distribution == 'notarized' && secrets.MACOS_NOTARY_KEY_ID || '' }}
-          MACOS_NOTARY_ISSUER_ID: ${{ inputs.macos_distribution == 'notarized' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
-        run: node desktop/install/macos/dmg.mjs release "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/release-assets" "$MACOS_DISTRIBUTION"
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: node desktop/install/macos/notary-release.mjs complete "$RUNNER_TEMP/macos-submission" "$RUNNER_TEMP/release-assets"
       - name: Smoke-test mounted macOS disk image and copied application
-        env:
-          ARCH: ${{ matrix.arch }}
         run: bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$MACOS_DISTRIBUTION"
       - uses: actions/upload-artifact@v7
         with:

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import macosRelease from '../../../testdata/release/macos-dmg.json' with { type: 'json' };
 import { resolveDesktopPackagingPlan } from '../../package.mjs';
 import { resolveMacosDiskImagePlan } from './plan.mjs';
-import { sealDiskImage, verifyArchiveBundle } from './dmg.mjs';
-import { takeDistributionCredentials, withDistributionSigning } from './signing.mjs';
+import { createDiskImage, finalizeDiskImage, verifyArchiveBundle } from './dmg.mjs';
+import { takeDistributionCredentials, takeNotaryCredentials, withDistributionSigning } from './signing.mjs';
 
 const release = {
   WINDSHARE_INSTALL_CHANNEL: 'release',
@@ -95,28 +95,41 @@ test('notarization cannot silently fall back when any or all inputs are missing'
     assert.throws(() => takeDistributionCredentials({ ...inputs, [name]: '' }, 'notarized'), /Incomplete/u);
   }
   const env = { ...inputs, PATH: 'system' };
-  assert.equal(takeDistributionCredentials(env, 'notarized').key.toString(), 'key');
+  assert.equal(takeDistributionCredentials(env, 'notarized').notary.key.toString(), 'key');
   assert.deepEqual(env, { PATH: 'system' });
 });
 
-const image = 'windshare.dmg';
+test('completion accepts only the notary credentials and removes them from the environment', () => {
+  assert.throws(() => takeNotaryCredentials({ ...inputs }), /Unexpected/u);
+  const env = Object.fromEntries(Object.entries(inputs).filter(([name]) => name.startsWith('MACOS_NOTARY_')));
+  assert.throws(() => takeNotaryCredentials({ ...env, MACOS_NOTARY_KEY_ID: '' }), /Incomplete/u);
+  assert.equal(takeNotaryCredentials(env).key.toString(), 'key');
+  assert.deepEqual(env, {});
+});
+
 const source = 'volume';
 const id = plan('arm64').macosConfig.appIdentity;
 
-test('unnotarized images preserve any verified app signature without contacting Apple', async () => {
+test('unnotarized images preserve the app signature and verify without contacting Apple', async t => {
+  const work = await mkdtemp(join(tmpdir(), 'windshare-unsigned-test-'));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const options = { channel: 'release', profile: 'release', env: release };
+  const dmg = resolveMacosDiskImagePlan(options, 'unnotarized', ['windshare-desktop-v1.2.3-darwin-arm64.tar.gz']);
+  const image = join(work, dmg.imageName);
   const tools = [];
   const run = (command, args) => tools.push([command, args[0]]);
-  const result = await withDistributionSigning('unused', null, signing =>
-    sealDiskImage({ source, image, id, signing }, run), run);
-  assert.deepEqual(result, { appSigning: 'preserved', imageSignature: 'unsigned', notarization: 'not-submitted' });
+  createDiskImage({ source, image, id, signing: null }, run);
+  await writeFile(image, 'unsigned');
+  await finalizeDiskImage({ plan: dmg, image, outputDir: join(work, 'out') }, run);
   assert.deepEqual(tools, [['hdiutil', 'create'], ['hdiutil', 'verify']]);
 });
 
-test('distribution signs inside out, staples only accepted images and always removes the signing keychain', async t => {
+test('sign inside out and remove the keychain before submission, even if signing fails', async t => {
   const work = await mkdtemp(join(tmpdir(), 'windshare-signing-test-'));
   t.after(() => rm(work, { recursive: true, force: true }));
   const credentials = takeDistributionCredentials({ ...inputs }, 'notarized');
-  for (const status of ['Accepted', 'Invalid']) {
+  const image = 'windshare.dmg';
+  for (const fail of [false, true]) {
     const events = [];
     const run = (command, args) => {
       if (args[0] === 'find-identity') return `1) ${'A'.repeat(40)} "Developer ID Application: Example"`;
@@ -124,34 +137,18 @@ test('distribution signs inside out, staples only accepted images and always rem
         assert.ok(args.includes('--timestamp'));
         if (args.at(-1) !== image) assert.ok(args.includes('runtime'));
         events.push(args.at(-1));
-      }
-      if (args[0] === 'notarytool') {
-        events.push(args[1]);
-        if (args[1] === 'submit') {
-          assert.ok(!args.includes('--wait'));
-          return JSON.stringify({ id: 'test-id' });
-        }
-        assert.equal(args[2], 'test-id');
-        assert.ok(args.includes('--timeout'));
-        return JSON.stringify({ id: 'test-id', status });
+        if (fail && args.at(-1) === image) throw new Error('sign disk image failed');
       }
       if (command === 'hdiutil' || args[0] === 'delete-keychain') events.push(args[0]);
-      if (args[0] === 'stapler') events.push(args[1]);
+      assert.notEqual(command, 'xcrun');
     };
     const result = withDistributionSigning(work, credentials, signing =>
-      sealDiskImage({ source, image, id, signing }, run), run);
-    if (status === 'Accepted') {
-      assert.deepEqual(await result, {
-        appSigning: 'developer-id', imageSignature: 'developer-id', notarization: 'stapled',
-      });
-    } else {
-      await assert.rejects(result, /test-id.*Invalid/u);
-    }
+      createDiskImage({ source, image, id, signing }, run), run);
+    if (fail) await assert.rejects(result, /sign disk image failed/u);
+    else await result;
     assert.deepEqual(events, [
       join(source, id.appName, 'Contents', 'Frameworks', 'libwindshare_host.dylib'),
-      join(source, id.appName), 'create', image, 'submit', 'wait',
-      ...(status === 'Accepted' ? ['staple', 'validate', 'verify'] : []),
-      'delete-keychain',
+      join(source, id.appName), 'create', image, 'delete-keychain',
     ]);
   }
 });
