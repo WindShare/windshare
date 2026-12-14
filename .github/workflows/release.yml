@@ -555,8 +555,8 @@ jobs:
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
-  desktop-macos:
-    name: macOS desktop disk image (${{ matrix.arch }})
+  desktop-macos-build:
+    name: Build macOS desktop archive (${{ matrix.arch }})
     needs: release
     strategy:
       fail-fast: false
@@ -564,20 +564,21 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     concurrency:
-      group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      group: release-desktop-macos-build-${{ matrix.arch }}-${{ needs.release.outputs.version }}
       cancel-in-progress: false
-    env:
+    env: &macos-release-env
       WINDSHARE_INSTALL_CHANNEL: release
       WINDSHARE_RELEASE_VERSION: ${{ needs.release.outputs.version }}
-      MACOSX_DEPLOYMENT_TARGET: '13.0'
       WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-macos-${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v7
+      - &macos-checkout
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.commit_sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Verify exact clean checkout
+      - &macos-check-sha
+        name: Verify exact clean checkout
         env:
           EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
         run: |
@@ -589,7 +590,8 @@ jobs:
           go-version: stable
           check-latest: true
           cache: false
-      - uses: actions/setup-node@v7
+      - &macos-node
+        uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Prepare Rust desktop toolchain
@@ -599,9 +601,49 @@ jobs:
       - name: Build macOS application archive
         env:
           WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}/macos-app
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
           GOENV: 'off'
           CARGO_BUILD_JOBS: '2'
         run: node desktop/package.mjs release rustup run stable cargo
+      # Keep intermediates outside publish's release-* selection. Retrying a failed
+      # notarization should reuse the same app without rebuilding Go and Rust.
+      - name: Check archive for the requested CPU
+        working-directory: ${{ runner.temp }}/macos-app
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          test -f "windshare-desktop-$WINDSHARE_RELEASE_VERSION-darwin-$ARCH.tar.gz"
+          shasum -a 256 -c "$WINDSHARE_DESKTOP_CHECKSUM_MANIFEST"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-app-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/macos-app/*.tar.gz
+            ${{ runner.temp }}/macos-app/SHA256SUMS-desktop-macos-${{ matrix.arch }}
+          compression-level: 0
+          if-no-files-found: error
+
+  desktop-macos:
+    name: macOS desktop disk image (${{ matrix.arch }})
+    needs: [release, desktop-macos-build]
+    strategy:
+      fail-fast: false
+      matrix: *macos-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env: *macos-release-env
+    steps:
+      - *macos-checkout
+      - *macos-check-sha
+      - *macos-node
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-app-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-app
       # Keep distribution credentials out of compilation, app execution, and artifact upload.
       - name: Create macOS disk image for the requested distribution
         env:

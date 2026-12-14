@@ -17,6 +17,7 @@ export type ReleaseDownloadAsset = ReleaseArtifact & {
 
 export interface ReleaseDownloadsManifest {
   readonly version: string
+  readonly checksumsHref: string
   readonly assets: readonly ReleaseDownloadAsset[]
 }
 
@@ -140,7 +141,7 @@ export function collectReleaseDownloads(
   if (assets.length === 0) {
     throw new Error(`No client download assets found for release ${version}.`)
   }
-  return { version, assets }
+  return { version, checksumsHref: releaseFileHref(version, 'SHA256SUMS'), assets }
 }
 
 export function parseReleaseDownloadsPayload(raw: unknown): ReleaseDownloadsManifest | undefined {
@@ -189,8 +190,12 @@ export function parseReleaseDownloadAsset(
   return {
     ...target,
     filename,
-    href: `${DOWNLOADS_ROUTE_PREFIX}/${version}/${filename}`,
+    href: releaseFileHref(version, filename),
   }
+}
+
+function releaseFileHref(version: string, filename: string): string {
+  return `${DOWNLOADS_ROUTE_PREFIX}/${version}/${filename}`
 }
 
 export function detectVisitorEnvironment(source?: VisitorEnvironmentInput): VisitorEnvironment {
@@ -228,7 +233,12 @@ export function selectDownloadTarget(
   // A frozen Mac UA cannot distinguish Intel from Apple silicon. Even a single
   // published desktop build must identify its CPU before the visitor clicks.
   if (asset.platform === 'macos' && asset.kind === 'desktop' && visitor.arch === undefined) {
-    return { kind: 'architecture-choice', assets: compatible.filter(candidate => candidate.kind === 'desktop') }
+    // The manifest is ranked by format and notarization. Leave alternatives in the full list.
+    const preferred = new Map<ReleaseDownloadArch, ReleaseDownloadAsset>()
+    for (const candidate of compatible) {
+      if (candidate.kind === 'desktop' && !preferred.has(candidate.arch)) preferred.set(candidate.arch, candidate)
+    }
+    return { kind: 'architecture-choice', assets: [...preferred.values()] }
   }
   return { kind: 'single', asset }
 }
@@ -371,6 +381,7 @@ function compareReleaseAssets(left: ReleaseDownloadAsset, right: ReleaseDownload
     || (PLATFORM_PRIORITY[left.platform] - PLATFORM_PRIORITY[right.platform])
     || (PLATFORM_ARCH_PRIORITY[left.platform][left.arch] - PLATFORM_ARCH_PRIORITY[right.platform][right.arch])
     || (EXTENSION_PRIORITY[left.format] - EXTENSION_PRIORITY[right.format])
+    || (Number(isUnnotarizedMacImage(left)) - Number(isUnnotarizedMacImage(right)))
     || left.filename.localeCompare(right.filename)
 }
 

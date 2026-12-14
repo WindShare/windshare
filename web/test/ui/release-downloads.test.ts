@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import macosRelease from '../../../testdata/release/macos-dmg.json'
 import {
   renderHostedInstallerScript,
   resolveHostedInstallerDownloadBase,
@@ -22,6 +23,7 @@ import {
   hasMultipleFormatsForAsset,
   parseReleaseDownloadAsset,
   parseReleaseDownloadsPayload,
+  selectDownloadTarget,
   selectRecommendedAsset,
 } from '../../src/ui/portal/console/release-downloads'
 import { en } from '../../src/ui/portal/locales/en'
@@ -65,6 +67,7 @@ describe('runtime release downloads manifest parsing', () => {
     const manifest = collectReleaseDownloads('v0.1.3', RELEASE_ASSETS_V013)
     expect(manifest).toEqual({
       version: 'v0.1.3',
+      checksumsHref: '/downloads/v0.1.3/SHA256SUMS',
       assets: [
         {
           kind: 'cli',
@@ -103,6 +106,7 @@ describe('runtime release downloads manifest parsing', () => {
       ],
     })).toEqual({
       version: 'v0.1.8',
+      checksumsHref: '/downloads/v0.1.8/SHA256SUMS',
       assets: [
         {
           kind: 'cli',
@@ -157,7 +161,38 @@ describe('runtime release downloads manifest parsing', () => {
     expect(parseReleaseDownloadAsset('v0.1.3', 'windshare-v0.1.4-windows-amd64.zip')).toBeUndefined()
   })
 
-  it('orders Apple Silicon before Intel on macOS and recommends arm64 when macOS UA omits arch', () => {
+  it('recommends one notarized DMG per chip while preserving alternative downloads', () => {
+    const { version, images } = macosRelease
+    const manifest = collectReleaseDownloads(version, images.map(image => image.filename))
+    expect(manifest.assets).toHaveLength(images.length)
+    for (const { arch, distribution, filename } of images) {
+      expect(manifest.assets).toContainEqual(expect.objectContaining({
+        filename, arch, platform: 'macos', kind: 'desktop', format: 'dmg', notarization: distribution,
+      }))
+    }
+    const preference = { preferredKind: 'desktop', allowOtherKind: true } as const
+    const unknownCpu = { platform: 'macos', arch: undefined } as const
+    expect(selectDownloadTarget(manifest, unknownCpu, preference)).toEqual({
+      kind: 'architecture-choice',
+      assets: [
+        expect.objectContaining({ arch: 'arm64', notarization: 'notarized' }),
+        expect.objectContaining({ arch: 'amd64', notarization: 'notarized' }),
+      ],
+    })
+    const intel = { platform: 'macos', arch: 'amd64' } as const
+    expect(selectRecommendedAsset(manifest, intel, preference)).toMatchObject({
+      arch: 'amd64', notarization: 'notarized',
+    })
+    const partial = collectReleaseDownloads(version, images
+      .filter(image => image.arch === 'arm64' && image.distribution === 'unnotarized')
+      .map(image => image.filename))
+    expect(selectDownloadTarget(partial, unknownCpu, preference)).toEqual({
+      kind: 'architecture-choice', assets: [expect.objectContaining({ arch: 'arm64', notarization: 'unnotarized' })],
+    })
+    expect(selectDownloadTarget(partial, intel, preference)).toBeUndefined()
+  })
+
+  it('prefers Apple Silicon for CLI-only macOS releases when the browser omits the CPU', () => {
     const manifest = collectReleaseDownloads('v0.2.0', [
       'SHA256SUMS',
       'wsrelay-v0.2.0-linux-amd64.tar.gz',
@@ -243,6 +278,7 @@ describe('official downloads runtime store', () => {
       status: 'ready',
       manifest: {
         version: 'v0.1.9',
+        checksumsHref: '/downloads/v0.1.9/SHA256SUMS',
         assets: [{
           kind: 'cli',
           platform: 'windows',

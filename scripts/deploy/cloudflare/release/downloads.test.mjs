@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import macosRelease from '../../../../testdata/release/macos-dmg.json' with { type: 'json' };
 import { buildDownloadsManifest, parseCliArgs, writeCloudflareDownloadsMetadata } from './downloads.mjs';
 
 test('release downloads metadata generator filters client packages from SHA256SUMS', async () => {
@@ -49,6 +50,13 @@ test('release downloads metadata generator filters client packages from SHA256SU
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('mirror metadata preserves DMG names and notarization markers from the release checksums', () => {
+  const { version, images } = macosRelease;
+  const files = images.map(image => image.filename);
+  const sums = files.map(file => `${'a'.repeat(64)}  ${file}`).join('\n');
+  assert.deepEqual(buildDownloadsManifest(version, sums), { version, files: files.toSorted() });
 });
 
 test('downloads CLI argument parsing supports standard flags and rejects missing or unknown arguments', () => {

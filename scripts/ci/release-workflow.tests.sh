@@ -112,7 +112,12 @@ assert_contains "$workflow" 'MACOS_DISTRIBUTION: ${{ inputs.macos_distribution }
 assert_contains "$workflow" 'dmg.mjs release "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/release-assets" "$MACOS_DISTRIBUTION"'
 assert_contains "$workflow" 'smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$MACOS_DISTRIBUTION"'
 assert_contains "$workflow" 'group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
-assert_job_precedes "$workflow" desktop-macos 'node desktop/package.mjs release' 'node desktop/install/macos/dmg.mjs release'
+mac_archive='name: macos-app-${{ matrix.arch }}'
+assert_job_precedes "$workflow" desktop-macos-build 'node desktop/package.mjs release' 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos-build 'actions/upload-artifact@' "$mac_archive"
+assert_job_precedes "$workflow" desktop-macos 'needs: [release, desktop-macos-build]' 'actions/download-artifact@'
+assert_job_precedes "$workflow" desktop-macos 'actions/download-artifact@' "$mac_archive"
+assert_job_precedes "$workflow" desktop-macos "$mac_archive" 'node desktop/install/macos/dmg.mjs release'
 assert_job_precedes "$workflow" desktop-macos 'node desktop/install/macos/dmg.mjs release' 'bash scripts/ci/macos/smoke-dmg.sh'
 assert_job_precedes "$workflow" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'actions/upload-artifact@'
 assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'

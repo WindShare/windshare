@@ -22,7 +22,12 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
 3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings → Privacy & Security → Open Anyway**. See [Apple’s guidance](https://support.apple.com/102445).
 
-Quit WindShare before replacing a drag-and-drop installation or moving it to Trash. If you previously installed Desktop with `install.sh`, use its [uninstaller](../desktop/README.md#macos-installation) before switching to a DMG. The [CLI](#release-archives) is separate.
+Quit WindShare before replacing the app or moving it to Trash. Both keep your settings and SuperShare activation. The DMG does not install a terminal launcher. Install the [`wind` CLI](#macos-and-linux-quick-install) separately.
+
+**Switching from `install.sh`** — Quit WindShare and use the [installed uninstaller](../desktop/README.md#macos-installation) for the old copy. It also removes its `windshare` launcher.
+
+- For a system install in `/Applications`, uninstall it before copying the new app.
+- For a user install in `~/Applications`, copy the new app to `/Applications` first, then uninstall the user copy before launching. Older uninstallers can clear activation if no system copy exists.
 
 ## Linux desktop packages
 

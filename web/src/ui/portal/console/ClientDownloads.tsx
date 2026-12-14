@@ -54,7 +54,9 @@ export function ClientDownloads() {
         <ClientDownloadsSkeleton />
       ) : (
         <>
-          {macDownloads.length > 0 && <MacDownloads assets={macDownloads} showChipHint={visitor.arch === undefined} />}
+          {macDownloads.length > 0 && releaseDownloads !== undefined && (
+            <MacDownloads assets={macDownloads} manifest={releaseDownloads} showChipHint={visitor.arch === undefined} />
+          )}
           {quickInstallCommand !== undefined && (
             <QuickInstallBar command={quickInstallCommand} />
           )}
@@ -137,11 +139,29 @@ function PlatformOverview() {
   )
 }
 
-function MacDownloads({ assets, showChipHint }: {
+function AssetChipLabel({ asset, group, manifest }: {
+  readonly asset: ReleaseDownloadAsset
+  readonly group: readonly ReleaseDownloadAsset[]
+  readonly manifest: ReleaseDownloadsManifest
+}) {
+  const t = usePortalCopy()
+  // Formats must stay distinct across sections. A shared warning applies only within its visible group.
+  const warnIndividually = isUnnotarizedMacImage(asset) && !group.every(isUnnotarizedMacImage)
+  return (
+    <span>
+      {formatAssetChipLabel(asset, manifest.assets)}
+      {warnIndividually && <> &middot; {t.macNotarizationLabel}</>}
+    </span>
+  )
+}
+
+function MacDownloads({ assets, manifest, showChipHint }: {
   readonly assets: readonly ReleaseDownloadAsset[]
+  readonly manifest: ReleaseDownloadsManifest
   readonly showChipHint: boolean
 }) {
   const t = usePortalCopy()
+  const allUnnotarized = assets.every(isUnnotarizedMacImage)
   return (
     <div className="portal-mac-choice" role="group" aria-label="macOS">
       <div className="portal-mac-heading"><span>macOS 13+</span>{showChipHint && <span>{t.macChipHint}</span>}</div>
@@ -150,30 +170,26 @@ function MacDownloads({ assets, showChipHint }: {
           <a key={asset.filename} className="portal-btn-primary portal-client-download"
             href={asset.href} download={asset.filename}
             aria-label={formatDownloadAction(t, asset, {
-              includeArch: true, includeFormat: hasMultipleFormatsForAsset(assets, asset),
+              includeArch: true, includeFormat: hasMultipleFormatsForAsset(manifest.assets, asset),
             })}>
             <PortalIcon name="download" size={16} />
-            <span>{formatAssetChipLabel(asset, assets)}</span>
+            <AssetChipLabel asset={asset} group={assets} manifest={manifest} />
           </a>
         ))}
       </div>
-      <MacInstall assets={assets} />
-    </div>
-  )
-}
-
-function MacInstall({ assets }: { readonly assets: readonly ReleaseDownloadAsset[] }) {
-  const t = usePortalCopy()
-  if (!assets.some(asset => asset.format === 'dmg')) return null
-  const unnotarized = assets.some(isUnnotarizedMacImage)
-  return (
-    <div className="portal-mac-install">
-      {unnotarized && <p>{t.macUnnotarized}</p>}
-      <details>
-        <summary>{t.macInstallTitle}<PortalIcon name="chevronDown" size={13} /></summary>
-        <p>{t.macInstallSteps}</p>
-        {unnotarized && <p>{t.macFirstLaunch}</p>}
-      </details>
+      {assets.some(asset => asset.format === 'dmg') && (
+        <div className="portal-mac-install">
+          {allUnnotarized && <p>{t.macUnnotarized}</p>}
+          <details>
+            <summary>{t.macInstallTitle}<PortalIcon name="chevronDown" size={13} /></summary>
+            <p>{t.macInstallSteps}</p>
+            {manifest.assets.some(isUnnotarizedMacImage) && <p>{t.macFirstLaunch}</p>}
+            <a className="portal-text-link" href={manifest.checksumsHref} download="SHA256SUMS">
+              <PortalIcon name="download" size={13} /><span>{t.macChecksums}</span>
+            </a>
+          </details>
+        </div>
+      )}
     </div>
   )
 }
@@ -184,7 +200,6 @@ function ReleaseAssetList({ manifest, featured }: {
 }) {
   const t = usePortalCopy()
   const groups = groupReleaseAssets({ ...manifest, assets: manifest.assets.filter(asset => !featured.includes(asset)) })
-  const warnedAboutMac = featured.some(isUnnotarizedMacImage)
   if (groups.length === 0) return null
   return (
     <div className="portal-release-list">
@@ -197,7 +212,7 @@ function ReleaseAssetList({ manifest, featured }: {
           <li key={group.key} className="portal-release-group">
             <span className="portal-release-group-label">
               {formatAssetLabel(t, group)}
-              {!warnedAboutMac && group.assets.some(isUnnotarizedMacImage) && (
+              {group.assets.every(isUnnotarizedMacImage) && (
                 <span className="portal-release-status">{t.macNotarizationLabel}</span>
               )}
             </span>
@@ -210,10 +225,10 @@ function ReleaseAssetList({ manifest, featured }: {
                   download={asset.filename}
                   aria-label={formatDownloadAction(t, asset, {
                     includeArch: hasMultipleArchesForTarget(manifest, group),
-                    includeFormat: hasMultipleFormatsForAsset(group.assets, asset),
+                    includeFormat: hasMultipleFormatsForAsset(manifest.assets, asset),
                   })}
                 >
-                  <span>{formatAssetChipLabel(asset, group.assets)}</span>
+                  <AssetChipLabel asset={asset} group={group.assets} manifest={manifest} />
                   <PortalIcon name="download" size={13} />
                 </a>
               ))}

@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import macosRelease from '../../../testdata/release/macos-dmg.json' with { type: 'json' };
 import { resolveDesktopPackagingPlan } from '../../package.mjs';
 import { resolveMacosDiskImagePlan } from './plan.mjs';
 import { sealDiskImage, verifyArchiveBundle } from './dmg.mjs';
@@ -10,7 +11,7 @@ import { takeDistributionCredentials, withDistributionSigning } from './signing.
 
 const release = {
   WINDSHARE_INSTALL_CHANNEL: 'release',
-  WINDSHARE_RELEASE_VERSION: 'v1.2.3',
+  WINDSHARE_RELEASE_VERSION: macosRelease.version,
 };
 
 function plan(arch, env = release, profile = 'release') {
@@ -21,13 +22,14 @@ test('macOS release tags bind the app, intermediate archive, and public DMG to o
   for (const [cpu, arch] of [['x86_64', 'amd64'], ['arm64', 'arm64']]) {
     const { macosConfig } = plan(cpu === 'arm64' ? 'x64' : 'arm64');
     const { archiveName } = macosConfig.forPayload({ executable: 'bin', library: 'lib' }, () => cpu);
-    const stem = `windshare-desktop-v1.2.3-darwin-${arch}`;
+    const stem = `windshare-desktop-${macosRelease.version}-darwin-${arch}`;
     assert.equal(archiveName, stem + '.tar.gz');
     const options = { channel: 'release', profile: 'release', env: release };
     for (const distribution of ['notarized', 'unnotarized']) {
       const image = resolveMacosDiskImagePlan(options, distribution, [archiveName]);
       assert.equal(image.archiveName, archiveName);
-      assert.equal(image.imageName, stem + (distribution === 'notarized' ? '.dmg' : '-unnotarized.dmg'));
+      const expected = macosRelease.images.find(entry => entry.arch === arch && entry.distribution === distribution);
+      assert.equal(image.imageName, expected.filename);
       assert.equal(image.checksumManifestName, null);
     }
     assert.throws(() => resolveMacosDiskImagePlan(options), /distribution/u);

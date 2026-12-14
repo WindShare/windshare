@@ -157,7 +157,7 @@ Desktop packaging uses clean checkouts of the certified SHA without shared Cargo
 
 - `desktop-windows` builds the x64 Inno Setup installer and checks install, PE metadata, Explorer activation, upgrade, uninstall, `--host-check`, CLI and PATH isolation.
 - `desktop-linux` builds amd64 and arm64 packages on Ubuntu 22.04 (glibc 2.35), audits Debian metadata, ABI and tar layout, and checks user/system archive installs and apt lifecycles on Ubuntu 22.04, Ubuntu 24.04 and Debian 12.
-- `desktop-macos` builds Apple Silicon and Intel DMGs on native runners. It mounts each image, copies the app, ejects the image, then checks bundle metadata, CPU, signatures and `--host-check`.
+- `desktop-macos-build` saves a checksummed app archive per CPU. `desktop-macos` verifies the archive, builds and mounts the DMG, copies the app and ejects the image on the matching Mac. It checks the copied app’s metadata, CPU, signatures and `--host-check`. After a transient Apple failure, rerun failed jobs in the same workflow run while the archives are available.
 
 **Mac distribution.** The release input `macos_distribution` defaults to `notarized`. Set `MACOS_CERTIFICATE_P12_BASE64` (Developer ID Application certificate and private key) and `MACOS_CERTIFICATE_PASSWORD` as GitHub Actions secrets. Add the App Store Connect team key as `MACOS_NOTARY_KEY_BASE64` with `MACOS_NOTARY_KEY_ID` and `MACOS_NOTARY_ISSUER_ID`. Missing inputs stop the workflow before builds. The job logs the Apple submission ID before waiting up to 30 minutes. Signing, notarization or Gatekeeper failures block publication. The checksum covers the stapled image.
 

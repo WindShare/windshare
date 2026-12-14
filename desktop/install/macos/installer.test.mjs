@@ -203,7 +203,7 @@ test('macOS requires a usable home only for a user installation target', posix, 
   const { run, archive, system } = await fixture(t);
   const pkg = await archive();
   run(pkg.install, ['--system']);
-  // DESTDIR skips post-install registration. Uninstall runs the same peer probe even when staged.
+  // A staged system installation must work without a GUI user's home.
   for (const HOME of ['/', '///', 'relative', '']) {
     assert.match(run(pkg.install, ['--user'], { HOME }, false), /absolute user home/);
     run(pkg.uninstall, ['--system'], { HOME });
@@ -280,7 +280,7 @@ test('macOS does not reclaim an edited wrapper, a modified bundle or a malformed
   assert.equal(existsSync(user.receipt), false);
 });
 
-test('macOS activation follows the user and channel, independent of installation scope', posix, async t => {
+test('macOS preserves user settings and activation even after the last managed copy is removed', posix, async t => {
   const { run, archive, user, system, paths } = await fixture(t);
   const pkg = await archive();
   const rel = await archive(release);
@@ -306,7 +306,10 @@ test('macOS activation follows the user and channel, independent of installation
   assert.equal(await read(user.activation), 'active');
   run(pkg.install, ['--user']);
   run(user.uninstall);
-  assert.equal(existsSync(user.activation), false);
+  assert.equal(existsSync(user.app), false);
+  assert.equal(existsSync(user.cli), false);
+  assert.equal(existsSync(user.receipt), false);
+  assert.equal(await read(user.activation), 'active');
   assert.equal(await read(other.activation), 'release');
   assert.ok(existsSync(other.exe));
   assert.equal(await read(settings), 'config');
