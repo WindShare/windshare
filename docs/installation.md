@@ -18,16 +18,15 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 
 ## macOS desktop (macOS 13+)
 
+If you installed the release app with `install.sh`, [follow the migration steps](../desktop/README.md#switching-to-a-dmg) before copying **WindShare**. **WindShare Dev** can stay installed. The two apps share preferences and have separate SuperShare activations.
+
 1. In **Apple menu → About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-amd64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases). The `-unnotarized.dmg` suffix marks builds without Apple notarization.
 2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
 3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings → Privacy & Security → Open Anyway**. See [Apple’s guidance](https://support.apple.com/102445).
 
-Quit WindShare before replacing the app or moving it to Trash. Both keep your settings and SuperShare activation. The DMG does not install a terminal launcher. Install the [`wind` CLI](#macos-and-linux-quick-install) separately.
+To update a DMG installation, quit WindShare and replace the app in Applications. To uninstall, quit and move it to Trash. Both preserve your settings and any remaining SuperShare activation for the same macOS user and channel.
 
-**Switching from `install.sh`** — Quit WindShare and use the [installed uninstaller](../desktop/README.md#macos-installation) for the old copy. It also removes its `windshare` launcher.
-
-- For a system install in `/Applications`, uninstall it before copying the new app.
-- For a user install in `~/Applications`, copy the new app to `/Applications` first, then uninstall the user copy before launching. Older uninstallers can clear activation if no system copy exists.
+The DMG installs no `windshare` launcher. To open a folder in the app from Terminal, run `open -a WindShare ./MyFolder`. The [`wind` CLI](#macos-and-linux-quick-install) installs separately.
 
 ## Linux desktop packages
 

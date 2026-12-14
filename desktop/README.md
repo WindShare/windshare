@@ -74,12 +74,23 @@ The app and host library must have the same CPU architecture. Keep one matching 
 
 Both commands write a `.sha256` file per artifact by default. To use a manifest, set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST` for both commands. A shared output directory keeps the archive and DMG in the same manifest. For [notarized distribution](../docs/validation.md#release-workflow), pass `notarized` and supply the five Apple inputs only to the DMG command.
 
-GitHub Releases publish one DMG per Mac architecture. Only the local tarball includes the shell installer and desktop launcher. Follow the [migration instructions](../docs/installation.md#macos-desktop-macos-13) when switching to a DMG.
+GitHub Releases publish one DMG per Mac architecture. Use the local tarball if you need the `windshare` (release) or `windshare-dev` (development) desktop launcher.
 
-- Run `./install.sh` for `~/Applications` and `~/.local/bin`, or `sudo ./install.sh --system` for `/Applications` and `/usr/local/bin`. Both refresh Finder Services and warn about another installation of the same channel.
+| Scope | App folder | Launcher folder | Channel directory |
+|---|---|---|---|
+| User | `~/Applications` | `~/.local/bin` | `~/Library/Application Support/windshare/<channel>` |
+| System | `/Applications` | `/usr/local/bin` | `/Library/Application Support/windshare/<channel>` |
+
+- Run `./install.sh` for the current user or `sudo ./install.sh --system` for all users. Both refresh Finder Services and warn about another installation of the same channel.
 - Re-run to upgrade or recover an interrupted install in the same scope. The installer verifies the staged bundle before replacement. If files changed during recovery, it preserves the backups and reports their locations. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.
-- For early development installs with `install-meta.sh` and no `receipt`, move the app, its channel directory under `Library/Application Support/windshare/`, and the original WindShare launcher aside once before installing. Leave custom commands, settings and `desktop/` activation data in place.
-- Run the installed `uninstall.sh` in `~/Library/Application Support/windshare/<channel>` (system scope uses `/Library` and `sudo`). It removes only matching managed components, including a leftover launcher after the app was trashed. Settings and SuperShare activation are preserved.
+- For installs made with this version, run `uninstall.sh` in the channel directory (use `sudo` for system installs). It removes the records and any app or launcher matching the receipt, preserving preferences and SuperShare activation.
+
+### Switching to a DMG
+
+Quit the app and remove only the script installation of the same channel before copying the DMG app. **WindShare Dev** (`development`) and **WindShare** (`release`) can coexist. Avoid older user uninstallers, which can erase activation even if another copy exists.
+
+- If the channel directory contains a `receipt`, run the uninstaller from a **current tarball of that channel**. Use `./uninstall.sh --user` or `sudo ./uninstall.sh --system` for the corresponding scope.
+- Without a receipt or current tarball, move aside only the old app, its original launcher and its channel directory. Leave custom commands and `windshare/desktop/` intact. This also applies to early `install-meta.sh` installs before rerunning `install.sh`.
 
 ## Behavior
 

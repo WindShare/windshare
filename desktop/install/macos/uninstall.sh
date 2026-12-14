@@ -43,8 +43,8 @@ elif [[ "$CLI_STATE" == unmanaged ]]; then
   echo "Kept existing command at $CLI." >&2
 fi
 
-# Settings and activation belong to the user and channel across reinstalls and DMG migrations.
-# Only the receipt and the components it covers belong to this installation.
+# Preferences are shared across channels. SuperShare activation follows the user and channel.
+# Both outlive this installation, so cleanup stops at the receipt and its managed components.
 for file in "${SUPPORT_FILES[@]}" receipt; do rm -f -- "$SUPPORT/$file"; done
 rmdir "$SUPPORT" "$SUPPORT_ROOT" 2>/dev/null || true
 unlock_installation
