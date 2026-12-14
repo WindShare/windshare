@@ -593,6 +593,11 @@ jobs:
         run: make desktop-check
       - name: Package and verify macOS .app bundle
         run: node desktop/package.mjs debug
+      - name: Verify drag-and-drop installation from a macOS disk image
+        run: |
+          set -euo pipefail
+          node desktop/install/macos/dmg.mjs debug dist/desktop "$RUNNER_TEMP/desktop-dmg"
+          bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/desktop-dmg" arm64 dev ad-hoc
       - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
         shell: bash
         run: |

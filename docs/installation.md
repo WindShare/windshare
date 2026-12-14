@@ -16,6 +16,14 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 - If Explorer registration fails, Setup keeps the previous menu when possible. You can start WindShare immediately and rerun Setup to retry.
 - Uninstall from Windows Settings (**Installed apps**). Personal settings and SuperShare activation stay on this device. Reinstall the same channel under the same Windows user to keep the remaining activation time.
 
+## macOS desktop (macOS 13+)
+
+1. In **Apple menu ? About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-amd64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases).
+2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
+3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings ? Privacy & Security ? Open Anyway**. See [Apple?s guidance](https://support.apple.com/102445).
+
+Quit WindShare before replacing it to update or moving it to Trash to uninstall. The [CLI](#release-archives) is separate.
+
 ## Linux desktop packages
 
 Download the package for your architecture (`amd64` or `arm64`, built on Ubuntu 22.04 / glibc 2.35 for Ubuntu 22.04+, Debian 12+, and newer distributions) from GitHub Releases and verify it against `SHA256SUMS`:

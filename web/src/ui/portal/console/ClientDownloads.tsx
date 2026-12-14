@@ -165,6 +165,14 @@ function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsMan
                 </a>
               ))}
             </span>
+            {group.platform === 'macos' && group.kind === 'desktop'
+              && group.assets.some(asset => asset.filename.endsWith('.dmg')) && (
+                <details className="portal-mac-install">
+                  <summary>{t.macInstallTitle}<PortalIcon name="chevronDown" size={13} /></summary>
+                  <p>{t.macInstallSteps}</p>
+                  <p>{t.macFirstLaunch}</p>
+                </details>
+              )}
           </li>
         ))}
       </ul>

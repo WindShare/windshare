@@ -105,6 +105,17 @@ assert_contains "$workflow" '- relay-binaries'
 assert_contains "$workflow" '- cloudflare-bundle'
 assert_contains "$workflow" '- desktop-windows'
 assert_contains "$workflow" '- desktop-linux'
+assert_contains "$workflow" '- desktop-macos'
+assert_contains "$workflow" 'group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
+assert_job_precedes "$workflow" desktop-macos 'node desktop/package.mjs release' 'node desktop/install/macos/dmg.mjs release'
+assert_job_precedes "$workflow" desktop-macos 'node desktop/install/macos/dmg.mjs release' 'bash scripts/ci/macos/smoke-dmg.sh'
+assert_job_precedes "$workflow" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'actions/upload-artifact@'
+assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
+for arch in arm64 amd64; do
+  assert_contains "$workflow" "windshare-desktop-\$RELEASE_VERSION-darwin-$arch.dmg"
+  assert_contains "$workflow" "sha256sum -c SHA256SUMS-desktop-macos-$arch"
+  assert_contains "$workflow" "release-desktop-macos-$arch/\$desktop_macos_$arch"
+done
 assert_contains "$workflow" 'runner: macos-15'
 assert_contains "$workflow" 'runner: macos-15-intel'
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
@@ -272,6 +283,7 @@ for cf_test_runner in \
 done
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.exe'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.deb'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.dmg'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'

@@ -52,7 +52,7 @@ const MAX_MANIFEST_FILES = 128
 const DEFAULT_INSTALL_ORIGIN = 'https://ws.ourworld.top'
 const SAFE_INSTALL_ORIGIN = /^https?:\/\/[A-Za-z0-9.:-]+$/u
 const MOBILE_PATTERN = /android|iphone|ipad|ipod|mobile/i
-const WINDOWS_PATTERN = /win/i
+const WINDOWS_PATTERN = /\bwin/i
 const MACOS_PATTERN = /mac|darwin/i
 const LINUX_PATTERN = /linux|x11/i
 const ARM64_PATTERN = /arm64|aarch64/i
@@ -100,6 +100,13 @@ const PLATFORM_LABELS: Readonly<Record<ReleaseDownloadPlatform, string>> = {
 const ARCH_LABELS: Readonly<Record<ReleaseDownloadArch, string>> = {
   amd64: 'x64',
   arm64: 'ARM64',
+}
+
+function architectureLabel(asset: ReleaseDownloadAsset): string {
+  if (asset.kind === 'desktop' && asset.platform === 'macos') {
+    return asset.arch === 'arm64' ? 'Apple Silicon' : 'Intel'
+  }
+  return ARCH_LABELS[asset.arch]
 }
 
 interface NavigatorWithUAData extends Navigator {
@@ -287,7 +294,7 @@ export function formatDownloadAction(
   const template = asset.kind === 'desktop' ? copy.downloadDesktopTarget : copy.downloadCliTarget
   const base = template.replace('{platform}', PLATFORM_LABELS[asset.platform])
   const qualifiers: string[] = []
-  if (options?.includeArch === true) qualifiers.push(ARCH_LABELS[asset.arch])
+  if (options?.includeArch === true) qualifiers.push(architectureLabel(asset))
   if (options?.includeFormat === true) {
     const extension = extractArchiveExtension(asset.filename, asset.kind)
     if (extension !== undefined) qualifiers.push(extension)
@@ -304,7 +311,7 @@ export function formatAssetChipLabel(
   asset: ReleaseDownloadAsset,
   siblings: readonly ReleaseDownloadAsset[],
 ): string {
-  const archLabel = ARCH_LABELS[asset.arch]
+  const archLabel = architectureLabel(asset)
   if (!hasMultipleFormatsForAsset(siblings, asset)) return archLabel
   const extension = extractArchiveExtension(asset.filename, asset.kind)
   return extension === undefined ? archLabel : `${archLabel} · ${extension}`

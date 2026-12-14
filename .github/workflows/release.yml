@@ -221,7 +221,7 @@ jobs:
     needs: [release, cli-binaries]
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &macos-runners
         include:
           - arch: arm64
             runner: macos-15
@@ -527,6 +527,75 @@ jobs:
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
+  desktop-macos:
+    name: macOS desktop disk image (${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix: *macos-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env:
+      WINDSHARE_INSTALL_CHANNEL: release
+      WINDSHARE_RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        env:
+          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Prepare Rust desktop toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Verify pinned provider source projection
+        run: go run ./scripts/ci/_piondeps
+      - name: Build macOS application archive
+        env:
+          WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}/macos-app
+          GOENV: 'off'
+          CARGO_BUILD_JOBS: '2'
+        run: node desktop/package.mjs release rustup run stable cargo
+      # Keep distribution credentials out of compilation, app execution, and artifact upload.
+      - id: dmg
+        name: Create macOS disk image and notarize when configured
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: node desktop/install/macos/dmg.mjs release "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/release-assets"
+      - name: Smoke-test mounted macOS disk image and copied application
+        env:
+          ARCH: ${{ matrix.arch }}
+          SIGNING_MODE: ${{ steps.dmg.outputs.mode }}
+        run: bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$SIGNING_MODE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-macos-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/release-assets/*.dmg
+            ${{ runner.temp }}/release-assets/SHA256SUMS-desktop-macos-${{ matrix.arch }}
+          if-no-files-found: error
+
   desktop-linux:
     name: Linux desktop packages (${{ matrix.arch }})
     needs: release
@@ -617,6 +686,7 @@ jobs:
       - relay-binaries
       - cloudflare-bundle
       - desktop-windows
+      - desktop-macos
       - desktop-linux
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -664,6 +734,8 @@ jobs:
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
           (cd "$ASSET_ROOT/release-desktop-windows-amd64" && sha256sum -c SHA256SUMS-desktop-windows-amd64)
+          (cd "$ASSET_ROOT/release-desktop-macos-amd64" && sha256sum -c SHA256SUMS-desktop-macos-amd64)
+          (cd "$ASSET_ROOT/release-desktop-macos-arm64" && sha256sum -c SHA256SUMS-desktop-macos-arm64)
           (cd "$ASSET_ROOT/release-desktop-linux-amd64" && sha256sum -c SHA256SUMS-desktop-linux-amd64)
           (cd "$ASSET_ROOT/release-desktop-linux-arm64" && sha256sum -c SHA256SUMS-desktop-linux-arm64)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
@@ -683,6 +755,8 @@ jobs:
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
           cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
           desktop_windows_amd64="windshare-desktop-$RELEASE_VERSION-windows-amd64.exe"
+          desktop_macos_amd64="windshare-desktop-$RELEASE_VERSION-darwin-amd64.dmg"
+          desktop_macos_arm64="windshare-desktop-$RELEASE_VERSION-darwin-arm64.dmg"
           desktop_linux_amd64_deb="windshare-desktop-$RELEASE_VERSION-linux-amd64.deb"
           desktop_linux_amd64_tar="windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz"
           desktop_linux_arm64_deb="windshare-desktop-$RELEASE_VERSION-linux-arm64.deb"
@@ -696,6 +770,8 @@ jobs:
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
           cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
           cp -- "$ASSET_ROOT/release-desktop-windows-amd64/$desktop_windows_amd64" "$PUBLISH_ROOT/$desktop_windows_amd64"
+          cp -- "$ASSET_ROOT/release-desktop-macos-amd64/$desktop_macos_amd64" "$PUBLISH_ROOT/$desktop_macos_amd64"
+          cp -- "$ASSET_ROOT/release-desktop-macos-arm64/$desktop_macos_arm64" "$PUBLISH_ROOT/$desktop_macos_arm64"
           cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_deb" "$PUBLISH_ROOT/$desktop_linux_amd64_deb"
           cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_tar" "$PUBLISH_ROOT/$desktop_linux_amd64_tar"
           cp -- "$ASSET_ROOT/release-desktop-linux-arm64/$desktop_linux_arm64_deb" "$PUBLISH_ROOT/$desktop_linux_arm64_deb"
@@ -710,6 +786,8 @@ jobs:
                 "$relay_arm64" \
                 "$cloudflare_bundle" \
                 "$desktop_windows_amd64" \
+                "$desktop_macos_amd64" \
+                "$desktop_macos_arm64" \
                 "$desktop_linux_amd64_deb" \
                 "$desktop_linux_amd64_tar" \
                 "$desktop_linux_arm64_deb" \
@@ -744,6 +822,7 @@ jobs:
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.exe
+            ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.dmg
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.deb
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
@@ -790,7 +869,7 @@ jobs:
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes the Windows desktop installer (amd64, with Explorer integration), Linux desktop packages (.deb and .tar.gz for amd64 and arm64, with GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo, and XFCE Thunar integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
+            --notes "Includes the Windows desktop installer (amd64, with Explorer integration), macOS desktop disk images (.dmg for Apple Silicon and Intel), Linux desktop packages (.deb and .tar.gz for amd64 and arm64, with GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo, and XFCE Thunar integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. See [Installation and first launch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_VERSION/docs/installation.md)." \
             "${assets[@]}"
 
   homebrew-tap:

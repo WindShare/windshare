@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
+import { sha256File } from './install/checksums.mjs';
 import { stageLicenses } from './install/licenses.mjs';
 import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
@@ -15,8 +15,9 @@ import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build
 import { normalizeDirectoryPermissions, stageLinuxInstaller } from './install/linux/entries.mjs';
 import { buildDebPackage, hasDpkgDeb, hasDpkgShlibDeps } from './install/linux/build-deb.mjs';
 import { resolveLinuxPackagingPlan } from './install/linux/plan.mjs';
-import { AD_HOC_SIGNING_IDENTITY, buildMacosAppBundle } from './install/macos/bundle.mjs';
-import { macosIdentity, stageMacosInstaller } from './install/macos/entries.mjs';
+import { buildMacosAppBundle } from './install/macos/bundle.mjs';
+import { stageMacosInstaller } from './install/macos/entries.mjs';
+import { resolveMacosPackagingPlan } from './install/macos/plan.mjs';
 
 const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
@@ -42,16 +43,6 @@ function parseChecksumManifestName(raw) {
     throw new Error(`Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST filename: "${trimmed}"`);
   }
   return trimmed;
-}
-
-function macosArchiveFilename(profile, identity) {
-  const target = `darwin-${identity.architecture}`;
-  // Generated development versions change every two seconds. Local rebuilds replace one archive.
-  if (identity.channel === 'development') {
-    return `windshare-desktop-dev-${target}-${profile}.tar.gz`;
-  }
-  const suffix = profile === 'debug' ? '-debug' : '';
-  return `windshare-desktop-v${identity.bundleVersion}-${target}${suffix}.tar.gz`;
 }
 
 export function resolveDesktopPackagingPlan({
@@ -112,14 +103,7 @@ export function resolveDesktopPackagingPlan({
     })
     : null;
   const macosConfig = platform === 'darwin'
-    ? {
-      appIdentity: macosIdentity({
-        channel,
-        version: env.WINDSHARE_PACKAGE_VERSION,
-        architecture: arch,
-      }),
-      signingIdentity: env.WINDSHARE_MACOS_SIGN_IDENTITY?.trim() || AD_HOC_SIGNING_IDENTITY,
-    }
+    ? resolveMacosPackagingPlan({ channel, profile, architecture: arch, env })
     : null;
 
   // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
@@ -150,7 +134,7 @@ export function resolveDesktopPackagingPlan({
   }
   const archiveName = linux
     ? (includeArchive ? linux.plan.plannedArchiveFilename : null)
-    : (includeArchive && macosConfig ? macosArchiveFilename(profile, macosConfig.appIdentity) : null);
+    : (includeArchive && macosConfig ? macosConfig.archiveName : null);
   if (!archiveName && !windows && !linux?.debFilename) {
     throw new Error(
       platform === 'linux'
@@ -170,10 +154,6 @@ export function resolveDesktopPackagingPlan({
     linux,
     macosConfig,
   };
-}
-
-async function sha256File(filePath) {
-  return createHash('sha256').update(await readFile(filePath)).digest('hex');
 }
 
 export async function normalizeLinuxStagingPermissions(staging) {

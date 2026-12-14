@@ -24,7 +24,7 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 | `make desktop-preview DESKTOP_CARGO_ARGS='--features motion-profile'` | Writes CPU `layout`/`prepaint`/`paint`, presentation-interval, and share-phase CSV samples (not GPU completion timing) to `windshare-motion-<pid>.csv` in the OS temp dir or `WINDSHARE_MOTION_PROFILE` ([`profiling/mod.rs`](crates/windshare-desktop/src/profiling/mod.rs)). |
 | `make desktop-check`, `make sloc` | Runs Rust formatting, Clippy, desktop/host ABI tests, build checks, and source-size limits. |
 
-`make desktop-package` defaults to the development channel with the release build profile. Development archives and `.deb` packages reuse a stable filename per platform, architecture and profile. On Linux, set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z` (or `WINDSHARE_PACKAGE_VERSION=X.Y.Z` for local release builds); on macOS, set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_PACKAGE_VERSION=X.Y.Z`.
+`make desktop-package` defaults to the development channel with the release build profile. Development archives and `.deb` packages reuse a stable filename per platform, architecture and profile. For Linux or macOS releases set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z` (or `WINDSHARE_PACKAGE_VERSION=X.Y.Z` for local builds).
 
 ## Windows installation
 
@@ -61,6 +61,16 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 ## macOS installation
 
 `make desktop-package` requires macOS 13.0+ and Xcode Command Line Tools (`install_name_tool`, `iconutil`, `plutil`, `codesign`), and produces a tarball containing `WindShare.app` (or `WindShare Dev.app`), `install.sh`, and `uninstall.sh`. Signing is ad hoc when `WINDSHARE_MACOS_SIGN_IDENTITY` is unset, blank, or `-`. Any other identity enables hardened runtime and timestamping. Signing failures stop the build.
+
+To reproduce a [drag-and-drop release](../docs/installation.md#macos-desktop-macos-13) on a Mac, build for its native CPU:
+
+```sh
+export WINDSHARE_INSTALL_CHANNEL=release WINDSHARE_RELEASE_VERSION=v1.2.3
+make desktop-package
+node desktop/install/macos/dmg.mjs release dist/desktop dist/desktop
+```
+
+GitHub Release publishes only the DMG for each Mac architecture. For the optional shell installer, extract the local tarball:
 
 - Run `./install.sh` for `~/Applications` and `~/.local/bin`, or `sudo ./install.sh --system` for `/Applications` and `/usr/local/bin`. Both refresh Finder Services and warn about another installation of the same channel.
 - Re-run to upgrade or recover an interrupted install in the same scope. The installer verifies the staged bundle before replacement. If files changed during recovery, it preserves the backups and reports their locations. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.
