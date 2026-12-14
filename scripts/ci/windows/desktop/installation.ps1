@@ -89,10 +89,26 @@ function Wait-DesktopUninstalled($Scope, [string]$InstallDir, [string]$Registrat
 
 function Invoke-DesktopUninstall($Scope, [string]$InstallDir, [string]$RegistrationMode) {
     $file = Join-Path $InstallDir 'unins000.exe'
-    $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-    $setup = Start-Process -FilePath $file -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
-    if ($setup.ExitCode -ne 0) { throw "$($Scope.Channel) uninstall failed with exit code $($setup.ExitCode)" }
-    Wait-DesktopUninstalled $Scope $InstallDir $RegistrationMode
+    $log = Join-Path ([IO.Path]::GetTempPath()) ("windshare-uninstall-$($Scope.Channel)-" + [Guid]::NewGuid().ToString('N') + '.log')
+    $options = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"")
+    try {
+        $setup = Start-Process -FilePath $file -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
+        if ($setup.ExitCode -ne 0) { throw "$($Scope.Channel) uninstall failed with exit code $($setup.ExitCode)" }
+        Wait-DesktopUninstalled $Scope $InstallDir $RegistrationMode
+    } catch {
+        if (Test-Path -LiteralPath $log -PathType Leaf) {
+            try {
+                Write-Output "event=desktop_uninstall_log_dump channel=$($Scope.Channel)"
+                Get-Content -LiteralPath $log | Where-Object { $_ -match '\bevent=desktop_|error|failed|exception' } |
+                    Select-Object -Last 40 | ForEach-Object { Write-Output $_ }
+            } catch {
+                Write-Warning "Failed to read uninstall log ${log}: $_"
+            }
+        }
+        throw
+    } finally {
+        Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Undo-DesktopSmokeInstall($Scope, [string]$InstallDir, [string]$RegistrationMode) {
@@ -149,15 +165,33 @@ function Assert-DesktopShortcuts($Scope, [string]$InstallDir, [string]$Registrat
         throw "Launcher identity check for '$expected' exited with $($check.ExitCode), expected $expectedExit"
     }
     $launcher = Join-Path $InstallDir 'windshare.exe'
-    $shell = New-Object -ComObject Shell.Application
-    $links = New-Object -ComObject WScript.Shell
-    foreach ($path in $Scope.StartShortcut, $Scope.DesktopShortcut) {
-        if ($path -eq $Scope.DesktopShortcut -and -not (Test-Path -LiteralPath $path)) { continue }
-        $item = $shell.NameSpace((Split-Path -Parent $path)).ParseName((Split-Path -Leaf $path))
-        $actual = $item.ExtendedProperty('System.AppUserModel.ID')
-        $link = $links.CreateShortcut($path)
-        if ($actual -cne $expected -or $link.TargetPath -ine $launcher -or $link.Arguments) {
-            throw "Unexpected shortcut $path (ID '$actual', target '$($link.TargetPath)', arguments '$($link.Arguments)')"
+    $shell = $null
+    $links = $null
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $links = New-Object -ComObject WScript.Shell
+        foreach ($path in $Scope.StartShortcut, $Scope.DesktopShortcut) {
+            if ($path -eq $Scope.DesktopShortcut -and -not (Test-Path -LiteralPath $path)) { continue }
+            $folder = $null
+            $item = $null
+            $link = $null
+            try {
+                $folder = $shell.NameSpace((Split-Path -Parent $path))
+                $item = $folder.ParseName((Split-Path -Leaf $path))
+                $actual = $item.ExtendedProperty('System.AppUserModel.ID')
+                $link = $links.CreateShortcut($path)
+                if ($actual -cne $expected -or $link.TargetPath -ine $launcher -or $link.Arguments) {
+                    throw "Unexpected shortcut $path (ID '$actual', target '$($link.TargetPath)', arguments '$($link.Arguments)')"
+                }
+            } finally {
+                foreach ($com in @($link, $item, $folder)) {
+                    if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
+                }
+            }
+        }
+    } finally {
+        foreach ($com in @($links, $shell)) {
+            if ($null -ne $com) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($com) }
         }
     }
 }

@@ -1101,3 +1101,41 @@ test('desktop changes follow the current icon and explicit choices, independentl
   assert.ok(!existsSync(desktopShortcut));
   assert.deepEqual(readFileSync(startShortcut), start);
 });
+
+test('uninstall retries desktop shortcut inspection and removal past transient shell locks', {
+  skip: process.platform !== 'win32',
+}, async t => {
+  for (const [share, pattern] of [
+    ['Read', /event=desktop_shortcut_delete_retried\b.*attempts=[2-9]\d*/u],
+    ['None', /event=desktop_shortcut_hash_retried\b.*attempts=[2-9]\d*/u],
+  ]) {
+    const { build, install, log, selector, uninstall, desktopShortcut } = fixture(t);
+    install(build('1.0.0.0', 'app'), 0, '/MERGETASKS=desktopicon');
+    const holder = spawn('pwsh.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $file = [IO.File]::Open($env:LOCK_PATH, 'Open', 'Read', [IO.FileShare]::$env:LOCK_SHARE)
+      try {
+        [Console]::WriteLine('ready')
+        $deadline = (Get-Date).AddSeconds(15)
+        while ((Test-Path -LiteralPath $env:TRIGGER_PATH) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 25 }
+        Start-Sleep -Milliseconds 350
+      } finally { $file.Dispose() }
+    `], {
+      ...quiet,
+      env: { ...process.env, LOCK_PATH: desktopShortcut, LOCK_SHARE: share, TRIGGER_PATH: selector },
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const exited = once(holder, 'exit');
+    try {
+      const [ready] = await Promise.race([once(holder.stdout, 'data'), exited]);
+      assert.equal(ready?.toString().trim(), 'ready', share);
+      const removal = run(uninstall, [], log);
+      assert.match(removal, pattern);
+      assert.match(removal, /event=desktop_shortcut_removed\b.*link=desktop\b/u);
+      assert.ok(!existsSync(desktopShortcut));
+      assert.equal((await exited)[0], 0);
+    } finally {
+      if (holder.exitCode === null) holder.kill();
+    }
+  }
+});
