@@ -11,6 +11,7 @@ import {
   formatDownloadAction,
   groupReleaseAssets,
   hasMultipleArchesForTarget,
+  hasMultipleFormatsForAsset,
   selectRecommendedAsset,
   type ReleaseDownloadsManifest,
 } from './release-downloads'
@@ -56,7 +57,12 @@ export function ClientDownloads() {
           {quickInstallCommand === undefined && recommended !== undefined && releaseDownloads !== undefined && (
             <a className="portal-btn-primary portal-client-download" href={recommended.href} download={recommended.filename}>
               <PortalIcon name="download" size={18} />
-              <span>{formatDownloadAction(t, recommended, { includeArch: hasMultipleArchesForTarget(releaseDownloads, recommended) })}</span>
+              <span>
+                {formatDownloadAction(t, recommended, {
+                  includeArch: hasMultipleArchesForTarget(releaseDownloads, recommended),
+                  includeFormat: hasMultipleFormatsForAsset(releaseDownloads.assets, recommended),
+                })}
+              </span>
             </a>
           )}
           {releaseDownloads === undefined
@@ -149,7 +155,10 @@ function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsMan
                   className="portal-release-chip"
                   href={asset.href}
                   download={asset.filename}
-                  aria-label={formatDownloadAction(t, asset, { includeArch: group.assets.length > 1 })}
+                  aria-label={formatDownloadAction(t, asset, {
+                    includeArch: hasMultipleArchesForTarget(manifest, group),
+                    includeFormat: hasMultipleFormatsForAsset(group.assets, asset),
+                  })}
                 >
                   <span>{formatAssetChipLabel(asset, group.assets)}</span>
                   <PortalIcon name="download" size={13} />

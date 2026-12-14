@@ -249,6 +249,27 @@ export function hasMultipleArchesForTarget(
   return false
 }
 
+export function hasMultipleFormatsForAsset(
+  assets: readonly ReleaseDownloadAsset[],
+  asset: Pick<ReleaseDownloadAsset, 'kind' | 'platform' | 'arch'>,
+): boolean {
+  const formats = new Set<string>()
+  for (const candidate of assets) {
+    if (
+      candidate.kind === asset.kind
+      && candidate.platform === asset.platform
+      && candidate.arch === asset.arch
+    ) {
+      const extension = extractArchiveExtension(candidate.filename, candidate.kind)
+      if (extension !== undefined) {
+        formats.add(extension)
+        if (formats.size > 1) return true
+      }
+    }
+  }
+  return false
+}
+
 export function buildQuickInstallCommand(
   visitor: VisitorEnvironment,
   origin?: string,
@@ -261,11 +282,17 @@ export function buildQuickInstallCommand(
 export function formatDownloadAction(
   copy: DownloadCopy,
   asset: ReleaseDownloadAsset,
-  options?: { readonly includeArch?: boolean },
+  options?: { readonly includeArch?: boolean; readonly includeFormat?: boolean },
 ): string {
   const template = asset.kind === 'desktop' ? copy.downloadDesktopTarget : copy.downloadCliTarget
   const base = template.replace('{platform}', PLATFORM_LABELS[asset.platform])
-  return options?.includeArch === true ? `${base} (${ARCH_LABELS[asset.arch]})` : base
+  const qualifiers: string[] = []
+  if (options?.includeArch === true) qualifiers.push(ARCH_LABELS[asset.arch])
+  if (options?.includeFormat === true) {
+    const extension = extractArchiveExtension(asset.filename, asset.kind)
+    if (extension !== undefined) qualifiers.push(extension)
+  }
+  return qualifiers.length > 0 ? `${base} (${qualifiers.join(' · ')})` : base
 }
 
 export function formatAssetLabel(copy: DownloadCopy, asset: Pick<ReleaseDownloadAsset, 'kind' | 'platform'>): string {
@@ -278,9 +305,8 @@ export function formatAssetChipLabel(
   siblings: readonly ReleaseDownloadAsset[],
 ): string {
   const archLabel = ARCH_LABELS[asset.arch]
-  const sameArchCount = siblings.filter(candidate => candidate.arch === asset.arch).length
-  if (sameArchCount <= 1) return archLabel
-  const extension = extractArchiveExtension(asset.filename.toLowerCase())
+  if (!hasMultipleFormatsForAsset(siblings, asset)) return archLabel
+  const extension = extractArchiveExtension(asset.filename, asset.kind)
   return extension === undefined ? archLabel : `${archLabel} · ${extension}`
 }
 
@@ -289,10 +315,8 @@ function parseTargetAndExtension(
   kind: ReleaseDownloadKind,
 ): { readonly platform: ReleaseDownloadPlatform; readonly arch: ReleaseDownloadArch } | undefined {
   const normalized = remainder.toLowerCase()
-  const extension = extractArchiveExtension(normalized)
+  const extension = extractArchiveExtension(normalized, kind)
   if (extension === undefined) return undefined
-  const allowedExtensions = kind === 'desktop' ? DESKTOP_ARCHIVE_EXTENSIONS : CLI_ARCHIVE_EXTENSIONS
-  if (!allowedExtensions.has(extension)) return undefined
   const stem = normalized.slice(0, normalized.length - extension.length - 1)
   const parts = stem.split('-')
   if (parts.length !== 2) return undefined
@@ -303,23 +327,33 @@ function parseTargetAndExtension(
   return { platform, arch }
 }
 
-function extractArchiveExtension(lowercaseName: string): string | undefined {
-  if (lowercaseName.endsWith('.tar.gz')) return 'tar.gz'
-  const dotIndex = lowercaseName.lastIndexOf('.')
-  if (dotIndex <= 0 || dotIndex === lowercaseName.length - 1) return undefined
-  return lowercaseName.slice(dotIndex + 1)
+function extractArchiveExtension(
+  filename: string,
+  kind: ReleaseDownloadKind,
+): string | undefined {
+  const lowercaseName = filename.toLowerCase()
+  let extension: string | undefined
+  if (lowercaseName.length > '.tar.gz'.length && lowercaseName.endsWith('.tar.gz')) {
+    extension = 'tar.gz'
+  } else {
+    const dotIndex = lowercaseName.lastIndexOf('.')
+    if (dotIndex <= 0 || dotIndex === lowercaseName.length - 1) return undefined
+    extension = lowercaseName.slice(dotIndex + 1)
+  }
+  const allowedExtensions = kind === 'desktop' ? DESKTOP_ARCHIVE_EXTENSIONS : CLI_ARCHIVE_EXTENSIONS
+  return allowedExtensions.has(extension) ? extension : undefined
 }
 
 function compareReleaseAssets(left: ReleaseDownloadAsset, right: ReleaseDownloadAsset): number {
   return (KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind])
     || (PLATFORM_PRIORITY[left.platform] - PLATFORM_PRIORITY[right.platform])
     || (PLATFORM_ARCH_PRIORITY[left.platform][left.arch] - PLATFORM_ARCH_PRIORITY[right.platform][right.arch])
-    || (extensionRank(left.filename) - extensionRank(right.filename))
+    || (extensionRank(left) - extensionRank(right))
     || left.filename.localeCompare(right.filename)
 }
 
-function extensionRank(filename: string): number {
-  const extension = extractArchiveExtension(filename.toLowerCase())
+function extensionRank(asset: ReleaseDownloadAsset): number {
+  const extension = extractArchiveExtension(asset.filename, asset.kind)
   if (extension === undefined) return Number.MAX_SAFE_INTEGER
   return EXTENSION_PRIORITY[extension] ?? Number.MAX_SAFE_INTEGER
 }

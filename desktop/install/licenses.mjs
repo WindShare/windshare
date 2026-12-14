@@ -1,4 +1,4 @@
-import { copyFile, mkdir } from 'node:fs/promises';
+import { chmod, copyFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 const repository = new URL('../../', import.meta.url);
@@ -19,5 +19,6 @@ export async function stageLicenses(directory) {
     const target = join(directory, name);
     await mkdir(dirname(target), { recursive: true });
     await copyFile(new URL(sources[name], repository), target);
+    await chmod(target, 0o644);
   }
 }

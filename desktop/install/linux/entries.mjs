@@ -1,4 +1,4 @@
-import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, lstat, mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { LICENSE_FILES } from '../licenses.mjs';
 
@@ -300,13 +300,38 @@ export function shadowCheckScript(id) {
   ].join('\n');
 }
 
+// Apply deterministic 0755/0644 modes across a staged directory tree without following symlinks.
+export async function normalizeDirectoryPermissions(root, executables) {
+  await chmod(root, 0o755);
+  const walk = async directory => {
+    const entries = await readdir(directory);
+    for (const entry of entries) {
+      const fullPath = join(directory, entry);
+      const stats = await lstat(fullPath);
+      if (stats.isSymbolicLink()) continue;
+      if (stats.isDirectory()) {
+        await chmod(fullPath, 0o755);
+        await walk(fullPath);
+      } else {
+        await chmod(fullPath, executables.has(fullPath) ? 0o755 : 0o644);
+      }
+    }
+  };
+  await walk(root);
+}
+
 export async function stageLinuxInstaller(directory, id) {
   await writeLinuxMeta(directory, id);
   await writeLinuxTemplates(directory, id);
-  for (const script of ['install.sh', 'installation.sh', 'uninstall.sh', 'thunar-uca.py']) {
+  for (const [script, mode] of [
+    ['install.sh', 0o755],
+    ['installation.sh', 0o644],
+    ['uninstall.sh', 0o755],
+    ['thunar-uca.py', 0o755],
+  ]) {
     const destination = join(directory, script);
     await copyFile(new URL(script, import.meta.url), destination);
-    await chmod(destination, 0o755);
+    await chmod(destination, mode);
   }
 }
 

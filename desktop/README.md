@@ -24,7 +24,7 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 | `make desktop-preview DESKTOP_CARGO_ARGS='--features motion-profile'` | Writes CPU `layout`/`prepaint`/`paint`, presentation-interval, and share-phase CSV samples (not GPU completion timing) to `windshare-motion-<pid>.csv` in the OS temp dir or `WINDSHARE_MOTION_PROFILE` ([`profiling/mod.rs`](crates/windshare-desktop/src/profiling/mod.rs)). |
 | `make desktop-check`, `make sloc` | Runs Rust formatting, Clippy, desktop/host ABI tests, build checks, and source-size limits. |
 
-`make desktop-package` defaults to the development channel with the release build profile. Linux and macOS development tarballs reuse a filename per platform, architecture and profile. Set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_PACKAGE_VERSION=X.Y.Z` for versioned tarballs.
+`make desktop-package` defaults to the development channel with the release build profile. Development archives and `.deb` packages reuse a stable filename per platform, architecture and profile. On Linux, set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z` (or `WINDSHARE_PACKAGE_VERSION=X.Y.Z` for local release builds); on macOS, set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_PACKAGE_VERSION=X.Y.Z`.
 
 ## Windows installation
 
@@ -51,7 +51,7 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 
 ## Linux installation
 
-`make desktop-package` produces a tarball (`install.sh` / `uninstall.sh`) and, when `dpkg-deb` is installed, a `.deb` package.
+`make desktop-package` produces a tarball (`install.sh` / `uninstall.sh`) and, when `dpkg-deb` is installed, a `.deb` package (`windshare-desktop-vX.Y.Z-linux-{amd64,arm64}.{deb,tar.gz}` for release builds). Stamped releases (`WINDSHARE_RELEASE_VERSION=vX.Y.Z`) require `dpkg-deb` and `dpkg-shlibdeps`. CI and Release build inside the Ubuntu 22.04 (`glibc 2.35`) baseline container (`scripts/ci/linux/desktop/run-in-container.sh`; pass `--clean-room` to isolate caches and target artifacts, or set `WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=1` for host loopback proxies; explicit `GOPROXY`/`GOSUMDB` and `CARGO_SOURCE_*`/`CARGO_REGISTRIES_*` mirror variables are forwarded) so packages run across Ubuntu 22.04+, Debian 12+, and newer distributions.
 
 - System install (`.deb` or `sudo ./install.sh --system`): installs binaries under `/usr/lib/windshare` (or `windshare-dev`), top-level GNOME Files (Nautilus 43+) extension (`libwindshare-nautilus.so` symlinked into `nautilus/extensions-4`, `libnautilus-extension-4`), KDE Dolphin top-level Service Menu (Plasma 5 & 6), Cinnamon Nemo Action, desktop entry, and `hicolor` icons; does not configure XFCE Thunar (use current-user `./install.sh` for Thunar or older Nautilus). If Nautilus 43+ is already running, restart it with `nautilus -q` to pick up the extension; uninstall any prior `--user` install first so `~/.local/share` does not shadow `/usr/share`.
 - Current-user install (`./install.sh`): installs under `~/.local/lib/windshare/<channel>` with KDE Dolphin Service Menu, Cinnamon Nemo Action, XFCE Thunar Custom Action (preserving system defaults from `/etc/xdg/Thunar/uca.xml`), and a GNOME Nautilus Script fallback (under **Scripts**, including GNOME 42 and earlier) when no system Nautilus extension is installed.

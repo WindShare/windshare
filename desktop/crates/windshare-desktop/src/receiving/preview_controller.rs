@@ -556,36 +556,7 @@ impl Desktop {
         }
 
         match outcome {
-            FetchOutcome::Ready(DecodedPreview::Image {
-                image,
-                width,
-                height,
-                file_size,
-            }) => {
-                if let Some(active) = self.receive_ui.active_preview_mut() {
-                    active.content = PreviewContent::Image {
-                        image,
-                        width,
-                        height,
-                        file_size,
-                    };
-                    active.task = None;
-                }
-            }
-            FetchOutcome::Ready(DecodedPreview::Text { text, file_size }) => {
-                if let Some(active) = self.receive_ui.active_preview_mut() {
-                    tracing::debug!(
-                        event = "desktop.receive_preview_text_ready",
-                        session = std::process::id(),
-                        generation,
-                        extent = ?text.extent,
-                        display_bytes = text.display.len(),
-                        clipboard_bytes = text.clipboard.len(),
-                    );
-                    active.content = PreviewContent::Text { text, file_size };
-                    active.task = None;
-                }
-            }
+            FetchOutcome::Ready(decoded) => self.apply_ready_receive_preview(generation, decoded),
             FetchOutcome::Cancelled | FetchOutcome::Deferred => {
                 let closed_overlay = self.has_receive_preview_overlay();
                 self.clear_receive_preview(window, cx);
@@ -607,6 +578,37 @@ impl Desktop {
             }
         }
         cx.notify();
+    }
+
+    fn apply_ready_receive_preview(&mut self, generation: u64, decoded: DecodedPreview) {
+        let Some(active) = self.receive_ui.active_preview_mut() else {
+            return;
+        };
+        active.content = match decoded {
+            DecodedPreview::Image {
+                image,
+                width,
+                height,
+                file_size,
+            } => PreviewContent::Image {
+                image,
+                width,
+                height,
+                file_size,
+            },
+            DecodedPreview::Text { text, file_size } => {
+                tracing::debug!(
+                    event = "desktop.receive_preview_text_ready",
+                    session = std::process::id(),
+                    generation,
+                    extent = ?text.extent,
+                    display_bytes = text.display.len(),
+                    clipboard_bytes = text.clipboard.len(),
+                );
+                PreviewContent::Text { text, file_size }
+            }
+        };
+        active.task = None;
     }
 
     fn apply_failed_receive_preview(
