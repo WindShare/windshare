@@ -46,6 +46,12 @@ export function takeNotaryCredentials(env) {
   return notaryCredentials(takeCredentials(env, NOTARY_INPUTS));
 }
 
+export function takeLocalResumeCredentials(env) {
+  // Repeating the original local command may include the certificate. Recovery only needs the API key.
+  for (const name of CERTIFICATE_INPUTS) delete env[name];
+  return takeNotaryCredentials(env);
+}
+
 export function takeDistributionCredentials(env, distribution) {
   if (distribution === 'unnotarized') {
     takeCredentials(env, []);

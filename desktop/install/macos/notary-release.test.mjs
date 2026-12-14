@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { sha256File, verifyArtifactChecksum } from '../checksums.mjs';
-import { finalizeDiskImage } from './dmg.mjs';
+import { finalizeDiskImage } from './disk-image.mjs';
 import { completeNotarization, submitDiskImage } from './notarization.mjs';
-import { completeReleaseImage, submitReleaseImage } from './notary-release.mjs';
+import { completeSubmission, submitAndSaveImage } from './notary-submission.mjs';
 import { resolveNotarizationPlan } from './plan.mjs';
 
 const env = {
@@ -28,7 +28,7 @@ async function submission(t) {
   const output = join(root, 'assets');
   const calls = [];
   await writeFile(image, 'signed');
-  await submitReleaseImage(plan, image, directory, [], (command, args) => {
+  await submitAndSaveImage(plan, image, directory, [], (command, args) => {
     calls.push([command, args[0], args[1]]);
     assert.equal(args[2], join(directory, plan.imageName));
     assert.ok(!args.includes('--wait'));
@@ -61,7 +61,7 @@ test('a timeout and a network interruption resume the same signed bytes and orig
         calls.push([command, args[0]]);
       }
     };
-    const result = completeReleaseImage(plan, directory, output, notary, run);
+    const result = completeSubmission({ plan, directory, outputDir: output, notary }, run);
     if (reason) {
       await assert.rejects(result, reason);
       assert.deepEqual(await readdir(output), []);
@@ -105,7 +105,7 @@ for (const failure of ['stapler staple', 'stapler validate', 'codesign', 'hdiuti
       if (step === 'stapler staple') appendFileSync(args[2], '+ticket');
       if (step === failure && waits === 1) throw new Error('injected failure');
     };
-    const complete = () => completeReleaseImage(plan, directory, output, notary, run);
+    const complete = () => completeSubmission({ plan, directory, outputDir: output, notary }, run);
     await assert.rejects(complete(), /injected failure/u);
     assert.deepEqual(await readdir(output), []);
     assert.equal(await readFile(signed, 'utf8'), 'signed');
@@ -122,7 +122,7 @@ for (const failure of ['stapler staple', 'stapler validate', 'codesign', 'hdiuti
 test('wrong release, workflow, CPU, submission ID or image is rejected before contacting Apple', async t => {
   const { directory, output, path, receipt, signed } = await submission(t);
   let invocations = 0;
-  const resume = () => completeReleaseImage(plan, directory, output, notary, () => { invocations++; });
+  const resume = () => completeSubmission({ plan, directory, outputDir: output, notary }, () => { invocations++; });
   for (const [field, value] of Object.entries({
     version: 'v1.2.4', commitSha: 'b'.repeat(40), runId: '12346', arch: 'amd64', submissionId: 'invalid',
   })) {

@@ -74,6 +74,8 @@ The app and host library must have the same CPU architecture. Keep one matching 
 
 Both commands write a `.sha256` file per artifact by default. To use a manifest, set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST` for both commands. A shared output directory keeps the archive and DMG in the same manifest. For [notarized distribution](../docs/validation.md#release-workflow), pass `notarized` and supply the five Apple inputs only to the DMG command.
 
+If notarization times out, rerun the same command with the original archive and output directory. Only the three notary inputs are needed to resume. The signed image and receipt stay in `.<image-name>.notary/` until completion. If the archive changed or the receipt is missing, check `notarytool history` before moving that directory aside for a fresh submission.
+
 GitHub Releases publish one DMG per Mac architecture. Use the local tarball if you need the `windshare` (release) or `windshare-dev` (development) desktop launcher.
 
 | Scope | App folder | Launcher folder | Channel directory |

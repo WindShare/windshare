@@ -95,9 +95,11 @@ export function resolveNotarizationPlan(env) {
   }
   return {
     ...diskImagePlan(request, target, 'notarized', env),
-    version: env.WINDSHARE_RELEASE_VERSION,
-    commitSha: env.RELEASE_COMMIT_SHA,
-    runId: env.GITHUB_RUN_ID,
+    // GitHub preserves this identity across attempts, but not a fresh dispatch.
+    submissionIdentity: {
+      version: env.WINDSHARE_RELEASE_VERSION, commitSha: env.RELEASE_COMMIT_SHA,
+      arch: target.arch, runId: env.GITHUB_RUN_ID,
+    },
   };
 }
 

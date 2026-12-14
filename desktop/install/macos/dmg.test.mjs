@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import macosRelease from '../../../testdata/release/macos-dmg.json' with { type: 'json' };
 import { resolveDesktopPackagingPlan } from '../../package.mjs';
+import { sha256File, verifyArtifactChecksum, writeArtifactChecksums } from '../checksums.mjs';
+import { packageDiskImage } from './dmg.mjs';
 import { resolveMacosDiskImagePlan } from './plan.mjs';
-import { createDiskImage, finalizeDiskImage, verifyArchiveBundle } from './dmg.mjs';
+import { createDiskImage, finalizeDiskImage, verifyArchiveBundle } from './disk-image.mjs';
 import { takeDistributionCredentials, takeNotaryCredentials, withDistributionSigning } from './signing.mjs';
 
 const release = {
@@ -207,4 +210,60 @@ test('sign inside out and remove the keychain before submission, even if signing
       join(source, id.appName), 'create', image, 'delete-keychain',
     ]);
   }
+});
+
+test('local retries resume the original submission and preserve the in-place input manifest', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'windshare-local-notary-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: 'SHA256SUMS' };
+  const { archiveName } = plan('arm64', env).macosConfig.forPayload({}, () => 'arm64');
+  const imagePlan = resolveMacosDiskImagePlan({ profile: 'release', env }, 'notarized', [archiveName]);
+  const archive = join(dir, archiveName);
+  async function build(content) {
+    await writeFile(archive, content);
+    await writeArtifactChecksums(dir, imagePlan.checksumManifestName, [
+      { filename: archiveName, hash: await sha256File(archive) },
+    ]);
+  }
+  const id = 'a8cb0765-026e-4bbc-b601-4779ca53153e';
+  const events = [];
+  let waitAttempts = 0;
+  const tools = {
+    async prepare(plan, input, work) {
+      events.push('sign');
+      const image = join(work, plan.imageName);
+      await writeFile(image, 'signed');
+      return image;
+    },
+    run(command, args) {
+      if (args[0] === 'notarytool') {
+        events.push(args[1]);
+        if (args[1] === 'submit') return JSON.stringify({ id });
+        assert.equal(args[2], id);
+        if (++waitAttempts === 1) throw Object.assign(new Error('timeout'), { code: 124 });
+        return JSON.stringify({ id, status: 'Accepted' });
+      }
+      if (args[1] === 'staple') appendFileSync(args[2], '+ticket');
+    },
+  };
+  const run = (credentials = { ...inputs }) => packageDiskImage(imagePlan, dir, dir, credentials, tools);
+  await build('original');
+  await assert.rejects(run(), /timed out/u);
+  const checkpoint = join(dir, '.' + imagePlan.imageName + '.notary');
+  assert.deepEqual((await readdir(checkpoint)).sort(), ['submission.json', imagePlan.imageName]);
+  assert.equal(await readFile(join(checkpoint, imagePlan.imageName), 'utf8'), 'signed');
+  await assert.rejects(readFile(join(dir, imagePlan.imageName)), { code: 'ENOENT' });
+
+  await build('changed under the same name');
+  await assert.rejects(run(), /mismatch: archiveSha256/u);
+  await build('original');
+  const apiOnly = Object.fromEntries(Object.entries(inputs).filter(([name]) => name.startsWith('MACOS_NOTARY_')));
+  await run(apiOnly);
+  assert.deepEqual(events, ['sign', 'submit', 'wait', 'wait']);
+  assert.deepEqual(apiOnly, {});
+  await assert.rejects(readdir(checkpoint), { code: 'ENOENT' });
+  const final = join(dir, imagePlan.imageName);
+  assert.equal(await readFile(final, 'utf8'), 'signed+ticket');
+  await verifyArtifactChecksum(archive, imagePlan.checksumManifestName);
+  await verifyArtifactChecksum(final, imagePlan.checksumManifestName);
 });
