@@ -43,7 +43,7 @@ Correlate events across the session using:
 - `relay_authorization`: Per-relay official admission waits, denials, and anonymous-share exclusions across startup and recovery (`connection_generation`, `state`, `terminal`, optional `after_dial`/`duration_ms`/`failure`).
 - `relay_recovering`: Per-relay attempt state and failure; sender details include connection generation, fast/slow waiting, resume/publication mode, terminal disposition, and next delay.
 - `relay_lifecycle`: Connection and channel transitions, including heartbeat probe, acknowledgement, and failure with round, timeout, and elapsed wait (round trip for an acknowledgement, inbound silence for a failure).
-- `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation`, `runtime_decision`, `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
+- `filesystem_output`: Output ownership, `runtime_component`, `runtime_operation` (including `preflight_destination` for deferred missing destinations and `admit_destination` for immediate or late binding), `runtime_decision` (`deferred`/`admitted`/`materialized`/`rejected`), `failure_stage`, `destination_binding_reason`, `native_error_class`, and probed destination `capabilities` (`safe_publish`, `operation_recovery`).
 - `receive.selection_unmatched`: Shape resolution proved every requested `--only` path absent before creating an output operation (`missing_selection_count`).
 - `receive.output_recovery_decision`: Operation identity, retry/discard/exit choice, recovery reason, retention, and verified bytes across attempts.
 

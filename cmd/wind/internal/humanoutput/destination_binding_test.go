@@ -66,6 +66,18 @@ func TestDestinationBindingFailuresRenderSingleAuthoritativeErrorPerCommand(t *t
 			wantResume: `Output directory "/downloads/out" could not be read or written (I/O error). Check the disk and retry.`,
 		},
 		{
+			name:       "changed",
+			reason:     engine.DestinationBindingChanged,
+			wantGet:    `Output directory "/downloads/out" changed before it could be used. Verify the path and retry, or choose another directory with -o.`,
+			wantResume: `Output directory "/downloads/out" changed before it could be used. Verify the path and retry, or check -o.`,
+		},
+		{
+			name:       "invalid path",
+			reason:     engine.DestinationBindingInvalidPath,
+			wantGet:    `Output directory "/downloads/out" is not a valid directory path. Choose a valid directory path with -o.`,
+			wantResume: `Output directory "/downloads/out" is not a valid directory path. Check -o.`,
+		},
+		{
 			name:       "unclassified",
 			reason:     0,
 			wantGet:    `Output directory "/downloads/out" could not be used. Check that -o names a writable directory or a path where one can be created.`,

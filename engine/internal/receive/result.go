@@ -242,7 +242,8 @@ func settlePreparationFailure(step stepOutcome, failure Failure, contextErr erro
 		// share stops from masking the missing-path or inspection outcome.
 		stop = ShareStopUnconfirmed
 	}
-	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift {
+	if stop != ShareStopUnconfirmed && failure.Code == 0 && class != task.FailureUsage && class != task.FailureSourceDrift &&
+		failure.Destination == "" && !isLocalOutputCause(cause) {
 		failure = Failure{Code: FailureShareStopped, Cause: cause}
 		class = task.FailureNetwork
 	}

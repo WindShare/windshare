@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package output
+package containerfs
 
 import (
 	"errors"
@@ -15,7 +15,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const nativeSpellingBatchSize = 128
+const (
+	nativeSpellingBatchSize = 128
+	unixMaxComponentBytes   = 255
+)
 
 // A destination named through a final symlink is accepted only when the kernel
 // itself follows that link (respecting Linux fs.protected_symlinks). Every name
@@ -43,6 +46,65 @@ func resolveContainerTarget(
 	return resolved, followed, nil
 }
 
+type ancestorIdentity struct {
+	info os.FileInfo
+}
+
+// preflightAncestorTarget validates the nearest existing ancestor of a missing
+// destination read-only: symlinks resolve once via the kernel, and
+// access(W_OK|X_OK) catches common unwritable directories and read-only mounts
+// without creating probe files outside -o or requiring O_RDONLY on drop-box
+// parents (e.g. mode 0311). Full capability certification runs once materialized
+// and rolls back freshly created empty directories if certification fails.
+func preflightAncestorTarget(path string, info os.FileInfo) (string, ancestorIdentity, error) {
+	resolved, followed, err := resolveContainerTarget(path, info, os.Stat)
+	if err != nil {
+		return "", ancestorIdentity{}, err
+	}
+	if err := unix.Access(resolved, unix.W_OK|unix.X_OK); err != nil {
+		return "", ancestorIdentity{}, &os.PathError{Op: "access", Path: resolved, Err: err}
+	}
+	return resolved, ancestorIdentity{info: followed}, nil
+}
+
+func verifyDeferredAncestorIdentity(_ string, current os.FileInfo, expected ancestorIdentity) error {
+	if expected.info == nil || !os.SameFile(expected.info, current) {
+		return errors.Join(ErrUnsafeNamespace, ErrDestinationChanged)
+	}
+	return nil
+}
+
+func validateMissingContainerSegment(name string, _ bool) error {
+	if name == "" || len(name) > unixMaxComponentBytes {
+		return errors.Join(ErrNameRejected, unix.ENAMETOOLONG)
+	}
+	return nil
+}
+
+func isDeferredLink(_ string, info os.FileInfo) (bool, error) {
+	return info.Mode()&os.ModeSymlink != 0, nil
+}
+
+// classifyDeferredLeafOpenError refines an openDirHandle namespace rejection on
+// a deferred leaf so symlink replacements surface ErrDestinationChanged cleanly.
+// On Linux, open(O_DIRECTORY|O_NOFOLLOW) on a symlink returns ENOTDIR rather
+// than ELOOP, so inspect Lstat and strip the misleading ENOTDIR when a symlink
+// is present instead of reporting NotADirectory.
+func classifyDeferredLeafOpenError(path string, err error) error {
+	if !errors.Is(err, ErrUnsafeNamespace) || errors.Is(err, ErrDestinationChanged) {
+		return err
+	}
+	if errors.Is(err, unix.ELOOP) {
+		return errors.Join(err, ErrDestinationChanged)
+	}
+	if errors.Is(err, unix.ENOTDIR) {
+		if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return errors.Join(ErrUnsafeNamespace, ErrDestinationChanged)
+		}
+	}
+	return err
+}
+
 func openDirHandle(path string) (*Dir, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -65,11 +127,22 @@ func openVerifiedDirHandle(path string, expected os.FileInfo) (*Dir, error) {
 	return dir, nil
 }
 
-func openChildDir(parent *Dir, name string) (*Dir, error) {
+func dirFD(dir *Dir) (int, error) {
+	if dir == nil || dir.handle == nil {
+		return -1, fs.ErrClosed
+	}
+	return int(dir.handle.Fd()), nil
+}
+
+func OpenChildDir(parent *Dir, name string) (*Dir, error) {
 	if err := validName(name); err != nil {
 		return nil, err
 	}
-	fd, err := unix.Openat(int(parent.handle.Fd()), name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parentFD, err := dirFD(parent)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	runtime.KeepAlive(parent.handle)
 	if err != nil {
 		if isNativeNameRefusal(err) {
@@ -90,8 +163,12 @@ func openChildDir(parent *Dir, name string) (*Dir, error) {
 	return dir, nil
 }
 
-func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.File, error) {
+func OpenChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.File, error) {
 	if err := validName(name); err != nil {
+		return nil, err
+	}
+	parentFD, err := dirFD(parent)
+	if err != nil {
 		return nil, err
 	}
 	// Open existing entries non-blocking so a FIFO inside .windshare-tmp or the
@@ -106,7 +183,7 @@ func openChildFile(parent *Dir, name string, flags int, mode fs.FileMode) (*os.F
 	if clearNonblock {
 		openFlags |= unix.O_NONBLOCK
 	}
-	fd, err := unix.Openat(int(parent.handle.Fd()), name, openFlags, uint32(mode))
+	fd, err := unix.Openat(parentFD, name, openFlags, uint32(mode))
 	runtime.KeepAlive(parent.handle)
 	childPath := filepath.Join(parent.path, name)
 	if err != nil {
@@ -148,20 +225,20 @@ func inspectOpenFile(fd int, path string) error {
 	return nil
 }
 
-func openJournalHeaderFile(opDir *Dir) (*os.File, error) {
-	return openChildFile(opDir, journalFileName, os.O_RDONLY, 0)
+func OpenChildFileRetry(parent *Dir, name string, flags int, mode fs.FileMode, _ OpenRetryProfile) (*os.File, error) {
+	return OpenChildFile(parent, name, flags, mode)
 }
 
-func reopenJournalFile(opDir *Dir) (*os.File, error) {
-	return openChildFile(opDir, journalFileName, os.O_RDWR, privateFileMode)
-}
-
-func lstatChild(parent *Dir, name string) (EntryKind, uint64, error) {
+func LstatChild(parent *Dir, name string) (EntryKind, uint64, error) {
 	if err := validName(name); err != nil {
 		return 0, 0, err
 	}
+	parentFD, err := dirFD(parent)
+	if err != nil {
+		return 0, 0, err
+	}
 	var st unix.Stat_t
-	err := unix.Fstatat(int(parent.handle.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err = unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	runtime.KeepAlive(parent.handle)
 	if errors.Is(err, unix.ENOENT) {
 		return EntryAbsent, 0, nil
@@ -182,11 +259,15 @@ func lstatChild(parent *Dir, name string) (EntryKind, uint64, error) {
 	}
 }
 
-func mkdirChild(parent *Dir, name string, mode fs.FileMode) error {
+func MkdirChild(parent *Dir, name string, mode fs.FileMode) error {
 	if err := validName(name); err != nil {
 		return err
 	}
-	err := unix.Mkdirat(int(parent.handle.Fd()), name, uint32(mode))
+	parentFD, err := dirFD(parent)
+	if err != nil {
+		return err
+	}
+	err = unix.Mkdirat(parentFD, name, uint32(mode))
 	runtime.KeepAlive(parent.handle)
 	if err != nil {
 		if isNativeNameRefusal(err) {
@@ -200,15 +281,30 @@ func mkdirChild(parent *Dir, name string, mode fs.FileMode) error {
 	return nil
 }
 
-func removeChild(parent *Dir, name string, isDir bool) error {
+func removeEmptyDir(path string) error {
+	// Use rmdir(2) directly instead of os.Remove so rollback never unlinks a
+	// regular file or symlink that replaced a freshly created directory.
+	for {
+		err := unix.Rmdir(path)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
+func RemoveChild(parent *Dir, name string, isDir bool) error {
 	if err := ValidComponent(name); err != nil {
+		return err
+	}
+	parentFD, err := dirFD(parent)
+	if err != nil {
 		return err
 	}
 	flags := 0
 	if isDir {
 		flags = unix.AT_REMOVEDIR
 	}
-	err := unix.Unlinkat(int(parent.handle.Fd()), name, flags)
+	err = unix.Unlinkat(parentFD, name, flags)
 	runtime.KeepAlive(parent.handle)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
@@ -219,8 +315,12 @@ func removeChild(parent *Dir, name string, isDir bool) error {
 	return nil
 }
 
-func readDirNames(dir *Dir) ([]string, error) {
-	fd, err := unix.Openat(int(dir.handle.Fd()), ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+func ReadDirNames(dir *Dir) ([]string, error) {
+	parentFD, err := dirFD(dir)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.Openat(parentFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	runtime.KeepAlive(dir.handle)
 	if err != nil {
 		return nil, &os.PathError{Op: "openat", Path: dir.path, Err: err}
@@ -238,7 +338,7 @@ func syncDir(f *os.File) error {
 	return err
 }
 
-func acquireDirLock(root *Dir) (*DirLock, error) {
+func AcquireDirLock(root *Dir) (*DirLock, error) {
 	if root == nil || root.handle == nil {
 		return nil, fs.ErrClosed
 	}
@@ -298,24 +398,27 @@ func noReplaceError(err error) error {
 	return err
 }
 
-func replaceChild(dir *Dir, srcName, dstName string) error {
+func ReplaceChild(dir *Dir, srcName, dstName string) error {
 	if err := validName(srcName); err != nil {
 		return err
 	}
 	if err := validName(dstName); err != nil {
 		return err
 	}
-	fd := int(dir.handle.Fd())
-	err := unix.Renameat(fd, srcName, fd, dstName)
+	fd, err := dirFD(dir)
+	if err != nil {
+		return err
+	}
+	err = unix.Renameat(fd, srcName, fd, dstName)
 	runtime.KeepAlive(dir.handle)
 	return err
 }
 
-func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
+func (s *StagedFile) publishNoReplace(parent *Dir, name string) error {
 	return s.publishWithRename(parent, name, renameNoReplace)
 }
 
-func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int, string, int, string) error) error {
+func (s *StagedFile) publishWithRename(parent *Dir, name string, rename func(int, string, int, string) error) error {
 	var original unix.Stat_t
 	if err := unix.Fstat(int(s.file.Fd()), &original); err != nil {
 		return err
@@ -327,22 +430,30 @@ func (s *stagedFile) publishWithRename(parent *Dir, name string, rename func(int
 	// renameat operates on names. Check both sides of the syscall while the
 	// inode is pinned. A post-rename mismatch must never authorize unlinking
 	// the destination or issuing a delivery receipt.
-	err := rename(int(s.dir.handle.Fd()), s.name, int(parent.handle.Fd()), name)
+	srcFD, err := dirFD(s.dir)
+	if err != nil {
+		return err
+	}
+	dstFD, err := dirFD(parent)
+	if err != nil {
+		return err
+	}
+	err = rename(srcFD, s.name, dstFD, name)
 	runtime.KeepAlive(s.dir.handle)
 	runtime.KeepAlive(parent.handle)
 	if errors.Is(err, unix.ENOENT) {
-		return errors.Join(errStageDisplaced, err)
+		return errors.Join(ErrStageDisplaced, err)
 	}
 	if err != nil {
 		return err
 	}
 	if err := requireStageEntry(parent, name, &original); err != nil {
-		return errors.Join(errPublicationUnverified, err)
+		return errors.Join(ErrPublicationUnverified, err)
 	}
 	return nil
 }
 
-func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+func UnlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
 	var original unix.Stat_t
 	if err := unix.Fstat(int(expected.Fd()), &original); err != nil {
 		return err
@@ -351,21 +462,25 @@ func unlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
 	if err := requireStageEntry(dir, name, &original); err != nil {
 		return err
 	}
-	return removeChild(dir, name, false)
+	return RemoveChild(dir, name, false)
 }
 
 func requireStageEntry(dir *Dir, name string, original *unix.Stat_t) error {
+	fd, err := dirFD(dir)
+	if err != nil {
+		return err
+	}
 	var entry unix.Stat_t
-	err := unix.Fstatat(int(dir.handle.Fd()), name, &entry, unix.AT_SYMLINK_NOFOLLOW)
+	err = unix.Fstatat(fd, name, &entry, unix.AT_SYMLINK_NOFOLLOW)
 	runtime.KeepAlive(dir.handle)
 	if errors.Is(err, unix.ENOENT) {
-		return errStageDisplaced
+		return ErrStageDisplaced
 	}
 	if err != nil {
 		return &os.PathError{Op: "fstatat", Path: filepath.Join(dir.path, name), Err: err}
 	}
 	if entry.Mode&unix.S_IFMT != unix.S_IFREG || entry.Dev != original.Dev || entry.Ino != original.Ino {
-		return errStageDisplaced
+		return ErrStageDisplaced
 	}
 	return nil
 }
@@ -423,13 +538,14 @@ func classifyPlatformError(err error) (NativeErrorClass, bool) {
 	}
 }
 
-func classifyPlatformBindingError(err error, openingContainer bool) (DestinationBindingReason, bool) {
-	switch {
-	case openingContainer && errors.Is(err, unix.ENOTDIR):
-		return DestinationBindingNotADirectory, true
-	case errors.Is(err, unix.EROFS):
-		return DestinationBindingReadOnly, true
-	default:
-		return 0, false
-	}
+func isPlatformNotDirectoryError(err error) bool {
+	return errors.Is(err, unix.ENOTDIR)
+}
+
+func isPlatformReadOnlyFilesystemError(err error) bool {
+	return errors.Is(err, unix.EROFS)
+}
+
+func isPlatformInvalidPathError(error) bool {
+	return false
 }

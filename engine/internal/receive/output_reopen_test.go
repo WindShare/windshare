@@ -133,7 +133,7 @@ func TestResolveGetOutputOperationReopensBeforeShapeAndRefusesConcurrentLease(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := authority.BindDestination(ctx); err != nil {
+		if err := authority.PrepareDestination(ctx); err != nil {
 			_ = authority.Close()
 			t.Fatal(err)
 		}
@@ -180,7 +180,7 @@ func TestResolveGetOutputOperationReopensBeforeShapeAndRefusesConcurrentLease(t 
 		t.Fatalf("contending error=%v shape_calls=%d", err, contendingResolver.calls)
 	}
 	observation := getObservation{observationState: &observationState{}}
-	if result := reportGetOutputAdmissionFailure(observation, err); result != stepLocalFailure ||
+	if result := reportGetOutputAdmissionFailure(observation, "", err); result != stepLocalFailure ||
 		observation.failureSnapshot().Code != FailureOutputOperationAlreadyRunning {
 		t.Fatalf("matching operation lost its admission failure: %+v", observation.failureSnapshot())
 	}
@@ -347,7 +347,7 @@ func TestResolveGetOutputOperationStopsOnOwnedLookupStateBeforeShape(t *testing.
 				t.Fatalf("error=%v shape_calls=%d", err, resolver.calls)
 			}
 			observation := newObservation(task.Control{}, false, nil)
-			step := reportGetOutputAdmissionFailure(observation, err)
+			step := reportGetOutputAdmissionFailure(observation, "", err)
 			for _, cleanupErr := range []error{nil, errors.New("teardown cleanup failed")} {
 				settled := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{output: cleanupErr})
 				wantInspection := test.wantInspection || cleanupErr != nil
@@ -456,7 +456,7 @@ func TestResolveGetOutputOperationRejectsConcurrentAutomaticCreateDuringShapePro
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := authority.BindDestination(ctx); err != nil {
+		if err := authority.PrepareDestination(ctx); err != nil {
 			_ = authority.Close()
 			t.Fatal(err)
 		}
@@ -496,7 +496,7 @@ func TestResolveGetOutputOperationRejectsConcurrentAutomaticCreateDuringShapePro
 		t.Fatalf("second concurrent admission error = %v, want errGetOutputOperationAlreadyRunning", err)
 	}
 	observation := getObservation{observationState: &observationState{}}
-	if step := reportGetOutputAdmissionFailure(observation, err); step != stepLocalFailure ||
+	if step := reportGetOutputAdmissionFailure(observation, "", err); step != stepLocalFailure ||
 		observation.failureSnapshot().Code != FailureOutputOperationAlreadyRunning {
 		t.Fatalf("concurrent create failure projection = (step=%v, snapshot=%+v)", step, observation.failureSnapshot())
 	}

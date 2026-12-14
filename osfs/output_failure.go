@@ -43,6 +43,8 @@ const (
 	OutputDestinationBindingNoSpace               = output.DestinationBindingNoSpace
 	OutputDestinationBindingInUse                 = output.DestinationBindingInUse
 	OutputDestinationBindingIO                    = output.DestinationBindingIO
+	OutputDestinationBindingChanged               = output.DestinationBindingChanged
+	OutputDestinationBindingInvalidPath           = output.DestinationBindingInvalidPath
 )
 
 type OutputLookupKind = output.LookupKind

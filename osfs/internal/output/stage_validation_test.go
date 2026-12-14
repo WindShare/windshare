@@ -45,7 +45,7 @@ func setupPausedPartialFile(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel = testSelectionSpec(t, seed)
@@ -226,7 +226,7 @@ func TestResumeRejectsReplacedOrZeroedStageAndRedownloadsCleanly(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reopen.Close()
-			if err := reopen.BindDestination(ctx); err != nil {
+			if err := reopen.PrepareDestination(ctx); err != nil {
 				t.Fatal(err)
 			}
 			lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -319,7 +319,7 @@ func TestResumeRejectsOversizedStageWithoutPublishingTail(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer reopen.Close()
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -367,7 +367,7 @@ func TestResumeRejectsOversizedStageWithoutPublishingTail(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer reopen.Close()
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -435,7 +435,7 @@ func TestResumePreservesCheckpointAfterUncheckpointedWritesAndNonContiguousHoles
 			t.Fatal(err)
 		}
 		defer reopen.Close()
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -506,7 +506,7 @@ func TestResumePreservesCheckpointAfterUncheckpointedWritesAndNonContiguousHoles
 			t.Fatal(err)
 		}
 		defer reopen.Close()
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -586,7 +586,7 @@ func TestCommitRejectsExternallyResizedStageWithoutPublishing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := auth.BindDestination(ctx); err != nil {
+			if err := auth.PrepareDestination(ctx); err != nil {
 				t.Fatal(err)
 			}
 			sel := testSelectionSpec(t, tc.seed)
@@ -655,7 +655,7 @@ func TestCommitCollisionPreservesStageFingerprintForZeroRedownloadRetry(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -707,7 +707,7 @@ func TestCommitCollisionPreservesStageFingerprintForZeroRedownloadRetry(t *testi
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -766,7 +766,7 @@ func TestInvalidStagePreflightsDestinationCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -806,7 +806,7 @@ func TestSmallFileCommitCollisionSkipsPartialWhenStageCannotBeSampled(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -847,7 +847,7 @@ func TestSmallFileCommitCollisionSkipsPartialWhenStageCannotBeSampled(t *testing
 		t.Fatal(err)
 	}
 	// A stage truncated during a collision cannot supply the accepted ranges.
-	if err := tx.stage.file.Truncate(0); err != nil {
+	if err := tx.stage.File().Truncate(0); err != nil {
 		tx.mu.Unlock()
 		t.Fatal(err)
 	}

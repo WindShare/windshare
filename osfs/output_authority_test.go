@@ -12,7 +12,7 @@ import (
 
 func TestOutputAuthorityRejectsNilReceiver(t *testing.T) {
 	var authority *OutputAuthority
-	if err := authority.BindDestination(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
+	if err := authority.PrepareDestination(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
 		t.Fatalf("nil authority bind = %v, want invalid binding", err)
 	}
 	if _, err := authority.SelectOperation(
@@ -88,6 +88,8 @@ func TestOutputOutcomeVocabularyIsClosed(t *testing.T) {
 		{OutputDestinationBindingNoSpace, "no_space"},
 		{OutputDestinationBindingInUse, "in_use"},
 		{OutputDestinationBindingIO, "io"},
+		{OutputDestinationBindingChanged, "changed"},
+		{OutputDestinationBindingInvalidPath, "invalid_path"},
 	} {
 		if !reason.value.Valid() || reason.value.String() != reason.name {
 			t.Fatalf("destination binding reason %d = %q, want %q", reason.value, reason.value, reason.name)

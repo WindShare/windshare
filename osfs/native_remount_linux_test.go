@@ -123,7 +123,7 @@ func recoverRemountedOperation(t *testing.T, root, action string) {
 		t.Fatal(err)
 	}
 	defer authority.Close()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatalf("remount recovery admission: %v", err)
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)

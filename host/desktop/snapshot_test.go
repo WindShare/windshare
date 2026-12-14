@@ -650,4 +650,24 @@ func TestEngineFailureSeparatesMidTransferNoSpaceFromDestinationBindingWireValue
 		t.Fatalf("bind-time no-space wire failure = %+v, want engine_code=%q destination_binding=%q",
 			bindFailure, "destination_binding_failed", "no_space")
 	}
+
+	for _, tc := range []struct {
+		reason output.DestinationBindingReason
+		want   string
+	}{
+		{reason: output.DestinationBindingChanged, want: "changed"},
+		{reason: output.DestinationBindingInvalidPath, want: "invalid_path"},
+	} {
+		sealed, sealedOK := output.SealFailure(errors.New("bind failed"), output.FailureDiagnostic{
+			Stage:              output.FailureDestinationBinding,
+			DestinationBinding: tc.reason,
+		})
+		if !sealedOK {
+			t.Fatalf("SealFailure(%v) failed", tc.reason)
+		}
+		got := engineFailure("receive_failed", sealed)
+		if got.EngineCode != "destination_binding_failed" || got.DestinationBinding != tc.want {
+			t.Fatalf("engineFailure(%v) = %+v, want destination_binding=%q", tc.reason, got, tc.want)
+		}
+	}
 }

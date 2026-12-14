@@ -352,7 +352,7 @@ func TestPreparedSenderForwardsTransferActivityOnlyForContentDelivery(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := output.BindDestination(context.Background()); err != nil {
+	if err := output.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := output.SelectOperation(context.Background(), selection, receivecontract.AutomaticOperation())

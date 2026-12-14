@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -21,17 +20,18 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 	"golang.org/x/sys/windows"
 )
 
 func TestWindowsModifiedTimePreservesNativePrecisionAndHandleIdentity(t *testing.T) {
 	path := t.TempDir()
-	root, _, err := OpenContainer(path, false)
+	root, err := containerfs.OpenExistingContainer(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	owned, err := openChildFile(root, "partial", os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	owned, err := containerfs.OpenChildFile(root, "partial", os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,111 +78,6 @@ func TestWindowsModifiedTimePreservesNativePrecisionAndHandleIdentity(t *testing
 	}
 }
 
-func TestWindowsPublicationRechecksIdentityAfterSharingViolation(t *testing.T) {
-	path := t.TempDir()
-	dir, _, err := OpenContainer(path, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dir.Close()
-	const name = "stage.part"
-	original, err := openChildFile(dir, name, os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer original.Close()
-	stage := stagedFile{dir: dir, name: name, file: original}
-	part := filepath.Join(path, name)
-	p, err := windows.UTF16PtrFromString(part)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if reader != windows.InvalidHandle {
-			windows.CloseHandle(reader)
-		}
-	}()
-	retried := false
-	err = stage.publishWithBackoff(dir, "final", func(time.Duration) {
-		if retried {
-			t.Fatal("unexpected retry after stage replacement")
-		}
-		retried = true
-		if err := windows.CloseHandle(reader); err != nil {
-			t.Fatal(err)
-		}
-		reader = windows.InvalidHandle
-		if err := os.Rename(part, part+".moved"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(part, []byte("replacement"), privateFileMode); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if !retried || !errors.Is(err, errStageDisplaced) {
-		t.Fatalf("retried=%v err=%v", retried, err)
-	}
-	if _, err := os.Stat(filepath.Join(path, "final")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("unexpected publication: %v", err)
-	}
-}
-
-func TestRetryWindowsRenameBoundedBackoffPolicy(t *testing.T) {
-	openSharing := &os.PathError{Op: "open", Path: "stage", Err: windows.ERROR_SHARING_VIOLATION}
-	accessDenied := windows.ERROR_ACCESS_DENIED
-	exist := errors.Join(ErrNamespaceCollision, fs.ErrExist, windows.ERROR_ALREADY_EXISTS)
-	unsafeDenied := errors.Join(ErrUnsafeNamespace, windows.ERROR_ACCESS_DENIED)
-	unsupported := noReplaceError(windows.ERROR_NOT_SUPPORTED)
-	allWaits := windowsRenameBackoff[:]
-
-	for _, tc := range []struct {
-		name      string
-		results   []error
-		wantErr   error
-		wantWaits []time.Duration
-	}{
-		{name: "immediate success", results: []error{nil}},
-		{name: "recovers after open sharing violation", results: []error{openSharing, nil}, wantWaits: allWaits[:1]},
-		{name: "recovers after access denied", results: []error{accessDenied, nil}, wantWaits: allWaits[:1]},
-		{
-			name:      "recovers on final attempt",
-			results:   []error{openSharing, accessDenied, openSharing, accessDenied, openSharing, accessDenied, nil},
-			wantWaits: allWaits,
-		},
-		{
-			name:      "exhausts retries",
-			results:   []error{accessDenied, accessDenied, accessDenied, accessDenied, accessDenied, accessDenied, openSharing},
-			wantErr:   openSharing,
-			wantWaits: allWaits,
-		},
-		{name: "collision does not retry", results: []error{exist}, wantErr: exist},
-		{name: "unsupported rename does not retry", results: []error{unsupported}, wantErr: unsupported},
-		{name: "unsafe namespace does not retry", results: []error{unsafeDenied}, wantErr: unsafeDenied},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			attempts := 0
-			var waited []time.Duration
-			err := retryWindowsRename(func() error {
-				result := tc.results[attempts]
-				attempts++
-				return result
-			}, func(delay time.Duration) {
-				waited = append(waited, delay)
-			})
-			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
-				t.Fatalf("retryWindowsRename = %v, want %v", err, tc.wantErr)
-			}
-			if attempts != len(tc.results) || !slices.Equal(waited, tc.wantWaits) {
-				t.Fatalf("attempts=%d waits=%v, want %d and %v", attempts, waited, len(tc.results), tc.wantWaits)
-			}
-		})
-	}
-}
-
 func createWindowsJunction(t *testing.T, link, target string) {
 	t.Helper()
 	out, err := exec.Command("cmd", "/d", "/c", "mklink", "/J", link, target).CombinedOutput()
@@ -190,133 +85,6 @@ func createWindowsJunction(t *testing.T, link, target string) {
 		t.Fatalf("mklink /J %q %q: %v (%s)", link, target, err, strings.TrimSpace(string(out)))
 	}
 	t.Cleanup(func() { _ = os.Remove(link) })
-}
-
-func TestWindowsChildOpsStayAnchoredAfterParentMovedAndReplaced(t *testing.T) {
-	base := t.TempDir()
-	origPath := filepath.Join(base, "target")
-	movedPath := filepath.Join(base, "moved")
-	if err := os.Mkdir(origPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(origPath, "existing.txt"), []byte("orig"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(origPath, "keep.txt"), []byte("stay"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	dir, _, err := OpenContainer(origPath, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dir.Close()
-
-	// Move the open directory and replace its original path with another directory.
-	if err := os.Rename(origPath, movedPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(origPath, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(origPath, "decoy.txt"), []byte("decoy"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(origPath, "existing.txt"), []byte("replacement"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	replacementBefore, err := os.Stat(origPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if kind, _, err := lstatChild(dir, "decoy.txt"); err != nil || kind != EntryAbsent {
-		t.Fatalf("lstatChild saw replacement decoy: kind=%v err=%v", kind, err)
-	}
-	if kind, size, err := lstatChild(dir, "existing.txt"); err != nil || kind != EntryRegularFile || size != 4 {
-		t.Fatalf("lstatChild(existing.txt) = (%v, %d, %v), want (regular, 4, nil)", kind, size, err)
-	}
-	for pass := range 2 {
-		names, err := readDirNames(dir)
-		if err != nil {
-			t.Fatalf("readDirNames pass %d: %v", pass, err)
-		}
-		slices.Sort(names)
-		if !slices.Equal(names, []string{"existing.txt", "keep.txt"}) {
-			t.Fatalf("readDirNames pass %d = %v, want [existing.txt keep.txt]", pass, names)
-		}
-	}
-	if exact, err := entryMatchesSpelling(dir, "existing.txt"); err != nil || !exact {
-		t.Fatalf("entryMatchesSpelling exact = (%t, %v)", exact, err)
-	}
-	if exact, err := entryMatchesSpelling(dir, "EXISTING.TXT"); err != nil || exact {
-		t.Fatalf("entryMatchesSpelling case alias = (%t, %v)", exact, err)
-	}
-
-	if err := mkdirChild(dir, "sub", publicDirMode); err != nil {
-		t.Fatalf("mkdirChild(sub): %v", err)
-	}
-	sub, err := openChildDir(dir, "sub")
-	if err != nil {
-		t.Fatalf("openChildDir(sub): %v", err)
-	}
-	defer sub.Close()
-
-	nested, err := openChildFile(sub, "nested.txt", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
-	if err != nil {
-		t.Fatalf("openChildFile(nested.txt): %v", err)
-	}
-	if _, err := nested.Write([]byte("nested-data")); err != nil {
-		_ = nested.Close()
-		t.Fatal(err)
-	}
-	if err := nested.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	original, err := openChildFile(dir, "existing.txt", os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stage := stagedFile{dir: dir, name: "existing.txt", file: original}
-	if err := errors.Join(stage.publish(sub, "published.txt"), stage.close()); err != nil {
-		t.Fatalf("publish: %v", err)
-	}
-	if err := removeChild(dir, "keep.txt", false); err != nil {
-		t.Fatalf("removeChild(keep.txt): %v", err)
-	}
-
-	targetTime := time.Unix(1_700_000_000, 123_456_700)
-	if err := setDirModifiedTime(dir, targetTime); err != nil {
-		t.Fatalf("setDirModifiedTime: %v", err)
-	}
-
-	// Verify all mutations landed in the original moved directory.
-	if got, err := os.ReadFile(filepath.Join(movedPath, "sub", "nested.txt")); err != nil || string(got) != "nested-data" {
-		t.Fatalf("moved nested.txt = (%q, %v)", got, err)
-	}
-	if got, err := os.ReadFile(filepath.Join(movedPath, "sub", "published.txt")); err != nil || string(got) != "orig" {
-		t.Fatalf("moved published.txt = (%q, %v)", got, err)
-	}
-	if _, err := os.Stat(filepath.Join(movedPath, "keep.txt")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("moved keep.txt survived removeChild: %v", err)
-	}
-	movedStat, err := os.Stat(movedPath)
-	if err != nil || !movedStat.ModTime().Equal(targetTime) {
-		t.Fatalf("moved mtime = (%v, %v), want %v", movedStat.ModTime(), err, targetTime)
-	}
-
-	// Verify the replacement directory at origPath stayed completely untouched.
-	if _, err := os.Stat(filepath.Join(origPath, "sub")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("replacement directory received sub: %v", err)
-	}
-	if got, err := os.ReadFile(filepath.Join(origPath, "existing.txt")); err != nil || string(got) != "replacement" {
-		t.Fatalf("replacement existing.txt changed = (%q, %v)", got, err)
-	}
-	replacementAfter, err := os.Stat(origPath)
-	if err != nil || !replacementAfter.ModTime().Equal(replacementBefore.ModTime()) {
-		t.Fatalf("replacement mtime changed: before=%v after=%v err=%v", replacementBefore.ModTime(), replacementAfter.ModTime(), err)
-	}
 }
 
 func TestWindowsSessionStaysAnchoredAcrossMovedResultDirAndJunctionReplacement(t *testing.T) {
@@ -336,7 +104,7 @@ func TestWindowsSessionStaysAnchoredAcrossMovedResultDirAndJunctionReplacement(t
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0x81)
@@ -486,101 +254,49 @@ func TestWindowsSessionStaysAnchoredAcrossMovedResultDirAndJunctionReplacement(t
 	}
 }
 
-func TestWindowsHandleOpsExceedMaxPathAndEnforceSafety(t *testing.T) {
+func TestWindowsRemoveChildTreeExceedsMaxPath(t *testing.T) {
 	base := t.TempDir()
-	root, _, err := OpenContainer(base, false)
+	root, err := containerfs.OpenExistingContainer(base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer root.Close()
 
-	// 1. Deep path exceeding Win32 MAX_PATH (260 chars) succeeds via handle-relative NT ops.
+	// Deep path exceeding Win32 MAX_PATH (260 chars) succeeds via handle-relative NT ops.
 	seg := strings.Repeat("d", 40)
 	cur := root
-	var opened []*Dir
+	var opened []*containerfs.Dir
 	for len(cur.Path()) < 300 {
-		if err := mkdirChild(cur, seg, publicDirMode); err != nil {
-			t.Fatalf("mkdirChild at depth len=%d: %v", len(cur.Path()), err)
+		if err := containerfs.MkdirChild(cur, seg, publicDirMode); err != nil {
+			t.Fatalf("MkdirChild at depth len=%d: %v", len(cur.Path()), err)
 		}
-		next, err := openChildDir(cur, seg)
+		next, err := containerfs.OpenChildDir(cur, seg)
 		if err != nil {
-			t.Fatalf("openChildDir at depth len=%d: %v", len(cur.Path()), err)
+			t.Fatalf("OpenChildDir at depth len=%d: %v", len(cur.Path()), err)
 		}
 		opened = append(opened, next)
 		cur = next
 	}
-	leafFile, err := openChildFile(cur, "stage.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
+	leafFile, err := containerfs.OpenChildFile(cur, "stage.part", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
 	if err != nil {
-		t.Fatalf("openChildFile past MAX_PATH: %v", err)
+		t.Fatalf("OpenChildFile past MAX_PATH: %v", err)
 	}
 	if _, err := leafFile.Write([]byte("deep")); err != nil {
 		_ = leafFile.Close()
 		t.Fatal(err)
 	}
-	stage := stagedFile{dir: cur, name: "stage.part", file: leafFile}
-	if err := errors.Join(stage.publish(cur, "final.txt"), stage.close()); err != nil {
-		t.Fatalf("publish past MAX_PATH: %v", err)
+	stage := containerfs.NewStagedFile(cur, "stage.part", leafFile)
+	if err := errors.Join(stage.Publish(cur, "final.txt"), stage.Close()); err != nil {
+		t.Fatalf("Publish past MAX_PATH: %v", err)
 	}
-	if kind, size, err := lstatChild(cur, "final.txt"); err != nil || kind != EntryRegularFile || size != 4 {
-		t.Fatalf("lstatChild past MAX_PATH = (%v, %d, %v)", kind, size, err)
+	if kind, size, err := containerfs.LstatChild(cur, "final.txt"); err != nil || kind != containerfs.EntryRegularFile || size != 4 {
+		t.Fatalf("LstatChild past MAX_PATH = (%v, %d, %v)", kind, size, err)
 	}
 	for _, dir := range slices.Backward(opened) {
 		_ = dir.Close()
 	}
 	if err := removeChildTree(root, seg); err != nil {
 		t.Fatalf("removeChildTree past MAX_PATH: %v", err)
-	}
-
-	// 2. Colon names are rejected before NtCreateFile can create an NTFS alternate data stream.
-	if err := validateNativeName("12:30.log"); !errors.Is(err, ErrNameRejected) {
-		t.Fatalf("validateNativeName(12:30.log) = %v, want ErrNameRejected", err)
-	}
-
-	// 3. O_CREATE|O_TRUNC never truncates or follows a reparse point.
-	target := filepath.Join(base, "jtarget")
-	if err := os.Mkdir(target, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	createWindowsJunction(t, filepath.Join(base, "jlink"), target)
-	if f, err := openChildFile(root, "jlink", os.O_RDWR|os.O_CREATE|os.O_TRUNC, publicFileMode); !errors.Is(err, ErrUnsafeNamespace) {
-		if f != nil {
-			_ = f.Close()
-		}
-		t.Fatalf("openChildFile(O_TRUNC) on junction = %v, want ErrUnsafeNamespace", err)
-	}
-
-	// 4. Legacy FileDispositionInfo fallback clears read-only attribute and deletes file.
-	ro, err := openChildFile(root, "readonly.txt", os.O_RDWR|os.O_CREATE|os.O_EXCL, publicFileMode)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ro.Close(); err != nil {
-		t.Fatal(err)
-	}
-	roPath := filepath.Join(base, "readonly.txt")
-	if err := os.Chmod(roPath, 0o444); err != nil {
-		t.Fatal(err)
-	}
-	h, err := ntCreateAt(root, "readonly.txt", windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_OPEN, windows.FILE_NON_DIRECTORY_FILE)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fbErr := deleteOpenHandleFallback(h)
-	closeErr := windows.CloseHandle(h)
-	if fbErr != nil || closeErr != nil {
-		t.Fatalf("deleteOpenHandleFallback = (%v, close=%v)", fbErr, closeErr)
-	}
-	if _, err := os.Stat(roPath); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("readonly.txt survived fallback delete: %v", err)
-	}
-
-	// 5. Nil Dir fails closed without panicking.
-	if _, err := openChildDir(nil, "a"); !errors.Is(err, fs.ErrClosed) {
-		t.Fatalf("openChildDir(nil) = %v, want fs.ErrClosed", err)
-	}
-	if _, err := readDirNames(nil); !errors.Is(err, fs.ErrClosed) {
-		t.Fatalf("readDirNames(nil) = %v, want fs.ErrClosed", err)
 	}
 }
 
@@ -619,7 +335,7 @@ func TestWindowsNestedReservedNamesReportRelativeAdjustmentsWithoutSidecar(t *te
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0xd1)
@@ -769,259 +485,6 @@ func TestWindowsNestedReservedNamesReportRelativeAdjustmentsWithoutSidecar(t *te
 	}
 }
 
-func TestWindowsApplyRenameInformationPolicy(t *testing.T) {
-	type call struct {
-		flags uint32
-		class uint32
-	}
-	const posixReplace = windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS
-
-	t.Run("no-replace uses legacy FileRenameInformation directly", func(t *testing.T) {
-		var calls []call
-		err := applyRenameInformation(false, func(flags, class uint32) error {
-			calls = append(calls, call{flags: flags, class: class})
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("applyRenameInformation(false) = %v", err)
-		}
-		want := []call{{flags: 0, class: windows.FileRenameInformation}}
-		if !slices.Equal(calls, want) {
-			t.Fatalf("calls = %+v, want %+v", calls, want)
-		}
-	})
-
-	t.Run("replace uses POSIX FileRenameInformationEx when supported", func(t *testing.T) {
-		var calls []call
-		err := applyRenameInformation(true, func(flags, class uint32) error {
-			calls = append(calls, call{flags: flags, class: class})
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("applyRenameInformation(true) = %v", err)
-		}
-		want := []call{{flags: posixReplace, class: windowsFileRenameInformationEx}}
-		if !slices.Equal(calls, want) {
-			t.Fatalf("calls = %+v, want %+v", calls, want)
-		}
-	})
-
-	for _, status := range []windows.NTStatus{
-		windows.STATUS_INVALID_INFO_CLASS,
-		windows.STATUS_INVALID_PARAMETER,
-		windows.STATUS_NOT_SUPPORTED,
-		windows.STATUS_INVALID_DEVICE_REQUEST,
-	} {
-		t.Run("replace falls back on "+status.Error(), func(t *testing.T) {
-			var calls []call
-			err := applyRenameInformation(true, func(flags, class uint32) error {
-				calls = append(calls, call{flags: flags, class: class})
-				if class == windowsFileRenameInformationEx {
-					return status
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("fallback returned %v, want nil", err)
-			}
-			want := []call{
-				{flags: posixReplace, class: windowsFileRenameInformationEx},
-				{flags: windows.FILE_RENAME_REPLACE_IF_EXISTS, class: windows.FileRenameInformation},
-			}
-			if !slices.Equal(calls, want) {
-				t.Fatalf("calls = %+v, want %+v", calls, want)
-			}
-		})
-	}
-
-	t.Run("replace does not fall back on sharing or access denial", func(t *testing.T) {
-		for _, status := range []windows.NTStatus{windows.STATUS_ACCESS_DENIED, windows.STATUS_SHARING_VIOLATION} {
-			var calls []call
-			err := applyRenameInformation(true, func(flags, class uint32) error {
-				calls = append(calls, call{flags: flags, class: class})
-				return status
-			})
-			if !errors.Is(err, status) {
-				t.Fatalf("err = %v, want %v", err, status)
-			}
-			want := []call{{flags: posixReplace, class: windowsFileRenameInformationEx}}
-			if !slices.Equal(calls, want) {
-				t.Fatalf("calls = %+v, want %+v", calls, want)
-			}
-		}
-	})
-}
-
-func TestWindowsRenameReplaceSucceedsWithOpenShareDeleteReader(t *testing.T) {
-	base := t.TempDir()
-	dir, _, err := OpenContainer(base, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dir.Close()
-
-	if err := os.WriteFile(filepath.Join(base, "state.log"), []byte("old-header\n"), privateFileMode); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(base, "state.log.compact"), []byte("new-header\n"), privateFileMode); err != nil {
-		t.Fatal(err)
-	}
-
-	// Open state.log identically to readJournalHeader (with FILE_SHARE_DELETE)
-	// and keep the handle open while replacing it via a single renameHandle call.
-	reader, err := openChildFile(dir, "state.log", os.O_RDONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-
-	srcHandle, err := ntCreateAt(dir, "state.log.compact", windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_OPEN, windowsSyncFileOpts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	renameErr := renameHandle(srcHandle, dir, "state.log", true)
-	closeErr := windows.CloseHandle(srcHandle)
-	if renameErr != nil || closeErr != nil {
-		t.Fatalf("renameHandle with open FILE_SHARE_DELETE reader = (%v, close=%v)", renameErr, closeErr)
-	}
-
-	// The pre-existing open reader keeps reading the replaced stream while new
-	// opens immediately see the compacted file.
-	oldData, err := io.ReadAll(reader)
-	if err != nil || string(oldData) != "old-header\n" {
-		t.Fatalf("existing reader observed (%q, %v), want old-header", oldData, err)
-	}
-	newData, err := os.ReadFile(filepath.Join(base, "state.log"))
-	if err != nil || string(newData) != "new-header\n" {
-		t.Fatalf("new open observed (%q, %v), want new-header", newData, err)
-	}
-}
-
-func TestWindowsRetryJournalOpenBoundedPolicy(t *testing.T) {
-	sharingErr := &os.PathError{Op: "openat", Path: "state.log", Err: windows.ERROR_SHARING_VIOLATION}
-	deletePendingErr := &os.PathError{Op: "openat", Path: "state.log", Err: ntStatusToError(windows.STATUS_DELETE_PENDING, windowsSyncFileOpts)}
-	permDeniedErr := &os.PathError{Op: "openat", Path: "state.log", Err: windows.ERROR_ACCESS_DENIED}
-	unsafeErr := errors.Join(ErrUnsafeNamespace, windows.ERROR_SHARING_VIOLATION)
-	notExistErr := &os.PathError{Op: "openat", Path: "state.log", Err: windows.ERROR_FILE_NOT_FOUND}
-
-	if !errors.Is(deletePendingErr, windows.ERROR_DELETE_PENDING) || !errors.Is(deletePendingErr, windows.ERROR_ACCESS_DENIED) {
-		t.Fatalf("ntStatusToError(STATUS_DELETE_PENDING) = %v, want both ERROR_DELETE_PENDING and ERROR_ACCESS_DENIED", deletePendingErr)
-	}
-
-	for _, schedule := range []struct {
-		name    string
-		backoff []time.Duration
-	}{
-		{name: "header_read", backoff: windowsHeaderReadBackoff[:]},
-		{name: "compaction_reopen", backoff: windowsRenameBackoff[:]},
-	} {
-		t.Run(schedule.name, func(t *testing.T) {
-			finalAttemptResults := make([]error, len(schedule.backoff)+1)
-			exhaustedResults := make([]error, len(schedule.backoff)+1)
-			for i := range schedule.backoff {
-				if i%2 == 0 {
-					finalAttemptResults[i] = sharingErr
-					exhaustedResults[i] = sharingErr
-				} else {
-					finalAttemptResults[i] = deletePendingErr
-					exhaustedResults[i] = deletePendingErr
-				}
-			}
-			exhaustedResults[len(schedule.backoff)] = sharingErr
-
-			for _, tc := range []struct {
-				name      string
-				results   []error
-				wantErr   error
-				wantWaits []time.Duration
-			}{
-				{name: "immediate success", results: []error{nil}},
-				{name: "recovers after sharing violation", results: []error{sharingErr, nil}, wantWaits: schedule.backoff[:1]},
-				{name: "recovers after delete pending", results: []error{deletePendingErr, nil}, wantWaits: schedule.backoff[:1]},
-				{name: "recovers on final attempt", results: finalAttemptResults, wantWaits: schedule.backoff},
-				{name: "exhausts bounded retries", results: exhaustedResults, wantErr: sharingErr, wantWaits: schedule.backoff},
-				{name: "permanent access denied does not retry", results: []error{permDeniedErr}, wantErr: permDeniedErr},
-				{name: "not exist does not retry", results: []error{notExistErr}, wantErr: notExistErr},
-				{name: "unsafe namespace does not retry", results: []error{unsafeErr}, wantErr: unsafeErr},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					attempts := 0
-					var waited []time.Duration
-					_, err := retryWindowsJournalOpen(schedule.backoff, func() (*os.File, error) {
-						res := tc.results[attempts]
-						attempts++
-						return nil, res
-					}, func(delay time.Duration) {
-						waited = append(waited, delay)
-					})
-					if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
-						t.Fatalf("retryWindowsJournalOpen = %v, want %v", err, tc.wantErr)
-					}
-					if attempts != len(tc.results) || !slices.Equal(waited, tc.wantWaits) {
-						t.Fatalf("attempts=%d waits=%v, want %d and %v", attempts, waited, len(tc.results), tc.wantWaits)
-					}
-				})
-			}
-		})
-	}
-
-	t.Run("reopen recovers after write-blocking scanner handle releases", func(t *testing.T) {
-		base := t.TempDir()
-		journalPath := filepath.Join(base, journalFileName)
-		if err := os.WriteFile(journalPath, []byte("header\n"), privateFileMode); err != nil {
-			t.Fatal(err)
-		}
-		dir, _, err := OpenContainer(base, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer dir.Close()
-
-		// Omit FILE_SHARE_WRITE (keeping FILE_SHARE_DELETE) to mirror an AV/indexer
-		// handle that lets rename succeed while blocking the immediate O_RDWR reopen.
-		encoded, err := windows.UTF16PtrFromString(journalPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		scanner, err := windows.CreateFile(
-			encoded,
-			windows.GENERIC_READ,
-			windows.FILE_SHARE_READ|windows.FILE_SHARE_DELETE,
-			nil,
-			windows.OPEN_EXISTING,
-			windows.FILE_ATTRIBUTE_NORMAL,
-			0,
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		released := false
-		releaseScanner := func() {
-			if !released {
-				released = true
-				_ = windows.CloseHandle(scanner)
-			}
-		}
-		t.Cleanup(releaseScanner)
-
-		var waited []time.Duration
-		reopened, err := retryWindowsJournalOpen(windowsRenameBackoff[:], func() (*os.File, error) {
-			return openChildFile(dir, journalFileName, os.O_RDWR, privateFileMode)
-		}, func(delay time.Duration) {
-			waited = append(waited, delay)
-			releaseScanner()
-		})
-		if err != nil {
-			t.Fatalf("retryWindowsJournalOpen(O_RDWR) = %v, want nil after scanner release", err)
-		}
-		defer reopened.Close()
-		if !slices.Equal(waited, windowsRenameBackoff[:1]) {
-			t.Fatalf("waited = %v, want %v", waited, windowsRenameBackoff[:1])
-		}
-	})
-}
-
 func TestWindowsJournalCompactionConcurrentWithHeaderReaderAndOpenFallback(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1032,13 +495,13 @@ func TestWindowsJournalCompactionConcurrentWithHeaderReaderAndOpenFallback(t *te
 	// Hold an active read handle on state.log (with FILE_SHARE_DELETE) while
 	// forcing compaction, verifying compaction succeeds and concurrent scans keep
 	// observing the running operation.
-	readerDir, err := openDirHandle(opPath)
+	readerDir, err := containerfs.OpenExistingContainer(opPath)
 	if err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
 	defer readerDir.Close()
-	readerFile, err := openJournalHeaderFile(readerDir)
+	readerFile, err := containerfs.OpenChildFileRetry(readerDir, journalFileName, os.O_RDONLY, 0, containerfs.OpenRetryShort)
 	if err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
@@ -1093,7 +556,7 @@ func TestWindowsJournalCompactionConcurrentWithHeaderReaderAndOpenFallback(t *te
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())

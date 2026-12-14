@@ -43,7 +43,7 @@ func openLargeFileTransactionWithClockForTest(
 	if now != nil {
 		auth.now = now
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func reopenReusableRangesForTest(
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())

@@ -132,7 +132,7 @@ func TestExplicitResumeNeverCreatesMissingOperation(t *testing.T) {
 		t.Fatalf("missing resume: %v events=%v shape=%d", err, events, resolver.calls)
 	}
 	observation, _ := newTestObservation(t)
-	step := reportGetOutputAdmissionFailure(observation, err)
+	step := reportGetOutputAdmissionFailure(observation, "", err)
 	completed := settlePreparationFailure(step, observation.failureSnapshot(), nil, cleanupErrors{})
 	failure, ok := errors.AsType[Failure](completed.Err)
 	if !ok || failure.Code != FailureRetainedOutputMissing || completed.FailureClass != task.FailureLocal || !errors.Is(completed.Err, ErrRetainedOutputMissing) {

@@ -49,9 +49,10 @@ func (a *runner) prepareGetOutput(
 	observation getObservation,
 ) (getOutputPreparation, stepOutcome) {
 	outputRoot := request.outDir
-	// Starting the command certifies the caller-provided container. The operation
-	// identity is resolved later, after selection is frozen, so a repeated command
-	// can reopen exactly one compatible owned reservation.
+	// Starting the command binds an existing container or preflights a missing
+	// creatable one before connecting. Operation identity is resolved later,
+	// after selection is frozen, and deferred destinations materialize and
+	// certify immediately before creating operation state.
 	factory := a.getOutputFactory
 	if factory == nil {
 		return getOutputPreparation{}, observation.fail(stepInvalidRequest, ErrMissingOutputFactory)
@@ -69,7 +70,7 @@ func (a *runner) prepareGetOutput(
 	if authority == nil {
 		return getOutputPreparation{}, observation.fail(stepLocalFailure, errGetOutputAdapterContract)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		observation.recordOutputCleanup(authority.Close())
 		return getOutputPreparation{}, observation.failDestination(stepLocalFailure, outputRoot, err)
 	}
@@ -359,11 +360,11 @@ func (a *runner) buildGetTransferJob(
 		if sessionID := currentProtocolSessionID(dependencies, runtime); !sessionID.IsZero() {
 			observation.session = sessionID
 		}
-		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, err)
+		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, output.displayRoot, err)
 	}
 	destination, adjusted, err := getOperationDestination(output.displayRoot, admission.operation)
 	if err != nil {
-		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, err)
+		return nil, getOutputOperation{}, "", false, reportGetOutputAdmissionFailure(observation, output.displayRoot, err)
 	}
 	var identity [receivecontract.StableIdentityBytes]byte
 	_, err = io.ReadFull(a.control.Random, identity[:])
@@ -564,7 +565,7 @@ func currentProtocolSessionID(
 	return protocolsession.ProtocolSessionID{}
 }
 
-func reportGetOutputAdmissionFailure(observation getObservation, err error) stepOutcome {
+func reportGetOutputAdmissionFailure(observation getObservation, displayRoot string, err error) stepOutcome {
 	if unmatched, ok := errors.AsType[*ordinaryoutput.UnmatchedSelectionError](err); ok && unmatched != nil {
 		if observation.control.Diagnostics.Enabled() {
 			record := diagnostics.New("receive.selection_unmatched", diagnostics.Fields{
@@ -609,6 +610,9 @@ func reportGetOutputAdmissionFailure(observation getObservation, err error) step
 			); faultErr == nil {
 				return observation.failFault(stepSourceDrift, fault, err)
 			}
+		}
+		if diag, ok := output.FindDiagnostic(err); ok && diag.Stage == output.FailureDestinationBinding {
+			return observation.failDestination(stepLocalFailure, displayRoot, err)
 		}
 		return observation.fail(stepLocalFailure, err)
 	}

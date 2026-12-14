@@ -91,6 +91,8 @@ const (
 	DestinationBindingNoSpace               = output.DestinationBindingNoSpace
 	DestinationBindingInUse                 = output.DestinationBindingInUse
 	DestinationBindingIO                    = output.DestinationBindingIO
+	DestinationBindingChanged               = output.DestinationBindingChanged
+	DestinationBindingInvalidPath           = output.DestinationBindingInvalidPath
 )
 
 type InvalidNameReason = catalog.InvalidNameReason

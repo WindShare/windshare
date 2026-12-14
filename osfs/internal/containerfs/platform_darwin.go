@@ -1,6 +1,6 @@
 //go:build darwin
 
-package output
+package containerfs
 
 import (
 	"fmt"
@@ -27,7 +27,7 @@ func stablePublicationFilesystem(fsType string) bool {
 	}
 }
 
-func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
+func NativePublicationIdentity(file *os.File) (NativeObjectID, error) {
 	defer runtime.KeepAlive(file)
 	fd := int(file.Fd())
 	var volume unix.Statfs_t
@@ -45,19 +45,23 @@ func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
 		return "", nil
 	}
 	// On macOS setting an older modification date may also move birth time.
-	return formatNativeObjectID(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
+	return FormatNativeObjectID(fmt.Sprintf("darwin:%x:%x", st.Ino, st.Gen)), nil
 }
 
-func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
-	return numberedRootIdentity(dir.fileNumber), nil
+func DirPersistentIdentity(dir *Dir) (DirIdentity, error) {
+	return NumberedDirIdentity(dir.fileNumber), nil
 }
 
 func renameNoReplace(from int, old string, to int, name string) error {
 	return noReplaceError(unix.RenameatxNp(from, old, to, name, unix.RENAME_EXCL))
 }
 
-func entryMatchesSpelling(parent *Dir, name string) (exact bool, resultErr error) {
-	fd, err := unix.Openat(int(parent.handle.Fd()), name, unix.O_EVTONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+func EntryMatchesSpelling(parent *Dir, name string) (exact bool, resultErr error) {
+	parentFD, err := dirFD(parent)
+	if err != nil {
+		return false, err
+	}
+	fd, err := unix.Openat(parentFD, name, unix.O_EVTONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	runtime.KeepAlive(parent.handle)
 	if err != nil {
 		return false, err

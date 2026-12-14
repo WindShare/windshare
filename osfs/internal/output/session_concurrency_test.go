@@ -574,7 +574,7 @@ func TestSessionPauseTreeConcurrentFileSettlementSucceedsCleanly(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reopen.Close()
-				if err := reopen.BindDestination(ctx); err != nil {
+				if err := reopen.PrepareDestination(ctx); err != nil {
 					t.Fatal(err)
 				}
 				lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -618,7 +618,7 @@ func TestSessionPauseTreeConcurrentFileSettlementSucceedsCleanly(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reopen.Close()
-				if err := reopen.BindDestination(ctx); err != nil {
+				if err := reopen.PrepareDestination(ctx); err != nil {
 					t.Fatal(err)
 				}
 				lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -656,7 +656,7 @@ func TestSessionPauseTreeConcurrentFileSettlementSucceedsCleanly(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reopen.Close()
-				if err := reopen.BindDestination(ctx); err != nil {
+				if err := reopen.PrepareDestination(ctx); err != nil {
 					t.Fatal(err)
 				}
 				lookup, err := reopen.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())

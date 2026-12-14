@@ -43,7 +43,7 @@ func openPublicOrdinaryOperation(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(context.Background()); err != nil {
+	if err := authority.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)
@@ -81,7 +81,7 @@ func openPublicOrdinaryOperation(
 
 func TestOutputAuthorityLifecycleAndNilGuards(t *testing.T) {
 	var nilAuthority *OutputAuthority
-	if err := nilAuthority.BindDestination(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
+	if err := nilAuthority.PrepareDestination(context.Background()); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
 		t.Fatalf("nil bind error = %v", err)
 	}
 	if _, err := nilAuthority.SelectOperation(

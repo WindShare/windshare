@@ -370,6 +370,10 @@ func destinationBindingCause(failure engine.Failure, existingOnly bool) string {
 		return subject + " is in use by another program."
 	case engine.DestinationBindingIO:
 		return subject + " could not be read or written (I/O error)."
+	case engine.DestinationBindingChanged:
+		return subject + " changed before it could be used."
+	case engine.DestinationBindingInvalidPath:
+		return subject + " is not a valid directory path."
 	default:
 		return subject + " could not be used."
 	}
@@ -414,6 +418,16 @@ func destinationBindingAdvice(reason engine.DestinationBindingReason, existingOn
 			return "Check the disk and retry."
 		}
 		return "Check the disk, or choose another directory with -o."
+	case engine.DestinationBindingChanged:
+		if existingOnly {
+			return "Verify the path and retry, or check -o."
+		}
+		return "Verify the path and retry, or choose another directory with -o."
+	case engine.DestinationBindingInvalidPath:
+		if existingOnly {
+			return "Check -o."
+		}
+		return "Choose a valid directory path with -o."
 	default:
 		if existingOnly {
 			return "Check that -o names an existing writable directory."
