@@ -22,7 +22,7 @@ func (c *observedManualClock) Now() time.Time {
 
 func TestRevisionExpiryReadsManualClockOnlyOnDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		clock := &observedManualClock{testClock: testClock{now: time.Unix(100, 0)}}
+		clock := &observedManualClock{now: time.Unix(100, 0)}
 		file, record := fileRecord(t, 1)
 		stable := &testStableFile{data: []byte{1}}
 		store := newRevisionStore(t, &testRevisionSource{files: []*testStableFile{stable}}, clock, nil, file, record)
