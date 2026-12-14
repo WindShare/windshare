@@ -432,6 +432,63 @@ fn config_failure_localizes_validation_reasons_and_sanitizes_paths() {
 }
 
 #[test]
+fn config_failure_localizes_relay_and_frontend_port_reasons() {
+    for (kind, field, reason, en_want, zh_want) in [
+        (
+            ConfigFailureKind::InvalidRelay,
+            Some("profiles[0].url"),
+            ConfigFailureReason::RelayEmptyPort,
+            "Port cannot be empty",
+            "端口不能为空",
+        ),
+        (
+            ConfigFailureKind::InvalidFrontend,
+            None,
+            ConfigFailureReason::FrontendEmptyPort,
+            "Port cannot be empty",
+            "端口不能为空",
+        ),
+        (
+            ConfigFailureKind::InvalidRelay,
+            Some("profiles[0].url"),
+            ConfigFailureReason::RelayInvalidPort,
+            "Port must be between 1 and 65535",
+            "端口号必须在 1 到 65535 之间",
+        ),
+        (
+            ConfigFailureKind::InvalidFrontend,
+            None,
+            ConfigFailureReason::FrontendInvalidPort,
+            "Port must be between 1 and 65535",
+            "端口号必须在 1 到 65535 之间",
+        ),
+    ] {
+        let failure = ConfigFailure {
+            operation: ConfigAccessOp::Load,
+            kind,
+            origin: ConfigPathOrigin::Default,
+            path: Some(r"C:\Users\张三\config.json".into()),
+            field: field.map(str::to_owned),
+            member: None,
+            reason: Some(reason),
+            reason_arg: None,
+        };
+        assert!(
+            Language::English
+                .config_failure_error(&failure)
+                .contains(en_want),
+            "{reason:?}"
+        );
+        assert!(
+            Language::SimplifiedChinese
+                .config_failure_error(&failure)
+                .contains(zh_want),
+            "{reason:?}"
+        );
+    }
+}
+
+#[test]
 fn priority_time_formats_hours_minutes_and_seconds() {
     for (seconds, english, chinese) in [
         (0, "0s", "0 秒"),

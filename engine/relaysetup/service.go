@@ -113,6 +113,9 @@ func wait(ctx context.Context, duration time.Duration) error {
 	}
 }
 func (service *Service) Run(ctx context.Context, request Request, progress func(Progress)) (result Result, resultErr error) {
+	if err := validateSetupRequest(request); err != nil {
+		return Result{}, err
+	}
 	ctx, finish, err := service.begin(ctx, request.URL)
 	if err != nil {
 		return Result{}, err
