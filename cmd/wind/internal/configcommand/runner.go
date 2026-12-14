@@ -33,6 +33,9 @@ type Runner struct {
 }
 
 func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
+	if len(args) > 0 && args[0] == "help" {
+		return Help(command.HelpArgs{Args: args[1:]}, runner.Output)
+	}
 	request, err := parse(args)
 	if err != nil {
 		return runner.reportParseError(err)
@@ -221,10 +224,7 @@ func parse(args []string) (importRequest, error) {
 	if command.IsHelpFlag(args[0]) {
 		return importRequest{}, command.ErrHelp
 	}
-	if args[0] == "help" {
-		return importRequest{}, parseConfigHelp(args[1:])
-	}
-	if args[0] != "import" {
+	if !isConfigAction(args[0]) {
 		return importRequest{}, configParseError{
 			label:     "config",
 			cause:     fmt.Errorf("unknown action %q", command.RedactCommandToken(args[0])),
@@ -261,26 +261,25 @@ func parse(args []string) (importRequest, error) {
 	return request, nil
 }
 
-func parseConfigHelp(args []string) error {
-	req, err := command.ParseHelpRequest("config help", args)
-	if err != nil {
-		return configParseError{label: "config help", cause: err}
-	}
-	if req.Kind == command.HelpTopicSelf {
-		return command.ErrHelp
-	}
-	if req.Topic != "import" {
-		return configParseError{
-			label:     "config",
-			cause:     fmt.Errorf("unknown action %q", command.RedactCommandToken(req.Topic)),
-			showUsage: true,
-		}
-	}
-	if len(req.Rest) > 0 {
-		return configParseError{
-			label: "config help",
-			cause: errors.New("config import has no subcommands"),
-		}
-	}
-	return command.ErrHelp
+// Help answers "wind config help [action]" and "wind help config [action]"
+// without touching input streams or saved configuration storage.
+func Help(args command.HelpArgs, output command.LineOutput) command.ExitCode {
+	return command.HelpGroup{
+		Label:     "config help",
+		WriteSelf: func() { command.WriteLines(output, Usage) },
+		Lookup: func(topic string) (command.HelpTarget, bool) {
+			return command.HelpTarget{}, isConfigAction(topic)
+		},
+		Unknown: func(topic string) {
+			command.WriteLinef(output, "config: unknown action %q", command.RedactCommandToken(topic))
+			command.WriteLines(output, Usage)
+		},
+		WriteError: func(message string) {
+			command.WriteLines(output, message)
+		},
+	}.Resolve(args)
+}
+
+func isConfigAction(action string) bool {
+	return action == "import"
 }

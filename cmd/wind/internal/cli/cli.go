@@ -179,7 +179,7 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 	if args[0] == "help" {
-		return a.runHelp(ctx, args[1:])
+		return a.topLevelHelpGroup().Resolve(command.HelpArgs{Args: args[1:]}).Int()
 	}
 	if command.IsVersionFlag(args[0]) {
 		return a.runVersion(args[1:])
@@ -192,34 +192,74 @@ func (a *App) Run(ctx context.Context, args []string) int {
 }
 
 type topLevelCommand struct {
-	hasSubcommands bool
-	run            func(ctx context.Context, args []string) int
+	run  func(ctx context.Context, args []string) int
+	help command.HelpTarget
 }
 
 // lookupCommand is the single command table shared by normal execution and
 // "wind help <command>" so help routing can never drift from command dispatch.
+// Each entry's HelpTarget renders help directly without entering execution paths.
 func (a *App) lookupCommand(name string) (topLevelCommand, bool) {
 	switch name {
 	case "share", "s":
-		return topLevelCommand{run: a.runShare}, true
+		return topLevelCommand{
+			run: a.runShare,
+			help: command.HelpTarget{Show: func() command.ExitCode {
+				_, outcome := a.parseShareRequest([]string{"--help"})
+				return command.ExitCode(outcome.exitCode())
+			}},
+		}, true
 	case "get":
-		return topLevelCommand{run: a.runGet}, true
+		return topLevelCommand{
+			run: a.runGet,
+			help: command.HelpTarget{Show: func() command.ExitCode {
+				_, outcome := a.parseReceiveRequest(context.Background(), receiveGet, []string{"--help"})
+				return command.ExitCode(outcome.exitCode())
+			}},
+		}, true
 	case "relay":
-		return topLevelCommand{hasSubcommands: true, run: a.runRelay}, true
+		return topLevelCommand{
+			run:  a.runRelay,
+			help: command.HelpTarget{Subhelp: a.relayHelpGroup().Resolve},
+		}, true
 	case "account":
-		return topLevelCommand{hasSubcommands: true, run: a.runAccount}, true
+		return topLevelCommand{
+			run: a.runAccount,
+			help: command.HelpTarget{Subhelp: func(args command.HelpArgs) command.ExitCode {
+				return accountcommand.Help(args, a.stderrLines())
+			}},
+		}, true
 	case "config":
-		return topLevelCommand{hasSubcommands: true, run: a.runConfig}, true
+		return topLevelCommand{
+			run: a.runConfig,
+			help: command.HelpTarget{Subhelp: func(args command.HelpArgs) command.ExitCode {
+				return configcommand.Help(args, a.stderrLines())
+			}},
+		}, true
 	case "doctor", "setup":
-		return topLevelCommand{hasSubcommands: true, run: func(ctx context.Context, args []string) int {
-			return a.runNetwork(ctx, name, args)
-		}}, true
+		return topLevelCommand{
+			run: func(ctx context.Context, args []string) int {
+				return a.runNetwork(ctx, name, args)
+			},
+			help: command.HelpTarget{Subhelp: func(args command.HelpArgs) command.ExitCode {
+				return networkcommand.Help(name, args, a.stderrLines())
+			}},
+		}, true
 	case "resume":
-		return topLevelCommand{hasSubcommands: true, run: a.runResume}, true
+		return topLevelCommand{
+			run:  a.runResume,
+			help: command.HelpTarget{Subhelp: a.resumeHelpGroup().Resolve},
+		}, true
 	case "version":
-		return topLevelCommand{run: func(_ context.Context, args []string) int {
-			return a.runVersion(args)
-		}}, true
+		return topLevelCommand{
+			run: func(_ context.Context, args []string) int {
+				return a.runVersion(args)
+			},
+			help: command.HelpTarget{Show: func() command.ExitCode {
+				a.writeVersionUsage()
+				return command.ExitOK
+			}},
+		}, true
 	default:
 		return topLevelCommand{}, false
 	}
@@ -231,39 +271,32 @@ func (a *App) unknownCommand(name string) int {
 	return ExitUsage
 }
 
-// runHelp resolves "wind help [command [subcommand]]" without ever invoking a
-// command's execution path: single topics dispatch with "--help", group
-// commands delegate nested topics to their own help verb, and unexpected extra
-// topics on leaf commands fail without echoing user arguments.
-func (a *App) runHelp(ctx context.Context, args []string) int {
-	req, err := command.ParseHelpRequest("help", args)
-	if err != nil {
-		a.writeCompleteLine("help: %v", err)
-		return command.ParseExitCode(err).Int()
+func (a *App) topLevelHelpGroup() command.HelpGroup {
+	return command.HelpGroup{
+		Label:     "help",
+		WriteSelf: a.usage,
+		Lookup: func(topic string) (command.HelpTarget, bool) {
+			target, ok := a.lookupCommand(topic)
+			return target.help, ok
+		},
+		Unknown: func(topic string) {
+			a.unknownCommand(topic)
+		},
+		WriteError: func(message string) {
+			a.writeCompleteLine("%s", message)
+		},
 	}
-	if req.Kind == command.HelpTopicSelf {
-		a.usage()
-		return ExitOK
-	}
-	target, ok := a.lookupCommand(req.Topic)
-	if !ok {
-		return a.unknownCommand(req.Topic)
-	}
-	if len(req.Rest) == 0 {
-		return target.run(ctx, []string{"--help"})
-	}
-	if !target.hasSubcommands {
-		a.writeCompleteLine("help: %s has no subcommands", req.Topic)
-		return ExitUsage
-	}
-	return target.run(ctx, command.ForwardHelpArgs(req.Rest[0], req.Rest[1:]...))
+}
+
+func (a *App) writeVersionUsage() {
+	a.writeCompleteLine("Usage: %s", versionSynopsis)
 }
 
 func (a *App) runVersion(args []string) int {
 	flags := command.NewFlagSet("version")
 	if err := command.ParseNoPositionals(flags, args); err != nil {
 		if errors.Is(err, command.ErrHelp) {
-			a.writeCompleteLine("Usage: %s", versionSynopsis)
+			a.writeVersionUsage()
 			return ExitOK
 		}
 		a.writeCompleteLine("version: %v", err)

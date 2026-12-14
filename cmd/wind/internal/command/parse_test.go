@@ -87,65 +87,6 @@ func TestRedactCommandTokenStripsAttachedFlagSecretsAndFragments(t *testing.T) {
 	}
 }
 
-func TestParseHelpRequest(t *testing.T) {
-	for _, args := range [][]string{
-		nil,
-		{"-h"},
-		{"-help"},
-		{"--help"},
-		{"help"},
-		{"--"},
-		{"--", "help"},
-		{"get", "--help"},
-	} {
-		req, err := ParseHelpRequest("help", args)
-		if err != nil || req.Kind != HelpTopicSelf {
-			t.Fatalf("args=%q got (%+v, %v), want HelpTopicSelf", args, req, err)
-		}
-	}
-
-	for _, tc := range []struct {
-		args      []string
-		wantTopic string
-		wantRest  []string
-	}{
-		{[]string{"get"}, "get", nil},
-		{[]string{"--", "get"}, "get", nil},
-		{[]string{"relay", "add"}, "relay", []string{"add"}},
-		{[]string{"--", "-V"}, "-V", nil},
-		{[]string{""}, "", nil},
-		{[]string{"-"}, "-", nil},
-	} {
-		req, err := ParseHelpRequest("help", tc.args)
-		if err != nil || req.Kind != HelpTopicTarget || req.Topic != tc.wantTopic || !slices.Equal(req.Rest, tc.wantRest) {
-			t.Fatalf("args=%q got (%+v, %v), want topic=%q rest=%q", tc.args, req, err, tc.wantTopic, tc.wantRest)
-		}
-	}
-
-	for _, tc := range []struct {
-		args    []string
-		wantErr string
-	}{
-		{[]string{"-v"}, `unknown option "-v"`},
-		{[]string{"--version"}, `unknown option "--version"`},
-		{[]string{"--key=SECRET_CANARY"}, `unknown option "--key"`},
-		{[]string{"---bad=SECRET_CANARY"}, `invalid option syntax "---bad="`},
-		{[]string{"help", "extra"}, "help has no subcommands"},
-	} {
-		_, err := ParseHelpRequest("help", tc.args)
-		if err == nil || ParseExitCode(err) != ExitUsage || err.Error() != tc.wantErr {
-			t.Fatalf("args=%q err=%v exit=%v want=%q", tc.args, err, ParseExitCode(err), tc.wantErr)
-		}
-		if strings.Contains(err.Error(), "SECRET_CANARY") {
-			t.Fatalf("args=%q leaked secret: %v", tc.args, err)
-		}
-	}
-
-	if got := ForwardHelpArgs("relay", "add"); !slices.Equal(got, []string{"help", "--", "relay", "add"}) {
-		t.Fatalf("ForwardHelpArgs = %q", got)
-	}
-}
-
 func TestParseInterleavedHandlesMixedPositionalsTerminatorAndErrors(t *testing.T) {
 	t.Run("interleaved options and positionals", func(t *testing.T) {
 		fs := NewFlagSet("example")

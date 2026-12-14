@@ -52,6 +52,9 @@ func networkUsage(cmd string) string {
 }
 
 func (runner Runner) Run(ctx context.Context, cmd string, args []string) command.ExitCode {
+	if (cmd == "doctor" || cmd == "setup") && len(args) > 0 && args[0] == "help" {
+		return Help(cmd, command.HelpArgs{Args: args[1:]}, runner.Output)
+	}
 	options, err := parseNetworkArgs(cmd, args)
 	if err != nil {
 		return runner.reportParseError(cmd, err)
@@ -178,10 +181,7 @@ func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
 	if command.IsHelpFlag(args[0]) {
 		return options, command.ErrHelp
 	}
-	if args[0] == "help" {
-		return options, parseNetworkHelp(cmd, args[1:])
-	}
-	if args[0] != "network" {
+	if !isNetworkTarget(args[0]) {
 		return options, networkParseError{
 			label: cmd,
 			cause: fmt.Errorf("unknown target %q", command.RedactCommandToken(args[0])),
@@ -210,28 +210,32 @@ func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
 	return options, nil
 }
 
-func parseNetworkHelp(cmd string, args []string) error {
-	label := cmd + " help"
-	req, err := command.ParseHelpRequest(label, args)
-	if err != nil {
-		return networkParseError{label: label, cause: err}
+// Help answers "wind doctor|setup help [target]" and "wind help doctor|setup [target]"
+// without constructing platform firewall services or touching host state.
+func Help(cmd string, args command.HelpArgs, output command.LineOutput) command.ExitCode {
+	if cmd != "doctor" && cmd != "setup" {
+		command.WriteLinef(output, "%s: unknown command %q", command.Name, command.RedactCommandToken(cmd))
+		command.WriteLines(output, networkUsage(cmd))
+		return command.ExitUsage
 	}
-	if req.Kind == command.HelpTopicSelf {
-		return command.ErrHelp
-	}
-	if req.Topic != "network" {
-		return networkParseError{
-			label: cmd,
-			cause: fmt.Errorf("unknown target %q", command.RedactCommandToken(req.Topic)),
-		}
-	}
-	if len(req.Rest) > 0 {
-		return networkParseError{
-			label: label,
-			cause: fmt.Errorf("%s network has no subcommands", cmd),
-		}
-	}
-	return command.ErrHelp
+	return command.HelpGroup{
+		Label:     cmd + " help",
+		WriteSelf: func() { command.WriteLines(output, networkUsage(cmd)) },
+		Lookup: func(topic string) (command.HelpTarget, bool) {
+			return command.HelpTarget{}, isNetworkTarget(topic)
+		},
+		Unknown: func(topic string) {
+			command.WriteLinef(output, "%s: unknown target %q", cmd, command.RedactCommandToken(topic))
+			command.WriteLines(output, networkUsage(cmd))
+		},
+		WriteError: func(message string) {
+			command.WriteLines(output, message)
+		},
+	}.Resolve(args)
+}
+
+func isNetworkTarget(target string) bool {
+	return target == "network"
 }
 
 func IsInteractive(input io.Reader, output io.Writer) bool {

@@ -10,6 +10,17 @@ import (
 	"github.com/windshare/windshare/engine/output"
 )
 
+// Usage returns the shared resume command usage and state legend.
+func Usage() string {
+	return textRenderer{}.Usage()
+}
+
+// HasAction reports whether action is owned by resumecommand ("list" or "discard").
+func HasAction(action string) bool {
+	_, ok := lookupAction(action)
+	return ok
+}
+
 // Parse validates resume list/discard arguments before the caller acquires
 // engine or destination authority. When ready is false, code is the terminal exit status.
 func Parse(args []string, output command.LineOutput) (Request, command.ExitCode, bool) {
@@ -77,55 +88,64 @@ func parseRequest(
 		return Request{}, command.ExitOK, false
 	}
 	if args[0] == "help" {
-		return Request{}, parseResumeHelp(args[1:], usage, writeUsage, logger), false
+		return Request{}, resumeHelpGroup(usage, writeUsage, logger).Resolve(command.HelpArgs{Args: args[1:]}), false
 	}
-	switch args[0] {
-	case "list":
-		parsed, err := parser.ParseRoot("resume list", args[1:])
-		if err != nil {
-			return Request{}, unreadyRequest("resume list", err, usage, writeUsage, logger), false
-		}
-		return Request{action: "list", rootPath: parsed.rootPath}, command.ExitOK, true
-	case "discard":
-		parsed, err := parser.ParseDiscard(args[1:])
-		if err != nil {
-			return Request{}, unreadyRequest("resume discard", err, usage, writeUsage, logger), false
-		}
-		return Request{action: "discard", rootPath: parsed.rootPath, itemNumber: parsed.itemNumber}, command.ExitOK, true
-	default:
+	parseAction, ok := lookupAction(args[0])
+	if !ok {
 		logger.Logf("resume: unknown action %q", command.RedactCommandToken(args[0]))
 		writeUsage(usage())
 		return Request{}, command.ExitUsage, false
 	}
+	request, err := parseAction(args[1:], parser)
+	if err != nil {
+		return Request{}, unreadyRequest("resume "+args[0], err, usage, writeUsage, logger), false
+	}
+	return request, command.ExitOK, true
 }
 
-func parseResumeHelp(
-	args []string,
+type actionParser func(rest []string, parser resumeRequestParser) (Request, error)
+
+func lookupAction(action string) (actionParser, bool) {
+	switch action {
+	case "list":
+		return func(rest []string, parser resumeRequestParser) (Request, error) {
+			parsed, err := parser.ParseRoot("resume list", rest)
+			if err != nil {
+				return Request{}, err
+			}
+			return Request{action: "list", rootPath: parsed.rootPath}, nil
+		}, true
+	case "discard":
+		return func(rest []string, parser resumeRequestParser) (Request, error) {
+			parsed, err := parser.ParseDiscard(rest)
+			if err != nil {
+				return Request{}, err
+			}
+			return Request{action: "discard", rootPath: parsed.rootPath, itemNumber: parsed.itemNumber}, nil
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func resumeHelpGroup(
 	usage func() string,
 	writeUsage func(string),
 	logger resumeLogger,
-) command.ExitCode {
-	req, err := command.ParseHelpRequest("resume help", args)
-	if err != nil {
-		logger.Logf("resume help: %v", err)
-		return command.ParseExitCode(err)
-	}
-	if req.Kind == command.HelpTopicSelf {
-		writeUsage(usage())
-		return command.ExitOK
-	}
-	switch req.Topic {
-	case "list", "discard":
-		if len(req.Rest) > 0 {
-			logger.Logf("resume help: resume %s has no subcommands", req.Topic)
-			return command.ExitUsage
-		}
-		writeUsage(usage())
-		return command.ExitOK
-	default:
-		logger.Logf("resume: unknown action %q", command.RedactCommandToken(req.Topic))
-		writeUsage(usage())
-		return command.ExitUsage
+) command.HelpGroup {
+	return command.HelpGroup{
+		Label:     "resume help",
+		WriteSelf: func() { writeUsage(usage()) },
+		Lookup: func(topic string) (command.HelpTarget, bool) {
+			return command.HelpTarget{}, HasAction(topic)
+		},
+		Unknown: func(topic string) {
+			logger.Logf("resume: unknown action %q", command.RedactCommandToken(topic))
+			writeUsage(usage())
+		},
+		WriteError: func(message string) {
+			logger.Logf("%s", message)
+		},
 	}
 }
 

@@ -8,12 +8,20 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
+const resumeRetryAction = "retry"
+
 func (a *App) runResume(ctx context.Context, args []string) (code int) {
-	if len(args) > 0 && args[0] == "retry" {
-		return a.runReceive(ctx, receiveResumeRetry, args[1:])
-	}
-	if len(args) > 0 && args[0] == "help" {
-		return a.runResumeHelp(ctx, args[1:])
+	if len(args) > 0 {
+		if command.IsHelpFlag(args[0]) {
+			a.stderrLines().WriteLines(resumecommand.Usage())
+			return ExitOK
+		}
+		if args[0] == "help" {
+			return a.resumeHelpGroup().Resolve(command.HelpArgs{Args: args[1:]}).Int()
+		}
+		if args[0] == resumeRetryAction {
+			return a.runReceive(ctx, receiveResumeRetry, args[1:])
+		}
 	}
 	request, exit, ready := resumecommand.Parse(args, a.stderrLines())
 	if !ready {
@@ -37,23 +45,25 @@ func (a *App) runResume(ctx context.Context, args []string) (code int) {
 	return runner.Execute(ctx, request).Int()
 }
 
-func (a *App) runResumeHelp(ctx context.Context, args []string) int {
-	req, err := command.ParseHelpRequest("resume help", args)
-	if err != nil {
-		a.writeCompleteLine("resume help: %v", err)
-		return command.ParseExitCode(err).Int()
+func (a *App) resumeHelpGroup() command.HelpGroup {
+	return command.HelpGroup{
+		Label:     "resume help",
+		WriteSelf: func() { a.stderrLines().WriteLines(resumecommand.Usage()) },
+		Lookup: func(topic string) (command.HelpTarget, bool) {
+			if topic == resumeRetryAction {
+				return command.HelpTarget{Show: func() command.ExitCode {
+					_, outcome := a.parseReceiveRequest(context.Background(), receiveResumeRetry, []string{"--help"})
+					return command.ExitCode(outcome.exitCode())
+				}}, true
+			}
+			return command.HelpTarget{}, resumecommand.HasAction(topic)
+		},
+		Unknown: func(topic string) {
+			a.writeCompleteLine("resume: unknown action %q", command.RedactCommandToken(topic))
+			a.stderrLines().WriteLines(resumecommand.Usage())
+		},
+		WriteError: func(message string) {
+			a.writeCompleteLine("%s", message)
+		},
 	}
-	if req.Kind == command.HelpTopicSelf {
-		_, exit, _ := resumecommand.Parse([]string{"--help"}, a.stderrLines())
-		return exit.Int()
-	}
-	if req.Topic == "retry" {
-		if len(req.Rest) > 0 {
-			a.writeCompleteLine("resume help: resume retry has no subcommands")
-			return ExitUsage
-		}
-		return a.runReceive(ctx, receiveResumeRetry, []string{"--help"})
-	}
-	_, exit, _ := resumecommand.Parse(command.ForwardHelpArgs(req.Topic, req.Rest...), a.stderrLines())
-	return exit.Int()
 }

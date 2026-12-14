@@ -31,6 +31,11 @@ const relayUsage = "Usage:\n" +
 	"  " + relayPreferenceSynopsis + "\n" +
 	"  " + relayCancelSynopsis
 
+type relayAction struct {
+	run  func(context.Context, []string) int
+	help command.HelpTarget
+}
+
 func (app *App) runRelay(ctx context.Context, args []string) int {
 	if len(args) == 0 {
 		app.stderrLines().WriteLines(relayUsage)
@@ -41,33 +46,47 @@ func (app *App) runRelay(ctx context.Context, args []string) int {
 		return ExitOK
 	}
 	if args[0] == "help" {
-		return app.runRelayHelp(ctx, args[1:])
+		return app.relayHelpGroup().Resolve(command.HelpArgs{Args: args[1:]}).Int()
 	}
-	handler, ok := app.lookupRelayAction(args[0])
+	action, ok := app.lookupRelayAction(args[0])
 	if !ok {
 		return app.unknownRelayAction(args[0])
 	}
-	return handler(ctx, args[1:])
+	return action.run(ctx, args[1:])
 }
 
-func (app *App) lookupRelayAction(action string) (func(context.Context, []string) int, bool) {
-	switch action {
+func (app *App) lookupRelayAction(name string) (relayAction, bool) {
+	switch name {
 	case "add", "onboard":
-		return func(ctx context.Context, args []string) int {
-			request, outcome := app.parseRelaySetupRequest(action, args)
-			if outcome != requestParseReady {
-				return outcome.exitCode()
-			}
-			return app.runRelaySetup(ctx, request)
+		return relayAction{
+			run: func(ctx context.Context, args []string) int {
+				request, outcome := app.parseRelaySetupRequest(name, args)
+				if outcome != requestParseReady {
+					return outcome.exitCode()
+				}
+				return app.runRelaySetup(ctx, request)
+			},
+			help: command.HelpTarget{Show: func() command.ExitCode {
+				_, outcome := app.parseRelaySetupRequest(name, []string{"--help"})
+				return command.ExitCode(outcome.exitCode())
+			}},
 		}, true
 	case "list", "mode", "enable", "disable", "remove", "frontend", "community":
-		return func(ctx context.Context, args []string) int {
-			return app.relayPreferences(ctx, append([]string{action}, args...))
+		return relayAction{
+			run: func(ctx context.Context, args []string) int {
+				return app.relayPreferences(ctx, append([]string{name}, args...))
+			},
 		}, true
 	case "cancel":
-		return app.runRelayCancel, true
+		return relayAction{
+			run: app.runRelayCancel,
+			help: command.HelpTarget{Show: func() command.ExitCode {
+				_, outcome := app.parseRelayCancelURL([]string{"--help"})
+				return command.ExitCode(outcome.exitCode())
+			}},
+		}, true
 	default:
-		return nil, false
+		return relayAction{}, false
 	}
 }
 
@@ -77,30 +96,30 @@ func (app *App) unknownRelayAction(action string) int {
 	return ExitUsage
 }
 
-func (app *App) runRelayHelp(ctx context.Context, args []string) int {
-	req, err := command.ParseHelpRequest("relay help", args)
-	if err != nil {
-		app.writeCompleteLine("relay help: %v", err)
-		return command.ParseExitCode(err).Int()
+func (app *App) relayHelpGroup() command.HelpGroup {
+	return command.HelpGroup{
+		Label:     "relay help",
+		WriteSelf: func() { app.stderrLines().WriteLines(relayUsage) },
+		Lookup: func(topic string) (command.HelpTarget, bool) {
+			action, ok := app.lookupRelayAction(topic)
+			return action.help, ok
+		},
+		Unknown: func(topic string) {
+			app.unknownRelayAction(topic)
+		},
+		WriteError: func(message string) {
+			app.writeCompleteLine("%s", message)
+		},
 	}
-	if req.Kind == command.HelpTopicSelf {
-		app.stderrLines().WriteLines(relayUsage)
-		return ExitOK
-	}
-	handler, ok := app.lookupRelayAction(req.Topic)
-	if !ok {
-		return app.unknownRelayAction(req.Topic)
-	}
-	if len(req.Rest) > 0 {
-		app.writeCompleteLine("relay help: relay %s has no subcommands", req.Topic)
-		return ExitUsage
-	}
-	return handler(ctx, []string{"--help"})
+}
+
+func (app *App) parseRelayCancelURL(args []string) (string, requestParseOutcome) {
+	flags := command.NewFlagSet("relay cancel")
+	return app.parseRelayURL(flags, "relay cancel <url>", args)
 }
 
 func (app *App) runRelayCancel(ctx context.Context, args []string) (code int) {
-	flags := command.NewFlagSet("relay cancel")
-	address, outcome := app.parseRelayURL(flags, "relay cancel <url>", args)
+	address, outcome := app.parseRelayCancelURL(args)
 	if outcome != requestParseReady {
 		return outcome.exitCode()
 	}

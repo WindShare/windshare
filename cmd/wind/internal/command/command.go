@@ -90,7 +90,7 @@ func writePrimaryBytes(dst io.Writer, payload []byte) error {
 
 // IsHelpFlag reports whether token is a standard flag-style help spelling.
 // Help flags always print the current command's usage without consuming
-// following tokens; the "help" verb is parsed separately via ParseHelpRequest.
+// following tokens; the "help" verb is resolved separately via HelpGroup.
 func IsHelpFlag(token string) bool {
 	return token == "-h" || token == "-help" || token == "--help"
 }
