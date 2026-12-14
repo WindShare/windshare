@@ -15,18 +15,20 @@ import (
 
 const promptDeadline = 5 * time.Second
 
-// abandonedTerminals keeps the descriptors of a cancelled prompt open for the
-// life of the test binary. Cancellation abandons a blocked read on the slave by
-// design; closing the descriptor would let a later test's pty reuse its number
-// and be restored or read by that stale read.
-var abandonedTerminals []*os.File
-
-func openPTY(t *testing.T, abandoned bool) (master, slave *os.File) {
+func openPTY(t *testing.T) (master, slave *os.File) {
 	t.Helper()
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		t.Skipf("pseudo-terminals unavailable: %v", err)
 	}
+	t.Cleanup(func() {
+		// Hanging up the master releases any pending File.Read. The reader
+		// owns a Go file reference and cannot act on a recycled descriptor.
+		_ = master.Close()
+		if slave != nil {
+			_ = slave.Close()
+		}
+	})
 	if err := unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
 		t.Skipf("unlock pty: %v", err)
 	}
@@ -38,40 +40,27 @@ func openPTY(t *testing.T, abandoned bool) (master, slave *os.File) {
 	if err != nil {
 		t.Skipf("open pty slave: %v", err)
 	}
-	if abandoned {
-		abandonedTerminals = append(abandonedTerminals, master, slave)
-	} else {
-		t.Cleanup(func() { _ = slave.Close(); _ = master.Close() })
-	}
 	return master, slave
 }
 
-func echoEnabled(t *testing.T, terminal *os.File) bool {
+func terminalMode(t *testing.T, terminal *os.File) unix.Termios {
 	t.Helper()
-	termios, err := unix.IoctlGetTermios(int(terminal.Fd()), unix.TCGETS)
+	mode, err := unix.IoctlGetTermios(int(terminal.Fd()), unix.TCGETS)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return termios.Lflag&unix.ECHO != 0
+	return *mode
 }
 
-func waitForEcho(t *testing.T, terminal *os.File, want bool) {
-	t.Helper()
-	deadline := time.Now().Add(promptDeadline)
-	for echoEnabled(t, terminal) != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("terminal ECHO did not become %t", want)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
+type onPasswordPrompt func()
 
-// A cancelled password prompt abandons the blocked terminal read, and the CLI
-// exits without that read ever returning. The user's shell must not inherit a
-// terminal that no longer echoes typed input.
+func (prompt onPasswordPrompt) WriteLines(...string) { prompt() }
+
 func TestPasswordPromptCancellationRestoresTerminalEcho(t *testing.T) {
-	_, slave := openPTY(t, true)
-	runner := Runner{Input: slave, Output: &lines{}}
+	_, slave := openPTY(t)
+	original := terminalMode(t, slave)
+	ready := make(chan struct{})
+	runner := Runner{Input: slave, Output: onPasswordPrompt(func() { close(ready) })}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -79,46 +68,83 @@ func TestPasswordPromptCancellationRestoresTerminalEcho(t *testing.T) {
 		_, err := runner.password(ctx, false)
 		done <- err
 	}()
-	waitForEcho(t, slave, false)
+	deadline := time.After(promptDeadline)
+	select {
+	case <-ready:
+		if terminalMode(t, slave).Lflag&unix.ECHO != 0 {
+			t.Fatal("terminal echo stayed enabled")
+		}
+	case err := <-done:
+		t.Fatalf("prompt returned before cancellation: %v", err)
+	case <-deadline:
+		t.Fatal("password prompt did not start")
+	}
 	cancel()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("password err=%v, want context.Canceled", err)
 		}
-	case <-time.After(promptDeadline):
+	case <-deadline:
 		t.Fatal("cancelled password prompt did not return")
 	}
-	if !echoEnabled(t, slave) {
-		t.Fatal("terminal echo stayed disabled after the password prompt was cancelled")
+	if terminalMode(t, slave) != original {
+		t.Fatal("terminal mode changed after cancellation")
 	}
 }
 
-func TestPasswordPromptRestoresTerminalEchoAfterEntry(t *testing.T) {
-	master, slave := openPTY(t, false)
-	runner := Runner{Input: slave, Output: &lines{}}
-	type outcome struct {
-		secret string
-		err    error
-	}
-	done := make(chan outcome, 1)
-	go func() {
-		secret, err := runner.password(t.Context(), false)
-		done <- outcome{secret, err}
-	}()
-	waitForEcho(t, slave, false)
-	if _, err := master.WriteString("hunter2\n"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case got := <-done:
-		if got.err != nil || got.secret != "hunter2" {
-			t.Fatalf("secret=%q err=%v", got.secret, got.err)
+func TestPasswordPromptImmediateCancellation(t *testing.T) {
+	_, slave := openPTY(t)
+	original := terminalMode(t, slave)
+	ctx, cancel := context.WithTimeout(t.Context(), promptDeadline)
+	defer cancel()
+	// Exercise the earliest possible response to the prompt, before dispatch
+	// of the blocking read. The terminal must already be in password mode.
+	runner := Runner{Input: slave, Output: onPasswordPrompt(func() {
+		if terminalMode(t, slave).Lflag&unix.ECHO != 0 {
+			t.Fatal("prompt became visible before echo was disabled")
 		}
-	case <-time.After(promptDeadline):
-		t.Fatal("password entry did not complete")
+		cancel()
+	})}
+	if _, err := runner.password(ctx, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("password err=%v, want context.Canceled", err)
 	}
-	if !echoEnabled(t, slave) {
-		t.Fatal("terminal echo stayed disabled after password entry")
+	if terminalMode(t, slave) != original {
+		t.Fatal("terminal mode changed after immediate cancellation")
+	}
+}
+
+func TestPasswordPromptRestoresTerminalModeAfterEntry(t *testing.T) {
+	for _, startRaw := range []bool{false, true} {
+		t.Run(fmt.Sprintf("raw=%t", startRaw), func(t *testing.T) {
+			master, slave := openPTY(t)
+			if startRaw {
+				mode := terminalMode(t, slave)
+				mode.Lflag &^= unix.ECHO | unix.ICANON | unix.ISIG
+				mode.Iflag &^= unix.ICRNL
+				if err := unix.IoctlSetTermios(int(slave.Fd()), unix.TCSETS, &mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			original := terminalMode(t, slave)
+			runner := Runner{Input: slave, Output: onPasswordPrompt(func() {
+				mode := terminalMode(t, slave)
+				if mode.Lflag&unix.ECHO != 0 || mode.Lflag&unix.ISIG == 0 || mode.Lflag&unix.ICANON == 0 {
+					t.Fatal("expected hidden input with interrupts and line editing enabled")
+				}
+				if _, err := master.WriteString("hunter2\r"); err != nil {
+					t.Fatal(err)
+				}
+			})}
+			ctx, cancel := context.WithTimeout(t.Context(), promptDeadline)
+			defer cancel()
+			secret, err := runner.password(ctx, false)
+			if err != nil || secret != "hunter2" {
+				t.Fatalf("password entry failed: %v", err)
+			}
+			if terminalMode(t, slave) != original {
+				t.Fatal("terminal mode changed after password entry")
+			}
+		})
 	}
 }

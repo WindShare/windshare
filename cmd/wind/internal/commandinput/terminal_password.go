@@ -2,31 +2,85 @@ package commandinput
 
 import (
 	"context"
-
-	"golang.org/x/term"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"unicode/utf8"
 )
 
-// ReadTerminalPassword reads one line from the terminal on fd without echo.
-//
-// term.ReadPassword restores the terminal only when its own read returns. A
-// cancelled prompt abandons that blocked read (see Read), and the CLI then
-// exits without ever letting it return, which would leave the user's terminal
-// with echo disabled. The pre-prompt mode is therefore restored here, on every
-// exit path, instead of trusting the abandoned read to do it.
-//
-// Known residual window: if ctx is cancelled before the worker goroutine has
-// run term.ReadPassword far enough to disable echo, the deferred Restore runs
-// first and the abandoned read then turns echo off afterwards. The window is
-// very narrow and is deliberately not closed, to avoid extra machinery.
-//
-// As with Read, after cancellation the caller must not reuse fd: the abandoned
-// goroutine writes back the terminal state it observed on entry whenever its
-// read eventually returns.
-func ReadTerminalPassword(ctx context.Context, fd int) ([]byte, error) {
-	// A GetState failure only means there is nothing to restore; the read itself
-	// reports a descriptor that is not a usable terminal.
-	if state, err := term.GetState(fd); err == nil {
-		defer func() { _ = term.Restore(fd, state) }()
+type passwordTerminal interface {
+	io.Reader
+	enterPasswordMode() (restore func() error, err error)
+}
+
+type fileTerminal struct{ *os.File }
+
+// ReadTerminalPassword invokes prompt with echo already disabled. On cancellation,
+// the caller must stop using input as for Read. A pending read may outlive the
+// prompt, but it never changes terminal settings.
+func ReadTerminalPassword(ctx context.Context, input *os.File, prompt func()) ([]byte, error) {
+	if input == nil {
+		return nil, ErrInputUnavailable
 	}
-	return Read(ctx, func() ([]byte, error) { return term.ReadPassword(fd) })
+	// Restoration uses the original OS handle even if the worker has exited.
+	defer runtime.KeepAlive(input)
+	return readTerminalPassword(ctx, fileTerminal{input}, prompt)
+}
+
+func readTerminalPassword(ctx context.Context, terminal passwordTerminal, prompt func()) (secret []byte, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	restore, err := terminal.enterPasswordMode()
+	if err != nil {
+		return nil, fmt.Errorf("prepare terminal for password input: %w", err)
+	}
+	defer func() {
+		if restoreErr := restore(); restoreErr != nil {
+			clear(secret)
+			secret = nil
+			err = errors.Join(err, fmt.Errorf("restore terminal mode: %w", restoreErr))
+		}
+	}()
+
+	// Only the caller owns the mode. Read can return before its worker even starts.
+	if prompt != nil {
+		prompt()
+	}
+	return Read(ctx, func() ([]byte, error) { return readPasswordLine(ctx, terminal) })
+}
+
+// Read one byte at a time so a paste cannot consume the next command. Unix
+// canonical mode edits the line, while Windows sends backspace to the reader.
+func readPasswordLine(ctx context.Context, input io.Reader) ([]byte, error) {
+	var secret []byte
+	var key [1]byte
+	for {
+		if err := ctx.Err(); err != nil {
+			clear(secret)
+			return nil, err
+		}
+		if _, err := io.ReadFull(input, key[:]); err != nil {
+			if errors.Is(err, io.EOF) && len(secret) > 0 {
+				return secret, nil
+			}
+			clear(secret)
+			return nil, err
+		}
+		if key[0] == passwordEnter {
+			return secret, nil
+		}
+		switch key[0] {
+		case '\r', '\n':
+			// Ignore the other half of a CRLF pair.
+		case '\b':
+			_, size := utf8.DecodeLastRune(secret)
+			clear(secret[len(secret)-size:])
+			secret = secret[:len(secret)-size]
+		default:
+			secret = append(secret, key[0])
+		}
+	}
 }
