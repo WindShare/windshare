@@ -89,3 +89,52 @@ func TestSourceOmissionsEscapesRejectedFormatCharsInUnrepresentableNames(t *test
 		t.Fatalf("unrepresentable omission name did not reveal invisible format chars:\n%s", output)
 	}
 }
+
+func TestSourceOmissionsDirectoryNoteOnlyWhenADirectoryCanBeSkipped(t *testing.T) {
+	t.Parallel()
+	const directoryNote = "A skipped directory counts as one item"
+	sample := func(name string, reason catalog.SourceOmissionReason) catalog.SourceOmission {
+		omission := catalog.SourceOmission{Name: name, Reason: reason}
+		if reason.RequiresDetail() {
+			omission.Detail = "detail"
+		}
+		return omission
+	}
+	for _, test := range []struct {
+		name     string
+		count    uint64
+		samples  []catalog.SourceOmission
+		wantNote bool
+		wantFix  string
+	}{
+		{name: "one symbolic link", count: 1, samples: []catalog.SourceOmission{sample("link", catalog.SourceOmissionSymbolicLink)}, wantFix: "  Fix the source and share again to include it."},
+		{name: "one special file", count: 1, samples: []catalog.SourceOmission{sample("fifo", catalog.SourceOmissionSpecialFile)}, wantFix: "  Fix the source and share again to include it."},
+		{name: "one reparse point", count: 1, samples: []catalog.SourceOmission{sample("junction", catalog.SourceOmissionReparsePoint)}, wantFix: "  Fix the source and share again to include it."},
+		{name: "link and special file", count: 2, samples: []catalog.SourceOmission{sample("link", catalog.SourceOmissionSymbolicLink), sample("fifo", catalog.SourceOmissionSpecialFile)}, wantFix: "  Fix the source and share again to include them."},
+		{name: "unlisted items may be directories", count: 20, samples: []catalog.SourceOmission{sample("link", catalog.SourceOmissionSymbolicLink)}, wantNote: true},
+		{name: "access denied", count: 1, samples: []catalog.SourceOmission{sample("private", catalog.SourceOmissionAccessDenied)}, wantNote: true},
+		{name: "name collision", count: 2, samples: []catalog.SourceOmission{sample("A", catalog.SourceOmissionNameCollision), sample("a", catalog.SourceOmissionNameCollision)}, wantNote: true},
+		{name: "unrepresentable name", count: 1, samples: []catalog.SourceOmission{sample("bad", catalog.SourceOmissionName)}, wantNote: true},
+		{name: "cloud placeholder", count: 1, samples: []catalog.SourceOmission{sample("cloud", catalog.SourceOmissionCloudPlaceholder)}, wantNote: true},
+		{name: "link beside a possible directory", count: 2, samples: []catalog.SourceOmission{sample("link", catalog.SourceOmissionSymbolicLink), sample("private", catalog.SourceOmissionAccessDenied)}, wantNote: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
+			harness.renderer.RenderSourceOmissions(catalog.SourceOmissions{DirectoryPath: "/src", Count: test.count, Samples: test.samples})
+			output := harness.buffer.String()
+			if got := strings.Contains(output, directoryNote); got != test.wantNote {
+				t.Fatalf("directory note present = %v, want %v:\n%s", got, test.wantNote, output)
+			}
+			if test.wantNote {
+				if strings.Count(output, "Fix the source and share again") != 1 {
+					t.Fatalf("directory note lost its single fix hint:\n%s", output)
+				}
+				return
+			}
+			if !strings.Contains(output, test.wantFix+"\n") || strings.Count(output, "Fix the source and share again") != 1 {
+				t.Fatalf("output lacks exactly one %q:\n%s", test.wantFix, output)
+			}
+		})
+	}
+}

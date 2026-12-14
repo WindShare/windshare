@@ -20,8 +20,34 @@ func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []t
 		unsampled := summary.Count - uint64(len(summary.Samples))
 		lines = append(lines, terminalcanvas.Plain("  "+exactCountedNoun(unsampled, "more skipped item", "more skipped items")+"; examples above are limited."))
 	}
-	lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; none of its contents are shared. Fix the source and share again to include it."))
+	switch {
+	case sourceOmissionsMayIncludeDirectory(summary):
+		lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; none of its contents are shared. Fix the source and share again to include it."))
+	case summary.Count > 1 || len(summary.Samples) > 1:
+		lines = append(lines, terminalcanvas.Plain("  Fix the source and share again to include them."))
+	default:
+		lines = append(lines, terminalcanvas.Plain("  Fix the source and share again to include it."))
+	}
 	return lines
+}
+
+// sourceOmissionsMayIncludeDirectory reports whether the subtree note can apply.
+// Links, reparse points, and special files are never traversed as directories,
+// so the note is dropped only when every skipped item is listed with one of
+// those reasons. Other reasons (names, collisions, access, cloud placeholders)
+// and unlisted items can be directories, so they keep the note.
+func sourceOmissionsMayIncludeDirectory(summary catalog.SourceOmissions) bool {
+	if summary.Count > uint64(len(summary.Samples)) {
+		return true
+	}
+	for _, sample := range summary.Samples {
+		switch sample.Reason {
+		case catalog.SourceOmissionSymbolicLink, catalog.SourceOmissionReparsePoint, catalog.SourceOmissionSpecialFile:
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func sourceOmissionReason(sample catalog.SourceOmission) string {
