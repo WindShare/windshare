@@ -1,20 +1,59 @@
 package osfs
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
 	diag "github.com/windshare/windshare/core/diagnostics"
 )
 
+type sampledOmission struct {
+	omission catalog.SourceOmission
+	audit    sourceEntryAudit
+}
+
 type catalogOmissions struct {
 	count   uint64
 	samples []catalog.SourceOmission
 	audits  []sourceEntryAudit
+}
+
+// retainSample keeps the MaxSourceOmissionSamples omitted children whose names
+// sort first, so the listed examples and which items they show follow the names
+// rather than the order the filesystem happens to return directory entries in.
+// Entries are compared by the portable sibling key (case- and form-insensitive,
+// the same key that decides name collisions), then by raw name and reason, so
+// colliding siblings stay next to each other and equal names (possible only for
+// repeated directory records) still order deterministically.
+func (result *catalogOmissions) retainSample(omission catalog.SourceOmission, audit sourceEntryAudit) {
+	index, _ := slices.BinarySearchFunc(result.samples, omission, compareSourceOmissions)
+	if index >= catalog.MaxSourceOmissionSamples {
+		return
+	}
+	if len(result.samples) < catalog.MaxSourceOmissionSamples {
+		result.samples = append(result.samples, catalog.SourceOmission{})
+		result.audits = append(result.audits, sourceEntryAudit{})
+	}
+	copy(result.samples[index+1:], result.samples[index:len(result.samples)-1])
+	copy(result.audits[index+1:], result.audits[index:len(result.audits)-1])
+	result.samples[index] = omission
+	result.audits[index] = audit
+}
+
+func compareSourceOmissions(left, right catalog.SourceOmission) int {
+	if order := cmp.Compare(catalog.SiblingNameKey(left.Name), catalog.SiblingNameKey(right.Name)); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(left.Name, right.Name); order != 0 {
+		return order
+	}
+	return cmp.Compare(left.Reason, right.Reason)
 }
 
 // A denied child must not hide readable siblings. Permission fixes take effect
@@ -42,20 +81,30 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 			if totalCount == 0 {
 				return
 			}
-			samples := make(
-				[]catalog.SourceOmission,
-				0,
-				min(len(initial.samples)+len(additionalSamples), catalog.MaxSourceOmissionSamples),
-			)
-			samples = append(samples, initial.samples...)
-			if remaining := catalog.MaxSourceOmissionSamples - len(samples); remaining > 0 && len(additionalSamples) > 0 {
-				samples = append(samples, additionalSamples[:min(len(additionalSamples), remaining)]...)
-			}
-			for index, sample := range samples {
+			merged := make([]sampledOmission, 0, len(initial.samples)+len(additionalSamples))
+			for index, sample := range initial.samples {
 				var audit sourceEntryAudit
 				if index < len(initial.audits) {
 					audit = initial.audits[index]
 				}
+				merged = append(merged, sampledOmission{omission: sample, audit: audit})
+			}
+			for _, sample := range additionalSamples {
+				merged = append(merged, sampledOmission{omission: sample})
+			}
+			// Both inputs are bounded and ordered by name, but they come from different
+			// stages (enumeration and sibling admission), so merge them into one name
+			// order before keeping the first MaxSourceOmissionSamples.
+			slices.SortStableFunc(merged, func(left, right sampledOmission) int {
+				return compareSourceOmissions(left.omission, right.omission)
+			})
+			merged = merged[:min(len(merged), catalog.MaxSourceOmissionSamples)]
+			samples := make([]catalog.SourceOmission, 0, len(merged))
+			for _, item := range merged {
+				samples = append(samples, item.omission)
+			}
+			for index, item := range merged {
+				sample, audit := item.omission, item.audit
 				source.traceCatalogOmission(request, parent, sample, audit, uint64(index+1))
 			}
 			source.traceCatalogOmissionSummary(request, totalCount)

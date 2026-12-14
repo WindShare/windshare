@@ -476,9 +476,8 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 			}
 			if omission.Reason != catalog.SourceOmissionNone {
 				result.count++
-				if captureSamples && len(result.samples) < catalog.MaxSourceOmissionSamples {
-					result.samples = append(result.samples, omission)
-					result.audits = append(result.audits, audit)
+				if captureSamples {
+					result.retainSample(omission, audit)
 				}
 				continue
 			}
