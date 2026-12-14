@@ -5,7 +5,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 )
 
-const skippedDirectoryNote = "  A skipped directory counts as one item; all of its contents are excluded."
+const skippedDirectoryNote = "  If a directory is skipped, it counts as one item. Its contents are excluded."
 
 func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []terminalcanvas.Line {
 	lines := []terminalcanvas.Line{
