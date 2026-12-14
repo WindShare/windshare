@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
 import { stageLicenses } from './install/licenses.mjs';
+import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
 import { prepareWindowsPayload } from './install/windows/build/payload.mjs';
 import { resolveWindowsSdk } from './install/windows/build/sdk.mjs';
@@ -67,7 +68,7 @@ export function resolveDesktopPackagingPlan({
     throw new Error(`Unsupported desktop platform: ${platform}`);
   }
   const profile = argv[0] ?? 'release';
-  if (!['debug', 'release'].includes(profile)) {
+  if (!DESKTOP_PROFILES.includes(profile)) {
     throw new Error('Expected debug or release profile');
   }
   const cargo = argv.length > 1 ? argv.slice(1) : [...DEFAULT_CARGO_COMMAND];
@@ -107,7 +108,6 @@ export function resolveDesktopPackagingPlan({
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
       architecture: arch,
-      includeArchive,
     })
     : null;
   const macosConfig = platform === 'darwin'
@@ -144,14 +144,13 @@ export function resolveDesktopPackagingPlan({
     }
     linux = {
       plan: linuxPlan,
-      debFilename: hasDebTool ? linuxPlan.debFilename : null,
+      debFilename: hasDebTool ? linuxPlan.plannedDebFilename : null,
     };
   }
   const archiveName = linux
-    ? linux.plan.archiveFilename
+    ? (includeArchive ? linux.plan.plannedArchiveFilename : null)
     : (includeArchive && macosConfig ? macosArchiveFilename(profile, macosConfig.appIdentity) : null);
-  const includeDeb = Boolean(linux?.debFilename);
-  if (!archiveName && !windows && !includeDeb) {
+  if (!archiveName && !windows && !linux?.debFilename) {
     throw new Error(
       platform === 'linux'
         ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
@@ -165,7 +164,6 @@ export function resolveDesktopPackagingPlan({
     cargo,
     outDir,
     archiveName,
-    includeDeb,
     checksumManifestName,
     windows,
     linux,
@@ -237,7 +235,6 @@ async function packageDesktop(plan) {
     cargo,
     outDir,
     archiveName,
-    includeDeb,
     checksumManifestName,
     windows,
     linux,
@@ -382,7 +379,7 @@ async function packageDesktop(plan) {
       installerSha256 = await recordArtifactChecksum(installer, built.filename);
     }
 
-    if (includeDeb && linux) {
+    if (linux?.debFilename) {
       deb = await buildDebPackage({
         staging,
         outputDir: outDir,

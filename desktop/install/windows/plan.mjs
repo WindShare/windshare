@@ -1,30 +1,20 @@
+import { resolvePackagingReleaseContext } from '../plan-validation.mjs';
 import { resolveSigning } from './build/signing.mjs';
 import { windowsChannelIdentity } from './metadata.mjs';
 
-const INSTALL_CHANNELS = ['development', 'release'];
-const DESKTOP_PROFILES = ['debug', 'release'];
 const DEVELOPMENT_EPOCH = Date.UTC(2026, 0, 1);
 const DAY_MS = 86_400_000;
 // Two-second ticks keep the revision within a Windows 16-bit component.
 const REVISION_MS = 2_000;
 
-const CANONICAL_RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 const WINDOWS_FOUR_PART_VERSION_PATTERN = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
 const MAX_WINDOWS_VERSION_COMPONENT = 65535;
 
-function releaseVersionToWindowsVersion(releaseVersion) {
-  if (typeof releaseVersion !== 'string') {
-    throw new Error('Release version must be a string in vX.Y.Z format');
+function releaseToWindowsVersion(release) {
+  if (release.components.some(component => component > MAX_WINDOWS_VERSION_COMPONENT)) {
+    throw new Error(`Release version "${release.tag}" exceeds Windows 16-bit version limit (0..65535)`);
   }
-  const match = CANONICAL_RELEASE_VERSION_PATTERN.exec(releaseVersion.trim());
-  if (!match) {
-    throw new Error(`Invalid release version "${releaseVersion}": expected canonical vX.Y.Z`);
-  }
-  const components = match.slice(1).map(Number);
-  if (components.some(component => component > MAX_WINDOWS_VERSION_COMPONENT)) {
-    throw new Error(`Release version "${releaseVersion}" exceeds Windows 16-bit version limit (0..65535)`);
-  }
-  return `${components[0]}.${components[1]}.${components[2]}.0`;
+  return `${release.version}.0`;
 }
 
 function validateWindowsFourPartVersion(version) {
@@ -38,12 +28,12 @@ function validateWindowsFourPartVersion(version) {
   return version;
 }
 
-function resolveFourPartWindowsVersion({ packageVersion, releaseVersion }) {
+function resolveFourPartWindowsVersion({ packageVersion, release }) {
   const fromPackage = packageVersion ? validateWindowsFourPartVersion(packageVersion) : null;
-  const fromRelease = releaseVersion ? releaseVersionToWindowsVersion(releaseVersion) : null;
+  const fromRelease = release ? releaseToWindowsVersion(release) : null;
   if (fromPackage && fromRelease && fromPackage !== fromRelease) {
     throw new Error(
-      `Conflicting WINDSHARE_PACKAGE_VERSION (${fromPackage}) and WINDSHARE_RELEASE_VERSION (${releaseVersion} -> ${fromRelease})`,
+      `Conflicting WINDSHARE_PACKAGE_VERSION (${fromPackage}) and WINDSHARE_RELEASE_VERSION (${release.tag} -> ${fromRelease})`,
     );
   }
   return fromPackage ?? fromRelease ?? null;
@@ -82,19 +72,17 @@ export function resolveWindowsPackagingPlan({
   timestampUrl,
   publisher,
 } = {}) {
-  if (!INSTALL_CHANNELS.includes(channel)) throw new Error(`Unknown installation channel "${channel}"`);
-  if (!DESKTOP_PROFILES.includes(profile)) throw new Error(`Unsupported desktop profile "${profile}"`);
-  const tag = releaseVersion?.trim() || null;
-  if (tag && channel !== 'release') {
-    throw new Error('WINDSHARE_RELEASE_VERSION requires WINDSHARE_INSTALL_CHANNEL="release" (use WINDSHARE_PACKAGE_VERSION for development builds)');
-  }
-  if (tag && profile !== 'release') {
-    throw new Error('Stamped Windows release packaging requires the "release" profile');
-  }
+  const { release } = resolvePackagingReleaseContext({
+    platformLabel: 'Windows',
+    channel,
+    profile,
+    releaseVersion,
+  });
+  const tag = release?.tag ?? null;
   const thumbprint = signingThumbprint?.trim() || null;
   const payload = resolvePayload(channel, registrationMode?.trim(), thumbprint, publisher?.trim());
   const explicitVersion = resolveFourPartWindowsVersion({
-    packageVersion: packageVersion?.trim(), releaseVersion: tag,
+    packageVersion: packageVersion?.trim(), release,
   });
   if (channel === 'release' && !explicitVersion) {
     throw new Error('Release packaging requires an explicit package version');
@@ -109,7 +97,7 @@ export function resolveWindowsPackagingPlan({
     version,
     explicitVersion: explicitVersion !== null,
     releaseVersion: tag,
-    displayVersion: tag ? tag.slice(1) : version,
+    displayVersion: release ? release.version : version,
     signing: resolveSigning(thumbprint, timestampUrl, tag),
     forTarget(architecture) {
       if (architecture !== 'x64' && architecture !== 'arm64') throw new Error('Unsupported Explorer architecture');

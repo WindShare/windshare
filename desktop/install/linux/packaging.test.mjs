@@ -843,7 +843,7 @@ test('Debian control and Nautilus extension use the same package architecture', 
   const root = await mkdtemp(join(tmpdir(), 'windshare-deb-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const plan = resolveLinuxPackagingPlan({ architecture: process.arch === 'arm64' ? 'x64' : 'arm64' });
-  const { identity: id, debFilename: filename } = plan;
+  const { identity: id, plannedDebFilename: filename } = plan;
   const staging = await stageFixture(root, id);
   const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
   const unpacked = join(root, 'unpacked');
@@ -857,7 +857,7 @@ test('Debian control and Nautilus extension use the same package architecture', 
 test('Debian packages carry all notices and retain ownership over an archive overlay', linuxOnly, async t => {
   if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
   const { root, id, staging, install, uninstall, system, sysApp, extension, run, refuse, invoke } = await archiveFixture(t);
-  const { debFilename: filename } = resolveLinuxPackagingPlan({
+  const { plannedDebFilename: filename } = resolveLinuxPackagingPlan({
     channel: id.channel,
     packageVersion: id.version,
     architecture: id.architecture,

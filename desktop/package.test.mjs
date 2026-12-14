@@ -70,7 +70,7 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
   });
   assert.equal(winDefault.profile, 'debug');
   assert.equal(winDefault.archiveName, null);
-  assert.equal(winDefault.includeDeb, false);
+  assert.equal(winDefault.linux, null);
   assert.equal(winDefault.windows.isccPath, iscc);
   assert.equal(winDefault.windows.plan.payloadKind, 'classic');
 
@@ -142,9 +142,9 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     },
   });
   assert.equal(linuxDefault.archiveName, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
-  assert.equal(linuxDefault.includeDeb, false);
   assert.equal(linuxDefault.linux.debFilename, null);
-  assert.equal(linuxDefault.linux.plan.debFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
+  assert.equal(linuxDefault.linux.plan.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
+  assert.equal(linuxDefault.linux.plan.plannedDebFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
   assert.equal(shlibDepsProbed, 0);
 
   const linuxDebOnly = resolveDesktopPackagingPlan({
@@ -156,8 +156,8 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     hasDpkgDebFn: () => true,
   });
   assert.equal(linuxDebOnly.archiveName, null);
-  assert.equal(linuxDebOnly.includeDeb, true);
   assert.equal(linuxDebOnly.linux.debFilename, 'windshare-desktop-dev-linux-amd64-release.deb');
+  assert.equal(linuxDebOnly.linux.plan.plannedArchiveFilename, 'windshare-desktop-dev-linux-amd64-release.tar.gz');
 
   const linuxStampedRelease = resolveDesktopPackagingPlan({
     platform: 'linux',
@@ -173,7 +173,6 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
     hasDpkgShlibDepsFn: () => true,
   });
   assert.equal(linuxStampedRelease.archiveName, 'windshare-desktop-v0.3.2-linux-arm64.tar.gz');
-  assert.equal(linuxStampedRelease.includeDeb, true);
   assert.equal(linuxStampedRelease.linux.debFilename, 'windshare-desktop-v0.3.2-linux-arm64.deb');
   assert.equal(linuxStampedRelease.linux.plan.identity.version, '0.3.2');
   assert.equal(linuxStampedRelease.linux.plan.requireShlibDeps, true);

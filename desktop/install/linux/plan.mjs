@@ -1,19 +1,5 @@
+import { resolvePackagingReleaseContext } from '../plan-validation.mjs';
 import { linuxIdentity } from './entries.mjs';
-
-const INSTALL_CHANNELS = ['development', 'release'];
-const DESKTOP_PROFILES = ['debug', 'release'];
-const CANONICAL_RELEASE_VERSION_PATTERN = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/u;
-
-function parseReleaseVersion(raw) {
-  if (typeof raw !== 'string') {
-    throw new Error('Release version must be a string in vX.Y.Z format');
-  }
-  const tag = raw.trim();
-  if (!CANONICAL_RELEASE_VERSION_PATTERN.test(tag)) {
-    throw new Error(`Invalid release version "${raw}": expected canonical vX.Y.Z`);
-  }
-  return tag;
-}
 
 function artifactBaseName(releaseVersion, channel, profile, identity) {
   const arch = identity.debArchitecture;
@@ -35,25 +21,15 @@ export function resolveLinuxPackagingPlan({
   releaseVersion,
   packageVersion,
   architecture = 'x64',
-  includeArchive = true,
 } = {}) {
-  if (!INSTALL_CHANNELS.includes(channel)) {
-    throw new Error(`Unknown installation channel "${channel}"`);
-  }
-  if (!DESKTOP_PROFILES.includes(profile)) {
-    throw new Error(`Unsupported desktop profile "${profile}"`);
-  }
-  const trimmedTag = releaseVersion?.trim() || null;
-  if (trimmedTag && channel !== 'release') {
-    throw new Error(
-      'WINDSHARE_RELEASE_VERSION requires WINDSHARE_INSTALL_CHANNEL="release" (use WINDSHARE_PACKAGE_VERSION for development builds)',
-    );
-  }
-  if (trimmedTag && profile !== 'release') {
-    throw new Error('Stamped Linux release packaging requires the "release" profile');
-  }
-  const tag = trimmedTag ? parseReleaseVersion(trimmedTag) : null;
-  const fromRelease = tag ? tag.slice(1) : null;
+  const { release } = resolvePackagingReleaseContext({
+    platformLabel: 'Linux',
+    channel,
+    profile,
+    releaseVersion,
+  });
+  const tag = release?.tag ?? null;
+  const fromRelease = release?.version ?? null;
   const fromPackage = packageVersion?.trim() || null;
   if (fromPackage && fromRelease && fromPackage !== fromRelease) {
     throw new Error(
@@ -69,15 +45,15 @@ export function resolveLinuxPackagingPlan({
   });
 
   const base = artifactBaseName(tag, channel, profile, identity);
-  const stampedRelease = tag !== null;
+  const stampedRelease = release !== null;
   return {
     identity,
     channel,
     profile,
     releaseVersion: tag,
     explicitVersion: explicitVersion !== null,
-    archiveFilename: includeArchive ? `${base}.tar.gz` : null,
-    debFilename: `${base}.deb`,
+    plannedArchiveFilename: `${base}.tar.gz`,
+    plannedDebFilename: `${base}.deb`,
     requireDeb: stampedRelease,
     requireShlibDeps: stampedRelease,
   };
