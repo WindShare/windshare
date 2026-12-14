@@ -22,6 +22,7 @@ const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
 const HOST_CHECK_TIMEOUT_MS = 60_000;
 const HOST_CHECK_STDERR_TAIL_CHARS = 4096;
+export const LINUX_ARCHIVE_ROOT_DIR = 'windshare-desktop';
 
 const desktop = import.meta.dirname;
 const root = dirname(desktop);
@@ -175,7 +176,7 @@ async function sha256File(filePath) {
   return createHash('sha256').update(await readFile(filePath)).digest('hex');
 }
 
-async function normalizeLinuxStagingPermissions(staging) {
+export async function normalizeLinuxStagingPermissions(staging) {
   await normalizeDirectoryPermissions(staging, new Set([
     join(staging, 'windshare'),
     join(staging, 'libwindshare_host.so'),
@@ -210,6 +211,35 @@ function buildPackageReadme(platform) {
     );
   }
   return lines.join('\n') + '\n';
+}
+
+export function resolveStagingPaths(stagingParent, platform) {
+  return {
+    stagingParent,
+    staging: platform === 'linux' ? join(stagingParent, LINUX_ARCHIVE_ROOT_DIR) : stagingParent,
+  };
+}
+
+export async function buildDesktopArchiveCommand({ platform, archive, stagingParent, staging, env = process.env }) {
+  if (platform === 'linux') {
+    // Wrap Linux payloads in one fixed 0755 root directory so `tar -xzf` never scatters
+    // files across the caller's working directory or alters its permissions.
+    return {
+      args: [
+        '--owner=0', '--group=0', '--numeric-owner',
+        '-czf', archive, '-C', stagingParent, '--', LINUX_ARCHIVE_ROOT_DIR,
+      ],
+      env,
+    };
+  }
+  // Archive explicit top-level entries instead of `.` so extracting never overwrites
+  // the target directory's permissions with mkdtemp's 0700 mode.
+  const entries = (await readdir(staging)).sort((left, right) => left.localeCompare(right, 'en'));
+  return {
+    args: ['-czf', archive, '-C', staging, '--', ...entries],
+    // Keep AppleDouble metadata out of the archive without changing the signing environment.
+    env: platform === 'darwin' ? { ...env, COPYFILE_DISABLE: '1' } : env,
+  };
 }
 
 export function verifyPackagedHost(executable, staging, run = spawnSync) {
@@ -271,7 +301,10 @@ async function packageDesktop(plan) {
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
   // never create leftover directories inside the repository tree.
-  const staging = await mkdtemp(join(tmpdir(), 'windshare-desktop-stage-'));
+  const { stagingParent, staging } = resolveStagingPaths(
+    await mkdtemp(join(tmpdir(), 'windshare-desktop-stage-')),
+    platform,
+  );
   let archive = null;
   let hash = null;
   let installer = null;
@@ -291,6 +324,9 @@ async function packageDesktop(plan) {
   }
 
   try {
+    if (staging !== stagingParent) {
+      await mkdir(staging, { mode: 0o755 });
+    }
     let hostCheckExecutable = join(staging, executable);
     if (macosConfig) {
       const bundle = await buildMacosAppBundle({
@@ -357,18 +393,10 @@ async function packageDesktop(plan) {
 
     if (archiveName) {
       archive = join(outDir, archiveName);
-      // Archive explicit top-level entries instead of `.` so extracting never overwrites
-      // the target directory's permissions with mkdtemp's 0700 mode.
-      const entries = (await readdir(staging)).sort((left, right) => left.localeCompare(right, 'en'));
-      const tarArgs = [
-        ...(platform === 'linux' ? ['--owner=0', '--group=0', '--numeric-owner'] : []),
-        '-czf', archive, '-C', staging, '--', ...entries,
-      ];
-      // Keep AppleDouble metadata out of the archive without changing the signing environment.
-      const tar = spawnSync('tar', tarArgs, {
-        stdio: 'inherit',
-        env: platform === 'darwin' ? { ...process.env, COPYFILE_DISABLE: '1' } : process.env,
+      const { args: tarArgs, env: tarEnv } = await buildDesktopArchiveCommand({
+        platform, archive, stagingParent, staging,
       });
+      const tar = spawnSync('tar', tarArgs, { stdio: 'inherit', env: tarEnv });
       if (tar.error || tar.status !== 0) throw tar.error ?? new Error('Desktop archive failed');
       hash = await recordArtifactChecksum(archive);
     }
@@ -400,7 +428,7 @@ async function packageDesktop(plan) {
       await writeFile(join(outDir, checksumManifestName), content, 'utf8');
     }
   } finally {
-    await rm(staging, { recursive: true, force: true });
+    await rm(stagingParent, { recursive: true, force: true });
   }
 
   console.log(JSON.stringify({

@@ -85,6 +85,7 @@ fi
 
 deb_name="${artifact_base}.deb"
 archive_name="${artifact_base}.tar.gz"
+archive_root_dir="windshare-desktop"
 checksum_name="SHA256SUMS-desktop-linux-${arch}"
 
 if [[ "$channel" == "release" ]]; then
@@ -146,6 +147,7 @@ arch="$4"
 expected_version="$5"
 max_glibc="$6"
 install_subdir="$7"
+archive_root_dir="$8"
 
 actual_pkg="$(dpkg-deb -f "$deb_file" Package)"
 actual_arch="$(dpkg-deb -f "$deb_file" Architecture)"
@@ -221,16 +223,54 @@ if grep -Fq 'libnautilus-extension' <<< "$dynamic_deps"; then
   exit 1
 fi
 
-# Verify tarball omits a root `.` entry (which would clobber target directory modes)
-# and normalizes all entry ownership to numeric root (0/0).
-tar_entries="$(tar -tzf "$archive_file")"
+# Verify tarball wraps all entries inside one root directory (no `.` entry, no scattered
+# top-level files, no `..` traversal), normalizes ownership to numeric root (0/0), and
+# sets the top-level directory itself to 0755.
+tar_entries="$(LC_ALL=C tar -tzf "$archive_file")"
+if [[ -z "$tar_entries" ]]; then
+  echo "Archive $archive_file is empty" >&2
+  exit 1
+fi
 if grep -Eq '^\./?$' <<< "$tar_entries"; then
   echo "Archive $archive_file contains a root dot directory entry" >&2
   exit 1
 fi
-bad_owner="$(tar --numeric-owner -tvzf "$archive_file" | awk '$2 != "0/0" && !found { print; found = 1 }')"
+bad_entry="$(LC_ALL=C awk -v root="$archive_root_dir" '
+  $0 != root "/" && index($0, root "/") != 1 { print; exit }
+  $0 ~ /(^|\/)\.\.(\/|$)/ { print; exit }
+' <<< "$tar_entries")"
+if [[ -n "$bad_entry" ]]; then
+  echo "Archive $archive_file contains entry outside ${archive_root_dir}/: $bad_entry" >&2
+  exit 1
+fi
+root_entry_count="$(LC_ALL=C awk -v root="$archive_root_dir" '$0 == root "/" { c++ } END { print c + 0 }' <<< "$tar_entries")"
+if (( root_entry_count != 1 )); then
+  echo "Archive $archive_file must contain exactly one ${archive_root_dir}/ directory entry (found $root_entry_count)" >&2
+  exit 1
+fi
+if ! LC_ALL=C awk -v root="$archive_root_dir" 'index($0, root "/") == 1 && length($0) > length(root) + 1 { found = 1; exit } END { exit(found ? 0 : 1) }' <<< "$tar_entries"; then
+  echo "Archive $archive_file contains no files inside ${archive_root_dir}/" >&2
+  exit 1
+fi
+tar_verbose="$(LC_ALL=C tar --numeric-owner -tvzf "$archive_file")"
+bad_owner="$(LC_ALL=C awk '$2 != "0/0" { print; exit }' <<< "$tar_verbose")"
 if [[ -n "$bad_owner" ]]; then
   echo "Archive $archive_file contains non-root ownership entry: $bad_owner" >&2
+  exit 1
+fi
+root_verbose_modes="$(LC_ALL=C awk -v root="$archive_root_dir" '
+  {
+    line = $0
+    for (i = 1; i <= 5; i++) {
+      sub(/^[ \t]*[^ \t]+[ \t]+/, "", line)
+    }
+    if (line == root "/" || line == root) {
+      print $1
+    }
+  }
+' <<< "$tar_verbose")"
+if [[ "$root_verbose_modes" != "drwxr-xr-x" ]]; then
+  echo "Archive $archive_file top-level ${archive_root_dir}/ must be a 0755 directory (drwxr-xr-x), got: ${root_verbose_modes:-missing}" >&2
   exit 1
 fi
 
@@ -240,12 +280,12 @@ EOF
 
 printf 'event=linux_desktop_smoke_audit_start deb=%s archive=%s max_glibc=%s\n' "$deb_name" "$archive_name" "$max_glibc"
 if command -v dpkg-deb >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then
-  bash -c "$audit_script" _ "$deb_path" "$archive_path" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
+  bash -c "$audit_script" _ "$deb_path" "$archive_path" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir" "$archive_root_dir"
 else
   audit_image="$(linux_desktop_build_image_tag "$arch" "$dockerfile")"
   ensure_linux_desktop_build_image "$audit_image" "$arch" "$dockerfile"
   docker run --rm --platform "linux/${arch}" -v "$resolved_assets:/assets:ro" "$audit_image" \
-    bash -c "$audit_script" _ "/assets/$deb_name" "/assets/$archive_name" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir"
+    bash -c "$audit_script" _ "/assets/$deb_name" "/assets/$archive_name" "$pkg_name" "$arch" "$expected_deb_version" "$max_glibc" "$install_subdir" "$archive_root_dir"
 fi
 
 # Verify real apt-get installation, unprivileged --host-check, file integration layout,
@@ -335,6 +375,7 @@ nautilus_lib="$7"
 service_menu="$8"
 nemo_action="$9"
 script_name="${10}"
+archive_root_dir="${11}"
 
 apt-get -o Acquire::Retries=5 update -qq
 apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends \
@@ -348,12 +389,29 @@ test "$(stat -c '%a' "$extract_dir")" = "755" || {
   echo "Archive extraction changed $extract_dir mode to $(stat -c '%a' "$extract_dir")" >&2
   exit 1
 }
+extracted_root="$extract_dir/$archive_root_dir"
+test -d "$extracted_root" && test ! -L "$extracted_root" || {
+  echo "Expected extracted directory $extracted_root" >&2
+  exit 1
+}
+test "$(stat -c '%a' "$extracted_root")" = "755" || {
+  echo "Expected $extracted_root mode 755, got $(stat -c '%a' "$extracted_root")" >&2
+  exit 1
+}
+top_entries=()
+while IFS= read -r -d '' entry; do
+  top_entries+=("$(basename -- "$entry")")
+done < <(find "$extract_dir" -mindepth 1 -maxdepth 1 -print0)
+if [[ "${#top_entries[@]}" -ne 1 || "${top_entries[0]}" != "$archive_root_dir" ]]; then
+  echo "Expected only $archive_root_dir in $extract_dir, found: ${top_entries[*]}" >&2
+  exit 1
+fi
 for f in windshare libwindshare_host.so libwindshare_shell.so install.sh uninstall.sh README.txt LICENSE NOTICE THIRD_PARTY_LICENSES/pion-sctp-LICENSE THIRD_PARTY_LICENSES/manrope-OFL.txt; do
-  test -f "$extract_dir/$f"
+  test -f "$extracted_root/$f"
 done
 
 useradd -m -s /bin/bash smokeuser
-su -l -s /bin/bash smokeuser -c "bash \"$extract_dir/install.sh\" --user"
+su -l -s /bin/bash smokeuser -c "bash \"$extracted_root/install.sh\" --user"
 su -l -s /bin/bash smokeuser -c "\"\$HOME/.local/bin/$bin_name\" --host-check"
 test -f "/home/smokeuser/.local/share/applications/${app_id}.desktop"
 test -x "/home/smokeuser/.local/share/kio/servicemenus/$service_menu"
@@ -365,7 +423,7 @@ test ! -e "/home/smokeuser/.local/bin/$bin_name"
 test ! -e "/home/smokeuser/.local/lib/windshare/$channel"
 test ! -e "/home/smokeuser/.local/share/applications/${app_id}.desktop"
 
-bash "$extract_dir/install.sh" --system
+bash "$extracted_root/install.sh" --system
 su -l -s /bin/bash smokeuser -c "/usr/bin/$bin_name --host-check"
 test -f "/usr/share/applications/${app_id}.desktop"
 nautilus_link="/usr/lib/$multiarch/nautilus/extensions-4/$nautilus_lib"
@@ -382,6 +440,6 @@ printf 'event=linux_desktop_smoke_archive_start image=%s archive=%s host_network
 docker run --rm --platform "linux/${arch}" "${smoke_docker_args[@]}" -v "$resolved_assets:/assets:ro" "$archive_image" \
   bash -c "$archive_install_script" _ \
   "/assets/$archive_name" "$channel" "$install_subdir" "$bin_name" "$app_id" "$multiarch" \
-  "$nautilus_lib" "$service_menu" "$nemo_action" "$script_name"
+  "$nautilus_lib" "$service_menu" "$nemo_action" "$script_name" "$archive_root_dir"
 printf 'event=linux_desktop_smoke_archive_passed image=%s archive=%s\n' "$archive_image" "$archive_name"
 printf 'event=linux_desktop_smoke_passed channel=%s version=%s arch=%s\n' "$channel" "${version:-dev}" "$arch"

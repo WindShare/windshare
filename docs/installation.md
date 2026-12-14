@@ -30,7 +30,7 @@ sudo apt install ./windshare-desktop-vX.Y.Z-linux-amd64.deb
 
 ```sh
 # Tarball install (current user, including XFCE Thunar and Nautilus Scripts fallback)
-mkdir windshare-desktop && tar -xzf windshare-desktop-vX.Y.Z-linux-amd64.tar.gz -C windshare-desktop
+tar -xzf windshare-desktop-vX.Y.Z-linux-amd64.tar.gz
 cd windshare-desktop && ./install.sh
 
 # Or system-wide from the tarball

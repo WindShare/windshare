@@ -30,14 +30,20 @@ deb_name="windshare-desktop-dev-linux-amd64-debug.deb"
 archive_name="windshare-desktop-dev-linux-amd64-debug.tar.gz"
 checksum_name="SHA256SUMS-desktop-linux-amd64"
 
+real_tar="$(command -v tar || true)"
+
+write_checksums() {
+  (
+    cd -- "$assets_dir"
+    for f in "$deb_name" "$archive_name"; do
+      printf '%s  %s\n' "$(sha256sum "$f" | awk '{ print $1 }')" "$f"
+    done > "$checksum_name"
+  )
+}
+
 printf 'stub deb\n' > "$assets_dir/$deb_name"
 printf 'stub archive\n' > "$assets_dir/$archive_name"
-(
-  cd -- "$assets_dir"
-  for f in "$deb_name" "$archive_name"; do
-    printf '%s  %s\n' "$(sha256sum "$f" | awk '{ print $1 }')" "$f"
-  done > "$checksum_name"
-)
+write_checksums
 
 cat > "$stub_bin/dpkg-deb" <<'EOF'
 #!/usr/bin/env bash
@@ -95,13 +101,24 @@ EOF
 cat > "$stub_bin/tar" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${STUB_USE_REAL_TAR:-}" ]]; then
+  exec "$STUB_USE_REAL_TAR" "$@"
+fi
 case "$*" in
   *"-tzf"*)
-    printf 'windshare-desktop/\nwindshare-desktop/windshare\n'
+    if [[ -v STUB_TAR_ENTRIES ]]; then
+      printf '%s' "$STUB_TAR_ENTRIES"
+    else
+      printf 'windshare-desktop/\nwindshare-desktop/windshare\n'
+    fi
     ;;
   *"-tvzf"*)
-    printf 'drwxr-xr-x 0/0 0 2026-01-01 00:00 windshare-desktop/\n'
-    printf -- '-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n'
+    if [[ -v STUB_TAR_VERBOSE ]]; then
+      printf '%s' "$STUB_TAR_VERBOSE"
+    else
+      printf 'drwxr-xr-x 0/0 0 2026-01-01 00:00 windshare-desktop/\n'
+      printf -- '-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n'
+    fi
     ;;
   *)
     exit 1
@@ -155,5 +172,95 @@ assert_contains "valid shlibdeps acceptance" "$output" "event=linux_desktop_smok
 # 5. Arch-qualified and Debian-revisioned libc6 lower bounds at the ceiling pass.
 output="$(run_smoke "libxcb1, libc6:amd64 (>= 2.35-0ubuntu3.8), libvulkan1")"
 assert_contains "arch-qualified Debian revision acceptance" "$output" "event=linux_desktop_smoke_audit_passed"
+
+valid_depends="libc6 (>= 2.34), libxcb1, libvulkan1"
+run_smoke_tar() {
+  local entries="$1" verbose="$2"
+  STUB_TAR_ENTRIES="$entries" STUB_TAR_VERBOSE="$verbose" run_smoke "$valid_depends"
+}
+
+# 6. Tarball containing a root `.` entry must fail.
+if output="$(run_smoke_tar $'./\nwindshare-desktop/\nwindshare-desktop/windshare\n' $'drwxr-xr-x 0/0 0 2026-01-01 00:00 ./\ndrwxr-xr-x 0/0 0 2026-01-01 00:00 windshare-desktop/\n-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n')"; then
+  fail "expected root dot entry tarball to fail, but smoke succeeded: $output"
+fi
+assert_contains "root dot entry rejection" "$output" "contains a root dot directory entry"
+
+# 7. Flat tarbomb entries outside windshare-desktop/ must fail.
+if output="$(run_smoke_tar $'windshare\ninstall.sh\n' $'-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare\n-rwxr-xr-x 0/0 4 2026-01-01 00:00 install.sh\n')"; then
+  fail "expected flat tarball to fail, but smoke succeeded: $output"
+fi
+assert_contains "flat tarball rejection" "$output" "contains entry outside windshare-desktop/: windshare"
+
+# 8. Mixed valid root plus stray sibling entry must fail.
+if output="$(run_smoke_tar $'windshare-desktop/\nwindshare-desktop/windshare\nstray.txt\n' $'drwxr-xr-x 0/0 0 2026-01-01 00:00 windshare-desktop/\n-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n-rw-r--r-- 0/0 4 2026-01-01 00:00 stray.txt\n')"; then
+  fail "expected mixed tarball with stray top-level file to fail, but smoke succeeded: $output"
+fi
+assert_contains "stray sibling rejection" "$output" "contains entry outside windshare-desktop/: stray.txt"
+
+# 9. Path traversal inside windshare-desktop/ must fail.
+if output="$(run_smoke_tar $'windshare-desktop/\nwindshare-desktop/../escape\n' $'drwxr-xr-x 0/0 0 2026-01-01 00:00 windshare-desktop/\n-rw-r--r-- 0/0 4 2026-01-01 00:00 windshare-desktop/../escape\n')"; then
+  fail "expected path traversal tarball to fail, but smoke succeeded: $output"
+fi
+assert_contains "path traversal rejection" "$output" "contains entry outside windshare-desktop/: windshare-desktop/../escape"
+
+# 10. Missing explicit windshare-desktop/ directory header must fail.
+if output="$(run_smoke_tar $'windshare-desktop/windshare\n' $'-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n')"; then
+  fail "expected tarball missing top-level directory entry to fail, but smoke succeeded: $output"
+fi
+assert_contains "missing root directory rejection" "$output" "must contain exactly one windshare-desktop/ directory entry (found 0)"
+
+# 11. Empty windshare-desktop/ directory with no payload files must fail.
+if output="$(run_smoke_tar $'windshare-desktop/\n' $'drwxr-xr-x 0/0 0 2026-01-01 00:00 windshare-desktop/\n')"; then
+  fail "expected empty windshare-desktop/ tarball to fail, but smoke succeeded: $output"
+fi
+assert_contains "empty root directory rejection" "$output" "contains no files inside windshare-desktop/"
+
+# 12. Non-0755 mode on windshare-desktop/ must fail.
+if output="$(run_smoke_tar $'windshare-desktop/\nwindshare-desktop/windshare\n' $'drwx------ 0/0 0 2026-01-01 00:00 windshare-desktop/\n-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n')"; then
+  fail "expected 0700 windshare-desktop/ directory to fail, but smoke succeeded: $output"
+fi
+assert_contains "non-0755 root directory rejection" "$output" "top-level windshare-desktop/ must be a 0755 directory (drwxr-xr-x), got: drwx------"
+
+# 13. Non-root ownership entry must fail.
+if output="$(run_smoke_tar $'windshare-desktop/\nwindshare-desktop/windshare\n' $'drwxr-xr-x 1000/1000 0 2026-01-01 00:00 windshare-desktop/\n-rwxr-xr-x 0/0 4 2026-01-01 00:00 windshare-desktop/windshare\n')"; then
+  fail "expected non-root ownership tarball to fail, but smoke succeeded: $output"
+fi
+assert_contains "non-root ownership rejection" "$output" "contains non-root ownership entry"
+
+# 14. End-to-end GNU tar archive creation and layout audit round-trip.
+if [[ -n "$real_tar" ]] && "$real_tar" --version 2>/dev/null | grep -Fq 'GNU tar'; then
+  real_stage_parent="$tmp_dir/real-stage"
+  mkdir -p "$real_stage_parent/windshare-desktop"
+  chmod 0755 "$real_stage_parent/windshare-desktop"
+  printf 'bin\n' > "$real_stage_parent/windshare-desktop/windshare"
+  printf 'doc\n' > "$real_stage_parent/windshare-desktop/README.txt"
+  chmod 0755 "$real_stage_parent/windshare-desktop/windshare"
+  chmod 0644 "$real_stage_parent/windshare-desktop/README.txt"
+
+  "$real_tar" --owner=0 --group=0 --numeric-owner \
+    -czf "$assets_dir/$archive_name" -C "$real_stage_parent" -- windshare-desktop
+  write_checksums
+  output="$(STUB_USE_REAL_TAR="$real_tar" run_smoke "$valid_depends")"
+  assert_contains "real GNU tar single-root acceptance" "$output" "event=linux_desktop_smoke_audit_passed"
+
+  "$real_tar" --owner=0 --group=0 --numeric-owner \
+    -czf "$assets_dir/$archive_name" -C "$real_stage_parent/windshare-desktop" -- README.txt windshare
+  write_checksums
+  if output="$(STUB_USE_REAL_TAR="$real_tar" run_smoke "$valid_depends")"; then
+    fail "expected real GNU tar flat archive to fail, but smoke succeeded: $output"
+  fi
+  assert_contains "real GNU tar flat rejection" "$output" "contains entry outside windshare-desktop/"
+
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    chmod 0700 "$real_stage_parent/windshare-desktop"
+    "$real_tar" --owner=0 --group=0 --numeric-owner \
+      -czf "$assets_dir/$archive_name" -C "$real_stage_parent" -- windshare-desktop
+    write_checksums
+    if output="$(STUB_USE_REAL_TAR="$real_tar" run_smoke "$valid_depends")"; then
+      fail "expected real GNU tar 0700 root archive to fail, but smoke succeeded: $output"
+    fi
+    assert_contains "real GNU tar 0700 root rejection" "$output" "top-level windshare-desktop/ must be a 0755 directory (drwxr-xr-x), got: drwx------"
+  fi
+fi
 
 echo "linux desktop smoke tests: PASS"

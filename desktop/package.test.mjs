@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { resolveDesktopPackagingPlan, verifyPackagedHost } from './package.mjs';
+import {
+  LINUX_ARCHIVE_ROOT_DIR,
+  buildDesktopArchiveCommand,
+  normalizeLinuxStagingPermissions,
+  resolveDesktopPackagingPlan,
+  resolveStagingPaths,
+  verifyPackagedHost,
+} from './package.mjs';
 
 test('development archives replace local builds while releases distinguish versions and debug builds', () => {
   const archive = (platform, arch, channel, profile, version) => resolveDesktopPackagingPlan({
@@ -261,5 +271,59 @@ test('desktop packaging planner enforces installer-only Windows packaging and fa
       env,
       findInnoCompilerFn: () => iscc,
     }), pattern);
+  }
+});
+
+test('Linux desktop archives stage under one windshare-desktop root while macOS keeps flat entries', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'windshare-desktop-archive-cmd-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const linuxPaths = resolveStagingPaths(root, 'linux');
+  assert.equal(linuxPaths.stagingParent, root);
+  assert.equal(linuxPaths.staging, join(root, LINUX_ARCHIVE_ROOT_DIR));
+  assert.deepEqual(resolveStagingPaths(root, 'darwin'), { stagingParent: root, staging: root });
+  assert.deepEqual(resolveStagingPaths(root, 'win32'), { stagingParent: root, staging: root });
+
+  const baseEnv = { PATH: '/usr/bin' };
+  const linuxCmd = await buildDesktopArchiveCommand({
+    platform: 'linux',
+    archive: '/out/windshare-desktop-v0.4.1-linux-amd64.tar.gz',
+    ...linuxPaths,
+    env: baseEnv,
+  });
+  assert.deepEqual(linuxCmd.args, [
+    '--owner=0', '--group=0', '--numeric-owner',
+    '-czf', '/out/windshare-desktop-v0.4.1-linux-amd64.tar.gz',
+    '-C', root, '--', LINUX_ARCHIVE_ROOT_DIR,
+  ]);
+  assert.equal(linuxCmd.env, baseEnv);
+
+  const macStaging = join(root, 'macos');
+  await mkdir(macStaging);
+  await writeFile(join(macStaging, 'uninstall.sh'), '#!/bin/sh\n');
+  await writeFile(join(macStaging, 'README.txt'), 'readme\n');
+  await mkdir(join(macStaging, 'WindShare.app'));
+  const macCmd = await buildDesktopArchiveCommand({
+    platform: 'darwin',
+    archive: '/out/windshare-desktop-dev-darwin-arm64-debug.tar.gz',
+    stagingParent: macStaging,
+    staging: macStaging,
+    env: baseEnv,
+  });
+  assert.deepEqual(macCmd.args, [
+    '-czf', '/out/windshare-desktop-dev-darwin-arm64-debug.tar.gz',
+    '-C', macStaging, '--', 'README.txt', 'uninstall.sh', 'WindShare.app',
+  ]);
+  assert.deepEqual(macCmd.env, { ...baseEnv, COPYFILE_DISABLE: '1' });
+
+  if (process.platform === 'linux') {
+    await mkdir(linuxPaths.staging, { mode: 0o700 });
+    await chmod(linuxPaths.staging, 0o700);
+    await writeFile(join(linuxPaths.staging, 'windshare'), 'bin', { mode: 0o600 });
+    await writeFile(join(linuxPaths.staging, 'README.txt'), 'doc', { mode: 0o600 });
+    await normalizeLinuxStagingPermissions(linuxPaths.staging);
+    assert.equal((await stat(linuxPaths.staging)).mode & 0o777, 0o755);
+    assert.equal((await stat(join(linuxPaths.staging, 'windshare'))).mode & 0o777, 0o755);
+    assert.equal((await stat(join(linuxPaths.staging, 'README.txt'))).mode & 0o777, 0o644);
   }
 });
