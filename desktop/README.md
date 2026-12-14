@@ -70,7 +70,9 @@ make desktop-package
 node desktop/install/macos/dmg.mjs release dist/desktop dist/desktop unnotarized
 ```
 
-The unnotarized DMG preserves the archive’s app signature. Both commands use `.sha256` files by default. If you set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST`, use the same name for both. For [notarized distribution](../docs/validation.md#release-workflow), pass `notarized` and supply the five Apple inputs only to the DMG command.
+The app and host library must have the same CPU architecture. Keep one matching archive per input directory. The unnotarized DMG preserves the app signature.
+
+Both commands write a `.sha256` file per artifact by default. To use a manifest, set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST` for both commands. A shared output directory keeps the archive and DMG in the same manifest. For [notarized distribution](../docs/validation.md#release-workflow), pass `notarized` and supply the five Apple inputs only to the DMG command.
 
 GitHub Releases publish one DMG per Mac architecture. For the optional shell installer, extract the local tarball. Uninstall a script-managed copy before switching to drag-and-drop so the installation receipt and launcher stay consistent.
 

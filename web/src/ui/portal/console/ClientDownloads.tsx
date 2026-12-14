@@ -37,15 +37,12 @@ export function ClientDownloads() {
         preferredKind: 'desktop',
         allowOtherKind: true,
       })
-  const recommended = target?.kind === 'single' ? target.asset : undefined
-  const otherDownloads = target?.kind === 'mac-choice' && releaseDownloads !== undefined
-    ? { ...releaseDownloads, assets: releaseDownloads.assets.filter(asset => !target.assets.includes(asset)) }
-    : releaseDownloads
-  // Prefer the curl installer on macOS/Linux CLI-only releases to avoid browser
-  // Gatekeeper quarantine while keeping direct archives one click below.
-  const quickInstallCommand = releaseDownloads !== undefined && recommended?.kind === 'cli'
-    ? buildQuickInstallCommand(visitor)
-    : undefined
+  const single = target?.kind === 'single' ? target.asset : undefined
+  const choices = target?.kind === 'architecture-choice' ? target.assets : undefined
+  const macDownloads = choices ?? (single?.format === 'dmg' ? [single] : [])
+  // Unix CLI downloads keep the native installer shortcut even on CLI-only releases.
+  const quickInstallCommand = single?.kind === 'cli' ? buildQuickInstallCommand(visitor) : undefined
+  const directDownload = quickInstallCommand === undefined && single?.format !== 'dmg' ? single : undefined
 
   return (
     <div className="portal-client-downloads" aria-busy={downloadsState.status === 'loading' || undefined}>
@@ -57,24 +54,24 @@ export function ClientDownloads() {
         <ClientDownloadsSkeleton />
       ) : (
         <>
-          {target?.kind === 'mac-choice' && <MacDownloadChoice assets={target.assets} />}
+          {macDownloads.length > 0 && <MacDownloads assets={macDownloads} showChipHint={visitor.arch === undefined} />}
           {quickInstallCommand !== undefined && (
             <QuickInstallBar command={quickInstallCommand} />
           )}
-          {quickInstallCommand === undefined && recommended !== undefined && releaseDownloads !== undefined && (
-            <a className="portal-btn-primary portal-client-download" href={recommended.href} download={recommended.filename}>
+          {directDownload !== undefined && releaseDownloads !== undefined && (
+            <a className="portal-btn-primary portal-client-download" href={directDownload.href} download={directDownload.filename}>
               <PortalIcon name="download" size={18} />
               <span>
-                {formatDownloadAction(t, recommended, {
-                  includeArch: hasMultipleArchesForTarget(releaseDownloads, recommended),
-                  includeFormat: hasMultipleFormatsForAsset(releaseDownloads.assets, recommended),
+                {formatDownloadAction(t, directDownload, {
+                  includeArch: hasMultipleArchesForTarget(releaseDownloads, directDownload),
+                  includeFormat: hasMultipleFormatsForAsset(releaseDownloads.assets, directDownload),
                 })}
               </span>
             </a>
           )}
-          {otherDownloads === undefined
+          {releaseDownloads === undefined
             ? <PlatformOverview />
-            : <ReleaseAssetList manifest={otherDownloads} />}
+            : <ReleaseAssetList manifest={releaseDownloads} featured={macDownloads} />}
           {target === undefined && (
             <a className="portal-btn-primary portal-client-download" href={PORTAL_LINKS.releases}
               target="_blank" rel="noopener noreferrer">
@@ -140,11 +137,14 @@ function PlatformOverview() {
   )
 }
 
-function MacDownloadChoice({ assets }: { readonly assets: readonly ReleaseDownloadAsset[] }) {
+function MacDownloads({ assets, showChipHint }: {
+  readonly assets: readonly ReleaseDownloadAsset[]
+  readonly showChipHint: boolean
+}) {
   const t = usePortalCopy()
   return (
     <div className="portal-mac-choice" role="group" aria-label="macOS">
-      <div className="portal-mac-heading"><span>macOS 13+</span><span>{t.macChipHint}</span></div>
+      <div className="portal-mac-heading"><span>macOS 13+</span>{showChipHint && <span>{t.macChipHint}</span>}</div>
       <div className="portal-mac-actions">
         {assets.map(asset => (
           <a key={asset.filename} className="portal-btn-primary portal-client-download"
@@ -164,7 +164,7 @@ function MacDownloadChoice({ assets }: { readonly assets: readonly ReleaseDownlo
 
 function MacInstall({ assets }: { readonly assets: readonly ReleaseDownloadAsset[] }) {
   const t = usePortalCopy()
-  if (!assets.some(asset => asset.filename.endsWith('.dmg'))) return null
+  if (!assets.some(asset => asset.format === 'dmg')) return null
   const unnotarized = assets.some(isUnnotarizedMacImage)
   return (
     <div className="portal-mac-install">
@@ -178,9 +178,13 @@ function MacInstall({ assets }: { readonly assets: readonly ReleaseDownloadAsset
   )
 }
 
-function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsManifest }) {
+function ReleaseAssetList({ manifest, featured }: {
+  readonly manifest: ReleaseDownloadsManifest
+  readonly featured: readonly ReleaseDownloadAsset[]
+}) {
   const t = usePortalCopy()
-  const groups = groupReleaseAssets(manifest)
+  const groups = groupReleaseAssets({ ...manifest, assets: manifest.assets.filter(asset => !featured.includes(asset)) })
+  const warnedAboutMac = featured.some(isUnnotarizedMacImage)
   if (groups.length === 0) return null
   return (
     <div className="portal-release-list">
@@ -191,7 +195,12 @@ function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsMan
       <ul className="portal-release-assets">
         {groups.map(group => (
           <li key={group.key} className="portal-release-group">
-            <span className="portal-release-group-label">{formatAssetLabel(t, group)}</span>
+            <span className="portal-release-group-label">
+              {formatAssetLabel(t, group)}
+              {!warnedAboutMac && group.assets.some(isUnnotarizedMacImage) && (
+                <span className="portal-release-status">{t.macNotarizationLabel}</span>
+              )}
+            </span>
             <span className="portal-release-chips">
               {group.assets.map(asset => (
                 <a
@@ -209,7 +218,6 @@ function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsMan
                 </a>
               ))}
             </span>
-            {group.platform === 'macos' && group.kind === 'desktop' && <MacInstall assets={group.assets} />}
           </li>
         ))}
       </ul>

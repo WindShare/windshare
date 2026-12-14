@@ -2,9 +2,14 @@ export type ReleaseDownloadKind = 'desktop' | 'cli'
 export type ReleaseDownloadPlatform = 'windows' | 'macos' | 'linux'
 export type ReleaseDownloadArch = 'amd64' | 'arm64'
 
-export interface ReleaseDownloadAsset {
-  readonly kind: ReleaseDownloadKind
-  readonly platform: ReleaseDownloadPlatform
+type DownloadFormat = keyof typeof EXTENSION_PRIORITY
+
+type ReleaseArtifact =
+  | { readonly kind: 'cli'; readonly platform: ReleaseDownloadPlatform; readonly format: 'zip' | 'tar.gz' }
+  | { readonly kind: 'desktop'; readonly platform: ReleaseDownloadPlatform; readonly format: Exclude<DownloadFormat, 'dmg'> }
+  | { readonly kind: 'desktop'; readonly platform: 'macos'; readonly format: 'dmg'; readonly notarization: 'notarized' | 'unnotarized' }
+
+export type ReleaseDownloadAsset = ReleaseArtifact & {
   readonly arch: ReleaseDownloadArch
   readonly filename: string
   readonly href: string
@@ -60,10 +65,6 @@ const ARM64_PATTERN = /arm64|aarch64/i
 const AMD64_PATTERN = /x86_64|x64|win64|wow64|amd64/i
 
 const UNNOTARIZED_DMG_SUFFIX = '-unnotarized.dmg'
-const DESKTOP_ARCHIVE_EXTENSIONS = new Set([
-  'msi', 'exe', 'msix', 'dmg', 'appimage', 'deb', 'rpm', 'zip', 'tar.gz',
-])
-const CLI_ARCHIVE_EXTENSIONS = new Set(['zip', 'tar.gz'])
 
 const PLATFORM_ALIASES: Readonly<Record<string, ReleaseDownloadPlatform>> = {
   windows: 'windows',
@@ -89,7 +90,7 @@ const PLATFORM_ARCH_PRIORITY: Readonly<Record<ReleaseDownloadPlatform, Readonly<
   macos: { arm64: 0, amd64: 1 },
   linux: { amd64: 0, arm64: 1 },
 }
-const EXTENSION_PRIORITY: Readonly<Record<string, number>> = {
+const EXTENSION_PRIORITY = {
   msi: 0, exe: 1, msix: 2, dmg: 3, appimage: 4, deb: 5, rpm: 6, zip: 7, 'tar.gz': 8,
 }
 
@@ -186,9 +187,7 @@ export function parseReleaseDownloadAsset(
   const target = parseTargetAndExtension(remainder, kind)
   if (target === undefined) return undefined
   return {
-    kind,
-    platform: target.platform,
-    arch: target.arch,
+    ...target,
     filename,
     href: `${DOWNLOADS_ROUTE_PREFIX}/${version}/${filename}`,
   }
@@ -214,7 +213,7 @@ interface DownloadPreference {
 
 type DownloadTarget =
   | { readonly kind: 'single'; readonly asset: ReleaseDownloadAsset }
-  | { readonly kind: 'mac-choice'; readonly assets: readonly ReleaseDownloadAsset[] }
+  | { readonly kind: 'architecture-choice'; readonly assets: readonly ReleaseDownloadAsset[] }
 
 export function selectDownloadTarget(
   manifest: ReleaseDownloadsManifest,
@@ -229,7 +228,7 @@ export function selectDownloadTarget(
   // A frozen Mac UA cannot distinguish Intel from Apple silicon. Even a single
   // published desktop build must identify its CPU before the visitor clicks.
   if (asset.platform === 'macos' && asset.kind === 'desktop' && visitor.arch === undefined) {
-    return { kind: 'mac-choice', assets: compatible.filter(candidate => candidate.kind === 'desktop') }
+    return { kind: 'architecture-choice', assets: compatible.filter(candidate => candidate.kind === 'desktop') }
   }
   return { kind: 'single', asset }
 }
@@ -290,11 +289,8 @@ export function hasMultipleFormatsForAsset(
       && candidate.platform === asset.platform
       && candidate.arch === asset.arch
     ) {
-      const extension = extractArchiveExtension(candidate.filename, candidate.kind)
-      if (extension !== undefined) {
-        formats.add(extension)
-        if (formats.size > 1) return true
-      }
+      formats.add(candidate.format)
+      if (formats.size > 1) return true
     }
   }
   return false
@@ -318,10 +314,7 @@ export function formatDownloadAction(
   const base = template.replace('{platform}', PLATFORM_LABELS[asset.platform])
   const qualifiers: string[] = []
   if (options?.includeArch === true) qualifiers.push(architectureLabel(asset))
-  if (options?.includeFormat === true) {
-    const extension = extractArchiveExtension(asset.filename, asset.kind)
-    if (extension !== undefined) qualifiers.push(extension)
-  }
+  if (options?.includeFormat === true) qualifiers.push(asset.format)
   if (isUnnotarizedMacImage(asset)) qualifiers.push(copy.macNotarizationLabel)
   return qualifiers.length > 0 ? `${base} (${qualifiers.join(' · ')})` : base
 }
@@ -337,62 +330,48 @@ export function formatAssetChipLabel(
 ): string {
   const archLabel = architectureLabel(asset)
   if (!hasMultipleFormatsForAsset(siblings, asset)) return archLabel
-  const extension = extractArchiveExtension(asset.filename, asset.kind)
-  return extension === undefined ? archLabel : `${archLabel} · ${extension}`
+  return `${archLabel} · ${asset.format}`
 }
 
 export function isUnnotarizedMacImage(asset: ReleaseDownloadAsset): boolean {
-  return asset.filename.toLowerCase().endsWith(UNNOTARIZED_DMG_SUFFIX)
+  return asset.format === 'dmg' && asset.notarization === 'unnotarized'
+}
+
+function isDownloadFormat(value: string): value is DownloadFormat {
+  return Object.hasOwn(EXTENSION_PRIORITY, value)
 }
 
 function parseTargetAndExtension(
   remainder: string,
   kind: ReleaseDownloadKind,
-): { readonly platform: ReleaseDownloadPlatform; readonly arch: ReleaseDownloadArch } | undefined {
+): (ReleaseArtifact & { readonly arch: ReleaseDownloadArch }) | undefined {
   const normalized = remainder.toLowerCase()
-  const extension = extractArchiveExtension(normalized, kind)
-  if (extension === undefined) return undefined
+  const dot = normalized.indexOf('.')
+  if (dot <= 0) return undefined
+  const format = normalized.slice(dot + 1)
+  if (!isDownloadFormat(format)) return undefined
   const unnotarized = normalized.endsWith(UNNOTARIZED_DMG_SUFFIX)
-  if (unnotarized && (kind !== 'desktop' || !normalized.startsWith('darwin-'))) return undefined
-  const stem = normalized.slice(0, unnotarized ? -UNNOTARIZED_DMG_SUFFIX.length : -extension.length - 1)
+  const stem = normalized.slice(0, unnotarized ? -UNNOTARIZED_DMG_SUFFIX.length : dot)
   const parts = stem.split('-')
   if (parts.length !== 2) return undefined
   const [rawPlatform, rawArch] = parts
-  const platform = rawPlatform === undefined ? undefined : PLATFORM_ALIASES[rawPlatform]
-  const arch = rawArch === undefined ? undefined : ARCH_ALIASES[rawArch]
+  const platform = rawPlatform && Object.hasOwn(PLATFORM_ALIASES, rawPlatform) ? PLATFORM_ALIASES[rawPlatform] : undefined
+  const arch = rawArch && Object.hasOwn(ARCH_ALIASES, rawArch) ? ARCH_ALIASES[rawArch] : undefined
   if (platform === undefined || arch === undefined) return undefined
-  return { platform, arch }
-}
-
-function extractArchiveExtension(
-  filename: string,
-  kind: ReleaseDownloadKind,
-): string | undefined {
-  const lowercaseName = filename.toLowerCase()
-  let extension: string | undefined
-  if (lowercaseName.length > '.tar.gz'.length && lowercaseName.endsWith('.tar.gz')) {
-    extension = 'tar.gz'
-  } else {
-    const dotIndex = lowercaseName.lastIndexOf('.')
-    if (dotIndex <= 0 || dotIndex === lowercaseName.length - 1) return undefined
-    extension = lowercaseName.slice(dotIndex + 1)
+  if (kind === 'cli') {
+    return format === 'zip' || format === 'tar.gz' ? { kind, platform, arch, format } : undefined
   }
-  const allowedExtensions = kind === 'desktop' ? DESKTOP_ARCHIVE_EXTENSIONS : CLI_ARCHIVE_EXTENSIONS
-  return allowedExtensions.has(extension) ? extension : undefined
+  if (format !== 'dmg') return { kind, platform, arch, format }
+  if (platform !== 'macos') return undefined
+  return { kind, platform, arch, format, notarization: unnotarized ? 'unnotarized' : 'notarized' }
 }
 
 function compareReleaseAssets(left: ReleaseDownloadAsset, right: ReleaseDownloadAsset): number {
   return (KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind])
     || (PLATFORM_PRIORITY[left.platform] - PLATFORM_PRIORITY[right.platform])
     || (PLATFORM_ARCH_PRIORITY[left.platform][left.arch] - PLATFORM_ARCH_PRIORITY[right.platform][right.arch])
-    || (extensionRank(left) - extensionRank(right))
+    || (EXTENSION_PRIORITY[left.format] - EXTENSION_PRIORITY[right.format])
     || left.filename.localeCompare(right.filename)
-}
-
-function extensionRank(asset: ReleaseDownloadAsset): number {
-  const extension = extractArchiveExtension(asset.filename, asset.kind)
-  if (extension === undefined) return Number.MAX_SAFE_INTEGER
-  return EXTENSION_PRIORITY[extension] ?? Number.MAX_SAFE_INTEGER
 }
 
 function normalizeInstallOrigin(origin: string | undefined): string | undefined {

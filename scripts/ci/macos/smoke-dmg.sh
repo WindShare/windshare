@@ -26,8 +26,13 @@ else
 fi
 echo "Checking $image ($distribution)"
 cd "$assets"
-manifest="SHA256SUMS-desktop-macos-$arch"
-test "$(shasum -a 256 "$image")" = "$(cat "$manifest")"
+checksum="$(shasum -a 256 "$image")"
+if [[ -n "${WINDSHARE_DESKTOP_CHECKSUM_MANIFEST:-}" ]]; then
+  expected="$(awk -v name="$image" '$2 == name && NF == 2 {print; count++} END {if (count != 1) exit 1}' "$WINDSHARE_DESKTOP_CHECKSUM_MANIFEST")"
+  test "$checksum" = "$expected"
+else
+  test "${checksum%% *}" = "$(cat "$image.sha256")"
+fi
 work="$(mktemp -d "${RUNNER_TEMP:-/tmp}/windshare-mount.XXXXXXXX")"
 volume="$work/volume"
 mounted=false

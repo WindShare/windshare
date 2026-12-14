@@ -2,7 +2,6 @@ import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 const CHANNELS = new Set(['development', 'release']);
-const ARCHITECTURES = new Set(['arm64', 'x64']);
 
 export const MACOS_MIN_SYSTEM_VERSION = '13.0';
 export const MACOS_SERVICE_SELECTOR = 'shareSelection';
@@ -12,9 +11,8 @@ export const MACOS_DOCUMENT_CONTENT_TYPES = Object.freeze(['public.item', 'publi
 export const MACOS_SERVICE_SEND_FILE_TYPES = Object.freeze(['public.item']);
 export const MACOS_SERVICE_SEND_TYPES = Object.freeze(['public.file-url']);
 
-export function macosIdentity({ channel = 'development', version, architecture = 'arm64' } = {}) {
+export function macosIdentity({ channel = 'development', version } = {}) {
   if (!CHANNELS.has(channel)) throw new Error('Unknown installation channel');
-  if (!ARCHITECTURES.has(architecture)) throw new Error('Unsupported macOS architecture');
   if (channel === 'release' && !version) {
     throw new Error('Release packaging requires an explicit package version');
   }
@@ -25,7 +23,6 @@ export function macosIdentity({ channel = 'development', version, architecture =
     channel,
     version: shortVersion,
     bundleVersion,
-    architecture,
     bundleId,
     appName: release ? 'WindShare.app' : 'WindShare Dev.app',
     bundleName: release ? 'WindShare' : 'WindShare Dev',

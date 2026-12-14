@@ -70,6 +70,7 @@ describe('runtime release downloads manifest parsing', () => {
           kind: 'cli',
           platform: 'windows',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.3-windows-amd64.zip',
           href: '/downloads/v0.1.3/windshare-v0.1.3-windows-amd64.zip',
         },
@@ -77,6 +78,7 @@ describe('runtime release downloads manifest parsing', () => {
           kind: 'cli',
           platform: 'linux',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.3-linux-amd64.zip',
           href: '/downloads/v0.1.3/windshare-v0.1.3-linux-amd64.zip',
         },
@@ -106,6 +108,7 @@ describe('runtime release downloads manifest parsing', () => {
           kind: 'cli',
           platform: 'windows',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.8-windows-amd64.zip',
           href: '/downloads/v0.1.8/windshare-v0.1.8-windows-amd64.zip',
         },
@@ -113,6 +116,7 @@ describe('runtime release downloads manifest parsing', () => {
           kind: 'cli',
           platform: 'macos',
           arch: 'arm64',
+          format: 'tar.gz',
           filename: 'windshare-v0.1.8-darwin-arm64.tar.gz',
           href: '/downloads/v0.1.8/windshare-v0.1.8-darwin-arm64.tar.gz',
         },
@@ -243,6 +247,7 @@ describe('official downloads runtime store', () => {
           kind: 'cli',
           platform: 'windows',
           arch: 'amd64',
+          format: 'zip',
           filename: 'windshare-v0.1.9-windows-amd64.zip',
           href: '/downloads/v0.1.9/windshare-v0.1.9-windows-amd64.zip',
         }],
@@ -641,16 +646,7 @@ describe('portal release download recommendation', () => {
       arch: 'arm64',
     })).toBe(false)
 
-    expect(hasMultipleFormatsForAsset([
-      ...sameFormatVariants.assets,
-      {
-        kind: 'desktop',
-        platform: 'linux',
-        arch: 'amd64',
-        filename: 'windshare-desktop-v0.2.0-linux-amd64',
-        href: '/downloads/v0.2.0/windshare-desktop-v0.2.0-linux-amd64',
-      },
-    ], linuxTarget)).toBe(false)
+    expect(parseReleaseDownloadAsset('v0.2.0', 'windshare-desktop-v0.2.0-linux-amd64')).toBeUndefined()
 
     const distinctFormats = collectReleaseDownloads('v0.2.0', [
       'windshare-desktop-v0.2.0-linux-amd64.deb',

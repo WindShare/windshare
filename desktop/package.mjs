@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
-import { parseChecksumManifestName, sha256File, writeChecksumManifest } from './install/checksums.mjs';
+import { parseChecksumManifestName, sha256File, writeArtifactChecksums } from './install/checksums.mjs';
 import { stageLicenses } from './install/licenses.mjs';
 import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
@@ -93,7 +93,7 @@ export function resolveDesktopPackagingPlan({
     })
     : null;
   const macosConfig = platform === 'darwin'
-    ? resolveMacosPackagingPlan({ channel, profile, architecture: arch, env })
+    ? resolveMacosPackagingPlan({ channel, profile, env })
     : null;
 
   // Validate required packaging tools and non-empty outputs before compiling Rust/Go so missing
@@ -119,13 +119,11 @@ export function resolveDesktopPackagingPlan({
     }
     linux = {
       plan: linuxPlan,
+      archiveName: includeArchive ? linuxPlan.plannedArchiveFilename : null,
       debFilename: hasDebTool ? linuxPlan.plannedDebFilename : null,
     };
   }
-  const archiveName = linux
-    ? (includeArchive ? linux.plan.plannedArchiveFilename : null)
-    : (includeArchive && macosConfig ? macosConfig.archiveName : null);
-  if (!archiveName && !windows && !linux?.debFilename) {
+  if (!includeArchive && !windows && !linux?.debFilename) {
     throw new Error(
       platform === 'linux'
         ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
@@ -138,7 +136,6 @@ export function resolveDesktopPackagingPlan({
     profile,
     cargo,
     outDir,
-    archiveName,
     checksumManifestName,
     windows,
     linux,
@@ -234,7 +231,6 @@ async function packageDesktop(plan) {
     profile,
     cargo,
     outDir,
-    archiveName,
     checksumManifestName,
     windows,
     linux,
@@ -267,6 +263,11 @@ async function packageDesktop(plan) {
   const windowsTarget = windows
     ? windows.plan.forTarget(await windowsPayloadArchitecture(artifacts))
     : null;
+  const macosTarget = macosConfig?.forPayload(artifacts);
+  const archiveName = macosTarget?.archiveName ?? linux?.archiveName;
+  if (macosTarget) {
+    console.log(JSON.stringify({ event: 'macos_payload_verified', arch: macosTarget.arch, archiveName }));
+  }
   const executable = windows ? 'windshare.exe' : basename(artifacts.executable);
   await mkdir(outDir, { recursive: true });
   // Always stage in the OS temp directory so clean-room checkouts and custom output dirs
@@ -285,11 +286,7 @@ async function packageDesktop(plan) {
 
   async function recordArtifactChecksum(filePath, filename = basename(filePath)) {
     const digest = await sha256File(filePath);
-    if (checksumManifestName) {
-      manifestEntries.push({ hash: digest, filename });
-    } else {
-      await writeFile(filePath + '.sha256', digest + '\n');
-    }
+    manifestEntries.push({ hash: digest, filename });
     return digest;
   }
 
@@ -392,9 +389,7 @@ async function packageDesktop(plan) {
       throw new Error('Desktop packaging produced no output artifacts');
     }
 
-    if (checksumManifestName) {
-      await writeChecksumManifest(join(outDir, checksumManifestName), manifestEntries);
-    }
+    await writeArtifactChecksums(outDir, checksumManifestName, manifestEntries);
   } finally {
     await rm(stagingParent, { recursive: true, force: true });
   }

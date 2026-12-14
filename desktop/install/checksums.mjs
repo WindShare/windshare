@@ -21,7 +21,17 @@ export async function sha256File(path) {
   return hash.digest('hex');
 }
 
-export async function writeChecksumManifest(path, entries) {
+export async function writeArtifactChecksums(directory, manifestName, entries) {
+  if (!manifestName) {
+    for (const { hash, filename } of entries) {
+      await writeFile(join(directory, filename + '.sha256'), hash + '\n');
+    }
+    return;
+  }
+  if (entries.some(({ filename }) => filename.toLowerCase() === manifestName.toLowerCase())) {
+    throw new Error(`Checksum manifest would overwrite an artifact: ${manifestName}`);
+  }
+  const path = join(directory, manifestName);
   const sorted = entries.toSorted((left, right) => left.filename.localeCompare(right.filename, 'en'));
   await writeFile(path, sorted.map(({ hash, filename }) => `${hash}  ${filename}\n`).join(''));
 }
@@ -43,4 +53,5 @@ export async function verifyArtifactChecksum(path, manifestName) {
     expected = matches[0].hash;
   }
   if (expected !== await sha256File(path)) throw new Error(`Checksum mismatch: ${filename}`);
+  return { hash: expected, filename };
 }

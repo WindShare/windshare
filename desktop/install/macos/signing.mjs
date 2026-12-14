@@ -16,6 +16,9 @@ export function runTool(command, args, label = command, capture = false) {
   return result.stdout?.trim();
 }
 
+// Leave time for stapling, smoke checks, and cleanup within the release job.
+const NOTARY_WAIT_TIMEOUT = '30m';
+
 const SIGNING_INPUTS = [
   'MACOS_CERTIFICATE_P12_BASE64', 'MACOS_CERTIFICATE_PASSWORD',
   'MACOS_NOTARY_KEY_BASE64', 'MACOS_NOTARY_KEY_ID', 'MACOS_NOTARY_ISSUER_ID',
@@ -71,10 +74,16 @@ export async function withDistributionSigning(directory, credentials, build, run
 }
 
 export function notarizeDiskImage(image, notaryArgs, run = runTool) {
+  const options = [...notaryArgs, '--output-format', 'json'];
+  const submission = run('xcrun', ['notarytool', 'submit', image, ...options], 'submit disk image for notarization', true);
+  const { id } = JSON.parse(submission);
+  if (!id) throw new Error('Apple did not return a notarization submission ID');
+  // A timed-out wait can be diagnosed with the original submission ID.
+  console.log(JSON.stringify({ event: 'macos_notarization_submitted', image, id }));
   const result = run('xcrun', [
-    'notarytool', 'submit', image, ...notaryArgs, '--wait', '--output-format', 'json',
-  ], 'submit disk image for notarization', true);
-  const { id, status } = JSON.parse(result);
+    'notarytool', 'wait', id, ...options, '--timeout', NOTARY_WAIT_TIMEOUT,
+  ], `wait for notarization ${id}`, true);
+  const { status } = JSON.parse(result);
   console.log(JSON.stringify({ event: 'macos_notarization', image, id, status }));
   // A completed submission can be rejected even when notarytool exits successfully.
   if (status !== 'Accepted') throw new Error(`Apple notarization failed for submission ${id} (${status})`);

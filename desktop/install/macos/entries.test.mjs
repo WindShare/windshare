@@ -70,7 +70,7 @@ function parsePlistXml(xmlText) {
 
 test('macOS channel identities, Info.plist, and localized strings stay isolated and valid', async () => {
   const dev = macosIdentity({ version: '0.1.0' });
-  const rel = macosIdentity({ channel: 'release', version: 'v1.2.3', architecture: 'x64' });
+  const rel = macosIdentity({ channel: 'release', version: 'v1.2.3' });
   assert.equal(rel.version, '1.2.3');
   assert.equal(rel.bundleVersion, '1.2.3');
   assert.notEqual(dev.bundleId, rel.bundleId);
@@ -83,7 +83,6 @@ test('macOS channel identities, Info.plist, and localized strings stay isolated 
   for (const invalid of [
     { channel: 'unknown' },
     { channel: 'release' },
-    { architecture: 'ia32' },
     { version: '1.2-beta' },
   ]) {
     assert.throws(() => macosIdentity(invalid));

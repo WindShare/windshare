@@ -570,6 +570,7 @@ jobs:
       WINDSHARE_INSTALL_CHANNEL: release
       WINDSHARE_RELEASE_VERSION: ${{ needs.release.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: '13.0'
+      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-macos-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
         with:

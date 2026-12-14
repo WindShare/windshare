@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { resolveDesktopPackagingPlan } from '../../package.mjs';
 import { resolveMacosDiskImagePlan } from './plan.mjs';
-import { sealDiskImage } from './dmg.mjs';
+import { sealDiskImage, verifyArchiveBundle } from './dmg.mjs';
 import { takeDistributionCredentials, withDistributionSigning } from './signing.mjs';
 
 const release = {
@@ -18,16 +18,17 @@ function plan(arch, env = release, profile = 'release') {
 }
 
 test('macOS release tags bind the app, intermediate archive, and public DMG to one version and CPU', () => {
-  for (const [nodeArch, arch] of [['x64', 'amd64'], ['arm64', 'arm64']]) {
-    const { archiveName, macosConfig } = plan(nodeArch);
+  for (const [cpu, arch] of [['x86_64', 'amd64'], ['arm64', 'arm64']]) {
+    const { macosConfig } = plan(cpu === 'arm64' ? 'x64' : 'arm64');
+    const { archiveName } = macosConfig.forPayload({ executable: 'bin', library: 'lib' }, () => cpu);
     const stem = `windshare-desktop-v1.2.3-darwin-${arch}`;
     assert.equal(archiveName, stem + '.tar.gz');
-    const options = { channel: 'release', architecture: nodeArch, profile: 'release', env: release };
+    const options = { channel: 'release', profile: 'release', env: release };
     for (const distribution of ['notarized', 'unnotarized']) {
-      const image = resolveMacosDiskImagePlan(options, distribution);
+      const image = resolveMacosDiskImagePlan(options, distribution, [archiveName]);
       assert.equal(image.archiveName, archiveName);
       assert.equal(image.imageName, stem + (distribution === 'notarized' ? '.dmg' : '-unnotarized.dmg'));
-      assert.equal(image.imageManifest, 'SHA256SUMS-desktop-macos-' + arch);
+      assert.equal(image.checksumManifestName, null);
     }
     assert.throws(() => resolveMacosDiskImagePlan(options), /distribution/u);
     assert.equal(macosConfig.appIdentity.bundleVersion, '1.2.3');
@@ -37,6 +38,41 @@ test('macOS release tags bind the app, intermediate archive, and public DMG to o
   assert.throws(() => plan('arm64', { ...release, WINDSHARE_RELEASE_VERSION: 'v1.02.3' }), /canonical/u);
   assert.throws(() => plan('arm64', release, 'debug'), /release.*profile/u);
   assert.throws(() => plan('arm64', { WINDSHARE_RELEASE_VERSION: 'v1.2.3' }), /INSTALL_CHANNEL/u);
+});
+
+test('macOS packaging rejects mismatched, unsupported and multi-CPU payloads', () => {
+  const { macosConfig } = plan('arm64');
+  for (const [bin, lib] of [['arm64', 'x86_64'], ['i386', 'i386'], ['x86_64 arm64', 'x86_64 arm64']]) {
+    const inspect = (command, args) => {
+      assert.equal(command, 'lipo');
+      return args[1] === 'bin' ? bin : lib;
+    };
+    assert.throws(() => macosConfig.forPayload({ executable: 'bin', library: 'lib' }, inspect), /single-architecture/u);
+  }
+});
+
+test('DMG assembly selects exactly one matching archive independently of the Node CPU', () => {
+  const options = { channel: 'release', profile: 'release', env: release };
+  const choose = files => resolveMacosDiskImagePlan(options, 'unnotarized', files);
+  const intel = 'windshare-desktop-v1.2.3-darwin-amd64.tar.gz';
+  const arm = 'windshare-desktop-v1.2.3-darwin-arm64.tar.gz';
+  assert.throws(() => choose([]), /exactly one archive/u);
+  assert.throws(() => choose([intel, arm]), /exactly one archive/u);
+  assert.equal(choose([intel, arm.replace('1.2.3', '1.2.2')]).arch, 'amd64');
+});
+
+test('a valid archive checksum cannot substitute for the extracted app CPU or release identity', () => {
+  const archiveName = 'windshare-desktop-v1.2.3-darwin-arm64.tar.gz';
+  const options = { channel: 'release', profile: 'release', env: release };
+  const image = resolveMacosDiskImagePlan(options, 'notarized', [archiveName]);
+  const check = (cpu, version) => verifyArchiveBundle('WindShare.app', image, (command, args) => {
+    if (command === 'lipo') return cpu;
+    if (command === 'plutil') return args[1] === 'CFBundleIdentifier' ? image.appIdentity.bundleId : version;
+    assert.equal(command, 'codesign');
+  });
+  assert.throws(() => check('x86_64', '1.2.3'), /amd64 payload/u);
+  assert.throws(() => check('arm64', '1.2.2'), /Bundle identity/u);
+  check('arm64', '1.2.3');
 });
 
 const inputs = {
@@ -88,8 +124,13 @@ test('distribution signs inside out, staples only accepted images and always rem
         events.push(args.at(-1));
       }
       if (args[0] === 'notarytool') {
-        assert.ok(args.includes('--wait'));
-        events.push('submit');
+        events.push(args[1]);
+        if (args[1] === 'submit') {
+          assert.ok(!args.includes('--wait'));
+          return JSON.stringify({ id: 'test-id' });
+        }
+        assert.equal(args[2], 'test-id');
+        assert.ok(args.includes('--timeout'));
         return JSON.stringify({ id: 'test-id', status });
       }
       if (command === 'hdiutil' || args[0] === 'delete-keychain') events.push(args[0]);
@@ -106,7 +147,7 @@ test('distribution signs inside out, staples only accepted images and always rem
     }
     assert.deepEqual(events, [
       join(source, id.appName, 'Contents', 'Frameworks', 'libwindshare_host.dylib'),
-      join(source, id.appName), 'create', image, 'submit',
+      join(source, id.appName), 'create', image, 'submit', 'wait',
       ...(status === 'Accepted' ? ['staple', 'validate', 'verify'] : []),
       'delete-keychain',
     ]);

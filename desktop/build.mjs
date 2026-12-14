@@ -1,11 +1,7 @@
+import './node-runtime.mjs';
 import { spawnSync } from 'node:child_process';
 import { copyFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-
-// Both desktop commands load this module. Older runtimes would silently skip both entry points.
-if (import.meta.main === undefined) {
-  throw new Error('Desktop builds require import.meta.main support. Use Node.js 24.2 or later.');
-}
 
 const MAX_CARGO_OUTPUT_BYTES = 64 * 1024 * 1024;
 const WINDOWS_BOOTSTRAP = 'windshare-bootstrap';

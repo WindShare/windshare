@@ -107,7 +107,7 @@ export function signMacosAppBundle(appDir, id, { identity, keychain }, run = run
   if (!isAdHoc) signBase.push('--options', 'runtime', '--timestamp');
   console.log(JSON.stringify({
     event: 'macos_bundle_signing', bundleId: id.bundleId, version: id.bundleVersion,
-    architecture: id.architecture, mode: isAdHoc ? 'ad-hoc' : 'certificate',
+    mode: isAdHoc ? 'ad-hoc' : 'certificate',
   }));
   // Sign inside-out per Apple bundle sealing rules: embedded dylib -> outer app.
   run('codesign', [...signBase, bundledLibrary], 'codesign host dylib');
