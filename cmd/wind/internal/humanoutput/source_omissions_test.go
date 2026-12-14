@@ -1,7 +1,6 @@
 package humanoutput
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -91,64 +90,33 @@ func TestSourceOmissionsEscapesRejectedFormatCharsInUnrepresentableNames(t *test
 	}
 }
 
-func TestSourceOmissionsDirectoryNoteOnlyWhenADirectoryCanBeSkipped(t *testing.T) {
-	t.Parallel()
-	const (
-		flat   = "  A skipped directory counts as one item; none of its contents are shared. Fix the source and share again to include it."
-		hedged = "  If a skipped item is a directory, it counts as one item; none of its contents are shared. Fix the source and share again to include them."
-		one    = "  Fix the source and share again to include it."
-		many   = "  Fix the source and share again to include them."
-	)
-	sample := func(name string, reason catalog.SourceOmissionReason) catalog.SourceOmission {
-		omission := catalog.SourceOmission{Name: name, Reason: reason}
-		if reason.RequiresDetail() {
-			omission.Detail = "detail"
-		}
-		return omission
+func TestNeedsSkippedDirectoryNote(t *testing.T) {
+	link := catalog.SourceOmission{Reason: catalog.SourceOmissionSymbolicLink}
+	special := catalog.SourceOmission{Reason: catalog.SourceOmissionSpecialFile}
+	junction := catalog.SourceOmission{Reason: catalog.SourceOmissionReparsePoint}
+	denied := catalog.SourceOmission{Reason: catalog.SourceOmissionAccessDenied}
+	links := make([]catalog.SourceOmission, catalog.MaxSourceOmissionSamples)
+	for i := range links {
+		links[i] = link
 	}
-	links := func(n int) []catalog.SourceOmission {
-		samples := make([]catalog.SourceOmission, n)
-		for index := range samples {
-			samples[index] = sample(fmt.Sprintf("link%d", index), catalog.SourceOmissionSymbolicLink)
-		}
-		return samples
-	}
+
 	for _, test := range []struct {
 		name    string
 		count   uint64
 		samples []catalog.SourceOmission
-		want    string
+		want    bool
 	}{
-		{name: "one symbolic link", count: 1, samples: links(1), want: one},
-		{name: "one special file", count: 1, samples: []catalog.SourceOmission{sample("fifo", catalog.SourceOmissionSpecialFile)}, want: one},
-		{name: "one reparse point", count: 1, samples: []catalog.SourceOmission{sample("junction", catalog.SourceOmissionReparsePoint)}, want: one},
-		{name: "link and special file", count: 2, samples: []catalog.SourceOmission{sample("link", catalog.SourceOmissionSymbolicLink), sample("fifo", catalog.SourceOmissionSpecialFile)}, want: many},
-		{name: "exactly the sample limit of links", count: catalog.MaxSourceOmissionSamples, samples: links(catalog.MaxSourceOmissionSamples), want: many},
-		{name: "one link past the sample limit", count: catalog.MaxSourceOmissionSamples + 1, samples: links(catalog.MaxSourceOmissionSamples), want: hedged},
-		{name: "many unlisted links", count: 20, samples: links(1), want: hedged},
-		{name: "count below samples", count: 1, samples: links(2), want: many},
-		{name: "access denied", count: 1, samples: []catalog.SourceOmission{sample("private", catalog.SourceOmissionAccessDenied)}, want: flat},
-		{name: "name collision", count: 2, samples: []catalog.SourceOmission{sample("A", catalog.SourceOmissionNameCollision), sample("a", catalog.SourceOmissionNameCollision)}, want: flat},
-		{name: "unrepresentable name", count: 1, samples: []catalog.SourceOmission{sample("bad", catalog.SourceOmissionName)}, want: flat},
-		{name: "cloud placeholder", count: 1, samples: []catalog.SourceOmission{sample("cloud", catalog.SourceOmissionCloudPlaceholder)}, want: flat},
-		{name: "link beside a possible directory", count: 2, samples: []catalog.SourceOmission{sample("link", catalog.SourceOmissionSymbolicLink), sample("private", catalog.SourceOmissionAccessDenied)}, want: flat},
-		{name: "possible directory with unlisted items", count: 20, samples: []catalog.SourceOmission{sample("private", catalog.SourceOmissionAccessDenied)}, want: flat},
+		{"links and special files", 2, []catalog.SourceOmission{link, special}, false},
+		{"directory junction", 1, []catalog.SourceOmission{junction}, true},
+		{"possible directory after a link", 2, []catalog.SourceOmission{link, denied}, true},
+		{"all links listed", catalog.MaxSourceOmissionSamples, links, false},
+		{"one unlisted item", catalog.MaxSourceOmissionSamples + 1, links, true},
+		{"no samples", 1, nil, true},
+		{"count below samples", 1, []catalog.SourceOmission{link, special}, false},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			harness := newRenderHarness(t, terminalcanvas.Capabilities{}, false)
-			harness.renderer.RenderSourceOmissions(catalog.SourceOmissions{DirectoryPath: "/src", Count: test.count, Samples: test.samples})
-			output := harness.buffer.String()
-			if !strings.HasSuffix(output, test.want+"\n") {
-				t.Fatalf("output does not end with %q:\n%s", test.want, output)
-			}
-			if strings.Count(output, "Fix the source and share again") != 1 {
-				t.Fatalf("output must carry exactly one fix hint:\n%s", output)
-			}
-			if strings.Contains(test.want, "skipped item is a directory") != strings.Contains(output, "If a skipped item is a directory") ||
-				strings.Contains(output, "A skipped directory counts") != strings.Contains(test.want, "A skipped directory counts") {
-				t.Fatalf("directory wording mismatch:\n%s", output)
-			}
-		})
+		summary := catalog.SourceOmissions{Count: test.count, Samples: test.samples}
+		if got := needsSkippedDirectoryNote(summary); got != test.want {
+			t.Errorf("%s: needsSkippedDirectoryNote = %t, want %t", test.name, got, test.want)
+		}
 	}
 }

@@ -82,7 +82,7 @@ func formatTransferResult(result TransferResult, symbols Symbols) []terminalcanv
 		lines = append(lines, formatNameAdjustments(result.NameAdjustments)...)
 	}
 	if result.SourceOmittedEntries != 0 {
-		lines = append(lines, terminalcanvas.Plain("  A skipped directory counts as one item; all of its contents are excluded."))
+		lines = append(lines, terminalcanvas.Plain(skippedDirectoryNote))
 	}
 	hasPrimaryFailure := result.Failure != nil && result.Failure.Valid()
 	if hasPrimaryFailure {
