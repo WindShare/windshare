@@ -89,3 +89,34 @@ func TestSourceOmissionsEscapesRejectedFormatCharsInUnrepresentableNames(t *test
 		t.Fatalf("unrepresentable omission name did not reveal invisible format chars:\n%s", output)
 	}
 }
+
+func TestNeedsSkippedDirectoryNote(t *testing.T) {
+	link := catalog.SourceOmission{Reason: catalog.SourceOmissionSymbolicLink}
+	special := catalog.SourceOmission{Reason: catalog.SourceOmissionSpecialFile}
+	junction := catalog.SourceOmission{Reason: catalog.SourceOmissionReparsePoint}
+	denied := catalog.SourceOmission{Reason: catalog.SourceOmissionAccessDenied}
+	links := make([]catalog.SourceOmission, catalog.MaxSourceOmissionSamples)
+	for i := range links {
+		links[i] = link
+	}
+
+	for _, test := range []struct {
+		name    string
+		count   uint64
+		samples []catalog.SourceOmission
+		want    bool
+	}{
+		{"links and special files", 2, []catalog.SourceOmission{link, special}, false},
+		{"directory junction", 1, []catalog.SourceOmission{junction}, true},
+		{"possible directory after a link", 2, []catalog.SourceOmission{link, denied}, true},
+		{"all links listed", catalog.MaxSourceOmissionSamples, links, false},
+		{"one unlisted item", catalog.MaxSourceOmissionSamples + 1, links, true},
+		{"no samples", 1, nil, true},
+		{"count below samples", 1, []catalog.SourceOmission{link, special}, false},
+	} {
+		summary := catalog.SourceOmissions{Count: test.count, Samples: test.samples}
+		if got := needsSkippedDirectoryNote(summary); got != test.want {
+			t.Errorf("%s: needsSkippedDirectoryNote = %t, want %t", test.name, got, test.want)
+		}
+	}
+}
