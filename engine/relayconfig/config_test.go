@@ -131,9 +131,11 @@ func TestSelectRelaysReportsInvalidCopiedAddresses(t *testing.T) {
 		{name: "unsupported scheme", address: "ftp://relay.example", want: "not an accepted relay address"},
 		{name: "credentials", address: "https://user:secret@relay.example", want: "not an accepted relay address"},
 		{name: "interior tab", address: "https://relay.example/a\tb", want: "whitespace or invisible spacing"},
-		{name: "invalid port with valid path space", address: "https://relay.example:65536/a b", want: "not an accepted relay address"},
-		{name: "invalid scheme with valid path spacing", address: "ftp://relay.example/a\u00a0b", want: "not an accepted relay address"},
-		{name: "control byte with valid path space", address: "https://relay.example/a b\x1b", want: "not an accepted relay address"},
+		{name: "space in host", address: "https://my relay.example", want: "whitespace or invisible spacing"},
+		{name: "space in path", address: "https://relay.example/a b", want: "whitespace or invisible spacing"},
+		{name: "invalid port with escaped path space", address: "https://relay.example:65536/a%20b", want: "not an accepted relay address"},
+		{name: "invalid scheme with escaped path spacing", address: "ftp://relay.example/a%C2%A0b", want: "not an accepted relay address"},
+		{name: "control byte with escaped path space", address: "https://relay.example/a%20b\x1b", want: "not an accepted relay address"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, selectErr := SelectRelays(saved, []string{test.address}); !errors.Is(selectErr, ErrRelayURL) ||
@@ -142,7 +144,7 @@ func TestSelectRelaysReportsInvalidCopiedAddresses(t *testing.T) {
 			}
 		})
 	}
-	for _, address := range []string{"https://relay.example", "https://relay.example/a b", "https://relay.example/a%20b"} {
+	for _, address := range []string{"https://relay.example", "https://relay.example/a%20b"} {
 		selected, err := SelectRelays(saved, []string{address})
 		if err != nil || len(selected) != 1 || selected[0].PublicURL != address {
 			t.Fatalf("valid address %q changed: selected=%v error=%v", address, selected, err)

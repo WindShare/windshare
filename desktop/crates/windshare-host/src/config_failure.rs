@@ -41,7 +41,6 @@ pub enum ConfigFailureReason {
     RelayNumericHost,
     RelayWhitespace,
     RelayEmptyPort,
-    RelayDiscoveryQuery,
     RelayUrlFormat,
     RelayReservedQuery,
     DuplicateRelayIdentity,

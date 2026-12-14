@@ -53,6 +53,14 @@ const (
 	winErrConnRefused syscall.Errno = 10061
 )
 
+// errDiscoveryQuery classifies query strings on discovery URLs under
+// ErrRelayURL without adding a discovery-only reason to relayconfig's saved
+// config.json FailureReason taxonomy (saved profiles allow routing queries).
+var errDiscoveryQuery = fmt.Errorf(
+	"%w: relay discovery does not accept query parameters; use the relay base URL",
+	relayconfig.ErrRelayURL,
+)
+
 // transportError preserves local network/TLS/body I/O causes for logs and
 // callers while presenting a concise, prefix-free message.
 type transportError struct {
@@ -421,9 +429,15 @@ func (run *workflow) discover(ctx context.Context, address string) (discovery, e
 
 // discoveryBaseURL validates address as a relay discovery base URL and maps
 // ws(s) schemes to http(s) for /.well-known/windshare requests.
+// Base-URL validation runs before checking "?" so broken bases (such as empty
+// ports or numeric hosts) never change their diagnostic based on query text.
 func discoveryBaseURL(address string) (*url.URL, error) {
-	if err := relayconfig.ValidateDiscoveryRelayURL(address); err != nil {
+	base, _, hasQuery := strings.Cut(address, "?")
+	if err := relayconfig.ValidateRelayURL(base); err != nil {
 		return nil, err
+	}
+	if hasQuery {
+		return nil, errDiscoveryQuery
 	}
 	parsed, err := url.Parse(normalizeDiscoveryScheme(address))
 	if err != nil {
@@ -453,7 +467,8 @@ func validAdvertisedRelayURL(advertised string) bool {
 	if strings.ContainsFunc(advertised, isUnsafeAdvertisedURLRune) {
 		return false
 	}
-	return relayconfig.ValidateDiscoveryRelayURL(advertised) == nil
+	_, err := discoveryBaseURL(advertised)
+	return err == nil
 }
 
 // isUnsafeControlOrFormatRune matches control, format/bidi, and Unicode

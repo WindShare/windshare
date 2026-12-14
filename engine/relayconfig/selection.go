@@ -3,9 +3,6 @@ package relayconfig
 import (
 	"errors"
 	"fmt"
-	"net/url"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/windshare/windshare/connectivity/relayset"
 	"github.com/windshare/windshare/core/networkendpoint"
@@ -23,10 +20,9 @@ var (
 	// ErrTooManyRelays reports that a share selected more than the maximum
 	// number of relay endpoints.
 	ErrTooManyRelays = fmt.Errorf("select at most %d relays", relayset.MaximumEndpoints)
-
-	errEmptyRelayPort = errors.New(`port cannot be empty; remove the trailing ":" or specify a port`)
-	errDiscoveryQuery = errors.New("relay discovery does not accept query parameters; use the relay base URL")
 )
+
+const emptyRelayPortDetail = `port cannot be empty; remove the trailing ":" or specify a port`
 
 func ShareIntent(config Config, override []string) (relayprofile.Intent, error) {
 	var candidates []relayprofile.Candidate
@@ -103,36 +99,11 @@ func SelectRelays(config Config, override []string) ([]relayprofile.Candidate, e
 }
 
 // ValidateRelayURL applies the saved profile rules without requiring a saved
-// relay. Invalid addresses, empty ports, and reserved share_id parameters match
-// ErrRelayURL.
+// relay. Invalid addresses, empty ports, whitespace, and reserved share_id
+// parameters match ErrRelayURL.
 func ValidateRelayURL(address string) error {
 	_, err := validateRelayAddress(address)
 	return err
-}
-
-// ValidateDiscoveryRelayURL validates a relay base URL for /.well-known/windshare
-// discovery. It layers discovery-specific rules (no literal whitespace or BOMs
-// anywhere in the address, and no query parameters) on top of ValidateRelayURL
-// so every ErrRelayURL diagnostic shares the same structured taxonomy.
-func ValidateDiscoveryRelayURL(address string) error {
-	if strings.ContainsFunc(address, forbiddenURLWhitespaceRune) {
-		return relayAddressError{cause: v2.ErrRelayEndpointWhitespace}
-	}
-	base, query, hasQuery := strings.Cut(address, "?")
-	if hasQuery && (!utf8.ValidString(query) || strings.ContainsAny(query, `#\`) || containsASCIIControl(query)) {
-		// Preserve fragment, backslash, control-byte, and invalid-UTF-8
-		// diagnostics even when they appear after "?".
-		if _, err := validateRelayAddress(address); err != nil {
-			return err
-		}
-	}
-	if _, err := validateRelayAddress(base); err != nil {
-		return err
-	}
-	if hasQuery {
-		return relayAddressError{cause: errDiscoveryQuery}
-	}
-	return nil
 }
 
 func validateRelayAddress(address string) (v2.RelayEndpoint, error) {
@@ -140,24 +111,10 @@ func validateRelayAddress(address string) (v2.RelayEndpoint, error) {
 	if err != nil {
 		return v2.RelayEndpoint{}, relayAddressError{cause: err}
 	}
-	// Go's url.URL.Port returns "" for trailing-colon hosts like "https://host:"
-	// and "https://[::1]:"; reject them across all relay commands and saved configs.
-	if parsed, err := url.Parse(address); err == nil && strings.HasSuffix(parsed.Host, ":") {
-		return v2.RelayEndpoint{}, relayAddressError{cause: errEmptyRelayPort}
-	}
 	if err := (relayset.Candidate{PublicURL: address}).Validate(); errors.Is(err, ErrReservedRelayQuery) {
 		return v2.RelayEndpoint{}, relayAddressError{cause: ErrReservedRelayQuery}
 	}
 	return endpoint, nil
-}
-
-func containsASCIIControl(raw string) bool {
-	for index := range len(raw) {
-		if raw[index] <= 0x1f || raw[index] == 0x7f {
-			return true
-		}
-	}
-	return false
 }
 
 func duplicateRelayIdentityError() error {
@@ -195,10 +152,8 @@ func (err relayAddressError) Error() string {
 	switch {
 	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
 		detail = urlWhitespaceDetail
-	case errors.Is(err.cause, errEmptyRelayPort):
-		detail = errEmptyRelayPort.Error()
-	case errors.Is(err.cause, errDiscoveryQuery):
-		detail = errDiscoveryQuery.Error()
+	case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
+		detail = emptyRelayPortDetail
 	case errors.Is(err.cause, ErrReservedRelayQuery):
 		detail = `cannot include reserved "` + v2.ShareRouteQuery + `" query parameter`
 	default:
@@ -218,10 +173,8 @@ func (err relayAddressError) structuredReason() (FailureReason, string) {
 	switch {
 	case errors.Is(err.cause, v2.ErrRelayEndpointWhitespace):
 		return ReasonRelayWhitespace, ""
-	case errors.Is(err.cause, errEmptyRelayPort):
+	case errors.Is(err.cause, networkendpoint.ErrEmptyPort):
 		return ReasonRelayEmptyPort, ""
-	case errors.Is(err.cause, errDiscoveryQuery):
-		return ReasonRelayDiscoveryQuery, ""
 	case errors.Is(err.cause, ErrReservedRelayQuery):
 		return ReasonRelayReservedQuery, ""
 	default:

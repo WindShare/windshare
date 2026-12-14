@@ -9,9 +9,9 @@ import (
 	"github.com/windshare/windshare/engine/relayconfig"
 )
 
-// Relay setup must explain malformed relay and discovery URLs with consistent
-// ErrRelayURL usage diagnostics before contacting any relay.
-func TestSetupReportsMalformedRelayAddressDetail(t *testing.T) {
+// Relay setup must explain malformed discovery URLs under ErrRelayURL before
+// contacting any relay, preserving base-URL diagnostics regardless of query text.
+func TestSetupReportsMalformedDiscoveryAddressDetail(t *testing.T) {
 	t.Parallel()
 	const (
 		wantFormat     = "invalid relay URL: not an accepted relay address; use an absolute http, https, ws, or wss URL with a host and no user:password@ or #fragment"
@@ -20,36 +20,24 @@ func TestSetupReportsMalformedRelayAddressDetail(t *testing.T) {
 		wantQuery      = "invalid relay URL: relay discovery does not accept query parameters; use the relay base URL"
 	)
 	for _, test := range []struct {
-		name       string
-		entered    string
-		want       string
-		wantReason relayconfig.FailureReason
+		name    string
+		entered string
+		want    string
 	}{
-		{name: "host and port", entered: "127.0.0.1:8484", want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "bare host", entered: "relay.example", want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "unsupported scheme", entered: "ftp://relay.example", want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "port out of range", entered: "https://relay.example:99999", want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "empty port on host", entered: "https://relay.example:", want: wantEmptyPort, wantReason: relayconfig.ReasonRelayEmptyPort},
-		{name: "empty port on ipv6", entered: "https://[::1]:", want: wantEmptyPort, wantReason: relayconfig.ReasonRelayEmptyPort},
-		{name: "empty port with query", entered: "https://relay.example:?x=1", want: wantEmptyPort, wantReason: relayconfig.ReasonRelayEmptyPort},
-		{name: "empty port with share_id", entered: "https://relay.example:?share_id=1", want: wantEmptyPort, wantReason: relayconfig.ReasonRelayEmptyPort},
-		{name: "empty port with bare query", entered: "https://relay.example:?", want: wantEmptyPort, wantReason: relayconfig.ReasonRelayEmptyPort},
-		{name: "empty port with non-ASCII query", entered: "https://relay.example:?token=文件", want: wantEmptyPort, wantReason: relayconfig.ReasonRelayEmptyPort},
-		{name: "fragment", entered: "https://relay.example#f", want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "query with fragment", entered: "https://relay.example?x=1#f", want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "query with backslash", entered: `https://relay.example?x=a\b`, want: wantFormat, wantReason: relayconfig.ReasonRelayURLFormat},
-		{name: "trailing space", entered: "https://relay.example ", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "space in host", entered: "https://my relay.example", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "space in port", entered: "https://relay.example: 8443", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "embedded space", entered: "https://relay.example/my team", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "space in query", entered: "https://relay.example?x=1 2", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "embedded space with share_id", entered: "https://relay.example/my team?share_id=1", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "interior BOM", entered: "wss://relay.example/\ufeff/team", want: wantWhitespace, wantReason: relayconfig.ReasonRelayWhitespace},
-		{name: "numeric host", entered: "https://relay.0", want: `invalid relay URL: host "relay.0" ends in a number; use a DNS name or a canonical IP address`, wantReason: relayconfig.ReasonRelayNumericHost},
-		{name: "query parameter", entered: "https://relay.example?x=1", want: wantQuery, wantReason: relayconfig.ReasonRelayDiscoveryQuery},
-		{name: "reserved share_id query", entered: "https://relay.example?share_id=1", want: wantQuery, wantReason: relayconfig.ReasonRelayDiscoveryQuery},
-		{name: "bare trailing question mark", entered: "https://relay.example?", want: wantQuery, wantReason: relayconfig.ReasonRelayDiscoveryQuery},
-		{name: "non-ASCII query", entered: "https://relay.example?token=文件", want: wantQuery, wantReason: relayconfig.ReasonRelayDiscoveryQuery},
+		{name: "host and port", entered: "127.0.0.1:8484", want: wantFormat},
+		{name: "unsupported scheme", entered: "ftp://relay.example", want: wantFormat},
+		{name: "fragment before query", entered: "https://relay.example#a?b", want: wantFormat},
+		{name: "empty port", entered: "https://relay.example:", want: wantEmptyPort},
+		{name: "empty port with query", entered: "https://relay.example:?x=1", want: wantEmptyPort},
+		{name: "empty port with backslash in query", entered: `https://relay.example:?x=a\b`, want: wantEmptyPort},
+		{name: "numeric host with backslash in query", entered: `https://relay.0?x=a\b`, want: `invalid relay URL: host "relay.0" ends in a number; use a DNS name or a canonical IP address`},
+		{name: "base path space with query", entered: "https://relay.example/my team?x=1", want: wantWhitespace},
+		{name: "query parameter", entered: "https://relay.example?x=1", want: wantQuery},
+		{name: "reserved share_id query", entered: "https://relay.example?share_id=1", want: wantQuery},
+		{name: "bare trailing question mark", entered: "https://relay.example?", want: wantQuery},
+		{name: "query with space", entered: "https://relay.example?note=hello world", want: wantQuery},
+		{name: "query with backslash", entered: `https://relay.example?x=a\b`, want: wantQuery},
+		{name: "query with fragment", entered: "https://relay.example?x=1#f", want: wantQuery},
 	} {
 		for _, operation := range []Operation{AddProfile, AuthorizeDevice} {
 			t.Run(test.name+"/"+string(operation), func(t *testing.T) {
@@ -68,21 +56,50 @@ func TestSetupReportsMalformedRelayAddressDetail(t *testing.T) {
 				if !errors.Is(err, relayconfig.ErrRelayURL) || !relayconfig.IsUsageError(err) {
 					t.Fatalf("error %v is not classified as an invalid relay URL usage error", err)
 				}
-				desc, ok := relayconfig.DescribeError(err)
-				if !ok || desc.Detail().Reason != test.wantReason {
-					t.Fatalf("DescribeError(%v) = (%+v, %v, detail=%+v), want reason %q", err, desc, ok, desc.Detail(), test.wantReason)
-				}
-				if diag, ok := relayconfig.ValidationDiagnostic(err); !ok || diag != test.want {
-					t.Fatalf("ValidationDiagnostic(%v) = (%q, %v), want %q", err, diag, ok, test.want)
-				}
 			})
 		}
 	}
 }
 
+// A remote relay returning a malformed relay_url (such as an empty port or
+// unescaped path whitespace) must fail discovery as a server identity mismatch
+// rather than slipping past sameRelay and surfacing as a user usage error.
+func TestDiscoveryRejectsMalformedRemoteRelayURLAsServerMismatch(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		entered    string
+		advertised string
+	}{
+		{name: "empty trailing-colon port", entered: "https://relay.example", advertised: "https://relay.example:"},
+		{name: "unescaped space in path", entered: "https://relay.example/my%20team", advertised: "https://relay.example/my team"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			store := &memoryStore{}
+			service := New(Dependencies{
+				Store: store,
+				HTTP: fakeHTTP(func(*http.Request) (*http.Response, error) {
+					return response(http.StatusOK, map[string]any{"version": 1, "access": "open", "relay_url": test.advertised})
+				}),
+			})
+			_, err := service.Run(t.Context(), Request{URL: test.entered, Operation: AddProfile, Anonymous: true}, nil)
+			if err == nil || err.Error() != relayIdentityMismatchMessage {
+				t.Fatalf("error = %v, want %q", err, relayIdentityMismatchMessage)
+			}
+			if errors.Is(err, relayconfig.ErrRelayURL) || relayconfig.IsUsageError(err) {
+				t.Fatalf("server discovery mismatch was misclassified as user error: %v", err)
+			}
+			if len(store.saved.Profiles) != 0 {
+				t.Fatalf("malformed remote relay_url was saved: %+v", store.saved.Profiles)
+			}
+		})
+	}
+}
+
 // Malformed URLs must fail as usage errors before matching or reaping a saved
 // pending setup, while manual access-key installation keeps routing queries and
-// enforces reserved share_id directly.
+// enforces shared relay URL rules directly.
 func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(100, 0)
@@ -115,6 +132,7 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 				{URL: "https://relay.example?x=1", Operation: AddProfile, Anonymous: true},
 				{URL: "127.0.0.1:8484", AccessKey: "manual-key", Operation: AddProfile},
 				{URL: "https://relay.example:", AccessKey: "manual-key", Operation: AddProfile},
+				{URL: "https://relay.example/my team", AccessKey: "manual-key", Operation: AddProfile},
 				{URL: "https://relay.example?share_id=1", AccessKey: "manual-key", Operation: AddProfile},
 			} {
 				_, err := service.Run(t.Context(), req, nil)
@@ -146,6 +164,11 @@ func TestSetupValidatesAddressBeforePendingStateAndKeepsManualKeyQueries(t *test
 		URL: "https://relay.example?share_id=1", AccessKey: "manual-key", Operation: AddProfile,
 	}, nil); !errors.Is(err, relayconfig.ErrRelayURL) || !errors.Is(err, relayconfig.ErrReservedRelayQuery) {
 		t.Fatalf("manual key with reserved share_id = %v, want ErrReservedRelayQuery", err)
+	}
+	if _, err := service.Run(t.Context(), Request{
+		URL: "https://relay.example/my team", AccessKey: "manual-key", Operation: AddProfile,
+	}, nil); !errors.Is(err, relayconfig.ErrRelayURL) {
+		t.Fatalf("manual key with path space = %v, want ErrRelayURL", err)
 	}
 	if _, err := service.Run(t.Context(), Request{
 		URL: "https://relay.example:", AccessKey: "manual-key", Operation: AddProfile,

@@ -193,7 +193,7 @@ func TestDecodeAndReplaceIdentityUnifyRelayValidationDiagnostics(t *testing.T) {
 	}
 }
 
-func TestValidateRelayAndDiscoveryURLsShareStructuredDiagnostics(t *testing.T) {
+func TestValidateRelayURLReportsStructuredDiagnostics(t *testing.T) {
 	for _, valid := range []string{
 		"https://relay.example",
 		"wss://relay.example:8443/team",
@@ -202,31 +202,10 @@ func TestValidateRelayAndDiscoveryURLsShareStructuredDiagnostics(t *testing.T) {
 		"https://m\u00fcnchen.de",
 		"https://relay.example/\u5206\u4eab",
 		"https://relay.example/my%20team",
+		"https://relay.example?route=eu",
 	} {
 		if err := ValidateRelayURL(valid); err != nil {
 			t.Fatalf("ValidateRelayURL(%q) = %v", valid, err)
-		}
-		if err := ValidateDiscoveryRelayURL(valid); err != nil {
-			t.Fatalf("ValidateDiscoveryRelayURL(%q) = %v", valid, err)
-		}
-	}
-
-	for _, emptyPort := range []string{
-		"https://relay.example:",
-		"https://[::1]:",
-		"https://relay.example:?route=eu",
-		"https://relay.example:?share_id=1",
-	} {
-		err := ValidateRelayURL(emptyPort)
-		if !errors.Is(err, ErrRelayURL) || !IsUsageError(err) {
-			t.Fatalf("ValidateRelayURL(%q) = %v, want ErrRelayURL usage error", emptyPort, err)
-		}
-		desc, ok := DescribeError(err)
-		if !ok || desc.Kind != FailureInvalidRelay || desc.Detail().Reason != ReasonRelayEmptyPort {
-			t.Fatalf("ValidateRelayURL(%q) DescribeError = (%+v, %v), want %q", emptyPort, desc, ok, ReasonRelayEmptyPort)
-		}
-		if diag, ok := ValidationDiagnostic(err); !ok || diag != err.Error() || SafeValidationMessage(err) != err.Error() {
-			t.Fatalf("ValidateRelayURL(%q) diagnostic mismatch: diag=%q ok=%v safe=%q err=%q", emptyPort, diag, ok, SafeValidationMessage(err), err.Error())
 		}
 	}
 
@@ -241,44 +220,30 @@ func TestValidateRelayAndDiscoveryURLsShareStructuredDiagnostics(t *testing.T) {
 		{name: "space in port", address: "https://relay.example: 8443", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
 		{name: "space in path", address: "https://relay.example/my team", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
 		{name: "space in query", address: "https://relay.example?x=1 2", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
-		{name: "tab in query", address: "https://relay.example?x=1\t2", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
-		{name: "path space with query", address: "https://relay.example/my team?x=1", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
-		{name: "path space with share_id", address: "https://relay.example/my team?share_id=1", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
-		{name: "BOM in host", address: "https://\ufeffrelay.example", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
 		{name: "BOM in path", address: "wss://relay.example/\ufeff/team", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
-		{name: "NBSP in path", address: "https://relay.example/a\u00a0b", wantReason: ReasonRelayWhitespace, wantWhitespace: true},
 		{name: "empty port", address: "https://relay.example:", wantReason: ReasonRelayEmptyPort},
 		{name: "empty port on ipv6", address: "https://[::1]:", wantReason: ReasonRelayEmptyPort},
-		{name: "empty port with query", address: "https://relay.example:?x=1", wantReason: ReasonRelayEmptyPort},
+		{name: "empty port with query", address: "https://relay.example:?route=eu", wantReason: ReasonRelayEmptyPort},
 		{name: "empty port with share_id", address: "https://relay.example:?share_id=1", wantReason: ReasonRelayEmptyPort},
-		{name: "empty port with bare query", address: "https://relay.example:?", wantReason: ReasonRelayEmptyPort},
-		{name: "empty port with non-ASCII query", address: "https://relay.example:?token=文件", wantReason: ReasonRelayEmptyPort},
-		{name: "query parameter", address: "https://relay.example?x=1", wantReason: ReasonRelayDiscoveryQuery},
-		{name: "share_id query", address: "https://relay.example?share_id=1", wantReason: ReasonRelayDiscoveryQuery},
-		{name: "bare query marker", address: "https://relay.example?", wantReason: ReasonRelayDiscoveryQuery},
-		{name: "non-ASCII query", address: "https://relay.example?token=文件", wantReason: ReasonRelayDiscoveryQuery},
-		{name: "query with fragment", address: "https://relay.example?x=1#f", wantReason: ReasonRelayURLFormat},
-		{name: "fragment before query", address: "https://relay.example#a?b", wantReason: ReasonRelayURLFormat},
-		{name: "backslash in query", address: `https://relay.example?x=a\b`, wantReason: ReasonRelayURLFormat},
-		{name: "control byte in query", address: "https://relay.example?x=\x00", wantReason: ReasonRelayURLFormat},
-		{name: "invalid UTF-8 in query", address: "https://relay.example?x=\xff", wantReason: ReasonRelayURLFormat},
-		{name: "numeric host with query", address: "https://relay.0?share_id=1", wantReason: ReasonRelayNumericHost, wantArg: "relay.0"},
+		{name: "reserved share_id query", address: "https://relay.example?share_id=1", wantReason: ReasonRelayReservedQuery},
+		{name: "numeric host", address: "https://relay.0", wantReason: ReasonRelayNumericHost, wantArg: "relay.0"},
+		{name: "missing scheme", address: "127.0.0.1:8484", wantReason: ReasonRelayURLFormat},
 	} {
-		t.Run("discovery/"+test.name, func(t *testing.T) {
-			err := ValidateDiscoveryRelayURL(test.address)
+		t.Run(test.name, func(t *testing.T) {
+			err := ValidateRelayURL(test.address)
 			if !errors.Is(err, ErrRelayURL) || !IsUsageError(err) {
-				t.Fatalf("ValidateDiscoveryRelayURL(%q) = %v, want ErrRelayURL usage error", test.address, err)
+				t.Fatalf("ValidateRelayURL(%q) = %v, want ErrRelayURL usage error", test.address, err)
 			}
 			if errors.Is(err, v2.ErrRelayEndpointWhitespace) != test.wantWhitespace {
-				t.Fatalf("ValidateDiscoveryRelayURL(%q) whitespace sentinel = %v, want %v (%v)", test.address, errors.Is(err, v2.ErrRelayEndpointWhitespace), test.wantWhitespace, err)
+				t.Fatalf("ValidateRelayURL(%q) whitespace sentinel = %v, want %v (%v)", test.address, errors.Is(err, v2.ErrRelayEndpointWhitespace), test.wantWhitespace, err)
 			}
 			desc, ok := DescribeError(err)
 			if !ok || desc.Kind != FailureInvalidRelay || desc.Detail().Reason != test.wantReason || desc.Detail().ReasonArg != test.wantArg {
-				t.Fatalf("ValidateDiscoveryRelayURL(%q) DescribeError = (%+v, %v, detail=%+v), want reason=%q arg=%q",
+				t.Fatalf("ValidateRelayURL(%q) DescribeError = (%+v, %v, detail=%+v), want reason=%q arg=%q",
 					test.address, desc, ok, desc.Detail(), test.wantReason, test.wantArg)
 			}
 			if diag, ok := ValidationDiagnostic(err); !ok || diag != err.Error() || SafeValidationMessage(err) != err.Error() {
-				t.Fatalf("ValidateDiscoveryRelayURL(%q) diagnostic lost: diag=%q ok=%v safe=%q err=%q", test.address, diag, ok, SafeValidationMessage(err), err.Error())
+				t.Fatalf("ValidateRelayURL(%q) diagnostic lost: diag=%q ok=%v safe=%q err=%q", test.address, diag, ok, SafeValidationMessage(err), err.Error())
 			}
 		})
 	}

@@ -15,10 +15,16 @@ func TestRelayEndpointWhitespaceCauseMatchesRejectedSpelling(t *testing.T) {
 		{name: "leading space", address: " https://relay.example", whitespace: true},
 		{name: "trailing newline", address: "https://relay.example\n", whitespace: true},
 		{name: "BOM prefix", address: "\ufeffhttps://relay.example", whitespace: true},
+		{name: "space in host", address: "https://my relay.example", whitespace: true},
+		{name: "space in port", address: "https://relay.example: 8443", whitespace: true},
+		{name: "space in path", address: "https://relay.example/a b", whitespace: true},
+		{name: "NBSP in path", address: "https://relay.example/a\u00a0b", whitespace: true},
 		{name: "interior tab", address: "https://relay.example/a\tb", whitespace: true},
-		{name: "invalid port with path space", address: "https://relay.example:65536/a b"},
-		{name: "invalid scheme with path spacing", address: "ftp://relay.example/a\u00a0b"},
-		{name: "control byte with path space", address: "https://relay.example/a b\x1b"},
+		{name: "BOM in path", address: "https://relay.example/\ufeff/team", whitespace: true},
+		{name: "space in query", address: "https://relay.example?x=1 2", whitespace: true},
+		{name: "invalid port with escaped space", address: "https://relay.example:65536/a%20b"},
+		{name: "invalid scheme with escaped spacing", address: "ftp://relay.example/a%C2%A0b"},
+		{name: "control byte with escaped space", address: "https://relay.example/a%20b\x1b"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := NormalizeRelayEndpoint(test.address)
@@ -28,12 +34,11 @@ func TestRelayEndpointWhitespaceCauseMatchesRejectedSpelling(t *testing.T) {
 		})
 	}
 	for _, address := range []string{
-		"https://relay.example/a b",
-		"https://relay.example/a\u00a0b",
 		"https://relay.example/a%20b",
+		"https://relay.example/a%C2%A0b",
 	} {
 		if _, err := NormalizeRelayEndpoint(address); err != nil {
-			t.Fatalf("valid path spelling %q rejected: %v", address, err)
+			t.Fatalf("valid escaped path spelling %q rejected: %v", address, err)
 		}
 	}
 }

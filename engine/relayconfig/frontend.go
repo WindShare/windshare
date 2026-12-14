@@ -32,7 +32,7 @@ func (err frontURLError) Is(target error) bool { return target == ErrFrontURL }
 // construction trims some copied characters and encodes others into the path.
 // Explicitly escaped path characters remain part of the configured address.
 func ValidateFrontURL(raw string) error {
-	if strings.ContainsFunc(raw, forbiddenURLWhitespaceRune) {
+	if strings.ContainsFunc(raw, forbiddenFrontURLRune) {
 		return frontURLError{
 			detail: urlWhitespaceDetail,
 			reason: ReasonFrontendWhitespace,
@@ -69,7 +69,7 @@ func ValidateFrontURL(raw string) error {
 	return nil
 }
 
-func forbiddenURLWhitespaceRune(r rune) bool {
+func forbiddenFrontURLRune(r rune) bool {
 	// Copied-link parsing trims BOM even though Unicode does not classify it as whitespace.
 	return unicode.IsSpace(r) || r == '\ufeff'
 }

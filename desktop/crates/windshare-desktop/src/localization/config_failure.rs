@@ -412,12 +412,6 @@ impl Language {
             (Self::SimplifiedChinese, ConfigFailureReason::RelayEmptyPort) => {
                 Some("端口不能为空，请移除末尾的“:”或填写端口号。".into())
             }
-            (Self::English, ConfigFailureReason::RelayDiscoveryQuery) => Some(
-                "Relay discovery does not accept query parameters; use the relay base URL.".into(),
-            ),
-            (Self::SimplifiedChinese, ConfigFailureReason::RelayDiscoveryQuery) => {
-                Some("中转发现不支持查询参数，请使用中转基础地址。".into())
-            }
             (Self::English, ConfigFailureReason::RelayUrlFormat) => Some(
                 "Use an absolute http, https, ws, or wss URL without credentials or #fragment."
                     .into(),

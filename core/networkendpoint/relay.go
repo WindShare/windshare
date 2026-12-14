@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/windshare/windshare/core/urlhost"
@@ -21,9 +22,13 @@ const (
 
 var ErrInvalid = errors.New("invalid network endpoint")
 
-// ErrWhitespace identifies rejected spacing at the validation source,
-// so callers do not mistake otherwise valid path contents for the failure cause.
+// ErrWhitespace identifies rejected literal whitespace or BOM spacing at the
+// validation source so callers can report spacing problems without guessing.
 var ErrWhitespace = fmt.Errorf("%w: relay whitespace", ErrInvalid)
+
+// ErrEmptyPort identifies an authority with a trailing ":" and no port digits
+// (for example, "https://relay.example:" or "https://[::1]:").
+var ErrEmptyPort = fmt.Errorf("%w: relay empty port", ErrInvalid)
 
 type Relay struct {
 	DialURL     string
@@ -35,17 +40,20 @@ type Relay struct {
 // endpoint bytes signed by registration and stop. Query credentials remain on
 // DialURL but are deliberately excluded from the long-lived relay identity.
 func NormalizeRelay(raw string) (Relay, error) {
-	if raw == "" || !utf8.ValidString(raw) || strings.ContainsRune(raw, '\\') {
+	if raw == "" || !utf8.ValidString(raw) {
 		return Relay{}, fmt.Errorf("%w: relay base spelling", ErrInvalid)
 	}
-	if hasBoundaryWhitespace(raw) {
+	// Reject literal whitespace and BOMs anywhere in the address rather than
+	// percent-encoding them into paths or failing with generic parse errors;
+	// callers that need spaces in a mount path must percent-encode them (%20).
+	if strings.ContainsFunc(raw, forbiddenWhitespace) {
 		return Relay{}, ErrWhitespace
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return Relay{}, fmt.Errorf("%w: relay base spelling", ErrInvalid)
 	}
 	for index := range len(raw) {
 		if raw[index] <= 0x1f || raw[index] == 0x7f {
-			if boundaryWhitespace(rune(raw[index])) {
-				return Relay{}, ErrWhitespace
-			}
 			return Relay{}, fmt.Errorf("%w: relay base control byte", ErrInvalid)
 		}
 	}
@@ -94,21 +102,15 @@ func NormalizeRelay(raw string) (Relay, error) {
 	return Relay{DialURL: parsed.String(), IdentityURL: identityASCII, Identity: digest}, nil
 }
 
-func hasBoundaryWhitespace(raw string) bool {
-	first, _ := utf8.DecodeRuneInString(raw)
-	last, _ := utf8.DecodeLastRuneInString(raw)
-	return boundaryWhitespace(first) || boundaryWhitespace(last)
-}
-
-func boundaryWhitespace(character rune) bool {
-	return character >= '\u0009' && character <= '\u000d' || character == '\u0020' ||
-		character == '\u0085' || character == '\u00a0' || character == '\u1680' ||
-		character >= '\u2000' && character <= '\u200a' || character == '\u2028' ||
-		character == '\u2029' || character == '\u202f' || character == '\u205f' ||
-		character == '\u3000' || character == '\ufeff'
+func forbiddenWhitespace(character rune) bool {
+	// Copied URLs can carry BOM even though Unicode does not classify it as space.
+	return unicode.IsSpace(character) || character == '\ufeff'
 }
 
 func canonicalizeRelayAuthority(parsed *url.URL) error {
+	// Capture an empty trailing-colon port before urlhost.Normalize rewrites
+	// Unicode hosts (which omits empty ports when reassembling u.Host).
+	emptyPort := strings.HasSuffix(parsed.Host, ":")
 	if err := urlhost.Normalize(parsed); err != nil {
 		return fmt.Errorf("%w: relay host", ErrInvalid)
 	}
@@ -129,6 +131,9 @@ func canonicalizeRelayAuthority(parsed *url.URL) error {
 		return fmt.Errorf("%w: bracketed relay host must be an IPv6 literal", ErrInvalid)
 	} else if err := ValidateDNSHost(host); err != nil {
 		return err
+	}
+	if emptyPort {
+		return ErrEmptyPort
 	}
 	if parsed.Scheme == "ws" && port == "80" || parsed.Scheme == "wss" && port == "443" {
 		port = ""
