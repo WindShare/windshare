@@ -37,6 +37,7 @@ export interface DownloadCopy {
   readonly downloadDesktopTarget: string
   readonly downloadCliTarget: string
   readonly assetCliLabel: string
+  readonly macNotarizationLabel: string
 }
 
 declare global {
@@ -58,6 +59,7 @@ const LINUX_PATTERN = /linux|x11/i
 const ARM64_PATTERN = /arm64|aarch64/i
 const AMD64_PATTERN = /x86_64|x64|win64|wow64|amd64/i
 
+const UNNOTARIZED_DMG_SUFFIX = '-unnotarized.dmg'
 const DESKTOP_ARCHIVE_EXTENSIONS = new Set([
   'msi', 'exe', 'msix', 'dmg', 'appimage', 'deb', 'rpm', 'zip', 'tar.gz',
 ])
@@ -205,19 +207,40 @@ export function detectVisitorEnvironment(source?: VisitorEnvironmentInput): Visi
   return { platform, arch: detectArch(userAgent) }
 }
 
+interface DownloadPreference {
+  readonly preferredKind: ReleaseDownloadKind
+  readonly allowOtherKind: boolean
+}
+
+type DownloadTarget =
+  | { readonly kind: 'single'; readonly asset: ReleaseDownloadAsset }
+  | { readonly kind: 'mac-choice'; readonly assets: readonly ReleaseDownloadAsset[] }
+
+export function selectDownloadTarget(
+  manifest: ReleaseDownloadsManifest,
+  visitor: VisitorEnvironment,
+  options: DownloadPreference,
+): DownloadTarget | undefined {
+  const compatible = manifest.assets.filter(asset =>
+    asset.platform === visitor.platform && (visitor.arch === undefined || asset.arch === visitor.arch))
+  const asset = compatible.find(candidate => candidate.kind === options.preferredKind)
+    ?? (options.allowOtherKind ? compatible[0] : undefined)
+  if (asset === undefined) return undefined
+  // A frozen Mac UA cannot distinguish Intel from Apple silicon. Even a single
+  // published desktop build must identify its CPU before the visitor clicks.
+  if (asset.platform === 'macos' && asset.kind === 'desktop' && visitor.arch === undefined) {
+    return { kind: 'mac-choice', assets: compatible.filter(candidate => candidate.kind === 'desktop') }
+  }
+  return { kind: 'single', asset }
+}
+
 export function selectRecommendedAsset(
   manifest: ReleaseDownloadsManifest,
   visitor: VisitorEnvironment,
-  options: { readonly preferredKind: ReleaseDownloadKind; readonly allowOtherKind: boolean },
+  options: DownloadPreference,
 ): ReleaseDownloadAsset | undefined {
-  if (visitor.platform === undefined) return undefined
-  const forPlatform = manifest.assets.filter(asset => asset.platform === visitor.platform)
-  if (forPlatform.length === 0) return undefined
-  const preferred = forPlatform.filter(asset => asset.kind === options.preferredKind)
-  const preferredMatch = pickByArch(preferred, visitor.arch)
-  if (preferredMatch !== undefined) return preferredMatch
-  if (!options.allowOtherKind) return undefined
-  return pickByArch(forPlatform, visitor.arch)
+  const target = selectDownloadTarget(manifest, visitor, options)
+  return target?.kind === 'single' ? target.asset : undefined
 }
 
 export function groupReleaseAssets(manifest: ReleaseDownloadsManifest): readonly ReleaseAssetGroup[] {
@@ -299,6 +322,7 @@ export function formatDownloadAction(
     const extension = extractArchiveExtension(asset.filename, asset.kind)
     if (extension !== undefined) qualifiers.push(extension)
   }
+  if (isUnnotarizedMacImage(asset)) qualifiers.push(copy.macNotarizationLabel)
   return qualifiers.length > 0 ? `${base} (${qualifiers.join(' · ')})` : base
 }
 
@@ -317,6 +341,10 @@ export function formatAssetChipLabel(
   return extension === undefined ? archLabel : `${archLabel} · ${extension}`
 }
 
+export function isUnnotarizedMacImage(asset: ReleaseDownloadAsset): boolean {
+  return asset.filename.toLowerCase().endsWith(UNNOTARIZED_DMG_SUFFIX)
+}
+
 function parseTargetAndExtension(
   remainder: string,
   kind: ReleaseDownloadKind,
@@ -324,7 +352,9 @@ function parseTargetAndExtension(
   const normalized = remainder.toLowerCase()
   const extension = extractArchiveExtension(normalized, kind)
   if (extension === undefined) return undefined
-  const stem = normalized.slice(0, normalized.length - extension.length - 1)
+  const unnotarized = normalized.endsWith(UNNOTARIZED_DMG_SUFFIX)
+  if (unnotarized && (kind !== 'desktop' || !normalized.startsWith('darwin-'))) return undefined
+  const stem = normalized.slice(0, unnotarized ? -UNNOTARIZED_DMG_SUFFIX.length : -extension.length - 1)
   const parts = stem.split('-')
   if (parts.length !== 2) return undefined
   const [rawPlatform, rawArch] = parts
@@ -402,15 +432,4 @@ function detectArch(userAgent: string): ReleaseDownloadArch | undefined {
   if (ARM64_PATTERN.test(userAgent)) return 'arm64'
   if (AMD64_PATTERN.test(userAgent)) return 'amd64'
   return undefined
-}
-
-function pickByArch(
-  candidates: readonly ReleaseDownloadAsset[],
-  arch: ReleaseDownloadArch | undefined,
-): ReleaseDownloadAsset | undefined {
-  // Never guess across architectures once the visitor's architecture is known:
-  // callers fall back to the full asset list and releases/source links instead
-  // of handing out a binary that cannot execute on the host.
-  if (arch === undefined) return candidates[0]
-  return candidates.find(asset => asset.arch === arch)
 }

@@ -18,11 +18,11 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 
 ## macOS desktop (macOS 13+)
 
-1. In **Apple menu ? About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-amd64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases).
+1. In **Apple menu → About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-amd64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases). The `-unnotarized.dmg` suffix marks builds without Apple notarization.
 2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
-3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings ? Privacy & Security ? Open Anyway**. See [Apple?s guidance](https://support.apple.com/102445).
+3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings → Privacy & Security → Open Anyway**. See [Apple’s guidance](https://support.apple.com/102445).
 
-Quit WindShare before replacing it to update or moving it to Trash to uninstall. The [CLI](#release-archives) is separate.
+Quit WindShare before replacing a drag-and-drop installation or moving it to Trash. If you previously installed Desktop with `install.sh`, use its [uninstaller](../desktop/README.md#macos-installation) before switching to a DMG. The [CLI](#release-archives) is separate.
 
 ## Linux desktop packages
 

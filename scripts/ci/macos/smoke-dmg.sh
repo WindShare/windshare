@@ -4,22 +4,27 @@ set -euo pipefail
 assets=${1:?missing image directory}
 arch=${2:?missing architecture}
 version=${3:?missing version or dev}
-mode=${4:?missing signing mode}
+distribution=${4:?missing macOS distribution}
+case "$distribution" in
+  notarized) suffix='' ;;
+  unnotarized) suffix='-unnotarized' ;;
+  *) echo "Unexpected macOS distribution: $distribution" >&2; exit 1 ;;
+esac
 case "$arch" in
   arm64) cpu=arm64 ;;
   amd64) cpu=x86_64 ;;
   *) echo "Unexpected macOS architecture: $arch" >&2; exit 1 ;;
 esac
 if [[ "$version" == dev ]]; then
-  image="windshare-desktop-dev-darwin-$arch-debug.dmg"
+  image="windshare-desktop-dev-darwin-$arch-debug${suffix}.dmg"
   app='WindShare Dev.app'
   bundle_id=top.ourworld.WindShare.Development
 else
-  image="windshare-desktop-$version-darwin-$arch.dmg"
+  image="windshare-desktop-$version-darwin-$arch${suffix}.dmg"
   app=WindShare.app
   bundle_id=top.ourworld.WindShare
 fi
-echo "Checking $image ($mode)"
+echo "Checking $image ($distribution)"
 cd "$assets"
 manifest="SHA256SUMS-desktop-macos-$arch"
 test "$(shasum -a 256 "$image")" = "$(cat "$manifest")"
@@ -58,13 +63,12 @@ test -s "$contents/Resources/Licenses/LICENSE"
 test "$(lipo -archs "$contents/MacOS/windshare")" = "$cpu"
 test "$(lipo -archs "$contents/Frameworks/libwindshare_host.dylib")" = "$cpu"
 codesign --verify --deep --strict --verbose=4 "$installed"
-case "$mode" in
-  notarized)
-    xcrun stapler validate "$image"
-    spctl --assess --type open --context context:primary-signature --verbose=4 "$image"
-    spctl --assess --type execute --verbose=4 "$installed"
-    ;;
-  ad-hoc) codesign -dv "$installed" 2>&1 | grep -F 'Signature=adhoc' ;;
-  *) echo "Unexpected macOS signing mode: $mode" >&2; exit 1 ;;
-esac
+# The release request determines the checks, independently of the packaging process.
+codesign -dv --verbose=4 "$installed"
+if [[ "$distribution" == notarized ]]; then
+  codesign --verify --strict "$image"
+  xcrun stapler validate "$image"
+  spctl --assess --type open --context context:primary-signature --verbose=4 "$image"
+  spctl --assess --type execute --verbose=4 "$installed"
+fi
 "$contents/MacOS/windshare" --host-check

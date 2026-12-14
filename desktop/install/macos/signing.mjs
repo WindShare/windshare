@@ -21,11 +21,17 @@ const SIGNING_INPUTS = [
   'MACOS_NOTARY_KEY_BASE64', 'MACOS_NOTARY_KEY_ID', 'MACOS_NOTARY_ISSUER_ID',
 ];
 
-export function takeDistributionCredentials(env) {
+export function takeDistributionCredentials(env, distribution) {
   const values = Object.fromEntries(SIGNING_INPUTS.map(name => [name, env[name]]));
   // Do not pass the original credentials to tar, hdiutil, or other child processes.
   for (const name of SIGNING_INPUTS) delete env[name];
-  if (SIGNING_INPUTS.every(name => !values[name])) return null;
+  if (distribution === 'unnotarized') {
+    if (SIGNING_INPUTS.some(name => values[name])) {
+      throw new Error('Unexpected distribution credentials for an unnotarized image');
+    }
+    return null;
+  }
+  if (distribution !== 'notarized') throw new Error('Missing or unknown macOS distribution');
   const missing = SIGNING_INPUTS.filter(name => !values[name]?.trim());
   if (missing.length) throw new Error(`Incomplete macOS signing configuration. Missing ${missing.join(', ')}`);
   return {

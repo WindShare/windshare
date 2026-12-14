@@ -12,7 +12,9 @@ import {
   groupReleaseAssets,
   hasMultipleArchesForTarget,
   hasMultipleFormatsForAsset,
-  selectRecommendedAsset,
+  isUnnotarizedMacImage,
+  selectDownloadTarget,
+  type ReleaseDownloadAsset,
   type ReleaseDownloadsManifest,
 } from './release-downloads'
 
@@ -29,12 +31,16 @@ export function ClientDownloads() {
   const visitor = detectVisitorEnvironment()
   const isPending = downloadsState.status === 'idle' || downloadsState.status === 'loading'
   const releaseDownloads = downloadsState.status === 'ready' ? downloadsState.manifest : undefined
-  const recommended = releaseDownloads === undefined
+  const target = releaseDownloads === undefined
     ? undefined
-    : selectRecommendedAsset(releaseDownloads, visitor, {
+    : selectDownloadTarget(releaseDownloads, visitor, {
         preferredKind: 'desktop',
         allowOtherKind: true,
       })
+  const recommended = target?.kind === 'single' ? target.asset : undefined
+  const otherDownloads = target?.kind === 'mac-choice' && releaseDownloads !== undefined
+    ? { ...releaseDownloads, assets: releaseDownloads.assets.filter(asset => !target.assets.includes(asset)) }
+    : releaseDownloads
   // Prefer the curl installer on macOS/Linux CLI-only releases to avoid browser
   // Gatekeeper quarantine while keeping direct archives one click below.
   const quickInstallCommand = releaseDownloads !== undefined && recommended?.kind === 'cli'
@@ -51,6 +57,7 @@ export function ClientDownloads() {
         <ClientDownloadsSkeleton />
       ) : (
         <>
+          {target?.kind === 'mac-choice' && <MacDownloadChoice assets={target.assets} />}
           {quickInstallCommand !== undefined && (
             <QuickInstallBar command={quickInstallCommand} />
           )}
@@ -65,10 +72,10 @@ export function ClientDownloads() {
               </span>
             </a>
           )}
-          {releaseDownloads === undefined
+          {otherDownloads === undefined
             ? <PlatformOverview />
-            : <ReleaseAssetList manifest={releaseDownloads} />}
-          {recommended === undefined && (
+            : <ReleaseAssetList manifest={otherDownloads} />}
+          {target === undefined && (
             <a className="portal-btn-primary portal-client-download" href={PORTAL_LINKS.releases}
               target="_blank" rel="noopener noreferrer">
               <PortalIcon name="download" size={18} />
@@ -78,7 +85,7 @@ export function ClientDownloads() {
         </>
       )}
       <div className="portal-client-resources">
-        {(recommended !== undefined || isPending) && (
+        {(target !== undefined || isPending) && (
           <a className="portal-text-link" href={PORTAL_LINKS.releases} target="_blank" rel="noopener noreferrer">
             <span>{t.allReleases}</span><PortalIcon name="arrow" size={14} />
           </a>
@@ -97,8 +104,6 @@ export function ClientDownloads() {
 
 function ClientDownloadsSkeleton() {
   const t = usePortalCopy()
-  // Match the loaded CTA + 3-platform asset list height so the shared CSS grid
-  // cell never causes vertical layout shift on the default receive tab.
   return (
     <>
       <div className="portal-download-skeleton-cta" aria-hidden="true" />
@@ -135,9 +140,48 @@ function PlatformOverview() {
   )
 }
 
+function MacDownloadChoice({ assets }: { readonly assets: readonly ReleaseDownloadAsset[] }) {
+  const t = usePortalCopy()
+  return (
+    <div className="portal-mac-choice" role="group" aria-label="macOS">
+      <div className="portal-mac-heading"><span>macOS 13+</span><span>{t.macChipHint}</span></div>
+      <div className="portal-mac-actions">
+        {assets.map(asset => (
+          <a key={asset.filename} className="portal-btn-primary portal-client-download"
+            href={asset.href} download={asset.filename}
+            aria-label={formatDownloadAction(t, asset, {
+              includeArch: true, includeFormat: hasMultipleFormatsForAsset(assets, asset),
+            })}>
+            <PortalIcon name="download" size={16} />
+            <span>{formatAssetChipLabel(asset, assets)}</span>
+          </a>
+        ))}
+      </div>
+      <MacInstall assets={assets} />
+    </div>
+  )
+}
+
+function MacInstall({ assets }: { readonly assets: readonly ReleaseDownloadAsset[] }) {
+  const t = usePortalCopy()
+  if (!assets.some(asset => asset.filename.endsWith('.dmg'))) return null
+  const unnotarized = assets.some(isUnnotarizedMacImage)
+  return (
+    <div className="portal-mac-install">
+      {unnotarized && <p>{t.macUnnotarized}</p>}
+      <details>
+        <summary>{t.macInstallTitle}<PortalIcon name="chevronDown" size={13} /></summary>
+        <p>{t.macInstallSteps}</p>
+        {unnotarized && <p>{t.macFirstLaunch}</p>}
+      </details>
+    </div>
+  )
+}
+
 function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsManifest }) {
   const t = usePortalCopy()
   const groups = groupReleaseAssets(manifest)
+  if (groups.length === 0) return null
   return (
     <div className="portal-release-list">
       <div className="portal-release-heading">
@@ -165,14 +209,7 @@ function ReleaseAssetList({ manifest }: { readonly manifest: ReleaseDownloadsMan
                 </a>
               ))}
             </span>
-            {group.platform === 'macos' && group.kind === 'desktop'
-              && group.assets.some(asset => asset.filename.endsWith('.dmg')) && (
-                <details className="portal-mac-install">
-                  <summary>{t.macInstallTitle}<PortalIcon name="chevronDown" size={13} /></summary>
-                  <p>{t.macInstallSteps}</p>
-                  <p>{t.macFirstLaunch}</p>
-                </details>
-              )}
+            {group.platform === 'macos' && group.kind === 'desktop' && <MacInstall assets={group.assets} />}
           </li>
         ))}
       </ul>

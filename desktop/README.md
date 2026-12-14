@@ -62,15 +62,17 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 
 `make desktop-package` requires macOS 13.0+ and Xcode Command Line Tools (`install_name_tool`, `iconutil`, `plutil`, `codesign`), and produces a tarball containing `WindShare.app` (or `WindShare Dev.app`), `install.sh`, and `uninstall.sh`. Signing is ad hoc when `WINDSHARE_MACOS_SIGN_IDENTITY` is unset, blank, or `-`. Any other identity enables hardened runtime and timestamping. Signing failures stop the build.
 
-To reproduce a [drag-and-drop release](../docs/installation.md#macos-desktop-macos-13) on a Mac, build for its native CPU:
+To build a [drag-and-drop image](../docs/installation.md#macos-desktop-macos-13) for the current Mac without Apple distribution credentials:
 
 ```sh
 export WINDSHARE_INSTALL_CHANNEL=release WINDSHARE_RELEASE_VERSION=v1.2.3
 make desktop-package
-node desktop/install/macos/dmg.mjs release dist/desktop dist/desktop
+node desktop/install/macos/dmg.mjs release dist/desktop dist/desktop unnotarized
 ```
 
-GitHub Release publishes only the DMG for each Mac architecture. For the optional shell installer, extract the local tarball:
+The unnotarized DMG preserves the archive’s app signature. Both commands use `.sha256` files by default. If you set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST`, use the same name for both. For [notarized distribution](../docs/validation.md#release-workflow), pass `notarized` and supply the five Apple inputs only to the DMG command.
+
+GitHub Releases publish one DMG per Mac architecture. For the optional shell installer, extract the local tarball. Uninstall a script-managed copy before switching to drag-and-drop so the installation receipt and launcher stay consistent.
 
 - Run `./install.sh` for `~/Applications` and `~/.local/bin`, or `sudo ./install.sh --system` for `/Applications` and `/usr/local/bin`. Both refresh Finder Services and warn about another installation of the same channel.
 - Re-run to upgrade or recover an interrupted install in the same scope. The installer verifies the staged bundle before replacement. If files changed during recovery, it preserves the backups and reports their locations. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.

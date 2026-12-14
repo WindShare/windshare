@@ -106,13 +106,17 @@ assert_contains "$workflow" '- cloudflare-bundle'
 assert_contains "$workflow" '- desktop-windows'
 assert_contains "$workflow" '- desktop-linux'
 assert_contains "$workflow" '- desktop-macos'
+assert_contains "$workflow" 'default: notarized'
+assert_contains "$workflow" 'MACOS_DISTRIBUTION: ${{ inputs.macos_distribution }}'
+assert_contains "$workflow" 'dmg.mjs release "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/release-assets" "$MACOS_DISTRIBUTION"'
+assert_contains "$workflow" 'smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$MACOS_DISTRIBUTION"'
 assert_contains "$workflow" 'group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
 assert_job_precedes "$workflow" desktop-macos 'node desktop/package.mjs release' 'node desktop/install/macos/dmg.mjs release'
 assert_job_precedes "$workflow" desktop-macos 'node desktop/install/macos/dmg.mjs release' 'bash scripts/ci/macos/smoke-dmg.sh'
 assert_job_precedes "$workflow" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'actions/upload-artifact@'
 assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
 for arch in arm64 amd64; do
-  assert_contains "$workflow" "windshare-desktop-\$RELEASE_VERSION-darwin-$arch.dmg"
+  assert_contains "$workflow" "windshare-desktop-\$RELEASE_VERSION-darwin-$arch\${dmg_suffix}.dmg"
   assert_contains "$workflow" "sha256sum -c SHA256SUMS-desktop-macos-$arch"
   assert_contains "$workflow" "release-desktop-macos-$arch/\$desktop_macos_$arch"
 done

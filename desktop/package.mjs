@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { buildDesktop, buildWindowsPayload } from './build.mjs';
-import { sha256File } from './install/checksums.mjs';
+import { parseChecksumManifestName, sha256File, writeChecksumManifest } from './install/checksums.mjs';
 import { stageLicenses } from './install/licenses.mjs';
 import { DESKTOP_PROFILES } from './install/plan-validation.mjs';
 import { writeWindowsManifests } from './install/windows/metadata.mjs';
@@ -19,7 +19,6 @@ import { buildMacosAppBundle } from './install/macos/bundle.mjs';
 import { stageMacosInstaller } from './install/macos/entries.mjs';
 import { resolveMacosPackagingPlan } from './install/macos/plan.mjs';
 
-const SAFE_MANIFEST_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/u;
 const DEFAULT_CARGO_COMMAND = ['rustup', 'run', 'stable', 'cargo'];
 const HOST_CHECK_TIMEOUT_MS = 60_000;
 const HOST_CHECK_STDERR_TAIL_CHARS = 4096;
@@ -34,15 +33,6 @@ function parseBooleanEnv(name, raw, defaultValue) {
   if (['1', 'true', 'yes'].includes(normalized)) return true;
   if (['0', 'false', 'no'].includes(normalized)) return false;
   throw new Error(`${name} must be a boolean (0/1/true/false), got "${raw}"`);
-}
-
-function parseChecksumManifestName(raw) {
-  const trimmed = raw?.trim() || null;
-  if (!trimmed) return null;
-  if (!SAFE_MANIFEST_NAME_PATTERN.test(trimmed)) {
-    throw new Error(`Invalid WINDSHARE_DESKTOP_CHECKSUM_MANIFEST filename: "${trimmed}"`);
-  }
-  return trimmed;
 }
 
 export function resolveDesktopPackagingPlan({
@@ -403,9 +393,7 @@ async function packageDesktop(plan) {
     }
 
     if (checksumManifestName) {
-      manifestEntries.sort((left, right) => left.filename.localeCompare(right.filename, 'en'));
-      const content = manifestEntries.map(entry => `${entry.hash}  ${entry.filename}\n`).join('');
-      await writeFile(join(outDir, checksumManifestName), content, 'utf8');
+      await writeChecksumManifest(join(outDir, checksumManifestName), manifestEntries);
     }
   } finally {
     await rm(stagingParent, { recursive: true, force: true });
