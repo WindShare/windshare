@@ -51,11 +51,51 @@ func networkUsage(cmd string) string {
 	}
 }
 
-func (runner Runner) Run(ctx context.Context, cmd string, args []string) command.ExitCode {
-	if isNetworkCommand(cmd) && len(args) > 0 && args[0] == "help" {
-		return HelpGroup(cmd, runner.Output).Resolve(args[1:])
+// DoctorCommand returns the doctor command node sharing execution dispatch and
+// help routing without inspecting host firewall state on help requests.
+func (runner Runner) DoctorCommand() command.Node {
+	return runner.command("doctor")
+}
+
+// SetupCommand returns the setup command node sharing execution dispatch and
+// help routing without mutating host firewall state on help requests.
+func (runner Runner) SetupCommand() command.Node {
+	return runner.command("setup")
+}
+
+func (runner Runner) command(cmd string) command.Node {
+	return command.Node{
+		Name:        cmd,
+		UnknownNoun: "target",
+		Output:      runner.Output,
+		Usage:       func() { command.WriteLines(runner.Output, networkUsage(cmd)) },
+		Subcommands: []command.Node{
+			{
+				Name: "network",
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return runner.runNetworkTarget(ctx, cmd, args)
+				},
+			},
+		},
 	}
-	options, err := parseNetworkArgs(cmd, args)
+}
+
+func (runner Runner) Run(ctx context.Context, cmd string, args []string) command.ExitCode {
+	switch cmd {
+	case "doctor":
+		return runner.DoctorCommand().Execute(ctx, args)
+	case "setup":
+		return runner.SetupCommand().Execute(ctx, args)
+	default:
+		return runner.reportParseError(cmd, networkParseError{
+			label: command.Name,
+			cause: fmt.Errorf("unknown command %q", command.RedactCommandToken(cmd)),
+		})
+	}
+}
+
+func (runner Runner) runNetworkTarget(ctx context.Context, cmd string, args []string) command.ExitCode {
+	options, err := parseNetworkTargetArgs(cmd, args)
 	if err != nil {
 		return runner.reportParseError(cmd, err)
 	}
@@ -167,26 +207,8 @@ func (runner Runner) reportParseError(cmd string, err error) command.ExitCode {
 	return command.ParseExitCode(err)
 }
 
-func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
+func parseNetworkTargetArgs(cmd string, args []string) (networkOptions, error) {
 	var options networkOptions
-	if !isNetworkCommand(cmd) {
-		return options, networkParseError{
-			label: command.Name,
-			cause: fmt.Errorf("unknown command %q", command.RedactCommandToken(cmd)),
-		}
-	}
-	if len(args) == 0 {
-		return options, networkParseError{}
-	}
-	if command.IsHelpFlag(args[0]) {
-		return options, command.ErrHelp
-	}
-	if !isNetworkTarget(args[0]) {
-		return options, networkParseError{
-			label: cmd,
-			cause: fmt.Errorf("unknown target %q", command.RedactCommandToken(args[0])),
-		}
-	}
 	label := cmd + " network"
 	flags := command.NewFlagSet(label)
 	flags.BoolVar(&options.jsonOutput, "json", false, "write the executable rule inspection as JSON")
@@ -195,7 +217,7 @@ func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
 		flags.BoolVar(&options.remove, "remove", false, "remove only this executable's WindShare rules")
 		flags.BoolVar(&options.noninteractive, "non-interactive", false, "never request elevation")
 	}
-	if err := command.ParseNoPositionals(flags, args[1:]); err != nil {
+	if err := command.ParseNoPositionals(flags, args); err != nil {
 		if errors.Is(err, command.ErrHelp) {
 			return options, command.ErrHelp
 		}
@@ -208,33 +230,6 @@ func parseNetworkArgs(cmd string, args []string) (networkOptions, error) {
 		}
 	}
 	return options, nil
-}
-
-// HelpGroup builds the help router for "wind doctor|setup help [target]" and
-// "wind help doctor|setup [target]" without touching host firewall state.
-func HelpGroup(cmd string, output command.LineOutput) command.HelpGroup {
-	return command.HelpGroup{
-		Label:     cmd + " help",
-		WriteSelf: func() { command.WriteLines(output, networkUsage(cmd)) },
-		Lookup: func(topic string) (command.HelpTarget, bool) {
-			return command.HelpGroupUsage(), isNetworkTarget(topic)
-		},
-		Unknown: func(topic string) {
-			command.WriteLinef(output, "%s: unknown target %q", cmd, command.RedactCommandToken(topic))
-			command.WriteLines(output, networkUsage(cmd))
-		},
-		WriteError: func(message string) {
-			command.WriteLines(output, message)
-		},
-	}
-}
-
-func isNetworkCommand(cmd string) bool {
-	return cmd == "doctor" || cmd == "setup"
-}
-
-func isNetworkTarget(target string) bool {
-	return target == "network"
 }
 
 func IsInteractive(input io.Reader, output io.Writer) bool {

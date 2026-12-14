@@ -233,12 +233,6 @@ func TestHelpVerbSelfFormsAndOptionTerminator(t *testing.T) {
 		}
 	}
 
-	// An outer "--" already terminated option scanning, so an inner "--" is a literal unknown action.
-	_, unknownDashDash, _ := runHelpTopicCase(t, []string{"relay", "--"})
-	if stdout, stderr, code := runHelpTopicCase(t, []string{"help", "--", "relay", "--", "add"}); code != ExitUsage || stdout != "" || stderr != unknownDashDash {
-		t.Fatalf("help -- relay -- add: exit=%d stdout=%q stderr=%q want %q", code, stdout, stderr, unknownDashDash)
-	}
-
 	for _, group := range []string{"relay", "resume", "account", "config", "doctor", "setup"} {
 		_, groupUsage, _ := runHelpTopicCase(t, []string{group, "--help"})
 		for _, args := range [][]string{
@@ -255,7 +249,7 @@ func TestHelpVerbSelfFormsAndOptionTerminator(t *testing.T) {
 	}
 }
 
-func TestHelpVerbRejectsUnknownTopicsOptionsAndLeafExtraArguments(t *testing.T) {
+func TestHelpVerbRejectsUnknownTopicsAndGroupOptionsAndIgnoresLeafTrailingArgs(t *testing.T) {
 	t.Run("unknown top-level topics match unknown command", func(t *testing.T) {
 		for _, tc := range []struct {
 			helpArgs    []string
@@ -301,7 +295,7 @@ func TestHelpVerbRejectsUnknownTopicsOptionsAndLeafExtraArguments(t *testing.T) 
 		}
 	})
 
-	t.Run("unknown and malformed options on help fail cleanly", func(t *testing.T) {
+	t.Run("unknown and malformed options at group help positions fail cleanly", func(t *testing.T) {
 		for _, tc := range []struct {
 			args      []string
 			wantExact string
@@ -314,16 +308,10 @@ func TestHelpVerbRejectsUnknownTopicsOptionsAndLeafExtraArguments(t *testing.T) 
 			{[]string{"help", "--help=false"}, "help: --help does not take a value\n"},
 			{[]string{"help", "-h=1"}, "help: -h does not take a value\n"},
 			{[]string{"help", "-help=1"}, "help: -help does not take a value\n"},
-			{[]string{"help", "share", "--split-key"}, "help: unexpected option after \"share\"\n"},
-			{[]string{"help", "get", "--h"}, "help: unexpected option after \"get\"\n"},
-			{[]string{"help", "get", "--help=false"}, "help: unexpected option after \"get\"\n"},
 			{[]string{"help", "relay", "--unknown"}, "relay help: unknown option \"--unknown\"\n"},
 			{[]string{"help", "relay", "--h"}, "relay help: unknown option \"--h\"\n"},
 			{[]string{"help", "relay", "--help=false"}, "relay help: --help does not take a value\n"},
 			{[]string{"relay", "help", "--help=false"}, "relay help: --help does not take a value\n"},
-			{[]string{"help", "relay", "add", "--no-browser"}, "relay help: unexpected option after \"add\"\n"},
-			{[]string{"relay", "help", "add", "--no-browser"}, "relay help: unexpected option after \"add\"\n"},
-			{[]string{"help", "doctor", "network", "--json"}, "doctor help: unexpected option after \"network\"\n"},
 			{[]string{"relay", "help", "--unknown"}, "relay help: unknown option \"--unknown\"\n"},
 			{[]string{"resume", "help", "--unknown"}, "resume help: unknown option \"--unknown\"\n"},
 			{[]string{"account", "help", "--unknown"}, "account help: unknown option \"--unknown\"\n"},
@@ -338,34 +326,40 @@ func TestHelpVerbRejectsUnknownTopicsOptionsAndLeafExtraArguments(t *testing.T) 
 		}
 	})
 
-	t.Run("extra tokens on leaf commands never execute or echo the trailing token", func(t *testing.T) {
+	t.Run("trailing tokens on leaf commands print leaf help without executing or echoing", func(t *testing.T) {
 		canaries, completeLink := argumentParsingCanaries(t)
 		const rawSecret = "RAWSPLITKEYCANARY987654321"
 		for _, tc := range []struct {
-			args      []string
-			wantExact string
+			args  []string
+			equiv []string
 		}{
-			{[]string{"help", "help", rawSecret}, "help: help has no subcommands\n"},
-			{[]string{"help", "get", completeLink}, "help: get has no subcommands\n"},
-			{[]string{"help", "get", rawSecret}, "help: get has no subcommands\n"},
-			{[]string{"help", "--", "get", "--help"}, "help: get has no subcommands\n"},
-			{[]string{"help", "share", rawSecret}, "help: share has no subcommands\n"},
-			{[]string{"help", "s", rawSecret}, "help: s has no subcommands\n"},
-			{[]string{"help", "version", rawSecret}, "help: version has no subcommands\n"},
-			{[]string{"help", "relay", "add", rawSecret}, "relay help: add has no subcommands\n"},
-			{[]string{"relay", "help", "add", rawSecret}, "relay help: add has no subcommands\n"},
-			{[]string{"help", "relay", "help", rawSecret}, "relay help: help has no subcommands\n"},
-			{[]string{"help", "resume", "retry", completeLink}, "resume help: retry has no subcommands\n"},
-			{[]string{"resume", "help", "retry", completeLink}, "resume help: retry has no subcommands\n"},
-			{[]string{"help", "resume", "list", rawSecret}, "resume help: list has no subcommands\n"},
-			{[]string{"help", "account", "login", rawSecret}, "account help: login has no subcommands\n"},
-			{[]string{"help", "config", "import", rawSecret}, "config help: import has no subcommands\n"},
-			{[]string{"help", "doctor", "network", rawSecret}, "doctor help: network has no subcommands\n"},
-			{[]string{"help", "setup", "network", rawSecret}, "setup help: network has no subcommands\n"},
+			{[]string{"help", "help", rawSecret}, []string{"--help"}},
+			{[]string{"help", "get", completeLink}, []string{"get", "--help"}},
+			{[]string{"help", "get", rawSecret}, []string{"get", "--help"}},
+			{[]string{"help", "get", "--key=" + rawSecret}, []string{"get", "--help"}},
+			{[]string{"help", "get", "--help=" + rawSecret}, []string{"get", "--help"}},
+			{[]string{"help", "get", "--h"}, []string{"get", "--help"}},
+			{[]string{"help", "get", "--", "--key=" + rawSecret}, []string{"get", "--help"}},
+			{[]string{"help", "--", "get", "--help"}, []string{"get", "--help"}},
+			{[]string{"help", "share", "--split-key"}, []string{"share", "--help"}},
+			{[]string{"help", "share", rawSecret}, []string{"share", "--help"}},
+			{[]string{"help", "s", rawSecret}, []string{"s", "--help"}},
+			{[]string{"help", "version", rawSecret}, []string{"version", "--help"}},
+			{[]string{"help", "relay", "add", "--no-browser", rawSecret}, []string{"relay", "add", "--help"}},
+			{[]string{"relay", "help", "add", "--no-browser", "--access-key=" + rawSecret}, []string{"relay", "add", "--help"}},
+			{[]string{"help", "relay", "help", rawSecret}, []string{"relay", "--help"}},
+			{[]string{"help", "resume", "retry", completeLink}, []string{"resume", "retry", "--help"}},
+			{[]string{"resume", "help", "retry", completeLink}, []string{"resume", "retry", "--help"}},
+			{[]string{"help", "resume", "list", rawSecret}, []string{"resume", "--help"}},
+			{[]string{"help", "account", "login", rawSecret}, []string{"account", "--help"}},
+			{[]string{"help", "config", "import", rawSecret}, []string{"config", "--help"}},
+			{[]string{"help", "doctor", "network", "--json", rawSecret}, []string{"doctor", "--help"}},
+			{[]string{"help", "setup", "network", rawSecret}, []string{"setup", "--help"}},
 		} {
+			_, want, wantCode := runHelpTopicCase(t, tc.equiv)
 			stdout, stderr, code := runHelpTopicCase(t, tc.args)
-			if code != ExitUsage || stdout != "" || stderr != tc.wantExact {
-				t.Fatalf("args=%q exit=%d stdout=%q stderr=%q want %q", tc.args, code, stdout, stderr, tc.wantExact)
+			if code != ExitOK || wantCode != ExitOK || stdout != "" || stderr != want {
+				t.Fatalf("args=%q exit=%d stdout=%q stderr=%q want %q", tc.args, code, stdout, stderr, want)
 			}
 			if strings.Contains(stderr, rawSecret) {
 				t.Fatalf("args=%q echoed trailing token: %q", tc.args, stderr)
@@ -407,14 +401,10 @@ func TestHelpAndUnknownCommandsRedactCapabilitiesAndAttachedSecrets(t *testing.T
 		{"help", "--help=" + secret},
 		{"help", "-h=" + secret},
 		{"help", "-help=" + secret},
-		{"help", "get", "--key=" + secret},
-		{"help", "get", "--help=" + secret},
-		{"help", "get", "--", "--key=" + secret},
 		{"help", "relay", "--access-key=" + secret},
 		{"help", "relay", "--help=" + secret},
 		{"help", "relay", "--", "--access-key=" + secret},
 		{"help", "--", "relay", "--access-key=" + secret},
-		{"help", "relay", "add", "--access-key=" + secret},
 		{"relay", "help", "--access-key=" + secret},
 		{"relay", "help", "--help=" + secret},
 		{"relay", "help", "--", "--access-key=" + secret},

@@ -31,85 +31,60 @@ const relayUsage = "Usage:\n" +
 	"  " + relayPreferenceSynopsis + "\n" +
 	"  " + relayCancelSynopsis
 
-type relayAction struct {
-	run  func(context.Context, []string) int
-	help command.HelpTarget
-}
-
 func (app *App) runRelay(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		app.stderrLines().WriteLines(relayUsage)
-		return ExitUsage
-	}
-	if command.IsHelpFlag(args[0]) {
-		app.stderrLines().WriteLines(relayUsage)
-		return ExitOK
-	}
-	if args[0] == "help" {
-		return app.relayHelpGroup().Resolve(args[1:]).Int()
-	}
-	action, ok := app.lookupRelayAction(args[0])
-	if !ok {
-		return app.unknownRelayAction(args[0])
-	}
-	return action.run(ctx, args[1:])
+	return app.relayCommand().Execute(ctx, args).Int()
 }
 
-func (app *App) lookupRelayAction(name string) (relayAction, bool) {
-	switch name {
-	case "add", "onboard":
-		return relayAction{
-			run: func(ctx context.Context, args []string) int {
+func (app *App) relayCommand() command.Node {
+	setupAction := func(name string) command.Node {
+		return command.Node{
+			Name: name,
+			Run: func(ctx context.Context, args []string) command.ExitCode {
 				request, outcome := app.parseRelaySetupRequest(name, args)
 				if outcome != requestParseReady {
-					return outcome.exitCode()
+					return command.ExitCode(outcome.exitCode())
 				}
-				return app.runRelaySetup(ctx, request)
+				return command.ExitCode(app.runRelaySetup(ctx, request))
 			},
-			help: command.HelpLeaf(func() command.ExitCode {
+			Help: func() command.ExitCode {
 				_, outcome := app.parseRelaySetupRequest(name, []string{"--help"})
 				return command.ExitCode(outcome.exitCode())
-			}),
-		}, true
-	case "list", "mode", "enable", "disable", "remove", "frontend", "community":
-		return relayAction{
-			run: func(ctx context.Context, args []string) int {
-				return app.relayPreferences(ctx, append([]string{name}, args...))
 			},
-			help: command.HelpGroupUsage(),
-		}, true
-	case "cancel":
-		return relayAction{
-			run: app.runRelayCancel,
-			help: command.HelpLeaf(func() command.ExitCode {
-				_, outcome := app.parseRelayCancelURL([]string{"--help"})
-				return command.ExitCode(outcome.exitCode())
-			}),
-		}, true
-	default:
-		return relayAction{}, false
+		}
 	}
-}
-
-func (app *App) unknownRelayAction(action string) int {
-	app.writeCompleteLine("relay: unknown action %q", command.RedactCommandToken(action))
-	app.stderrLines().WriteLines(relayUsage)
-	return ExitUsage
-}
-
-func (app *App) relayHelpGroup() command.HelpGroup {
-	return command.HelpGroup{
-		Label:     "relay help",
-		WriteSelf: func() { app.stderrLines().WriteLines(relayUsage) },
-		Lookup: func(topic string) (command.HelpTarget, bool) {
-			action, ok := app.lookupRelayAction(topic)
-			return action.help, ok
-		},
-		Unknown: func(topic string) {
-			app.unknownRelayAction(topic)
-		},
-		WriteError: func(message string) {
-			app.writeCompleteLine("%s", message)
+	preferenceAction := func(name string) command.Node {
+		return command.Node{
+			Name: name,
+			Run: func(ctx context.Context, args []string) command.ExitCode {
+				return command.ExitCode(app.relayPreferences(ctx, append([]string{name}, args...)))
+			},
+		}
+	}
+	return command.Node{
+		Name:        "relay",
+		UnknownNoun: "action",
+		Output:      app.stderrLines(),
+		Usage:       func() { app.stderrLines().WriteLines(relayUsage) },
+		Subcommands: []command.Node{
+			setupAction("add"),
+			setupAction("onboard"),
+			preferenceAction("list"),
+			preferenceAction("mode"),
+			preferenceAction("enable"),
+			preferenceAction("disable"),
+			preferenceAction("remove"),
+			preferenceAction("frontend"),
+			preferenceAction("community"),
+			{
+				Name: "cancel",
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return command.ExitCode(app.runRelayCancel(ctx, args))
+				},
+				Help: func() command.ExitCode {
+					_, outcome := app.parseRelayCancelURL([]string{"--help"})
+					return command.ExitCode(outcome.exitCode())
+				},
+			},
 		},
 	}
 }

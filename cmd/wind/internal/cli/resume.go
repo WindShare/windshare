@@ -8,26 +8,34 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
-const resumeRetryAction = "retry"
+func (a *App) runResume(ctx context.Context, args []string) int {
+	return a.resumeCommand().Execute(ctx, args).Int()
+}
 
-func (a *App) runResume(ctx context.Context, args []string) (code int) {
-	if len(args) > 0 {
-		switch args[0] {
-		case "help":
-			return a.resumeHelpGroup().Resolve(args[1:]).Int()
-		case resumeRetryAction:
-			return a.runReceive(ctx, receiveResumeRetry, args[1:])
-		}
+func (a *App) resumeCommand() command.Node {
+	retry := command.Node{
+		Name: "retry",
+		Run: func(ctx context.Context, args []string) command.ExitCode {
+			return command.ExitCode(a.runReceive(ctx, receiveResumeRetry, args))
+		},
+		Help: func() command.ExitCode {
+			_, outcome := a.parseReceiveRequest(context.Background(), receiveResumeRetry, []string{"--help"})
+			return command.ExitCode(outcome.exitCode())
+		},
 	}
-	request, exit, ready := resumecommand.Parse(args, a.stderrLines())
-	if !ready {
-		return exit.Int()
-	}
+	return resumecommand.Command(a.stderrLines(), a.executeResume, retry)
+}
+
+func (a *App) executeResume(ctx context.Context, request resumecommand.Request) (exit command.ExitCode) {
 	closeApp, err := a.ensureApplication(diagnostics.Sink{})
 	if err != nil {
-		return ExitFailure
+		return command.ExitFailure
 	}
-	defer a.closeCommandApplication(closeApp, &code)
+	defer func() {
+		code := exit.Int()
+		a.closeCommandApplication(closeApp, &code)
+		exit = command.ExitCode(code)
+	}()
 	runner := resumecommand.NewFilesystemRunner(resumecommand.FilesystemConfig{
 		Recovery: a.application,
 		Input:    a.Stdin,
@@ -38,12 +46,5 @@ func (a *App) runResume(ctx context.Context, args []string) (code int) {
 		DiagnosticOutput:  a.stderrLines(),
 		Logf:              a.writeCompleteLine,
 	})
-	return runner.Execute(ctx, request).Int()
-}
-
-func (a *App) resumeHelpGroup() command.HelpGroup {
-	return resumecommand.HelpGroup(a.stderrLines(), func() command.ExitCode {
-		_, outcome := a.parseReceiveRequest(context.Background(), receiveResumeRetry, []string{"--help"})
-		return command.ExitCode(outcome.exitCode())
-	})
+	return runner.Execute(ctx, request)
 }

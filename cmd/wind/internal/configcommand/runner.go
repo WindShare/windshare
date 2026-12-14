@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -32,11 +31,26 @@ type Runner struct {
 	Save         func(relayconfig.Config) error
 }
 
-func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
-	if len(args) > 0 && args[0] == "help" {
-		return HelpGroup(runner.Output).Resolve(args[1:])
+// Command returns the config command node sharing execution dispatch and help
+// routing without touching input streams or saved storage on help requests.
+func (runner Runner) Command() command.Node {
+	return command.Node{
+		Name:        "config",
+		UnknownNoun: "action",
+		Output:      runner.Output,
+		Usage:       func() { command.WriteLines(runner.Output, Usage) },
+		Subcommands: []command.Node{
+			{Name: "import", Run: runner.runImport},
+		},
 	}
-	request, err := parse(args)
+}
+
+func (runner Runner) Run(ctx context.Context, args []string) command.ExitCode {
+	return runner.Command().Execute(ctx, args)
+}
+
+func (runner Runner) runImport(ctx context.Context, args []string) command.ExitCode {
+	request, err := parseImport(args)
 	if err != nil {
 		return runner.reportParseError(err)
 	}
@@ -217,26 +231,13 @@ func (err configParseError) Error() string {
 
 func (err configParseError) Unwrap() error { return err.cause }
 
-func parse(args []string) (importRequest, error) {
-	if len(args) == 0 {
-		return importRequest{}, configParseError{showUsage: true}
-	}
-	if command.IsHelpFlag(args[0]) {
-		return importRequest{}, command.ErrHelp
-	}
-	if !isConfigAction(args[0]) {
-		return importRequest{}, configParseError{
-			label:     "config",
-			cause:     fmt.Errorf("unknown action %q", command.RedactCommandToken(args[0])),
-			showUsage: true,
-		}
-	}
+func parseImport(args []string) (importRequest, error) {
 	var request importRequest
 	flags := command.NewFlagSet("config import")
 	flags.BoolVar(&request.verbose, "v", false, "emit structured import diagnostics")
 	flags.BoolVar(&request.verbose, "verbose", false, "emit structured import diagnostics")
 	flags.StringVar(&request.frontURL, "front-url", "", "save this frontend base URL for future shares")
-	paths, err := command.ParseInterleaved(flags, args[1:])
+	paths, err := command.ParseInterleaved(flags, args)
 	if err != nil {
 		if errors.Is(err, command.ErrHelp) {
 			return importRequest{}, command.ErrHelp
@@ -259,27 +260,4 @@ func parse(args []string) (importRequest, error) {
 	}
 	request.source = paths[0]
 	return request, nil
-}
-
-// HelpGroup builds the help router for "wind config help [action]" and
-// "wind help config [action]" without touching input streams or saved storage.
-func HelpGroup(output command.LineOutput) command.HelpGroup {
-	return command.HelpGroup{
-		Label:     "config help",
-		WriteSelf: func() { command.WriteLines(output, Usage) },
-		Lookup: func(topic string) (command.HelpTarget, bool) {
-			return command.HelpGroupUsage(), isConfigAction(topic)
-		},
-		Unknown: func(topic string) {
-			command.WriteLinef(output, "config: unknown action %q", command.RedactCommandToken(topic))
-			command.WriteLines(output, Usage)
-		},
-		WriteError: func(message string) {
-			command.WriteLines(output, message)
-		},
-	}
-}
-
-func isConfigAction(action string) bool {
-	return action == "import"
 }

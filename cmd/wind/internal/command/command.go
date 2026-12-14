@@ -91,7 +91,7 @@ func writePrimaryBytes(dst io.Writer, payload []byte) error {
 // IsHelpFlag is the single CLI-wide predicate for standard flag-style help
 // spellings (-h, -help, --help). Help flags do not accept values and always
 // print the current command's usage without consuming following tokens; the
-// "help" verb is resolved separately via HelpGroup.
+// "help" verb is resolved separately via Node.ResolveHelp.
 func IsHelpFlag(token string) bool {
 	return token == "-h" || token == "-help" || token == "--help"
 }

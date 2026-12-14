@@ -170,120 +170,57 @@ func loadBuiltinNetwork() (*networkconfig.Config, error) {
 // Run dispatches top-level commands. Every command parses arguments and answers
 // help requests before acquiring transfer-engine or OS authority.
 func (a *App) Run(ctx context.Context, args []string) int {
-	if len(args) == 0 {
-		a.usage()
-		return ExitUsage
-	}
-	if command.IsHelpFlag(args[0]) {
-		a.usage()
-		return ExitOK
-	}
-	if args[0] == "help" {
-		return a.topLevelHelpGroup().Resolve(args[1:]).Int()
-	}
-	if command.IsVersionFlag(args[0]) {
+	if len(args) > 0 && command.IsVersionFlag(args[0]) {
 		return a.runVersion(args[1:])
 	}
-	target, ok := a.lookupCommand(args[0])
-	if !ok {
-		return a.unknownCommand(args[0])
-	}
-	return target.run(ctx, args[1:])
+	return a.rootCommand().Execute(ctx, args).Int()
 }
 
-type topLevelCommand struct {
-	run  func(ctx context.Context, args []string) int
-	help command.HelpTarget
-}
-
-// lookupCommand is the single command table shared by normal execution and
+// rootCommand is the single command tree shared by normal execution and
 // "wind help <command>" so help routing can never drift from command dispatch.
-// Each entry's HelpTarget renders help directly without entering execution paths.
-func (a *App) lookupCommand(name string) (topLevelCommand, bool) {
-	switch name {
-	case "share", "s":
-		return topLevelCommand{
-			run: a.runShare,
-			help: command.HelpLeaf(func() command.ExitCode {
-				_, outcome := a.parseShareRequest([]string{"--help"})
-				return command.ExitCode(outcome.exitCode())
-			}),
-		}, true
-	case "get":
-		return topLevelCommand{
-			run: a.runGet,
-			help: command.HelpLeaf(func() command.ExitCode {
-				_, outcome := a.parseReceiveRequest(context.Background(), receiveGet, []string{"--help"})
-				return command.ExitCode(outcome.exitCode())
-			}),
-		}, true
-	case "relay":
-		return topLevelCommand{
-			run:  a.runRelay,
-			help: command.HelpSubgroup(a.relayHelpGroup),
-		}, true
-	case "account":
-		return topLevelCommand{
-			run: a.runAccount,
-			help: command.HelpSubgroup(func() command.HelpGroup {
-				return accountcommand.HelpGroup(a.stderrLines())
-			}),
-		}, true
-	case "config":
-		return topLevelCommand{
-			run: a.runConfig,
-			help: command.HelpSubgroup(func() command.HelpGroup {
-				return configcommand.HelpGroup(a.stderrLines())
-			}),
-		}, true
-	case "doctor", "setup":
-		return topLevelCommand{
-			run: func(ctx context.Context, args []string) int {
-				return a.runNetwork(ctx, name, args)
+func (a *App) rootCommand() command.Node {
+	network := a.networkRunner()
+	return command.Node{
+		Output: a.stderrLines(),
+		Usage:  a.usage,
+		Subcommands: []command.Node{
+			{
+				Name:    "share",
+				Aliases: []string{"s"},
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return command.ExitCode(a.runShare(ctx, args))
+				},
+				Help: func() command.ExitCode {
+					_, outcome := a.parseShareRequest([]string{"--help"})
+					return command.ExitCode(outcome.exitCode())
+				},
 			},
-			help: command.HelpSubgroup(func() command.HelpGroup {
-				return networkcommand.HelpGroup(name, a.stderrLines())
-			}),
-		}, true
-	case "resume":
-		return topLevelCommand{
-			run:  a.runResume,
-			help: command.HelpSubgroup(a.resumeHelpGroup),
-		}, true
-	case "version":
-		return topLevelCommand{
-			run: func(_ context.Context, args []string) int {
-				return a.runVersion(args)
+			{
+				Name: "get",
+				Run: func(ctx context.Context, args []string) command.ExitCode {
+					return command.ExitCode(a.runGet(ctx, args))
+				},
+				Help: func() command.ExitCode {
+					_, outcome := a.parseReceiveRequest(context.Background(), receiveGet, []string{"--help"})
+					return command.ExitCode(outcome.exitCode())
+				},
 			},
-			help: command.HelpLeaf(func() command.ExitCode {
-				a.writeVersionUsage()
-				return command.ExitOK
-			}),
-		}, true
-	default:
-		return topLevelCommand{}, false
-	}
-}
-
-func (a *App) unknownCommand(name string) int {
-	a.writeCompleteLine("%s: unknown command %q", command.Name, command.RedactCommandToken(name))
-	a.usage()
-	return ExitUsage
-}
-
-func (a *App) topLevelHelpGroup() command.HelpGroup {
-	return command.HelpGroup{
-		Label:     "help",
-		WriteSelf: a.usage,
-		Lookup: func(topic string) (command.HelpTarget, bool) {
-			target, ok := a.lookupCommand(topic)
-			return target.help, ok
-		},
-		Unknown: func(topic string) {
-			a.unknownCommand(topic)
-		},
-		WriteError: func(message string) {
-			a.writeCompleteLine("%s", message)
+			a.relayCommand(),
+			accountcommand.Command(a.stderrLines(), a.executeAccount),
+			a.configRunner().Command(),
+			network.DoctorCommand(),
+			network.SetupCommand(),
+			a.resumeCommand(),
+			{
+				Name: "version",
+				Run: func(_ context.Context, args []string) command.ExitCode {
+					return command.ExitCode(a.runVersion(args))
+				},
+				Help: func() command.ExitCode {
+					a.writeVersionUsage()
+					return command.ExitOK
+				},
+			},
 		},
 	}
 }
@@ -316,12 +253,12 @@ func (a *App) resolveBuildInfo() buildinfo.Info {
 	return buildinfo.Current()
 }
 
-func (a *App) runNetwork(ctx context.Context, cmd string, args []string) int {
+func (a *App) networkRunner() networkcommand.Runner {
 	service := a.networkSetup
 	if service == nil {
 		service = platformsetup.New()
 	}
-	runner := networkcommand.Runner{
+	return networkcommand.Runner{
 		Service:    service,
 		Output:     a.stderrLines(),
 		JSONOutput: a.Stdout,
@@ -329,40 +266,34 @@ func (a *App) runNetwork(ctx context.Context, cmd string, args []string) int {
 			return networkcommand.IsInteractive(a.Stdin, a.Stderr)
 		},
 	}
-	return runner.Run(ctx, cmd, args).Int()
 }
 
-func (a *App) runConfig(ctx context.Context, args []string) int {
+func (a *App) configRunner() configcommand.Runner {
 	output := a.stderrLines()
-	runner := configcommand.Runner{
+	return configcommand.Runner{
 		Input:        a.Stdin,
 		Output:       output,
 		TraceHandler: output.jsonHandler(),
 		Save:         a.saveShareConfig,
 	}
-	return runner.Run(ctx, args).Int()
 }
 
-func (a *App) runAccount(ctx context.Context, args []string) int {
-	request, exit, ready := accountcommand.Parse(args, a.stderrLines())
-	if !ready {
-		return exit.Int()
-	}
+func (a *App) executeAccount(ctx context.Context, request accountcommand.Request) command.ExitCode {
 	service, closeService, err := a.ensureAccountService()
 	if err != nil {
 		if errors.Is(err, relayconfig.ErrEmptyConfigFileEnv) {
 			a.writeCompleteLine("account: %s", relayconfig.ErrEmptyConfigFileEnv)
-			return ExitUsage
+			return command.ExitUsage
 		}
 		a.writeCompleteLine("account: %v", err)
-		return ExitFailure
+		return command.ExitFailure
 	}
 	defer closeService()
 	runner := accountcommand.Runner{Input: a.Stdin, Output: a.stderrLines(), JSONOutput: a.Stdout}
 	if service != nil {
 		runner.Service = service
 	}
-	return runner.Execute(ctx, request).Int()
+	return runner.Execute(ctx, request)
 }
 
 // ensureAccountService resolves the official account service without starting

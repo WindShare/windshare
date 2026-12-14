@@ -449,12 +449,69 @@ func TestResumeSurfaceHasNoLegacyGlobalOrTerminalHistoryCommands(t *testing.T) {
 			t.Fatalf("help=%q exposed=%q", help, forbidden)
 		}
 	}
-	// Direct resumecommand callers must recognize "retry" as a valid help topic matching Usage().
-	for _, args := range [][]string{{"help", "retry"}, {"help", "list"}, {"help", "discard"}} {
+	// Standalone resumecommand exposes only list and discard, so help and execution stay aligned.
+	for _, args := range [][]string{{"help", "list"}, {"help", "discard"}} {
 		app, stdout, stderr := newResumeTestApp()
 		if result := app.Run(context.Background(), append([]string{"resume"}, args...)); result != command.ExitOK || stdout.Len() != 0 || stderr.String() != help {
 			t.Fatalf("args=%q result=%d stdout=%q stderr=%q", args, result, stdout.String(), stderr.String())
 		}
+	}
+	for _, args := range [][]string{{"retry"}, {"help", "retry"}} {
+		app, stdout, stderr := newResumeTestApp()
+		if result := app.Run(context.Background(), append([]string{"resume"}, args...)); result != command.ExitUsage || stdout.Len() != 0 || !strings.Contains(stderr.String(), `unknown action "retry"`) {
+			t.Fatalf("standalone args=%q result=%d stdout=%q stderr=%q", args, result, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestResumeCommandSupportsOptionalRetryLeafAndLazyExecution(t *testing.T) {
+	const secret = "RETRYSECRETCANARY12345"
+	var stderr bytes.Buffer
+	output := testDiagnosticOutput{writer: &stderr}
+	var executed []Request
+	var retryRuns int
+	var retryArgs []string
+
+	cmd := Command(
+		output,
+		func(_ context.Context, req Request) command.ExitCode {
+			executed = append(executed, req)
+			return command.ExitOK
+		},
+		command.Node{
+			Name: "retry",
+			Run: func(_ context.Context, args []string) command.ExitCode {
+				retryRuns++
+				retryArgs = append([]string(nil), args...)
+				return command.ExitOK
+			},
+			Help: func() command.ExitCode {
+				output.WriteLines("custom-retry-help")
+				return command.ExitOK
+			},
+		},
+	)
+
+	if code := cmd.Execute(context.Background(), []string{"help", "retry", secret}); code != command.ExitOK || stderr.String() != "custom-retry-help\n" {
+		t.Fatalf("help retry got (%d, %q)", code, stderr.String())
+	}
+	if retryRuns != 0 || len(executed) != 0 || strings.Contains(stderr.String(), secret) {
+		t.Fatalf("help retry ran command or leaked secret: retryRuns=%d executed=%v stderr=%q", retryRuns, executed, stderr.String())
+	}
+
+	stderr.Reset()
+	if code := cmd.Execute(context.Background(), []string{"retry", "--operation", "abc"}); code != command.ExitOK || retryRuns != 1 || strings.Join(retryArgs, " ") != "--operation abc" {
+		t.Fatalf("retry execute got (%d, runs=%d, args=%q)", code, retryRuns, retryArgs)
+	}
+
+	stderr.Reset()
+	if code := cmd.Execute(context.Background(), []string{"list", "--help"}); code != command.ExitOK || len(executed) != 0 {
+		t.Fatalf("list --help got (%d, executed=%v)", code, executed)
+	}
+
+	root := t.TempDir()
+	if code := cmd.Execute(context.Background(), []string{"list", "-o", root}); code != command.ExitOK || len(executed) != 1 || executed[0].action != "list" {
+		t.Fatalf("list execute got (%d, executed=%+v)", code, executed)
 	}
 }
 
