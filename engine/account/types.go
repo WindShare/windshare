@@ -81,10 +81,12 @@ type Snapshot struct {
 	Active                   bool                       `json:"active"`
 	State                    State                      `json:"state"`
 	EmailCodePending         bool                       `json:"email_code_pending,omitempty"`
+	RegistrationCodeRevision uint64                     `json:"registration_code_revision,omitempty"`
 	Account                  string                     `json:"account,omitempty"`
 	Credential               string                     `json:"credential,omitempty"`
 	Username                 string                     `json:"username,omitempty"`
 	Profile                  Profile                    `json:"profile"`
+	ProfileReview            ProfileReview              `json:"profile_review,omitzero"`
 	PendingEmail             PendingEmail               `json:"pending_email,omitzero"`
 	Allowance                serviceauthority.Allowance `json:"allowance"`
 	RemainingBytes           uint64                     `json:"remaining_bytes"`
@@ -113,11 +115,13 @@ func (s Snapshot) Equal(other Snapshot) bool {
 	return s.Active == other.Active &&
 		s.State == other.State &&
 		s.EmailCodePending == other.EmailCodePending &&
+		s.RegistrationCodeRevision == other.RegistrationCodeRevision &&
 		s.Account == other.Account &&
 		s.Credential == other.Credential &&
 		s.Username == other.Username &&
 		s.PendingLogin == other.PendingLogin &&
 		s.Profile == other.Profile &&
+		s.ProfileReview == other.ProfileReview &&
 		s.PendingEmail == other.PendingEmail &&
 		s.Allowance == other.Allowance &&
 		s.RemainingBytes == other.RemainingBytes &&

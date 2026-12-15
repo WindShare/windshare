@@ -100,6 +100,7 @@ func (record Record) registrationChallenge() Challenge {
 // Only evidence scoped to the selected setup or device may survive a reload.
 // The snapshot of an earlier command remains independent of these live options.
 type accountWorkflow struct {
+	profile  profileWorkflow
 	login    *pendingLogin
 	issuance issuanceState
 	// The current record carries unsaved verification changes. Keep the
@@ -133,6 +134,15 @@ func (service *Service) reconcileWorkflowLocked(record Record, changed bool) Rec
 	return record
 }
 
+func (service *Service) replaceRecordLocked(record Record) {
+	previous := service.record
+	service.workflow.profile.reconcile(previous, record)
+	service.record = record
+	if before, after := verificationOf(previous).challenge(), verificationOf(record).challenge(); before != after {
+		service.scheduleDeliveryExpiryLocked(after)
+	}
+}
+
 func (service *Service) adoptLocked(record Record) {
 	// File reads and retained credential refreshes finish independently. Preserve
 	// the issuer barrier even when a slower read selects another local account.
@@ -153,7 +163,7 @@ func (service *Service) adoptLocked(record Record) {
 	challenge := record.registrationChallenge()
 	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
 	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
-	service.record = record
+	service.replaceRecordLocked(record)
 	if selectionChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
 		service.state, service.issue = service.cachedState(record)

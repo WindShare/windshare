@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -18,6 +19,44 @@ type Profile struct {
 	Revision uint64   `json:"revision"`
 	Nickname Nickname `json:"nickname,omitzero"`
 	Email    string   `json:"email,omitempty"`
+}
+
+// Both fields can be unresolved. A profile read covers them together without
+// retaining a draft, the submitted code or the original request.
+type ProfileReview struct {
+	Nickname bool `json:"nickname,omitempty"`
+	Email    bool `json:"email,omitempty"`
+}
+
+type profileWorkflow struct {
+	review ProfileReview
+	// Only the display may use a newer acknowledged revision after a failed
+	// cache write. It cannot replace the stored device or authorize a share.
+	confirmed Profile
+}
+
+func (p profileWorkflow) visible(stored Profile) Profile {
+	if p.confirmed.Revision > stored.Revision {
+		return p.confirmed
+	}
+	return stored
+}
+
+func (p *profileWorkflow) reconcile(previous, current Record) {
+	if p.review == (ProfileReview{}) && p.confirmed.Revision == 0 {
+		return
+	}
+	before := p.visible(previous.Profile)
+	if current.Profile.Revision >= p.confirmed.Revision {
+		p.confirmed = Profile{}
+	}
+	after := p.visible(current.Profile)
+	if before.Nickname != after.Nickname {
+		p.review.Nickname = false
+	}
+	if before.Email != after.Email || previous.PendingEmail.Challenge.ID != current.PendingEmail.Challenge.ID {
+		p.review.Email = false
+	}
 }
 
 type PendingEmail struct {
@@ -63,7 +102,15 @@ func (service *Service) RefreshProfile(ctx context.Context, accountID, credentia
 		if base64.RawURLEncoding.EncodeToString(record.Credential.ID[:]) != credentialID {
 			return ErrSuperseded
 		}
-		return service.requestTicket(ctx, record)
+		if err := service.requestTicket(ctx, record); err != nil {
+			return err
+		}
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		if sameIdentity(record, service.record) && service.workflow.profile.review != (ProfileReview{}) {
+			service.setProfileReviewLocked(ProfileReview{})
+		}
+		return nil
 	})
 }
 
@@ -146,15 +193,61 @@ type profileEdit interface {
 	matches(Profile) bool
 }
 
-func (service *Service) submitProfile(ctx context.Context, record Record, path string, input profileEdit) error {
+func (service *Service) setProfileReviewLocked(review ProfileReview) {
+	service.workflow.profile.review = review
+	if service.config.Diagnostics.Enabled() {
+		fields := diagnostics.Fields{"nickname": diagnostics.Bool(review.Nickname), "email": diagnostics.Bool(review.Email)}
+		credentialFields(fields, service.record.Credential)
+		service.emitDiagnostic("account_profile_review_changed", fields)
+	}
+	service.notifyLocked()
+}
+
+func (service *Service) rememberProfileResult(record Record, input profileEdit, profile Profile, err error) {
+	outcome := remoteOutcome(err)
+	if outcome != Unconfirmed && !(outcome == Confirmed && DescribeFailure(err).Code == FailureStorage) {
+		return
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !sameIdentity(record, service.record) {
+		return
+	}
+	p := &service.workflow.profile
+	if outcome == Confirmed && profile.Revision > p.visible(service.record.Profile).Revision {
+		p.confirmed = profile
+	}
+	review := p.review
+	switch edit := input.(type) {
+	case nicknameEdit:
+		review.Nickname = outcome == Unconfirmed
+	case emailEdit:
+		if edit.Challenge == service.record.PendingEmail.Challenge.ID {
+			review.Email = outcome == Unconfirmed
+		}
+	}
+	if review != p.review {
+		service.setProfileReviewLocked(review)
+	} else if outcome == Confirmed {
+		service.notifyLocked()
+	}
+}
+
+func (service *Service) submitProfile(ctx context.Context, record Record, path string, input profileEdit) (result error) {
 	var profile Profile
+	defer func() {
+		if result != nil {
+			service.rememberProfileResult(record, input, profile, result)
+		}
+	}()
 	err := service.submitDeviceChange(ctx, record, path, input, &profile, RequestTimeout)
 	if err == nil && (profile.Revision == 0 || !input.matches(profile)) {
 		err = Unconfirmed.failure(serviceauthority.ErrFormat)
 	}
 	if err != nil {
 		if canCheckOutcome(ctx, err) {
-			return service.checkProfile(ctx, record, input, err)
+			profile, err = service.checkProfile(ctx, record, input, err)
+			return err
 		}
 		remote, ok := errors.AsType[*fault](err)
 		if !ok || remote.Kind != "nickname_cooldown" || remote.Profile.Revision == 0 {
@@ -180,7 +273,7 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 // The ticket endpoint reads the signed-in account without replaying the edit.
 // Only an authenticated reply for the original credential can settle a lost
 // response. A different value may just mean the first request is still pending.
-func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) error {
+func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) (Profile, error) {
 	var reply session
 	var err error
 	if service.needsTicket(previous) {
@@ -197,9 +290,9 @@ func (service *Service) checkProfile(ctx context.Context, previous Record, edit 
 	confirmed := matches && (err == nil || remoteOutcome(err) == Confirmed)
 	service.emitOutcomeCheck("account_profile_check_completed", previous, confirmed, err)
 	if !confirmed {
-		return original
+		return Profile{}, original
 	}
-	return err
+	return reply.Profile, err
 }
 
 func (service *Service) saveProfileEdit(ctx context.Context, previous Record, apply func(*Record)) error {

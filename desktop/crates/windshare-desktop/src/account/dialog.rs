@@ -1,3 +1,4 @@
+mod feedback;
 mod login;
 
 use super::{
@@ -105,7 +106,11 @@ impl AccountDialog {
                 }));
                 match &host.read(cx).model().account_request {
                     AccountRequest::Pending { id, action }
-                        if initial_page.matches_pending_action(*action) =>
+                        if initial_page.matches_pending_action(*action)
+                            || *action == windshare_host::AccountAction::RefreshProfile
+                                && host.read(cx).model().account.as_ref().is_some_and(|view| {
+                                    super::ProfileField::pending(initial_page, view).is_some()
+                                }) =>
                     {
                         Some(id.clone())
                     }
@@ -210,6 +215,9 @@ impl AccountDialog {
     }
 
     fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
+        if self.review.required() {
+            return None;
+        }
         let input = match self.page {
             AccountScreen::Login | AccountScreen::Credentials(_) => &self.username,
             AccountScreen::Nickname(_) => &self.nickname,
@@ -333,7 +341,7 @@ impl AccountDialog {
             }
             _ => None,
         };
-        self.review = ProfileReview::Idle;
+        self.review = ProfileReview::for_page(page, &view);
         self.page = page.map_target(|()| view.status.account.clone());
         if page == AccountPage::Nickname(()) {
             self.nickname
@@ -501,48 +509,24 @@ impl AccountDialog {
             return;
         };
         let previous_page = self.page();
+        let was_reviewing = self.review.required();
         let mut completed_toast = None;
         let switched = self.target_changed(view);
+        if let Some(previous) = &previous_model.account {
+            self.reconcile_feedback(previous, view, cx);
+        }
         let tracked = self.in_flight_id.as_deref();
-        // A profile code belongs to the displayed mailbox and delivery. Registration
-        // accepts the latest code for the shared setup, even from an older window.
-        if matches!(
-            previous_page,
-            AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Code)
-        ) && view.status.pending_email.is_some()
-            && previous_model
-                .account
-                .as_ref()
-                .is_some_and(|old| old.status.pending_email != view.status.pending_email)
-        {
-            self.code.update(cx, |input, cx| input.set_value("", cx));
-            if tracked.is_none() {
-                self.review = ProfileReview::Idle;
-            }
-            self.feedback = None;
-        }
-        // A confirmed edit may already have closed its editor. Keep the
-        // outcome visible, but drop actions tied to the previous selection.
-        if tracked.is_none()
-            && previous_model.account.as_ref().is_some_and(|previous| {
-                previous.status.account != view.status.account
-                    || previous.status.credential != view.status.credential
-            })
-            && let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback
-        {
-            receipt.issue.selection_changed = true;
-        }
         match &model.account_request {
             AccountRequest::Failed { id, error } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
                 let mut receipt = error.clone();
                 receipt.issue.selection_changed |= switched
                     || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
-                self.review.observe_failure(&receipt, previous_page, view);
                 if receipt.ends_edit() {
                     self.leave_editor(cx);
                 }
-                if receipt.recovery == Some(AccountRecovery::FinishLogin)
+                if !receipt.issue.selection_changed
+                    && receipt.recovery == Some(AccountRecovery::FinishLogin)
                     && view.status.pending_login.is_some()
                 {
                     self.page = AccountScreen::PendingLogin;
@@ -568,7 +552,9 @@ impl AccountDialog {
                     self.in_flight_id = None;
                 }
                 self.leave_editor(cx);
-                self.feedback = Some(Err(AccountFormError::AccountChanged));
+                if !matches!(self.feedback, Some(Err(AccountFormError::Command(_)))) {
+                    self.feedback = Some(Err(AccountFormError::AccountChanged));
+                }
             }
             AccountRequest::Rejected { id, action, error } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
@@ -598,11 +584,20 @@ impl AccountDialog {
         // submitting page until we know which action actually completed.
         if self.in_flight_id.is_none() {
             self.reconcile_page(previous_model.account.as_ref(), view, cx);
+            self.review.reconcile(self.page(), view);
+            if !self.review.required()
+                && let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback
+                && receipt.recovery == Some(AccountRecovery::CheckChange)
+            {
+                receipt.recovery = None;
+            }
         }
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
         {
             cx.emit(event);
+        } else if was_reviewing != self.review.required() {
+            cx.emit(AccountDialogEvent::FocusChanged);
         }
         cx.notify();
     }
@@ -647,7 +642,10 @@ impl AccountDialog {
                 if !view.status.account.is_empty() =>
             {
                 self.page = AccountScreen::Overview;
-                self.feedback = None;
+                if !matches!(&self.feedback, Some(Err(AccountFormError::Command(receipt))) if receipt.issue.selection_changed)
+                {
+                    self.feedback = None;
+                }
                 self.clear_secrets(cx);
             }
             AccountScreen::Email(EmailPurpose::Registration, _) if checking_registration => {

@@ -84,7 +84,14 @@ func TestCommandRecoveryPriority(t *testing.T) {
 		{FailureUnreachable, CommandRegister, Unconfirmed, CheckRegistration},
 	} {
 		receipt := CommandFailure{Failure: Failure{Code: test.code}, Attempt: Attempt{Operation: test.operation, Outcome: test.outcome}}
-		if got := commandRecovery(receipt, Snapshot{}); got != test.want {
+		current := Snapshot{}
+		switch test.operation {
+		case CommandVerify:
+			current.EmailCodePending = test.code == FailureEmailCodeIncorrect
+		case CommandNickname:
+			current.ProfileReview.Nickname = test.outcome == Unconfirmed
+		}
+		if got := commandRecovery(receipt, current); got != test.want {
 			t.Errorf("%+v: recovery=%q, want %q", receipt, got, test.want)
 		}
 	}

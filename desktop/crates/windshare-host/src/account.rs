@@ -127,6 +127,10 @@ pub struct AccountStatus {
     pub username: String,
     #[serde(default)]
     pub profile: AccountProfile,
+    #[serde(default)]
+    pub profile_review: PendingProfileReview,
+    #[serde(default)]
+    pub registration_code_revision: u64,
     pub pending_email: Option<PendingEmail>,
     pub allowance: Allowance,
     pub remaining_bytes: u64,
@@ -135,6 +139,13 @@ pub struct AccountStatus {
     pub reset_at: String,
     #[serde(default)]
     pub failure: Option<AccountIssue>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PendingProfileReview {
+    pub nickname: bool,
+    pub email: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]

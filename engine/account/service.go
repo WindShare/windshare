@@ -37,6 +37,7 @@ type Service struct {
 	issue                Failure
 	storageErr           error
 	workflow             accountWorkflow
+	deliveryExpiry       *time.Timer
 	registrationPermille uint16
 	retryAt              time.Time
 	changed              chan struct{}
@@ -178,6 +179,10 @@ func (service *Service) Close() {
 	service.mu.Lock()
 	service.cancel()
 	service.discardLoginLocked("closed")
+	if service.deliveryExpiry != nil {
+		service.deliveryExpiry.Stop()
+		service.deliveryExpiry = nil
+	}
 	service.mu.Unlock()
 	service.workers.Wait()
 }
@@ -216,6 +221,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
 		if value.EmailCodePending {
 			value.registrationCodeID = proof.Challenge.ID
+			value.RegistrationCodeRevision = proof.Challenge.DeliveryRevision
 		}
 	}
 	credential := service.record.Credential
@@ -224,7 +230,10 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		value.Credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
 		value.Username = credential.Username
 		value.unsavedPasswordChange = service.workflow.passwordConfirmed
-		value.Profile = service.record.Profile
+		value.Profile = service.workflow.profile.visible(service.record.Profile)
+		if value.State != Denied && value.State != StorageError {
+			value.ProfileReview = service.workflow.profile.review
+		}
 		if pending := service.record.PendingEmail; pending.Challenge.HasEmailCode(now) && pending.Address != value.Profile.Email {
 			value.PendingEmail = pending
 		}

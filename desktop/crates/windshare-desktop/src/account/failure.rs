@@ -173,7 +173,13 @@ pub(super) fn failure_message(
             issue_message(
                 receipt.issue,
                 page,
-                receipt.recovery,
+                match (page, receipt.recovery) {
+                    (
+                        AccountPage::Email(_, super::EmailStep::Code),
+                        Some(Recovery::EnterEmailCode),
+                    ) => None,
+                    (_, action) => action,
+                },
                 receipt.retry_local.as_deref(),
                 locale,
             )

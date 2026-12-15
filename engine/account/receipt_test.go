@@ -77,10 +77,14 @@ func TestAccountFailureReceipts(t *testing.T) {
 	check("login", service, service.Login(ctx, "alice", "test-password"))
 	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}})
 	check("nickname", service, service.SetNickname(ctx, before.Account, "Alice"))
-	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Email: record.PendingEmail.Address})
+	confirmed := Profile{Revision: 2, Nickname: Nickname{Value: "Alice"}, Email: record.PendingEmail.Address}
+	response = accountReply(t, http.StatusOK, confirmed)
 	check("profile_email", service, service.ConfirmProfileEmail(ctx, before.Account, "delivered", "code"))
-	if status, _ := service.Snapshot(); status.Username != before.Username || status.Profile != before.Profile || status.Failure.Code != "" {
-		t.Fatal("an unsaved command replaced persistent account status")
+	if status, _ := service.Snapshot(); status.Username != before.Username || status.Profile != confirmed || status.Failure.Code != "" {
+		t.Fatal("a confirmed edit must remain visible without switching the device")
+	}
+	if saved, err := store.Load(ctx); err != nil || saved.Profile != before.Profile {
+		t.Fatalf("unsaved changes reached the persistent account: %v", err)
 	}
 
 	response = accountReply(t, http.StatusServiceUnavailable, struct{}{})

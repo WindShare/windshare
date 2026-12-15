@@ -127,7 +127,13 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		case CommandRevoke:
 			return RetryRevocation
 		case CommandNickname, CommandConfirmProfileEmail:
-			return CheckChange
+			if op == CommandNickname && current.ProfileReview.Nickname ||
+				op == CommandConfirmProfileEmail && current.ProfileReview.Email {
+				return CheckChange
+			}
+			// The delivery may have been replaced during the outcome check.
+			// Preserve the unknown result without reviving the obsolete form.
+			return ""
 		case CommandRequestProfileEmail, CommandEmail:
 			return CheckDelivery
 		case CommandLogin:
@@ -143,6 +149,11 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 			return UseNewPassword
 		}
 		return ""
+	}
+	if receipt.Code == FailureEmailCodeIncorrect {
+		if op == CommandVerify && !current.EmailCodePending || op == CommandConfirmProfileEmail && current.PendingEmail.Challenge.ID == "" {
+			return RequestEmailCode
+		}
 	}
 	if receipt.Code == FailureSetupChanged && current.State == EmailRequired {
 		// Another process may already have delivered the code we need.

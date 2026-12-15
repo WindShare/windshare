@@ -173,6 +173,14 @@ impl AccountDialog {
             return column();
         };
         let locale = language(cx);
+        if self.review.required() {
+            return column()
+                .gap(px(16.))
+                .when(self.feedback.is_none(), |panel| {
+                    panel.child(theme.caption(locale.text(Text::AccountChangeUnconfirmed)))
+                })
+                .child(self.editor_actions(Text::ReviewProfile, cx));
+        }
         let field = |input: &Entity<Input>, label| {
             column()
                 .gap(px(7.))
@@ -248,11 +256,6 @@ impl AccountDialog {
 
     fn editor_actions(&self, submit: Text, cx: &Context<Self>) -> Div {
         let locale = language(cx);
-        let submit = if self.review.required() {
-            Text::ReviewProfile
-        } else {
-            submit
-        };
         let submit_icon = match submit {
             Text::ReviewProfile => Icon::Refresh,
             Text::SaveSettings | Text::AccountVerify => Icon::Check,
@@ -291,11 +294,18 @@ impl AccountDialog {
         }
         let view = self.view(cx)?;
         let (label, target, icon) = match self.page() {
-            AccountPage::Email(purpose, EmailStep::Address) if purpose.has_code(view) => (
-                Text::EnterExistingCode,
-                Alternative::Open(AccountPage::Email(purpose, EmailStep::Code)),
-                Icon::Shield,
-            ),
+            AccountPage::Email(purpose, EmailStep::Address) if purpose.has_code(view) => {
+                let page = purpose.entry(view);
+                if super::ProfileField::pending(page, view).is_some() {
+                    (page.title(view), Alternative::Open(page), Icon::Refresh)
+                } else {
+                    (
+                        Text::EnterExistingCode,
+                        Alternative::Open(page),
+                        Icon::Shield,
+                    )
+                }
+            }
             AccountPage::Login
             | AccountPage::Credentials(())
             | AccountPage::Nickname(())

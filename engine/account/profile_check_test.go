@@ -83,6 +83,11 @@ func TestProfileCheckOnlyFollowsAnUncertainEdit(t *testing.T) {
 				if err != nil || after.Profile != issued.Profile {
 					t.Fatalf("edit not reconciled: %v", err)
 				}
+			} else if test.want == Confirmed {
+				saved, loadErr := store.Load(t.Context())
+				if loadErr != nil || remoteOutcome(err) != Confirmed || after.Profile != issued.Profile || saved.Profile != before.Profile {
+					t.Fatalf("confirmed profile must be visible only in memory: %v, load=%v", err, loadErr)
+				}
 			} else if err == nil || remoteOutcome(err) != test.want || after.Profile != before.Profile {
 				t.Fatalf("result=%v expected %s", err, test.want)
 			}

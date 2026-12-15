@@ -66,6 +66,28 @@ func (next verification) canReplace(base verification, current Record) bool {
 	return revision > stored.revision()
 }
 
+// An idle dialog still needs a new snapshot when a code expires. Only arm
+// a single wake for a live delivery, without polling or contacting the issuer.
+func (service *Service) scheduleDeliveryExpiryLocked(next Challenge) {
+	if service.deliveryExpiry != nil {
+		service.deliveryExpiry.Stop()
+		service.deliveryExpiry = nil
+	}
+	now := service.config.Now()
+	if service.ctx.Err() != nil || !next.HasEmailCode(now) {
+		return
+	}
+	delay := time.Unix(int64(next.ExpiresAt), 0).Sub(now)
+	service.deliveryExpiry = time.AfterFunc(delay, func() {
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		if service.ctx.Err() == nil && verificationOf(service.record).challenge() == next {
+			service.deliveryExpiry = nil
+			service.notifyLocked()
+		}
+	})
+}
+
 func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 	base := service.workflow.verificationBase
 	if base == nil || !sameIdentity(service.record, record) {
@@ -191,7 +213,7 @@ func (service *Service) retainVerificationLocked(previous Record, next verificat
 	if service.workflow.verificationBase == nil {
 		service.workflow.verificationBase = &base
 	}
-	service.record = next.apply(service.record)
+	service.replaceRecordLocked(next.apply(service.record))
 	if previous.registrationChallenge() != service.record.registrationChallenge() {
 		service.workflow.issuance = issuanceNone
 	}

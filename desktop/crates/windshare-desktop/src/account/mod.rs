@@ -14,6 +14,7 @@ pub use notice::account_status_summary;
 
 use crate::localization::Text;
 use registration::RegistrationIntent;
+use review::ProfileField;
 use windshare_host::{
     AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
     AccountSubmissionError, AccountView, LoginContext, Model,
@@ -140,6 +141,12 @@ impl<Target> AccountScreen<Target> {
 
 impl AccountPage {
     pub(crate) const fn title(self, view: &AccountView) -> Text {
+        if let Some(field) = ProfileField::pending(self, view) {
+            return match field {
+                ProfileField::Nickname => Text::ReviewNickname,
+                ProfileField::Email => Text::ReviewEmail,
+            };
+        }
         match self {
             Self::Overview | Self::Registration => Text::Account,
             Self::Login => Text::LoginExisting,
@@ -228,8 +235,13 @@ impl AccountFormError {
     // a background result is displayed, or while its dialog is still open.
     fn applies_to(&self, view: &AccountView) -> bool {
         match self {
+            Self::Command(receipt) if receipt.issue.selection_changed => true,
             Self::Command(receipt) if receipt.recovery == Some(AccountRecovery::FinishLogin) => {
-                view.status.pending_login.is_some() || receipt.issue.selection_changed
+                view.status.pending_login.is_some()
+            }
+            Self::Command(receipt) if receipt.recovery == Some(AccountRecovery::EnterEmailCode) => {
+                view.status.pending_email.is_some()
+                    || EmailPurpose::<()>::Registration.has_code(view)
             }
             Self::Command(receipt) if receipt.offers_registration_lookup() => {
                 RegistrationIntent::for_view(view).is_lookup()

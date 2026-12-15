@@ -13,6 +13,8 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
     AccountView {
         status: AccountStatus {
             pending_login: None,
+            profile_review: windshare_host::PendingProfileReview::default(),
+            registration_code_revision: 0,
             active: true,
             state,
             recovery: None,
@@ -513,14 +515,20 @@ fn unresolved_profile_edits_retry_the_read_without_replaying_the_write() {
     for page in [
         AccountPage::Nickname(()),
         AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Code),
+        AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Address),
     ] {
         let mut view = account_view("original", AccountState::Ready);
         view.status.credential = "device".into();
-        let mut review = review::ProfileReview::default();
-        let mut failure = AccountFailure::new(UNREACHABLE);
-        failure.recovery = Some(AccountRecovery::CheckChange);
-        review.observe_failure(&failure, page, &view);
-        review.observe_failure(&AccountFailure::new(UNREACHABLE), page, &view);
+        view.status.profile_review.nickname = matches!(page, AccountPage::Nickname(()));
+        view.status.profile_review.email = matches!(page, AccountPage::Email(..));
+        if matches!(page, AccountPage::Email(_, EmailStep::Code)) {
+            view.status.pending_email = serde_json::from_str(
+                r#"{"address":"next@example.test","challenge":{"id":"active"}}"#,
+            )
+            .unwrap();
+        }
+        let mut review = review::ProfileReview::for_page(page, &view);
+        review.reconcile(page, &view);
         assert!(matches!(review.command(&view.status.account),
             Some(AccountCommand::RefreshProfile { account_id, credential })
             if account_id == "original" && credential == "device"));
@@ -530,8 +538,8 @@ fn unresolved_profile_edits_retry_the_read_without_replaying_the_write() {
         assert!(review.checked());
         assert!(!review.required());
         assert!(review.command(&view.status.account).is_none());
-        failure.issue.selection_changed = true;
-        review.observe_failure(&failure, page, &view);
+        view.status.profile_review = windshare_host::PendingProfileReview::default();
+        review.reconcile(page, &view);
         assert!(!review.required());
     }
 }

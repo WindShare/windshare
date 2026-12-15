@@ -135,6 +135,8 @@ impl Runtime {
             account: AccountView {
                 status: AccountStatus {
                     pending_login: None,
+                    profile_review: windshare_host::PendingProfileReview::default(),
+                    registration_code_revision: 0,
                     active: true,
                     state: AccountState::Ready,
                     recovery: None,

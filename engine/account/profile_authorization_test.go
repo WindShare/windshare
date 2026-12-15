@@ -104,7 +104,9 @@ func TestInconclusiveProfileCheckKeepsCachedAccess(t *testing.T) {
 			before, _ := s.Snapshot()
 			err := s.SetNickname(t.Context(), before.Account, "New")
 			after, _ := s.Snapshot()
-			if calls != 2 || !before.Equal(after) || remoteOutcome(err) != Unconfirmed || ResolveCommandFailure(err, after).Recovery != CheckChange {
+			expected := before
+			expected.ProfileReview.Nickname = true
+			if calls != 2 || !expected.Equal(after) || remoteOutcome(err) != Unconfirmed || ResolveCommandFailure(err, after).Recovery != CheckChange {
 				t.Fatalf("inconclusive lookup changed access: state=%s calls=%d err=%v", after.State, calls, err)
 			}
 			share := s.NewShareAuthorization(t.Context())

@@ -1,11 +1,32 @@
-use super::{AccountPage, EmailPurpose};
+use super::{AccountPage, EmailPurpose, EmailStep};
 use crate::localization::{Language, Text};
-use windshare_host::{AccountCommand, AccountFailure, AccountRecovery, AccountView};
+use windshare_host::{AccountCommand, AccountView};
 
 #[derive(Clone, Copy)]
 pub(super) enum ProfileField {
     Nickname,
     Email,
+}
+
+impl ProfileField {
+    pub(super) const fn pending(page: AccountPage, view: &AccountView) -> Option<Self> {
+        let pending = &view.status.profile_review;
+        match page {
+            AccountPage::Nickname(()) if pending.nickname => Some(Self::Nickname),
+            // Deliberately opening the address form to request a different
+            // delivery must stay possible while the original code is live.
+            AccountPage::Email(EmailPurpose::Profile(()), step)
+                if pending.email
+                    && matches!(
+                        (step, &view.status.pending_email),
+                        (EmailStep::Code, Some(_)) | (EmailStep::Address, None)
+                    ) =>
+            {
+                Some(Self::Email)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -20,26 +41,21 @@ pub(super) enum ProfileReview {
 }
 
 impl ProfileReview {
-    // A failed read leaves the edit unresolved. Keep the read as the
-    // primary action even if the new error only says to retry later.
-    pub(super) fn observe_failure(
-        &mut self,
-        receipt: &AccountFailure,
-        page: AccountPage,
-        view: &AccountView,
-    ) {
-        if receipt.ends_edit() {
-            *self = Self::Idle;
-        } else if receipt.recovery == Some(AccountRecovery::CheckChange) {
-            let field = match page {
-                AccountPage::Nickname(()) => ProfileField::Nickname,
-                AccountPage::Email(EmailPurpose::Profile(()), _) => ProfileField::Email,
-                _ => return,
-            };
-            *self = Self::Required {
-                field,
-                credential: view.status.credential.clone(),
-            };
+    // A receipt is transient. A pending read belongs to the selected device
+    // even when the editor was dismissed before its request finished.
+    pub(super) fn for_page(page: AccountPage, view: &AccountView) -> Self {
+        let Some(field) = ProfileField::pending(page, view) else {
+            return Self::Idle;
+        };
+        Self::Required {
+            field,
+            credential: view.status.credential.clone(),
+        }
+    }
+
+    pub(super) fn reconcile(&mut self, page: AccountPage, view: &AccountView) {
+        if self.required() != ProfileField::pending(page, view).is_some() {
+            *self = Self::for_page(page, view);
         }
     }
 

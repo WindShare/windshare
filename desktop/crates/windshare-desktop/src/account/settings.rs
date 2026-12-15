@@ -659,7 +659,8 @@ impl Desktop {
         let locale = language(cx);
         let email = &view.status.profile.email;
         let email_page = EmailPurpose::Profile(()).entry(view);
-        let email_button_label = if view.status.pending_email.is_some() {
+        let verifying = view.status.pending_email.is_some() && !view.status.profile_review.email;
+        let email_button_label = if verifying {
             Text::ContinueVerification
         } else {
             email_page.title(view)
@@ -680,7 +681,7 @@ impl Desktop {
                                     .label(locale.text(Text::AccountEmailLabel), 15.)
                                     .font_weight(FontWeight::MEDIUM),
                             )
-                            .when(view.status.pending_email.is_some(), |r| {
+                            .when(verifying, |r| {
                                 r.child(theme.badge(
                                     locale.text(Text::EmailPendingVerification),
                                     Tone::Peach,
