@@ -59,3 +59,22 @@ type SelectionNameCollisionError struct {
 func (err *SelectionNameCollisionError) Error() string {
 	return fmt.Sprintf("selected sources %q and %q have colliding names", err.FirstLabel, err.SecondLabel)
 }
+
+// SelectionOverlapError identifies a selection that the share would already
+// deliver through another selected directory, or the same filesystem object
+// selected through two different paths. Sharing both would send the same
+// content twice under different receiver paths. Labels are display facts.
+type SelectionOverlapError struct {
+	ContainerLabel string
+	NestedLabel    string
+	// Same reports that both labels reach one object rather than one being
+	// inside the other.
+	Same bool
+}
+
+func (err *SelectionOverlapError) Error() string {
+	if err.Same {
+		return fmt.Sprintf("selected sources %q and %q are the same item", err.ContainerLabel, err.NestedLabel)
+	}
+	return fmt.Sprintf("selected source %q is inside selected directory %q", err.NestedLabel, err.ContainerLabel)
+}

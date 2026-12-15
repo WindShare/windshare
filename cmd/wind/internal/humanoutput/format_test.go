@@ -39,7 +39,7 @@ func TestFailureMessagesCoverClosedVocabulary(t *testing.T) {
 	codes := []engine.FailureCode{
 		engine.FailureUnexpected, engine.FailureCanceled, engine.FailureDeadline,
 		engine.FailureInvalidInput, engine.FailureNetworkUnavailable, engine.FailureCapabilityInvalid,
-		engine.FailureSelectionMissing, engine.FailureSelectionCollision, engine.FailurePublication,
+		engine.FailureSelectionMissing, engine.FailureSelectionCollision, engine.FailureSelectionOverlap, engine.FailurePublication,
 		engine.FailureAccountStorageError, engine.FailureRelayRejected, engine.FailureRelayUnavailable,
 		engine.FailureRelayNotFound, engine.FailureRelayStopped, engine.FailureRelayAccessDenied,
 		engine.FailureRelayAnonymousDisallowed,
@@ -270,6 +270,35 @@ func TestGenericDeadlineHasNoConnectionAdvice(t *testing.T) {
 	for _, command := range []CommandKind{CommandGet, CommandResumeRetry, CommandShare} {
 		if got := commandFailureMessage(command, deadline); got != failureReason(deadline) {
 			t.Errorf("command %v added advice without connection context: %q", command, got)
+		}
+	}
+}
+
+func TestSelectionOverlapFailureNamesBothSelections(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name    string
+		overlap *engine.SelectionOverlap
+		want    string
+	}{
+		{
+			name:    "nested",
+			overlap: &engine.SelectionOverlap{ContainerPath: "photos", NestedPath: "photos/2024"},
+			want:    "Selected items overlap: photos/2024 is inside photos, which already shares it, so it would be sent twice. Remove photos/2024 from the selection.",
+		},
+		{
+			name:    "same item",
+			overlap: &engine.SelectionOverlap{ContainerPath: "photos", NestedPath: "latest", Same: true},
+			want:    "Selected items overlap: photos and latest are the same item, so it would be sent twice. Remove one of them.",
+		},
+		{
+			name: "no detail",
+			want: "Selected items overlap, so the same content would be sent twice. Remove the duplicate selection.",
+		},
+	} {
+		got := failureReason(engine.Failure{Code: engine.FailureSelectionOverlap, SelectionOverlap: test.overlap})
+		if got != test.want {
+			t.Errorf("%s: failureReason = %q, want %q", test.name, got, test.want)
 		}
 	}
 }

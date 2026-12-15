@@ -48,6 +48,10 @@ type SelectedCatalogSourceConfig struct {
 type selectedRoot struct {
 	authority   *os.Root
 	displayPath string
+	// target is the resolved object the share enumerates; directory reports
+	// whether its descendants are shared. Both feed overlap detection only.
+	target    string
+	directory bool
 }
 
 // SelectedCatalogSource opens only the explicitly selected roots during share
@@ -111,6 +115,9 @@ func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceC
 		selectedNames[nameKey] = index
 		source.roots = append(source.roots, root)
 		source.selected = append(source.selected, record)
+	}
+	if overlap := findSelectedRootOverlap(config.Paths, source.roots); overlap != nil {
+		return fail(overlap)
 	}
 	return source, nil
 }
@@ -217,7 +224,10 @@ func (source *SelectedCatalogSource) acquireSelectedRoot(
 		source.traceSelectedRootLink(slot, target.leafAudit)
 	}
 	ownedRoot = true
-	return record, selectedRoot{authority: root, displayPath: absolute}, nil
+	return record, selectedRoot{
+		authority: root, displayPath: absolute,
+		target: target.openTarget, directory: target.kind == sourceEntryDirectory,
+	}, nil
 }
 
 func isFilesystemRootPath(absolute string) bool {

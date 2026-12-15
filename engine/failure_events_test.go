@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/url"
@@ -65,6 +66,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"source invalid name", &catalog.SelectionError{Label: "notes\u200b.txt", Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true}}, FailureSourceInvalidName},
 		{"source filesystem root", &catalog.SelectionError{Label: "/", Cause: catalog.ErrFilesystemRootSelection}, FailureSourceFilesystemRoot},
 		{"selection collision", &catalog.SelectionNameCollisionError{FirstLabel: "a", SecondLabel: "A"}, FailureSelectionCollision},
+		{"selection overlap", &catalog.SelectionOverlapError{ContainerLabel: "d", NestedLabel: "d/x"}, FailureSelectionOverlap},
 		{"receive fault", receive.Failure{Fault: faultDrift}, FailureSourceChanged},
 		{"receive canceled", receive.Failure{Interruption: transfer.TransferInterruptionCanceled}, FailureCanceled},
 		{"receive deadline", receive.Failure{Interruption: transfer.TransferInterruptionDeadline}, FailureDeadline},
@@ -955,5 +957,19 @@ func TestBrowseErrorRetryableAndRetryAfterClassification(t *testing.T) {
 				t.Fatalf("DescribeFailure(%v) = (%+v, %v), want code=%q retryAfter=%v", tc.err, described, ok, tc.wantCode, tc.wantRetryAfter)
 			}
 		})
+	}
+}
+
+func TestDescribeFailureCarriesSelectionOverlapPaths(t *testing.T) {
+	for _, same := range []bool{false, true} {
+		cause := fmt.Errorf("prepare share: %w", &catalog.SelectionOverlapError{ContainerLabel: "d1", NestedLabel: "d1/x", Same: same})
+		failure, ok := DescribeFailure(cause)
+		if !ok || failure.Code != FailureSelectionOverlap || !failure.Valid() {
+			t.Fatalf("DescribeFailure(%v) = %+v, %v", cause, failure, ok)
+		}
+		want := SelectionOverlap{ContainerPath: "d1", NestedPath: "d1/x", Same: same}
+		if failure.SelectionOverlap == nil || *failure.SelectionOverlap != want || failure.SelectionCollision != nil {
+			t.Fatalf("overlap detail = %+v, want %+v", failure.SelectionOverlap, want)
+		}
 	}
 }

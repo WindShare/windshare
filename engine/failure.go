@@ -41,6 +41,7 @@ const (
 	FailureCapabilityInvalid             FailureCode = "capability_invalid"
 	FailureSelectionMissing              FailureCode = "selection_missing"
 	FailureSelectionCollision            FailureCode = "selection_collision"
+	FailureSelectionOverlap              FailureCode = "selection_overlap"
 	FailurePublication                   FailureCode = "capability_publication"
 	FailureAccountStorageError           FailureCode = "account_storage_error"
 	FailureRelayRejected                 FailureCode = "relay_rejected"
@@ -138,6 +139,14 @@ type SelectionCollision struct {
 	SecondPath string `json:"second_path"`
 }
 
+// SelectionOverlap names a selection another selected directory already
+// includes (or, with Same, two selections of one object).
+type SelectionOverlap struct {
+	ContainerPath string
+	NestedPath    string
+	Same          bool
+}
+
 // Failure is the privacy-safe domain failure classification derived from an
 // engine error. It never retains raw provider error text or secret material.
 type Failure struct {
@@ -148,6 +157,7 @@ type Failure struct {
 	SourceInvalidName  SourceInvalidName
 	RelayBaseHint      networkendpoint.RelayBaseHint
 	SelectionCollision *SelectionCollision
+	SelectionOverlap   *SelectionOverlap
 	Fault              transferfault.Fault
 	RetryAfter         time.Duration
 }
@@ -275,6 +285,14 @@ func classifyDomainError(cause error) (Failure, bool) {
 			SelectionCollision: &SelectionCollision{
 				FirstPath:  collision.FirstLabel,
 				SecondPath: collision.SecondLabel,
+			},
+		}, true
+	}
+	if overlap, ok := errors.AsType[*catalog.SelectionOverlapError](cause); ok && overlap != nil {
+		return Failure{
+			Code: FailureSelectionOverlap,
+			SelectionOverlap: &SelectionOverlap{
+				ContainerPath: overlap.ContainerLabel, NestedPath: overlap.NestedLabel, Same: overlap.Same,
 			},
 		}, true
 	}

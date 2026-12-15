@@ -224,6 +224,8 @@ func failureCause(failure engine.Failure) string {
 				escapedDisplay(failure.SelectionCollision.SecondPath) + ". " + message
 		}
 		return message
+	case engine.FailureSelectionOverlap:
+		return selectionOverlapMessage(failure.SelectionOverlap)
 	case engine.FailureRelayRouteNotFound:
 		return relayconfig.RelayRouteGuidance(failure.RelayBaseHint)
 	case engine.FailureRelayAccessDenied:
@@ -485,4 +487,17 @@ func sourceInvalidNameMessage(detail engine.SourceInvalidName) string {
 	default:
 		return "This item's name cannot be used in a share. Rename it, then share it again."
 	}
+}
+
+func selectionOverlapMessage(overlap *engine.SelectionOverlap) string {
+	if overlap == nil || overlap.ContainerPath == "" || overlap.NestedPath == "" {
+		return "Selected items overlap, so the same content would be sent twice. Remove the duplicate selection."
+	}
+	container, nested := escapedDisplay(overlap.ContainerPath), escapedDisplay(overlap.NestedPath)
+	if overlap.Same {
+		return "Selected items overlap: " + container + " and " + nested +
+			" are the same item, so it would be sent twice. Remove one of them."
+	}
+	return "Selected items overlap: " + nested + " is inside " + container +
+		", which already shares it, so it would be sent twice. Remove " + nested + " from the selection."
 }
