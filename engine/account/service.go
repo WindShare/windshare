@@ -51,6 +51,10 @@ type Service struct {
 	// An email prompt on disk cannot distinguish an unused code from a lost
 	// issuance reply. The evidence expires with this setup and its prompt.
 	registrationLookup RecoveryAction
+
+	// Only the next refresh may reuse a read started by the preceding command.
+	// The operation gate orders this handoff with intervening account changes.
+	renewal *ticketLookup
 }
 
 func New(config Config) (*Service, error) {
@@ -121,8 +125,21 @@ func (service *Service) notify() {
 	service.mu.Unlock()
 }
 
+func (service *Service) beginOperation(ctx context.Context) (*ticketLookup, error) {
+	if err := acquire(ctx, service.operation); err != nil {
+		return nil, err
+	}
+	renewal := service.renewal
+	service.renewal = nil
+	return renewal, nil
+}
+
 func (service *Service) lockOperation(ctx context.Context) error {
-	return acquire(ctx, service.operation)
+	renewal, err := service.beginOperation(ctx)
+	if renewal != nil {
+		renewal.cancel()
+	}
+	return err
 }
 
 // The local gate orders store reads and writes with their in-memory projections

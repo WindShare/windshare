@@ -180,9 +180,17 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 // Only an authenticated reply for the original credential can settle a lost
 // response. A different value may just mean the first request is still pending.
 func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) error {
-	reply, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
+	renew := service.needsTicket(previous)
+	var reply session
+	var err error
+	if renew {
+		reply, err = service.lookupForRenewal(ctx, previous)
+	} else {
+		reply, err = service.lookupTicket(ctx, previous, outcomeCheckTimeout)
+	}
 	matches := err == nil && reply.Profile.Revision > 0 && reply.Profile.Revision >= previous.Profile.Revision && edit.matches(reply.Profile)
-	if matches {
+	// A verified ticket can satisfy a share even when the profile is still old.
+	if err == nil && (matches || renew) {
 		err = service.install(ctx, previous, reply, sessionRefresh)
 	}
 	confirmed := matches && (err == nil || remoteOutcome(err) == Confirmed)

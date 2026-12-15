@@ -90,13 +90,13 @@ func (service *Service) run() {
 		timer.Stop()
 		due = nil
 
-		if !service.refreshDemand().active() {
-			continue
-		}
-		if service.lockOperation(service.ctx) != nil {
+		// Even an idle wake must release a pending lookup if the last share
+		// closed while the command was handing it off.
+		renewal, err := service.beginOperation(service.ctx)
+		if err != nil {
 			return
 		}
-		service.pollLocked(service.ctx, &schedule)
+		service.pollLocked(service.ctx, &schedule, renewal)
 		<-service.operation
 		// Keep deadlines across idle periods so reopening respects backoff.
 		if service.refreshDemand().active() {
@@ -112,7 +112,10 @@ func (service *Service) run() {
 
 // The command lock spans the failure transition so a late poll cannot
 // replace a newer interactive registration state.
-func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedule) {
+func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedule, renewal *ticketLookup) {
+	if renewal != nil {
+		defer renewal.cancel()
+	}
 	service.mu.Lock()
 	demand, beforeRead := service.refreshDemandLocked(), service.record
 	service.mu.Unlock()
@@ -154,10 +157,15 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	if !demand.active() || !demand.setup && record.Credential == nil {
 		return
 	}
-	if record.Credential != nil && record.Denial == "" && !service.validTicket(record) {
+	needsTicket := service.needsTicket(record)
+	if needsTicket {
 		service.transition(record, Refreshing, Failure{}, time.Time{})
 	}
-	_, err = service.refreshRecord(ctx, record)
+	if needsTicket && renewal.appliesTo(record) {
+		err = service.renewFromLookup(ctx, record, renewal)
+	} else {
+		_, err = service.refreshRecord(ctx, record)
+	}
 	service.scheduleNextRefresh(schedule, record, err)
 }
 
@@ -369,6 +377,82 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 		return RefreshNeedsEmail, nil
 	}
 	return RefreshNeedsRegistration, nil
+}
+
+// A profile check has a short wait budget. When the current credential needs
+// renewal, the same authority read can outlive that wait for a concurrent share.
+type ticketLookup struct {
+	record Record
+	cancel context.CancelFunc
+	done   chan struct{}
+	reply  session
+	err    error
+}
+
+func (lookup *ticketLookup) appliesTo(record Record) bool {
+	return lookup != nil && sameIdentity(lookup.record, record) && lookup.record.Certificate == record.Certificate
+}
+
+func (lookup *ticketLookup) wait(ctx context.Context) (session, error) {
+	select {
+	case <-lookup.done:
+		return lookup.reply, lookup.err
+	case <-ctx.Done():
+		return session{}, ctx.Err()
+	}
+}
+
+func (service *Service) needsTicket(record Record) bool {
+	return record.Credential != nil && record.Denial == "" && !service.validTicket(record)
+}
+
+func (service *Service) lookupForRenewal(ctx context.Context, record Record) (session, error) {
+	// Demand can arrive while the check is in flight. Give the request the
+	// ordinary renewal deadline, but bound the command's own wait separately.
+	check, stop := context.WithTimeout(ctx, outcomeCheckTimeout)
+	defer stop()
+	service.mu.Lock()
+	if service.ctx.Err() != nil {
+		service.mu.Unlock()
+		return session{}, service.ctx.Err()
+	}
+	request, cancel := context.WithCancel(service.ctx)
+	lookup := &ticketLookup{record: record, cancel: cancel, done: make(chan struct{})}
+	service.workers.Go(func() {
+		defer cancel()
+		defer close(lookup.done)
+		lookup.reply, lookup.err = service.lookupTicket(request, record, RequestTimeout)
+	})
+	service.mu.Unlock()
+
+	reply, err := lookup.wait(check)
+	if err != nil {
+		// A waiting renewal can use either a late reply or an explicit
+		// refusal. Reissuing the latter would bypass the authority's backoff.
+		service.mu.Lock()
+		if ctx.Err() == nil && lookup.appliesTo(service.record) && service.refreshDemandLocked().active() {
+			service.renewal = lookup
+			service.wakeRefreshLocked()
+		} else {
+			cancel()
+		}
+		service.mu.Unlock()
+	}
+	return reply, err
+}
+
+func (service *Service) renewFromLookup(ctx context.Context, record Record, lookup *ticketLookup) error {
+	reply, err := lookup.wait(ctx)
+	// Reuse only the network round trip. The scheduler still owns
+	// verification, persistence, denials and backoff.
+	err = service.finishIssuance(ctx, record, reply, err)
+	if service.config.Diagnostics.Enabled() {
+		fields := diagnostics.Fields{}
+		credentialFields(fields, record.Credential)
+		DescribeFailure(err).AddDiagnosticFields(fields)
+		service.emitDiagnostic("account_refresh_reused_profile_lookup", fields)
+	}
+	return err
 }
 
 // A read after an uncertain change must use the original identity. Callers
