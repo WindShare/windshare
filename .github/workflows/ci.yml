@@ -439,7 +439,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-windows-desktop
-      - name: Package Windows development installers
+      - &package-windows-classic
+        name: Package Windows Classic development installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -450,7 +451,10 @@ jobs:
           $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
           node desktop/package.mjs debug
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
+      - name: Package Windows Sparse development installer and combine checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'sparse-msix'
           $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64-sparse-msix'
           node desktop/package.mjs debug
@@ -478,8 +482,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # The signing fixtures have private install IDs. Only the channel test
-          # below needs the same Explorer registrations as this smoke test.
+          # The signing fixtures use private install IDs and never touch the
+          # development Explorer registrations under test.
           $smoke = Start-Job -WorkingDirectory $PWD -ScriptBlock {
             ./scripts/ci/windows/smoke-desktop-installer.ps1 `
               -AssetsDir dist/desktop -Channel development -RegistrationMode classic -Profile debug -Arch amd64
@@ -489,7 +493,27 @@ jobs:
           } finally {
             Receive-Job -Job $smoke -Wait -AutoRemoveJob -ErrorAction Stop
           }
-      - name: Verify Windows Classic channels side by side
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windshare-desktop-windows
+          path: |
+            dist/desktop/*.exe
+            dist/desktop/SHA256SUMS-desktop-windows-amd64
+
+  # Channel isolation owns both Explorer registrations. Build its pair from
+  # this revision so it can start without waiting for the development upload.
+  desktop-windows-channels:
+    name: Windows Classic channel isolation
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows-desktop
+      - *package-windows-classic
+      - name: Package Windows Classic release identity
         shell: pwsh
         env:
           WINDSHARE_INSTALL_CHANNEL: release
@@ -497,18 +521,14 @@ jobs:
           WINDSHARE_PACKAGE_VERSION: '1.0.0.0'
           WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}\desktop-release-channel
         run: |
-          # Exercise release identity with cached debug dependencies, outside the uploaded artifacts.
+          # Only identity changes, so the second build reuses debug dependencies.
           node desktop/package.mjs debug
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify Windows Classic channels side by side
+        shell: pwsh
+        run: |
           ./scripts/ci/windows/desktop/smoke-channels.ps1 `
             -DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe `
-            -ReleaseInstaller "$env:WINDSHARE_DESKTOP_OUT\windshare-desktop-release-windows-amd64-debug-classic.exe"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: windshare-desktop-windows
-          path: |
-            dist/desktop/*.exe
-            dist/desktop/SHA256SUMS-desktop-windows-amd64
+            -ReleaseInstaller "$env:RUNNER_TEMP\desktop-release-channel\windshare-desktop-release-windows-amd64-debug-classic.exe"
 
   desktop-windows-sparse:
     name: Windows Sparse installation and removal
