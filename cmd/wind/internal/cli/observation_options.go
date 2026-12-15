@@ -88,6 +88,8 @@ func bindObservationOptions(flags *flag.FlagSet, options *observationOptions) er
 	if flags == nil || options == nil {
 		return errObservationOptionsUnavailable
 	}
+	// Help lists -v and --verbose as one option only while both registrations
+	// keep the same destination, usage text, and default.
 	flags.BoolVar(&options.verbose, "v", false, "show diagnostic milestones")
 	flags.BoolVar(&options.verbose, "verbose", false, "show diagnostic milestones")
 	flags.Var(observationTraceFlag{selection: &options.trace, mode: observationTraceExact}, "trace", "write privacy-safe NDJSON trace to an exact new `file`")

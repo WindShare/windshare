@@ -41,7 +41,7 @@ type shareFlagValues struct {
 func newShareFlagSet() (*flag.FlagSet, *shareFlagValues, error) {
 	flags := command.NewFlagSet("share")
 	values := &shareFlagValues{}
-	flags.Func("relay", "override saved relay selection with this relay `url`; repeat to use multiple relays", func(value string) error {
+	flags.Func("relay", "use this relay `url` instead of the saved relay selection; repeat to use multiple relays", func(value string) error {
 		if value == "" {
 			return command.OptionError("--relay URL must not be empty")
 		}
@@ -64,7 +64,7 @@ func newShareFlagSet() (*flag.FlagSet, *shareFlagValues, error) {
 		return nil
 	})
 	flags.BoolVar(&values.splitKey, "split-key", false, "print a bare link and separate key string")
-	flags.StringVar(&values.frontURL, "front-url", "", "override the saved frontend base URL with this `url` for this share")
+	flags.StringVar(&values.frontURL, "front-url", "", "use this `url` instead of the saved frontend base URL for this share")
 	flags.BoolVar(&values.configuredOnly, "configured-relays-only", false, "use only configured relays for this share")
 	flags.BoolVar(&values.browserTrace, "browser-trace", false, "enable browser diagnostics when the generated link is opened")
 	if err := bindObservationOptions(flags, &values.observation); err != nil {

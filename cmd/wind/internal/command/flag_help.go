@@ -1,9 +1,11 @@
 package command
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -23,6 +25,12 @@ type helpOption struct {
 // FlagDefaults renders registered options with the spelling users type and
 // parse diagnostics already name: "-o" for single-letter options and "--key"
 // otherwise, followed by the same <placeholder> form the command synopses use.
+//
+// Placeholders follow the flag package convention: the first backquoted word
+// in a registration's usage names the value ("download only this catalog
+// `path`" renders "--only <path>"). Every value-taking wind option names
+// one; without it, flag.UnquoteUsage falls back to Go type names such as
+// "string" or "value", which tell users nothing and help tests reject.
 // It reads only registration metadata (Name, Usage, DefValue), so help after a
 // positional capability cannot reflect that capability back to the terminal.
 func FlagDefaults(fs *flag.FlagSet) string {
@@ -42,7 +50,7 @@ func collectHelpOptions(fs *flag.FlagSet) []helpOption {
 	fs.VisitAll(func(f *flag.Flag) {
 		key, ok := destinationOf(f.Value)
 		if ok {
-			if index, seen := byDestination[key]; seen && options[index].flag.Usage == f.Usage {
+			if index, seen := byDestination[key]; seen && sameHelpEntry(options[index].flag, f) {
 				options[index].names = append(options[index].names, f.Name)
 				return
 			}
@@ -51,6 +59,12 @@ func collectHelpOptions(fs *flag.FlagSet) []helpOption {
 		options = append(options, helpOption{names: []string{f.Name}, flag: f})
 	})
 	return options
+}
+
+// Spellings share one entry only when the entry would describe each of them
+// exactly; a differing usage or default keeps them as separate options.
+func sameHelpEntry(first, second *flag.Flag) bool {
+	return first.Usage == second.Usage && first.DefValue == second.DefValue
 }
 
 type aliasKey struct {
@@ -75,8 +89,13 @@ func destinationOf(value flag.Value) (aliasKey, bool) {
 
 func writeHelpOption(help *strings.Builder, option helpOption) {
 	placeholder, usage := flag.UnquoteUsage(option.flag)
-	spellings := make([]string, len(option.names))
-	for i, name := range option.names {
+	names := slices.Clone(option.names)
+	// Short spellings lead ("-n, --dry-run"), the order users scan for.
+	slices.SortStableFunc(names, func(a, b string) int {
+		return cmp.Compare(min(len(a), 2), min(len(b), 2))
+	})
+	spellings := make([]string, len(names))
+	for i, name := range names {
 		spellings[i] = formatOptionName(name)
 	}
 	help.WriteString(optionIndent)

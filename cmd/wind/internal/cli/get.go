@@ -179,7 +179,7 @@ func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, e
 		flags.BoolVar(&values.redownload, "redownload", false, "start a separate download in a new reserved destination; retain the original task")
 	case receiveResumeRetry:
 		values.admission = engine.ReceiveResumeExisting
-		flags.StringVar(&values.operation, "operation", "", "retained operation `id`")
+		flags.StringVar(&values.operation, "operation", "", "retained operation to continue, given by the `id` that resume list prints")
 	default:
 		return nil, nil, command.ErrInternal
 	}
@@ -199,7 +199,7 @@ func newReceiveFlagSet(cmd receiveCommand) (*flag.FlagSet, *receiveFlagValues, e
 		values.waitTimeout = parsed
 		return nil
 	})
-	flags.StringVar(&values.keyString, "key", "", "separate `key` string when the link has no fragment")
+	flags.StringVar(&values.keyString, "key", "", "separately delivered `key-string` for a link without a fragment")
 	flags.StringVar(
 		&values.connectivityName,
 		"connectivity",

@@ -60,6 +60,32 @@ func TestFlagDefaultsMergeOnlySpellingsOfOneDestination(t *testing.T) {
 	}
 }
 
+func TestFlagDefaultsKeepDifferentlyDescribedSpellingsApart(t *testing.T) {
+	flags := NewFlagSet("example")
+	var quiet, dryRun bool
+	var mode string
+	flags.BoolVar(&quiet, "q", false, "print less")
+	flags.BoolVar(&quiet, "quiet", false, "print less output")
+	flags.StringVar(&mode, "m", "auto", "transfer `mode`")
+	flags.StringVar(&mode, "mode", "fast", "transfer `mode`")
+	// Registration order puts the long spelling first; help still leads with -n.
+	flags.BoolVar(&dryRun, "dry-run", false, "plan only")
+	flags.BoolVar(&dryRun, "n", false, "plan only")
+
+	got := FlagDefaults(flags)
+	for _, entry := range []string{
+		"  -q\n        print less\n",
+		"  --quiet\n        print less output\n",
+		"  -m <mode>\n        transfer mode (default \"auto\")\n",
+		"  --mode <mode>\n        transfer mode (default \"fast\")\n",
+		"  -n, --dry-run\n        plan only\n",
+	} {
+		if strings.Count(got, entry) != 1 {
+			t.Fatalf("want exactly one %q entry in:\n%s", entry, got)
+		}
+	}
+}
+
 func TestFlagDefaultsShowOnlyMeaningfulDefaults(t *testing.T) {
 	flags := flag.NewFlagSet("example", flag.ContinueOnError)
 	flags.String("empty", "", "no default")

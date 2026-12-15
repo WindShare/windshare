@@ -13,7 +13,12 @@ import (
 // Option entries must use the spellings that the parser diagnostics name and
 // that the top-level synopses advertise: "-o" for one letter, "--key" for
 // words, a <placeholder> for values, and aliases of one switch on one entry.
-var helpOptionEntry = regexp.MustCompile(`^  (-[A-Za-z]|--[a-z][a-z0-9-]+)(, --[a-z][a-z0-9-]+)*( <[a-z][A-Za-z-]*>)?$`)
+var helpOptionEntry = regexp.MustCompile(`^  (-[A-Za-z]|--[a-z][a-z0-9-]+)(, --[a-z][a-z0-9-]+)*( <([a-z][A-Za-z-]*)>)?$`)
+
+// flag.UnquoteUsage falls back to these Go type names when a registration has
+// no backquoted placeholder. "duration" stays allowed because wait-timeout
+// names it deliberately and it describes the accepted value.
+var typeNamePlaceholders = []string{"string", "value", "int", "uint", "float", "bool"}
 
 func TestCommandHelpSpellsOptionsAsTyped(t *testing.T) {
 	probe := &App{Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}, Stdin: strings.NewReader("")}
@@ -43,8 +48,13 @@ func TestCommandHelpSpellsOptionsAsTyped(t *testing.T) {
 			if line == "" || strings.HasPrefix(line, "        ") {
 				continue
 			}
-			if !helpOptionEntry.MatchString(line) {
+			match := helpOptionEntry.FindStringSubmatch(line)
+			if match == nil {
 				t.Errorf("wind %s --help option entry %q is not spelled as typed", strings.Join(topic, " "), line)
+				continue
+			}
+			if slices.Contains(typeNamePlaceholders, match[4]) {
+				t.Errorf("wind %s --help option entry %q uses a Go type name; add a backquoted placeholder to its usage", strings.Join(topic, " "), line)
 			}
 		}
 		if strings.Contains(options, "  -v\n") || strings.Contains(options, "  --verbose\n") {
