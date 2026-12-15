@@ -93,6 +93,18 @@ func TestResumeListFailureStageMatrixIsClosedAndPathFree(t *testing.T) {
 			},
 		},
 		{
+			name: "destination binding changed",
+			diagnostic: filesystem.OutputFailureDiagnostic{
+				Stage:              output.FailureDestinationBinding,
+				DestinationBinding: output.DestinationBindingChanged,
+			},
+			stage:  output.FailureDestinationBinding,
+			reason: resumeDestinationBindingReason,
+			fields: []string{
+				`destination_binding_reason="changed"`,
+			},
+		},
+		{
 			name: "inventory paging",
 			diagnostic: filesystem.OutputFailureDiagnostic{
 				Stage: output.FailureInventory,
@@ -166,6 +178,41 @@ func TestResumeListFailureStageMatrixIsClosedAndPathFree(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("destination binding changed and invalid_path messages", func(t *testing.T) {
+		for _, tc := range []struct {
+			reason     output.DestinationBindingReason
+			wantField  string
+			wantStderr string
+		}{
+			{
+				reason:     output.DestinationBindingChanged,
+				wantField:  `destination_binding_reason="changed"`,
+				wantStderr: "output directory changed before it could be opened; check -o; no objects were changed",
+			},
+			{
+				reason:     output.DestinationBindingInvalidPath,
+				wantField:  `destination_binding_reason="invalid_path"`,
+				wantStderr: "output path is not a valid directory path; check -o; no objects were changed",
+			},
+		} {
+			app, stdout, stderr := newResumeTestApp()
+			cause, ok := filesystem.SealOutputFailure(filesystem.OutputFailureDiagnostic{
+				Stage:              output.FailureDestinationBinding,
+				DestinationBinding: tc.reason,
+			})
+			if !ok {
+				t.Fatalf("reason %v was not sealed", tc.reason)
+			}
+			app.resumeInventories = &fakeResumeStateInventoryOpener{err: cause}
+			result := app.Run(context.Background(), []string{"resume", "list", "-o", t.TempDir()})
+			if result != command.ExitFailure ||
+				!strings.Contains(stdout.String(), tc.wantField) ||
+				!strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("reason=%v result=%d stdout=%q stderr=%q", tc.reason, result, stdout.String(), stderr.String())
+			}
+		}
+	})
 }
 
 func TestResumeFailureDetailRejectsOrphanNativeClassAndGatesStage(t *testing.T) {

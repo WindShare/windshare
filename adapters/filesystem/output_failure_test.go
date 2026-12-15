@@ -95,9 +95,9 @@ func TestSealOutputErrorSealsNativeDiagnosticWithoutLeakingHostPath(t *testing.T
 	}
 	t.Cleanup(func() { _ = authority.Close() })
 
-	bindErr := authority.BindDestination(context.Background())
+	bindErr := authority.PrepareDestination(context.Background())
 	if bindErr == nil {
-		t.Fatal("expected BindDestination on missing root to fail")
+		t.Fatal("expected PrepareDestination on missing root to fail")
 	}
 	if strings.Contains(bindErr.Error(), "secret-host-dir") || strings.Contains(bindErr.Error(), missingRoot) {
 		t.Fatalf("sealed error text leaked host path: %q", bindErr.Error())
@@ -143,6 +143,28 @@ func TestProjectOperationRetirementMapsAllNativeStates(t *testing.T) {
 	} {
 		if got := projectOperationRetirement(tc.native); got != tc.want {
 			t.Fatalf("projectOperationRetirement(%v) = %v, want %v", tc.native, got, tc.want)
+		}
+	}
+}
+
+func TestProjectDestinationBindingReasonMapsAllNativeReasons(t *testing.T) {
+	for _, tc := range []struct {
+		native osfs.OutputDestinationBindingReason
+		want   output.DestinationBindingReason
+	}{
+		{native: osfs.OutputDestinationBindingAccessDenied, want: output.DestinationBindingAccessDenied},
+		{native: osfs.OutputDestinationBindingNotFound, want: output.DestinationBindingNotFound},
+		{native: osfs.OutputDestinationBindingNotADirectory, want: output.DestinationBindingNotADirectory},
+		{native: osfs.OutputDestinationBindingReadOnly, want: output.DestinationBindingReadOnly},
+		{native: osfs.OutputDestinationBindingUnsupportedFilesystem, want: output.DestinationBindingUnsupportedFilesystem},
+		{native: osfs.OutputDestinationBindingNoSpace, want: output.DestinationBindingNoSpace},
+		{native: osfs.OutputDestinationBindingInUse, want: output.DestinationBindingInUse},
+		{native: osfs.OutputDestinationBindingIO, want: output.DestinationBindingIO},
+		{native: osfs.OutputDestinationBindingChanged, want: output.DestinationBindingChanged},
+		{native: osfs.OutputDestinationBindingInvalidPath, want: output.DestinationBindingInvalidPath},
+	} {
+		if got := projectDestinationBindingReason(tc.native); got != tc.want {
+			t.Fatalf("projectDestinationBindingReason(%v) = %v, want %v", tc.native, got, tc.want)
 		}
 	}
 }

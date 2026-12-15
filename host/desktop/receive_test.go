@@ -1088,9 +1088,9 @@ func TestReceiveDestinationPreservesWhitespaceAndRejectsBlank(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewOutputAuthority(%q): %v", chosen, err)
 			}
-			if err := auth.BindDestination(context.Background()); err != nil {
+			if err := auth.PrepareDestination(context.Background()); err != nil {
 				_ = auth.Close()
-				t.Fatalf("BindDestination(%q): %v", chosen, err)
+				t.Fatalf("PrepareDestination(%q): %v", chosen, err)
 			}
 			if err := auth.Close(); err != nil {
 				t.Fatalf("Close(%q): %v", chosen, err)

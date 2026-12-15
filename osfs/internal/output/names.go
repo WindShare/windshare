@@ -15,6 +15,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -79,26 +80,13 @@ func PortableName(name string) bool {
 		strings.ContainsAny(name, `<>:"|?*`) {
 		return false
 	}
-	stem, _, _ := strings.Cut(name, ".")
-	stem = strings.ToUpper(strings.TrimRight(stem, " "))
-	switch stem {
-	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
-		return false
-	}
-	for _, prefix := range []string{"COM", "LPT"} {
-		if suffix, ok := strings.CutPrefix(stem, prefix); ok &&
-			(len(suffix) == 1 && suffix[0] >= '1' && suffix[0] <= '9' ||
-				suffix == "¹" || suffix == "²" || suffix == "³") {
-			return false
-		}
-	}
-	return true
+	return !containerfs.IsWindowsReservedDeviceName(name)
 }
 
 // SanitizeCandidate builds a deterministic cross-platform filename while
 // keeping a readable stem and safe extension.
 func SanitizeCandidate(operationID []byte, logicalPath string, attempt uint32) (string, error) {
-	canonical, err := catalog.CanonicalPath(logicalPath)
+	canonical, err := receivecontract.CanonicalResultPath(logicalPath)
 	if len(operationID) != catalog.IdentityBytes || err != nil || canonical != logicalPath || attempt >= MaxNameRepairAttempts {
 		return "", ErrInvalidNameMapping
 	}
@@ -240,7 +228,7 @@ func (m *nameMapper) resolveLocked(logical string) (string, error) {
 	if logical == "" {
 		return "", ErrInvalidNameMapping
 	}
-	canonical, err := catalog.CanonicalPath(logical)
+	canonical, err := receivecontract.CanonicalResultPath(logical)
 	if err != nil || canonical != logical {
 		return "", ErrInvalidNameMapping
 	}
@@ -278,7 +266,7 @@ func (m *nameMapper) resolveLocked(logical string) (string, error) {
 // staging/publication so crash recovery can reconcile interrupted publishes
 // against the same physical leaf; NameAdjustments gates file reporting on
 // durable delivery receipts.
-func (m *nameMapper) bindFileLeaf(logicalPath string, parentDir *Dir) (string, error) {
+func (m *nameMapper) bindFileLeaf(logicalPath string, parentDir *containerfs.Dir) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -317,10 +305,10 @@ func (m *nameMapper) bindFileLeaf(logicalPath string, parentDir *Dir) (string, e
 // persistence fails).
 func (m *nameMapper) bindDirectory(
 	logicalPath string,
-	parentDir *Dir,
-	createFresh func(parent *Dir, name string) (*Dir, error),
-	openExisting func(parent *Dir, name string) (*Dir, error),
-) (*Dir, error) {
+	parentDir *containerfs.Dir,
+	createFresh func(parent *containerfs.Dir, name string) (*containerfs.Dir, error),
+	openExisting func(parent *containerfs.Dir, name string) (*containerfs.Dir, error),
+) (*containerfs.Dir, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -360,11 +348,11 @@ func (m *nameMapper) bindDirectory(
 	return m.repairDirectoryLocked(logicalPath, parentRel, parentDir, createFresh)
 }
 
-func leafUsableDirectly(parentDir *Dir, leaf string) (bool, error) {
+func leafUsableDirectly(parentDir *containerfs.Dir, leaf string) (bool, error) {
 	if PortableName(leaf) {
 		return true, nil
 	}
-	if _, _, err := lstatChild(parentDir, leaf); err == nil {
+	if _, _, err := containerfs.LstatChild(parentDir, leaf); err == nil {
 		return true, nil
 	} else if !errors.Is(err, ErrNameRejected) {
 		return false, err
@@ -372,7 +360,7 @@ func leafUsableDirectly(parentDir *Dir, leaf string) (bool, error) {
 	return false, nil
 }
 
-func (m *nameMapper) repairFileLeafLocked(logicalPath, parentRel string, parentDir *Dir) (string, error) {
+func (m *nameMapper) repairFileLeafLocked(logicalPath, parentRel string, parentDir *containerfs.Dir) (string, error) {
 	if len(m.mappings) >= MaxNameMappings {
 		return "", ErrInvalidNameMapping
 	}
@@ -385,11 +373,11 @@ func (m *nameMapper) repairFileLeafLocked(logicalPath, parentRel string, parentD
 		if owner, exists := m.claims[candRel]; exists && owner != logicalPath {
 			continue
 		}
-		kind, _, statErr := lstatChild(parentDir, comp)
+		kind, _, statErr := containerfs.LstatChild(parentDir, comp)
 		if statErr != nil {
 			return "", statErr
 		}
-		if kind != EntryAbsent {
+		if kind != containerfs.EntryAbsent {
 			continue
 		}
 		rec := NameMapping{
@@ -414,9 +402,9 @@ func (m *nameMapper) repairFileLeafLocked(logicalPath, parentRel string, parentD
 
 func (m *nameMapper) repairDirectoryLocked(
 	logicalPath, parentRel string,
-	parentDir *Dir,
-	createFresh func(parent *Dir, name string) (*Dir, error),
-) (*Dir, error) {
+	parentDir *containerfs.Dir,
+	createFresh func(parent *containerfs.Dir, name string) (*containerfs.Dir, error),
+) (*containerfs.Dir, error) {
 	if len(m.mappings) >= MaxNameMappings {
 		return nil, ErrInvalidNameMapping
 	}
@@ -429,11 +417,11 @@ func (m *nameMapper) repairDirectoryLocked(
 		if owner, exists := m.claims[candRel]; exists && owner != logicalPath {
 			continue
 		}
-		kind, _, statErr := lstatChild(parentDir, comp)
+		kind, _, statErr := containerfs.LstatChild(parentDir, comp)
 		if statErr != nil {
 			return nil, statErr
 		}
-		if kind != EntryAbsent {
+		if kind != containerfs.EntryAbsent {
 			continue
 		}
 		childDir, createErr := createFresh(parentDir, comp)
@@ -454,7 +442,7 @@ func (m *nameMapper) repairDirectoryLocked(
 				if childDir != nil {
 					_ = childDir.Close()
 				}
-				_ = removeChild(parentDir, comp, true)
+				_ = containerfs.RemoveChild(parentDir, comp, true)
 				return nil, err
 			}
 		}
@@ -470,12 +458,12 @@ func (m *nameMapper) repairDirectoryLocked(
 
 // sanitizeTopLevelComponent prepares a physical name for a top-level container
 // entry when the requested/collision-suffixed name is rejected or reserved.
-func sanitizeTopLevelComponent(opID receivecontract.OperationID, logicalName string, container *Dir) (string, bool, error) {
+func sanitizeTopLevelComponent(opID receivecontract.OperationID, logicalName string, container *containerfs.Dir) (string, bool, error) {
 	if !isReservedContainerRootName(logicalName) {
 		if PortableName(logicalName) {
 			return logicalName, false, nil
 		}
-		if _, _, err := lstatChild(container, logicalName); err == nil {
+		if _, _, err := containerfs.LstatChild(container, logicalName); err == nil {
 			return logicalName, false, nil
 		} else if !errors.Is(err, ErrNameRejected) {
 			return "", false, err
@@ -486,11 +474,11 @@ func sanitizeTopLevelComponent(opID receivecontract.OperationID, logicalName str
 		if err != nil {
 			return "", false, err
 		}
-		kind, _, err := lstatChild(container, comp)
+		kind, _, err := containerfs.LstatChild(container, comp)
 		if err != nil {
 			return "", false, err
 		}
-		if kind == EntryAbsent {
+		if kind == containerfs.EntryAbsent {
 			return comp, true, nil
 		}
 	}

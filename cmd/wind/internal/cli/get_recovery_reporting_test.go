@@ -301,6 +301,53 @@ func TestMissingSelectionAutoRetireReporting(t *testing.T) {
 	}
 }
 
+func TestReceiveWaitTimeoutRespectsRecovery(t *testing.T) {
+	// An interactive retry can time out before starting a new job while the
+	// previous attempt still owns an operation that the user can discard.
+	operation, _ := newGetReportingIDs(t)
+	for _, tc := range []struct {
+		name     string
+		recovery engine.ReceiveRecoveryOutcome
+		wantExit int
+	}{
+		{
+			name:     "discarded",
+			recovery: engine.ReceiveRecoveryOutcome{Reason: engine.ReceiveRecoveryTransferFailure, Retention: engine.ReceiveRetentionDiscarded},
+			wantExit: ExitNetwork,
+		},
+		{
+			name:     "inspection required",
+			recovery: engine.ReceiveRecoveryOutcome{Reason: engine.ReceiveRecoveryTransferFailure, Retention: engine.ReceiveRetentionCheckpoints}.WithInspectionRequired(),
+			wantExit: ExitFailure,
+		},
+		{
+			name:     "cleanup pending",
+			recovery: engine.ReceiveRecoveryOutcome{Reason: engine.ReceiveRecoveryTransferFailure, Retention: engine.ReceiveRetentionCleanupPending}.WithInspectionRequired(),
+			wantExit: ExitFailure,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			completion := engine.TaskCompletion[engine.ReceiveResult]{
+				Outcome:      engine.OutcomeFailed,
+				FailureClass: engine.FailureNetwork,
+				Err:          engine.ReceiveFailure{Cause: errors.Join(relayset.ErrReceiverUnavailable, context.DeadlineExceeded)},
+				Value:        engine.ReceiveResult{Operation: operation, Recovery: tc.recovery},
+			}
+			if tc.recovery.NeedsInspection() {
+				completion.CleanupError = context.DeadlineExceeded
+				completion.CleanupClass = engine.FailureLocal
+				completion.Value.CleanupScope = engine.ReceiveCleanupOutput
+			}
+			code, stderr := reportReceiveCompletion(t, completion, receiveSelection{})
+			if code != tc.wantExit {
+				t.Fatalf("exit=%d want=%d stderr=%q", code, tc.wantExit, stderr)
+			}
+			assertContainsAndExcludes(t, stderr, []string{"Connection timed out"}, []string{"then retry", "--wait-timeout"})
+			assertResumeCommandContract(t, stderr, operation, tc.recovery.Retention.HasRetainedOutput())
+		})
+	}
+}
+
 func TestReceiveRecoveryReportingInvariants(t *testing.T) {
 	finishedJob := finishedMissingSelectionJob(t)
 	selection := missingSelectionFixture()

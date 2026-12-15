@@ -28,8 +28,11 @@ const (
 	SourceOmissionName             SourceOmissionReason = "unrepresentable_name"
 	// SourceOmissionNameCollision marks every member of a sibling group whose names
 	// match under portable name matching; none can be preferred without guessing.
-	SourceOmissionNameCollision SourceOmissionReason = "name_collision"
-	SourceOmissionAccessDenied  SourceOmissionReason = "access_denied"
+	SourceOmissionNameCollision     SourceOmissionReason = "name_collision"
+	SourceOmissionAccessDenied      SourceOmissionReason = "access_denied"
+	SourceOmissionPathTooDeep       SourceOmissionReason = "path_too_deep"
+	SourceOmissionPathTooLong       SourceOmissionReason = "path_too_long"
+	SourceOmissionNativePathTooLong SourceOmissionReason = "native_path_too_long"
 )
 
 func (reason SourceOmissionReason) Valid() bool {
@@ -38,7 +41,7 @@ func (reason SourceOmissionReason) Valid() bool {
 		SourceOmissionSpecialFile, SourceOmissionName, SourceOmissionNameCollision, SourceOmissionAccessDenied:
 		return true
 	default:
-		return false
+		return reason.IsPathLimit()
 	}
 }
 
@@ -46,12 +49,25 @@ func (reason SourceOmissionReason) RequiresDetail() bool {
 	return reason == SourceOmissionName || reason == SourceOmissionNameCollision
 }
 
+func (reason SourceOmissionReason) IsPathLimit() bool {
+	return reason == SourceOmissionPathTooDeep || reason == SourceOmissionPathTooLong || reason == SourceOmissionNativePathTooLong
+}
+
+type SiblingConflictKind string
+
+const (
+	ConflictCaseFold      SiblingConflictKind = "case_fold"
+	ConflictNormalization SiblingConflictKind = "normalization"
+	ConflictDuplicate     SiblingConflictKind = "duplicate"
+)
+
 type SourceOmission struct {
 	Name   string
 	Reason SourceOmissionReason
 	// ConflictingName retains the native spelling so localized clients can
 	// show both sides even when only one member fits in the preview.
 	ConflictingName string
+	ConflictKind    SiblingConflictKind
 	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
 	Detail string
 }
@@ -67,25 +83,22 @@ func (o SourceOmission) portableSortKey() string {
 }
 
 func NewSiblingCollisionOmission(name, other string) SourceOmission {
-	return SourceOmission{
-		Name:            name,
-		Reason:          SourceOmissionNameCollision,
-		ConflictingName: other,
-		Detail:          siblingCollisionDetail(name, other),
+	o := SourceOmission{Name: name, Reason: SourceOmissionNameCollision, ConflictingName: other}
+	switch {
+	case name == other:
+		o.ConflictKind = ConflictDuplicate
+		o.Detail = fmt.Sprintf("duplicate sibling %q", other)
+	case unicode15.NormalizeNFC(name) == unicode15.NormalizeNFC(other):
+		// Canonically equivalent spellings render alike. Localized clients need
+		// the cause, while the CLI can also show the exact differing scalars.
+		o.ConflictKind = ConflictNormalization
+		left, right := differingRuneSpan([]rune(name), []rune(other))
+		o.Detail = fmt.Sprintf("collides with sibling %q (%s vs %s)", other, formatScalarSpan(left), formatScalarSpan(right))
+	default:
+		o.ConflictKind = ConflictCaseFold
+		o.Detail = fmt.Sprintf("collides with sibling %q", other)
 	}
-}
-
-func siblingCollisionDetail(name, other string) string {
-	if name == other {
-		return fmt.Sprintf("duplicate sibling %q", other)
-	}
-	// Canonically equivalent spellings (such as NFC vs NFD) render identically on
-	// screen; surface the differing scalar sequences so users know what to rename.
-	if unicode15.NormalizeNFC(name) == unicode15.NormalizeNFC(other) {
-		leftDiff, rightDiff := differingRuneSpan([]rune(name), []rune(other))
-		return fmt.Sprintf("collides with sibling %q (%s vs %s)", other, formatScalarSpan(leftDiff), formatScalarSpan(rightDiff))
-	}
-	return fmt.Sprintf("collides with sibling %q", other)
+	return o
 }
 
 func differingRuneSpan(left, right []rune) ([]rune, []rune) {
@@ -143,8 +156,10 @@ type SourceOmissions struct {
 	Generation    DirectoryGeneration
 	Attempt       ScanAttemptID
 	DirectoryPath string
-	Count         uint64
-	ReasonCounts  SourceOmissionCounts
+	// ParentHint is a bounded share-relative label for local feedback, never a locator.
+	ParentHint   string
+	Count        uint64
+	ReasonCounts SourceOmissionCounts
 	// Samples cover each reason before filling the remaining slots by name.
 	// Display order within a directory is independent of enumeration order.
 	Samples []SourceOmission

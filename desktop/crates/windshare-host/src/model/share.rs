@@ -237,6 +237,8 @@ pub enum SourceInvalidName {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmission {
     pub name: String,
+    #[serde(default)]
+    pub parent_hint: String,
     #[serde(flatten)]
     pub cause: SourceOmissionCause,
 }
@@ -247,7 +249,11 @@ pub enum SourceOmissionCause {
     AccessDenied,
     NameCollision {
         conflicting_name: String,
+        conflict_kind: SiblingConflictKind,
     },
+    PathTooDeep,
+    PathTooLong,
+    NativePathTooLong,
     UnrepresentableName,
     CloudPlaceholder,
     SymbolicLink,
@@ -257,25 +263,21 @@ pub enum SourceOmissionCause {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SiblingConflictKind {
+    CaseFold,
+    Normalization,
+    Duplicate,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmissions {
     pub count: u64,
     pub reason_counts: std::collections::BTreeMap<String, u64>,
+    pub remaining_count: u64,
     #[serde(default)]
     pub preview: Vec<SourceOmission>,
-}
-
-impl SourceOmissions {
-    pub fn remaining_count(&self) -> u64 {
-        // A conflict occupies one preview slot but identifies two skipped items.
-        self.preview.iter().fold(self.count, |remaining, item| {
-            let represented = match item.cause {
-                SourceOmissionCause::NameCollision { .. } => 2,
-                _ => 1,
-            };
-            remaining.saturating_sub(represented)
-        })
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

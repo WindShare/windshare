@@ -171,8 +171,13 @@ func (lookup Lookup) Valid() bool {
 	}
 }
 
+// Authority owns one caller-selected destination container across preparation,
+// operation selection/creation, and terminal release. PrepareDestination binds
+// an existing container or preflights a missing creatable destination before
+// connecting; providers that defer directory creation until writing may surface
+// FailureDestinationBinding from SelectOperation or Reservation.Create.
 type Authority interface {
-	BindDestination(context.Context) error
+	PrepareDestination(context.Context) error
 	SelectOperation(context.Context, transfer.SelectionSpec, receivecontract.OperationSelection) (Lookup, error)
 	Close() error
 }

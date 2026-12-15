@@ -58,7 +58,7 @@ func openSettlementTestSession(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}

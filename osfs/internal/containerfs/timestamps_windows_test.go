@@ -1,6 +1,6 @@
 //go:build windows
 
-package output
+package containerfs
 
 import (
 	"errors"
@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/windshare/windshare/core/catalog"
 	"golang.org/x/sys/windows"
 )
+
+const maxSafeCatalogSeconds = (1 << 53) - 1
 
 func filetimeTicks(ft windows.Filetime) int64 {
 	return int64(uint64(ft.HighDateTime)<<32 | uint64(ft.LowDateTime))
@@ -96,8 +97,8 @@ func TestTimeToWindowsFiletimeRangeAndPrecision(t *testing.T) {
 		{name: "before 1601 epoch", t: time.Unix(windowsFiletimeEpochUnixSeconds-1, 999_999_999).UTC()},
 		{name: "one tick past MaxInt64", t: time.Unix(windowsFiletimeMaxUnixSeconds, (windowsFiletimeMaxSubsecTicks+1)*windowsNanosPerTick).UTC()},
 		{name: "one second past MaxInt64", t: time.Unix(windowsFiletimeMaxUnixSeconds+1, 0).UTC()},
-		{name: "catalog max positive seconds", t: time.Unix(catalog.MaxSafeInteger, 0).UTC()},
-		{name: "catalog max negative seconds", t: time.Unix(-catalog.MaxSafeInteger, 0).UTC()},
+		{name: "catalog max positive seconds", t: time.Unix(maxSafeCatalogSeconds, 0).UTC()},
+		{name: "catalog max negative seconds", t: time.Unix(-maxSafeCatalogSeconds, 0).UTC()},
 	}
 	for _, tc := range outOfRange {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,13 +115,13 @@ func TestWindowsSetModifiedTimeHandlesOutsideUnixNanoRange(t *testing.T) {
 	if err := os.Mkdir(targetDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	dir, _, err := OpenContainer(targetDir, false)
+	dir, err := OpenExistingContainer(targetDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dir.Close()
 
-	file, err := openChildFile(dir, "sample.bin", os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
+	file, err := OpenChildFile(dir, "sample.bin", os.O_RDWR|os.O_CREATE|os.O_EXCL, privateFileMode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,8 +137,8 @@ func TestWindowsSetModifiedTimeHandlesOutsideUnixNanoRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := setFileModifiedTime(file, target); err != nil {
-			t.Fatalf("setFileModifiedTime(%v): %v", target, err)
+		if err := SetFileModifiedTime(file, target); err != nil {
+			t.Fatalf("SetFileModifiedTime(%v): %v", target, err)
 		}
 		var fileInfo windows.ByHandleFileInformation
 		if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &fileInfo); err != nil {
@@ -147,8 +148,8 @@ func TestWindowsSetModifiedTimeHandlesOutsideUnixNanoRange(t *testing.T) {
 			t.Fatalf("file LastWriteTime(%v) = %+v, want %+v", target, fileInfo.LastWriteTime, want)
 		}
 
-		if err := setDirModifiedTime(dir, target); err != nil {
-			t.Fatalf("setDirModifiedTime(%v): %v", target, err)
+		if err := SetDirModifiedTime(dir, target); err != nil {
+			t.Fatalf("SetDirModifiedTime(%v): %v", target, err)
 		}
 		var dirInfo windows.ByHandleFileInformation
 		if err := windows.GetFileInformationByHandle(windows.Handle(dir.handle.Fd()), &dirInfo); err != nil {
@@ -170,13 +171,13 @@ func TestWindowsSetModifiedTimeHandlesOutsideUnixNanoRange(t *testing.T) {
 	for _, invalid := range []time.Time{
 		time.Date(1600, time.January, 1, 0, 0, 0, 0, time.UTC),
 		time.Unix(windowsFiletimeEpochUnixSeconds, 0).UTC(),
-		time.Unix(catalog.MaxSafeInteger, 0).UTC(),
+		time.Unix(maxSafeCatalogSeconds, 0).UTC(),
 	} {
-		if err := setFileModifiedTime(file, invalid); !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			t.Fatalf("setFileModifiedTime(%v) = %v, want ERROR_INVALID_PARAMETER", invalid, err)
+		if err := SetFileModifiedTime(file, invalid); !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			t.Fatalf("SetFileModifiedTime(%v) = %v, want ERROR_INVALID_PARAMETER", invalid, err)
 		}
-		if err := setDirModifiedTime(dir, invalid); !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
-			t.Fatalf("setDirModifiedTime(%v) = %v, want ERROR_INVALID_PARAMETER", invalid, err)
+		if err := SetDirModifiedTime(dir, invalid); !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			t.Fatalf("SetDirModifiedTime(%v) = %v, want ERROR_INVALID_PARAMETER", invalid, err)
 		}
 	}
 
@@ -188,6 +189,7 @@ func TestWindowsSetModifiedTimeHandlesOutsideUnixNanoRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if afterFile.LastWriteTime != beforeFile.LastWriteTime || afterDir.LastWriteTime != beforeDir.LastWriteTime {
-		t.Fatal("rejected out-of-range timestamp mutated existing LastWriteTime")
+		t.Fatalf("rejected timestamp mutated LastWriteTime: file %+v->%+v dir %+v->%+v",
+			beforeFile.LastWriteTime, afterFile.LastWriteTime, beforeDir.LastWriteTime, afterDir.LastWriteTime)
 	}
 }

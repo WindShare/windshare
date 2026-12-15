@@ -6,26 +6,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 
 	transferfault "github.com/windshare/windshare/core/transfer/fault"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 var (
-	ErrOutOfRange         = errors.New("osfs: range write is out of bounds or overlaps")
-	ErrPathEscape         = errors.New("osfs: path escapes output root")
-	ErrBusy               = errors.New("retained output operation is currently active")
-	ErrAlreadyRunning     = errors.New("matching output operation is already running")
-	ErrAmbiguous          = errors.New("matching output operation ownership is ambiguous")
-	ErrOperationChanged   = errors.New("retained output operation no longer matches")
-	ErrInvalidContract    = errors.New("native recovery contract is invalid")
-	ErrUnsafeNamespace    = errors.New("osfs: output namespace is unsafe")
-	ErrNamespaceCollision = errors.New("osfs: output namespace entry already exists")
-	ErrNameRejected       = errors.New("osfs: destination rejects the output name")
-	ErrNamespaceLockBusy  = errors.New("osfs: output namespace lock is already held")
-	ErrUnsupportedOutput  = errors.New("osfs: recoverable native output is unsupported by the destination")
-	ErrNotDirectory       = errors.New("osfs: destination is not a directory")
+	ErrOutOfRange            = errors.New("osfs: range write is out of bounds or overlaps")
+	ErrPathEscape            = errors.New("osfs: path escapes output root")
+	ErrBusy                  = errors.New("retained output operation is currently active")
+	ErrAlreadyRunning        = errors.New("matching output operation is already running")
+	ErrAmbiguous             = errors.New("matching output operation ownership is ambiguous")
+	ErrOperationChanged      = errors.New("retained output operation no longer matches")
+	ErrInvalidContract       = errors.New("native recovery contract is invalid")
+	ErrUnsafeNamespace       = containerfs.ErrUnsafeNamespace
+	ErrDestinationChanged    = containerfs.ErrDestinationChanged
+	ErrNamespaceCollision    = containerfs.ErrNamespaceCollision
+	ErrNameRejected          = containerfs.ErrNameRejected
+	ErrNamespaceLockBusy     = containerfs.ErrNamespaceLockBusy
+	ErrUnsupportedOutput     = containerfs.ErrUnsupportedOutput
+	ErrNotDirectory          = containerfs.ErrNotDirectory
+	errStageDisplaced        = containerfs.ErrStageDisplaced
+	errPublicationUnverified = containerfs.ErrPublicationUnverified
 )
 
 // AttentionError preserves the attention reason and blocking operation ID when
@@ -122,67 +125,30 @@ func (reason AttentionReason) Valid() bool {
 	}
 }
 
-type NativeErrorClass uint8
+type NativeErrorClass = containerfs.NativeErrorClass
 
 const (
-	NativeErrorAccessDenied NativeErrorClass = iota + 1
-	NativeErrorSharingViolation
-	NativeErrorNotFound
-	NativeErrorInvalidHandle
-	NativeErrorUnsupported
-	NativeErrorIO
-	NativeErrorNoSpace
-	NativeErrorUnknown
+	NativeErrorAccessDenied     = containerfs.NativeErrorAccessDenied
+	NativeErrorSharingViolation = containerfs.NativeErrorSharingViolation
+	NativeErrorNotFound         = containerfs.NativeErrorNotFound
+	NativeErrorInvalidHandle    = containerfs.NativeErrorInvalidHandle
+	NativeErrorUnsupported      = containerfs.NativeErrorUnsupported
+	NativeErrorIO               = containerfs.NativeErrorIO
+	NativeErrorNoSpace          = containerfs.NativeErrorNoSpace
+	NativeErrorUnknown          = containerfs.NativeErrorUnknown
 )
-
-func (class NativeErrorClass) Valid() bool {
-	return class >= NativeErrorAccessDenied && class <= NativeErrorUnknown
-}
-
-func (class NativeErrorClass) String() string {
-	switch class {
-	case NativeErrorAccessDenied:
-		return "access_denied"
-	case NativeErrorSharingViolation:
-		return "sharing_violation"
-	case NativeErrorNotFound:
-		return "not_found"
-	case NativeErrorInvalidHandle:
-		return "invalid_handle"
-	case NativeErrorUnsupported:
-		return "unsupported"
-	case NativeErrorIO:
-		return "io"
-	case NativeErrorNoSpace:
-		return "no_space"
-	case NativeErrorUnknown:
-		return "unknown"
-	default:
-		return ""
-	}
-}
 
 // ClassifyNativeError maps an underlying OS error into a closed diagnostic class
 // so higher layers can present bounded guidance without leaking host paths.
 func ClassifyNativeError(err error) (NativeErrorClass, bool) {
-	if err == nil {
-		return 0, false
-	}
-	if class, ok := classifyPlatformError(err); ok {
-		return class, true
-	}
-	switch {
-	case errors.Is(err, fs.ErrPermission):
-		return NativeErrorAccessDenied, true
-	case errors.Is(err, fs.ErrNotExist):
-		return NativeErrorNotFound, true
-	case errors.Is(err, ErrUnsupportedOutput):
-		return NativeErrorUnsupported, true
-	default:
-		return 0, false
-	}
+	return containerfs.ClassifyNativeError(err)
 }
 
+// DestinationBindingReason classifies why a destination container could not be
+// prepared, bound, or materialized. When a deferred destination changes while
+// waiting, deletion reports NotFound and replacement by a non-directory reports
+// NotADirectory; Changed covers identity drift (such as an unmounted volume or
+// recreated ancestor) and newly planted symlinks or junctions.
 type DestinationBindingReason uint8
 
 const (
@@ -194,10 +160,12 @@ const (
 	DestinationBindingNoSpace
 	DestinationBindingInUse
 	DestinationBindingIO
+	DestinationBindingChanged
+	DestinationBindingInvalidPath
 )
 
 func (reason DestinationBindingReason) Valid() bool {
-	return reason >= DestinationBindingAccessDenied && reason <= DestinationBindingIO
+	return reason >= DestinationBindingAccessDenied && reason <= DestinationBindingInvalidPath
 }
 
 func (reason DestinationBindingReason) String() string {
@@ -218,6 +186,10 @@ func (reason DestinationBindingReason) String() string {
 		return "in_use"
 	case DestinationBindingIO:
 		return "io"
+	case DestinationBindingChanged:
+		return "changed"
+	case DestinationBindingInvalidPath:
+		return "invalid_path"
 	default:
 		return ""
 	}
@@ -377,11 +349,17 @@ func classifyDestinationBindingReason(
 		return 0
 	}
 	openingContainer := step == bindingStepOpenContainer
-	if openingContainer && errors.Is(cause, ErrNotDirectory) {
+	if openingContainer && (errors.Is(cause, ErrNotDirectory) || containerfs.IsNotDirectoryError(cause)) {
 		return DestinationBindingNotADirectory
 	}
-	if reason, ok := classifyPlatformBindingError(cause, openingContainer); ok {
-		return reason
+	if openingContainer && errors.Is(cause, ErrDestinationChanged) {
+		return DestinationBindingChanged
+	}
+	if openingContainer && containerfs.IsInvalidPathError(cause) {
+		return DestinationBindingInvalidPath
+	}
+	if containerfs.IsReadOnlyFilesystemError(cause) {
+		return DestinationBindingReadOnly
 	}
 	switch nativeClass {
 	case NativeErrorAccessDenied:

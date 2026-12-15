@@ -57,8 +57,9 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 	}
 
 	obs.ObserveSourceOmissions(catalog.SourceOmissions{
-		Directory: dirA,
-		Count:     2,
+		Directory:  dirA,
+		ParentHint: "ProjectA",
+		Count:      2,
 		Samples: []catalog.SourceOmission{
 			{Name: "a.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
 			{Name: "link", Reason: catalog.SourceOmissionSymbolicLink},
@@ -80,9 +81,10 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 		manySamples[i] = catalog.SourceOmission{Name: "cloud.bin", Reason: catalog.SourceOmissionCloudPlaceholder}
 	}
 	obs.ObserveSourceOmissions(catalog.SourceOmissions{
-		Directory: dirB,
-		Count:     uint64(len(manySamples)),
-		Samples:   manySamples,
+		Directory:  dirB,
+		ParentHint: "ProjectB",
+		Count:      uint64(len(manySamples)),
+		Samples:    manySamples,
 	})
 	if notifications != 2 {
 		t.Fatalf("notifications = %d, want 2", notifications)
@@ -90,6 +92,10 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 	summary, ok := controller.SourceOmissions()
 	if !ok || summary.Count != uint64(2+len(manySamples)) || len(summary.Examples) != maxShareOmissionExamples {
 		t.Fatalf("summary = %+v (ok=%v)", summary, ok)
+	}
+	if summary.Examples[0].Directory != dirA || summary.Examples[0].ParentHint != "ProjectA" ||
+		summary.Examples[2].Directory != dirB || summary.Examples[2].ParentHint != "ProjectB" {
+		t.Fatalf("examples lost directory context: %+v", summary.Examples)
 	}
 	if summary.Examples[0].Name != "a.docx" || summary.Examples[0].Reason != catalog.SourceOmissionCloudPlaceholder {
 		t.Fatalf("first sample = %+v", summary.Examples[0])
@@ -173,8 +179,8 @@ func TestOmissionExamplesPreserveDistinctReasonsAcrossDirectories(t *testing.T) 
 			})
 		}
 		preview, ok := controller.SourceOmissions()
-		if !ok || len(preview.Examples) != len(samples) || preview.Examples[0] != collision ||
-			preview.Examples[1] != denied || preview.Examples[2] != partner || samples[1] != partner {
+		if !ok || len(preview.Examples) != len(samples) || preview.Examples[0].SourceOmission != collision ||
+			preview.Examples[1].SourceOmission != denied || preview.Examples[2].SourceOmission != partner || samples[1] != partner {
 			t.Fatalf("later=%v preview=%+v source=%+v", later, preview, samples)
 		}
 	}

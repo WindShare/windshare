@@ -1,6 +1,6 @@
 //go:build windows
 
-package output
+package containerfs
 
 import (
 	"errors"
@@ -28,11 +28,117 @@ type renameInformation struct {
 	Name   [1]uint16
 }
 
+type fileDispositionInfoEx struct{ Flags uint32 }
+type fileDispositionInfo struct{ DeleteFile byte }
+
+type fileBasicInfo struct {
+	CreationTime, LastAccessTime, LastWriteTime, ChangedTime int64
+	FileAttributes, _                                        uint32
+}
+
 func isUnsupportedFileInfoExStatus(nt windows.NTStatus) bool {
 	return nt == windows.STATUS_INVALID_INFO_CLASS ||
 		nt == windows.STATUS_INVALID_PARAMETER ||
 		nt == windows.STATUS_NOT_SUPPORTED ||
 		nt == windows.STATUS_INVALID_DEVICE_REQUEST
+}
+
+// removeEmptyDir deletes path only when the opened no-follow handle is an
+// actual non-reparse empty directory, preserving >MAX_PATH support via
+// windowsCreateFilePath while never removing regular files, symlinks, or
+// junctions that replaced a freshly created directory.
+func removeEmptyDir(path string) error {
+	h, err := windowsOpenExisting(
+		path,
+		windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,
+	)
+	if err != nil {
+		return err
+	}
+	if _, err := verifyOpenHandle(h, true); err != nil {
+		return err
+	}
+	setErr := deleteOpenEmptyDirHandle(h)
+	return errors.Join(setErr, windows.CloseHandle(h))
+}
+
+// deleteOpenEmptyDirHandle prefers NTFS POSIX delete semantics so a scanner
+// holding FILE_SHARE_DELETE on a freshly created child directory does not leave
+// a delete-pending entry blocking rollback of its newly created parent, falling
+// back to legacy FileDispositionInfo on filesystems without Ex support.
+func deleteOpenEmptyDirHandle(h windows.Handle) error {
+	var iosb windows.IO_STATUS_BLOCK
+	ex := fileDispositionInfoEx{
+		Flags: windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS,
+	}
+	err := windows.NtSetInformationFile(h, &iosb, (*byte)(unsafe.Pointer(&ex)),
+		uint32(unsafe.Sizeof(ex)), windows.FileDispositionInformationEx)
+	if err == nil {
+		return nil
+	}
+	if nt, ok := errors.AsType[windows.NTStatus](err); ok {
+		if !isUnsupportedFileInfoExStatus(nt) {
+			return nt.Errno()
+		}
+	} else {
+		return err
+	}
+	disp := fileDispositionInfo{DeleteFile: 1}
+	return windows.SetFileInformationByHandle(
+		h,
+		windows.FileDispositionInfo,
+		(*byte)(unsafe.Pointer(&disp)),
+		uint32(unsafe.Sizeof(disp)),
+	)
+}
+
+func UnlinkVerifiedFile(dir *Dir, name string, expected *os.File) error {
+	return withVerifiedWindowsEntry(dir, name, expected, deleteOpenHandle)
+}
+
+func deleteOpenHandle(h windows.Handle) error {
+	var iosb windows.IO_STATUS_BLOCK
+	ex := fileDispositionInfoEx{
+		Flags: windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+	}
+	err := windows.NtSetInformationFile(h, &iosb, (*byte)(unsafe.Pointer(&ex)),
+		uint32(unsafe.Sizeof(ex)), windows.FileDispositionInformationEx)
+	if err == nil {
+		return nil
+	}
+	if nt, ok := errors.AsType[windows.NTStatus](err); ok {
+		if isUnsupportedFileInfoExStatus(nt) {
+			return deleteOpenHandleFallback(h)
+		}
+		return nt.Errno()
+	}
+	return err
+}
+
+func deleteOpenHandleFallback(h windows.Handle) error {
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err == nil &&
+		info.FileAttributes&windows.FILE_ATTRIBUTE_READONLY != 0 {
+		wh, err := ntCreateRelative(h, "", windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, windows.FILE_OPEN, 0, windowsShareAll)
+		if err != nil {
+			return err
+		}
+		attrs := info.FileAttributes &^ windows.FILE_ATTRIBUTE_READONLY
+		if attrs == 0 {
+			attrs = windows.FILE_ATTRIBUTE_NORMAL
+		}
+		basic := fileBasicInfo{FileAttributes: attrs}
+		setErr := windows.SetFileInformationByHandle(wh, windows.FileBasicInfo,
+			(*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)))
+		_ = windows.CloseHandle(wh)
+		if setErr != nil {
+			return setErr
+		}
+	}
+	disp := fileDispositionInfo{DeleteFile: 1}
+	return windows.SetFileInformationByHandle(h, windows.FileDispositionInfo,
+		(*byte)(unsafe.Pointer(&disp)), uint32(unsafe.Sizeof(disp)))
 }
 
 func renameHandle(handle windows.Handle, parent *Dir, name string, replace bool) error {
@@ -70,10 +176,10 @@ func renameHandle(handle windows.Handle, parent *Dir, name string, replace bool)
 }
 
 // applyRenameInformation uses NTFS POSIX overwrite semantics when replace is
-// requested so concurrent FILE_SHARE_DELETE readers (such as lock-free journal
-// header scans) do not block journal compaction, while falling back to legacy
-// FileRenameInformation on filesystems without FileRenameInformationEx.
-// No-replace publication keeps legacy FileRenameInformation directly.
+// requested so concurrent FILE_SHARE_DELETE readers do not block atomic file
+// replacement, while falling back to legacy FileRenameInformation on
+// filesystems without FileRenameInformationEx. No-replace publication keeps
+// legacy FileRenameInformation directly.
 func applyRenameInformation(replace bool, setInfo func(flags, class uint32) error) error {
 	if !replace {
 		return setInfo(0, windows.FileRenameInformation)
@@ -129,7 +235,7 @@ func isTransientWindowsRenameError(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
-func replaceChild(dir *Dir, srcName, dstName string) error {
+func ReplaceChild(dir *Dir, srcName, dstName string) error {
 	if err := validName(srcName); err != nil {
 		return err
 	}
@@ -150,11 +256,11 @@ func replaceChild(dir *Dir, srcName, dstName string) error {
 	}, time.Sleep)
 }
 
-func (s *stagedFile) publishNoReplace(parent *Dir, name string) error {
+func (s *StagedFile) publishNoReplace(parent *Dir, name string) error {
 	return s.publishWithBackoff(parent, name, time.Sleep)
 }
 
-func (s *stagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
+func (s *StagedFile) publishWithBackoff(parent *Dir, name string, wait func(time.Duration)) error {
 	return retryWindowsRename(func() error {
 		return withVerifiedWindowsEntry(s.dir, s.name, s.file, func(h windows.Handle) error {
 			return renameHandle(h, parent, name, false)
@@ -171,7 +277,7 @@ func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate f
 		windows.FILE_OPEN, windowsSyncFileOpts, windowsShareAll&^windows.FILE_SHARE_DELETE)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
-			return errors.Join(errStageDisplaced, err)
+			return errors.Join(ErrStageDisplaced, err)
 		}
 		return wrapAtError("openat", dir, name, err, false)
 	}
@@ -179,7 +285,7 @@ func withVerifiedWindowsEntry(dir *Dir, name string, expected *os.File, mutate f
 	candidate, err := inspectOpenHandle(h, false)
 	if err != nil {
 		if errors.Is(err, ErrUnsafeNamespace) {
-			return errors.Join(errStageDisplaced, err)
+			return errors.Join(ErrStageDisplaced, err)
 		}
 		return err
 	}
@@ -196,8 +302,8 @@ type windowsFileID struct {
 	id     [16]byte
 }
 
-func (id windowsFileID) nativeID() nativeObjectID {
-	return formatNativeObjectID(fmt.Sprintf("windows:%x:%x", id.volume, id.id))
+func (id windowsFileID) nativeID() NativeObjectID {
+	return FormatNativeObjectID(fmt.Sprintf("windows:%x:%x", id.volume, id.id))
 }
 
 func readWindowsFileID(h windows.Handle) (windowsFileID, error) {
@@ -233,7 +339,7 @@ func stablePublicationFilesystem(filesystem string) bool {
 	}
 }
 
-func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
+func NativePublicationIdentity(file *os.File) (NativeObjectID, error) {
 	defer runtime.KeepAlive(file)
 	h := windows.Handle(file.Fd())
 	filesystem, err := windowsVolumeType(h)
@@ -253,6 +359,34 @@ func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
 	return id.nativeID(), nil
 }
 
+func DirPersistentIdentity(dir *Dir) (DirIdentity, error) {
+	// Only reserved roots need a persistent identity. Keep ordinary subdirectory
+	// traversal free of extra metadata queries.
+	defer runtime.KeepAlive(dir.handle)
+	h := windows.Handle(dir.handle.Fd())
+	id, err := readWindowsFileID(h)
+	if err == nil {
+		return DirIdentity{Kind: DirIdentityNativeID, NativeID: id.nativeID()}, nil
+	}
+	if !windowsFileIDUnsupported(err) && !errors.Is(err, ErrUnsupportedOutput) {
+		return DirIdentity{}, err
+	}
+	filesystem, err := windowsVolumeType(h)
+	if err != nil {
+		return DirIdentity{}, err
+	}
+	return windowsFallbackDirIdentity(filesystem, dir.fileNumber), nil
+}
+
+func windowsFallbackDirIdentity(filesystem string, number uint64) DirIdentity {
+	// A legacy index can alias a different directory on ReFS. If the provider
+	// cannot supply a full directory ID, bind the reservation inside the root.
+	if filesystem == "" || strings.EqualFold(filesystem, "ReFS") || number == 0 {
+		return DirIdentity{Kind: DirIdentityVolatile}
+	}
+	return NumberedDirIdentity(number)
+}
+
 func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHandleFileInformation) error {
 	expected, err := readWindowsFileID(original)
 	if err == nil {
@@ -261,7 +395,7 @@ func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHand
 			return err
 		}
 		if current != expected {
-			return errStageDisplaced
+			return ErrStageDisplaced
 		}
 		return nil
 	}
@@ -283,56 +417,60 @@ func requireSameWindowsFile(original, h windows.Handle, candidate windows.ByHand
 		return ErrUnsupportedOutput
 	}
 	if info.VolumeSerialNumber != candidate.VolumeSerialNumber || info.FileIndexHigh != candidate.FileIndexHigh || info.FileIndexLow != candidate.FileIndexLow {
-		return errStageDisplaced
+		return ErrStageDisplaced
 	}
 	return nil
 }
 
-// Header scans run under dirLock without each task's task.lock; a short bounded
-// retry absorbs transient sharing or delete-pending races (such as legacy
-// non-NTFS fallback renames or antivirus scanners) without stalling dirLock on
-// permanent ACL permission errors.
-var windowsHeaderReadBackoff = [...]time.Duration{
+// Short bounded retry absorbs brief sharing or delete-pending races (such as
+// legacy non-NTFS fallback renames or AV scanners) without stalling callers
+// holding DirLock on permanent ACL permission errors.
+var windowsShortOpenBackoff = [...]time.Duration{
 	2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond,
 	20 * time.Millisecond, 40 * time.Millisecond,
 }
 
-func openJournalHeaderFile(opDir *Dir) (*os.File, error) {
-	return retryWindowsJournalOpen(windowsHeaderReadBackoff[:], func() (*os.File, error) {
-		return openChildFile(opDir, journalFileName, os.O_RDONLY, 0)
+func OpenChildFileRetry(
+	parent *Dir,
+	name string,
+	flags int,
+	mode fs.FileMode,
+	profile OpenRetryProfile,
+) (*os.File, error) {
+	var backoff []time.Duration
+	switch profile {
+	case OpenRetryShort:
+		backoff = windowsShortOpenBackoff[:]
+	case OpenRetryStandard:
+		backoff = windowsRenameBackoff[:]
+	default:
+		return OpenChildFile(parent, name, flags, mode)
+	}
+	return retryWindowsFileOpen(backoff, func() (*os.File, error) {
+		return OpenChildFile(parent, name, flags, mode)
 	}, time.Sleep)
 }
 
-// Reopening state.log right after compaction closes and renames it runs outside
-// normal dirLock scans and faces the same 10-200ms AV/indexer scan window as
-// rename, while keeping retries scoped to sharing/delete-pending races so
-// permanent ACL denials still fail immediately.
-func reopenJournalFile(opDir *Dir) (*os.File, error) {
-	return retryWindowsJournalOpen(windowsRenameBackoff[:], func() (*os.File, error) {
-		return openChildFile(opDir, journalFileName, os.O_RDWR, privateFileMode)
-	}, time.Sleep)
-}
-
-func retryWindowsJournalOpen(
+func retryWindowsFileOpen(
 	backoff []time.Duration,
 	attempt func() (*os.File, error),
 	wait func(time.Duration),
 ) (*os.File, error) {
 	f, err := attempt()
-	if !isTransientWindowsJournalOpenError(err) {
+	if !isTransientWindowsFileOpenError(err) {
 		return f, err
 	}
 	for _, delay := range backoff {
 		wait(delay)
 		f, err = attempt()
-		if !isTransientWindowsJournalOpenError(err) {
+		if !isTransientWindowsFileOpenError(err) {
 			return f, err
 		}
 	}
 	return nil, err
 }
 
-func isTransientWindowsJournalOpenError(err error) bool {
+func isTransientWindowsFileOpenError(err error) bool {
 	if err == nil || errors.Is(err, ErrUnsafeNamespace) {
 		return false
 	}

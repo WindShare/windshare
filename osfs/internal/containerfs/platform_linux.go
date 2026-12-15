@@ -1,6 +1,6 @@
 //go:build linux
 
-package output
+package containerfs
 
 import (
 	"errors"
@@ -41,7 +41,7 @@ func stablePublicationFilesystem(fsType uint32) bool {
 	}
 }
 
-func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
+func NativePublicationIdentity(file *os.File) (NativeObjectID, error) {
 	defer runtime.KeepAlive(file)
 	fd := int(file.Fd())
 	var volume unix.Statfs_t
@@ -64,13 +64,13 @@ func nativePublicationIdentity(file *os.File) (nativeObjectID, error) {
 	return linuxPublicationIdentity(volume.Fsid, &st), nil
 }
 
-func linuxPublicationIdentity(fsid unix.Fsid, st *unix.Statx_t) nativeObjectID {
+func linuxPublicationIdentity(fsid unix.Fsid, st *unix.Statx_t) NativeObjectID {
 	// statx may succeed with only a subset of the requested fields. Without
 	// birth time an unrelated file can inherit the same inode after deletion.
 	if st.Mask&publicationStatxMask != publicationStatxMask || st.Ino == 0 {
 		return ""
 	}
-	return formatNativeObjectID(fmt.Sprintf("linux:%x:%x:%x:%x", fsid.Val, st.Ino, st.Btime.Sec, st.Btime.Nsec))
+	return FormatNativeObjectID(fmt.Sprintf("linux:%x:%x:%x:%x", fsid.Val, st.Ino, st.Btime.Sec, st.Btime.Nsec))
 }
 
 func volatileFileNumbers(volume *unix.Statfs_t) bool {
@@ -81,22 +81,22 @@ func volatileFileNumbers(volume *unix.Statfs_t) bool {
 	return false
 }
 
-func resultIdentityFor(dir *Dir) (resultRootIdentity, error) {
+func DirPersistentIdentity(dir *Dir) (DirIdentity, error) {
 	// Query only a reserved result root. FAT drivers assign inode numbers
 	// dynamically, even when the directory on disk has never changed.
 	var stat unix.Statfs_t
 	err := unix.Fstatfs(int(dir.handle.Fd()), &stat)
 	runtime.KeepAlive(dir.handle)
 	if err != nil {
-		return resultRootIdentity{}, os.NewSyscallError("fstatfs", err)
+		return DirIdentity{}, os.NewSyscallError("fstatfs", err)
 	}
 	if volatileFileNumbers(&stat) {
-		return resultRootIdentity{Method: rootByMarker}, nil
+		return DirIdentity{Kind: DirIdentityVolatile}, nil
 	}
-	return numberedRootIdentity(dir.fileNumber), nil
+	return NumberedDirIdentity(dir.fileNumber), nil
 }
 
-func setDirModifiedTime(d *Dir, t time.Time) error {
+func SetDirModifiedTime(d *Dir, t time.Time) error {
 	if d == nil || d.handle == nil {
 		return fs.ErrClosed
 	}
@@ -110,7 +110,7 @@ func setDirModifiedTime(d *Dir, t time.Time) error {
 	return err
 }
 
-func setFileModifiedTime(handle *os.File, t time.Time) error {
+func SetFileModifiedTime(handle *os.File, t time.Time) error {
 	if handle == nil {
 		return fs.ErrClosed
 	}
@@ -130,8 +130,12 @@ func renameNoReplace(from int, old string, to int, name string) error {
 	return noReplaceError(unix.Renameat2(from, old, to, name, unix.RENAME_NOREPLACE))
 }
 
-func entryMatchesSpelling(parent *Dir, name string) (exact bool, resultErr error) {
-	fd, err := unix.Openat(int(parent.handle.Fd()), name, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+func EntryMatchesSpelling(parent *Dir, name string) (exact bool, resultErr error) {
+	parentFD, err := dirFD(parent)
+	if err != nil {
+		return false, err
+	}
+	fd, err := unix.Openat(parentFD, name, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	runtime.KeepAlive(parent.handle)
 	if err != nil {
 		return false, err

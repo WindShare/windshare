@@ -61,7 +61,7 @@ func TestPortableResumeKeepsDeliveryAfterPublicFileMoves(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer a.Close()
-			if err := a.BindDestination(ctx); err != nil {
+			if err := a.PrepareDestination(ctx); err != nil {
 				t.Fatal(err)
 			}
 			lookup, err := a.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -146,7 +146,7 @@ func runPortableResumeAcceptsMtimeDriftAndFlushesPause(t *testing.T, root string
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if err := a.BindDestination(ctx); err != nil {
+	if err := a.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := a.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())

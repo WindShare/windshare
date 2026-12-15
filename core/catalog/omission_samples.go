@@ -54,13 +54,16 @@ func (s *DirectoryOmissionSamples[Audit]) Retain(omission SourceOmission, audit 
 	index, _ := slices.BinarySearchFunc(samples, item, compareSampledOmissions[Audit])
 	samples = slices.Insert(samples, index, item)
 	if len(samples) > MaxDirectoryOmissionSamples {
-		// There are fewer valid reasons than slots, so a repeat always exists.
-		for i := len(samples) - 1; i > 0; i-- {
+		// Even if new causes eventually outnumber the slots, keep the
+		// earliest representatives in name order within the fixed budget.
+		evict := len(samples) - 1
+		for i := evict; i > 0; i-- {
 			if containsReason(samples[:i], samples[i].omission.Reason) {
-				samples = slices.Delete(samples, i, i+1)
+				evict = i
 				break
 			}
 		}
+		samples = slices.Delete(samples, evict, evict+1)
 	}
 	s.samples = samples
 }

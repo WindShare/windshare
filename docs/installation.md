@@ -16,6 +16,42 @@ Download `windshare-desktop-vX.Y.Z-windows-amd64.exe` from GitHub Releases, veri
 - If Explorer registration fails, Setup keeps the previous menu when possible. You can start WindShare immediately and rerun Setup to retry.
 - Uninstall from Windows Settings (**Installed apps**). Personal settings and SuperShare activation stay on this device. Reinstall the same channel under the same Windows user to keep the remaining activation time.
 
+## macOS desktop (macOS 13+)
+
+If you installed the release app with `install.sh`, [follow the migration steps](../desktop/README.md#switching-to-a-dmg) before copying **WindShare**. **WindShare Dev** can stay installed. The two apps share preferences and have separate SuperShare activations.
+
+1. In **Apple menu → About This Mac**, check the chip or processor. Download `windshare-desktop-vX.Y.Z-darwin-arm64.dmg` for Apple Silicon or `windshare-desktop-vX.Y.Z-darwin-amd64.dmg` for Intel from [GitHub Releases](https://github.com/WindShare/windshare/releases). The `-unnotarized.dmg` suffix marks builds without Apple notarization.
+2. Verify the image against `SHA256SUMS`, open it, drag **WindShare** to **Applications**, then eject the image. Launch WindShare from Applications.
+3. If macOS cannot verify the developer on first launch, confirm the source and checksum before using **System Settings → Privacy & Security → Open Anyway**. See [Apple’s guidance](https://support.apple.com/102445).
+
+To update a DMG installation, quit WindShare and replace the app in Applications. To uninstall, quit and move it to Trash. Both preserve your settings and any remaining SuperShare activation for the same macOS user and channel.
+
+The DMG installs no `windshare` launcher. To open a folder in the app from Terminal, run `open -a WindShare ./MyFolder`. The [`wind` CLI](#macos-and-linux-quick-install) installs separately.
+
+## Linux desktop packages
+
+Download the package for your architecture (`amd64` or `arm64`, built on Ubuntu 22.04 / glibc 2.35 for Ubuntu 22.04+, Debian 12+, and newer distributions) from GitHub Releases and verify it against `SHA256SUMS`:
+
+- Debian / Ubuntu `.deb`: `windshare-desktop-vX.Y.Z-linux-amd64.deb` or `windshare-desktop-vX.Y.Z-linux-arm64.deb`
+- Generic `.tar.gz` archive: `windshare-desktop-vX.Y.Z-linux-amd64.tar.gz` or `windshare-desktop-vX.Y.Z-linux-arm64.tar.gz`
+
+```sh
+# Debian / Ubuntu system install (top-level GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo)
+sudo apt install ./windshare-desktop-vX.Y.Z-linux-amd64.deb
+```
+
+```sh
+# Tarball install (current user, including XFCE Thunar and Nautilus Scripts fallback)
+tar -xzf windshare-desktop-vX.Y.Z-linux-amd64.tar.gz
+cd windshare-desktop && ./install.sh
+
+# Or system-wide from the tarball
+sudo ./install.sh --system
+```
+
+- If GNOME Files (Nautilus 43+) is already running after a `.deb` or `--system` install, run `nautilus -q` to load the new context menu. Uninstall any prior `--user` install before switching to a system install so `~/.local/share` does not shadow `/usr/share`.
+- Remove a `.deb` with `sudo apt remove windshare-desktop`. For tarballs, run the installed `uninstall.sh` (`sudo /usr/lib/windshare/uninstall.sh --system` or `~/.local/lib/windshare/release/uninstall.sh --user`).
+
 ## macOS and Linux (quick install)
 
 Download, SHA-256 verify against `SHA256SUMS`, install `wind` into `~/.local/bin`, and add it to your shell `PATH`:

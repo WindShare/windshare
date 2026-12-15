@@ -51,7 +51,7 @@ func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 	report := reports[0]
 	directory, _ := request.Directory.DirectoryID()
 	if report.Directory != directory || report.Attempt != request.AttemptID || report.Generation != request.Generation ||
-		report.DirectoryPath != root || report.Count != omitted || len(report.Samples) != catalog.MaxDirectoryOmissionSamples {
+		report.DirectoryPath != root || report.ParentHint != filepath.Base(root) || report.Count != omitted || len(report.Samples) != catalog.MaxDirectoryOmissionSamples {
 		t.Fatalf("omission report lost source identity or bounded accounting: %+v", report)
 	}
 	seen := map[string]bool{}

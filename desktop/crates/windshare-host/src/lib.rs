@@ -59,8 +59,8 @@ pub use model::{
     ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,
     ReceiveSelection, ReceiveSession, ReceiveSessionState, ReceiveTransfer, ReceiveTransferKind,
     ReceiveTransferState, RecoveryAction, RelayAvailability, RelayStatus, SelectedRoot, Selection,
-    SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState, Snapshot,
-    SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissions, StopReason,
+    SelectionCollision, SenderTrace, SenderTraceChange, Share, ShareState, SiblingConflictKind,
+    Snapshot, SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissions, StopReason,
     UnfinishedWork,
 };
 pub use preview::{

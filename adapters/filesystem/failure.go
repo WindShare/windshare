@@ -138,6 +138,10 @@ func projectDestinationBindingReason(reason osfs.OutputDestinationBindingReason)
 		return output.DestinationBindingInUse
 	case osfs.OutputDestinationBindingIO:
 		return output.DestinationBindingIO
+	case osfs.OutputDestinationBindingChanged:
+		return output.DestinationBindingChanged
+	case osfs.OutputDestinationBindingInvalidPath:
+		return output.DestinationBindingInvalidPath
 	default:
 		return 0
 	}

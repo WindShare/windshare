@@ -462,6 +462,18 @@ impl Language {
             (Self::SimplifiedChinese, Some("io")) => {
                 "保存目录发生磁盘读写错误，请检查磁盘或更换目录。"
             }
+            (Self::English, Some("changed")) => {
+                "The save folder changed before saving could start. Check the folder and try again."
+            }
+            (Self::SimplifiedChinese, Some("changed")) => {
+                "保存目录在准备写入前发生了变化，请检查目录后重试。"
+            }
+            (Self::English, Some("invalid_path")) => {
+                "The selected save path is not a valid folder name. Choose another folder."
+            }
+            (Self::SimplifiedChinese, Some("invalid_path")) => {
+                "所选保存路径名称无效，请重新选择目录。"
+            }
             (Self::English, _) => "Could not use the selected save folder. Choose another folder.",
             (Self::SimplifiedChinese, _) => "无法使用当前保存目录，请更换其他文件夹。",
         }

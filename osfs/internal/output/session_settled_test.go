@@ -256,7 +256,7 @@ func TestSessionRejectsTraverseOnlyDirectoryAdmissionAndZeroEntryKindMapper(t *t
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, 0xd1)
@@ -319,7 +319,7 @@ func openTestResultRootSession(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}

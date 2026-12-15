@@ -238,7 +238,7 @@ func TestTransferKeepsOutputAndConfirmedProgressAcrossFreshSession(t *testing.T)
 		t.Fatal(err)
 	}
 	defer output.Close()
-	if err := output.BindDestination(context.Background()); err != nil {
+	if err := output.PrepareDestination(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	rules, _ := transfer.NewSelectionRules(true, nil)
@@ -320,7 +320,7 @@ func openContinuationTransferOperation(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = output.Close() })
-	if err := output.BindDestination(t.Context()); err != nil {
+	if err := output.PrepareDestination(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)

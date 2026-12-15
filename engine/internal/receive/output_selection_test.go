@@ -22,6 +22,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/engine/internal/task"
+	"github.com/windshare/windshare/engine/output"
 )
 
 func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *testing.T) {
@@ -39,7 +40,7 @@ func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *test
 				t.Fatal(err)
 			}
 			defer authority.Close()
-			if err := authority.BindDestination(ctx); err != nil {
+			if err := authority.PrepareDestination(ctx); err != nil {
 				t.Fatalf("bind = %v", err)
 			}
 			var id receivecontract.OperationID
@@ -54,7 +55,7 @@ func TestResumeMissingOperationReportsDomainFailureBeforeShapeResolution(t *test
 				t.Fatalf("missing resume = %+v, %v; shape calls = %d", admission, err, resolver.calls)
 			}
 			observation := getObservation{observationState: &observationState{}}
-			if result := reportGetOutputAdmissionFailure(observation, err); result != stepLocalFailure ||
+			if result := reportGetOutputAdmissionFailure(observation, "", err); result != stepLocalFailure ||
 				observation.failureCode != FailureRetainedOutputMissing {
 				t.Fatalf("missing resume lost its failure code: %v, %v", result, observation.failureCode)
 			}
@@ -87,7 +88,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		t.Fatal(err)
 	}
 	defer authority.Close()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatalf("bind = %v", err)
 	}
 
@@ -130,7 +131,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 		},
 		session: sessionID,
 	}
-	step := reportGetOutputAdmissionFailure(observation, resolveErr)
+	step := reportGetOutputAdmissionFailure(observation, outDir, resolveErr)
 	stream.Close()
 
 	failure := observation.failureSnapshot()
@@ -161,7 +162,7 @@ func TestUnmatchedSelectionFailsBeforeCreatingOperationOrOutputArtifacts(t *test
 	}
 	reportGetOutputAdmissionFailure(getObservation{
 		observationState: &observationState{control: task.Control{Diagnostics: zeroStream.Sink()}},
-	}, resolveErr)
+	}, outDir, resolveErr)
 	zeroStream.Close()
 	for rec := range zeroStream.Records() {
 		if rec.Name() == "receive.selection_unmatched" && rec.Correlation().Get("protocol_session_id").Present() {
@@ -373,5 +374,68 @@ func TestCurrentProtocolSessionIDPrefersContinuationSession(t *testing.T) {
 	got := currentProtocolSessionID(sessionIDTransferDeps{sessionID: replaced}, nil)
 	if got != replaced {
 		t.Fatalf("currentProtocolSessionID = %x, want %x", got, replaced)
+	}
+}
+
+func TestLateDestinationBindingFailurePreservesDisplayRoot(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	outDir := filepath.Join(base, "deferred", "dest")
+
+	authority, err := (filesystem.FilesystemOutput{
+		RootPath: outDir, CreateRoot: true,
+	}).NewOutputAuthority(OutputConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authority.Close()
+	if err := authority.PrepareDestination(ctx); err != nil {
+		t.Fatalf("PrepareDestination: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "deferred")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("PrepareDestination created deferred output tree early: err=%v", err)
+	}
+
+	// Replace the deferred target with a regular file before SelectOperation.
+	if err := os.MkdirAll(filepath.Dir(outDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := &fixedGetShapeResolver{err: errors.New("late binding failure must stop before shape resolution")}
+	_, resolveErr := resolveGetOutputOperation(
+		ctx, authority, resolver, getReopenSelection(t, true, nil), OutputCreateOrResume, receivecontract.OperationID{},
+	)
+	diag, ok := output.FindDiagnostic(resolveErr)
+	if !ok || diag.Stage != output.FailureDestinationBinding || diag.DestinationBinding != output.DestinationBindingNotADirectory {
+		t.Fatalf("FindDiagnostic(%v) = (%+v, %t), want destination_binding/not_a_directory", resolveErr, diag, ok)
+	}
+
+	observation := getObservation{observationState: &observationState{}}
+	step := reportGetOutputAdmissionFailure(observation, outDir, resolveErr)
+	snap := observation.failureSnapshot()
+	if step != stepLocalFailure || snap.Destination != outDir {
+		t.Fatalf("step=%v snap=%+v, want stepLocalFailure with destination=%q", step, snap, outDir)
+	}
+	peerStop := peerSessionTerminalError(t, session.SessionStoppedCode)
+	enrichedStep, enriched := enrichPreparationFailure(step, snap, preparationFailureEvidence{
+		admissionErr: errReceiverP2PPathUnavailable,
+		peerStop:     peerStop,
+	})
+	if enrichedStep != stepLocalFailure || enriched.Destination != outDir {
+		t.Fatalf("enrichPreparationFailure overwrote late destination binding failure: step=%v failure=%+v", enrichedStep, enriched)
+	}
+	settled := settlePreparationFailure(enrichedStep, enriched, nil, cleanupErrors{})
+	settledFailure, ok := errors.AsType[Failure](settled.Err)
+	if !ok || settled.FailureClass != task.FailureLocal || settledFailure.Code != 0 ||
+		settledFailure.Destination != outDir || settled.Value.Recovery.ShareStop != ShareStopSender {
+		t.Fatalf("settlePreparationFailure masked late destination binding with share stop: class=%v stop=%v failure=%+v",
+			settled.FailureClass, settled.Value.Recovery.ShareStop, settledFailure)
+	}
+	if diag, ok := output.FindDiagnostic(settled.Err); !ok || diag.Stage != output.FailureDestinationBinding ||
+		diag.DestinationBinding != output.DestinationBindingNotADirectory {
+		t.Fatalf("settled error lost destination binding diagnostic: %+v (%t)", diag, ok)
 	}
 }

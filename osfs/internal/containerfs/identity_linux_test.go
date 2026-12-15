@@ -1,6 +1,6 @@
 //go:build linux
 
-package output
+package containerfs
 
 import (
 	"testing"
@@ -43,11 +43,11 @@ func TestLinuxPublicationIdentityRequiresInodeAndBirthTime(t *testing.T) {
 	st := unix.Statx_t{Mask: unix.STATX_INO | unix.STATX_BTIME, Ino: 42}
 	st.Btime = unix.StatxTimestamp{Sec: 10, Nsec: 100}
 	first := linuxPublicationIdentity(fsid, &st)
-	if !first.valid() {
+	if !first.Valid() {
 		t.Fatal("missing identity with both statx fields available")
 	}
 	st.Btime.Nsec++
-	if next := linuxPublicationIdentity(fsid, &st); !next.valid() || next == first {
+	if next := linuxPublicationIdentity(fsid, &st); !next.Valid() || next == first {
 		t.Fatal("recycled inode retained its previous identity")
 	}
 	for _, field := range []uint32{unix.STATX_INO, unix.STATX_BTIME} {

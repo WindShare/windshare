@@ -24,7 +24,7 @@ Make targets build [`cmd/windshare-host`](../cmd/windshare-host/) (`c-shared`) a
 | `make desktop-preview DESKTOP_CARGO_ARGS='--features motion-profile'` | Writes CPU `layout`/`prepaint`/`paint`, presentation-interval, and share-phase CSV samples (not GPU completion timing) to `windshare-motion-<pid>.csv` in the OS temp dir or `WINDSHARE_MOTION_PROFILE` ([`profiling/mod.rs`](crates/windshare-desktop/src/profiling/mod.rs)). |
 | `make desktop-check`, `make sloc` | Runs Rust formatting, Clippy, desktop/host ABI tests, build checks, and source-size limits. |
 
-`make desktop-package` defaults to the development channel with the release build profile. Linux and macOS development tarballs reuse a filename per platform, architecture and profile. Set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_PACKAGE_VERSION=X.Y.Z` for versioned tarballs.
+`make desktop-package` defaults to the development channel with the release build profile. Development archives and `.deb` packages reuse a stable filename per platform, architecture and profile. For Linux or macOS releases set `WINDSHARE_INSTALL_CHANNEL=release` and `WINDSHARE_RELEASE_VERSION=vX.Y.Z` (or `WINDSHARE_PACKAGE_VERSION=X.Y.Z` for local builds).
 
 ## Windows installation
 
@@ -51,7 +51,7 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 
 ## Linux installation
 
-`make desktop-package` produces a tarball (`install.sh` / `uninstall.sh`) and, when `dpkg-deb` is installed, a `.deb` package.
+`make desktop-package` produces a tarball (`install.sh` / `uninstall.sh`) and, when `dpkg-deb` is installed, a `.deb` package (`windshare-desktop-vX.Y.Z-linux-{amd64,arm64}.{deb,tar.gz}` for release builds). Stamped releases (`WINDSHARE_RELEASE_VERSION=vX.Y.Z`) require `dpkg-deb` and `dpkg-shlibdeps`. CI and Release build inside the Ubuntu 22.04 (`glibc 2.35`) baseline container (`scripts/ci/linux/desktop/run-in-container.sh`; pass `--clean-room` to isolate caches and target artifacts, or set `WINDSHARE_LINUX_DESKTOP_DOCKER_HOST_NETWORK=1` for host loopback proxies; explicit `GOPROXY`/`GOSUMDB` and `CARGO_SOURCE_*`/`CARGO_REGISTRIES_*` mirror variables are forwarded) so packages run across Ubuntu 22.04+, Debian 12+, and newer distributions.
 
 - System install (`.deb` or `sudo ./install.sh --system`): installs binaries under `/usr/lib/windshare` (or `windshare-dev`), top-level GNOME Files (Nautilus 43+) extension (`libwindshare-nautilus.so` symlinked into `nautilus/extensions-4`, `libnautilus-extension-4`), KDE Dolphin top-level Service Menu (Plasma 5 & 6), Cinnamon Nemo Action, desktop entry, and `hicolor` icons; does not configure XFCE Thunar (use current-user `./install.sh` for Thunar or older Nautilus). If Nautilus 43+ is already running, restart it with `nautilus -q` to pick up the extension; uninstall any prior `--user` install first so `~/.local/share` does not shadow `/usr/share`.
 - Current-user install (`./install.sh`): installs under `~/.local/lib/windshare/<channel>` with KDE Dolphin Service Menu, Cinnamon Nemo Action, XFCE Thunar Custom Action (preserving system defaults from `/etc/xdg/Thunar/uca.xml`), and a GNOME Nautilus Script fallback (under **Scripts**, including GNOME 42 and earlier) when no system Nautilus extension is installed.
@@ -62,10 +62,37 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 
 `make desktop-package` requires macOS 13.0+ and Xcode Command Line Tools (`install_name_tool`, `iconutil`, `plutil`, `codesign`), and produces a tarball containing `WindShare.app` (or `WindShare Dev.app`), `install.sh`, and `uninstall.sh`. Signing is ad hoc when `WINDSHARE_MACOS_SIGN_IDENTITY` is unset, blank, or `-`. Any other identity enables hardened runtime and timestamping. Signing failures stop the build.
 
-- Run `./install.sh` for `~/Applications` and `~/.local/bin`, or `sudo ./install.sh --system` for `/Applications` and `/usr/local/bin`. Both refresh Finder Services and warn about another installation of the same channel.
+To build a [drag-and-drop image](../docs/installation.md#macos-desktop-macos-13) for the current Mac without Apple distribution credentials:
+
+```sh
+export WINDSHARE_INSTALL_CHANNEL=release WINDSHARE_RELEASE_VERSION=v1.2.3
+make desktop-package
+node desktop/install/macos/dmg.mjs release dist/desktop dist/desktop unnotarized
+```
+
+The app and host library must have the same CPU architecture. Keep one matching archive per input directory. The unnotarized DMG preserves the app signature.
+
+Both commands write a `.sha256` file per artifact by default. To use a manifest, set `WINDSHARE_DESKTOP_CHECKSUM_MANIFEST` for both commands. A shared output directory keeps the archive and DMG in the same manifest. For [notarized distribution](../docs/validation.md#release-workflow), pass `notarized` and supply the five Apple inputs only to the DMG command.
+
+If notarization times out, rerun the same command with the original archive and output directory. Only the three notary inputs are needed to resume. The signed image and receipt stay in `.<image-name>.notary/` until completion. If the archive changed or the receipt is missing, check `notarytool history` before moving that directory aside for a fresh submission.
+
+GitHub Releases publish one DMG per Mac architecture. Use the local tarball if you need the `windshare` (release) or `windshare-dev` (development) desktop launcher.
+
+| Scope | App folder | Launcher folder | Channel directory |
+|---|---|---|---|
+| User | `~/Applications` | `~/.local/bin` | `~/Library/Application Support/windshare/<channel>` |
+| System | `/Applications` | `/usr/local/bin` | `/Library/Application Support/windshare/<channel>` |
+
+- Run `./install.sh` for the current user or `sudo ./install.sh --system` for all users. Both refresh Finder Services and warn about another installation of the same channel.
 - Re-run to upgrade or recover an interrupted install in the same scope. The installer verifies the staged bundle before replacement. If files changed during recovery, it preserves the backups and reports their locations. Move an unrecognized or modified same-name app aside first. A conflicting `windshare` or `windshare-dev` command is kept and only the launcher is skipped.
-- For early development installs with `install-meta.sh` and no `receipt`, move the app, its channel directory under `Library/Application Support/windshare/`, and the original WindShare launcher aside once before installing. Leave custom commands, settings and `desktop/` activation data in place.
-- Run the installed `uninstall.sh` in `~/Library/Application Support/windshare/<channel>` (system scope uses `/Library` and `sudo`). It removes only matching managed components, including a leftover launcher after the app was trashed. Settings are preserved.
+- For installs made with this version, run `uninstall.sh` in the channel directory (use `sudo` for system installs). It removes the records and any app or launcher matching the receipt, preserving preferences and SuperShare activation.
+
+### Switching to a DMG
+
+Quit the app and remove only the script installation of the same channel before copying the DMG app. **WindShare Dev** (`development`) and **WindShare** (`release`) can coexist. Avoid older user uninstallers, which can erase activation even if another copy exists.
+
+- If the channel directory contains a `receipt`, run the uninstaller from a **current tarball of that channel**. Use `./uninstall.sh --user` or `sudo ./uninstall.sh --system` for the corresponding scope.
+- Without a receipt or current tarball, move aside only the old app, its original launcher and its channel directory. Leave custom commands and `windshare/desktop/` intact. This also applies to early `install-meta.sh` installs before rerunning `install.sh`.
 
 ## Behavior
 
@@ -76,7 +103,7 @@ Release and development builds use separate directories under `%LOCALAPPDATA%\Pr
 - **Sharing network**: Preferences shows the current relay selection and official relay account. Automatic selection supplements enabled custom relays with the built-in network. Choose **Custom relays only** to limit sharing to your selection. From **Choose relays**, add a relay or change the receiver website. Account-enabled services offer **Sign in to this service**. Match the device code in your browser to authorize this relay. Node owners can still pair through the management console. A blocked share can retry with saved settings.
 - **Official relay account**: First use sets up the account on this device. Set a username and password to use its allowance on another device, or sign in to an existing account for new shares. In **View account**, set a nickname once every 30 days or verify a new email address.
 - **Preferences and navigation**: Persists appearance (`system`, `light`, `dark`), language (`system`, `en`, `zh-CN`), share animation (`whirl`, `paper`), and notifications (`enabled`, `disabled`) under `windshare/desktop/` in the OS config directory; `--preview` also toggles transfer details. `Ctrl+N` starts a new share, `Ctrl+K` searches shares, `Esc` closes overlays, and controls support `Tab` and `Enter`/`Space`.
-- **SuperShare**: Clicking the top-left logo opens `SuperShare` with local payment confirmation and online code redemption. At build time, `WINDSHARE_SUPERSHARE_ORIGIN` overrides the default HTTPS origin (`https://donate.ourworld.top`). An empty value disables redemption. Default runs persist activation under `windshare/desktop/<channel>/supershare` in the local app data directory. One-month activations expire locally after 30 days. Windows preserves user data on uninstall. On Linux and macOS, removing a user installation clears activation only if no system installation of the same channel remains. `--preview` keeps SuperShare in memory and adds local redemption fixtures (`SUPER-PREVIEW` succeeds, `OFFLINE-PREVIEW` shows a connection error, other codes fail; see [`supershare/state.rs`](crates/windshare-desktop/src/supershare/state.rs)).
+- **SuperShare**: Clicking the top-left logo opens `SuperShare` with local payment confirmation and online code redemption. At build time, `WINDSHARE_SUPERSHARE_ORIGIN` overrides the default HTTPS origin (`https://donate.ourworld.top`). An empty value disables redemption. Default runs persist activation under `windshare/desktop/<channel>/supershare` in the local app data directory. One-month activations expire locally after 30 days. Windows and macOS preserve settings and activation on uninstall. Linux clears activation when removing a user installation without a system copy of the same channel. `--preview` keeps SuperShare in memory and adds local redemption fixtures (`SUPER-PREVIEW` succeeds, `OFFLINE-PREVIEW` shows a connection error, other codes fail; see [`supershare/state.rs`](crates/windshare-desktop/src/supershare/state.rs)).
 - **Preview (`--preview`)**: `--share-delay-ms=<ms>` adjusts simulated share latency with local fixtures and no network or payment requests.
 - **Logs and shutdown**: Rotating desktop and host logs write asynchronously via bounded queues under `WindShare/logs` in the OS cache directory ([`logging/`](crates/windshare-desktop/src/logging/), [`diaglog/`](../internal/diaglog/)); unavailable log storage does not prevent sharing. [Desktop diagnostics](../docs/diagnostics.md#desktop-diagnostics) covers browser and sender capture. `WINDSHARE_TRACE=1` arms sender trace at launch and `RUST_LOG` controls Rust traces. Closing with unfinished shares or setup prompts to keep running or stop shares and quit, joining the engine off the UI thread.
 

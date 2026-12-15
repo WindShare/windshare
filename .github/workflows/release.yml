@@ -11,6 +11,14 @@ on:
         description: Root module version (vX.Y.Z)
         required: true
         type: string
+      macos_distribution:
+        description: macOS distribution (unnotarized images may be blocked on first launch)
+        required: true
+        type: choice
+        default: notarized
+        options:
+          - notarized
+          - unnotarized
 
 permissions:
   contents: read
@@ -18,6 +26,7 @@ permissions:
 env:
   GOTOOLCHAIN: local
   GOWORK: "off"
+  MACOS_DISTRIBUTION: ${{ inputs.macos_distribution }}
 
 jobs:
   release:
@@ -40,6 +49,25 @@ jobs:
         run: |
           bash scripts/ci/release-ref.tests.sh
           bash scripts/ci/release-workflow.tests.sh
+      # Only the presence check reaches this runner. Fail before starting the platform builds.
+      - name: Check macOS distribution requirements
+        env:
+          HAS_NOTARY_INPUTS: >-
+            ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' &&
+                secrets.MACOS_CERTIFICATE_PASSWORD != '' &&
+                secrets.MACOS_NOTARY_KEY_BASE64 != '' &&
+                secrets.MACOS_NOTARY_KEY_ID != '' &&
+                secrets.MACOS_NOTARY_ISSUER_ID != '' }}
+        run: |
+          case "$MACOS_DISTRIBUTION" in
+            notarized)
+              if [[ "$HAS_NOTARY_INPUTS" != true ]]; then
+                echo '::error::Configure all five Apple signing and notarization secrets or explicitly select unnotarized.' >&2
+                exit 1
+              fi ;;
+            unnotarized) echo '::notice::Publishing macOS images without Apple notarization.' ;;
+            *) echo '::error::Invalid macOS distribution.' >&2; exit 1 ;;
+          esac
       - id: release
         name: Bind version to a default-branch revision
         env:
@@ -221,7 +249,7 @@ jobs:
     needs: [release, cli-binaries]
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &macos-runners
         include:
           - arch: arm64
             runner: macos-15
@@ -527,6 +555,234 @@ jobs:
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
 
+  desktop-macos-build:
+    name: Build macOS desktop archive (${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix: *macos-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: release-desktop-macos-build-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env: &macos-release-env
+      ARCH: ${{ matrix.arch }}
+      RELEASE_COMMIT_SHA: ${{ needs.release.outputs.commit_sha }}
+      WINDSHARE_INSTALL_CHANNEL: release
+      WINDSHARE_RELEASE_VERSION: ${{ needs.release.outputs.version }}
+      WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-macos-${{ matrix.arch }}
+    steps:
+      - &macos-checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - &macos-check-sha
+        name: Verify exact clean checkout
+        env:
+          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - &macos-node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Prepare Rust desktop toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Verify pinned provider source projection
+        run: go run ./scripts/ci/_piondeps
+      - name: Build macOS application archive
+        env:
+          WINDSHARE_DESKTOP_OUT: ${{ runner.temp }}/macos-app
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+          GOENV: 'off'
+          CARGO_BUILD_JOBS: '2'
+        run: node desktop/package.mjs release rustup run stable cargo
+      # Keep intermediates outside publish's release-* selection. Retrying a failed
+      # notarization should reuse the same app without rebuilding Go and Rust.
+      - name: Check archive for the requested CPU
+        working-directory: ${{ runner.temp }}/macos-app
+        run: |
+          set -euo pipefail
+          test -f "windshare-desktop-$WINDSHARE_RELEASE_VERSION-darwin-$ARCH.tar.gz"
+          shasum -a 256 -c "$WINDSHARE_DESKTOP_CHECKSUM_MANIFEST"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-app-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/macos-app/*.tar.gz
+            ${{ runner.temp }}/macos-app/SHA256SUMS-desktop-macos-${{ matrix.arch }}
+          compression-level: 0
+          if-no-files-found: error
+
+  desktop-macos-image:
+    name: Prepare macOS disk image (${{ matrix.arch }})
+    needs: [release, desktop-macos-build]
+    strategy:
+      fail-fast: false
+      matrix: *macos-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: release-desktop-macos-image-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env: *macos-release-env
+    steps:
+      - *macos-checkout
+      - *macos-check-sha
+      - *macos-node
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-app-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-app
+      - name: Create unnotarized macOS disk image
+        if: inputs.macos_distribution == 'unnotarized'
+        run: node desktop/install/macos/dmg.mjs release "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/macos-image" "$MACOS_DISTRIBUTION"
+      - name: Sign macOS disk image and submit to Apple
+        if: inputs.macos_distribution == 'notarized'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: node desktop/install/macos/notary-release.mjs submit "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/macos-image"
+      # Keep this checkpoint outside publish's release-* selection. Export only the image and
+      # its submission receipt (or the final checksum for explicitly unnotarized releases).
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-image-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/macos-image/*.dmg
+            ${{ runner.temp }}/macos-image/submission.json
+            ${{ runner.temp }}/macos-image/SHA256SUMS-desktop-macos-${{ matrix.arch }}
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+  desktop-macos:
+    name: Complete and verify macOS disk image (${{ matrix.arch }})
+    needs: [release, desktop-macos-image]
+    strategy:
+      fail-fast: false
+      matrix: *macos-runners
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    concurrency:
+      group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    env: *macos-release-env
+    steps:
+      - *macos-checkout
+      - *macos-check-sha
+      - *macos-node
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ inputs.macos_distribution == 'notarized' && 'macos-submission' || 'release-assets' }}
+      - name: Wait for original Apple submission and staple the ticket
+        if: inputs.macos_distribution == 'notarized'
+        env:
+          MACOS_NOTARY_KEY_BASE64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: node desktop/install/macos/notary-release.mjs complete "$RUNNER_TEMP/macos-submission" "$RUNNER_TEMP/release-assets"
+      - name: Smoke-test mounted macOS disk image and copied application
+        run: bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$MACOS_DISTRIBUTION"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-macos-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/release-assets/*.dmg
+            ${{ runner.temp }}/release-assets/SHA256SUMS-desktop-macos-${{ matrix.arch }}
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Linux desktop packages (${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    concurrency:
+      group: release-desktop-linux-${{ matrix.arch }}-${{ needs.release.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify exact clean checkout
+        env:
+          EXPECTED_SHA: ${{ needs.release.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Prepare Rust desktop toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Verify pinned provider source projection
+        run: go run ./scripts/ci/_piondeps
+      # Build the shipped Linux desktop .deb and .tar.gz cleanly inside the Ubuntu 22.04
+      # baseline container without shared Cargo caches before running installation smoke tests.
+      - name: Package Linux desktop .deb and .tar.gz
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          LINUX_ARCH: ${{ matrix.arch }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: |
+          set -euo pipefail
+          WINDSHARE_INSTALL_CHANNEL=release \
+          WINDSHARE_RELEASE_VERSION="$RELEASE_VERSION" \
+          WINDSHARE_DESKTOP_OUT="$WINDSHARE_RELEASE_ASSETS" \
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST="SHA256SUMS-desktop-linux-$LINUX_ARCH" \
+          GOENV=off \
+          CARGO_BUILD_JOBS=2 \
+            bash scripts/ci/linux/desktop/run-in-container.sh --clean-room \
+            node desktop/package.mjs release rustup run stable cargo
+      - name: Smoke-test packaged Linux desktop .deb and .tar.gz
+        env:
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          LINUX_ARCH: ${{ matrix.arch }}
+          WINDSHARE_RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: >-
+          bash scripts/ci/linux/desktop/smoke-installer.sh
+          --assets-dir "$WINDSHARE_RELEASE_ASSETS"
+          --arch "$LINUX_ARCH"
+          --channel release
+          --profile release
+          --version "$RELEASE_VERSION"
+          --deb-images ubuntu:22.04,ubuntu:24.04,debian:12
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+
   publish:
     name: Publish immutable tag and verified artifacts
     needs:
@@ -540,6 +796,8 @@ jobs:
       - relay-binaries
       - cloudflare-bundle
       - desktop-windows
+      - desktop-macos
+      - desktop-linux
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -586,6 +844,8 @@ jobs:
           (cd "$ASSET_ROOT/release-relay-linux-arm64" && sha256sum -c SHA256SUMS-relay-linux-arm64)
           (cd "$ASSET_ROOT/release-cloudflare" && sha256sum -c SHA256SUMS-cloudflare)
           (cd "$ASSET_ROOT/release-desktop-windows-amd64" && sha256sum -c SHA256SUMS-desktop-windows-amd64)
+          (cd "$ASSET_ROOT/release-desktop-linux-amd64" && sha256sum -c SHA256SUMS-desktop-linux-amd64)
+          (cd "$ASSET_ROOT/release-desktop-linux-arm64" && sha256sum -c SHA256SUMS-desktop-linux-arm64)
           packaged_sha="$(sha256sum "$ASSET_ROOT/release-cli/windshare-$RELEASE_VERSION-source.zip" | cut -d ' ' -f 1)"
           test "$packaged_sha" = "$LINUX_VERIFY_SHA"
           test "$packaged_sha" = "$WINDOWS_VERIFY_SHA"
@@ -603,8 +863,15 @@ jobs:
           relay_arm64="wsrelay-$RELEASE_VERSION-linux-arm64.tar.gz"
           cloudflare_bundle="windshare-cloudflare-$RELEASE_VERSION.tar.gz"
           desktop_windows_amd64="windshare-desktop-$RELEASE_VERSION-windows-amd64.exe"
+          desktop_linux_amd64_deb="windshare-desktop-$RELEASE_VERSION-linux-amd64.deb"
+          desktop_linux_amd64_tar="windshare-desktop-$RELEASE_VERSION-linux-amd64.tar.gz"
+          desktop_linux_arm64_deb="windshare-desktop-$RELEASE_VERSION-linux-arm64.deb"
+          desktop_linux_arm64_tar="windshare-desktop-$RELEASE_VERSION-linux-arm64.tar.gz"
 
           mkdir -p "$PUBLISH_ROOT"
+          source scripts/ci/macos/dmg-assets.sh
+          macos_names="$(stage_macos_dmgs "$ASSET_ROOT" "$PUBLISH_ROOT" "$RELEASE_VERSION" "$MACOS_DISTRIBUTION")"
+          mapfile -t macos_assets <<< "$macos_names"
           for name in "${cli_assets[@]}"; do
             cp -- "$ASSET_ROOT/release-cli/$name" "$PUBLISH_ROOT/$name"
           done
@@ -612,11 +879,25 @@ jobs:
           cp -- "$ASSET_ROOT/release-relay-linux-arm64/$relay_arm64" "$PUBLISH_ROOT/$relay_arm64"
           cp -- "$ASSET_ROOT/release-cloudflare/$cloudflare_bundle" "$PUBLISH_ROOT/$cloudflare_bundle"
           cp -- "$ASSET_ROOT/release-desktop-windows-amd64/$desktop_windows_amd64" "$PUBLISH_ROOT/$desktop_windows_amd64"
+          cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_deb" "$PUBLISH_ROOT/$desktop_linux_amd64_deb"
+          cp -- "$ASSET_ROOT/release-desktop-linux-amd64/$desktop_linux_amd64_tar" "$PUBLISH_ROOT/$desktop_linux_amd64_tar"
+          cp -- "$ASSET_ROOT/release-desktop-linux-arm64/$desktop_linux_arm64_deb" "$PUBLISH_ROOT/$desktop_linux_arm64_deb"
+          cp -- "$ASSET_ROOT/release-desktop-linux-arm64/$desktop_linux_arm64_tar" "$PUBLISH_ROOT/$desktop_linux_arm64_tar"
 
           (
             cd "$PUBLISH_ROOT"
             mapfile -t sorted_assets < <(
-              printf '%s\n' "${cli_assets[@]}" "$relay_amd64" "$relay_arm64" "$cloudflare_bundle" "$desktop_windows_amd64" | LC_ALL=C sort
+              printf '%s\n' \
+                "${cli_assets[@]}" \
+                "$relay_amd64" \
+                "$relay_arm64" \
+                "$cloudflare_bundle" \
+                "$desktop_windows_amd64" \
+                "${macos_assets[@]}" \
+                "$desktop_linux_amd64_deb" \
+                "$desktop_linux_amd64_tar" \
+                "$desktop_linux_arm64_deb" \
+                "$desktop_linux_arm64_tar" | LC_ALL=C sort
             )
             sha256sum "${sorted_assets[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
@@ -647,6 +928,9 @@ jobs:
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-${{ needs.release.outputs.version }}-*.zip
             ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.exe
+            ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.dmg
+            ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.deb
+            ${{ runner.temp }}/publish-assets/windshare-desktop-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/wsrelay-${{ needs.release.outputs.version }}-*.tar.gz
             ${{ runner.temp }}/publish-assets/windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz
             ${{ runner.temp }}/publish-assets/SHA256SUMS
@@ -691,7 +975,7 @@ jobs:
             assets+=("$ASSET_ROOT/windshare-network.json")
           fi
           gh release create "$RELEASE_VERSION" --verify-tag --title "WindShare $RELEASE_VERSION" \
-            --notes 'Includes the Windows desktop installer (amd64, with Explorer integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. Follow docs/installation.md for installation.' \
+            --notes "Includes the Windows desktop installer (amd64, with Explorer integration), macOS desktop disk images ($MACOS_DISTRIBUTION .dmg for Apple Silicon and Intel), Linux desktop packages (.deb and .tar.gz for amd64 and arm64, with GNOME Nautilus 43+, KDE Dolphin, Cinnamon Nemo, and XFCE Thunar integration), standalone wind CLI archives for macOS, Linux, and Windows (amd64 and arm64), standalone Linux wsrelay server archives (amd64 and arm64), the prebuilt Cloudflare relay deployment bundle, the complete source bundle with pinned Pion dependencies, a unified SHA256SUMS manifest, and a Sigstore build provenance attestation bundle. See [Installation and first launch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$RELEASE_VERSION/docs/installation.md)." \
             "${assets[@]}"
 
   homebrew-tap:

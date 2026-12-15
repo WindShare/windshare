@@ -163,8 +163,8 @@ func createNativeResumeOperation(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
-		t.Fatalf("BindDestination() = %v", err)
+	if err := authority.PrepareDestination(ctx); err != nil {
+		t.Fatalf("PrepareDestination() = %v", err)
 	}
 	lookup, err := authority.SelectOperation(ctx, selection, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind != output.OutputLookupCreateReady || lookup.Reservation == nil {
@@ -504,9 +504,9 @@ func openRunningConflictedNativeOperation(
 		_ = authority.Close()
 		t.Fatal(err)
 	}
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		_ = authority.Close()
-		t.Fatalf("BindDestination() = %v", err)
+		t.Fatalf("PrepareDestination() = %v", err)
 	}
 	lookup, err := authority.SelectOperation(ctx, selection, receivecontract.AutomaticOperation())
 	if err != nil || lookup.Kind != output.OutputLookupCreateReady || lookup.Reservation == nil {
@@ -683,7 +683,7 @@ func TestFilesystemSelectOperationReportsBlockingOperationID(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = contender.Close() })
-	if err := contender.BindDestination(ctx); err != nil {
+	if err := contender.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	runningLookup, err := contender.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -709,7 +709,7 @@ func TestFilesystemSelectOperationReportsBlockingOperationID(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reopener.Close() })
-	if err := reopener.BindDestination(ctx); err != nil {
+	if err := reopener.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	attentionLookup, err := reopener.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())

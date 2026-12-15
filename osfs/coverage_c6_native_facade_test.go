@@ -41,7 +41,7 @@ func TestCoverageC6OutputAuthorityProjectsLeaseAndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := contender.BindDestination(ctx); err != nil {
+	if err := contender.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := contender.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -61,7 +61,7 @@ func TestCoverageC6OutputAuthorityProjectsLeaseAndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopener.BindDestination(ctx); err != nil {
+	if err := reopener.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reopenedLookup, err := reopener.SelectOperation(ctx, intent.SelectionSpec(), receivecontract.AutomaticOperation())
@@ -141,7 +141,7 @@ func TestCoverageC6OutputAuthorityRejectsZeroArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer authority.Close()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)
@@ -163,8 +163,8 @@ func TestCoverageC6OutputAuthorityRejectsZeroArtifact(t *testing.T) {
 	if _, err := lookup.Create(ctx, receivecontract.ArtifactSpec{}); !errors.Is(err, transfer.ErrInvalidOutputBinding) {
 		t.Fatalf("zero artifact creation = %v, want invalid binding", err)
 	}
-	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
-		t.Fatalf("rejected artifact created output entries: %v, %v", entries, err)
+	if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected artifact created destination root or entries: err=%v", err)
 	}
 }
 
@@ -175,7 +175,7 @@ func reserveTestOperation(
 ) *OutputOperation {
 	t.Helper()
 	ctx := context.Background()
-	if err := authority.BindDestination(ctx); err != nil {
+	if err := authority.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	rules, err := transfer.NewSelectionRules(true, nil)

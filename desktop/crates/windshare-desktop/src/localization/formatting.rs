@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::model::ShareError;
-use std::{borrow::Cow, fmt::Write as _, time::Duration};
+use std::{borrow::Cow, time::Duration};
 
 #[cfg(test)]
 #[path = "formatting_tests.rs"]
@@ -276,72 +276,6 @@ impl Language {
             (Self::SimplifiedChinese, None) => {
                 "无法直接分享磁盘或文件系统根目录。请选择其中的文件或文件夹。".into()
             }
-        }
-    }
-
-    pub fn source_omissions_notice(self, omissions: &windshare_host::SourceOmissions) -> String {
-        let count = omissions.count;
-        let header = match self {
-            Self::English => format!(
-                "{count} {} skipped so far",
-                if count == 1 { "item" } else { "items" }
-            ),
-            Self::SimplifiedChinese => format!("目前已跳过 {count} 项"),
-        };
-        if omissions.preview.is_empty() {
-            return header;
-        }
-        let separator = match self {
-            Self::English => ", ",
-            Self::SimplifiedChinese => "、",
-        };
-        let examples: Vec<String> = omissions
-            .preview
-            .iter()
-            .map(|example| self.omission_example(example))
-            .collect();
-        let remaining = omissions.remaining_count();
-        let mut notice = format!("{header} · {}", examples.join(separator));
-        if remaining > 0 {
-            match self {
-                Self::English => {
-                    let _ = write!(notice, ", +{remaining} more");
-                }
-                Self::SimplifiedChinese => {
-                    let _ = write!(notice, "，另有 {remaining} 项");
-                }
-            }
-        }
-        notice
-    }
-
-    fn omission_example(self, example: &windshare_host::SourceOmission) -> String {
-        use windshare_host::SourceOmissionCause as Cause;
-
-        let name = if matches!(example.cause, Cause::UnrepresentableName) {
-            sanitize_invalid_catalog_name(&example.name)
-        } else {
-            sanitize_display_text(&example.name)
-        };
-        let (english, chinese) = match &example.cause {
-            Cause::NameCollision { conflicting_name } => {
-                let other = sanitize_display_text(conflicting_name);
-                return match self {
-                    Self::English => format!("“{name}” and “{other}” (name conflict)"),
-                    Self::SimplifiedChinese => format!("“{name}”与“{other}”名称冲突"),
-                };
-            }
-            Cause::AccessDenied => ("access denied", "无访问权限"),
-            Cause::CloudPlaceholder => ("cloud-only", "仅存云端"),
-            Cause::SymbolicLink => ("symbolic link", "符号链接"),
-            Cause::ReparsePoint => ("reparse point", "重解析点"),
-            Cause::SpecialFile => ("special file", "特殊文件"),
-            Cause::UnrepresentableName => ("unsupported name", "名称不受支持"),
-            Cause::Unknown => ("unavailable", "不可用"),
-        };
-        match self {
-            Self::English => format!("{name} ({english})"),
-            Self::SimplifiedChinese => format!("{name}（{chinese}）"),
         }
     }
 

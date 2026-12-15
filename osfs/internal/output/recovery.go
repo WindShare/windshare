@@ -12,6 +12,7 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 type RecoveryListStatus uint8
@@ -140,19 +141,19 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 	if rootPath == "" || !filepath.IsAbs(rootPath) {
 		return RecoveryInventory{}, transfer.ErrInvalidOutputBinding
 	}
-	root, _, err := OpenContainer(filepath.Clean(rootPath), false)
+	root, err := containerfs.OpenExistingContainer(filepath.Clean(rootPath))
 	if err != nil {
 		return RecoveryInventory{}, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
 	}
 	defer root.Close()
 
-	dirLock, err := acquireDirLock(root)
+	dirLock, err := containerfs.AcquireDirLock(root)
 	if err != nil {
 		return RecoveryInventory{}, DiagnoseFailure(FailureInventory, err)
 	}
 	defer dirLock.Close()
 
-	ctrlDir, err := openChildDir(root, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(root, ControlDirName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return RecoveryInventory{status: RecoveryListReady}, nil
 	}
@@ -164,7 +165,7 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 	}
 	defer ctrlDir.Close()
 
-	names, err := readDirNames(ctrlDir)
+	names, err := containerfs.ReadDirNames(ctrlDir)
 	if err != nil {
 		return RecoveryInventory{}, DiagnoseFailure(FailureInventory, err)
 	}
@@ -181,7 +182,7 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 			unknownEntries = true
 			continue
 		}
-		opDir, err := openChildDir(ctrlDir, name)
+		opDir, err := containerfs.OpenChildDir(ctrlDir, name)
 		if err != nil {
 			unknownEntries = true
 			continue
@@ -213,8 +214,8 @@ func ListOperations(ctx context.Context, rootPath string) (RecoveryInventory, er
 	}, nil
 }
 
-func inspectOperationDir(root *Dir, opID receivecontract.OperationID, opDir *Dir) (RecoverySummary, bool) {
-	lock, _, lockErr := acquireLockFile(opDir, taskLockFileName, true)
+func inspectOperationDir(root *containerfs.Dir, opID receivecontract.OperationID, opDir *containerfs.Dir) (RecoverySummary, bool) {
+	lock, _, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
 	if lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
 		// Without proving task.lock is idle (or absent under dirLock), another
 		// writer may still be mutating or compacting state.log, or the lease
@@ -461,7 +462,7 @@ func DiscardOperation(
 	if rootPath == "" || !filepath.IsAbs(rootPath) {
 		return RecoverySummary{}, transfer.ErrInvalidOutputBinding
 	}
-	root, _, err := OpenContainer(filepath.Clean(rootPath), false)
+	root, err := containerfs.OpenExistingContainer(filepath.Clean(rootPath))
 	if err != nil {
 		return RecoverySummary{}, diagnoseDestinationBindingFailure(bindingStepOpenContainer, err)
 	}
@@ -475,17 +476,17 @@ func DiscardOperation(
 	// verification, handle release, and directory removal so no concurrent
 	// get or resume retry can reopen opID or observe a half-removed
 	// .windshare-tmp directory.
-	dirLock, lockErr := acquireDirLock(root)
+	dirLock, lockErr := containerfs.AcquireDirLock(root)
 	if lockErr != nil {
 		return RecoverySummary{}, DiagnoseFailure(FailureOpen, lockErr)
 	}
-	ctrlDir, err := openChildDir(root, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(root, ControlDirName)
 	if err != nil {
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, err), dirLock.Close())
 	}
 
 	opDirName := hex.EncodeToString(opID.Bytes())
-	opDir, err := openChildDir(ctrlDir, opDirName)
+	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
 		closeErr := errors.Join(ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureLookup, err), closeErr)
@@ -494,7 +495,7 @@ func DiscardOperation(
 	// Probe an existing task lock without creating one under dirLock: every active
 	// receiver acquires task.lock while holding dirLock, so a missing lock file
 	// proves no active owner and avoids mutating a replaced directory on refusal.
-	taskLock, _, lockErr := acquireLockFile(opDir, taskLockFileName, true)
+	taskLock, _, lockErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
 	if errors.Is(lockErr, ErrNamespaceLockBusy) {
 		closeErr := errors.Join(opDir.Close(), ctrlDir.Close(), dirLock.Close())
 		return RecoverySummary{}, freezeFailure(DiagnoseFailure(FailureOpen, ErrBusy), closeErr)
@@ -548,16 +549,16 @@ func DiscardOperation(
 	return summary, nil
 }
 
-func discardResultMarker(root *Dir, meta taskMeta) error {
+func discardResultMarker(root *containerfs.Dir, meta taskMeta) error {
 	res, _ := meta.Intent.MaterializationPlan().DestinationReservation()
-	dir, err := openChildDir(root, res.PhysicalName())
+	dir, err := containerfs.OpenChildDir(root, res.PhysicalName())
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrUnsafeNamespace) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	_, err = removeResultMarker(dir, res, setDirModifiedTime)
+	_, err = removeResultMarker(dir, res, containerfs.SetDirModifiedTime)
 	return errors.Join(err, dir.Close())
 }
 
@@ -614,16 +615,16 @@ func (h operationRetirementHooks) abortBeforeRemove() error {
 // temporarily locks .windshare-tmp), hooks.markCleanupPending writes
 // cleanup_pending through the still-open journal handle before releasing
 // task.lock so recovery never misclassifies the stopped operation as resumable.
-func retireControlDir(root *Dir, opDirName string, hooks operationRetirementHooks) (bool, error) {
-	return retireControlDirWith(root, opDirName, hooks, acquireDirLock, openChildDir)
+func retireControlDir(root *containerfs.Dir, opDirName string, hooks operationRetirementHooks) (bool, error) {
+	return retireControlDirWith(root, opDirName, hooks, containerfs.AcquireDirLock, containerfs.OpenChildDir)
 }
 
 func retireControlDirWith(
-	root *Dir,
+	root *containerfs.Dir,
 	opDirName string,
 	hooks operationRetirementHooks,
-	lockDir func(*Dir) (*DirLock, error),
-	openCtrl func(*Dir, string) (*Dir, error),
+	lockDir func(*containerfs.Dir) (*containerfs.DirLock, error),
+	openCtrl func(*containerfs.Dir, string) (*containerfs.Dir, error),
 ) (bool, error) {
 	dirLock, lockErr := lockDir(root)
 	if lockErr != nil {
@@ -650,7 +651,11 @@ func retireControlDirWith(
 // removeOperationLocked deletes opDirName while holding ctrlDir and dirLock,
 // removes .windshare-tmp while still holding dirLock when no other operations
 // remain, and always closes ctrlDir before releasing dirLock.
-func removeOperationLocked(root, ctrlDir *Dir, dirLock *DirLock, opDirName string) (removeErr, closeErr error) {
+func removeOperationLocked(
+	root, ctrlDir *containerfs.Dir,
+	dirLock *containerfs.DirLock,
+	opDirName string,
+) (removeErr, closeErr error) {
 	removeErr = removeOperationDirectory(ctrlDir, opDirName)
 	if removeErr != nil {
 		// Record cleanup-pending only on the failure path so normal completion
@@ -659,7 +664,7 @@ func removeOperationLocked(root, ctrlDir *Dir, dirLock *DirLock, opDirName strin
 		markOperationCleanupPending(ctrlDir, opDirName)
 		return removeErr, errors.Join(ctrlDir.Close(), dirLock.Close())
 	}
-	names, listErr := readDirNames(ctrlDir)
+	names, listErr := containerfs.ReadDirNames(ctrlDir)
 	empty := listErr == nil
 	for _, name := range names {
 		if name != authorityIDFile {
@@ -671,20 +676,20 @@ func removeOperationLocked(root, ctrlDir *Dir, dirLock *DirLock, opDirName strin
 		// Close ctrlDir before unlinking .windshare-tmp (required on Windows)
 		// while keeping dirLock held across removal so concurrent receivers
 		// never observe a half-removed control directory.
-		_ = removeChild(ctrlDir, authorityIDFile, false)
+		_ = containerfs.RemoveChild(ctrlDir, authorityIDFile, false)
 		ctrlCloseErr := ctrlDir.Close()
-		_ = removeChild(root, ControlDirName, true)
+		_ = containerfs.RemoveChild(root, ControlDirName, true)
 		return nil, errors.Join(ctrlCloseErr, dirLock.Close())
 	}
 	return nil, errors.Join(ctrlDir.Close(), dirLock.Close())
 }
 
-func markOperationCleanupPending(ctrlDir *Dir, opDirName string) {
+func markOperationCleanupPending(ctrlDir *containerfs.Dir, opDirName string) {
 	opID, ok := isValidOpDirName(opDirName)
 	if !ok {
 		return
 	}
-	opDir, err := openChildDir(ctrlDir, opDirName)
+	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
 		return
 	}

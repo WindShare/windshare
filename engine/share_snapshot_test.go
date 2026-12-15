@@ -85,7 +85,7 @@ func TestShareSnapshotTerminalIncludesOmissionsRecordedBeforeDone(t *testing.T) 
 		}
 		if terminal.SourceOmissions == nil || terminal.SourceOmissions.Count != expected.Count ||
 			terminal.SourceOmissions.ReasonCounts[catalog.SourceOmissionCloudPlaceholder] != 2 ||
-			len(terminal.SourceOmissions.Examples) != 1 || terminal.SourceOmissions.Examples[0] != expected.Samples[0] {
+			len(terminal.SourceOmissions.Examples) != 1 || terminal.SourceOmissions.Examples[0].SourceOmission != expected.Samples[0] {
 			t.Fatalf("terminal snapshot tore SourceOmissions: %+v", terminal.SourceOmissions)
 		}
 	}

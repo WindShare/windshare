@@ -314,42 +314,9 @@ jobs:
         run: rustup run stable cargo test -p windshare-relay-native --locked
 
   desktop-linux:
-    name: Desktop integration (ubuntu-latest)
+    name: Rust desktop (ubuntu-latest)
     if: *ci-run
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Install stable Rust and Clippy
-        run: rustup toolchain install stable --profile minimal --component clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop -> target
-          cache-bin: false
-          cmd-format: rustup run stable {0}
-      - name: Lint Linux activation and Nautilus integration
-        working-directory: desktop
-        run: rustup run stable cargo clippy -p windshare-activation -p windshare-shell --all-targets --all-features --locked -- -D warnings
-      - name: Test Linux activation and Nautilus integration
-        working-directory: desktop
-        run: rustup run stable cargo test -p windshare-activation -p windshare-shell --all-features --locked
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-      - name: Test Linux packaging and installer lifecycle
-        run: |
-          # Local tests skip Debian and Thunar checks when these tools are unavailable.
-          dpkg-deb --version
-          dpkg-query --version
-          python3 --version
-          node --test "desktop/*.test.mjs" "desktop/install/linux/*.test.mjs"
-
-  desktop-windows:
-    name: Rust desktop (windows-latest)
-    if: *ci-run
-    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -359,17 +326,6 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: go.sum
-      - id: msys2
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          install: mingw-w64-ucrt-x86_64-gcc
-          path-type: inherit
-      - name: Add Go C compiler to the native build path
-        shell: pwsh
-        env:
-          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        run: 'Join-Path $env:MSYS2_LOCATION "ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -380,15 +336,113 @@ jobs:
           workspaces: desktop -> target
           cache-bin: false
           cmd-format: rustup run stable {0}
+          key: ${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Restore Linux desktop baseline Docker image
+        id: linux-desktop-image-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: linux-desktop-build-image-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/linux/desktop/build.Dockerfile') }}
+      - name: Load or build Linux desktop baseline Docker image
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+          CACHE_HIT: ${{ steps.linux-desktop-image-cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          source scripts/ci/linux/desktop/image.sh
+          dockerfile=scripts/ci/linux/desktop/build.Dockerfile
+          image_tag="$(linux_desktop_build_image_tag amd64 "$dockerfile")"
+          if [[ -f "$IMAGE_TAR" ]]; then
+            if ! docker load -i "$IMAGE_TAR"; then
+              printf 'event=linux_desktop_build_image_cache_corrupt action=rebuild\n' >&2
+            fi
+            rm -f -- "$IMAGE_TAR"
+          fi
+          ensure_linux_desktop_build_image "$image_tag" amd64 "$dockerfile"
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            docker save -o "$IMAGE_TAR" "$image_tag"
+          fi
+      # Save immediately after a cold build so the baseline image stays cached even if a later check fails.
+      - name: Save Linux desktop baseline Docker image
+        if: steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/linux-desktop-build-image.tar
+          key: ${{ steps.linux-desktop-image-cache.outputs.cache-primary-key }}
+      - name: Remove temporary Linux desktop baseline Docker image archive
+        if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'
+        env:
+          IMAGE_TAR: ${{ runner.temp }}/linux-desktop-build-image.tar
+        run: rm -f -- "$IMAGE_TAR"
+      - name: Check desktop formatting, Clippy, tests, and native Linux build
+        run: bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check
+      - name: Package Linux development .deb and .tar.gz
+        env:
+          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
+          WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-linux-amd64
+          CARGO_BUILD_JOBS: "2"
+        run: bash scripts/ci/linux/desktop/run-in-container.sh node desktop/package.mjs debug rustup run stable cargo
+      - name: Smoke-test packaged Linux desktop .deb and .tar.gz
+        run: >-
+          bash scripts/ci/linux/desktop/smoke-installer.sh
+          --assets-dir dist/desktop
+          --arch amd64
+          --channel development
+          --profile debug
+          --deb-images ubuntu:22.04
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windshare-desktop-linux
+          path: |
+            dist/desktop/*.deb
+            dist/desktop/*.tar.gz
+            dist/desktop/SHA256SUMS-desktop-linux-amd64
+
+  desktop-windows:
+    name: Rust desktop (windows-latest)
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows-desktop
+        with:
+          save-rust-cache: 'true'
       - name: Check desktop formatting, Clippy, and native build
         run: make desktop-check
+
+  desktop-windows-recovery:
+    name: Windows installer recovery
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # The fixtures compile their own probe with csc and exercise Inno Setup directly.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - name: Verify Windows upgrade rollback and repair
         run: node --test scripts/ci/windows/desktop-upgrade.test.mjs
+
+  desktop-windows-package:
+    name: Windows desktop packaging and installation
+    if: *ci-run
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-windows-desktop
       - name: Package and smoke-test Windows classic installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # Keep WINDSHARE_INSTALL_CHANNEL unset (matching make desktop-check) so Cargo reuses compiled artifacts.
           $env:WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'
           $env:WINDSHARE_DESKTOP_CHECKSUM_MANIFEST = 'SHA256SUMS-desktop-windows-amd64'
           node desktop/package.mjs debug
@@ -493,7 +547,7 @@ jobs:
   desktop-windows-sparse:
     name: Windows Sparse installation and removal
     if: github.event_name == 'workflow_dispatch'
-    needs: desktop-windows
+    needs: desktop-windows-package
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
@@ -541,6 +595,11 @@ jobs:
         run: make desktop-check
       - name: Package and verify macOS .app bundle
         run: node desktop/package.mjs debug
+      - name: Verify drag-and-drop installation from a macOS disk image
+        run: |
+          set -euo pipefail
+          node desktop/install/macos/dmg.mjs debug dist/desktop "$RUNNER_TEMP/desktop-dmg" unnotarized
+          bash scripts/ci/macos/smoke-dmg.sh "$RUNNER_TEMP/desktop-dmg" arm64 dev unnotarized
       - name: Verify extracted macOS archive, Launch Services contract, and installer lifecycle
         shell: bash
         run: |

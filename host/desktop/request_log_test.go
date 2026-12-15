@@ -127,7 +127,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		Omissions: &SourceOmissions{
 			Count: 3,
 			Preview: []SourceOmission{
-				{Name: "private-omitted-fixture.docx", Reason: "name_collision", ConflictingName: "private-conflict-fixture"},
+				{Name: "private-omitted-fixture.docx", ParentHint: "private-parent-fixture", Reason: "name_collision", ConflictingName: "private-conflict-fixture", ConflictKind: "case_fold"},
 			},
 		},
 	})
@@ -162,7 +162,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		"private-error-message-fixture", "private-source-fixture",
 		"private-invalid-name-message-fixture", "private-invalid-name-fixture",
 		"collision-first-fixture", "collision-second-fixture",
-		"private-omitted-fixture", "private-conflict-fixture",
+		"private-omitted-fixture", "private-conflict-fixture", "private-parent-fixture",
 	} {
 		if strings.Contains(body, secret) {
 			t.Fatalf("log contains credential-bearing input %q", secret)

@@ -345,6 +345,10 @@ func destinationBindingResumeMessage(detail engine.RecoveryFailureDetail) string
 		return "output directory is in use by another program; no objects were changed"
 	case output.DestinationBindingIO:
 		return "output directory could not be read (I/O error); no objects were changed"
+	case output.DestinationBindingChanged:
+		return "output directory changed before it could be opened; check -o; no objects were changed"
+	case output.DestinationBindingInvalidPath:
+		return "output path is not a valid directory path; check -o; no objects were changed"
 	default:
 		return ""
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/ordinaryoutput"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 const (
@@ -36,16 +37,16 @@ func TestDiscardOperationAcquiresDirLockBeforeProbingTaskLock(t *testing.T) {
 	sel, intent, fileID := createPausedSingleFileOp(t, root, 0x71)
 	opID := intent.OperationID()
 
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rootDir.Close()
-	dirLock, err := acquireDirLock(rootDir)
+	dirLock, err := containerfs.AcquireDirLock(rootDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlDir, err := openChildDir(rootDir, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(rootDir, ControlDirName)
 	if err != nil {
 		_ = dirLock.Close()
 		t.Fatal(err)
@@ -65,12 +66,12 @@ func TestDiscardOperationAcquiresDirLockBeforeProbingTaskLock(t *testing.T) {
 	// Simulate a concurrent get/resume retry winning dirLock and acquiring
 	// task.lock before releasing dirLock.
 	opDirName := hex.EncodeToString(opID.Bytes())
-	opDir, err := openChildDir(ctrlDir, opDirName)
+	opDir, err := containerfs.OpenChildDir(ctrlDir, opDirName)
 	if err != nil {
 		_ = dirLock.Close()
 		t.Fatal(err)
 	}
-	taskLock, _, err := acquireLockFile(opDir, taskLockFileName, false)
+	taskLock, _, err := containerfs.AcquireLockFile(opDir, taskLockFileName, false)
 	if err != nil {
 		_ = opDir.Close()
 		_ = dirLock.Close()
@@ -126,7 +127,7 @@ func TestDiscardOperationAndConcurrentReopenNeverCorruptActiveResume(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			_ = reopen.Close()
 			t.Fatal(err)
 		}
@@ -212,7 +213,7 @@ func TestOperationDiscardKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 	// Discard detaches the operation and stops Authority before blocking on dirLock.
 	waitUntil(t, func() bool { return !op.Idle() })
 
-	probe, _, probeErr := acquireLockFile(opDir, taskLockFileName, true)
+	probe, _, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
 	if !errors.Is(probeErr, ErrNamespaceLockBusy) {
 		if probe != nil {
 			_ = probe.Close()
@@ -273,21 +274,20 @@ func TestOperationDiscardLeavesRootCloseToAuthorityClose(t *testing.T) {
 		t.Fatalf("operation dir survived Discard: %v", err)
 	}
 
-	// Pre-closing the underlying root handle proves Authority.Close (not
-	// Operation.Discard) owns closing a.root and surfaces trailing close errors.
-	if auth.root == nil || auth.root.handle == nil {
-		t.Fatal("Authority.root was closed prematurely by Operation.Discard")
+	// Keeping auth.root usable after Operation.Discard and closed only once
+	// Authority.Close runs proves Authority (not Operation.Discard) owns a.root.
+	savedRoot := auth.root
+	if savedRoot == nil {
+		t.Fatal("Authority.root was cleared prematurely by Operation.Discard")
 	}
-	if err := auth.root.handle.Close(); err != nil {
-		t.Fatalf("pre-close root handle = %v", err)
+	if _, err := containerfs.ReadDirNames(savedRoot); err != nil {
+		t.Fatalf("Authority.root handle was closed prematurely by Operation.Discard: %v", err)
 	}
-	closeErr := auth.Close()
-	if closeErr == nil {
-		t.Fatal("Authority.Close returned nil after pre-closed root handle")
+	if err := auth.Close(); err != nil {
+		t.Fatalf("Authority.Close after Discard = %v", err)
 	}
-	diag, ok := DiagnosticFor(closeErr)
-	if !ok || diag.Stage != FailureClose {
-		t.Fatalf("Authority.Close diagnostic = (%+v, %t), want FailureClose", diag, ok)
+	if _, err := containerfs.ReadDirNames(savedRoot); !errors.Is(err, fs.ErrClosed) {
+		t.Fatalf("ReadDirNames(savedRoot) after Authority.Close = %v, want fs.ErrClosed", err)
 	}
 }
 
@@ -323,7 +323,7 @@ func TestOperationDiscardCanceledContextRetainsDirectory(t *testing.T) {
 
 func TestRetireControlDirDistinguishesAbsentDirCloseErrorFromUnremovedDir(t *testing.T) {
 	root := t.TempDir()
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +393,7 @@ func TestFinalizeTreeSuccessKeepsTaskLockUntilDirLockHeld(t *testing.T) {
 		return op.completed
 	})
 
-	probe, _, probeErr := acquireLockFile(opDir, taskLockFileName, true)
+	probe, _, probeErr := containerfs.AcquireLockFile(opDir, taskLockFileName, true)
 	if !errors.Is(probeErr, ErrNamespaceLockBusy) {
 		if probe != nil {
 			_ = probe.Close()
@@ -549,7 +549,7 @@ func openActiveSingleFileOp(t *testing.T, root string, seed byte) (*Authority, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -628,7 +628,7 @@ func finishPausedSingleFileOp(
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := reopen.SelectOperation(ctx, sel, selector)
@@ -818,7 +818,7 @@ func prepareCreateReadyAuthority(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		_ = auth.Close()
 		t.Fatal(err)
 	}
@@ -843,23 +843,23 @@ func mustPhysicalReservationName(t *testing.T, op *Operation) string {
 	return res.PhysicalName()
 }
 
-func holdDirLockAndOpenOpDir(t *testing.T, root string, opID receivecontract.OperationID) (*DirLock, *Dir, *Dir) {
+func holdDirLockAndOpenOpDir(t *testing.T, root string, opID receivecontract.OperationID) (*containerfs.DirLock, *containerfs.Dir, *containerfs.Dir) {
 	t.Helper()
-	rootDir, _, err := OpenContainer(root, false)
+	rootDir, err := containerfs.OpenExistingContainer(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rootDir.Close()
-	dirLock, err := acquireDirLock(rootDir)
+	dirLock, err := containerfs.AcquireDirLock(rootDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrlDir, err := openChildDir(rootDir, ControlDirName)
+	ctrlDir, err := containerfs.OpenChildDir(rootDir, ControlDirName)
 	if err != nil {
 		_ = dirLock.Close()
 		t.Fatal(err)
 	}
-	opDir, err := openChildDir(ctrlDir, hex.EncodeToString(opID.Bytes()))
+	opDir, err := containerfs.OpenChildDir(ctrlDir, hex.EncodeToString(opID.Bytes()))
 	if err != nil {
 		_ = errors.Join(ctrlDir.Close(), dirLock.Close())
 		t.Fatal(err)

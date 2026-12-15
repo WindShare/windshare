@@ -12,39 +12,9 @@ import (
 	"github.com/windshare/windshare/core/content"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 	"golang.org/x/sys/windows"
 )
-
-func TestWindowsVerifiedUnlinkRejectsConcurrentDeleteAccess(t *testing.T) {
-	dir, err := openDirHandle(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dir.Close()
-	const name = "stage.part"
-	writer, err := openChildFile(dir, name, os.O_CREATE|os.O_EXCL|os.O_RDWR, privateFileMode)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer.Close()
-
-	// An existing DELETE handle could rename the entry after verification.
-	// It shares all access, so only the unlinker's sharing mode can prevent this.
-	other, err := ntCreateAt(dir, name, windows.DELETE|windows.SYNCHRONIZE, windows.FILE_OPEN, windowsSyncFileOpts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = unlinkVerifiedFile(dir, name, writer)
-	if closeErr := windows.CloseHandle(other); closeErr != nil {
-		t.Fatal(closeErr)
-	}
-	if !errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, errStageDisplaced) {
-		t.Fatalf("unlink with concurrent delete access = %v", err)
-	}
-	if err := unlinkVerifiedFile(dir, name, writer); err != nil {
-		t.Fatalf("unlink after release = %v", err)
-	}
-}
 
 func TestResumeAfterStageReadLock(t *testing.T) {
 	const seed byte = 0x41
@@ -112,20 +82,15 @@ func TestResumeAfterStageReadLock(t *testing.T) {
 // that also prevents deletion would hide accidental stage retirement.
 func runWithStageReadLock(t *testing.T, path string, run func() transfer.JobResult) transfer.JobResult {
 	t.Helper()
-	dir, err := openDirHandle(filepath.Dir(path))
+	dir, err := containerfs.OpenExistingContainer(filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	f, err := openChildFile(dir, filepath.Base(path), os.O_RDWR, publicFileMode)
+	lock, _, err := containerfs.AcquireLockFile(dir, filepath.Base(path), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-	unlock, err := lockFile(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer unlock()
+	defer lock.Close()
 	return run()
 }

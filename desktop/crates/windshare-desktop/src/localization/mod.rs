@@ -6,6 +6,7 @@ mod display_text;
 mod engine_failure;
 mod formatting;
 mod locale;
+mod omissions;
 mod preferences;
 mod receive;
 mod startup;

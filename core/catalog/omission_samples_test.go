@@ -82,6 +82,17 @@ func TestRetainSampleMatchesSelectionAcrossOrders(t *testing.T) {
 	}
 }
 
+func TestDirectoryOmissionSamplesBoundEvenWhenReasonsOutnumberSlots(t *testing.T) {
+	var result DirectoryOmissionSamples[int]
+	for i := MaxDirectoryOmissionSamples + 3; i >= 0; i-- {
+		name := fmt.Sprintf("cause-%02d", i)
+		result.Retain(SourceOmission{Name: name, Reason: SourceOmissionReason(name)}, i)
+	}
+	if result.Len() != MaxDirectoryOmissionSamples || result.samples[result.Len()-1].audit != MaxDirectoryOmissionSamples-1 {
+		t.Fatalf("unexpected retained examples: %+v", result.samples)
+	}
+}
+
 func TestRetainSampleProtectsLateReasonAndUpdatesItsRepresentative(t *testing.T) {
 	var result DirectoryOmissionSamples[int]
 	for i := range MaxDirectoryOmissionSamples {

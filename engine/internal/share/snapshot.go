@@ -11,12 +11,20 @@ import (
 // Share snapshots and directory reports have independent retention budgets.
 const maxShareOmissionExamples = 16
 
+// SourceOmissionExample keeps directory identity separate from the compact,
+// potentially ambiguous display label. Full native paths stay in scan events.
+type SourceOmissionExample struct {
+	Directory  catalog.DirectoryID
+	ParentHint string
+	catalog.SourceOmission
+}
+
 // SourceOmissionSummary aggregates skipped source items across committed
 // directories discovered so far for authoritative snapshot projection.
 type SourceOmissionSummary struct {
 	Count        uint64
 	ReasonCounts catalog.SourceOmissionCounts
-	Examples     []catalog.SourceOmission
+	Examples     []SourceOmissionExample
 }
 
 // Startup never waits and retains failure as well as successful first readiness.
@@ -91,7 +99,8 @@ func (s *SourceOmissionSummary) add(summary catalog.SourceOmissions) {
 	for _, sample := range s.Examples {
 		seen[sample.Reason] = true
 	}
-	for _, sample := range summary.Samples {
+	for _, item := range summary.Samples {
+		sample := SourceOmissionExample{Directory: summary.Directory, ParentHint: summary.ParentHint, SourceOmission: item}
 		if seen[sample.Reason] {
 			if len(s.Examples) < maxShareOmissionExamples {
 				s.Examples = append(s.Examples, sample)

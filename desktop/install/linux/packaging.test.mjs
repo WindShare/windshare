@@ -8,6 +8,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { LICENSE_FILES, stageLicenses } from '../licenses.mjs';
 import { FALLBACK_DEB_DEPENDS, buildDebPackage, debPostinstScript, hasDpkgDeb, parseShlibDeps } from './build-deb.mjs';
+import { resolveLinuxPackagingPlan } from './plan.mjs';
 import {
   DOLPHIN_LOCAL_PROTOCOLS,
   EXEC_DESKTOP_PLACEHOLDER,
@@ -134,10 +135,11 @@ test('Debian shlibdeps parser and fallback cover GPUI Linux runtime libraries', 
     'libc6 (>= 2.34), libxcb1',
   );
   assert.equal(parseShlibDeps('other=value\n'), null);
-  for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1', 'libfontconfig1', 'libfreetype6',
+  for (const pkg of ['libc6', 'libgcc-s1', 'libvulkan1',
     'libxkbcommon0', 'libxkbcommon-x11-0', 'libxcb1']) {
     assert.ok(FALLBACK_DEB_DEPENDS.includes(pkg), `missing fallback dependency ${pkg}`);
   }
+  assert.doesNotMatch(FALLBACK_DEB_DEPENDS, /\b(libfontconfig1|libfreetype6)\b/u);
 });
 
 test('Unified shadow checks cover deb postinst and install.sh without eval or variable leakage', async () => {
@@ -840,9 +842,10 @@ test('Debian control and Nautilus extension use the same package architecture', 
   if (!hasDpkgDeb()) return t.skip('requires dpkg-deb');
   const root = await mkdtemp(join(tmpdir(), 'windshare-deb-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const id = linuxIdentity({ architecture: process.arch === 'arm64' ? 'x64' : 'arm64' });
+  const plan = resolveLinuxPackagingPlan({ architecture: process.arch === 'arm64' ? 'x64' : 'arm64' });
+  const { identity: id, plannedDebFilename: filename } = plan;
   const staging = await stageFixture(root, id);
-  const deb = await buildDebPackage({ staging, outputDir: root, id });
+  const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
   const unpacked = join(root, 'unpacked');
   assert.equal(execFileSync('dpkg-deb', ['-f', deb, 'Architecture'], { encoding: 'utf8' }).trim(), id.debArchitecture);
   execFileSync('dpkg-deb', ['-x', deb, unpacked]);
@@ -854,7 +857,12 @@ test('Debian control and Nautilus extension use the same package architecture', 
 test('Debian packages carry all notices and retain ownership over an archive overlay', linuxOnly, async t => {
   if (!hasDpkgDeb() || spawnSync('dpkg-query', ['--version']).status !== 0) return t.skip('requires dpkg');
   const { root, id, staging, install, uninstall, system, sysApp, extension, run, refuse, invoke } = await archiveFixture(t);
-  const deb = await buildDebPackage({ staging, outputDir: root, id });
+  const { plannedDebFilename: filename } = resolveLinuxPackagingPlan({
+    channel: id.channel,
+    packageVersion: id.version,
+    architecture: id.architecture,
+  });
+  const deb = await buildDebPackage({ staging, outputDir: root, id, filename });
   const control = join(root, 'control');
   const preinst = join(control, 'preinst');
   const executable = join(sysApp, 'windshare');

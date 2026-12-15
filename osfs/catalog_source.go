@@ -454,6 +454,10 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 	request catalog.ScanRequest,
 	maxEntries uint64,
 ) (catalogOmissions, [sha256.Size]byte, error) {
+	parent, err := newScanParent(source.selected[locator.RootSlot()].Entry().Name(), locator)
+	if err != nil {
+		return catalogOmissions{}, [sha256.Size]byte{}, err
+	}
 	result := catalogOmissions{}
 	captureSamples := source.omissions != nil || source.diagnostics.Enabled()
 	fingerprint := newCatalogDirectoryFingerprint()
@@ -470,7 +474,7 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 			if err := request.Work.Consume(1); err != nil {
 				return catalogOmissions{}, [sha256.Size]byte{}, err
 			}
-			child, omission, audit, err := source.scanChild(ctx, request, directory, handle, locator, entry)
+			child, omission, audit, err := source.scanChild(ctx, request, directory, handle, parent, entry)
 			if err != nil {
 				return catalogOmissions{}, [sha256.Size]byte{}, err
 			}
@@ -593,7 +597,7 @@ func (source *SelectedCatalogSource) scanChild(
 	request catalog.ScanRequest,
 	directory *os.Root,
 	dirHandle *os.File,
-	parentLocator sourceLocation,
+	parent scanParent,
 	entry fs.DirEntry,
 ) (catalog.ScannedChild, catalog.SourceOmission, sourceEntryAudit, error) {
 	if err := ctx.Err(); err != nil {
@@ -609,16 +613,9 @@ func (source *SelectedCatalogSource) scanChild(
 	if reason := omissionForEntryKind(kind); reason != catalog.SourceOmissionNone {
 		return catalog.ScannedChild{}, catalog.SourceOmission{Name: name, Reason: reason}, beforeAudit, nil
 	}
-	// Public names are admitted independently of the native locator. A readable
-	// name can need destination repair without being excluded from the catalog.
-	if _, err := catalog.CanonicalName(name); err != nil {
-		return catalog.ScannedChild{}, catalog.SourceOmission{
-			Name: name, Reason: catalog.SourceOmissionName, Detail: err.Error(),
-		}, sourceEntryAudit{}, nil
-	}
-	locator, err := newChildSourceReference(parentLocator, name)
-	if err != nil {
-		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(err)
+	locator, omission, err := parent.child(name)
+	if err != nil || omission.Reason != catalog.SourceOmissionNone {
+		return catalog.ScannedChild{}, omission, beforeAudit, err
 	}
 	handle, err := openRootObjectNoRecall(directory, name)
 	if err != nil {
@@ -642,7 +639,7 @@ func (source *SelectedCatalogSource) scanChild(
 		_ = handle.Close()
 		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(catalog.ErrDirectoryStale)
 	}
-	if source.childTraversalDenied(request, parentLocator, name, opened.kind, handle) {
+	if source.childTraversalDenied(request, parent.locator, name, opened.kind, handle) {
 		if closeErr := handle.Close(); closeErr != nil {
 			return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewTransientScanError(closeErr, 0)
 		}

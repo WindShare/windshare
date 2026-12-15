@@ -643,6 +643,8 @@ fn engine_receive_failures_localize_without_leaking_raw_internal_codes() {
         "unsupported_filesystem",
         "in_use",
         "io",
+        "changed",
+        "invalid_path",
     ] {
         let failure = Failure {
             destination_binding: Some(reason.into()),
@@ -857,6 +859,7 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 
     let omissions = windshare_host::SourceOmissions {
         count: 2,
+        remaining_count: 0,
         reason_counts: [
             ("unrepresentable_name".into(), 1),
             ("symbolic_link".into(), 1),
@@ -864,10 +867,12 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
         .into(),
         preview: vec![
             windshare_host::SourceOmission {
+                parent_hint: String::new(),
                 name: "hidden\u{200B}.txt".into(),
                 cause: windshare_host::SourceOmissionCause::UnrepresentableName,
             },
             windshare_host::SourceOmission {
+                parent_hint: String::new(),
                 name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
                 cause: windshare_host::SourceOmissionCause::SymbolicLink,
             },
@@ -879,6 +884,21 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
             && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
         "omissions notice = {notice:?}"
     );
+}
+
+#[test]
+fn path_omission_reasons_are_distinct_in_each_language() {
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let fallback = locale.omission_reason_label("unknown");
+        let depth = locale.omission_reason_label("path_too_deep");
+        let length = locale.omission_reason_label("path_too_long");
+        let native = locale.omission_reason_label("native_path_too_long");
+        assert_ne!(native, length);
+        assert_ne!(native, fallback);
+        assert_ne!(depth, fallback);
+        assert_ne!(length, fallback);
+        assert_ne!(depth, length);
+    }
 }
 
 #[test]

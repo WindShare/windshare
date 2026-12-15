@@ -19,6 +19,7 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/transfer"
 	"github.com/windshare/windshare/core/transfer/receivecontract"
+	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
 func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared(t *testing.T) {
@@ -52,7 +53,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -126,7 +127,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 			t.Fatal(err)
 		}
 		defer retryAuth.Close()
-		if err := retryAuth.BindDestination(ctx); err != nil {
+		if err := retryAuth.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		retryLookup, err := retryAuth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -192,7 +193,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := auth.BindDestination(ctx); err != nil {
+		if err := auth.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		sel := testSelectionSpec(t, seed)
@@ -245,7 +246,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := reopen.BindDestination(ctx); err != nil {
+		if err := reopen.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -284,7 +285,7 @@ func TestResumeValidPartialPreflightsDestinationCollisionAndContinuesOnceCleared
 			t.Fatal(err)
 		}
 		defer retryAuth.Close()
-		if err := retryAuth.BindDestination(ctx); err != nil {
+		if err := retryAuth.PrepareDestination(ctx); err != nil {
 			t.Fatal(err)
 		}
 		retryLookup, err := retryAuth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -331,7 +332,7 @@ func setupPendingPublication(t *testing.T, seed byte) (string, transfer.Selectio
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	sel := testSelectionSpec(t, seed)
@@ -364,12 +365,12 @@ func setupPendingPublication(t *testing.T, seed byte) (string, transfer.Selectio
 		t.Fatal(err)
 	}
 	partName := partFileName(f.Descriptor().FileID(), f.Target().Locator().Digest())
-	partHandle, err := openChildFile(op.opDir, partName, os.O_RDONLY, 0)
+	partHandle, err := containerfs.OpenChildFile(op.opDir, partName, os.O_RDONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fp, err := samplePublicationFingerprint(partHandle, uint64(len(payload)))
-	pubID, idErr := nativePublicationIdentity(partHandle)
+	pubID, idErr := containerfs.NativePublicationIdentity(partHandle)
 	_ = partHandle.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -420,7 +421,7 @@ func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceClear
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	reLookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -464,7 +465,7 @@ func TestResumePendingPublishPreflightsDestinationCollisionAndPublishesOnceClear
 		t.Fatal(err)
 	}
 	defer retryAuth.Close()
-	if err := retryAuth.BindDestination(ctx); err != nil {
+	if err := retryAuth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	retryLookup, err := retryAuth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -520,7 +521,7 @@ func TestResumeRevisionConflictPrecedesDestinationCollision(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopen.Close()
-	if err := reopen.BindDestination(ctx); err != nil {
+	if err := reopen.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := reopen.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())
@@ -801,7 +802,7 @@ func runReopenedTransferJob(
 		t.Fatal(err)
 	}
 	defer auth.Close()
-	if err := auth.BindDestination(ctx); err != nil {
+	if err := auth.PrepareDestination(ctx); err != nil {
 		t.Fatal(err)
 	}
 	lookup, err := auth.SelectOperation(ctx, sel, receivecontract.AutomaticOperation())

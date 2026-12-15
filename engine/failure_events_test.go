@@ -674,6 +674,8 @@ func TestDescribeFailureProjectsDestinationBindingAndRedactsPath(t *testing.T) {
 		{"no space inferred from fault", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: noSpaceFault}, DestinationBindingNoSpace},
 		{"in use", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingInUse, Fault: ownershipFault}, DestinationBindingInUse},
 		{"io", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingIO, Fault: ownershipFault}, DestinationBindingIO},
+		{"changed", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingChanged, Fault: ownershipFault}, DestinationBindingChanged},
+		{"invalid path", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, DestinationBinding: DestinationBindingInvalidPath, Fault: ownershipFault}, DestinationBindingInvalidPath},
 		{"unclassified", output.FailureDiagnostic{Stage: output.FailureDestinationBinding, Fault: ownershipFault}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
