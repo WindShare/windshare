@@ -63,7 +63,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         self.require_admin(session)?;
         let current = self.settings()?;
         let settings = changes.apply_to(&current);
-        let email_configured = self.environment.registration_email_configured();
+        let email_configured = self.environment.email_delivery_configured();
         ensure!(
             (16..=30).contains(&settings.pow_bits)
                 && settings.daily_bytes > 0
@@ -232,7 +232,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let reviews = self.reviews()?;
         let settings = self.settings()?;
         let account_count = self.account_count()?;
-        let email_configured = self.environment.registration_email_configured();
+        let email_configured = self.environment.email_delivery_configured();
         let registration_mode = settings.registration.mode(account_count, email_configured);
         let username = self.administrator_username()?;
         Ok(

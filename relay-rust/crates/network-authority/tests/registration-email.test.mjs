@@ -20,7 +20,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   const trust = JSON.parse(await readFile(join(keys, 'trust-1.json'), 'utf8'));
   const build = resolveTestBuild();
   let delivered;
-  const mf = new Miniflare(convertV4MiniflareOptions({
+  const options = {
     log: new Log(LogLevel.ERROR),
     workers: [{
       name: 'authority', compatibilityDate: '2026-09-28', modulesRoot: build,
@@ -38,13 +38,15 @@ test('the Worker isolates registration email challenges while tracking retries',
         return new Response(null, { status: 204 });
       },
     }],
-  }));
+  };
+  const mf = new Miniflare(convertV4MiniflareOptions(options));
   t.after(() => mf.dispose());
-  const worker = await mf.getWorker('authority');
+  let worker = await mf.getWorker('authority');
   let cookie = '';
   let csrf = '';
-  async function call(path, body, { status = 200, method = 'POST', admin = false, source } = {}) {
+  async function call(path, body, { status = 200, method = 'POST', admin = false, source, bearer } = {}) {
     const headers = { 'Content-Type': 'application/json', Origin: 'https://localhost' };
+    if (bearer) headers.Authorization = 'Bearer ' + bearer;
     if (source) headers['CF-Connecting-IP'] = source;
     if (admin) Object.assign(headers, { Cookie: cookie, 'X-CSRF-Token': csrf });
     const response = await worker.fetch('https://localhost' + path,
@@ -125,8 +127,10 @@ test('the Worker isolates registration email challenges while tracking retries',
   const completed = await register(second.challenge.id, second.code, { source: '203.0.113.7' });
   assert.equal(completed.profile.email, alice.email);
   const lastDelivery = delivered;
-  const alreadyIssued = await call('/v1/accounts/email', { ...alice, email: 'different@qq.com' }, { status: 409 });
-  assert.deepEqual(alreadyIssued.value, { kind: 'registration_issued' });
+  for (const email of ['different@qq.com', 'different@example.org']) {
+    const retry = await call('/v1/accounts/email', { ...alice, email }, { status: 409 });
+    assert.deepEqual(retry.value, { kind: 'registration_issued' });
+  }
   assert.equal(delivered, lastDelivery);
   assert.equal((await register(other.challenge.id, other.code, { clientSecret: otherSecret })).profile.email, bob.email);
 
@@ -156,4 +160,26 @@ test('the Worker isolates registration email challenges while tracking retries',
     { status: 429, source: '198.51.100.44' },
   );
   assert.equal(recipientLimited.value.kind, 'rate_limited');
+
+  // A deployment can lose mail configuration while a device still needs to save its registration.
+  const beforeRetry = delivered;
+  delete options.workers[0].bindings.EMAIL_WEBHOOK_URL;
+  delete options.workers[0].bindings.EMAIL_WEBHOOK_TOKEN;
+  await mf.setOptions(convertV4MiniflareOptions(options));
+  worker = await mf.getWorker('authority');
+
+  const pending = { ...alice, client_secret: randomBytes(32).toString('base64url') };
+  const unavailable = await call('/v1/accounts/email', pending, { status: 503 });
+  assert.equal(unavailable.value.kind, 'email_delivery_unavailable');
+  const profileChange = await call(
+    '/v1/accounts/profile/email', { email: 'different@qq.com' }, { bearer: secret, status: 503 },
+  );
+  assert.equal(profileChange.value.kind, 'email_delivery_unavailable');
+  const retry = await call('/v1/accounts/email', alice, { status: 409 });
+  assert.deepEqual(retry.value, { kind: 'registration_issued' });
+  const restored = await call('/v1/accounts/ticket', {}, { bearer: secret });
+  assert.deepEqual(restored.value.account, completed.account);
+  assert.deepEqual(restored.value.credential, completed.credential);
+  assert.equal(restored.value.profile.email, alice.email);
+  assert.equal(delivered, beforeRetry);
 });

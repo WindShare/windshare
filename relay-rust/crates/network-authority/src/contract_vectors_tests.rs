@@ -88,8 +88,8 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
     for policy in [RegistrationPolicy::Email, RegistrationPolicy::Automatic] {
         settings.registration = policy;
         save(&mut authority.store, "settings", &settings).unwrap();
-        let other = Mailbox::parse("other@qq.com").unwrap();
-        let result = authority.prepare_email("source", registration_email(&request), &other);
+        let result =
+            authority.prepare_email("source", registration_email(&request), "other@qq.com", &[]);
         let Err(error) = result else {
             panic!("issued setup prepared another delivery");
         };
@@ -118,11 +118,11 @@ fn delivery_order_tracks_provider_acceptance_across_registration_proof_pruning()
     settings.registration = RegistrationPolicy::Email;
     save(&mut authority.store, "settings", &settings).unwrap();
     let request = registration(7);
-    let address = Mailbox::parse("alice@qq.com").unwrap();
     let prepare = |authority: &mut Authority<Memory, Clock>| {
-        authority
-            .prepare_email("source", registration_email(&request), &address)
-            .unwrap()
+        let (_, delivery) = authority
+            .prepare_email("source", registration_email(&request), "alice@qq.com", &[])
+            .unwrap();
+        delivery
     };
     let slow = prepare(&mut authority);
     authority.environment.now += 1;
@@ -217,7 +217,6 @@ fn the_last_work_registration_reuses_its_challenge_and_creates_a_profile_without
     };
     save(&mut authority.store, "settings", &settings).unwrap();
     save(&mut authority.store, "account-count", &3_999u64).unwrap();
-    authority.environment.registration_email_configured = true;
     let mut request = registration(9);
     let pending = |error: anyhow::Error| match error.downcast::<Fault>().unwrap() {
         Fault::Verification { challenge } => challenge,

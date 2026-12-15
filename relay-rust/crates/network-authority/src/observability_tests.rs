@@ -305,7 +305,6 @@ fn registration_traces_record_attempt_fingerprint_and_rate_limit_escalation() {
 #[test]
 fn email_registration_and_recovery_traces_record_mode_and_attempt() {
     let mut authority = fixture();
-    authority.environment.registration_email_configured = true;
     save(
         &mut authority.store,
         "settings",

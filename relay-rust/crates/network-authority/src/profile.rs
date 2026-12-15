@@ -1,6 +1,6 @@
 use crate::{
-    Account, Authority, Credential, EmailDelivery, Environment, Fault, Nickname, Profile,
-    RegistrationMode, Store,
+    Account, Authority, EmailDelivery, Environment, Fault, Nickname, Profile, RegistrationMode,
+    Store,
     challenges::EmailOwner,
     registration::{RegistrationAttempt, digest},
     store::{key, load, save},
@@ -231,40 +231,51 @@ impl<R: Store, E: Environment> Authority<R, E> {
     }
 
     /// # Errors
-    /// Refuses disabled email registration, exhausted delivery limits, unsupported addresses and invalid credentials.
+    /// Reports completed registrations before applying recipient and delivery rules.
+    /// New deliveries require a supported mailbox, configured provider and available quota.
     pub fn prepare_email(
         &mut self,
         source: &str,
         verification: EmailVerification,
-        address: &Mailbox,
-    ) -> Result<EmailDelivery> {
-        let owner = match verification {
+        address: &str,
+        extra_domains: &[String],
+    ) -> Result<(String, EmailDelivery)> {
+        let configured = self.environment.email_delivery_configured();
+        let recipient = || -> Result<Mailbox> {
+            let mailbox = Mailbox::parse_with_extra_domains(address, extra_domains)?;
+            ensure!(configured, Fault::EmailDeliveryUnavailable);
+            Ok(mailbox)
+        };
+        let (owner, mailbox) = match verification {
             EmailVerification::Registration { client_secret } => {
                 let attempt = RegistrationAttempt::from_secret(&client_secret)?;
-                // A change in admission policy cannot undo an earlier issuance. Only
-                // the original setup identifies it, regardless of the requested mailbox.
-                if load::<Credential>(&self.store, &key("credential", attempt.digest()))?.is_some()
-                {
+                // The device may retry a failed local save after the provider
+                // or the list of supported domains has changed.
+                if attempt.is_issued(&self.store)? {
                     tracing::info!(event = "registration_email_already_issued", attempt = %attempt.fingerprint());
                     return Err(Fault::RegistrationIssued.into());
                 }
-                let mode = self.settings()?.registration.mode(
-                    self.account_count()?,
-                    self.environment.registration_email_configured(),
-                );
+                let mailbox = recipient()?;
+                let mode = self
+                    .settings()?
+                    .registration
+                    .mode(self.account_count()?, configured);
                 ensure!(
                     mode == RegistrationMode::Email,
                     Fault::Denied {
                         reason: "email_registration_disabled".into()
                     }
                 );
-                EmailOwner::Registration(attempt)
+                (EmailOwner::Registration(attempt), mailbox)
             }
             EmailVerification::Profile { bearer } => {
-                EmailOwner::Account(self.authenticate(&bearer)?.1.id)
+                let mailbox = recipient()?;
+                let account = self.authenticate(&bearer)?.1.id;
+                (EmailOwner::Account(account), mailbox)
             }
         };
-        self.issue_email_code(source, owner, address)
+        let delivery = self.issue_email_code(source, owner, &mailbox)?;
+        Ok((mailbox.into_address(), delivery))
     }
 
     /// # Errors
