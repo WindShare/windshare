@@ -65,6 +65,28 @@ func TestPreviewPrefersCardMatchAndKeepsParentForSupplementalExample(t *testing.
 	}
 }
 
+func TestLaterExamplesWithTheSameParentNameStayDistinct(t *testing.T) {
+	denied := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionAccessDenied}
+	link := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionSymbolicLink}
+	for _, tail := range []string{"", "/exports/final", "/exports/final/archive"} {
+		got := Project(&engine.ShareSourceOmissions{
+			Count: 4, ReasonCounts: catalog.SourceOmissionCounts{denied.Reason: 2, link.Reason: 2},
+			Issues: []engine.ShareSourceIssue{
+				example(1, "docs/a/2026/May"+tail, denied), example(2, "docs/b/2026/May"+tail, denied),
+				example(3, "docs/a/2026/June"+tail, link), example(4, "docs/b/2026/June"+tail, link),
+			},
+		})
+		if len(got.Examples) != 4 {
+			t.Fatalf("missing examples: %+v", got)
+		}
+		for i, want := range []string{"a/2026/May", "b/2026/May", "a/2026/June", "b/2026/June"} {
+			if !strings.Contains(got.Examples[i].ParentHint, want) {
+				t.Fatalf("ambiguous location for tail %q: %+v", tail, got.Examples)
+			}
+		}
+	}
+}
+
 func TestMatchingPathRepairsKeepNearestDirectories(t *testing.T) {
 	item := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionPathTooDeep}
 	for _, tc := range []struct{ left, right, wantLeft, wantRight string }{
