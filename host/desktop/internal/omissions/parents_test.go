@@ -65,6 +65,39 @@ func TestPreviewPrefersCardMatchAndKeepsParentForSupplementalExample(t *testing.
 	}
 }
 
+func TestLaterMatchPreservesParentDistinctionsAcrossSuffixes(t *testing.T) {
+	const denied, deep = catalog.SourceOmissionAccessDenied, catalog.SourceOmissionPathTooDeep
+	link := catalog.SourceOmission{Name: "report.pdf", Reason: catalog.SourceOmissionSymbolicLink}
+	for _, tc := range []struct {
+		reason             catalog.SourceOmissionReason
+		left, right, later string
+		want               [3]string
+	}{
+		{denied, "work/team-a/2026/Q1", "work/team-b/2026/Q1", "2026/Q1", [3]string{"team-a/…", "team-b/…", "2026/Q1"}},
+		{denied, "docs", "backup/docs", "photos", [3]string{"docs", "backup/docs", "photos"}},
+		{deep, "work/team-a/2026/Q1", "work/team-b/2026/Q1", "team-a/2026/Q1", [3]string{"team-a/2026/Q1", "team-b/2026/Q1", "team-a/…"}},
+	} {
+		item := catalog.SourceOmission{Name: link.Name, Reason: tc.reason}
+		source := &engine.ShareSourceOmissions{
+			Count: 2, ReasonCounts: catalog.SourceOmissionCounts{item.Reason: 2},
+			Issues: []engine.ShareSourceIssue{example(1, tc.left, item), example(2, tc.right, item)},
+		}
+		before := Project(source)
+		source.Count++
+		source.ReasonCounts[link.Reason]++
+		source.Issues = append(source.Issues, example(3, tc.later, link))
+		after := Project(source)
+		if len(before.Examples) != 2 || len(after.Examples) != 3 {
+			t.Fatalf("unexpected examples: %v then %v", before.Examples, after.Examples)
+		}
+		for i, want := range tc.want {
+			if after.Examples[i].ParentHint != want || (i < 2 && before.Examples[i].ParentHint != want) {
+				t.Fatalf("adding %q to %q and %q: %v then %v, want %v", tc.later, tc.left, tc.right, before.Examples, after.Examples, tc.want)
+			}
+		}
+	}
+}
+
 func TestLaterExamplesWithTheSameParentNameStayDistinct(t *testing.T) {
 	denied := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionAccessDenied}
 	link := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionSymbolicLink}
