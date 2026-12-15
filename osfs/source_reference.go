@@ -17,6 +17,8 @@ const sourceReferenceHeaderBytes = 3
 const sourceReferenceVersion = 1
 const maxNativeSourcePathBytes = catalog.MaxSourceReferenceBytes - sourceReferenceHeaderBytes
 
+var errNativeSourcePathTooLong = fmt.Errorf("%w: native source path too long", catalog.ErrInvalidPath)
+
 type sourceLocation struct {
 	slot  RootSlot
 	path  string
@@ -25,6 +27,50 @@ type sourceLocation struct {
 
 func (location sourceLocation) RootSlot() RootSlot   { return location.slot }
 func (location sourceLocation) RelativePath() string { return location.path }
+
+type scanParent struct {
+	locator sourceLocation
+	public  catalog.SourcePathExtent
+}
+
+// The native locator excludes the selected root and preserves its descendants'
+// exact spelling. Compute the public extent once for all siblings in this scan.
+func newScanParent(rootName string, locator sourceLocation) (scanParent, error) {
+	path, err := catalog.MeasureSourcePath(rootName, locator.path)
+	if err != nil {
+		// Only previously admitted directories may be scanned.
+		return scanParent{}, catalog.NewPermanentScanError(errors.Join(catalog.ErrDirectoryStale, err))
+	}
+	return scanParent{locator: locator, public: path}, nil
+}
+
+func (parent scanParent) child(name string) (catalog.SourceReference, catalog.SourceOmission, error) {
+	if _, err := parent.public.Child(name); err != nil {
+		omission := catalog.SourceOmission{Name: name}
+		pathErr, _ := errors.AsType[*catalog.InvalidPathError](err)
+		switch {
+		case errors.Is(err, catalog.ErrInvalidName):
+			omission.Reason, omission.Detail = catalog.SourceOmissionName, err.Error()
+		case pathErr != nil && pathErr.Reason == catalog.InvalidPathTooDeep:
+			omission.Reason = catalog.SourceOmissionPathTooDeep
+		case pathErr != nil && pathErr.Reason == catalog.InvalidPathTooLong:
+			omission.Reason = catalog.SourceOmissionPathTooLong
+		default:
+			return catalog.SourceReference{}, catalog.SourceOmission{}, catalog.NewPermanentScanError(err)
+		}
+		return catalog.SourceReference{}, omission, nil
+	}
+	ref, err := newChildSourceReference(parent.locator, name)
+	if errors.Is(err, errNativeSourcePathTooLong) {
+		// Decomposed native spelling can exceed the private locator budget
+		// even when its normalized public path is well within the limit.
+		return catalog.SourceReference{}, catalog.SourceOmission{Name: name, Reason: catalog.SourceOmissionNativePathTooLong}, nil
+	}
+	if err != nil {
+		return catalog.SourceReference{}, catalog.SourceOmission{}, catalog.NewPermanentScanError(err)
+	}
+	return ref, catalog.SourceOmission{}, nil
+}
 
 // NewSourceReference preserves native spelling and bytes independently of public
 // catalog names. Normalizing this locator could open a different source object.
@@ -39,19 +85,22 @@ func NewSourceReference(slot RootSlot, relativePath string) (catalog.SourceRefer
 }
 
 // The parsed parent already owns the native path invariant. Only the new native
-// component needs validation; catalog admission happens separately in scanChild.
+// component needs validation; public path admission belongs to scanParent.
 func newChildSourceReference(parent sourceLocation, name string) (catalog.SourceReference, error) {
 	if err := validateNativeSourceName(name); err != nil {
 		return catalog.SourceReference{}, err
 	}
-	relative := name
+	size := len(name)
 	if parent.path != "" {
-		relative = parent.path + "/" + name
+		size += len(parent.path) + 1
 	}
-	if err := validateSourcePathBounds(relative, parent.depth+1); err != nil {
+	if err := validateSourcePathBounds(size, parent.depth+1); err != nil {
 		return catalog.SourceReference{}, err
 	}
-	return encodeSourceReference(parent.slot, relative)
+	if parent.path != "" {
+		name = parent.path + "/" + name
+	}
+	return encodeSourceReference(parent.slot, name)
 }
 
 func encodeSourceReference(slot RootSlot, relativePath string) (catalog.SourceReference, error) {
@@ -83,21 +132,23 @@ func validateSourcePath(path string) (int, error) {
 	if path == "" {
 		return 0, nil
 	}
-	components := strings.Split(path, "/")
-	if err := validateSourcePathBounds(path, len(components)); err != nil {
+	depth := strings.Count(path, "/") + 1
+	if err := validateSourcePathBounds(len(path), depth); err != nil {
 		return 0, err
 	}
-	for index, component := range components {
+	index := 0
+	for component := range strings.SplitSeq(path, "/") {
 		if err := validateNativeSourceName(component); err != nil {
 			return 0, fmt.Errorf("component %d: %w", index, err)
 		}
+		index++
 	}
-	return len(components), nil
+	return depth, nil
 }
 
-func validateSourcePathBounds(path string, depth int) error {
-	if len(path) > maxNativeSourcePathBytes {
-		return fmt.Errorf("%w: native source path is %d bytes; limit is %d", catalog.ErrInvalidPath, len(path), maxNativeSourcePathBytes)
+func validateSourcePathBounds(size, depth int) error {
+	if size > maxNativeSourcePathBytes {
+		return fmt.Errorf("%w: %d bytes; limit is %d", errNativeSourcePathTooLong, size, maxNativeSourcePathBytes)
 	}
 	if depth > catalog.MaxPathDepth {
 		return fmt.Errorf("%w: got %d components", catalog.ErrPathTooDeep, depth)

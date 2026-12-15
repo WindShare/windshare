@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -59,7 +60,7 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 				source.traceCatalogOmission(request, parent, sample, audit, uint64(index+1))
 			}
 			source.traceCatalogOmissionSummary(request, totalCount)
-			source.observeCatalogOmissions(request, directoryPath, catalogOmissions{
+			source.observeCatalogOmissions(request, parent, directoryPath, catalogOmissions{
 				count:   totalCount,
 				samples: samples,
 			})
@@ -67,9 +68,45 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 	})
 }
 
-func (source *SelectedCatalogSource) observeCatalogOmissions(request catalog.ScanRequest, path string, result catalogOmissions) {
+// The desktop combines samples from many directories. Keep the selected root
+// and two nearest ancestors without retaining a potentially 64 KiB locator.
+func omissionParentHint(root, relative string) string {
+	const edgeRunes = 16
+	const ellipsis = "\u2026"
+	compact := func(name string) string {
+		runes := []rune(name)
+		if len(runes) <= 2*edgeRunes {
+			return name
+		}
+		return string(runes[:edgeRunes]) + ellipsis + string(runes[len(runes)-edgeRunes:])
+	}
+	label := compact(root)
+	if relative == "" {
+		return label
+	}
+	ancestors, parent, nested := strings.CutLast(relative, "/")
+	if nested {
+		_, grandparent, deeper := strings.CutLast(ancestors, "/")
+		if deeper {
+			label += "/" + ellipsis
+		}
+		label += "/" + compact(grandparent)
+	}
+	return label + "/" + compact(parent)
+}
+
+func (source *SelectedCatalogSource) observeCatalogOmissions(request catalog.ScanRequest, parent sourceLocation, path string, result catalogOmissions) {
 	if source.omissions == nil || result.count == 0 {
 		return
+	}
+	var hint string
+	for i, sample := range result.samples {
+		if sample.Reason.IsPathLimit() {
+			if hint == "" {
+				hint = omissionParentHint(source.selected[parent.RootSlot()].Entry().Name(), parent.RelativePath())
+			}
+			result.samples[i].ParentHint = hint
+		}
 	}
 	directory, _ := request.Directory.DirectoryID()
 	source.omissions.ObserveSourceOmissions(catalog.SourceOmissions{

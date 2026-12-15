@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -447,30 +446,6 @@ func (source *SelectedCatalogSource) openDirectoryPass(directory *os.Root) (*os.
 	return handle, identity, candidate, nil
 }
 
-type scanParent struct {
-	locator sourceLocation
-	public  catalog.SourcePathExtent
-}
-
-// Each native segment maps to one public component. Rebuild the extent once
-// per directory so wide scans never remeasure ancestors for each sibling.
-func newScanParent(rootName string, locator sourceLocation) (scanParent, error) {
-	path, omission := (catalog.SourcePathExtent{}).Child(rootName)
-	if omission.Reason == catalog.SourceOmissionNone && locator.path != "" {
-		for component := range strings.SplitSeq(locator.path, "/") {
-			path, omission = path.Child(component)
-			if omission.Reason != catalog.SourceOmissionNone {
-				break
-			}
-		}
-	}
-	if omission.Reason != catalog.SourceOmissionNone {
-		// Only previously admitted directories may be scanned.
-		return scanParent{}, catalog.NewPermanentScanError(fmt.Errorf("%w: parent path rejected (%s)", catalog.ErrDirectoryStale, omission.Reason))
-	}
-	return scanParent{locator: locator, public: path}, nil
-}
-
 func (source *SelectedCatalogSource) enumerateCatalogChildren(
 	ctx context.Context,
 	directory *os.Root,
@@ -638,12 +613,9 @@ func (source *SelectedCatalogSource) scanChild(
 	if reason := omissionForEntryKind(kind); reason != catalog.SourceOmissionNone {
 		return catalog.ScannedChild{}, catalog.SourceOmission{Name: name, Reason: reason}, beforeAudit, nil
 	}
-	if _, omission := parent.public.Child(name); omission.Reason != catalog.SourceOmissionNone {
-		return catalog.ScannedChild{}, omission, sourceEntryAudit{}, nil
-	}
-	locator, err := newChildSourceReference(parent.locator, name)
-	if err != nil {
-		return catalog.ScannedChild{}, catalog.SourceOmission{}, sourceEntryAudit{}, catalog.NewPermanentScanError(err)
+	locator, omission, err := parent.child(name)
+	if err != nil || omission.Reason != catalog.SourceOmissionNone {
+		return catalog.ScannedChild{}, omission, beforeAudit, err
 	}
 	handle, err := openRootObjectNoRecall(directory, name)
 	if err != nil {

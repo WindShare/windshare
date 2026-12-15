@@ -233,6 +233,8 @@ pub enum SourceInvalidName {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmission {
     pub name: String,
+    #[serde(default)]
+    pub parent_hint: String,
     pub reason: String,
     #[serde(default)]
     pub detail: String,

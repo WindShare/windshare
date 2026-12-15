@@ -199,9 +199,10 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 		samples := make([]SourceOmission, 0, len(state.SourceOmissions.Samples))
 		for _, sample := range state.SourceOmissions.Samples {
 			samples = append(samples, SourceOmission{
-				Name:   sample.Name,
-				Reason: string(sample.Reason),
-				Detail: sample.Detail,
+				Name:       sample.Name,
+				ParentHint: sample.ParentHint,
+				Reason:     string(sample.Reason),
+				Detail:     sample.Detail,
 			})
 		}
 		view.Omissions = &SourceOmissions{

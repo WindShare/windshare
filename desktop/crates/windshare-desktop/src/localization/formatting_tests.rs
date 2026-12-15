@@ -861,11 +861,13 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
         count: 2,
         samples: vec![
             windshare_host::SourceOmission {
+                parent_hint: String::new(),
                 name: "hidden\u{200B}.txt".into(),
                 reason: "unrepresentable_name".into(),
                 detail: String::new(),
             },
             windshare_host::SourceOmission {
+                parent_hint: String::new(),
                 name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
                 reason: "symbolic_link".into(),
                 detail: String::new(),
@@ -886,6 +888,9 @@ fn path_omission_reasons_are_distinct_in_each_language() {
         let fallback = locale.omission_reason_label("unknown");
         let depth = locale.omission_reason_label("path_too_deep");
         let length = locale.omission_reason_label("path_too_long");
+        let native = locale.omission_reason_label("native_path_too_long");
+        assert_ne!(native, length);
+        assert_ne!(native, fallback);
         assert_ne!(depth, fallback);
         assert_ne!(length, fallback);
         assert_ne!(depth, length);

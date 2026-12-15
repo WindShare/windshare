@@ -57,8 +57,8 @@ func TestCatalogOmitsChildrenWhosePublicPathExceedsTheDepthLimit(t *testing.T) {
 		t.Fatalf("children=%d omitted=%d samples=%v", len(children.items), result.OmittedCount, omissions.Samples)
 	}
 	for _, sample := range omissions.Samples {
-		if sample.Reason != catalog.SourceOmissionPathTooDeep {
-			t.Fatalf("%s reason = %q", sample.Name, sample.Reason)
+		if sample.Reason != catalog.SourceOmissionPathTooDeep || sample.ParentHint != filepath.Base(root)+"/…/d/d" {
+			t.Fatalf("omitted child = %+v", sample)
 		}
 	}
 }
@@ -87,7 +87,10 @@ func TestScanParentCountsNormalizedRootAncestorsAndLeaf(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{leaf, leaf + "x"} {
-		_, omission := parent.public.Child(name)
+		_, omission, err := parent.child(name)
+		if err != nil {
+			t.Fatal(err)
+		}
 		_, receiverErr := catalog.CanonicalPath(root + "/" + relative + "/" + name)
 		want := catalog.SourceOmissionNone
 		if name != leaf {
@@ -96,5 +99,49 @@ func TestScanParentCountsNormalizedRootAncestorsAndLeaf(t *testing.T) {
 		if omission.Reason != want || (receiverErr != nil) != (want != catalog.SourceOmissionNone) {
 			t.Fatalf("name=%q omission=%+v receiver=%v", name, omission, receiverErr)
 		}
+	}
+}
+
+func TestNativePathOverflowKeepsRepresentableSibling(t *testing.T) {
+	// Hangul Jamo compose from nine UTF-8 bytes into three. A virtual parent
+	// exercises the actual scan even on volumes with smaller path limits.
+	const cluster = "\u1100\u1161\u11A8"
+	const good, long = "good", "child.txt"
+	segment := strings.Repeat(cluster, 80) + "/"
+	target := maxNativeSourcePathBytes - len("/"+good)
+	padding := target % len(segment)
+	path := strings.Repeat(segment, target/len(segment)) + strings.Repeat(cluster, padding/len(cluster)) + strings.Repeat("a", padding%len(cluster))
+	ref, err := NewSourceReference(0, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locator, err := parseSourceReference(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	for _, name := range []string{good, long} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source, selected := selectedDirectorySource(t, root, 41)
+	source.omissions = catalog.SourceOmissionObserverFunc(func(catalog.SourceOmissions) {})
+	handle, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	children := &collectingScanChildren{}
+	request := catalog.ScanRequest{Directory: selected, Work: &countingScanWork{}, Children: children}
+	result, _, err := source.enumerateCatalogChildren(t.Context(), source.roots[0].authority, handle, locator, request, catalog.MaxDirectoryEntries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(children.items) != 1 || children.items[0].Name != good || len(children.items[0].SourceReference.Bytes()) != catalog.MaxSourceReferenceBytes {
+		t.Fatal("sibling at the native byte limit was not admitted intact")
+	}
+	if result.count != 1 || len(result.samples) != 1 || result.samples[0].Name != long || result.samples[0].Reason != catalog.SourceOmissionNativePathTooLong {
+		t.Fatalf("omissions = %+v", result)
 	}
 }

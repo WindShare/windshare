@@ -25,20 +25,20 @@ const (
 	SourceOmissionName             SourceOmissionReason = "unrepresentable_name"
 	// SourceOmissionNameCollision marks every member of a sibling group whose names
 	// match under portable name matching; none can be preferred without guessing.
-	SourceOmissionNameCollision SourceOmissionReason = "name_collision"
-	SourceOmissionAccessDenied  SourceOmissionReason = "access_denied"
-	SourceOmissionPathTooDeep   SourceOmissionReason = "path_too_deep"
-	SourceOmissionPathTooLong   SourceOmissionReason = "path_too_long"
+	SourceOmissionNameCollision     SourceOmissionReason = "name_collision"
+	SourceOmissionAccessDenied      SourceOmissionReason = "access_denied"
+	SourceOmissionPathTooDeep       SourceOmissionReason = "path_too_deep"
+	SourceOmissionPathTooLong       SourceOmissionReason = "path_too_long"
+	SourceOmissionNativePathTooLong SourceOmissionReason = "native_path_too_long"
 )
 
 func (reason SourceOmissionReason) Valid() bool {
 	switch reason {
 	case SourceOmissionSymbolicLink, SourceOmissionReparsePoint, SourceOmissionCloudPlaceholder,
-		SourceOmissionSpecialFile, SourceOmissionName, SourceOmissionNameCollision, SourceOmissionAccessDenied,
-		SourceOmissionPathTooDeep, SourceOmissionPathTooLong:
+		SourceOmissionSpecialFile, SourceOmissionName, SourceOmissionNameCollision, SourceOmissionAccessDenied:
 		return true
 	default:
-		return false
+		return reason.IsPathLimit()
 	}
 }
 
@@ -46,38 +46,18 @@ func (reason SourceOmissionReason) RequiresDetail() bool {
 	return reason == SourceOmissionName || reason == SourceOmissionNameCollision
 }
 
+func (reason SourceOmissionReason) IsPathLimit() bool {
+	return reason == SourceOmissionPathTooDeep || reason == SourceOmissionPathTooLong || reason == SourceOmissionNativePathTooLong
+}
+
 type SourceOmission struct {
 	Name   string
 	Reason SourceOmissionReason
 	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
 	Detail string
-}
-
-// SourcePathExtent measures the public path without retaining ancestor names.
-// The zero value is the synthetic root. Each selected root consumes one component.
-type SourcePathExtent struct {
-	depth int
-	bytes int
-}
-
-// Child keeps native spelling for local feedback. Only NFC bytes count toward
-// the receiver's budget, including one separator between adjacent names.
-func (parent SourcePathExtent) Child(name string) (SourcePathExtent, SourceOmission) {
-	canonical, err := CanonicalName(name)
-	if err != nil {
-		return SourcePathExtent{}, SourceOmission{Name: name, Reason: SourceOmissionName, Detail: err.Error()}
-	}
-	next := SourcePathExtent{depth: parent.depth + 1, bytes: parent.bytes + len(canonical)}
-	if parent.depth != 0 {
-		next.bytes++
-	}
-	if next.bytes > MaxPathBytes {
-		return SourcePathExtent{}, SourceOmission{Name: name, Reason: SourceOmissionPathTooLong}
-	}
-	if next.depth > MaxPathDepth {
-		return SourcePathExtent{}, SourceOmission{Name: name, Reason: SourceOmissionPathTooDeep}
-	}
-	return next, SourceOmission{}
+	// ParentHint is a bounded, share-relative display label for local snapshots.
+	// It must never be used to open a file or sent to a receiver.
+	ParentHint string
 }
 
 func NewSiblingCollisionOmission(name, other string) SourceOmission {
