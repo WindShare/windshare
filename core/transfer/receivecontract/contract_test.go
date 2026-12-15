@@ -294,6 +294,33 @@ func TestReservationsBindingsAndPlansAreClosed(t *testing.T) {
 	}
 }
 
+func TestResultRootHasItsOwnPathBudget(t *testing.T) {
+	// One-byte separators fill the gaps between maximum-sized names.
+	fullBytes := strings.Repeat(strings.Repeat("x", catalog.MaxNameBytes-1)+"/", catalog.MaxPathBytes/catalog.MaxNameBytes-1) +
+		strings.Repeat("y", catalog.MaxNameBytes)
+	fullDepth := strings.Repeat("d/", catalog.MaxPathDepth-1) + "f"
+	for _, path := range []string{fullDepth, fullBytes} {
+		wrapped := DefaultResultRootName + "/" + path
+		if _, err := catalog.CanonicalPath(wrapped); err == nil {
+			t.Fatal("result root unexpectedly fits inside the source budget")
+		}
+		if got, err := CanonicalResultPath(wrapped); err != nil || got != wrapped {
+			t.Fatalf("wrapped %d-byte path rejected: %v", len(path), err)
+		}
+		if _, err := CanonicalResultPath(wrapped + "/x"); err == nil {
+			t.Fatal("accepted an over-limit path under the result root")
+		}
+	}
+	if got, err := CanonicalResultPath("Cafe\u0301/e\u0301"); err != nil || got != "Café/é" {
+		t.Fatalf("normalized path=%q err=%v", got, err)
+	}
+	for _, path := range []string{"", "/x", "../x", "root/", "root//x", "root/../x", "a\\b/c", strings.Repeat("a", MaxResultComponentBytes+1) + "/x"} {
+		if _, err := CanonicalResultPath(path); err == nil {
+			t.Errorf("invalid result path accepted (%d bytes)", len(path))
+		}
+	}
+}
+
 func TestReceiveContractArtifactEdgeCases(t *testing.T) {
 	file := contractID[catalog.FileID](27)
 	directory := contractID[catalog.DirectoryID](28)

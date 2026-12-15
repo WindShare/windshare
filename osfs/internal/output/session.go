@@ -185,7 +185,7 @@ func (s *Session) LookupDelivery(
 	if s.closed {
 		return transfer.HistoricalDelivery{}, false, transfer.ErrDirectTreeSessionFatal
 	}
-	canonical, err := catalog.CanonicalPath(materializationRelativePath)
+	canonical, err := receivecontract.CanonicalResultPath(materializationRelativePath)
 	if err != nil || canonical != materializationRelativePath {
 		return transfer.HistoricalDelivery{}, false, nil
 	}

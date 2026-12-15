@@ -226,6 +226,7 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 				Count: 2,
 				Samples: []catalog.SourceOmission{
 					{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
+					{Name: "file.txt", ParentHint: "docs/\u2026/2026/march", Reason: catalog.SourceOmissionPathTooDeep},
 				},
 			},
 			Result: &engine.TaskResult[engine.ShareResult]{Outcome: engine.OutcomeFailed, Err: runtimeErr},
@@ -236,7 +237,8 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 		t.Fatalf("runtime failure = %+v", runtimeView.Error)
 	}
 	if runtimeView.Omissions == nil || runtimeView.Omissions.Count != 2 ||
-		len(runtimeView.Omissions.Samples) != 1 || runtimeView.Omissions.Samples[0].Name != "cloud-only.docx" ||
+		len(runtimeView.Omissions.Samples) != 2 || runtimeView.Omissions.Samples[1].ParentHint != "docs/\u2026/2026/march" ||
+		runtimeView.Omissions.Samples[0].Name != "cloud-only.docx" ||
 		runtimeView.Omissions.Samples[0].Reason != string(catalog.SourceOmissionCloudPlaceholder) {
 		t.Fatalf("omissions projection = %+v", runtimeView.Omissions)
 	}

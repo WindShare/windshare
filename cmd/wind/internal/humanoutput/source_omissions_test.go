@@ -1,12 +1,25 @@
 package humanoutput
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 )
+
+func TestSourcePathOmissionsReportApplicableLimit(t *testing.T) {
+	for reason, limit := range map[catalog.SourceOmissionReason]int{
+		catalog.SourceOmissionPathTooDeep: catalog.MaxPathDepth,
+		catalog.SourceOmissionPathTooLong: catalog.MaxPathBytes,
+	} {
+		got := sourceOmissionReason(catalog.SourceOmission{Reason: reason})
+		if !strings.Contains(got, strconv.Itoa(limit)) {
+			t.Errorf("%s should report limit %d, got %q", reason, limit, got)
+		}
+	}
+}
 
 func TestSourceOmissionsCountNounsAgreeWithCounts(t *testing.T) {
 	symlink := catalog.SourceOmission{Name: "link", Reason: catalog.SourceOmissionSymbolicLink}

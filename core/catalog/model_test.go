@@ -163,6 +163,33 @@ func TestEntryAndNodeRecordKeepPublicAndPrivateMetadataSeparate(t *testing.T) {
 	}
 }
 
+func TestSourcePathExtentMatchesReceiver(t *testing.T) {
+	const root = "Cafe\u0301"
+	for _, relative := range []string{"", "photos/e\u0301", "\u1100\u1161\u11A8/\u0958", strings.Repeat("d/", MaxPathDepth-2) + "d"} {
+		parent, err := MeasureSourcePath(root, relative)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := root
+		if relative != "" {
+			path += "/" + relative
+		}
+		for _, name := range []string{"e\u0301", "\u0958", "file.txt"} {
+			child, childErr := parent.Child(name)
+			canonical, receiverErr := CanonicalPath(path + "/" + name)
+			if receiverErr != nil {
+				if !errors.Is(childErr, ErrPathTooDeep) || !errors.Is(receiverErr, ErrPathTooDeep) {
+					t.Fatalf("child error=%v, receiver error=%v", childErr, receiverErr)
+				}
+				continue
+			}
+			if childErr != nil || child.bytes != len(canonical) || child.depth != strings.Count(canonical, "/")+1 {
+				t.Fatalf("extent=%+v err=%v for %q", child, childErr, canonical)
+			}
+		}
+	}
+}
+
 func TestCanonicalNameAndPathPolicy(t *testing.T) {
 	canonical, err := CanonicalName("Cafe\u0301")
 	if err != nil {

@@ -18,6 +18,30 @@ const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
 
+fn path_limit(sample: &windshare_host::SourceOmission) -> bool {
+    matches!(
+        sample.reason.as_str(),
+        "path_too_deep" | "path_too_long" | "native_path_too_long"
+    )
+}
+
+// Keep the first examples stable, but reserve a visible example for the
+// shorter-path suggestion even when a later directory triggered it.
+fn omission_preview(
+    samples: &[windshare_host::SourceOmission],
+) -> Vec<&windshare_host::SourceOmission> {
+    let mut preview: Vec<_> = samples.iter().take(MAX_OMISSION_PREVIEW_ITEMS).collect();
+    if !preview.iter().any(|sample| path_limit(sample))
+        && let Some(path) = samples
+            .iter()
+            .skip(MAX_OMISSION_PREVIEW_ITEMS)
+            .find(|sample| path_limit(sample))
+    {
+        preview[MAX_OMISSION_PREVIEW_ITEMS - 1] = path;
+    }
+    preview
+}
+
 impl Language {
     pub fn share_error(self, error: &ShareError) -> String {
         match error {
@@ -296,15 +320,20 @@ impl Language {
             Self::English => ", ",
             Self::SimplifiedChinese => "、",
         };
-        let examples: Vec<String> = omissions
-            .samples
+        let preview = omission_preview(&omissions.samples);
+        let examples: Vec<String> = preview
             .iter()
-            .take(MAX_OMISSION_PREVIEW_ITEMS)
             .map(|sample| {
                 let name = if sample.reason == "unrepresentable_name" {
                     sanitize_invalid_catalog_name(&sample.name)
                 } else {
                     sanitize_display_text(&sample.name)
+                };
+                let name = if sample.parent_hint.is_empty() {
+                    name
+                } else {
+                    let parent = sanitize_display_text(&sample.parent_hint);
+                    Cow::Owned(format!("{parent}/{name}"))
                 };
                 let reason = self.omission_reason_label(&sample.reason);
                 match self {
@@ -324,6 +353,14 @@ impl Language {
                 Self::SimplifiedChinese => notice.push('等'),
             }
         }
+        if preview.iter().any(|sample| path_limit(sample)) {
+            notice.push_str(match self {
+                Self::English => ". For long or deep paths, share the item or its parent directly.",
+                Self::SimplifiedChinese => {
+                    "。路径过长或层级过深时，可单独分享该项目或其上级文件夹。"
+                }
+            });
+        }
         notice
     }
 
@@ -341,6 +378,12 @@ impl Language {
             (Self::SimplifiedChinese, "unrepresentable_name") => "名称不受支持",
             (Self::English, "name_collision") => "name conflict",
             (Self::SimplifiedChinese, "name_collision") => "名称冲突",
+            (Self::English, "path_too_deep") => "nested too deep",
+            (Self::SimplifiedChinese, "path_too_deep") => "目录层级过深",
+            (Self::English, "path_too_long") => "path too long",
+            (Self::SimplifiedChinese, "path_too_long") => "路径过长",
+            (Self::English, "native_path_too_long") => "local path too long",
+            (Self::SimplifiedChinese, "native_path_too_long") => "本地路径过长",
             (Self::English, "access_denied") => "access denied",
             (Self::SimplifiedChinese, "access_denied") => "无访问权限",
             (Self::English, _) => "unavailable",

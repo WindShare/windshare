@@ -246,9 +246,10 @@ type Failure struct {
 }
 
 type SourceOmission struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-	Detail string `json:"detail,omitempty"`
+	Name       string `json:"name"`
+	ParentHint string `json:"parent_hint,omitempty"`
+	Reason     string `json:"reason"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 type SourceOmissions struct {

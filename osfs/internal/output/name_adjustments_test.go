@@ -20,6 +20,61 @@ import (
 	"github.com/windshare/windshare/osfs/internal/containerfs"
 )
 
+func TestMultiRootBoundaryMappingAndReceiptSurviveRestart(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	auth := newBoundAuthority(t, root)
+	t.Cleanup(func() { _ = auth.Close() })
+	selection := testSelectionSpec(t, 1)
+	lookup, err := auth.SelectOperation(ctx, selection, receivecontract.AutomaticOperation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := receivecontract.NewResultRootDirectoryTree(receivecontract.NewSyntheticSelectionResultRoot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := auth.CreateOperation(ctx, lookup, artifact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replay stored evidence without requiring the test volume to support a
+	// 257-level output tree. The logical spelling survives physical name repair.
+	path := receivecontract.DefaultResultRootName + "/" + strings.Repeat("d/", catalog.MaxPathDepth-1) + "CON"
+	repaired, err := SanitizeCandidate(op.intent.OperationID().Bytes(), path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := op.journal.recordName(NameMapping{LogicalPath: path, PhysicalComponent: repaired}); err != nil {
+		t.Fatal(err)
+	}
+	entry := deliveredEntry{FileID: catalog.FileID{3}, Revision: content.FileRevision{4}, Path: path}
+	if err := op.journal.recordDelivered(entry, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := newBoundAuthority(t, root)
+	defer reopened.Close()
+	resumed, err := reopened.SelectOperation(ctx, selection, receivecontract.AutomaticOperation())
+	if err != nil || resumed.Kind() != LookupReopened {
+		t.Fatalf("reopen=%v err=%v", resumed.Kind(), err)
+	}
+	session, err := reopened.OpenOperation(ctx, resumed.Operation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery, found, err := session.(transfer.DeliveryHistory).LookupDelivery(ctx, entry.FileID, path)
+	if err != nil || !found || !delivery.Valid() || delivery.MaterializationPath != path {
+		t.Fatalf("receipt found=%t valid=%t err=%v", found, delivery.Valid(), err)
+	}
+	if _, err := session.PauseTree(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSummarizeNameAdjustmentsFiltersUnpublishedAndCapsDeterministically(t *testing.T) {
 	t.Parallel()
 	sel := testSelectionSpec(t, 0x91)

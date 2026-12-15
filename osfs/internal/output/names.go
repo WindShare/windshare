@@ -86,7 +86,7 @@ func PortableName(name string) bool {
 // SanitizeCandidate builds a deterministic cross-platform filename while
 // keeping a readable stem and safe extension.
 func SanitizeCandidate(operationID []byte, logicalPath string, attempt uint32) (string, error) {
-	canonical, err := catalog.CanonicalPath(logicalPath)
+	canonical, err := receivecontract.CanonicalResultPath(logicalPath)
 	if len(operationID) != catalog.IdentityBytes || err != nil || canonical != logicalPath || attempt >= MaxNameRepairAttempts {
 		return "", ErrInvalidNameMapping
 	}
@@ -228,7 +228,7 @@ func (m *nameMapper) resolveLocked(logical string) (string, error) {
 	if logical == "" {
 		return "", ErrInvalidNameMapping
 	}
-	canonical, err := catalog.CanonicalPath(logical)
+	canonical, err := receivecontract.CanonicalResultPath(logical)
 	if err != nil || canonical != logical {
 		return "", ErrInvalidNameMapping
 	}
