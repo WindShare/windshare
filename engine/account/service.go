@@ -208,6 +208,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		value.Account = base64.RawURLEncoding.EncodeToString(credential.Account[:])
 		value.Credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
 		value.Username = credential.Username
+		value.unsavedPasswordChange = value.Account == service.unsavedLoginAccount
 		value.Profile = service.record.Profile
 		if pending := service.record.PendingEmail; pending.Challenge.ExpiresAt > uint64(now.Unix()) && pending.Address != value.Profile.Email {
 			value.PendingEmail = pending
@@ -229,8 +230,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 			value.State = RefreshRequired
 		}
 	}
-	hasLogin := value.Username != "" || value.Account != "" && value.Account == service.unsavedLoginAccount
-	value.Recovery = value.recovery(hasLogin)
+	value.Recovery = value.recovery()
 	return value, service.changed
 }
 

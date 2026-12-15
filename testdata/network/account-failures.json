@@ -1,6 +1,8 @@
 {
   "password_revoked": {"code":"credential_revoked","recovery":"use_new_password","attempt":{"operation":"password","outcome":"confirmed"}},
-  "password": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"use_new_password","attempt":{"operation":"password","outcome":"confirmed"}},
+  "password": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"password","outcome":"confirmed"}},
+  "revoked_edit": {"code":"credential_revoked","recovery":"sign_in_again","attempt":{"operation":"nickname","outcome":"rejected"}},
+  "revoked_after_restart": {"code":"credential_revoked","recovery":"sign_in_if_configured","attempt":{"operation":"nickname","outcome":"rejected"}},
   "revoke": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"revoke_current","outcome":"confirmed"}},
   "nickname": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"nickname","outcome":"confirmed"}},
   "profile_email": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"confirm_profile_email","outcome":"confirmed"}},

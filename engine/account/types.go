@@ -100,6 +100,9 @@ type Snapshot struct {
 	// An operator's custom policy label is only for the escaped local share renderer.
 	PolicyReason string `json:"-"`
 	StorageErr   error  `json:"-"`
+	// A confirmed password can enable login before the username reaches disk.
+	// This evidence belongs to the selected credential and stays in this process.
+	unsavedPasswordChange bool `json:"-"`
 	// A receipt may offer an in-process code only for this exact delivery.
 	registrationCodeID string `json:"-"`
 }

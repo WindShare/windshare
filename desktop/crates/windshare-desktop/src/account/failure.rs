@@ -114,7 +114,7 @@ const fn recovery_text(action: Recovery) -> Text {
     match action {
         Recovery::SignInAgain => Text::AccountSignInAgain,
         Recovery::UseNewPassword => Text::AccountUseNewPassword,
-        Recovery::SwitchAccountOrRelay => Text::AccountOtherAccess,
+        Recovery::SignInIfConfigured => Text::AccountSignInIfConfigured,
         Recovery::CheckAccount => Text::AccountCheckSelection,
         Recovery::CheckChange => Text::AccountCheckChange,
         Recovery::CheckDevice => Text::AccountCheckDevice,

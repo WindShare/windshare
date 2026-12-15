@@ -7,23 +7,23 @@ import "errors"
 type RecoveryAction string
 
 const (
-	SignInAgain          RecoveryAction = "sign_in_again"
-	UseNewPassword       RecoveryAction = "use_new_password"
-	SwitchAccountOrRelay RecoveryAction = "switch_account_or_relay"
-	CheckAccount         RecoveryAction = "check_account"
-	CheckChange          RecoveryAction = "check_change"
-	CheckDevice          RecoveryAction = "check_device"
-	CheckRevocation      RecoveryAction = "check_revocation"
-	CheckDelivery        RecoveryAction = "check_delivery"
-	EnterEmailCode       RecoveryAction = "enter_email_code"
-	UseSessionCode       RecoveryAction = "use_session_code"
-	RequestEmailCode     RecoveryAction = "request_email_code"
-	RestartRegistration  RecoveryAction = "restart_registration"
-	RetryLater           RecoveryAction = "retry_later"
-	WaitForRetry         RecoveryAction = "wait_for_retry"
+	SignInAgain         RecoveryAction = "sign_in_again"
+	UseNewPassword      RecoveryAction = "use_new_password"
+	SignInIfConfigured  RecoveryAction = "sign_in_if_configured"
+	CheckAccount        RecoveryAction = "check_account"
+	CheckChange         RecoveryAction = "check_change"
+	CheckDevice         RecoveryAction = "check_device"
+	CheckRevocation     RecoveryAction = "check_revocation"
+	CheckDelivery       RecoveryAction = "check_delivery"
+	EnterEmailCode      RecoveryAction = "enter_email_code"
+	UseSessionCode      RecoveryAction = "use_session_code"
+	RequestEmailCode    RecoveryAction = "request_email_code"
+	RestartRegistration RecoveryAction = "restart_registration"
+	RetryLater          RecoveryAction = "retry_later"
+	WaitForRetry        RecoveryAction = "wait_for_retry"
 )
 
-func (s Snapshot) recovery(hasLogin bool) RecoveryAction {
+func (s Snapshot) recovery() RecoveryAction {
 	switch s.State {
 	case EmailRequired:
 		if s.EmailCodePending {
@@ -38,7 +38,7 @@ func (s Snapshot) recovery(hasLogin bool) RecoveryAction {
 	default:
 		return ""
 	}
-	return failureRecovery(s.Failure, hasLogin)
+	return s.failureRecovery(s.Failure)
 }
 
 // ResolveCommandFailure freezes advice at completion. A later snapshot
@@ -92,30 +92,27 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 			return RetryLater
 		}
 	case Confirmed:
-		if op == CommandPassword {
-			switch receipt.Code {
-			case FailureCredentialRevoked, FailureInvalidDeviceCredential, FailureStorage:
-				return UseNewPassword
-			}
+		// A password change keeps the current device credential. A failed
+		// write alone calls for storage repair, not another login.
+		if op == CommandPassword && (receipt.Code == FailureCredentialRevoked || receipt.Code == FailureInvalidDeviceCredential) {
+			return UseNewPassword
 		}
 		return ""
 	}
 	if op == CommandRefresh && current.Recovery == WaitForRetry && current.Failure == receipt.Failure {
 		return WaitForRetry
 	}
-	if current.State == Denied && current.Failure.Code == receipt.Code {
-		return current.Recovery
-	}
-	return failureRecovery(receipt.Failure, current.Username != "")
+	return current.failureRecovery(receipt.Failure)
 }
 
-func failureRecovery(issue Failure, hasLogin bool) RecoveryAction {
+func (s Snapshot) failureRecovery(issue Failure) RecoveryAction {
 	switch issue.Code {
 	case FailureInvalidDeviceCredential, FailureCredentialRevoked, FailureUnknownAccount:
-		if hasLogin {
+		if s.Username != "" || s.unsavedPasswordChange {
 			return SignInAgain
 		}
-		return SwitchAccountOrRelay
+		// The password may have been set on another device or in a previous process.
+		return SignInIfConfigured
 	case FailureAlreadyRegistered, FailureCredentialOwner, FailureAccountChanged:
 		return CheckAccount
 	case FailureEmailCodeIncorrect:

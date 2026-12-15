@@ -107,7 +107,8 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     }
     for (name, action) in [
         ("password_revoked", Recovery::UseNewPassword),
-        ("password", Recovery::UseNewPassword),
+        ("revoked_edit", Recovery::SignInAgain),
+        ("revoked_after_restart", Recovery::SignInIfConfigured),
         ("clock", Recovery::UseNewPassword),
         ("email_delivery", Recovery::UseSessionCode),
         ("refusal", Recovery::SignInAgain),
@@ -119,7 +120,10 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     }
     assert!(receipts["password_revoked"].offers_login());
     assert!(receipts["password_revoked"].ends_edit());
-    assert!(receipts["password"].offers_login());
+    assert_eq!(receipts["password"].recovery, None);
+    assert!(!receipts["password"].offers_login());
+    assert!(receipts["revoked_edit"].offers_login());
+    assert!(!receipts["revoked_after_restart"].offers_login());
     assert!(!receipts["switched"].offers_login());
     let refused = &receipts["refusal"];
     assert_eq!(refused.attempt, Some(Attempt::Rejected(Action::Refresh)));

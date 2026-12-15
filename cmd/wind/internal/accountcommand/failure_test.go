@@ -78,7 +78,7 @@ func TestCredentialRecoveryDependsOnAuthenticationMethod(t *testing.T) {
 	}
 	for _, args := range [][]string{{"refresh"}, {"revoke", "AAAAAAAAAAAAAAAAAAAAAA"}} {
 		got = runAccount(t, savedAccount(t), client, args...)
-		if strings.Contains(got, "password") || strings.Contains(got, "wind account login") || !strings.Contains(got, "--relay") {
+		if !strings.Contains(got, "device") || !strings.Contains(got, loginCommand) || !strings.Contains(got, "--relay") {
 			t.Fatalf("%v should recover the device credential: %s", args, got)
 		}
 	}
@@ -203,7 +203,7 @@ func TestStatusDoesNotReferUsersBackToStatus(t *testing.T) {
 	}
 }
 
-func TestStatusOffersAnotherRelayForAutomaticAccounts(t *testing.T) {
+func TestStatusKeepsBothOptionsWhenLoginIsUnknown(t *testing.T) {
 	store := savedAccount(t)
 	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
 		record.Denial = "credential_revoked"
@@ -212,8 +212,8 @@ func TestStatusOffersAnotherRelayForAutomaticAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := runAccount(t, store, nil, "status")
-	if strings.Contains(got, "wind account login") || !strings.Contains(got, "--relay") {
-		t.Fatalf("account has no username for password login: %s", got)
+	if !strings.Contains(got, loginCommand) || !strings.Contains(got, "--relay") {
+		t.Fatalf("missing a recovery option for an account without a saved username: %s", got)
 	}
 }
 

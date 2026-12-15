@@ -119,7 +119,7 @@ messages! {
     AccountUnknown => ("The service does not recognize this account.", "服务无法识别该账号。"),
     AccountSignInAgain => ("Sign in again.", "请重新登录。"),
     AccountUseNewPassword => ("Try signing in with your new username and password.", "请尝试使用刚设置的用户名和密码登录。"),
-    AccountOtherAccess => ("Switch accounts or choose another relay.", "请切换账号或选择其他中转。"),
+    AccountSignInIfConfigured => ("If you set a password, sign in to this account. You can also switch accounts or choose another relay.", "若已设置密码，可重新登录此账号。也可以切换账号或选择其他中转。"),
     AccountCheckSelection => ("Check the active account.", "请确认当前账号。"),
     AccountCredentialOwner => ("That credential belongs to another account.", "该凭据属于其他账号。"),
     EmailRegistrationDisabled => ("Email registration is currently disabled.", "当前未开放邮箱注册。"),

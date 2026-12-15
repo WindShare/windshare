@@ -185,7 +185,7 @@ impl AccountAction {
 pub enum AccountRecovery {
     SignInAgain,
     UseNewPassword,
-    SwitchAccountOrRelay,
+    SignInIfConfigured,
     CheckAccount,
     CheckChange,
     CheckDevice,

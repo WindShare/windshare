@@ -47,7 +47,11 @@ func TestAccountFailureReceipts(t *testing.T) {
 	config.Store = fullAccountStore{store}
 	var response *http.Response
 	var requestErr error
-	config.Client = clientFunc(func(*http.Request) (*http.Response, error) { return response, requestErr })
+	requests := 0
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		requests++
+		return response, requestErr
+	})
 	service := testService(t, config)
 	before, _ := service.Snapshot()
 	ctx := t.Context()
@@ -64,6 +68,19 @@ func TestAccountFailureReceipts(t *testing.T) {
 	issued.Username = "alice"
 	response = accountReply(t, http.StatusOK, issued)
 	check("password", service, service.SetPassword(ctx, before.Account, "alice", "test-password"))
+	if after, _ := service.Snapshot(); requests != 1 || !before.Equal(after) {
+		t.Fatalf("a failed save changed the selected device or repeated the request: state=%s requests=%d", after.State, requests)
+	}
+	// A refused edit can precede the first refresh that observes revocation.
+	// Only the process that saw the confirmation knows a password was set.
+	refusedEdit := func(name string, source *Service) {
+		t.Helper()
+		response = accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked})
+		check(name, source, source.SetNickname(ctx, before.Account, "Alice"))
+	}
+	refusedEdit("revoked_edit", service)
+	refusedEdit("revoked_after_restart", testService(t, config))
+
 	response = accountReply(t, http.StatusOK, issued)
 	check("login", service, service.Login(ctx, "alice", "test-password"))
 	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}})

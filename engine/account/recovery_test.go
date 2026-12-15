@@ -19,7 +19,7 @@ func TestRecoverySeparatesTheCommandFromBackgroundRenewal(t *testing.T) {
 		{"no deadline", true, time.Time{}, RetryLater},
 	} {
 		status := Snapshot{State: Unavailable, Active: test.active, RetryAt: test.deadline, Failure: failure}
-		status.Recovery = status.recovery(false)
+		status.Recovery = status.recovery()
 		if status.Recovery != test.want {
 			t.Errorf("%s: recovery=%q", test.name, status.Recovery)
 		}
@@ -63,6 +63,9 @@ func TestCommandRecoveryPriority(t *testing.T) {
 		want      RecoveryAction
 	}{
 		{FailureCredentialRevoked, CommandPassword, Confirmed, UseNewPassword},
+		{FailureInvalidDeviceCredential, CommandPassword, Confirmed, UseNewPassword},
+		{FailureStorage, CommandPassword, Confirmed, ""},
+		{FailureCredentialRevoked, CommandPassword, Rejected, SignInIfConfigured},
 		{FailureAccountBlocked, CommandPassword, Confirmed, ""},
 		{FailureInvalidLogin, CommandLogin, Rejected, ""},
 		{FailureEmailCodeIncorrect, CommandVerify, Rejected, EnterEmailCode},
