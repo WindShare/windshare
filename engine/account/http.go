@@ -19,6 +19,10 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
+const registrationEmailPath = "/v1/accounts/email"
+
+var errRegistrationIssued = errors.New("registration credential already issued")
+
 // Only a decoded authority refusal is evidence about access. A cached fault
 // or an error from the transport cannot establish a new denial.
 func authorityDenial(err error) *fault {
@@ -117,18 +121,27 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 		return Unconfirmed.failure(serviceauthority.ErrFormat)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		var failure fault
-		if json.Unmarshal(data, &failure) == nil {
-			if spec, known := authorityFaults[failure.Kind]; known && spec.status == response.StatusCode {
-				return Rejected.failure(&failure)
-			}
-		}
-		return Unconfirmed.failure(HTTPStatusError(response.StatusCode))
+		return decodeAuthorityFault(route, response.StatusCode, data)
 	}
 	if err := json.Unmarshal(data, output); err != nil {
 		return Unconfirmed.failure(fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err))
 	}
 	return nil
+}
+
+func decodeAuthorityFault(route string, status int, data []byte) error {
+	var failure fault
+	if json.Unmarshal(data, &failure) != nil {
+		return Unconfirmed.failure(HTTPStatusError(status))
+	}
+	// This conflict concerns a setup, never a profile email or a login.
+	if route == registrationEmailPath && status == http.StatusConflict && failure.Kind == "registration_issued" {
+		return Rejected.failure(errRegistrationIssued)
+	}
+	if spec, known := authorityFaults[failure.Kind]; known && spec.status == status {
+		return Rejected.failure(&failure)
+	}
+	return Unconfirmed.failure(HTTPStatusError(status))
 }
 
 type ConnectionIssue string

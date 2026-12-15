@@ -80,7 +80,9 @@ fn only_a_retired_login_past_its_deadline_reports_expiry() {
         .clone_from(&original.status.credential);
     current.operation = Some(super::AccountOperation {
         id: "cancel".into(),
-        outcome: crate::AccountOutcome::Succeeded,
+        outcome: crate::AccountOutcome::Succeeded {
+            completed: crate::AccountAction::CancelLogin,
+        },
     });
     assert!(current.expired_login_since(&original, deadline).is_none());
 }

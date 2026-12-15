@@ -204,7 +204,7 @@ func TestLateRegistrationCannotDisplaceNewEmailPrompt(t *testing.T) {
 	})
 	cli := testService(t, config)
 	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
-		if err := cli.RequestEmail(ctx, "new@example.test"); err != nil {
+		if _, err := cli.RequestEmail(ctx, "new@example.test"); err != nil {
 			t.Fatal(err)
 		}
 		return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: Challenge{

@@ -124,6 +124,10 @@ test('the Worker isolates registration email challenges while tracking retries',
   // The code follows the setup secret across a change of network.
   const completed = await register(second.challenge.id, second.code, { source: '203.0.113.7' });
   assert.equal(completed.profile.email, alice.email);
+  const lastDelivery = delivered;
+  const alreadyIssued = await call('/v1/accounts/email', { ...alice, email: 'different@qq.com' }, { status: 409 });
+  assert.deepEqual(alreadyIssued.value, { kind: 'registration_issued' });
+  assert.equal(delivered, lastDelivery);
   assert.equal((await register(other.challenge.id, other.code, { clientSecret: otherSecret })).profile.email, bob.email);
 
   // Re-verifying Alice's canonical mailbox from a fresh device recovers her account instead of minting a new one.

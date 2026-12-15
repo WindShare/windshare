@@ -44,7 +44,7 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 				sendErr = service.RequestProfileEmail(t.Context(), start.Account, address)
 				verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
 			} else {
-				sendErr = service.RequestEmail(t.Context(), address)
+				_, sendErr = service.RequestEmail(t.Context(), address)
 				verifyErr = service.VerifyEmail(t.Context(), "code")
 			}
 			if DescribeFailure(sendErr).Code != FailureEmailDeliveryUnavailable || verifyErr != nil || calls != 2 {

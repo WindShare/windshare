@@ -137,7 +137,7 @@ func (service *Service) replaceRecordLocked(record Record) {
 	service.reconcileLoginLocked(record)
 	workflow := &service.workflow
 	if !previous.sameRegistrationStep(record) {
-		workflow.issuance = issuanceNone
+		workflow.issuance = issuanceUnchecked
 	}
 	if !previous.sameDevice(record) {
 		workflow.profile = profileWorkflow{}

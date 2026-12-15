@@ -604,7 +604,38 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
 }
 
 #[test]
-fn in_flight_registration_id_tracks_only_pending_register_commands() {
+fn registration_email_can_complete_as_a_resume() {
+    let mut model = Model {
+        account_request: crate::AccountRequest::Pending {
+            id: "account:1".into(),
+            action: crate::AccountAction::Email,
+        },
+        ..Model::default()
+    };
+    assert_eq!(model.in_flight_registration_id(), Some("account:1"));
+    let mut recovered = snapshot(1, vec![]);
+    recovered.account = Some(
+        serde_json::from_value(serde_json::json!({
+            "status": {
+                "active": true, "state": "ready", "account": "original",
+                "allowance": "available", "remaining_bytes": 100, "remaining_priority_seconds": 10
+            },
+            "operation": {"id": "account:1", "state": "succeeded", "completed": "resume"}
+        }))
+        .unwrap(),
+    );
+    model.reconcile(recovered);
+    assert_eq!(
+        model.account_request,
+        crate::AccountRequest::Succeeded {
+            id: "account:1".into(),
+            completed: crate::AccountAction::Resume,
+        }
+    );
+}
+
+#[test]
+fn in_flight_registration_id_tracks_only_pending_registration_commands() {
     let mut model = Model {
         account_request: crate::AccountRequest::Pending {
             id: "account:1".into(),

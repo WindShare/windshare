@@ -123,7 +123,7 @@ func TestSetupRejectsUnverifiedStoredCertificatesBeforeUpdating(t *testing.T) {
 	service := testService(t, config)
 	for _, operation := range []func(context.Context) error{
 		service.Register,
-		func(ctx context.Context) error { return service.RequestEmail(ctx, "alice@example.test") },
+		func(ctx context.Context) error { _, err := service.RequestEmail(ctx, "alice@example.test"); return err },
 	} {
 		err := operation(t.Context())
 		if storage := DescribeFailure(err).Storage; storage.Kind != StorageSignature {

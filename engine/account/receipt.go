@@ -9,8 +9,8 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
-// Operation is the request the caller meant to make. In particular, a lost
-// reply must not erase whether a password or a device was being changed.
+// Operation identifies the work that produced a receipt. The trace keeps the
+// requested action even when an email request leads to registration recovery.
 type Operation string
 
 const (

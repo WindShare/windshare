@@ -49,9 +49,9 @@ func (service *commandService) SetPassword(_ context.Context, accountID, usernam
 	service.action, service.target, service.username, service.secret = "password", accountID, username, password
 	return service.failure
 }
-func (service *commandService) RequestEmail(_ context.Context, email string) error {
+func (service *commandService) RequestEmail(_ context.Context, email string) (account.Operation, error) {
 	service.action, service.username = "email", email
-	return service.failure
+	return account.CommandEmail, service.failure
 }
 func (service *commandService) VerifyEmail(_ context.Context, code string) error {
 	service.action, service.secret = "verify", code

@@ -95,7 +95,7 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 			if profile {
 				err = s.RequestProfileEmail(t.Context(), before.Account, target)
 			} else {
-				err = s.RequestEmail(t.Context(), target)
+				_, err = s.RequestEmail(t.Context(), target)
 			}
 			if !errors.Is(err, syscall.ENOSPC) {
 				t.Fatal(err)
@@ -141,7 +141,7 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	challenge := Challenge{ID: "new", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(now.Unix()) + 60}
 	config.Client = clientFunc(func(*http.Request) (*http.Response, error) { return accountReply(t, http.StatusOK, challenge), nil })
 	service := testService(t, config)
-	err := service.RequestEmail(t.Context(), "a@example.test")
+	_, err := service.RequestEmail(t.Context(), "a@example.test")
 	if !errors.Is(err, syscall.ENOSPC) {
 		t.Fatal(err)
 	}

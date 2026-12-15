@@ -346,7 +346,7 @@ func publishedRegistrationReceipts(t *testing.T) (CommandFailure, CommandFailure
 	})
 	s := testService(t, cfg)
 	ctx := t.Context()
-	err := s.RequestEmail(ctx, "new@example.test")
+	_, err := s.RequestEmail(ctx, "new@example.test")
 	pending, _ := s.Snapshot()
 	delivery := ResolveCommandFailure(err, pending)
 	if !pending.EmailCodePending {

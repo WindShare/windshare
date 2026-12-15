@@ -15,7 +15,7 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountCommand, AccountRequest, AccountView};
+use windshare_host::{AccountAction, AccountCommand, AccountRequest, AccountView};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -542,17 +542,17 @@ impl AccountDialog {
                     }));
                 }
             }
-            AccountRequest::Succeeded { id, action } if tracked == Some(id.as_str()) => {
+            AccountRequest::Succeeded { id, completed } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
                 if previous_page == AccountPage::PendingLogin {
-                    let switched = matches!(action, windshare_host::AccountAction::CompleteLogin);
+                    let switched = matches!(completed, AccountAction::CompleteLogin);
                     cx.emit(AccountDialogEvent::Completed(
                         switched.then_some(Text::AccountSignedIn),
                     ));
                     return;
                 }
                 if !self.review.checked() {
-                    completed_toast = self.completed(view, cx);
+                    completed_toast = self.completed(*completed, view, cx);
                 }
             }
             _ => {}
@@ -657,8 +657,18 @@ impl AccountDialog {
         self.code.update(cx, |input, cx| input.set_value("", cx));
     }
 
-    fn completed(&mut self, view: &AccountView, cx: &mut Context<Self>) -> Option<Text> {
+    fn completed(
+        &mut self,
+        completed: AccountAction,
+        view: &AccountView,
+        cx: &mut Context<Self>,
+    ) -> Option<Text> {
         let message = match &mut self.page {
+            AccountScreen::Email(EmailPurpose::Registration, _) | AccountScreen::Registration
+                if completed == AccountAction::Resume =>
+            {
+                Text::AccountRestored
+            }
             AccountScreen::Registration if RegistrationIntent::needs_email(view) => {
                 self.page = EmailPurpose::Registration.entry(view);
                 return None;

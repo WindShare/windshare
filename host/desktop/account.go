@@ -47,9 +47,10 @@ type AccountView struct {
 }
 
 type AccountOperation struct {
-	ID    string          `json:"id"`
-	State string          `json:"state"`
-	Error *AccountFailure `json:"error,omitempty"`
+	ID        string            `json:"id"`
+	State     string            `json:"state"`
+	Completed account.Operation `json:"completed,omitempty"`
+	Error     *AccountFailure   `json:"error,omitempty"`
 }
 
 type AccountFailure struct {
@@ -122,9 +123,10 @@ func (a *Application) officialFailureGrantLocked(op *operation) officialAuthoriz
 	return op.officialFailureGrant
 }
 
-func refreshesOfficialAuthorization(action string) bool {
-	switch action {
-	case "login", "complete_login", "register", "resume", "verify", "refresh":
+func refreshesOfficialAuthorization(op account.Operation) bool {
+	switch op {
+	case account.CommandLogin, account.CommandCompleteLogin, account.CommandRegister,
+		account.CommandResume, account.CommandVerify, account.CommandRefresh:
 		return true
 	default:
 		return false
@@ -371,14 +373,16 @@ func (a *Application) accountCommand(request Request) error {
 	action, operationID := request.Account.Action, request.OperationID
 	a.work.Go(func() {
 		ctx := account.WithOperationID(a.lifetime, operationID)
-		err := run(ctx, a.deps.accounts)
+		completedOp, err := run(ctx, a.deps.accounts)
 		completed := time.Now()
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		// Publish the identity and its command receipt together even if the observer coalesces updates.
 		a.syncAccountLocked()
 		result := &AccountOperation{ID: operationID, State: "succeeded"}
-		if err != nil {
+		if err == nil {
+			result.Completed = completedOp
+		} else {
 			issue := account.ResolveCommandFailure(err, a.accountView.Account)
 			result.State = "failed"
 			result.Error = &AccountFailure{
@@ -396,10 +400,10 @@ func (a *Application) accountCommand(request Request) error {
 		if result.Error != nil {
 			result.Error.AddDiagnosticFields(fields)
 		} else {
-			account.Operation(action).AddSuccessDiagnosticFields(fields)
+			result.Completed.AddSuccessDiagnosticFields(fields)
 		}
 		a.deps.log("host.account_completed", fields)
-		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(action))
+		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(result.Completed))
 		a.snapshotLocked()
 	})
 	return nil
@@ -412,7 +416,24 @@ type accountCall struct {
 
 // Dispatch is also the allowlist for request diagnostics. Rejected requests
 // can contain arbitrary text in the action field, even before validation.
-var accountHandlers = map[account.Operation]func(context.Context, accountService, accountCall) error{
+type accountHandler func(context.Context, accountService, accountCall) (account.Operation, error)
+
+func accountHandlerFor(action account.Operation) accountHandler {
+	if action == account.CommandEmail {
+		return func(ctx context.Context, s accountService, c accountCall) (account.Operation, error) {
+			return s.RequestEmail(ctx, c.Email)
+		}
+	}
+	handle := directAccountHandlers[action]
+	if handle == nil {
+		return nil
+	}
+	return func(ctx context.Context, s accountService, c accountCall) (account.Operation, error) {
+		return action, handle(ctx, s, c)
+	}
+}
+
+var directAccountHandlers = map[account.Operation]func(context.Context, accountService, accountCall) error{
 	account.CommandRegister: func(ctx context.Context, s accountService, _ accountCall) error { return s.Register(ctx) },
 	account.CommandResume:   func(ctx context.Context, s accountService, _ accountCall) error { return s.ResumeRegistration(ctx) },
 	account.CommandRefresh: func(ctx context.Context, s accountService, _ accountCall) error {
@@ -443,7 +464,6 @@ var accountHandlers = map[account.Operation]func(context.Context, accountService
 	account.CommandConfirmProfileEmail: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.ConfirmProfileEmail(ctx, c.AccountID, c.Challenge, c.Code)
 	},
-	account.CommandEmail:  func(ctx context.Context, s accountService, c accountCall) error { return s.RequestEmail(ctx, c.Email) },
 	account.CommandVerify: func(ctx context.Context, s accountService, c accountCall) error { return s.VerifyEmail(ctx, c.Code) },
 	account.CommandRevoke: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.RevokeCredential(ctx, c.AccountID, c.revokeID)
@@ -452,9 +472,9 @@ var accountHandlers = map[account.Operation]func(context.Context, accountService
 
 // Validate the control envelope before reserving an operation ID. Field-level
 // decisions such as password or email validity belong to the account service.
-func prepareAccountCommand(input AccountInput) func(context.Context, accountService) error {
+func prepareAccountCommand(input AccountInput) func(context.Context, accountService) (account.Operation, error) {
 	action := account.Operation(input.Action)
-	handle := accountHandlers[action]
+	handle := accountHandlerFor(action)
 	if handle == nil {
 		return nil
 	}
@@ -471,5 +491,5 @@ func prepareAccountCommand(input AccountInput) func(context.Context, accountServ
 		}
 		call.revokeID = [16]byte(raw)
 	}
-	return func(ctx context.Context, s accountService) error { return handle(ctx, s, call) }
+	return func(ctx context.Context, s accountService) (account.Operation, error) { return handle(ctx, s, call) }
 }

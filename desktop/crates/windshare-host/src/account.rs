@@ -119,7 +119,7 @@ pub struct AccountOperation {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AccountOutcome {
     Running,
-    Succeeded,
+    Succeeded { completed: AccountAction },
     Failed { error: AccountFailure },
 }
 
@@ -574,7 +574,7 @@ pub enum AccountRequest {
     },
     Succeeded {
         id: String,
-        action: AccountAction,
+        completed: AccountAction,
     },
     Rejected {
         id: String,

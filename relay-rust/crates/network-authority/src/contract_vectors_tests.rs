@@ -85,6 +85,19 @@ fn email_requires_delivered_secret_and_password_setup_keeps_account_identity() {
     let session = authority.register("source", proof).unwrap();
     assert_eq!(session.profile.email.as_deref(), Some("alice@qq.com"));
     // A device may lose the final local write after its code has been consumed.
+    for policy in [RegistrationPolicy::Email, RegistrationPolicy::Automatic] {
+        settings.registration = policy;
+        save(&mut authority.store, "settings", &settings).unwrap();
+        let other = Mailbox::parse("other@qq.com").unwrap();
+        let result = authority.prepare_email("source", registration_email(&request), &other);
+        let Err(error) = result else {
+            panic!("issued setup prepared another delivery");
+        };
+        assert!(matches!(
+            error.downcast_ref::<Fault>(),
+            Some(Fault::RegistrationIssued)
+        ));
+    }
     let resumed = authority.refresh(&request.client_secret).unwrap();
     assert_eq!(resumed.credential, session.credential);
     assert_eq!(resumed.account, session.account);

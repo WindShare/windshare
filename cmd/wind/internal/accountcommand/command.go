@@ -35,7 +35,7 @@ type Service interface {
 	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error
 	SetPassword(context.Context, string, string, string) error
-	RequestEmail(context.Context, string) error
+	RequestEmail(context.Context, string) (account.Operation, error)
 	VerifyEmail(context.Context, string) error
 	RevokeCredential(context.Context, string, [16]byte) error
 }
@@ -277,7 +277,11 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 	case "password":
 		return runner.setPassword(ctx, request.value, request.passwordStdin)
 	case "email":
-		return runner.Service.RequestEmail(ctx, request.value)
+		completed, err := runner.Service.RequestEmail(ctx, request.value)
+		if err == nil && completed == account.CommandResume {
+			runner.writeLines("Restored the original registration. No new verification email was sent.")
+		}
+		return err
 	case "verify":
 		return runner.Service.VerifyEmail(ctx, request.value)
 	case "revoke":

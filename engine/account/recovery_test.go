@@ -19,7 +19,7 @@ func TestRecoverySeparatesTheCommandFromBackgroundRenewal(t *testing.T) {
 		{"no deadline", true, time.Time{}, RetryLater},
 	} {
 		status := Snapshot{State: Unavailable, Active: test.active, RetryAt: test.deadline, Failure: failure}
-		status.Recovery = status.recovery(issuanceNone, "")
+		status.Recovery = status.recovery(issuancePendingVerification, "")
 		if status.Recovery != test.want {
 			t.Errorf("%s: recovery=%q", test.name, status.Recovery)
 		}

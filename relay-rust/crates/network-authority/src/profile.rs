@@ -241,6 +241,13 @@ impl<R: Store, E: Environment> Authority<R, E> {
         let owner = match verification {
             EmailVerification::Registration { client_secret } => {
                 let attempt = RegistrationAttempt::from_secret(&client_secret)?;
+                // A change in admission policy cannot undo an earlier issuance. Only
+                // the original setup identifies it, regardless of the requested mailbox.
+                if load::<Credential>(&self.store, &key("credential", attempt.digest()))?.is_some()
+                {
+                    tracing::info!(event = "registration_email_already_issued", attempt = %attempt.fingerprint());
+                    return Err(Fault::RegistrationIssued.into());
+                }
                 let mode = self.settings()?.registration.mode(
                     self.account_count()?,
                     self.environment.registration_email_configured(),
@@ -250,11 +257,6 @@ impl<R: Store, E: Environment> Authority<R, E> {
                     Fault::Denied {
                         reason: "email_registration_disabled".into()
                     }
-                );
-                ensure!(
-                    load::<Credential>(&self.store, &key("credential", attempt.digest()))?
-                        .is_none(),
-                    Fault::Invalid
                 );
                 EmailOwner::Registration(attempt)
             }

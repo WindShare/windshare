@@ -61,7 +61,7 @@ func TestRegistrationDeliverySurvivesConcurrentPrompt(t *testing.T) {
 				return accountReply(t, http.StatusOK, issued), nil
 			})
 			sender := testService(t, cfg)
-			err := sender.RequestEmail(ctx, "new@example.test")
+			_, err := sender.RequestEmail(ctx, "new@example.test")
 			if mode == "unsaved" {
 				if !errors.Is(err, syscall.ENOSPC) {
 					t.Fatal(err)
@@ -118,7 +118,8 @@ func TestConcurrentDeliveriesFollowAuthorityCommitOrder(t *testing.T) {
 						status, _ := s.Snapshot()
 						return s.RequestProfileEmail(ctx, status.Account, address)
 					}
-					return s.RequestEmail(ctx, address)
+					_, err := s.RequestEmail(ctx, address)
+					return err
 				}
 				reply := func(challenge Challenge, address string) *http.Response {
 					if scope == "profile" {
@@ -252,14 +253,14 @@ func TestDeliveryRevisionIsBoundToItsOriginalSetup(t *testing.T) {
 	sender := testService(t, cfg)
 	for _, revision := range []uint64{0, 4, 5} {
 		reply.DeliveryRevision = revision
-		err := sender.RequestEmail(ctx, "new@example.test")
+		_, err := sender.RequestEmail(ctx, "new@example.test")
 		status, _ := sender.Snapshot()
 		if remoteOutcome(err) != Unconfirmed || status.registrationCodeID != original.ID {
 			t.Fatalf("invalid revision %d displaced current code: %v", revision, err)
 		}
 	}
 	reply.DeliveryRevision = original.DeliveryRevision + 1
-	err := sender.RequestEmail(ctx, "new@example.test")
+	_, err := sender.RequestEmail(ctx, "new@example.test")
 	status, _ := sender.Snapshot()
 	if !errors.Is(err, ErrSuperseded) || remoteOutcome(err) != Confirmed || status.EmailCodePending {
 		t.Fatalf("late delivery crossed setup identities: %v", err)

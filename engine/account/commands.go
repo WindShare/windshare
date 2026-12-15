@@ -79,41 +79,50 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 	})
 }
 
-func (service *Service) RequestEmail(ctx context.Context, email string) (err error) {
+// RequestEmail returns the effective operation. An issued setup resumes its
+// original account without delivering mail to the newly supplied address.
+func (service *Service) RequestEmail(ctx context.Context, email string) (op Operation, err error) {
 	var previous Record
 	ctx = service.commandContext(ctx, CommandEmail)
-	defer func() { err = service.finishCommand(ctx, CommandEmail, previous, err) }()
+	defer func() { err = service.finishCommand(ctx, op, previous, err) }()
 	if service == nil {
-		return ErrNotConfigured
+		return CommandEmail, ErrNotConfigured
 	}
 	if err := service.lockOperation(ctx); err != nil {
-		return err
+		return CommandEmail, err
 	}
 	defer func() { <-service.operation }()
 	previous, err = service.syncSelection(ctx, service.initialize, nil)
 	if err != nil {
-		return err
+		return CommandEmail, err
 	}
 	if previous.Credential != nil {
-		return errAlreadyRegistered
+		return CommandEmail, errAlreadyRegistered
 	}
 	if !previous.allowsRegistrationEmail() {
-		return &fault{Kind: "denied", Reason: previous.Denial}
+		return CommandEmail, &fault{Kind: "denied", Reason: previous.Denial}
 	}
 	var challenge Challenge
-	if err := service.callWithTimeout(ctx, "/v1/accounts/email", "", struct {
+	err = service.callWithTimeout(ctx, registrationEmailPath, "", struct {
 		Email        string `json:"email"`
 		ClientSecret string `json:"client_secret"`
-	}{Email: email, ClientSecret: previous.SetupSecret}, &challenge, EmailRequestTimeout); err != nil {
-		return err
+	}{Email: email, ClientSecret: previous.SetupSecret}, &challenge, EmailRequestTimeout)
+	if errors.Is(err, errRegistrationIssued) {
+		// Keep the original setup and operation lock through the lookup. A late
+		// reply cannot authorize a different selection or another email delivery.
+		service.setIssuance(ctx, previous, issuanceNeedsCheck)
+		return CommandResume, service.checkRegistration(ctx, previous)
 	}
-	// Issuing the email replaces the authority's previous challenge.
+	if err != nil {
+		return CommandEmail, err
+	}
 	next := verification{proof: &Proof{Challenge: challenge}}
 	if err := service.saveDelivery(ctx, previous, next); err != nil {
-		return err
+		return CommandEmail, err
 	}
+	service.setIssuance(ctx, next.apply(previous), issuancePendingVerification)
 	service.transitionPrompt(ctx, previous, challenge)
-	return nil
+	return CommandEmail, nil
 }
 
 // VerifyEmail completes registration with the authority before reporting success.
@@ -166,7 +175,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 			"next_mode":         diagnostics.Text(challenge.Mode),
 		})
 	}
-	service.setIssuance(ctx, previous, issuanceNone)
+	service.setIssuance(ctx, previous, issuancePendingVerification)
 	service.transitionPrompt(ctx, previous, *challenge)
 	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
 }

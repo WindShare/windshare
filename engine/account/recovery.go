@@ -36,7 +36,7 @@ func (s Snapshot) emailRecovery() RecoveryAction {
 func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction {
 	var lookup RecoveryAction
 	switch issuance {
-	case issuanceUnknown:
+	case issuanceNeedsCheck:
 		lookup = CheckRegistration
 	case issuanceAwaitingSave:
 		lookup = ResumeRegistration

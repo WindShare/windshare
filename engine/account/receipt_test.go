@@ -145,10 +145,12 @@ func TestAccountFailureReceipts(t *testing.T) {
 	// Only a scheduled refresh can promise an automatic retry for the same limit.
 	limit := fault{Kind: "rate_limited", RetryAfter: 600}
 	response = accountReply(t, http.StatusTooManyRequests, limit)
-	check("email_limit", fresh, fresh.RequestEmail(ctx, "new@example.test"))
+	_, err = fresh.RequestEmail(ctx, "new@example.test")
+	check("email_limit", fresh, err)
 	got["refresh_scheduled"] = scheduledRefreshReceipt(t, limit)
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60})
-	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
+	_, err = fresh.RequestEmail(ctx, "new@example.test")
+	check("email_delivery", fresh, err)
 	delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 	pending := setup
 	pending.Proof = &Proof{Challenge: delivered}
@@ -165,7 +167,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	delivered.ID = "replacement"
 	delivered.DeliveryRevision++
 	response = accountReply(t, http.StatusOK, delivered)
-	if err := waiting.RequestEmail(ctx, "new@example.test"); err != nil {
+	if _, err := waiting.RequestEmail(ctx, "new@example.test"); err != nil {
 		t.Fatal(err)
 	}
 	response, requestErr = nil, context.DeadlineExceeded

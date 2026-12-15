@@ -51,8 +51,10 @@ func (service *Service) pendingRegistration(ctx context.Context, record Record) 
 type issuanceState uint8
 
 const (
-	issuanceNone issuanceState = iota
-	issuanceUnknown
+	// A delivery read from the store may have been consumed by a prior process.
+	issuanceUnchecked issuanceState = iota
+	issuancePendingVerification
+	issuanceNeedsCheck
 	issuanceAwaitingSave
 )
 
@@ -81,7 +83,7 @@ func (service *Service) resolveRegistration(ctx context.Context, previous Record
 			return errors.Join(original, err)
 		}
 	}
-	service.setIssuance(ctx, previous, issuanceUnknown)
+	service.setIssuance(ctx, previous, issuanceNeedsCheck)
 	return original
 }
 
@@ -114,6 +116,9 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			return nil
 		}
 		return errAlreadyRegistered
+	}
+	if record.registrationChallenge().HasEmailCode(service.config.Now()) {
+		return service.continueEmailRegistration(ctx, record)
 	}
 	service.transition(ctx, record, Registering, Failure{}, time.Time{})
 	defer func() {
@@ -167,6 +172,27 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	return Rejected.failure(errSetupChanged)
 }
 
+// An explicit retry can resolve a delivery restored from disk. Normal code
+// entry and passive refresh never wait for this lookup.
+func (service *Service) continueEmailRegistration(ctx context.Context, record Record) error {
+	service.mu.Lock()
+	err := record.checkVerification(service.record)
+	issuance := service.workflow.issuance
+	service.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if issuance != issuancePendingVerification {
+		err = service.checkRegistration(ctx, record)
+		if !errors.Is(err, errSetupChanged) {
+			return CommandResume.bindFailure(record, err)
+		}
+	}
+	// A negative ticket lookup cannot invalidate a live delivery.
+	service.transitionPrompt(ctx, record, record.registrationChallenge())
+	return nil
+}
+
 // ResumeRegistration looks up an issuance after an inconclusive verification
 // or a failed local commit. The saved proof alone cannot tell a new process
 // whether the authority already consumed it.
@@ -213,6 +239,12 @@ func (service *Service) checkRegistration(ctx context.Context, record Record) er
 	if _, err := issuedSecret(record, "", false); err != nil {
 		return ErrInvalidState
 	}
+	if service.config.Diagnostics.Enabled() {
+		service.emitCommandEvent(ctx, "account_registration_lookup_started", diagnostics.Fields{
+			"delivery_revision": diagnostics.Uint(record.registrationChallenge().DeliveryRevision),
+			"restricted":        diagnostics.Bool(record.Denial != ""),
+		})
+	}
 	err := service.lookupRegistration(ctx, record, RequestTimeout)
 	if errors.Is(err, errSetupChanged) {
 		if record.Denial == denialAccountBlocked {
@@ -220,7 +252,7 @@ func (service *Service) checkRegistration(ctx context.Context, record Record) er
 		}
 		// The authority did not issue a credential. A still-live code can
 		// now be offered again, even if a prior verification timed out.
-		service.setIssuance(ctx, record, issuanceNone)
+		service.setIssuance(ctx, record, issuancePendingVerification)
 	}
 	return err
 }
@@ -246,7 +278,7 @@ func (service *Service) requireNewRegistrationEmail(ctx context.Context, previou
 	})
 	if err == nil || writeApplied(err) {
 		service.publishSelection(ctx, record, nil, nil)
-		service.setIssuance(ctx, record, issuanceNone)
+		service.setIssuance(ctx, record, issuancePendingVerification)
 		if service.config.Diagnostics.Enabled() {
 			service.emitCommandEvent(ctx, "account_registration_email_required", diagnostics.Fields{
 				"retired_revision": diagnostics.Uint(record.RetiredDeliveryRevision),

@@ -258,13 +258,14 @@ impl Model {
             || self.account.as_ref().is_some_and(crate::AccountView::busy)
     }
 
-    /// All three commands can finish the setup after its dialog has closed.
+    /// A request for another code can also recover an already issued registration.
     pub const fn in_flight_registration_id(&self) -> Option<&str> {
         match &self.account_request {
             crate::AccountRequest::Pending {
                 id,
                 action:
                     crate::AccountAction::Register
+                    | crate::AccountAction::Email
                     | crate::AccountAction::Verify
                     | crate::AccountAction::Resume,
             } => Some(id.as_str()),
@@ -573,7 +574,7 @@ impl Model {
     }
 
     fn reconcile_account_request(&mut self) {
-        let crate::AccountRequest::Pending { id, action } = &self.account_request else {
+        let crate::AccountRequest::Pending { id, .. } = &self.account_request else {
             return;
         };
         let Some(operation) = self
@@ -586,10 +587,10 @@ impl Model {
         };
         match &operation.outcome {
             crate::AccountOutcome::Running => {}
-            crate::AccountOutcome::Succeeded => {
+            crate::AccountOutcome::Succeeded { completed } => {
                 self.account_request = crate::AccountRequest::Succeeded {
                     id: id.clone(),
-                    action: *action,
+                    completed: *completed,
                 };
             }
             crate::AccountOutcome::Failed { error } => {

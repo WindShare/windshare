@@ -53,7 +53,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 	if snapshot, _ := service.Snapshot(); snapshot.State != EmailRequired || snapshot.EmailCodePending {
 		t.Fatalf("state=%s reason=%q", snapshot.State, snapshot.Failure.Code)
 	}
-	if err := service.RequestEmail(t.Context(), "person@example.com"); err != nil {
+	if _, err := service.RequestEmail(t.Context(), "person@example.com"); err != nil {
 		t.Fatalf("email challenge rejected: %v", err)
 	}
 	if snapshot, _ := service.Snapshot(); !snapshot.EmailCodePending {
@@ -66,7 +66,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 		t.Fatalf("email challenge was not saved: %+v", proof)
 	}
 	expiresAt.Store(uint64(config.Now().Unix()) + 60*60)
-	if err := service.RequestEmail(t.Context(), "person@example.com"); !errors.Is(err, errInvalidRegistrationChallenge) {
+	if _, err := service.RequestEmail(t.Context(), "person@example.com"); !errors.Is(err, errInvalidRegistrationChallenge) {
 		t.Fatalf("challenge lifetime beyond the authority's: %v", err)
 	}
 }
@@ -294,7 +294,7 @@ func TestChallengeExpiryBoundaries(t *testing.T) {
 				if path == "registration" {
 					_, err = service.RefreshOnce(t.Context())
 				} else {
-					err = service.RequestEmail(t.Context(), "person@example.com")
+					_, err = service.RequestEmail(t.Context(), "person@example.com")
 				}
 				if test.accept && err != nil {
 					t.Fatalf("%s rejected expiry offset %d: %v", path, test.offset, err)

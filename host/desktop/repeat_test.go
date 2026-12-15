@@ -209,7 +209,9 @@ func (*stubOfficialAccount) RequestProfileEmail(context.Context, string, string)
 func (*stubOfficialAccount) ConfirmProfileEmail(context.Context, string, string, string) error {
 	return nil
 }
-func (*stubOfficialAccount) RequestEmail(context.Context, string) error               { return nil }
+func (*stubOfficialAccount) RequestEmail(context.Context, string) (account.Operation, error) {
+	return account.CommandEmail, nil
+}
 func (*stubOfficialAccount) VerifyEmail(context.Context, string) error                { return nil }
 func (*stubOfficialAccount) RevokeCredential(context.Context, string, [16]byte) error { return nil }
 

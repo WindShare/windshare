@@ -61,9 +61,34 @@ func (*controlledAccount) RequestProfileEmail(context.Context, string, string) e
 func (*controlledAccount) ConfirmProfileEmail(context.Context, string, string, string) error {
 	return nil
 }
-func (*controlledAccount) RequestEmail(context.Context, string) error               { return nil }
+func (*controlledAccount) RequestEmail(context.Context, string) (account.Operation, error) {
+	return account.CommandEmail, nil
+}
 func (*controlledAccount) VerifyEmail(context.Context, string) error                { return nil }
 func (*controlledAccount) RevokeCredential(context.Context, string, [16]byte) error { return nil }
+
+type recoveringRegistration struct{ *controlledAccount }
+
+func (recoveringRegistration) RequestEmail(context.Context, string) (account.Operation, error) {
+	return account.CommandResume, nil
+}
+
+func TestRegistrationRecoveryPublishesEffectiveOperation(t *testing.T) {
+	app := newApplication("test", dependencies{
+		accounts: recoveringRegistration{&controlledAccount{changed: make(chan struct{})}},
+		log:      func(string, any) {}, close: func(context.Context) error { return nil },
+	})
+	t.Cleanup(func() { _ = app.close() })
+	reply := app.execute(Request{ID: "request", OperationID: "recover", Command: "account", Account: &AccountInput{Action: "email"}})
+	if reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	app.work.Wait()
+	op := app.snapshot().Account.Operation
+	if op == nil || op.ID != "recover" || op.State != "succeeded" || op.Completed != account.CommandResume {
+		t.Fatalf("recovery presented as delivery: %+v", op)
+	}
+}
 
 func TestAccountSelectionReloadCoalescesOpenings(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

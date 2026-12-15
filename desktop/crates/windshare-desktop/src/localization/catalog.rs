@@ -93,6 +93,7 @@ messages! {
     EstimatedProgress => ("Estimated progress", "预计进度"),
     AccountRegistrationFailed => ("Couldn’t create your account.", "账号创建未完成。"),
     AccountCreated => ("Account created", "账号已创建"),
+    AccountRestored => ("Previous registration restored", "已恢复原来的注册账号"),
     AccountEmail => ("Verify email", "验证邮箱"),
     AccountEmailNeeded => ("Verify your email to use the official relay.", "使用官方中转前需要验证邮箱。"),
     AccountCheckInbox => ("Enter the code from your verification email.", "请输入邮件中的验证码。"),

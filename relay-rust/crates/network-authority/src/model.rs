@@ -270,6 +270,7 @@ pub enum Fault {
     EmailCodeIncorrect,
     EmailCodeRejected,
     EmailDeliveryUnavailable,
+    RegistrationIssued,
     NicknameCooldown {
         profile: Profile,
     },

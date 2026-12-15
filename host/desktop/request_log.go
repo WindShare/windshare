@@ -41,7 +41,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 	}
 	switch request.Command {
 	case "account":
-		if request.Account != nil && accountHandlers[account.Operation(request.Account.Action)] != nil {
+		if request.Account != nil && accountHandlerFor(account.Operation(request.Account.Action)) != nil {
 			fields.Action = request.Account.Action
 		}
 	case "switch_relay":

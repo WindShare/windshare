@@ -196,7 +196,7 @@ fn registration_codes_cannot_edit_profiles_and_expired_or_exhausted_codes_cannot
             .deliver_email("one", registration_email(&registration(1)), &address())
             .unwrap_err()
             .downcast_ref::<Fault>(),
-        Some(Fault::Invalid)
+        Some(Fault::RegistrationIssued)
     ));
     let admission = authority
         .deliver_email("one", registration_email(&registration(2)), &address())

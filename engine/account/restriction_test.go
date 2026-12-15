@@ -143,7 +143,7 @@ func TestBlockedUnissuedEmailRequiresFreshVerification(t *testing.T) {
 	if err := s.VerifyEmail(t.Context(), "code"); err == nil || calls != 2 {
 		t.Fatal("consumed code submitted again")
 	}
-	if err := s.RequestEmail(t.Context(), "person@example.test"); err != nil {
+	if _, err := s.RequestEmail(t.Context(), "person@example.test"); err != nil {
 		t.Fatal(err)
 	}
 	s = testService(t, cfg)
