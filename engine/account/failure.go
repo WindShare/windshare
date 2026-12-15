@@ -3,7 +3,9 @@ package account
 import (
 	"context"
 	"errors"
+	"math"
 	"net/url"
+	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -112,9 +114,10 @@ type Failure struct {
 // The request classifier selects a single failing stage. Consumers should
 // never have to choose between an HTTP error and a reply validation failure.
 type requestDetail struct {
-	ConnectionIssue ConnectionIssue `json:"connection_issue,omitempty"`
-	ResponseIssue   ResponseIssue   `json:"response_issue,omitempty"`
-	HTTPStatus      int             `json:"http_status,omitempty"`
+	ConnectionIssue   ConnectionIssue `json:"connection_issue,omitempty"`
+	ResponseIssue     ResponseIssue   `json:"response_issue,omitempty"`
+	HTTPStatus        int             `json:"http_status,omitempty"`
+	RetryAfterSeconds uint64          `json:"retry_after_seconds,omitempty"`
 }
 
 // The relay admission port carries errors. Keep the classification available
@@ -150,7 +153,13 @@ func failureCause(err error, storage StorageKind) (FailureCode, requestDetail) {
 		return FailureInvalidLogin, requestDetail{}
 	}
 	if remote, ok := errors.AsType[*fault](err); ok {
-		return remote.code(), requestDetail{}
+		code := remote.code()
+		// The scheduler caps its own backoff. Keep the authority's actual
+		// advice for manual actions as long as it fits a clock duration.
+		if code == FailureRateLimited && remote.RetryAfter <= uint64(math.MaxInt64/time.Second) {
+			return code, requestDetail{RetryAfterSeconds: remote.RetryAfter}
+		}
+		return code, requestDetail{}
 	}
 	if _, ok := errors.AsType[*requestFailure](err); ok {
 		return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
@@ -233,6 +242,9 @@ func (failure Failure) AddDiagnosticFields(fields diagnostics.Fields) {
 	}
 	if failure.HTTPStatus != 0 {
 		fields["http_status"] = diagnostics.Uint(uint64(failure.HTTPStatus))
+	}
+	if failure.RetryAfterSeconds != 0 {
+		fields["retry_after_seconds"] = diagnostics.Uint(failure.RetryAfterSeconds)
 	}
 	if failure.SelectionChanged {
 		fields["selection_changed"] = diagnostics.Bool(true)

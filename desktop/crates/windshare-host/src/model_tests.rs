@@ -655,7 +655,9 @@ fn in_flight_registration_id_tracks_only_pending_register_commands() {
         model.account_request,
         crate::AccountRequest::Failed {
             id: "account:3".into(),
-            error: crate::AccountFailure::new(crate::AccountFailureCode::RateLimited),
+            error: crate::AccountFailure::new(crate::AccountFailureCode::RateLimited {
+                retry_after_seconds: None
+            }),
         }
     );
 }

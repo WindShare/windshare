@@ -7,10 +7,10 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use windshare_host::{
-    AccountState, AccountStatus, AccountView, Allowance, ConfigFailure, ConfigFailureKind,
-    ShareAuthorization,
+    AccountFailureCode, AccountRecovery, AccountState, AccountStatus, AccountView, Allowance,
+    ConfigFailure, ConfigFailureKind, ShareAuthorization,
 };
-use windshare_ui::{ButtonStyle, Icon, Theme, row};
+use windshare_ui::{Button, ButtonStyle, Icon, Theme, row};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AccountNoticeSurface {
@@ -78,6 +78,7 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
             failure,
             AccountPage::Overview,
             value.recovery,
+            view.retry_local.as_deref(),
             locale,
         );
     }
@@ -107,6 +108,44 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
 }
 
 impl Desktop {
+    pub(super) fn account_recovery_button(
+        view: &AccountView,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Option<Button> {
+        let recovery = view.status.recovery;
+        let code = view.status.failure.map(|issue| issue.code);
+        if recovery == Some(AccountRecovery::WaitForRetry)
+            && matches!(code, Some(AccountFailureCode::RateLimited { .. }))
+        {
+            return None;
+        }
+        let button = if matches!(
+            recovery,
+            Some(AccountRecovery::SignInAgain | AccountRecovery::SignInIfConfigured)
+        ) {
+            Self::account_modal_button(
+                "account-login",
+                Text::AccountLogin,
+                Icon::Lock,
+                ButtonStyle::Primary,
+                AccountPage::Login,
+                cx,
+            )
+        } else {
+            let label = match (recovery, code) {
+                (Some(AccountRecovery::WaitForRetry), _) => Text::AccountRetryNow,
+                (_, Some(AccountFailureCode::AccountBlocked)) => Text::AccountCheckAccess,
+                _ => Text::RetryConnection,
+            };
+            Button::new("retry-account", language(cx).text(label))
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Secondary)
+                .on_press(cx.listener(|this, (), _, cx| this.refresh_account(cx)))
+        };
+        Some(button.compact().disabled(busy))
+    }
+
     fn account_notice_surface(&self) -> AccountNoticeSurface {
         if self.page == Page::Settings && self.settings_section == SettingsSection::Account {
             return AccountNoticeSurface::AccountSettings;

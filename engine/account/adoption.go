@@ -54,7 +54,7 @@ func (service *Service) rememberDenialLocked(record Record, reason string) {
 	}
 	service.record = service.withDenialLocked(service.record)
 	if service.record.Denial != "" {
-		service.state, service.issue = Denied, denialFailure(service.record.Denial)
+		service.state, service.issue, service.retryAt = Denied, denialFailure(service.record.Denial), time.Time{}
 	}
 	service.notifyLocked()
 }

@@ -129,6 +129,12 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 		return
 	}
 	schedule.storeFailures = 0
+	// A different process can still install a new credential. Keep reading
+	// the shared selection, but never renew a permanently revoked device.
+	if record.Denial == denialCredentialRevoked {
+		*schedule = refreshSchedule{retry: MinimumRetry}
+		return
+	}
 	if !demand.setup && record.Credential == nil {
 		if !schedule.next.IsZero() {
 			state, issue := service.cachedState(record)
@@ -177,10 +183,20 @@ func (service *Service) handleLocalPollFailure(schedule *refreshSchedule, record
 func (service *Service) scheduleNextRefresh(schedule *refreshSchedule, record Record, err error) {
 	now := service.config.Now()
 	if err != nil {
-		delay := service.failure(record, err, schedule.retry)
+		issue := DescribeFailure(err)
+		if issue.Code == FailureCredentialRevoked {
+			*schedule = refreshSchedule{retry: MinimumRetry}
+			service.transition(record, Denied, issue, time.Time{})
+			return
+		}
+		state, delay := Unavailable, rateLimitDelay(schedule.retry, err)
+		if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" {
+			state, delay = Denied, MaximumRetry
+		}
 		schedule.retry = min(schedule.retry*2, MaximumRetry)
 		schedule.backoffUntil = now.Add(delay)
 		schedule.next = schedule.backoffUntil
+		service.transition(record, state, issue, schedule.next)
 		return
 	}
 	schedule.retry = MinimumRetry
@@ -398,16 +414,6 @@ func (service *Service) finishIssuance(ctx context.Context, record Record, resul
 		return current, nil
 	})
 	return errors.Join(err, storeErr)
-}
-
-func (service *Service) failure(record Record, err error, delay time.Duration) time.Duration {
-	state := Unavailable
-	if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" {
-		state, delay = Denied, MaximumRetry
-	}
-	delay = rateLimitDelay(delay, err)
-	service.transition(record, state, DescribeFailure(err), service.config.Now().Add(delay))
-	return delay
 }
 
 func rateLimitDelay(delay time.Duration, err error) time.Duration {

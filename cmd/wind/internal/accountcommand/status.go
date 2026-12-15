@@ -22,7 +22,7 @@ func Describe(value account.Snapshot) string {
 	case account.RegistrationRequired:
 		return "Create your official relay account in desktop Settings or run wind account register."
 	case account.EmailRequired:
-		return withRecovery("Email verification required.", value.Recovery)
+		return withRecovery("Email verification required.", value.Recovery, value.RetryAt)
 	case account.Pending:
 		if !value.Active {
 			return "To create an official relay account, run wind account register."
@@ -33,7 +33,7 @@ func Describe(value account.Snapshot) string {
 	case account.Refreshing:
 		return "Refreshing account access…"
 	case account.Unavailable, account.StorageError, account.Denied:
-		return withRecovery(describeFailure(value.Failure), value.Recovery)
+		return withRecovery(describeFailure(value.Failure), value.Recovery, value.RetryAt)
 	case account.Ready:
 		return describeAllowance(value)
 	default:
@@ -48,7 +48,7 @@ func describeAllowance(value account.Snapshot) string {
 		balance = fmt.Sprintf(
 			"%s relay data left · %s of congestion priority left",
 			humanoutput.FormatBytesCompactFloor(value.RemainingBytes),
-			formatPriorityDuration(value.RemainingPrioritySeconds),
+			formatDuration(value.RemainingPrioritySeconds),
 		)
 	case serviceauthority.AllowancePrioritySpent:
 		balance = humanoutput.FormatBytesCompactFloor(value.RemainingBytes) + " relay data left · 0s of congestion priority left · standard priority"
@@ -67,9 +67,9 @@ func describeAllowance(value account.Snapshot) string {
 	return balance
 }
 
-// formatPriorityDuration uses uint64 arithmetic instead of time.Duration to avoid
+// formatDuration uses uint64 arithmetic instead of time.Duration to avoid
 // int64 nanosecond overflow and omit zero components that time.Duration.String emits.
-func formatPriorityDuration(totalSeconds uint64) string {
+func formatDuration(totalSeconds uint64) string {
 	if totalSeconds == 0 {
 		return "0s"
 	}

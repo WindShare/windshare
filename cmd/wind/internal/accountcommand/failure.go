@@ -3,6 +3,7 @@ package accountcommand
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/windshare/windshare/cmd/wind/internal/command"
 	"github.com/windshare/windshare/cmd/wind/internal/humanoutput"
@@ -90,7 +91,10 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	if receipt.SelectionChanged && receipt.Code != account.FailureAccountChanged {
 		message += " " + failureMessages[account.FailureAccountChanged]
 	}
-	return withRecovery(message, receipt.Recovery)
+	if receipt.Recovery == account.RetryLater && receipt.RetryAfterSeconds > 0 {
+		return message + " Try again in " + formatDuration(receipt.RetryAfterSeconds) + "."
+	}
+	return withRecovery(message, receipt.Recovery, snapshot.RetryAt)
 }
 
 var recoveryMessages = map[account.RecoveryAction]string{
@@ -113,7 +117,10 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.WaitForRetry:        "WindShare will retry automatically.",
 }
 
-func withRecovery(message string, action account.RecoveryAction) string {
+func withRecovery(message string, action account.RecoveryAction, scheduled time.Time) string {
+	if action == account.WaitForRetry && scheduled.After(time.Now()) {
+		return message + " WindShare will retry automatically at " + scheduled.Local().Format(time.TimeOnly) + "."
+	}
 	if next := recoveryMessages[action]; next != "" {
 		return message + " " + next
 	}

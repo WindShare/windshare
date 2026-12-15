@@ -157,6 +157,7 @@ impl Runtime {
                 storage_path: String::new(),
                 reset_local: "2026-11-21 08:00 CST".into(),
                 nickname_change_local: String::new(),
+                retry_local: None,
                 operation: None,
                 config_failure: None,
             },

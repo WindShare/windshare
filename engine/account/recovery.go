@@ -123,10 +123,17 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 			return CheckAccount
 		}
 	}
-	if op == CommandRefresh && current.Recovery == WaitForRetry && current.Failure == receipt.Failure {
+	if op == CommandRefresh && current.Recovery == WaitForRetry && current.Failure.sameCause(receipt.Failure) {
 		return WaitForRetry
 	}
 	return current.failureRecovery(receipt.Failure)
+}
+
+// Two refreshes can hit the same limit a second apart. The wait changes
+// the displayed time, but it does not create a second recovery action.
+func (issue Failure) sameCause(other Failure) bool {
+	issue.RetryAfterSeconds, other.RetryAfterSeconds = 0, 0
+	return issue == other
 }
 
 func (s Snapshot) failureRecovery(issue Failure) RecoveryAction {

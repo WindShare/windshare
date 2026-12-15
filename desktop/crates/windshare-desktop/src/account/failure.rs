@@ -71,7 +71,7 @@ const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
         Code::AccountChanged => Text::AccountChanged,
         Code::EmailCodeIncorrect => Text::EmailCodeIncorrect,
         Code::EmailCodeRejected => Text::EmailCodeRejected,
-        Code::RateLimited => Text::AccountRateLimited,
+        Code::RateLimited { .. } => Text::AccountRateLimited,
         Code::InvalidAccountInput => Text::InvalidAccountInput,
         Code::AccountServiceUnreachable { connection_issue } => match connection_issue {
             Some(Connection::Dns) => Text::AccountDns,
@@ -99,6 +99,7 @@ pub(super) fn issue_message(
     issue: AccountIssue,
     page: AccountPage,
     recovery: Option<Recovery>,
+    retry_local: Option<&str>,
     locale: Language,
 ) -> String {
     let mut message = locale.text(primary_text(issue, page)).to_owned();
@@ -123,7 +124,19 @@ pub(super) fn issue_message(
         }
     } else if let Some(action) = recovery {
         message.push(' ');
-        message.push_str(locale.text(recovery_text(action)));
+        match (action, retry_local) {
+            (Recovery::RetryLater, Some(at)) => {
+                message.push_str(&locale.text(Text::AccountRetryAfter).replace("{time}", at));
+            }
+            (Recovery::WaitForRetry, Some(at)) => {
+                message.push_str(
+                    &locale
+                        .text(Text::AccountRetryScheduledAt)
+                        .replace("{time}", at),
+                );
+            }
+            _ => message.push_str(locale.text(recovery_text(action))),
+        }
     }
     message
 }
@@ -155,7 +168,15 @@ pub(super) fn failure_message(
     locale: Language,
 ) -> String {
     let problem = receipt.config_failure.as_deref().map_or_else(
-        || issue_message(receipt.issue, page, receipt.recovery, locale),
+        || {
+            issue_message(
+                receipt.issue,
+                page,
+                receipt.recovery,
+                receipt.retry_local.as_deref(),
+                locale,
+            )
+        },
         |config| locale.config_failure_error(config),
     );
     match outcome_text(receipt) {

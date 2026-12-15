@@ -210,6 +210,7 @@ fn account_status_summary_formats_remaining_allowance_with_compact_floor() {
             storage_path: String::new(),
             reset_local: String::new(),
             nickname_change_local: String::new(),
+            retry_local: None,
             operation: None,
             config_failure: None,
         }

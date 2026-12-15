@@ -36,6 +36,7 @@ type AccountInput struct {
 }
 type AccountView struct {
 	ResetLocal          string            `json:"reset_local,omitempty"`
+	RetryLocal          string            `json:"retry_local,omitempty"`
 	NicknameChangeLocal string            `json:"nickname_change_local,omitempty"`
 	StoragePath         string            `json:"storage_path,omitempty"`
 	Account             account.Snapshot  `json:"status"`
@@ -51,6 +52,7 @@ type AccountOperation struct {
 
 type AccountFailure struct {
 	account.CommandFailure
+	RetryLocal    string         `json:"retry_local,omitempty"`
 	ConfigFailure *ConfigFailure `json:"config_failure,omitempty"`
 }
 
@@ -64,6 +66,7 @@ func accountViewEqual(left, right *AccountView) bool {
 	}
 	return left.ResetLocal == right.ResetLocal &&
 		left.NicknameChangeLocal == right.NicknameChangeLocal &&
+		left.RetryLocal == right.RetryLocal &&
 		left.StoragePath == right.StoragePath &&
 		left.Account.Equal(right.Account) &&
 		reflect.DeepEqual(left.Operation, right.Operation) &&
@@ -164,10 +167,36 @@ func showsAllowanceReset(status account.Snapshot) bool {
 		status.Allowance == serviceauthority.AllowancePrioritySpent || status.Allowance == serviceauthority.AllowanceSpent
 }
 
+// A receipt may remain visible through later snapshots or a reconnect.
+// Freeze an absolute local time once, so repainting cannot restart the wait.
+func commandRetryLocal(issue account.CommandFailure, scheduled string, completed time.Time) string {
+	switch issue.Recovery {
+	case account.WaitForRetry:
+		return scheduled
+	case account.RetryLater:
+		if issue.RetryAfterSeconds > 0 {
+			until := completed.Local().Add(time.Duration(issue.RetryAfterSeconds) * time.Second)
+			// Displaying a fractional deadline rounded down could invite an early retry.
+			if until.Nanosecond() != 0 {
+				until = until.Truncate(time.Second).Add(time.Second)
+			}
+			if until.Format(time.DateOnly) == completed.Local().Format(time.DateOnly) {
+				return until.Format(time.TimeOnly)
+			}
+			return until.Format(time.DateTime)
+		}
+	}
+	return ""
+}
+
 func (a *Application) syncAccountLocked() <-chan struct{} {
 	status, changed := a.deps.accounts.Snapshot()
 	view := *a.accountView
 	view.Account = status
+	view.RetryLocal = ""
+	if status.Recovery == account.WaitForRetry && !status.RetryAt.IsZero() {
+		view.RetryLocal = status.RetryAt.Local().Format(time.TimeOnly)
+	}
 	view.ResetLocal = ""
 	if showsAllowanceReset(status) {
 		view.ResetLocal = status.ResetAt.Local().Format("2006-01-02 15:04 MST")
@@ -309,6 +338,7 @@ func (a *Application) accountCommand(request Request) error {
 	action := request.Account.Action
 	a.work.Go(func() {
 		err := run()
+		completed := time.Now()
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		// Publish the identity and its command receipt together even if the observer coalesces updates.
@@ -317,7 +347,11 @@ func (a *Application) accountCommand(request Request) error {
 		if err != nil {
 			issue := account.ResolveCommandFailure(err, a.accountView.Account)
 			result.State = "failed"
-			result.Error = &AccountFailure{CommandFailure: issue, ConfigFailure: configFailure(string(issue.Code), err)}
+			result.Error = &AccountFailure{
+				CommandFailure: issue,
+				RetryLocal:     commandRetryLocal(issue, a.accountView.RetryLocal, completed),
+				ConfigFailure:  configFailure(string(issue.Code), err),
+			}
 		}
 		a.accountView.Operation = result
 		fields := diagnostics.Fields{

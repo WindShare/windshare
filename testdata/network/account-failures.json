@@ -6,6 +6,7 @@
   "revoke": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"revoke_current","outcome":"confirmed"}},
   "nickname": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"nickname","outcome":"confirmed"}},
   "profile_email": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"confirm_profile_email","outcome":"confirmed"}},
+  "email_limit": {"code":"rate_limited","retry_after_seconds":600,"recovery":"retry_later","attempt":{"operation":"email","outcome":"rejected"}},
   "email_delivery": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"use_session_code","attempt":{"operation":"email","outcome":"confirmed"}},
   "login": {"code":"account_storage_error","storage":{"kind":"disk_full"},"attempt":{"operation":"login","outcome":"confirmed"}},
   "registration": {"code":"account_storage_error","storage":{"kind":"disk_full"},"recovery":"resume_registration","attempt":{"operation":"register","outcome":"confirmed"}},

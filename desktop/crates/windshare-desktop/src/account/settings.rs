@@ -192,9 +192,10 @@ impl Desktop {
         // with additional context (such as a failed save) still needs an alert.
         let feedback = self.account_inline_feedback(cx).filter(|result| {
             !matches!(result, Err(AccountFormError::Command(receipt))
-                if matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
-                    && super::failure::outcome_text(receipt).is_none() && receipt.config_failure.is_none()
-                    && view.status.failure == Some(receipt.issue))
+                if super::failure::outcome_text(receipt).is_none() && receipt.config_failure.is_none()
+                    && (receipt.recovery == Some(AccountRecovery::WaitForRetry)
+                        || matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
+                            && view.status.failure.is_some_and(|issue| issue.same_cause(receipt.issue))))
         });
         column()
             .gap(px(SECTION_GAP))
@@ -207,7 +208,7 @@ impl Desktop {
             )
     }
 
-    fn account_modal_button(
+    pub(super) fn account_modal_button(
         id: &'static str,
         label: Text,
         symbol: Icon,
@@ -248,7 +249,10 @@ impl Desktop {
         let message = match self.account_inline_feedback(cx) {
             Some(Err(AccountFormError::Command(receipt)))
                 if super::failure::outcome_text(&receipt).is_some()
-                    && view.status.failure == Some(receipt.issue) =>
+                    && view
+                        .status
+                        .failure
+                        .is_some_and(|issue| issue.same_cause(receipt.issue)) =>
             {
                 super::failure::failure_message(&receipt, AccountPage::Overview, locale)
             }
@@ -368,6 +372,14 @@ impl Desktop {
                 .py(px(CARD_PADDING_Y))
                 .gap(px(18.))
                 .child(body)
+                .when(
+                    feedback.is_none()
+                        && matches!(
+                            view.status.state,
+                            AccountState::TemporarilyUnavailable | AccountState::Denied
+                        ),
+                    |card| card.child(theme.caption(account_status_summary(view, locale))),
+                )
                 .when_some(
                     account_feedback_banner(
                         feedback.as_ref(),
@@ -536,28 +548,12 @@ impl Desktop {
                             .caption(account_status_summary(view, locale))
                             .text_color(text_tone),
                     )
-                    .child(Self::account_recovery_button(view, busy, cx))
+                    .when_some(
+                        Self::account_recovery_button(view, busy, cx),
+                        gpui::ParentElement::child,
+                    )
             }
         }
-    }
-
-    fn account_recovery_button(view: &AccountView, busy: bool, cx: &Context<Self>) -> Button {
-        let button = if view.status.recovery == Some(AccountRecovery::SignInAgain) {
-            Self::account_modal_button(
-                "account-login",
-                Text::AccountLogin,
-                Icon::Lock,
-                ButtonStyle::Primary,
-                AccountPage::Login,
-                cx,
-            )
-        } else {
-            Button::new("retry-account", language(cx).text(Text::RetryConnection))
-                .icon(Icon::Refresh)
-                .style(ButtonStyle::Secondary)
-                .on_press(cx.listener(|this, (), _, cx| this.refresh_account(cx)))
-        };
-        button.compact().disabled(busy)
     }
 
     fn account_security_card(&self, theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {

@@ -9,6 +9,7 @@ pub struct AccountView {
     pub storage_path: String,
     #[serde(default)]
     pub reset_local: String,
+    pub retry_local: Option<Box<str>>,
     #[serde(default)]
     pub nickname_change_local: String,
     pub operation: Option<AccountOperation>,
@@ -208,6 +209,7 @@ pub struct AccountFailure {
     #[serde(flatten)]
     pub issue: AccountIssue,
     pub attempt: Option<AccountAttempt>,
+    pub retry_local: Option<Box<str>>,
     pub recovery: Option<AccountRecovery>,
     pub config_failure: Option<Box<ConfigFailure>>,
 }
@@ -221,6 +223,7 @@ impl AccountFailure {
                 selection_changed: false,
             },
             attempt: None,
+            retry_local: None,
             recovery: None,
             config_failure: None,
         }
@@ -281,6 +284,23 @@ pub struct AccountIssue {
     pub selection_changed: bool,
 }
 
+impl AccountIssue {
+    // Repeated refusals carry different remaining waits. Keep those in
+    // snapshot equality, but avoid showing two instructions for one cause.
+    pub fn same_cause(self, other: Self) -> bool {
+        self.storage == other.storage
+            && self.selection_changed == other.selection_changed
+            && (self.code == other.code
+                || matches!(
+                    (self.code, other.code),
+                    (
+                        AccountFailureCode::RateLimited { .. },
+                        AccountFailureCode::RateLimited { .. }
+                    )
+                ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountConnectionIssue {
@@ -334,7 +354,9 @@ pub enum AccountFailureCode {
     AlreadyRegistered,
     AccountSetupChanged,
     AccountSetupExpired,
-    RateLimited,
+    RateLimited {
+        retry_after_seconds: Option<std::num::NonZeroU64>,
+    },
     InvalidNickname,
     NicknameCooldown,
     InvalidEmail,

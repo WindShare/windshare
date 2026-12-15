@@ -169,6 +169,38 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
 }
 
 #[test]
+fn rate_limit_wait_is_payload_not_a_distinct_cause() {
+    use super::{AccountAction, AccountAttempt, AccountFailureCode, AccountRecovery};
+    use std::num::NonZeroU64;
+
+    let limited = &engine_receipts()["email_limit"];
+    assert_eq!(
+        limited.attempt,
+        Some(AccountAttempt::Rejected(AccountAction::Email))
+    );
+    assert_eq!(limited.recovery, Some(AccountRecovery::RetryLater));
+    assert_eq!(
+        limited.issue.code,
+        AccountFailureCode::RateLimited {
+            retry_after_seconds: NonZeroU64::new(600),
+        }
+    );
+    let mut later = limited.issue;
+    later.code = AccountFailureCode::RateLimited {
+        retry_after_seconds: NonZeroU64::new(599),
+    };
+    assert_ne!(limited.issue, later);
+    assert!(limited.issue.same_cause(later));
+    later.selection_changed = true;
+    assert!(!limited.issue.same_cause(later));
+    assert!(
+        !limited
+            .issue
+            .same_cause(engine_receipts()["switched"].issue)
+    );
+}
+
+#[test]
 fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target() {
     use super::{
         AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,

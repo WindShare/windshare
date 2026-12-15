@@ -120,6 +120,8 @@ func TestAccountFailureReceipts(t *testing.T) {
 	setup := Record{Issuer: service.issuer(), SetupSecret: issued.Secret}
 	config.Store = fullAccountStore{&MemoryStore{record: setup}}
 	fresh := testService(t, config)
+	response = accountReply(t, http.StatusTooManyRequests, fault{Kind: "rate_limited", RetryAfter: 600})
+	check("email_limit", fresh, fresh.RequestEmail(ctx, "new@example.test"))
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
 	pending := setup

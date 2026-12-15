@@ -252,12 +252,32 @@ func TestConfirmedRevocationDoesNotRecommendRevokingAgain(t *testing.T) {
 	}
 }
 
+func TestEmailLimitReportsTheWaitWithoutResending(t *testing.T) {
+	for _, test := range []struct {
+		seconds uint64
+		hint    string
+	}{
+		{0, "later"}, {45, "45s"}, {600, "10m"}, {3600, "1h"},
+	} {
+		calls := 0
+		client := func(request *http.Request) (*http.Response, error) {
+			calls++
+			body := fmt.Sprintf(`{"kind":"rate_limited","retry_after":%d}`, test.seconds)
+			return reply(http.StatusTooManyRequests, body)(request)
+		}
+		got := runAccount(t, nil, client, "email", "new@example.test")
+		if calls != 1 || !strings.Contains(got, test.hint) || strings.Count(got, "Try again") != 1 || strings.Contains(got, "automatically") {
+			t.Fatalf("wait %ds: requests=%d message=%s", test.seconds, calls, got)
+		}
+	}
+}
+
 func TestStatusRendersScheduledRetry(t *testing.T) {
 	status := account.Snapshot{
-		State: account.Unavailable, Recovery: account.WaitForRetry,
+		State: account.Unavailable, Recovery: account.WaitForRetry, RetryAt: time.Now().Add(time.Minute),
 		Failure: account.DescribeFailure(account.HTTPStatusError(http.StatusServiceUnavailable)),
 	}
-	if got := Describe(status); !strings.Contains(got, "503") || !strings.Contains(got, "automatically") || strings.Contains(got, "Try again") {
+	if got := Describe(status); !strings.Contains(got, "503") || !strings.Contains(got, "automatically") || !strings.Contains(got, status.RetryAt.Local().Format(time.TimeOnly)) || strings.Contains(got, "Try again") {
 		t.Fatalf("conflicting recovery instructions: %s", got)
 	}
 }

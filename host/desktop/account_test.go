@@ -334,6 +334,40 @@ func TestAccountCommandReplayAndShutdownOwnOneCancelableOperation(t *testing.T) 
 	}
 }
 
+func TestAccountRetryTimeBelongsToTheRecoveryAction(t *testing.T) {
+	completed := time.Date(2026, 11, 21, 23, 59, 10, 0, time.Local)
+	deadline := completed.Add(time.Minute)
+	status := account.Snapshot{State: account.Unavailable, Active: true, Recovery: account.WaitForRetry, RetryAt: deadline}
+	service := &controlledAccount{changed: make(chan struct{}), status: status}
+	app := &Application{deps: dependencies{accounts: service}, accountView: &AccountView{}}
+	app.syncAccountLocked()
+	view := app.accountView
+	var receipt account.CommandFailure
+	receipt.Code = account.FailureRateLimited
+	receipt.RetryAfterSeconds = 45
+	receipt.Recovery = account.WaitForRetry
+	if got := commandRetryLocal(receipt, view.RetryLocal, completed); got != deadline.Format(time.TimeOnly) {
+		t.Fatalf("expected the actual background schedule, got %q", got)
+	}
+	receipt.Recovery = account.RetryLater
+	if got := commandRetryLocal(receipt, view.RetryLocal, completed); got != "23:59:55" {
+		t.Fatalf("manual action inherited a background schedule: %q", got)
+	}
+	receipt.RetryAfterSeconds = 50
+	if got := commandRetryLocal(receipt, view.RetryLocal, completed.Add(time.Millisecond)); got != "2026-11-22 00:00:01" {
+		t.Fatalf("manual deadline lost the day or rounded down: %q", got)
+	}
+	receipt.Recovery = account.CheckAccount
+	if got := commandRetryLocal(receipt, view.RetryLocal, completed); got != "" {
+		t.Fatalf("unrelated recovery inherited a retry deadline: %q", got)
+	}
+	service.status = account.Snapshot{State: account.Ready, RetryAt: deadline}
+	app.syncAccountLocked()
+	if app.accountView.RetryLocal != "" {
+		t.Fatal("ordinary renewal appeared as a scheduled retry")
+	}
+}
+
 func TestAccountViewResetLocalRequiresFreshReadyAllowance(t *testing.T) {
 	resetAt := time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)
 	wantFormatted := resetAt.Local().Format("2006-01-02 15:04 MST")

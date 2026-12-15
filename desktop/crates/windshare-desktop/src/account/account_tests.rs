@@ -1,6 +1,10 @@
 use super::*;
 use windshare_host::{AccountFailureCode, AccountProfile, AccountStatus, Allowance};
 
+const RATE_LIMITED: AccountFailureCode = AccountFailureCode::RateLimited {
+    retry_after_seconds: None,
+};
+
 const UNREACHABLE: AccountFailureCode = AccountFailureCode::AccountServiceUnreachable {
     connection_issue: None,
 };
@@ -25,6 +29,7 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
         storage_path: String::new(),
         reset_local: String::new(),
         nickname_change_local: String::new(),
+        retry_local: None,
         operation: None,
         config_failure: None,
     }
@@ -109,7 +114,7 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:2".into(),
-            error: AccountFailure::new(AccountFailureCode::RateLimited),
+            error: AccountFailure::new(RATE_LIMITED),
         },
     );
 
@@ -129,7 +134,7 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
     assert!(state.inline_feedback(&pending).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == AccountFailureCode::RateLimited
+        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == RATE_LIMITED
     ));
 }
 
@@ -173,7 +178,7 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:4".into(),
-            error: AccountFailure::new(AccountFailureCode::RateLimited),
+            error: AccountFailure::new(RATE_LIMITED),
         },
     );
     let mut state = AccountSettingsState::default();
@@ -365,7 +370,7 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:12".into(),
-            error: AccountFailure::new(AccountFailureCode::RateLimited),
+            error: AccountFailure::new(RATE_LIMITED),
         },
     );
 
