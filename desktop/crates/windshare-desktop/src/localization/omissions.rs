@@ -8,107 +8,200 @@ use windshare_host::{
     SourceOmissions,
 };
 
+pub struct OmissionSummary {
+    pub heading: String,
+    pub examples: Vec<String>,
+    pub path_hint: Option<&'static str>,
+}
+
+// Keep the host's repair order. Equal causes can share a label, but each
+// collision is an independent rename even when the spellings look identical.
+fn preview_groups(omissions: &SourceOmissions) -> impl Iterator<Item = &[SourceOmission]> {
+    omissions
+        .preview
+        .chunk_by(|a, b| !matches!(a.cause, Cause::NameCollision { .. }) && a.cause == b.cause)
+}
+
+const fn reason_key(cause: &Cause) -> &'static str {
+    match cause {
+        Cause::NameCollision { .. } => "name_collision",
+        Cause::AccessDenied => "access_denied",
+        Cause::CloudPlaceholder => "cloud_placeholder",
+        Cause::SymbolicLink => "symbolic_link",
+        Cause::ReparsePoint => "reparse_point",
+        Cause::SpecialFile => "special_file",
+        Cause::UnrepresentableName => "unrepresentable_name",
+        Cause::PathTooDeep => "path_too_deep",
+        Cause::PathTooLong => "path_too_long",
+        Cause::NativePathTooLong => "native_path_too_long",
+        Cause::Unknown => "unknown",
+    }
+}
+
+fn display_name(example: &SourceOmission) -> Cow<'_, str> {
+    let name = if matches!(example.cause, Cause::UnrepresentableName) {
+        sanitize_invalid_catalog_name(&example.name)
+    } else {
+        sanitize_display_text(&example.name)
+    };
+    if example.parent_hint.is_empty() {
+        return name;
+    }
+    let parent = sanitize_display_text(&example.parent_hint);
+    Cow::Owned(format!("{parent}/{name}"))
+}
+
+const fn collision_reason(kind: SiblingConflictKind) -> (&'static str, &'static str) {
+    use SiblingConflictKind::{CaseFold, Duplicate, Mixed, Normalization};
+    match kind {
+        CaseFold => ("same name ignoring case", "忽略大小写后重名"),
+        Normalization => ("different Unicode forms", "Unicode 写法不同"),
+        Duplicate => ("duplicate name", "名称重复"),
+        Mixed => (
+            "same name ignoring case and Unicode form",
+            "忽略大小写和 Unicode 写法后重名",
+        ),
+    }
+}
+
 impl Language {
-    pub fn source_omissions_notice(self, omissions: &SourceOmissions) -> String {
-        let count = omissions.count;
-        let mut notice = match self {
-            Self::English => format!(
-                "{count} {} skipped so far",
-                if count == 1 { "item" } else { "items" }
-            ),
+    fn omission_total(self, count: u64) -> String {
+        match self {
+            Self::English => format!("{count} skipped so far"),
             Self::SimplifiedChinese => format!("目前已跳过 {count} 项"),
-        };
-        let separator = match self {
+        }
+    }
+
+    const fn omission_separator(self) -> &'static str {
+        match self {
             Self::English => ", ",
             Self::SimplifiedChinese => "、",
-        };
-        // Keep the scale of each cause visible before long names can get clipped.
-        let breakdown = omissions.remaining_count > 0 && omissions.reason_counts.len() > 1;
-        if breakdown {
-            let mut counts: Vec<_> = omissions.reason_counts.iter().collect();
-            counts.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
-            let mut prefix = " · ";
-            for (reason, n) in counts {
-                let label = self.omission_reason_label(reason);
-                match self {
-                    Self::English => {
-                        let _ = write!(notice, "{prefix}{label} ({n})");
-                    }
-                    Self::SimplifiedChinese => {
-                        let _ = write!(notice, "{prefix}{label} {n} 项");
-                    }
-                }
-                prefix = separator;
-            }
         }
-        if !omissions.preview.is_empty() {
-            let examples: Vec<_> = omissions
-                .preview
-                .iter()
-                .map(|item| self.omission_example(item))
-                .collect();
-            notice.push_str(match (breakdown, self) {
-                (true, Self::English) => ". Examples include ",
-                (true, Self::SimplifiedChinese) => "。例如",
-                (false, _) => " · ",
-            });
-            notice.push_str(&examples.join(separator));
-            let remaining = omissions.remaining_count;
-            if remaining > 0 && !breakdown {
-                match self {
-                    Self::English => {
-                        let _ = write!(notice, ", +{remaining} more");
-                    }
+    }
+
+    fn reason_count(self, key: &str, count: u64) -> String {
+        let label = self.omission_reason_label(key);
+        match self {
+            Self::English if key == "name_collision" => format!("{label} ({count} items)"),
+            Self::English => format!("{label} ({count})"),
+            Self::SimplifiedChinese => format!("{label} {count} 项"),
+        }
+    }
+
+    pub fn source_omissions_summary(self, omissions: &SourceOmissions) -> OmissionSummary {
+        let mut heading = self.omission_total(omissions.count);
+        // A large category can be absent from both repair slots. Give it
+        // space without replacing either name or re-ranking the examples.
+        if let Some((key, &count)) = omissions
+            .reason_counts
+            .iter()
+            .filter(|(key, _)| {
+                omissions
+                    .preview
+                    .iter()
+                    .all(|item| reason_key(&item.cause) != *key)
+            })
+            .max_by_key(|(_, count)| *count)
+        {
+            let _ = write!(heading, " · {}", self.reason_count(key, count));
+        }
+        let examples = preview_groups(omissions)
+            .map(|items| self.preview_label(items, omissions))
+            .collect();
+        let path_hint = omissions.has_path_limit().then_some(match self {
+            Self::English => "Path limit · Share item or parent directly",
+            Self::SimplifiedChinese => "路径受限，可单独分享该项或上级文件夹",
+        });
+        OmissionSummary {
+            heading,
+            examples,
+            path_hint,
+        }
+    }
+
+    fn preview_label(self, items: &[SourceOmission], omissions: &SourceOmissions) -> String {
+        let first = &items[0];
+        if let Cause::NameCollision {
+            members,
+            conflict_kind,
+        } = &first.cause
+        {
+            let name = display_name(first);
+            return match members {
+                CollisionMembers::Pair(_) => self.collision_example(&name, members, *conflict_kind),
+                CollisionMembers::Group { count, .. } => match self {
+                    Self::English => format!("Use distinct names for {count} items · “{name}”…"),
                     Self::SimplifiedChinese => {
-                        let _ = write!(notice, "，另有 {remaining} 项");
+                        format!("{count} 项名称冲突，请分别重命名 · “{name}”等")
                     }
+                },
+            };
+        }
+        let key = reason_key(&first.cause);
+        let names = items
+            .iter()
+            .map(display_name)
+            .collect::<Vec<_>>()
+            .join(self.omission_separator());
+        let label = if omissions.reason_counts.len() > 1
+            && let Some(&count) = omissions.reason_counts.get(key)
+            && count > items.len() as u64
+        {
+            Cow::Owned(self.reason_count(key, count))
+        } else {
+            Cow::Borrowed(self.omission_reason_label(key))
+        };
+        format!("{label} · {names}")
+    }
+
+    pub fn source_omissions_details(self, omissions: &SourceOmissions) -> String {
+        let mut text = self.omission_total(omissions.count);
+        let mut counts: Vec<_> = omissions.reason_counts.iter().collect();
+        counts.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        let mut prefix = " · ";
+        for (reason, &count) in counts {
+            let _ = write!(text, "{prefix}{}", self.reason_count(reason, count));
+            prefix = self.omission_separator();
+        }
+        for item in &omissions.preview {
+            let name = display_name(item);
+            let _ = match &item.cause {
+                Cause::NameCollision {
+                    members,
+                    conflict_kind,
+                } => write!(
+                    text,
+                    "\n{}",
+                    self.collision_example(&name, members, *conflict_kind)
+                ),
+                cause => write!(
+                    text,
+                    "\n{} · {name}",
+                    self.omission_reason_label(reason_key(cause))
+                ),
+            };
+        }
+        // A preview slot may cover an entire group, including unnamed members.
+        let remaining = omissions.remaining_count;
+        if remaining > 0 && !omissions.preview.is_empty() {
+            match self {
+                Self::English => {
+                    let _ = write!(text, "\n{remaining} more not shown");
+                }
+                Self::SimplifiedChinese => {
+                    let _ = write!(text, "\n其余 {remaining} 项未列出");
                 }
             }
         }
         if omissions.has_path_limit() {
-            notice.push_str(match self {
-                Self::English => ". For long or deep paths, share the item or its parent directly.",
+            text.push_str(match self {
+                Self::English => "\nFor long or deep paths, share the item or its parent directly.",
                 Self::SimplifiedChinese => {
-                    "。路径过长或层级过深时，可单独分享该项目或其上级文件夹。"
+                    "\n路径过长或层级过深时，可单独分享该项目或其上级文件夹。"
                 }
             });
         }
-        notice
-    }
-
-    fn omission_example(self, example: &SourceOmission) -> String {
-        let mut name = if matches!(example.cause, Cause::UnrepresentableName) {
-            sanitize_invalid_catalog_name(&example.name)
-        } else {
-            sanitize_display_text(&example.name)
-        };
-        if !example.parent_hint.is_empty() {
-            let parent = sanitize_display_text(&example.parent_hint);
-            name = Cow::Owned(format!("{parent}/{name}"));
-        }
-        let reason = match &example.cause {
-            Cause::NameCollision {
-                members,
-                conflict_kind,
-            } => {
-                return self.collision_example(&name, members, *conflict_kind);
-            }
-            Cause::AccessDenied => "access_denied",
-            Cause::CloudPlaceholder => "cloud_placeholder",
-            Cause::SymbolicLink => "symbolic_link",
-            Cause::ReparsePoint => "reparse_point",
-            Cause::SpecialFile => "special_file",
-            Cause::UnrepresentableName => "unrepresentable_name",
-            Cause::PathTooDeep => "path_too_deep",
-            Cause::PathTooLong => "path_too_long",
-            Cause::NativePathTooLong => "native_path_too_long",
-            Cause::Unknown => "unknown",
-        };
-        let label = self.omission_reason_label(reason);
-        match self {
-            Self::English => format!("{name} ({label})"),
-            Self::SimplifiedChinese => format!("{name}（{label}）"),
-        }
+        text
     }
 
     fn collision_example(
@@ -117,25 +210,16 @@ impl Language {
         members: &CollisionMembers,
         kind: SiblingConflictKind,
     ) -> String {
-        use SiblingConflictKind::{CaseFold, Duplicate, Mixed, Normalization};
-        let (en, zh) = match kind {
-            CaseFold => ("ignoring case", "忽略大小写后重名"),
-            Normalization => ("different Unicode forms", "Unicode 写法不同"),
-            Duplicate => ("duplicate name", "名称重复"),
-            Mixed => (
-                "ignoring case and Unicode form",
-                "忽略大小写和 Unicode 写法后重名",
-            ),
-        };
+        let (en, zh) = collision_reason(kind);
         match members {
             CollisionMembers::Pair(other) => {
                 let other = sanitize_display_text(other);
                 match self {
                     Self::English => {
-                        format!("“{name}” and “{other}” conflict ({en}). Rename one item")
+                        format!("Rename “{name}” or “{other}” ({en})")
                     }
                     Self::SimplifiedChinese => {
-                        format!("“{name}”与“{other}”名称冲突（{zh}），请重命名其中一项")
+                        format!("重命名“{name}”或“{other}”（{zh}）")
                     }
                 }
             }
@@ -147,7 +231,7 @@ impl Language {
                 let third = sanitize_display_text(third);
                 match self {
                     Self::English => format!(
-                        "{count} names conflict ({en}), including “{name}”, “{second}” and “{third}”. Give each item a distinct name"
+                        "Give these {count} items distinct names ({en}). Examples include “{name}”, “{second}” and “{third}”"
                     ),
                     Self::SimplifiedChinese => format!(
                         "“{name}”、“{second}”、“{third}”等 {count} 项名称冲突（{zh}），请确保各项名称互不冲突"

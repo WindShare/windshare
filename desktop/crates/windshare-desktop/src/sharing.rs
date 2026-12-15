@@ -2,6 +2,7 @@ mod detail;
 mod intro;
 mod link;
 mod link_views;
+mod notice;
 mod preview;
 mod qr;
 mod qr_slot;

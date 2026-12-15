@@ -878,12 +878,17 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
             },
         ],
     };
-    let notice = Language::English.source_omissions_notice(&omissions);
-    assert!(
-        notice.contains(r"hidden\u{200B}.txt")
-            && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
-        "omissions notice = {notice:?}"
-    );
+    let summary = Language::English.source_omissions_summary(&omissions);
+    for notice in [
+        summary.examples.join("\n"),
+        Language::English.source_omissions_details(&omissions),
+    ] {
+        assert!(
+            notice.contains(r"hidden\u{200B}.txt")
+                && notice.contains("🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}"),
+            "omissions notice = {notice:?}"
+        );
+    }
 }
 
 #[test]
