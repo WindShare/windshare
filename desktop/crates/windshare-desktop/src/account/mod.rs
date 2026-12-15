@@ -16,7 +16,7 @@ use crate::localization::Text;
 use registration::RegistrationIntent;
 use windshare_host::{
     AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
-    AccountSubmissionError, AccountView, Model,
+    AccountSubmissionError, AccountView, LoginContext, Model,
 };
 
 #[cfg(test)]
@@ -101,10 +101,19 @@ impl<Target> EmailPurpose<Target> {
     }
 }
 
+const fn login_completion_label(context: LoginContext) -> Text {
+    match context {
+        LoginContext::SelectedOnly | LoginContext::ShareReady => Text::FinishSwitch,
+        LoginContext::SignedOut | LoginContext::SameAccount | LoginContext::SelectionUnknown => {
+            Text::FinishLogin
+        }
+    }
+}
+
 impl<Target> AccountScreen<Target> {
     pub(crate) const fn entry(view: &AccountView) -> (Self, Text) {
-        if view.status.pending_login.is_some() {
-            return (Self::PendingLogin, Text::FinishLogin);
+        if let Some(pending) = &view.status.pending_login {
+            return (Self::PendingLogin, login_completion_label(pending.context));
         }
         let intent = RegistrationIntent::for_view(view);
         if intent.is_lookup() {
@@ -134,7 +143,10 @@ impl AccountPage {
         match self {
             Self::Overview | Self::Registration => Text::Account,
             Self::Login => Text::LoginExisting,
-            Self::PendingLogin => Text::FinishLogin,
+            Self::PendingLogin => match &view.status.pending_login {
+                Some(pending) => login_completion_label(pending.context),
+                None => Text::FinishLogin,
+            },
             Self::Credentials(()) if view.status.username.is_empty() => Text::SetAccountLogin,
             Self::Credentials(()) => Text::EditAccountLogin,
             Self::Nickname(()) if view.status.profile.nickname.is_none() => Text::SetNickname,

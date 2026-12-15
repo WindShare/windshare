@@ -57,7 +57,8 @@ impl AccountDialog {
         let active = locale.text(context).replace("{account}", current_name);
         let finish_id = pending.id.clone();
         let cancel_id = pending.id.clone();
-        let finish = Button::new("finish-login", locale.text(Text::FinishLogin))
+        let finish_label = AccountPage::PendingLogin.title(view);
+        let finish = Button::new("finish-login", locale.text(finish_label))
             .style(ButtonStyle::Primary)
             .icon(Icon::Arrow)
             .disabled(self.busy(cx))

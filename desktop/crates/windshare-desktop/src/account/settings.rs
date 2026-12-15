@@ -192,7 +192,7 @@ impl Desktop {
             .replace("{username}", &pending.username);
         let button = Self::account_modal_button(
             "pending-login",
-            Text::FinishLogin,
+            AccountPage::PendingLogin.title(view),
             Icon::Arrow,
             ButtonStyle::Secondary,
             AccountPage::PendingLogin,
