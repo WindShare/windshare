@@ -239,9 +239,9 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 	}
 	if runtimeView.Omissions == nil || runtimeView.Omissions.Count != 2 ||
 		runtimeView.Omissions.ReasonCounts[catalog.SourceOmissionCloudPlaceholder] != 1 ||
-		len(runtimeView.Omissions.Preview) != 2 || runtimeView.Omissions.Preview[0].ParentHint != "docs/…/2026/march" ||
-		runtimeView.Omissions.Preview[1].Name != "cloud-only.docx" ||
-		runtimeView.Omissions.Preview[1].Reason != catalog.SourceOmissionCloudPlaceholder {
+		len(runtimeView.Omissions.Examples) != 2 || runtimeView.Omissions.Examples[0].ParentHint != "docs/…/2026/march" ||
+		runtimeView.Omissions.Examples[1].Name != "cloud-only.docx" ||
+		runtimeView.Omissions.Examples[1].Reason != catalog.SourceOmissionCloudPlaceholder {
 		t.Fatalf("omissions projection = %+v", runtimeView.Omissions)
 	}
 }

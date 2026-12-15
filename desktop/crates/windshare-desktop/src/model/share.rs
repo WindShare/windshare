@@ -3,6 +3,7 @@ use crate::{
     localization::{Language, Text},
     sharing::{ShareLink, SharePublication},
 };
+use std::sync::Arc;
 use windshare_host::{ConfigFailureKind, CreationBlock, RecoveryAction};
 use windshare_ui::{Icon, Tone};
 
@@ -250,7 +251,7 @@ pub struct Share {
     pub age: ShareAge,
     pub tone: Tone,
     pub symbol: Icon,
-    pub omissions: Option<windshare_host::SourceOmissions>,
+    pub omissions: Option<Arc<windshare_host::SourceOmissions>>,
     pub state: ShareState,
 }
 
@@ -287,7 +288,7 @@ impl Share {
         self.error().map(|error| error.message(locale))
     }
 
-    pub fn reported_omissions(&self) -> Option<&windshare_host::SourceOmissions> {
+    pub fn reported_omissions(&self) -> Option<&Arc<windshare_host::SourceOmissions>> {
         self.omissions
             .as_ref()
             .filter(|omissions| omissions.count > 0)

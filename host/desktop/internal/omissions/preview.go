@@ -20,10 +20,11 @@ type Example struct {
 }
 
 type Summary struct {
-	Count          uint64                       `json:"count"`
-	ReasonCounts   catalog.SourceOmissionCounts `json:"reason_counts"`
-	RemainingCount uint64                       `json:"remaining_count"`
-	Preview        []Example                    `json:"preview,omitempty"`
+	Count        uint64                       `json:"count"`
+	ReasonCounts catalog.SourceOmissionCounts `json:"reason_counts"`
+	// RemainingCount excludes every entry covered by an example, including whole conflict groups.
+	RemainingCount uint64    `json:"remaining_count"`
+	Examples       []Example `json:"examples,omitempty"`
 }
 
 func Project(source *engine.ShareSourceOmissions) *Summary {
@@ -33,26 +34,27 @@ func Project(source *engine.ShareSourceOmissions) *Summary {
 	result := &Summary{
 		Count: source.Count, RemainingCount: source.Count,
 		ReasonCounts: make(catalog.SourceOmissionCounts, len(source.ReasonCounts)),
+		Examples:     make([]Example, 0, len(source.Issues)),
 	}
 	maps.Copy(result.ReasonCounts, source.ReasonCounts)
 	ranked := rankIssues(source.Issues)
-	for _, item := range ranked[:min(len(ranked), previewLimit)] {
+	// Engine already bounds independent issues per reason. Only the card limits
+	// the ranked list further, so details can still identify every retained repair.
+	for _, item := range ranked {
 		example := Example{Name: item.Name, Reason: item.Reason, ParentHint: parentHint(item, ranked)}
 		if item.Reason == catalog.SourceOmissionNameCollision {
-			// Three spellings fit the short preview. Wider groups still report their full size.
+			// Details show at most three spellings, regardless of the group's size.
 			const maxOtherNames = 2
 			others := item.ConflictingNames()
 			example.ConflictingNames = others[:min(len(others), maxOtherNames)]
 			example.MemberCount = item.EntryCount()
 			example.ConflictKind = item.ConflictKind()
 		}
-		result.Preview = append(result.Preview, example)
+		result.Examples = append(result.Examples, example)
 		result.RemainingCount -= min(result.RemainingCount, item.EntryCount())
 	}
 	return result
 }
-
-const previewLimit = 2
 
 // A single denied or overlong directory can hide an entire subtree.
 // Counts describe scale independently, so changing them never displaces

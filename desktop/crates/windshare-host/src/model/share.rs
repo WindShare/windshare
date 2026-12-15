@@ -1,6 +1,6 @@
 use crate::ConfigFailure;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[cfg(test)]
 #[path = "share_tests.rs"]
@@ -13,7 +13,7 @@ pub struct Share {
     pub created_at_ms: u64,
     pub selection: Option<Selection>,
     #[serde(default)]
-    pub omissions: Option<SourceOmissions>,
+    pub omissions: Option<Arc<SourceOmissions>>,
     #[serde(flatten)]
     pub state: ShareState,
 }
@@ -338,10 +338,17 @@ pub struct SourceOmissions {
     pub reason_counts: BTreeMap<SourceOmissionReason, u64>,
     pub remaining_count: u64,
     #[serde(default)]
-    pub preview: Vec<SourceOmission>,
+    pub examples: Vec<SourceOmission>,
 }
 
 impl SourceOmissions {
+    /// Limit the card before grouping labels, so two repairs with the same
+    /// cause still occupy both slots. Details use the full ranked list.
+    pub fn preview(&self) -> &[SourceOmission] {
+        const CARD_EXAMPLE_LIMIT: usize = 2;
+        &self.examples[..self.examples.len().min(CARD_EXAMPLE_LIMIT)]
+    }
+
     /// The preview can be full of access failures while a shorter path would
     /// still recover other entries in the share.
     pub fn has_path_limit(&self) -> bool {

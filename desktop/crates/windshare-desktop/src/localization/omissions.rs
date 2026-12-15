@@ -18,7 +18,7 @@ pub struct OmissionSummary {
 // collision is an independent rename even when the spellings look identical.
 fn preview_groups(omissions: &SourceOmissions) -> impl Iterator<Item = &[SourceOmission]> {
     omissions
-        .preview
+        .preview()
         .chunk_by(|a, b| !matches!(a.cause, Cause::NameCollision { .. }) && a.cause == b.cause)
 }
 
@@ -81,7 +81,7 @@ impl Language {
             .iter()
             .filter(|(reason, _)| {
                 omissions
-                    .preview
+                    .preview()
                     .iter()
                     .all(|item| item.cause.reason() != **reason)
             })
@@ -147,7 +147,7 @@ impl Language {
             let _ = write!(text, "{prefix}{}", self.reason_count(reason, count));
             prefix = self.omission_separator();
         }
-        for item in &omissions.preview {
+        for item in &omissions.examples {
             let name = display_name(item);
             let _ = match &item.cause {
                 Cause::NameCollision {
@@ -165,9 +165,9 @@ impl Language {
                 ),
             };
         }
-        // A preview slot may cover an entire group, including unnamed members.
+        // Each listed collision covers the whole group, including unnamed members.
         let remaining = omissions.remaining_count;
-        if remaining > 0 && !omissions.preview.is_empty() {
+        if remaining > 0 && !omissions.examples.is_empty() {
             match self {
                 Self::English => {
                     let _ = write!(text, "\n{remaining} more not shown");

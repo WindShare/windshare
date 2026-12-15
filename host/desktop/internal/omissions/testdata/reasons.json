@@ -1,12 +1,12 @@
 [
-  {"count":1,"reason_counts":{"access_denied":1},"remaining_count":0,"preview":[{"name":"Item","reason":"access_denied"}]},
-  {"count":1,"reason_counts":{"cloud_placeholder":1},"remaining_count":0,"preview":[{"name":"Item","reason":"cloud_placeholder"}]},
-  {"count":2,"reason_counts":{"name_collision":2},"remaining_count":0,"preview":[{"name":"Item","reason":"name_collision","conflicting_names":["item"],"member_count":2,"conflict_kind":"case_fold"}]},
-  {"count":1,"reason_counts":{"native_path_too_long":1},"remaining_count":0,"preview":[{"name":"Item","parent_hint":"docs","reason":"native_path_too_long"}]},
-  {"count":1,"reason_counts":{"path_too_deep":1},"remaining_count":0,"preview":[{"name":"Item","parent_hint":"docs","reason":"path_too_deep"}]},
-  {"count":1,"reason_counts":{"path_too_long":1},"remaining_count":0,"preview":[{"name":"Item","parent_hint":"docs","reason":"path_too_long"}]},
-  {"count":1,"reason_counts":{"reparse_point":1},"remaining_count":0,"preview":[{"name":"Item","reason":"reparse_point"}]},
-  {"count":1,"reason_counts":{"special_file":1},"remaining_count":0,"preview":[{"name":"Item","reason":"special_file"}]},
-  {"count":1,"reason_counts":{"symbolic_link":1},"remaining_count":0,"preview":[{"name":"Item","reason":"symbolic_link"}]},
-  {"count":1,"reason_counts":{"unrepresentable_name":1},"remaining_count":0,"preview":[{"name":"Item","reason":"unrepresentable_name"}]}
+  {"count":1,"reason_counts":{"access_denied":1},"remaining_count":0,"examples":[{"name":"Item","reason":"access_denied"}]},
+  {"count":1,"reason_counts":{"cloud_placeholder":1},"remaining_count":0,"examples":[{"name":"Item","reason":"cloud_placeholder"}]},
+  {"count":2,"reason_counts":{"name_collision":2},"remaining_count":0,"examples":[{"name":"Item","reason":"name_collision","conflicting_names":["item"],"member_count":2,"conflict_kind":"case_fold"}]},
+  {"count":1,"reason_counts":{"native_path_too_long":1},"remaining_count":0,"examples":[{"name":"Item","parent_hint":"docs","reason":"native_path_too_long"}]},
+  {"count":1,"reason_counts":{"path_too_deep":1},"remaining_count":0,"examples":[{"name":"Item","parent_hint":"docs","reason":"path_too_deep"}]},
+  {"count":1,"reason_counts":{"path_too_long":1},"remaining_count":0,"examples":[{"name":"Item","parent_hint":"docs","reason":"path_too_long"}]},
+  {"count":1,"reason_counts":{"reparse_point":1},"remaining_count":0,"examples":[{"name":"Item","reason":"reparse_point"}]},
+  {"count":1,"reason_counts":{"special_file":1},"remaining_count":0,"examples":[{"name":"Item","reason":"special_file"}]},
+  {"count":1,"reason_counts":{"symbolic_link":1},"remaining_count":0,"examples":[{"name":"Item","reason":"symbolic_link"}]},
+  {"count":1,"reason_counts":{"unrepresentable_name":1},"remaining_count":0,"examples":[{"name":"Item","reason":"unrepresentable_name"}]}
 ]

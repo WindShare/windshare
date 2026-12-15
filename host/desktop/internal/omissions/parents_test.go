@@ -35,15 +35,15 @@ func TestPreviewChoosesDistinguishingParentForMatchingNames(t *testing.T) {
 					example(2, tc.right, catalog.SourceOmission{Name: tc.second, Reason: denied}),
 				},
 			})
-			if len(got.Preview) != 2 || got.Preview[0].ParentHint != tc.wantLeft || got.Preview[1].ParentHint != tc.wantRight ||
-				got.Preview[0].Name != tc.first || got.Preview[1].Name != tc.second {
-				t.Fatalf("preview = %+v, want original names with parents %q, %q", got.Preview, tc.wantLeft, tc.wantRight)
+			if len(got.Examples) != 2 || got.Examples[0].ParentHint != tc.wantLeft || got.Examples[1].ParentHint != tc.wantRight ||
+				got.Examples[0].Name != tc.first || got.Examples[1].Name != tc.second {
+				t.Fatalf("preview = %+v, want original names with parents %q, %q", got.Examples, tc.wantLeft, tc.wantRight)
 			}
 		})
 	}
 }
 
-func TestPreviewPrefersVisibleMatchWithoutIgnoringHiddenMatches(t *testing.T) {
+func TestPreviewPrefersCardMatchAndKeepsParentForSupplementalExample(t *testing.T) {
 	denied := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionAccessDenied}
 	hidden := catalog.SourceOmission{Name: "report", Reason: catalog.SourceOmissionSymbolicLink}
 	source := &engine.ShareSourceOmissions{
@@ -55,13 +55,13 @@ func TestPreviewPrefersVisibleMatchWithoutIgnoringHiddenMatches(t *testing.T) {
 		},
 	}
 	got := Project(source)
-	if got.Preview[0].ParentHint != "a/May" || got.Preview[1].ParentHint != "b/May" {
-		t.Fatalf("hidden issue masked the distinguishing ancestor: %+v", got.Preview)
+	if len(got.Examples) != 3 || got.Examples[0].ParentHint != "a/May" || got.Examples[1].ParentHint != "b/May" || got.Examples[2].ParentHint != "June" || got.RemainingCount != 0 {
+		t.Fatalf("missing distinguishing ancestor: %+v", got)
 	}
 	source.Issues[2].Name = "different"
 	got = Project(source)
-	if got.Preview[0].ParentHint != "May" || got.Preview[1].ParentHint != "" {
-		t.Fatalf("hidden match: %+v", got.Preview)
+	if got.Examples[0].ParentHint != "May" || got.Examples[1].ParentHint != "" {
+		t.Fatalf("hidden match: %+v", got.Examples)
 	}
 }
 
@@ -76,8 +76,8 @@ func TestMatchingPathRepairsKeepNearestDirectories(t *testing.T) {
 			Count: 2, ReasonCounts: catalog.SourceOmissionCounts{item.Reason: 2},
 			Issues: []engine.ShareSourceIssue{example(1, tc.left, item), example(2, tc.right, item)},
 		})
-		if got.Preview[0].ParentHint != tc.wantLeft || got.Preview[1].ParentHint != tc.wantRight {
-			t.Fatalf("paths %q, %q: %+v", tc.left, tc.right, got.Preview)
+		if got.Examples[0].ParentHint != tc.wantLeft || got.Examples[1].ParentHint != tc.wantRight {
+			t.Fatalf("paths %q, %q: %+v", tc.left, tc.right, got.Examples)
 		}
 	}
 }
@@ -88,8 +88,8 @@ func TestPathRepairsKeepShallowParents(t *testing.T) {
 		got := Project(&engine.ShareSourceOmissions{
 			Count: 1, Issues: []engine.ShareSourceIssue{example(1, path, item)},
 		})
-		if got.Preview[0].ParentHint != path {
-			t.Fatalf("%q: %+v", path, got.Preview)
+		if got.Examples[0].ParentHint != path {
+			t.Fatalf("%q: %+v", path, got.Examples)
 		}
 	}
 }

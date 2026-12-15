@@ -26,9 +26,9 @@ func TestPreviewPreservesUrgentRepairsAndCountsRegardlessOfDiscoveryOrder(t *tes
 	for range 2 {
 		order := slices.Clone(source.Issues)
 		got := Project(source)
-		if len(got.Preview) != 2 || got.Preview[0].Name != denied.Name || got.Preview[1].Reason != conflict.Reason ||
-			got.ReasonCounts[cloud.Reason] != 10000 || got.RemainingCount != 10000 ||
-			len(got.Preview[1].ConflictingNames) != 1 || got.Preview[1].MemberCount != 2 || got.Preview[1].ConflictKind != catalog.ConflictCaseFold {
+		if len(got.Examples) != 3 || got.Examples[0].Name != denied.Name || got.Examples[1].Reason != conflict.Reason ||
+			got.Examples[2].Name != cloud.Name || got.ReasonCounts[cloud.Reason] != 10000 || got.RemainingCount != 9999 ||
+			len(got.Examples[1].ConflictingNames) != 1 || got.Examples[1].MemberCount != 2 || got.Examples[1].ConflictKind != catalog.ConflictCaseFold {
 			t.Fatalf("projection = %+v", got)
 		}
 		if !reflect.DeepEqual(source.Issues, order) {
@@ -38,7 +38,7 @@ func TestPreviewPreservesUrgentRepairsAndCountsRegardlessOfDiscoveryOrder(t *tes
 	}
 }
 
-func TestPreviewReplacesOnlyLowerPriorityIssues(t *testing.T) {
+func TestProjectionInsertsHigherPriorityIssuesWithoutLosingEarlierExamples(t *testing.T) {
 	const denied = catalog.SourceOmissionAccessDenied
 	const link = catalog.SourceOmissionSymbolicLink
 	const cloud = catalog.SourceOmissionCloudPlaceholder
@@ -50,7 +50,7 @@ func TestPreviewReplacesOnlyLowerPriorityIssues(t *testing.T) {
 		source.Issues = append(source.Issues, example(byte(len(source.Issues)+1), "root", catalog.SourceOmission{Name: name, Reason: reason}))
 		got := Project(source)
 		var names []string
-		for _, item := range got.Preview {
+		for _, item := range got.Examples {
 			names = append(names, item.Name)
 		}
 		if !slices.Equal(names, want) || got.RemainingCount != source.Count-uint64(len(want)) ||
@@ -60,10 +60,10 @@ func TestPreviewReplacesOnlyLowerPriorityIssues(t *testing.T) {
 	}
 	add("old", link, 16, "old")
 	add("remote", cloud, 10000, "remote", "old")
-	add("contracts", denied, 1, "contracts", "remote")
-	add("finance", denied, 1, "contracts", "finance")
-	add("a-new", link, 1, "contracts", "finance")
-	add("deep", catalog.SourceOmissionPathTooDeep, 1, "contracts", "finance")
+	add("contracts", denied, 1, "contracts", "remote", "old")
+	add("finance", denied, 1, "contracts", "finance", "remote", "old")
+	add("a-new", link, 1, "contracts", "finance", "remote", "old", "a-new")
+	add("deep", catalog.SourceOmissionPathTooDeep, 1, "contracts", "finance", "deep", "remote", "old", "a-new")
 }
 
 func TestPreviewKeepsDiscoveryOrderAcrossEquivalentRepairs(t *testing.T) {
@@ -78,7 +78,7 @@ func TestPreviewKeepsDiscoveryOrderAcrossEquivalentRepairs(t *testing.T) {
 	}
 	for range 3 {
 		got := Project(source)
-		if len(got.Preview) != 2 || got.Preview[0].Name != "z" || got.Preview[1].Name != "b" {
+		if len(got.Examples) != 3 || got.Examples[0].Name != "z" || got.Examples[1].Name != "b" || got.Examples[2].Name != "a" {
 			t.Fatalf("unstable preview %+v", got)
 		}
 		source.ReasonCounts[c]++
@@ -101,7 +101,7 @@ func TestPreviewReservesPathRepairEvenWhenOtherCausesDominate(t *testing.T) {
 				example(3, "photos/trips/2026/June", catalog.SourceOmission{Name: "file", Reason: reason}),
 			},
 		})
-		if len(got.Preview) != 2 || got.Preview[1].ParentHint != parent || got.Preview[1].Reason != reason || got.RemainingCount != 100 {
+		if len(got.Examples) != 3 || got.Examples[1].ParentHint != parent || got.Examples[1].Reason != reason || got.RemainingCount != 99 {
 			t.Fatalf("%s: %+v", reason, got)
 		}
 	}
@@ -120,7 +120,7 @@ func TestPreviewDistinguishesMatchingNamesInDifferentDirectories(t *testing.T) {
 			Count: count, ReasonCounts: catalog.SourceOmissionCounts{item.Reason: count},
 			Issues: []engine.ShareSourceIssue{example(1, "A", item), example(2, "B", item)},
 		})
-		if len(got.Preview) != 2 || got.Preview[0].ParentHint != "A" || got.Preview[1].ParentHint != "B" || got.RemainingCount != 0 {
+		if len(got.Examples) != 2 || got.Examples[0].ParentHint != "A" || got.Examples[1].ParentHint != "B" || got.RemainingCount != 0 {
 			t.Fatalf("two directories collapsed: %+v", got)
 		}
 	}
@@ -135,7 +135,7 @@ func TestPreviewDistinguishesSpellingsSharedOnlyByPartners(t *testing.T) {
 		},
 	}
 	got := Project(source)
-	if len(got.Preview) != 2 || got.Preview[0].ParentHint != "left" || got.Preview[1].ParentHint != "right" || got.RemainingCount != 0 {
+	if len(got.Examples) != 2 || got.Examples[0].ParentHint != "left" || got.Examples[1].ParentHint != "right" || got.RemainingCount != 0 {
 		t.Fatalf("disjoint groups: %+v", got)
 	}
 }
@@ -150,15 +150,15 @@ func TestPreviewCountsDisjointGroupsOnce(t *testing.T) {
 		},
 	}
 	got := Project(source)
-	if len(got.Preview) != 2 || got.Preview[0].MemberCount != 3 || got.Preview[1].MemberCount != 2 ||
-		got.Preview[1].ConflictKind != catalog.ConflictNormalization || got.RemainingCount != 0 {
+	if len(got.Examples) != 2 || got.Examples[0].MemberCount != 3 || got.Examples[1].MemberCount != 2 ||
+		got.Examples[1].ConflictKind != catalog.ConflictNormalization || got.RemainingCount != 0 {
 		t.Fatalf("two groups = %+v", got)
 	}
 	source.Issues = source.Issues[:1]
 	source.Issues[0].SourceOmission = catalog.NewSiblingCollisionOmission("ABC", "ABc", "Abc", "abc")
 	got = Project(source)
-	if len(got.Preview) != 1 || got.Preview[0].MemberCount != 4 || got.RemainingCount != 1 ||
-		!slices.Equal(got.Preview[0].ConflictingNames, []string{"ABc", "Abc"}) {
+	if len(got.Examples) != 1 || got.Examples[0].MemberCount != 4 || got.RemainingCount != 1 ||
+		!slices.Equal(got.Examples[0].ConflictingNames, []string{"ABc", "Abc"}) {
 		t.Fatalf("bounded preview of a larger group = %+v", got)
 	}
 }

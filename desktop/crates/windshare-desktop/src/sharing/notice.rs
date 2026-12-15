@@ -37,9 +37,13 @@ pub(super) fn result_notice(theme: Theme, share: &Share, locale: Language) -> Op
             .min_w_0()
             .text_color(Tone::Peach.text(theme))
     };
+    // The card can redraw frequently. Format the complete list only on hover.
+    let details = omissions.clone();
     let mut card = column()
         .id(("share-omissions", share.id))
-        .tooltip(text_tooltip(locale.source_omissions_details(omissions)))
+        .tooltip(move |window, cx| {
+            text_tooltip(locale.source_omissions_details(&details))(window, cx)
+        })
         .w_full()
         .min_w_0();
 

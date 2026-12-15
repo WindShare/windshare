@@ -861,7 +861,7 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
         count: 2,
         remaining_count: 0,
         reason_counts: [(Reason::UnrepresentableName, 1), (Reason::SymbolicLink, 1)].into(),
-        preview: vec![
+        examples: vec![
             windshare_host::SourceOmission {
                 parent_hint: String::new(),
                 name: "hidden\u{200B}.txt".into(),

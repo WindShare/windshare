@@ -14,7 +14,7 @@ fn omission_counts_include_unlisted_entries_and_both_collision_members() {
             "count": 5,
             "remaining_count": 2,
             "reason_counts": { "cloud_placeholder": 3, "name_collision": 2 },
-            "preview": [
+            "examples": [
                 { "name": "File", "reason": "name_collision", "conflicting_names": ["file"], "member_count": 2, "conflict_kind": "case_fold" },
                 { "name": "remote.docx", "reason": "cloud_placeholder" }
             ]
@@ -24,15 +24,15 @@ fn omission_counts_include_unlisted_entries_and_both_collision_members() {
     let omissions = sharing_with_omissions.omissions.unwrap();
     assert_eq!(omissions.count, 5);
     assert_eq!(omissions.reason_counts[&Reason::CloudPlaceholder], 3);
-    assert_eq!(omissions.preview.len(), 2);
+    assert_eq!(omissions.preview().len(), 2);
     assert_eq!(
-        omissions.preview[0].cause,
+        omissions.preview()[0].cause,
         SourceOmissionCause::NameCollision {
             members: CollisionMembers::Pair("file".into()),
             conflict_kind: SiblingConflictKind::CaseFold,
         }
     );
-    assert_eq!(omissions.preview[1].name, "remote.docx");
+    assert_eq!(omissions.preview()[1].name, "remote.docx");
     assert_eq!(omissions.remaining_count, 2);
 }
 
@@ -41,16 +41,19 @@ fn share_preview_preserves_path_context_and_unicode_conflict_kind() {
     let omissions: SourceOmissions = serde_json::from_value(serde_json::json!({
         "count": 3, "remaining_count": 0,
         "reason_counts": {"name_collision": 2, "path_too_deep": 1},
-        "preview": [
+        "examples": [
             {"name": "files", "parent_hint": "photos/…/may", "reason": "path_too_deep"},
             {"name": "café", "reason": "name_collision", "conflict_kind": "normalization", "conflicting_names": ["cafe\u{0301}"], "member_count": 2}
         ]
     })).unwrap();
-    assert_eq!(omissions.preview[0].parent_hint, "photos/…/may");
-    assert_eq!(omissions.preview[0].cause, SourceOmissionCause::PathTooDeep);
-    assert_eq!(omissions.preview[1].name, "café");
+    assert_eq!(omissions.preview()[0].parent_hint, "photos/…/may");
     assert_eq!(
-        omissions.preview[1].cause,
+        omissions.preview()[0].cause,
+        SourceOmissionCause::PathTooDeep
+    );
+    assert_eq!(omissions.preview()[1].name, "café");
+    assert_eq!(
+        omissions.preview()[1].cause,
         SourceOmissionCause::NameCollision {
             members: CollisionMembers::Pair("cafe\u{0301}".into()),
             conflict_kind: SiblingConflictKind::Normalization,
@@ -93,14 +96,23 @@ fn path_recovery_survives_a_full_access_denied_preview() {
         ("native_path_too_long", Reason::NativePathTooLong),
     ] {
         let mut omissions: SourceOmissions = serde_json::from_value(serde_json::json!({
-            "count": 3, "remaining_count": 1,
+            "count": 3, "remaining_count": 0,
             "reason_counts": { "access_denied": 2, (tag): 1 },
-            "preview": [
+            "examples": [
                 { "name": "contracts", "reason": "access_denied" },
-                { "name": "finance", "reason": "access_denied" }
+                { "name": "finance", "reason": "access_denied" },
+                { "name": "report.pdf", "parent_hint": "docs/2026", "reason": tag }
             ]
         }))
         .unwrap();
+        assert_eq!(omissions.preview(), &omissions.examples[..2]);
+        assert!(
+            omissions
+                .preview()
+                .iter()
+                .all(|item| item.cause.reason() == Reason::AccessDenied)
+        );
+        assert_eq!(omissions.examples[2].cause.reason(), reason);
         assert!(omissions.has_path_limit());
         omissions.reason_counts.remove(&reason);
         assert!(!omissions.has_path_limit());
@@ -116,7 +128,7 @@ fn unknown_reasons_share_a_fallback_without_losing_items_or_the_share() {
         "omissions": {
             "count": 9, "remaining_count": 7,
             "reason_counts": {"future_a": 3, "access_denied": 2, "future_b": 4},
-            "preview": [
+            "examples": [
                 {"name": "private", "reason": "access_denied"},
                 {"name": "item", "reason": "future_b"}
             ]
@@ -125,7 +137,7 @@ fn unknown_reasons_share_a_fallback_without_losing_items_or_the_share() {
     )
     .unwrap();
     let omissions = share.omissions.unwrap();
-    assert_eq!(omissions.preview[1].cause.reason(), Reason::Unknown);
+    assert_eq!(omissions.preview()[1].cause.reason(), Reason::Unknown);
     assert_eq!(omissions.reason_counts[&Reason::Unknown], 7);
     assert_eq!(omissions.reason_counts[&Reason::AccessDenied], 2);
     assert_eq!(
@@ -136,7 +148,37 @@ fn unknown_reasons_share_a_fallback_without_losing_items_or_the_share() {
 }
 
 #[test]
-fn go_reason_counts_match_preview_tags_in_wire_name_order() {
+fn go_examples_preserve_card_priority_and_cover_whole_groups_in_details() {
+    let omissions: SourceOmissions = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../host/desktop/internal/omissions/testdata/details.json"
+    )))
+    .unwrap();
+    let card: Vec<_> = omissions
+        .preview()
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(card, ["contracts", "finance"]);
+    assert_eq!(omissions.examples.len(), 6);
+    let path = &omissions.examples[2];
+    assert_eq!(path.cause.reason(), Reason::PathTooLong);
+    assert_eq!(path.name, "report.pdf");
+    assert_eq!(path.parent_hint, "docs/…/2026/May");
+    assert!(matches!(
+        omissions.examples[3].cause,
+        SourceOmissionCause::NameCollision {
+            members: CollisionMembers::Group { count: 4, .. },
+            ..
+        }
+    ));
+    // Two denied items, a path, a four-entry conflict and two cloud items.
+    assert_eq!(omissions.count, 11);
+    assert_eq!(omissions.remaining_count, 2);
+}
+
+#[test]
+fn go_reason_counts_match_example_tags_in_wire_name_order() {
     let snapshots: Vec<SourceOmissions> = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../host/desktop/internal/omissions/testdata/reasons.json"
@@ -144,7 +186,7 @@ fn go_reason_counts_match_preview_tags_in_wire_name_order() {
     .unwrap();
     let mut reasons = Vec::new();
     for snapshot in snapshots {
-        let reason = snapshot.preview[0].cause.reason();
+        let reason = snapshot.preview()[0].cause.reason();
         assert_ne!(reason, Reason::Unknown);
         assert_eq!(snapshot.reason_counts[&reason], snapshot.count);
         reasons.push(reason);
