@@ -135,7 +135,7 @@ case "$mac_completion" in
     fail 'macOS completion must never sign or resubmit the image' ;;
 esac
 # A profiling build replaces the Cargo executable. The distributable archive must already be sealed.
-assert_job_precedes "$ci" desktop-macos 'node desktop/package.mjs debug' '--features motion-profile'
+assert_job_precedes "$ci" desktop-macos 'node desktop/package.mjs debug' 'node scripts/ci/macos/stage-profiling-cli.mjs'
 assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
 assert_job_precedes "$ci" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'bash scripts/ci/macos/verify-cli.sh'
 assert_job_precedes "$workflow" publish 'stage_macos_dmgs' '> SHA256SUMS'

@@ -12,7 +12,7 @@ const HOST_LIBRARY = {
   win32: 'windshare_host.dll', darwin: 'libwindshare_host.dylib', linux: 'libwindshare_host.so',
 };
 
-function nativeArtifacts(messages) {
+function buildTargets(messages) {
   const artifacts = messages.filter(message =>
     message.reason === 'compiler-artifact' && !message.profile.test);
   function targetFor(kind, name) {
@@ -23,6 +23,11 @@ function nativeArtifacts(messages) {
     if (!path) throw new Error(`Cargo did not report the ${name} binary (target kind ${kind})`);
     return path;
   }
+  return { targetFor, executableFor };
+}
+
+function nativeArtifacts(messages) {
+  const { targetFor, executableFor } = buildTargets(messages);
   const host = targetFor('lib', 'windshare_host');
   const output = messages.find(message =>
     message.reason === 'build-script-executed' && message.package_id === host?.package_id)?.out_dir;
@@ -50,19 +55,42 @@ export function windowsInstallerArtifacts(messages) {
   };
 }
 
-function cargoMessages(command, env) {
+// Cargo may report other binaries and the test harness itself. Only the application
+// from the tested package can be the CARGO_BIN_EXE_windshare used by this test.
+export function testedDesktopExecutable(messages, testName, feature) {
+  const test = messages.find(message => message.reason === 'compiler-artifact' &&
+    message.target.kind.includes('test') && message.target.name === testName && message.profile.test);
+  if (!test) throw new Error(`Cargo did not report the ${testName} integration test`);
+  const { targetFor } = buildTargets(messages.filter(message => message.package_id === test.package_id));
+  const app = targetFor('bin', 'windshare');
+  if (!app?.executable || !app.features?.includes(feature)) {
+    throw new Error(`Cargo did not report a windshare binary with feature ${feature} for ${testName}`);
+  }
+  return app.executable;
+}
+
+export function cargoMessages(command, env = process.env) {
   if (!command.length) throw new Error('Expected a Cargo build command');
   const build = spawnSync(command[0], [...command.slice(1), '--message-format=json-render-diagnostics'], {
     env, stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: MAX_CARGO_OUTPUT_BYTES,
   });
   if (build.error) throw build.error;
-  const messages = build.stdout.split(/\r?\n/u).filter(Boolean).map(line => JSON.parse(line));
-  for (const message of messages) {
+  const messages = [];
+  const lines = build.stdout.split(/\r?\n/u);
+  for (const [index, line] of lines.entries()) {
+    if (!line) continue;
+    const message = JSON.parse(line);
+    messages.push(message);
+    // After build-finished, cargo test forwards ordinary test output, including failures.
+    if (message.reason === 'build-finished') {
+      process.stdout.write(lines.slice(index + 1).join('\n'));
+      break;
+    }
     if (message.reason === 'compiler-message' && message.message.rendered) {
       process.stderr.write(message.message.rendered);
     }
   }
-  if (build.status !== 0) throw new Error(`Cargo build failed: ${build.status ?? build.signal}`);
+  if (build.status !== 0) throw new Error(`Cargo command failed: ${build.status ?? build.signal}`);
   return messages;
 }
 
