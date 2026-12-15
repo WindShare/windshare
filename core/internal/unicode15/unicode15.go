@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -42,6 +43,7 @@ type normalizationTables struct {
 	decompositions map[rune][]rune
 	combiningClass map[rune]uint8
 	compositions   map[uint64]rune
+	needsNFC       map[rune]bool
 }
 
 var (
@@ -58,8 +60,45 @@ func normalization() *normalizationTables {
 			combiningClass: parseCombiningClasses(combiningClassData),
 			compositions:   parseCompositions(canonicalCompositionData),
 		}
+		pinnedNormalization.needsNFC = pinnedNormalization.nfcCandidates()
 	})
 	return &pinnedNormalization
+}
+
+// Most native names are already NFC. A string of independently normalized
+// starters can be reused unless one can join its predecessor. Derive this
+// conservative check from the same pinned data as the full algorithm.
+func (tables *normalizationTables) nfcCandidates() map[rune]bool {
+	candidates := make(map[rune]bool)
+	for scalar := range tables.decompositions {
+		candidates[scalar] = true
+	}
+	// Only decompositions which compose back to themselves are stable alone.
+	for _, composite := range tables.compositions {
+		delete(candidates, composite)
+	}
+	for scalar := range tables.combiningClass {
+		candidates[scalar] = true
+	}
+	for key := range tables.compositions {
+		candidates[rune(key%uint64(scalarLimit))] = true
+	}
+	for offset := range rune(hangulVowelCount) {
+		candidates[hangulVowelBase+offset] = true
+	}
+	for offset := rune(1); offset < hangulTrailingCount; offset++ {
+		candidates[hangulTrailingBase+offset] = true
+	}
+	// Decompositions are fully expanded. A leading joining character could
+	// interact with the preceding segment before the rest recomposes.
+	for scalar, expanded := range tables.decompositions {
+		if candidates[expanded[0]] {
+			candidates[scalar] = true
+		}
+	}
+	// Invalid UTF-8 must still pass through Go's replacement-rune decoding.
+	candidates[utf8.RuneError] = true
+	return candidates
 }
 
 func caseFoldMappings() map[rune]string {
@@ -224,6 +263,15 @@ func NormalizeNFC(value string) string {
 		return value
 	}
 	tables := normalization()
+	for _, scalar := range value {
+		if scalar >= asciiLimit && tables.needsNFC[scalar] {
+			return tables.normalize(value)
+		}
+	}
+	return value
+}
+
+func (tables *normalizationTables) normalize(value string) string {
 	var outputBuffer [64]rune
 	var segmentBuffer [8]rune
 	output := outputBuffer[:0]
@@ -300,13 +348,23 @@ func FullCaseFold(value string) string {
 	}
 	mappings := caseFoldMappings()
 	var output strings.Builder
-	output.Grow(len(value))
-	for _, scalar := range value {
-		if replacement, ok := mappings[scalar]; ok {
+	for index, scalar := range value {
+		replacement, mapped := mappings[scalar]
+		if output.Len() == 0 {
+			if !mapped && scalar != utf8.RuneError {
+				continue
+			}
+			output.Grow(len(value))
+			output.WriteString(value[:index])
+		}
+		if mapped {
 			output.WriteString(replacement)
 		} else {
 			output.WriteRune(scalar)
 		}
+	}
+	if output.Len() == 0 {
+		return value
 	}
 	return output.String()
 }

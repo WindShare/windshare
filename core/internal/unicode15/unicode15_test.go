@@ -90,6 +90,33 @@ func recordSources(data string) []rune {
 	return sources
 }
 
+func TestNFCFastPathPreservesCompositionBoundaries(t *testing.T) {
+	tables := normalization()
+	check := func(input string) {
+		t.Helper()
+		if got, want := NormalizeNFC(input), tables.normalize(input); got != want {
+			t.Fatalf("NFC(%+q)=%+q want %+q", input, got, want)
+		}
+	}
+	for key := range tables.compositions {
+		check(string([]rune{rune(key / uint64(scalarLimit)), rune(key % uint64(scalarLimit))}))
+	}
+	for _, input := range []string{"a\xffb", "\u212b", "\u0301\u0323", "\u1100\u1161", "가\u11a8"} {
+		check(input)
+	}
+	if got := FullCaseFold("文\xffX"); got != "文\ufffdx" {
+		t.Fatalf("invalid UTF-8 fold=%+q", got)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		const name = "假期-한글-ñandú-é-ω"
+		if FoldPortableName(NormalizeNFC(name)) != name {
+			t.Fatal("changed stable name")
+		}
+	}); allocs != 0 {
+		t.Fatalf("stable portable name allocated %v objects", allocs)
+	}
+}
+
 func TestFullCaseFold(t *testing.T) {
 	for source, expected := range parseRuneMappings(caseFoldData) {
 		if got := FullCaseFold(string(source)); got != string(expected) {
