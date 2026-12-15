@@ -301,6 +301,27 @@ func TestSelectedFileSymlinkSharesOnlyTargetFileAndSurvivesLinkRemoval(t *testin
 	}
 }
 
+func TestSelectedLinkAndTargetKeepIndependentNames(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "version-1.pdf")
+	alias := filepath.Join(base, "latest.pdf")
+	if err := os.WriteFile(target, []byte("report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, alias); err != nil {
+		t.Skipf("symbolic links unavailable: %v", err)
+	}
+	source, err := openLinkedTestSource(t, []string{alias, target, alias}, diag.Sink{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := source.SelectedRoots()
+	if len(roots) != 2 || roots[0].Entry().Name() != "latest.pdf" || roots[1].Entry().Name() != "version-1.pdf" ||
+		roots[0].NodeID() == roots[1].NodeID() {
+		t.Fatalf("expected distinct entries for the link and its target, got %v", roots)
+	}
+}
+
 func TestSelectedDanglingAndLoopingSymlinksFailCleanly(t *testing.T) {
 	base := t.TempDir()
 	dangling := filepath.Join(base, "dangling")

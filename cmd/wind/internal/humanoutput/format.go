@@ -218,7 +218,7 @@ func failureCause(failure engine.Failure) string {
 	case engine.FailureRetainedOutputMissing:
 		return "No saved download matches this resume request."
 	case engine.FailureSelectionCollision:
-		message := "Selected names must differ even ignoring case. Rename one item or remove a duplicate selection."
+		message := "Selected names must differ even ignoring case. Rename one item or leave it out of the selection."
 		if failure.SelectionCollision != nil {
 			return "Selected names collide: " + escapedDisplay(failure.SelectionCollision.FirstPath) + " and " +
 				escapedDisplay(failure.SelectionCollision.SecondPath) + ". " + message

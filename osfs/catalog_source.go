@@ -57,6 +57,7 @@ type SelectedCatalogSource struct {
 	mu                   sync.RWMutex
 	roots                []selectedRoot
 	selected             []catalog.NodeRecord
+	groupedChildren      uint64
 	identities           CatalogIdentitySource
 	diagnostics          diagnostics.Sink
 	omissions            catalog.SourceOmissionObserver
@@ -73,7 +74,7 @@ func NewSelectedCatalogSource(config SelectedCatalogSourceConfig) (*SelectedCata
 }
 
 func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceConfig) (*SelectedCatalogSource, error) {
-	if len(config.Paths) == 0 || len(config.Paths) > catalog.MaxSelectedRoots || config.SyntheticRoot.IsZero() {
+	if len(config.Paths) == 0 || config.SyntheticRoot.IsZero() {
 		return nil, fmt.Errorf("osfs: selected catalog source requires 1..%d roots and a synthetic root", catalog.MaxSelectedRoots)
 	}
 	if config.Identities == nil {
@@ -87,40 +88,46 @@ func newSelectedCatalogSource(ctx context.Context, config SelectedCatalogSourceC
 		identities: config.Identities, used: map[catalog.NodeID]struct{}{config.SyntheticRoot.NodeID(): {}},
 		diagnostics: config.Diagnostics, omissions: config.Omissions,
 	}
-	fail := func(cause error) (*SelectedCatalogSource, error) {
-		return nil, errors.Join(cause, source.Close())
-	}
-	selectedNames := make(map[string]int, len(config.Paths))
-	for index, selectedPath := range config.Paths {
-		if err := ctx.Err(); err != nil {
-			return fail(err)
-		}
-		record, root, err := source.openSelectedRoot(selectedPath, RootSlot(index), config.SyntheticRoot)
-		if err != nil {
-			return fail(&catalog.SelectionError{Label: selectedPath, Cause: err})
-		}
-		nameKey := catalog.SiblingNameKey(record.Entry().Name())
-		if position, collides := selectedNames[nameKey]; collides {
-			// Selected roots become siblings under one synthetic root. Preserve both
-			// selections before the catalog loses their caller-facing labels.
-			collision := &catalog.SelectionNameCollisionError{
-				FirstLabel: config.Paths[position], SecondLabel: selectedPath,
-			}
-			return fail(errors.Join(collision, root.authority.Close()))
-		}
-		selectedNames[nameKey] = index
-		source.roots = append(source.roots, root)
-		source.selected = append(source.selected, record)
+	if err := source.selectRoots(ctx, config.Paths, config.SyntheticRoot); err != nil {
+		return nil, errors.Join(err, source.Close())
 	}
 	return source, nil
 }
 
+func (source *SelectedCatalogSource) selectRoots(ctx context.Context, paths []string, parent catalog.DirectoryID) error {
+	selection, err := selectPaths(ctx, paths)
+	if err != nil {
+		return err
+	}
+	labelsByName := make(map[string]string, len(selection.entries))
+	for slot, entry := range selection.entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		record, root, err := source.openSelectedRoot(entry.absolute, RootSlot(slot), parent)
+		if err != nil {
+			return &catalog.SelectionError{Label: entry.label, Cause: err}
+		}
+		nameKey := catalog.SiblingNameKey(record.Entry().Name())
+		if first, collides := labelsByName[nameKey]; collides {
+			collision := &catalog.SelectionNameCollisionError{FirstLabel: first, SecondLabel: entry.label}
+			return errors.Join(collision, root.authority.Close())
+		}
+		labelsByName[nameKey] = entry.label
+		source.roots = append(source.roots, root)
+		source.selected = append(source.selected, record)
+	}
+	source.groupedChildren = selection.groupedChildren
+	source.traceRepeatedPaths(parent, len(paths)-len(selection.entries))
+	return nil
+}
+
 func (source *SelectedCatalogSource) openSelectedRoot(
-	selectedPath string,
+	absolute string,
 	slot RootSlot,
 	parent catalog.DirectoryID,
 ) (catalog.NodeRecord, selectedRoot, error) {
-	absolute, target, err := source.resolveSelectedRoot(selectedPath, slot)
+	target, err := source.resolveSelectedRoot(absolute, slot)
 	if err != nil {
 		return catalog.NodeRecord{}, selectedRoot{}, classifySourceError("acquire selected root", catalog.SourceReference{}, err)
 	}
@@ -137,39 +144,26 @@ func (source *SelectedCatalogSource) openSelectedRoot(
 	return record, root, nil
 }
 
-func (source *SelectedCatalogSource) resolveSelectedRoot(
-	selectedPath string,
-	slot RootSlot,
-) (string, preparedRootTarget, error) {
-	if selectedPath == "" {
-		// filepath.Abs("") is the working directory; an empty selection (typically an
-		// unset variable) must not silently publish it. Report it as any other
-		// missing root.
-		return "", preparedRootTarget{}, pathfailure.Filesystem("resolve selected root", selectedPath, fs.ErrNotExist)
-	}
-	absolute, err := filepath.Abs(selectedPath)
-	if err != nil {
-		return "", preparedRootTarget{}, pathfailure.Filesystem("resolve selected root", selectedPath, err)
-	}
+func (source *SelectedCatalogSource) resolveSelectedRoot(absolute string, slot RootSlot) (preparedRootTarget, error) {
 	before, kind, beforeAudit, err := inspectSelectedRootKind(absolute)
 	if err != nil {
-		return "", preparedRootTarget{}, pathfailure.Filesystem("inspect selected root", absolute, err)
+		return preparedRootTarget{}, pathfailure.Filesystem("inspect selected root", absolute, err)
 	}
 	target, err := resolveSelectedRootTarget(absolute, before, kind, beforeAudit)
 	if err != nil {
-		return "", preparedRootTarget{}, err
+		return preparedRootTarget{}, err
 	}
 	switch target.kind {
 	case sourceEntryDirectory, sourceEntryRegularFile:
-		return absolute, target, nil
+		return target, nil
 	case sourceEntryCloudPlaceholder:
 		source.traceSelectedRootPolicy(slot, "cloud_placeholder", target.audit)
-		return "", preparedRootTarget{}, fmt.Errorf("osfs: selected root %q is not fully available on this device: %w", absolute, errSourceCloudPlaceholder)
+		return preparedRootTarget{}, fmt.Errorf("osfs: selected root %q is not fully available on this device: %w", absolute, errSourceCloudPlaceholder)
 	default:
 		if target.kind == sourceEntryReparsePoint {
 			source.traceSelectedRootPolicy(slot, "rejected_reparse", target.audit)
 		}
-		return "", preparedRootTarget{}, fmt.Errorf("osfs: selected root %q is not a stable file or directory: %w", absolute, content.ErrUnsupportedStability)
+		return preparedRootTarget{}, fmt.Errorf("osfs: selected root %q is not a stable file or directory: %w", absolute, content.ErrUnsupportedStability)
 	}
 }
 

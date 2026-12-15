@@ -263,10 +263,18 @@ func TestTransferKeepsOutputAndConfirmedProgressAcrossFreshSession(t *testing.T)
 		t.Fatal("missing reservation")
 	}
 	id, _ := transfer.NewTransferJobID()
+	var job *transfer.TransferJob
 	var reads []content.Range
 	reader := observedContinuationReader{Session: continuation, read: func(ctx context.Context, lease transfer.RevisionHandle, descriptor content.FileRevisionDescriptor, requested content.Range, sink transfer.RangeSink) error {
-		if demand := continuation.Runtime().LaneSet().SchedulingDemand(); !demand.RemainingKnown || demand.RemainingBytes == 0 {
-			t.Errorf("job lost remaining-work observation: %+v", demand)
+		// The worker can start before discovery closes. Sample discovery first
+		// because it can finish between these snapshots, but cannot reopen.
+		discovery := job.Progress().Discovery
+		demand := continuation.Runtime().LaneSet().SchedulingDemand()
+		if want := uint64(len(f.payload)) - requested.Offset; demand.RemainingBytes != want {
+			t.Errorf("offset %d, discovery %s: remaining = %d, want %d", requested.Offset, discovery.DiagnosticName(), demand.RemainingBytes, want)
+		}
+		if discovery == transfer.DiscoveryComplete && !demand.RemainingKnown {
+			t.Errorf("offset %d: remaining work unknown after discovery completed: %+v", requested.Offset, demand)
 		}
 		reads = append(reads, requested)
 		err := continuation.ReadRange(ctx, lease, descriptor, requested, sink)
@@ -277,7 +285,11 @@ func TestTransferKeepsOutputAndConfirmedProgressAcrossFreshSession(t *testing.T)
 		return err
 	}}
 	liveOutput := &singleOpenMaterializer{materializer: operation}
-	job, err := transfer.NewTransferJob(transfer.TransferJobConfig{ReceiveIntent: intent, JobID: id, Session: continuation, Catalog: continuation, Revisions: continuation, Blocks: reader, Materializer: liveOutput, RevisionWait: &revisionwait.Config{WatchSession: continuation.WaitSessionChange}})
+	job, err = transfer.NewTransferJob(transfer.TransferJobConfig{
+		ReceiveIntent: intent, JobID: id, Session: continuation,
+		Catalog: continuation, Revisions: continuation, Blocks: reader, Materializer: liveOutput,
+		RevisionWait: &revisionwait.Config{WatchSession: continuation.WaitSessionChange},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

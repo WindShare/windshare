@@ -149,12 +149,6 @@ impl Desktop {
         let index = if let Some(index) = existing {
             index
         } else {
-            let name = operation.paths.first().map_or_else(String::new, |path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            });
             let count = operation.paths.len();
             self.operation_sequence += 1;
             self.shares.insert(
@@ -164,11 +158,7 @@ impl Desktop {
                     source: ShareSource::Native {
                         operation_id: operation_id.into(),
                     },
-                    name: if count > 1 {
-                        format!("{name} + {}", count - 1)
-                    } else {
-                        name
-                    },
+                    name: super::projection::selection_name(operation, count),
                     contents: ShareContents::Selected(count),
                     size: None,
                     age: ShareAge::CreatedAt(SystemTime::now()),

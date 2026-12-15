@@ -100,6 +100,22 @@ func TestSenderSelectedRootSummaryExposesOnlyCountForMultipleRoots(t *testing.T)
 	}
 }
 
+func TestSenderSummaryUsesDistinctRootsForGroupedChildren(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sender := prepareDisplaySender(t, []string{".", "a", "b", base, filepath.Join(base, "a"), filepath.Join(base, "b")})
+	t.Cleanup(func() { _ = sender.Close() })
+	summary := sender.SelectedRootSummary()
+	if summary.SelectedCount() != 3 || summary.GroupedChildCount() != 2 {
+		t.Fatalf("summary = %+v, want 3 roots including 2 children", summary)
+	}
+}
+
 func TestNewSelectedRootSummaryValidation(t *testing.T) {
 	if _, err := newSelectedRootSummary(nil); err == nil {
 		t.Fatal("expected error for nil selected roots")

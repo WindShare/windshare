@@ -24,6 +24,21 @@ const fn stopping_cancelled(state: &ShareState) -> bool {
     }
 }
 
+pub(super) fn selection_name(operation: &Operation, count: usize) -> String {
+    let Some(path) = operation.paths.first() else {
+        return String::new();
+    };
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    if count > 1 {
+        format!("{name} + {}", count - 1)
+    } else {
+        name.into_owned()
+    }
+}
+
 pub fn update_share(
     share: &mut Share,
     operation: &Operation,
@@ -73,8 +88,7 @@ pub fn update_share(
                 share.age = ShareAge::CreatedAt(created);
             }
             if let Some(selection) = &task.selection {
-                share.contents =
-                    ShareContents::Selected(usize::try_from(selection.count).unwrap_or(usize::MAX));
+                let count = usize::try_from(selection.count).unwrap_or(usize::MAX);
                 match &selection.root {
                     Some(SelectedRoot::File { name, file_size }) => {
                         share.name.clone_from(name);
@@ -86,8 +100,14 @@ pub fn update_share(
                         share.symbol = Icon::Folder;
                         share.size = None;
                     }
+                    // The host keeps the first path but may collapse repeated arguments.
+                    None if !matches!(share.contents, ShareContents::Selected(old) if old == count) =>
+                    {
+                        share.name = selection_name(operation, count);
+                    }
                     None => {}
                 }
+                share.contents = ShareContents::Selected(count);
             }
             if locally_stopping && !matches!(task.state, HostState::Finished { .. }) {
                 share.state = ShareState::Stopping {

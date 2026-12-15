@@ -22,8 +22,9 @@ func TestSchedulingObservationsFollowReplacementAndOwnerLifetime(t *testing.T) {
 	releaseFirst := s.ObserveRemainingWork(func() transferlanes.RemainingWork {
 		return transferlanes.RemainingWork{Bytes: 100, Known: true}
 	})
+	second := transferlanes.RemainingWork{Bytes: 200}
 	releaseSecond := s.ObserveRemainingWork(func() transferlanes.RemainingWork {
-		return transferlanes.RemainingWork{Bytes: 200, Known: true}
+		return second
 	})
 	assertRemaining := func(runtime *receiversession.Runtime, bytes uint64, known bool) {
 		t.Helper()
@@ -32,7 +33,7 @@ func TestSchedulingObservationsFollowReplacementAndOwnerLifetime(t *testing.T) {
 			t.Fatalf("remaining = %+v; want %d/%t", demand, bytes, known)
 		}
 	}
-	assertRemaining(first, 300, true)
+	assertRemaining(first, 300, false)
 	s.RecordOutput(10)
 	_ = channel.Close()
 	<-first.Done()
@@ -40,6 +41,9 @@ func TestSchedulingObservationsFollowReplacementAndOwnerLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRemaining(first, 0, false)
+	assertRemaining(next, 300, false)
+	// Discovery may finish on the replacement session without another registration.
+	second.Known = true
 	assertRemaining(next, 300, true)
 	s.RecordOutput(20)
 	if first.LaneSet().SchedulingDemand().OutputBytes != 10 || next.LaneSet().SchedulingDemand().OutputBytes != 20 {
