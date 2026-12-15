@@ -109,19 +109,28 @@ fn a_rejected_settings_submission_retains_its_own_failure() {
                 command,
             },
         );
+        let code = match i {
+            0 => "account_operation_limit",
+            1 => "account_operation_busy",
+            _ => "request_rejected",
+        };
         let response = serde_json::json!({
             "version": 1,
             "id": id,
-            "error": { "code": "request_rejected", "message": id },
+            "error": { "code": code, "message": id },
         });
         receive(&shared, &mut pending, &response.to_string()).unwrap();
+        if i == 0 {
+            assert!(shared.model.lock().unwrap().account_request.is_pending());
+        }
     }
     let model = shared.model.lock().unwrap();
     assert_eq!(
         model.account_request,
-        crate::AccountRequest::Failed {
+        crate::AccountRequest::Rejected {
             id: "account:1".into(),
-            error: crate::AccountFailure::new(crate::AccountFailureCode::Other),
+            action: crate::AccountAction::Refresh,
+            error: crate::AccountSubmissionError::OperationBusy,
         }
     );
     assert_eq!(

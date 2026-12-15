@@ -16,15 +16,6 @@ import (
 	"github.com/windshare/windshare/engine"
 )
 
-type requestError struct {
-	code       string
-	engineCode engine.FailureCode
-	err        error
-}
-
-func (e requestError) Error() string { return e.err.Error() }
-func (e requestError) Unwrap() error { return e.err }
-
 type receiveSessionHandle interface {
 	ID() engine.TaskID
 	Snapshot() engine.ReceiveSessionSnapshot

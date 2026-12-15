@@ -19,6 +19,10 @@ pub(super) fn account_feedback_banner(
         Err(AccountFormError::AccountChanged) => {
             (locale.text(Text::AccountChanged).to_owned(), Tone::Rose)
         }
+        Err(AccountFormError::Submission { error, .. }) => (
+            super::failure::submission_message(error, locale),
+            Tone::Rose,
+        ),
         Err(AccountFormError::Command(error)) => (
             super::failure::failure_message(error, page, locale),
             Tone::Rose,
@@ -82,7 +86,7 @@ impl AccountDialog {
                 Text::AccountWorking
             } else if self.resumes_registration() {
                 Text::CheckRegistration
-            } else if matches!(self.feedback, Some(Err(_))) {
+            } else if matches!(self.feedback, Some(Err(AccountFormError::Command(_)))) {
                 Text::RetryConnection
             } else {
                 Text::CreateAccount

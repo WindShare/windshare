@@ -80,6 +80,36 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
     }
 }
 
+#[test]
+fn host_rejections_use_only_known_control_codes_and_structured_configuration() {
+    use super::AccountSubmissionError as Rejection;
+
+    for (code, expected) in [
+        ("account_operation_busy", Rejection::OperationBusy),
+        ("invalid_account_request", Rejection::InvalidRequest),
+        ("request_too_large", Rejection::RequestTooLarge),
+        (
+            "account_operation_id_conflict",
+            Rejection::OperationIdConflict,
+        ),
+        ("account_operation_limit", Rejection::OperationLimit),
+        ("account_not_configured", Rejection::NotConfigured),
+        ("host_closing", Rejection::Closing),
+        ("rate_limited", Rejection::Other),
+        ("unknown", Rejection::Other),
+    ] {
+        let error = crate::Failure::new(code, "private details");
+        assert_eq!(Rejection::from(error), expected, "{code}");
+    }
+    let config = serde_json::from_value(serde_json::json!({"kind": "empty_env_path"})).unwrap();
+    let mut error = crate::Failure::new("request_rejected", "private details");
+    error.config_failure = Some(Box::new(config));
+    assert!(
+        matches!(Rejection::from(error), Rejection::Configuration(config)
+        if config.kind == crate::ConfigFailureKind::EmptyEnvPath)
+    );
+}
+
 fn engine_receipts() -> std::collections::HashMap<String, super::AccountFailure> {
     serde_json::from_str(include_str!(
         "../../../../testdata/network/account-failures.json"

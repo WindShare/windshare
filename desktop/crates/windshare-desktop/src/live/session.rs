@@ -462,6 +462,7 @@ impl Desktop {
             || matches!(
                 model.account_request,
                 windshare_host::AccountRequest::Failed { .. }
+                    | windshare_host::AccountRequest::Rejected { .. }
             )
         {
             return false;

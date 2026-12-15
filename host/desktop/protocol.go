@@ -378,6 +378,16 @@ func (s Snapshot) active() bool {
 	return false
 }
 
+// A rejected control request has no asynchronous operation receipt.
+type requestError struct {
+	code       string
+	engineCode engine.FailureCode
+	err        error
+}
+
+func (e requestError) Error() string { return e.err.Error() }
+func (e requestError) Unwrap() error { return e.err }
+
 type Message struct {
 	Version  int       `json:"version"`
 	ID       string    `json:"id,omitempty"`

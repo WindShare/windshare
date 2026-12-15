@@ -401,12 +401,12 @@ fn apply_command_error(
             }
         }
         Some(Command::Account { operation_id, .. }) => {
-            if matches!(
-                &draft.read().account_request,
-                crate::AccountRequest::Pending { id, .. } if id == &operation_id
-            ) {
-                draft.write().account_request = crate::AccountRequest::Failed {
+            if let crate::AccountRequest::Pending { id, action } = &draft.read().account_request
+                && id == &operation_id
+            {
+                draft.write().account_request = crate::AccountRequest::Rejected {
                     id: operation_id,
+                    action: *action,
                     error: error.into(),
                 };
             }

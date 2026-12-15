@@ -14,6 +14,15 @@ import (
 	"github.com/windshare/windshare/engine/account"
 )
 
+const (
+	maximumAccountCommandBytes = 2048
+	invalidAccountRequest      = "invalid_account_request"
+	accountRequestTooLarge     = "request_too_large"
+	accountOperationBusy       = "account_operation_busy"
+	accountOperationIDConflict = "account_operation_id_conflict"
+	accountOperationLimit      = "account_operation_limit"
+)
+
 type AccountInput struct {
 	Action     string `json:"action"`
 	AccountID  string `json:"account_id,omitempty"`
@@ -258,39 +267,48 @@ func (a *Application) setAccountView(subscription *subscription, request Request
 
 func (a *Application) accountCommand(request Request) error {
 	if a.closing {
-		return engine.ErrClosed
+		return requestError{code: "host_closing", err: engine.ErrClosed}
 	}
 	if a.deps.accounts == nil {
-		return account.ErrNotConfigured
+		return requestError{code: "account_not_configured", err: account.ErrNotConfigured}
 	}
 	if request.Account == nil || !validOperation(request.OperationID) {
-		return errors.New("account command is required")
+		return requestError{code: invalidAccountRequest, err: errors.New("account command and operation ID are required")}
 	}
 	encoded, err := json.Marshal(request.Account)
-	if err != nil || len(encoded) > 2048 {
-		return errors.New("invalid account command")
+	if err != nil {
+		return requestError{code: invalidAccountRequest, err: err}
+	}
+	defer clear(encoded)
+	if len(encoded) > maximumAccountCommandBytes {
+		return requestError{code: accountRequestTooLarge, err: errors.New("account command is too large")}
 	}
 	digest := sha256.Sum256(encoded)
-	clear(encoded)
+	// Reconnects replay unacknowledged commands even when the original
+	// submission is still running or occupied the last available slot.
 	if previous, exists := a.accountRequests[request.OperationID]; exists {
 		if previous != digest {
-			return errors.New("account operation ID reused")
+			return requestError{code: accountOperationIDConflict, err: errors.New("account operation ID reused")}
 		}
 		return nil
 	}
+	run := a.prepareAccountCommand(*request.Account)
+	if run == nil {
+		return requestError{code: invalidAccountRequest, err: errors.New("invalid account command")}
+	}
 	if a.accountView.busy() {
-		return errors.New("an account operation is already running")
+		return requestError{code: accountOperationBusy, err: errors.New("an account operation is already running")}
 	}
 	if len(a.accountRequests) >= maximumOperations {
-		return errors.New("account operation limit reached")
+		return requestError{code: accountOperationLimit, err: errors.New("account operation limit reached")}
 	}
 	a.accountRequests[request.OperationID] = digest
 	view := *a.accountView
 	view.Operation = &AccountOperation{ID: request.OperationID, State: "running"}
 	a.accountView = &view
-	input := *request.Account
+	action := request.Account.Action
 	a.work.Go(func() {
-		err := a.runAccountCommand(input)
+		err := run()
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		// Publish the identity and its command receipt together even if the observer coalesces updates.
@@ -304,49 +322,54 @@ func (a *Application) accountCommand(request Request) error {
 		a.accountView.Operation = result
 		fields := diagnostics.Fields{
 			"operation_id": diagnostics.Text(request.OperationID),
-			"action":       diagnostics.Text(input.Action),
+			"action":       diagnostics.Text(action),
 			"state":        diagnostics.Text(result.State),
 		}
 		if result.Error != nil {
 			result.Error.AddDiagnosticFields(fields)
 		}
 		a.deps.log("host.account_completed", fields)
-		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(input.Action))
+		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(action))
 		a.snapshotLocked()
 	})
 	return nil
 }
-func (a *Application) runAccountCommand(input AccountInput) error {
+
+// Validate the control envelope before reserving an operation ID. Field-level
+// decisions such as password or email validity belong to the account service.
+func (a *Application) prepareAccountCommand(input AccountInput) func() error {
 	service, ctx := a.deps.accounts, a.lifetime
-	switch input.Action {
-	case "register":
-		return service.Register(ctx)
-	case "resume":
-		return service.ResumeRegistration(ctx)
-	case "refresh":
-		_, err := service.RefreshOnce(ctx)
-		return err
-	case "login":
-		return service.Login(ctx, input.Username, input.Password)
-	case "password":
-		return service.SetPassword(ctx, input.AccountID, input.Username, input.Password)
-	case "nickname":
-		return service.SetNickname(ctx, input.AccountID, input.Nickname)
-	case "request_profile_email":
-		return service.RequestProfileEmail(ctx, input.AccountID, input.Email)
-	case "confirm_profile_email":
-		return service.ConfirmProfileEmail(ctx, input.AccountID, input.Challenge, input.Code)
-	case "email":
-		return service.RequestEmail(ctx, input.Email)
-	case "verify":
-		return service.VerifyEmail(ctx, input.Code)
-	case "revoke":
+	switch account.Operation(input.Action) {
+	case account.CommandRegister:
+		return func() error { return service.Register(ctx) }
+	case account.CommandResume:
+		return func() error { return service.ResumeRegistration(ctx) }
+	case account.CommandRefresh:
+		return func() error {
+			_, err := service.RefreshOnce(ctx)
+			return err
+		}
+	case account.CommandLogin:
+		return func() error { return service.Login(ctx, input.Username, input.Password) }
+	case account.CommandPassword:
+		return func() error { return service.SetPassword(ctx, input.AccountID, input.Username, input.Password) }
+	case account.CommandNickname:
+		return func() error { return service.SetNickname(ctx, input.AccountID, input.Nickname) }
+	case account.CommandRequestProfileEmail:
+		return func() error { return service.RequestProfileEmail(ctx, input.AccountID, input.Email) }
+	case account.CommandConfirmProfileEmail:
+		return func() error { return service.ConfirmProfileEmail(ctx, input.AccountID, input.Challenge, input.Code) }
+	case account.CommandEmail:
+		return func() error { return service.RequestEmail(ctx, input.Email) }
+	case account.CommandVerify:
+		return func() error { return service.VerifyEmail(ctx, input.Code) }
+	case account.CommandRevoke:
 		raw, err := base64.RawURLEncoding.Strict().DecodeString(input.Credential)
 		if err != nil || len(raw) != 16 {
-			return errors.New("invalid credential ID")
+			return nil
 		}
-		return service.RevokeCredential(ctx, input.AccountID, [16]byte(raw))
+		return func() error { return service.RevokeCredential(ctx, input.AccountID, [16]byte(raw)) }
 	default:
-		return errors.New("unknown account action")
+		return nil
 	}
 }

@@ -4,7 +4,25 @@ use windshare_host::{
     AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
     AccountFailure, AccountFailureCode as Code, AccountIssue, AccountRecovery as Recovery,
     AccountResponseIssue as Response, AccountStorageFailure as Storage,
+    AccountSubmissionError as Submission,
 };
+
+pub(super) fn submission_message(error: &Submission, locale: Language) -> String {
+    let text = match error {
+        Submission::OperationBusy => Text::AccountOperationBusy,
+        Submission::QueueFull => Text::AccountQueueFull,
+        Submission::RequestTooLarge => Text::AccountRequestTooLarge,
+        Submission::OperationLimit => Text::AccountOperationLimit,
+        Submission::Closing => Text::ClosingHost,
+        Submission::Configuration(config) => return locale.config_failure_error(config),
+        Submission::InvalidRequest
+        | Submission::OperationIdConflict
+        | Submission::NotConfigured
+        | Submission::ChannelClosed
+        | Submission::Other => Text::AccountSubmissionFailed,
+    };
+    locale.text(text).to_owned()
+}
 
 const fn storage_text(storage: Option<Storage>) -> Text {
     match storage {

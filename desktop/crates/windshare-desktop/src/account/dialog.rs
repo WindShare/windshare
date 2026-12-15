@@ -11,7 +11,9 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountCommand, AccountRecovery, AccountRequest, AccountState, AccountView};
+use windshare_host::{
+    AccountAction, AccountCommand, AccountRecovery, AccountRequest, AccountState, AccountView,
+};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -197,8 +199,16 @@ impl AccountDialog {
     }
 
     pub(super) const fn resumes_registration(&self) -> bool {
-        matches!(&self.feedback, Some(Err(AccountFormError::Command(error)))
-            if error.offers_registration_lookup())
+        match &self.feedback {
+            Some(Err(AccountFormError::Command(error))) => error.offers_registration_lookup(),
+            // A rejected lookup never reached the authority. Starting a new
+            // registration here would discard the original recovery action.
+            Some(Err(AccountFormError::Submission {
+                action: AccountAction::Resume,
+                ..
+            })) => true,
+            _ => false,
+        }
     }
 
     fn target_changed(&self, view: &AccountView) -> bool {
@@ -546,6 +556,15 @@ impl AccountDialog {
                 }
                 self.leave_editor(cx);
                 self.feedback = Some(Err(AccountFormError::AccountChanged));
+            }
+            AccountRequest::Rejected { id, action, error } if tracked == Some(id.as_str()) => {
+                self.in_flight_id = None;
+                if !matches!(self.feedback, Some(Err(AccountFormError::AccountChanged))) {
+                    self.feedback = Some(Err(AccountFormError::Submission {
+                        action: *action,
+                        error: error.clone(),
+                    }));
+                }
             }
             AccountRequest::Succeeded { id } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;

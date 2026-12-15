@@ -13,8 +13,8 @@ pub use notice::account_status_summary;
 
 use crate::localization::Text;
 use windshare_host::{
-    AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState, AccountView,
-    Model,
+    AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
+    AccountSubmissionError, AccountView, Model,
 };
 
 #[cfg(test)]
@@ -171,7 +171,28 @@ impl AccountPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountFormError {
     AccountChanged,
+    Submission {
+        action: AccountAction,
+        error: AccountSubmissionError,
+    },
     Command(AccountFailure),
+}
+
+impl AccountFormError {
+    fn for_request(request: &AccountRequest, tracked: &str) -> Option<Self> {
+        match request {
+            AccountRequest::Rejected { id, action, error } if id == tracked => {
+                Some(Self::Submission {
+                    action: *action,
+                    error: error.clone(),
+                })
+            }
+            AccountRequest::Failed { id, error } if id == tracked => {
+                Some(Self::Command(error.clone()))
+            }
+            _ => None,
+        }
+    }
 }
 
 pub const fn can_register_account(view: &AccountView, busy: bool) -> bool {
@@ -246,13 +267,7 @@ impl AccountSettingsState {
         if !onboarding {
             return None;
         }
-        match &model.account_request {
-            AccountRequest::Failed {
-                id: failed_id,
-                error,
-            } if failed_id == id => Some(AccountFormError::Command(error.clone())),
-            _ => None,
-        }
+        AccountFormError::for_request(&model.account_request, id)
     }
 
     /// Reconciles settings/background state before opening an account modal.
@@ -361,11 +376,6 @@ impl AccountSettingsState {
             }
             _ => return None,
         };
-        match &model.account_request {
-            AccountRequest::Failed { id, error } if id == tracked => {
-                Some(Err(AccountFormError::Command(error.clone())))
-            }
-            _ => None,
-        }
+        AccountFormError::for_request(&model.account_request, tracked).map(Err)
     }
 }

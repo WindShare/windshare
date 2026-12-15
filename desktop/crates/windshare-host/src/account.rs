@@ -1,4 +1,4 @@
-use crate::{ConfigFailure, Failure};
+use crate::{CommandValidationError, ConfigFailure, EnqueueError, Failure};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
 
@@ -263,21 +263,6 @@ impl AccountFailure {
     }
 }
 
-impl From<Failure> for AccountFailure {
-    fn from(error: Failure) -> Self {
-        // Dispatch errors can contain transport details. Preserve only known,
-        // actionable categories and the structured local configuration error.
-        let code = match error.code.as_str() {
-            Failure::CODE_REQUEST_TOO_LARGE => AccountFailureCode::InvalidAccountInput,
-            _ => AccountFailureCode::Other,
-        };
-        Self {
-            config_failure: error.config_failure,
-            ..Self::new(code)
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(tag = "outcome", content = "operation", rename_all = "snake_case")]
 pub enum AccountAttempt {
@@ -378,6 +363,53 @@ pub enum AccountStorageFailure {
     Other,
 }
 
+// An unaccepted submission has no engine outcome or recovery action.
+// Retain only classified causes, never transport or serialization messages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountSubmissionError {
+    QueueFull,
+    ChannelClosed,
+    Closing,
+    InvalidRequest,
+    RequestTooLarge,
+    OperationBusy,
+    OperationIdConflict,
+    OperationLimit,
+    NotConfigured,
+    Configuration(Box<ConfigFailure>),
+    Other,
+}
+
+impl From<EnqueueError> for AccountSubmissionError {
+    fn from(error: EnqueueError) -> Self {
+        match error {
+            EnqueueError::Closing => Self::Closing,
+            EnqueueError::QueueFull => Self::QueueFull,
+            EnqueueError::ChannelClosed => Self::ChannelClosed,
+            EnqueueError::Invalid(CommandValidationError::RequestTooLarge) => Self::RequestTooLarge,
+            EnqueueError::Invalid(_) => Self::InvalidRequest,
+        }
+    }
+}
+
+impl From<Failure> for AccountSubmissionError {
+    fn from(error: Failure) -> Self {
+        if let Some(config) = error.config_failure {
+            return Self::Configuration(config);
+        }
+        match error.code.as_str() {
+            "host_closing" => Self::Closing,
+            "account_not_configured" => Self::NotConfigured,
+            "invalid_account_request" => Self::InvalidRequest,
+            Failure::CODE_REQUEST_TOO_LARGE => Self::RequestTooLarge,
+            "account_operation_busy" => Self::OperationBusy,
+            "account_operation_id_conflict" => Self::OperationIdConflict,
+            "account_operation_limit" => Self::OperationLimit,
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AccountRequest {
     #[default]
@@ -389,6 +421,11 @@ pub enum AccountRequest {
     Succeeded {
         id: String,
     },
+    Rejected {
+        id: String,
+        action: AccountAction,
+        error: AccountSubmissionError,
+    },
     Failed {
         id: String,
         error: AccountFailure,
@@ -399,7 +436,10 @@ impl AccountRequest {
     pub fn id(&self) -> Option<&str> {
         match self {
             Self::Idle => None,
-            Self::Pending { id, .. } | Self::Succeeded { id } | Self::Failed { id, .. } => Some(id),
+            Self::Pending { id, .. }
+            | Self::Succeeded { id }
+            | Self::Rejected { id, .. }
+            | Self::Failed { id, .. } => Some(id),
         }
     }
 

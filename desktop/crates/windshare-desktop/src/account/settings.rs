@@ -338,11 +338,13 @@ impl Desktop {
                 && self.overlays.is_empty();
             let create = Button::new(
                 "create-account",
-                locale.text(if matches!(feedback, Some(Err(_))) {
-                    Text::RetryConnection
-                } else {
-                    Text::CreateAccount
-                }),
+                locale.text(
+                    if matches!(feedback, Some(Err(AccountFormError::Command(_)))) {
+                        Text::RetryConnection
+                    } else {
+                        Text::CreateAccount
+                    },
+                ),
             )
             .icon(Icon::Arrow)
             .style(ButtonStyle::Primary)

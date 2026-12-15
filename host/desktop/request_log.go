@@ -6,6 +6,7 @@ import (
 	"github.com/windshare/windshare/core/transfer/receivecontract"
 	"github.com/windshare/windshare/core/urlhost"
 	"github.com/windshare/windshare/engine"
+	"github.com/windshare/windshare/engine/account"
 	"github.com/windshare/windshare/engine/recovery"
 )
 
@@ -41,7 +42,14 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 	switch request.Command {
 	case "account":
 		if request.Account != nil {
-			fields.Action = request.Account.Action
+			// A malformed command may put arbitrary input in the action field.
+			switch account.Operation(request.Account.Action) {
+			case account.CommandRegister, account.CommandResume, account.CommandRefresh,
+				account.CommandLogin, account.CommandPassword, account.CommandNickname,
+				account.CommandRequestProfileEmail, account.CommandConfirmProfileEmail,
+				account.CommandEmail, account.CommandVerify, account.CommandRevoke:
+				fields.Action = request.Account.Action
+			}
 		}
 	case "switch_relay":
 		fields.RelayOrigin = endpointOrigin(request.RelayURL)

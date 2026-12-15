@@ -291,7 +291,10 @@ fn account_and_setup_submissions_record_pending_and_local_failure_atomically() {
     assert!(controller.account(AccountCommand::Refresh).is_none());
     assert!(matches!(
         controller.model().account_request,
-        AccountRequest::Failed { .. }
+        AccountRequest::Rejected {
+            error: AccountSubmissionError::Closing,
+            ..
+        }
     ));
     assert!(controller.model().command_error.is_none());
     let rejected_id = controller.edit_preference("", PreferenceEdit::Mode(RelayMode::Automatic));
@@ -303,6 +306,49 @@ fn account_and_setup_submissions_record_pending_and_local_failure_atomically() {
         controller.model().setup_settlement(&rejected_id),
         Some(SetupSettlement::Failed(_))
     ));
+    assert!(controller.model().command_error.is_none());
+}
+
+#[test]
+fn local_account_rejections_preserve_the_action_without_queuing_or_starting_work() {
+    let (controller, receiver) = controller();
+    let oversized = AccountCommand::Login {
+        username: "user".into(),
+        password: "x".repeat(300 * 1024),
+    };
+    assert!(controller.account(oversized).is_none());
+    assert!(matches!(
+        controller.model().account_request,
+        AccountRequest::Rejected {
+            action: AccountAction::Login,
+            error: AccountSubmissionError::RequestTooLarge,
+            ..
+        }
+    ));
+    assert!(receiver.try_recv().is_err());
+
+    for _ in 0..COMMAND_QUEUE_CAPACITY {
+        controller.commands.try_send(Command::Preferences).unwrap();
+    }
+    assert!(controller.account(AccountCommand::Resume).is_none());
+    assert!(matches!(
+        controller.model().account_request,
+        AccountRequest::Rejected {
+            action: AccountAction::Resume,
+            error: AccountSubmissionError::QueueFull,
+            ..
+        }
+    ));
+    drop(receiver);
+    assert!(controller.account(AccountCommand::Refresh).is_none());
+    assert!(matches!(
+        controller.model().account_request,
+        AccountRequest::Rejected {
+            error: AccountSubmissionError::ChannelClosed,
+            ..
+        }
+    ));
+    assert!(!controller.model().account_busy());
     assert!(controller.model().command_error.is_none());
 }
 

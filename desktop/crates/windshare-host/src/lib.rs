@@ -4,7 +4,7 @@ pub use account::{
     AccountAction, AccountAttempt, AccountCommand, AccountConnectionIssue, AccountFailure,
     AccountFailureCode, AccountIssue, AccountOutcome, AccountProfile, AccountRecovery,
     AccountRequest, AccountResponseIssue, AccountState, AccountStatus, AccountStorageFailure,
-    AccountView, Allowance, Nickname,
+    AccountSubmissionError, AccountView, Allowance, Nickname,
 };
 mod admission;
 pub use admission::{AdmissionError, RepeatError, SelectionError};
@@ -231,6 +231,9 @@ impl EnqueueError {
     pub(crate) const fn reason(&self) -> &'static str {
         match self {
             Self::Closing => "closing",
+            Self::Invalid(CommandValidationError::RequestTooLarge) => {
+                Failure::CODE_REQUEST_TOO_LARGE
+            }
             Self::Invalid(_) => "invalid_request",
             Self::QueueFull => "queue_full",
             Self::ChannelClosed => "channel_closed",
@@ -377,10 +380,20 @@ impl Controller {
                         action,
                     }
                 }
-                Err(error) => AccountRequest::Failed {
-                    id: id.clone(),
-                    error: error.into_failure().into(),
-                },
+                Err(error) => {
+                    tracing::warn!(
+                        event = "desktop.account_enqueue_failed",
+                        session_id = ?draft.read().session_id,
+                        operation_id = %id,
+                        action = action.as_str(),
+                        reason = error.reason(),
+                    );
+                    AccountRequest::Rejected {
+                        id: id.clone(),
+                        action,
+                        error: error.into(),
+                    }
+                }
             };
             draft.write().account_request = next;
         });

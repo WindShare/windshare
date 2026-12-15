@@ -2,10 +2,12 @@ package desktop
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -183,16 +185,22 @@ func TestAccountViewRenewalFollowsItsControlSubscription(t *testing.T) {
 // The desktop may only observe the final snapshot, including when two submissions have the same outcome.
 func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 	app := newApplication("test", dependencies{
-		accounts: &controlledAccount{changed: make(chan struct{})},
+		accounts: failingAccount{&controlledAccount{changed: make(chan struct{})}, context.DeadlineExceeded},
 		log:      func(string, any) {}, close: func(context.Context) error { return nil },
 	})
 	t.Cleanup(func() { _ = app.close() })
 	for _, test := range []struct{ id, action, state string }{
-		{"register", "register", "succeeded"}, {"resume", "resume", "succeeded"}, {"refresh", "refresh", "succeeded"}, {"email-1", "email", "succeeded"}, {"email-2", "email", "succeeded"},
+		{"register", "register", "failed"}, {"resume", "resume", "succeeded"}, {"refresh", "refresh", "succeeded"},
+		{"email-1", "email", "succeeded"}, {"email-2", "email", "succeeded"},
 		{"nickname", "nickname", "succeeded"}, {"send-code", "request_profile_email", "succeeded"},
-		{"confirm-code", "confirm_profile_email", "succeeded"}, {"invalid", "unknown", "failed"},
+		{"confirm-code", "confirm_profile_email", "succeeded"}, {"revoke", "revoke", "succeeded"},
 	} {
-		result := app.execute(Request{ID: "transport-" + test.id, OperationID: test.id, Command: "account", Account: &AccountInput{Action: test.action}})
+		input := &AccountInput{Action: test.action}
+		if input.Action == "revoke" {
+			credential := [16]byte{1}
+			input.Credential = base64.RawURLEncoding.EncodeToString(credential[:])
+		}
+		result := app.execute(Request{ID: "transport-" + test.id, OperationID: test.id, Command: "account", Account: input})
 		if result.Error != nil {
 			t.Fatal(result.Error)
 		}
@@ -205,6 +213,72 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 			(view.Operation.Error != nil) != (test.state == "failed") {
 			t.Fatalf("unexpected completion: %+v", view.Operation)
 		}
+	}
+}
+
+func TestAccountRequestRejectionsDoNotCreateReceipts(t *testing.T) {
+	var logged requestResultLog
+	app := newApplication("test", dependencies{
+		accounts: &controlledAccount{changed: make(chan struct{})},
+		log: func(event string, fields any) {
+			if event == "host.request_result" {
+				logged = fields.(requestResultLog)
+			}
+		},
+		close: func(context.Context) error { return nil },
+	})
+	t.Cleanup(func() { _ = app.close() })
+
+	const private = "private-input"
+	for _, tc := range []struct {
+		id           string
+		input        *AccountInput
+		code, action string
+	}{
+		{"missing", nil, "invalid_account_request", ""},
+		{"", &AccountInput{Action: "register"}, "invalid_account_request", "register"},
+		{"unknown", &AccountInput{Action: private}, "invalid_account_request", ""},
+		{"revoke", &AccountInput{Action: "revoke", Credential: private}, "invalid_account_request", "revoke"},
+		{"oversize", &AccountInput{Action: "login", Password: private + strings.Repeat("x", maximumAccountCommandBytes)}, "request_too_large", "login"},
+	} {
+		reply := app.execute(Request{ID: "req-" + tc.id, OperationID: tc.id, Command: "account", Account: tc.input})
+		if reply.Error == nil || reply.Error.Code != tc.code || reply.Error.EngineCode != "" || reply.Snapshot != nil {
+			t.Fatalf("%q: unexpected reply: %+v", tc.id, reply)
+		}
+		if logged.Accepted || logged.ErrorCode != tc.code || logged.Action != tc.action ||
+			logged.RequestID != reply.ID || logged.OperationID != tc.id || strings.Contains(reply.Error.Message, private) {
+			t.Fatalf("%q: incorrect or unsafe rejection details: %+v", tc.id, logged)
+		}
+	}
+	if len(app.accountRequests) != 0 || app.snapshot().Account.Operation != nil {
+		t.Fatal("an invalid request reserved an ID or started account work")
+	}
+}
+
+func TestAccountOperationLimitPreservesLastReceiptAndReplay(t *testing.T) {
+	app := newApplication("test", dependencies{
+		accounts: &controlledAccount{changed: make(chan struct{})},
+		log:      func(string, any) {}, close: func(context.Context) error { return nil },
+	})
+	t.Cleanup(func() { _ = app.close() })
+	// Only the last slot matters. Avoid executing a whole session of commands.
+	for i := 1; i < maximumOperations; i++ {
+		app.accountRequests[strconv.Itoa(i)] = [32]byte{}
+	}
+	last := Request{ID: "last", OperationID: "refresh", Command: "account", Account: &AccountInput{Action: "refresh"}}
+	if reply := app.execute(last); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	app.work.Wait()
+	next := last
+	next.OperationID = "new"
+	if reply := app.execute(next); reply.Error == nil || reply.Error.Code != "account_operation_limit" {
+		t.Fatalf("new command at capacity: %+v", reply.Error)
+	}
+	last.ID = "reconnected"
+	reply := app.execute(last)
+	if reply.Error != nil || reply.Snapshot.Account.Operation.ID != last.OperationID || reply.Snapshot.Account.Operation.State != "succeeded" {
+		t.Fatalf("replay did not preserve the completed operation: %+v", reply)
 	}
 }
 
@@ -238,13 +312,13 @@ func TestAccountCommandReplayAndShutdownOwnOneCancelableOperation(t *testing.T) 
 	input := *request.Account
 	input.Username = "bob"
 	conflicting.Account = &input
-	if result := app.execute(conflicting); result.Error == nil {
-		t.Fatal("conflicting replay accepted")
+	if result := app.execute(conflicting); result.Error == nil || result.Error.Code != "account_operation_id_conflict" {
+		t.Fatalf("conflicting replay: %+v", result.Error)
 	}
 	other := request
 	other.OperationID = "account-login-2"
-	if result := app.execute(other); result.Error == nil {
-		t.Fatal("concurrent account operation accepted")
+	if result := app.execute(other); result.Error == nil || result.Error.Code != "account_operation_busy" {
+		t.Fatalf("concurrent operation: %+v", result.Error)
 	}
 	if result := app.execute(Request{Command: "list"}); result.Error != nil || !result.Snapshot.active() {
 		t.Fatal("account work blocked host snapshots or lost activity")
@@ -255,8 +329,8 @@ func TestAccountCommandReplayAndShutdownOwnOneCancelableOperation(t *testing.T) 
 	if service.calls.Load() != 1 {
 		t.Fatal("replay duplicated login")
 	}
-	if result := app.execute(other); result.Error == nil {
-		t.Fatal("closed host accepted account work")
+	if result := app.execute(other); result.Error == nil || result.Error.Code != "host_closing" {
+		t.Fatalf("closed host: %+v", result.Error)
 	}
 }
 
