@@ -188,7 +188,7 @@ func (service *Service) emitVerificationMergeLocked(ctx context.Context, stored,
 		if fromMemory && pending.base.matches(stored) && local.matches(effective) {
 			return
 		}
-		ctx = service.withCommandOrigin(ctx, pending.origin)
+		ctx = service.withCommandOrigin(ctx, pending.origin.id)
 	}
 	source, other := "store", local
 	if fromMemory {

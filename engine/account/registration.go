@@ -1,6 +1,7 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -35,11 +36,15 @@ func (service *Service) transitionPrompt(ctx context.Context, record Record, cha
 	service.transition(ctx, record, requiredState(challenge), Failure{}, time.Time{})
 }
 
+func (record Record) hasLiveProof(now time.Time) bool {
+	return record.Proof != nil && record.Proof.Challenge.ExpiresAt > uint64(now.Unix())
+}
+
 // Automatic admission can issue a credential immediately. Once the authority asks
 // for user action, even a saved solution from an interrupted run needs a new gesture.
-func (service *Service) pendingRegistration(ctx context.Context, record Record) (*Proof, error) {
-	if proof := record.Proof; proof != nil && proof.Challenge.ExpiresAt > uint64(service.config.Now().Unix()) {
-		return proof, nil
+func (service *Service) pendingRegistration(ctx context.Context, record Record, now time.Time) (*Proof, error) {
+	if record.hasLiveProof(now) {
+		return record.Proof, nil
 	}
 	challenge, err := service.submitRegistration(ctx, record, nil)
 	if err != nil || challenge == nil {
@@ -57,6 +62,35 @@ const (
 	issuanceNeedsCheck
 	issuanceAwaitingSave
 )
+
+// The origin follows an unresolved issuance only within this process. A new
+// setup or challenge retires it together with the state in replaceRecordLocked.
+type registrationIssuance struct {
+	state    issuanceState
+	originID string
+}
+
+func (current registrationIssuance) advance(state issuanceState, trace commandTrace) registrationIssuance {
+	next := registrationIssuance{state: state}
+	if state.lookup() != "" {
+		// Retries keep the first submission, even when a background attempt
+		// without its own command ID encounters another save failure.
+		next.originID = cmp.Or(trace.originID, trace.id, current.originID)
+	}
+	return next
+}
+
+func (service *Service) withRegistrationOrigin(ctx context.Context, record Record) context.Context {
+	if !service.config.Diagnostics.Enabled() {
+		return ctx
+	}
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !record.sameRegistrationStep(service.record) {
+		return ctx
+	}
+	return service.withCommandOrigin(ctx, service.workflow.issuance.originID)
+}
 
 // Only an interactive submission may spend the short check budget. A negative
 // lookup can race issuance; it never authorizes replaying work or an email code.
@@ -117,6 +151,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		}
 		return errAlreadyRegistered
 	}
+	ctx = service.withRegistrationOrigin(ctx, record)
 	if record.registrationChallenge().HasEmailCode(service.config.Now()) {
 		return service.continueEmailRegistration(ctx, record)
 	}
@@ -132,7 +167,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			service.transition(ctx, record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
-	pending, err := service.pendingRegistration(ctx, record)
+	pending, err := service.pendingRegistration(ctx, record, service.config.Now())
 	if err != nil || pending == nil {
 		return service.resolveRegistration(ctx, record, err)
 	}
@@ -177,7 +212,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 func (service *Service) continueEmailRegistration(ctx context.Context, record Record) error {
 	service.mu.Lock()
 	err := record.checkVerification(service.record)
-	issuance := service.workflow.issuance
+	issuance := service.workflow.issuance.state
 	service.mu.Unlock()
 	if err != nil {
 		return err
@@ -214,6 +249,7 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if record.Credential != nil {
 		return errAlreadyRegistered
 	}
+	ctx = service.withRegistrationOrigin(ctx, record)
 	return service.checkRegistration(ctx, record)
 }
 
@@ -343,13 +379,15 @@ func (service *Service) setIssuance(ctx context.Context, previous Record, next i
 	if !previous.sameRegistrationStep(service.record) {
 		return
 	}
+	issuance := service.workflow.issuance.advance(next, traceOf(ctx))
 	// A confirmed issuance consumes the proof. Retire it and publish the
 	// lookup together so observers never offer a second verification.
 	if next == issuanceAwaitingSave && previous.Proof != nil {
 		service.retainVerificationLocked(ctx, previous, retireVerification(previous))
 	}
-	if service.workflow.issuance != next {
-		service.workflow.issuance = next
+	changed := service.workflow.issuance.state != next
+	service.workflow.issuance = issuance
+	if changed {
 		service.notifyLocked()
 	}
 }

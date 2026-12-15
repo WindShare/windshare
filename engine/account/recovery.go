@@ -31,14 +31,19 @@ func (s Snapshot) emailRecovery() RecoveryAction {
 	return RequestEmailCode
 }
 
-func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction {
-	var lookup RecoveryAction
+func (issuance issuanceState) lookup() RecoveryAction {
 	switch issuance {
 	case issuanceNeedsCheck:
-		lookup = CheckRegistration
+		return CheckRegistration
 	case issuanceAwaitingSave:
-		lookup = ResumeRegistration
+		return ResumeRegistration
+	default:
+		return ""
 	}
+}
+
+func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction {
+	lookup := issuance.lookup()
 	// A blocked registration still needs a way to save a confirmed issuance.
 	// Without a local credential, only a ticket lookup can distinguish an
 	// issued device from a mailbox that needs fresh verification.

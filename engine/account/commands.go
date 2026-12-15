@@ -110,6 +110,7 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (op Oper
 	if errors.Is(err, errRegistrationIssued) {
 		// Keep the original setup and operation lock through the lookup. A late
 		// reply cannot authorize a different selection or another email delivery.
+		ctx = service.withRegistrationOrigin(ctx, previous)
 		service.setIssuance(ctx, previous, issuanceNeedsCheck)
 		return CommandResume, service.checkRegistration(ctx, previous)
 	}

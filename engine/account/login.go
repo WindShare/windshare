@@ -217,7 +217,7 @@ func (service *Service) CancelLogin(ctx context.Context, id string) (err error) 
 	if pending == nil || pending.id != id {
 		return ErrSuperseded
 	}
-	ctx = service.withCommandOrigin(ctx, pending.origin)
+	ctx = service.withCommandOrigin(ctx, pending.origin.id)
 	service.discardLoginLocked("cancelled")
 	return nil
 }
@@ -237,7 +237,7 @@ func (service *Service) CompleteLogin(ctx context.Context, id string) (err error
 	if pending == nil || pending.id != id {
 		return ErrSuperseded
 	}
-	ctx = service.withCommandOrigin(ctx, pending.origin)
+	ctx = service.withCommandOrigin(ctx, pending.origin.id)
 	// install re-verifies the ticket and compares the selection inside the
 	// store transaction. No second login request or read/write race.
 	err = service.commitLogin(ctx, previous, pending.username, pending.issued)

@@ -297,7 +297,7 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 	if pending := service.workflow.login; pending != nil && now.Unix() < int64(pending.issued.ExpiresAt) {
 		value.PendingLogin = pending.snapshot(value)
 	}
-	value.Recovery = value.recovery(service.workflow.issuance, service.record.Denial)
+	value.Recovery = value.recovery(service.workflow.issuance.state, service.record.Denial)
 	return value
 }
 

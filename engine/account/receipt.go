@@ -249,17 +249,17 @@ func (service *Service) commandContext(ctx context.Context, action Operation) co
 	return context.WithValue(ctx, commandTraceKey{}, trace)
 }
 
-// A retry is its own command. Only link it once the caller has matched the
-// pending operation, so a stale action cannot claim a newer login.
-func (service *Service) withCommandOrigin(ctx context.Context, origin commandTrace) context.Context {
-	if origin.id == "" || !service.config.Diagnostics.Enabled() {
+// A retry is its own command. Only link it once the caller has matched
+// the pending operation, so a stale action cannot claim a newer workflow.
+func (service *Service) withCommandOrigin(ctx context.Context, originID string) context.Context {
+	if originID == "" || !service.config.Diagnostics.Enabled() {
 		return ctx
 	}
 	trace := traceOf(ctx)
-	if trace.id == origin.id || trace.originID != "" {
+	if trace.id == originID || trace.originID != "" {
 		return ctx
 	}
-	trace.originID = origin.id
+	trace.originID = originID
 	return context.WithValue(ctx, commandTraceKey{}, trace)
 }
 

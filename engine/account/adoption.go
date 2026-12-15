@@ -123,7 +123,7 @@ func (record Record) registrationChallenge() Challenge {
 type accountWorkflow struct {
 	profile  profileWorkflow
 	login    *pendingLogin
-	issuance issuanceState
+	issuance registrationIssuance
 	// The current record carries unsaved verification changes. Keep the
 	// durable base only while it can still be reconciled with the shared store.
 	verification      *retainedVerification
@@ -137,7 +137,7 @@ func (service *Service) replaceRecordLocked(record Record) {
 	service.reconcileLoginLocked(record)
 	workflow := &service.workflow
 	if !previous.sameRegistrationStep(record) {
-		workflow.issuance = issuanceUnchecked
+		workflow.issuance = registrationIssuance{}
 	}
 	if !previous.sameDevice(record) {
 		workflow.profile = profileWorkflow{}
