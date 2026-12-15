@@ -230,7 +230,7 @@ func (service *Service) setRegistrationLookup(previous Record, next RecoveryActi
 	// A confirmed issuance consumes the proof. Retire it and publish the
 	// lookup together so observers never offer a second verification.
 	if next == ResumeRegistration && previous.Proof != nil {
-		service.retainVerificationLocked(previous, verification{})
+		service.retainVerificationLocked(previous, retireVerification(previous))
 	}
 	if service.registrationLookup != next {
 		service.registrationLookup = next
@@ -244,12 +244,17 @@ func (service *Service) acceptsRegistrationPrompt(challenge Challenge, submitted
 		// challenge, even if its original deadline has passed on the local clock.
 		return submitted != nil && submitted.Solution != "" && challenge == submitted.Challenge
 	}
-	return (challenge.validWork() || challenge.Mode == emailChallenge && challenge.Bits == 0) &&
+	return (challenge.validWork() || challenge.Mode == emailChallenge && challenge.Bits == 0 && challenge.DeliveryRevision == 0) &&
 		service.acceptsChallengeExpiry(challenge.ExpiresAt)
 }
 
+func (challenge Challenge) isDelivery() bool {
+	return challenge.Mode == emailChallenge && challenge.ID != "" && len(challenge.ID) <= maximumChallengeIDBytes &&
+		challenge.Bits == 0 && challenge.DeliveryRevision != 0
+}
+
 func (challenge Challenge) hasEmailCode(now time.Time) bool {
-	return challenge.Mode == emailChallenge && challenge.ID != "" && challenge.ExpiresAt > uint64(now.Unix())
+	return challenge.isDelivery() && challenge.ExpiresAt > uint64(now.Unix())
 }
 
 // The authority stamps expiry with its own clock, which can run ahead of the client.

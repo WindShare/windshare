@@ -103,6 +103,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal(delivered, undefined);
 
   const first = await email(alice);
+  assert.ok(Number.isSafeInteger(first.challenge.delivery_revision) && first.challenge.delivery_revision > 0);
   // Both attempts share the Worker's local source and must keep their own codes.
   const other = await email(bob);
   assert.equal((await register(other.challenge.id, other.code, verificationRequired)).challenge.id, '');
@@ -116,6 +117,7 @@ test('the Worker isolates registration email challenges while tracking retries',
   assert.equal((await register(first.challenge.id, first.code, verificationRequired)).challenge.id, '');
 
   const second = await email(alice);
+  assert.ok(second.challenge.delivery_revision > first.challenge.delivery_revision);
   assert.equal((await call('/v1/accounts/email', bob, { status: 429 })).value.kind, 'rate_limited');
   assert.deepEqual(await register(second.challenge.id, 'typo', verificationRequired), { kind: 'verification', challenge: second.challenge });
   assert.equal((await register(first.challenge.id, 'typo', verificationRequired)).challenge.id, '');

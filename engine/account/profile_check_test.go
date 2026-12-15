@@ -22,7 +22,7 @@ func TestProfileCheckOnlyFollowsAnUncertainEdit(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			config, issued := accountFixture(t)
 			selected := cachedRecord(issued)
-			selected.PendingEmail = PendingEmail{Address: "target@example.test", Challenge: Challenge{ID: "new", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}}
+			selected.PendingEmail = PendingEmail{Address: "target@example.test", Challenge: Challenge{ID: "new", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}}
 			store := &MemoryStore{record: selected}
 			config.Store = store
 			if test.name == "check_write_failed" {

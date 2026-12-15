@@ -37,7 +37,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 			if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.ClientSecret != session.Secret {
 				return nil, errors.New("registration email request did not use the setup secret")
 			}
-			status, body = http.StatusOK, Challenge{ID: "email-challenge", Mode: "email", ExpiresAt: expiresAt.Load()}
+			status, body = http.StatusOK, Challenge{ID: "email-challenge", Mode: "email", DeliveryRevision: 1, ExpiresAt: expiresAt.Load()}
 		default:
 			err := fmt.Errorf("unexpected route %s", request.URL.Path)
 			t.Error(err)
@@ -85,9 +85,9 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 			config, session := accountFixture(t)
 			now := uint64(config.Now().Unix())
 			// A faster authority can reject the code while it is still current locally.
-			original := Challenge{ID: "original", Mode: "email", ExpiresAt: now + 1}
+			original := Challenge{ID: "original", Mode: "email", DeliveryRevision: 1, ExpiresAt: now + 1}
 			prompt := Challenge{Mode: "email", ExpiresAt: now + uint64(authorityChallengeLifetime.Seconds()) + 2}
-			newEmail := Challenge{ID: "new-email", Mode: "email", ExpiresAt: prompt.ExpiresAt}
+			newEmail := Challenge{ID: "new-email", Mode: "email", DeliveryRevision: 2, ExpiresAt: prompt.ExpiresAt}
 			config.Store = &MemoryStore{record: Record{SetupSecret: session.Secret, Proof: &Proof{Challenge: original}}}
 			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 				var input struct {
@@ -182,6 +182,13 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
 		},
 		{
+			name: "changed delivery revision on the same ID", prompt: func(delivered Challenge) Challenge {
+				delivered.DeliveryRevision++
+				return delivered
+			},
+			want: errInvalidRegistrationChallenge, wantCode: FailureServiceResponse, pending: true,
+		},
+		{
 			name: "changed expiry on the same ID", prompt: func(delivered Challenge) Challenge {
 				delivered.ExpiresAt++
 				return delivered
@@ -193,7 +200,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 			config, session := accountFixture(t)
 			now := config.Now()
 			config.Now = func() time.Time { return now }
-			delivered := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(now.Unix()) + 1}
+			delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(now.Unix()) + 1}
 			prompt := delivered
 			if test.prompt != nil {
 				prompt = test.prompt(delivered)
@@ -273,7 +280,7 @@ func TestChallengeExpiryBoundaries(t *testing.T) {
 					expiresAt = math.MaxUint64
 				}
 				config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
-					status, body := http.StatusOK, any(Challenge{ID: "email-challenge", Mode: "email", ExpiresAt: expiresAt})
+					status, body := http.StatusOK, any(Challenge{ID: "email-challenge", Mode: "email", DeliveryRevision: 1, ExpiresAt: expiresAt})
 					if request.URL.Path == "/v1/accounts" {
 						status = http.StatusPreconditionRequired
 						body = map[string]any{"kind": "verification", "challenge": Challenge{Mode: "email", ExpiresAt: expiresAt}}

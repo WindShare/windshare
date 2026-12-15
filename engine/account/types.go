@@ -71,10 +71,11 @@ const (
 )
 
 type Challenge struct {
-	ID        string `json:"id"`
-	Mode      string `json:"mode"`
-	Bits      uint8  `json:"bits"`
-	ExpiresAt uint64 `json:"expires_at"`
+	ID               string `json:"id"`
+	DeliveryRevision uint64 `json:"delivery_revision,omitempty"`
+	Mode             string `json:"mode"`
+	Bits             uint8  `json:"bits"`
+	ExpiresAt        uint64 `json:"expires_at"`
 }
 type Proof struct {
 	Challenge Challenge `json:"challenge"`
@@ -149,6 +150,8 @@ type Record struct {
 	Entitlement  serviceauthority.Entitlement `json:"entitlement"`
 	Denial       string                       `json:"denial,omitempty"`
 	Proof        *Proof                       `json:"proof,omitempty"`
+	// A delayed reply can arrive after the newer delivery has been consumed.
+	RetiredDeliveryRevision uint64 `json:"retired_delivery_revision,omitempty"`
 }
 
 type session struct {

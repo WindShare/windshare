@@ -149,6 +149,8 @@ fn only_the_current_code_for_the_target_account_and_new_mailbox_can_replace_emai
     );
     let stale = send(&mut authority, "one", next());
     let fresh = send(&mut authority, "one", next());
+    assert!(stale.0.delivery_revision.unwrap() > code.0.delivery_revision.unwrap());
+    assert!(fresh.0.delivery_revision.unwrap() > stale.0.delivery_revision.unwrap());
     assert!(matches!(
         authority
             .confirm_email(&first, next(), &stale.0.id, &stale.1)

@@ -26,7 +26,7 @@ func (s *toggleWriteStore) Update(ctx context.Context, apply func(Record) (Recor
 func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
 	config, issued := accountFixture(t)
 	now := uint64(config.Now().Unix())
-	original := Challenge{ID: "old", Mode: emailChallenge, ExpiresAt: now + 120}
+	original := Challenge{ID: "old", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: now + 120}
 	store := &toggleWriteStore{Store: &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: original}}}, full: true}
 	config.Store = store
 	calls := 0
@@ -59,9 +59,10 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			config, issued := accountFixture(t)
-			delivered := Challenge{ID: "new", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			delivered := Challenge{ID: "new", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
 			old := delivered
 			old.ID = "old"
+			delivered.DeliveryRevision++
 			const target = "new@example.test"
 			original := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: old}}
 			if profile {
@@ -137,7 +138,7 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	config.Now = func() time.Time { return now }
 	store := &MemoryStore{record: Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret}}
 	config.Store = fullAccountStore{store}
-	challenge := Challenge{ID: "new", Mode: emailChallenge, ExpiresAt: uint64(now.Unix()) + 60}
+	challenge := Challenge{ID: "new", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(now.Unix()) + 60}
 	config.Client = clientFunc(func(*http.Request) (*http.Response, error) { return accountReply(t, http.StatusOK, challenge), nil })
 	service := testService(t, config)
 	err := service.RequestEmail(t.Context(), "a@example.test")
@@ -156,6 +157,7 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	now = now.Add(time.Minute)
 	check(RequestEmailCode)
 	challenge.ID = "replaced"
+	challenge.DeliveryRevision++
 	challenge.ExpiresAt += 120
 	_, updateErr := store.Update(t.Context(), func(record Record) (Record, error) { record.Proof = &Proof{Challenge: challenge}; return record, nil })
 	if updateErr != nil {

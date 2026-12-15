@@ -42,15 +42,18 @@ func (record *Record) mergeIssuance(current Record) {
 	// A ticket refresh can race a profile write from another process. The authority
 	// versions confirmed changes; the pending delivery belongs to the local workflow.
 	record.advanceAccountState(current)
-	if record.sameAccount(current) && current.PendingEmail.Address != record.Profile.Email {
+	if record.sameAccount(current) {
 		record.PendingEmail = current.PendingEmail
-	} else {
-		record.PendingEmail = PendingEmail{}
+		record.RetiredDeliveryRevision = current.RetiredDeliveryRevision
+		record.retireConfirmedEmail()
 	}
 }
 
-func (service *Service) validEmailChallenge(challenge Challenge) bool {
-	return challenge.ID != "" && len(challenge.ID) <= 128 && challenge.Mode == "email" && service.acceptsChallengeExpiry(challenge.ExpiresAt)
+func (record *Record) retireConfirmedEmail() {
+	if pending := record.PendingEmail; pending.Address != "" && pending.Address == record.Profile.Email {
+		record.RetiredDeliveryRevision = max(record.RetiredDeliveryRevision, pending.Challenge.DeliveryRevision)
+		record.PendingEmail = PendingEmail{}
+	}
 }
 
 // RefreshProfile is a read for one unresolved edit. A general RefreshOnce can
@@ -79,7 +82,7 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 		if err != nil {
 			return err
 		}
-		if pending.Address == "" || !service.validEmailChallenge(pending.Challenge) {
+		if pending.Address == "" {
 			return Unconfirmed.failure(errInvalidRegistrationChallenge)
 		}
 		return service.saveDelivery(ctx, record, verification{pending: pending})
@@ -89,7 +92,7 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, challengeID, code string) error {
 	return service.editAccount(ctx, accountID, CommandConfirmProfileEmail, func(record Record) error {
 		pending := record.PendingEmail
-		if challengeID == "" || challengeID != pending.Challenge.ID {
+		if !pending.Challenge.isDelivery() || challengeID != pending.Challenge.ID {
 			return errEmailCodeRejected
 		}
 		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {
@@ -98,7 +101,7 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 		err := service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})
 		if remoteOutcome(err) == Confirmed {
 			// The mailbox changed remotely even if its new profile could not be saved.
-			service.retainVerification(record, verification{})
+			service.retainVerification(record, retireVerification(record))
 			return err
 		}
 		remote, ok := errors.AsType[*fault](err)
@@ -117,7 +120,7 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 		default:
 			return err
 		}
-		return errors.Join(err, service.saveVerification(ctx, record, verification{}))
+		return errors.Join(err, service.saveVerification(ctx, record, retireVerification(record)))
 	})
 }
 
@@ -164,9 +167,7 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 		if profile.Revision >= current.Profile.Revision {
 			current.Profile = profile
 		}
-		if current.PendingEmail.Address == current.Profile.Email {
-			current.PendingEmail = PendingEmail{}
-		}
+		current.retireConfirmedEmail()
 	}); saveErr != nil {
 		if err != nil {
 			return errors.Join(err, saveErr)
@@ -213,7 +214,7 @@ func (service *Service) saveProfileEdit(ctx context.Context, previous Record, ap
 		// A successful write can also commit a delivered challenge that was
 		// previously held only in this process.
 		service.mu.Lock()
-		current = service.withVerificationLocked(current)
+		current, _ = service.withVerificationLocked(current)
 		service.mu.Unlock()
 		apply(&current)
 		return current, nil

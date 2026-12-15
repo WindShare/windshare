@@ -4,45 +4,78 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/windshare/windshare/core/diagnostics"
 )
 
-// A delivery replaces the previous code at the authority, even if the local
-// write fails. Keep the replacement only while the stored selection and its
-// original challenge still match. Neither the entered code nor a credential
-// belongs in this temporary state.
+// The verification state belongs to a single setup or signed-in account.
+// Retiring a delivery removes its usable ID but preserves its ordering.
 type verification struct {
 	proof   *Proof
 	pending PendingEmail
-}
-
-type unsavedVerification struct {
-	stored, replacement verification
+	retired uint64
 }
 
 func verificationOf(record Record) verification {
-	return verification{proof: record.Proof, pending: record.PendingEmail}
+	return verification{proof: record.Proof, pending: record.PendingEmail, retired: record.RetiredDeliveryRevision}
+}
+
+func (v verification) challenge() Challenge {
+	if v.proof != nil {
+		return v.proof.Challenge
+	}
+	return v.pending.Challenge
+}
+
+func (v verification) revision() uint64 {
+	return max(v.retired, v.challenge().DeliveryRevision)
+}
+
+func retireVerification(record Record) verification {
+	return verification{retired: verificationOf(record).revision()}
 }
 
 func (v verification) matches(record Record) bool {
-	return v.pending == record.PendingEmail && (v.proof == record.Proof ||
+	return v.retired == record.RetiredDeliveryRevision && v.pending == record.PendingEmail && (v.proof == record.Proof ||
 		v.proof != nil && record.Proof != nil && *v.proof == *record.Proof)
 }
 
 func (v verification) apply(record Record) Record {
-	record.Proof, record.PendingEmail = v.proof, v.pending
+	record.Proof, record.PendingEmail, record.RetiredDeliveryRevision = v.proof, v.pending, v.retired
+	record.retireConfirmedEmail()
 	return record
 }
 
-func (service *Service) withVerificationLocked(record Record) Record {
-	pending := service.unsavedVerification
-	if pending == nil || !sameIdentity(service.record, record) || !pending.stored.matches(record) {
-		return record
+// Only an accepted delivery advances the authority's order. A prompt, a
+// retry and a refusal all belong to the exact challenge that was submitted.
+// This rule also applies when replaying a change held only in this process.
+func (next verification) canReplace(base verification, current Record) bool {
+	revision := next.revision()
+	if revision == base.revision() {
+		return base.matches(current)
 	}
-	if email := pending.replacement.pending.Address; email != "" && record.Profile.Email == email {
-		record.PendingEmail = PendingEmail{}
-		return record
+	if revision < base.revision() {
+		return false
 	}
-	return pending.replacement.apply(record)
+	stored := verificationOf(current)
+	if revision == stored.revision() {
+		// A locally retired delivery may have reached disk in the meantime.
+		// Never restore it when the order of those two writes is reversed.
+		return next.retired == revision && stored.challenge().DeliveryRevision == revision
+	}
+	return revision > stored.revision()
+}
+
+func (service *Service) withVerificationLocked(record Record) (Record, bool) {
+	base := service.unsavedVerificationBase
+	if base == nil || !sameIdentity(service.record, record) {
+		return record, false
+	}
+	next := verificationOf(service.record)
+	if !next.canReplace(*base, record) {
+		return record, false
+	}
+	return next.apply(record), true
 }
 
 // Before consuming a code that only exists in this process, verify that
@@ -50,16 +83,21 @@ func (service *Service) withVerificationLocked(record Record) Record {
 // is no extra store access on the ordinary verification path.
 func (service *Service) prepareVerification(ctx context.Context, record Record, challenge Challenge) error {
 	service.mu.Lock()
-	pending := service.unsavedVerification
-	retained := pending != nil && sameIdentity(service.record, record) && pending.replacement.matches(record)
+	current, retained := service.record, service.unsavedVerificationBase != nil
 	service.mu.Unlock()
+	if !sameIdentity(current, record) {
+		return ErrSuperseded
+	}
+	if !verificationOf(record).matches(current) {
+		return errSetupChanged
+	}
 	if !retained {
 		return nil
 	}
 	if !challenge.hasEmailCode(service.config.Now()) {
 		return errEmailCodeRejected
 	}
-	return service.saveVerification(ctx, record, pending.replacement)
+	return service.saveVerification(ctx, record, verificationOf(record))
 }
 
 // A later delivery to the same account must not make an earlier receipt
@@ -73,18 +111,23 @@ func (e *deliveryFailure) Error() string { return e.cause.Error() }
 func (e *deliveryFailure) Unwrap() error { return e.cause }
 
 func (service *Service) saveDelivery(ctx context.Context, previous Record, next verification) error {
+	delivery := next.challenge()
+	if !delivery.isDelivery() || !service.acceptsChallengeExpiry(delivery.ExpiresAt) ||
+		delivery.DeliveryRevision <= verificationOf(previous).revision() {
+		return Unconfirmed.failure(errInvalidRegistrationChallenge)
+	}
 	if err := service.saveVerification(ctx, previous, next); err != nil {
-		id := next.pending.Challenge.ID
-		if next.proof != nil {
-			id = next.proof.Challenge.ID
-		}
-		return Confirmed.failure(&deliveryFailure{id: id, cause: err})
+		return Confirmed.failure(&deliveryFailure{id: delivery.ID, cause: err})
 	}
 	return nil
 }
 
 func (service *Service) saveProof(ctx context.Context, previous Record, proof *Proof) error {
-	return service.saveVerification(ctx, previous, verification{proof: proof})
+	next := verification{proof: proof}
+	if !proof.Challenge.isDelivery() {
+		next.retired = verificationOf(previous).revision()
+	}
+	return service.saveVerification(ctx, previous, next)
 }
 
 func (service *Service) saveVerification(ctx context.Context, previous Record, next verification) error {
@@ -93,26 +136,34 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 		return err
 	}
 	defer func() { <-service.local }()
+	base := verificationOf(previous)
 	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}
 		service.mu.Lock()
-		effective := service.withVerificationLocked(current)
+		effective, _ := service.withVerificationLocked(current)
 		service.mu.Unlock()
-		if !verificationOf(previous).matches(effective) {
+		if !next.canReplace(base, effective) {
 			return Record{}, errSetupChanged
 		}
 		return next.apply(current), nil
 	})
 	if err != nil {
+		if errors.Is(err, errSetupChanged) && service.config.Diagnostics.Enabled() {
+			service.emitDiagnostic("account_verification_superseded", diagnostics.Fields{
+				"base_revision":     diagnostics.Uint(base.revision()),
+				"current_revision":  diagnostics.Uint(verificationOf(record).revision()),
+				"incoming_revision": diagnostics.Uint(next.revision()),
+			})
+		}
 		if !errors.Is(err, ErrSuperseded) && !errors.Is(err, errSetupChanged) {
 			service.retainVerification(previous, next)
 		}
 		return err
 	}
 	service.mu.Lock()
-	service.unsavedVerification = nil
+	service.unsavedVerificationBase = nil
 	service.adoptLocked(record)
 	service.notifyLocked()
 	service.mu.Unlock()
@@ -133,14 +184,13 @@ func (service *Service) retainVerification(previous Record, next verification) {
 }
 
 func (service *Service) retainVerificationLocked(previous Record, next verification) {
-	if !sameIdentity(service.record, previous) || !verificationOf(previous).matches(service.record) {
+	base := verificationOf(previous)
+	if !sameIdentity(service.record, previous) || !next.canReplace(base, service.record) {
 		return
 	}
-	stored := verificationOf(previous)
-	if pending := service.unsavedVerification; pending != nil {
-		stored = pending.stored
+	if service.unsavedVerificationBase == nil {
+		service.unsavedVerificationBase = &base
 	}
-	service.unsavedVerification = &unsavedVerification{stored: stored, replacement: next}
 	service.record = next.apply(service.record)
 	if previous.registrationChallenge() != service.record.registrationChallenge() {
 		service.registrationLookup = ""

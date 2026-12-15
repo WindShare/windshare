@@ -36,7 +36,6 @@ type Service struct {
 	state                State
 	issue                Failure
 	storageErr           error
-	unsavedVerification  *unsavedVerification
 	registrationPermille uint16
 	retryAt              time.Time
 	changed              chan struct{}
@@ -44,6 +43,10 @@ type Service struct {
 	workers              sync.WaitGroup
 	nodes                *nodePolicyCache
 	verifiedCertificate  string
+
+	// A failed commit keeps the effective verification in record. Only its
+	// durable starting point is needed to reconcile subsequent file reads.
+	unsavedVerificationBase *verification
 
 	// A verified password change can outlive the local write that would record the username.
 	unsavedLoginAccount string
@@ -231,7 +234,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		value.Username = credential.Username
 		value.unsavedPasswordChange = value.Account == service.unsavedLoginAccount
 		value.Profile = service.record.Profile
-		if pending := service.record.PendingEmail; pending.Challenge.ExpiresAt > uint64(now.Unix()) && pending.Address != value.Profile.Email {
+		if pending := service.record.PendingEmail; pending.Challenge.hasEmailCode(now) && pending.Address != value.Profile.Email {
 			value.PendingEmail = pending
 		}
 	}

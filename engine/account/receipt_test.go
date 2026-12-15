@@ -43,7 +43,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 
 	config, issued := accountFixture(t)
 	record := cachedRecord(issued)
-	record.PendingEmail = PendingEmail{Address: "new@example.test", Challenge: Challenge{ID: "delivered"}}
+	record.PendingEmail = PendingEmail{Address: "new@example.test", Challenge: Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1}}
 	store := &MemoryStore{record: record}
 	config.Store = fullAccountStore{store}
 	var response *http.Response
@@ -132,9 +132,9 @@ func TestAccountFailureReceipts(t *testing.T) {
 	response = accountReply(t, http.StatusTooManyRequests, limit)
 	check("email_limit", fresh, fresh.RequestEmail(ctx, "new@example.test"))
 	got["refresh_scheduled"] = scheduledRefreshReceipt(t, limit)
-	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
+	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
-	delivered := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}
+	delivered := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 	pending := setup
 	pending.Proof = &Proof{Challenge: delivered}
 	verifying := config
@@ -148,6 +148,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	check("retired_code", waiting, waiting.VerifyEmail(ctx, "wrong"))
 
 	delivered.ID = "replacement"
+	delivered.DeliveryRevision++
 	response = accountReply(t, http.StatusOK, delivered)
 	if err := waiting.RequestEmail(ctx, "new@example.test"); err != nil {
 		t.Fatal(err)

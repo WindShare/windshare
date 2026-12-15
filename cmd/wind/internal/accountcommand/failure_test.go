@@ -177,7 +177,7 @@ func TestVerifyOnlyRequestsAnotherEmailWhenNeeded(t *testing.T) {
 	} {
 		store := &account.MemoryStore{}
 		_, err := store.Update(t.Context(), func(account.Record) (account.Record, error) {
-			return account.Record{Proof: &account.Proof{Challenge: account.Challenge{Mode: "email", ID: "test-challenge"}}}, nil
+			return account.Record{Proof: &account.Proof{Challenge: account.Challenge{Mode: "email", DeliveryRevision: 1, ID: "test-challenge"}}}, nil
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -290,7 +290,7 @@ func TestDeliveredEmailPointsStraightToVerification(t *testing.T) {
 		if request.URL.Path != "/v1/accounts/email" {
 			t.Fatalf("unexpected request to %s", request.URL.Path)
 		}
-		return reply(http.StatusOK, `{"mode":"email","id":"sent","expires_at":160}`)(request)
+		return reply(http.StatusOK, `{"mode":"email","id":"sent","delivery_revision":1,"expires_at":160}`)(request)
 	})
 	service, err := account.New(account.Config{URL: "https://account.invalid", Root: [32]byte{1}, Store: &account.MemoryStore{}, Client: client, Now: func() time.Time { return now }})
 	if err != nil {
@@ -340,7 +340,7 @@ func TestResumeIssuedAccountFromANewInvocation(t *testing.T) {
 	store := &account.MemoryStore{}
 	if _, err := store.Update(t.Context(), func(account.Record) (account.Record, error) {
 		return account.Record{SetupSecret: issued.Secret, Proof: &account.Proof{Challenge: account.Challenge{
-			Mode: "email", ID: "delivered", ExpiresAt: uint64(vector.Now) + 60,
+			Mode: "email", DeliveryRevision: 1, ID: "delivered", ExpiresAt: uint64(vector.Now) + 60,
 		}}}, nil
 	}); err != nil {
 		t.Fatal(err)

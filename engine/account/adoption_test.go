@@ -22,7 +22,7 @@ func TestReloadSelectionAdoptsSharedLogin(t *testing.T) {
 		return Record{
 			SetupSecret: issued.Secret,
 			Proof: &Proof{Challenge: Challenge{
-				ID: "email-code", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix()),
+				ID: "email-code", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix()),
 			}},
 		}, nil
 	})

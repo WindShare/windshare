@@ -31,7 +31,7 @@ func TestSharedRegistrationCompletion(t *testing.T) {
 			ctx := t.Context()
 			initial := Record{SetupSecret: issued.Secret}
 			if timing != "during register" {
-				initial.Proof = &Proof{Challenge: Challenge{ID: "sent", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+				initial.Proof = &Proof{Challenge: Challenge{ID: "sent", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
 			}
 			config.Store = FileStore{Path: filepath.Join(t.TempDir(), "account.json")}
 			if _, err := config.Store.Update(ctx, func(Record) (Record, error) { return initial, nil }); err != nil {
@@ -98,10 +98,11 @@ func TestSharedProfileDeliveryReplacesStaleEditor(t *testing.T) {
 	config, issued := accountFixture(t)
 	ctx := t.Context()
 	previous := cachedRecord(issued)
-	original := Challenge{ID: "first", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+	original := Challenge{ID: "first", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
 	previous.PendingEmail = PendingEmail{Address: "first@example.test", Challenge: original}
 	latest := PendingEmail{Address: "new@example.test", Challenge: original}
 	latest.Challenge.ID = "latest"
+	latest.Challenge.DeliveryRevision++
 	shared := &MemoryStore{record: previous}
 	store := &selectionCountingStore{Store: shared}
 	config.Store = store
@@ -140,7 +141,7 @@ func TestSharedRegistrationChallengeFollowsSetup(t *testing.T) {
 	ctx := t.Context()
 	expires := uint64(config.Now().Unix()) + 120
 	work := Challenge{Mode: workChallenge, ID: "work", Bits: 8, ExpiresAt: expires}
-	email := Challenge{Mode: emailChallenge, ID: "first", ExpiresAt: expires}
+	email := Challenge{Mode: emailChallenge, DeliveryRevision: 1, ID: "first", ExpiresAt: expires}
 	shared := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: work}}}
 	config.Store = shared
 	requests := 0
@@ -184,6 +185,7 @@ func TestSharedRegistrationChallengeFollowsSetup(t *testing.T) {
 		}
 	}
 	email.ID = "latest"
+	email.DeliveryRevision++
 	replace(email)
 	if err := desktop.VerifyEmail(ctx, "latest-code"); err != nil || requests != 1 {
 		t.Fatalf("latest code: err=%v requests=%d", err, requests)
@@ -194,7 +196,7 @@ func TestLateRegistrationCannotDisplaceNewEmailPrompt(t *testing.T) {
 	config, issued := accountFixture(t)
 	ctx := t.Context()
 	expires := uint64(config.Now().Unix()) + 120
-	email := Challenge{Mode: emailChallenge, ID: "new-code", ExpiresAt: expires}
+	email := Challenge{Mode: emailChallenge, DeliveryRevision: 1, ID: "new-code", ExpiresAt: expires}
 	store := &MemoryStore{record: Record{SetupSecret: issued.Secret}}
 	config.Store = store
 	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {

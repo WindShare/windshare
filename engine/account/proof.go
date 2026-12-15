@@ -23,7 +23,7 @@ const (
 var errInvalidRegistrationChallenge = errors.New("invalid account challenge")
 
 func (challenge Challenge) validWork() bool {
-	return challenge.Mode == workChallenge && challenge.ID != "" && len(challenge.ID) <= maximumChallengeIDBytes &&
+	return challenge.Mode == workChallenge && challenge.DeliveryRevision == 0 && challenge.ID != "" && len(challenge.ID) <= maximumChallengeIDBytes &&
 		challenge.Bits > 0 && challenge.Bits <= maximumWorkBits
 }
 

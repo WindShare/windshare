@@ -27,7 +27,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 	for _, name := range []string{"issued", "storage_full", "not_yet_issued", "invalid_ticket", "switched", "cancelled"} {
 		t.Run(name, func(t *testing.T) {
 			config, issued := accountFixture(t)
-			challenge := Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}
+			challenge := Challenge{ID: "delivery", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 			setup := Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
 			store := &toggleWriteStore{Store: &MemoryStore{record: setup}, full: name == "storage_full"}
 			config.Store = store
@@ -201,7 +201,7 @@ func TestPendingRegistrationCheckFollowsOnlyTheSubmittedDelivery(t *testing.T) {
 	for _, replace := range []bool{false, true} {
 		config, issued := accountFixture(t)
 		ctx := t.Context()
-		challenge := Challenge{ID: "original", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}
+		challenge := Challenge{ID: "original", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 60}
 		store := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}}
 		config.Store = store
 		calls := 0
@@ -229,6 +229,7 @@ func TestPendingRegistrationCheckFollowsOnlyTheSubmittedDelivery(t *testing.T) {
 		}
 		if replace {
 			challenge.ID = "replacement"
+			challenge.DeliveryRevision++
 			if _, err := store.Update(ctx, func(r Record) (Record, error) {
 				r.Proof = &Proof{Challenge: challenge}
 				return r, nil

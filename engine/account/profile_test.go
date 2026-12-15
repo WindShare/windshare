@@ -34,7 +34,7 @@ func TestProfileEmailRequiresDeliveredCodeAndSurvivesRestartAndRefresh(t *testin
 		t.Fatal(err)
 	}
 	const target = "new@163.com"
-	pending := PendingEmail{Address: target, Challenge: Challenge{ID: "delivery", Mode: "email", ExpiresAt: uint64(config.Now().Unix()) + 900}}
+	pending := PendingEmail{Address: target, Challenge: Challenge{ID: "delivery", Mode: "email", DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 900}}
 	var requests []string
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 		requests = append(requests, request.URL.Path)

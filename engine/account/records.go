@@ -90,8 +90,11 @@ func (service *Service) publishSelection(record Record, waiting map[*ShareAuthor
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	record = service.withDenialLocked(record)
-	changed := service.state == StorageError || !reflect.DeepEqual(service.record, service.withVerificationLocked(record))
-	if changed {
+	effective, retained := service.withVerificationLocked(record)
+	changed := service.state == StorageError || !reflect.DeepEqual(service.record, effective)
+	// A matching durable write can settle an in-memory delivery without
+	// changing any visible fields.
+	if changed || service.unsavedVerificationBase != nil && !retained {
 		service.adoptLocked(record)
 	}
 	for share := range waiting {

@@ -288,6 +288,7 @@ impl<R: Store, E: Environment> Authority<R, E> {
                 let challenge = match kind {
                     ProofKind::Email => Challenge {
                         id: String::new(),
+                        delivery_revision: None,
                         mode: ctx.mode,
                         bits: 0,
                         expires_at: ctx.now + CHALLENGE_SECONDS,

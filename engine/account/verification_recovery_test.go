@@ -13,7 +13,7 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 	for _, mode := range []string{"registration", "profile"} {
 		t.Run(mode, func(t *testing.T) {
 			config, issued := accountFixture(t)
-			challenge := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
 			const address = "target@example.test"
 			initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
 			if mode == "profile" {
@@ -58,7 +58,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 	for _, mode := range []string{"retry in app", "resume after restart"} {
 		t.Run(mode, func(t *testing.T) {
 			config, issued := accountFixture(t)
-			challenge := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			challenge := Challenge{ID: "delivered", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}
 			initial := Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}
 			store := &toggleWriteStore{Store: &MemoryStore{record: initial}, full: true}
 			config.Store = store
@@ -125,7 +125,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 
 func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
 	config, issued := accountFixture(t)
-	proof := &Proof{Challenge: Challenge{ID: "live", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+	proof := &Proof{Challenge: Challenge{ID: "live", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
 	config.Store = &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: proof}}
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Path != ticketPath {
@@ -150,7 +150,7 @@ func TestTerminalProfileRefusalRetiresOnlyTheSubmittedDelivery(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			config, issued := accountFixture(t)
 			original := cachedRecord(issued)
-			original.PendingEmail = PendingEmail{Address: "target@example.test", Challenge: Challenge{ID: "submitted", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}}
+			original.PendingEmail = PendingEmail{Address: "target@example.test", Challenge: Challenge{ID: "submitted", Mode: emailChallenge, DeliveryRevision: 1, ExpiresAt: uint64(config.Now().Unix()) + 120}}
 			store := &toggleWriteStore{Store: &MemoryStore{record: original}, full: mode == "full"}
 			config.Store = store
 			calls := 0
@@ -162,6 +162,7 @@ func TestTerminalProfileRefusalRetiresOnlyTheSubmittedDelivery(t *testing.T) {
 				if mode == "replaced" {
 					_, err := store.Update(t.Context(), func(record Record) (Record, error) {
 						record.PendingEmail.Challenge.ID = "later"
+						record.PendingEmail.Challenge.DeliveryRevision++
 						return record, nil
 					})
 					if err != nil {

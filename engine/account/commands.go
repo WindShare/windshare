@@ -131,9 +131,6 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (err err
 	}{Email: email, ClientSecret: previous.SetupSecret}, &challenge, EmailRequestTimeout); err != nil {
 		return err
 	}
-	if !service.validEmailChallenge(challenge) {
-		return Unconfirmed.failure(errInvalidRegistrationChallenge)
-	}
 	// Issuing the email replaces the authority's previous challenge.
 	next := verification{proof: &Proof{Challenge: challenge}}
 	if err := service.saveDelivery(ctx, previous, next); err != nil {
@@ -165,7 +162,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	if prompt.Mode == workChallenge {
 		return errSetupChanged
 	}
-	if prompt.Mode != emailChallenge || prompt.ID == "" {
+	if !prompt.isDelivery() {
 		return errEmailRequired
 	}
 	if len(code) == 0 || len(code) > 128 {

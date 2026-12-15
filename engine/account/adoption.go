@@ -115,12 +115,10 @@ func (service *Service) adoptLocked(record Record) {
 	if selectionChanged || record.Credential != nil && record.Credential.Username != "" {
 		service.unsavedLoginAccount = ""
 	}
-	if pending := service.unsavedVerification; pending != nil {
-		if selectionChanged || !pending.stored.matches(record) {
-			service.unsavedVerification = nil
-		} else {
-			record = service.withVerificationLocked(record)
-		}
+	var retained bool
+	record, retained = service.withVerificationLocked(record)
+	if !retained {
+		service.unsavedVerificationBase = nil
 	}
 	// A setup can move between work, email and no prompt without a new
 	// identity. Saving work during an explicit solve must keep its progress.
