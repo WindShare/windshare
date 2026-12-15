@@ -176,17 +176,19 @@ assert_contains "$workflow" '--deb-images ubuntu:22.04,ubuntu:24.04,debian:12'
 assert_job_precedes "$workflow" desktop-linux \
   'node desktop/package.mjs release rustup run stable cargo' \
   'bash scripts/ci/linux/desktop/smoke-installer.sh'
-# The manual Sparse job also runs the smoke script. It cannot cover a missing
-# Classic check on pull requests or a missing cross-channel install.
+# Manual Sparse coverage cannot substitute for the PR checks on the uploaded Classic installer.
 assert_job_precedes "$ci" desktop-windows-package \
-  "WINDSHARE_WINDOWS_REGISTRATION_MODE = 'classic'" \
-  './scripts/ci/windows/smoke-desktop-installer.ps1'
+  'WINDSHARE_WINDOWS_REGISTRATION_MODE: classic' \
+  'node scripts/ci/windows/desktop/verify-development.mjs'
 assert_job_precedes "$ci" desktop-windows-package \
-  './scripts/ci/windows/smoke-desktop-installer.ps1' \
-  'name: windshare-desktop-windows'
-assert_job_precedes "$ci" desktop-windows-channels \
+  'node scripts/ci/windows/desktop/verify-development.mjs' \
+  'WINDSHARE_INSTALL_CHANNEL: release'
+assert_job_precedes "$ci" desktop-windows-package \
   'WINDSHARE_INSTALL_CHANNEL: release' \
   './scripts/ci/windows/desktop/smoke-channels.ps1'
+assert_job_precedes "$ci" desktop-windows-package \
+  '-DevelopmentInstaller dist/desktop/windshare-desktop-windows-amd64-debug.exe' \
+  'name: windshare-desktop-windows'
 assert_contains "$ci" 'linux-desktop-build-image-v1-'
 assert_contains "$ci" "if: always() && steps.linux-desktop-image-cache.outcome == 'success' && steps.linux-desktop-image-cache.outputs.cache-hit != 'true'"
 assert_contains "$ci" 'bash scripts/ci/linux/desktop/run-in-container.sh make desktop-check'
