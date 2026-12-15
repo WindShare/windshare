@@ -106,21 +106,22 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		}
 		return ""
 	}
-	if op == CommandResume {
-		switch receipt.Code {
-		case FailureSetupChanged:
-			if current.State == EmailRequired {
-				return current.Recovery
-			}
-		case FailureUnreachable, FailureTimeout:
-			return CheckRegistration
-		}
+	if receipt.Code == FailureSetupChanged && current.State == EmailRequired {
+		// Another process may already have delivered the code we need.
+		return current.Recovery
 	}
-	if op == CommandConfirmProfileEmail && (receipt.Code == FailureSetupChanged ||
-		receipt.Code == FailureEmailCodeRejected && current.PendingEmail.Challenge.ID != "") {
-		// A different delivery won the race. The refused code is obsolete,
-		// but asking for more mail would invalidate the new one too.
-		return CheckAccount
+	if op == CommandResume && (receipt.Code == FailureUnreachable || receipt.Code == FailureTimeout) {
+		return CheckRegistration
+	}
+	if op == CommandConfirmProfileEmail && (receipt.Code == FailureSetupChanged || receipt.Code == FailureEmailCodeRejected) {
+		// A different delivery won the race. Asking for more mail would
+		// invalidate the new code too.
+		if current.PendingEmail.Challenge.ID != "" {
+			return EnterEmailCode
+		}
+		if receipt.Code == FailureSetupChanged {
+			return CheckAccount
+		}
 	}
 	if op == CommandRefresh && current.Recovery == WaitForRetry && current.Failure == receipt.Failure {
 		return WaitForRetry

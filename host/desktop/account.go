@@ -309,11 +309,6 @@ func (a *Application) accountCommand(request Request) error {
 		}
 		if result.Error != nil {
 			result.Error.AddDiagnosticFields(fields)
-			// Editors may have suspended background monitoring. Reconcile the
-			// winning selection even if no other account view is visible.
-			if result.Error.SelectionChanged {
-				_ = a.requestAccountReload(request.OperationID)
-			}
 		}
 		a.deps.log("host.account_completed", fields)
 		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(input.Action))

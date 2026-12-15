@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -34,7 +33,7 @@ func (service *Service) Login(ctx context.Context, username, password string) (e
 		return err
 	}
 	defer func() { <-service.operation }()
-	previous, err = service.load(ctx)
+	previous, err = service.syncSelection(ctx, service.load, nil)
 	if err != nil {
 		return err
 	}
@@ -68,16 +67,13 @@ func (service *Service) editAccount(ctx context.Context, accountID string, opera
 		return err
 	}
 	defer func() { <-service.operation }()
-	record, err = service.load(ctx)
+	record, err = service.syncSelection(ctx, service.load, nil)
 	if err != nil {
 		return err
 	}
 	if record.Credential == nil || base64.RawURLEncoding.EncodeToString(record.Credential.Account[:]) != accountID {
 		return ErrSuperseded
 	}
-	service.mu.Lock()
-	record = service.withVerificationLocked(record)
-	service.mu.Unlock()
 	return submit(record)
 }
 
@@ -139,10 +135,11 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (err err
 		return Unconfirmed.failure(errInvalidRegistrationChallenge)
 	}
 	// Issuing the email replaces the authority's previous challenge.
-	if err := service.saveDelivery(ctx, previous, verification{proof: &Proof{Challenge: challenge}}); err != nil {
+	next := verification{proof: &Proof{Challenge: challenge}}
+	if err := service.saveDelivery(ctx, previous, next); err != nil {
 		return err
 	}
-	service.transition(previous, EmailRequired, Failure{}, time.Time{})
+	service.transitionPrompt(previous, challenge)
 	return nil
 }
 
@@ -164,13 +161,17 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	if previous.Credential != nil {
 		return errAlreadyRegistered
 	}
-	if previous.Proof == nil || previous.Proof.Challenge.Mode != "email" || previous.Proof.Challenge.ID == "" {
+	prompt := previous.registrationChallenge()
+	if prompt.Mode == workChallenge {
+		return errSetupChanged
+	}
+	if prompt.Mode != emailChallenge || prompt.ID == "" {
 		return errEmailRequired
 	}
 	if len(code) == 0 || len(code) > 128 {
 		return errInvalidCode
 	}
-	if err := service.prepareVerification(ctx, previous, previous.Proof.Challenge); err != nil {
+	if err := service.prepareVerification(ctx, previous, prompt); err != nil {
 		return err
 	}
 	// The setup secret makes retries idempotent, so the submitted email code
@@ -190,7 +191,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 			"next_mode":    diagnostics.Text(challenge.Mode),
 		})
 	}
-	service.transition(previous, challenge.requiredState(), Failure{}, time.Time{})
+	service.transitionPrompt(previous, *challenge)
 	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
 }
 

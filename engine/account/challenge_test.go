@@ -139,6 +139,10 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 			wantProof := Proof{Challenge: prompt}
 			if test.superseded {
 				wantProof.Challenge = newEmail
+				snapshot, _ := service.Snapshot()
+				if snapshot.registrationCodeID != newEmail.ID || snapshot.Recovery != EnterEmailCode {
+					t.Fatal("the editor did not receive the replacement challenge")
+				}
 			}
 			if record.Proof == nil || *record.Proof != wantProof || record.Credential != nil {
 				t.Fatal("rejected verification left the wrong challenge")

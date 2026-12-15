@@ -204,15 +204,13 @@ func TestRevokeCredentialSerializesWithOperationAndLocalGates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		config.Store = &MemoryStore{record: cachedRecord(issued)}
 		revoked := make(chan struct{})
+		reply := make(chan struct{})
 		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
 			if request.URL.Path != "/v1/accounts/credentials/revoke" {
 				t.Errorf("unexpected route %s", request.URL.Path)
 			}
-			select {
-			case <-revoked:
-			default:
-				close(revoked)
-			}
+			close(revoked)
+			<-reply
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		})
 		service := testService(t, config)
@@ -230,17 +228,15 @@ func TestRevokeCredentialSerializesWithOperationAndLocalGates(t *testing.T) {
 		default:
 		}
 
-		// Hold local before releasing operation so revocation must wait before persisting.
+		<-service.operation
+		<-revoked
+		// The preflight read must release the local gate during the request.
+		// A share can read the selection before the refusal is persisted.
 		if err := service.lockLocal(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		<-service.operation
+		close(reply)
 		synctest.Wait()
-		select {
-		case <-revoked:
-		default:
-			t.Fatal("RevokeCredential did not contact the authority after operation released")
-		}
 		select {
 		case err := <-done:
 			t.Fatalf("RevokeCredential persisted without the local gate: %v", err)

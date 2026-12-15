@@ -93,7 +93,6 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 		return err
 	}
 	defer func() { <-service.local }()
-	var newer Record
 	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
@@ -102,26 +101,22 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 		effective := service.withVerificationLocked(current)
 		service.mu.Unlock()
 		if !verificationOf(previous).matches(effective) {
-			newer = current
 			return Record{}, errSetupChanged
 		}
 		return next.apply(current), nil
 	})
-	if err != nil && !errors.Is(err, errSetupChanged) {
-		if !errors.Is(err, ErrSuperseded) {
+	if err != nil {
+		if !errors.Is(err, ErrSuperseded) && !errors.Is(err, errSetupChanged) {
 			service.retainVerification(previous, next)
 		}
 		return err
-	}
-	if err != nil {
-		record = newer
 	}
 	service.mu.Lock()
 	service.unsavedVerification = nil
 	service.adoptLocked(record)
 	service.notifyLocked()
 	service.mu.Unlock()
-	return err
+	return nil
 }
 
 func (service *Service) retainVerification(previous Record, next verification) {

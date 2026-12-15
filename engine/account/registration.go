@@ -23,6 +23,13 @@ func (challenge Challenge) requiredState() State {
 	return RegistrationRequired
 }
 
+// A saved prompt becomes the expected challenge for this transition. A
+// newer delivery observed between the commit and notification takes priority.
+func (service *Service) transitionPrompt(record Record, challenge Challenge) {
+	record.Proof = &Proof{Challenge: challenge}
+	service.transition(record, challenge.requiredState(), Failure{}, time.Time{})
+}
+
 // Automatic admission can issue a credential immediately. Once the authority asks
 // for user action, even a saved solution from an interrupted run needs a new gesture.
 func (service *Service) pendingRegistration(ctx context.Context, record Record) (*Proof, error) {
@@ -88,7 +95,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	}
 	proof := *record.Proof
 	if proof.Challenge.Mode == emailChallenge {
-		service.transition(record, EmailRequired, Failure{}, time.Time{})
+		service.transitionPrompt(record, proof.Challenge)
 		return nil
 	}
 	if !proof.Challenge.validWork() {
@@ -113,7 +120,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		return err
 	}
 	if challenge.Mode == emailChallenge {
-		service.transition(record, EmailRequired, Failure{}, time.Time{})
+		service.transitionPrompt(record, *challenge)
 		return nil
 	}
 	// A changed policy or source can invalidate completed work. Let the user retry

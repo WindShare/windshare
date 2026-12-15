@@ -342,12 +342,11 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 	if proof == nil {
 		return RefreshSucceeded, nil
 	}
-	state := proof.Challenge.requiredState()
-	service.transition(record, state, Failure{}, time.Time{})
+	service.transitionPrompt(record, proof.Challenge)
 	if record.Denial != "" {
 		return "", &fault{Kind: "denied", Reason: record.Denial}
 	}
-	if state == EmailRequired {
+	if proof.Challenge.Mode == emailChallenge {
 		if proof.Challenge.hasEmailCode(service.config.Now()) {
 			return RefreshNeedsEmailCode, nil
 		}

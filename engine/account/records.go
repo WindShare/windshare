@@ -32,8 +32,8 @@ func (service *Service) load(ctx context.Context) (Record, error) {
 	return record, nil
 }
 
-// Setup reads the store inside an update. It must enforce the same trust
-// checks as a read before adopting or changing the existing identity.
+// Both loads and updates can discover another process's selection. Apply
+// the same trust checks before adopting or changing it.
 func (service *Service) validateStoredRecord(record Record) error {
 	if record.Issuer != "" && record.Issuer != service.issuer() {
 		return errIssuerMismatch
@@ -80,6 +80,12 @@ func (service *Service) syncSelection(ctx context.Context, read func(context.Con
 		}
 		return Record{}, err
 	}
+	return service.publishSelection(record, waiting, capture), nil
+}
+
+// The local gate orders publication with the read that produced it. Only an
+// explicit read can bind shares that were queued before that read started.
+func (service *Service) publishSelection(record Record, waiting map[*ShareAuthorization]struct{}, capture func(Record)) Record {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	record = service.withDenialLocked(record)
@@ -100,19 +106,30 @@ func (service *Service) syncSelection(ctx context.Context, read func(context.Con
 	if changed {
 		service.notifyLocked()
 	}
-	return service.record, nil
+	return service.record
 }
 
 // A rejected edit (for example a concurrent account switch) is not a failed
 // write. Preserve the callback's error identity even with an injected Store.
 func (service *Service) updateRecord(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
-	var rejected bool
+	var rejected error
+	var observed Record
 	record, err := service.config.Store.Update(ctx, func(current Record) (Record, error) {
+		if rejected = service.validateStoredRecord(current); rejected != nil {
+			return Record{}, rejected
+		}
 		next, err := apply(current)
-		rejected = err != nil
+		if err != nil {
+			observed, rejected = current, err
+		}
 		return next, err
 	})
-	if err != nil && !rejected {
+	if rejected == ErrSuperseded || rejected == errSetupChanged {
+		// The store can discard its return value on rejection. Publish the
+		// observed record after the transaction, without a second disk read.
+		return service.publishSelection(observed, nil, nil), rejected
+	}
+	if err != nil && rejected == nil {
 		return Record{}, storeFailure(errSaveState, err)
 	}
 	return record, err
@@ -120,9 +137,6 @@ func (service *Service) updateRecord(ctx context.Context, apply func(Record) (Re
 
 func (service *Service) initialize(ctx context.Context) (Record, error) {
 	return service.updateRecord(ctx, func(record Record) (Record, error) {
-		if err := service.validateStoredRecord(record); err != nil {
-			return Record{}, err
-		}
 		record.Issuer = service.issuer()
 		if record.Credential == nil && record.SetupSecret == "" {
 			var secret [32]byte
@@ -164,7 +178,8 @@ func sameIdentity(a, b Record) bool {
 	if a.Credential == nil || b.Credential == nil {
 		return a.Credential == nil && b.Credential == nil && a.SetupSecret == b.SetupSecret
 	}
-	return a.Credential.ID == b.Credential.ID && a.Credential.Secret == b.Credential.Secret
+	return a.Credential.Account == b.Credential.Account && a.Credential.ID == b.Credential.ID &&
+		a.Credential.Secret == b.Credential.Secret
 }
 
 func issuedSecret(previous Record, secret string, login bool) (string, error) {
@@ -276,6 +291,12 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		return Unconfirmed.failure(generationErr)
 	}
 	if err != nil {
+		// Concurrent registration with the same setup secret can return
+		// the very credential already committed by another process.
+		if err == ErrSuperseded && purpose == sessionRegistration &&
+			sameIdentity(record, issued) && service.validTicket(record) {
+			return nil
+		}
 		if denied.Denial != "" {
 			service.mu.Lock()
 			service.adoptLocked(denied)
@@ -329,6 +350,9 @@ func (service *Service) recordDenial(ctx context.Context, record Record, reason 
 	service.mu.Lock()
 	service.rememberDenialLocked(record, reason)
 	service.mu.Unlock()
-	_, err := service.updateRecord(ctx, update)
+	current, err := service.updateRecord(ctx, update)
+	if err == nil {
+		service.publishSelection(current, nil, nil)
+	}
 	return err
 }

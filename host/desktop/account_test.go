@@ -102,22 +102,27 @@ func TestAccountSelectionReloadCoalescesOpenings(t *testing.T) {
 	})
 }
 
-type supersededEditor struct{ *controlledAccount }
-
-func (*supersededEditor) SetNickname(context.Context, string, string) error {
-	return account.ErrSuperseded
+type switchedAccountStore struct {
+	account.MemoryStore
+	reads atomic.Int32
 }
 
-func TestSupersededEditorReloadsSelectionWithoutObserver(t *testing.T) {
+func (store *switchedAccountStore) Load(context.Context) (account.Record, error) {
+	id := [16]byte{byte(store.reads.Add(1))}
+	return account.Record{Credential: &account.Credential{Account: id, ID: id}}, nil
+}
+
+func TestSupersededEditorPublishesSelectionWithoutReread(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		service := &supersededEditor{&controlledAccount{
-			status:  account.Snapshot{State: account.Ready, Account: "previous"},
-			changed: make(chan struct{}),
-		}}
-		service.reload = func(context.Context) error {
-			service.status.Account = "current"
-			return nil
+		store := &switchedAccountStore{}
+		service, err := account.New(account.Config{
+			URL: "https://account.invalid", Root: [32]byte{1}, Store: store, Client: revokedAccountClient{},
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer service.Close()
+		before, _ := service.Snapshot()
 		app := newApplication("test", dependencies{
 			accounts: service, log: func(string, any) {}, close: func(context.Context) error { return nil },
 		})
@@ -125,18 +130,18 @@ func TestSupersededEditorReloadsSelectionWithoutObserver(t *testing.T) {
 
 		reply := app.execute(Request{
 			ID: "submit", OperationID: "edit", Command: "account",
-			Account: &AccountInput{Action: "nickname", AccountID: "previous"},
+			Account: &AccountInput{Action: "nickname", AccountID: before.Account},
 		})
 		if reply.Error != nil {
 			t.Fatal(reply.Error)
 		}
 		synctest.Wait()
 		view := app.snapshot().Account
-		if view.Account.Account != "current" || service.renewals != 0 {
-			t.Fatalf("wrong selection or unexpected renewal: %+v, renewals=%d", view.Account, service.renewals)
+		if view.Account.Account == "" || view.Account.Account == before.Account || view.Account.Active || store.reads.Load() != 2 {
+			t.Fatalf("wrong selection or redundant reload: %+v, reads=%d", view.Account, store.reads.Load())
 		}
 		if view.Operation == nil || view.Operation.ID != "edit" || view.Operation.Error == nil || !view.Operation.Error.SelectionChanged {
-			t.Fatalf("reload lost the editor's receipt: %+v", view.Operation)
+			t.Fatalf("switch lost the editor's receipt: %+v", view.Operation)
 		}
 	})
 }

@@ -236,8 +236,11 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 
 func (service *Service) transition(record Record, state State, issue Failure, retry time.Time) {
 	service.mu.Lock()
-	// A local read can adopt a new selection while an authority request is in flight.
-	if !sameIdentity(service.record, record) || service.state == StorageError {
+	// A local read can replace the selection or the prompt while a request is
+	// in flight. A late result belongs to the command, not the new prompt.
+	stalePrompt := record.Credential == nil && service.state != Registering &&
+		service.record.registrationChallenge() != record.registrationChallenge()
+	if !sameIdentity(service.record, record) || stalePrompt || service.state == StorageError {
 		service.mu.Unlock()
 		if service.config.Diagnostics.Enabled() {
 			service.emitDiagnostic("account_state_transition_superseded", diagnostics.Fields{

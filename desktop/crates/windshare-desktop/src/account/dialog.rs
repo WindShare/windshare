@@ -493,6 +493,20 @@ impl AccountDialog {
         let mut completed_toast = None;
         let switched = self.target_changed(view);
         let tracked = self.in_flight_id.as_deref();
+        // A profile code belongs to the displayed mailbox and delivery. Registration
+        // accepts the latest code for the shared setup, even from an older window.
+        if matches!(
+            previous_page,
+            AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Code)
+        ) && view.status.pending_email.is_some()
+            && previous_model
+                .account
+                .as_ref()
+                .is_some_and(|old| old.status.pending_email != view.status.pending_email)
+        {
+            self.code.update(cx, |input, cx| input.set_value("", cx));
+            self.feedback = None;
+        }
         // A confirmed edit may already have closed its editor. Keep the
         // outcome visible, but drop actions tied to the previous selection.
         if tracked.is_none()
@@ -539,7 +553,11 @@ impl AccountDialog {
             }
             _ => {}
         }
-        self.reconcile_page(view, cx);
+        // The account snapshot can arrive before its command receipt. Keep the
+        // submitting page until we know which action actually completed.
+        if self.in_flight_id.is_none() {
+            self.reconcile_page(view, cx);
+        }
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
         {
@@ -591,11 +609,12 @@ impl AccountDialog {
                 if view.status.state != AccountState::EmailRequired =>
             {
                 self.page = AccountScreen::entry(view).0;
+                self.clear_secrets(cx);
             }
             AccountScreen::Nickname(_) | AccountScreen::Email(EmailPurpose::Profile(_), _)
                 if !view.can_edit_profile() =>
             {
-                self.page = AccountScreen::Overview;
+                self.leave_editor(cx);
             }
             AccountScreen::Nickname(_) if view.nickname_locked_until().is_some() => {
                 self.page = AccountScreen::Overview;

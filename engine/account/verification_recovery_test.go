@@ -182,7 +182,7 @@ func TestTerminalProfileRefusalRetiresOnlyTheSubmittedDelivery(t *testing.T) {
 				t.Fatalf("lost refusal or storage cause: %+v", receipt)
 			}
 			if mode == "replaced" {
-				if after.PendingEmail.Challenge.ID != "later" || !errors.Is(err, errSetupChanged) || receipt.Recovery != CheckAccount {
+				if after.PendingEmail.Challenge.ID != "later" || !errors.Is(err, errSetupChanged) || receipt.Recovery != EnterEmailCode {
 					t.Fatal("late refusal erased a new delivery")
 				}
 			} else if after.PendingEmail != (PendingEmail{}) || receipt.Recovery != RequestEmailCode {

@@ -91,6 +91,13 @@ func (service *Service) withDenialLocked(record Record) Record {
 	return record
 }
 
+func (record Record) registrationChallenge() Challenge {
+	if record.Proof == nil {
+		return Challenge{}
+	}
+	return record.Proof.Challenge
+}
+
 func (service *Service) adoptLocked(record Record) {
 	// File reads and retained credential refreshes finish independently. Preserve
 	// the issuer barrier even when a slower read selects another local account.
@@ -115,8 +122,13 @@ func (service *Service) adoptLocked(record Record) {
 			record = service.withVerificationLocked(record)
 		}
 	}
+	// A setup can move between work, email and no prompt without a new
+	// identity. Saving work during an explicit solve must keep its progress.
+	challenge := record.registrationChallenge()
+	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() &&
+		!(service.state == Registering && challenge.Mode == workChallenge)
 	service.record = record
-	if selectionChanged || service.state == "" || recoveredStorage {
+	if selectionChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
 		service.state, service.issue = service.cachedState(record)
 		service.storageErr = nil
