@@ -1,4 +1,5 @@
 import { resolvePackagingReleaseContext } from '../plan-validation.mjs';
+import { hasDpkgDeb, hasDpkgShlibDeps } from './build-deb.mjs';
 import { linuxIdentity } from './entries.mjs';
 
 // Keep dpkg's distribution codec. Level 6 avoids Ubuntu's slow high-ratio
@@ -25,6 +26,9 @@ export function resolveLinuxPackagingPlan({
   releaseVersion,
   packageVersion,
   architecture = 'x64',
+  includeArchive = true,
+  hasDpkgDebFn = hasDpkgDeb,
+  hasDpkgShlibDepsFn = hasDpkgShlibDeps,
 } = {}) {
   const { release } = resolvePackagingReleaseContext({
     platformLabel: 'Linux',
@@ -49,17 +53,29 @@ export function resolveLinuxPackagingPlan({
   });
 
   const base = artifactBaseName(tag, channel, profile, identity);
-  const stampedRelease = release !== null;
+  // Probe only after validating the request. Local archives can be built without Debian tools.
+  const includeDeb = hasDpkgDebFn();
+  if (release && !includeDeb) {
+    throw new Error('dpkg-deb is required for stamped Linux release packaging');
+  }
+  if (release && !hasDpkgShlibDepsFn()) {
+    throw new Error('dpkg-shlibdeps is required for stamped Linux release packaging (install dpkg-dev)');
+  }
+  if (!includeArchive && !includeDeb) {
+    throw new Error('Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb');
+  }
   return {
     identity,
     channel,
     profile,
     releaseVersion: tag,
     explicitVersion: explicitVersion !== null,
-    plannedArchiveFilename: `${base}.tar.gz`,
-    plannedDebFilename: `${base}.deb`,
-    debCompressionLevel: channel === 'development' && profile === 'debug' ? DEBUG_DEB_COMPRESSION_LEVEL : null,
-    requireDeb: stampedRelease,
-    requireShlibDeps: stampedRelease,
+    archiveName: includeArchive ? `${base}.tar.gz` : null,
+    deb: includeDeb ? {
+      identity,
+      filename: `${base}.deb`,
+      compressionLevel: channel === 'development' && profile === 'debug' ? DEBUG_DEB_COMPRESSION_LEVEL : null,
+      requireShlibDeps: release !== null,
+    } : null,
   };
 }

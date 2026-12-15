@@ -848,7 +848,7 @@ test('Debian control and Nautilus extension use the same package architecture', 
   const staging = await stageFixture(root, id);
   const debug = resolveLinuxPackagingPlan({ architecture, profile: 'debug', packageVersion: id.version });
   for (const variant of [plan, debug]) {
-    const deb = await buildDebPackage({ staging, outputDir: root, plan: variant });
+    const deb = await buildDebPackage({ staging, outputDir: root, plan: variant.deb });
     const unpacked = join(root, variant.profile);
     assert.equal(execFileSync('dpkg-deb', ['-f', deb, 'Architecture'], { encoding: 'utf8' }).trim(), id.debArchitecture);
     execFileSync('dpkg-deb', ['-x', deb, unpacked]);
@@ -866,7 +866,7 @@ test('Debian packages carry all notices and retain ownership over an archive ove
     packageVersion: id.version,
     architecture: id.architecture,
   });
-  const deb = await buildDebPackage({ staging, outputDir: root, plan });
+  const deb = await buildDebPackage({ staging, outputDir: root, plan: plan.deb });
   const control = join(root, 'control');
   const preinst = join(control, 'preinst');
   const executable = join(sysApp, 'windshare');

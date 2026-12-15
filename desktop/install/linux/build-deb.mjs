@@ -174,7 +174,7 @@ export async function buildDebPackage({
   plan,
   runShlibDeps = spawnSync,
 }) {
-  const { identity: id, plannedDebFilename: filename, requireShlibDeps, debCompressionLevel } = plan;
+  const { identity: id, filename, requireShlibDeps, compressionLevel } = plan;
   if (typeof filename !== 'string' || !SAFE_DEB_FILENAME_PATTERN.test(filename)) {
     throw new Error(`Invalid Debian package filename: "${filename}"`);
   }
@@ -262,13 +262,13 @@ export async function buildDebPackage({
     ]));
 
     const debPath = join(outputDir, filename);
-    const compression = debCompressionLevel === null ? [] : [`-z${debCompressionLevel}`];
+    const compression = compressionLevel === null ? [] : [`-z${compressionLevel}`];
     const started = performance.now();
     const result = spawnSync('dpkg-deb', [...compression, '--build', '--root-owner-group', debRoot, debPath], {
       stdio: 'inherit',
     });
     console.log(JSON.stringify({
-      event: 'linux_deb_build_finished', filename, compressionLevel: debCompressionLevel ?? 'default',
+      event: 'linux_deb_build_finished', filename, compressionLevel: compressionLevel ?? 'default',
       duration_ms: Math.round(performance.now() - started), status: result.status, signal: result.signal,
     }));
     if (result.error || result.status !== 0) {

@@ -13,7 +13,7 @@ import { windowsPayloadArchitecture } from './install/windows/build/target.mjs';
 import { resolveWindowsPackagingPlan } from './install/windows/plan.mjs';
 import { buildWindowsInstaller, findInnoCompiler } from './install/windows/build-installer.mjs';
 import { normalizeDirectoryPermissions, stageLinuxInstaller } from './install/linux/entries.mjs';
-import { buildDebPackage, hasDpkgDeb, hasDpkgShlibDeps } from './install/linux/build-deb.mjs';
+import { buildDebPackage } from './install/linux/build-deb.mjs';
 import { resolveLinuxPackagingPlan } from './install/linux/plan.mjs';
 import { buildMacosAppBundle } from './install/macos/bundle.mjs';
 import { stageMacosInstaller } from './install/macos/entries.mjs';
@@ -43,8 +43,8 @@ export function resolveDesktopPackagingPlan({
   rootDir = root,
   findInnoCompilerFn = findInnoCompiler,
   resolveWindowsSdkFn = resolveWindowsSdk,
-  hasDpkgDebFn = hasDpkgDeb,
-  hasDpkgShlibDepsFn = hasDpkgShlibDeps,
+  hasDpkgDebFn,
+  hasDpkgShlibDepsFn,
 } = {}) {
   if (!['win32', 'linux', 'darwin'].includes(platform)) {
     throw new Error(`Unsupported desktop platform: ${platform}`);
@@ -83,13 +83,16 @@ export function resolveDesktopPackagingPlan({
       publisher: env.WINDSHARE_PACKAGE_PUBLISHER,
     })
     : null;
-  const linuxPlan = platform === 'linux'
+  const linux = platform === 'linux'
     ? resolveLinuxPackagingPlan({
       channel,
       profile,
       releaseVersion: env.WINDSHARE_RELEASE_VERSION,
       packageVersion: env.WINDSHARE_PACKAGE_VERSION,
       architecture: arch,
+      includeArchive,
+      hasDpkgDebFn,
+      hasDpkgShlibDepsFn,
     })
     : null;
   const macosConfig = platform === 'darwin'
@@ -108,27 +111,8 @@ export function resolveDesktopPackagingPlan({
     }
     windows = { plan: windowsPlan, isccPath, sdk: resolveWindowsSdkFn(windowsPlan, env, arch) };
   }
-  let linux = null;
-  if (linuxPlan) {
-    const hasDebTool = hasDpkgDebFn();
-    if (linuxPlan.requireDeb && !hasDebTool) {
-      throw new Error('dpkg-deb is required for stamped Linux release packaging');
-    }
-    if (linuxPlan.requireShlibDeps && !hasDpkgShlibDepsFn()) {
-      throw new Error('dpkg-shlibdeps is required for stamped Linux release packaging (install dpkg-dev)');
-    }
-    linux = {
-      plan: linuxPlan,
-      archiveName: includeArchive ? linuxPlan.plannedArchiveFilename : null,
-      debFilename: hasDebTool ? linuxPlan.plannedDebFilename : null,
-    };
-  }
-  if (!includeArchive && !windows && !linux?.debFilename) {
-    throw new Error(
-      platform === 'linux'
-        ? 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1 or install dpkg-deb'
-        : 'Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1',
-    );
+  if (macosConfig && !includeArchive) {
+    throw new Error('Desktop packaging has no enabled outputs: set WINDSHARE_DESKTOP_ARCHIVE=1');
   }
 
   return {
@@ -342,9 +326,9 @@ async function packageDesktop(plan) {
       const iconDirectory = join(staging, 'icons');
       const assets = spawnSync(cargo[0], [...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
         '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-        '--linux', linux.plan.identity.appId, iconDirectory], { stdio: 'inherit', env: buildEnv });
+        '--linux', linux.identity.appId, iconDirectory], { stdio: 'inherit', env: buildEnv });
       if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Linux icon rendering failed');
-      await stageLinuxInstaller(staging, linux.plan.identity);
+      await stageLinuxInstaller(staging, linux.identity);
       await normalizeLinuxStagingPermissions(staging);
     }
 
@@ -366,11 +350,11 @@ async function packageDesktop(plan) {
       installerSha256 = await checksums.record(installer);
     }
 
-    if (linux?.debFilename) {
+    if (linux?.deb) {
       deb = await buildDebPackage({
         staging,
         outputDir: outDir,
-        plan: linux.plan,
+        plan: linux.deb,
       });
       debSha256 = await checksums.record(deb);
     }
@@ -396,9 +380,9 @@ async function packageDesktop(plan) {
     } : {}),
     ...(deb ? { deb, debSha256 } : {}),
     ...(linux ? {
-      architecture: linux.plan.identity.debArchitecture,
-      channel: linux.plan.channel,
-      version: linux.plan.identity.version,
+      architecture: linux.identity.debArchitecture,
+      channel: linux.channel,
+      version: linux.identity.version,
     } : {}),
     ...(checksumManifestName ? { checksumManifest: join(outDir, checksumManifestName) } : {}),
   }));
