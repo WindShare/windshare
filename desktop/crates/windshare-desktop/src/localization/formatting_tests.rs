@@ -857,16 +857,19 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 
     let omissions = windshare_host::SourceOmissions {
         count: 2,
-        samples: vec![
+        reason_counts: [
+            ("unrepresentable_name".into(), 1),
+            ("symbolic_link".into(), 1),
+        ]
+        .into(),
+        preview: vec![
             windshare_host::SourceOmission {
                 name: "hidden\u{200B}.txt".into(),
-                reason: "unrepresentable_name".into(),
-                detail: String::new(),
+                cause: windshare_host::SourceOmissionCause::UnrepresentableName,
             },
             windshare_host::SourceOmission {
                 name: "🏴\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}".into(),
-                reason: "symbolic_link".into(),
-                detail: String::new(),
+                cause: windshare_host::SourceOmissionCause::SymbolicLink,
             },
         ],
     };

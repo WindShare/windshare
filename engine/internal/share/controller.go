@@ -18,8 +18,7 @@ type Controller struct {
 	hasRelayStatus   bool
 	finished         bool
 	omittedDirs      map[catalog.DirectoryID]struct{}
-	omittedCount     uint64
-	omittedSamples   []catalog.SourceOmission
+	omissions        SourceOmissionSummary
 	ready            Ready
 	readyErr         error
 	readyDone        chan struct{}

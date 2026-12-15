@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 
+	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/liveshare"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/relayconfig"
@@ -195,23 +196,83 @@ func projectTaskSnapshot(view *Share, current running, state engine.ShareSnapsho
 			Terminal:  state.RelayAvailability.Terminal,
 		}
 	}
-	if state.SourceOmissions != nil && state.SourceOmissions.Count > 0 {
-		samples := make([]SourceOmission, 0, len(state.SourceOmissions.Samples))
-		for _, sample := range state.SourceOmissions.Samples {
-			samples = append(samples, SourceOmission{
-				Name:   sample.Name,
-				Reason: string(sample.Reason),
-				Detail: sample.Detail,
-			})
-		}
-		view.Omissions = &SourceOmissions{
-			Count:   state.SourceOmissions.Count,
-			Samples: samples,
-		}
-	}
+	view.Omissions = projectSourceOmissions(state.SourceOmissions)
 	if state.Result != nil {
 		projectTaskCompletion(view, current, state, state.Result)
 	}
+}
+
+// A denied folder can hide an entire subtree. Prefer actionable failures over
+// incidental links, independent of name order and directory discovery order.
+var omissionPriority = [...]catalog.SourceOmissionReason{
+	catalog.SourceOmissionAccessDenied,
+	catalog.SourceOmissionNameCollision,
+	catalog.SourceOmissionCloudPlaceholder,
+	catalog.SourceOmissionName,
+	catalog.SourceOmissionReparsePoint,
+	catalog.SourceOmissionSymbolicLink,
+	catalog.SourceOmissionSpecialFile,
+}
+
+const maxOmissionPreviewIssues = 2
+
+func projectSourceOmissions(summary *engine.ShareSourceOmissions) *SourceOmissions {
+	if summary == nil || summary.Count == 0 {
+		return nil
+	}
+	result := &SourceOmissions{
+		Count:        summary.Count,
+		ReasonCounts: make(map[string]uint64, len(summary.ReasonCounts)),
+	}
+	for reason, count := range summary.ReasonCounts {
+		result.ReasonCounts[string(reason)] = count
+	}
+	for len(result.Preview) < maxOmissionPreviewIssues {
+		next := nextOmissionExample(summary.Examples, result.Preview)
+		if next == nil {
+			break
+		}
+		result.Preview = append(result.Preview, SourceOmission{
+			Name: next.Name, Reason: string(next.Reason), ConflictingName: next.ConflictingName,
+		})
+	}
+	return result
+}
+
+func nextOmissionExample(examples []catalog.SourceOmission, shown []SourceOmission) *catalog.SourceOmission {
+	var best, repeat *catalog.SourceOmission
+	bestRank := len(omissionPriority)
+	for i := range examples {
+		item := &examples[i]
+		alreadyShown := slices.IndexFunc(shown, func(previous SourceOmission) bool {
+			return previous.Reason == string(item.Reason)
+		})
+		if alreadyShown >= 0 {
+			if repeat == nil && !overlapsExample(shown[alreadyShown], *item) {
+				repeat = item
+			}
+			continue
+		}
+		rank := slices.Index(omissionPriority[:], item.Reason)
+		if best == nil || (rank >= 0 && rank < bestRank) {
+			best = item
+			if rank >= 0 {
+				bestRank = rank
+			}
+		}
+	}
+	return cmp.Or(best, repeat)
+}
+
+// Either member of a collision names the same repair. Avoid counting a
+// shared partner twice when three or more names collide.
+func overlapsExample(previous SourceOmission, item catalog.SourceOmission) bool {
+	if previous.Name == item.Name {
+		return true
+	}
+	return item.Reason == catalog.SourceOmissionNameCollision &&
+		(previous.ConflictingName == item.Name || previous.Name == item.ConflictingName ||
+			previous.ConflictingName == item.ConflictingName)
 }
 
 func projectShareReady(view *Share, current running, ready engine.ShareReady) {

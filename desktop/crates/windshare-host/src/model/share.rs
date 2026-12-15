@@ -1,6 +1,10 @@
 use crate::ConfigFailure;
 use serde::Deserialize;
 
+#[cfg(test)]
+#[path = "share_tests.rs"]
+mod tests;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Share {
     pub operation_id: String,
@@ -233,16 +237,45 @@ pub enum SourceInvalidName {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmission {
     pub name: String,
-    pub reason: String,
-    #[serde(default)]
-    pub detail: String,
+    #[serde(flatten)]
+    pub cause: SourceOmissionCause,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum SourceOmissionCause {
+    AccessDenied,
+    NameCollision {
+        conflicting_name: String,
+    },
+    UnrepresentableName,
+    CloudPlaceholder,
+    SymbolicLink,
+    ReparsePoint,
+    SpecialFile,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmissions {
     pub count: u64,
+    pub reason_counts: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
-    pub samples: Vec<SourceOmission>,
+    pub preview: Vec<SourceOmission>,
+}
+
+impl SourceOmissions {
+    pub fn remaining_count(&self) -> u64 {
+        // A conflict occupies one preview slot but identifies two skipped items.
+        self.preview.iter().fold(self.count, |remaining, item| {
+            let represented = match item.cause {
+                SourceOmissionCause::NameCollision { .. } => 2,
+                _ => 1,
+            };
+            remaining.saturating_sub(represented)
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

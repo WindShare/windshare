@@ -559,7 +559,7 @@ func TestCloudPlaceholderFailurePreservesPathAndOmissionRecordRedactsNames(t *te
 		},
 		Samples: []catalog.SourceOmission{
 			{Name: "secret-cloud.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
-			{Name: "Report.txt", Reason: catalog.SourceOmissionNameCollision, Detail: `collides with sibling "report.txt"`},
+			catalog.NewSiblingCollisionOmission("Report.txt", "report.txt"),
 		},
 	}}
 	record := event.DiagnosticRecord()

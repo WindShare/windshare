@@ -11,7 +11,8 @@ pub use receive::{
 pub use share::{
     BlockingReason, Completion, CreationBlock, Failure, Outcome, RecoveryAction, RelayAvailability,
     RelayStatus, SelectedRoot, Selection, SelectionCollision, Share, ShareAuthorization,
-    ShareState, SourceInvalidName, SourceOmission, SourceOmissions, StopReason,
+    ShareState, SourceInvalidName, SourceOmission, SourceOmissionCause, SourceOmissions,
+    StopReason,
 };
 
 use crate::Setup;

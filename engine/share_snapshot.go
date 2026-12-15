@@ -18,8 +18,11 @@ const (
 // ShareSourceOmissions retains the cumulative count and bounded examples of
 // entries skipped across directories discovered so far during a share.
 type ShareSourceOmissions struct {
-	Count   uint64
-	Samples []catalog.SourceOmission
+	Count uint64
+	// ReasonCounts includes unsampled entries. Examples are bounded across
+	// the whole share and carry no presentation priority.
+	ReasonCounts catalog.SourceOmissionCounts
+	Examples     []catalog.SourceOmission
 }
 
 // ShareSnapshot separates retained startup from lifecycle and current relay
@@ -97,8 +100,9 @@ func (current *ShareTask) controllerSnapshot() ShareSnapshot {
 	}
 	if omissions, hasOmissions := current.controller.SourceOmissions(); hasOmissions {
 		snapshot.SourceOmissions = &ShareSourceOmissions{
-			Count:   omissions.Count,
-			Samples: omissions.Samples,
+			Count:        omissions.Count,
+			ReasonCounts: omissions.ReasonCounts,
+			Examples:     omissions.Examples,
 		}
 	}
 	return snapshot

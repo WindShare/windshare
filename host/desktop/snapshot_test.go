@@ -223,8 +223,9 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 			Startup: engine.ShareReadyReached,
 			Ready:   engine.ShareReady{Capability: capability, Frontend: "https://ws.example"},
 			SourceOmissions: &engine.ShareSourceOmissions{
-				Count: 2,
-				Samples: []catalog.SourceOmission{
+				Count:        2,
+				ReasonCounts: catalog.SourceOmissionCounts{catalog.SourceOmissionCloudPlaceholder: 2},
+				Examples: []catalog.SourceOmission{
 					{Name: "cloud-only.docx", Reason: catalog.SourceOmissionCloudPlaceholder},
 				},
 			},
@@ -236,8 +237,9 @@ func TestProjectTaskProjectsStructuredFailuresCollisionsRuntimeErrorsAndOmission
 		t.Fatalf("runtime failure = %+v", runtimeView.Error)
 	}
 	if runtimeView.Omissions == nil || runtimeView.Omissions.Count != 2 ||
-		len(runtimeView.Omissions.Samples) != 1 || runtimeView.Omissions.Samples[0].Name != "cloud-only.docx" ||
-		runtimeView.Omissions.Samples[0].Reason != string(catalog.SourceOmissionCloudPlaceholder) {
+		runtimeView.Omissions.ReasonCounts["cloud_placeholder"] != 2 ||
+		len(runtimeView.Omissions.Preview) != 1 || runtimeView.Omissions.Preview[0].Name != "cloud-only.docx" ||
+		runtimeView.Omissions.Preview[0].Reason != string(catalog.SourceOmissionCloudPlaceholder) {
 		t.Fatalf("omissions projection = %+v", runtimeView.Omissions)
 	}
 }
@@ -649,5 +651,52 @@ func TestEngineFailureSeparatesMidTransferNoSpaceFromDestinationBindingWireValue
 	if bindFailure.EngineCode != "destination_binding_failed" || bindFailure.DestinationBinding != "no_space" {
 		t.Fatalf("bind-time no-space wire failure = %+v, want engine_code=%q destination_binding=%q",
 			bindFailure, "destination_binding_failed", "no_space")
+	}
+}
+
+func TestProjectSourceOmissionsPreservesRepairsAcrossDiscoveryOrders(t *testing.T) {
+	first := catalog.NewSiblingCollisionOmission("STRASSE.txt", "Stra\u00dfe.txt")
+	partner := catalog.NewSiblingCollisionOmission("Stra\u00dfe.txt", "STRASSE.txt")
+	link := catalog.SourceOmission{Name: "tools", Reason: catalog.SourceOmissionSymbolicLink}
+	denied := catalog.SourceOmission{Name: "Z-photos", Reason: catalog.SourceOmissionAccessDenied}
+	for _, examples := range [][]catalog.SourceOmission{
+		{first, partner, link, denied},
+		{link, denied, first, partner},
+	} {
+		omissions := projectSourceOmissions(&engine.ShareSourceOmissions{
+			Count: 103, Examples: examples,
+			ReasonCounts: catalog.SourceOmissionCounts{
+				first.Reason: 2, link.Reason: 100, denied.Reason: 1,
+			},
+		})
+		if omissions.Count != 103 || omissions.ReasonCounts[string(link.Reason)] != 100 ||
+			len(omissions.Preview) != 2 || omissions.Preview[0].Name != denied.Name ||
+			omissions.Preview[1].Name != first.Name || omissions.Preview[1].ConflictingName != partner.Name {
+			t.Fatalf("omissions: %+v", omissions)
+		}
+	}
+	only := projectSourceOmissions(&engine.ShareSourceOmissions{
+		Count: 2, Examples: []catalog.SourceOmission{first, partner},
+		ReasonCounts: catalog.SourceOmissionCounts{first.Reason: 2},
+	})
+	if len(only.Preview) != 1 || only.Preview[0].ConflictingName != partner.Name {
+		t.Fatalf("mirrored collision counted twice: %+v", only)
+	}
+}
+
+func TestOmissionPreviewCountsOnlyDisjointConflicts(t *testing.T) {
+	const collision = catalog.SourceOmissionNameCollision
+	got := projectSourceOmissions(&engine.ShareSourceOmissions{
+		Count: 5, ReasonCounts: catalog.SourceOmissionCounts{collision: 5},
+		Examples: []catalog.SourceOmission{
+			catalog.NewSiblingCollisionOmission("ABC", "abc"),
+			catalog.NewSiblingCollisionOmission("Abc", "ABC"),
+			catalog.NewSiblingCollisionOmission("abc", "ABC"),
+			catalog.NewSiblingCollisionOmission("DEF", "def"),
+			catalog.NewSiblingCollisionOmission("def", "DEF"),
+		},
+	})
+	if len(got.Preview) != 2 || got.Preview[0].Name != "ABC" || got.Preview[1].Name != "DEF" {
+		t.Fatalf("overlapping conflict partners in preview: %+v", got)
 	}
 }

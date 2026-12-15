@@ -13,7 +13,6 @@ use std::{borrow::Cow, fmt::Write as _, time::Duration};
 #[path = "formatting_tests.rs"]
 mod tests;
 
-const MAX_OMISSION_PREVIEW_ITEMS: usize = 2;
 const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 60 * SECONDS_PER_MINUTE;
 const SECONDS_PER_DAY: u64 = 24 * SECONDS_PER_HOUR;
@@ -289,7 +288,7 @@ impl Language {
             ),
             Self::SimplifiedChinese => format!("目前已跳过 {count} 项"),
         };
-        if omissions.samples.is_empty() {
+        if omissions.preview.is_empty() {
             return header;
         }
         let separator = match self {
@@ -297,54 +296,52 @@ impl Language {
             Self::SimplifiedChinese => "、",
         };
         let examples: Vec<String> = omissions
-            .samples
+            .preview
             .iter()
-            .take(MAX_OMISSION_PREVIEW_ITEMS)
-            .map(|sample| {
-                let name = if sample.reason == "unrepresentable_name" {
-                    sanitize_invalid_catalog_name(&sample.name)
-                } else {
-                    sanitize_display_text(&sample.name)
-                };
-                let reason = self.omission_reason_label(&sample.reason);
-                match self {
-                    Self::English => format!("{name} ({reason})"),
-                    Self::SimplifiedChinese => format!("{name}（{reason}）"),
-                }
-            })
+            .map(|example| self.omission_example(example))
             .collect();
-        let shown = u64::try_from(examples.len()).unwrap_or(u64::MAX);
-        let remaining = count.saturating_sub(shown);
+        let remaining = omissions.remaining_count();
         let mut notice = format!("{header} · {}", examples.join(separator));
         if remaining > 0 {
             match self {
                 Self::English => {
                     let _ = write!(notice, ", +{remaining} more");
                 }
-                Self::SimplifiedChinese => notice.push('等'),
+                Self::SimplifiedChinese => {
+                    let _ = write!(notice, "，另有 {remaining} 项");
+                }
             }
         }
         notice
     }
 
-    fn omission_reason_label(self, reason: &str) -> &'static str {
-        match (self, reason) {
-            (Self::English, "cloud_placeholder") => "cloud-only",
-            (Self::SimplifiedChinese, "cloud_placeholder") => "仅存云端",
-            (Self::English, "symbolic_link") => "symbolic link",
-            (Self::SimplifiedChinese, "symbolic_link") => "符号链接",
-            (Self::English, "reparse_point") => "reparse point",
-            (Self::SimplifiedChinese, "reparse_point") => "重解析点",
-            (Self::English, "special_file") => "special file",
-            (Self::SimplifiedChinese, "special_file") => "特殊文件",
-            (Self::English, "unrepresentable_name") => "unsupported name",
-            (Self::SimplifiedChinese, "unrepresentable_name") => "名称不受支持",
-            (Self::English, "name_collision") => "name conflict",
-            (Self::SimplifiedChinese, "name_collision") => "名称冲突",
-            (Self::English, "access_denied") => "access denied",
-            (Self::SimplifiedChinese, "access_denied") => "无访问权限",
-            (Self::English, _) => "unavailable",
-            (Self::SimplifiedChinese, _) => "暂不可用",
+    fn omission_example(self, example: &windshare_host::SourceOmission) -> String {
+        use windshare_host::SourceOmissionCause as Cause;
+
+        let name = if matches!(example.cause, Cause::UnrepresentableName) {
+            sanitize_invalid_catalog_name(&example.name)
+        } else {
+            sanitize_display_text(&example.name)
+        };
+        let (english, chinese) = match &example.cause {
+            Cause::NameCollision { conflicting_name } => {
+                let other = sanitize_display_text(conflicting_name);
+                return match self {
+                    Self::English => format!("“{name}” and “{other}” (name conflict)"),
+                    Self::SimplifiedChinese => format!("“{name}”与“{other}”名称冲突"),
+                };
+            }
+            Cause::AccessDenied => ("access denied", "无访问权限"),
+            Cause::CloudPlaceholder => ("cloud-only", "仅存云端"),
+            Cause::SymbolicLink => ("symbolic link", "符号链接"),
+            Cause::ReparsePoint => ("reparse point", "重解析点"),
+            Cause::SpecialFile => ("special file", "特殊文件"),
+            Cause::UnrepresentableName => ("unsupported name", "名称不受支持"),
+            Cause::Unknown => ("unavailable", "不可用"),
+        };
+        match self {
+            Self::English => format!("{name} ({english})"),
+            Self::SimplifiedChinese => format!("{name}（{chinese}）"),
         }
     }
 

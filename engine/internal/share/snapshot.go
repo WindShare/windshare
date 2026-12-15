@@ -1,6 +1,7 @@
 package share
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/windshare/windshare/connectivity/relayset"
@@ -13,8 +14,9 @@ const maxShareOmissionExamples = 16
 // SourceOmissionSummary aggregates skipped source items across committed
 // directories discovered so far for authoritative snapshot projection.
 type SourceOmissionSummary struct {
-	Count   uint64
-	Samples []catalog.SourceOmission
+	Count        uint64
+	ReasonCounts catalog.SourceOmissionCounts
+	Examples     []catalog.SourceOmission
 }
 
 // Startup never waits and retains failure as well as successful first readiness.
@@ -66,36 +68,43 @@ func (c *Controller) RecordSourceOmissions(summary catalog.SourceOmissions) bool
 		}
 		c.omittedDirs[summary.Directory] = struct{}{}
 	}
-	if summary.Count > ^uint64(0)-c.omittedCount {
-		c.omittedCount = ^uint64(0)
-	} else {
-		c.omittedCount += summary.Count
-	}
-	c.addOmissionExamples(summary.Samples)
+	c.omissions.add(summary)
 	return true
 }
 
-// Short previews read only the beginning of this slice. Keep the first example
-// of each cause ahead of repeats, including causes found in later directories.
-func (c *Controller) addOmissionExamples(samples []catalog.SourceOmission) {
+func addOmittedCount(total, additional uint64) uint64 {
+	return total + min(additional, ^uint64(0)-total)
+}
+
+func (s *SourceOmissionSummary) add(summary catalog.SourceOmissions) {
+	s.Count = addOmittedCount(s.Count, summary.Count)
+	if s.ReasonCounts == nil && len(summary.ReasonCounts) != 0 {
+		s.ReasonCounts = make(catalog.SourceOmissionCounts)
+	}
+	for reason, count := range summary.ReasonCounts {
+		s.ReasonCounts[reason] = addOmittedCount(s.ReasonCounts[reason], count)
+	}
+
+	// Keep one representative per cause before repeats so a late cause
+	// can evict a repeat without erasing evidence of an earlier one.
 	seen := make(map[catalog.SourceOmissionReason]bool)
-	for _, sample := range c.omittedSamples {
+	for _, sample := range s.Examples {
 		seen[sample.Reason] = true
 	}
-	for _, sample := range samples {
+	for _, sample := range summary.Samples {
 		if seen[sample.Reason] {
-			if len(c.omittedSamples) < maxShareOmissionExamples {
-				c.omittedSamples = append(c.omittedSamples, sample)
+			if len(s.Examples) < maxShareOmissionExamples {
+				s.Examples = append(s.Examples, sample)
 			}
 			continue
 		}
 		if len(seen) == maxShareOmissionExamples {
 			break
 		}
-		if len(c.omittedSamples) == maxShareOmissionExamples {
-			c.omittedSamples = c.omittedSamples[:maxShareOmissionExamples-1]
+		if len(s.Examples) == maxShareOmissionExamples {
+			s.Examples = s.Examples[:maxShareOmissionExamples-1]
 		}
-		c.omittedSamples = slices.Insert(c.omittedSamples, len(seen), sample)
+		s.Examples = slices.Insert(s.Examples, len(seen), sample)
 		seen[sample.Reason] = true
 	}
 }
@@ -105,11 +114,12 @@ func (c *Controller) addOmissionExamples(samples []catalog.SourceOmission) {
 func (c *Controller) SourceOmissions() (SourceOmissionSummary, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.omittedCount == 0 {
+	if c.omissions.Count == 0 {
 		return SourceOmissionSummary{}, false
 	}
 	return SourceOmissionSummary{
-		Count:   c.omittedCount,
-		Samples: slices.Clone(c.omittedSamples),
+		Count:        c.omissions.Count,
+		ReasonCounts: maps.Clone(c.omissions.ReasonCounts),
+		Examples:     slices.Clone(c.omissions.Examples),
 	}, true
 }

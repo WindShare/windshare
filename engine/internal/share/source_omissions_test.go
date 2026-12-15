@@ -88,11 +88,11 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 		t.Fatalf("notifications = %d, want 2", notifications)
 	}
 	summary, ok := controller.SourceOmissions()
-	if !ok || summary.Count != uint64(2+len(manySamples)) || len(summary.Samples) != maxShareOmissionExamples {
+	if !ok || summary.Count != uint64(2+len(manySamples)) || len(summary.Examples) != maxShareOmissionExamples {
 		t.Fatalf("summary = %+v (ok=%v)", summary, ok)
 	}
-	if summary.Samples[0].Name != "a.docx" || summary.Samples[0].Reason != catalog.SourceOmissionCloudPlaceholder {
-		t.Fatalf("first sample = %+v", summary.Samples[0])
+	if summary.Examples[0].Name != "a.docx" || summary.Examples[0].Reason != catalog.SourceOmissionCloudPlaceholder {
+		t.Fatalf("first sample = %+v", summary.Examples[0])
 	}
 }
 
@@ -145,12 +145,12 @@ func TestControllerFinishReleasesOmittedDirIndexAndFreezesSummary(t *testing.T) 
 		t.Fatalf("late omissions triggered notifications: got %d, want 1", notifications)
 	}
 	summary, ok := controller.SourceOmissions()
-	if !ok || summary.Count != 2 || len(summary.Samples) != 1 || summary.Samples[0].Name != "a.docx" {
+	if !ok || summary.Count != 2 || len(summary.Examples) != 1 || summary.Examples[0].Name != "a.docx" {
 		t.Fatalf("terminal omission summary mutated: %+v (ok=%v)", summary, ok)
 	}
 }
 
-func TestOmissionPreviewPrioritizesDistinctReasonsAcrossDirectories(t *testing.T) {
+func TestOmissionExamplesPreserveDistinctReasonsAcrossDirectories(t *testing.T) {
 	collision := catalog.NewSiblingCollisionOmission("A", "a")
 	partner := catalog.NewSiblingCollisionOmission("a", "A")
 	denied := catalog.SourceOmission{Name: "z-important", Reason: catalog.SourceOmissionAccessDenied}
@@ -173,9 +173,51 @@ func TestOmissionPreviewPrioritizesDistinctReasonsAcrossDirectories(t *testing.T
 			})
 		}
 		preview, ok := controller.SourceOmissions()
-		if !ok || len(preview.Samples) != len(samples) || preview.Samples[0] != collision ||
-			preview.Samples[1] != denied || preview.Samples[2] != partner || samples[1] != partner {
+		if !ok || len(preview.Examples) != len(samples) || preview.Examples[0] != collision ||
+			preview.Examples[1] != denied || preview.Examples[2] != partner || samples[1] != partner {
 			t.Fatalf("later=%v preview=%+v source=%+v", later, preview, samples)
 		}
+	}
+}
+
+func TestOmissionCountsIncludeUnsampledItemsAndFreezeWithExamples(t *testing.T) {
+	c := NewController()
+	const denied = catalog.SourceOmissionAccessDenied
+	const link = catalog.SourceOmissionSymbolicLink
+	first := catalog.SourceOmissions{
+		Directory: catalog.DirectoryID{1}, Count: 120,
+		ReasonCounts: catalog.SourceOmissionCounts{link: 118, denied: 2},
+		Samples:      []catalog.SourceOmission{{Name: "photos", Reason: denied}},
+	}
+	c.RecordSourceOmissions(first)
+	c.RecordSourceOmissions(first)
+	first.ReasonCounts[denied] = 0
+	before, _ := c.SourceOmissions()
+	before.ReasonCounts[link] = 0
+	before.Examples[0].Name = "mutated"
+	c.RecordSourceOmissions(catalog.SourceOmissions{
+		Directory: catalog.DirectoryID{2}, Count: 17,
+		ReasonCounts: catalog.SourceOmissionCounts{denied: 17},
+	})
+	c.finish(nil)
+	got, ok := c.SourceOmissions()
+	if !ok || got.Count != 137 || got.ReasonCounts[link] != 118 || got.ReasonCounts[denied] != 19 ||
+		len(got.Examples) != 1 || got.Examples[0].Name != "photos" {
+		t.Fatalf("terminal omissions = %+v", got)
+	}
+}
+
+func TestOmissionTotalsSaturateIndependently(t *testing.T) {
+	const reason = catalog.SourceOmissionCloudPlaceholder
+	const limit = ^uint64(0)
+	c := NewController()
+	for _, count := range []uint64{limit - 1, 2} {
+		c.RecordSourceOmissions(catalog.SourceOmissions{
+			Count: count, ReasonCounts: catalog.SourceOmissionCounts{reason: count},
+		})
+	}
+	got, _ := c.SourceOmissions()
+	if got.Count != limit || got.ReasonCounts[reason] != limit {
+		t.Fatalf("wrapped omission counts: %+v", got)
 	}
 }
