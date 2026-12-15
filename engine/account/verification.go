@@ -99,6 +99,9 @@ func (service *Service) scheduleDeliveryExpiryLocked(next Challenge) {
 	})
 }
 
+// An unsaved replacement or retirement is known only to this process.
+// After restart the authority may reject the last saved challenge, but
+// clearing it on startup would also discard valid codes.
 type retainedVerification struct {
 	base   verification
 	origin commandTrace

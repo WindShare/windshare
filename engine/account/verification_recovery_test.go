@@ -145,6 +145,59 @@ func TestResumeBeforeIssuancePreservesDeliveredCode(t *testing.T) {
 	}
 }
 
+func TestUnsavedProfileResendRequiresExplicitRecoveryAfterRestart(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	ctx := t.Context()
+	original := previousDevice(issued)
+	original.PendingEmail = profileDelivery(cfg, "original", 1)
+	replacement := profileDelivery(cfg, "replacement", 2)
+	replacement.Address = original.PendingEmail.Address
+	store := &toggleWriteStore{Store: &MemoryStore{record: original}, full: true}
+	cfg.Store = store
+	var deliveries, attempts int
+	cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/v1/accounts/profile/email":
+			deliveries++
+			return accountReply(t, http.StatusOK, replacement), nil
+		case "/v1/accounts/profile/email/verify":
+			attempts++
+			return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_rejected"}), nil
+		default:
+			t.Fatalf("unexpected request %s", req.URL.Path)
+			return nil, nil
+		}
+	})
+	s := testService(t, cfg)
+	before, _ := s.Snapshot()
+	err := s.RequestProfileEmail(ctx, before.Account, replacement.Address)
+	pending, _ := s.Snapshot()
+	if !errors.Is(err, syscall.ENOSPC) || pending.PendingEmail != replacement {
+		t.Fatalf("replacement lost before restart: %v", err)
+	}
+	s.Close()
+
+	// A new process cannot infer a missed delivery from the saved revision.
+	// Only an explicit attempt may consult the authority about the saved code.
+	store.full = false
+	reopened := testService(t, cfg)
+	if err := reopened.commitLogin(ctx, original, "alice", issued); err != nil {
+		t.Fatal(err)
+	}
+	if deliveries != 1 || attempts != 0 {
+		t.Fatal("restart or login replayed the email workflow")
+	}
+	err = reopened.ConfirmProfileEmail(ctx, before.Account, original.PendingEmail.Challenge.ID, "old")
+	after, _ := reopened.Snapshot()
+	receipt := ResolveCommandFailure(err, after)
+	if receipt.Code != FailureEmailCodeRejected || receipt.Recovery != RequestEmailCode || after.PendingEmail != (PendingEmail{}) {
+		t.Fatalf("stale delivery remained actionable: %+v", receipt)
+	}
+	if deliveries != 1 || attempts > 1 {
+		t.Fatalf("unexpected replay: deliveries=%d attempts=%d", deliveries, attempts)
+	}
+}
+
 func TestTerminalProfileRefusalRetiresOnlyTheSubmittedDelivery(t *testing.T) {
 	for _, mode := range []string{"saved", "full", "replaced"} {
 		t.Run(mode, func(t *testing.T) {

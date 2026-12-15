@@ -142,6 +142,16 @@ func TestLoginPublicationDeterminesRecoveryAndShareAttribution(t *testing.T) {
 	}
 }
 
+func (s *publicationStore) failReadback(installed bool) {
+	s.publish = func(ctx context.Context, path string, data []byte) (statefile.Publication, error) {
+		s.readErr = ErrUnreadableState
+		if installed {
+			return publishWithFailure(statefile.ReplacementUnknown)(ctx, path, data)
+		}
+		return statefile.ReplacementUnknown, syscall.EIO
+	}
+}
+
 func TestLoginUnconfirmedUntilStoreReadable(t *testing.T) {
 	for _, installed := range []bool{false, true} {
 		cfg, a := accountFixture(t)
@@ -149,13 +159,7 @@ func TestLoginUnconfirmedUntilStoreReadable(t *testing.T) {
 		ctx := t.Context()
 		previous := cachedRecord(a)
 		store := publicationFixture(t, previous)
-		store.publish = func(ctx context.Context, path string, data []byte) (statefile.Publication, error) {
-			store.readErr = ErrUnreadableState
-			if installed {
-				return publishWithFailure(statefile.ReplacementUnknown)(ctx, path, data)
-			}
-			return statefile.ReplacementUnknown, syscall.EIO
-		}
+		store.failReadback(installed)
 		cfg.Store = store
 		s := testService(t, cfg)
 		existing := s.NewShareAuthorization(ctx)
@@ -195,6 +199,48 @@ func TestLoginUnconfirmedUntilStoreReadable(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	}
+}
+
+func TestExternalLoginSupersedesUnconfirmedSwitch(t *testing.T) {
+	cfg, pending := accountFixture(t)
+	external := otherAccount(t, cfg, pending)
+	ctx := t.Context()
+	store := publicationFixture(t, Record{})
+	cfg.Store = store
+	desktop := testService(t, cfg)
+	id := desktop.retainLogin(ctx, Record{}, "alice", pending)
+	store.failReadback(false)
+	err := desktop.CompleteLogin(ctx, id)
+	unknown, _ := desktop.Snapshot()
+	if receipt := ResolveCommandFailure(err, unknown); receipt.Storage.Kind != StorageCommitUnknown || unknown.PendingLogin.ID != "" {
+		t.Fatalf("unexpected recovery during failed readback: %+v", receipt)
+	}
+	waiting := desktop.NewShareAuthorization(ctx)
+	defer waiting.Close()
+
+	// The failed readback released the writer lock. A second process can
+	// commit a different login before the desktop can read the file again.
+	cfg.Store = store.FileStore
+	cli := testService(t, cfg)
+	if err := cli.commitLogin(ctx, Record{}, "bob", external); err != nil {
+		t.Fatal(err)
+	}
+	store.readErr, store.publish = nil, statefile.Publish
+	if err := desktop.ReloadSelection(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := desktop.Snapshot()
+	if after.State != Ready || after.PendingLogin.ID != "" || after.Account != cachedRecord(external).selectionKey().account {
+		t.Fatal("reload did not retire the superseded login")
+	}
+	if err := desktop.CompleteLogin(ctx, id); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("stale completion: %v", err)
+	}
+	requireBearer(t, &Source{share: waiting, address: "primary"}, external.Ticket)
+	saved, err := store.Load(ctx)
+	if err != nil || !saved.sameDevice(cachedRecord(external)) {
+		t.Fatalf("external login lost after stale completion: %v", err)
 	}
 }
 
@@ -266,10 +312,7 @@ func loginPublicationReceipt(t *testing.T, unreadable bool) CommandFailure {
 	store := publicationFixture(t, initial)
 	store.publish = publishWithFailure(statefile.DurabilityUncertain)
 	if unreadable {
-		store.publish = func(context.Context, string, []byte) (statefile.Publication, error) {
-			store.readErr = ErrUnreadableState
-			return statefile.ReplacementUnknown, syscall.EIO
-		}
+		store.failReadback(false)
 	}
 	cfg.Store = store
 	s := testService(t, cfg)

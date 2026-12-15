@@ -13,13 +13,15 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
+func TestShareAuthorizationDuringUncertainProfileEdit(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		delay time.Duration
+		name   string
+		cached bool
+		delay  time.Duration
 	}{
-		{"previous profile", outcomeCheckTimeout / 2},
-		{"renewal outlives check", outcomeCheckTimeout + time.Second},
+		{"cached ticket", true, outcomeCheckTimeout / 2},
+		{"previous profile", false, outcomeCheckTimeout / 2},
+		{"renewal outlives check", false, outcomeCheckTimeout + time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config, issued := accountFixture(t)
@@ -31,12 +33,16 @@ func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
 				config.Diagnostics = stream.Sink()
 				issued.Profile = Profile{Revision: 1, Nickname: Nickname{Value: "Original"}}
 				record := cachedRecord(issued)
-				record.Ticket, record.Profile = "", issued.Profile
+				record.Profile = issued.Profile
+				if !tc.cached {
+					record.Ticket = ""
+				}
 				config.Store = &MemoryStore{record: record}
-				var requests atomic.Int32
+				var edits, requests atomic.Int32
 				config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
 					switch req.URL.Path {
 					case "/v1/accounts/profile/nickname":
+						edits.Add(1)
 						return nil, context.DeadlineExceeded
 					case ticketPath:
 						requests.Add(1)
@@ -62,10 +68,16 @@ func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
 				if requests.Load() != 1 {
 					t.Fatal("missing profile lookup")
 				}
+				shareStart := time.Now()
 				share := s.NewShareAuthorization(t.Context())
 				defer share.Close()
 				source := share.Source("primary")
-				if auth := source.ReserveRegistrationAuthorization(); auth.State != serviceauthority.AdmissionExpired {
+				if tc.cached {
+					requireBearer(t, source, issued.Ticket)
+					if elapsed := time.Since(shareStart); elapsed != 0 {
+						t.Fatalf("cached share waited %v for profile recovery", elapsed)
+					}
+				} else if auth := source.ReserveRegistrationAuthorization(); auth.State != serviceauthority.AdmissionExpired {
 					t.Fatalf("unexpected initial authorization: %s", auth.State.Name())
 				}
 				err := <-done
@@ -74,8 +86,8 @@ func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
 				}
 				time.Sleep(tc.delay - time.Since(start))
 				synctest.Wait()
-				if requests.Load() != 1 {
-					t.Fatalf("renewal issued %d ticket requests", requests.Load())
+				if edits.Load() != 1 || requests.Load() != 1 {
+					t.Fatalf("profile edits=%d ticket lookups=%d, want one each", edits.Load(), requests.Load())
 				}
 				requireBearer(t, source, issued.Ticket)
 				after, _ := s.Snapshot()
