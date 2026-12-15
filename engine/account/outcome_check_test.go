@@ -10,13 +10,18 @@ import (
 	"time"
 )
 
-func requireTicketCheck(t *testing.T, req *http.Request, secret string) {
+func requireTicketRequest(t *testing.T, req *http.Request, secret string) {
 	t.Helper()
 	body, err := io.ReadAll(req.Body)
 	if err != nil || req.URL.Path != ticketPath || string(body) != "{}" ||
 		req.Header.Get("Authorization") != "Bearer "+secret {
 		t.Fatal("expected only a ticket lookup for the original identity")
 	}
+}
+
+func requireTicketCheck(t *testing.T, req *http.Request, secret string) {
+	t.Helper()
+	requireTicketRequest(t, req, secret)
 	deadline, ok := req.Context().Deadline()
 	if !ok || time.Until(deadline) > outcomeCheckTimeout {
 		t.Fatal("lookup exceeded the check budget")
@@ -146,7 +151,7 @@ func TestLostRevocationChecksOnlyTheOriginalDevice(t *testing.T) {
 					t.Fatalf("lost in-memory revocation: %+v", receipt)
 				}
 			case "blocked", "unknown":
-				reason, recovery := denialAccountBlocked, RecoveryAction("")
+				reason, recovery := denialAccountBlocked, CheckDevice
 				if name == "unknown" {
 					reason, recovery = denialCredentials, SignInIfConfigured
 				}

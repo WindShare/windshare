@@ -322,7 +322,7 @@ impl Desktop {
         let busy = self.account_busy(cx);
         let feedback = self.account_inline_feedback(cx);
         let intent = RegistrationIntent::for_view(view);
-        let body = if view.status.state == AccountState::EmailRequired && !intent.is_lookup() {
+        let body = if RegistrationIntent::needs_email(view) {
             let email_page = EmailPurpose::Registration.entry(view);
             column()
                 .gap(px(18.))
@@ -336,7 +336,7 @@ impl Desktop {
                                 .min_w_0()
                                 .gap(px(4.))
                                 .child(theme.heading(locale.text(Text::AccountEmail), 18.))
-                                .child(theme.caption(locale.text(Text::AccountEmailNeeded))),
+                                .child(theme.caption(account_status_summary(view, locale))),
                         ),
                 )
                 .child(

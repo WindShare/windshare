@@ -43,11 +43,8 @@ func (service *Service) editAccount(ctx context.Context, accountID string, opera
 // also be denied because a mailbox is taken or a target belongs to someone else.
 func (service *Service) submitDeviceChange(ctx context.Context, record Record, route string, input, output any, timeout time.Duration) error {
 	err := service.callWithTimeout(ctx, route, record.Credential.Secret, input, output, timeout)
-	if refusal := authorityDenial(err); refusal != nil {
-		switch refusal.code() {
-		case FailureCredentialRevoked, FailureAccountBlocked, FailureInvalidDeviceCredential, FailureUnknownAccount:
-			return service.applyDenial(ctx, record, refusal)
-		}
+	if refusal := authorityDenial(err); refusal != nil && refusal.code() != FailureDenied {
+		return service.applyDenial(ctx, record, refusal)
 	}
 	return err
 }
@@ -100,6 +97,9 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (err err
 	if previous.Credential != nil {
 		return errAlreadyRegistered
 	}
+	if !previous.allowsRegistrationEmail() {
+		return &fault{Kind: "denied", Reason: previous.Denial}
+	}
 	var challenge Challenge
 	if err := service.callWithTimeout(ctx, "/v1/accounts/email", "", struct {
 		Email        string `json:"email"`
@@ -134,6 +134,9 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	}
 	if previous.Credential != nil {
 		return errAlreadyRegistered
+	}
+	if !previous.allowsRegistrationEmail() {
+		return &fault{Kind: "denied", Reason: previous.Denial}
 	}
 	prompt := previous.registrationChallenge()
 	if prompt.Mode == workChallenge {

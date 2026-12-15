@@ -26,7 +26,14 @@ const (
 	WaitForRetry        RecoveryAction = "wait_for_retry"
 )
 
-func (s Snapshot) recovery(issuance issuanceState) RecoveryAction {
+func (s Snapshot) emailRecovery() RecoveryAction {
+	if s.EmailCodePending {
+		return EnterEmailCode
+	}
+	return RequestEmailCode
+}
+
+func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction {
 	var lookup RecoveryAction
 	switch issuance {
 	case issuanceUnknown:
@@ -34,8 +41,23 @@ func (s Snapshot) recovery(issuance issuanceState) RecoveryAction {
 	case issuanceAwaitingSave:
 		lookup = ResumeRegistration
 	}
+	// A blocked registration still needs a way to save a confirmed issuance.
+	// Without a local credential, only a ticket lookup can distinguish an
+	// issued device from a mailbox that needs fresh verification.
+	if s.State == Denied && s.Failure.Code == FailureAccountBlocked {
+		switch {
+		case s.Account != "":
+			return CheckDevice
+		case lookup != "":
+			return lookup
+		case denial == denialUnissuedEmail:
+			return s.emailRecovery()
+		default:
+			return CheckRegistration
+		}
+	}
 	// While setup is unresolved, the same stored proof would otherwise
-	// offer a second verification. Storage and denial states take priority.
+	// offer a second verification.
 	if lookup != "" && s.Account == "" {
 		switch s.State {
 		case EmailRequired, RegistrationRequired, Pending:
@@ -48,10 +70,7 @@ func (s Snapshot) recovery(issuance issuanceState) RecoveryAction {
 	}
 	switch s.State {
 	case EmailRequired:
-		if s.EmailCodePending {
-			return EnterEmailCode
-		}
-		return RequestEmailCode
+		return s.emailRecovery()
 	case Unavailable:
 		if s.Active && !s.RetryAt.IsZero() {
 			return WaitForRetry
@@ -82,8 +101,15 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 		switch receipt.Attempt.Operation {
 		case CommandNickname, CommandConfirmProfileEmail, CommandRevokeCurrent:
 			receipt.Failure = current.Failure
-			receipt.Recovery = current.failureRecovery(current.Failure)
+			receipt.Recovery = current.Recovery
 			return receipt
+		case CommandRegister, CommandVerify:
+			// A previously blocked mailbox can also encounter an unrelated
+			// network failure while submitting a new code.
+			if receipt.Code == current.Failure.Code {
+				receipt.Recovery = current.Recovery
+				return receipt
+			}
 		}
 	}
 	if login, ok := errors.AsType[*loginCommitFailure](err); ok && !receipt.SelectionChanged {
@@ -163,12 +189,19 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 // retry can change which recovery action is still available.
 func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryAction {
 	op := receipt.Attempt.Operation
+	if receipt.Code == FailureAccountBlocked {
+		// Login authenticates its target, which need not be the active account.
+		if op == CommandLogin || current.Failure.Code != FailureAccountBlocked {
+			return ""
+		}
+		return current.Recovery
+	}
 	if receipt.Code == FailureEmailCodeIncorrect {
 		if op == CommandVerify && !current.EmailCodePending || op == CommandConfirmProfileEmail && current.PendingEmail.Challenge.ID == "" {
 			return RequestEmailCode
 		}
 	}
-	if receipt.Code == FailureSetupChanged && current.State == EmailRequired {
+	if receipt.Code == FailureSetupChanged && (current.State == EmailRequired || current.State == Denied) {
 		// Another process may already have delivered the code we need.
 		return current.Recovery
 	}

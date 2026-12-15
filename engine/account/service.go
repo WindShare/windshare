@@ -260,7 +260,7 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 		value.PolicyReason = service.record.Denial
 	}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
-	if proof := service.record.Proof; proof != nil {
+	if proof := service.record.Proof; proof != nil && service.record.allowsRegistrationEmail() {
 		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
 		if value.EmailCodePending {
 			value.registrationCodeID = proof.Challenge.ID
@@ -284,7 +284,7 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 	if pending := service.workflow.login; pending != nil && now.Unix() < int64(pending.issued.ExpiresAt) {
 		value.PendingLogin = pending.snapshot(value)
 	}
-	value.Recovery = value.recovery(service.workflow.issuance)
+	value.Recovery = value.recovery(service.workflow.issuance, service.record.Denial)
 	return value
 }
 

@@ -411,6 +411,28 @@ func TestResumeIssuedAccountFromANewInvocation(t *testing.T) {
 	}
 }
 
+func TestBlockedAccessAdviceFollowsTheAffectedIdentity(t *testing.T) {
+	denied := reply(http.StatusForbidden, `{"kind":"denied","reason":"account_blocked"}`)
+	selected := savedAccount(t)
+	got := runAccount(t, selected, denied, "login", "another", "--password-stdin")
+	if !strings.Contains(got, "blocked") || strings.Contains(got, "account refresh") {
+		t.Fatalf("login target inherited the selected device action: %s", got)
+	}
+	if record, err := selected.Load(t.Context()); err != nil || record.Denial != "" || record.Credential == nil {
+		t.Fatalf("login refusal affected the active device: %v", err)
+	}
+	if got := runAccount(t, selected, denied, "refresh"); !strings.Contains(got, "account refresh") {
+		t.Fatalf("missing device recovery: %s", got)
+	}
+	setup := &account.MemoryStore{}
+	for _, op := range []string{"register", "status", "resume"} {
+		got := runAccount(t, setup, denied, op)
+		if !strings.Contains(got, "blocked") || !strings.Contains(got, "account resume") {
+			t.Fatalf("%s lost the refusal or its lookup: %s", op, got)
+		}
+	}
+}
+
 func TestNamedAccountRecoveryAfterRevocation(t *testing.T) {
 	store := savedAccount(t)
 	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {

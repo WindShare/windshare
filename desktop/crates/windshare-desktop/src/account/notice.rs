@@ -7,8 +7,8 @@ use crate::{
 };
 use gpui::{Div, prelude::*, px};
 use windshare_host::{
-    AccountFailureCode, AccountRecovery, AccountState, AccountStatus, AccountView, Allowance,
-    ConfigFailure, ConfigFailureKind, ShareAuthorization,
+    AccountRecovery, AccountState, AccountStatus, AccountView, Allowance, ConfigFailure,
+    ConfigFailureKind, ShareAuthorization,
 };
 use windshare_ui::{Button, ButtonStyle, Icon, Theme, row};
 
@@ -67,7 +67,7 @@ const fn should_show_account_notice(
 pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
     let value = &view.status;
     let intent = RegistrationIntent::for_view(view);
-    if intent.is_lookup() {
+    if intent.is_lookup() && value.state != AccountState::Denied {
         return locale.text(intent.detail()).to_owned();
     }
     if value.state == AccountState::StorageError
@@ -120,7 +120,6 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Option<Button> {
         let recovery = view.status.recovery;
-        let code = view.status.failure.map(|issue| issue.code);
         if super::rate_limit_retry_scheduled(view) {
             return None;
         }
@@ -137,9 +136,9 @@ impl Desktop {
                 cx,
             )
         } else {
-            let label = match (recovery, code) {
-                (Some(AccountRecovery::WaitForRetry), _) => Text::AccountRetryNow,
-                (_, Some(AccountFailureCode::AccountBlocked)) => Text::AccountCheckAccess,
+            let label = match recovery {
+                Some(AccountRecovery::WaitForRetry) => Text::AccountRetryNow,
+                Some(AccountRecovery::CheckDevice) => Text::AccountCheckAccess,
                 _ => Text::RetryConnection,
             };
             Button::new("retry-account", language(cx).text(label))

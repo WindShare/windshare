@@ -26,6 +26,15 @@ impl RegistrationIntent {
         }
     }
 
+    // A fresh verification can be required while relay access remains blocked.
+    pub(super) const fn needs_email(view: &AccountView) -> bool {
+        view.status.account.is_empty()
+            && matches!(
+                view.status.recovery,
+                Some(AccountRecovery::RequestEmailCode | AccountRecovery::EnterEmailCode)
+            )
+    }
+
     pub(super) const fn is_lookup(self) -> bool {
         matches!(self, Self::Check | Self::Finish)
     }

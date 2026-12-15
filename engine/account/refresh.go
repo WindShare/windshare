@@ -132,9 +132,9 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 		return
 	}
 	schedule.storeFailures = 0
-	// A different process can still install a new credential. Keep reading
-	// the shared selection, but never renew a permanently revoked device.
-	if record.Denial == denialCredentialRevoked {
+	// A different process can still install a new credential. Restricted
+	// setups require an explicit check, never another automatic registration.
+	if !record.allowsBackgroundRefresh() {
 		*schedule = refreshSchedule{retry: MinimumRetry}
 		return
 	}
@@ -194,13 +194,14 @@ func (service *Service) scheduleNextRefresh(schedule *refreshSchedule, record Re
 	// schedule. A rejected request can also have written a denial.
 	if err != nil && (remoteOutcome(err) != Confirmed || !writeApplied(err)) {
 		issue := DescribeFailure(err)
-		if issue.Code == FailureCredentialRevoked {
+		refusal := authorityDenial(err)
+		if issue.Code == FailureCredentialRevoked || record.Credential == nil && refusal != nil {
 			*schedule = refreshSchedule{retry: MinimumRetry}
 			service.transition(service.ctx, record, Denied, issue, time.Time{})
 			return
 		}
 		state, delay := Unavailable, rateLimitDelay(schedule.retry, err)
-		if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" {
+		if refusal != nil {
 			state, delay = Denied, MaximumRetry
 		}
 		schedule.retry = min(schedule.retry*2, MaximumRetry)
@@ -324,10 +325,10 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
 	var record Record
+	op := CommandRefresh
 	defer func() {
-		op := CommandRefresh
-		if record.Credential == nil && record.SetupSecret != "" && remoteOutcome(err) != NotSubmitted {
-			op = CommandRegister
+		if op == CommandRegister && remoteOutcome(err) == NotSubmitted {
+			op = CommandRefresh
 		}
 		err = op.bindFailure(record, err)
 		if service.config.Diagnostics.Enabled() {
@@ -346,6 +347,16 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 	record, err = service.syncRecord(ctx)
 	if err != nil {
 		return "", err
+	}
+	if record.Credential == nil && record.Denial != "" {
+		op = CommandResume
+		if err := service.checkRegistration(ctx, record); err != nil {
+			return "", err
+		}
+		return RefreshSucceeded, nil
+	}
+	if record.Credential == nil {
+		op = CommandRegister
 	}
 	return service.refreshRecord(ctx, record)
 }
@@ -378,9 +389,6 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 		return RefreshSucceeded, nil
 	}
 	service.transitionPrompt(ctx, record, proof.Challenge)
-	if record.Denial != "" {
-		return "", &fault{Kind: "denied", Reason: record.Denial}
-	}
 	if proof.Challenge.Mode == emailChallenge {
 		if proof.Challenge.HasEmailCode(service.config.Now()) {
 			return RefreshNeedsEmailCode, nil
@@ -483,13 +491,6 @@ func (service *Service) lookupTicket(ctx context.Context, record Record, timeout
 
 func (service *Service) requestTicket(ctx context.Context, record Record) error {
 	result, err := service.lookupTicket(ctx, record, RequestTimeout)
-	if record.Credential == nil {
-		// A recovery lookup before issuance must leave the live verification
-		// intact. There is no device credential to mark as denied yet.
-		if remote, ok := errors.AsType[*fault](err); ok && remote.code() == FailureInvalidDeviceCredential {
-			return Rejected.failure(errSetupChanged)
-		}
-	}
 	return service.finishIssuance(ctx, record, result, err)
 }
 

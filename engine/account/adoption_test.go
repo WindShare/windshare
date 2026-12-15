@@ -169,12 +169,14 @@ func TestRefreshOnceReportsDenialWithCachedSetupChallenge(t *testing.T) {
 		Denial:      "account_blocked",
 		Proof:       &Proof{Challenge: Challenge{Mode: emailChallenge, ExpiresAt: uint64(config.Now().Add(time.Minute).Unix())}},
 	}}
-	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
-		t.Fatal("live setup challenge should be evaluated from the store")
-		return nil, nil
+	calls := 0
+	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		requireTicketRequest(t, req, response.Secret)
+		return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialAccountBlocked}), nil
 	})
 	service := testService(t, config)
-	if outcome, err := service.RefreshOnce(t.Context()); outcome != "" || err == nil || DescribeFailure(err).Code != FailureAccountBlocked {
+	if outcome, err := service.RefreshOnce(t.Context()); calls != 1 || outcome != "" || remoteOutcome(err) != Rejected || DescribeFailure(err).Code != FailureAccountBlocked {
 		t.Fatalf("known denial returned a setup outcome: %s, %v", outcome, err)
 	}
 }

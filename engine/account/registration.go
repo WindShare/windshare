@@ -69,14 +69,16 @@ func (service *Service) resolveRegistration(ctx context.Context, previous Record
 		return original
 	}
 	if canCheckOutcome(ctx, original) {
-		reply, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
-		if err == nil {
-			err = service.installRegistration(ctx, previous, reply)
-		}
+		err := service.lookupRegistration(ctx, previous, outcomeCheckTimeout)
 		confirmed := err == nil || remoteOutcome(err) == Confirmed
 		service.emitOutcomeCheck(ctx, "account_registration_check_completed", original, confirmed, err)
 		if confirmed {
 			return err
+		}
+		if authorityDenial(err) != nil {
+			// The check established an access restriction, but the submission
+			// itself remains unconfirmed. Keep both outcomes on the receipt.
+			return errors.Join(original, err)
 		}
 	}
 	service.setIssuance(ctx, previous, issuanceUnknown)
@@ -100,6 +102,9 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	if record.Denial != "" {
+		return &fault{Kind: "denied", Reason: record.Denial}
+	}
 	if record.Credential != nil {
 		if service.validTicket(record) {
 			service.mu.Lock()
@@ -108,14 +113,11 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			service.transition(ctx, record, Ready, Failure{}, service.ticketRefreshAt(record, service.config.Now(), monitor))
 			return nil
 		}
-		if record.Denial != "" {
-			return &fault{Kind: "denied", Reason: record.Denial}
-		}
 		return errAlreadyRegistered
 	}
 	service.transition(ctx, record, Registering, Failure{}, time.Time{})
 	defer func() {
-		if err != nil {
+		if err != nil && authorityDenial(err) == nil {
 			if isLocalStoreError(err) && remoteOutcome(err) != Confirmed {
 				service.mu.Lock()
 				service.recordStorageErrorLocked(err)
@@ -186,7 +188,21 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if record.Credential != nil {
 		return errAlreadyRegistered
 	}
-	if record.Denial != "" {
+	return service.checkRegistration(ctx, record)
+}
+
+func (service *Service) lookupRegistration(ctx context.Context, record Record, timeout time.Duration) error {
+	reply, err := service.lookupTicket(ctx, record, timeout)
+	// A setup secret becomes a device credential only after issuance.
+	// A negative read can race verification and is not an access denial.
+	if refusal := authorityDenial(err); refusal != nil && refusal.code() == FailureInvalidDeviceCredential {
+		return Rejected.failure(errSetupChanged)
+	}
+	return service.finishIssuance(ctx, record, reply, err)
+}
+
+func (service *Service) checkRegistration(ctx context.Context, record Record) error {
+	if !record.allowsRegistrationLookup() {
 		return &fault{Kind: "denied", Reason: record.Denial}
 	}
 	if record.SetupSecret == "" {
@@ -197,13 +213,48 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if _, err := issuedSecret(record, "", false); err != nil {
 		return ErrInvalidState
 	}
-	err = service.requestTicket(ctx, record)
+	err := service.lookupRegistration(ctx, record, RequestTimeout)
 	if errors.Is(err, errSetupChanged) {
+		if record.Denial == denialAccountBlocked {
+			return service.requireNewRegistrationEmail(ctx, record)
+		}
 		// The authority did not issue a credential. A still-live code can
 		// now be offered again, even if a prior verification timed out.
 		service.setIssuance(ctx, record, issuanceNone)
 	}
 	return err
+}
+
+// Registering an existing mailbox consumes its code before the authority
+// checks the account block. Only a subsequent negative lookup distinguishes
+// that case from a lost reply for an already issued device.
+func (service *Service) requireNewRegistrationEmail(ctx context.Context, previous Record) error {
+	if err := service.lockLocal(ctx); err != nil {
+		return Rejected.failure(storeFailure(errSaveState, err))
+	}
+	defer func() { <-service.local }()
+	record, err := service.updateRecord(ctx, verificationChange, func(current Record) (Record, error) {
+		current = service.withVerification(current)
+		if err := previous.checkVerification(current); err != nil {
+			return Record{}, err
+		}
+		if current.Denial != "" && current.Denial != denialAccountBlocked {
+			return Record{}, ErrSuperseded
+		}
+		current.Denial = denialUnissuedEmail
+		return retireVerification(current).apply(current), nil
+	})
+	if err == nil || writeApplied(err) {
+		service.publishSelection(record, nil, nil)
+		service.setIssuance(ctx, record, issuanceNone)
+		if service.config.Diagnostics.Enabled() {
+			service.emitCommandEvent(ctx, "account_registration_email_required", diagnostics.Fields{
+				"retired_revision": diagnostics.Uint(record.RetiredDeliveryRevision),
+			})
+		}
+		err = errors.Join(errEmailRequired, err)
+	}
+	return Rejected.failure(err)
 }
 
 // A successful issuance and a new challenge are distinct outcomes for both callers.

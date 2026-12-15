@@ -9,7 +9,24 @@ import (
 const (
 	denialAccountBlocked    = "account_blocked"
 	denialCredentialRevoked = "credential_revoked"
+	// A local refinement of account_blocked. The authority consumed the
+	// verification but a subsequent lookup found no issued credential.
+	denialUnissuedEmail = "blocked_email_registration"
 )
+
+// Only an installed device can renew in the background after a refusal.
+// With just a setup secret, automatic admission could start a new account.
+func (record Record) allowsBackgroundRefresh() bool {
+	return record.Denial == "" || record.Credential != nil && record.Denial != denialCredentialRevoked
+}
+
+func (record Record) allowsRegistrationEmail() bool {
+	return record.Credential == nil && (record.Denial == "" || record.Denial == denialUnissuedEmail)
+}
+
+func (record Record) allowsRegistrationLookup() bool {
+	return record.Credential == nil && (record.Denial == "" || denialCode(record.Denial) == FailureAccountBlocked)
+}
 
 // A non-login issuance cannot clear a permanent credential revocation or a denial
 // recorded after the refresh started, while a retry that began from a reversible
@@ -32,9 +49,8 @@ func deniedIssuance(previous, stored, memory string) (string, bool) {
 // older record cannot turn an explicit refusal into anonymous admission.
 func (service *Service) rememberDenialLocked(record Record, reason string) {
 	if record.Credential == nil {
-		// A lost issuance reply can leave a denied account identified only by its setup secret.
-		if record.SetupSecret != "" && service.record.sameSetup(record) {
-			service.record.Denial = reason
+		if record.SetupSecret != "" && service.record.sameSetup(record) && service.record.Denial != denialCredentialRevoked {
+			service.publishDenialLocked(reason)
 		}
 		return
 	}
@@ -54,10 +70,15 @@ func (service *Service) rememberDenialLocked(record Record, reason string) {
 	}
 	// An old share can report a denial while the selected account is already
 	// in backoff. Only a change to that account may reset its retry deadline.
+	service.publishDenialLocked(service.withDenialLocked(service.record).Denial)
+}
+
+func (service *Service) publishDenialLocked(reason string) {
 	previous := service.record.Denial
-	service.record = service.withDenialLocked(service.record)
-	if !service.selectionUnconfirmedLocked() && service.record.Denial != "" && (previous != service.record.Denial || service.state != Denied) {
-		service.state, service.issue, service.retryAt = Denied, denialFailure(service.record.Denial), time.Time{}
+	service.record.Denial = reason
+	if service.state != StorageError && reason != "" && (previous != reason || service.state != Denied) {
+		service.state, service.issue, service.retryAt = Denied, denialFailure(reason), time.Time{}
+		service.registrationPermille = 0
 	}
 	service.notifyLocked()
 }
@@ -81,10 +102,11 @@ func (service *Service) memoryDenialLocked(previous, issued Record) string {
 }
 
 func (service *Service) withDenialLocked(record Record) Record {
-	if record.Denial == denialCredentialRevoked || record.Credential == nil && record.Denial != "" {
+	if record.Denial == denialCredentialRevoked {
 		return record
 	}
-	if reason := service.memoryDenialLocked(record, record); reason != "" {
+	reason := service.memoryDenialLocked(record, record)
+	if reason != "" && (record.Credential != nil || record.Denial == "" || reason == denialCredentialRevoked) {
 		record.Denial = reason
 	}
 	return record

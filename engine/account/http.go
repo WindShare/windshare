@@ -25,10 +25,18 @@ func authorityDenial(err error) *fault {
 	if remoteOutcome(err) != Rejected {
 		return nil
 	}
-	if refusal, ok := errors.AsType[*fault](err); ok && refusal.Kind == "denied" && refusal.Reason != "" {
-		return refusal
+	refusal, ok := errors.AsType[*fault](err)
+	if !ok || refusal.Kind != "denied" || refusal.Reason == "" {
+		return nil
 	}
-	return nil
+	// Only refusals of the caller's identity apply across operations. A
+	// mailbox conflict or a sibling credential error belongs to one command.
+	switch refusal.code() {
+	case FailureAccountBlocked, FailureCredentialRevoked, FailureInvalidDeviceCredential, FailureUnknownAccount, FailureDenied:
+		return refusal
+	default:
+		return nil
+	}
 }
 
 // The HTTP status is part of the wire contract. Only recognized pairs can

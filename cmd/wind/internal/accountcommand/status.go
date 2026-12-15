@@ -16,7 +16,7 @@ const (
 )
 
 func Describe(value account.Snapshot) string {
-	if value.Recovery == account.CheckRegistration || value.Recovery == account.ResumeRegistration {
+	if value.State != account.Denied && (value.Recovery == account.CheckRegistration || value.Recovery == account.ResumeRegistration) {
 		return recoveryMessages[value.Recovery]
 	}
 	switch value.State {

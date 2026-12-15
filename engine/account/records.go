@@ -477,14 +477,18 @@ func (service *Service) applyDenial(ctx context.Context, record Record, refusal 
 	result := errors.Join(Rejected.failure(refusal), storeErr)
 	issue := DescribeFailure(result)
 	if service.config.Diagnostics.Enabled() {
-		fields := diagnostics.Fields{"persisted": diagnostics.Bool(storeErr == nil)}
+		fields := diagnostics.Fields{
+			"persisted":    diagnostics.Bool(storeErr == nil),
+			"registration": diagnostics.Bool(record.Credential == nil),
+			"can_recheck":  diagnostics.Bool(reason == denialAccountBlocked),
+		}
 		credentialFields(fields, record.Credential)
 		issue.AddDiagnosticFields(fields)
 		service.emitCommandEvent(ctx, "account_authority_denied", fields)
 	}
-	if record.Credential != nil && !issue.SelectionChanged {
+	if !issue.SelectionChanged {
 		var retry time.Time
-		if reason != denialCredentialRevoked {
+		if record.Credential != nil && reason != denialCredentialRevoked {
 			retry = service.config.Now().Add(MaximumRetry)
 		}
 		service.transition(ctx, record, Denied, issue, retry)

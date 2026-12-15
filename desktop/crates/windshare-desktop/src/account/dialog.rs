@@ -15,7 +15,7 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountCommand, AccountRecovery, AccountRequest, AccountState, AccountView};
+use windshare_host::{AccountCommand, AccountRecovery, AccountRequest, AccountView};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -276,7 +276,7 @@ impl AccountDialog {
         cx: &Context<Self>,
     ) -> bool {
         let available = match purpose {
-            EmailPurpose::Registration => view.status.state == AccountState::EmailRequired,
+            EmailPurpose::Registration => RegistrationIntent::needs_email(view),
             EmailPurpose::Profile(()) => view.can_edit_profile(),
         };
         if !available {
@@ -652,13 +652,11 @@ impl AccountDialog {
                 self.page = AccountScreen::Registration;
                 self.clear_secrets(cx);
             }
-            AccountScreen::Registration
-                if view.status.state == AccountState::EmailRequired && !checking_registration =>
-            {
+            AccountScreen::Registration if RegistrationIntent::needs_email(view) => {
                 self.page = EmailPurpose::Registration.entry(view);
             }
             AccountScreen::Email(EmailPurpose::Registration, _)
-                if view.status.state != AccountState::EmailRequired =>
+                if !RegistrationIntent::needs_email(view) =>
             {
                 self.page = AccountScreen::entry(view).0;
                 self.clear_secrets(cx);
@@ -703,7 +701,7 @@ impl AccountDialog {
 
     fn completed(&mut self, view: &AccountView, cx: &mut Context<Self>) -> Option<Text> {
         let message = match &mut self.page {
-            AccountScreen::Registration if view.status.state == AccountState::EmailRequired => {
+            AccountScreen::Registration if RegistrationIntent::needs_email(view) => {
                 self.page = EmailPurpose::Registration.entry(view);
                 return None;
             }

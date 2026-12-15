@@ -120,10 +120,10 @@ impl<Target> AccountScreen<Target> {
         if intent.is_lookup() {
             return (Self::Registration, intent.label(false));
         }
+        if RegistrationIntent::needs_email(view) {
+            return (EmailPurpose::Registration.entry(view), Text::AccountEmail);
+        }
         match view.status.state {
-            AccountState::EmailRequired => {
-                (EmailPurpose::Registration.entry(view), Text::AccountEmail)
-            }
             AccountState::Registering { .. } => {
                 (Self::Registration, Text::ViewRegistrationProgress)
             }
@@ -266,13 +266,14 @@ const fn rate_limit_retry_scheduled(view: &AccountView) -> bool {
 pub const fn can_register_account(view: &AccountView, busy: bool) -> bool {
     !busy
         && view.status.account.is_empty()
-        && (!matches!(view.status.state, AccountState::EmailRequired)
-            || RegistrationIntent::for_view(view).is_lookup())
         && !rate_limit_retry_scheduled(view)
-        && !matches!(
-            view.status.state,
-            AccountState::Registering { .. } | AccountState::Denied | AccountState::StorageError
-        )
+        && match view.status.state {
+            AccountState::Registering { .. } | AccountState::StorageError => false,
+            AccountState::EmailRequired | AccountState::Denied => {
+                RegistrationIntent::for_view(view).is_lookup()
+            }
+            _ => true,
+        }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

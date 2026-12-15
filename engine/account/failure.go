@@ -64,7 +64,7 @@ func denialCode(reason string) FailureCode {
 		return FailureInvalidDeviceCredential
 	case denialCredentialRevoked:
 		return FailureCredentialRevoked
-	case denialAccountBlocked:
+	case denialAccountBlocked, denialUnissuedEmail:
 		return FailureAccountBlocked
 	case "unknown_account":
 		return FailureUnknownAccount

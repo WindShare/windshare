@@ -21,9 +21,9 @@ func TestProfileAuthorizationAndEditHaveIndependentOutcomes(t *testing.T) {
 		recovery  RecoveryAction
 	}{
 		{"nickname refused", CommandNickname, Rejected, denialCredentialRevoked, SignInAgain},
-		{"delivery refused", CommandRequestProfileEmail, Rejected, denialAccountBlocked, ""},
+		{"delivery refused", CommandRequestProfileEmail, Rejected, denialAccountBlocked, CheckDevice},
 		{"verification refused", CommandConfirmProfileEmail, Rejected, denialCredentialRevoked, SignInAgain},
-		{"nickname unresolved", CommandNickname, Unconfirmed, denialAccountBlocked, ""},
+		{"nickname unresolved", CommandNickname, Unconfirmed, denialAccountBlocked, CheckDevice},
 		{"verification unresolved", CommandConfirmProfileEmail, Unconfirmed, denialCredentialRevoked, SignInAgain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
