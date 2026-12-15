@@ -278,6 +278,16 @@ func (runtime *commandRuntime) PublishShareReady(summary liveshare.SelectedRootS
 	runtime.recordSource(engine.RelayConnected{Origin: origin})
 }
 
+func (runtime *commandRuntime) ReportGroupedChildren(count int) {
+	runtime.human.RenderGroupedChildren(count)
+	if runtime.trace != nil {
+		runtime.trace.RecordRun(diaglog.RunRecord{
+			Level: "info", Event: "share_children_selected_with_parent",
+			Payload: diagnostics.Object(diagnostics.Fields{"child_count": diagnostics.Uint(uint64(count))}),
+		})
+	}
+}
+
 func (runtime *commandRuntime) ObserveNetworkSetup(report platformsetup.StartupReport) {
 	if runtime == nil {
 		return

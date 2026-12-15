@@ -136,6 +136,17 @@ func addPolicyAuditFields(fields diag.Fields, reason catalog.SourceOmissionReaso
 	populateAuditFields(fields, audit)
 }
 
+func (source *SelectedCatalogSource) traceRepeatedPaths(parent catalog.DirectoryID, repeated int) {
+	if repeated == 0 || !source.diagnostics.Enabled() {
+		return
+	}
+	source.diagnostics.Emit(diag.New("catalog_source_policy", diag.Fields{
+		"decision":       diag.Text("deduplicated_paths"),
+		"repeated_count": diag.Uint(uint64(repeated)),
+		"selected_count": diag.Uint(uint64(len(source.roots))),
+	}).Correlate(diag.Fields{"directory_id": diag.Identity(parent.Bytes())}))
+}
+
 func (source *SelectedCatalogSource) traceSelectedRootPolicy(slot RootSlot, decision string, audit sourceEntryAudit) {
 	if !source.diagnostics.Enabled() || !audit.present() {
 		return

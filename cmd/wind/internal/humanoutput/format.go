@@ -218,14 +218,12 @@ func failureCause(failure engine.Failure) string {
 	case engine.FailureRetainedOutputMissing:
 		return "No saved download matches this resume request."
 	case engine.FailureSelectionCollision:
-		message := "Selected names must differ even ignoring case. Rename one item or remove a duplicate selection."
+		message := "Selected names must differ even ignoring case. Rename one item or leave it out of the selection."
 		if failure.SelectionCollision != nil {
 			return "Selected names collide: " + escapedDisplay(failure.SelectionCollision.FirstPath) + " and " +
 				escapedDisplay(failure.SelectionCollision.SecondPath) + ". " + message
 		}
 		return message
-	case engine.FailureSelectionOverlap:
-		return selectionOverlapMessage(failure.SelectionOverlap)
 	case engine.FailureRelayRouteNotFound:
 		return relayconfig.RelayRouteGuidance(failure.RelayBaseHint)
 	case engine.FailureRelayAccessDenied:
@@ -487,29 +485,4 @@ func sourceInvalidNameMessage(detail engine.SourceInvalidName) string {
 	default:
 		return "This item's name cannot be used in a share. Rename it, then share it again."
 	}
-}
-
-func selectionOverlapMessage(overlap *engine.SelectionOverlap) string {
-	if overlap == nil || overlap.ContainerPath == "" || len(overlap.NestedPaths) == 0 {
-		return "Some selected items are inside another selected directory that already includes them. Share that directory alone, or remove the items inside it."
-	}
-	container := escapedDisplay(overlap.ContainerPath)
-	nested := make([]string, len(overlap.NestedPaths))
-	for index, path := range overlap.NestedPaths {
-		nested[index] = escapedDisplay(path)
-	}
-	if overlap.Same {
-		return "Selected items overlap: " + container + " and " + nested[0] + " are the same item. Remove one of them."
-	}
-	count := max(overlap.NestedCount, len(nested))
-	if count == 1 {
-		return "Selected items overlap: " + nested[0] + " is inside " + container +
-			", which already includes it. Share " + container + " alone, or remove " + nested[0] + "."
-	}
-	examples := strings.Join(nested, ", ")
-	if count > len(nested) {
-		examples += ", …"
-	}
-	return "Selected items overlap: " + strconv.Itoa(count) + " selections (" + examples + ") are inside " + container +
-		", which already includes them. Share " + container + " alone, or remove the items inside it."
 }

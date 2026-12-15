@@ -3,7 +3,6 @@ package catalog
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // SourceFailure distinguishes adapter failures without requiring native error
@@ -59,34 +58,4 @@ type SelectionNameCollisionError struct {
 
 func (err *SelectionNameCollisionError) Error() string {
 	return fmt.Sprintf("selected sources %q and %q have colliding names", err.FirstLabel, err.SecondLabel)
-}
-
-// MaxSelectionOverlapSamples bounds the nested labels an overlap carries for
-// display; NestedCount keeps the full count.
-const MaxSelectionOverlapSamples = 3
-
-// SelectionOverlapError identifies selections that another selected directory
-// already includes, or one filesystem object selected through two paths.
-// Sharing both would deliver the same content under two receiver paths.
-// Labels are display facts.
-type SelectionOverlapError struct {
-	// ContainerLabel is the selected directory that includes the nested
-	// selections. With Same it is the earlier of the two selections.
-	ContainerLabel string
-	// NestedLabels holds up to MaxSelectionOverlapSamples nested selections
-	// in selection order. With Same it holds the later selection.
-	NestedLabels []string
-	// NestedCount counts every nested selection, including unlisted ones.
-	NestedCount int
-	// Same reports that both labels reach one object rather than one being
-	// inside the other.
-	Same bool
-}
-
-func (err *SelectionOverlapError) Error() string {
-	nested := strings.Join(err.NestedLabels, ", ")
-	if err.Same {
-		return fmt.Sprintf("selected sources %q and %q are the same item", err.ContainerLabel, nested)
-	}
-	return fmt.Sprintf("%d selected sources (%s) are inside selected directory %q", err.NestedCount, nested, err.ContainerLabel)
 }

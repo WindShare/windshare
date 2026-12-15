@@ -119,10 +119,6 @@ pub enum ShareError {
         first_path: String,
         second_path: String,
     },
-    /// A selected item is inside another selected folder (or two selections
-    /// reach one item). The CLI names the paths; the desktop keeps a generic
-    /// message because the selection itself must change.
-    SelectionOverlap,
     RelayAnonymousDisallowed {
         has_account: bool,
     },
@@ -181,7 +177,6 @@ impl ShareError {
                         second_path: collision.second_path.clone(),
                     },
                 ),
-            Some("selection_overlap") => Self::SelectionOverlap,
             Some("relay_anonymous_disallowed") => Self::RelayAnonymousDisallowed { has_account },
             _ => Self::Message(failure.message.clone()),
         }
@@ -199,7 +194,6 @@ impl ShareError {
             Self::SourceInvalidName { .. }
                 | Self::SourceFilesystemRoot { .. }
                 | Self::SelectionCollision { .. }
-                | Self::SelectionOverlap
                 | Self::SourceUnsupported { .. }
         )
     }
