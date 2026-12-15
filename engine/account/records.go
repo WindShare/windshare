@@ -81,17 +81,20 @@ func (service *Service) syncSelection(ctx context.Context, read func(context.Con
 		}
 		return Record{}, err
 	}
-	return service.publishSelection(record, waiting, capture), nil
+	return service.publishSelection(ctx, record, waiting, capture), nil
 }
 
 // The local gate orders publication with the read that produced it. Only an
 // explicit read can bind shares that were queued before that read started.
-func (service *Service) publishSelection(record Record, waiting map[*ShareAuthorization]struct{}, capture func(Record)) Record {
+func (service *Service) publishSelection(ctx context.Context, record Record, waiting map[*ShareAuthorization]struct{}, capture func(Record)) Record {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	record = service.withDenialLocked(record)
 	effective, retained := service.withVerificationLocked(record)
 	changed := service.state == StorageError || !reflect.DeepEqual(service.record, effective)
+	if service.config.Diagnostics.Enabled() {
+		service.emitVerificationMergeLocked(ctx, record, effective, retained)
+	}
 	// A matching durable write can settle an in-memory delivery without
 	// changing any visible fields.
 	if changed || service.workflow.verification != nil && !retained {
@@ -149,24 +152,28 @@ func (service *Service) updateRecord(ctx context.Context, change recordChange, a
 		rejected = err
 		return next, err
 	})
-	if service.config.Diagnostics.Enabled() {
+	if service.config.Diagnostics.Enabled() && (err != nil || traceOf(ctx).id != "") {
+		fields := diagnostics.Fields{"change": diagnostics.Text(string(change))}
+		if err == nil || writeApplied(err) {
+			addVerificationCommit(fields, observed, record)
+		}
 		original := err
-		defer func() { service.emitCommit(ctx, change, rejected, original, err) }()
+		defer func() { service.emitCommit(ctx, fields, rejected, original, err) }()
 	}
 	if errors.Is(rejected, ErrSuperseded) || errors.Is(rejected, errSetupChanged) {
 		// The store can discard its return value on rejection. Publish the
 		// observed record after the transaction, without a second disk read.
-		return service.publishSelection(observed, nil, nil), rejected
+		return service.publishSelection(ctx, observed, nil, nil), rejected
 	}
 	if err == nil || rejected != nil {
 		return record, err
 	}
-	return service.resolveWriteFailure(change, observed, record, err)
+	return service.resolveWriteFailure(ctx, change, observed, record, err)
 }
 
 // A readback may find a newer profile, a different device or an untrusted
 // record. Only the account layer can distinguish these cases safely.
-func (service *Service) resolveWriteFailure(change recordChange, previous, current Record, err error) (Record, error) {
+func (service *Service) resolveWriteFailure(ctx context.Context, change recordChange, previous, current Record, err error) (Record, error) {
 	write, ok := errors.AsType[*accountWriteError](err)
 	if !ok {
 		return Record{}, storeFailure(errSaveState, err)
@@ -182,7 +189,7 @@ func (service *Service) resolveWriteFailure(change recordChange, previous, curre
 			if !change.sameOwner(previous, current) {
 				err = ErrSuperseded
 			}
-			return service.publishSelection(current, nil, nil), err
+			return service.publishSelection(ctx, current, nil, nil), err
 		}
 	}
 	if write.check == checkUnreadable {
@@ -196,10 +203,7 @@ func (service *Service) resolveWriteFailure(change recordChange, previous, curre
 // A command may make several independent commits (e.g. setup, proof and
 // issuance). Report each transaction at its boundary instead of inferring a
 // write from the final error, which can also represent a failed initial read.
-func (service *Service) emitCommit(ctx context.Context, change recordChange, rejected, original, err error) {
-	if err == nil && traceOf(ctx).id == "" {
-		return
-	}
+func (service *Service) emitCommit(ctx context.Context, fields diagnostics.Fields, rejected, original, err error) {
 	failure := DescribeFailure(err)
 	result := "committed"
 	switch {
@@ -210,10 +214,7 @@ func (service *Service) emitCommit(ctx context.Context, change recordChange, rej
 	case err != nil:
 		result = failure.Storage.commitResult()
 	}
-	fields := diagnostics.Fields{
-		"change":       diagnostics.Text(string(change)),
-		"local_commit": diagnostics.Text(result),
-	}
+	fields["local_commit"] = diagnostics.Text(result)
 	if write, ok := errors.AsType[*accountWriteError](original); ok {
 		fields["publication"] = diagnostics.Text(string(write.publication))
 		fields["storage_cause"] = diagnostics.Text(string(storageKind(write)))
@@ -476,16 +477,6 @@ func (service *Service) applyDenial(ctx context.Context, record Record, refusal 
 	})
 	result := errors.Join(Rejected.failure(refusal), storeErr)
 	issue := DescribeFailure(result)
-	if service.config.Diagnostics.Enabled() {
-		fields := diagnostics.Fields{
-			"persisted":    diagnostics.Bool(storeErr == nil),
-			"registration": diagnostics.Bool(record.Credential == nil),
-			"can_recheck":  diagnostics.Bool(reason == denialAccountBlocked),
-		}
-		credentialFields(fields, record.Credential)
-		issue.AddDiagnosticFields(fields)
-		service.emitCommandEvent(ctx, "account_authority_denied", fields)
-	}
 	if !issue.SelectionChanged {
 		var retry time.Time
 		if record.Credential != nil && reason != denialCredentialRevoked {
@@ -493,7 +484,36 @@ func (service *Service) applyDenial(ctx context.Context, record Record, refusal 
 		}
 		service.transition(ctx, record, Denied, issue, retry)
 	}
+	service.emitDenial(ctx, record, issue, storeErr == nil)
 	return result
+}
+
+func (service *Service) emitDenial(ctx context.Context, record Record, refusal Failure, persisted bool) {
+	if !service.config.Diagnostics.Enabled() {
+		return
+	}
+	fields := diagnostics.Fields{
+		"persisted":    diagnostics.Bool(persisted),
+		"registration": diagnostics.Bool(record.Credential == nil),
+	}
+	credentialFields(fields, record.Credential)
+	refusal.AddDiagnosticFields(fields)
+	// A concurrent revocation can outrank this refusal. Use the same live
+	// recovery as the clients, scoped to the request's original device or setup.
+	service.mu.Lock()
+	if refusal.SelectionChanged || !record.sameSessionSource(service.record) {
+		fields["selection_changed"] = diagnostics.Bool(true)
+	} else {
+		current := service.selectionSnapshotLocked(service.state, service.config.Now())
+		if current.Failure.Code != "" {
+			fields["effective_error_code"] = diagnostics.Text(string(current.Failure.Code))
+		}
+		if current.Recovery != "" {
+			fields["effective_recovery"] = diagnostics.Text(string(current.Recovery))
+		}
+	}
+	service.mu.Unlock()
+	service.emitCommandEvent(ctx, "account_authority_denied", fields)
 }
 
 // recordDenial serializes denial persistence with local store projections while
@@ -512,7 +532,7 @@ func (service *Service) recordDenial(ctx context.Context, record Record, reason 
 	service.mu.Unlock()
 	current, err := service.updateRecord(ctx, denialChange, update)
 	if err == nil || writeApplied(err) {
-		service.publishSelection(current, nil, nil)
+		service.publishSelection(ctx, current, nil, nil)
 	}
 	return err
 }

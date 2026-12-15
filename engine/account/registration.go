@@ -245,7 +245,7 @@ func (service *Service) requireNewRegistrationEmail(ctx context.Context, previou
 		return retireVerification(current).apply(current), nil
 	})
 	if err == nil || writeApplied(err) {
-		service.publishSelection(record, nil, nil)
+		service.publishSelection(ctx, record, nil, nil)
 		service.setIssuance(ctx, record, issuanceNone)
 		if service.config.Diagnostics.Enabled() {
 			service.emitCommandEvent(ctx, "account_registration_email_required", diagnostics.Fields{

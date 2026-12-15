@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -298,6 +299,9 @@ func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
 		}
 		switch event.Name() {
 		case "account_local_commit":
+			if p.Get("published_revision").Present() {
+				t.Fatal("failed save reported a published delivery")
+			}
 			phases = append(phases, p.Get("local_commit").Text())
 		case "account_verification_retention_changed":
 			phases = append(phases, p.Get("reason").Text())
@@ -311,6 +315,186 @@ func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
 	}
 	if !slices.Equal(phases, []string{"failed", "retained", string(UseSessionCode), "saved"}) {
 		t.Fatalf("delivery lifecycle: %v", phases)
+	}
+}
+
+func TestDenialDiagnosticsSeparateRefusalFromEffectiveRecovery(t *testing.T) {
+	for _, race := range []string{"unchanged", "revoked", "switched", "registration"} {
+		t.Run(race, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			record := cachedRecord(issued)
+			if race == "registration" {
+				record = registrationWithCode(cfg, issued)
+			}
+			cfg.Store = &MemoryStore{record: record}
+			stream, err := diagnostics.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Diagnostics = stream.Sink()
+			ctx := WithOperationID(t.Context(), "check")
+			cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+				if _, err := cfg.Store.Update(ctx, func(current Record) (Record, error) {
+					switch race {
+					case "revoked":
+						current.Denial = denialCredentialRevoked
+					case "switched":
+						current = cachedRecord(otherAccount(t, cfg, issued))
+						current.Denial = denialCredentialRevoked
+					}
+					return current, nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialAccountBlocked}), nil
+			})
+			s := testService(t, cfg)
+			if race == "registration" {
+				err = s.ResumeRegistration(ctx)
+			} else {
+				_, err = s.RefreshOnce(ctx)
+			}
+			if DescribeFailure(err).Code != FailureAccountBlocked {
+				t.Fatal("lost authority refusal")
+			}
+			current, _ := s.Snapshot()
+			s.Close()
+			var denial diagnostics.Value
+			for _, event := range drainDiagnostics(stream) {
+				requirePrivateDiagnostics(t, event, issued.Secret, issued.Ticket)
+				if event.Name() == "account_authority_denied" {
+					denial = event.Payload()
+				}
+			}
+			if denial.Get("operation_id").Text() != "check" || denial.Get("error_code").Text() != string(FailureAccountBlocked) || denial.Get("can_recheck").Present() {
+				t.Fatal("expected the original denial without inferred recovery")
+			}
+			if race == "switched" {
+				if !denial.Get("selection_changed").Bool() || denial.Get("effective_error_code").Present() || denial.Get("effective_recovery").Present() {
+					t.Fatal("attributed a different device's recovery to this request")
+				}
+				return
+			}
+			if current.Recovery == "" || denial.Get("effective_error_code").Text() != string(current.Failure.Code) ||
+				denial.Get("effective_recovery").Text() != string(current.Recovery) {
+				t.Fatalf("missing current decision %s / %s", current.Failure.Code, current.Recovery)
+			}
+		})
+	}
+}
+
+func TestVerificationMergeDiagnosticsFollowSelection(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Diagnostics = stream.Sink()
+	older := profileDelivery(cfg, "private-older", 3)
+	current := profileDelivery(cfg, "private-current", 4)
+	newer := profileDelivery(cfg, "private-newer", 5)
+	record := cachedRecord(issued)
+	record.PendingEmail = current
+	cfg.Store = &MemoryStore{record: record}
+	s := testService(t, cfg)
+	ctx := WithOperationID(t.Context(), "reload")
+	reload := func(pending PendingEmail, retired uint64) {
+		t.Helper()
+		if _, err := cfg.Store.Update(ctx, func(r Record) (Record, error) {
+			r.PendingEmail, r.RetiredDeliveryRevision = pending, retired
+			return r, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.ReloadSelection(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reload(current, 0)
+	reload(older, 0)
+	reload(newer, 0)
+	reload(PendingEmail{}, 5)
+	reload(newer, 0)
+	status, _ := s.Snapshot()
+	if status.PendingEmail != (PendingEmail{}) {
+		t.Fatal("retired delivery became usable")
+	}
+	s.Close()
+	type merge struct {
+		memory, stored, effective uint64
+		source, reason            string
+	}
+	var got []merge
+	for _, event := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, event, "private-", issued.Secret, issued.Ticket)
+		if event.Name() != "account_verification_merged" {
+			continue
+		}
+		p := event.Payload()
+		if p.Get("operation_id").Text() != "reload" {
+			t.Fatal("merge did not follow the operation")
+		}
+		got = append(got, merge{p.Get("memory_revision").Uint(), p.Get("stored_revision").Uint(),
+			p.Get("effective_revision").Uint(), p.Get("source").Text(), p.Get("reason").Text()})
+	}
+	want := []merge{
+		{4, 3, 4, "memory", "newer_revision"},
+		{4, 5, 5, "store", "newer_revision"},
+		{5, 5, 5, "store", "retired"},
+		{5, 5, 5, "memory", "retired"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("merge decisions: %v", got)
+	}
+}
+
+func TestVerificationCommitDiagnosticsOnlyReportPublishedChanges(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Diagnostics = stream.Sink()
+	before := cachedRecord(issued)
+	before.PendingEmail = profileDelivery(cfg, "private-first", 1)
+	cfg.Store = &MemoryStore{record: before}
+	s := testService(t, cfg)
+	ctx := WithOperationID(t.Context(), "edit")
+	// Another writer overtakes a resend. The rejected edit republishes
+	// the observed record, so there is only one merge to explain.
+	latest, err := cfg.Store.Update(ctx, func(r Record) (Record, error) {
+		r.PendingEmail = profileDelivery(cfg, "private-latest", 3)
+		return r, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := verification{pending: profileDelivery(cfg, "private-late", 2)}
+	if err := s.saveVerification(ctx, before, stale); !errors.Is(err, errSetupChanged) {
+		t.Fatal("late reply should have lost to the stored delivery")
+	}
+	if err := s.saveVerification(ctx, latest, retireVerification(latest)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	var merges, retirements int
+	for _, event := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, event, "private-", issued.Secret, issued.Ticket)
+		p := event.Payload()
+		switch event.Name() {
+		case "account_verification_merged":
+			merges++
+		case "account_local_commit":
+			if p.Get("local_commit").Text() == "superseded" && p.Get("published_revision").Present() {
+				t.Fatal("stale delivery reported as published")
+			}
+			if p.Get("verification_change").Text() == "retired" && p.Get("previous_revision").Uint() == 3 && p.Get("published_revision").Uint() == 3 {
+				retirements++
+			}
+		}
+	}
+	if merges != 1 || retirements != 1 {
+		t.Fatalf("merges=%d retirements=%d", merges, retirements)
 	}
 }
 

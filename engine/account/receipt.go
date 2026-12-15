@@ -155,8 +155,9 @@ func canCheckOutcome(ctx context.Context, err error) bool {
 // A command can share its lookup with a later renewal. Carry only the
 // correlation fields across that handoff, never a caller's request or context.
 type commandTrace struct {
-	id     string
-	action Operation
+	id       string
+	originID string
+	action   Operation
 }
 type commandTraceKey struct{}
 
@@ -183,9 +184,26 @@ func (service *Service) commandContext(ctx context.Context, action Operation) co
 	return context.WithValue(ctx, commandTraceKey{}, trace)
 }
 
+// A retry is its own command. Only link it once the caller has matched the
+// pending operation, so a stale action cannot claim a newer login.
+func (service *Service) withCommandOrigin(ctx context.Context, origin commandTrace) context.Context {
+	if origin.id == "" || !service.config.Diagnostics.Enabled() {
+		return ctx
+	}
+	trace := traceOf(ctx)
+	if trace.id == origin.id || trace.originID != "" {
+		return ctx
+	}
+	trace.originID = origin.id
+	return context.WithValue(ctx, commandTraceKey{}, trace)
+}
+
 func (trace commandTrace) addTo(fields diagnostics.Fields) {
 	if trace.id != "" {
 		fields["operation_id"] = diagnostics.Text(trace.id)
+	}
+	if trace.originID != "" {
+		fields["origin_operation_id"] = diagnostics.Text(trace.originID)
 	}
 	if trace.action != "" {
 		fields["action"] = diagnostics.Text(string(trace.action))

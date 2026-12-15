@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,13 +58,13 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	share := s.NewShareAuthorization(ctx)
 	defer share.Close()
 	requireBearer(t, &Source{share: share, address: "primary"}, first.Ticket)
-	retryErr := s.CompleteLogin(ctx, pending.ID)
+	retryErr := s.CompleteLogin(WithOperationID(ctx, "retry"), pending.ID)
 	after, _ := s.Snapshot()
 	if ResolveCommandFailure(retryErr, after).Recovery != FinishLogin || after.PendingLogin != pending || after.Account != before.Account {
 		t.Fatal("retry discarded pending login")
 	}
 	store.full = false
-	if err := s.CompleteLogin(ctx, pending.ID); err != nil {
+	if err := s.CompleteLogin(WithOperationID(ctx, "finish"), pending.ID); err != nil {
 		t.Fatal(err)
 	}
 	after, _ = s.Snapshot()
@@ -75,8 +76,21 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	defer next.Close()
 	requireBearer(t, &Source{share: next, address: "primary"}, second.Ticket)
 	var reasons []string
+	var commits, completions []string
 	for _, event := range drainDiagnostics(stream) {
 		requirePrivateDiagnostics(t, event, "fixture-password", second.Secret, second.Ticket, first.Secret)
+		p := event.Payload()
+		if p.Get("action").Text() == string(CommandCompleteLogin) {
+			if p.Get("origin_operation_id").Text() != "login-1" {
+				t.Fatalf("lost originating login on %s", event.Name())
+			}
+			switch event.Name() {
+			case "account_local_commit":
+				commits = append(commits, p.Get("operation_id").Text())
+			case "account_command_completed":
+				completions = append(completions, p.Get("operation_id").Text())
+			}
+		}
 		if event.Name() == "account_login_switch_changed" {
 			if event.Payload().Get("operation_id").Text() != "login-1" {
 				t.Fatal("lost the originating login during local recovery")
@@ -84,8 +98,44 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 			reasons = append(reasons, event.Payload().Get("reason").Text())
 		}
 	}
+	if !slices.Equal(commits, []string{"retry", "finish"}) || !slices.Equal(completions, commits) {
+		t.Fatalf("recovery attempts lost their own identity: commits=%v completions=%v", commits, completions)
+	}
 	if len(reasons) != 2 || reasons[0] != "pending_save" || reasons[1] != "completed" {
 		t.Fatalf("login lifecycle: %v", reasons)
+	}
+}
+
+func TestCancelDiagnosticsOnlyLinkMatchingLogin(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	stream, err := diagnostics.NewStream(16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Diagnostics = stream.Sink()
+	s := testService(t, cfg)
+	ctx := t.Context()
+	id := s.retainLogin(WithOperationID(ctx, "original"), Record{}, "alice", issued)
+	if err := s.CancelLogin(WithOperationID(ctx, "stale"), "other"); !errors.Is(err, ErrSuperseded) {
+		t.Fatal("accepted stale cancel")
+	}
+	if err := s.CancelLogin(WithOperationID(ctx, "cancel"), id); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	var seen int
+	for _, event := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, event, issued.Secret, issued.Ticket, "alice", id)
+		if event.Name() == "account_command_completed" {
+			p := event.Payload()
+			if (p.Get("operation_id").Text() == "cancel") != (p.Get("origin_operation_id").Text() == "original") {
+				t.Fatal("origin must match the cancelled login")
+			}
+			seen++
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("expected both cancel attempts, got %d", seen)
 	}
 }
 

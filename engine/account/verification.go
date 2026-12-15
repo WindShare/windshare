@@ -159,6 +159,79 @@ func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 	return record, false
 }
 
+// Solving a work challenge can change its proof while leaving an earlier
+// email retirement intact. Only changes to the delivery itself are relevant.
+func (v verification) sameDelivery(other verification) bool {
+	if v.revision() != other.revision() {
+		return false
+	}
+	a, b := v.challenge(), other.challenge()
+	return a == b || !a.IsDelivery() && !b.IsDelivery()
+}
+
+// An update can consult the same delivery several times before rejecting
+// it. Report the selection published to readers, never a speculative edit.
+func (service *Service) emitVerificationMergeLocked(ctx context.Context, stored, effective Record, fromMemory bool) {
+	if !service.record.sameVerificationOwner(stored) {
+		return
+	}
+	local, disk := verificationOf(service.record), verificationOf(stored)
+	if local.sameDelivery(disk) {
+		return
+	}
+	// Reapplying an unsaved delivery to its unchanged base is routine. The
+	// retention event already explains why it is still in memory.
+	if pending := service.workflow.verification; pending != nil {
+		if fromMemory && pending.base.matches(stored) && local.matches(effective) {
+			return
+		}
+		ctx = service.withCommandOrigin(ctx, pending.origin)
+	}
+	source, other := "store", local
+	if fromMemory {
+		source, other = "memory", disk
+	}
+	selected := verificationOf(effective)
+	service.emitCommandEvent(ctx, "account_verification_merged", diagnostics.Fields{
+		"registration":       diagnostics.Bool(stored.Credential == nil),
+		"source":             diagnostics.Text(source),
+		"reason":             diagnostics.Text(selected.mergeReason(other)),
+		"memory_revision":    diagnostics.Uint(local.revision()),
+		"stored_revision":    diagnostics.Uint(disk.revision()),
+		"effective_revision": diagnostics.Uint(selected.revision()),
+	})
+}
+
+// A successful transaction may checkpoint a delivery, replace one from
+// another writer or retire a consumed code without a separate store read.
+func addVerificationCommit(fields diagnostics.Fields, before, after Record) {
+	if !before.sameVerificationOwner(after) {
+		return
+	}
+	previous, published := verificationOf(before), verificationOf(after)
+	if previous.sameDelivery(published) {
+		return
+	}
+	fields["previous_revision"] = diagnostics.Uint(previous.revision())
+	fields["published_revision"] = diagnostics.Uint(published.revision())
+	fields["verification_change"] = diagnostics.Text(published.mergeReason(previous))
+}
+
+// Describe the selected result without running the ordering policy again.
+// Registration can change steps without advancing the delivery revision.
+func (selected verification) mergeReason(other verification) string {
+	switch {
+	case selected.retired != 0 && !selected.challenge().IsDelivery():
+		return "retired"
+	case selected.revision() > other.revision():
+		return "newer_revision"
+	case selected.proof != nil || other.proof != nil:
+		return "registration_step"
+	default:
+		return "delivery_changed"
+	}
+}
+
 // Merge inside the existing store transaction so an issuance or edit also
 // checkpoints a newer delivery without a second read or write.
 func (service *Service) withVerification(record Record) Record {
