@@ -14,7 +14,7 @@ import (
 
 func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 	root := t.TempDir()
-	const omitted = catalog.MaxSourceOmissionSamples + 3
+	const omitted = catalog.MaxDirectoryOmissionSamples + 3
 	for index := range omitted {
 		name := fmt.Sprintf("omitted-%02d\u200b", index)
 		if err := os.MkdirAll(filepath.Join(root, name, "unscanned-subtree"), 0o700); err != nil {
@@ -51,7 +51,7 @@ func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
 	report := reports[0]
 	directory, _ := request.Directory.DirectoryID()
 	if report.Directory != directory || report.Attempt != request.AttemptID || report.Generation != request.Generation ||
-		report.DirectoryPath != root || report.Count != omitted || len(report.Samples) != catalog.MaxSourceOmissionSamples {
+		report.DirectoryPath != root || report.Count != omitted || len(report.Samples) != catalog.MaxDirectoryOmissionSamples {
 		t.Fatalf("omission report lost source identity or bounded accounting: %+v", report)
 	}
 	seen := map[string]bool{}

@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	// MaxSourceOmissionSamples bounds local feedback without traversing omitted subtrees.
-	MaxSourceOmissionSamples  = 16
-	maxCollisionScalarPreview = 4
+	// MaxDirectoryOmissionSamples bounds local feedback for one committed directory.
+	MaxDirectoryOmissionSamples = 16
+	maxCollisionScalarPreview   = 4
 )
 
 type SourceOmissionReason string
@@ -49,14 +49,17 @@ func (reason SourceOmissionReason) RequiresDetail() bool {
 type SourceOmission struct {
 	Name   string
 	Reason SourceOmissionReason
+	// ConflictingName retains the native spelling so localized clients can
+	// show both sides even when only one member fits in the preview.
+	ConflictingName string
 	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
 	Detail string
 }
 
-// NameKey follows the same canonicalization order as catalog admission, even
+// portableSortKey follows the same canonicalization order as catalog admission, even
 // when diagnostics preserve a pre-NFC spelling. Invalid native byte sequences
 // have no Unicode identity and sort by their original bytes.
-func (o SourceOmission) NameKey() string {
+func (o SourceOmission) portableSortKey() string {
 	if !utf8.ValidString(o.Name) {
 		return o.Name
 	}
@@ -65,9 +68,10 @@ func (o SourceOmission) NameKey() string {
 
 func NewSiblingCollisionOmission(name, other string) SourceOmission {
 	return SourceOmission{
-		Name:   name,
-		Reason: SourceOmissionNameCollision,
-		Detail: siblingCollisionDetail(name, other),
+		Name:            name,
+		Reason:          SourceOmissionNameCollision,
+		ConflictingName: other,
+		Detail:          siblingCollisionDetail(name, other),
 	}
 }
 
@@ -229,14 +233,14 @@ func admitSortedSiblings(
 			return strings.Compare(rawNameFor(left), rawNameFor(right))
 		})
 		omittedCount += uint64(len(members))
-		if len(samples) >= MaxSourceOmissionSamples {
+		if len(samples) >= MaxDirectoryOmissionSamples {
 			continue
 		}
 		firstName := rawNameFor(members[0])
 		secondName := rawNameFor(members[1])
 		samples = append(samples, NewSiblingCollisionOmission(firstName, secondName))
 		for _, member := range members[1:] {
-			if len(samples) >= MaxSourceOmissionSamples {
+			if len(samples) >= MaxDirectoryOmissionSamples {
 				break
 			}
 			samples = append(samples, NewSiblingCollisionOmission(rawNameFor(member), firstName))

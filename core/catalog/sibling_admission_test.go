@@ -267,11 +267,11 @@ func TestOmissionNameKeyMatchesCanonicalSiblingIdentity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := (SourceOmission{Name: raw}).NameKey(), SiblingNameKey(canonical); got != want {
+		if got, want := (SourceOmission{Name: raw}).portableSortKey(), SiblingNameKey(canonical); got != want {
 			t.Fatalf("key for %+q=%+q, want %+q", raw, got, want)
 		}
 	}
-	if got := (SourceOmission{Name: "bad\xff"}).NameKey(); got != "bad\xff" {
+	if got := (SourceOmission{Name: "bad\xff"}).portableSortKey(); got != "bad\xff" {
 		t.Fatalf("invalid bytes lost: %+q", got)
 	}
 }

@@ -142,7 +142,7 @@ func TestWideCollisionGroupBoundsSamplesAndSuppressesPublicationOnPageLimit(t *t
 	session := generousBudget(t, "session")
 	directory := prepareScannableDirectory(t, store, session, 110, 112)
 
-	const groupSize = MaxSourceOmissionSamples + 5
+	const groupSize = MaxDirectoryOmissionSamples + 5
 	var samples []SourceOmission
 	var count uint64
 	scanner := DirectoryScannerFunc(func(ctx context.Context, request ScanRequest) (ScanResult, error) {
@@ -170,7 +170,7 @@ func TestWideCollisionGroupBoundsSamplesAndSuppressesPublicationOnPageLimit(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if committed.OmittedCount() != groupSize || count != groupSize || len(samples) != MaxSourceOmissionSamples {
+	if committed.OmittedCount() != groupSize || count != groupSize || len(samples) != MaxDirectoryOmissionSamples {
 		t.Fatalf("committed=%+v count=%d samples=%d", committed, count, len(samples))
 	}
 

@@ -478,7 +478,7 @@ func (source *SelectedCatalogSource) enumerateCatalogChildren(
 				result.count++
 				if captureSamples {
 					result.countReason(omission.Reason, 1)
-					result.retainSample(omission, audit)
+					result.samples.Retain(omission, audit)
 				}
 				continue
 			}

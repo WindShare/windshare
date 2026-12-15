@@ -7,6 +7,9 @@ import (
 	"github.com/windshare/windshare/core/catalog"
 )
 
+// Share snapshots and directory reports have independent retention budgets.
+const maxShareOmissionExamples = 16
+
 // SourceOmissionSummary aggregates skipped source items across committed
 // directories discovered so far for authoritative snapshot projection.
 type SourceOmissionSummary struct {
@@ -81,16 +84,16 @@ func (c *Controller) addOmissionExamples(samples []catalog.SourceOmission) {
 	}
 	for _, sample := range samples {
 		if seen[sample.Reason] {
-			if len(c.omittedSamples) < catalog.MaxSourceOmissionSamples {
+			if len(c.omittedSamples) < maxShareOmissionExamples {
 				c.omittedSamples = append(c.omittedSamples, sample)
 			}
 			continue
 		}
-		if len(seen) == catalog.MaxSourceOmissionSamples {
+		if len(seen) == maxShareOmissionExamples {
 			break
 		}
-		if len(c.omittedSamples) == catalog.MaxSourceOmissionSamples {
-			c.omittedSamples = c.omittedSamples[:catalog.MaxSourceOmissionSamples-1]
+		if len(c.omittedSamples) == maxShareOmissionExamples {
+			c.omittedSamples = c.omittedSamples[:maxShareOmissionExamples-1]
 		}
 		c.omittedSamples = slices.Insert(c.omittedSamples, len(seen), sample)
 		seen[sample.Reason] = true

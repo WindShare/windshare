@@ -75,7 +75,7 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 	}
 
 	// Second distinct directory aggregates count and bounds retained samples.
-	manySamples := make([]catalog.SourceOmission, catalog.MaxSourceOmissionSamples)
+	manySamples := make([]catalog.SourceOmission, maxShareOmissionExamples)
 	for i := range manySamples {
 		manySamples[i] = catalog.SourceOmission{Name: "cloud.bin", Reason: catalog.SourceOmissionCloudPlaceholder}
 	}
@@ -88,7 +88,7 @@ func TestControllerAggregatesSourceOmissionsByDirectoryIDAndNotifiesOnChange(t *
 		t.Fatalf("notifications = %d, want 2", notifications)
 	}
 	summary, ok := controller.SourceOmissions()
-	if !ok || summary.Count != uint64(2+len(manySamples)) || len(summary.Samples) != catalog.MaxSourceOmissionSamples {
+	if !ok || summary.Count != uint64(2+len(manySamples)) || len(summary.Samples) != maxShareOmissionExamples {
 		t.Fatalf("summary = %+v (ok=%v)", summary, ok)
 	}
 	if summary.Samples[0].Name != "a.docx" || summary.Samples[0].Reason != catalog.SourceOmissionCloudPlaceholder {
@@ -158,7 +158,7 @@ func TestOmissionPreviewPrioritizesDistinctReasonsAcrossDirectories(t *testing.T
 		controller := NewController()
 		samples := []catalog.SourceOmission{collision, partner}
 		if later {
-			for len(samples) < catalog.MaxSourceOmissionSamples {
+			for len(samples) < maxShareOmissionExamples {
 				samples = append(samples, collision)
 			}
 		} else {

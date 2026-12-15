@@ -51,7 +51,7 @@ func TestSkippedItemsWithOneReasonKeepTheFirstNames(t *testing.T) {
 	for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 2, 0}} {
 		t.Run(fmt.Sprint(order), func(t *testing.T) {
 			root := t.TempDir()
-			const omitted = catalog.MaxSourceOmissionSamples + 4
+			const omitted = catalog.MaxDirectoryOmissionSamples + 4
 			groups := make([][]string, 3)
 			for index := range omitted {
 				name := fmt.Sprintf("link-%02d", index)
@@ -67,7 +67,7 @@ func TestSkippedItemsWithOneReasonKeepTheFirstNames(t *testing.T) {
 				t.Fatalf("count=%d want %d", report.Count, omitted)
 			}
 			var want []string
-			for index := range catalog.MaxSourceOmissionSamples {
+			for index := range catalog.MaxDirectoryOmissionSamples {
 				want = append(want, fmt.Sprintf("link-%02d", index))
 			}
 			if got := sampleNames(report); !slices.Equal(got, want) {
@@ -108,7 +108,7 @@ func TestCollidingSiblingsJoinSkippedItemSamplesInNameOrder(t *testing.T) {
 
 func TestCollisionFloodPreservesOtherReasonsAndCounts(t *testing.T) {
 	root := requireCaseSensitiveTempDir(t)
-	const pairs = catalog.MaxSourceOmissionSamples/2 + 1
+	const pairs = catalog.MaxDirectoryOmissionSamples/2 + 1
 	var want []string
 	for i := range pairs {
 		for _, prefix := range []string{"A", "a"} {
@@ -124,7 +124,7 @@ func TestCollisionFloodPreservesOtherReasonsAndCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := scanOmissionsForTest(t, root)
-	want = append(want[:catalog.MaxSourceOmissionSamples-1], invalid)
+	want = append(want[:catalog.MaxDirectoryOmissionSamples-1], invalid)
 	if got := sampleNames(report); !slices.Equal(got, want) {
 		t.Fatalf("samples=%v want %v", got, want)
 	}
@@ -136,7 +136,7 @@ func TestCollisionFloodPreservesOtherReasonsAndCounts(t *testing.T) {
 
 func TestLateCollisionsDisplaceRedundantEnumerationSamples(t *testing.T) {
 	root := requireCaseSensitiveTempDir(t)
-	for i := range catalog.MaxSourceOmissionSamples {
+	for i := range catalog.MaxDirectoryOmissionSamples {
 		symlinkOrSkip(t, "target", filepath.Join(root, fmt.Sprintf("a%02d", i)))
 	}
 	for _, name := range []string{"Z", "z"} {
@@ -145,11 +145,11 @@ func TestLateCollisionsDisplaceRedundantEnumerationSamples(t *testing.T) {
 		}
 	}
 	report := scanOmissionsForTest(t, root)
-	if len(report.Samples) != catalog.MaxSourceOmissionSamples || report.ReasonCounts[catalog.SourceOmissionNameCollision] != 2 ||
-		report.ReasonCounts[catalog.SourceOmissionSymbolicLink] != catalog.MaxSourceOmissionSamples {
+	if len(report.Samples) != catalog.MaxDirectoryOmissionSamples || report.ReasonCounts[catalog.SourceOmissionNameCollision] != 2 ||
+		report.ReasonCounts[catalog.SourceOmissionSymbolicLink] != catalog.MaxDirectoryOmissionSamples {
 		t.Fatalf("report=%+v", report)
 	}
-	if last := report.Samples[len(report.Samples)-1]; last != catalog.NewSiblingCollisionOmission("Z", "z") {
+	if last := report.Samples[len(report.Samples)-1]; last.Name != "Z" || last.ConflictingName != "z" || last.Reason != catalog.SourceOmissionNameCollision {
 		t.Fatalf("lost collision or partner: %+v", last)
 	}
 }
