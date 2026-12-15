@@ -25,8 +25,11 @@ const (
 	SourceOmissionName             SourceOmissionReason = "unrepresentable_name"
 	// SourceOmissionNameCollision marks every member of a sibling group whose names
 	// match under portable name matching; none can be preferred without guessing.
-	SourceOmissionNameCollision SourceOmissionReason = "name_collision"
-	SourceOmissionAccessDenied  SourceOmissionReason = "access_denied"
+	SourceOmissionNameCollision     SourceOmissionReason = "name_collision"
+	SourceOmissionAccessDenied      SourceOmissionReason = "access_denied"
+	SourceOmissionPathTooDeep       SourceOmissionReason = "path_too_deep"
+	SourceOmissionPathTooLong       SourceOmissionReason = "path_too_long"
+	SourceOmissionNativePathTooLong SourceOmissionReason = "native_path_too_long"
 )
 
 func (reason SourceOmissionReason) Valid() bool {
@@ -35,7 +38,7 @@ func (reason SourceOmissionReason) Valid() bool {
 		SourceOmissionSpecialFile, SourceOmissionName, SourceOmissionNameCollision, SourceOmissionAccessDenied:
 		return true
 	default:
-		return false
+		return reason.IsPathLimit()
 	}
 }
 
@@ -43,11 +46,18 @@ func (reason SourceOmissionReason) RequiresDetail() bool {
 	return reason == SourceOmissionName || reason == SourceOmissionNameCollision
 }
 
+func (reason SourceOmissionReason) IsPathLimit() bool {
+	return reason == SourceOmissionPathTooDeep || reason == SourceOmissionPathTooLong || reason == SourceOmissionNativePathTooLong
+}
+
 type SourceOmission struct {
 	Name   string
 	Reason SourceOmissionReason
 	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
 	Detail string
+	// ParentHint is a bounded, share-relative display label for local snapshots.
+	// It must never be used to open a file or sent to a receiver.
+	ParentHint string
 }
 
 func NewSiblingCollisionOmission(name, other string) SourceOmission {

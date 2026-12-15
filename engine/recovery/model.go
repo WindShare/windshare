@@ -93,7 +93,7 @@ func (item BlockedItem) Valid() bool {
 	if !item.PathKnown {
 		return item.ArtifactPath == "" && item.Reason == BlockedCheckpointInvalid
 	}
-	canonical, err := catalog.CanonicalPath(item.ArtifactPath)
+	canonical, err := receivecontract.CanonicalResultPath(item.ArtifactPath)
 	return err == nil && canonical == item.ArtifactPath && item.ArtifactPath != ""
 }
 

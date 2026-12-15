@@ -19,6 +19,7 @@ use gpui::{
 use std::time::Duration;
 use windshare_ui::{
     ButtonStyle, COMPACT_BUTTON_HEIGHT, Icon, MOTION_MS, Theme, Tone, column, icon, row,
+    text_tooltip,
 };
 
 const RESULT_SECTION_GAP: f32 = 24.;
@@ -335,9 +336,13 @@ impl Desktop {
                 )
             })
             .when_some(share.omission_notice(locale), |el, message| {
+                // Long filenames can push the recovery hint past the three visible lines.
+                let message = gpui::SharedString::from(message);
                 el.child(
                     theme
-                        .caption(message)
+                        .caption(message.clone())
+                        .id(("share-omissions", share.id))
+                        .tooltip(text_tooltip(message))
                         .w_full()
                         .min_w_0()
                         .line_clamp(3)

@@ -105,6 +105,38 @@ assert_contains "$workflow" '- relay-binaries'
 assert_contains "$workflow" '- cloudflare-bundle'
 assert_contains "$workflow" '- desktop-windows'
 assert_contains "$workflow" '- desktop-linux'
+assert_job_precedes "$workflow" publish '- desktop-macos' 'pattern: release-*'
+assert_contains "$workflow" 'default: notarized'
+assert_contains "$workflow" 'WINDSHARE_DESKTOP_CHECKSUM_MANIFEST: SHA256SUMS-desktop-macos-${{ matrix.arch }}'
+assert_contains "$workflow" 'MACOS_DISTRIBUTION: ${{ inputs.macos_distribution }}'
+assert_contains "$workflow" 'smoke-dmg.sh "$RUNNER_TEMP/release-assets" "$ARCH" "$WINDSHARE_RELEASE_VERSION" "$MACOS_DISTRIBUTION"'
+assert_contains "$workflow" 'group: release-desktop-macos-${{ matrix.arch }}-${{ needs.release.outputs.version }}'
+mac_archive='name: macos-app-${{ matrix.arch }}'
+mac_image='name: macos-image-${{ matrix.arch }}'
+mac_submit='notary-release.mjs submit "$RUNNER_TEMP/macos-app" "$RUNNER_TEMP/macos-image"'
+mac_complete='notary-release.mjs complete "$RUNNER_TEMP/macos-submission" "$RUNNER_TEMP/release-assets"'
+assert_job_precedes "$workflow" desktop-macos-build 'node desktop/package.mjs release' 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos-build 'actions/upload-artifact@' "$mac_archive"
+assert_job_precedes "$workflow" desktop-macos-image 'needs: [release, desktop-macos-build]' 'actions/download-artifact@'
+assert_job_precedes "$workflow" desktop-macos-image "$mac_archive" "$mac_submit"
+assert_job_precedes "$workflow" desktop-macos-image "if: inputs.macos_distribution == 'unnotarized'" 'dmg.mjs release'
+assert_job_precedes "$workflow" desktop-macos-image "if: inputs.macos_distribution == 'notarized'" "$mac_submit"
+assert_job_precedes "$workflow" desktop-macos-image "$mac_submit" 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos-image "$mac_image" '/macos-image/submission.json'
+assert_job_precedes "$workflow" desktop-macos 'needs: [release, desktop-macos-image]' 'actions/download-artifact@'
+assert_job_precedes "$workflow" desktop-macos "$mac_image" "$mac_complete"
+assert_job_precedes "$workflow" desktop-macos "if: inputs.macos_distribution == 'notarized'" "$mac_complete"
+assert_job_precedes "$workflow" desktop-macos "$mac_complete" 'bash scripts/ci/macos/smoke-dmg.sh'
+assert_job_precedes "$workflow" desktop-macos 'bash scripts/ci/macos/smoke-dmg.sh' 'actions/upload-artifact@'
+assert_job_precedes "$workflow" desktop-macos 'actions/upload-artifact@' 'name: release-desktop-macos-${{ matrix.arch }}'
+mac_completion="$(sed -n '/^  desktop-macos:$/,/^  [a-z].*:$/p' "$workflow")"
+case "$mac_completion" in
+  *MACOS_CERTIFICATE_*|*'notary-release.mjs submit'*|*'dmg.mjs release'*)
+    fail 'macOS completion must never sign or resubmit the image' ;;
+esac
+assert_job_precedes "$ci" desktop-macos 'node desktop/install/macos/dmg.mjs debug' 'bash scripts/ci/macos/smoke-dmg.sh'
+assert_job_precedes "$workflow" publish 'stage_macos_dmgs' '> SHA256SUMS'
+bash scripts/ci/macos/dmg-assets.tests.sh
 assert_contains "$workflow" 'runner: macos-15'
 assert_contains "$workflow" 'runner: macos-15-intel'
 assert_contains "$workflow" 'runner: ubuntu-24.04-arm'
@@ -272,6 +304,7 @@ for cf_test_runner in \
 done
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.exe'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.deb'
+assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.dmg'
 assert_contains "$workflow" 'windshare-desktop-${{ needs.release.outputs.version }}-*.tar.gz'
 assert_contains "$workflow" 'windshare-cloudflare-${{ needs.release.outputs.version }}.tar.gz'
 assert_contains "$workflow" '"$PUBLISH_ROOT/SHA256SUMS"'

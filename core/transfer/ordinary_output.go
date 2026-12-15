@@ -23,7 +23,7 @@ func NewMaterializationRootRelativePath(value string) (MaterializationRootRelati
 	if value == "" {
 		return MaterializationRootRelativePath{}, ErrInvalidOutputBinding
 	}
-	canonical, err := catalog.CanonicalPath(value)
+	canonical, err := receivecontract.CanonicalResultPath(value)
 	if err != nil || canonical != value {
 		return MaterializationRootRelativePath{}, errors.Join(ErrInvalidOutputBinding, err)
 	}
