@@ -4,7 +4,8 @@ use super::{
 };
 use std::{borrow::Cow, fmt::Write as _};
 use windshare_host::{
-    SiblingConflictKind, SourceOmission, SourceOmissionCause as Cause, SourceOmissions,
+    CollisionMembers, SiblingConflictKind, SourceOmission, SourceOmissionCause as Cause,
+    SourceOmissions,
 };
 
 impl Language {
@@ -92,32 +93,10 @@ impl Language {
         }
         let reason = match &example.cause {
             Cause::NameCollision {
-                conflicting_name,
+                members,
                 conflict_kind,
             } => {
-                let other = sanitize_display_text(conflicting_name);
-                return match (self, conflict_kind) {
-                    (Self::English, SiblingConflictKind::Normalization) => {
-                        format!(
-                            "“{name}” appears twice in different Unicode forms. Rename one item"
-                        )
-                    }
-                    (Self::SimplifiedChinese, SiblingConflictKind::Normalization) => {
-                        format!("“{name}”名称冲突（Unicode 写法不同），请重命名其中一项")
-                    }
-                    (Self::English, SiblingConflictKind::Duplicate) => {
-                        format!("“{name}” (duplicate name)")
-                    }
-                    (Self::SimplifiedChinese, SiblingConflictKind::Duplicate) => {
-                        format!("“{name}”（名称重复）")
-                    }
-                    (Self::English, SiblingConflictKind::CaseFold) => {
-                        format!("“{name}” and “{other}” (name conflict)")
-                    }
-                    (Self::SimplifiedChinese, SiblingConflictKind::CaseFold) => {
-                        format!("“{name}”与“{other}”名称冲突")
-                    }
-                };
+                return self.collision_example(&name, members, *conflict_kind);
             }
             Cause::AccessDenied => "access_denied",
             Cause::CloudPlaceholder => "cloud_placeholder",
@@ -134,6 +113,52 @@ impl Language {
         match self {
             Self::English => format!("{name} ({label})"),
             Self::SimplifiedChinese => format!("{name}（{label}）"),
+        }
+    }
+
+    fn collision_example(
+        self,
+        name: &str,
+        members: &CollisionMembers,
+        kind: SiblingConflictKind,
+    ) -> String {
+        use SiblingConflictKind::{CaseFold, Duplicate, Mixed, Normalization};
+        let (en, zh) = match kind {
+            CaseFold => ("ignoring case", "忽略大小写后重名"),
+            Normalization => ("different Unicode forms", "Unicode 写法不同"),
+            Duplicate => ("duplicate name", "名称重复"),
+            Mixed => (
+                "ignoring case and Unicode form",
+                "忽略大小写和 Unicode 写法后重名",
+            ),
+        };
+        match members {
+            CollisionMembers::Pair(other) => {
+                let other = sanitize_display_text(other);
+                match self {
+                    Self::English => {
+                        format!("“{name}” and “{other}” conflict ({en}). Rename one item")
+                    }
+                    Self::SimplifiedChinese => {
+                        format!("“{name}”与“{other}”名称冲突（{zh}），请重命名其中一项")
+                    }
+                }
+            }
+            CollisionMembers::Group {
+                others: [second, third],
+                count,
+            } => {
+                let second = sanitize_display_text(second);
+                let third = sanitize_display_text(third);
+                match self {
+                    Self::English => format!(
+                        "{count} names conflict ({en}), including “{name}”, “{second}” and “{third}”. Give each item a distinct name"
+                    ),
+                    Self::SimplifiedChinese => format!(
+                        "“{name}”、“{second}”、“{third}”等 {count} 项名称冲突（{zh}），请确保各项名称互不冲突"
+                    ),
+                }
+            }
         }
     }
 

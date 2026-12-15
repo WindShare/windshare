@@ -20,8 +20,8 @@ func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []t
 		}
 		lines = append(lines, terminalcanvas.Plain("  "+displayName+": "+sourceOmissionReason(sample)))
 	}
-	if summary.Count > uint64(len(summary.Samples)) {
-		unsampled := summary.Count - uint64(len(summary.Samples))
+	unsampled := summary.UnrepresentedCount()
+	if unsampled > 0 {
 		lines = append(lines, terminalcanvas.Plain("  "+exactCountedNoun(unsampled, "more skipped item", "more skipped items")+"; examples above are limited."))
 	}
 	if needsSkippedDirectoryNote(summary) {
@@ -36,7 +36,7 @@ func formatSourceOmissions(summary catalog.SourceOmissions, symbols Symbols) []t
 // Link and special-file messages explain their own scope. A reparse point can
 // be a directory junction, and unlisted items may hide entire subtrees.
 func needsSkippedDirectoryNote(summary catalog.SourceOmissions) bool {
-	if summary.Count > uint64(len(summary.Samples)) {
+	if summary.UnrepresentedCount() > 0 {
 		return true
 	}
 	for _, sample := range summary.Samples {
@@ -60,7 +60,11 @@ func sourceOmissionReason(sample catalog.SourceOmission) string {
 	case catalog.SourceOmissionName:
 		return escapedDisplay(sample.Detail) + "; rename this item"
 	case catalog.SourceOmissionNameCollision:
-		return escapedDisplay(sample.Detail) + " ignoring letter case or Unicode form; rename one of them"
+		detail := escapedDisplay(sample.Detail)
+		if count := sample.EntryCount(); count > 2 {
+			return detail + " (" + exactCountedNoun(count, "item", "items") + " in this group). Give each item a distinct name even when ignoring case and Unicode form."
+		}
+		return detail + " ignoring letter case or Unicode form. Rename one of them."
 	case catalog.SourceOmissionPathTooDeep:
 		return "path exceeds " + strconv.Itoa(catalog.MaxPathDepth) + " levels including the shared folder. Share this item or its parent directly."
 	case catalog.SourceOmissionPathTooLong:

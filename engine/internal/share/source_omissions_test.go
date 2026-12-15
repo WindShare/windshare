@@ -2,6 +2,7 @@ package share
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
@@ -158,20 +159,24 @@ func TestControllerFinishReleasesOmittedDirIndexAndFreezesSummary(t *testing.T) 
 
 func TestOmissionExamplesPreserveDistinctReasonsAcrossDirectories(t *testing.T) {
 	collision := catalog.NewSiblingCollisionOmission("A", "a")
-	partner := catalog.NewSiblingCollisionOmission("a", "A")
+	second := catalog.NewSiblingCollisionOmission("BB", "Bb", "bb")
 	denied := catalog.SourceOmission{Name: "z-important", Reason: catalog.SourceOmissionAccessDenied}
 	for _, later := range []bool{false, true} {
 		controller := NewController()
-		samples := []catalog.SourceOmission{collision, partner}
+		samples := []catalog.SourceOmission{collision, second}
+		count := collision.EntryCount() + second.EntryCount()
 		if later {
 			for len(samples) < maxShareOmissionExamples {
-				samples = append(samples, collision)
+				name := string(rune('C' + len(samples)))
+				samples = append(samples, catalog.NewSiblingCollisionOmission(name, strings.ToLower(name)))
+				count += 2
 			}
 		} else {
 			samples = append(samples, denied)
+			count++
 		}
 		controller.RecordSourceOmissions(catalog.SourceOmissions{
-			Directory: catalog.DirectoryID{1}, Count: uint64(len(samples)), Samples: samples,
+			Directory: catalog.DirectoryID{1}, Count: count, Samples: samples,
 		})
 		if later {
 			controller.RecordSourceOmissions(catalog.SourceOmissions{
@@ -180,7 +185,7 @@ func TestOmissionExamplesPreserveDistinctReasonsAcrossDirectories(t *testing.T) 
 		}
 		preview, ok := controller.SourceOmissions()
 		if !ok || len(preview.Examples) != len(samples) || preview.Examples[0].SourceOmission != collision ||
-			preview.Examples[1].SourceOmission != denied || preview.Examples[2].SourceOmission != partner || samples[1] != partner {
+			preview.Examples[1].SourceOmission != denied || preview.Examples[2].SourceOmission != second || samples[1] != second {
 			t.Fatalf("later=%v preview=%+v source=%+v", later, preview, samples)
 		}
 	}

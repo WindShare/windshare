@@ -1,4 +1,4 @@
-use super::{Share, SiblingConflictKind, SourceOmission, SourceOmissionCause};
+use super::{CollisionMembers, Share, SiblingConflictKind, SourceOmission, SourceOmissionCause};
 
 #[test]
 fn omission_counts_include_unlisted_entries_and_both_collision_members() {
@@ -12,7 +12,7 @@ fn omission_counts_include_unlisted_entries_and_both_collision_members() {
             "remaining_count": 2,
             "reason_counts": { "cloud_placeholder": 3, "name_collision": 2 },
             "preview": [
-                { "name": "File", "reason": "name_collision", "conflicting_name": "file", "conflict_kind": "case_fold" },
+                { "name": "File", "reason": "name_collision", "conflicting_names": ["file"], "member_count": 2, "conflict_kind": "case_fold" },
                 { "name": "remote.docx", "reason": "cloud_placeholder" }
             ]
         }
@@ -25,7 +25,7 @@ fn omission_counts_include_unlisted_entries_and_both_collision_members() {
     assert_eq!(
         omissions.preview[0].cause,
         SourceOmissionCause::NameCollision {
-            conflicting_name: "file".into(),
+            members: CollisionMembers::Pair("file".into()),
             conflict_kind: SiblingConflictKind::CaseFold,
         }
     );
@@ -39,23 +39,45 @@ fn share_preview_preserves_path_context_and_unicode_conflict_kind() {
         "count": 3, "remaining_count": 0,
         "reason_counts": {"name_collision": 2, "path_too_deep": 1},
         "preview": [
-            {"name": "files", "parent_hint": "photos/?/may", "reason": "path_too_deep"},
-            {"name": "caf?", "reason": "name_collision", "conflict_kind": "normalization", "conflicting_name": "cafe\u{0301}"}
+            {"name": "files", "parent_hint": "photos/…/may", "reason": "path_too_deep"},
+            {"name": "café", "reason": "name_collision", "conflict_kind": "normalization", "conflicting_names": ["cafe\u{0301}"], "member_count": 2}
         ]
     })).unwrap();
-    assert_eq!(omissions.preview[0].parent_hint, "photos/?/may");
+    assert_eq!(omissions.preview[0].parent_hint, "photos/…/may");
     assert_eq!(omissions.preview[0].cause, SourceOmissionCause::PathTooDeep);
+    assert_eq!(omissions.preview[1].name, "café");
     assert_eq!(
         omissions.preview[1].cause,
         SourceOmissionCause::NameCollision {
-            conflicting_name: "cafe\u{0301}".into(),
+            members: CollisionMembers::Pair("cafe\u{0301}".into()),
             conflict_kind: SiblingConflictKind::Normalization,
         }
     );
 }
 
 #[test]
+fn collision_preview_preserves_counts_beyond_its_spelling_limit() {
+    let mut data = serde_json::json!({
+        "name": "CAFÉ", "reason": "name_collision", "conflict_kind": "mixed",
+        "conflicting_names": ["Café", "cafe\u{0301}"], "member_count": 12
+    });
+    let item: SourceOmission = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(
+        item.cause,
+        SourceOmissionCause::NameCollision {
+            conflict_kind: SiblingConflictKind::Mixed,
+            members: CollisionMembers::Group {
+                others: ["Café".into(), "cafe\u{0301}".into()],
+                count: 12
+            },
+        }
+    );
+    data["member_count"] = serde_json::json!(2);
+    assert!(serde_json::from_value::<SourceOmission>(data).is_err());
+}
+
+#[test]
 fn collision_preview_requires_the_partner_spelling() {
-    let incomplete = serde_json::json!({ "name": "File", "reason": "name_collision", "conflict_kind": "case_fold" });
+    let incomplete = serde_json::json!({ "name": "File", "reason": "name_collision", "conflict_kind": "case_fold", "member_count": 2 });
     assert!(serde_json::from_value::<SourceOmission>(incomplete).is_err());
 }

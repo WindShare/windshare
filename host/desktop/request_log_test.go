@@ -127,7 +127,7 @@ func TestControlLogsExcludeCredentialsFromAcceptedAndRejectedRequests(t *testing
 		Omissions: &SourceOmissions{
 			Count: 3,
 			Preview: []SourceOmission{
-				{Name: "private-omitted-fixture.docx", ParentHint: "private-parent-fixture", Reason: "name_collision", ConflictingName: "private-conflict-fixture", ConflictKind: "case_fold"},
+				{Name: "private-omitted-fixture.docx", ParentHint: "private-parent-fixture", Reason: "name_collision", ConflictingNames: []string{"private-conflict-fixture"}, MemberCount: 2, ConflictKind: "case_fold"},
 			},
 		},
 	})

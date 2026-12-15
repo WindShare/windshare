@@ -248,8 +248,9 @@ pub struct SourceOmission {
 pub enum SourceOmissionCause {
     AccessDenied,
     NameCollision {
-        conflicting_name: String,
         conflict_kind: SiblingConflictKind,
+        #[serde(flatten)]
+        members: CollisionMembers,
     },
     PathTooDeep,
     PathTooLong,
@@ -269,6 +270,43 @@ pub enum SiblingConflictKind {
     CaseFold,
     Normalization,
     Duplicate,
+    Mixed,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "CollisionPreview")]
+pub enum CollisionMembers {
+    Pair(String),
+    Group { others: [String; 2], count: u64 },
+}
+
+#[derive(Deserialize)]
+struct CollisionPreview {
+    conflicting_names: Vec<String>,
+    member_count: u64,
+}
+
+impl TryFrom<CollisionPreview> for CollisionMembers {
+    type Error = &'static str;
+
+    fn try_from(preview: CollisionPreview) -> Result<Self, Self::Error> {
+        // The representative name lives on SourceOmission. A pair must identify
+        // its partner, while a larger group includes two more native spellings.
+        let mut names = preview.conflicting_names.into_iter();
+        match (
+            preview.member_count,
+            names.next(),
+            names.next(),
+            names.next(),
+        ) {
+            (2, Some(other), None, None) => Ok(Self::Pair(other)),
+            (count @ 3.., Some(a), Some(b), None) => Ok(Self::Group {
+                others: [a, b],
+                count,
+            }),
+            _ => Err("inconsistent collision member count and preview"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

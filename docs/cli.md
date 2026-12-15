@@ -24,7 +24,7 @@ wind s <path...> [options]
 ```
 
 - `wind s` is an alias for `wind share`.
-- For each directory, the sender lists up to 16 skipped items in case-insensitive name order, including at least one example of each cause.
+- For each directory, the sender lists up to 16 examples in case-insensitive name order, covering each cause. A group of conflicting names takes one example and counts every skipped item.
 - Shared paths include the selected root name. WindShare skips items beyond 256 components or 32 KiB of NFC-normalized UTF-8, or whose original path is too long for the sender. Share the item or its parent directly to shorten the path.
 - Commits the selected roots, registers the descriptor with active relays, prints the capability link once a relay admits sessions, and serves catalog pages and file blocks on demand until stopped.
 - Default stdout output is `Link: <link>`. `--split-key` prints `Bare link: <link-without-key>` and `Key: <key>`.

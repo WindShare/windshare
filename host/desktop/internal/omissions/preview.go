@@ -11,11 +11,12 @@ import (
 )
 
 type Example struct {
-	Name            string                       `json:"name"`
-	ParentHint      string                       `json:"parent_hint,omitempty"`
-	Reason          catalog.SourceOmissionReason `json:"reason"`
-	ConflictingName string                       `json:"conflicting_name,omitempty"`
-	ConflictKind    catalog.SiblingConflictKind  `json:"conflict_kind,omitempty"`
+	Name             string                       `json:"name"`
+	ParentHint       string                       `json:"parent_hint,omitempty"`
+	Reason           catalog.SourceOmissionReason `json:"reason"`
+	ConflictingNames []string                     `json:"conflicting_names,omitempty"`
+	MemberCount      uint64                       `json:"member_count,omitempty"`
+	ConflictKind     catalog.SiblingConflictKind  `json:"conflict_kind,omitempty"`
 }
 
 type Summary struct {
@@ -35,21 +36,20 @@ func Project(source *engine.ShareSourceOmissions) *Summary {
 	}
 	maps.Copy(result.ReasonCounts, source.ReasonCounts)
 	for _, item := range selectExamples(source) {
-		example := Example{
-			Name: item.Name, Reason: item.Reason,
-			ConflictingName: item.ConflictingName, ConflictKind: item.ConflictKind,
+		example := Example{Name: item.Name, Reason: item.Reason}
+		if item.Reason == catalog.SourceOmissionNameCollision {
+			// Three spellings fit the short preview. Wider groups still report their full size.
+			const maxOtherNames = 2
+			others := item.ConflictingNames()
+			example.ConflictingNames = others[:min(len(others), maxOtherNames)]
+			example.MemberCount = item.EntryCount()
+			example.ConflictKind = item.ConflictKind()
 		}
 		if item.Reason.IsPathLimit() || ambiguousName(item, source.Examples) {
 			example.ParentHint = item.ParentHint
 		}
 		result.Preview = append(result.Preview, example)
-		// Both members are identified by one repair, even when the directory
-		// budget retained only one side of the collision.
-		represented := uint64(1)
-		if item.Reason == catalog.SourceOmissionNameCollision {
-			represented = 2
-		}
-		result.RemainingCount -= min(result.RemainingCount, represented)
+		result.RemainingCount -= min(result.RemainingCount, item.EntryCount())
 	}
 	return result
 }
@@ -83,14 +83,18 @@ func selectExamples(source *engine.ShareSourceOmissions) []engine.ShareSourceOmi
 	if len(items) < 2 {
 		return items
 	}
-	first := slices.MinFunc(items, func(a, b engine.ShareSourceOmissionExample) int {
-		return cmp.Compare(rank(a.Reason), rank(b.Reason))
-	})
-	selected := []engine.ShareSourceOmissionExample{first}
+	// Catalog emits each group once. Only the selected sample itself is ineligible.
+	first := &items[0]
+	for i := range items {
+		if rank(items[i].Reason) < rank(first.Reason) {
+			first = &items[i]
+		}
+	}
+	selected := []engine.ShareSourceOmissionExample{*first}
 	var second *engine.ShareSourceOmissionExample
 	for i := range items {
 		item := &items[i]
-		if item.Directory == first.Directory && sharedName(first.SourceOmission, item.SourceOmission) {
+		if item == first {
 			continue
 		}
 		if second == nil || preferSecond(first.Reason, item.Reason, second.Reason, source.ReasonCounts) {
@@ -139,11 +143,6 @@ func preferSecond(first, candidate, previous catalog.SourceOmissionReason, count
 
 func ambiguousName(item engine.ShareSourceOmissionExample, examples []engine.ShareSourceOmissionExample) bool {
 	return slices.ContainsFunc(examples, func(other engine.ShareSourceOmissionExample) bool {
-		return item.Directory != other.Directory && sharedName(item.SourceOmission, other.SourceOmission)
+		return item.Directory != other.Directory && item.SharesSpelling(other.SourceOmission)
 	})
-}
-
-func sharedName(a, b catalog.SourceOmission) bool {
-	return a.Name == b.Name || a.Name == b.ConflictingName || a.ConflictingName == b.Name ||
-		(a.ConflictingName != "" && a.ConflictingName == b.ConflictingName)
 }

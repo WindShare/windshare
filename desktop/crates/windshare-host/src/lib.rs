@@ -52,8 +52,8 @@ pub fn check_host() -> anyhow::Result<()> {
 }
 
 pub use model::{
-    BlockingReason, BrowseLoading, Completion, Connection, CreationBlock, Failure, Model,
-    Operation, OperationState, Outcome, PendingReceiveStart, PendingReceiveTarget,
+    BlockingReason, BrowseLoading, CollisionMembers, Completion, Connection, CreationBlock,
+    Failure, Model, Operation, OperationState, Outcome, PendingReceiveStart, PendingReceiveTarget,
     ReceiveBreadcrumb, ReceiveBrowseInput, ReceiveCleanupScope, ReceiveConnectivity,
     ReceiveContentPath, ReceiveContinuation, ReceiveDownloadInput, ReceiveEntry, ReceiveEntryKind,
     ReceiveItemFailure, ReceiveOpenInput, ReceivePageError, ReceiveRecoveryIntent,

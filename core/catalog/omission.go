@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -14,7 +13,6 @@ import (
 const (
 	// MaxDirectoryOmissionSamples bounds local feedback for one committed directory.
 	MaxDirectoryOmissionSamples = 16
-	maxCollisionScalarPreview   = 4
 )
 
 type SourceOmissionReason string
@@ -53,22 +51,12 @@ func (reason SourceOmissionReason) IsPathLimit() bool {
 	return reason == SourceOmissionPathTooDeep || reason == SourceOmissionPathTooLong || reason == SourceOmissionNativePathTooLong
 }
 
-type SiblingConflictKind string
-
-const (
-	ConflictCaseFold      SiblingConflictKind = "case_fold"
-	ConflictNormalization SiblingConflictKind = "normalization"
-	ConflictDuplicate     SiblingConflictKind = "duplicate"
-)
-
 type SourceOmission struct {
 	Name   string
 	Reason SourceOmissionReason
-	// ConflictingName retains the native spelling so localized clients can
-	// show both sides even when only one member fits in the preview.
-	ConflictingName string
-	ConflictKind    SiblingConflictKind
-	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
+	// A single immutable group can safely follow the sample through snapshot copies.
+	collision *siblingCollision
+	// Detail preserves the rejected spelling or bounded collision evidence for local diagnostics.
 	Detail string
 }
 
@@ -82,53 +70,22 @@ func (o SourceOmission) portableSortKey() string {
 	return siblingCollisionKey(unicode15.NormalizeNFC(o.Name))
 }
 
-func NewSiblingCollisionOmission(name, other string) SourceOmission {
-	o := SourceOmission{Name: name, Reason: SourceOmissionNameCollision, ConflictingName: other}
-	switch {
-	case name == other:
-		o.ConflictKind = ConflictDuplicate
-		o.Detail = fmt.Sprintf("duplicate sibling %q", other)
-	case unicode15.NormalizeNFC(name) == unicode15.NormalizeNFC(other):
-		// Canonically equivalent spellings render alike. Localized clients need
-		// the cause, while the CLI can also show the exact differing scalars.
-		o.ConflictKind = ConflictNormalization
-		left, right := differingRuneSpan([]rune(name), []rune(other))
-		o.Detail = fmt.Sprintf("collides with sibling %q (%s vs %s)", other, formatScalarSpan(left), formatScalarSpan(right))
-	default:
-		o.ConflictKind = ConflictCaseFold
-		o.Detail = fmt.Sprintf("collides with sibling %q", other)
+// EntryCount measures skipped directory entries, independent of the number
+// of problem samples or native spellings retained for display.
+func (o SourceOmission) EntryCount() uint64 {
+	if o.collision != nil {
+		return o.collision.count
 	}
-	return o
+	return 1
 }
 
-func differingRuneSpan(left, right []rune) ([]rune, []rune) {
-	prefix := 0
-	for prefix < len(left) && prefix < len(right) && left[prefix] == right[prefix] {
-		prefix++
+// UnrepresentedCount excludes entire groups even when only some spellings fit.
+func (s SourceOmissions) UnrepresentedCount() uint64 {
+	remaining := s.Count
+	for _, sample := range s.Samples {
+		remaining -= min(remaining, sample.EntryCount())
 	}
-	suffix := 0
-	for suffix < len(left)-prefix && suffix < len(right)-prefix &&
-		left[len(left)-1-suffix] == right[len(right)-1-suffix] {
-		suffix++
-	}
-	leftSpan := left[prefix : len(left)-suffix]
-	rightSpan := right[prefix : len(right)-suffix]
-	if len(leftSpan) == 0 || len(rightSpan) == 0 {
-		return left, right
-	}
-	return leftSpan, rightSpan
-}
-
-func formatScalarSpan(scalars []rune) string {
-	limit := min(len(scalars), maxCollisionScalarPreview)
-	parts := make([]string, 0, limit+1)
-	for index := range limit {
-		parts = append(parts, fmt.Sprintf("%U", scalars[index]))
-	}
-	if len(scalars) > limit {
-		parts = append(parts, "...")
-	}
-	return strings.Join(parts, " ")
+	return remaining
 }
 
 // ScanOmissionReporter publishes the complete omission summary for one
@@ -160,6 +117,7 @@ type SourceOmissions struct {
 	ParentHint   string
 	Count        uint64
 	ReasonCounts SourceOmissionCounts
+	// Each sample represents one problem. A collision group takes one slot.
 	// Samples cover each reason before filling the remaining slots by name.
 	// Display order within a directory is independent of enumeration order.
 	Samples []SourceOmission
@@ -244,22 +202,17 @@ func admitSortedSiblings(
 	var samples []SourceOmission
 	for _, key := range keys {
 		members := collidingGroups[key]
-		slices.SortFunc(members, func(left, right int) int {
-			return strings.Compare(rawNameFor(left), rawNameFor(right))
-		})
 		omittedCount += uint64(len(members))
 		if len(samples) >= MaxDirectoryOmissionSamples {
 			continue
 		}
-		firstName := rawNameFor(members[0])
-		secondName := rawNameFor(members[1])
-		samples = append(samples, NewSiblingCollisionOmission(firstName, secondName))
-		for _, member := range members[1:] {
-			if len(samples) >= MaxDirectoryOmissionSamples {
-				break
-			}
-			samples = append(samples, NewSiblingCollisionOmission(rawNameFor(member), firstName))
-		}
+		slices.SortFunc(members, func(left, right int) int {
+			return strings.Compare(rawNameFor(left), rawNameFor(right))
+		})
+		samples = append(samples, siblingCollisionOmission(len(members), func(i int) (string, string) {
+			index := members[i]
+			return rawNameFor(index), records[index].Entry().Name()
+		}))
 	}
 
 	var omittedBytes uint64

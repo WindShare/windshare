@@ -14,7 +14,6 @@ func example(dir byte, hint string, item catalog.SourceOmission) engine.ShareSou
 
 func TestPreviewPrioritizesRepairsAndWidespreadCausesRegardlessOfDiscoveryOrder(t *testing.T) {
 	first := catalog.NewSiblingCollisionOmission("STRASSE.txt", "Straße.txt")
-	partner := catalog.NewSiblingCollisionOmission("Straße.txt", "STRASSE.txt")
 	denied := catalog.SourceOmission{Name: "Z-photos", Reason: catalog.SourceOmissionAccessDenied}
 	for _, tc := range []struct {
 		name      string
@@ -30,7 +29,7 @@ func TestPreviewPrioritizesRepairsAndWidespreadCausesRegardlessOfDiscoveryOrder(
 				Count:        10003,
 				ReasonCounts: catalog.SourceOmissionCounts{first.Reason: 2, tc.reason: 10000, denied.Reason: 1},
 				Examples: []engine.ShareSourceOmissionExample{
-					example(1, "a", first), example(1, "a", partner),
+					example(1, "a", first),
 					example(2, "b", catalog.SourceOmission{Name: "tools", Reason: tc.reason}),
 					example(3, "c", denied),
 				},
@@ -41,7 +40,7 @@ func TestPreviewPrioritizesRepairsAndWidespreadCausesRegardlessOfDiscoveryOrder(
 					got.ReasonCounts[tc.reason] != 10000 || got.RemainingCount != tc.remaining {
 					t.Fatalf("projection = %+v", got)
 				}
-				if tc.want == first.Reason && (got.Preview[1].ConflictingName == "" || got.Preview[1].ConflictKind != catalog.ConflictCaseFold) {
+				if tc.want == first.Reason && (len(got.Preview[1].ConflictingNames) != 1 || got.Preview[1].MemberCount != 2 || got.Preview[1].ConflictKind != catalog.ConflictCaseFold) {
 					t.Fatalf("lost conflict context: %+v", got.Preview[1])
 				}
 				slices.Reverse(source.Examples)
@@ -90,27 +89,39 @@ func TestPreviewDistinguishesMatchingNamesInDifferentDirectories(t *testing.T) {
 	}
 }
 
-func TestPreviewCountsOnlyDisjointConflicts(t *testing.T) {
-	const collision = catalog.SourceOmissionNameCollision
+func TestPreviewDistinguishesSpellingsSharedOnlyByPartners(t *testing.T) {
 	source := &engine.ShareSourceOmissions{
-		Count: 2, ReasonCounts: catalog.SourceOmissionCounts{collision: 2},
+		Count: 4,
 		Examples: []engine.ShareSourceOmissionExample{
-			example(1, "docs", catalog.NewSiblingCollisionOmission("ABC", "abc")),
-			example(1, "docs", catalog.NewSiblingCollisionOmission("abc", "ABC")),
+			example(1, "left", catalog.NewSiblingCollisionOmission("DOCS", "docs")),
+			example(2, "right", catalog.NewSiblingCollisionOmission("Docs", "docs")),
 		},
 	}
-	if got := Project(source); len(got.Preview) != 1 || got.RemainingCount != 0 || got.Preview[0].ParentHint != "" {
-		t.Fatalf("mirrored conflict: %+v", got)
-	}
-	source.Count = 5
-	source.ReasonCounts[collision] = source.Count
-	source.Examples = append(source.Examples,
-		example(1, "docs", catalog.NewSiblingCollisionOmission("Abc", "ABC")),
-		example(1, "docs", catalog.NewSiblingCollisionOmission("café", "cafe\u0301")),
-		example(1, "docs", catalog.NewSiblingCollisionOmission("cafe\u0301", "café")),
-	)
 	got := Project(source)
-	if len(got.Preview) != 2 || got.Preview[1].ConflictKind != catalog.ConflictNormalization || got.RemainingCount != 1 {
-		t.Fatalf("overlapping partners: %+v", got)
+	if len(got.Preview) != 2 || got.Preview[0].ParentHint != "left" || got.Preview[1].ParentHint != "right" || got.RemainingCount != 0 {
+		t.Fatalf("disjoint groups: %+v", got)
+	}
+}
+
+func TestPreviewCountsDisjointGroupsOnce(t *testing.T) {
+	const collision = catalog.SourceOmissionNameCollision
+	source := &engine.ShareSourceOmissions{
+		Count: 5, ReasonCounts: catalog.SourceOmissionCounts{collision: 5},
+		Examples: []engine.ShareSourceOmissionExample{
+			example(1, "docs", catalog.NewSiblingCollisionOmission("ABC", "Abc", "abc")),
+			example(1, "docs", catalog.NewSiblingCollisionOmission("café", "cafe\u0301")),
+		},
+	}
+	got := Project(source)
+	if len(got.Preview) != 2 || got.Preview[0].MemberCount != 3 || got.Preview[1].MemberCount != 2 ||
+		got.Preview[1].ConflictKind != catalog.ConflictNormalization || got.RemainingCount != 0 {
+		t.Fatalf("two groups = %+v", got)
+	}
+	source.Examples = source.Examples[:1]
+	source.Examples[0].SourceOmission = catalog.NewSiblingCollisionOmission("ABC", "ABc", "Abc", "abc")
+	got = Project(source)
+	if len(got.Preview) != 1 || got.Preview[0].MemberCount != 4 || got.RemainingCount != 1 ||
+		!slices.Equal(got.Preview[0].ConflictingNames, []string{"ABc", "Abc"}) {
+		t.Fatalf("bounded preview of a larger group = %+v", got)
 	}
 }

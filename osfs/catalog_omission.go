@@ -131,6 +131,10 @@ func (source *SelectedCatalogSource) traceCatalogOmission(
 		"reason":        diag.Text(string(omission.Reason)),
 		"detail":        diag.Text(omission.Detail),
 	}
+	if omission.Reason == catalog.SourceOmissionNameCollision {
+		fields["member_count"] = diag.Uint(omission.EntryCount())
+		fields["conflict_kind"] = diag.Text(string(omission.ConflictKind()))
+	}
 	addPolicyAuditFields(fields, omission.Reason, audit)
 	source.diagnostics.Emit(diag.New("catalog_source_omission", fields).Correlate(catalogScanCorrelation(request)))
 }
@@ -237,7 +241,10 @@ func diagnosticErrorCause(err error) string {
 }
 
 func (source *SelectedCatalogSource) traceCatalogOmissionSummary(request catalog.ScanRequest, result catalogOmissions) {
-	sampled := uint64(result.samples.Len())
+	var sampled uint64
+	for sample := range result.samples.All {
+		sampled += sample.EntryCount()
+	}
 	source.diagnostics.Emit(diag.New("catalog_source_omission_summary", diag.Fields{
 		"omitted_entries": diag.Uint(result.count), "sampled_entries": diag.Uint(sampled),
 		"unsampled_entries": diag.Uint(result.count - sampled),
