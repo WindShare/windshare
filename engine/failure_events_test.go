@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -66,7 +67,7 @@ func TestDescribeFailureCoversDomainCategoriesAndContext(t *testing.T) {
 		{"source invalid name", &catalog.SelectionError{Label: "notes\u200b.txt", Cause: &catalog.InvalidNameError{Reason: catalog.InvalidNameControlOrFormat, Character: '\u200b', HasCharacter: true}}, FailureSourceInvalidName},
 		{"source filesystem root", &catalog.SelectionError{Label: "/", Cause: catalog.ErrFilesystemRootSelection}, FailureSourceFilesystemRoot},
 		{"selection collision", &catalog.SelectionNameCollisionError{FirstLabel: "a", SecondLabel: "A"}, FailureSelectionCollision},
-		{"selection overlap", &catalog.SelectionOverlapError{ContainerLabel: "d", NestedLabel: "d/x"}, FailureSelectionOverlap},
+		{"selection overlap", &catalog.SelectionOverlapError{ContainerLabel: "d", NestedLabels: []string{"d/x"}, NestedCount: 1}, FailureSelectionOverlap},
 		{"receive fault", receive.Failure{Fault: faultDrift}, FailureSourceChanged},
 		{"receive canceled", receive.Failure{Interruption: transfer.TransferInterruptionCanceled}, FailureCanceled},
 		{"receive deadline", receive.Failure{Interruption: transfer.TransferInterruptionDeadline}, FailureDeadline},
@@ -962,13 +963,15 @@ func TestBrowseErrorRetryableAndRetryAfterClassification(t *testing.T) {
 
 func TestDescribeFailureCarriesSelectionOverlapPaths(t *testing.T) {
 	for _, same := range []bool{false, true} {
-		cause := fmt.Errorf("prepare share: %w", &catalog.SelectionOverlapError{ContainerLabel: "d1", NestedLabel: "d1/x", Same: same})
+		labels := []string{"d1/x", "d1/y"}
+		cause := fmt.Errorf("prepare share: %w", &catalog.SelectionOverlapError{ContainerLabel: "d1", NestedLabels: labels, NestedCount: 5, Same: same})
 		failure, ok := DescribeFailure(cause)
 		if !ok || failure.Code != FailureSelectionOverlap || !failure.Valid() {
 			t.Fatalf("DescribeFailure(%v) = %+v, %v", cause, failure, ok)
 		}
-		want := SelectionOverlap{ContainerPath: "d1", NestedPath: "d1/x", Same: same}
-		if failure.SelectionOverlap == nil || *failure.SelectionOverlap != want || failure.SelectionCollision != nil {
+		want := SelectionOverlap{ContainerPath: "d1", NestedPaths: []string{"d1/x", "d1/y"}, NestedCount: 5, Same: same}
+		labels[0] = "mutated"
+		if failure.SelectionOverlap == nil || !reflect.DeepEqual(*failure.SelectionOverlap, want) || failure.SelectionCollision != nil {
 			t.Fatalf("overlap detail = %+v, want %+v", failure.SelectionOverlap, want)
 		}
 	}

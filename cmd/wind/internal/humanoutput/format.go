@@ -490,14 +490,26 @@ func sourceInvalidNameMessage(detail engine.SourceInvalidName) string {
 }
 
 func selectionOverlapMessage(overlap *engine.SelectionOverlap) string {
-	if overlap == nil || overlap.ContainerPath == "" || overlap.NestedPath == "" {
-		return "Selected items overlap, so the same content would be sent twice. Remove the duplicate selection."
+	if overlap == nil || overlap.ContainerPath == "" || len(overlap.NestedPaths) == 0 {
+		return "Some selected items are inside another selected directory that already includes them. Share that directory alone, or remove the items inside it."
 	}
-	container, nested := escapedDisplay(overlap.ContainerPath), escapedDisplay(overlap.NestedPath)
+	container := escapedDisplay(overlap.ContainerPath)
+	nested := make([]string, len(overlap.NestedPaths))
+	for index, path := range overlap.NestedPaths {
+		nested[index] = escapedDisplay(path)
+	}
 	if overlap.Same {
-		return "Selected items overlap: " + container + " and " + nested +
-			" are the same item, so it would be sent twice. Remove one of them."
+		return "Selected items overlap: " + container + " and " + nested[0] + " are the same item. Remove one of them."
 	}
-	return "Selected items overlap: " + nested + " is inside " + container +
-		", which already shares it, so it would be sent twice. Remove " + nested + " from the selection."
+	count := max(overlap.NestedCount, len(nested))
+	if count == 1 {
+		return "Selected items overlap: " + nested[0] + " is inside " + container +
+			", which already includes it. Share " + container + " alone, or remove " + nested[0] + "."
+	}
+	examples := strings.Join(nested, ", ")
+	if count > len(nested) {
+		examples += ", …"
+	}
+	return "Selected items overlap: " + strconv.Itoa(count) + " selections (" + examples + ") are inside " + container +
+		", which already includes them. Share " + container + " alone, or remove the items inside it."
 }

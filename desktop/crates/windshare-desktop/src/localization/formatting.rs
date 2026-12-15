@@ -43,6 +43,7 @@ impl Language {
                 first_path,
                 second_path,
             } => self.selection_collision_error(first_path, second_path),
+            ShareError::SelectionOverlap => self.text(Text::SelectionOverlap).into(),
             ShareError::RelayAnonymousDisallowed { has_account } => self
                 .text(if *has_account {
                     Text::RelayAccountVerificationRequired

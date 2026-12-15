@@ -301,6 +301,7 @@ fn invalid_name_and_filesystem_root_failures_require_new_selection_and_reveal_of
         ShareError::SourceUnsupported {
             path: Some("/tmp/loop-link".into()),
         },
+        ShareError::SelectionOverlap,
     ] {
         let non_retryable = share_with(ShareState::Failed {
             error: Some(error),

@@ -274,7 +274,7 @@ func TestGenericDeadlineHasNoConnectionAdvice(t *testing.T) {
 	}
 }
 
-func TestSelectionOverlapFailureNamesBothSelections(t *testing.T) {
+func TestSelectionOverlapFailureNamesSelections(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
 		name    string
@@ -282,18 +282,28 @@ func TestSelectionOverlapFailureNamesBothSelections(t *testing.T) {
 		want    string
 	}{
 		{
-			name:    "nested",
-			overlap: &engine.SelectionOverlap{ContainerPath: "photos", NestedPath: "photos/2024"},
-			want:    "Selected items overlap: photos/2024 is inside photos, which already shares it, so it would be sent twice. Remove photos/2024 from the selection.",
+			name:    "one nested",
+			overlap: &engine.SelectionOverlap{ContainerPath: "photos", NestedPaths: []string{"photos/2024"}, NestedCount: 1},
+			want:    "Selected items overlap: photos/2024 is inside photos, which already includes it. Share photos alone, or remove photos/2024.",
+		},
+		{
+			name:    "all nested listed",
+			overlap: &engine.SelectionOverlap{ContainerPath: "proj", NestedPaths: []string{"proj/a", "proj/b"}, NestedCount: 2},
+			want:    "Selected items overlap: 2 selections (proj/a, proj/b) are inside proj, which already includes them. Share proj alone, or remove the items inside it.",
+		},
+		{
+			name:    "more nested than listed",
+			overlap: &engine.SelectionOverlap{ContainerPath: "proj", NestedPaths: []string{"proj/a", "proj/b", "proj/c"}, NestedCount: 9},
+			want:    "Selected items overlap: 9 selections (proj/a, proj/b, proj/c, …) are inside proj, which already includes them. Share proj alone, or remove the items inside it.",
 		},
 		{
 			name:    "same item",
-			overlap: &engine.SelectionOverlap{ContainerPath: "photos", NestedPath: "latest", Same: true},
-			want:    "Selected items overlap: photos and latest are the same item, so it would be sent twice. Remove one of them.",
+			overlap: &engine.SelectionOverlap{ContainerPath: "photos", NestedPaths: []string{"latest"}, NestedCount: 1, Same: true},
+			want:    "Selected items overlap: photos and latest are the same item. Remove one of them.",
 		},
 		{
 			name: "no detail",
-			want: "Selected items overlap, so the same content would be sent twice. Remove the duplicate selection.",
+			want: "Some selected items are inside another selected directory that already includes them. Share that directory alone, or remove the items inside it.",
 		},
 	} {
 		got := failureReason(engine.Failure{Code: engine.FailureSelectionOverlap, SelectionOverlap: test.overlap})

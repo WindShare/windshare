@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -139,12 +140,14 @@ type SelectionCollision struct {
 	SecondPath string `json:"second_path"`
 }
 
-// SelectionOverlap names a selection another selected directory already
-// includes (or, with Same, two selections of one object).
+// SelectionOverlap names selections another selected directory already
+// includes: up to catalog.MaxSelectionOverlapSamples NestedPaths and the full
+// NestedCount. With Same, ContainerPath and the one NestedPath reach one object.
 type SelectionOverlap struct {
-	ContainerPath string
-	NestedPath    string
-	Same          bool
+	ContainerPath string   `json:"container_path"`
+	NestedPaths   []string `json:"nested_paths"`
+	NestedCount   int      `json:"nested_count"`
+	Same          bool     `json:"same,omitempty"`
 }
 
 // Failure is the privacy-safe domain failure classification derived from an
@@ -292,7 +295,8 @@ func classifyDomainError(cause error) (Failure, bool) {
 		return Failure{
 			Code: FailureSelectionOverlap,
 			SelectionOverlap: &SelectionOverlap{
-				ContainerPath: overlap.ContainerLabel, NestedPath: overlap.NestedLabel, Same: overlap.Same,
+				ContainerPath: overlap.ContainerLabel, NestedPaths: slices.Clone(overlap.NestedLabels),
+				NestedCount: overlap.NestedCount, Same: overlap.Same,
 			},
 		}, true
 	}

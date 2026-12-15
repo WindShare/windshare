@@ -206,6 +206,25 @@ fn share_error_from_failure_drops_empty_paths() {
         ShareError::Message("collision fallback".into())
     );
 
+    let overlap = Failure {
+        code: "startup_failed".into(),
+        message: "raw overlap text with /abs/paths".into(),
+        engine_code: Some("selection_overlap".into()),
+        destination_binding: None,
+        retry_after_ms: None,
+        source_path: None,
+        source_invalid_name: None,
+        selection_collision: None,
+        config_failure: None,
+    };
+    let overlap_error = ShareError::from_failure(&overlap, false);
+    assert_eq!(overlap_error, ShareError::SelectionOverlap);
+    assert!(overlap_error.requires_new_selection());
+    for language in [Language::English, Language::SimplifiedChinese] {
+        let text = overlap_error.message(language);
+        assert!(!text.is_empty() && !text.contains("/abs/paths"), "{text}");
+    }
+
     let anon_disallowed = Failure {
         code: "startup_failed".into(),
         message: "raw fallback".into(),
