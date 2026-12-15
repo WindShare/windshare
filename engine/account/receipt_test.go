@@ -103,7 +103,9 @@ func TestAccountFailureReceipts(t *testing.T) {
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
 	response = accountReply(t, http.StatusOK, issued)
-	check("registration", fresh, fresh.Register(ctx))
+	// A second process cannot reuse a delivery that was only saved in memory.
+	reopened := testService(t, config)
+	check("registration", reopened, reopened.Register(ctx))
 
 	config.Store = store
 	replacement := cachedRecord(otherAccount(t, config, issued))
@@ -153,7 +155,7 @@ func passwordRevokedReceipt(t *testing.T) CommandFailure {
 	if got.Recovery != UseNewPassword || after.Recovery != SignInAgain {
 		t.Fatalf("lost the new sign-in method: receipt=%s state=%s", got.Recovery, after.Recovery)
 	}
-	if got.Change != PasswordChanged || got.Code != FailureCredentialRevoked || after.State != Denied {
+	if got.Attempt != (Attempt{Operation: CommandPassword, Outcome: Confirmed}) || got.Code != FailureCredentialRevoked || after.State != Denied {
 		t.Fatalf("lost the password change or replaced a newer denial: %+v, state %s", got, after.State)
 	}
 	return got

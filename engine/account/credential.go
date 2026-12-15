@@ -209,7 +209,7 @@ func (service *Service) refreshRetained(ctx context.Context, previous Record) (R
 		return Record{}, serviceauthority.Generation{}, serviceauthority.ErrFormat
 	}
 	var result session
-	if err := service.call(ctx, "/v1/accounts/ticket", previous.Credential.Secret, struct{}{}, &result); err != nil {
+	if err := service.call(ctx, ticketPath, previous.Credential.Secret, struct{}{}, &result); err != nil {
 		return Record{}, serviceauthority.Generation{}, err
 	}
 	record, generation, err := service.verifySession(previous, result, false)

@@ -9,6 +9,8 @@ import (
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
+const ticketPath = "/v1/accounts/ticket"
+
 type refreshDemand struct {
 	setup   bool
 	monitor bool
@@ -295,6 +297,13 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 			service.emitDiagnostic("account_refresh_attempt_completed", fields)
 		}()
 	}
+	defer func() {
+		op := CommandRefresh
+		if record.Credential == nil && record.SetupSecret != "" && remoteOutcome(err) != NotSubmitted {
+			op = CommandRegister
+		}
+		err = op.bindFailure(record, err)
+	}()
 	if err := service.lockOperation(ctx); err != nil {
 		return "", err
 	}
@@ -303,8 +312,7 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 	if err != nil {
 		return "", err
 	}
-	outcome, err = service.refreshRecord(ctx, record)
-	return outcome, commandRefresh.bindFailure(record, err)
+	return service.refreshRecord(ctx, record)
 }
 
 func (service *Service) syncRecord(ctx context.Context) (Record, error) {
@@ -322,7 +330,7 @@ func (service *Service) loadOrInitialize(ctx context.Context) (Record, error) {
 
 func (service *Service) refreshRecord(ctx context.Context, record Record) (RefreshOutcome, error) {
 	if record.Credential != nil {
-		if err := service.requestIssuance(ctx, record, "/v1/accounts/ticket", record.Credential.Secret, struct{}{}); err != nil {
+		if err := service.requestIssuance(ctx, record, ticketPath, record.Credential.Secret, struct{}{}); err != nil {
 			return "", err
 		}
 		return RefreshSucceeded, nil
@@ -369,41 +377,6 @@ func (service *Service) requestIssuance(ctx context.Context, record Record, path
 		return current, nil
 	})
 	return errors.Join(err, storeErr)
-}
-
-func (service *Service) saveProof(ctx context.Context, previous Record, proof *Proof) error {
-	return service.updateProof(ctx, previous, func(current *Proof) (*Proof, error) {
-		// Another process can replace the challenge while a request is in flight.
-		if !reflect.DeepEqual(current, previous.Proof) {
-			return nil, errSetupChanged
-		}
-		return proof, nil
-	})
-}
-
-func (service *Service) updateProof(ctx context.Context, previous Record, update func(*Proof) (*Proof, error)) error {
-	if err := service.lockLocal(ctx); err != nil {
-		return err
-	}
-	defer func() { <-service.local }()
-	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
-		if !sameIdentity(current, previous) {
-			return Record{}, ErrSuperseded
-		}
-		proof, err := update(current.Proof)
-		if err != nil {
-			return Record{}, err
-		}
-		current.Proof = proof
-		return current, nil
-	})
-	if err == nil {
-		service.mu.Lock()
-		service.adoptLocked(record)
-		service.notifyLocked()
-		service.mu.Unlock()
-	}
-	return err
 }
 
 func (service *Service) failure(record Record, err error, delay time.Duration) time.Duration {

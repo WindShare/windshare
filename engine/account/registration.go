@@ -39,6 +39,8 @@ func (service *Service) pendingRegistration(ctx context.Context, record Record) 
 // Register runs one user-requested attempt through issuance or an email handoff.
 // The operation lock also keeps a refresh or a double submission from starting a second solve.
 func (service *Service) Register(ctx context.Context) (err error) {
+	var record Record
+	defer func() { err = CommandRegister.bindFailure(record, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -46,7 +48,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		return err
 	}
 	defer func() { <-service.operation }()
-	record, err := service.syncSelection(ctx, service.initialize, nil)
+	record, err = service.syncSelection(ctx, service.initialize, nil)
 	if err != nil {
 		return err
 	}
@@ -59,7 +61,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			return nil
 		}
 		if record.Denial != "" {
-			return commandRegister.bindFailure(record, &fault{Kind: "denied", Reason: record.Denial})
+			return &fault{Kind: "denied", Reason: record.Denial}
 		}
 		return errAlreadyRegistered
 	}
@@ -70,7 +72,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			if record.Proof != nil {
 				challengeID = record.Proof.Challenge.ID
 			}
-			service.emitRegistrationFailed(challengeID, err)
+			service.emitRegistrationFailed(challengeID, CommandRegister.bindFailure(record, err))
 			if isLocalStoreError(err) {
 				service.mu.Lock()
 				service.recordStorageErrorLocked(err)
@@ -116,7 +118,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	}
 	// A changed policy or source can invalidate completed work. Let the user retry
 	// against the newly saved challenge instead of repeatedly consuming their CPU.
-	return errSetupChanged
+	return Rejected.failure(errSetupChanged)
 }
 
 // A successful issuance and a new challenge are distinct outcomes for both callers.
@@ -136,10 +138,13 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 	}
 	challenge := failure.Challenge
 	if !service.acceptsRegistrationPrompt(challenge, proof) {
-		return nil, errInvalidRegistrationChallenge
+		return nil, Rejected.failure(errInvalidRegistrationChallenge)
 	}
 	if err := service.saveProof(ctx, record, &Proof{Challenge: challenge}); err != nil {
-		return nil, err
+		if proof != nil && proof.Challenge.Mode == emailChallenge && describeStorageFailure(err).Kind != "" {
+			return nil, Rejected.failure(errors.Join(service.verificationResult(proof.Challenge, challenge), err))
+		}
+		return nil, Rejected.failure(err)
 	}
 	if service.config.Diagnostics.Enabled() {
 		fields := diagnostics.Fields{

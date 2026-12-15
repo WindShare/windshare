@@ -193,7 +193,7 @@ impl Desktop {
         let feedback = self.account_inline_feedback(cx).filter(|result| {
             !matches!(result, Err(AccountFormError::Command(receipt))
                 if matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
-                    && receipt.change.is_none() && receipt.config_failure.is_none()
+                    && super::failure::outcome_text(receipt).is_none() && receipt.config_failure.is_none()
                     && view.status.failure == Some(receipt.issue))
         });
         column()
@@ -247,7 +247,8 @@ impl Desktop {
         // credential could not be saved. Show the shared storage cause once.
         let message = match self.account_inline_feedback(cx) {
             Some(Err(AccountFormError::Command(receipt)))
-                if receipt.change.is_some() && view.status.failure == Some(receipt.issue) =>
+                if super::failure::outcome_text(&receipt).is_some()
+                    && view.status.failure == Some(receipt.issue) =>
             {
                 super::failure::failure_message(&receipt, AccountPage::Overview, locale)
             }

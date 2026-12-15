@@ -23,11 +23,12 @@ func TestRecoverySeparatesTheCommandFromBackgroundRenewal(t *testing.T) {
 		if status.Recovery != test.want {
 			t.Errorf("%s: recovery=%q", test.name, status.Recovery)
 		}
-		receipt := CommandFailure{Failure: failure}
-		if got := commandRecovery(commandRefresh, receipt, status); got != test.want {
+		receipt := CommandFailure{Failure: failure, Attempt: Attempt{Operation: CommandRefresh, Outcome: Rejected}}
+		if got := commandRecovery(receipt, status); got != test.want {
 			t.Errorf("%s: refresh recovery=%q", test.name, got)
 		}
-		if got := commandRecovery(commandPassword, receipt, status); got != RetryLater {
+		receipt.Attempt.Operation = CommandPassword
+		if got := commandRecovery(receipt, status); got != RetryLater {
 			t.Errorf("%s: password recovery=%q", test.name, got)
 		}
 	}
@@ -39,7 +40,7 @@ func TestCommandAdviceBelongsToTheOriginalCredential(t *testing.T) {
 	config.Store = &MemoryStore{record: original}
 	current, _ := testService(t, config).Snapshot()
 	denial := &fault{Kind: "denied", Reason: denialCredentialRevoked}
-	err := commandPassword.bindFailure(original, afterConfirmation(PasswordChanged, denial))
+	err := CommandPassword.bindFailure(original, Confirmed.failure(denial))
 	if !errors.Is(err, denial) {
 		t.Fatal("lost the underlying refusal")
 	}
@@ -48,7 +49,7 @@ func TestCommandAdviceBelongsToTheOriginalCredential(t *testing.T) {
 		{Account: current.Account, Credential: "replacement"},
 	} {
 		receipt := ResolveCommandFailure(err, replacement)
-		if receipt.Change != PasswordChanged || receipt.Code != FailureCredentialRevoked || !receipt.SelectionChanged || receipt.Recovery != CheckAccount {
+		if receipt.Attempt != (Attempt{Operation: CommandPassword, Outcome: Confirmed}) || receipt.Code != FailureCredentialRevoked || !receipt.SelectionChanged || receipt.Recovery != CheckAccount {
 			t.Fatalf("applied an old credential failure to the new selection: %+v", receipt)
 		}
 	}
@@ -56,23 +57,29 @@ func TestCommandAdviceBelongsToTheOriginalCredential(t *testing.T) {
 
 func TestCommandRecoveryPriority(t *testing.T) {
 	for _, test := range []struct {
-		code   FailureCode
-		change ChangeOutcome
-		want   RecoveryAction
+		code      FailureCode
+		operation Operation
+		outcome   RemoteOutcome
+		want      RecoveryAction
 	}{
-		{FailureCredentialRevoked, PasswordChanged, UseNewPassword},
-		{FailureAccountBlocked, PasswordChanged, ""},
-		{FailureInvalidLogin, "", ""},
-		{FailureEmailCodeIncorrect, "", EnterEmailCode},
-		{FailureEmailCodeRejected, "", RequestEmailCode},
-		{FailureRateLimited, NicknameChanged, ""},
-		{FailureTimeout, ChangeUnconfirmed, CheckChange},
-		{FailureStorage, CredentialRevoked, ""},
-		{FailureSetupExpired, "", RestartRegistration},
+		{FailureCredentialRevoked, CommandPassword, Confirmed, UseNewPassword},
+		{FailureAccountBlocked, CommandPassword, Confirmed, ""},
+		{FailureInvalidLogin, CommandLogin, Rejected, ""},
+		{FailureEmailCodeIncorrect, CommandVerify, Rejected, EnterEmailCode},
+		{FailureEmailCodeRejected, CommandVerify, Rejected, RequestEmailCode},
+		{FailureRateLimited, CommandNickname, Confirmed, ""},
+		{FailureTimeout, CommandNickname, Unconfirmed, CheckChange},
+		{FailureStorage, CommandRevoke, Confirmed, ""},
+		{FailureSetupExpired, CommandRegister, NotSubmitted, RestartRegistration},
+		{FailureUnreachable, CommandPassword, Unconfirmed, UseNewPassword},
+		{FailureUnreachable, CommandRevokeCurrent, Unconfirmed, CheckDevice},
+		{FailureUnreachable, CommandRevoke, Unconfirmed, CheckRevocation},
+		{FailureUnreachable, CommandEmail, Unconfirmed, CheckDelivery},
+		{FailureUnreachable, CommandRegister, Unconfirmed, RestartRegistration},
 	} {
-		receipt := CommandFailure{Failure: Failure{Code: test.code}, Change: test.change}
-		if got := commandRecovery(commandNickname, receipt, Snapshot{}); got != test.want {
-			t.Errorf("%s/%s: recovery=%q, want %q", test.code, test.change, got, test.want)
+		receipt := CommandFailure{Failure: Failure{Code: test.code}, Attempt: Attempt{Operation: test.operation, Outcome: test.outcome}}
+		if got := commandRecovery(receipt, Snapshot{}); got != test.want {
+			t.Errorf("%+v: recovery=%q, want %q", receipt, got, test.want)
 		}
 	}
 }

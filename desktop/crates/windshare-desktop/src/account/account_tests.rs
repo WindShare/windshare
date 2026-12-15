@@ -193,7 +193,12 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
             error: AccountFailure::new(UNREACHABLE),
         },
     );
-    state.track_refresh(Some("account:5".into()));
+    let status = &failed_refresh.account.as_ref().unwrap().status;
+    state.track_refresh(
+        Some("account:5".into()),
+        status.account.clone(),
+        status.credential.clone(),
+    );
     assert_eq!(state.observe_overlay_dismissed(&failed_refresh, true), None);
     assert!(matches!(
         state.inline_feedback(&failed_refresh),
@@ -235,7 +240,11 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
             error: AccountFailure::new(UNREACHABLE),
         },
     );
-    let refresh = AccountSettingsState::Refresh("account:7".into());
+    let refresh = AccountSettingsState::Refresh {
+        id: "account:7".into(),
+        account: "acct-1".into(),
+        credential: String::new(),
+    };
     assert!(refresh.inline_feedback(&refresh_without_account).is_none());
 }
 
@@ -409,7 +418,11 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
             error: AccountFailure::new(UNREACHABLE),
         },
     );
-    let mut viewed_refresh = AccountSettingsState::Refresh("account:14".into());
+    let mut viewed_refresh = AccountSettingsState::Refresh {
+        id: "account:14".into(),
+        account: "acct-1".into(),
+        credential: String::new(),
+    };
     assert_eq!(
         viewed_refresh.prepare_modal(AccountPage::Nickname(()), &failed_refresh),
         None

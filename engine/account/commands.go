@@ -17,7 +17,9 @@ var (
 	errEmailCodeIncorrect = errors.New("verification code is incorrect; check it and try again")
 )
 
-func (service *Service) Login(ctx context.Context, username, password string) error {
+func (service *Service) Login(ctx context.Context, username, password string) (err error) {
+	var previous Record
+	defer func() { err = CommandLogin.bindFailure(previous, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -32,7 +34,7 @@ func (service *Service) Login(ctx context.Context, username, password string) er
 		return err
 	}
 	defer func() { <-service.operation }()
-	previous, err := service.load(ctx)
+	previous, err = service.load(ctx)
 	if err != nil {
 		return err
 	}
@@ -56,7 +58,9 @@ func (service *Service) Login(ctx context.Context, username, password string) er
 
 // Resolve the credential from the shared store because another process may have
 // switched accounts while the caller was preparing the edit.
-func (service *Service) editAccount(ctx context.Context, accountID string, operation commandKind, submit func(Record) error) error {
+func (service *Service) editAccount(ctx context.Context, accountID string, operation Operation, submit func(Record) error) (err error) {
+	var record Record
+	defer func() { err = operation.bindFailure(record, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -64,18 +68,21 @@ func (service *Service) editAccount(ctx context.Context, accountID string, opera
 		return err
 	}
 	defer func() { <-service.operation }()
-	record, err := service.load(ctx)
+	record, err = service.load(ctx)
 	if err != nil {
 		return err
 	}
 	if record.Credential == nil || base64.RawURLEncoding.EncodeToString(record.Credential.Account[:]) != accountID {
 		return ErrSuperseded
 	}
-	return operation.bindFailure(record, submit(record))
+	service.mu.Lock()
+	record = service.withVerificationLocked(record)
+	service.mu.Unlock()
+	return submit(record)
 }
 
 func (service *Service) SetPassword(ctx context.Context, accountID, username, password string) error {
-	return service.editAccount(ctx, accountID, commandPassword, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandPassword, func(record Record) error {
 		canonical, err := serviceauthority.NormalizeUsername(username)
 		if err != nil || !serviceauthority.ValidNewPassword(password) {
 			return &fault{Kind: "invalid"}
@@ -89,10 +96,10 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 			Username         string `json:"username"`
 			PasswordVerifier string `json:"password_verifier"`
 		}{canonical, verifier}, &result); err != nil {
-			return mutationFailure(err)
+			return err
 		}
 		err = service.install(ctx, record, result, sessionPassword)
-		if change, ok := errors.AsType[*changeError](err); ok && change.outcome == PasswordChanged {
+		if remoteOutcome(err) == Confirmed {
 			service.mu.Lock()
 			if sameIdentity(service.record, record) {
 				service.unsavedLoginAccount = accountID
@@ -104,7 +111,9 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 	})
 }
 
-func (service *Service) RequestEmail(ctx context.Context, email string) error {
+func (service *Service) RequestEmail(ctx context.Context, email string) (err error) {
+	var previous Record
+	defer func() { err = CommandEmail.bindFailure(previous, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -112,7 +121,7 @@ func (service *Service) RequestEmail(ctx context.Context, email string) error {
 		return err
 	}
 	defer func() { <-service.operation }()
-	previous, err := service.syncSelection(ctx, service.initialize, nil)
+	previous, err = service.syncSelection(ctx, service.initialize, nil)
 	if err != nil {
 		return err
 	}
@@ -124,23 +133,23 @@ func (service *Service) RequestEmail(ctx context.Context, email string) error {
 		Email        string `json:"email"`
 		ClientSecret string `json:"client_secret"`
 	}{Email: email, ClientSecret: previous.SetupSecret}, &challenge, EmailRequestTimeout); err != nil {
-		return mutationFailure(err)
+		return err
 	}
 	if !service.validEmailChallenge(challenge) {
-		return mutationFailure(errInvalidRegistrationChallenge)
+		return Unconfirmed.failure(errInvalidRegistrationChallenge)
 	}
 	// Issuing the email replaces the authority's previous challenge.
-	if err := service.updateProof(ctx, previous, func(*Proof) (*Proof, error) {
-		return &Proof{Challenge: challenge}, nil
-	}); err != nil {
-		return afterConfirmation(VerificationSent, err)
+	if err := service.saveDelivery(ctx, previous, verification{proof: &Proof{Challenge: challenge}}); err != nil {
+		return err
 	}
 	service.transition(previous, EmailRequired, Failure{}, time.Time{})
 	return nil
 }
 
 // VerifyEmail completes registration with the authority before reporting success.
-func (service *Service) VerifyEmail(ctx context.Context, code string) error {
+func (service *Service) VerifyEmail(ctx context.Context, code string) (err error) {
+	var previous Record
+	defer func() { err = CommandVerify.bindFailure(previous, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -148,7 +157,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 		return err
 	}
 	defer func() { <-service.operation }()
-	previous, err := service.load(ctx)
+	previous, err = service.syncSelection(ctx, service.load, nil)
 	if err != nil {
 		return err
 	}
@@ -160,6 +169,9 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 	}
 	if len(code) == 0 || len(code) > 128 {
 		return errInvalidCode
+	}
+	if err := service.prepareVerification(ctx, previous, previous.Proof.Challenge); err != nil {
+		return err
 	}
 	// The setup secret makes retries idempotent, so the submitted email code
 	// can stay in memory while we wait for the authority's decision.
@@ -176,32 +188,28 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 		})
 	}
 	service.transition(previous, challenge.requiredState(), Failure{}, time.Time{})
-	if challenge.Mode == emailChallenge {
-		// A reply can cross the locally visible deadline while the authority still accepts the code.
-		if *challenge == proof.Challenge && challenge.hasEmailCode(service.config.Now()) {
-			return errEmailCodeIncorrect
-		}
-		return errEmailCodeRejected
-	}
-	return errSetupChanged
+	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
 }
 
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {
-	return service.editAccount(ctx, accountID, commandRevoke, func(previous Record) error {
+	return service.editAccount(ctx, accountID, CommandRevoke, func(previous Record) (err error) {
+		if credential == previous.Credential.ID {
+			defer func() { err = CommandRevokeCurrent.bindFailure(previous, err) }()
+		}
 		var result struct{}
 		if err := service.call(ctx, "/v1/accounts/credentials/revoke", previous.Credential.Secret,
 			struct {
 				Credential [16]byte `json:"credential"`
 			}{credential}, &result); err != nil {
-			return mutationFailure(err)
+			return err
 		}
 		target := Record{Credential: &Credential{ID: credential, Account: previous.Credential.Account}}
-		err := service.recordDenial(ctx, target, denialCredentialRevoked, func(current Record) (Record, error) {
+		err = service.recordDenial(ctx, target, denialCredentialRevoked, func(current Record) (Record, error) {
 			if current.Credential != nil && current.Credential.ID == credential {
 				current.Denial = denialCredentialRevoked
 			}
 			return current, nil
 		})
-		return afterConfirmation(CredentialRevoked, err)
+		return Confirmed.failure(err)
 	})
 }

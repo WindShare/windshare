@@ -1,0 +1,168 @@
+package account
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type toggleWriteStore struct {
+	Store
+	full bool
+}
+
+func (s *toggleWriteStore) Update(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
+	if s.full {
+		return fullAccountStore{s.Store}.Update(ctx, apply)
+	}
+	return s.Store.Update(ctx, apply)
+}
+
+func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
+	config, issued := accountFixture(t)
+	now := uint64(config.Now().Unix())
+	original := Challenge{ID: "old", Mode: emailChallenge, ExpiresAt: now + 120}
+	store := &toggleWriteStore{Store: &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: original}}}, full: true}
+	config.Store = store
+	calls := 0
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: Challenge{Mode: emailChallenge, ExpiresAt: now + 300}}), nil
+	})
+	service := testService(t, config)
+	err := service.VerifyEmail(t.Context(), "wrong")
+	issue := DescribeFailure(err)
+	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, errEmailCodeRejected) || issue.Code != FailureEmailCodeRejected || issue.Storage.Kind != StorageFull {
+		t.Fatalf("lost rejection or storage failure: %+v", issue)
+	}
+	if err := service.ReloadSelection(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := service.Snapshot(); status.EmailCodePending {
+		t.Fatal("reload restored a replaced code")
+	}
+	if err := service.VerifyEmail(t.Context(), "old"); !errors.Is(err, errEmailRequired) || calls != 1 {
+		t.Fatalf("old code was reused: %v, calls=%d", err, calls)
+	}
+}
+
+func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
+	for _, profile := range []bool{false, true} {
+		name := "registration"
+		if profile {
+			name = "profile"
+		}
+		t.Run(name, func(t *testing.T) {
+			config, issued := accountFixture(t)
+			delivered := Challenge{ID: "new", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 120}
+			old := delivered
+			old.ID = "old"
+			const target = "new@example.test"
+			original := Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret, Proof: &Proof{Challenge: old}}
+			if profile {
+				original = cachedRecord(issued)
+				original.PendingEmail = PendingEmail{Address: "old@example.test", Challenge: old}
+			}
+			store := &toggleWriteStore{Store: &MemoryStore{record: original}, full: true}
+			config.Store = store
+			calls := 0
+			config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+				calls++
+				switch request.URL.Path {
+				case "/v1/accounts/email":
+					return accountReply(t, http.StatusOK, delivered), nil
+				case "/v1/accounts/profile/email":
+					return accountReply(t, http.StatusOK, PendingEmail{Address: target, Challenge: delivered}), nil
+				}
+				var input struct{ Challenge string }
+				if err := json.NewDecoder(request.Body).Decode(&input); err != nil || input.Challenge != delivered.ID {
+					t.Fatalf("submitted stale challenge: %v", err)
+				}
+				if profile {
+					return accountReply(t, http.StatusOK, Profile{Revision: 2, Email: target}), nil
+				}
+				return accountReply(t, http.StatusOK, issued), nil
+			})
+			s := testService(t, config)
+			before, _ := s.Snapshot()
+			var err error
+			if profile {
+				err = s.RequestProfileEmail(t.Context(), before.Account, target)
+			} else {
+				err = s.RequestEmail(t.Context(), target)
+			}
+			if !errors.Is(err, syscall.ENOSPC) {
+				t.Fatal(err)
+			}
+			if err := s.ReloadSelection(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			pending, _ := s.Snapshot()
+			if profile && pending.PendingEmail.Challenge != delivered || !profile && !pending.EmailCodePending {
+				t.Fatal("delivery lost after reload")
+			}
+			if receipt := ResolveCommandFailure(err, pending); receipt.Recovery != UseSessionCode || receipt.Attempt.Outcome != Confirmed {
+				t.Fatalf("lost delivery receipt: %+v", receipt)
+			}
+			verify := func() error {
+				if profile {
+					return s.ConfirmProfileEmail(t.Context(), before.Account, delivered.ID, "ok")
+				}
+				return s.VerifyEmail(t.Context(), "ok")
+			}
+			if err := verify(); !errors.Is(err, syscall.ENOSPC) || calls != 1 || remoteOutcome(err) != NotSubmitted {
+				t.Fatalf("consumed a code with unavailable storage: %v, calls=%d", err, calls)
+			}
+			store.full = false
+			err = verify()
+			if err != nil || calls != 2 {
+				t.Fatalf("verification failed: %v, requests=%d", err, calls)
+			}
+			after, _ := testService(t, config).Snapshot()
+			if after.EmailCodePending || after.PendingEmail.Address != "" || after.Account == "" || profile && after.Profile.Email != target {
+				t.Fatal("obsolete challenge survived verification")
+			}
+		})
+	}
+}
+
+func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
+	config, issued := accountFixture(t)
+	now := config.Now()
+	config.Now = func() time.Time { return now }
+	store := &MemoryStore{record: Record{Issuer: base64.RawURLEncoding.EncodeToString(config.Root[:]), SetupSecret: issued.Secret}}
+	config.Store = fullAccountStore{store}
+	challenge := Challenge{ID: "new", Mode: emailChallenge, ExpiresAt: uint64(now.Unix()) + 60}
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) { return accountReply(t, http.StatusOK, challenge), nil })
+	service := testService(t, config)
+	err := service.RequestEmail(t.Context(), "a@example.test")
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatal(err)
+	}
+	check := func(want RecoveryAction) {
+		t.Helper()
+		snapshot, _ := service.Snapshot()
+		receipt := ResolveCommandFailure(err, snapshot)
+		if receipt.Attempt.Outcome != Confirmed || receipt.Recovery != want {
+			t.Fatalf("advice=%+v, want %q", receipt, want)
+		}
+	}
+	check(UseSessionCode)
+	now = now.Add(time.Minute)
+	check(RequestEmailCode)
+	challenge.ID = "replaced"
+	challenge.ExpiresAt += 120
+	_, updateErr := store.Update(t.Context(), func(record Record) (Record, error) { record.Proof = &Proof{Challenge: challenge}; return record, nil })
+	if updateErr != nil {
+		t.Fatal(updateErr)
+	}
+	if reloadErr := service.ReloadSelection(t.Context()); reloadErr != nil {
+		t.Fatal(reloadErr)
+	}
+	check(CheckAccount)
+}

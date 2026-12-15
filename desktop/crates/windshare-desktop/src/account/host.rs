@@ -186,15 +186,18 @@ impl Desktop {
     }
 
     pub(crate) fn refresh_account(&mut self, cx: &mut Context<Self>) {
-        if self.account_view(cx).is_some()
+        if let Some(view) = self.account_view(cx)
             && !self.account_busy(cx)
             && let Runtime::Native(session) = &self.runtime
         {
             let host = session.host.clone();
+            let account = view.status.account.clone();
+            let credential = view.status.credential.clone();
             let request_id = host.update(cx, |host, cx| {
                 host.submit_account(AccountCommand::Refresh, cx)
             });
-            self.account_ui.track_refresh(request_id);
+            self.account_ui
+                .track_refresh(request_id, account, credential);
             cx.notify();
         }
     }

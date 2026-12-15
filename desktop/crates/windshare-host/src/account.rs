@@ -146,7 +146,8 @@ pub enum Allowance {
     Stale,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum AccountAction {
     Register,
     Refresh,
@@ -158,6 +159,7 @@ pub enum AccountAction {
     Email,
     Verify,
     Revoke,
+    RevokeCurrent,
 }
 
 impl AccountAction {
@@ -173,6 +175,7 @@ impl AccountAction {
             Self::Email => "email",
             Self::Verify => "verify",
             Self::Revoke => "revoke",
+            Self::RevokeCurrent => "revoke_current",
         }
     }
 }
@@ -185,6 +188,10 @@ pub enum AccountRecovery {
     SwitchAccountOrRelay,
     CheckAccount,
     CheckChange,
+    CheckDevice,
+    CheckRevocation,
+    CheckDelivery,
+    UseSessionCode,
     EnterEmailCode,
     RequestEmailCode,
     RestartRegistration,
@@ -196,7 +203,7 @@ pub enum AccountRecovery {
 pub struct AccountFailure {
     #[serde(flatten)]
     pub issue: AccountIssue,
-    pub change: Option<AccountChange>,
+    pub attempt: Option<AccountAttempt>,
     pub recovery: Option<AccountRecovery>,
     pub config_failure: Option<Box<ConfigFailure>>,
 }
@@ -209,7 +216,7 @@ impl AccountFailure {
                 storage: None,
                 selection_changed: false,
             },
-            change: None,
+            attempt: None,
             recovery: None,
             config_failure: None,
         }
@@ -230,12 +237,15 @@ impl AccountFailure {
             || self.offers_login()
             || matches!(self.issue.code, AccountFailureCode::AccountChanged)
             || matches!(
-                self.change,
-                Some(
-                    AccountChange::PasswordChanged
-                        | AccountChange::NicknameChanged
-                        | AccountChange::EmailChanged
-                )
+                self.attempt,
+                Some(AccountAttempt::Confirmed(
+                    AccountAction::Password
+                        | AccountAction::Nickname
+                        | AccountAction::ConfirmProfileEmail
+                        | AccountAction::Login
+                        | AccountAction::Register
+                        | AccountAction::Verify
+                ))
             )
     }
 }
@@ -256,17 +266,12 @@ impl From<Failure> for AccountFailure {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum AccountChange {
-    PasswordChanged,
-    CredentialRevoked,
-    NicknameChanged,
-    EmailChanged,
-    VerificationSent,
-    AccountIssued,
-    LoginAuthorized,
-    #[serde(other)]
-    Unconfirmed,
+#[serde(tag = "outcome", content = "operation", rename_all = "snake_case")]
+pub enum AccountAttempt {
+    NotSubmitted(AccountAction),
+    Rejected(AccountAction),
+    Unconfirmed(AccountAction),
+    Confirmed(AccountAction),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

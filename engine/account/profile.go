@@ -3,7 +3,9 @@ package account
 import (
 	"context"
 	"errors"
+	"strings"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -52,61 +54,78 @@ func (service *Service) validEmailChallenge(challenge Challenge) bool {
 }
 
 func (service *Service) SetNickname(ctx context.Context, accountID, nickname string) error {
-	return service.editAccount(ctx, accountID, commandNickname, func(record Record) error {
-		return service.submitProfile(ctx, record, NicknameChanged, "/v1/accounts/profile/nickname", struct {
-			Nickname string `json:"nickname"`
-		}{nickname})
+	return service.editAccount(ctx, accountID, CommandNickname, func(record Record) error {
+		return service.submitProfile(ctx, record, "/v1/accounts/profile/nickname", nicknameEdit{nickname})
 	})
 }
 
 func (service *Service) RequestProfileEmail(ctx context.Context, accountID, address string) error {
-	return service.editAccount(ctx, accountID, commandRequestProfileEmail, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandRequestProfileEmail, func(record Record) error {
 		var pending PendingEmail
 		err := service.callWithTimeout(ctx, "/v1/accounts/profile/email", record.Credential.Secret, struct {
 			Email string `json:"email"`
 		}{address}, &pending, EmailRequestTimeout)
 		if err != nil {
-			return mutationFailure(err)
+			return err
 		}
 		if pending.Address == "" || !service.validEmailChallenge(pending.Challenge) {
-			return mutationFailure(errInvalidRegistrationChallenge)
+			return Unconfirmed.failure(errInvalidRegistrationChallenge)
 		}
-		return afterConfirmation(VerificationSent, service.saveProfileEdit(ctx, record, func(current *Record) {
-			current.PendingEmail = pending
-		}))
+		return service.saveDelivery(ctx, record, verification{pending: pending})
 	})
 }
 
 func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, challengeID, code string) error {
-	return service.editAccount(ctx, accountID, commandConfirmProfileEmail, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandConfirmProfileEmail, func(record Record) error {
 		pending := record.PendingEmail
 		if challengeID == "" || challengeID != pending.Challenge.ID {
 			return errEmailCodeRejected
 		}
-		return service.submitProfile(ctx, record, EmailChanged, "/v1/accounts/profile/email/verify", struct {
-			Email     string `json:"email"`
-			Challenge string `json:"challenge"`
-			Code      string `json:"code"`
-		}{pending.Address, challengeID, code})
+		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {
+			return err
+		}
+		return service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})
 	})
 }
 
-func (service *Service) submitProfile(ctx context.Context, record Record, change ChangeOutcome, path string, input any) error {
+type nicknameEdit struct {
+	Nickname string `json:"nickname"`
+}
+
+func (edit nicknameEdit) matches(profile Profile) bool {
+	return profile.Nickname.Value != "" && profile.Nickname.Value == strings.TrimSpace(edit.Nickname)
+}
+
+type emailEdit struct {
+	Email     string `json:"email"`
+	Challenge string `json:"challenge"`
+	Code      string `json:"code"`
+}
+
+func (edit emailEdit) matches(profile Profile) bool {
+	return profile.Email != "" && profile.Email == edit.Email
+}
+
+type profileEdit interface {
+	matches(Profile) bool
+}
+
+func (service *Service) submitProfile(ctx context.Context, record Record, path string, input profileEdit) error {
 	var profile Profile
 	err := service.call(ctx, path, record.Credential.Secret, input, &profile)
+	if err == nil && (profile.Revision == 0 || !input.matches(profile)) {
+		err = Unconfirmed.failure(serviceauthority.ErrFormat)
+	}
 	if err != nil {
+		if remoteOutcome(err) == Unconfirmed && ctx.Err() == nil {
+			return service.checkProfile(ctx, record, input, err)
+		}
 		remote, ok := errors.AsType[*fault](err)
-		if !ok || remote.Kind != "nickname_cooldown" {
-			return mutationFailure(err)
+		if !ok || remote.Kind != "nickname_cooldown" || remote.Profile.Revision == 0 {
+			return err
 		}
 		// Another device already changed the nickname. Publish its name and deadline with the refusal.
 		profile = remote.Profile
-	}
-	if profile.Revision == 0 {
-		if err != nil {
-			return err
-		}
-		return mutationFailure(serviceauthority.ErrFormat)
 	}
 	if saveErr := service.saveProfileEdit(ctx, record, func(current *Record) {
 		if profile.Revision >= current.Profile.Revision {
@@ -119,7 +138,31 @@ func (service *Service) submitProfile(ctx context.Context, record Record, change
 		if err != nil {
 			return errors.Join(err, saveErr)
 		}
-		return afterConfirmation(change, saveErr)
+		return Confirmed.failure(saveErr)
+	}
+	return err
+}
+
+// The ticket endpoint reads the signed-in account without replaying the edit.
+// Only an authenticated reply for the original credential can settle a lost
+// response. A different value may just mean the first request is still pending.
+func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) (result error) {
+	var reply session
+	err := service.call(ctx, ticketPath, previous.Credential.Secret, struct{}{}, &reply)
+	if service.config.Diagnostics.Enabled() {
+		defer func() {
+			fields := diagnostics.Fields{"confirmed": diagnostics.Bool(result == nil || remoteOutcome(result) == Confirmed)}
+			credentialFields(fields, previous.Credential)
+			DescribeFailure(err).AddDiagnosticFields(fields)
+			service.emitDiagnostic("account_profile_check_completed", fields)
+		}()
+	}
+	if err != nil || reply.Profile.Revision == 0 || reply.Profile.Revision < previous.Profile.Revision || !edit.matches(reply.Profile) {
+		return original
+	}
+	err = service.install(ctx, previous, reply, sessionRefresh)
+	if err != nil && remoteOutcome(err) != Confirmed {
+		return original
 	}
 	return err
 }
@@ -133,6 +176,11 @@ func (service *Service) saveProfileEdit(ctx context.Context, previous Record, ap
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}
+		// A successful write can also commit a delivered challenge that was
+		// previously held only in this process.
+		service.mu.Lock()
+		current = service.withVerificationLocked(current)
+		service.mu.Unlock()
 		apply(&current)
 		return current, nil
 	})

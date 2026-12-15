@@ -11,7 +11,7 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountCommand, AccountRequest, AccountState, AccountView};
+use windshare_host::{AccountCommand, AccountRecovery, AccountRequest, AccountState, AccountView};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -495,6 +495,17 @@ impl AccountDialog {
         let mut completed_toast = None;
         let switched = self.target_changed(view);
         let tracked = self.in_flight_id.as_deref();
+        // A confirmed edit may already have closed its editor. Keep the
+        // outcome visible, but drop actions tied to the previous selection.
+        if tracked.is_none()
+            && previous_model.account.as_ref().is_some_and(|previous| {
+                previous.status.account != view.status.account
+                    || previous.status.credential != view.status.credential
+            })
+            && let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback
+        {
+            receipt.issue.selection_changed = true;
+        }
         match &model.account_request {
             AccountRequest::Failed { id, error } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
@@ -503,6 +514,11 @@ impl AccountDialog {
                     || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
                 if receipt.ends_edit() {
                     self.leave_editor(cx);
+                } else if receipt.recovery == Some(AccountRecovery::UseSessionCode)
+                    && let AccountScreen::Email(purpose, step) = &mut self.page
+                {
+                    *step = purpose.step(view);
+                    self.code.update(cx, |input, cx| input.set_value("", cx));
                 }
                 self.feedback = Some(Err(AccountFormError::Command(receipt)));
             }

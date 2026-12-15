@@ -108,6 +108,13 @@ func (service *Service) adoptLocked(record Record) {
 	if selectionChanged || record.Credential != nil && record.Credential.Username != "" {
 		service.unsavedLoginAccount = ""
 	}
+	if pending := service.unsavedVerification; pending != nil {
+		if selectionChanged || !pending.stored.matches(record) {
+			service.unsavedVerification = nil
+		} else {
+			record = service.withVerificationLocked(record)
+		}
+	}
 	service.record = record
 	if selectionChanged || service.state == "" || recoveredStorage {
 		// Progress and retry deadlines belong to the previous selection or local store failure.

@@ -1,8 +1,8 @@
 use super::{AccountPage, EmailPurpose};
 use crate::localization::{Language, Text};
 use windshare_host::{
-    AccountChange, AccountConnectionIssue as Connection, AccountFailure,
-    AccountFailureCode as Code, AccountIssue, AccountRecovery as Recovery,
+    AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
+    AccountFailure, AccountFailureCode as Code, AccountIssue, AccountRecovery as Recovery,
     AccountResponseIssue as Response, AccountStorageFailure as Storage,
 };
 
@@ -117,6 +117,10 @@ const fn recovery_text(action: Recovery) -> Text {
         Recovery::SwitchAccountOrRelay => Text::AccountOtherAccess,
         Recovery::CheckAccount => Text::AccountCheckSelection,
         Recovery::CheckChange => Text::AccountCheckChange,
+        Recovery::CheckDevice => Text::AccountCheckDevice,
+        Recovery::CheckRevocation => Text::AccountCheckRevocation,
+        Recovery::CheckDelivery => Text::AccountCheckDelivery,
+        Recovery::UseSessionCode => Text::AccountSessionCode,
         Recovery::EnterEmailCode => Text::AccountCheckInbox,
         Recovery::RequestEmailCode => Text::AccountRequestAnother,
         Recovery::RestartRegistration => Text::AccountRestartRegistration,
@@ -134,18 +138,26 @@ pub(super) fn failure_message(
         || issue_message(receipt.issue, page, receipt.recovery, locale),
         |config| locale.config_failure_error(config),
     );
-    let Some(change) = receipt.change else {
-        return problem;
-    };
-    let outcome = match change {
-        AccountChange::Unconfirmed => Text::AccountChangeUnconfirmed,
-        AccountChange::PasswordChanged => Text::AccountPasswordChanged,
-        AccountChange::CredentialRevoked => Text::AccountRevocationConfirmed,
-        AccountChange::NicknameChanged => Text::AccountNicknameChanged,
-        AccountChange::EmailChanged => Text::AccountEmailChanged,
-        AccountChange::VerificationSent => Text::AccountEmailDispatched,
-        AccountChange::AccountIssued => Text::AccountCredentialIssued,
-        AccountChange::LoginAuthorized => Text::AccountLoginAuthorized,
-    };
-    format!("{} {problem}", locale.text(outcome))
+    match outcome_text(receipt) {
+        Some(outcome) => format!("{} {problem}", locale.text(outcome)),
+        None => problem,
+    }
+}
+
+pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
+    Some(match receipt.attempt {
+        Some(Attempt::Unconfirmed(Action::Refresh)) => return None,
+        Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
+        Some(Attempt::Confirmed(operation)) => match operation {
+            Action::Password => Text::AccountPasswordChanged,
+            Action::Revoke | Action::RevokeCurrent => Text::AccountRevocationConfirmed,
+            Action::Nickname => Text::AccountNicknameChanged,
+            Action::ConfirmProfileEmail => Text::AccountEmailChanged,
+            Action::Email | Action::RequestProfileEmail => Text::AccountEmailDispatched,
+            Action::Register | Action::Verify => Text::AccountCredentialIssued,
+            Action::Login => Text::AccountLoginAuthorized,
+            Action::Refresh => return None,
+        },
+        _ => return None,
+    })
 }

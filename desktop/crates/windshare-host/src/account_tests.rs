@@ -83,25 +83,25 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
 #[test]
 fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     use super::{
-        AccountChange as Change, AccountConnectionIssue as Connection, AccountFailure,
-        AccountFailureCode as Code, AccountRecovery as Recovery, AccountResponseIssue as Response,
-        AccountStorageFailure as Storage,
+        AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
+        AccountFailure, AccountFailureCode as Code, AccountRecovery as Recovery,
+        AccountResponseIssue as Response, AccountStorageFailure as Storage,
     };
     let receipts: std::collections::HashMap<String, AccountFailure> = serde_json::from_str(
         include_str!("../../../../testdata/network/account-failures.json"),
     )
     .unwrap();
-    for (key, outcome) in [
-        ("password", Change::PasswordChanged),
-        ("revoke", Change::CredentialRevoked),
-        ("nickname", Change::NicknameChanged),
-        ("profile_email", Change::EmailChanged),
-        ("email_delivery", Change::VerificationSent),
-        ("login", Change::LoginAuthorized),
-        ("registration", Change::AccountIssued),
+    for (key, operation) in [
+        ("password", Action::Password),
+        ("revoke", Action::RevokeCurrent),
+        ("nickname", Action::Nickname),
+        ("profile_email", Action::ConfirmProfileEmail),
+        ("email_delivery", Action::Email),
+        ("login", Action::Login),
+        ("registration", Action::Register),
     ] {
         let receipt = &receipts[key];
-        assert_eq!(receipt.change, Some(outcome));
+        assert_eq!(receipt.attempt, Some(Attempt::Confirmed(operation)));
         assert_eq!(receipt.issue.storage, Some(Storage::DiskFull));
         assert_eq!(receipt.issue.code, Code::AccountStorageError);
     }
@@ -109,11 +109,11 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("password_revoked", Recovery::UseNewPassword),
         ("password", Recovery::UseNewPassword),
         ("clock", Recovery::UseNewPassword),
-        ("email_delivery", Recovery::RequestEmailCode),
+        ("email_delivery", Recovery::UseSessionCode),
         ("refusal", Recovery::SignInAgain),
         ("switched", Recovery::CheckAccount),
         ("http", Recovery::RetryLater),
-        ("reply_lost", Recovery::CheckChange),
+        ("reply_lost", Recovery::CheckDevice),
     ] {
         assert_eq!(receipts[name].recovery, Some(action));
     }
@@ -122,19 +122,26 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     assert!(receipts["password"].offers_login());
     assert!(!receipts["switched"].offers_login());
     let refused = &receipts["refusal"];
-    assert_eq!(refused.change, None);
+    assert_eq!(refused.attempt, Some(Attempt::Rejected(Action::Refresh)));
     assert_eq!(refused.issue.code, Code::CredentialRevoked);
     assert_eq!(refused.issue.storage, Some(Storage::DiskFull));
     assert_eq!(receipts["switched"].issue.code, Code::NicknameCooldown);
     assert!(receipts["switched"].ends_edit());
     assert!(!AccountFailure::new(Code::NicknameCooldown).ends_edit());
     assert!(receipts["password"].ends_edit());
-    assert_eq!(receipts["reply_lost"].change, Some(Change::Unconfirmed));
+    assert_eq!(
+        receipts["reply_lost"].attempt,
+        Some(Attempt::Unconfirmed(Action::RevokeCurrent))
+    );
     assert_eq!(
         receipts["reply_lost"].issue.code,
         Code::AccountServiceUnreachable {
             connection_issue: Some(Connection::Timeout)
         }
+    );
+    assert_eq!(
+        receipts["dns"].attempt,
+        Some(Attempt::NotSubmitted(Action::RevokeCurrent))
     );
     assert_eq!(
         receipts["dns"].issue.code,
@@ -149,7 +156,10 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
             response_issue: None
         }
     );
-    assert_eq!(receipts["clock"].change, Some(Change::Unconfirmed));
+    assert_eq!(
+        receipts["clock"].attempt,
+        Some(Attempt::Unconfirmed(Action::Password))
+    );
     assert_eq!(
         receipts["clock"].issue.code,
         Code::AccountServiceResponse {

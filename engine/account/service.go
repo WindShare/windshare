@@ -36,6 +36,7 @@ type Service struct {
 	state                State
 	issue                Failure
 	storageErr           error
+	unsavedVerification  *unsavedVerification
 	registrationPermille uint16
 	retryAt              time.Time
 	changed              chan struct{}
@@ -198,6 +199,9 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
 	if proof := service.record.Proof; proof != nil {
 		value.EmailCodePending = proof.Challenge.hasEmailCode(now)
+		if value.EmailCodePending {
+			value.registrationCodeID = proof.Challenge.ID
+		}
 	}
 	credential := service.record.Credential
 	if credential != nil {

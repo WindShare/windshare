@@ -68,29 +68,38 @@ func (service *Service) callWithTimeout(ctx context.Context, route, bearer strin
 	if bearer != "" {
 		request.Header.Set("Authorization", "Bearer "+bearer)
 	}
+	if err := requestContext.Err(); err != nil {
+		return err
+	}
 	response, err := service.config.Client.Do(request)
 	if err != nil {
-		return &requestFailure{cause: err}
+		failed := &requestFailure{cause: err}
+		switch describeConnectionIssue(err) {
+		case ConnectionDNS, ConnectionProxy, ConnectionTLS, ConnectionRefused:
+			return failed
+		default:
+			return Unconfirmed.failure(failed)
+		}
 	}
 	defer response.Body.Close()
 	data, err = io.ReadAll(io.LimitReader(response.Body, serviceauthority.MaximumResponseBytes+1))
 	if err != nil {
-		return &requestFailure{cause: err}
+		return Unconfirmed.failure(&requestFailure{cause: err})
 	}
 	if len(data) > serviceauthority.MaximumResponseBytes {
-		return serviceauthority.ErrFormat
+		return Unconfirmed.failure(serviceauthority.ErrFormat)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var failure fault
 		if json.Unmarshal(data, &failure) == nil {
 			if spec, known := authorityFaults[failure.Kind]; known && spec.status == response.StatusCode {
-				return &failure
+				return Rejected.failure(&failure)
 			}
 		}
-		return HTTPStatusError(response.StatusCode)
+		return Unconfirmed.failure(HTTPStatusError(response.StatusCode))
 	}
 	if err := json.Unmarshal(data, output); err != nil {
-		return fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err)
+		return Unconfirmed.failure(fmt.Errorf("%w: %w", serviceauthority.ErrFormat, err))
 	}
 	return nil
 }

@@ -1,72 +1,104 @@
 package account
 
 import (
+	"encoding/base64"
 	"errors"
-	"net/http"
 
 	"github.com/windshare/windshare/core/diagnostics"
 )
 
-// ChangeOutcome belongs to one command. A later snapshot may already describe
-// a different account, so it cannot tell us what happened to this request.
-type ChangeOutcome string
+// Operation is the request the caller meant to make. In particular, a lost
+// reply must not erase whether a password or a device was being changed.
+type Operation string
 
 const (
-	ChangeUnconfirmed ChangeOutcome = "unconfirmed"
-	PasswordChanged   ChangeOutcome = "password_changed"
-	CredentialRevoked ChangeOutcome = "credential_revoked"
-	NicknameChanged   ChangeOutcome = "nickname_changed"
-	EmailChanged      ChangeOutcome = "email_changed"
-	VerificationSent  ChangeOutcome = "verification_sent"
-	AccountIssued     ChangeOutcome = "account_issued"
-	LoginAuthorized   ChangeOutcome = "login_authorized"
+	CommandRefresh             Operation = "refresh"
+	CommandRegister            Operation = "register"
+	CommandLogin               Operation = "login"
+	CommandPassword            Operation = "password"
+	CommandRevoke              Operation = "revoke"
+	CommandRevokeCurrent       Operation = "revoke_current"
+	CommandNickname            Operation = "nickname"
+	CommandRequestProfileEmail Operation = "request_profile_email"
+	CommandConfirmProfileEmail Operation = "confirm_profile_email"
+	CommandEmail               Operation = "email"
+	CommandVerify              Operation = "verify"
 )
+
+type RemoteOutcome string
+
+const (
+	NotSubmitted RemoteOutcome = "not_submitted"
+	Rejected     RemoteOutcome = "rejected"
+	Unconfirmed  RemoteOutcome = "unconfirmed"
+	Confirmed    RemoteOutcome = "confirmed"
+)
+
+type Attempt struct {
+	Operation Operation     `json:"operation"`
+	Outcome   RemoteOutcome `json:"outcome"`
+}
 
 type CommandFailure struct {
 	Failure
-	Change   ChangeOutcome  `json:"change,omitempty"`
+	Attempt  Attempt        `json:"attempt,omitzero"`
 	Recovery RecoveryAction `json:"recovery,omitempty"`
 }
 
-type changeError struct {
-	outcome ChangeOutcome
-	cause   error
+// Bind only non-secret identity keys. The operation may outlive the selection,
+// and a refreshed snapshot must never supply a different target's capabilities.
+type commandError struct {
+	operation           Operation
+	cause               error
+	account, credential string
 }
 
-func (e *changeError) Error() string { return string(e.outcome) + ": " + e.cause.Error() }
-func (e *changeError) Unwrap() error { return e.cause }
+func (e *commandError) Error() string { return e.cause.Error() }
+func (e *commandError) Unwrap() error { return e.cause }
 
-// Once the authority has confirmed a mutation, a failed local commit must
-// never instruct the caller to repeat the mutation.
-func afterConfirmation(outcome ChangeOutcome, err error) error {
+func (operation Operation) bindFailure(record Record, err error) error {
 	if err == nil {
 		return nil
 	}
-	return &changeError{outcome: outcome, cause: err}
-}
-
-// A lost reply may follow a successful write. Explicit refusals and failures
-// before establishing a connection are safe to report on their own.
-func mutationFailure(err error) error {
-	if _, ok := errors.AsType[*requestFailure](err); ok {
-		switch describeConnectionIssue(err) {
-		case ConnectionDNS, ConnectionProxy, ConnectionTLS, ConnectionRefused:
-			return err
-		}
-	} else if status, ok := errors.AsType[HTTPStatusError](err); ok {
-		if status < http.StatusInternalServerError {
-			return err
-		}
-	} else if responseIssue(err) == "" {
+	if _, ok := errors.AsType[*commandError](err); ok {
 		return err
 	}
-	return &changeError{outcome: ChangeUnconfirmed, cause: err}
+	failure := &commandError{operation: operation, cause: err}
+	if credential := record.Credential; credential != nil {
+		failure.account = base64.RawURLEncoding.EncodeToString(credential.Account[:])
+		failure.credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
+	}
+	return failure
+}
+
+// Only the request boundary knows whether an error came from the authority.
+// The same fault can describe local validation or a cached denial.
+type remoteError struct {
+	outcome RemoteOutcome
+	cause   error
+}
+
+func (e *remoteError) Error() string { return e.cause.Error() }
+func (e *remoteError) Unwrap() error { return e.cause }
+
+func (outcome RemoteOutcome) failure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &remoteError{outcome: outcome, cause: err}
+}
+
+func remoteOutcome(err error) RemoteOutcome {
+	if reported, ok := errors.AsType[*remoteError](err); ok {
+		return reported.outcome
+	}
+	return NotSubmitted
 }
 
 func describeCommandFailure(err error) CommandFailure {
 	result := CommandFailure{Failure: DescribeFailure(err)}
-	if change, ok := errors.AsType[*changeError](err); ok {
-		result.Change = change.outcome
+	if command, ok := errors.AsType[*commandError](err); ok {
+		result.Attempt = Attempt{Operation: command.operation, Outcome: remoteOutcome(err)}
 	}
 	return result
 }
@@ -76,7 +108,8 @@ func (failure CommandFailure) AddDiagnosticFields(fields diagnostics.Fields) {
 	if failure.Recovery != "" {
 		fields["recovery"] = diagnostics.Text(string(failure.Recovery))
 	}
-	if failure.Change != "" {
-		fields["change"] = diagnostics.Text(string(failure.Change))
+	if failure.Attempt.Operation != "" {
+		fields["operation"] = diagnostics.Text(string(failure.Attempt.Operation))
+		fields["remote_outcome"] = diagnostics.Text(string(failure.Attempt.Outcome))
 	}
 }

@@ -49,15 +49,33 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureOperation:                 "The account operation failed.",
 }
 
-var changeMessages = map[account.ChangeOutcome]string{
-	account.ChangeUnconfirmed: "Could not confirm whether the change took effect.",
-	account.PasswordChanged:   "The service updated your username and password.",
-	account.CredentialRevoked: "The service revoked the credential.",
-	account.NicknameChanged:   "The service updated your nickname.",
-	account.EmailChanged:      "The service updated your email address.",
-	account.VerificationSent:  "The service sent the verification email.",
-	account.AccountIssued:     "The service issued an account credential.",
-	account.LoginAuthorized:   "The service accepted your sign-in.",
+func outcomeMessage(attempt account.Attempt) string {
+	if attempt.Operation == account.CommandRefresh {
+		return ""
+	}
+	if attempt.Outcome == account.Unconfirmed {
+		return "Could not confirm whether the request took effect."
+	}
+	if attempt.Outcome != account.Confirmed {
+		return ""
+	}
+	switch attempt.Operation {
+	case account.CommandPassword:
+		return "The service updated your username and password."
+	case account.CommandRevoke, account.CommandRevokeCurrent:
+		return "The service revoked the credential."
+	case account.CommandNickname:
+		return "The service updated your nickname."
+	case account.CommandConfirmProfileEmail:
+		return "The service updated your email address."
+	case account.CommandEmail, account.CommandRequestProfileEmail:
+		return "The service sent the verification email."
+	case account.CommandRegister, account.CommandVerify:
+		return "The service issued an account credential."
+	case account.CommandLogin:
+		return "The service accepted your sign-in."
+	}
+	return ""
 }
 
 func failureMessage(err error, snapshot account.Snapshot) string {
@@ -66,7 +84,7 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	}
 	receipt := account.ResolveCommandFailure(err, snapshot)
 	message := describeFailure(receipt.Failure)
-	if change := changeMessages[receipt.Change]; change != "" {
+	if change := outcomeMessage(receipt.Attempt); change != "" {
 		message = change + " " + message
 	}
 	if receipt.SelectionChanged && receipt.Code != account.FailureAccountChanged {
@@ -81,11 +99,16 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.SwitchAccountOrRelay: "Switch accounts or, to share without this account, " + humanoutput.ConfigureRelaysGuidance + ".",
 	account.CheckAccount:         checkAccount,
 	account.CheckChange:          "Check the account before trying again.",
-	account.EnterEmailCode:       "Enter the code with " + command.Name + " account verify <code>.",
-	account.RequestEmailCode:     requestCode,
-	account.RestartRegistration:  "Run " + command.Name + " account register again.",
-	account.RetryLater:           "Try again later.",
-	account.WaitForRetry:         "WindShare will retry automatically.",
+	account.CheckDevice:          "Run " + command.Name + " account refresh to check this device's access.",
+	account.CheckRevocation:      "Check access on the other device before revoking it again.",
+	account.CheckDelivery:        "If you cannot use the code, request another with " + command.Name + " account email <address>.",
+	// This invocation ends before another CLI command can use an in-memory code.
+	account.UseSessionCode:      "After fixing storage, request a new code with " + command.Name + " account email <address>.",
+	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
+	account.RequestEmailCode:    requestCode,
+	account.RestartRegistration: "Run " + command.Name + " account register again.",
+	account.RetryLater:          "Try again later.",
+	account.WaitForRetry:        "WindShare will retry automatically.",
 }
 
 func withRecovery(message string, action account.RecoveryAction) string {

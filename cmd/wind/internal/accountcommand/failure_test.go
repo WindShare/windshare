@@ -254,7 +254,7 @@ func TestConfirmedRevocationDoesNotRecommendRevokingAgain(t *testing.T) {
 func TestStatusRendersScheduledRetry(t *testing.T) {
 	status := account.Snapshot{
 		State: account.Unavailable, Recovery: account.WaitForRetry,
-		Failure: account.Failure{Code: account.FailureServiceResponse, HTTPStatus: http.StatusServiceUnavailable},
+		Failure: account.DescribeFailure(account.HTTPStatusError(http.StatusServiceUnavailable)),
 	}
 	if got := Describe(status); !strings.Contains(got, "503") || !strings.Contains(got, "automatically") || strings.Contains(got, "Try again") {
 		t.Fatalf("conflicting recovery instructions: %s", got)

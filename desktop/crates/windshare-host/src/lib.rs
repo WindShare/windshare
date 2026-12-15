@@ -1,7 +1,7 @@
 mod abi;
 mod account;
 pub use account::{
-    AccountAction, AccountChange, AccountCommand, AccountConnectionIssue, AccountFailure,
+    AccountAction, AccountAttempt, AccountCommand, AccountConnectionIssue, AccountFailure,
     AccountFailureCode, AccountIssue, AccountOutcome, AccountProfile, AccountRecovery,
     AccountRequest, AccountResponseIssue, AccountState, AccountStatus, AccountStorageFailure,
     AccountView, Allowance, Nickname,

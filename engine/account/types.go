@@ -100,6 +100,8 @@ type Snapshot struct {
 	// An operator's custom policy label is only for the escaped local share renderer.
 	PolicyReason string `json:"-"`
 	StorageErr   error  `json:"-"`
+	// A receipt may offer an in-process code only for this exact delivery.
+	registrationCodeID string `json:"-"`
 }
 
 // Equal reports whether two snapshots carry identical wire-visible state,

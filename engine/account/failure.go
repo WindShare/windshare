@@ -103,12 +103,18 @@ const (
 // Failure describes why the account operation could not finish locally.
 // A refusal may coincide with a failed write or a concurrent account switch.
 type Failure struct {
-	Code             FailureCode     `json:"code"`
-	Storage          StorageFailure  `json:"storage,omitzero"`
-	ConnectionIssue  ConnectionIssue `json:"connection_issue,omitempty"`
-	ResponseIssue    ResponseIssue   `json:"response_issue,omitempty"`
-	HTTPStatus       int             `json:"http_status,omitempty"`
-	SelectionChanged bool            `json:"selection_changed,omitempty"`
+	Code             FailureCode    `json:"code"`
+	Storage          StorageFailure `json:"storage,omitzero"`
+	SelectionChanged bool           `json:"selection_changed,omitempty"`
+	requestDetail
+}
+
+// The request classifier selects a single failing stage. Consumers should
+// never have to choose between an HTTP error and a reply validation failure.
+type requestDetail struct {
+	ConnectionIssue ConnectionIssue `json:"connection_issue,omitempty"`
+	ResponseIssue   ResponseIssue   `json:"response_issue,omitempty"`
+	HTTPStatus      int             `json:"http_status,omitempty"`
 }
 
 // The relay admission port carries errors. Keep the classification available
@@ -128,32 +134,45 @@ func DescribeFailure(err error) Failure {
 	if admission, ok := errors.AsType[admissionFailure](err); ok {
 		return admission.issue
 	}
+	// A refusal and the attempt to persist it are independent. Collect local
+	// effects once, even if the primary cause won precedence earlier in the chain.
+	failure := Failure{Storage: describeStorageFailure(err), SelectionChanged: errors.Is(err, ErrSuperseded)}
+	failure.Code, failure.requestDetail = failureCause(err, failure.Storage.Kind)
+	return failure
+}
+
+func failureCause(err error, storage StorageKind) (FailureCode, requestDetail) {
 	if errors.Is(err, errInvalidLogin) {
-		return Failure{Code: FailureInvalidLogin}
+		return FailureInvalidLogin, requestDetail{}
 	}
-	storage := describeStorageFailure(err)
 	if remote, ok := errors.AsType[*fault](err); ok {
-		return Failure{Code: remote.code(), Storage: storage, SelectionChanged: errors.Is(err, ErrSuperseded)}
-	}
-	if errors.Is(err, ErrSuperseded) {
-		return Failure{Code: FailureAccountChanged, SelectionChanged: true}
-	}
-	if storage.Kind != "" {
-		return Failure{Code: FailureStorage, Storage: storage}
+		return remote.code(), requestDetail{}
 	}
 	if _, ok := errors.AsType[*requestFailure](err); ok {
-		return Failure{Code: FailureUnreachable, ConnectionIssue: describeConnectionIssue(err)}
+		return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
 	}
 	if _, ok := errors.AsType[*url.Error](err); ok {
-		return Failure{Code: FailureUnreachable, ConnectionIssue: describeConnectionIssue(err)}
+		return FailureUnreachable, requestDetail{ConnectionIssue: describeConnectionIssue(err)}
 	}
 	if status, ok := errors.AsType[HTTPStatusError](err); ok {
-		return Failure{Code: FailureServiceResponse, HTTPStatus: int(status)}
+		return FailureServiceResponse, requestDetail{HTTPStatus: int(status)}
+	}
+	if code := localFailureCode(err); code != "" {
+		return code, requestDetail{}
+	}
+	if errors.Is(err, ErrSuperseded) {
+		return FailureAccountChanged, requestDetail{}
+	}
+	if storage != "" {
+		return FailureStorage, requestDetail{}
 	}
 	if issue := responseIssue(err); issue != "" {
-		return Failure{Code: FailureServiceResponse, ResponseIssue: issue}
+		return FailureServiceResponse, requestDetail{ResponseIssue: issue}
 	}
-	return Failure{Code: localFailureCode(err)}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return FailureTimeout, requestDetail{}
+	}
+	return FailureOperation, requestDetail{}
 }
 
 func localFailureCode(err error) FailureCode {
@@ -170,10 +189,8 @@ func localFailureCode(err error) FailureCode {
 		return FailureSetupChanged
 	case errors.Is(err, errSetupExpired):
 		return FailureSetupExpired
-	case errors.Is(err, context.DeadlineExceeded):
-		return FailureTimeout
 	default:
-		return FailureOperation
+		return ""
 	}
 }
 

@@ -196,7 +196,11 @@ pub enum AccountSettingsState {
     /// surfaces once upon returning to check progress.
     BackgroundRegistration(String),
     /// Tracks an inline refresh started from the active account settings page.
-    Refresh(String),
+    Refresh {
+        id: String,
+        account: String,
+        credential: String,
+    },
 }
 
 impl AccountSettingsState {
@@ -208,16 +212,25 @@ impl AccountSettingsState {
         *self = request_id.map_or(Self::Idle, Self::Registration);
     }
 
-    pub fn track_refresh(&mut self, request_id: Option<String>) {
-        *self = request_id.map_or(Self::Idle, Self::Refresh);
+    pub fn track_refresh(
+        &mut self,
+        request_id: Option<String>,
+        account: String,
+        credential: String,
+    ) {
+        *self = request_id.map_or(Self::Idle, |id| Self::Refresh {
+            id,
+            account,
+            credential,
+        });
     }
 
     pub const fn tracked_id(&self) -> Option<&str> {
         match self {
             Self::Idle => None,
-            Self::Registration(id) | Self::BackgroundRegistration(id) | Self::Refresh(id) => {
-                Some(id.as_str())
-            }
+            Self::Registration(id)
+            | Self::BackgroundRegistration(id)
+            | Self::Refresh { id, .. } => Some(id.as_str()),
         }
     }
 
@@ -329,7 +342,19 @@ impl AccountSettingsState {
     pub fn inline_feedback(&self, model: &Model) -> Option<Result<Text, AccountFormError>> {
         let view = model.account.as_ref()?;
         let tracked = match (self, view.status.account.is_empty()) {
-            (Self::Registration(id), true) | (Self::Refresh(id), false) => id.as_str(),
+            (Self::Registration(id), true) => id.as_str(),
+            // A refresh can finish while another process replaces this login.
+            // Its receipt remains valid only on the original account card.
+            (
+                Self::Refresh {
+                    id,
+                    account,
+                    credential,
+                },
+                false,
+            ) if account == &view.status.account && credential == &view.status.credential => {
+                id.as_str()
+            }
             _ => return None,
         };
         match &model.account_request {
