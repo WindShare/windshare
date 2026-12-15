@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 const MAX_CARGO_OUTPUT_BYTES = 64 * 1024 * 1024;
 const WINDOWS_BOOTSTRAP = 'windshare-bootstrap';
 const WINDOWS_PROBE = 'windshare-probe';
+const WINDOWS_RUNTIME = 'windshare_runtime';
 const PACKAGE_ASSETS = 'package_assets';
 const HOST_LIBRARY = {
   win32: 'windshare_host.dll', darwin: 'libwindshare_host.dylib', linux: 'libwindshare_host.so',
@@ -14,36 +15,38 @@ const HOST_LIBRARY = {
 function nativeArtifacts(messages) {
   const artifacts = messages.filter(message =>
     message.reason === 'compiler-artifact' && !message.profile.test);
+  function targetFor(kind, name) {
+    return artifacts.find(message => message.target.name === name && message.target.kind.includes(kind));
+  }
   function executableFor(kind, name) {
-    const path = artifacts.find(message =>
-      message.target.name === name && message.target.kind.includes(kind))?.executable;
+    const path = targetFor(kind, name)?.executable;
     if (!path) throw new Error(`Cargo did not report the ${name} binary (target kind ${kind})`);
     return path;
   }
-  const host = artifacts.find(message =>
-    message.target.name === 'windshare_host' && message.target.kind.includes('lib'));
+  const host = targetFor('lib', 'windshare_host');
   const output = messages.find(message =>
     message.reason === 'build-script-executed' && message.package_id === host?.package_id)?.out_dir;
   if (!output) throw new Error('Cargo did not report the native host build output');
-  const shell = artifacts.find(message => message.target.name === 'windshare_shell' &&
-    message.target.kind.includes('cdylib'))?.filenames?.find(path =>
+  const shell = targetFor('cdylib', 'windshare_shell')?.filenames?.find(path =>
     path.endsWith('.dll') || path.endsWith('.so'));
-  return { executableFor, hostDirectory: output, ...(shell ? { shell } : {}) };
+  return { targetFor, executableFor, hostDirectory: output, shell };
 }
 
 export function desktopArtifacts(messages) {
-  const { executableFor, ...artifacts } = nativeArtifacts(messages);
-  return { executable: executableFor('bin', 'windshare'), ...artifacts };
+  const { executableFor, hostDirectory, shell } = nativeArtifacts(messages);
+  return { executable: executableFor('bin', 'windshare'), hostDirectory, ...(shell ? { shell } : {}) };
 }
 
 export function windowsInstallerArtifacts(messages) {
-  const { executableFor, hostDirectory, shell } = nativeArtifacts(messages);
+  const { targetFor, executableFor, hostDirectory, shell } = nativeArtifacts(messages);
+  const runtime = targetFor('example', WINDOWS_RUNTIME)?.filenames?.find(path => path.endsWith('.dll'));
+  if (!runtime) throw new Error('Cargo did not report the Windows desktop runtime');
   // Read the installer's Go host directly so packaging never replaces the developer's DLL.
   return {
     executable: executableFor('bin', WINDOWS_BOOTSTRAP),
     probe: executableFor('bin', WINDOWS_PROBE),
     assetRenderer: executableFor('example', PACKAGE_ASSETS),
-    library: join(hostDirectory, HOST_LIBRARY.win32), shell,
+    library: join(hostDirectory, HOST_LIBRARY.win32), shell, runtime,
   };
 }
 
@@ -67,19 +70,12 @@ export function buildWindowsPayload(cargo, options, env) {
   const args = [...options, '--features', 'windshare-desktop/windows-installer'];
   // A workspace build would relink the development executable with the
   // installer's taskbar identity whenever both builds use the same profile.
-  const artifacts = windowsInstallerArtifacts(cargoMessages([
+  return windowsInstallerArtifacts(cargoMessages([
     ...cargo, 'build', '-p', 'windshare-desktop', '-p', 'windshare-shell',
     // A separate cargo run would rebuild shared dependencies with different features.
-    '--lib', '--bin', WINDOWS_BOOTSTRAP, '--bin', WINDOWS_PROBE, '--example', PACKAGE_ASSETS, ...args,
+    '--lib', '--bin', WINDOWS_BOOTSTRAP, '--bin', WINDOWS_PROBE,
+    '--example', WINDOWS_RUNTIME, '--example', PACKAGE_ASSETS, ...args,
   ], env));
-  const runtime = cargoMessages([
-    ...cargo, 'rustc', '-p', 'windshare-desktop', '--lib', '--crate-type', 'cdylib', ...args,
-  ], env).find(message =>
-    message.reason === 'compiler-artifact' && !message.profile.test &&
-    message.target.name === 'windshare_desktop' && message.target.kind.includes('cdylib'))
-    ?.filenames?.find(path => path.endsWith('.dll'));
-  if (!runtime) throw new Error('Cargo did not report the Windows desktop runtime');
-  return { ...artifacts, runtime };
 }
 
 export async function buildDesktop(command, env = process.env) {

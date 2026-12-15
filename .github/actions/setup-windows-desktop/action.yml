@@ -10,24 +10,58 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Check runner toolchains for the desktop host
+      id: host
+      shell: pwsh
+      run: |
+        # Prefer the newest cached Go that can build this module. A new patch
+        # release can precede the runner image update by several days.
+        $go = Select-String -Path go.mod -Pattern '^go\s+(\d+\.\d+(?:\.\d+)?)\s*$'
+        if (-not $go) { throw 'Missing Go version in go.mod' }
+        "minimum-go=$($go.Matches[0].Groups[1].Value)" >> $env:GITHUB_OUTPUT
+
+        # Keep the same x64 UCRT ABI as the release toolchain.
+        $compiler = 'msys2'
+        $gcc = Get-Command gcc.exe -CommandType Application -ErrorAction SilentlyContinue
+        if ($gcc) {
+          $defines = '#include <_mingw.h>' | & $gcc.Source -E -dM -x c -
+          if ($LASTEXITCODE -eq 0 -and $defines -match '^#define __x86_64__ ' -and $defines -match '^#define _UCRT\b') {
+            $compiler = 'runner'
+          }
+        }
+        Write-Host "event=desktop_host_compiler_probe source=$compiler candidate=$gcc"
+        "compiler=$compiler" >> $env:GITHUB_OUTPUT
+        # A failed preprocessor probe selects MSYS2.
+        exit 0
     - uses: actions/setup-go@v7
       with:
-        go-version: stable
+        go-version: '>=${{ steps.host.outputs.minimum-go }}'
         # Normal Windows builds don't populate the Go cache for the c-shared host.
         cache-dependency-path: |
           go.sum
           desktop/crates/windshare-host/build.rs
     - id: msys2
+      if: steps.host.outputs.compiler == 'msys2'
       uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64
         install: mingw-w64-ucrt-x86_64-gcc
         path-type: inherit
     - name: Add Go C compiler to the native build path
+      if: steps.host.outputs.compiler == 'msys2'
       shell: pwsh
       env:
         MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
       run: 'Join-Path $env:MSYS2_LOCATION "ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append'
+    - name: Report the selected Go host compiler
+      shell: pwsh
+      env:
+        COMPILER_SOURCE: ${{ steps.host.outputs.compiler }}
+      run: |
+        $gcc = (Get-Command gcc.exe -CommandType Application -ErrorAction Stop).Source
+        $version = & $gcc -dumpfullversion -dumpversion
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "event=desktop_host_compiler source=$env:COMPILER_SOURCE version=$version path=$gcc"
     - uses: actions/setup-node@v7
       with:
         node-version: 24

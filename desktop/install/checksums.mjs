@@ -36,24 +36,40 @@ export async function writeArtifactChecksums(directory, manifestName, entries) {
   await writeFile(path, sorted.map(({ hash, filename }) => `${hash}  ${filename}\n`).join(''));
 }
 
-export async function verifyArtifactChecksum(path, manifestName) {
+async function readManifest(directory, manifestName) {
+  const content = await readFile(join(directory, manifestName), 'utf8');
+  return content.split(/\r?\n/u).filter(line => line.length > 0).map(line => {
+    const match = /^([a-f0-9]{64})  (.+)$/u.exec(line);
+    if (!match) throw new Error(`Malformed checksum entry in ${manifestName}`);
+    return { hash: match[1], filename: match[2] };
+  });
+}
+
+async function verifyHash(path, expected) {
   const filename = basename(path);
-  const checksumPath = manifestName ? join(dirname(path), manifestName) : path + '.sha256';
-  const content = await readFile(checksumPath, 'utf8');
-  let expected = content.trim();
-  if (manifestName) {
-    // A reused output directory may contain stale sidecars. Only trust the configured source.
-    const entries = content.split(/\r?\n/u).filter(line => line.length > 0).map(line => {
-      const match = /^([a-f0-9]{64})  (.+)$/u.exec(line);
-      if (!match) throw new Error(`Malformed checksum entry in ${manifestName}`);
-      return { hash: match[1], filename: match[2] };
-    });
-    const matches = entries.filter(entry => entry.filename === filename);
-    if (matches.length !== 1) throw new Error(`Expected one checksum for ${filename} in ${manifestName}`);
-    expected = matches[0].hash;
-  }
   if (expected !== await sha256File(path)) throw new Error(`Checksum mismatch: ${filename}`);
   return { hash: expected, filename };
+}
+
+export async function verifyArtifactChecksum(path, manifestName) {
+  // A reused output directory may contain stale sidecars. Only trust the configured source.
+  if (!manifestName) return verifyHash(path, (await readFile(path + '.sha256', 'utf8')).trim());
+  const filename = basename(path);
+  const entries = await readManifest(dirname(path), manifestName);
+  const matches = entries.filter(entry => entry.filename === filename);
+  if (matches.length !== 1) throw new Error(`Expected one checksum for ${filename} in ${manifestName}`);
+  return verifyHash(path, matches[0].hash);
+}
+
+// Merging single-output builds must never silently drop an unexpected entry.
+export async function verifySingleArtifactManifest(path, manifestName) {
+  const filename = basename(path);
+  const entries = await readManifest(dirname(path), manifestName);
+  if (entries.length !== 1 || entries[0].filename !== filename) {
+    const found = entries.map(entry => entry.filename).join(', ') || '(empty)';
+    throw new Error(`Expected only ${filename} in ${manifestName}, found ${found}`);
+  }
+  return verifyHash(path, entries[0].hash);
 }
 
 // A sidecar describes one finished artifact even if another package fails later.

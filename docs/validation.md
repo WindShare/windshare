@@ -91,7 +91,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 | Rust desktop (Linux) | Ubuntu 22.04 (`glibc 2.35`) baseline container running `make desktop-check`, packaging development `.deb` and `.tar.gz`, auditing ELF GLIBC/Nautilus ABI and tarball layout/ownership, and smoke-testing real `apt` install/reinstall/remove plus user/system archive lifecycles on Ubuntu 22.04. |
 | Rust desktop (Windows) | `make desktop-check` on Windows. |
 | Windows installer recovery | Inno Setup fixtures exercise interrupted upgrades, rollback, repair and removal. |
-| Windows desktop packaging and installation | Relocated host startup and shutdown, signing, Classic upgrades, removal and channel isolation. Development installers upload independently of the Rust and recovery checks. Manual runs also verify Sparse registration and removal on a fresh runner. |
+| Windows desktop packaging and installation | Check host startup and signing. Test Classic upgrades, removal and channel isolation on the installer uploaded alongside Sparse. Manual runs also install and remove Sparse on a fresh runner. |
 | Rust desktop (macOS) | `make desktop-check`, signed archive, DMG mount/copy and `--host-check`, staged install/uninstall, Launch Services file associations, and packaged CLI handoff (cold/warm, configuration, early exit, environment, profiler output). |
 | Web | Lint, build, and unit tests (Web and Consoles). |
 | Go E2E | The critical sender/relay/receiver process test. |
