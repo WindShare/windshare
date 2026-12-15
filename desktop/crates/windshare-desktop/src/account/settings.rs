@@ -183,6 +183,35 @@ impl Desktop {
         let Some(view) = self.account_view(cx) else {
             return column();
         };
+        let body = self.account_settings_body(theme, view, cx);
+        let Some(pending) = &view.status.pending_login else {
+            return body;
+        };
+        let title = language(cx)
+            .text(Text::PendingLogin)
+            .replace("{username}", &pending.username);
+        let button = Self::account_modal_button(
+            "pending-login",
+            Text::FinishLogin,
+            Icon::Arrow,
+            ButtonStyle::Secondary,
+            AccountPage::PendingLogin,
+            cx,
+        )
+        .disabled(self.account_busy(cx));
+        column()
+            .gap(px(SECTION_GAP))
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(theme.caption(title))
+                    .child(button),
+            )
+            .child(body)
+    }
+
+    fn account_settings_body(&self, theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {
         if view.status.state == AccountState::StorageError {
             return self.account_storage_error_page(theme, view, cx);
         }

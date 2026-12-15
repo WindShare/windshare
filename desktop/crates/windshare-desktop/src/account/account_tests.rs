@@ -12,6 +12,7 @@ const UNREACHABLE: AccountFailureCode = AccountFailureCode::AccountServiceUnreac
 fn account_view(account: &str, state: AccountState) -> AccountView {
     AccountView {
         status: AccountStatus {
+            pending_login: None,
             active: true,
             state,
             recovery: None,
@@ -395,6 +396,7 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
         AccountState::EmailRequired,
         AccountRequest::Succeeded {
             id: "account:13".into(),
+            action: windshare_host::AccountAction::Register,
         },
     );
     let mut state = AccountSettingsState::BackgroundRegistration("account:13".into());

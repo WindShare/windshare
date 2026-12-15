@@ -85,6 +85,13 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	}
 	receipt := account.ResolveCommandFailure(err, snapshot)
 	message := describeFailure(receipt.Failure)
+	if receipt.Recovery == account.FinishLogin {
+		if snapshot.Account == "" {
+			message += " This device is still signed out."
+		} else {
+			message += fmt.Sprintf(" The switch did not finish. New shares still use account %s.", snapshot.Account)
+		}
+	}
 	if change := outcomeMessage(receipt.Attempt); change != "" {
 		message = change + " " + message
 	}
@@ -98,6 +105,7 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 }
 
 var recoveryMessages = map[account.RecoveryAction]string{
+	account.FinishLogin:        "After fixing storage, sign in again with " + loginCommand + ".",
 	account.SignInAgain:        "Sign in again with " + loginCommand + ".",
 	account.UseNewPassword:     "Try signing in with your new username and password using " + loginCommand + ".",
 	account.SignInIfConfigured: "If you set a password, sign in with " + loginCommand + ". You can also switch accounts. To use another relay, " + humanoutput.ConfigureRelaysGuidance + ".",

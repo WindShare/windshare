@@ -314,6 +314,41 @@ func TestDeliveredEmailPointsStraightToVerification(t *testing.T) {
 	}
 }
 
+func TestUnsavedLoginExplainsWhichAccountNewSharesUse(t *testing.T) {
+	data, err := os.ReadFile("../../../../testdata/network/authority.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vector struct {
+		Now     int64
+		Root    string
+		Session json.RawMessage
+	}
+	if err := json.Unmarshal(data, &vector); err != nil {
+		t.Fatal(err)
+	}
+	root, err := serviceauthority.PublicKey(vector.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := account.Config{URL: "https://account.invalid", Root: root, Store: failedUpdate{savedAccount(t), syscall.ENOSPC}, Client: reply(http.StatusOK, string(vector.Session)), Now: func() time.Time { return time.Unix(vector.Now, 0) }}
+	service, err := account.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	before, _ := service.Snapshot()
+	out := &lines{}
+	runner := Runner{Service: service, Output: out, Input: strings.NewReader("test-password\n")}
+	if code := runner.Run(t.Context(), []string{"login", "alice", "--password-stdin"}); code != command.ExitFailure {
+		t.Fatalf("login exit=%d", code)
+	}
+	message := out.String()
+	if before.Account == "" || !strings.Contains(message, before.Account) || !strings.Contains(message, loginCommand) || strings.Contains(message, "test-password") {
+		t.Fatalf("missing account or recovery command: %s", message)
+	}
+}
+
 func TestResumeIssuedAccountFromANewInvocation(t *testing.T) {
 	data, err := os.ReadFile("../../../../testdata/network/authority.json")
 	if err != nil {

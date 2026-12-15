@@ -94,7 +94,7 @@ func (service *Service) publishSelection(record Record, waiting map[*ShareAuthor
 	changed := service.state == StorageError || !reflect.DeepEqual(service.record, effective)
 	// A matching durable write can settle an in-memory delivery without
 	// changing any visible fields.
-	if changed || service.unsavedVerificationBase != nil && !retained {
+	if changed || service.workflow.verificationBase != nil && !retained {
 		service.adoptLocked(record)
 	}
 	for share := range waiting {

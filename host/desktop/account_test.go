@@ -193,11 +193,15 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 	for _, test := range []struct{ id, action, state string }{
 		{"register", "register", "failed"}, {"resume", "resume", "succeeded"}, {"refresh", "refresh", "succeeded"},
 		{"review", "refresh_profile", "succeeded"},
+		{"finish", "complete_login", "succeeded"}, {"cancel", "cancel_login", "succeeded"},
 		{"email-1", "email", "succeeded"}, {"email-2", "email", "succeeded"},
 		{"nickname", "nickname", "succeeded"}, {"send-code", "request_profile_email", "succeeded"},
 		{"confirm-code", "confirm_profile_email", "succeeded"}, {"revoke", "revoke", "succeeded"},
 	} {
 		input := &AccountInput{Action: test.action}
+		if test.action == "complete_login" || test.action == "cancel_login" {
+			input.SwitchID = "pending-device"
+		}
 		if input.Action == "revoke" {
 			credential := [16]byte{1}
 			input.Credential = base64.RawURLEncoding.EncodeToString(credential[:])
@@ -471,3 +475,6 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 		t.Fatalf("unexpected receipt: %s (%v)", data, err)
 	}
 }
+
+func (*controlledAccount) CompleteLogin(context.Context, string) error { return nil }
+func (*controlledAccount) CancelLogin(context.Context, string) error   { return nil }

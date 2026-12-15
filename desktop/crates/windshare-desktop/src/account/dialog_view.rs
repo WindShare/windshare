@@ -5,6 +5,7 @@ use super::{
 };
 use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
+use windshare_host::AccountCommand;
 use windshare_ui::{Button, ButtonStyle, Icon, Input, Theme, Tone, column, row};
 
 pub(super) fn account_feedback_banner(
@@ -49,6 +50,7 @@ impl Render for AccountDialog {
         let mut panel = match self.page() {
             AccountPage::Registration => self.registration_body(theme, cx),
             AccountPage::Overview => self.overview_body(theme, cx),
+            AccountPage::PendingLogin => self.pending_login_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
         if let Some(view) = self.view(cx)
@@ -87,6 +89,65 @@ impl Render for AccountDialog {
 }
 
 impl AccountDialog {
+    fn pending_login_body(&self, theme: Theme, cx: &Context<Self>) -> Div {
+        let Some(view) = self.view(cx) else {
+            return column();
+        };
+        let Some(pending) = &view.status.pending_login else {
+            return column();
+        };
+        let locale = language(cx);
+        let active = if view.status.account.is_empty() {
+            locale.text(Text::PendingLoginSignedOut).to_owned()
+        } else {
+            let current_name = if view.status.username.is_empty() {
+                &view.status.account
+            } else {
+                &view.status.username
+            };
+            locale
+                .text(Text::PendingLoginActive)
+                .replace("{account}", current_name)
+        };
+        let finish_id = pending.id.clone();
+        let cancel_id = pending.id.clone();
+        let finish = Button::new("finish-login", locale.text(Text::FinishLogin))
+            .style(ButtonStyle::Primary)
+            .icon(Icon::Arrow)
+            .disabled(self.busy(cx))
+            .on_press(cx.listener(move |this, (), _, cx| {
+                this.resolve_login(
+                    AccountCommand::CompleteLogin {
+                        switch_id: finish_id.clone(),
+                    },
+                    cx,
+                );
+            }));
+        let cancel = Button::new("cancel-login", locale.text(Text::Cancel))
+            .style(ButtonStyle::Quiet)
+            .disabled(self.busy(cx))
+            .on_press(cx.listener(move |this, (), _, cx| {
+                this.resolve_login(
+                    AccountCommand::CancelLogin {
+                        switch_id: cancel_id.clone(),
+                    },
+                    cx,
+                );
+            }));
+        column()
+            .gap(px(12.))
+            .child(
+                theme.heading(
+                    locale
+                        .text(Text::PendingLogin)
+                        .replace("{username}", &pending.username),
+                    18.,
+                ),
+            )
+            .child(theme.caption(active))
+            .child(row().gap(px(8.)).child(finish).child(cancel))
+    }
+
     fn registration_body(&self, theme: Theme, cx: &Context<Self>) -> Div {
         let Some(view) = self.view(cx) else {
             return column();
@@ -234,7 +295,9 @@ impl AccountDialog {
                     .child(theme.caption(locale.text(Text::SupportedEmailProviders)));
                 Text::AccountSendCode
             }
-            AccountPage::Overview | AccountPage::Registration => return panel,
+            AccountPage::Overview | AccountPage::PendingLogin | AccountPage::Registration => {
+                return panel;
+            }
         };
         panel.child(self.editor_actions(submit, cx))
     }

@@ -7,16 +7,17 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 const (
-	workChallenge  = "proof_of_work"
-	emailChallenge = "email"
+	workChallenge  = challenge.Work
+	emailChallenge = challenge.Email
 	// Matches CHALLENGE_SECONDS in the authority's challenge policy.
 	authorityChallengeLifetime = 15 * time.Minute
 )
 
-func (challenge Challenge) requiredState() State {
+func requiredState(challenge Challenge) State {
 	if challenge.Mode == emailChallenge {
 		return EmailRequired
 	}
@@ -27,7 +28,7 @@ func (challenge Challenge) requiredState() State {
 // newer delivery observed between the commit and notification takes priority.
 func (service *Service) transitionPrompt(record Record, challenge Challenge) {
 	record.Proof = &Proof{Challenge: challenge}
-	service.transition(record, challenge.requiredState(), Failure{}, time.Time{})
+	service.transition(record, requiredState(challenge), Failure{}, time.Time{})
 }
 
 // Automatic admission can issue a credential immediately. Once the authority asks
@@ -41,6 +42,41 @@ func (service *Service) pendingRegistration(ctx context.Context, record Record) 
 		return nil, err
 	}
 	return &Proof{Challenge: *challenge}, nil
+}
+
+type issuanceState uint8
+
+const (
+	issuanceNone issuanceState = iota
+	issuanceUnknown
+	issuanceAwaitingSave
+)
+
+// Only an interactive submission may spend the short check budget. A negative
+// lookup can race issuance; it never authorizes replaying work or an email code.
+func (service *Service) resolveRegistration(ctx context.Context, previous Record, original error) error {
+	if remoteOutcome(original) != Unconfirmed {
+		return original
+	}
+	service.mu.Lock()
+	current := sameIdentity(previous, service.record) && previous.registrationChallenge() == service.record.registrationChallenge()
+	service.mu.Unlock()
+	if !current {
+		return original
+	}
+	if canCheckOutcome(ctx, original) {
+		reply, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
+		if err == nil {
+			err = service.installRegistration(ctx, previous, reply)
+		}
+		confirmed := err == nil || remoteOutcome(err) == Confirmed
+		service.emitOutcomeCheck("account_registration_check_completed", previous, confirmed, err)
+		if confirmed {
+			return err
+		}
+	}
+	service.setIssuance(previous, issuanceUnknown)
+	return original
 }
 
 // Register runs one user-requested attempt through issuance or an email handoff.
@@ -80,7 +116,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 				challengeID = record.Proof.Challenge.ID
 			}
 			service.emitRegistrationFailed(challengeID, CommandRegister.bindFailure(record, err))
-			if isLocalStoreError(err) {
+			if isLocalStoreError(err) && remoteOutcome(err) != Confirmed {
 				service.mu.Lock()
 				service.recordStorageErrorLocked(err)
 				service.mu.Unlock()
@@ -89,16 +125,17 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			service.transition(record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
-	record.Proof, err = service.pendingRegistration(ctx, record)
-	if err != nil || record.Proof == nil {
-		return err
+	pending, err := service.pendingRegistration(ctx, record)
+	if err != nil || pending == nil {
+		return service.resolveRegistration(ctx, record, err)
 	}
-	proof := *record.Proof
+	record.Proof = pending
+	proof := *pending
 	if proof.Challenge.Mode == emailChallenge {
 		service.transitionPrompt(record, proof.Challenge)
 		return nil
 	}
-	if !proof.Challenge.validWork() {
+	if !proof.Challenge.ValidWork() {
 		return errInvalidRegistrationChallenge
 	}
 	if proof.Solution == "" {
@@ -117,7 +154,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	service.emitRegistrationSubmitting(proof.Challenge.ID)
 	challenge, err := service.submitRegistration(ctx, record, &proof)
 	if err != nil || challenge == nil {
-		return err
+		return service.resolveRegistration(ctx, record, err)
 	}
 	if challenge.Mode == emailChallenge {
 		service.transitionPrompt(record, *challenge)
@@ -168,7 +205,7 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if errors.Is(err, errSetupChanged) {
 		// The authority did not issue a credential. A still-live code can
 		// now be offered again, even if a prior verification timed out.
-		service.setRegistrationLookup(record, "")
+		service.setIssuance(record, issuanceNone)
 	}
 	return err
 }
@@ -216,12 +253,12 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {
 	err := service.install(ctx, record, result, sessionRegistration)
 	if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" {
-		service.setRegistrationLookup(record, ResumeRegistration)
+		service.setIssuance(record, issuanceAwaitingSave)
 	}
 	return err
 }
 
-func (service *Service) setRegistrationLookup(previous Record, next RecoveryAction) {
+func (service *Service) setIssuance(previous Record, next issuanceState) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if !sameIdentity(previous, service.record) || previous.registrationChallenge() != service.record.registrationChallenge() {
@@ -229,11 +266,11 @@ func (service *Service) setRegistrationLookup(previous Record, next RecoveryActi
 	}
 	// A confirmed issuance consumes the proof. Retire it and publish the
 	// lookup together so observers never offer a second verification.
-	if next == ResumeRegistration && previous.Proof != nil {
+	if next == issuanceAwaitingSave && previous.Proof != nil {
 		service.retainVerificationLocked(previous, retireVerification(previous))
 	}
-	if service.registrationLookup != next {
-		service.registrationLookup = next
+	if service.workflow.issuance != next {
+		service.workflow.issuance = next
 		service.notifyLocked()
 	}
 }
@@ -244,17 +281,8 @@ func (service *Service) acceptsRegistrationPrompt(challenge Challenge, submitted
 		// challenge, even if its original deadline has passed on the local clock.
 		return submitted != nil && submitted.Solution != "" && challenge == submitted.Challenge
 	}
-	return (challenge.validWork() || challenge.Mode == emailChallenge && challenge.Bits == 0 && challenge.DeliveryRevision == 0) &&
+	return (challenge.ValidWork() || challenge.Mode == emailChallenge && challenge.Bits == 0 && challenge.DeliveryRevision == 0) &&
 		service.acceptsChallengeExpiry(challenge.ExpiresAt)
-}
-
-func (challenge Challenge) isDelivery() bool {
-	return challenge.Mode == emailChallenge && challenge.ID != "" && len(challenge.ID) <= maximumChallengeIDBytes &&
-		challenge.Bits == 0 && challenge.DeliveryRevision != 0
-}
-
-func (challenge Challenge) hasEmailCode(now time.Time) bool {
-	return challenge.isDelivery() && challenge.ExpiresAt > uint64(now.Unix())
 }
 
 // The authority stamps expiry with its own clock, which can run ahead of the client.

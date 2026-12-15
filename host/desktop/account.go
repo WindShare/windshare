@@ -25,6 +25,7 @@ const (
 
 type AccountInput struct {
 	Action     string `json:"action"`
+	SwitchID   string `json:"switch_id,omitempty"`
 	AccountID  string `json:"account_id,omitempty"`
 	Nickname   string `json:"nickname,omitempty"`
 	Challenge  string `json:"challenge,omitempty"`
@@ -122,7 +123,7 @@ func (a *Application) officialFailureGrantLocked(op *operation) officialAuthoriz
 
 func refreshesOfficialAuthorization(action string) bool {
 	switch action {
-	case "login", "register", "resume", "verify", "refresh":
+	case "login", "complete_login", "register", "resume", "verify", "refresh":
 		return true
 	default:
 		return false
@@ -385,6 +386,16 @@ func (a *Application) prepareAccountCommand(input AccountInput) func() error {
 		}
 	case account.CommandRefreshProfile:
 		return func() error { return service.RefreshProfile(ctx, input.AccountID, input.Credential) }
+	case account.CommandCompleteLogin:
+		if input.SwitchID == "" {
+			return nil
+		}
+		return func() error { return service.CompleteLogin(ctx, input.SwitchID) }
+	case account.CommandCancelLogin:
+		if input.SwitchID == "" {
+			return nil
+		}
+		return func() error { return service.CancelLogin(ctx, input.SwitchID) }
 	case account.CommandLogin:
 		return func() error { return service.Login(ctx, input.Username, input.Password) }
 	case account.CommandPassword:

@@ -573,7 +573,7 @@ impl Model {
     }
 
     fn reconcile_account_request(&mut self) {
-        let crate::AccountRequest::Pending { id, .. } = &self.account_request else {
+        let crate::AccountRequest::Pending { id, action } = &self.account_request else {
             return;
         };
         let Some(operation) = self
@@ -587,7 +587,10 @@ impl Model {
         match &operation.outcome {
             crate::AccountOutcome::Running => {}
             crate::AccountOutcome::Succeeded => {
-                self.account_request = crate::AccountRequest::Succeeded { id: id.clone() };
+                self.account_request = crate::AccountRequest::Succeeded {
+                    id: id.clone(),
+                    action: *action,
+                };
             }
             crate::AccountOutcome::Failed { error } => {
                 self.account_request = crate::AccountRequest::Failed {

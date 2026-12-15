@@ -174,7 +174,7 @@ impl AccountDialog {
     pub fn will_complete_on(&self, model: &windshare_host::Model) -> bool {
         self.page() != AccountPage::Overview
             && self.in_flight_id.as_deref().is_some_and(|tracked| {
-                matches!(&model.account_request, AccountRequest::Succeeded { id } if id == tracked)
+                matches!(&model.account_request, AccountRequest::Succeeded { id, .. } if id == tracked)
             })
     }
 
@@ -213,7 +213,9 @@ impl AccountDialog {
             AccountScreen::Nickname(_) => &self.nickname,
             AccountScreen::Email(_, EmailStep::Code) => &self.code,
             AccountScreen::Email(_, EmailStep::Address) => &self.email,
-            AccountScreen::Overview | AccountScreen::Registration => return None,
+            AccountScreen::Overview | AccountScreen::Registration | AccountScreen::PendingLogin => {
+                return None;
+            }
         };
         Some(input.read(cx).focus_handle(cx))
     }
@@ -234,7 +236,7 @@ impl AccountDialog {
             return view.can_edit_profile() && self.page.target().is_some();
         }
         match self.page() {
-            AccountPage::Overview => false,
+            AccountPage::Overview | AccountPage::PendingLogin => false,
             AccountPage::Registration => self.can_register(cx),
             AccountPage::Login | AccountPage::Credentials(()) => {
                 !self.username.read(cx).value().trim().is_empty()
@@ -370,6 +372,14 @@ impl AccountDialog {
         cx.notify();
     }
 
+    pub(super) fn resolve_login(&mut self, command: AccountCommand, cx: &mut Context<Self>) {
+        if !self.busy(cx) && self.page() == AccountPage::PendingLogin {
+            self.feedback = None;
+            self.dispatch_command(command, cx);
+            cx.notify();
+        }
+    }
+
     fn dispatch_command(&mut self, command: AccountCommand, cx: &mut Context<Self>) {
         let AccountSource::Native(host) = &self.source else {
             return;
@@ -383,7 +393,7 @@ impl AccountDialog {
             return self.review.command(self.page.target()?);
         }
         match &self.page {
-            AccountScreen::Overview => None,
+            AccountScreen::Overview | AccountScreen::PendingLogin => None,
             AccountScreen::Registration => {
                 Some(RegistrationIntent::for_view(self.view(cx)?).command())
             }
@@ -538,7 +548,12 @@ impl AccountDialog {
                 if receipt.ends_edit() {
                     self.leave_editor(cx);
                 }
-                if receipt.offers_registration_lookup()
+                if receipt.recovery == Some(AccountRecovery::FinishLogin)
+                    && view.status.pending_login.is_some()
+                {
+                    self.page = AccountScreen::PendingLogin;
+                    self.clear_secrets(cx);
+                } else if receipt.offers_registration_lookup()
                     && RegistrationIntent::for_view(view).is_lookup()
                 {
                     self.page = AccountScreen::Registration;
@@ -570,8 +585,15 @@ impl AccountDialog {
                     }));
                 }
             }
-            AccountRequest::Succeeded { id } if tracked == Some(id.as_str()) => {
+            AccountRequest::Succeeded { id, action } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
+                if previous_page == AccountPage::PendingLogin {
+                    let switched = matches!(action, windshare_host::AccountAction::CompleteLogin);
+                    cx.emit(AccountDialogEvent::Completed(
+                        switched.then_some(Text::AccountSignedIn),
+                    ));
+                    return;
+                }
                 if !self.review.checked() {
                     completed_toast = self.completed(view, cx);
                 }
@@ -619,6 +641,10 @@ impl AccountDialog {
         }
         let checking_registration = RegistrationIntent::for_view(view).is_lookup();
         match &mut self.page {
+            AccountScreen::PendingLogin if view.status.pending_login.is_none() => {
+                self.page = AccountScreen::entry(view).0;
+                self.clear_secrets(cx);
+            }
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
                 if !view.status.account.is_empty() =>
             {
@@ -690,7 +716,7 @@ impl AccountDialog {
             AccountScreen::Email(EmailPurpose::Profile(_), EmailStep::Code) => {
                 Text::ProfileEmailSaved
             }
-            AccountScreen::Overview => return None,
+            AccountScreen::Overview | AccountScreen::PendingLogin => return None,
         };
         self.clear_secrets(cx);
         self.page = AccountScreen::Overview;

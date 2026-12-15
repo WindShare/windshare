@@ -14,6 +14,12 @@ func TestWorkRegistrationRequiresUserAfterDiscoveryAndRestart(t *testing.T) {
 	var secret, solution string
 	var service *Service
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Path == ticketPath && requests == 2 {
+			if request.Header.Get("Authorization") != "Bearer "+secret {
+				t.Fatal("checked a different registration")
+			}
+			return nil, errors.New("issuance still unknown")
+		}
 		requests++
 		var input struct {
 			Secret              string `json:"client_secret"`

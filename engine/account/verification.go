@@ -67,7 +67,7 @@ func (next verification) canReplace(base verification, current Record) bool {
 }
 
 func (service *Service) withVerificationLocked(record Record) (Record, bool) {
-	base := service.unsavedVerificationBase
+	base := service.workflow.verificationBase
 	if base == nil || !sameIdentity(service.record, record) {
 		return record, false
 	}
@@ -83,7 +83,7 @@ func (service *Service) withVerificationLocked(record Record) (Record, bool) {
 // is no extra store access on the ordinary verification path.
 func (service *Service) prepareVerification(ctx context.Context, record Record, challenge Challenge) error {
 	service.mu.Lock()
-	current, retained := service.record, service.unsavedVerificationBase != nil
+	current, retained := service.record, service.workflow.verificationBase != nil
 	service.mu.Unlock()
 	if !sameIdentity(current, record) {
 		return ErrSuperseded
@@ -94,7 +94,7 @@ func (service *Service) prepareVerification(ctx context.Context, record Record, 
 	if !retained {
 		return nil
 	}
-	if !challenge.hasEmailCode(service.config.Now()) {
+	if !challenge.HasEmailCode(service.config.Now()) {
 		return errEmailCodeRejected
 	}
 	return service.saveVerification(ctx, record, verificationOf(record))
@@ -112,7 +112,7 @@ func (e *deliveryFailure) Unwrap() error { return e.cause }
 
 func (service *Service) saveDelivery(ctx context.Context, previous Record, next verification) error {
 	delivery := next.challenge()
-	if !delivery.isDelivery() || !service.acceptsChallengeExpiry(delivery.ExpiresAt) ||
+	if !delivery.IsDelivery() || !service.acceptsChallengeExpiry(delivery.ExpiresAt) ||
 		delivery.DeliveryRevision <= verificationOf(previous).revision() {
 		return Unconfirmed.failure(errInvalidRegistrationChallenge)
 	}
@@ -124,7 +124,7 @@ func (service *Service) saveDelivery(ctx context.Context, previous Record, next 
 
 func (service *Service) saveProof(ctx context.Context, previous Record, proof *Proof) error {
 	next := verification{proof: proof}
-	if !proof.Challenge.isDelivery() {
+	if !proof.Challenge.IsDelivery() {
 		next.retired = verificationOf(previous).revision()
 	}
 	return service.saveVerification(ctx, previous, next)
@@ -163,7 +163,7 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 		return err
 	}
 	service.mu.Lock()
-	service.unsavedVerificationBase = nil
+	service.workflow.verificationBase = nil
 	service.adoptLocked(record)
 	service.notifyLocked()
 	service.mu.Unlock()
@@ -188,17 +188,17 @@ func (service *Service) retainVerificationLocked(previous Record, next verificat
 	if !sameIdentity(service.record, previous) || !next.canReplace(base, service.record) {
 		return
 	}
-	if service.unsavedVerificationBase == nil {
-		service.unsavedVerificationBase = &base
+	if service.workflow.verificationBase == nil {
+		service.workflow.verificationBase = &base
 	}
 	service.record = next.apply(service.record)
 	if previous.registrationChallenge() != service.record.registrationChallenge() {
-		service.registrationLookup = ""
+		service.workflow.issuance = issuanceNone
 	}
 	if service.record.Credential == nil && service.record.Denial == "" && service.state != StorageError {
 		state := RegistrationRequired
 		if next.proof != nil {
-			state = next.proof.Challenge.requiredState()
+			state = requiredState(next.proof.Challenge)
 		}
 		service.state, service.issue, service.retryAt = state, Failure{}, time.Time{}
 	}
@@ -210,7 +210,7 @@ func (service *Service) verificationResult(submitted, challenge Challenge) error
 		return errSetupChanged
 	}
 	// The authority may still accept a code as the local clock crosses its deadline.
-	if submitted == challenge && challenge.hasEmailCode(service.config.Now()) {
+	if submitted == challenge && challenge.HasEmailCode(service.config.Now()) {
 		return errEmailCodeIncorrect
 	}
 	return errEmailCodeRejected

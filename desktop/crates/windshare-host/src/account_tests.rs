@@ -145,6 +145,7 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("clock", Recovery::UseNewPassword),
         ("email_delivery", Recovery::UseSessionCode),
         ("registration", Recovery::ResumeRegistration),
+        ("login", Recovery::FinishLogin),
         ("refusal", Recovery::SignInAgain),
         ("switched", Recovery::CheckAccount),
         ("http", Recovery::RetryLater),
@@ -153,6 +154,14 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     }
     assert!(receipts["password_revoked"].offers_login());
     assert!(receipts["password_revoked"].ends_edit());
+    assert_eq!(
+        receipts["login"].effect,
+        Some(super::AccountEffect::AwaitingSave)
+    );
+    assert_eq!(
+        receipts["nickname"].effect,
+        Some(super::AccountEffect::Applied)
+    );
     assert_eq!(receipts["password"].recovery, None);
     assert!(!receipts["password"].offers_login());
     assert!(receipts["revoked_edit"].offers_login());
@@ -258,7 +267,7 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
         (
             "register_reply_lost",
             Action::Register,
-            Recovery::RestartRegistration,
+            Recovery::CheckRegistration,
         ),
         ("reply_lost", Action::RevokeCurrent, Recovery::CheckDevice),
         (

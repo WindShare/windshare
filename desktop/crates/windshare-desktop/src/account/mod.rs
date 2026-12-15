@@ -31,6 +31,7 @@ pub enum AccountScreen<Target> {
     Overview,
     Registration,
     Login,
+    PendingLogin,
     Credentials(Target),
     Nickname(Target),
     Email(EmailPurpose<Target>, EmailStep),
@@ -42,6 +43,7 @@ impl<Target> AccountScreen<Target> {
             Self::Overview => AccountScreen::Overview,
             Self::Registration => AccountScreen::Registration,
             Self::Login => AccountScreen::Login,
+            Self::PendingLogin => AccountScreen::PendingLogin,
             Self::Credentials(target) => AccountScreen::Credentials(map(target)),
             Self::Nickname(target) => AccountScreen::Nickname(map(target)),
             Self::Email(EmailPurpose::Registration, step) => {
@@ -101,6 +103,9 @@ impl<Target> EmailPurpose<Target> {
 
 impl<Target> AccountScreen<Target> {
     pub(crate) const fn entry(view: &AccountView) -> (Self, Text) {
+        if view.status.pending_login.is_some() {
+            return (Self::PendingLogin, Text::FinishLogin);
+        }
         let intent = RegistrationIntent::for_view(view);
         if intent.is_lookup() {
             return (Self::Registration, intent.label(false));
@@ -129,6 +134,7 @@ impl AccountPage {
         match self {
             Self::Overview | Self::Registration => Text::Account,
             Self::Login => Text::LoginExisting,
+            Self::PendingLogin => Text::FinishLogin,
             Self::Credentials(()) if view.status.username.is_empty() => Text::SetAccountLogin,
             Self::Credentials(()) => Text::EditAccountLogin,
             Self::Nickname(()) if view.status.profile.nickname.is_none() => Text::SetNickname,
@@ -152,6 +158,10 @@ impl AccountPage {
                     AccountAction::Resume
                 )
                 | (Self::Login, AccountAction::Login)
+                | (
+                    Self::PendingLogin,
+                    AccountAction::CompleteLogin | AccountAction::CancelLogin
+                )
                 | (Self::Credentials(()), AccountAction::Password)
                 | (Self::Nickname(()), AccountAction::Nickname)
                 | (
@@ -205,6 +215,9 @@ impl AccountFormError {
     // a background result is displayed, or while its dialog is still open.
     fn applies_to(&self, view: &AccountView) -> bool {
         match self {
+            Self::Command(receipt) if receipt.recovery == Some(AccountRecovery::FinishLogin) => {
+                view.status.pending_login.is_some() || receipt.issue.selection_changed
+            }
             Self::Command(receipt) if receipt.offers_registration_lookup() => {
                 RegistrationIntent::for_view(view).is_lookup()
                     || view.status.state == AccountState::StorageError

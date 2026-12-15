@@ -371,7 +371,7 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 		return "", &fault{Kind: "denied", Reason: record.Denial}
 	}
 	if proof.Challenge.Mode == emailChallenge {
-		if proof.Challenge.hasEmailCode(service.config.Now()) {
+		if proof.Challenge.HasEmailCode(service.config.Now()) {
 			return RefreshNeedsEmailCode, nil
 		}
 		return RefreshNeedsEmail, nil
@@ -427,10 +427,12 @@ func (service *Service) lookupForRenewal(ctx context.Context, record Record) (se
 
 	reply, err := lookup.wait(check)
 	if err != nil {
-		// A waiting renewal can use either a late reply or an explicit
-		// refusal. Reissuing the latter would bypass the authority's backoff.
+		// Explicit denials are applied immediately by checkProfile. Only
+		// outstanding reads and transient failures need a scheduler handoff.
 		service.mu.Lock()
-		if ctx.Err() == nil && lookup.appliesTo(service.record) && service.refreshDemandLocked().active() {
+		refusal, known := errors.AsType[*fault](err)
+		denied := known && refusal.Kind == "denied"
+		if !denied && ctx.Err() == nil && lookup.appliesTo(service.record) && service.refreshDemandLocked().active() {
 			service.renewal = lookup
 			service.wakeRefreshLocked()
 		} else {

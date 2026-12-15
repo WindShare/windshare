@@ -36,6 +36,7 @@ type Service struct {
 	state                State
 	issue                Failure
 	storageErr           error
+	workflow             accountWorkflow
 	registrationPermille uint16
 	retryAt              time.Time
 	changed              chan struct{}
@@ -43,17 +44,6 @@ type Service struct {
 	workers              sync.WaitGroup
 	nodes                *nodePolicyCache
 	verifiedCertificate  string
-
-	// A failed commit keeps the effective verification in record. Only its
-	// durable starting point is needed to reconcile subsequent file reads.
-	unsavedVerificationBase *verification
-
-	// A verified password change can outlive the local write that would record the username.
-	unsavedLoginAccount string
-
-	// An email prompt on disk cannot distinguish an unused code from a lost
-	// issuance reply. The evidence expires with this setup and its prompt.
-	registrationLookup RecoveryAction
 
 	// Only the next refresh may reuse a read started by the preceding command.
 	// The operation gate orders this handoff with intervening account changes.
@@ -187,6 +177,7 @@ func (service *Service) Close() {
 	}
 	service.mu.Lock()
 	service.cancel()
+	service.discardLoginLocked("closed")
 	service.mu.Unlock()
 	service.workers.Wait()
 }
@@ -222,7 +213,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
 	if proof := service.record.Proof; proof != nil {
-		value.EmailCodePending = proof.Challenge.hasEmailCode(now)
+		value.EmailCodePending = proof.Challenge.HasEmailCode(now)
 		if value.EmailCodePending {
 			value.registrationCodeID = proof.Challenge.ID
 		}
@@ -232,9 +223,9 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		value.Account = base64.RawURLEncoding.EncodeToString(credential.Account[:])
 		value.Credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
 		value.Username = credential.Username
-		value.unsavedPasswordChange = value.Account == service.unsavedLoginAccount
+		value.unsavedPasswordChange = service.workflow.passwordConfirmed
 		value.Profile = service.record.Profile
-		if pending := service.record.PendingEmail; pending.Challenge.hasEmailCode(now) && pending.Address != value.Profile.Email {
+		if pending := service.record.PendingEmail; pending.Challenge.HasEmailCode(now) && pending.Address != value.Profile.Email {
 			value.PendingEmail = pending
 		}
 	}
@@ -254,7 +245,10 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 			value.State = RefreshRequired
 		}
 	}
-	value.Recovery = value.recovery(service.registrationLookup)
+	if pending := service.pendingLoginLocked(); pending != nil {
+		value.PendingLogin = pending.target
+	}
+	value.Recovery = value.recovery(service.workflow.issuance)
 	return value, service.changed
 }
 

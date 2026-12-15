@@ -8,6 +8,7 @@ import (
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/account/internal/challenge"
 )
 
 const (
@@ -70,18 +71,13 @@ const (
 	Denied               State = "denied"
 )
 
-type Challenge struct {
-	ID               string `json:"id"`
-	DeliveryRevision uint64 `json:"delivery_revision,omitempty"`
-	Mode             string `json:"mode"`
-	Bits             uint8  `json:"bits"`
-	ExpiresAt        uint64 `json:"expires_at"`
-}
+type Challenge = challenge.Descriptor
 type Proof struct {
 	Challenge Challenge `json:"challenge"`
 	Solution  string    `json:"solution"`
 }
 type Snapshot struct {
+	PendingLogin             LoginSwitch                `json:"pending_login,omitzero"`
 	Active                   bool                       `json:"active"`
 	State                    State                      `json:"state"`
 	EmailCodePending         bool                       `json:"email_code_pending,omitempty"`
@@ -120,6 +116,7 @@ func (s Snapshot) Equal(other Snapshot) bool {
 		s.Account == other.Account &&
 		s.Credential == other.Credential &&
 		s.Username == other.Username &&
+		s.PendingLogin == other.PendingLogin &&
 		s.Profile == other.Profile &&
 		s.PendingEmail == other.PendingEmail &&
 		s.Allowance == other.Allowance &&

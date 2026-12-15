@@ -143,6 +143,7 @@ pub(super) fn issue_message(
 
 const fn recovery_text(action: Recovery) -> Text {
     match action {
+        Recovery::FinishLogin => Text::PendingLoginRetry,
         Recovery::SignInAgain => Text::AccountSignInAgain,
         Recovery::UseNewPassword => Text::AccountUseNewPassword,
         Recovery::SignInIfConfigured => Text::AccountSignInIfConfigured,
@@ -199,7 +200,10 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             Action::Email | Action::RequestProfileEmail => Text::AccountEmailDispatched,
             Action::Register | Action::Verify | Action::Resume => Text::AccountCredentialIssued,
             Action::Login => Text::AccountLoginAuthorized,
-            Action::Refresh | Action::RefreshProfile => return None,
+            Action::CompleteLogin
+            | Action::CancelLogin
+            | Action::Refresh
+            | Action::RefreshProfile => return None,
         },
         _ => return None,
     })

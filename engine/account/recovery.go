@@ -7,6 +7,7 @@ import "errors"
 type RecoveryAction string
 
 const (
+	FinishLogin         RecoveryAction = "finish_login"
 	SignInAgain         RecoveryAction = "sign_in_again"
 	UseNewPassword      RecoveryAction = "use_new_password"
 	SignInIfConfigured  RecoveryAction = "sign_in_if_configured"
@@ -25,16 +26,23 @@ const (
 	WaitForRetry        RecoveryAction = "wait_for_retry"
 )
 
-func (s Snapshot) recovery(registrationLookup RecoveryAction) RecoveryAction {
+func (s Snapshot) recovery(issuance issuanceState) RecoveryAction {
+	var lookup RecoveryAction
+	switch issuance {
+	case issuanceUnknown:
+		lookup = CheckRegistration
+	case issuanceAwaitingSave:
+		lookup = ResumeRegistration
+	}
 	// While setup is unresolved, the same stored proof would otherwise
 	// offer a second verification. Storage and denial states take priority.
-	if registrationLookup != "" && s.Account == "" {
+	if lookup != "" && s.Account == "" {
 		switch s.State {
 		case EmailRequired, RegistrationRequired, Pending:
-			return registrationLookup
+			return lookup
 		case Unavailable:
 			if s.Failure.Code != FailureRateLimited || !s.Active || s.RetryAt.IsZero() {
-				return registrationLookup
+				return lookup
 			}
 		}
 	}
@@ -63,7 +71,16 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 		(target.account != current.Account || target.credential != current.Credential) {
 		receipt.SelectionChanged = true
 	}
-	if delivery, ok := errors.AsType[*deliveryFailure](err); ok && !receipt.SelectionChanged {
+	if login, ok := errors.AsType[*loginCommitFailure](err); ok && !receipt.SelectionChanged {
+		switch current.PendingLogin.ID {
+		case "":
+			receipt.Recovery = SignInAgain
+		case login.id:
+			receipt.Recovery = FinishLogin
+		default:
+			receipt.Recovery = CheckAccount
+		}
+	} else if delivery, ok := errors.AsType[*deliveryFailure](err); ok && !receipt.SelectionChanged {
 		active := current.registrationCodeID
 		if receipt.Attempt.Operation == CommandRequestProfileEmail {
 			active = current.PendingEmail.Challenge.ID
@@ -92,10 +109,8 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		switch op {
 		case CommandPassword:
 			return UseNewPassword
-		case CommandVerify, CommandResume:
+		case CommandVerify, CommandResume, CommandRegister:
 			return CheckRegistration
-		case CommandRegister:
-			return RestartRegistration
 		case CommandRevokeCurrent:
 			return CheckDevice
 		case CommandRevoke:
@@ -108,7 +123,7 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 			return RetryLater
 		}
 	case Confirmed:
-		if (op == CommandRegister || op == CommandVerify || op == CommandResume) && receipt.Code == FailureStorage {
+		if receipt.Effect == AwaitingSave && (op == CommandVerify || op == CommandRegister || op == CommandResume) {
 			return ResumeRegistration
 		}
 		// A password change keeps the current device credential. A failed

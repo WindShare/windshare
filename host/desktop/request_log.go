@@ -45,7 +45,7 @@ func (a *Application) logRequestResult(request Request, rejection *Failure) {
 			// A malformed command may put arbitrary input in the action field.
 			switch account.Operation(request.Account.Action) {
 			case account.CommandRegister, account.CommandResume, account.CommandRefresh,
-				account.CommandLogin, account.CommandPassword, account.CommandNickname,
+				account.CommandLogin, account.CommandCompleteLogin, account.CommandCancelLogin, account.CommandPassword, account.CommandNickname,
 				account.CommandRequestProfileEmail, account.CommandConfirmProfileEmail,
 				account.CommandEmail, account.CommandVerify, account.CommandRevoke:
 				fields.Action = request.Account.Action

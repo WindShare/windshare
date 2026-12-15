@@ -74,7 +74,14 @@ pub enum AccountOutcome {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct PendingLogin {
+    pub id: String,
+    pub username: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountStatus {
+    pub pending_login: Option<PendingLogin>,
     pub active: bool,
     #[serde(flatten)]
     pub state: AccountState,
@@ -155,6 +162,8 @@ pub enum AccountAction {
     Refresh,
     RefreshProfile,
     Login,
+    CompleteLogin,
+    CancelLogin,
     Password,
     Nickname,
     RequestProfileEmail,
@@ -173,6 +182,8 @@ impl AccountAction {
             Self::Refresh => "refresh",
             Self::RefreshProfile => "refresh_profile",
             Self::Login => "login",
+            Self::CompleteLogin => "complete_login",
+            Self::CancelLogin => "cancel_login",
             Self::Password => "password",
             Self::Nickname => "nickname",
             Self::RequestProfileEmail => "request_profile_email",
@@ -188,6 +199,7 @@ impl AccountAction {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountRecovery {
+    FinishLogin,
     SignInAgain,
     UseNewPassword,
     SignInIfConfigured,
@@ -207,7 +219,15 @@ pub enum AccountRecovery {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountEffect {
+    Applied,
+    AwaitingSave,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountFailure {
+    pub effect: Option<AccountEffect>,
     #[serde(flatten)]
     pub issue: AccountIssue,
     pub attempt: Option<AccountAttempt>,
@@ -219,6 +239,7 @@ pub struct AccountFailure {
 impl AccountFailure {
     pub const fn new(code: AccountFailureCode) -> Self {
         Self {
+            effect: None,
             issue: AccountIssue {
                 code,
                 storage: None,
@@ -247,23 +268,15 @@ impl AccountFailure {
             )
     }
 
-    // A concurrent switch invalidates the editor even when a refusal also
-    // arrived. Confirmed edits must not be resubmitted from the stale form.
+    // A server acknowledgement can still leave a local switch to finish.
+    // End editing only when the engine has resolved the change or the target is gone.
     pub const fn ends_edit(&self) -> bool {
         self.issue.selection_changed
             || self.offers_login()
             || matches!(self.issue.code, AccountFailureCode::AccountChanged)
             || matches!(
-                self.attempt,
-                Some(AccountAttempt::Confirmed(
-                    AccountAction::Password
-                        | AccountAction::Nickname
-                        | AccountAction::ConfirmProfileEmail
-                        | AccountAction::Login
-                        | AccountAction::Register
-                        | AccountAction::Resume
-                        | AccountAction::Verify
-                ))
+                self.effect,
+                Some(AccountEffect::Applied | AccountEffect::AwaitingSave)
             )
     }
 }
@@ -444,6 +457,7 @@ pub enum AccountRequest {
     },
     Succeeded {
         id: String,
+        action: AccountAction,
     },
     Rejected {
         id: String,
@@ -461,7 +475,7 @@ impl AccountRequest {
         match self {
             Self::Idle => None,
             Self::Pending { id, .. }
-            | Self::Succeeded { id }
+            | Self::Succeeded { id, .. }
             | Self::Rejected { id, .. }
             | Self::Failed { id, .. } => Some(id),
         }
@@ -481,6 +495,12 @@ pub enum AccountCommand {
     RefreshProfile {
         account_id: String,
         credential: String,
+    },
+    CompleteLogin {
+        switch_id: String,
+    },
+    CancelLogin {
+        switch_id: String,
     },
     Login {
         username: String,
@@ -524,6 +544,8 @@ impl AccountCommand {
             Self::Refresh => AccountAction::Refresh,
             Self::RefreshProfile { .. } => AccountAction::RefreshProfile,
             Self::Login { .. } => AccountAction::Login,
+            Self::CompleteLogin { .. } => AccountAction::CompleteLogin,
+            Self::CancelLogin { .. } => AccountAction::CancelLogin,
             Self::Password { .. } => AccountAction::Password,
             Self::Nickname { .. } => AccountAction::Nickname,
             Self::RequestProfileEmail { .. } => AccountAction::RequestProfileEmail,

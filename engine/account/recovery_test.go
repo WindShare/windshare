@@ -19,7 +19,7 @@ func TestRecoverySeparatesTheCommandFromBackgroundRenewal(t *testing.T) {
 		{"no deadline", true, time.Time{}, RetryLater},
 	} {
 		status := Snapshot{State: Unavailable, Active: test.active, RetryAt: test.deadline, Failure: failure}
-		status.Recovery = status.recovery("")
+		status.Recovery = status.recovery(issuanceNone)
 		if status.Recovery != test.want {
 			t.Errorf("%s: recovery=%q", test.name, status.Recovery)
 		}
@@ -81,7 +81,7 @@ func TestCommandRecoveryPriority(t *testing.T) {
 		{FailureUnreachable, CommandResume, Unconfirmed, CheckRegistration},
 		{FailureUnreachable, CommandResume, NotSubmitted, CheckRegistration},
 		{FailureUnreachable, CommandEmail, Unconfirmed, CheckDelivery},
-		{FailureUnreachable, CommandRegister, Unconfirmed, RestartRegistration},
+		{FailureUnreachable, CommandRegister, Unconfirmed, CheckRegistration},
 	} {
 		receipt := CommandFailure{Failure: Failure{Code: test.code}, Attempt: Attempt{Operation: test.operation, Outcome: test.outcome}}
 		if got := commandRecovery(receipt, Snapshot{}); got != test.want {

@@ -134,6 +134,7 @@ impl Runtime {
             },
             account: AccountView {
                 status: AccountStatus {
+                    pending_login: None,
                     active: true,
                     state: AccountState::Ready,
                     recovery: None,

@@ -1,0 +1,183 @@
+package account
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/windshare/windshare/core/diagnostics"
+	"github.com/windshare/windshare/core/serviceauthority"
+)
+
+// LoginSwitch names an available local commit. Its ID binds stale UI events
+// to the exact issued device, never to a subsequent login for the same user.
+type LoginSwitch struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+}
+
+type pendingLogin struct {
+	target LoginSwitch
+	issued session
+	expiry *time.Timer
+}
+
+func (service *Service) Login(ctx context.Context, username, password string) (err error) {
+	var previous Record
+	defer func() { err = CommandLogin.bindFailure(previous, err) }()
+	if service == nil {
+		return ErrNotConfigured
+	}
+	canonical, err := serviceauthority.NormalizeUsername(username)
+	if err != nil {
+		return &fault{Kind: "invalid"}
+	}
+	if !serviceauthority.ValidLoginPassword(password) {
+		return errInvalidLogin
+	}
+	if err := service.lockOperation(ctx); err != nil {
+		return err
+	}
+	defer func() { <-service.operation }()
+	service.mu.Lock()
+	service.discardLoginLocked("replaced")
+	service.mu.Unlock()
+	previous, err = service.syncSelection(ctx, service.load, nil)
+	if err != nil {
+		return err
+	}
+	verifier, err := serviceauthority.DerivePasswordVerifier(serviceauthority.PasswordRoleAccount, canonical, password)
+	if err != nil {
+		return &fault{Kind: "invalid"}
+	}
+	var result session
+	if err := service.call(ctx, "/v1/accounts/login", "", struct {
+		Username         string `json:"username"`
+		PasswordVerifier string `json:"password_verifier"`
+	}{canonical, verifier}, &result); err != nil {
+		// Only login authenticates a password. The other endpoints use the saved device credential.
+		if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" && remote.Reason == denialCredentials {
+			return fmt.Errorf("%w: %w", errInvalidLogin, err)
+		}
+		return err
+	}
+	return service.commitLogin(ctx, previous, canonical, result)
+}
+
+// The command and its recovery action can be observed at different times.
+// Bind the receipt to this issuance even if another login has since failed.
+type loginCommitFailure struct {
+	id    string
+	cause error
+}
+
+func (e *loginCommitFailure) Error() string { return e.cause.Error() }
+func (e *loginCommitFailure) Unwrap() error { return e.cause }
+
+func (service *Service) commitLogin(ctx context.Context, previous Record, username string, issued session) error {
+	err := service.install(ctx, previous, issued, sessionLogin)
+	if remoteOutcome(err) != Confirmed || describeStorageFailure(err).Kind == "" {
+		return err
+	}
+	target := LoginSwitch{ID: base64.RawURLEncoding.EncodeToString(issued.Credential[:]), Username: username}
+	service.retainLogin(previous, target, issued)
+	return &loginCommitFailure{id: target.ID, cause: err}
+}
+
+func (service *Service) retainLogin(previous Record, target LoginSwitch, issued session) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	lifetime := time.Unix(int64(issued.ExpiresAt), 0).Sub(service.config.Now())
+	if service.ctx.Err() != nil || !sameIdentity(previous, service.record) || lifetime <= 0 {
+		return
+	}
+	if service.workflow.login != nil {
+		return
+	}
+	pending := &pendingLogin{target: target, issued: issued}
+	service.workflow.login = pending
+	// No idle polling. The timer only exists after a verified login failed to commit.
+	pending.expiry = time.AfterFunc(lifetime, func() {
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		if service.workflow.login == pending {
+			service.discardLoginLocked("expired")
+		}
+	})
+	service.emitLoginSwitchLocked("pending_save")
+	service.notifyLocked()
+}
+
+func (service *Service) emitLoginSwitchLocked(reason string) {
+	if !service.config.Diagnostics.Enabled() {
+		return
+	}
+	fields := diagnostics.Fields{"reason": diagnostics.Text(reason)}
+	credentialFields(fields, service.record.Credential)
+	id := service.workflow.login.issued.Credential
+	fields["target_credential"] = diagnostics.Identity(id[:])
+	service.emitDiagnostic("account_login_switch_changed", fields)
+}
+
+func (service *Service) discardLoginLocked(reason string) {
+	if pending := service.workflow.login; pending != nil {
+		pending.expiry.Stop()
+		service.emitLoginSwitchLocked(reason)
+		service.workflow.login = nil
+		service.notifyLocked()
+	}
+}
+
+func (service *Service) pendingLoginLocked() *pendingLogin {
+	if pending := service.workflow.login; pending != nil && service.config.Now().Unix() >= int64(pending.issued.ExpiresAt) {
+		service.discardLoginLocked("expired")
+	}
+	return service.workflow.login
+}
+
+func (service *Service) CancelLogin(ctx context.Context, id string) error {
+	if err := service.lockOperation(ctx); err != nil {
+		return CommandCancelLogin.bindFailure(Record{}, err)
+	}
+	defer func() { <-service.operation }()
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if pending := service.pendingLoginLocked(); pending == nil || pending.target.ID != id {
+		return CommandCancelLogin.bindFailure(service.record, ErrSuperseded)
+	}
+	service.discardLoginLocked("cancelled")
+	return nil
+}
+
+func (service *Service) CompleteLogin(ctx context.Context, id string) (err error) {
+	var previous Record
+	defer func() { err = CommandCompleteLogin.bindFailure(previous, err) }()
+	if err := service.lockOperation(ctx); err != nil {
+		return err
+	}
+	defer func() { <-service.operation }()
+	service.mu.Lock()
+	previous = service.record
+	pending := service.pendingLoginLocked()
+	service.mu.Unlock()
+	if pending == nil || pending.target.ID != id {
+		return ErrSuperseded
+	}
+	// install re-verifies the ticket and compares the selection inside the
+	// store transaction. No second login request or read/write race.
+	err = service.commitLogin(ctx, previous, pending.target.Username, pending.issued)
+	if err == nil || describeStorageFailure(err).Kind == "" {
+		service.mu.Lock()
+		if service.workflow.login == pending {
+			if err == nil {
+				service.discardLoginLocked("completed")
+			} else {
+				service.discardLoginLocked("invalidated")
+			}
+		}
+		service.mu.Unlock()
+	}
+	return err
+}

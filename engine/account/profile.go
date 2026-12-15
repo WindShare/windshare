@@ -92,7 +92,7 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, challengeID, code string) error {
 	return service.editAccount(ctx, accountID, CommandConfirmProfileEmail, func(record Record) error {
 		pending := record.PendingEmail
-		if !pending.Challenge.isDelivery() || challengeID != pending.Challenge.ID {
+		if !pending.Challenge.IsDelivery() || challengeID != pending.Challenge.ID {
 			return errEmailCodeRejected
 		}
 		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {
@@ -110,7 +110,7 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 		}
 		switch remote.code() {
 		case FailureEmailCodeIncorrect:
-			if pending.Challenge.hasEmailCode(service.config.Now()) {
+			if pending.Challenge.HasEmailCode(service.config.Now()) {
 				return err
 			}
 			err = Rejected.failure(errEmailCodeRejected)
@@ -191,8 +191,10 @@ func (service *Service) checkProfile(ctx context.Context, previous Record, edit 
 	}
 	matches := err == nil && reply.Profile.Revision > 0 && reply.Profile.Revision >= previous.Profile.Revision && edit.matches(reply.Profile)
 	// A verified ticket can satisfy a share even when the profile is still old.
-	if err == nil && (matches || renew) {
-		err = service.install(ctx, previous, reply, sessionRefresh)
+	if err != nil || matches || renew {
+		// An explicit denial applies to the credential even if an unrelated
+		// profile edit is still unresolved and its cached ticket has time left.
+		err = service.finishIssuance(ctx, previous, reply, err)
 	}
 	confirmed := matches && (err == nil || remoteOutcome(err) == Confirmed)
 	service.emitOutcomeCheck("account_profile_check_completed", previous, confirmed, err)

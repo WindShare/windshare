@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -15,45 +14,6 @@ var (
 	// errEmailCodeIncorrect reports a mistyped code whose still-live challenge the authority returned for another attempt.
 	errEmailCodeIncorrect = errors.New("verification code is incorrect; check it and try again")
 )
-
-func (service *Service) Login(ctx context.Context, username, password string) (err error) {
-	var previous Record
-	defer func() { err = CommandLogin.bindFailure(previous, err) }()
-	if service == nil {
-		return ErrNotConfigured
-	}
-	canonical, err := serviceauthority.NormalizeUsername(username)
-	if err != nil {
-		return &fault{Kind: "invalid"}
-	}
-	if !serviceauthority.ValidLoginPassword(password) {
-		return errInvalidLogin
-	}
-	if err := service.lockOperation(ctx); err != nil {
-		return err
-	}
-	defer func() { <-service.operation }()
-	previous, err = service.syncSelection(ctx, service.load, nil)
-	if err != nil {
-		return err
-	}
-	verifier, err := serviceauthority.DerivePasswordVerifier(serviceauthority.PasswordRoleAccount, canonical, password)
-	if err != nil {
-		return &fault{Kind: "invalid"}
-	}
-	var result session
-	if err := service.call(ctx, "/v1/accounts/login", "", struct {
-		Username         string `json:"username"`
-		PasswordVerifier string `json:"password_verifier"`
-	}{canonical, verifier}, &result); err != nil {
-		// Only login authenticates a password. The other endpoints use the saved device credential.
-		if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" && remote.Reason == denialCredentials {
-			return fmt.Errorf("%w: %w", errInvalidLogin, err)
-		}
-		return err
-	}
-	return service.install(ctx, previous, result, sessionLogin)
-}
 
 // Resolve the credential from the shared store because another process may have
 // switched accounts while the caller was preparing the edit.
@@ -98,7 +58,7 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 		if remoteOutcome(err) == Confirmed {
 			service.mu.Lock()
 			if sameIdentity(service.record, record) {
-				service.unsavedLoginAccount = accountID
+				service.workflow.passwordConfirmed = true
 				service.notifyLocked()
 			}
 			service.mu.Unlock()
@@ -162,7 +122,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	if prompt.Mode == workChallenge {
 		return errSetupChanged
 	}
-	if !prompt.isDelivery() {
+	if !prompt.IsDelivery() {
 		return errEmailRequired
 	}
 	if len(code) == 0 || len(code) > 128 {
@@ -176,12 +136,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	proof := *previous.Proof
 	proof.Solution = code
 	challenge, err := service.submitRegistration(ctx, previous, &proof)
-	if canCheckOutcome(ctx, err) {
-		err = service.checkVerification(ctx, previous, err)
-	}
-	if remoteOutcome(err) == Unconfirmed {
-		service.setRegistrationLookup(previous, CheckRegistration)
-	}
+	err = service.resolveRegistration(ctx, previous, err)
 	if err != nil || challenge == nil {
 		return err
 	}
@@ -191,25 +146,9 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 			"next_mode":    diagnostics.Text(challenge.Mode),
 		})
 	}
-	service.setRegistrationLookup(previous, "")
+	service.setIssuance(previous, issuanceNone)
 	service.transitionPrompt(previous, *challenge)
 	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
-}
-
-// The authority promotes the setup secret to the credential on issuance.
-// A missing ticket can race that commit. Keep the original uncertainty and
-// challenge until a verified session or an explicit user action resolves it.
-func (service *Service) checkVerification(ctx context.Context, previous Record, original error) error {
-	reply, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
-	if err == nil {
-		err = service.installRegistration(ctx, previous, reply)
-	}
-	confirmed := err == nil || remoteOutcome(err) == Confirmed
-	service.emitOutcomeCheck("account_registration_check_completed", previous, confirmed, err)
-	if !confirmed {
-		return original
-	}
-	return err
 }
 
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {

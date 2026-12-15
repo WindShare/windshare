@@ -18,6 +18,8 @@ const (
 	CommandRegister            Operation = "register"
 	CommandResume              Operation = "resume"
 	CommandLogin               Operation = "login"
+	CommandCompleteLogin       Operation = "complete_login"
+	CommandCancelLogin         Operation = "cancel_login"
 	CommandPassword            Operation = "password"
 	CommandRevoke              Operation = "revoke"
 	CommandRevokeCurrent       Operation = "revoke_current"
@@ -42,7 +44,33 @@ type Attempt struct {
 	Outcome   RemoteOutcome `json:"outcome"`
 }
 
+// Effect describes the user's change independently of the authority reply.
+// A local cache failure cannot undo an applied profile edit, but it can
+// prevent a new identity from becoming the selection.
+type Effect string
+
+const (
+	ChangeApplied Effect = "applied"
+	AwaitingSave  Effect = "awaiting_save"
+)
+
+func (attempt Attempt) effect(code FailureCode) Effect {
+	if attempt.Outcome != Confirmed {
+		return ""
+	}
+	switch attempt.Operation {
+	case CommandPassword, CommandNickname, CommandConfirmProfileEmail, CommandRevoke, CommandRevokeCurrent:
+		return ChangeApplied
+	case CommandLogin, CommandCompleteLogin, CommandRegister, CommandVerify, CommandResume:
+		if code == FailureStorage {
+			return AwaitingSave
+		}
+	}
+	return ""
+}
+
 type CommandFailure struct {
+	Effect Effect `json:"effect,omitempty"`
 	Failure
 	Attempt  Attempt        `json:"attempt,omitzero"`
 	Recovery RecoveryAction `json:"recovery,omitempty"`
@@ -119,12 +147,16 @@ func describeCommandFailure(err error) CommandFailure {
 	result := CommandFailure{Failure: DescribeFailure(err)}
 	if command, ok := errors.AsType[*commandError](err); ok {
 		result.Attempt = Attempt{Operation: command.operation, Outcome: remoteOutcome(err)}
+		result.Effect = result.Attempt.effect(result.Code)
 	}
 	return result
 }
 
 func (failure CommandFailure) AddDiagnosticFields(fields diagnostics.Fields) {
 	failure.Failure.AddDiagnosticFields(fields)
+	if failure.Effect != "" {
+		fields["effect"] = diagnostics.Text(string(failure.Effect))
+	}
 	if failure.Recovery != "" {
 		fields["recovery"] = diagnostics.Text(string(failure.Recovery))
 	}

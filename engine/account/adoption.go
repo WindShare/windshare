@@ -98,6 +98,42 @@ func (record Record) registrationChallenge() Challenge {
 	return record.Proof.Challenge
 }
 
+// Only evidence scoped to the selected setup or device may survive a reload.
+// The snapshot of an earlier command remains independent of these live options.
+type accountWorkflow struct {
+	login    *pendingLogin
+	issuance issuanceState
+	// The current record carries unsaved verification changes. Keep the
+	// durable base only while it can still be reconciled with the shared store.
+	verificationBase  *verification
+	passwordConfirmed bool
+}
+
+func (service *Service) reconcileWorkflowLocked(record Record, changed bool) Record {
+	workflow := &service.workflow
+	if changed {
+		if workflow.login != nil && record.Credential != nil && record.Credential.ID == workflow.login.issued.Credential {
+			service.discardLoginLocked("completed")
+		} else {
+			service.discardLoginLocked("selection_changed")
+		}
+		*workflow = accountWorkflow{}
+		return record
+	}
+	if record.Credential != nil && record.Credential.Username != "" {
+		workflow.passwordConfirmed = false
+	}
+	var retained bool
+	record, retained = service.withVerificationLocked(record)
+	if !retained {
+		workflow.verificationBase = nil
+	}
+	if record.registrationChallenge() != service.record.registrationChallenge() {
+		workflow.issuance = issuanceNone
+	}
+	return record
+}
+
 func (service *Service) adoptLocked(record Record) {
 	// File reads and retained credential refreshes finish independently. Preserve
 	// the issuer barrier even when a slower read selects another local account.
@@ -112,22 +148,12 @@ func (service *Service) adoptLocked(record Record) {
 	}
 	record = service.withDenialLocked(record)
 	selectionChanged := !sameIdentity(service.record, record)
-	if selectionChanged || record.Credential != nil && record.Credential.Username != "" {
-		service.unsavedLoginAccount = ""
-	}
-	var retained bool
-	record, retained = service.withVerificationLocked(record)
-	if !retained {
-		service.unsavedVerificationBase = nil
-	}
+	record = service.reconcileWorkflowLocked(record, selectionChanged)
 	// A setup can move between work, email and no prompt without a new
 	// identity. Saving work during an explicit solve must keep its progress.
 	challenge := record.registrationChallenge()
 	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
 	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
-	if selectionChanged || challenge != service.record.registrationChallenge() {
-		service.registrationLookup = ""
-	}
 	service.record = record
 	if selectionChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
@@ -183,7 +209,7 @@ func (service *Service) cachedState(record Record) (State, Failure) {
 		}
 		return RefreshRequired, Failure{}
 	case record.Proof != nil:
-		return record.Proof.Challenge.requiredState(), Failure{}
+		return requiredState(record.Proof.Challenge), Failure{}
 	default:
 		return Pending, Failure{}
 	}
