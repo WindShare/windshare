@@ -34,7 +34,7 @@ runs:
     - name: Install stable Rust and desktop validation components
       shell: pwsh
       run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-    # Only desktop-check builds the full set of test, Clippy and installer dependencies.
+    # Only desktop-check saves the cache because packaging skips tests and Clippy.
     - uses: Swatinem/rust-cache@v2
       with:
         workspaces: desktop -> target
