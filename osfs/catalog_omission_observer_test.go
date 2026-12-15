@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/core/catalog"
+	diag "github.com/windshare/windshare/core/diagnostics"
 )
 
 func TestStableScanReportsBoundedOmissionsWithoutDiagnostics(t *testing.T) {
@@ -139,8 +141,13 @@ func TestDirectoryIssuesIndependentOfNameOrderedSampleBudget(t *testing.T) {
 }
 
 func TestLateConflictGroupsReachIssuesBeforeDirectorySampling(t *testing.T) {
+	stream, err := diag.NewStream(catalog.MaxDirectoryOmissionSamples+1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	source, directory := selectedDirectorySource(t, root, 41)
+	source.diagnostics = stream.Sink()
 	var report catalog.SourceOmissions
 	source.omissions = catalog.SourceOmissionObserverFunc(func(value catalog.SourceOmissions) { report = value })
 	var result catalogOmissions
@@ -154,11 +161,50 @@ func TestLateConflictGroupsReachIssuesBeforeDirectorySampling(t *testing.T) {
 	}
 	request := catalog.ScanRequest{Directory: directory}
 	reporter := source.newScanOmissionReporter(request, sourceLocation{}, root, result)
-	reporter.ReportScanOmissions(7, groups)
-	reporter.ReportScanOmissions(7, groups)
-	if report.Count != catalog.MaxDirectoryOmissionSamples+7 || report.ReasonCounts[catalog.SourceOmissionNameCollision] != 7 ||
+	const collisionEntries = 3 + 2 + 2
+	reporter.ReportScanOmissions(collisionEntries, groups)
+	reporter.ReportScanOmissions(collisionEntries, groups)
+	if dropped := stream.Close().CapacityDropped; dropped != 0 {
+		t.Fatalf("omission trace exceeded one directory's sample and summary budget by %d records", dropped)
+	}
+	wantReasons := catalog.SourceOmissionCounts{
+		catalog.SourceOmissionSymbolicLink:  catalog.MaxDirectoryOmissionSamples,
+		catalog.SourceOmissionNameCollision: collisionEntries,
+	}
+	if report.Count != catalog.MaxDirectoryOmissionSamples+collisionEntries || !maps.Equal(report.ReasonCounts, wantReasons) ||
 		len(report.Samples) != catalog.MaxDirectoryOmissionSamples || report.Samples[len(report.Samples)-1] != groups[0] ||
 		len(report.Issues) != 4 || report.Issues[2] != groups[0] || report.Issues[3] != groups[1] {
 		t.Fatalf("group feedback = %+v", report)
 	}
+
+	t.Run("trace distinguishes entries from samples and retained issues", func(t *testing.T) {
+		var samples int
+		var summary diag.Value
+		for record := range stream.Records() {
+			switch record.Name() {
+			case "catalog_source_omission":
+				samples++
+			case "catalog_source_omission_summary":
+				summary = record.Payload()
+			}
+		}
+		if samples != len(report.Samples) || !summary.Present() {
+			t.Fatalf("trace samples = %d, summary = %v", samples, summary)
+		}
+		// The three-way conflict displaces one link. Both later pairs remain unsampled.
+		const sampledEntries = catalog.MaxDirectoryOmissionSamples - 1 + 3
+		if summary.Get("omitted_entries").Uint() != report.Count ||
+			summary.Get("sampled_entries").Uint() != sampledEntries ||
+			summary.Get("unsampled_entries").Uint() != report.Count-sampledEntries ||
+			summary.Get("retained_issues").Uint() != uint64(len(report.Issues)) {
+			t.Fatalf("mixed omission accounting = %v", summary)
+		}
+		reasons := make(catalog.SourceOmissionCounts)
+		for _, entry := range summary.Get("reason_counts").Elements() {
+			reasons[catalog.SourceOmissionReason(entry.Get("reason").Text())] = entry.Get("count").Uint()
+		}
+		if !maps.Equal(reasons, wantReasons) {
+			t.Fatalf("trace reason counts = %v, want %v", reasons, wantReasons)
+		}
+	})
 }
