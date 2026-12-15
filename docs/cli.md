@@ -24,6 +24,7 @@ wind s <path...> [options]
 ```
 
 - `wind s` is an alias for `wind share`.
+- For each directory, the sender lists up to 16 skipped items in case-insensitive name order, including at least one example of each cause.
 - Commits the selected roots, registers the descriptor with active relays, prints the capability link once a relay admits sessions, and serves catalog pages and file blocks on demand until stopped.
 - Default stdout output is `Link: <link>`. `--split-key` prints `Bare link: <link-without-key>` and `Key: <key>`.
 - Automatic sharing combines saved active relays, official nodes and eligible community nodes. `--configured-relays-only` uses saved active relays. Repeat `--relay` to choose the complete set for one share.
@@ -63,7 +64,7 @@ wind get <link> [-o <directory>] [--only <path>]... [--redownload] [--key <key>]
 
 - `--wait-timeout` limits the wait for the first connection and each later reconnection; `0` uses the default first-join limit and waits indefinitely after joining. A bare integer is seconds (`10` or `10s`).
 - Joins the share, resolves the selected catalog paths (`--only`, repeatable), and writes the result under `-o` (default `.`), creating a missing `-o` directory before connecting. Paths are relative, slash-separated, case-sensitive, and start with the shared file or folder name (`d/a.txt` when sharing `d`); a trailing directory slash and equivalent Unicode forms are normalized, and repeated paths are ignored. A bare link uses `--key` or prompts for the key on stdin.
-- Terminal result states are `success`, `partial`, `paused`, `stopped`, and `failed`. Source omissions produce `partial` with a nonzero exit status; published files remain complete. The sender lists up to 16 skipped items per directory in name order, with an example of each cause, such as missing permissions or conflicts in letter case or Unicode form. A skipped directory excludes its whole subtree. Fix source access or names and share again; retrying the same link does not restore omitted items.
+- Terminal result states are `success`, `partial`, `paused`, `stopped`, and `failed`. Source omissions produce `partial` with a nonzero exit status; published files remain complete. The sender reports sampled skipped names and reasons, including missing permissions and sibling names that match ignoring letter case or Unicode form. A skipped directory excludes its whole subtree. Fix source access or names and share again; retrying the same link does not restore omitted items.
 
 | Selection | Saved as |
 |---|---|
