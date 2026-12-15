@@ -14,16 +14,17 @@ mod tests;
 
 pub struct OmissionSummary {
     pub heading: String,
-    pub examples: Vec<String>,
+    pub examples: Vec<OmissionExample>,
     pub path_hint: Option<&'static str>,
 }
 
-// Keep the host's repair order. Equal causes can share a label, but each
-// collision is an independent rename even when the spellings look identical.
-fn preview_groups(omissions: &SourceOmissions) -> impl Iterator<Item = &[SourceOmission]> {
-    omissions
-        .preview()
-        .chunk_by(|a, b| !matches!(a.cause, Cause::NameCollision { .. }) && a.cause == b.cause)
+pub enum OmissionExample {
+    Text(String),
+    Path {
+        label: String,
+        parent: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,17 +70,61 @@ fn heading_count(omissions: &SourceOmissions) -> Option<(Reason, u64)> {
         .max_by_key(|&(_, total)| total)
 }
 
-fn display_name(example: &SourceOmission) -> Cow<'_, str> {
-    let name = if matches!(example.cause, Cause::UnrepresentableName) {
+fn needs_location(item: &SourceOmission) -> bool {
+    item.cause.reason().is_path_limit() || !item.parent_hint.is_empty()
+}
+
+// Only plain names can share a line. Each repair location and each rename
+// needs its own space, even when two adjacent items have the same cause.
+fn preview_groups(omissions: &SourceOmissions) -> impl Iterator<Item = &[SourceOmission]> {
+    omissions.preview().chunk_by(|a, b| {
+        a.cause == b.cause
+            && !matches!(a.cause, Cause::NameCollision { .. })
+            && !needs_location(a)
+            && !needs_location(b)
+    })
+}
+
+fn leaf_name(example: &SourceOmission) -> Cow<'_, str> {
+    if matches!(example.cause, Cause::UnrepresentableName) {
         sanitize_invalid_catalog_name(&example.name)
     } else {
         sanitize_display_text(&example.name)
-    };
+    }
+}
+
+fn display_name(example: &SourceOmission) -> Cow<'_, str> {
+    let name = leaf_name(example);
     if example.parent_hint.is_empty() {
         return name;
     }
     let parent = sanitize_display_text(&example.parent_hint);
     Cow::Owned(format!("{parent}/{name}"))
+}
+
+// A card has room for one useful directory. Prefer the nearest one unless
+// two previews would then show the same location. Details keep the host hint.
+fn preview_parent(item: &SourceOmission, omissions: &SourceOmissions) -> String {
+    // Other causes already carry only the host's disambiguating context.
+    let hint = &item.parent_hint;
+    let (true, Some((ancestors, nearest))) =
+        (item.cause.reason().is_path_limit(), hint.rsplit_once('/'))
+    else {
+        return sanitize_display_text(hint).into_owned();
+    };
+    // Compare directories independently of the raw leaf spelling. Unicode
+    // variants can look identical even when their byte sequences differ.
+    if let Some(peer) = omissions.preview().iter().find(|other| {
+        other.parent_hint != *hint && other.parent_hint.rsplit('/').next() == Some(nearest)
+    }) {
+        let mut shared = peer.parent_hint.rsplit('/').skip(1);
+        for part in ancestors.rsplit('/') {
+            if shared.next() != Some(part) && part != "…" {
+                return format!("{}/…", sanitize_display_text(part));
+            }
+        }
+    }
+    format!("…/{}", sanitize_display_text(nearest))
 }
 
 const fn collision_reason(kind: SiblingConflictKind) -> (&'static str, &'static str) {
@@ -149,7 +194,11 @@ impl Language {
         }
     }
 
-    fn preview_label(self, items: &[SourceOmission], omissions: &SourceOmissions) -> String {
+    fn preview_label(
+        self,
+        items: &[SourceOmission],
+        omissions: &SourceOmissions,
+    ) -> OmissionExample {
         let first = &items[0];
         if let Cause::NameCollision {
             members,
@@ -157,7 +206,7 @@ impl Language {
         } = &first.cause
         {
             let name = display_name(first);
-            return match members {
+            return OmissionExample::Text(match members {
                 CollisionMembers::Pair(_) => self.collision_example(&name, members, *conflict_kind),
                 CollisionMembers::Group { count, .. } => match self {
                     Self::English => format!("Use distinct names for {count} items · “{name}”…"),
@@ -165,14 +214,9 @@ impl Language {
                         format!("{count} 项名称冲突，请分别重命名 · “{name}”等")
                     }
                 },
-            };
+            });
         }
         let reason = first.cause.reason();
-        let names = items
-            .iter()
-            .map(display_name)
-            .collect::<Vec<_>>()
-            .join(self.omission_separator());
         let label = if let Some(&count) = omissions.reason_counts.get(&reason)
             && count_placement(omissions, reason, count) == CountPlacement::Example
         {
@@ -180,7 +224,19 @@ impl Language {
         } else {
             Cow::Borrowed(self.omission_reason_label(reason))
         };
-        format!("{label} · {names}")
+        if needs_location(first) {
+            return OmissionExample::Path {
+                label: label.into_owned(),
+                parent: preview_parent(first, omissions),
+                name: leaf_name(first).into_owned(),
+            };
+        }
+        let names = items
+            .iter()
+            .map(leaf_name)
+            .collect::<Vec<_>>()
+            .join(self.omission_separator());
+        OmissionExample::Text(format!("{label} · {names}"))
     }
 
     pub fn source_omissions_details(self, omissions: &SourceOmissions) -> String {

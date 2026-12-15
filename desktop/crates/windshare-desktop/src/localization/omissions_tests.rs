@@ -1,4 +1,36 @@
-use super::{Reason, SourceOmissions, heading_count};
+use super::{
+    Cause, Language, OmissionExample, Reason, SourceOmission, SourceOmissions, heading_count,
+};
+
+#[test]
+fn compact_locations_preserve_distinct_branches_and_native_leaf_spellings() {
+    let mut omissions = SourceOmissions {
+        count: 2,
+        reason_counts: [(Reason::PathTooDeep, 2)].into(),
+        remaining_count: 0,
+        examples: [("team-a", "caf\u{e9}.pdf"), ("team-b", "cafe\u{301}.pdf")]
+            .map(|(team, name)| SourceOmission {
+                name: name.into(),
+                parent_hint: format!("{team}/…/2026/May"),
+                cause: Cause::PathTooDeep,
+            })
+            .into(),
+    };
+    let summary = Language::English.source_omissions_summary(&omissions);
+    assert_eq!(summary.examples.len(), omissions.preview().len());
+    for (preview, source) in summary.examples.iter().zip(omissions.preview()) {
+        let OmissionExample::Path { parent, name, .. } = preview else {
+            panic!("missing location");
+        };
+        assert_eq!(name, &source.name);
+        assert!(parent.contains(source.parent_hint.split('/').next().unwrap()));
+    }
+    omissions.examples[1].parent_hint = "team-b/…/2026/June".into();
+    for source in omissions.preview() {
+        let nearest = source.parent_hint.rsplit('/').next().unwrap();
+        assert!(super::preview_parent(source, &omissions).contains(nearest));
+    }
+}
 
 #[test]
 fn partial_conflicts_compete_by_full_item_count_with_unseen_reasons() {

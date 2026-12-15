@@ -1,5 +1,8 @@
-use crate::{localization::Language, model::Share};
-use gpui::{Div, prelude::*, px};
+use crate::{
+    localization::{Language, OmissionExample},
+    model::Share,
+};
+use gpui::{Div, prelude::*, px, relative};
 use windshare_ui::{Theme, Tone, column, row, text_tooltip};
 
 pub(super) fn status_notice(theme: Theme, share: &Share, locale: Language) -> Option<Div> {
@@ -31,12 +34,7 @@ pub(super) fn result_notice(theme: Theme, share: &Share, locale: Language) -> Op
         return status;
     };
     let summary = locale.source_omissions_summary(omissions);
-    let caption = |text: String| {
-        theme
-            .caption(text)
-            .min_w_0()
-            .text_color(Tone::Peach.text(theme))
-    };
+    let caption = |text| omission_caption(theme, text);
     // The card can redraw frequently. Format the complete list only on hover.
     let details = omissions.clone();
     let mut card = column()
@@ -47,33 +45,28 @@ pub(super) fn result_notice(theme: Theme, share: &Share, locale: Language) -> Op
         .w_full()
         .min_w_0();
 
-    // Headings contain only bounded counts and guidance. Let them wrap so a
-    // large count never pushes the next step past the edge of the card.
-    if let Some(hint) = summary.path_hint {
-        card = card
-            .child(caption(summary.heading))
-            .child(
-                row().min_w_0().gap(px(8.)).children(
-                    summary
-                        .examples
-                        .into_iter()
-                        .map(|text| caption(text).flex_1().truncate()),
-                ),
-            )
-            .child(caption(hint.into()));
-    } else if summary.examples.len() == 1 {
+    // Keep a single plain group compact. Otherwise reserve one line per
+    // preview so a long name cannot displace the next repair or its hint.
+    if let (None, [OmissionExample::Text(text)]) = (summary.path_hint, summary.examples.as_slice())
+    {
         card = card.child(
-            caption(format!("{} · {}", summary.heading, summary.examples[0]))
+            caption(format!("{} · {text}", summary.heading))
                 .line_clamp(3)
                 .text_ellipsis(),
         );
     } else {
-        card = card.child(caption(summary.heading)).children(
-            summary
-                .examples
-                .into_iter()
-                .map(|text| caption(text).truncate()),
-        );
+        // Bounded headings may wrap to keep counts and guidance readable.
+        card = card
+            .child(caption(summary.heading))
+            .children(
+                summary
+                    .examples
+                    .into_iter()
+                    .map(|example| example_row(theme, example)),
+            )
+            .when_some(summary.path_hint, |card, hint| {
+                card.child(caption(hint.into()))
+            });
     }
     Some(
         column()
@@ -83,4 +76,61 @@ pub(super) fn result_notice(theme: Theme, share: &Share, locale: Language) -> Op
             .children(status)
             .child(card),
     )
+}
+
+fn omission_caption(theme: Theme, text: String) -> Div {
+    theme
+        .caption(text)
+        .min_w_0()
+        .text_color(Tone::Peach.text(theme))
+}
+
+fn example_row(theme: Theme, example: OmissionExample) -> Div {
+    let caption = |text| omission_caption(theme, text).truncate();
+    match example {
+        OmissionExample::Text(text) => caption(text),
+        OmissionExample::Path {
+            label,
+            parent,
+            name,
+        } => {
+            // Keep room for the leaf even with a long directory. Short
+            // directories yield their unused width to the filename.
+            const MAX_PARENT_SHARE: f32 = 0.55;
+            let path = row()
+                .flex_1()
+                .min_w_0()
+                .when(!parent.is_empty(), |path| {
+                    path.child(
+                        caption(format!("{parent}/"))
+                            .flex_shrink_0()
+                            .max_w(relative(MAX_PARENT_SHARE))
+                            .text_ellipsis_middle(),
+                    )
+                })
+                .child(filename(theme, name));
+            row()
+                .min_w_0()
+                .child(caption(format!("{label} · ")).flex_shrink_0())
+                .child(path)
+        }
+    }
+}
+
+fn filename(theme: Theme, name: String) -> Div {
+    // GPUI's middle ellipsis can cut into even a short extension in narrow
+    // columns. Keep those suffixes in the marker, bounded so that a dotted
+    // directory name cannot consume the entire line.
+    const MAX_EXTENSION_BYTES: usize = 5;
+    let marker = name.rsplit_once('.').and_then(|(stem, extension)| {
+        (!stem.is_empty() && !extension.is_empty() && extension.len() <= MAX_EXTENSION_BYTES)
+            .then(|| format!("….{extension}"))
+    });
+    let mut leaf = omission_caption(theme, name)
+        .truncate()
+        .text_ellipsis_middle();
+    if let Some(marker) = marker {
+        leaf.text_style().text_overflow = Some(gpui::TextOverflow::Truncate(marker.into()));
+    }
+    leaf
 }

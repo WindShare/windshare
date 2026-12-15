@@ -18,6 +18,7 @@ pub use bytes::{
 };
 pub use catalog::Text;
 pub use locale::{Language, LanguageChoice};
+pub use omissions::OmissionExample;
 #[cfg_attr(
     not(any(target_os = "macos", test)),
     expect(

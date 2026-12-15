@@ -876,7 +876,15 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
     };
     let summary = Language::English.source_omissions_summary(&omissions);
     for notice in [
-        summary.examples.join("\n"),
+        summary
+            .examples
+            .into_iter()
+            .map(|example| match example {
+                crate::localization::OmissionExample::Text(text) => text,
+                crate::localization::OmissionExample::Path { name, .. } => name,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         Language::English.source_omissions_details(&omissions),
     ] {
         assert!(
