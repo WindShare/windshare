@@ -527,11 +527,17 @@ fn live_feedback_is_scoped_to_the_completed_request() {
     assert!(view.command_feedback("other", delivered).is_none());
     assert!(delivered.delivered_code());
     let incorrect = &receipts["mistyped_code"];
-    let mut retired = incorrect.clone();
-    retired.recovery = None;
+    let retired = &receipts["superseded_code"];
     view.operation = Some(super::AccountOperation {
         id: "verify".into(),
-        outcome: crate::AccountOutcome::Failed { error: retired },
+        outcome: crate::AccountOutcome::Failed {
+            error: retired.clone(),
+        },
     });
     assert!(view.command_feedback("verify", incorrect).is_none());
+    assert!(view.command_feedback("verify", retired).is_none());
+    view.operation = None;
+    assert!(view.command_feedback("verify", retired).is_none());
+    let warning = &receipts["registration_published"];
+    assert_eq!(view.command_feedback("verify", warning), Some(warning));
 }

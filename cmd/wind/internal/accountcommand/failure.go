@@ -84,6 +84,11 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 		return message.Error()
 	}
 	receipt := account.ResolveCommandFailure(err, snapshot)
+	// A terminal still needs a next step when the old form has gone away.
+	// Only the current setup can supply it.
+	if receipt.Feedback == account.FeedbackRetired && snapshot.Recovery == account.EnterEmailCode {
+		return withRecovery("Use the latest verification email.", snapshot.Recovery, snapshot.RetryAt)
+	}
 	message := describeFailure(receipt.Failure)
 	if receipt.Recovery == account.FinishLogin {
 		message += " " + pendingLoginMessage(snapshot)

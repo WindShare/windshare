@@ -74,8 +74,8 @@ impl AccountView {
             )
     }
 
-    // The request records completion once. Later snapshots can withdraw advice
-    // while the same dialog is open, even if intermediate updates were coalesced.
+    // The first snapshot after a reconnect may already carry the final
+    // disposition. A missing recovery alone says nothing about visibility.
     pub fn command_feedback<'a>(
         &'a self,
         id: &str,
@@ -89,16 +89,7 @@ impl AccountView {
             Some(_) => return None,
             None => receipt,
         };
-        // A withdrawn suggestion can retire a transient error. A confirmed
-        // effect or a new obstacle to checking it still needs to be shown.
-        if receipt.recovery.is_some()
-            && current.recovery.is_none()
-            && current.issue.same_cause(receipt.issue)
-            && !matches!(receipt.attempt, Some(AccountAttempt::Confirmed(_)))
-        {
-            return None;
-        }
-        Some(current)
+        (current.feedback == FeedbackDisposition::Current).then_some(current)
     }
 
     pub const fn busy(&self) -> bool {
@@ -320,8 +311,18 @@ pub enum AccountEffect {
     AwaitingSave,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum FeedbackDisposition {
+    #[default]
+    Current,
+    Retired,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountFailure {
+    #[serde(default)]
+    feedback: FeedbackDisposition,
     pub effect: Option<AccountEffect>,
     #[serde(flatten)]
     pub issue: AccountIssue,
@@ -334,6 +335,7 @@ pub struct AccountFailure {
 impl AccountFailure {
     pub const fn new(code: AccountFailureCode) -> Self {
         Self {
+            feedback: FeedbackDisposition::Current,
             effect: None,
             issue: AccountIssue {
                 code,

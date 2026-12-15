@@ -154,6 +154,8 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 		}
 	}
 	check(UseSessionCode)
+	active, _ := service.Snapshot()
+	sent := ResolveCommandFailure(err, active)
 	now = now.Add(time.Minute)
 	check(RequestEmailCode)
 	challenge.ID = "replaced"
@@ -166,5 +168,10 @@ func TestDeliveryAdviceExpiresWithTheOriginalChallenge(t *testing.T) {
 	if reloadErr := service.ReloadSelection(t.Context()); reloadErr != nil {
 		t.Fatal(reloadErr)
 	}
-	check(CheckAccount)
+	replaced, _ := service.Snapshot()
+	late := ResolveCommandFailure(err, replaced)
+	if late != sent.FollowUp(replaced) || late.Recovery != "" || late.Feedback == FeedbackRetired ||
+		late.Attempt != sent.Attempt || late.Failure != sent.Failure {
+		t.Fatalf("replacement must withdraw only the old advice: %+v", late)
+	}
 }

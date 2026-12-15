@@ -116,6 +116,7 @@ type Snapshot struct {
 	// must identify the exact delivery before reporting that it was saved.
 	setup              registrationKey `json:"-"`
 	registrationCodeID string          `json:"-"`
+	deliveryRevision   uint64          `json:"-"`
 	storedDeliveryID   string          `json:"-"`
 }
 

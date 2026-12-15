@@ -160,7 +160,8 @@ func TestAccountFailureReceipts(t *testing.T) {
 	verifying.Store = &MemoryStore{record: pending}
 	waiting := testService(t, verifying)
 	response = accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: delivered})
-	check("mistyped_code", waiting, waiting.VerifyLatestEmailCode(ctx, "wrong"))
+	mistyped := waiting.VerifyLatestEmailCode(ctx, "wrong")
+	check("mistyped_code", waiting, mistyped)
 	// The authority stops echoing the delivered challenge once the code is exhausted.
 	prompt := Challenge{Mode: emailChallenge, ExpiresAt: delivered.ExpiresAt}
 	response = accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt})
@@ -172,6 +173,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	if _, err := waiting.RequestEmail(ctx, "new@example.test"); err != nil {
 		t.Fatal(err)
 	}
+	check("superseded_code", waiting, mistyped)
 	response, requestErr = nil, context.DeadlineExceeded
 	check("verify_reply_lost", waiting, waiting.VerifyLatestEmailCode(ctx, "code"))
 	check("resume_reply_lost", waiting, waiting.ResumeRegistration(ctx))

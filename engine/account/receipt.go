@@ -77,11 +77,18 @@ func (attempt Attempt) effect(failure Failure) Effect {
 	return ""
 }
 
+// Retired feedback still records what happened, even if the first snapshot
+// a client sees already belongs to a different workflow.
+type FeedbackDisposition string
+
+const FeedbackRetired FeedbackDisposition = "retired"
+
 type CommandFailure struct {
 	Effect Effect `json:"effect,omitempty"`
 	Failure
-	Attempt  Attempt        `json:"attempt,omitzero"`
-	Recovery RecoveryAction `json:"recovery,omitempty"`
+	Attempt  Attempt             `json:"attempt,omitzero"`
+	Recovery RecoveryAction      `json:"recovery,omitempty"`
+	Feedback FeedbackDisposition `json:"feedback,omitempty"`
 
 	// Never export the identities used for reconciliation to clients or logs.
 	owner    commandOwner
@@ -127,11 +134,11 @@ const (
 // A new device can still use a profile email delivered to the same account.
 // Other device actions, including access failures, cannot follow that login.
 type commandOwner struct {
-	scope      ownership
-	device     selectionKey
-	setup      registrationKey
-	loginID    string
-	deliveryID string
+	scope    ownership
+	device   selectionKey
+	setup    registrationKey
+	loginID  string
+	delivery deliveryKey
 }
 
 func (owner commandOwner) matches(s Snapshot) bool {
@@ -180,11 +187,16 @@ func (operation Operation) bindFailure(record Record, err error) error {
 	case record.SetupSecret != "":
 		owner.scope, owner.setup = registrationOwner, record.registrationKey()
 	}
-	if delivery, ok := errors.AsType[*deliveryFailure](err); ok {
-		owner.deliveryID = delivery.id
+	if sent, ok := errors.AsType[*deliveryFailure](err); ok {
+		// A confirmed send owns the new delivery even if persistence failed.
+		owner.delivery = sent.delivery
 		if operation == CommandRequestProfileEmail {
 			owner.scope = accountOwner
 		}
+	} else {
+		// The command's input record is fixed before submission. An observer
+		// may have adopted a replacement by the time it receives the error.
+		owner.delivery = verificationOf(record).deliveryKey()
 	}
 	return &commandError{operation: operation, cause: err, owner: owner}
 }
@@ -369,6 +381,9 @@ func (failure CommandFailure) AddDiagnosticFields(fields diagnostics.Fields) {
 	}
 	if failure.Effect != "" {
 		fields["effect"] = diagnostics.Text(string(failure.Effect))
+	}
+	if failure.Feedback != "" {
+		fields["feedback"] = diagnostics.Text(string(failure.Feedback))
 	}
 	if failure.Recovery != "" {
 		fields["recovery"] = diagnostics.Text(string(failure.Recovery))

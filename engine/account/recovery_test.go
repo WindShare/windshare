@@ -111,7 +111,7 @@ func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
 				replacement.PendingEmail.Challenge.ID = "second"
 			}
 			for _, action := range []RecoveryAction{EnterEmailCode, UseSessionCode} {
-				sent := CommandFailure{owner: commandOwner{deliveryID: "first"}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
+				sent := CommandFailure{owner: commandOwner{delivery: deliveryKey{id: "first"}}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
 				if got := sent.FollowUp(active); got != sent {
 					t.Fatalf("live delivery changed: %+v", got)
 				}

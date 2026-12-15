@@ -37,6 +37,21 @@ func (v verification) revision() uint64 {
 	return max(v.retired, v.challenge().DeliveryRevision)
 }
 
+// Expiry and consumption can remove the usable ID without starting a new
+// delivery. Its revision still distinguishes that step from a later resend.
+type deliveryKey struct {
+	id       string
+	revision uint64
+}
+
+func (v verification) deliveryKey() deliveryKey {
+	key := deliveryKey{revision: v.revision()}
+	if challenge := v.challenge(); challenge.IsDelivery() {
+		key.id = challenge.ID
+	}
+	return key
+}
+
 func retireVerification(record Record) verification {
 	return verification{retired: verificationOf(record).revision()}
 }
@@ -280,8 +295,8 @@ func (service *Service) prepareVerification(ctx context.Context, record Record, 
 // A later delivery to the same account must not make an earlier receipt
 // offer a code that has since been replaced.
 type deliveryFailure struct {
-	id    string
-	cause error
+	delivery deliveryKey
+	cause    error
 }
 
 func (e *deliveryFailure) Error() string { return e.cause.Error() }
@@ -294,7 +309,7 @@ func (service *Service) saveDelivery(ctx context.Context, previous Record, next 
 		return Unconfirmed.failure(errInvalidRegistrationChallenge)
 	}
 	if err := service.saveVerification(ctx, previous, next); err != nil {
-		return Confirmed.failure(&deliveryFailure{id: delivery.ID, cause: err})
+		return Confirmed.failure(&deliveryFailure{delivery: next.deliveryKey(), cause: err})
 	}
 	return nil
 }
