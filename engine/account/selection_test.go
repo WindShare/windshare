@@ -44,15 +44,15 @@ func TestSharedRegistrationCompletion(t *testing.T) {
 				return accountReply(t, http.StatusOK, current), nil
 			})
 			cli := testService(t, config)
-			finish := func(s *Service) error {
-				if timing == "during register" {
-					return s.Register(ctx)
-				}
-				return s.VerifyEmail(ctx, "code")
-			}
 			complete := func() {
 				t.Helper()
-				if err := finish(cli); err != nil {
+				var err error
+				if timing == "during register" {
+					err = cli.Register(ctx)
+				} else {
+					err = cli.VerifyLatestEmailCode(ctx, "code")
+				}
+				if err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -65,11 +65,16 @@ func TestSharedRegistrationCompletion(t *testing.T) {
 				return accountReply(t, http.StatusOK, issued), nil
 			})
 			desktop := testService(t, config)
-			_, changed := desktop.Snapshot()
+			before, changed := desktop.Snapshot()
 			if timing == "before verify" {
 				complete()
 			}
-			err := finish(desktop)
+			var err error
+			if timing == "during register" {
+				err = desktop.Register(ctx)
+			} else {
+				err = desktop.VerifyEmailCodeForDelivery(ctx, before.RegistrationCodeRevision, "code")
+			}
 			status, _ := desktop.Snapshot()
 			expected, _ := cli.Snapshot()
 			if status.State != Ready || status.Account != expected.Account || status.Profile != expected.Profile || status.EmailCodePending || status.Recovery != "" {
@@ -123,8 +128,11 @@ func TestSharedProfileDeliveryReplacesStaleEditor(t *testing.T) {
 	err := desktop.ConfirmProfileEmail(ctx, before.Account, original.ID, "old-code")
 	after, _ := desktop.Snapshot()
 	receipt := ResolveCommandFailure(err, after)
-	if after.PendingEmail != latest || receipt.Recovery != EnterEmailCode || receipt.Attempt.Outcome != NotSubmitted || receipt.SelectionChanged || store.reads != 2 || store.updates != 0 || requests != 0 {
-		t.Fatalf("replacement missing or old form submitted: challenge=%q receipt=%+v requests=%d reads=%d", after.PendingEmail.Challenge.ID, receipt, requests, store.reads)
+	if receipt.Code != FailureSetupChanged || receipt.Attempt.Outcome != NotSubmitted || receipt.Recovery != EnterEmailCode || receipt.SelectionChanged {
+		t.Fatalf("stale profile form: %+v", receipt)
+	}
+	if after.PendingEmail != latest || store.reads != 2 || store.updates != 0 || requests != 0 {
+		t.Fatalf("replacement missing or old form submitted: challenge=%q requests=%d reads=%d writes=%d", after.PendingEmail.Challenge.ID, requests, store.reads, store.updates)
 	}
 	select {
 	case <-changed:
@@ -133,6 +141,26 @@ func TestSharedProfileDeliveryReplacesStaleEditor(t *testing.T) {
 	}
 	if err := desktop.ConfirmProfileEmail(ctx, after.Account, latest.Challenge.ID, "latest-code"); err != nil || requests != 1 {
 		t.Fatalf("new delivery unusable: err=%v requests=%d", err, requests)
+	}
+}
+
+func TestExpiredProfileReplacementRequiresAnotherEmail(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	record := cachedRecord(issued)
+	record.PendingEmail = profileDelivery(cfg, "replacement", 2)
+	record.PendingEmail.Challenge.ExpiresAt = uint64(cfg.Now().Unix())
+	cfg.Store = &MemoryStore{record: record}
+	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("submitted an obsolete code")
+		return nil, nil
+	})
+	service := testService(t, cfg)
+	before, _ := service.Snapshot()
+	err := service.ConfirmProfileEmail(t.Context(), before.Account, "original", "old-code")
+	after, _ := service.Snapshot()
+	receipt := ResolveCommandFailure(err, after)
+	if receipt.Code != FailureEmailCodeRejected || receipt.Recovery != RequestEmailCode || receipt.Attempt.Outcome != NotSubmitted {
+		t.Fatalf("offered an expired replacement: %+v", receipt)
 	}
 }
 
@@ -171,7 +199,7 @@ func TestSharedRegistrationChallengeFollowsSetup(t *testing.T) {
 	} {
 		replace(step.challenge)
 		if step.state == RegistrationRequired {
-			err := desktop.VerifyEmail(ctx, "obsolete")
+			err := desktop.VerifyEmailCodeForDelivery(ctx, email.DeliveryRevision, "obsolete")
 			current, _ := desktop.Snapshot()
 			if got := ResolveCommandFailure(err, current); got.Recovery != RestartRegistration || got.Attempt.Outcome != NotSubmitted {
 				t.Fatalf("offered an email code for a work challenge: %+v", got)
@@ -184,10 +212,11 @@ func TestSharedRegistrationChallengeFollowsSetup(t *testing.T) {
 			t.Fatalf("state=%s advice=%s requests=%d", status.State, status.Recovery, requests)
 		}
 	}
+	cli := testService(t, config)
 	email.ID = "latest"
 	email.DeliveryRevision++
 	replace(email)
-	if err := desktop.VerifyEmail(ctx, "latest-code"); err != nil || requests != 1 {
+	if err := cli.VerifyLatestEmailCode(ctx, "latest-code"); err != nil || requests != 1 {
 		t.Fatalf("latest code: err=%v requests=%d", err, requests)
 	}
 }

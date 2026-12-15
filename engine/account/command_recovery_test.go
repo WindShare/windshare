@@ -211,14 +211,14 @@ func TestRegistrationFormRejectsReplacedDeliveryOnTheExistingRead(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	err := desktop.VerifyDelivery(ctx, before.RegistrationCodeRevision, "first-code")
+	err := desktop.VerifyEmailCodeForDelivery(ctx, before.RegistrationCodeRevision, "first-code")
 	after, _ := desktop.Snapshot()
 	receipt := ResolveCommandFailure(err, after)
 	if receipt.Attempt.Outcome != NotSubmitted || receipt.Recovery != EnterEmailCode || receipt.Code != FailureSetupChanged ||
 		requests != 0 || store.reads != 2 || store.updates != 0 || after.RegistrationCodeRevision != 2 {
 		t.Fatalf("stale form: %+v", receipt)
 	}
-	if err := desktop.VerifyDelivery(ctx, after.RegistrationCodeRevision, "second-code"); err != nil || requests != 1 || store.reads != 3 || store.updates != 1 {
+	if err := desktop.VerifyEmailCodeForDelivery(ctx, after.RegistrationCodeRevision, "second-code"); err != nil || requests != 1 || store.reads != 3 || store.updates != 1 {
 		t.Fatalf("fresh form: err=%v requests=%d reads=%d writes=%d", err, requests, store.reads, store.updates)
 	}
 }
@@ -293,7 +293,7 @@ func TestDelayedRegistrationReadbackNeverReplaysTheCode(t *testing.T) {
 			return accountReply(t, http.StatusOK, issued), nil
 		})
 		s := testService(t, cfg)
-		err := s.VerifyDelivery(t.Context(), challenge.DeliveryRevision, "typed")
+		err := s.VerifyEmailCodeForDelivery(t.Context(), challenge.DeliveryRevision, "typed")
 		unknown, _ := s.Snapshot()
 		pending := ResolveCommandFailure(err, unknown)
 		if unknown.Selection != SelectionUnknown || pending.Storage.Kind != StorageCommitUnknown || pending.Effect != "" {

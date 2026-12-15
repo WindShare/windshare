@@ -214,7 +214,7 @@ func TestRegistrationRetryUsesExistingIdentity(t *testing.T) {
 	service := testService(t, config)
 	for _, retry := range []func(context.Context) error{
 		service.Register,
-		func(ctx context.Context) error { return service.VerifyEmail(ctx, "123456") },
+		func(ctx context.Context) error { return service.VerifyLatestEmailCode(ctx, "123456") },
 	} {
 		if got := DescribeFailure(retry(t.Context())); got.Code != FailureAlreadyRegistered {
 			t.Fatalf("existing identity: %+v", got)

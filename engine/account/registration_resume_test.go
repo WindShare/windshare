@@ -60,7 +60,7 @@ func TestContinueIssuedRegistrationAfterRestart(t *testing.T) {
 				t.Fatal("original delivery", op, err)
 			}
 			store.full = true
-			err := s.VerifyEmail(ctx, "code")
+			err := s.VerifyLatestEmailCode(ctx, "code")
 			if remoteOutcome(err) != Confirmed || DescribeFailure(err).Storage.Kind != StorageFull {
 				t.Fatal("missing initial save failure", err)
 			}
@@ -211,7 +211,7 @@ func TestRestoredDeliveryRemainsUsableUntilIssuance(t *testing.T) {
 		if snap.Recovery != EnterEmailCode || snap.RegistrationCodeRevision != code.DeliveryRevision {
 			t.Fatal("lost the original delivery")
 		}
-		if err := s.VerifyEmail(ctx, "code"); err != nil || !slices.Equal(paths, want) {
+		if err := s.VerifyLatestEmailCode(ctx, "code"); err != nil || !slices.Equal(paths, want) {
 			t.Fatalf("verify: %v, requests=%v want %v", err, paths, want)
 		}
 	}

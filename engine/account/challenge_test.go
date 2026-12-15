@@ -121,8 +121,8 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
 			})
 			service := testService(t, config)
-			if err := service.VerifyEmail(t.Context(), "local-code"); !errors.Is(err, test.want) {
-				t.Fatalf("VerifyEmail = %v, want %v", err, test.want)
+			if err := service.VerifyLatestEmailCode(t.Context(), "local-code"); !errors.Is(err, test.want) {
+				t.Fatalf("VerifyLatestEmailCode = %v, want %v", err, test.want)
 			} else if errors.Is(err, errEmailCodeRejected) && DescribeFailure(err).Code != "email_code_rejected" {
 				t.Fatalf("wrong email verification failure: %v", err)
 			}
@@ -220,7 +220,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 				return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
 			})
 			service := testService(t, config)
-			if err := service.VerifyEmail(t.Context(), "mistyped"); !errors.Is(err, test.want) || DescribeFailure(err).Code != test.wantCode {
+			if err := service.VerifyLatestEmailCode(t.Context(), "mistyped"); !errors.Is(err, test.want) || DescribeFailure(err).Code != test.wantCode {
 				t.Fatalf("mistyped code: %v (%s), want %v (%s)", err, DescribeFailure(err).Code, test.want, test.wantCode)
 			}
 			record, err := service.load(t.Context())
@@ -247,7 +247,7 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 			if err := service.Register(t.Context()); err != nil {
 				t.Fatalf("account setup: %v", err)
 			}
-			if err := service.VerifyEmail(t.Context(), "code"); err != nil {
+			if err := service.VerifyLatestEmailCode(t.Context(), "code"); err != nil {
 				t.Fatalf("corrected code: %v", err)
 			}
 			if snapshot, _ := service.Snapshot(); snapshot.State != Ready || len(submitted) != 2 || submitted[0] != "mistyped" {

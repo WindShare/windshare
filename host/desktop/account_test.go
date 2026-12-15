@@ -64,7 +64,9 @@ func (*controlledAccount) ConfirmProfileEmail(context.Context, string, string, s
 func (*controlledAccount) RequestEmail(context.Context, string) (account.Operation, error) {
 	return account.CommandEmail, nil
 }
-func (*controlledAccount) VerifyDelivery(context.Context, uint64, string) error     { return nil }
+func (*controlledAccount) VerifyEmailCodeForDelivery(context.Context, uint64, string) error {
+	return nil
+}
 func (*controlledAccount) RevokeCredential(context.Context, string, [16]byte) error { return nil }
 
 type verificationCapture struct {
@@ -73,17 +75,22 @@ type verificationCapture struct {
 	code     string
 }
 
-func (capture *verificationCapture) VerifyDelivery(_ context.Context, revision uint64, code string) error {
+func (capture *verificationCapture) VerifyEmailCodeForDelivery(_ context.Context, revision uint64, code string) error {
 	capture.revision, capture.code = revision, code
 	return nil
 }
 
 func TestVerificationRequiresTheDisplayedDelivery(t *testing.T) {
-	input := AccountInput{Action: "verify", Code: "typed"}
-	if prepareAccountCommand(input) != nil {
-		t.Fatal("desktop accepted a code with no delivery")
+	for _, input := range []AccountInput{
+		{Action: "verify", Code: "typed"},
+		{Action: "confirm_profile_email", AccountID: "account", Code: "typed"},
+		{Action: "confirm_profile_email", Challenge: "delivery", Code: "typed"},
+	} {
+		if prepareAccountCommand(input) != nil {
+			t.Fatalf("%s accepted a code without its delivery owner", input.Action)
+		}
 	}
-	input.DeliveryRevision = 17
+	input := AccountInput{Action: "verify", DeliveryRevision: 17, Code: "typed"}
 	run := prepareAccountCommand(input)
 	if run == nil {
 		t.Fatal("rejected a bound verification")
@@ -261,6 +268,9 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 		input := &AccountInput{Action: test.action}
 		if test.action == "complete_login" || test.action == "cancel_login" {
 			input.SwitchID = "pending-device"
+		}
+		if input.Action == "confirm_profile_email" {
+			input.AccountID, input.Challenge = "account", "delivery"
 		}
 		if input.Action == "revoke" {
 			credential := [16]byte{1}

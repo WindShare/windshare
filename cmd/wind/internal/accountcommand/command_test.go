@@ -53,7 +53,7 @@ func (service *commandService) RequestEmail(_ context.Context, email string) (ac
 	service.action, service.username = "email", email
 	return account.CommandEmail, service.failure
 }
-func (service *commandService) VerifyEmail(_ context.Context, code string) error {
+func (service *commandService) VerifyLatestEmailCode(_ context.Context, code string) error {
 	service.action, service.secret = "verify", code
 	return service.failure
 }

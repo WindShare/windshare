@@ -1,4 +1,4 @@
-use super::{AccountPage, EmailPurpose};
+use super::{AccountPage, EmailPurpose, EmailStep};
 use crate::localization::{Language, Text};
 use windshare_host::{
     AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
@@ -104,7 +104,17 @@ pub(super) fn issue_message(
     retry_local: Option<&str>,
     locale: Language,
 ) -> String {
-    let mut message = locale.text(primary_text(issue, page)).to_owned();
+    // A replacement may arrive before submission or while the authority rejects
+    // the old code. Only a live delivery lets the editor offer the latest email.
+    let entering_code = matches!(page, AccountPage::Email(_, EmailStep::Code))
+        && recovery == Some(Recovery::EnterEmailCode);
+    let primary = match issue.code {
+        Code::AccountSetupChanged | Code::EmailCodeRejected if entering_code => {
+            Text::AccountDeliveryChanged
+        }
+        _ => primary_text(issue, page),
+    };
+    let mut message = locale.text(primary).to_owned();
     if let Code::AccountServiceResponse {
         http_status: Some(status),
         ..
@@ -124,7 +134,7 @@ pub(super) fn issue_message(
             message.push(' ');
             message.push_str(locale.text(Text::AccountChanged));
         }
-    } else if let Some(action) = recovery {
+    } else if !entering_code && let Some(action) = recovery {
         message.push(' ');
         match (action, retry_local) {
             (Recovery::RetryLater, Some(at)) => {
@@ -170,24 +180,12 @@ pub(super) fn failure_message(
     page: AccountPage,
     locale: Language,
 ) -> String {
-    if matches!(receipt.issue.code, Code::AccountSetupChanged)
-        && receipt.recovery == Some(Recovery::EnterEmailCode)
-        && matches!(page, AccountPage::Email(_, super::EmailStep::Code))
-    {
-        return locale.text(Text::AccountDeliveryChanged).to_owned();
-    }
     let problem = receipt.config_failure.as_deref().map_or_else(
         || {
             issue_message(
                 receipt.issue,
                 page,
-                match (page, receipt.recovery) {
-                    (
-                        AccountPage::Email(_, super::EmailStep::Code),
-                        Some(Recovery::EnterEmailCode),
-                    ) => None,
-                    (_, action) => action,
-                },
+                receipt.recovery,
                 receipt.retry_local.as_deref(),
                 locale,
             )

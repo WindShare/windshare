@@ -87,7 +87,7 @@ func TestRegistrationDeliverySurvivesConcurrentPrompt(t *testing.T) {
 			if mode == "unsaved" {
 				expectedUpdates++
 			}
-			if err := sender.VerifyEmail(ctx, "code"); err != nil || requests != 2 || counted.reads != 1 || counted.updates != expectedUpdates {
+			if err := sender.VerifyLatestEmailCode(ctx, "code"); err != nil || requests != 2 || counted.reads != 1 || counted.updates != expectedUpdates {
 				t.Fatalf("verify: %v, requests=%d reads=%d updates=%d", err, requests, counted.reads, counted.updates)
 			}
 		})
@@ -150,7 +150,7 @@ func TestConcurrentDeliveriesFollowAuthorityCommitOrder(t *testing.T) {
 							status, _ := other.Snapshot()
 							err = other.ConfirmProfileEmail(ctx, status.Account, early.ID, "expired")
 						} else {
-							err = other.VerifyEmail(ctx, "expired")
+							err = other.VerifyLatestEmailCode(ctx, "expired")
 						}
 						if DescribeFailure(err).Code != FailureEmailCodeRejected {
 							t.Fatalf("unexpected verification result: %v", err)

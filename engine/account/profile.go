@@ -135,7 +135,14 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, challengeID, code string) error {
 	return service.editAccount(ctx, accountID, CommandConfirmProfileEmail, func(ctx context.Context, record Record) error {
 		pending := record.PendingEmail
-		if !pending.Challenge.IsDelivery() || challengeID != pending.Challenge.ID {
+		if !pending.Challenge.IsDelivery() || challengeID == "" {
+			return errEmailCodeRejected
+		}
+		if challengeID != pending.Challenge.ID {
+			// A live replacement can still be used. Requesting another email would retire it.
+			if pending.Challenge.HasEmailCode(service.config.Now()) {
+				return errSetupChanged
+			}
 			return errEmailCodeRejected
 		}
 		if err := service.prepareVerification(ctx, record, pending.Challenge); err != nil {

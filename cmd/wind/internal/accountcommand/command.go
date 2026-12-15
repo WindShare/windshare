@@ -36,7 +36,7 @@ type Service interface {
 	Login(context.Context, string, string) error
 	SetPassword(context.Context, string, string, string) error
 	RequestEmail(context.Context, string) (account.Operation, error)
-	VerifyEmail(context.Context, string) error
+	VerifyLatestEmailCode(context.Context, string) error
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 
@@ -283,7 +283,7 @@ func (runner Runner) execute(ctx context.Context, request Request) error {
 		}
 		return err
 	case "verify":
-		return runner.Service.VerifyEmail(ctx, request.value)
+		return runner.Service.VerifyLatestEmailCode(ctx, request.value)
 	case "revoke":
 		return runner.revoke(ctx, request.credential)
 	default:

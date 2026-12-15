@@ -45,7 +45,7 @@ func TestFailedResendLeavesDeliveredChallengeUsable(t *testing.T) {
 				verifyErr = service.ConfirmProfileEmail(t.Context(), start.Account, challenge.ID, "code")
 			} else {
 				_, sendErr = service.RequestEmail(t.Context(), address)
-				verifyErr = service.VerifyEmail(t.Context(), "code")
+				verifyErr = service.VerifyEmailCodeForDelivery(t.Context(), start.RegistrationCodeRevision, "code")
 			}
 			if DescribeFailure(sendErr).Code != FailureEmailDeliveryUnavailable || verifyErr != nil || calls != 2 {
 				t.Fatalf("resend=%v verify=%v requests=%d", sendErr, verifyErr, calls)
@@ -92,7 +92,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 				return accountReply(t, http.StatusOK, issued), nil
 			})
 			service := testService(t, config)
-			err := service.VerifyEmail(t.Context(), "code")
+			err := service.VerifyLatestEmailCode(t.Context(), "code")
 			if reloadErr := service.ReloadSelection(t.Context()); reloadErr != nil {
 				t.Fatal(reloadErr)
 			}
@@ -247,8 +247,15 @@ func TestTerminalProfileRefusalRetiresOnlyTheSubmittedDelivery(t *testing.T) {
 					t.Fatal("retired challenge returned on restart")
 				}
 			}
-			if err := service.ConfirmProfileEmail(t.Context(), before.Account, "submitted", "again"); !errors.Is(err, errEmailCodeRejected) || calls != 1 {
-				t.Fatal("reused a retired challenge")
+			wantCode, wantRecovery := FailureEmailCodeRejected, RequestEmailCode
+			if mode == "replaced" {
+				wantCode, wantRecovery = FailureSetupChanged, EnterEmailCode
+			}
+			retryErr := service.ConfirmProfileEmail(t.Context(), before.Account, "submitted", "again")
+			current, _ := service.Snapshot()
+			retry := ResolveCommandFailure(retryErr, current)
+			if retry.Code != wantCode || retry.Recovery != wantRecovery || retry.Attempt.Outcome != NotSubmitted || calls != 1 {
+				t.Fatalf("retired form: %+v, calls=%d", retry, calls)
 			}
 			if after.Account != before.Account || after.State != Ready || after.Profile != before.Profile {
 				t.Fatal("unsuccessful profile edit changed authorization")

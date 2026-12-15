@@ -125,17 +125,17 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (op Oper
 	return CommandEmail, nil
 }
 
-// VerifyEmail uses the latest local delivery for a one-shot CLI invocation.
-func (service *Service) VerifyEmail(ctx context.Context, code string) error {
-	return service.verifyEmail(ctx, nil, code)
+// VerifyLatestEmailCode uses the latest local delivery for a one-shot CLI invocation.
+func (service *Service) VerifyLatestEmailCode(ctx context.Context, code string) error {
+	return service.verifyEmailCode(ctx, nil, code)
 }
 
-// VerifyDelivery binds a long-lived editor's input to the mail it displayed.
-func (service *Service) VerifyDelivery(ctx context.Context, revision uint64, code string) error {
-	return service.verifyEmail(ctx, &revision, code)
+// VerifyEmailCodeForDelivery binds a long-lived editor's input to the mail it displayed.
+func (service *Service) VerifyEmailCodeForDelivery(ctx context.Context, revision uint64, code string) error {
+	return service.verifyEmailCode(ctx, &revision, code)
 }
 
-func (service *Service) verifyEmail(ctx context.Context, revision *uint64, code string) (err error) {
+func (service *Service) verifyEmailCode(ctx context.Context, revision *uint64, code string) (err error) {
 	var previous Record
 	ctx = service.commandContext(ctx, CommandVerify)
 	defer func() { err = service.finishCommand(ctx, CommandVerify, previous, err) }()

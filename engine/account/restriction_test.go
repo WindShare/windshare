@@ -45,7 +45,7 @@ func TestBlockedRegistrationChecksOriginalIssuance(t *testing.T) {
 			s := testService(t, cfg)
 			var err error
 			if mode == "verify" || mode == "lost reply" {
-				err = s.VerifyEmail(t.Context(), "code")
+				err = s.VerifyLatestEmailCode(t.Context(), "code")
 			} else {
 				err = s.ResumeRegistration(t.Context())
 			}
@@ -127,7 +127,7 @@ func TestBlockedUnissuedEmailRequiresFreshVerification(t *testing.T) {
 		return nil, nil
 	})
 	s := testService(t, cfg)
-	if err := s.VerifyEmail(t.Context(), "code"); DescribeFailure(err).Code != FailureAccountBlocked {
+	if err := s.VerifyLatestEmailCode(t.Context(), "code"); DescribeFailure(err).Code != FailureAccountBlocked {
 		t.Fatal(err)
 	}
 	err := s.ResumeRegistration(t.Context())
@@ -140,7 +140,7 @@ func TestBlockedUnissuedEmailRequiresFreshVerification(t *testing.T) {
 	if status, _ := s.Snapshot(); status.Recovery != RequestEmailCode {
 		t.Fatal("restart lost email recovery")
 	}
-	if err := s.VerifyEmail(t.Context(), "code"); err == nil || calls != 2 {
+	if err := s.VerifyLatestEmailCode(t.Context(), "code"); err == nil || calls != 2 {
 		t.Fatal("consumed code submitted again")
 	}
 	if _, err := s.RequestEmail(t.Context(), "person@example.test"); err != nil {
@@ -155,7 +155,7 @@ func TestBlockedUnissuedEmailRequiresFreshVerification(t *testing.T) {
 	if got := (&Source{share: share, address: "node"}).ReserveRegistrationAuthorization(); got.State != serviceauthority.AdmissionDenied {
 		t.Fatal("delivery cleared restriction")
 	}
-	if err := s.VerifyEmail(t.Context(), "new code"); err != nil {
+	if err := s.VerifyLatestEmailCode(t.Context(), "new code"); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := s.Snapshot(); status.State != Ready || calls != 4 {
@@ -235,7 +235,7 @@ func TestBlockedVerificationCanFinishSavingIssuedCredential(t *testing.T) {
 		return accountReply(t, http.StatusOK, issued), nil
 	})
 	s := testService(t, cfg)
-	err := s.VerifyEmail(t.Context(), "code")
+	err := s.VerifyLatestEmailCode(t.Context(), "code")
 	status, _ := s.Snapshot()
 	if remoteOutcome(err) != Confirmed || status.State != Denied || status.Recovery != ResumeRegistration || status.EmailCodePending {
 		t.Fatalf("lost confirmed issuance: %v state=%s next=%s", err, status.State, status.Recovery)

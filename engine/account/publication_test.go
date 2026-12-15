@@ -352,7 +352,7 @@ func publishedRegistrationReceipts(t *testing.T) (CommandFailure, CommandFailure
 	if !pending.EmailCodePending {
 		t.Fatalf("delivery not recognized on disk: %+v", delivery)
 	}
-	err = s.VerifyEmail(ctx, "code")
+	err = s.VerifyLatestEmailCode(ctx, "code")
 	active, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(err, active)
 	if active.State != Ready || active.Recovery != "" || calls != 2 {

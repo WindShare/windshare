@@ -66,7 +66,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 				return accountReply(t, http.StatusOK, issued), nil
 			})
 			s := testService(t, config)
-			err := s.VerifyEmail(ctx, "code")
+			err := s.VerifyLatestEmailCode(ctx, "code")
 			status, _ := s.Snapshot()
 			receipt := ResolveCommandFailure(err, status)
 			saved, loadErr := store.Load(t.Context())
@@ -233,7 +233,7 @@ func TestPendingRegistrationCheckFollowsOnlyTheSubmittedDelivery(t *testing.T) {
 			return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil
 		})
 		service := testService(t, config)
-		_ = service.VerifyEmail(ctx, "code")
+		_ = service.VerifyLatestEmailCode(ctx, "code")
 		_ = service.ResumeRegistration(ctx)
 		if err := service.ReloadSelection(ctx); err != nil {
 			t.Fatal(err)

@@ -35,7 +35,7 @@ func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
 		return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: Challenge{Mode: emailChallenge, ExpiresAt: now + 300}}), nil
 	})
 	service := testService(t, config)
-	err := service.VerifyEmail(t.Context(), "wrong")
+	err := service.VerifyLatestEmailCode(t.Context(), "wrong")
 	issue := DescribeFailure(err)
 	if !errors.Is(err, syscall.ENOSPC) || !errors.Is(err, errEmailCodeRejected) || issue.Code != FailureEmailCodeRejected || issue.Storage.Kind != StorageFull {
 		t.Fatalf("lost rejection or storage failure: %+v", issue)
@@ -46,7 +46,7 @@ func TestVerificationReplacementSurvivesFailedWrite(t *testing.T) {
 	if status, _ := service.Snapshot(); status.EmailCodePending {
 		t.Fatal("reload restored a replaced code")
 	}
-	if err := service.VerifyEmail(t.Context(), "old"); !errors.Is(err, errEmailRequired) || calls != 1 {
+	if err := service.VerifyLatestEmailCode(t.Context(), "old"); !errors.Is(err, errEmailRequired) || calls != 1 {
 		t.Fatalf("old code was reused: %v, calls=%d", err, calls)
 	}
 }
@@ -114,7 +114,7 @@ func TestUnsavedDeliveryBelongsToOneVerification(t *testing.T) {
 				if profile {
 					return s.ConfirmProfileEmail(t.Context(), before.Account, delivered.ID, "ok")
 				}
-				return s.VerifyEmail(t.Context(), "ok")
+				return s.VerifyLatestEmailCode(t.Context(), "ok")
 			}
 			if err := verify(); !errors.Is(err, syscall.ENOSPC) || calls != 1 || remoteOutcome(err) != NotSubmitted {
 				t.Fatalf("consumed a code with unavailable storage: %v, calls=%d", err, calls)

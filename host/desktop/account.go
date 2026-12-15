@@ -468,7 +468,7 @@ var directAccountHandlers = map[account.Operation]func(context.Context, accountS
 		return s.ConfirmProfileEmail(ctx, c.AccountID, c.Challenge, c.Code)
 	},
 	account.CommandVerify: func(ctx context.Context, s accountService, c accountCall) error {
-		return s.VerifyDelivery(ctx, c.DeliveryRevision, c.Code)
+		return s.VerifyEmailCodeForDelivery(ctx, c.DeliveryRevision, c.Code)
 	},
 	account.CommandRevoke: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.RevokeCredential(ctx, c.AccountID, c.revokeID)
@@ -487,6 +487,10 @@ func prepareAccountCommand(input AccountInput) func(context.Context, accountServ
 	switch action {
 	case account.CommandVerify:
 		if input.DeliveryRevision == 0 {
+			return nil
+		}
+	case account.CommandConfirmProfileEmail:
+		if input.AccountID == "" || input.Challenge == "" {
 			return nil
 		}
 	case account.CommandCompleteLogin, account.CommandCancelLogin:

@@ -158,11 +158,11 @@ func TestAccountFailureReceipts(t *testing.T) {
 	verifying.Store = &MemoryStore{record: pending}
 	waiting := testService(t, verifying)
 	response = accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: delivered})
-	check("mistyped_code", waiting, waiting.VerifyEmail(ctx, "wrong"))
+	check("mistyped_code", waiting, waiting.VerifyLatestEmailCode(ctx, "wrong"))
 	// The authority stops echoing the delivered challenge once the code is exhausted.
 	prompt := Challenge{Mode: emailChallenge, ExpiresAt: delivered.ExpiresAt}
 	response = accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt})
-	check("retired_code", waiting, waiting.VerifyEmail(ctx, "wrong"))
+	check("retired_code", waiting, waiting.VerifyLatestEmailCode(ctx, "wrong"))
 
 	delivered.ID = "replacement"
 	delivered.DeliveryRevision++
@@ -171,7 +171,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	response, requestErr = nil, context.DeadlineExceeded
-	check("verify_reply_lost", waiting, waiting.VerifyEmail(ctx, "code"))
+	check("verify_reply_lost", waiting, waiting.VerifyLatestEmailCode(ctx, "code"))
 	check("resume_reply_lost", waiting, waiting.ResumeRegistration(ctx))
 	// A second process cannot reuse a delivery that was only saved in memory.
 	reopened := testService(t, config)
