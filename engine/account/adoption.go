@@ -125,8 +125,8 @@ func (service *Service) adoptLocked(record Record) {
 	// A setup can move between work, email and no prompt without a new
 	// identity. Saving work during an explicit solve must keep its progress.
 	challenge := record.registrationChallenge()
-	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() &&
-		!(service.state == Registering && challenge.Mode == workChallenge)
+	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
+	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
 	service.record = record
 	if selectionChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.

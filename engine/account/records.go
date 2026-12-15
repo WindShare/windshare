@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -124,7 +125,7 @@ func (service *Service) updateRecord(ctx context.Context, apply func(Record) (Re
 		}
 		return next, err
 	})
-	if rejected == ErrSuperseded || rejected == errSetupChanged {
+	if errors.Is(rejected, ErrSuperseded) || errors.Is(rejected, errSetupChanged) {
 		// The store can discard its return value on rejection. Publish the
 		// observed record after the transaction, without a second disk read.
 		return service.publishSelection(observed, nil, nil), rejected
@@ -293,7 +294,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	if err != nil {
 		// Concurrent registration with the same setup secret can return
 		// the very credential already committed by another process.
-		if err == ErrSuperseded && purpose == sessionRegistration &&
+		if errors.Is(err, ErrSuperseded) && purpose == sessionRegistration &&
 			sameIdentity(record, issued) && service.validTicket(record) {
 			return nil
 		}
