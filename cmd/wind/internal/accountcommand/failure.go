@@ -17,17 +17,17 @@ func (message localMessage) Error() string { return string(message) }
 
 const (
 	requestCode  = "Run " + command.Name + " account email <address> to request a new code."
-	loginAgain   = "If you have a username, sign in again with " + command.Name + " account login <username>."
+	loginCommand = command.Name + " account login <username>"
 	checkAccount = "Run " + command.Name + " account status to check the active account."
 )
 
 var failureMessages = map[account.FailureCode]string{
 	account.FailureInvalidLogin:              "Check your username and password and try again.",
-	account.FailureInvalidDeviceCredential:   "This device's credential is invalid. " + loginAgain,
-	account.FailureCredentialRevoked:         "This device's credential was revoked. " + loginAgain,
+	account.FailureInvalidDeviceCredential:   "This device's credential is invalid.",
+	account.FailureCredentialRevoked:         "This device's credential was revoked.",
 	account.FailureAccountBlocked:            "This account is blocked from using the official relay.",
-	account.FailureUnknownAccount:            "The service does not recognize this account. " + checkAccount,
-	account.FailureCredentialOwner:           "That credential belongs to another account. " + checkAccount,
+	account.FailureUnknownAccount:            "The service does not recognize this account.",
+	account.FailureCredentialOwner:           "That credential belongs to another account.",
 	account.FailureUsernameTaken:             "This username is taken. Choose another.",
 	account.FailureEmailTaken:                "This email address is already linked to another account.",
 	account.FailureEmailRegistrationDisabled: "Email registration is currently disabled.",
@@ -52,40 +52,58 @@ func failureMessage(err error) string {
 	if message, ok := errors.AsType[localMessage](err); ok {
 		return message.Error()
 	}
-	code := account.CommandErrorCode(err)
-	switch code {
-	case account.FailureStorage:
-		return storageMessage(err)
-	case account.FailureUnreachable:
-		return connectionMessage(account.DescribeConnectionIssue(err))
-	case account.FailureServiceResponse:
-		if status, ok := errors.AsType[account.HTTPStatusError](err); ok {
-			return fmt.Sprintf("The account service returned HTTP %d. Try again later.", status)
-		}
-		return "The account service returned an invalid response. Try again later."
-	}
-
-	message := failureMessages[code]
-	if message == "" {
-		message = failureMessages[account.FailureOperation]
-	}
-	// An explicit refusal is still authoritative if updating the shared file fails.
-	if storage, ok := account.DescribeStorageFailure(err); ok {
-		message += " " + describeStorage(storage)
-	} else if code != account.FailureAccountChanged && errors.Is(err, account.ErrSuperseded) {
+	failure := account.DescribeFailure(err)
+	message := describeFailure(failure)
+	if failure.SelectionChanged {
 		message += " " + failureMessages[account.FailureAccountChanged]
+		return message
+	}
+	switch failure.Code {
+	case account.FailureInvalidDeviceCredential, account.FailureCredentialRevoked:
+		message += " If you have a username, sign in again with " + loginCommand + "."
+	case account.FailureUnknownAccount, account.FailureCredentialOwner:
+		message += " " + checkAccount
 	}
 	return message
 }
 
-func storageMessage(err error) string {
-	storage, _ := account.DescribeStorageFailure(err)
-	return describeStorage(storage)
+func describeFailure(failure account.Failure) string {
+	message := failureCause(failure)
+	if failure.Code != account.FailureStorage && failure.Storage.Kind != "" {
+		message += " " + describeStorage(failure.Storage)
+	}
+	return message
+}
+
+func failureCause(failure account.Failure) string {
+	switch failure.Code {
+	case account.FailureStorage:
+		return describeStorage(failure.Storage)
+	case account.FailureUnreachable:
+		return connectionMessage(failure.ConnectionIssue)
+	case account.FailureServiceResponse:
+		if failure.HTTPStatus != 0 {
+			return fmt.Sprintf("The account service returned HTTP %d. Try again later.", failure.HTTPStatus)
+		}
+		if failure.ResponseIssue == account.ResponseExpired {
+			return "The service returned an expired or not yet valid authorization. Check your system clock and retry."
+		}
+		return "The account service returned an invalid response. Try again later."
+	}
+
+	if message := failureMessages[failure.Code]; message != "" {
+		return message
+	}
+	return failureMessages[account.FailureOperation]
 }
 
 func describeStorage(storage account.StorageFailure) string {
 	var message string
 	switch storage.Kind {
+	case account.StorageLockTimeout:
+		message = "Timed out waiting for access to the local account file. Retry when other account operations finish."
+	case account.StorageTimeout:
+		message = "Access to the local account file timed out. Try again."
 	case account.StorageIssuerMismatch:
 		message = "The local account file belongs to another service. Keep the file and check your service configuration."
 	case account.StorageSignature:

@@ -37,7 +37,7 @@ type requestFailure struct{ cause error }
 
 func (failure *requestFailure) Unwrap() error { return failure.cause }
 func (failure *requestFailure) Error() string {
-	if issue := DescribeConnectionIssue(failure.cause); issue != "" {
+	if issue := describeConnectionIssue(failure.cause); issue != "" {
 		return "account request failed: " + string(issue)
 	}
 	return "account request failed"

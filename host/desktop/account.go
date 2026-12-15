@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine"
 	"github.com/windshare/windshare/engine/account"
@@ -27,15 +28,21 @@ type AccountInput struct {
 type AccountView struct {
 	ResetLocal          string            `json:"reset_local,omitempty"`
 	NicknameChangeLocal string            `json:"nickname_change_local,omitempty"`
+	StoragePath         string            `json:"storage_path,omitempty"`
 	Account             account.Snapshot  `json:"status"`
 	Operation           *AccountOperation `json:"operation,omitempty"`
 	ConfigFailure       *ConfigFailure    `json:"config_failure,omitempty"`
 }
 
 type AccountOperation struct {
-	ID    string   `json:"id"`
-	State string   `json:"state"`
-	Error *Failure `json:"error,omitempty"`
+	ID    string          `json:"id"`
+	State string          `json:"state"`
+	Error *AccountFailure `json:"error,omitempty"`
+}
+
+type AccountFailure struct {
+	account.Failure
+	ConfigFailure *ConfigFailure `json:"config_failure,omitempty"`
 }
 
 func (view *AccountView) busy() bool {
@@ -48,6 +55,7 @@ func accountViewEqual(left, right *AccountView) bool {
 	}
 	return left.ResetLocal == right.ResetLocal &&
 		left.NicknameChangeLocal == right.NicknameChangeLocal &&
+		left.StoragePath == right.StoragePath &&
 		left.Account.Equal(right.Account) &&
 		reflect.DeepEqual(left.Operation, right.Operation) &&
 		reflect.DeepEqual(left.ConfigFailure, right.ConfigFailure)
@@ -160,10 +168,14 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 		view.NicknameChangeLocal = time.Unix(at, 0).Local().Format("2006-01-02 15:04:05 MST")
 	}
 	view.ConfigFailure = nil
-	if status.State == account.StorageError && status.StorageErr != nil {
+	view.StoragePath = ""
+	if status.State == account.StorageError {
 		// Project only genuine sharing-configuration errors (such as empty
 		// WINDSHARE_CONFIG_FILE), never local .account.json storage PathErrors.
 		view.ConfigFailure = configFailure(string(account.FailureStorage), status.StorageErr)
+		if view.ConfigFailure == nil {
+			view.StoragePath = status.Failure.Storage.Path
+		}
 	}
 	view.Account.StorageErr = nil
 	a.accountView = &view
@@ -190,9 +202,9 @@ func (a *Application) watchAccount() {
 			case <-changed:
 			case requestID := <-a.accountReloads:
 				err := a.deps.accounts.ReloadSelection(a.lifetime)
-				a.deps.log("host.account_selection_reload_completed", map[string]string{
-					"request_id": requestID, "error": errorText(err),
-				})
+				fields := diagnostics.Fields{"request_id": diagnostics.Text(requestID)}
+				account.DescribeFailure(err).AddDiagnosticFields(fields)
+				a.deps.log("host.account_selection_reload_completed", fields)
 			}
 		}
 	})
@@ -285,15 +297,18 @@ func (a *Application) accountCommand(request Request) error {
 		a.syncAccountLocked()
 		result := &AccountOperation{ID: request.OperationID, State: "succeeded"}
 		if err != nil {
-			result.State, result.Error = "failed", failure(string(account.CommandErrorCode(err)), err)
+			issue := account.DescribeFailure(err)
+			result.State = "failed"
+			result.Error = &AccountFailure{Failure: issue, ConfigFailure: configFailure(string(issue.Code), err)}
 		}
 		a.accountView.Operation = result
-		fields := map[string]string{"operation_id": request.OperationID, "action": input.Action, "state": result.State}
+		fields := diagnostics.Fields{
+			"operation_id": diagnostics.Text(request.OperationID),
+			"action":       diagnostics.Text(input.Action),
+			"state":        diagnostics.Text(result.State),
+		}
 		if result.Error != nil {
-			fields["error_code"] = result.Error.Code
-			if storage, ok := account.DescribeStorageFailure(err); ok {
-				fields["storage_kind"] = string(storage.Kind)
-			}
+			result.Error.AddDiagnosticFields(fields)
 		}
 		a.deps.log("host.account_completed", fields)
 		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(input.Action))

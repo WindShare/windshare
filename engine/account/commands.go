@@ -126,7 +126,7 @@ func (service *Service) RequestEmail(ctx context.Context, email string) error {
 	}); err != nil {
 		return err
 	}
-	service.transition(previous, EmailRequired, "", time.Time{})
+	service.transition(previous, EmailRequired, Failure{}, time.Time{})
 	return nil
 }
 
@@ -142,6 +142,9 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 	previous, err := service.load(ctx)
 	if err != nil {
 		return err
+	}
+	if previous.Credential != nil {
+		return errAlreadyRegistered
 	}
 	if previous.Proof == nil || previous.Proof.Challenge.Mode != "email" || previous.Proof.Challenge.ID == "" {
 		return errEmailRequired
@@ -163,7 +166,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 			"next_mode":    diagnostics.Text(challenge.Mode),
 		})
 	}
-	service.transition(previous, challenge.requiredState(), "", time.Time{})
+	service.transition(previous, challenge.requiredState(), Failure{}, time.Time{})
 	if challenge.Mode == emailChallenge {
 		// A reply can cross the locally visible deadline while the authority still accepts the code.
 		if *challenge == proof.Challenge && challenge.hasEmailCode(service.config.Now()) {

@@ -59,7 +59,11 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 	if store.Path == "" {
 		return result, fmt.Errorf("%w: account storage path is empty", ErrInvalidState)
 	}
+	// Only a deadline before entry means lock contention. Once inside, a
+	// deadline belongs to the read or commit and must preserve that context.
+	var entered bool
 	err := statefile.WithLock(ctx, store.Path, func() error {
+		entered = true
 		previous, err := store.Load(ctx)
 		if err != nil {
 			return err
@@ -77,6 +81,9 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 		}
 		return statefile.Write(ctx, store.Path, data)
 	})
+	if !entered && errors.Is(err, context.DeadlineExceeded) {
+		return result, fmt.Errorf("%w: %w", errLockTimeout, err)
+	}
 	if errors.Is(err, os.ErrPermission) && !isLocalStoreError(err) {
 		return result, fmt.Errorf("%w: %w", errWriteDenied, err)
 	}

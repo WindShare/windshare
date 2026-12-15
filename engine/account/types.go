@@ -94,14 +94,16 @@ type Snapshot struct {
 	TicketExpires            time.Time                  `json:"ticket_expires,omitzero"`
 	RetryAt                  time.Time                  `json:"retry_at,omitzero"`
 	RegistrationPermille     uint16                     `json:"registration_permille,omitempty"`
-	Reason                   string                     `json:"reason,omitempty"`
-	StorageErr               error                      `json:"-"`
+	Failure                  Failure                    `json:"failure,omitzero"`
+	// An operator's custom policy label is only for the escaped local share renderer.
+	PolicyReason string `json:"-"`
+	StorageErr   error  `json:"-"`
 }
 
 // Equal reports whether two snapshots carry identical wire-visible state,
-// ignoring the non-serialized StorageErr so callers never pass error values to
-// reflect.DeepEqual.
+// excluding paths, operator-defined policy labels and underlying errors.
 func (s Snapshot) Equal(other Snapshot) bool {
+	s.Failure.Storage.Path, other.Failure.Storage.Path = "", ""
 	return s.Active == other.Active &&
 		s.State == other.State &&
 		s.EmailCodePending == other.EmailCodePending &&
@@ -118,7 +120,7 @@ func (s Snapshot) Equal(other Snapshot) bool {
 		s.TicketExpires.Equal(other.TicketExpires) &&
 		s.RetryAt.Equal(other.RetryAt) &&
 		s.RegistrationPermille == other.RegistrationPermille &&
-		s.Reason == other.Reason
+		s.Failure == other.Failure
 }
 
 type Credential struct {

@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,12 +16,13 @@ import (
 // These markers describe the failing I/O phase without turning transient
 // errors into persistent state corruption for the refresh scheduler.
 var (
-	errReadState = errors.New("could not read account state")
-	errSaveState = errors.New("could not save account state")
+	errLockTimeout = errors.New("timed out waiting for the account store")
+	errReadState   = errors.New("could not read account state")
+	errSaveState   = errors.New("could not save account state")
 )
 
 func storeFailure(phase, err error) error {
-	if isLocalStoreError(err) || errors.Is(err, errReadState) || errors.Is(err, errSaveState) || errors.Is(err, ErrSuperseded) {
+	if errors.Is(err, errLockTimeout) || isLocalStoreError(err) || errors.Is(err, errReadState) || errors.Is(err, errSaveState) || errors.Is(err, ErrSuperseded) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", phase, err)
@@ -29,6 +31,8 @@ func storeFailure(phase, err error) error {
 type StorageKind string
 
 const (
+	StorageLockTimeout    StorageKind = "lock_timeout"
+	StorageTimeout        StorageKind = "io_timeout"
 	StorageIssuerMismatch StorageKind = "issuer_mismatch"
 	StorageSignature      StorageKind = "signature_rejected"
 	StorageWrongType      StorageKind = "not_regular_file"
@@ -41,15 +45,18 @@ const (
 )
 
 type StorageFailure struct {
-	Kind StorageKind
-	Path string
+	Kind StorageKind `json:"kind"`
+	Path string      `json:"-"`
 }
 
-// DescribeStorageFailure exposes only a local path supplied by the store.
+// Only human-facing local clients should receive a filesystem path.
 // Network and authority errors can also contain nested filesystem errors.
-func DescribeStorageFailure(err error) (StorageFailure, bool) {
+func describeStorageFailure(err error) StorageFailure {
+	if errors.Is(err, errLockTimeout) {
+		return StorageFailure{Kind: StorageLockTimeout}
+	}
 	if !isLocalStoreError(err) && !errors.Is(err, errSaveState) && !errors.Is(err, errReadState) {
-		return StorageFailure{}, false
+		return StorageFailure{}
 	}
 	failure := StorageFailure{Kind: storageKind(err)}
 	if path, ok := errors.AsType[*fs.PathError](err); ok {
@@ -57,11 +64,13 @@ func DescribeStorageFailure(err error) (StorageFailure, bool) {
 	} else if link, ok := errors.AsType[*os.LinkError](err); ok {
 		failure.Path = link.New
 	}
-	return failure, true
+	return failure
 }
 
 func storageKind(err error) StorageKind {
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return StorageTimeout
 	case errors.Is(err, errIssuerMismatch):
 		return StorageIssuerMismatch
 	case errors.Is(err, serviceauthority.ErrSignature):

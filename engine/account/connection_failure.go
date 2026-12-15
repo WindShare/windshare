@@ -22,7 +22,7 @@ const (
 
 // Proxy and DNS operations can themselves time out or be refused. Report the
 // most specific failing step without exposing hosts, URLs or proxy credentials.
-func DescribeConnectionIssue(err error) ConnectionIssue {
+func describeConnectionIssue(err error) ConnectionIssue {
 	if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "proxyconnect" {
 		return ConnectionProxy
 	}

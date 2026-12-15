@@ -6,45 +6,10 @@ use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
 use windshare_ui::{Button, ButtonStyle, Icon, Input, Theme, Tone, column, row};
 
-fn account_failure_text(code: &str, page: AccountPage) -> Text {
-    if let Some(denial) = super::notice::denial_text(code) {
-        return denial;
-    }
-    match code {
-        "invalid_login_credentials" => Text::InvalidCredentials,
-        "email_registration_disabled" => Text::EmailRegistrationDisabled,
-        "email_required" => Text::AccountEmailNeeded,
-        "already_registered" => Text::AccountAlreadyRegistered,
-        "account_setup_changed" | "account_setup_expired" => Text::AccountSetupChanged,
-        "account_service_response" => Text::AccountResponseInvalid,
-        "username_taken" => Text::UsernameTaken,
-        "email_taken" => Text::EmailTaken,
-        "invalid_nickname" => Text::InvalidNickname,
-        "nickname_cooldown" => Text::NicknameInterval,
-        "invalid_email" => Text::InvalidEmail,
-        "unsupported_email" => Text::UnsupportedEmail,
-        "email_delivery_unavailable" => Text::EmailDeliveryUnavailable,
-        "account_denied" => Text::AccountDenied,
-        "email_code_incorrect" => Text::EmailCodeIncorrect,
-        "email_code_rejected" => Text::EmailCodeRejected,
-        "rate_limited" => Text::AccountRateLimited,
-        "invalid_account_input" => Text::InvalidAccountInput,
-        "account_service_unreachable" | "account_timeout" => Text::AccountUnavailable,
-        "account_storage_error" => Text::AccountStorageError,
-        _ if matches!(
-            page,
-            AccountPage::Registration | AccountPage::Email(EmailPurpose::Registration, _)
-        ) =>
-        {
-            Text::AccountRegistrationFailed
-        }
-        _ => Text::AccountOperationFailed,
-    }
-}
-
 pub(super) fn account_feedback_banner(
     feedback: Option<&Result<Text, AccountFormError>>,
     page: AccountPage,
+    view: &windshare_host::AccountView,
     theme: Theme,
     cx: &App,
 ) -> Option<gpui::Stateful<Div>> {
@@ -55,18 +20,10 @@ pub(super) fn account_feedback_banner(
         Err(AccountFormError::AccountChanged) => {
             (locale.text(Text::AccountChanged).to_owned(), Tone::Rose)
         }
-        Err(AccountFormError::Command(error)) => {
-            if error.config_failure.is_some() {
-                (locale.failure_message(error), Tone::Rose)
-            } else {
-                (
-                    locale
-                        .text(account_failure_text(&error.code, page))
-                        .to_owned(),
-                    Tone::Rose,
-                )
-            }
-        }
+        Err(AccountFormError::Command(error)) => (
+            super::failure::failure_message(error, page, view, locale),
+            Tone::Rose,
+        ),
     };
     Some(
         theme
@@ -90,8 +47,9 @@ impl Render for AccountDialog {
             AccountPage::Overview => self.overview_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
-        if let Some(banner) =
-            account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
+        if let Some(view) = self.view(cx)
+            && let Some(banner) =
+                account_feedback_banner(self.feedback.as_ref(), self.page(), view, theme, cx)
         {
             panel = panel.child(banner);
         }

@@ -266,7 +266,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 			service.mu.Lock()
 			service.adoptLocked(denied)
 			service.mu.Unlock()
-			service.transition(denied, Denied, denied.Denial, time.Time{})
+			service.transition(denied, Denied, denialFailure(denied.Denial), time.Time{})
 			service.emitIssuanceSupersededByDenial(denied, denied.Denial)
 		}
 		return err
@@ -279,7 +279,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	if !login {
 		if reason := service.memoryDenialLocked(previous, record); supersededByDenial(previous.Denial, reason) {
 			service.mu.Unlock()
-			service.transition(record, Denied, reason, time.Time{})
+			service.transition(record, Denied, denialFailure(reason), time.Time{})
 			service.emitIssuanceSupersededByDenial(record, reason)
 			return &fault{Kind: "denied", Reason: reason}
 		}
@@ -287,7 +287,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	service.issuedLocked(record)
 	next := service.ticketRefreshAt(record, service.config.Now(), service.accountViews != 0)
 	service.mu.Unlock()
-	service.transition(record, Ready, "", next)
+	service.transition(record, Ready, Failure{}, next)
 	service.emitTicketIssued(record, response.ExpiresAt, login)
 	return nil
 }
@@ -296,7 +296,7 @@ func (service *Service) emitIssuanceSupersededByDenial(record Record, reason str
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{"reason": diagnostics.Text(reason)}
+	fields := diagnostics.Fields{"reason": diagnostics.Text(string(denialCode(reason)))}
 	credentialFields(fields, record.Credential)
 	service.emitDiagnostic("account_issuance_superseded_by_denial", fields)
 }

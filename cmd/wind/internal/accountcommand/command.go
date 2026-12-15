@@ -305,7 +305,7 @@ func (runner Runner) register(ctx context.Context) error {
 
 func requireAccount(snapshot account.Snapshot) error {
 	if snapshot.State == account.StorageError {
-		return localMessage(storageMessage(snapshot.StorageErr))
+		return localMessage(Describe(snapshot))
 	}
 	if snapshot.Account == "" {
 		return localMessage("account setup is still pending")

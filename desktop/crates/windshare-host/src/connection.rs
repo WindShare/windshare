@@ -407,7 +407,7 @@ fn apply_command_error(
             ) {
                 draft.write().account_request = crate::AccountRequest::Failed {
                     id: operation_id,
-                    error,
+                    error: error.into(),
                 };
             }
         }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -33,7 +34,7 @@ type Service struct {
 	credentialDenials    map[[16]byte]string
 	accountDenials       map[[16]byte]string
 	state                State
-	reason               string
+	issue                Failure
 	storageErr           error
 	registrationPermille uint16
 	retryAt              time.Time
@@ -85,10 +86,11 @@ func New(config Config) (*Service, error) {
 	cancelCache()
 	service.mu.Lock()
 	if err != nil {
+		service.issue = DescribeFailure(err)
 		if isLocalStoreError(err) {
-			service.state, service.reason, service.storageErr = StorageError, err.Error(), err
+			service.state, service.storageErr = StorageError, err
 		} else {
-			service.state, service.reason, service.storageErr = Unavailable, err.Error(), nil
+			service.state = Unavailable
 		}
 	} else {
 		service.adoptLocked(record)
@@ -118,7 +120,11 @@ func (service *Service) lockOperation(ctx context.Context) error {
 // The local gate orders store reads and writes with their in-memory projections
 // without making share creation wait for a remote account operation.
 func (service *Service) lockLocal(ctx context.Context) error {
-	return acquire(ctx, service.local)
+	err := acquire(ctx, service.local)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", errLockTimeout, err)
+	}
+	return err
 }
 
 func acquire(ctx context.Context, gate chan<- struct{}) error {
@@ -182,7 +188,10 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	value := Snapshot{Active: service.refreshDemandLocked().active(), State: service.state, Allowance: allowance,
 		RemainingBytes: remainingBytes, RemainingPrioritySeconds: remainingPrioritySeconds, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
-		RegistrationPermille: service.registrationPermille, Reason: service.reason, StorageErr: service.storageErr}
+		RegistrationPermille: service.registrationPermille, Failure: service.issue, StorageErr: service.storageErr}
+	if value.State == Denied && value.Failure.Code == FailureDenied {
+		value.PolicyReason = service.record.Denial
+	}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
 	if proof := service.record.Proof; proof != nil {
 		value.EmailCodePending = proof.Challenge.hasEmailCode(now)
@@ -216,7 +225,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	return value, service.changed
 }
 
-func (service *Service) transition(record Record, state State, reason string, retry time.Time) {
+func (service *Service) transition(record Record, state State, issue Failure, retry time.Time) {
 	service.mu.Lock()
 	// A local read can adopt a new selection while an authority request is in flight.
 	if !sameIdentity(service.record, record) || service.state == StorageError {
@@ -229,17 +238,22 @@ func (service *Service) transition(record Record, state State, reason string, re
 		return
 	}
 	previous := service.state
-	if service.record.Denial != "" {
-		state, reason = Denied, service.record.Denial
+	if reason := service.record.Denial; reason != "" {
+		// A failed retry must not attach unrelated transport details to a
+		// previous refusal. A fresh refusal can also carry a failed write.
+		if state != Denied || issue.Code != denialCode(reason) {
+			issue = denialFailure(reason)
+		}
+		state = Denied
 	}
-	service.state, service.reason, service.retryAt = state, reason, retry
+	service.state, service.issue, service.retryAt = state, issue, retry
 	if state != Registering {
 		service.registrationPermille = 0
 	}
 	service.notifyLocked()
 	service.mu.Unlock()
 	if previous != state {
-		service.emitStateChanged(previous, state, reason, retry, record.Credential)
+		service.emitStateChanged(previous, state, issue, retry, record.Credential)
 	}
 }
 
@@ -247,7 +261,7 @@ func (service *Service) emitDiagnostic(name string, fields diagnostics.Fields) {
 	service.config.Diagnostics.Emit(diagnostics.New(name, fields).At(service.config.Now()))
 }
 
-func (service *Service) emitStateChanged(from, to State, reason string, retry time.Time, credential *Credential) {
+func (service *Service) emitStateChanged(from, to State, issue Failure, retry time.Time, credential *Credential) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
@@ -255,9 +269,7 @@ func (service *Service) emitStateChanged(from, to State, reason string, retry ti
 		"from": diagnostics.Text(string(from)),
 		"to":   diagnostics.Text(string(to)),
 	}
-	if reason != "" {
-		fields["reason"] = diagnostics.Text(reason)
-	}
+	issue.AddDiagnosticFields(fields)
 	timestampField(fields, "retry_at", retry)
 	credentialFields(fields, credential)
 	service.emitDiagnostic("account_state_changed", fields)

@@ -1,5 +1,6 @@
 mod dialog;
 mod dialog_view;
+mod failure;
 mod host;
 mod notice;
 mod registration;
@@ -11,7 +12,10 @@ pub use dialog::{
 pub use notice::account_status_summary;
 
 use crate::localization::Text;
-use windshare_host::{AccountAction, AccountRequest, AccountState, AccountView, Failure, Model};
+use windshare_host::{
+    AccountAction, AccountFailure, AccountFailureCode, AccountRequest, AccountState, AccountView,
+    Model,
+};
 
 #[cfg(test)]
 #[path = "account_tests.rs"]
@@ -161,12 +165,12 @@ impl AccountPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountFormError {
     AccountChanged,
-    Command(Failure),
+    Command(AccountFailure),
 }
 
-impl From<Failure> for AccountFormError {
-    fn from(error: Failure) -> Self {
-        if error.code == "account_changed" {
+impl From<AccountFailure> for AccountFormError {
+    fn from(error: AccountFailure) -> Self {
+        if error.code == AccountFailureCode::AccountChanged {
             Self::AccountChanged
         } else {
             Self::Command(error)

@@ -1,5 +1,5 @@
 use super::{
-    AccountPage, EmailPurpose, account_status_summary, can_register_account,
+    AccountFormError, AccountPage, EmailPurpose, account_status_summary, can_register_account,
     dialog_view::account_feedback_banner, registration::registration_panel_view,
 };
 use crate::{
@@ -188,14 +188,20 @@ impl Desktop {
         if view.status.account.is_empty() {
             return self.account_onboarding_page(theme, view, cx);
         }
-        let feedback = self.account_inline_feedback(cx);
+        // The allowance card already describes a persistent refusal. A receipt
+        // with additional context (such as a failed save) still needs an alert.
+        let feedback = self.account_inline_feedback(cx).filter(|result| {
+            !matches!(result, Err(AccountFormError::Command(issue))
+                if matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
+                    && view.status.failure.as_ref() == Some(issue))
+        });
         column()
             .gap(px(SECTION_GAP))
             .child(self.account_identity_card(theme, view, cx))
             .child(self.account_allowance_card(theme, view, cx))
             .child(self.account_security_card(theme, view, cx))
             .when_some(
-                account_feedback_banner(feedback.as_ref(), AccountPage::Overview, theme, cx),
+                account_feedback_banner(feedback.as_ref(), AccountPage::Overview, view, theme, cx),
                 gpui::ParentElement::child,
             )
     }
@@ -231,21 +237,13 @@ impl Desktop {
                 .child(theme.heading(locale.text(Text::Account), 18.))
                 .child(theme.badge(locale.text(badge_label), badge_tone)),
         );
-        if let Some(failure) = view.config_failure.as_deref() {
-            details = details.child(
-                theme
-                    .caption(locale.config_failure_error(failure))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-        } else {
-            details = details.child(
-                theme
-                    .caption(locale.text(Text::AccountStorageError))
-                    .text_color(Tone::Rose.text(theme)),
-            );
-            if !view.status.reason.is_empty() {
-                details = details.child(theme.caption(view.status.reason.clone()));
-            }
+        details = details.child(
+            theme
+                .caption(account_status_summary(view, locale))
+                .text_color(Tone::Rose.text(theme)),
+        );
+        if !view.storage_path.is_empty() {
+            details = details.child(theme.caption(view.storage_path.clone()));
         }
         let mut card = theme
             .card()
@@ -359,6 +357,7 @@ impl Desktop {
                     account_feedback_banner(
                         feedback.as_ref(),
                         AccountPage::Registration,
+                        view,
                         theme,
                         cx,
                     ),

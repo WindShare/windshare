@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime};
 pub struct AccountView {
     pub status: AccountStatus,
     #[serde(default)]
+    pub storage_path: String,
+    #[serde(default)]
     pub reset_local: String,
     #[serde(default)]
     pub nickname_change_local: String,
@@ -67,7 +69,7 @@ pub struct AccountOperation {
 pub enum AccountOutcome {
     Running,
     Succeeded,
-    Failed { error: Failure },
+    Failed { error: AccountFailure },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -92,7 +94,7 @@ pub struct AccountStatus {
     #[serde(default)]
     pub reset_at: String,
     #[serde(default)]
-    pub reason: String,
+    pub failure: Option<AccountFailure>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -176,6 +178,90 @@ impl AccountAction {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct AccountFailure {
+    pub code: AccountFailureCode,
+    pub storage: Option<AccountStorageFailure>,
+    pub config_failure: Option<Box<ConfigFailure>>,
+    #[serde(default)]
+    pub selection_changed: bool,
+}
+
+impl AccountFailure {
+    pub const fn new(code: AccountFailureCode) -> Self {
+        Self {
+            code,
+            storage: None,
+            config_failure: None,
+            selection_changed: false,
+        }
+    }
+}
+
+// Local dispatch rejections have no authority decision. The transport message
+// can contain implementation details and is never a recovery instruction.
+impl From<Failure> for AccountFailure {
+    fn from(error: Failure) -> Self {
+        Self {
+            config_failure: error.config_failure,
+            ..Self::new(AccountFailureCode::Other)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountFailureCode {
+    InvalidLoginCredentials,
+    InvalidDeviceCredential,
+    AccountBlocked,
+    CredentialRevoked,
+    UnknownAccount,
+    CredentialOwner,
+    AccountDenied,
+    AccountChanged,
+    AccountStorageError,
+    AccountServiceUnreachable,
+    AccountServiceResponse,
+    InvalidAccountInput,
+    UsernameTaken,
+    EmailTaken,
+    EmailRegistrationDisabled,
+    EmailCodeIncorrect,
+    EmailCodeRejected,
+    EmailRequired,
+    AlreadyRegistered,
+    AccountSetupChanged,
+    AccountSetupExpired,
+    RateLimited,
+    InvalidNickname,
+    NicknameCooldown,
+    InvalidEmail,
+    UnsupportedEmail,
+    EmailDeliveryUnavailable,
+    AccountTimeout,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountStorageFailure {
+    IssuerMismatch,
+    SignatureRejected,
+    NotRegularFile,
+    InvalidContents,
+    ReadDenied,
+    WriteDenied,
+    DiskFull,
+    ReadFailed,
+    WriteFailed,
+    LockTimeout,
+    IoTimeout,
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AccountRequest {
     #[default]
@@ -189,7 +275,7 @@ pub enum AccountRequest {
     },
     Failed {
         id: String,
-        error: Failure,
+        error: AccountFailure,
     },
 }
 
@@ -265,3 +351,7 @@ impl AccountCommand {
         self.kind().as_str()
     }
 }
+
+#[cfg(test)]
+#[path = "account_tests.rs"]
+mod tests;

@@ -16,8 +16,9 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
             remaining_bytes: 0,
             remaining_priority_seconds: 0,
             reset_at: String::new(),
-            reason: String::new(),
+            failure: None,
         },
+        storage_path: String::new(),
         reset_local: String::new(),
         nickname_change_local: String::new(),
         operation: None,
@@ -31,10 +32,6 @@ fn model_with(account: &str, state: AccountState, request: AccountRequest) -> Mo
         account_request: request,
         ..Model::default()
     }
-}
-
-fn failure(code: &str, message: &str) -> Failure {
-    Failure::new(code, message)
 }
 
 #[test]
@@ -54,7 +51,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:1".into(),
-            error: failure("account_service_unreachable", "unreachable"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
 
@@ -81,7 +78,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
     assert_eq!(state.enter_settings(&failed), Some("account:1"));
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.code == "account_service_unreachable"
+        Some(Err(AccountFormError::Command(ref err))) if err.code == AccountFailureCode::AccountServiceUnreachable
     ));
 
     // Leaving after viewing clears the settled error so it does not resurface.
@@ -108,7 +105,7 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:2".into(),
-            error: failure("rate_limited", "slow down"),
+            error: AccountFailure::new(AccountFailureCode::RateLimited),
         },
     );
 
@@ -128,7 +125,7 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
     assert!(state.inline_feedback(&pending).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.code == "rate_limited"
+        Some(Err(AccountFormError::Command(ref err))) if err.code == AccountFailureCode::RateLimited
     ));
 }
 
@@ -152,7 +149,7 @@ fn non_registration_modal_requests_never_pollute_account_settings() {
             AccountState::RegistrationRequired,
             AccountRequest::Failed {
                 id: "account:3".into(),
-                error: failure("username_taken", "taken"),
+                error: AccountFailure::new(AccountFailureCode::UsernameTaken),
             },
         );
 
@@ -172,7 +169,7 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:4".into(),
-            error: failure("rate_limited", "already shown in dialog"),
+            error: AccountFailure::new(AccountFailureCode::RateLimited),
         },
     );
     let mut state = AccountSettingsState::default();
@@ -189,14 +186,14 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
         AccountState::TemporarilyUnavailable,
         AccountRequest::Failed {
             id: "account:5".into(),
-            error: failure("account_service_unreachable", "offline"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
     state.track_refresh(Some("account:5".into()));
     assert_eq!(state.observe_overlay_dismissed(&failed_refresh, true), None);
     assert!(matches!(
         state.inline_feedback(&failed_refresh),
-        Some(Err(AccountFormError::Command(ref err))) if err.code == "account_service_unreachable"
+        Some(Err(AccountFormError::Command(ref err))) if err.code == AccountFailureCode::AccountServiceUnreachable
     ));
 }
 
@@ -207,7 +204,7 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
         AccountState::Ready,
         AccountRequest::Failed {
             id: "account:6".into(),
-            error: failure("account_service_unreachable", "old registration error"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
     let mut state = AccountSettingsState::BackgroundRegistration("account:6".into());
@@ -231,7 +228,7 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:7".into(),
-            error: failure("account_service_unreachable", "offline"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
     let refresh = AccountSettingsState::Refresh("account:7".into());
@@ -282,7 +279,7 @@ fn reopening_registration_modal_consumes_unseen_background_failure_once() {
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:10".into(),
-            error: failure("account_service_unreachable", "unreachable"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
 
@@ -302,7 +299,9 @@ fn reopening_registration_modal_consumes_unseen_background_failure_once() {
         handoff,
         Some(RegistrationFailureHandoff {
             request_id: "account:10".into(),
-            error: AccountFormError::Command(failure("account_service_unreachable", "unreachable")),
+            error: AccountFormError::Command(AccountFailure::new(
+                AccountFailureCode::AccountServiceUnreachable
+            )),
         })
     );
     assert_eq!(state, AccountSettingsState::Idle);
@@ -355,7 +354,7 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
         AccountState::RegistrationRequired,
         AccountRequest::Failed {
             id: "account:12".into(),
-            error: failure("rate_limited", "slow down"),
+            error: AccountFailure::new(AccountFailureCode::RateLimited),
         },
     );
 
@@ -405,7 +404,7 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
         AccountState::TemporarilyUnavailable,
         AccountRequest::Failed {
             id: "account:14".into(),
-            error: failure("account_service_unreachable", "offline"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
     let mut viewed_refresh = AccountSettingsState::Refresh("account:14".into());
@@ -423,7 +422,7 @@ fn reopening_registration_modal_drops_background_failure_after_external_login() 
         AccountState::Ready,
         AccountRequest::Failed {
             id: "account:15".into(),
-            error: failure("account_service_unreachable", "stale"),
+            error: AccountFailure::new(AccountFailureCode::AccountServiceUnreachable),
         },
     );
     let mut state = AccountSettingsState::BackgroundRegistration("account:15".into());

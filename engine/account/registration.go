@@ -55,12 +55,15 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			service.mu.Lock()
 			monitor := service.accountViews != 0
 			service.mu.Unlock()
-			service.transition(record, Ready, "", service.ticketRefreshAt(record, service.config.Now(), monitor))
+			service.transition(record, Ready, Failure{}, service.ticketRefreshAt(record, service.config.Now(), monitor))
 			return nil
 		}
-		return ErrSuperseded
+		if record.Denial != "" {
+			return &fault{Kind: "denied", Reason: record.Denial}
+		}
+		return errAlreadyRegistered
 	}
-	service.transition(record, Registering, "", time.Time{})
+	service.transition(record, Registering, Failure{}, time.Time{})
 	defer func() {
 		if err != nil {
 			var challengeID string
@@ -74,7 +77,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 				service.mu.Unlock()
 				return
 			}
-			service.transition(record, RegistrationRequired, "", time.Time{})
+			service.transition(record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
 	record.Proof, err = service.pendingRegistration(ctx, record)
@@ -83,7 +86,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	}
 	proof := *record.Proof
 	if proof.Challenge.Mode == emailChallenge {
-		service.transition(record, EmailRequired, "", time.Time{})
+		service.transition(record, EmailRequired, Failure{}, time.Time{})
 		return nil
 	}
 	if !proof.Challenge.validWork() {
@@ -108,7 +111,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		return err
 	}
 	if challenge.Mode == emailChallenge {
-		service.transition(record, EmailRequired, "", time.Time{})
+		service.transition(record, EmailRequired, Failure{}, time.Time{})
 		return nil
 	}
 	// A changed policy or source can invalidate completed work. Let the user retry
@@ -176,7 +179,7 @@ func (service *Service) emitRegistrationFailed(challengeID string, err error) {
 		return
 	}
 	fields := diagnostics.Fields{}
-	commandFailureFields(fields, err)
+	DescribeFailure(err).AddDiagnosticFields(fields)
 	if challengeID != "" {
 		fields["challenge_id"] = diagnostics.Text(challengeID)
 	}

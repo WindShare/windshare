@@ -138,13 +138,12 @@ impl Desktop {
             .gap(px(20.))
             .child(theme.heading(locale.text(Text::SetupNeedsAttention), 24.))
             .child(theme.label(share.display_name(), 16.));
-        if let Some(failure) = view.config_failure.as_deref() {
-            card = card.child(theme.caption(locale.config_failure_error(failure)));
-        } else {
+        card = card.child(theme.caption(crate::account::account_status_summary(view, locale)));
+        if !view.storage_path.is_empty() {
+            card = card.child(theme.caption(view.storage_path.clone()));
+        }
+        if !empty_env {
             card = card.child(theme.caption(locale.text(Text::OfficialAccountStorageError)));
-            if !view.status.reason.is_empty() {
-                card = card.child(theme.caption(view.status.reason.clone()));
-            }
         }
         let mut actions = row().gap(px(10.)).flex_wrap();
         if !empty_env {

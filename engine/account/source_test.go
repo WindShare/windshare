@@ -334,7 +334,7 @@ func TestCorruptOrUnreadableAccountStoreRequiresActionWithoutAnonymousFallback(t
 
 			service := testService(t, config)
 			service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
-			if snapshot, _ := service.Snapshot(); snapshot.State != StorageError || snapshot.Reason == "" {
+			if snapshot, _ := service.Snapshot(); snapshot.State != StorageError || snapshot.Failure.Code != FailureStorage {
 				t.Fatalf("startup snapshot = %+v, want storage_error", snapshot)
 			}
 
@@ -345,8 +345,8 @@ func TestCorruptOrUnreadableAccountStoreRequiresActionWithoutAnonymousFallback(t
 			if got.State != serviceauthority.AdmissionUserActionRequired || got.Bearer != "" || got.Changed == nil || !isLocalStoreError(got.Cause) {
 				t.Fatalf("corrupt store authorization = %+v, want user_action_required without anonymous fallback", got)
 			}
-			if code := CommandErrorCode(got.Cause); code != "account_storage_error" {
-				t.Fatalf("CommandErrorCode = %q, want account_storage_error", code)
+			if code := DescribeFailure(got.Cause).Code; code != "account_storage_error" {
+				t.Fatalf("DescribeFailure code = %q, want account_storage_error", code)
 			}
 
 			if err := os.RemoveAll(path); err != nil {

@@ -2,6 +2,11 @@ package desktop
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -260,5 +265,53 @@ func TestAccountViewResetLocalRequiresFreshReadyAllowance(t *testing.T) {
 				t.Fatalf("ResetLocal = %q, want %q", got, tc.wantReset)
 			}
 		})
+	}
+}
+
+type readOnlyAccount struct{}
+
+func (readOnlyAccount) Load(context.Context) (account.Record, error) {
+	return account.Record{Credential: &account.Credential{Account: [16]byte{1}, ID: [16]byte{2}}}, nil
+}
+
+func (readOnlyAccount) Update(context.Context, func(account.Record) (account.Record, error)) (account.Record, error) {
+	return account.Record{}, &fs.PathError{Op: "open", Path: "private.account.json.lock", Err: fs.ErrPermission}
+}
+
+type revokedAccountClient struct{}
+
+func (revokedAccountClient) Do(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{"kind":"denied","reason":"credential_revoked"}`))}, nil
+}
+
+func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
+	service, err := account.New(account.Config{
+		URL: "https://account.invalid", Root: [32]byte{1}, Store: readOnlyAccount{}, Client: revokedAccountClient{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	app := newApplication("test", dependencies{
+		accounts: service, log: func(string, any) {}, close: func(context.Context) error { return nil },
+	})
+	defer func() { _ = app.close() }()
+	req := Request{ID: "transport", OperationID: "refresh", Command: "account", Account: &AccountInput{Action: "refresh"}}
+	if result := app.execute(req); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	app.work.Wait()
+	view := app.snapshot().Account
+	if view.Account.State != account.Denied || view.Account.Failure.Code != account.FailureCredentialRevoked {
+		t.Fatalf("denial did not survive a failed write: %+v", view.Account)
+	}
+	data, err := json.Marshal(view.Operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt AccountOperation
+	if err := json.Unmarshal(data, &receipt); err != nil || receipt.Error == nil || receipt.Error.Code != account.FailureCredentialRevoked ||
+		receipt.Error.Storage.Kind != account.StorageWriteDenied || strings.Contains(string(data), "private.account.json") {
+		t.Fatalf("unexpected receipt: %s (%v)", data, err)
 	}
 }

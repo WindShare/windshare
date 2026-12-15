@@ -129,8 +129,8 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	schedule.storeFailures = 0
 	if !demand.setup && record.Credential == nil {
 		if !schedule.next.IsZero() {
-			state, reason := service.cachedState(record)
-			service.transition(record, state, reason, time.Time{})
+			state, issue := service.cachedState(record)
+			service.transition(record, state, issue, time.Time{})
 		}
 		*schedule = refreshSchedule{retry: MinimumRetry}
 		return
@@ -147,7 +147,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 		return
 	}
 	if record.Credential != nil && record.Denial == "" && !service.validTicket(record) {
-		service.transition(record, Refreshing, "", time.Time{})
+		service.transition(record, Refreshing, Failure{}, time.Time{})
 	}
 	_, err = service.refreshRecord(ctx, record)
 	service.scheduleNextRefresh(schedule, record, err)
@@ -224,7 +224,7 @@ func (service *Service) observeRefresh(schedule *refreshSchedule, record Record,
 	if recordChanged {
 		if next.After(now) {
 			schedule.next, schedule.backoffUntil, schedule.retry = next, time.Time{}, MinimumRetry
-			service.transition(record, Ready, "", next)
+			service.transition(record, Ready, Failure{}, next)
 			if service.config.Diagnostics.Enabled() {
 				fields := diagnostics.Fields{}
 				credentialFields(fields, record.Credential)
@@ -277,31 +277,33 @@ func (service *Service) ticketRefreshAt(record Record, now time.Time, monitor bo
 
 // RefreshOnce runs one explicit attempt without activating background maintenance.
 // A usable cached ticket can coexist with an unfinished or failed attempt.
-func (service *Service) RefreshOnce(ctx context.Context) (RefreshOutcome, error) {
+func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome, err error) {
 	if service == nil {
 		return "", ErrNotConfigured
 	}
 	// Bound the wait for the operation and the store as well as the request.
 	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
+	var record Record
+	if service.config.Diagnostics.Enabled() {
+		// Waiting for another command or opening the store can exhaust the
+		// same deadline as the request. Account for every explicit attempt.
+		defer func() {
+			fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
+			credentialFields(fields, record.Credential)
+			DescribeFailure(err).AddDiagnosticFields(fields)
+			service.emitDiagnostic("account_refresh_attempt_completed", fields)
+		}()
+	}
 	if err := service.lockOperation(ctx); err != nil {
 		return "", err
 	}
 	defer func() { <-service.operation }()
-	record, err := service.syncRecord(ctx)
+	record, err = service.syncRecord(ctx)
 	if err != nil {
 		return "", err
 	}
-	outcome, err := service.refreshRecord(ctx, record)
-	if service.config.Diagnostics.Enabled() {
-		fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
-		credentialFields(fields, record.Credential)
-		if err != nil {
-			commandFailureFields(fields, err)
-		}
-		service.emitDiagnostic("account_refresh_attempt_completed", fields)
-	}
-	return outcome, err
+	return service.refreshRecord(ctx, record)
 }
 
 func (service *Service) syncRecord(ctx context.Context) (Record, error) {
@@ -332,7 +334,7 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 		return RefreshSucceeded, nil
 	}
 	state := proof.Challenge.requiredState()
-	service.transition(record, state, "", time.Time{})
+	service.transition(record, state, Failure{}, time.Time{})
 	if record.Denial != "" {
 		return "", &fault{Kind: "denied", Reason: record.Denial}
 	}
@@ -399,15 +401,11 @@ func (service *Service) updateProof(ctx context.Context, previous Record, update
 
 func (service *Service) failure(record Record, err error, delay time.Duration) time.Duration {
 	state := Unavailable
-	reason := err.Error()
-	if remote, ok := errors.AsType[*fault](err); ok {
-		reason = remote.Reason
-		if remote.Kind == "denied" {
-			state, delay = Denied, MaximumRetry
-		}
+	if remote, ok := errors.AsType[*fault](err); ok && remote.Kind == "denied" {
+		state, delay = Denied, MaximumRetry
 	}
 	delay = rateLimitDelay(delay, err)
-	service.transition(record, state, reason, service.config.Now().Add(delay))
+	service.transition(record, state, DescribeFailure(err), service.config.Now().Add(delay))
 	return delay
 }
 

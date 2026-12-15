@@ -15,8 +15,11 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
+	"github.com/windshare/windshare/engine/internal/statefile"
 )
 
 func TestDenialRecoveryUsesKnownAccountReasons(t *testing.T) {
@@ -32,7 +35,7 @@ func TestDenialRecoveryUsesKnownAccountReasons(t *testing.T) {
 	} {
 		refusal := &fault{Kind: "denied", Reason: reason}
 		for _, err := range []error{refusal, errors.Join(refusal, errWriteDenied)} {
-			if got := CommandErrorCode(err); got != want {
+			if got := DescribeFailure(err).Code; got != want {
 				t.Errorf("denial %q = %q, want %q", reason, got, want)
 			}
 		}
@@ -53,7 +56,7 @@ func TestStorageFailurePreservesSourceAndRecovery(t *testing.T) {
 		{corrupt, StorageInvalid}, {dir, StorageWrongType},
 	} {
 		_, err := test.store.Load(t.Context())
-		if got, ok := DescribeStorageFailure(err); !ok || got.Kind != test.want || got.Path != test.store.Path {
+		if got := DescribeFailure(err).Storage; got.Kind != test.want || got.Path != test.store.Path {
 			t.Fatalf("load %v: %v (%v)", test.store, got, err)
 		}
 	}
@@ -69,13 +72,13 @@ func TestStorageFailurePreservesSourceAndRecovery(t *testing.T) {
 		{storeFailure(errReadState, errors.New("temporary")), StorageReadFailed},
 		{storeFailure(errSaveState, errors.New("temporary")), StorageWriteFailed},
 	} {
-		got, ok := DescribeStorageFailure(test.err)
-		if !ok || got.Kind != test.want || got.Path != "" || CommandErrorCode(test.err) != FailureStorage {
+		got := DescribeFailure(test.err).Storage
+		if got.Kind != test.want || got.Path != "" || DescribeFailure(test.err).Code != FailureStorage {
 			t.Errorf("%v described as %+v, want %v", test.err, got, test.want)
 		}
 	}
 	for _, err := range []error{serviceauthority.ErrSignature, ErrSuperseded, &url.Error{Err: &fs.PathError{Path: path, Err: fs.ErrPermission}}} {
-		if got, ok := DescribeStorageFailure(err); ok {
+		if got := DescribeFailure(err).Storage; got.Kind != "" {
 			t.Errorf("misidentified %v as storage %+v", err, got)
 		}
 	}
@@ -101,7 +104,7 @@ func TestSetupRejectsUnverifiedStoredCertificatesBeforeUpdating(t *testing.T) {
 		func(ctx context.Context) error { return service.RequestEmail(ctx, "alice@example.test") },
 	} {
 		err := operation(t.Context())
-		if storage, ok := DescribeStorageFailure(err); !ok || storage.Kind != StorageSignature {
+		if storage := DescribeFailure(err).Storage; storage.Kind != StorageSignature {
 			t.Fatalf("setup accepted invalid local signature: %v", err)
 		}
 		got, err := store.Load(t.Context())
@@ -127,8 +130,72 @@ func TestAccountConnectionIssue(t *testing.T) {
 		{errors.New("unknown"), ""},
 	} {
 		err := &url.Error{Op: "Post", URL: "https://account.invalid", Err: test.err}
-		if got := DescribeConnectionIssue(err); got != test.want || CommandErrorCode(err) != FailureUnreachable {
+		if got := DescribeFailure(err).ConnectionIssue; got != test.want || DescribeFailure(err).Code != FailureUnreachable {
 			t.Errorf("%T classified as %q, want %q", test.err, got, test.want)
+		}
+	}
+}
+
+func TestStoreTimeoutPreservesTheFailingStage(t *testing.T) {
+	store := FileStore{Path: filepath.Join(t.TempDir(), "account.json")}
+	config, _ := accountFixture(t)
+	stream, err := diagnostics.NewStream(16, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Store, config.Diagnostics = store, stream.Sink()
+	service := testService(t, config)
+	err = statefile.WithLock(t.Context(), store.Path, func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		_, err := service.RefreshOnce(ctx)
+		return err
+	})
+	service.Close()
+	var attempts int
+	for _, event := range drainDiagnostics(stream) {
+		if event.Name() == "account_refresh_attempt_completed" {
+			attempts++
+			if got := event.Payload().Get("storage_kind").Text(); got != string(StorageLockTimeout) {
+				t.Fatalf("unexpected lock diagnostic: %s", event.Payload().Text())
+			}
+		}
+	}
+	if attempts != 1 {
+		t.Fatalf("got %d completion events for one refresh", attempts)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || isLocalStoreError(err) {
+		t.Fatalf("lock contention should remain a transient timeout: %v", err)
+	}
+	if got := DescribeFailure(err); got.Storage.Kind != StorageLockTimeout || got.Storage.Path != "" {
+		t.Fatalf("waiting for the lock reported a file problem: %+v", got)
+	}
+	for _, phase := range []error{errReadState, errSaveState} {
+		if got := DescribeFailure(storeFailure(phase, context.DeadlineExceeded)); got.Storage.Kind != StorageTimeout {
+			t.Fatalf("%v timeout misattributed: %+v", phase, got)
+		}
+	}
+	if got := DescribeFailure(context.DeadlineExceeded); got.Code != FailureTimeout || got.Storage.Kind != "" {
+		t.Fatalf("operation deadline misattributed: %+v", got)
+	}
+}
+
+func TestRegistrationRetryUsesExistingIdentity(t *testing.T) {
+	config, issued := accountFixture(t)
+	initial := cachedRecord(issued)
+	initial.Ticket = ""
+	config.Store = &MemoryStore{record: initial}
+	config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("an existing account does not need another registration")
+		return nil, nil
+	})
+	service := testService(t, config)
+	for _, retry := range []func(context.Context) error{
+		service.Register,
+		func(ctx context.Context) error { return service.VerifyEmail(ctx, "123456") },
+	} {
+		if got := DescribeFailure(retry(t.Context())); got.Code != FailureAlreadyRegistered {
+			t.Fatalf("existing identity: %+v", got)
 		}
 	}
 }

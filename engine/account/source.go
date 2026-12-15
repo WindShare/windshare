@@ -394,9 +394,9 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 		}
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == StorageError:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, errors.New(service.reason)
+		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, errors.New(string(service.issue.Code))
 	case service.state == Unavailable:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, errors.New(service.reason)
+		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, errors.New(string(service.issue.Code))
 	case record.Credential != nil:
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == RegistrationRequired || service.state == EmailRequired:

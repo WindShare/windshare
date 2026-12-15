@@ -121,7 +121,7 @@ fn a_rejected_settings_submission_retains_its_own_failure() {
         model.account_request,
         crate::AccountRequest::Failed {
             id: "account:1".into(),
-            error: crate::Failure::new("request_rejected", "3"),
+            error: crate::AccountFailure::new(crate::AccountFailureCode::Other),
         }
     );
     assert_eq!(

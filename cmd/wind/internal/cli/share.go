@@ -110,10 +110,10 @@ func (a *App) startupAuthorizationDetail(authorization *engine.ShareAuthorizatio
 		return ""
 	}
 	snapshot, _ := accounts.Snapshot()
-	if snapshot.State == account.Denied && snapshot.Reason != "" {
+	if snapshot.State == account.Denied {
 		// The share renderer already sanitizes operator-defined policy reasons.
-		if account.DenialCode(snapshot.Reason) == account.FailureDenied {
-			return "Official-service access denied: " + snapshot.Reason
+		if snapshot.PolicyReason != "" {
+			return "Official-service access denied: " + snapshot.PolicyReason
 		}
 		return accountcommand.Describe(snapshot)
 	}

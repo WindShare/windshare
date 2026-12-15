@@ -32,12 +32,18 @@ func Describe(value account.Snapshot) string {
 		return "Official-service access needs renewal. Run wind account refresh to renew now."
 	case account.Refreshing:
 		return "Refreshing account access…"
-	case account.Unavailable:
-		return "Account service temporarily unavailable; retrying automatically."
-	case account.StorageError:
-		return storageMessage(value.StorageErr)
-	case account.Denied:
-		return failureMessages[account.DenialCode(value.Reason)]
+	case account.Unavailable, account.StorageError, account.Denied:
+		// Status already includes the active identity. Only failed commands
+		// need to direct the user here to check it.
+		message := describeFailure(value.Failure)
+		switch value.Failure.Code {
+		case account.FailureUnknownAccount, account.FailureInvalidDeviceCredential, account.FailureCredentialRevoked:
+			if value.Username == "" {
+				return message + " To share without this account, " + humanoutput.ConfigureRelaysGuidance + "."
+			}
+			return message + " Sign in again with " + loginCommand + "."
+		}
+		return message
 	case account.Ready:
 		return describeAllowance(value)
 	default:

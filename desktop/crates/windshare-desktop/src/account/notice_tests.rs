@@ -17,7 +17,7 @@ fn account_status(active: bool, state: AccountState, allowance: Allowance) -> Ac
         remaining_bytes: 0,
         remaining_priority_seconds: 0,
         reset_at: String::new(),
-        reason: String::new(),
+        failure: None,
     }
 }
 
@@ -207,6 +207,7 @@ fn account_status_summary_formats_remaining_allowance_with_compact_floor() {
         status.remaining_bytes = remaining_bytes;
         AccountView {
             status,
+            storage_path: String::new(),
             reset_local: String::new(),
             nickname_change_local: String::new(),
             operation: None,

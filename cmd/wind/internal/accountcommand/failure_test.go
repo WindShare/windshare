@@ -2,6 +2,7 @@ package accountcommand
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -183,5 +184,60 @@ func TestVerifyOnlyRequestsAnotherEmailWhenNeeded(t *testing.T) {
 		if strings.Contains(got, "wind account email") != test.renew {
 			t.Fatalf("%s: %s", test.kind, got)
 		}
+	}
+}
+
+func TestStatusDoesNotReferUsersBackToStatus(t *testing.T) {
+	store := savedAccount(t)
+	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
+		record.Denial = "unknown_account"
+		record.Credential.Username = "alice"
+		return record, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := runAccount(t, store, nil, "status")
+	if strings.Contains(got, "wind account status") || !strings.Contains(got, "wind account login") {
+		t.Fatalf("no next step for unknown account: %s", got)
+	}
+}
+
+func TestStatusOffersAnotherRelayForAutomaticAccounts(t *testing.T) {
+	store := savedAccount(t)
+	if _, err := store.Update(t.Context(), func(record account.Record) (account.Record, error) {
+		record.Denial = "credential_revoked"
+		return record, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := runAccount(t, store, nil, "status")
+	if strings.Contains(got, "wind account login") || !strings.Contains(got, "--relay") {
+		t.Fatalf("account has no username for password login: %s", got)
+	}
+}
+
+func TestStoragePathIsLocalToHumanOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private-location.account.json")
+	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store := account.FileStore{Path: path}
+	if text := runAccount(t, store, nil, "status"); !strings.Contains(text, path) {
+		t.Fatalf("missing repair path: %q", text)
+	}
+	service, err := account.New(account.Config{URL: "https://account.invalid", Root: [32]byte{1}, Store: store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	var encoded strings.Builder
+	runner := Runner{Service: service, JSONOutput: &encoded}
+	if code := runner.Run(t.Context(), []string{"status", "--json"}); code != command.ExitOK {
+		t.Fatal(code)
+	}
+	var status account.Snapshot
+	if err := json.Unmarshal([]byte(encoded.String()), &status); err != nil || status.Failure.Storage.Kind != account.StorageInvalid ||
+		strings.Contains(encoded.String(), filepath.Base(path)) {
+		t.Fatalf("expected a path-free storage classification: %v %s", err, encoded.String())
 	}
 }

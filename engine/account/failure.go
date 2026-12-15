@@ -55,8 +55,8 @@ const (
 	FailureOperation                 FailureCode = "account_operation_failed"
 )
 
-// DenialCode also interprets persisted denials, which always concern a saved identity.
-func DenialCode(reason string) FailureCode {
+// Persisted denials always concern a saved identity. Login handles passwords at its endpoint.
+func denialCode(reason string) FailureCode {
 	switch reason {
 	case denialCredentials:
 		return FailureInvalidDeviceCredential
@@ -85,35 +85,69 @@ func (remote *fault) code() FailureCode {
 		return FailureServiceResponse
 	}
 	if spec.code == FailureDenied {
-		return DenialCode(remote.Reason)
+		return denialCode(remote.Reason)
 	}
 	return spec.code
 }
 
-// CommandErrorCode keeps the authority decision primary even if persisting it
-// also failed. DescribeStorageFailure exposes that independent recovery step.
-func CommandErrorCode(err error) FailureCode {
-	if errors.Is(err, errInvalidLogin) {
-		return FailureInvalidLogin
+type ResponseIssue string
+
+const (
+	ResponseFormat    ResponseIssue = "invalid_format"
+	ResponseSignature ResponseIssue = "signature_rejected"
+	ResponseExpired   ResponseIssue = "expired"
+	ResponseRollback  ResponseIssue = "generation_rollback"
+	ResponseChallenge ResponseIssue = "invalid_challenge"
+)
+
+// Failure is shared by command receipts and ongoing account status. A refusal
+// remains authoritative even when saving it fails or a new selection wins.
+type Failure struct {
+	Code             FailureCode     `json:"code"`
+	Storage          StorageFailure  `json:"storage,omitzero"`
+	ConnectionIssue  ConnectionIssue `json:"connection_issue,omitempty"`
+	ResponseIssue    ResponseIssue   `json:"response_issue,omitempty"`
+	HTTPStatus       int             `json:"http_status,omitempty"`
+	SelectionChanged bool            `json:"selection_changed,omitempty"`
+}
+
+func denialFailure(reason string) Failure {
+	return Failure{Code: denialCode(reason)}
+}
+
+func DescribeFailure(err error) Failure {
+	if err == nil {
+		return Failure{}
 	}
+	if errors.Is(err, errInvalidLogin) {
+		return Failure{Code: FailureInvalidLogin}
+	}
+	storage := describeStorageFailure(err)
 	if remote, ok := errors.AsType[*fault](err); ok {
-		return remote.code()
+		return Failure{Code: remote.code(), Storage: storage, SelectionChanged: errors.Is(err, ErrSuperseded)}
 	}
 	if errors.Is(err, ErrSuperseded) {
-		return FailureAccountChanged
+		return Failure{Code: FailureAccountChanged}
 	}
-	if _, ok := DescribeStorageFailure(err); ok {
-		return FailureStorage
+	if storage.Kind != "" {
+		return Failure{Code: FailureStorage, Storage: storage}
 	}
 	if _, ok := errors.AsType[*requestFailure](err); ok {
-		return FailureUnreachable
+		return Failure{Code: FailureUnreachable, ConnectionIssue: describeConnectionIssue(err)}
 	}
 	if _, ok := errors.AsType[*url.Error](err); ok {
-		return FailureUnreachable
+		return Failure{Code: FailureUnreachable, ConnectionIssue: describeConnectionIssue(err)}
 	}
-	if _, ok := errors.AsType[HTTPStatusError](err); ok {
-		return FailureServiceResponse
+	if status, ok := errors.AsType[HTTPStatusError](err); ok {
+		return Failure{Code: FailureServiceResponse, HTTPStatus: int(status)}
 	}
+	if issue := responseIssue(err); issue != "" {
+		return Failure{Code: FailureServiceResponse, ResponseIssue: issue}
+	}
+	return Failure{Code: localFailureCode(err)}
+}
+
+func localFailureCode(err error) FailureCode {
 	switch {
 	case errors.Is(err, errEmailCodeIncorrect), errors.Is(err, errInvalidCode):
 		return FailureEmailCodeIncorrect
@@ -129,27 +163,48 @@ func CommandErrorCode(err error) FailureCode {
 		return FailureSetupExpired
 	case errors.Is(err, context.DeadlineExceeded):
 		return FailureTimeout
-	case errors.Is(err, serviceauthority.ErrFormat), errors.Is(err, serviceauthority.ErrSignature),
-		errors.Is(err, serviceauthority.ErrExpired), errors.Is(err, serviceauthority.ErrRollback),
-		errors.Is(err, errInvalidRegistrationChallenge):
-		return FailureServiceResponse
 	default:
 		return FailureOperation
 	}
 }
 
-func commandFailureFields(fields diagnostics.Fields, err error) {
-	code := CommandErrorCode(err)
-	fields["error_code"] = diagnostics.Text(string(code))
-	if storage, ok := DescribeStorageFailure(err); ok {
-		fields["storage_kind"] = diagnostics.Text(string(storage.Kind))
+func responseIssue(err error) ResponseIssue {
+	switch {
+	case errors.Is(err, errInvalidRegistrationChallenge):
+		return ResponseChallenge
+	case errors.Is(err, serviceauthority.ErrSignature):
+		return ResponseSignature
+	case errors.Is(err, serviceauthority.ErrExpired):
+		return ResponseExpired
+	case errors.Is(err, serviceauthority.ErrRollback):
+		return ResponseRollback
+	case errors.Is(err, serviceauthority.ErrFormat):
+		return ResponseFormat
+	default:
+		return ""
 	}
-	if code == FailureUnreachable {
-		if issue := DescribeConnectionIssue(err); issue != "" {
-			fields["connection_issue"] = diagnostics.Text(string(issue))
-		}
+}
+
+// AddDiagnosticFields keeps event names and failure dimensions consistent
+// across the engine and native hosts without logging filesystem paths.
+func (failure Failure) AddDiagnosticFields(fields diagnostics.Fields) {
+	if failure.Code == "" {
+		return
 	}
-	if status, ok := errors.AsType[HTTPStatusError](err); ok {
-		fields["http_status"] = diagnostics.Uint(uint64(status))
+	fields["error_code"] = diagnostics.Text(string(failure.Code))
+	if failure.Storage.Kind != "" {
+		fields["storage_kind"] = diagnostics.Text(string(failure.Storage.Kind))
+	}
+	if failure.ConnectionIssue != "" {
+		fields["connection_issue"] = diagnostics.Text(string(failure.ConnectionIssue))
+	}
+	if failure.ResponseIssue != "" {
+		fields["response_issue"] = diagnostics.Text(string(failure.ResponseIssue))
+	}
+	if failure.HTTPStatus != 0 {
+		fields["http_status"] = diagnostics.Uint(uint64(failure.HTTPStatus))
+	}
+	if failure.SelectionChanged {
+		fields["selection_changed"] = diagnostics.Bool(true)
 	}
 }

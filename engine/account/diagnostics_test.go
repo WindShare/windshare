@@ -189,3 +189,47 @@ func TestAccountDiagnosticsCaptureRegistrationFallbackAndStorageErrorWithoutSlog
 		}
 	}
 }
+
+func TestRefreshDiagnosticsDistinguishAuthorityValidationFailures(t *testing.T) {
+	for _, issue := range []ResponseIssue{ResponseFormat, ResponseExpired, ResponseSignature, ResponseRollback} {
+		t.Run(string(issue), func(t *testing.T) {
+			config, reply := accountFixture(t)
+			saved := cachedRecord(reply)
+			stream, err := diagnostics.NewStream(16, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.Diagnostics = stream.Sink()
+			switch issue {
+			case ResponseFormat:
+				reply.Certificate = "malformed"
+			case ResponseExpired:
+				config.Now = func() time.Time { return time.Unix(int64(reply.ExpiresAt), 0) }
+			case ResponseSignature:
+				reply.ExpiresAt++
+			case ResponseRollback:
+				saved.Certificate = nextCertificate(t)
+			}
+			config.Store = &MemoryStore{record: saved}
+			config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+				return accountReply(t, http.StatusOK, reply), nil
+			})
+			service := testService(t, config)
+			if _, err := service.RefreshOnce(t.Context()); err == nil {
+				t.Fatal("invalid authorization accepted")
+			}
+			service.Close()
+			for _, event := range drainDiagnostics(stream) {
+				if event.Name() != "account_refresh_attempt_completed" {
+					continue
+				}
+				data := event.Payload()
+				if data.Get("error_code").Text() != string(FailureServiceResponse) || data.Get("response_issue").Text() != string(issue) || data.Get("error").Text() != "" {
+					t.Fatalf("unexpected refresh diagnostic: %s", data.Text())
+				}
+				return
+			}
+			t.Fatal("missing refresh diagnostic")
+		})
+	}
+}

@@ -351,7 +351,7 @@ func TestAccountStatusAndErrors(t *testing.T) {
 	}
 	output.Reset()
 	storageService := &commandService{
-		value:   account.Snapshot{State: account.StorageError, StorageErr: account.ErrInvalidState},
+		value:   account.Snapshot{State: account.StorageError, Failure: account.DescribeFailure(account.ErrInvalidState)},
 		failure: account.ErrInvalidState,
 	}
 	storageRunner := Runner{Service: storageService, Output: output}

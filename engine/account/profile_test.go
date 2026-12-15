@@ -70,7 +70,7 @@ func TestProfileEmailRequiresDeliveredCodeAndSurvivesRestartAndRefresh(t *testin
 	if _, err := reopened.RefreshOnce(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := reopened.ConfirmProfileEmail(t.Context(), start.Account, pending.Challenge.ID, "wrong"); CommandErrorCode(err) != "email_code_rejected" {
+	if err := reopened.ConfirmProfileEmail(t.Context(), start.Account, pending.Challenge.ID, "wrong"); DescribeFailure(err).Code != "email_code_rejected" {
 		t.Fatalf("invalid code: %v", err)
 	}
 	waiting, _ := reopened.Snapshot()
@@ -124,13 +124,13 @@ func TestPasswordEditRejectsAnAccountSwitchBeforeSending(t *testing.T) {
 
 	current, _ := testService(t, config).Snapshot()
 	// Short or malformed password updates fail locally without contacting the authority.
-	if err := service.SetPassword(t.Context(), current.Account, "new-login", "too-short"); CommandErrorCode(err) != "invalid_account_input" || calls != 0 {
+	if err := service.SetPassword(t.Context(), current.Account, "new-login", "too-short"); DescribeFailure(err).Code != "invalid_account_input" || calls != 0 {
 		t.Fatalf("short password should fail locally: err = %v, calls = %d", err, calls)
 	}
-	if err := service.SetPassword(t.Context(), current.Account, "bad user", "new-password"); CommandErrorCode(err) != "invalid_account_input" || calls != 0 {
+	if err := service.SetPassword(t.Context(), current.Account, "bad user", "new-password"); DescribeFailure(err).Code != "invalid_account_input" || calls != 0 {
 		t.Fatalf("invalid username should fail locally: err = %v, calls = %d", err, calls)
 	}
-	if err := service.Login(t.Context(), "new-login", strings.Repeat("a", serviceauthority.PasswordMaxBytes+1)); CommandErrorCode(err) != FailureInvalidLogin || calls != 0 {
+	if err := service.Login(t.Context(), "new-login", strings.Repeat("a", serviceauthority.PasswordMaxBytes+1)); DescribeFailure(err).Code != FailureInvalidLogin || calls != 0 {
 		t.Fatalf("oversized login password should fail locally: err = %v, calls = %d", err, calls)
 	}
 	if err := service.SetPassword(t.Context(), current.Account, "  New-Login ", "new-password"); err != nil {
@@ -171,7 +171,7 @@ func TestRevokeCredentialRejectsAnAccountSwitchBeforeSending(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := service.RevokeCredential(t.Context(), opened.Account, selected.Credential)
-	if !errors.Is(err, ErrSuperseded) || CommandErrorCode(err) != "account_changed" || calls != 0 {
+	if !errors.Is(err, ErrSuperseded) || DescribeFailure(err).Code != "account_changed" || calls != 0 {
 		t.Fatalf("stale revoke contacted the authority: err = %v, requests = %d", err, calls)
 	}
 
@@ -217,7 +217,7 @@ func TestNicknameCooldownSynchronizesAuthorityProfileWithoutSwitchingAccount(t *
 	if err := service.SetNickname(t.Context(), "previous-account", "another"); !errors.Is(err, ErrSuperseded) || calls != 0 {
 		t.Fatalf("sent change against a different account: %v", err)
 	}
-	if err := service.SetNickname(t.Context(), before.Account, "another"); CommandErrorCode(err) != "nickname_cooldown" {
+	if err := service.SetNickname(t.Context(), before.Account, "another"); DescribeFailure(err).Code != "nickname_cooldown" {
 		t.Fatalf("cooldown: %v", err)
 	}
 	cached, _ := testService(t, config).Snapshot()
@@ -229,11 +229,11 @@ func TestNicknameCooldownSynchronizesAuthorityProfileWithoutSwitchingAccount(t *
 	}
 }
 
-func TestCommandErrorCodeMapsEmailDenials(t *testing.T) {
-	if got := CommandErrorCode(&fault{Kind: "denied", Reason: "email_taken"}); got != "email_taken" {
+func TestDescribeFailureMapsEmailDenials(t *testing.T) {
+	if got := DescribeFailure(&fault{Kind: "denied", Reason: "email_taken"}).Code; got != "email_taken" {
 		t.Fatalf("email_taken mapped to %q", got)
 	}
-	if got := CommandErrorCode(&fault{Kind: "denied", Reason: "email_registration_disabled"}); got != "email_registration_disabled" {
+	if got := DescribeFailure(&fault{Kind: "denied", Reason: "email_registration_disabled"}).Code; got != "email_registration_disabled" {
 		t.Fatalf("email_registration_disabled mapped to %q", got)
 	}
 }

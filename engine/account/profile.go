@@ -113,7 +113,7 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 			current.PendingEmail = PendingEmail{}
 		}
 	}); saveErr != nil {
-		return saveErr
+		return errors.Join(err, saveErr)
 	}
 	return err
 }

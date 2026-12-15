@@ -51,7 +51,7 @@ func TestFreshChallengesSurviveLocalClockBehindAuthority(t *testing.T) {
 		t.Fatalf("registration did not require email: %s, %v", outcome, err)
 	}
 	if snapshot, _ := service.Snapshot(); snapshot.State != EmailRequired || snapshot.EmailCodePending {
-		t.Fatalf("state=%s reason=%q", snapshot.State, snapshot.Reason)
+		t.Fatalf("state=%s reason=%q", snapshot.State, snapshot.Failure.Code)
 	}
 	if err := service.RequestEmail(t.Context(), "person@example.com"); err != nil {
 		t.Fatalf("email challenge rejected: %v", err)
@@ -123,7 +123,7 @@ func TestVerifyEmailReturnsRegistrationOutcome(t *testing.T) {
 			service := testService(t, config)
 			if err := service.VerifyEmail(t.Context(), "local-code"); !errors.Is(err, test.want) {
 				t.Fatalf("VerifyEmail = %v, want %v", err, test.want)
-			} else if errors.Is(err, errEmailCodeRejected) && CommandErrorCode(err) != "email_code_rejected" {
+			} else if errors.Is(err, errEmailCodeRejected) && DescribeFailure(err).Code != "email_code_rejected" {
 				t.Fatalf("wrong email verification failure: %v", err)
 			}
 			record, err := service.load(t.Context())
@@ -209,8 +209,8 @@ func TestVerifyEmailDistinguishesRetryFromReplacement(t *testing.T) {
 				return accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt}), nil
 			})
 			service := testService(t, config)
-			if err := service.VerifyEmail(t.Context(), "mistyped"); !errors.Is(err, test.want) || CommandErrorCode(err) != test.wantCode {
-				t.Fatalf("mistyped code: %v (%s), want %v (%s)", err, CommandErrorCode(err), test.want, test.wantCode)
+			if err := service.VerifyEmail(t.Context(), "mistyped"); !errors.Is(err, test.want) || DescribeFailure(err).Code != test.wantCode {
+				t.Fatalf("mistyped code: %v (%s), want %v (%s)", err, DescribeFailure(err).Code, test.want, test.wantCode)
 			}
 			record, err := service.load(t.Context())
 			if err != nil {

@@ -1,8 +1,9 @@
 mod abi;
 mod account;
 pub use account::{
-    AccountAction, AccountCommand, AccountOutcome, AccountProfile, AccountRequest, AccountState,
-    AccountStatus, AccountView, Allowance, Nickname,
+    AccountAction, AccountCommand, AccountFailure, AccountFailureCode, AccountOutcome,
+    AccountProfile, AccountRequest, AccountState, AccountStatus, AccountStorageFailure,
+    AccountView, Allowance, Nickname,
 };
 mod admission;
 pub use admission::{AdmissionError, RepeatError, SelectionError};
@@ -377,7 +378,7 @@ impl Controller {
                 }
                 Err(error) => AccountRequest::Failed {
                     id: id.clone(),
-                    error: error.into_failure(),
+                    error: error.into_failure().into(),
                 },
             };
             draft.write().account_request = next;

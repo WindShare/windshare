@@ -54,7 +54,7 @@ func (service *Service) rememberDenialLocked(record Record, reason string) {
 	}
 	service.record = service.withDenialLocked(service.record)
 	if service.record.Denial != "" {
-		service.state, service.reason = Denied, service.record.Denial
+		service.state, service.issue = Denied, denialFailure(service.record.Denial)
 	}
 	service.notifyLocked()
 }
@@ -108,12 +108,12 @@ func (service *Service) adoptLocked(record Record) {
 	service.record = record
 	if selectionChanged || service.state == "" || recoveredStorage {
 		// Progress and retry deadlines belong to the previous selection or local store failure.
-		service.state, service.reason = service.cachedState(record)
+		service.state, service.issue = service.cachedState(record)
 		service.storageErr = nil
 		service.registrationPermille, service.retryAt = 0, time.Time{}
 	}
 	if previousState != "" && previousState != service.state {
-		service.emitStateChanged(previousState, service.state, service.reason, time.Time{}, record.Credential)
+		service.emitStateChanged(previousState, service.state, service.issue, time.Time{}, record.Credential)
 	}
 	if selectionChanged || recoveredStorage {
 		if service.config.Diagnostics.Enabled() {
@@ -134,36 +134,35 @@ func (service *Service) adoptLocked(record Record) {
 }
 
 func (service *Service) recordStorageErrorLocked(err error) {
-	reason := err.Error()
-	if service.state == StorageError && service.reason == reason {
+	issue := DescribeFailure(err)
+	if service.state == StorageError && service.issue == issue {
 		service.storageErr = err
 		return
 	}
 	previous := service.state
-	service.state, service.reason, service.storageErr = StorageError, reason, err
+	service.state, service.issue, service.storageErr = StorageError, issue, err
 	service.registrationPermille, service.retryAt = 0, time.Time{}
 	service.notifyLocked()
 	if service.config.Diagnostics.Enabled() {
-		service.emitDiagnostic("account_storage_error", diagnostics.Fields{
-			"from":   diagnostics.Text(string(previous)),
-			"reason": diagnostics.Text(reason),
-		})
+		fields := diagnostics.Fields{"from": diagnostics.Text(string(previous))}
+		issue.AddDiagnosticFields(fields)
+		service.emitDiagnostic("account_storage_error", fields)
 	}
 }
 
-func (service *Service) cachedState(record Record) (State, string) {
+func (service *Service) cachedState(record Record) (State, Failure) {
 	switch {
 	case record.Denial != "":
-		return Denied, record.Denial
+		return Denied, denialFailure(record.Denial)
 	case record.Credential != nil:
 		if service.validTicket(record) {
-			return Ready, ""
+			return Ready, Failure{}
 		}
-		return RefreshRequired, ""
+		return RefreshRequired, Failure{}
 	case record.Proof != nil:
-		return record.Proof.Challenge.requiredState(), ""
+		return record.Proof.Challenge.requiredState(), Failure{}
 	default:
-		return Pending, ""
+		return Pending, Failure{}
 	}
 }
 

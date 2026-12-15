@@ -179,7 +179,7 @@ func (service *Service) emitRetainedCredentialDenied(credential *Credential, rea
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{"reason": diagnostics.Text(reason)}
+	fields := diagnostics.Fields{"reason": diagnostics.Text(string(denialCode(reason)))}
 	credentialFields(fields, credential)
 	service.emitDiagnostic("account_retained_credential_denied", fields)
 }
@@ -191,7 +191,7 @@ func (service *Service) emitRetainedCredentialBackoff(credential *Credential, de
 	fields := diagnostics.Fields{"retry_in_ms": diagnostics.Millis(delay)}
 	credentialFields(fields, credential)
 	if err != nil {
-		commandFailureFields(fields, err)
+		DescribeFailure(err).AddDiagnosticFields(fields)
 	}
 	service.emitDiagnostic("account_retained_credential_refresh_backoff", fields)
 }

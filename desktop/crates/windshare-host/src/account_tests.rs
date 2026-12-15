@@ -1,0 +1,81 @@
+#[test]
+fn account_storage_error_deserializes_and_disables_profile_edits() {
+    let view: crate::AccountView = serde_json::from_value(serde_json::json!({
+        "status": {
+            "active": true,
+            "state": "storage_error",
+            "account": "acct-1",
+            "allowance": "stale",
+            "remaining_bytes": 0,
+            "remaining_priority_seconds": 0,
+            "failure": {"code": "account_storage_error", "storage": {"kind": "invalid_contents"}}
+        }
+    }))
+    .unwrap();
+    assert_eq!(view.status.state, crate::AccountState::StorageError);
+    assert_eq!(
+        view.status
+            .failure
+            .as_ref()
+            .and_then(|failure| failure.storage),
+        Some(crate::AccountStorageFailure::InvalidContents)
+    );
+    assert!(!view.can_edit_profile());
+}
+
+#[test]
+fn allowance_reset_local_requires_ready_non_stale_allowance() {
+    let cases = [
+        (
+            "ready",
+            "available",
+            "2026-11-21 08:00 CST",
+            Some("2026-11-21 08:00 CST"),
+        ),
+        (
+            "ready",
+            "spent",
+            "2026-11-21 08:00 CST",
+            Some("2026-11-21 08:00 CST"),
+        ),
+        (
+            "ready",
+            "priority_spent",
+            "2026-11-21 08:00 CST",
+            Some("2026-11-21 08:00 CST"),
+        ),
+        ("ready", "stale", "2026-11-21 08:00 CST", None),
+        ("ready", "available", "", None),
+        (
+            "refresh_required",
+            "available",
+            "2026-11-21 08:00 CST",
+            None,
+        ),
+        (
+            "temporarily_unavailable",
+            "available",
+            "2026-11-21 08:00 CST",
+            None,
+        ),
+    ];
+    for (state, allowance, reset_local, expected) in cases {
+        let view: crate::AccountView = serde_json::from_value(serde_json::json!({
+            "status": {
+                "active": true,
+                "state": state,
+                "account": "acct-1",
+                "allowance": allowance,
+                "remaining_bytes": 0,
+                "remaining_priority_seconds": 0
+            },
+            "reset_local": reset_local
+        }))
+        .unwrap();
+        assert_eq!(
+            view.allowance_reset_local(),
+            expected,
+            "state={state} allowance={allowance} reset_local={reset_local:?}"
+        );
+    }
+}
