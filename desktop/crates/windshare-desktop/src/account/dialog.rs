@@ -15,7 +15,9 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountAction, AccountCommand, AccountRequest, AccountView};
+use windshare_host::{
+    AccountAction, AccountCommand, AccountRequest, AccountView, EmailCodeDelivery,
+};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -51,7 +53,7 @@ pub struct AccountDialog {
     pub(super) password: Entity<Input>,
     pub(super) email: Entity<Input>,
     pub(super) code: Entity<Input>,
-    delivery: Option<feedback::CodeDelivery>,
+    delivery: Option<EmailCodeDelivery>,
     pub(super) page: AccountScreen<String>,
     pub(super) origin: AccountOrigin,
     source: AccountSource,
@@ -367,7 +369,7 @@ impl AccountDialog {
         }
         self.feedback = None;
         self.clear_secrets(cx);
-        self.delivery = feedback::CodeDelivery::for_editor(&self.page, &view);
+        self.delivery = self.page.code_delivery(&view);
         self.username
             .update(cx, |input, cx| input.set_value(username, cx));
         true

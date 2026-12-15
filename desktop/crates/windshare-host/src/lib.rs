@@ -5,7 +5,7 @@ pub use account::{
     AccountFailure, AccountFailureCode, AccountIssue, AccountOutcome, AccountProfile,
     AccountRecovery, AccountRequest, AccountResponseIssue, AccountSelection, AccountState,
     AccountStatus, AccountStorageFailure, AccountSubmissionError, AccountView, Allowance,
-    LoginContext, Nickname, PendingLogin, PendingProfileReview, SelectedDevice,
+    EmailCodeDelivery, LoginContext, Nickname, PendingLogin, PendingProfileReview, SelectedDevice,
 };
 mod admission;
 pub use admission::{AdmissionError, RepeatError, SelectionError};

@@ -83,58 +83,93 @@ func TestReadbackSettlesOnlyTheOriginalLogin(t *testing.T) {
 }
 
 func TestReplacementLoginRequiresVerifiedSession(t *testing.T) {
-	cfg, a := accountFixture(t)
-	b := otherAccount(t, cfg, a)
-	initial := previousDevice(a)
-	store := publicationFixture(t, initial)
-	cfg.Store = store
-	store.publish = func(context.Context, string, []byte) (statefile.Publication, error) {
-		return statefile.NotReplaced, syscall.ENOSPC
-	}
-	requests := 0
-	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
-		requests++
-		switch requests {
-		case 1:
-			return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil
-		case 2:
-			return nil, context.DeadlineExceeded
-		case 3:
-			return accountReply(t, http.StatusOK, session{}), nil
-		default:
-			return accountReply(t, http.StatusOK, a), nil
-		}
-	})
-	s := testService(t, cfg)
-	ctx := t.Context()
-	if err := s.commitLogin(ctx, initial, "ben", b); !errors.Is(err, syscall.ENOSPC) {
-		t.Fatal(err)
-	}
-	before, _ := s.Snapshot()
-	store.readErr = ErrUnreadableState
-	for _, want := range []RemoteOutcome{NotSubmitted, Rejected, Unconfirmed, Unconfirmed, Confirmed} {
-		err := s.Login(ctx, "chris", "fixture-password")
-		store.readErr = nil
-		if remoteOutcome(err) != want {
-			t.Fatalf("outcome %s, want %s", remoteOutcome(err), want)
-		}
-		if err := s.ReloadSelection(ctx); err != nil {
-			t.Fatal(err)
-		}
-		after, _ := s.Snapshot()
-		if after.Account != before.Account {
-			t.Fatal("failed write changed the installed account")
-		}
-		if want == Confirmed {
-			if after.PendingLogin.Username != "chris" || after.PendingLogin.ID == before.PendingLogin.ID || ResolveCommandFailure(err, after).Recovery != FinishLogin {
-				t.Fatal("verified replacement lost")
+	base, chris := accountFixture(t)
+	ben := otherAccount(t, base, chris)
+	initial := previousDevice(chris)
+	for _, tc := range []struct {
+		name       string
+		want       RemoteOutcome
+		reply      *http.Response
+		requestErr error
+	}{
+		{"unreadable selection", NotSubmitted, nil, nil},
+		{"refused", Rejected, accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil},
+		{"lost reply", Unconfirmed, nil, context.DeadlineExceeded},
+		{"invalid session", Unconfirmed, accountReply(t, http.StatusOK, session{}), nil},
+		{"verified", Confirmed, accountReply(t, http.StatusOK, chris), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := publicationFixture(t, initial)
+			store.publish = func(context.Context, string, []byte) (statefile.Publication, error) {
+				return statefile.NotReplaced, syscall.ENOSPC
 			}
-		} else if after.PendingLogin != before.PendingLogin || ResolveCommandFailure(err, after).Recovery == FinishLogin {
-			t.Fatalf("attempt %s replaced or claimed the prior login", want)
-		}
-	}
-	if err := s.CompleteLogin(ctx, before.PendingLogin.ID); !errors.Is(err, ErrSuperseded) {
-		t.Fatal("obsolete switch was accepted")
+			requests := 0
+			cfg := base
+			cfg.Store = store
+			cfg.Client = clientFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				if tc.want == NotSubmitted || requests > 1 || r.URL.Path != "/v1/accounts/login" {
+					t.Fatalf("unexpected request %d to %s", requests, r.URL.Path)
+				}
+				return tc.reply, tc.requestErr
+			})
+			s := testService(t, cfg)
+			ctx := t.Context()
+			if err := s.commitLogin(ctx, initial, "ben", ben); !errors.Is(err, syscall.ENOSPC) {
+				t.Fatal(err)
+			}
+			before, _ := s.Snapshot()
+			if tc.want == NotSubmitted {
+				store.readErr = ErrUnreadableState
+			}
+			err := s.Login(ctx, "chris", "fixture-password")
+			if got := remoteOutcome(err); got != tc.want {
+				t.Fatalf("outcome %s, want %s", got, tc.want)
+			}
+			if tc.want == NotSubmitted {
+				store.readErr = nil
+				if err := s.ReloadSelection(ctx); err != nil {
+					t.Fatal(err)
+				}
+			} else if requests != 1 {
+				t.Fatalf("replacement login made %d requests, want 1", requests)
+			}
+			after, _ := s.Snapshot()
+			if after.selectionKey() != before.selectionKey() {
+				t.Fatal("failed write changed the installed device")
+			}
+			want := ben
+			recovery := ResolveCommandFailure(err, after).Recovery
+			if tc.want == Confirmed {
+				want = chris
+				if after.PendingLogin.Username != "chris" || after.PendingLogin.ID == before.PendingLogin.ID || recovery != FinishLogin {
+					t.Fatal("verified replacement lost")
+				}
+				if err := s.CompleteLogin(ctx, before.PendingLogin.ID); !errors.Is(err, ErrSuperseded) {
+					t.Fatal("obsolete switch was accepted")
+				}
+			} else if after.PendingLogin != before.PendingLogin || recovery == FinishLogin {
+				t.Fatal("failed attempt replaced or claimed the prior login")
+			}
+
+			// A visible pending login is useful only if the original issuance can
+			// still be committed locally after storage recovers.
+			store.publish = statefile.Publish
+			if err := s.CompleteLogin(ctx, after.PendingLogin.ID); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := store.Load(ctx)
+			current, _ := s.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !saved.sameDevice(cachedRecord(want)) || current.selectionKey() != saved.selectionKey() || current.PendingLogin.ID != "" {
+				t.Fatal("completed login did not persist and activate the expected device")
+			}
+			share := s.NewShareAuthorization(ctx)
+			defer share.Close()
+			requireBearer(t, &Source{share: share, address: "primary"}, want.Ticket)
+		})
 	}
 }
 

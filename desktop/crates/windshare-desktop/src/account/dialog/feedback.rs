@@ -3,49 +3,18 @@ use super::{
     RegistrationIntent,
 };
 use gpui::Context;
-use std::num::NonZeroU64;
-use windshare_host::{AccountCommand, AccountRecovery, AccountView, Model};
+use windshare_host::{AccountRecovery, AccountView, EmailCodeDelivery, Model};
 
-#[derive(PartialEq, Eq)]
-pub(super) enum CodeDelivery {
-    Registration(NonZeroU64),
-    Profile {
-        account_id: String,
-        challenge: String,
-    },
-}
-
-impl CodeDelivery {
-    pub(super) fn for_editor(page: &AccountScreen<String>, view: &AccountView) -> Option<Self> {
-        match page {
-            AccountScreen::Email(EmailPurpose::Registration, EmailStep::Code) => {
-                NonZeroU64::new(view.status.registration_code_revision).map(Self::Registration)
+impl AccountScreen<String> {
+    pub(super) fn code_delivery(&self, view: &AccountView) -> Option<EmailCodeDelivery> {
+        match self {
+            Self::Email(EmailPurpose::Registration, EmailStep::Code) => {
+                EmailCodeDelivery::registration(&view.status)
             }
-            AccountScreen::Email(EmailPurpose::Profile(account_id), EmailStep::Code) => {
-                let pending = view.status.pending_email.as_ref()?;
-                Some(Self::Profile {
-                    account_id: account_id.clone(),
-                    challenge: pending.challenge.id.clone(),
-                })
+            Self::Email(EmailPurpose::Profile(account), EmailStep::Code) => {
+                EmailCodeDelivery::profile(&view.status, account)
             }
             _ => None,
-        }
-    }
-
-    pub(super) fn command(&self, code: String) -> AccountCommand {
-        match self {
-            Self::Registration(delivery_revision) => AccountCommand::Verify {
-                delivery_revision: *delivery_revision,
-                code,
-            },
-            Self::Profile {
-                account_id,
-                challenge,
-            } => AccountCommand::ConfirmProfileEmail {
-                account_id: account_id.clone(),
-                challenge: challenge.clone(),
-                code,
-            },
         }
     }
 }
@@ -54,7 +23,7 @@ impl AccountDialog {
     // The code belongs to the delivery displayed when editing began. A newer
     // host snapshot may arrive before its notification reaches this dialog.
     pub(super) fn reconcile_delivery(&mut self, view: &AccountView, cx: &mut Context<Self>) {
-        let current = CodeDelivery::for_editor(&self.page, view);
+        let current = self.page.code_delivery(view);
         if self.delivery == current {
             return;
         }

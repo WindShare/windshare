@@ -1,3 +1,7 @@
+mod delivery;
+
+pub use delivery::{EmailCodeDelivery, PendingEmail};
+
 use crate::{CommandValidationError, ConfigFailure, EnqueueError, Failure};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime};
@@ -217,17 +221,6 @@ pub struct AccountProfile {
 pub struct Nickname {
     pub value: String,
     pub next_change_at: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct PendingEmail {
-    pub address: String,
-    pub challenge: EmailChallenge,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-pub struct EmailChallenge {
-    pub id: String,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]

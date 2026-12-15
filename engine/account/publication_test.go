@@ -19,9 +19,9 @@ import (
 // account selection are shared with the production path.
 type publicationStore struct {
 	FileStore
-	publish publishRecord
-	reads   int
-	readErr error
+	publish       publishRecord
+	reads, writes int
+	readErr       error
 }
 
 func (s *publicationStore) Load(ctx context.Context) (Record, error) {
@@ -33,7 +33,20 @@ func (s *publicationStore) Load(ctx context.Context) (Record, error) {
 }
 
 func (s *publicationStore) Update(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
-	return s.FileStore.update(ctx, apply, s.Load, s.publish)
+	return s.FileStore.update(ctx, apply, s.Load, func(ctx context.Context, path string, data []byte) (statefile.Publication, error) {
+		s.writes++
+		return s.publish(ctx, path, data)
+	})
+}
+
+// A normal mutation may read the selection and recheck it under the writer
+// lock. Count actual publications, since a no-op update writes nothing.
+func (s *publicationStore) requireIO(t *testing.T, operation string, maxReads, writes int) {
+	t.Helper()
+	if s.reads > maxReads || s.writes != writes {
+		t.Fatalf("%s: reads=%d writes=%d, want at most %d reads and %d writes", operation, s.reads, s.writes, maxReads, writes)
+	}
+	s.reads, s.writes = 0, 0
 }
 
 func publicationFixture(t *testing.T, initial Record) *publicationStore {
@@ -52,6 +65,58 @@ func publishWithFailure(outcome statefile.Publication) publishRecord {
 			return statefile.NotReplaced, err
 		}
 		return outcome, syscall.EIO
+	}
+}
+
+func TestSuccessfulSetupAndProfileEditSkipRecoveryIO(t *testing.T) {
+	for _, mode := range []string{"automatic", "email"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, issued := accountFixture(t)
+			ctx := t.Context()
+			store := publicationFixture(t, Record{})
+			cfg.Store = store
+			issued.Secret = ""
+			delivery := Challenge{Mode: emailChallenge, ID: "sent", DeliveryRevision: 1, ExpiresAt: uint64(cfg.Now().Unix()) + 120}
+			var requests []string
+			cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+				requests = append(requests, req.URL.Path)
+				switch req.URL.Path {
+				case registrationEmailPath:
+					return accountReply(t, http.StatusOK, delivery), nil
+				case "/v1/accounts":
+					return accountReply(t, http.StatusOK, issued), nil
+				case "/v1/accounts/profile/nickname":
+					return accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}}), nil
+				default:
+					t.Fatalf("unexpected recovery request: %s", req.URL.Path)
+					return nil, nil
+				}
+			})
+			check := func(path string, writes int, err error) {
+				t.Helper()
+				if err != nil || len(requests) != 1 || requests[0] != path {
+					t.Fatalf("%s: err=%v requests=%v", path, err, requests)
+				}
+				requests = nil
+				store.requireIO(t, path, 2, writes)
+			}
+			s := testService(t, cfg)
+			if len(requests) != 0 {
+				t.Fatalf("cold start contacted the authority: %v", requests)
+			}
+			store.requireIO(t, "cold start", 1, 0)
+			// The first command persists the setup secret before contacting the
+			// authority, then saves either the issued credential or the delivery.
+			if mode == "automatic" {
+				check("/v1/accounts", 2, s.Register(ctx))
+			} else {
+				_, err := s.RequestEmail(ctx, "alice@example.test")
+				check(registrationEmailPath, 2, err)
+				check("/v1/accounts", 1, s.VerifyEmailCodeForDelivery(ctx, delivery.DeliveryRevision, "code"))
+			}
+			current, _ := s.Snapshot()
+			check("/v1/accounts/profile/nickname", 1, s.SetNickname(ctx, current.Account, "Alice"))
+		})
 	}
 }
 

@@ -305,17 +305,19 @@ func TestPendingLoginEndsWithItsSelectionOrLifetime(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "replaced":
-				s.mu.Lock()
-				s.discardLoginLocked("replaced")
-				s.mu.Unlock()
-				s.retainLogin(t.Context(), start, "bob", first)
+				if err := s.commitLogin(ctx, start, "bob", first); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := s.CompleteLogin(ctx, id); !errors.Is(err, ErrSuperseded) {
 				t.Fatalf("obsolete commit: %v", err)
 			}
 			after, _ := s.Snapshot()
-			if after.PendingLogin.ID == id || reason == "replaced" && after.PendingLogin.Username != "bob" {
-				t.Fatal("stale result or lost replacement")
+			if after.PendingLogin.ID != "" {
+				t.Fatal("obsolete login is still pending")
+			}
+			if reason == "replaced" && after.selectionKey() != cachedRecord(first).selectionKey() {
+				t.Fatal("stale completion displaced the saved replacement")
 			}
 			if stored, err := store.Load(ctx); err != nil || stored.Credential != nil && stored.Credential.ID == second.Credential {
 				t.Fatal("stale credential installed")
