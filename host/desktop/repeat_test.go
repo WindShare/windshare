@@ -194,8 +194,9 @@ func (s *stubOfficialAccount) RefreshOnce(ctx context.Context) (account.RefreshO
 	}
 	return account.RefreshSucceeded, nil
 }
-func (*stubOfficialAccount) Register(context.Context) error           { return nil }
-func (*stubOfficialAccount) ResumeRegistration(context.Context) error { return nil }
+func (*stubOfficialAccount) RefreshProfile(context.Context, string, string) error { return nil }
+func (*stubOfficialAccount) Register(context.Context) error                       { return nil }
+func (*stubOfficialAccount) ResumeRegistration(context.Context) error             { return nil }
 func (s *stubOfficialAccount) Login(ctx context.Context, username, password string) error {
 	if s.onLogin != nil {
 		return s.onLogin(ctx, username, password)

@@ -47,6 +47,10 @@ type Service struct {
 
 	// A verified password change can outlive the local write that would record the username.
 	unsavedLoginAccount string
+
+	// An email prompt on disk cannot distinguish an unused code from a lost
+	// issuance reply. The evidence expires with this setup and its prompt.
+	registrationLookup RecoveryAction
 }
 
 func New(config Config) (*Service, error) {
@@ -230,7 +234,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 			value.State = RefreshRequired
 		}
 	}
-	value.Recovery = value.recovery()
+	value.Recovery = value.recovery(service.registrationLookup)
 	return value, service.changed
 }
 

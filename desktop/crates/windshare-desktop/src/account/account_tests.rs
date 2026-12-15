@@ -452,3 +452,84 @@ fn reopening_registration_modal_drops_background_failure_after_external_login() 
     );
     assert_eq!(state, AccountSettingsState::Idle);
 }
+
+#[test]
+fn registration_lookup_outlives_feedback_but_not_a_new_delivery() {
+    use windshare_host::AccountCommand;
+    for action in [AccountAction::Verify, AccountAction::Resume] {
+        let mut model = model_with(
+            "",
+            AccountState::EmailRequired,
+            AccountRequest::Pending {
+                id: "delivery".into(),
+                action,
+            },
+        );
+        let mut state = AccountSettingsState::default();
+        state.observe_overlay_dismissed(&model, false);
+
+        let mut failure = AccountFailure::new(UNREACHABLE);
+        failure.recovery = Some(AccountRecovery::CheckRegistration);
+        model.account_request = AccountRequest::Failed {
+            id: "delivery".into(),
+            error: failure,
+        };
+        model.account.as_mut().unwrap().status.recovery = Some(AccountRecovery::CheckRegistration);
+        assert_eq!(state.enter_settings(&model), Some("delivery"));
+        assert!(state.inline_feedback(&model).is_some());
+        state.leave_settings(&model);
+        assert!(state.enter_settings(&model).is_none());
+        assert!(state.inline_feedback(&model).is_none());
+
+        let view = model.account.as_mut().unwrap();
+        for recovery in [
+            AccountRecovery::CheckRegistration,
+            AccountRecovery::ResumeRegistration,
+        ] {
+            view.status.recovery = Some(recovery);
+            assert_eq!(AccountPage::entry(view).0, AccountPage::Registration);
+            assert!(can_register_account(view, false));
+            assert!(matches!(
+                RegistrationIntent::for_view(view).command(),
+                AccountCommand::Resume
+            ));
+        }
+        view.status.recovery = Some(AccountRecovery::EnterEmailCode);
+        assert!(!can_register_account(view, false));
+        assert_eq!(
+            AccountPage::entry(view).0,
+            AccountPage::Email(EmailPurpose::Registration, EmailStep::Code)
+        );
+        state.track_registration(Some("delivery".into()));
+        assert!(state.inline_feedback(&model).is_none());
+    }
+}
+
+#[test]
+fn unresolved_profile_edits_retry_the_read_without_replaying_the_write() {
+    use windshare_host::AccountCommand;
+    for page in [
+        AccountPage::Nickname(()),
+        AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Code),
+    ] {
+        let mut view = account_view("original", AccountState::Ready);
+        view.status.credential = "device".into();
+        let mut review = review::ProfileReview::default();
+        let mut failure = AccountFailure::new(UNREACHABLE);
+        failure.recovery = Some(AccountRecovery::CheckChange);
+        review.observe_failure(&failure, page, &view);
+        review.observe_failure(&AccountFailure::new(UNREACHABLE), page, &view);
+        assert!(matches!(review.command(&view.status.account),
+            Some(AccountCommand::RefreshProfile { account_id, credential })
+            if account_id == "original" && credential == "device"));
+        let mut replacement = view.clone();
+        replacement.status.credential = "new".into();
+        assert!(review.stale(&replacement));
+        assert!(review.checked());
+        assert!(!review.required());
+        assert!(review.command(&view.status.account).is_none());
+        failure.issue.selection_changed = true;
+        review.observe_failure(&failure, page, &view);
+        assert!(!review.required());
+    }
+}

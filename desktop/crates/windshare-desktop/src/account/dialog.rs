@@ -1,5 +1,6 @@
 use super::{
-    AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep, can_register_account,
+    AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep, RegistrationIntent,
+    can_register_account, review::ProfileReview,
 };
 use crate::{
     flow_state::COPY_FEEDBACK_MS,
@@ -11,9 +12,7 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{
-    AccountAction, AccountCommand, AccountRecovery, AccountRequest, AccountState, AccountView,
-};
+use windshare_host::{AccountCommand, AccountRecovery, AccountRequest, AccountState, AccountView};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -53,6 +52,7 @@ pub struct AccountDialog {
     pub(super) origin: AccountOrigin,
     source: AccountSource,
     in_flight_id: Option<String>,
+    pub(super) review: ProfileReview,
     pub(super) feedback: Option<Result<Text, AccountFormError>>,
     pub(super) uid_copied: bool,
     copy_sequence: usize,
@@ -122,6 +122,7 @@ impl AccountDialog {
             origin,
             source,
             in_flight_id,
+            review: ProfileReview::Idle,
             feedback: None,
             uid_copied: false,
             copy_sequence: 0,
@@ -198,23 +199,12 @@ impl AccountDialog {
             .is_some_and(|view| can_register_account(view, self.busy(cx)))
     }
 
-    pub(super) const fn resumes_registration(&self) -> bool {
-        match &self.feedback {
-            Some(Err(AccountFormError::Command(error))) => error.offers_registration_lookup(),
-            // A rejected lookup never reached the authority. Starting a new
-            // registration here would discard the original recovery action.
-            Some(Err(AccountFormError::Submission {
-                action: AccountAction::Resume,
-                ..
-            })) => true,
-            _ => false,
-        }
-    }
-
     fn target_changed(&self, view: &AccountView) -> bool {
-        self.page
-            .target()
-            .is_some_and(|target| target != &view.status.account)
+        self.review.stale(view)
+            || self
+                .page
+                .target()
+                .is_some_and(|target| target != &view.status.account)
     }
 
     fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -239,6 +229,9 @@ impl AccountDialog {
         };
         if self.busy(cx) || self.target_changed(view) {
             return false;
+        }
+        if self.review.required() {
+            return view.can_edit_profile() && self.page.target().is_some();
         }
         match self.page() {
             AccountPage::Overview => false,
@@ -336,6 +329,7 @@ impl AccountDialog {
             }
             _ => None,
         };
+        self.review = ProfileReview::Idle;
         self.page = page.map_target(|()| view.status.account.clone());
         if page == AccountPage::Nickname(()) {
             self.nickname
@@ -364,8 +358,9 @@ impl AccountDialog {
             return;
         };
         let registering = self.page() == AccountPage::Registration;
-        if !matches!(command, AccountCommand::Resume) {
-            self.feedback = None;
+        self.feedback = None;
+        if !self.review.required() {
+            self.review = ProfileReview::Idle;
         }
         self.dispatch_command(command, cx);
         // The primary button leaves the tree while the account is being created.
@@ -384,12 +379,14 @@ impl AccountDialog {
     }
 
     fn build_command(&self, cx: &Context<Self>) -> Option<AccountCommand> {
+        if self.review.required() {
+            return self.review.command(self.page.target()?);
+        }
         match &self.page {
             AccountScreen::Overview => None,
-            AccountScreen::Registration if self.resumes_registration() => {
-                Some(AccountCommand::Resume)
+            AccountScreen::Registration => {
+                Some(RegistrationIntent::for_view(self.view(cx)?).command())
             }
-            AccountScreen::Registration => Some(AccountCommand::Register),
             AccountScreen::Login | AccountScreen::Credentials(_) => {
                 let username = self.username.read(cx).value().trim().to_owned();
                 let password = self.password.read(cx).value().to_owned();
@@ -515,6 +512,9 @@ impl AccountDialog {
                 .is_some_and(|old| old.status.pending_email != view.status.pending_email)
         {
             self.code.update(cx, |input, cx| input.set_value("", cx));
+            if tracked.is_none() {
+                self.review = ProfileReview::Idle;
+            }
             self.feedback = None;
         }
         // A confirmed edit may already have closed its editor. Keep the
@@ -534,11 +534,15 @@ impl AccountDialog {
                 let mut receipt = error.clone();
                 receipt.issue.selection_changed |= switched
                     || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
+                self.review.observe_failure(&receipt, previous_page, view);
                 if receipt.ends_edit() {
                     self.leave_editor(cx);
                 }
-                if receipt.offers_registration_lookup() && can_register_account(view, false) {
+                if receipt.offers_registration_lookup()
+                    && RegistrationIntent::for_view(view).is_lookup()
+                {
                     self.page = AccountScreen::Registration;
+                    self.clear_secrets(cx);
                 } else if receipt.recovery == Some(AccountRecovery::UseSessionCode)
                     && let AccountScreen::Email(purpose, step) = &mut self.page
                 {
@@ -568,7 +572,9 @@ impl AccountDialog {
             }
             AccountRequest::Succeeded { id } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
-                completed_toast = self.completed(view, cx);
+                if !self.review.checked() {
+                    completed_toast = self.completed(view, cx);
+                }
             }
             _ => {}
         }
@@ -608,7 +614,10 @@ impl AccountDialog {
     }
 
     fn reconcile_page(&mut self, view: &AccountView, cx: &mut Context<Self>) {
-        let checking_registration = self.resumes_registration();
+        if matches!(&self.feedback, Some(Err(error)) if !error.applies_to(view)) {
+            self.feedback = None;
+        }
+        let checking_registration = RegistrationIntent::for_view(view).is_lookup();
         match &mut self.page {
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
                 if !view.status.account.is_empty() =>
@@ -617,8 +626,10 @@ impl AccountDialog {
                 self.feedback = None;
                 self.clear_secrets(cx);
             }
-            // An unconfirmed issuance and an unused code look identical on disk.
-            // Keep the lookup action until the authority answers it.
+            AccountScreen::Email(EmailPurpose::Registration, _) if checking_registration => {
+                self.page = AccountScreen::Registration;
+                self.clear_secrets(cx);
+            }
             AccountScreen::Registration
                 if view.status.state == AccountState::EmailRequired && !checking_registration =>
             {
@@ -636,7 +647,7 @@ impl AccountDialog {
                 self.leave_editor(cx);
             }
             AccountScreen::Nickname(_) if view.nickname_locked_until().is_some() => {
-                self.page = AccountScreen::Overview;
+                self.leave_editor(cx);
             }
             AccountScreen::Email(purpose, step @ EmailStep::Code) if !purpose.has_code(view) => {
                 *step = EmailStep::Address;
@@ -647,6 +658,7 @@ impl AccountDialog {
     }
 
     fn leave_editor(&mut self, cx: &mut Context<Self>) {
+        self.review = ProfileReview::Idle;
         self.page = AccountScreen::Overview;
         self.clear_secrets(cx);
     }

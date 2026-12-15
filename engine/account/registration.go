@@ -164,7 +164,13 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if _, err := issuedSecret(record, "", false); err != nil {
 		return ErrInvalidState
 	}
-	return service.requestTicket(ctx, record)
+	err = service.requestTicket(ctx, record)
+	if errors.Is(err, errSetupChanged) {
+		// The authority did not issue a credential. A still-live code can
+		// now be offered again, even if a prior verification timed out.
+		service.setRegistrationLookup(record, "")
+	}
+	return err
 }
 
 // A successful issuance and a new challenge are distinct outcomes for both callers.
@@ -209,12 +215,27 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 
 func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {
 	err := service.install(ctx, record, result, sessionRegistration)
-	if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" && record.Proof != nil {
-		// The authority consumed the proof. Retain the setup identity
-		// but never offer the redeemed code for submission again.
-		service.retainVerification(record, verification{})
+	if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" {
+		service.setRegistrationLookup(record, ResumeRegistration)
 	}
 	return err
+}
+
+func (service *Service) setRegistrationLookup(previous Record, next RecoveryAction) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if !sameIdentity(previous, service.record) || previous.registrationChallenge() != service.record.registrationChallenge() {
+		return
+	}
+	// A confirmed issuance consumes the proof. Retire it and publish the
+	// lookup together so observers never offer a second verification.
+	if next == ResumeRegistration && previous.Proof != nil {
+		service.retainVerificationLocked(previous, verification{})
+	}
+	if service.registrationLookup != next {
+		service.registrationLookup = next
+		service.notifyLocked()
+	}
 }
 
 func (service *Service) acceptsRegistrationPrompt(challenge Challenge, submitted *Proof) bool {

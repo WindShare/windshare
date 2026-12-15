@@ -1,6 +1,6 @@
 use super::{
     AccountDialog, AccountDialogEvent, AccountFormError, AccountOrigin, AccountPage, AccountSource,
-    PreviewAccountEdit, can_register_account,
+    PreviewAccountEdit, RegistrationIntent, can_register_account,
 };
 use crate::{
     desktop::Desktop,
@@ -171,9 +171,8 @@ impl Desktop {
             && let Runtime::Native(session) = &self.runtime
         {
             let host = session.host.clone();
-            let request_id = host.update(cx, |host, cx| {
-                host.submit_account(AccountCommand::Register, cx)
-            });
+            let command = RegistrationIntent::for_view(view).command();
+            let request_id = host.update(cx, |host, cx| host.submit_account(command, cx));
             self.account_ui.track_registration(request_id);
             cx.notify();
         }

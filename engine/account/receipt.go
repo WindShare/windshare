@@ -14,6 +14,7 @@ type Operation string
 
 const (
 	CommandRefresh             Operation = "refresh"
+	CommandRefreshProfile      Operation = "refresh_profile"
 	CommandRegister            Operation = "register"
 	CommandResume              Operation = "resume"
 	CommandLogin               Operation = "login"

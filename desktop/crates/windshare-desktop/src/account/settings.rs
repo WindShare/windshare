@@ -1,6 +1,7 @@
 use super::{
-    AccountFormError, AccountPage, EmailPurpose, account_status_summary, can_register_account,
-    dialog_view::account_feedback_banner, registration::registration_panel_view,
+    AccountFormError, AccountPage, EmailPurpose, RegistrationIntent, account_status_summary,
+    can_register_account, dialog_view::account_feedback_banner,
+    registration::registration_panel_view,
 };
 use crate::{
     desktop::Desktop,
@@ -291,7 +292,8 @@ impl Desktop {
         let locale = language(cx);
         let busy = self.account_busy(cx);
         let feedback = self.account_inline_feedback(cx);
-        let body = if view.status.state == AccountState::EmailRequired {
+        let intent = RegistrationIntent::for_view(view);
+        let body = if view.status.state == AccountState::EmailRequired && !intent.is_lookup() {
             let email_page = EmailPurpose::Registration.entry(view);
             column()
                 .gap(px(18.))
@@ -343,11 +345,7 @@ impl Desktop {
             let create = Button::new(
                 "create-account",
                 locale.text(
-                    if matches!(feedback, Some(Err(AccountFormError::Command(_)))) {
-                        Text::RetryConnection
-                    } else {
-                        Text::CreateAccount
-                    },
+                    intent.label(matches!(feedback, Some(Err(AccountFormError::Command(_))))),
                 ),
             )
             .icon(Icon::Arrow)
@@ -363,7 +361,15 @@ impl Desktop {
                 cx,
             )
             .disabled(busy);
-            registration_panel_view(theme, view, registering, visible, create, login, cx)
+            registration_panel_view(
+                theme,
+                view,
+                registering,
+                visible,
+                [create, login],
+                feedback.as_ref(),
+                cx,
+            )
         };
         column().gap(px(SECTION_GAP)).child(
             theme
@@ -372,14 +378,6 @@ impl Desktop {
                 .py(px(CARD_PADDING_Y))
                 .gap(px(18.))
                 .child(body)
-                .when(
-                    feedback.is_none()
-                        && matches!(
-                            view.status.state,
-                            AccountState::TemporarilyUnavailable | AccountState::Denied
-                        ),
-                    |card| card.child(theme.caption(account_status_summary(view, locale))),
-                )
                 .when_some(
                     account_feedback_banner(
                         feedback.as_ref(),

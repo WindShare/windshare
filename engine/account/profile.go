@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"strings"
 
@@ -50,6 +51,17 @@ func (record *Record) mergeIssuance(current Record) {
 
 func (service *Service) validEmailChallenge(challenge Challenge) bool {
 	return challenge.ID != "" && len(challenge.ID) <= 128 && challenge.Mode == "email" && service.acceptsChallengeExpiry(challenge.ExpiresAt)
+}
+
+// RefreshProfile is a read for one unresolved edit. A general RefreshOnce can
+// start setup when another process has removed the selection in the meantime.
+func (service *Service) RefreshProfile(ctx context.Context, accountID, credentialID string) error {
+	return service.editAccount(ctx, accountID, CommandRefreshProfile, func(record Record) error {
+		if base64.RawURLEncoding.EncodeToString(record.Credential.ID[:]) != credentialID {
+			return ErrSuperseded
+		}
+		return service.requestTicket(ctx, record)
+	})
 }
 
 func (service *Service) SetNickname(ctx context.Context, accountID, nickname string) error {

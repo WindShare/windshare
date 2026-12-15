@@ -4,6 +4,7 @@ mod failure;
 mod host;
 mod notice;
 mod registration;
+mod review;
 mod settings;
 
 pub use dialog::{
@@ -12,6 +13,7 @@ pub use dialog::{
 pub use notice::account_status_summary;
 
 use crate::localization::Text;
+use registration::RegistrationIntent;
 use windshare_host::{
     AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
     AccountSubmissionError, AccountView, Model,
@@ -99,6 +101,10 @@ impl<Target> EmailPurpose<Target> {
 
 impl<Target> AccountScreen<Target> {
     pub(crate) const fn entry(view: &AccountView) -> (Self, Text) {
+        let intent = RegistrationIntent::for_view(view);
+        if intent.is_lookup() {
+            return (Self::Registration, intent.label(false));
+        }
         match view.status.state {
             AccountState::EmailRequired => {
                 (EmailPurpose::Registration.entry(view), Text::AccountEmail)
@@ -179,8 +185,8 @@ pub enum AccountFormError {
 }
 
 impl AccountFormError {
-    fn for_request(request: &AccountRequest, tracked: &str) -> Option<Self> {
-        match request {
+    fn for_request(model: &Model, tracked: &str) -> Option<Self> {
+        let error = match &model.account_request {
             AccountRequest::Rejected { id, action, error } if id == tracked => {
                 Some(Self::Submission {
                     action: *action,
@@ -191,13 +197,40 @@ impl AccountFormError {
                 Some(Self::Command(error.clone()))
             }
             _ => None,
+        }?;
+        error.applies_to(model.account.as_ref()?).then_some(error)
+    }
+
+    // A newer delivery may supersede a previously suggested lookup before
+    // a background result is displayed, or while its dialog is still open.
+    fn applies_to(&self, view: &AccountView) -> bool {
+        match self {
+            Self::Command(receipt) if receipt.offers_registration_lookup() => {
+                RegistrationIntent::for_view(view).is_lookup()
+                    || view.status.state == AccountState::StorageError
+            }
+            _ => true,
         }
     }
+}
+
+const fn rate_limit_retry_scheduled(view: &AccountView) -> bool {
+    matches!(view.status.recovery, Some(AccountRecovery::WaitForRetry))
+        && matches!(
+            view.status.failure,
+            Some(windshare_host::AccountIssue {
+                code: windshare_host::AccountFailureCode::RateLimited { .. },
+                ..
+            })
+        )
 }
 
 pub const fn can_register_account(view: &AccountView, busy: bool) -> bool {
     !busy
         && view.status.account.is_empty()
+        && (!matches!(view.status.state, AccountState::EmailRequired)
+            || RegistrationIntent::for_view(view).is_lookup())
+        && !rate_limit_retry_scheduled(view)
         && !matches!(
             view.status.state,
             AccountState::Registering { .. } | AccountState::Denied | AccountState::StorageError
@@ -267,7 +300,7 @@ impl AccountSettingsState {
         if !onboarding {
             return None;
         }
-        AccountFormError::for_request(&model.account_request, id)
+        AccountFormError::for_request(model, id)
     }
 
     /// Reconciles settings/background state before opening an account modal.
@@ -280,7 +313,10 @@ impl AccountSettingsState {
         page: AccountPage,
         model: &Model,
     ) -> Option<RegistrationFailureHandoff> {
-        if page == AccountPage::Registration {
+        if matches!(
+            page,
+            AccountPage::Registration | AccountPage::Email(EmailPurpose::Registration, _)
+        ) {
             return match std::mem::take(self) {
                 Self::BackgroundRegistration(request_id) => {
                     Self::unseen_registration_failure(&request_id, model)
@@ -376,6 +412,6 @@ impl AccountSettingsState {
             }
             _ => return None,
         };
-        AccountFormError::for_request(&model.account_request, tracked).map(Err)
+        AccountFormError::for_request(model, tracked).map(Err)
     }
 }

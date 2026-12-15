@@ -180,7 +180,10 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	proof.Solution = code
 	challenge, err := service.submitRegistration(ctx, previous, &proof)
 	if canCheckOutcome(ctx, err) {
-		return service.checkVerification(ctx, previous, err)
+		err = service.checkVerification(ctx, previous, err)
+	}
+	if remoteOutcome(err) == Unconfirmed {
+		service.setRegistrationLookup(previous, CheckRegistration)
 	}
 	if err != nil || challenge == nil {
 		return err
@@ -191,6 +194,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 			"next_mode":    diagnostics.Text(challenge.Mode),
 		})
 	}
+	service.setRegistrationLookup(previous, "")
 	service.transitionPrompt(previous, *challenge)
 	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
 }

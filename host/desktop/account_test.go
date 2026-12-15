@@ -44,8 +44,9 @@ func (service *controlledAccount) ObserveAccount() func() {
 func (*controlledAccount) RefreshOnce(context.Context) (account.RefreshOutcome, error) {
 	return account.RefreshSucceeded, nil
 }
-func (*controlledAccount) Register(context.Context) error           { return nil }
-func (*controlledAccount) ResumeRegistration(context.Context) error { return nil }
+func (*controlledAccount) Register(context.Context) error                       { return nil }
+func (*controlledAccount) RefreshProfile(context.Context, string, string) error { return nil }
+func (*controlledAccount) ResumeRegistration(context.Context) error             { return nil }
 func (service *controlledAccount) Login(ctx context.Context, _, _ string) error {
 	service.calls.Add(1)
 	close(service.started)
@@ -191,6 +192,7 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 	t.Cleanup(func() { _ = app.close() })
 	for _, test := range []struct{ id, action, state string }{
 		{"register", "register", "failed"}, {"resume", "resume", "succeeded"}, {"refresh", "refresh", "succeeded"},
+		{"review", "refresh_profile", "succeeded"},
 		{"email-1", "email", "succeeded"}, {"email-2", "email", "succeeded"},
 		{"nickname", "nickname", "succeeded"}, {"send-code", "request_profile_email", "succeeded"},
 		{"confirm-code", "confirm_profile_email", "succeeded"}, {"revoke", "revoke", "succeeded"},

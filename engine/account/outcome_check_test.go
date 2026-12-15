@@ -76,7 +76,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 				}
 			case "storage_full":
 				if receipt.Attempt != (Attempt{CommandVerify, Confirmed}) || receipt.Recovery != ResumeRegistration ||
-					receipt.Storage.Kind != StorageFull || status.EmailCodePending {
+					receipt.Storage.Kind != StorageFull || status.EmailCodePending || status.Recovery != ResumeRegistration {
 					t.Fatalf("lost confirmed issuance: %+v", receipt)
 				}
 			case "switched":
@@ -86,7 +86,7 @@ func TestVerificationChecksLostIssuanceWithoutReplayingCode(t *testing.T) {
 				}
 			default:
 				if !errors.Is(err, context.DeadlineExceeded) || receipt.Attempt != (Attempt{CommandVerify, Unconfirmed}) ||
-					receipt.Recovery != CheckRegistration || !status.EmailCodePending || saved.Denial != "" ||
+					receipt.Recovery != CheckRegistration || status.Recovery != CheckRegistration || !status.EmailCodePending || saved.Denial != "" ||
 					saved.SetupSecret != setup.SetupSecret || saved.Proof == nil || *saved.Proof != *setup.Proof {
 					t.Fatalf("lookup displaced the original result or proof: %+v", receipt)
 				}
@@ -186,4 +186,54 @@ func TestOutcomeCheckStopsAfterOneShortLookup(t *testing.T) {
 			t.Fatalf("attempt took %v with %d calls: %v", elapsed, calls, err)
 		}
 	})
+}
+
+func TestPendingRegistrationCheckFollowsOnlyTheSubmittedDelivery(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		config, issued := accountFixture(t)
+		ctx := t.Context()
+		challenge := Challenge{ID: "original", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}
+		store := &MemoryStore{record: Record{SetupSecret: issued.Secret, Proof: &Proof{Challenge: challenge}}}
+		config.Store = store
+		calls := 0
+		config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			if req.URL.Path != ticketPath {
+				t.Fatal("registration check resubmitted a code")
+			}
+			if calls <= 3 {
+				return nil, context.DeadlineExceeded
+			}
+			return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentials}), nil
+		})
+		service := testService(t, config)
+		_ = service.VerifyEmail(ctx, "code")
+		_ = service.ResumeRegistration(ctx)
+		if err := service.ReloadSelection(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if status, _ := service.Snapshot(); status.Recovery != CheckRegistration || calls != 3 {
+			t.Fatalf("lost pending lookup: advice=%s calls=%d", status.Recovery, calls)
+		}
+		if replace {
+			challenge.ID = "replacement"
+			if _, err := store.Update(ctx, func(r Record) (Record, error) {
+				r.Proof = &Proof{Challenge: challenge}
+				return r, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.ReloadSelection(ctx); err != nil || calls != 3 {
+				t.Fatalf("refresh after replacement: %v calls=%d", err, calls)
+			}
+		} else if err := service.ResumeRegistration(ctx); !errors.Is(err, errSetupChanged) || calls != 4 {
+			t.Fatalf("lookup before issuance: %v calls=%d", err, calls)
+		}
+		if status, _ := service.Snapshot(); status.Recovery != EnterEmailCode || status.registrationCodeID != challenge.ID {
+			t.Fatalf("stale lookup displaced the current prompt: advice=%s", status.Recovery)
+		}
+	}
 }

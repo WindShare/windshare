@@ -36,6 +36,7 @@ type accountService interface {
 	ReloadSelection(context.Context) error
 	ObserveAccount() func()
 	RefreshOnce(context.Context) (account.RefreshOutcome, error)
+	RefreshProfile(context.Context, string, string) error
 	Register(context.Context) error
 	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error

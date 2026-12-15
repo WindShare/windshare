@@ -258,12 +258,15 @@ impl Model {
             || self.account.as_ref().is_some_and(crate::AccountView::busy)
     }
 
-    /// Returns the active request ID only while a registration command is in flight.
+    /// All three commands can finish the setup after its dialog has closed.
     pub const fn in_flight_registration_id(&self) -> Option<&str> {
         match &self.account_request {
             crate::AccountRequest::Pending {
                 id,
-                action: crate::AccountAction::Register,
+                action:
+                    crate::AccountAction::Register
+                    | crate::AccountAction::Verify
+                    | crate::AccountAction::Resume,
             } => Some(id.as_str()),
             _ => None,
         }

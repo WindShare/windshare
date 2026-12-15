@@ -383,6 +383,8 @@ func (a *Application) prepareAccountCommand(input AccountInput) func() error {
 			_, err := service.RefreshOnce(ctx)
 			return err
 		}
+	case account.CommandRefreshProfile:
+		return func() error { return service.RefreshProfile(ctx, input.AccountID, input.Credential) }
 	case account.CommandLogin:
 		return func() error { return service.Login(ctx, input.Username, input.Password) }
 	case account.CommandPassword:

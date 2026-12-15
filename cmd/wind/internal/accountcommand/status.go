@@ -16,6 +16,9 @@ const (
 )
 
 func Describe(value account.Snapshot) string {
+	if value.Recovery == account.CheckRegistration || value.Recovery == account.ResumeRegistration {
+		return recoveryMessages[value.Recovery]
+	}
 	switch value.State {
 	case account.Registering:
 		return fmt.Sprintf("Creating your account · about %d%%", value.RegistrationPermille/10)

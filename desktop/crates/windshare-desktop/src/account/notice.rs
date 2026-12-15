@@ -1,4 +1,4 @@
-use super::AccountPage;
+use super::{AccountPage, RegistrationIntent};
 use crate::{
     desktop::Desktop,
     flow_state::ShareFlow,
@@ -56,14 +56,20 @@ const fn should_show_account_notice(
             demand.official_auth_wait
         }
         AccountState::Registering { .. } => demand.preparing,
-        AccountState::TemporarilyUnavailable
-        | AccountState::StorageError
-        | AccountState::Denied => true,
+        AccountState::TemporarilyUnavailable => {
+            !matches!(status.recovery, Some(AccountRecovery::WaitForRetry))
+                || demand.official_auth_wait
+        }
+        AccountState::StorageError | AccountState::Denied => true,
     }
 }
 
 pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
     let value = &view.status;
+    let intent = RegistrationIntent::for_view(view);
+    if intent.is_lookup() {
+        return locale.text(intent.detail()).to_owned();
+    }
     if value.state == AccountState::StorageError
         && let Some(failure) = view.config_failure.as_deref()
     {
@@ -115,9 +121,7 @@ impl Desktop {
     ) -> Option<Button> {
         let recovery = view.status.recovery;
         let code = view.status.failure.map(|issue| issue.code);
-        if recovery == Some(AccountRecovery::WaitForRetry)
-            && matches!(code, Some(AccountFailureCode::RateLimited { .. }))
-        {
+        if super::rate_limit_retry_scheduled(view) {
             return None;
         }
         let button = if matches!(

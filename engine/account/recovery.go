@@ -25,7 +25,19 @@ const (
 	WaitForRetry        RecoveryAction = "wait_for_retry"
 )
 
-func (s Snapshot) recovery() RecoveryAction {
+func (s Snapshot) recovery(registrationLookup RecoveryAction) RecoveryAction {
+	// While setup is unresolved, the same stored proof would otherwise
+	// offer a second verification. Storage and denial states take priority.
+	if registrationLookup != "" && s.Account == "" {
+		switch s.State {
+		case EmailRequired, RegistrationRequired, Pending:
+			return registrationLookup
+		case Unavailable:
+			if s.Failure.Code != FailureRateLimited || !s.Active || s.RetryAt.IsZero() {
+				return registrationLookup
+			}
+		}
+	}
 	switch s.State {
 	case EmailRequired:
 		if s.EmailCodePending {

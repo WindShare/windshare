@@ -61,6 +61,22 @@ fn transient_background_states_do_not_flash_ambient_notice() {
 }
 
 #[test]
+fn a_scheduled_retry_only_needs_attention_when_authorization_is_blocking() {
+    let mut status = account_status(true, AccountState::TemporarilyUnavailable, Allowance::Stale);
+    status.recovery = Some(AccountRecovery::WaitForRetry);
+    for blocked in [false, true] {
+        let demand = ActiveShareDemand {
+            preparing: true,
+            official_auth_wait: blocked,
+        };
+        assert_eq!(
+            should_show_account_notice(&status, AccountNoticeSurface::Ambient, Some(demand)),
+            blocked
+        );
+    }
+}
+
+#[test]
 fn authorization_prompts_require_blocked_share_and_yield_to_owning_surfaces() {
     let blocked = Some(ActiveShareDemand {
         preparing: false,

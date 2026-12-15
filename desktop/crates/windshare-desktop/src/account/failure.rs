@@ -187,7 +187,9 @@ pub(super) fn failure_message(
 
 pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
     Some(match receipt.attempt {
-        Some(Attempt::Unconfirmed(Action::Refresh | Action::Resume)) => return None,
+        Some(Attempt::Unconfirmed(Action::Refresh | Action::RefreshProfile | Action::Resume)) => {
+            return None;
+        }
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
         Some(Attempt::Confirmed(operation)) => match operation {
             Action::Password => Text::AccountPasswordChanged,
@@ -197,7 +199,7 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             Action::Email | Action::RequestProfileEmail => Text::AccountEmailDispatched,
             Action::Register | Action::Verify | Action::Resume => Text::AccountCredentialIssued,
             Action::Login => Text::AccountLoginAuthorized,
-            Action::Refresh => return None,
+            Action::Refresh | Action::RefreshProfile => return None,
         },
         _ => return None,
     })

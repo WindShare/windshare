@@ -1,6 +1,7 @@
 use super::{
     AccountDialog, AccountDialogEvent, AccountFormError, AccountOrigin, AccountPage, EmailPurpose,
-    EmailStep, registration::registration_panel_view, settings::account_identity_view,
+    EmailStep, RegistrationIntent, registration::registration_panel_view,
+    settings::account_identity_view,
 };
 use crate::localization::{Text, language};
 use gpui::{App, Context, Div, Entity, Role, Window, prelude::*, px};
@@ -50,6 +51,17 @@ impl Render for AccountDialog {
             AccountPage::Overview => self.overview_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
+        if let Some(view) = self.view(cx)
+            && let Some(value) = self.review.current_value(view, language(cx))
+        {
+            panel = panel.child(
+                theme
+                    .caption(value.clone())
+                    .id("profile-current")
+                    .role(Role::Status)
+                    .aria_label(value),
+            );
+        }
         if let Some(banner) =
             account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
         {
@@ -84,12 +96,11 @@ impl AccountDialog {
             "create-account",
             locale.text(if self.busy(cx) {
                 Text::AccountWorking
-            } else if self.resumes_registration() {
-                Text::CheckRegistration
-            } else if matches!(self.feedback, Some(Err(AccountFormError::Command(_)))) {
-                Text::RetryConnection
             } else {
-                Text::CreateAccount
+                RegistrationIntent::for_view(view).label(matches!(
+                    self.feedback,
+                    Some(Err(AccountFormError::Command(_)))
+                ))
             }),
         )
         .icon(Icon::Arrow)
@@ -101,7 +112,15 @@ impl AccountDialog {
             .style(ButtonStyle::Quiet)
             .disabled(self.busy(cx))
             .on_press(cx.listener(|this, (), _, cx| this.open_page(AccountPage::Login, cx)));
-        registration_panel_view(theme, view, self.registering(cx), true, create, login, cx)
+        registration_panel_view(
+            theme,
+            view,
+            self.registering(cx),
+            true,
+            [create, login],
+            self.feedback.as_ref(),
+            cx,
+        )
     }
 
     fn overview_body(&self, theme: Theme, cx: &Context<Self>) -> Div {
@@ -222,7 +241,13 @@ impl AccountDialog {
 
     fn editor_actions(&self, submit: Text, cx: &Context<Self>) -> Div {
         let locale = language(cx);
+        let submit = if self.review.required() {
+            Text::ReviewProfile
+        } else {
+            submit
+        };
         let submit_icon = match submit {
+            Text::ReviewProfile => Icon::Refresh,
             Text::SaveSettings | Text::AccountVerify => Icon::Check,
             _ => Icon::Arrow,
         };

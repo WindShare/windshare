@@ -127,6 +127,9 @@ func (service *Service) adoptLocked(record Record) {
 	challenge := record.registrationChallenge()
 	preserveProgress := service.state == Registering && challenge.Mode == workChallenge
 	promptChanged := record.Credential == nil && challenge != service.record.registrationChallenge() && !preserveProgress
+	if selectionChanged || challenge != service.record.registrationChallenge() {
+		service.registrationLookup = ""
+	}
 	service.record = record
 	if selectionChanged || service.state == "" || recoveredStorage || promptChanged {
 		// Progress and retry deadlines belong to the previous selection or local store failure.

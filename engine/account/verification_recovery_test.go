@@ -101,7 +101,7 @@ func TestIssuedRegistrationRecoversWithoutReusingEmailProof(t *testing.T) {
 			if receipt.Attempt != (Attempt{Operation: CommandVerify, Outcome: Confirmed}) || receipt.Recovery != ResumeRegistration || receipt.Storage.Kind != StorageFull {
 				t.Fatalf("lost confirmed issuance: %+v", receipt)
 			}
-			if status.EmailCodePending || status.State != RegistrationRequired || status.Account != "" || calls != 1 {
+			if status.EmailCodePending || status.State != RegistrationRequired || status.Recovery != ResumeRegistration || status.Account != "" || calls != 1 {
 				t.Fatalf("invalid progress after failed commit: %s, requests=%d", status.State, calls)
 			}
 			store.full = false

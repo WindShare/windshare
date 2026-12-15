@@ -129,6 +129,10 @@ func (service *Service) retainVerification(previous Record, next verification) {
 	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	service.retainVerificationLocked(previous, next)
+}
+
+func (service *Service) retainVerificationLocked(previous Record, next verification) {
 	if !sameIdentity(service.record, previous) || !verificationOf(previous).matches(service.record) {
 		return
 	}
@@ -138,6 +142,9 @@ func (service *Service) retainVerification(previous Record, next verification) {
 	}
 	service.unsavedVerification = &unsavedVerification{stored: stored, replacement: next}
 	service.record = next.apply(service.record)
+	if previous.registrationChallenge() != service.record.registrationChallenge() {
+		service.registrationLookup = ""
+	}
 	if service.record.Credential == nil && service.record.Denial == "" && service.state != StorageError {
 		state := RegistrationRequired
 		if next.proof != nil {

@@ -92,3 +92,37 @@ func TestProfileCheckOnlyFollowsAnUncertainEdit(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitProfileReviewStaysOnTheOriginalCredential(t *testing.T) {
+	config, issued := accountFixture(t)
+	ctx := t.Context()
+	store := &MemoryStore{record: cachedRecord(issued)}
+	config.Store = store
+	calls := 0
+	config.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Path != ticketPath || req.Header.Get("Authorization") != "Bearer "+issued.Secret {
+			t.Fatal("review must only read the selected profile")
+		}
+		issued.Profile = Profile{Revision: 3, Nickname: Nickname{Value: "Saved"}}
+		return accountReply(t, http.StatusOK, issued), nil
+	})
+	service := testService(t, config)
+	selected, _ := service.Snapshot()
+	if err := service.RefreshProfile(ctx, selected.Account, "another-device"); !errors.Is(err, ErrSuperseded) || calls != 0 {
+		t.Fatalf("stale credential: err=%v requests=%d", err, calls)
+	}
+	if err := service.RefreshProfile(ctx, selected.Account, selected.Credential); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := service.Snapshot()
+	if after.Profile != issued.Profile || calls != 1 {
+		t.Fatalf("review did not publish the latest profile: revision=%d requests=%d", after.Profile.Revision, calls)
+	}
+	if _, err := store.Update(ctx, func(Record) (Record, error) { return Record{}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RefreshProfile(ctx, selected.Account, selected.Credential); !errors.Is(err, ErrSuperseded) || calls != 1 {
+		t.Fatalf("lookup after removal started setup: err=%v requests=%d", err, calls)
+	}
+}
