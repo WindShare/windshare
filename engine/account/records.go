@@ -118,61 +118,110 @@ type recordChange string
 const (
 	setupIdentity      recordChange = "setup_identity"
 	sessionChange      recordChange = "session"
+	loginChange        recordChange = "login"
 	verificationChange recordChange = "verification"
 	profileChange      recordChange = "profile"
 	denialChange       recordChange = "denial"
 )
+
+func (change recordChange) sameOwner(previous, current Record) bool {
+	switch change {
+	case loginChange:
+		return previous.sameLoginSelection(current)
+	case verificationChange:
+		return previous.sameVerificationOwner(current)
+	default:
+		return previous.sameSessionSource(current)
+	}
+}
 
 // A rejected edit (for example a concurrent account switch) is not a failed
 // write. Preserve the callback's error identity even with an injected Store.
 func (service *Service) updateRecord(ctx context.Context, change recordChange, apply func(Record) (Record, error)) (record Record, err error) {
 	var rejected error
 	var observed Record
-	if service.config.Diagnostics.Enabled() {
-		defer func() { service.emitCommit(ctx, change, rejected, err) }()
-	}
 	record, err = service.config.Store.Update(ctx, func(current Record) (Record, error) {
 		if rejected = service.validateStoredRecord(current); rejected != nil {
 			return Record{}, rejected
 		}
+		observed = current
 		next, err := apply(current)
-		if err != nil {
-			observed, rejected = current, err
-		}
+		rejected = err
 		return next, err
 	})
+	if service.config.Diagnostics.Enabled() {
+		original := err
+		defer func() { service.emitCommit(ctx, change, rejected, original, err) }()
+	}
 	if errors.Is(rejected, ErrSuperseded) || errors.Is(rejected, errSetupChanged) {
 		// The store can discard its return value on rejection. Publish the
 		// observed record after the transaction, without a second disk read.
 		return service.publishSelection(observed, nil, nil), rejected
 	}
-	if err != nil && rejected == nil {
+	if err == nil || rejected != nil {
+		return record, err
+	}
+	return service.resolveWriteFailure(change, observed, record, err)
+}
+
+// A readback may find a newer profile, a different device or an untrusted
+// record. Only the account layer can distinguish these cases safely.
+func (service *Service) resolveWriteFailure(change recordChange, previous, current Record, err error) (Record, error) {
+	write, ok := errors.AsType[*accountWriteError](err)
+	if !ok {
 		return Record{}, storeFailure(errSaveState, err)
 	}
-	return record, err
+	if write.applied() {
+		return current, err
+	}
+	if write.check == checkDifferent {
+		if invalid := service.validateStoredRecord(current); invalid != nil {
+			write.cause = errors.Join(write.cause, invalid)
+			write.check = checkUnreadable
+		} else {
+			if !change.sameOwner(previous, current) {
+				err = ErrSuperseded
+			}
+			return service.publishSelection(current, nil, nil), err
+		}
+	}
+	if write.check == checkUnreadable {
+		service.mu.Lock()
+		service.recordStorageErrorLocked(err)
+		service.mu.Unlock()
+	}
+	return Record{}, err
 }
 
 // A command may make several independent commits (e.g. setup, proof and
 // issuance). Report each transaction at its boundary instead of inferring a
 // write from the final error, which can also represent a failed initial read.
-func (service *Service) emitCommit(ctx context.Context, change recordChange, rejected, err error) {
+func (service *Service) emitCommit(ctx context.Context, change recordChange, rejected, original, err error) {
 	if err == nil && traceOf(ctx).id == "" {
 		return
 	}
+	failure := DescribeFailure(err)
 	result := "committed"
 	switch {
-	case errors.Is(rejected, ErrSuperseded), errors.Is(rejected, errSetupChanged):
+	case errors.Is(err, ErrSuperseded), errors.Is(rejected, errSetupChanged):
 		result = "superseded"
 	case rejected != nil:
 		result = "rejected"
 	case err != nil:
-		result = "failed"
+		result = failure.Storage.commitResult()
 	}
 	fields := diagnostics.Fields{
 		"change":       diagnostics.Text(string(change)),
 		"local_commit": diagnostics.Text(result),
 	}
-	DescribeFailure(err).AddDiagnosticFields(fields)
+	if write, ok := errors.AsType[*accountWriteError](original); ok {
+		fields["publication"] = diagnostics.Text(string(write.publication))
+		fields["storage_cause"] = diagnostics.Text(string(storageKind(write)))
+		if write.check != "" {
+			fields["replacement_check"] = diagnostics.Text(string(write.check))
+		}
+	}
+	failure.AddDiagnosticFields(fields)
 	service.emitCommandEvent(ctx, "account_local_commit", fields)
 }
 
@@ -334,7 +383,11 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	}
 	var denied Record
 	var generationErr error
-	record, err := service.updateRecord(ctx, sessionChange, func(current Record) (Record, error) {
+	change := sessionChange
+	if login {
+		change = loginChange
+	}
+	record, err := service.updateRecord(ctx, change, func(current Record) (Record, error) {
 		if !purpose.accepts(previous, current) {
 			return Record{}, ErrSuperseded
 		}
@@ -355,10 +408,10 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	if generationErr != nil {
 		return Unconfirmed.failure(generationErr)
 	}
-	if err != nil {
+	if err != nil && !writeApplied(err) {
 		// The store reads the selection again under its write lock. If that
 		// read failed, the pre-login account may already have been replaced.
-		// A failed write alone leaves the confirmed selection usable.
+		// Only a definite pre-replacement failure preserves the old selection.
 		if login && (errors.Is(err, ErrUnreadableState) || errors.Is(err, ErrInvalidState) || errors.Is(err, errReadState)) {
 			service.mu.Lock()
 			service.recordStorageErrorLocked(err)
@@ -397,7 +450,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	service.mu.Unlock()
 	service.transition(ctx, record, Ready, Failure{}, next)
 	service.emitTicketIssued(ctx, record, response.ExpiresAt, login)
-	return nil
+	return Confirmed.failure(err)
 }
 
 func (service *Service) emitIssuanceSupersededByDenial(ctx context.Context, record Record, reason string) {
@@ -454,7 +507,7 @@ func (service *Service) recordDenial(ctx context.Context, record Record, reason 
 	service.rememberDenialLocked(record, reason)
 	service.mu.Unlock()
 	current, err := service.updateRecord(ctx, denialChange, update)
-	if err == nil {
+	if err == nil || writeApplied(err) {
 		service.publishSelection(current, nil, nil)
 	}
 	return err

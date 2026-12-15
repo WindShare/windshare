@@ -201,7 +201,7 @@ func (service *Service) setProfileReviewLocked(ctx context.Context, review Profi
 
 func (service *Service) rememberProfileResult(ctx context.Context, record Record, input profileEdit, profile Profile, err error) {
 	outcome := remoteOutcome(err)
-	unsaved := outcome == Confirmed && DescribeFailure(err).Code == FailureStorage
+	unsaved := outcome == Confirmed && !writeApplied(err) && DescribeFailure(err).Code == FailureStorage
 	if outcome != Unconfirmed && !unsaved {
 		return
 	}
@@ -309,12 +309,12 @@ func (service *Service) saveConfirmedProfile(ctx context.Context, previous Recor
 		current.retireConfirmedEmail()
 		return current, nil
 	})
-	if err != nil {
+	if err != nil && !writeApplied(err) {
 		return err
 	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	service.adoptLocked(record)
 	service.notifyLocked()
-	return nil
+	return err
 }

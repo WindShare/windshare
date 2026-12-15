@@ -220,6 +220,22 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
 }
 
 #[test]
+fn login_publication_separates_activation_from_durability() {
+    use super::{AccountRecovery as Recovery, AccountStorageFailure as Storage};
+    let receipts = engine_receipts();
+    let published = &receipts["login_published"];
+    assert_eq!(published.issue.storage, Some(Storage::DurabilityUncertain));
+    assert_eq!(published.effect, Some(super::AccountEffect::Applied));
+    assert_eq!(published.recovery, None);
+    assert!(published.ends_edit());
+    let unknown = &receipts["login_unconfirmed"];
+    assert_eq!(unknown.issue.storage, Some(Storage::CommitUnknown));
+    assert_eq!(unknown.effect, None);
+    assert_eq!(unknown.recovery, Some(Recovery::CheckAccount));
+    assert!(unknown.ends_edit());
+}
+
+#[test]
 fn pending_and_superseded_actions_preserve_their_recovery_scope() {
     use super::{
         AccountAction as Action, AccountAttempt as Attempt, AccountFailureCode as Code,

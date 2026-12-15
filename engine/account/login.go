@@ -139,7 +139,7 @@ func (e *loginCommitFailure) Unwrap() error { return e.cause }
 
 func (service *Service) commitLogin(ctx context.Context, previous Record, username string, issued session) error {
 	err := service.install(ctx, previous, issued, sessionLogin)
-	if remoteOutcome(err) != Confirmed || describeStorageFailure(err).Kind == "" {
+	if remoteOutcome(err) != Confirmed || writeApplied(err) || describeStorageFailure(err).Kind == "" {
 		return err
 	}
 	id := service.retainLogin(ctx, previous, username, issued)
@@ -191,6 +191,9 @@ func (service *Service) pendingLoginLocked() *pendingLogin {
 	if pending := service.workflow.login; pending != nil && service.config.Now().Unix() >= int64(pending.issued.ExpiresAt) {
 		service.discardLoginLocked("expired")
 	}
+	if service.selectionUnconfirmedLocked() {
+		return nil
+	}
 	return service.workflow.login
 }
 
@@ -230,10 +233,11 @@ func (service *Service) CompleteLogin(ctx context.Context, id string) (err error
 	// install re-verifies the ticket and compares the selection inside the
 	// store transaction. No second login request or read/write race.
 	err = service.commitLogin(ctx, previous, pending.username, pending.issued)
-	if err == nil || describeStorageFailure(err).Kind == "" {
+	completed := err == nil || writeApplied(err)
+	if completed || describeStorageFailure(err).Kind == "" {
 		service.mu.Lock()
 		if service.workflow.login == pending {
-			if err == nil {
+			if completed {
 				service.discardLoginLocked("completed")
 			} else {
 				service.discardLoginLocked("invalidated")

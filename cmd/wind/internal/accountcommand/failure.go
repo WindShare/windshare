@@ -88,7 +88,9 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	if receipt.Recovery == account.FinishLogin {
 		message += " " + pendingLoginMessage(snapshot)
 	}
-	if change := outcomeMessage(receipt.Attempt); change != "" {
+	if receipt.Attempt.Operation == account.CommandLogin && receipt.Effect == account.ChangeApplied && !receipt.SelectionChanged {
+		message = fmt.Sprintf("Signed in. Account %s is now selected for new shares on official relays. %s", snapshot.Account, message)
+	} else if change := outcomeMessage(receipt.Attempt); change != "" {
 		message = change + " " + message
 	}
 	if receipt.SelectionChanged && receipt.Code != account.FailureAccountChanged {
@@ -203,6 +205,10 @@ func describeStorage(storage account.StorageFailure) string {
 		message = "Permission denied saving the local account file. Check write permissions on the file and its directory."
 	case account.StorageFull:
 		message = "Could not save the local account file. Free some disk space."
+	case account.StorageDurabilityUncertain:
+		message = "The local change may be lost after a system crash. Check the storage device."
+	case account.StorageCommitUnknown:
+		message = "Could not confirm which account is active. Check the account file and its permissions."
 	case account.StorageWriteFailed:
 		message = "Could not save the local account file. Check the file and its directory."
 	default:

@@ -316,6 +316,10 @@ impl AccountFailure {
     // End editing only when the engine has resolved the change or the target is gone.
     pub const fn ends_edit(&self) -> bool {
         self.issue.selection_changed
+            || matches!(
+                self.issue.storage,
+                Some(AccountStorageFailure::CommitUnknown)
+            )
             || self.offers_login()
             || matches!(self.issue.code, AccountFailureCode::AccountChanged)
             || matches!(
@@ -438,6 +442,8 @@ pub enum AccountStorageFailure {
     DiskFull,
     ReadFailed,
     WriteFailed,
+    DurabilityUncertain,
+    CommitUnknown,
     LockTimeout,
     IoTimeout,
     #[serde(other)]

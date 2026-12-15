@@ -2,9 +2,9 @@ use super::{AccountPage, EmailPurpose};
 use crate::localization::{Language, Text};
 use windshare_host::{
     AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
-    AccountFailure, AccountFailureCode as Code, AccountIssue, AccountRecovery as Recovery,
-    AccountResponseIssue as Response, AccountStorageFailure as Storage,
-    AccountSubmissionError as Submission,
+    AccountEffect, AccountFailure, AccountFailureCode as Code, AccountIssue,
+    AccountRecovery as Recovery, AccountResponseIssue as Response,
+    AccountStorageFailure as Storage, AccountSubmissionError as Submission,
 };
 
 pub(super) fn submission_message(error: &Submission, locale: Language) -> String {
@@ -32,6 +32,8 @@ const fn storage_text(storage: Option<Storage>) -> Text {
         Some(Storage::InvalidContents) => Text::AccountStorageInvalid,
         Some(Storage::ReadDenied | Storage::ReadFailed) => Text::AccountStorageRead,
         Some(Storage::WriteDenied | Storage::WriteFailed) => Text::AccountStorageWrite,
+        Some(Storage::DurabilityUncertain) => Text::AccountStorageDurability,
+        Some(Storage::CommitUnknown) => Text::AccountStorageUnconfirmed,
         Some(Storage::DiskFull) => Text::AccountStorageFull,
         Some(Storage::LockTimeout) => Text::AccountStorageBusy,
         Some(Storage::IoTimeout) => Text::AccountStorageTimeout,
@@ -206,6 +208,12 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             Action::ConfirmProfileEmail => Text::AccountEmailChanged,
             Action::Email | Action::RequestProfileEmail => Text::AccountEmailDispatched,
             Action::Register | Action::Verify | Action::Resume => Text::AccountCredentialIssued,
+            Action::Login | Action::CompleteLogin
+                if matches!(receipt.effect, Some(AccountEffect::Applied))
+                    && !receipt.issue.selection_changed =>
+            {
+                Text::AccountLoginApplied
+            }
             Action::Login => Text::AccountLoginAuthorized,
             Action::CompleteLogin
             | Action::CancelLogin

@@ -31,7 +31,7 @@ func isLocalStoreError(err error) bool {
 type FileStore struct{ Path string }
 
 // Load reads the latest committed record without taking the write lock.
-// statefile.Write replaces files atomically, so concurrent readers always see a
+// statefile.Publish replaces files atomically, so concurrent readers always see a
 // complete state file and never contend on an exclusive lock during polling.
 func (store FileStore) Load(ctx context.Context) (Record, error) {
 	if err := ctx.Err(); err != nil {
@@ -55,6 +55,14 @@ func (store FileStore) Load(ctx context.Context) (Record, error) {
 }
 
 func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
+	return store.update(ctx, apply, store.Load, statefile.Publish)
+}
+
+type publishRecord func(context.Context, string, []byte) (statefile.Publication, error)
+
+func (store FileStore) update(ctx context.Context, apply func(Record) (Record, error),
+	load func(context.Context) (Record, error), publish publishRecord,
+) (Record, error) {
 	var result Record
 	if store.Path == "" {
 		return result, fmt.Errorf("%w: account storage path is empty", ErrInvalidState)
@@ -64,7 +72,7 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 	var entered bool
 	err := statefile.WithLock(ctx, store.Path, func() error {
 		entered = true
-		previous, err := store.Load(ctx)
+		previous, err := load(ctx)
 		if err != nil {
 			return err
 		}
@@ -79,18 +87,49 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 		if err != nil {
 			return err
 		}
-		if err := statefile.Write(ctx, store.Path, data); err != nil {
-			return &accountWriteError{target: store.Path, cause: err}
+		publication, err := publish(ctx, store.Path, data)
+		if err == nil {
+			return nil
 		}
-		return nil
+		failure := &accountWriteError{target: store.Path, cause: err, publication: publication}
+		switch publication {
+		case statefile.ReplacementUnknown:
+			// Keep the writer lock through the check. Another CLI can legitimately
+			// change the selection immediately after unlock. Never undo that edit.
+			current, readErr := load(ctx)
+			failure.check = compareReplacement(previous, result, current, readErr)
+			if readErr != nil {
+				failure.cause = errors.Join(err, readErr)
+			}
+			result = current
+		case statefile.NotReplaced:
+			result = previous
+		}
+		if failure.applied() {
+			failure.selected = result.selectionKey()
+		}
+		return failure
 	})
 	if !entered && errors.Is(err, context.DeadlineExceeded) {
 		return result, fmt.Errorf("%w: %w", errLockTimeout, err)
 	}
-	if errors.Is(err, os.ErrPermission) && !isLocalStoreError(err) {
+	if errors.Is(err, os.ErrPermission) && !isLocalStoreError(err) && !writeApplied(err) {
 		return result, fmt.Errorf("%w: %w", errWriteDenied, err)
 	}
 	return result, err
+}
+
+func compareReplacement(previous, proposed, current Record, err error) replacementCheck {
+	switch {
+	case err != nil:
+		return checkUnreadable
+	case reflect.DeepEqual(current, proposed):
+		return checkProposed
+	case reflect.DeepEqual(current, previous):
+		return checkPrevious
+	default:
+		return checkDifferent
+	}
 }
 
 func readRecord(path string) ([]byte, error) {

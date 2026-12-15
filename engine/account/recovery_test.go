@@ -83,7 +83,7 @@ func TestCommandRecoveryPriority(t *testing.T) {
 		{FailureUnreachable, CommandEmail, Unconfirmed, CheckDelivery},
 		{FailureUnreachable, CommandRegister, Unconfirmed, CheckRegistration},
 	} {
-		receipt := CommandFailure{Failure: Failure{Code: test.code}, Attempt: Attempt{Operation: test.operation, Outcome: test.outcome}}
+		receipt := CommandFailure{Code: test.code, Attempt: Attempt{Operation: test.operation, Outcome: test.outcome}}
 		current := Snapshot{}
 		switch test.operation {
 		case CommandVerify:

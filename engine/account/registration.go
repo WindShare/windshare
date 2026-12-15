@@ -248,7 +248,7 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 
 func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {
 	err := service.install(ctx, record, result, sessionRegistration)
-	if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" {
+	if remoteOutcome(err) == Confirmed && !writeApplied(err) && describeStorageFailure(err).Kind != "" {
 		service.setIssuance(ctx, record, issuanceAwaitingSave)
 	}
 	return err

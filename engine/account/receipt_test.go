@@ -205,6 +205,8 @@ func TestAccountFailureReceipts(t *testing.T) {
 	selected, _ := unresolved.Snapshot()
 	check("profile_check_revoked", unresolved, unresolved.SetNickname(ctx, selected.Account, "Alice"))
 	got["password_revoked"] = passwordRevokedReceipt(t)
+	got["login_published"] = loginPublicationReceipt(t, false)
+	got["login_unconfirmed"] = loginPublicationReceipt(t, true)
 	wire, err := json.Marshal(got)
 	if err != nil {
 		t.Fatal(err)

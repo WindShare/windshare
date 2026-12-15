@@ -197,6 +197,10 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	now := service.config.Now()
+	service.pendingLoginLocked()
+	if service.selectionUnconfirmedLocked() {
+		return service.selectionSnapshotLocked(service.state, now), service.changed
+	}
 	var expires time.Time
 	ticket, err := service.verifyTicket(service.record, now)
 	if err == nil {
@@ -215,15 +219,26 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 			state = RefreshRequired
 		}
 	}
-	service.pendingLoginLocked()
 	value := service.selectionSnapshotLocked(state, now)
 	value.TicketExpires = expires
 	return value, service.changed
 }
 
+func (service *Service) selectionUnconfirmedLocked() bool {
+	return service.state == StorageError && service.issue.Storage.Kind == StorageCommitUnknown
+}
+
 // Recovery advice needs the current selection and live options. Observing a
 // failure must never expire a login, wake a subscriber or reverify a ticket.
 func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snapshot {
+	// A retained login may already be on disk. Do not advertise either
+	// identity or a cancel/finish action until a read settles the selection.
+	if service.selectionUnconfirmedLocked() {
+		return Snapshot{
+			State: StorageError, Allowance: serviceauthority.AllowanceStale, Active: service.refreshDemandLocked().active(),
+			Failure: service.issue, StorageErr: service.storageErr,
+		}
+	}
 	var validUntil time.Time
 	if service.record.Entitlement.Version > 0 && service.record.Entitlement.ValidUntil > 0 {
 		validUntil = time.Unix(int64(service.record.Entitlement.ValidUntil), 0).UTC()

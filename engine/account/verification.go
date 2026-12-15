@@ -247,7 +247,7 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 		}
 		return next.apply(current), nil
 	})
-	if err != nil {
+	if err != nil && !writeApplied(err) {
 		if errors.Is(err, errSetupChanged) && service.config.Diagnostics.Enabled() {
 			service.emitCommandEvent(ctx, "account_verification_superseded", diagnostics.Fields{
 				"base_revision":     diagnostics.Uint(base.revision()),
@@ -265,7 +265,7 @@ func (service *Service) saveVerification(ctx context.Context, previous Record, n
 	service.adoptLocked(record)
 	service.notifyLocked()
 	service.mu.Unlock()
-	return nil
+	return err
 }
 
 func (service *Service) retainVerification(ctx context.Context, previous Record, next verification) {

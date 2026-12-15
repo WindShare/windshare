@@ -256,6 +256,10 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 		selected.Certificate = record.Certificate
 		return selected, nil
 	})
+	if writeApplied(err) {
+		// The current process can renew the retained share immediately.
+		return record, nil
+	}
 	if supersededReason != "" {
 		service.emitIssuanceSupersededByDenial(service.ctx, record, supersededReason)
 	}

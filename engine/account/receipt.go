@@ -55,7 +55,7 @@ const (
 	AwaitingSave  Effect = "awaiting_save"
 )
 
-func (attempt Attempt) effect(code FailureCode) Effect {
+func (attempt Attempt) effect(failure Failure) Effect {
 	if attempt.Outcome != Confirmed {
 		return ""
 	}
@@ -63,7 +63,13 @@ func (attempt Attempt) effect(code FailureCode) Effect {
 	case CommandPassword, CommandNickname, CommandConfirmProfileEmail, CommandRevoke, CommandRevokeCurrent:
 		return ChangeApplied
 	case CommandLogin, CommandCompleteLogin, CommandRegister, CommandVerify, CommandResume:
-		if code == FailureStorage {
+		switch failure.Storage.Kind {
+		case StorageDurabilityUncertain:
+			return ChangeApplied
+		case StorageCommitUnknown:
+			return ""
+		}
+		if failure.Code == FailureStorage {
 			return AwaitingSave
 		}
 	}
@@ -79,10 +85,24 @@ type CommandFailure struct {
 
 // Bind only non-secret identity keys. The operation may outlive the selection,
 // and a refreshed snapshot must never supply a different target's capabilities.
-type commandError struct {
-	operation           Operation
-	cause               error
+type selectionKey struct {
 	account, credential string
+}
+
+func (record Record) selectionKey() selectionKey {
+	if credential := record.Credential; credential != nil {
+		return selectionKey{
+			account:    base64.RawURLEncoding.EncodeToString(credential.Account[:]),
+			credential: base64.RawURLEncoding.EncodeToString(credential.ID[:]),
+		}
+	}
+	return selectionKey{}
+}
+
+type commandError struct {
+	operation Operation
+	cause     error
+	selectionKey
 }
 
 func (e *commandError) Error() string { return e.cause.Error() }
@@ -95,12 +115,13 @@ func (operation Operation) bindFailure(record Record, err error) error {
 	if _, ok := errors.AsType[*commandError](err); ok {
 		return err
 	}
-	failure := &commandError{operation: operation, cause: err}
-	if credential := record.Credential; credential != nil {
-		failure.account = base64.RawURLEncoding.EncodeToString(credential.Account[:])
-		failure.credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
+	target := record.selectionKey()
+	// A published login changes its own selection. Compare future snapshots
+	// against the installed credential, not the one used to start the command.
+	if write, ok := errors.AsType[*accountWriteError](err); ok && write.applied() {
+		target = write.selected
 	}
-	return failure
+	return &commandError{operation: operation, cause: err, selectionKey: target}
 }
 
 // Only the request boundary knows whether an error came from the authority.
@@ -241,7 +262,7 @@ func describeCommandFailure(err error) CommandFailure {
 	result := CommandFailure{Failure: DescribeFailure(err)}
 	if command, ok := errors.AsType[*commandError](err); ok {
 		result.Attempt = Attempt{Operation: command.operation, Outcome: remoteOutcome(err)}
-		result.Effect = result.Attempt.effect(result.Code)
+		result.Effect = result.Attempt.effect(result.Failure)
 	}
 	return result
 }
@@ -249,7 +270,7 @@ func describeCommandFailure(err error) CommandFailure {
 func (failure CommandFailure) AddDiagnosticFields(fields diagnostics.Fields) {
 	failure.Failure.AddDiagnosticFields(fields)
 	if failure.Attempt.Outcome == Confirmed && failure.Storage.Kind != "" {
-		fields["local_commit"] = diagnostics.Text("failed")
+		fields["local_commit"] = diagnostics.Text(failure.Storage.commitResult())
 	}
 	if failure.Effect != "" {
 		fields["effect"] = diagnostics.Text(string(failure.Effect))

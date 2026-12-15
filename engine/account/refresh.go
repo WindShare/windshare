@@ -190,7 +190,9 @@ func (service *Service) handleLocalPollFailure(schedule *refreshSchedule, record
 
 func (service *Service) scheduleNextRefresh(schedule *refreshSchedule, record Record, err error) {
 	now := service.config.Now()
-	if err != nil {
+	// A renewal already visible to readers should keep its normal refresh
+	// schedule. A rejected request can also have written a denial.
+	if err != nil && (remoteOutcome(err) != Confirmed || !writeApplied(err)) {
 		issue := DescribeFailure(err)
 		if issue.Code == FailureCredentialRevoked {
 			*schedule = refreshSchedule{retry: MinimumRetry}

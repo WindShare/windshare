@@ -67,6 +67,10 @@ func (s Snapshot) recovery(issuance issuanceState) RecoveryAction {
 // has its own recovery and cannot supply a different account's capabilities.
 func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 	receipt := describeCommandFailure(err)
+	if receipt.Storage.Kind == StorageCommitUnknown {
+		receipt.Recovery = CheckAccount
+		return receipt
+	}
 	if target, ok := errors.AsType[*commandError](err); ok && (target.account != "" || receipt.Attempt.Outcome != NotSubmitted) &&
 		(target.account != current.Account || target.credential != current.Credential) {
 		receipt.SelectionChanged = true
@@ -101,6 +105,8 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 			receipt.Recovery = RequestEmailCode
 		case active != delivery.id:
 			receipt.Recovery = CheckAccount
+		case receipt.Storage.Kind == StorageDurabilityUncertain:
+			receipt.Recovery = EnterEmailCode
 		default:
 			receipt.Recovery = UseSessionCode
 		}

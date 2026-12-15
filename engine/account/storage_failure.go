@@ -28,11 +28,33 @@ func storeFailure(phase, err error) error {
 	return fmt.Errorf("%w: %w", phase, err)
 }
 
+type replacementCheck string
+
+const (
+	checkPrevious   replacementCheck = "previous"
+	checkProposed   replacementCheck = "proposed"
+	checkDifferent  replacementCheck = "different"
+	checkUnreadable replacementCheck = "unreadable"
+)
+
 // Atomic writes can fail on a short-lived staging file. Keep the account
 // destination for repair guidance and the original OS error for inspection.
 type accountWriteError struct {
-	target string
-	cause  error
+	target      string
+	cause       error
+	publication statefile.Publication
+	check       replacementCheck
+	selected    selectionKey
+}
+
+func (err *accountWriteError) applied() bool {
+	return err.publication == statefile.DurabilityUncertain || err.check == checkProposed
+}
+
+// A visible record may be used now even when a crash could lose it.
+func writeApplied(err error) bool {
+	write, ok := errors.AsType[*accountWriteError](err)
+	return ok && write.applied()
 }
 
 func (err *accountWriteError) Error() string        { return errSaveState.Error() }
@@ -42,22 +64,33 @@ func (err *accountWriteError) Is(target error) bool { return target == errSaveSt
 type StorageKind string
 
 const (
-	StorageLockTimeout    StorageKind = "lock_timeout"
-	StorageTimeout        StorageKind = "io_timeout"
-	StorageIssuerMismatch StorageKind = "issuer_mismatch"
-	StorageSignature      StorageKind = "signature_rejected"
-	StorageWrongType      StorageKind = "not_regular_file"
-	StorageInvalid        StorageKind = "invalid_contents"
-	StorageReadDenied     StorageKind = "read_denied"
-	StorageWriteDenied    StorageKind = "write_denied"
-	StorageFull           StorageKind = "disk_full"
-	StorageReadFailed     StorageKind = "read_failed"
-	StorageWriteFailed    StorageKind = "write_failed"
+	StorageLockTimeout         StorageKind = "lock_timeout"
+	StorageTimeout             StorageKind = "io_timeout"
+	StorageIssuerMismatch      StorageKind = "issuer_mismatch"
+	StorageSignature           StorageKind = "signature_rejected"
+	StorageWrongType           StorageKind = "not_regular_file"
+	StorageInvalid             StorageKind = "invalid_contents"
+	StorageReadDenied          StorageKind = "read_denied"
+	StorageWriteDenied         StorageKind = "write_denied"
+	StorageFull                StorageKind = "disk_full"
+	StorageReadFailed          StorageKind = "read_failed"
+	StorageWriteFailed         StorageKind = "write_failed"
+	StorageDurabilityUncertain StorageKind = "durability_uncertain"
+	StorageCommitUnknown       StorageKind = "commit_unknown"
 )
 
 type StorageFailure struct {
 	Kind StorageKind `json:"kind"`
 	Path string      `json:"-"`
+}
+
+func (storage StorageFailure) commitResult() string {
+	switch storage.Kind {
+	case StorageDurabilityUncertain, StorageCommitUnknown:
+		return string(storage.Kind)
+	default:
+		return "failed"
+	}
 }
 
 // Only human-facing local clients should receive a filesystem path.
@@ -72,6 +105,12 @@ func describeStorageFailure(err error) StorageFailure {
 	failure := StorageFailure{Kind: storageKind(err)}
 	if write, ok := errors.AsType[*accountWriteError](err); ok {
 		failure.Path = write.target
+		switch {
+		case write.applied():
+			failure.Kind = StorageDurabilityUncertain
+		case write.check == checkUnreadable:
+			failure.Kind = StorageCommitUnknown
+		}
 	} else if path, ok := errors.AsType[*fs.PathError](err); ok {
 		failure.Path = path.Path
 	} else if link, ok := errors.AsType[*os.LinkError](err); ok {

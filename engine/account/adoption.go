@@ -56,7 +56,7 @@ func (service *Service) rememberDenialLocked(record Record, reason string) {
 	// in backoff. Only a change to that account may reset its retry deadline.
 	previous := service.record.Denial
 	service.record = service.withDenialLocked(service.record)
-	if service.record.Denial != "" && (previous != service.record.Denial || service.state != Denied) {
+	if !service.selectionUnconfirmedLocked() && service.record.Denial != "" && (previous != service.record.Denial || service.state != Denied) {
 		service.state, service.issue, service.retryAt = Denied, denialFailure(service.record.Denial), time.Time{}
 	}
 	service.notifyLocked()
@@ -184,6 +184,10 @@ func (service *Service) adoptLocked(record Record) {
 }
 
 func (service *Service) recordStorageErrorLocked(err error) {
+	// Another failed read cannot settle a lost replacement acknowledgement.
+	if service.selectionUnconfirmedLocked() {
+		return
+	}
 	issue := DescribeFailure(err)
 	if service.state == StorageError && service.issue == issue {
 		service.storageErr = err
