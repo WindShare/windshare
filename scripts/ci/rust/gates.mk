@@ -8,7 +8,7 @@ endif
 RUST_COVERAGE_MIN := 60
 RUST_COVERAGE_PACKAGE_MIN := 50
 
-.PHONY: rust desktop-check desktop-check-rust desktop-check-installers
+.PHONY: rust desktop-check desktop-check-fmt desktop-check-rust desktop-check-installers
 
 # Cargo owns its bounded workers; MSYS Make's jobserver handles cannot be used by
 # native Windows Cargo. Keep scheduler state out of this leaf gate on all hosts
@@ -47,20 +47,23 @@ ifeq ($(OS),Windows_NT)
 # entire installer would also make cargo test link the runtime DLL.
 desktop-check-rust: DESKTOP_TEST_FEATURES := --features windshare-desktop/windows-bootstrap
 endif
-desktop-check desktop-check-rust: export MAKEFLAGS :=
-desktop-check desktop-check-rust: export MFLAGS :=
-desktop-check desktop-check-rust: export CARGO_MAKEFLAGS :=
+desktop-check desktop-check-fmt desktop-check-rust: export MAKEFLAGS :=
+desktop-check desktop-check-fmt desktop-check-rust: export MFLAGS :=
+desktop-check desktop-check-fmt desktop-check-rust: export CARGO_MAKEFLAGS :=
 # Only the dedicated runner uses -j2. Both prerequisites must pass before
 # staging, and the root Makefile retains the local serial order.
 desktop-check: desktop-check-rust desktop-check-installers
 	node desktop/build.mjs $(DESKTOP_BUILD)
 
-desktop-check-rust:
-	@echo "event=desktop_check_started operation=rust jobs=$(RUST_BUILD_JOBS)"
+# A format error should fail immediately, without waiting for installer tests.
+desktop-check-fmt:
 	$(RUST_CARGO) fmt --manifest-path desktop/Cargo.toml --all -- --check
+
+desktop-check-rust: desktop-check-fmt
+	@echo "event=desktop_check_started operation=rust jobs=$(RUST_BUILD_JOBS)"
 	$(RUST_CARGO) clippy --manifest-path desktop/Cargo.toml --workspace --all-targets --all-features --locked --jobs $(RUST_BUILD_JOBS) -- -D warnings
 	$(RUST_CARGO) test --manifest-path desktop/Cargo.toml --workspace --locked --jobs $(RUST_BUILD_JOBS) $(DESKTOP_TEST_FEATURES)
 
-desktop-check-installers:
+desktop-check-installers: desktop-check-fmt
 	@echo "event=desktop_check_started operation=installers"
 	node --test "desktop/*.test.mjs" "desktop/install/**/*.test.mjs"

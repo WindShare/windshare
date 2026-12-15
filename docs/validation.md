@@ -81,7 +81,7 @@ Coverage is gated on the core and non-core totals and on each package, with no p
 
 [CI](../.github/workflows/ci.yml) runs on pull requests, manual dispatches, and `main` pushes in `WindShare/windshare` (forks skip automatic push CI unless `WINDSHARE_CI_ENABLED=true`, so syncing for self-hosting avoids unnecessary runs). A newer run cancels an older in-progress run of the same ref.
 
-Dedicated desktop runners use `make -j2 -f scripts/ci/rust/gates.mk desktop-check`. Installer tests run alongside Rust checks. Both must pass before the native build. Local gates keep their serial desktop checks and two Cargo workers.
+Dedicated desktop runners use `make -j2 -f scripts/ci/rust/gates.mk desktop-check`. Formatting must pass first. Installer tests then run alongside Clippy and Rust tests. Both must pass before the native build. Local gates keep their serial desktop checks and two Cargo workers.
 
 | Job | Runs |
 |---|---|
