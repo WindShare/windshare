@@ -169,10 +169,19 @@ func TestOutcomeCheckStopsAfterOneShortLookup(t *testing.T) {
 			calls++
 			if calls == 2 {
 				requireTicketCheck(t, req, issued.Secret)
-				// A new share still has the cached grant while the check owns the command lock.
-				share := s.NewShareAuthorization(t.Context())
+				// Neither an official-only plan nor a mixed plan should wait for
+				// the profile check that holds the command lock.
+				direct := s.NewShareAuthorization(t.Context())
+				defer direct.Close()
+				requireBearer(t, direct.Source("primary"), issued.Ticket)
+
+				share := s.PrepareShareAuthorization(t.Context())
 				defer share.Close()
-				requireBearer(t, &Source{share: share, address: "primary"}, issued.Ticket)
+				primary := share.Source("primary")
+				backup := share.Source("backup")
+				synctest.Wait()
+				requireBearer(t, primary, issued.Ticket)
+				requireBearer(t, backup, issued.Ticket)
 			}
 			<-req.Context().Done()
 			return nil, req.Context().Err()

@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -98,6 +99,12 @@ func TestAccountFailureReceipts(t *testing.T) {
 	requestErr = &net.DNSError{Name: "private.invalid"}
 	check("dns", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	requestErr = context.DeadlineExceeded
+	check("nickname_reply_lost", service, service.SetNickname(ctx, before.Account, "Alice"))
+	beforeDelivery := requests
+	check("profile_delivery_reply_lost", service, service.RequestProfileEmail(ctx, before.Account, "new@example.test"))
+	if requests != beforeDelivery+1 {
+		t.Fatal("an uncertain delivery triggered another request")
+	}
 	check("reply_lost", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	sibling := issued.Credential
 	sibling[0] ^= 1
@@ -120,22 +127,39 @@ func TestAccountFailureReceipts(t *testing.T) {
 	setup := Record{Issuer: service.issuer(), SetupSecret: issued.Secret}
 	config.Store = fullAccountStore{&MemoryStore{record: setup}}
 	fresh := testService(t, config)
-	response = accountReply(t, http.StatusTooManyRequests, fault{Kind: "rate_limited", RetryAfter: 600})
+	// Only a scheduled refresh can promise an automatic retry for the same limit.
+	limit := fault{Kind: "rate_limited", RetryAfter: 600}
+	response = accountReply(t, http.StatusTooManyRequests, limit)
 	check("email_limit", fresh, fresh.RequestEmail(ctx, "new@example.test"))
+	got["refresh_scheduled"] = scheduledRefreshReceipt(t, limit)
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
+	delivered := Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}
 	pending := setup
-	pending.Proof = &Proof{Challenge: Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}}
+	pending.Proof = &Proof{Challenge: delivered}
 	verifying := config
 	verifying.Store = &MemoryStore{record: pending}
 	waiting := testService(t, verifying)
+	response = accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: delivered})
+	check("mistyped_code", waiting, waiting.VerifyEmail(ctx, "wrong"))
+	// The authority stops echoing the delivered challenge once the code is exhausted.
+	prompt := Challenge{Mode: emailChallenge, ExpiresAt: delivered.ExpiresAt}
+	response = accountReply(t, http.StatusPreconditionRequired, fault{Kind: "verification", Challenge: prompt})
+	check("retired_code", waiting, waiting.VerifyEmail(ctx, "wrong"))
+
+	delivered.ID = "replacement"
+	response = accountReply(t, http.StatusOK, delivered)
+	if err := waiting.RequestEmail(ctx, "new@example.test"); err != nil {
+		t.Fatal(err)
+	}
 	response, requestErr = nil, context.DeadlineExceeded
 	check("verify_reply_lost", waiting, waiting.VerifyEmail(ctx, "code"))
 	check("resume_reply_lost", waiting, waiting.ResumeRegistration(ctx))
-	requestErr = nil
-	response = accountReply(t, http.StatusOK, issued)
 	// A second process cannot reuse a delivery that was only saved in memory.
 	reopened := testService(t, config)
+	check("register_reply_lost", reopened, reopened.Register(ctx))
+	requestErr = nil
+	response = accountReply(t, http.StatusOK, issued)
 	check("registration", reopened, reopened.Register(ctx))
 
 	config.Store = store
@@ -160,9 +184,36 @@ func TestAccountFailureReceipts(t *testing.T) {
 	if err := json.Unmarshal(wire, &actual); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(actual, want) {
-		t.Fatalf("unexpected command receipts: %s", wire)
+	for name, expected := range want {
+		if observed, ok := actual[name]; !ok || !reflect.DeepEqual(observed, expected) {
+			t.Errorf("%s: got %v, want %v", name, observed, expected)
+		}
+		delete(actual, name)
 	}
+	for name := range actual {
+		t.Errorf("missing shared contract for %s", name)
+	}
+}
+
+func scheduledRefreshReceipt(t *testing.T, limit fault) CommandFailure {
+	t.Helper()
+	config, issued := accountFixture(t)
+	var receipt CommandFailure
+	synctest.Test(t, func(t *testing.T) {
+		record := cachedRecord(issued)
+		record.Ticket = ""
+		config.Store = &MemoryStore{record: record}
+		config.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+			return accountReply(t, http.StatusTooManyRequests, limit), nil
+		})
+		service := testService(t, config)
+		defer service.ObserveAccount()()
+		synctest.Wait()
+		_, err := service.RefreshOnce(t.Context())
+		status, _ := service.Snapshot()
+		receipt = ResolveCommandFailure(err, status)
+	})
+	return receipt
 }
 
 func passwordRevokedReceipt(t *testing.T) CommandFailure {

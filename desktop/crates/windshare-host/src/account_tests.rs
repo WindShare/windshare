@@ -169,11 +169,40 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
 }
 
 #[test]
+fn only_a_still_valid_code_can_be_entered_again() {
+    use super::{
+        AccountAction, AccountAttempt, AccountFailureCode as Code, AccountRecovery as Recovery,
+    };
+    let receipts = engine_receipts();
+    for (name, code, next) in [
+        (
+            "mistyped_code",
+            Code::EmailCodeIncorrect,
+            Recovery::EnterEmailCode,
+        ),
+        (
+            "retired_code",
+            Code::EmailCodeRejected,
+            Recovery::RequestEmailCode,
+        ),
+    ] {
+        let receipt = &receipts[name];
+        assert_eq!(
+            receipt.attempt,
+            Some(AccountAttempt::Rejected(AccountAction::Verify))
+        );
+        assert_eq!(receipt.issue.code, code);
+        assert_eq!(receipt.recovery, Some(next));
+    }
+}
+
+#[test]
 fn rate_limit_wait_is_payload_not_a_distinct_cause() {
     use super::{AccountAction, AccountAttempt, AccountFailureCode, AccountRecovery};
     use std::num::NonZeroU64;
 
-    let limited = &engine_receipts()["email_limit"];
+    let receipts = engine_receipts();
+    let limited = &receipts["email_limit"];
     assert_eq!(
         limited.attempt,
         Some(AccountAttempt::Rejected(AccountAction::Email))
@@ -185,6 +214,14 @@ fn rate_limit_wait_is_payload_not_a_distinct_cause() {
             retry_after_seconds: NonZeroU64::new(600),
         }
     );
+    let scheduled = &receipts["refresh_scheduled"];
+    assert_eq!(scheduled.issue, limited.issue);
+    assert_eq!(
+        scheduled.attempt,
+        Some(AccountAttempt::Rejected(AccountAction::Refresh))
+    );
+    assert_eq!(scheduled.recovery, Some(AccountRecovery::WaitForRetry));
+
     let mut later = limited.issue;
     later.code = AccountFailureCode::RateLimited {
         retry_after_seconds: NonZeroU64::new(599),
@@ -208,6 +245,21 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
     };
     let receipts = engine_receipts();
     for (name, operation, next) in [
+        (
+            "nickname_reply_lost",
+            Action::Nickname,
+            Recovery::CheckChange,
+        ),
+        (
+            "profile_delivery_reply_lost",
+            Action::RequestProfileEmail,
+            Recovery::CheckDelivery,
+        ),
+        (
+            "register_reply_lost",
+            Action::Register,
+            Recovery::RestartRegistration,
+        ),
         ("reply_lost", Action::RevokeCurrent, Recovery::CheckDevice),
         (
             "sibling_reply_lost",
@@ -226,8 +278,19 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
         ),
     ] {
         let receipt = &receipts[name];
-        assert_eq!(receipt.attempt, Some(Attempt::Unconfirmed(operation)));
-        assert_eq!(receipt.recovery, Some(next));
+        assert_eq!(
+            receipt.attempt,
+            Some(Attempt::Unconfirmed(operation)),
+            "{name}"
+        );
+        assert_eq!(receipt.recovery, Some(next), "{name}");
+        assert_eq!(
+            receipt.issue.code,
+            Code::AccountServiceUnreachable {
+                connection_issue: Some(Connection::Timeout)
+            },
+            "{name}"
+        );
         assert_eq!(
             receipt.offers_registration_lookup(),
             next == Recovery::CheckRegistration
@@ -236,12 +299,6 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
     let mut stale = receipts["verify_reply_lost"].clone();
     stale.issue.selection_changed = true;
     assert!(!stale.offers_registration_lookup());
-    assert_eq!(
-        receipts["reply_lost"].issue.code,
-        Code::AccountServiceUnreachable {
-            connection_issue: Some(Connection::Timeout)
-        }
-    );
     assert_eq!(
         receipts["dns"].attempt,
         Some(Attempt::NotSubmitted(Action::RevokeCurrent))

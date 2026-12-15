@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,7 +35,9 @@ func TestProfileEmailRequiresDeliveredCodeAndSurvivesRestartAndRefresh(t *testin
 	}
 	const target = "new@163.com"
 	pending := PendingEmail{Address: target, Challenge: Challenge{ID: "delivery", Mode: "email", ExpiresAt: uint64(config.Now().Unix()) + 900}}
+	var requests []string
 	config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
+		requests = append(requests, request.URL.Path)
 		if request.Header.Get("Authorization") != "Bearer "+issued.Secret {
 			t.Fatal("profile request omitted selected credential")
 		}
@@ -84,6 +87,13 @@ func TestProfileEmailRequiresDeliveredCodeAndSurvivesRestartAndRefresh(t *testin
 	// A delayed issuance carries the previously verified address.
 	if _, err := reopened.RefreshOnce(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	want := []string{
+		"/v1/accounts/profile/email", ticketPath,
+		"/v1/accounts/profile/email/verify", "/v1/accounts/profile/email/verify", ticketPath,
+	}
+	if !slices.Equal(requests, want) {
+		t.Fatalf("profile email requests = %v, want %v", requests, want)
 	}
 	updated, _ := testService(t, config).Snapshot()
 	if updated.Profile.Email != target || updated.Profile.Revision != 2 || updated.PendingEmail != (PendingEmail{}) {

@@ -175,10 +175,11 @@ func TestLoginAndExplicitRefreshDoNotStartMaintenance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		issuedAt, start := config.Now(), time.Now()
 		config.Now = func() time.Time { return issuedAt.Add(time.Since(start)) }
-		var ticketRequests atomic.Int32
+		var requests atomic.Int32
 		config.Client = clientFunc(func(request *http.Request) (*http.Response, error) {
-			if request.URL.Path == "/v1/accounts/ticket" {
-				ticketRequests.Add(1)
+			n := requests.Add(1)
+			if (n == 1 && request.URL.Path != "/v1/accounts/login") || (n == 2 && request.URL.Path != ticketPath) {
+				t.Errorf("unexpected request %d: %s", n, request.URL.Path)
 			}
 			return accountReply(t, http.StatusOK, session), nil
 		})
@@ -189,16 +190,16 @@ func TestLoginAndExplicitRefreshDoNotStartMaintenance(t *testing.T) {
 		}
 		time.Sleep(2 * RefreshInterval)
 		synctest.Wait()
-		if got := ticketRequests.Load(); got != 0 {
-			t.Fatalf("idle login triggered %d renewals", got)
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("login and idle period made %d requests, want 1", got)
 		}
 		if outcome, err := service.RefreshOnce(t.Context()); err != nil || outcome != RefreshSucceeded {
 			t.Fatalf("explicit renewal did not complete: %s, %v", outcome, err)
 		}
 		time.Sleep(2 * RefreshInterval)
 		synctest.Wait()
-		if got := ticketRequests.Load(); got != 1 {
-			t.Fatalf("explicit renewal triggered %d requests", got)
+		if got := requests.Load(); got != 2 {
+			t.Fatalf("login and explicit refresh made %d requests, want 2", got)
 		}
 	})
 }
