@@ -47,11 +47,11 @@ pub(super) fn result_notice(theme: Theme, share: &Share, locale: Language) -> Op
         .w_full()
         .min_w_0();
 
-    // The total and path repair must survive even a filename wider than
-    // the card. Only the examples share the remaining space.
+    // Headings contain only bounded counts and guidance. Let them wrap so a
+    // large count never pushes the next step past the edge of the card.
     if let Some(hint) = summary.path_hint {
         card = card
-            .child(caption(summary.heading).truncate())
+            .child(caption(summary.heading))
             .child(
                 row().min_w_0().gap(px(8.)).children(
                     summary
@@ -68,7 +68,7 @@ pub(super) fn result_notice(theme: Theme, share: &Share, locale: Language) -> Op
                 .text_ellipsis(),
         );
     } else {
-        card = card.child(caption(summary.heading).truncate()).children(
+        card = card.child(caption(summary.heading)).children(
             summary
                 .examples
                 .into_iter()

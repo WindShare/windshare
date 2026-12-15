@@ -8,6 +8,10 @@ use windshare_host::{
     SourceOmissionReason as Reason, SourceOmissions,
 };
 
+#[cfg(test)]
+#[path = "omissions_tests.rs"]
+mod tests;
+
 pub struct OmissionSummary {
     pub heading: String,
     pub examples: Vec<String>,
@@ -20,6 +24,49 @@ fn preview_groups(omissions: &SourceOmissions) -> impl Iterator<Item = &[SourceO
     omissions
         .preview()
         .chunk_by(|a, b| !matches!(a.cause, Cause::NameCollision { .. }) && a.cause == b.cause)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CountPlacement {
+    Implicit,
+    Example,
+    HeadingCandidate,
+}
+
+fn count_placement(omissions: &SourceOmissions, reason: Reason, total: u64) -> CountPlacement {
+    let covered = omissions
+        .preview()
+        .iter()
+        .filter(|item| item.cause.reason() == reason)
+        .map(|item| match &item.cause {
+            Cause::NameCollision { members, .. } => match members {
+                CollisionMembers::Pair(_) => 2,
+                CollisionMembers::Group { count, .. } => *count,
+            },
+            _ => 1,
+        })
+        .fold(0, u64::saturating_add);
+
+    // The overall total already describes a sole visible reason. A rename
+    // describes just its own group, so other groups need a separate total.
+    if covered >= total || (covered > 0 && omissions.reason_counts.len() == 1) {
+        CountPlacement::Implicit
+    } else if covered == 0 || reason == Reason::NameCollision {
+        CountPlacement::HeadingCandidate
+    } else {
+        CountPlacement::Example
+    }
+}
+
+fn heading_count(omissions: &SourceOmissions) -> Option<(Reason, u64)> {
+    omissions
+        .reason_counts
+        .iter()
+        .filter_map(|(&reason, &total)| {
+            (count_placement(omissions, reason, total) == CountPlacement::HeadingCandidate)
+                .then_some((reason, total))
+        })
+        .max_by_key(|&(_, total)| total)
 }
 
 fn display_name(example: &SourceOmission) -> Cow<'_, str> {
@@ -74,19 +121,7 @@ impl Language {
 
     pub fn source_omissions_summary(self, omissions: &SourceOmissions) -> OmissionSummary {
         let mut heading = self.omission_total(omissions.count);
-        // A large category can be absent from both repair slots. Give it
-        // space without replacing either name or re-ranking the examples.
-        if let Some((&reason, &count)) = omissions
-            .reason_counts
-            .iter()
-            .filter(|(reason, _)| {
-                omissions
-                    .preview()
-                    .iter()
-                    .all(|item| item.cause.reason() != **reason)
-            })
-            .max_by_key(|(_, count)| *count)
-        {
+        if let Some((reason, count)) = heading_count(omissions) {
             let _ = write!(heading, " · {}", self.reason_count(reason, count));
         }
         // Keep the next step ahead of long filenames and show it once per card.
@@ -138,9 +173,8 @@ impl Language {
             .map(display_name)
             .collect::<Vec<_>>()
             .join(self.omission_separator());
-        let label = if omissions.reason_counts.len() > 1
-            && let Some(&count) = omissions.reason_counts.get(&reason)
-            && count > items.len() as u64
+        let label = if let Some(&count) = omissions.reason_counts.get(&reason)
+            && count_placement(omissions, reason, count) == CountPlacement::Example
         {
             Cow::Owned(self.reason_count(reason, count))
         } else {
