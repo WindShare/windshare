@@ -1,6 +1,7 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -284,8 +285,7 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 	if credential != nil {
 		value.Account = base64.RawURLEncoding.EncodeToString(credential.Account[:])
 		value.Credential = base64.RawURLEncoding.EncodeToString(credential.ID[:])
-		value.Username = credential.Username
-		value.unsavedPasswordChange = service.workflow.passwordConfirmed
+		value.Username = cmp.Or(service.workflow.confirmedUsername, credential.Username)
 		value.Profile = service.workflow.profile.visible(service.record.Profile)
 		if value.State != Denied && value.State != StorageError {
 			value.ProfileReview = service.workflow.profile.review

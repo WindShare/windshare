@@ -66,17 +66,32 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 		}{canonical, verifier}, &result, RequestTimeout); err != nil {
 			return err
 		}
+		if result.Username != canonical {
+			return Unconfirmed.failure(serviceauthority.ErrFormat)
+		}
 		err = service.install(ctx, record, result, sessionPassword)
 		if remoteOutcome(err) == Confirmed && !writeApplied(err) {
-			service.mu.Lock()
-			if service.record.sameDevice(record) {
-				service.workflow.passwordConfirmed = true
-				service.notifyLocked()
-			}
-			service.mu.Unlock()
+			service.retainConfirmedUsername(ctx, record, result.Username)
 		}
 		return err
 	})
+}
+
+// A reload can publish a different login while the edit is in flight. Keep
+// only the confirmed name for display, never the unsaved session or password.
+func (service *Service) retainConfirmedUsername(ctx context.Context, previous Record, username string) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	retained := service.record.sameStoredLogin(previous)
+	if retained {
+		service.workflow.confirmedUsername = username
+		service.notifyLocked()
+	}
+	if service.config.Diagnostics.Enabled() {
+		fields := diagnostics.Fields{"retained": diagnostics.Bool(retained)}
+		credentialFields(fields, previous.Credential)
+		service.emitCommandEvent(ctx, "account_username_retention", fields)
+	}
 }
 
 // RequestEmail returns the effective operation. An issued setup resumes its

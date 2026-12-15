@@ -126,8 +126,9 @@ type accountWorkflow struct {
 	issuance registrationIssuance
 	// The current record carries unsaved verification changes. Keep the
 	// durable base only while it can still be reconciled with the shared store.
-	verification      *retainedVerification
-	passwordConfirmed bool
+	verification *retainedVerification
+	// The selected record remains the durable baseline for an unsaved rename.
+	confirmedUsername string
 }
 
 // Both an adopted record and an in-memory verification change can invalidate a
@@ -141,12 +142,11 @@ func (service *Service) replaceRecordLocked(record Record) {
 	}
 	if !previous.sameDevice(record) {
 		workflow.profile = profileWorkflow{}
-		workflow.passwordConfirmed = false
 	} else {
 		workflow.profile.reconcile(previous, record)
-		if record.Credential.Username != "" {
-			workflow.passwordConfirmed = false
-		}
+	}
+	if workflow.confirmedUsername != "" && !previous.sameStoredLogin(record) {
+		workflow.confirmedUsername = ""
 	}
 	service.record = record
 	if before, after := verificationOf(previous).challenge(), verificationOf(record).challenge(); before != after {
@@ -251,6 +251,8 @@ func (service *Service) cachedState(record Record) (State, Failure) {
 // Only a verified, persisted issuance may release a denial. Polling, expiry and
 // switching the currently selected account never clear the retained evidence.
 func (service *Service) issuedLocked(record Record) {
+	// Unlike a local reload, a fresh session can confirm a return to the old name.
+	service.workflow.confirmedUsername = ""
 	service.clearIssuedDenialLocked(record)
 	service.adoptLocked(record)
 }

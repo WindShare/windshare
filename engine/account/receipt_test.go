@@ -69,8 +69,10 @@ func TestAccountFailureReceipts(t *testing.T) {
 	issued.Username = "alice"
 	response = accountReply(t, http.StatusOK, issued)
 	check("password", service, service.SetPassword(ctx, before.Account, "alice", "test-password"))
-	if after, _ := service.Snapshot(); requests != 1 || !before.Equal(after) {
-		t.Fatalf("a failed save changed the selected device or repeated the request: state=%s requests=%d", after.State, requests)
+	expected := before
+	expected.Username = issued.Username
+	if after, _ := service.Snapshot(); requests != 1 || !expected.Equal(after) {
+		t.Fatalf("only the confirmed username should change: username=%q state=%s requests=%d", after.Username, after.State, requests)
 	}
 
 	response = accountReply(t, http.StatusOK, issued)
@@ -87,10 +89,10 @@ func TestAccountFailureReceipts(t *testing.T) {
 	confirmed := Profile{Revision: 2, Nickname: Nickname{Value: "Alice"}, Email: record.PendingEmail.Address}
 	response = accountReply(t, http.StatusOK, confirmed)
 	check("profile_email", service, service.ConfirmProfileEmail(ctx, before.Account, "delivered", "code"))
-	if status, _ := service.Snapshot(); status.Username != before.Username || status.Profile != confirmed || status.Failure.Code != "" {
+	if status, _ := service.Snapshot(); status.Username != issued.Username || status.Profile != confirmed || status.Failure.Code != "" {
 		t.Fatal("a confirmed edit must remain visible without switching the device")
 	}
-	if saved, err := store.Load(ctx); err != nil || saved.Profile != before.Profile {
+	if saved, err := store.Load(ctx); err != nil || saved.Profile != before.Profile || saved.Credential.Username != before.Username {
 		t.Fatalf("unsaved changes reached the persistent account: %v", err)
 	}
 

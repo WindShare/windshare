@@ -274,6 +274,12 @@ func (record Record) sameDevice(other Record) bool {
 		record.Credential.Secret == other.Credential.Secret
 }
 
+// Usernames have no profile revision. Only a change to this device or its
+// stored name can supersede a confirmed rename on a local reload.
+func (record Record) sameStoredLogin(other Record) bool {
+	return record.sameDevice(other) && record.Credential.Username == other.Credential.Username
+}
+
 func (record Record) sameSetup(other Record) bool {
 	return record.Credential == nil && other.Credential == nil && record.SetupSecret == other.SetupSecret
 }

@@ -283,7 +283,7 @@ func (issue Failure) sameCause(other Failure) bool {
 func (s Snapshot) failureRecovery(issue Failure) RecoveryAction {
 	switch issue.Code {
 	case FailureInvalidDeviceCredential, FailureCredentialRevoked, FailureUnknownAccount:
-		if s.Username != "" || s.unsavedPasswordChange {
+		if s.Username != "" {
 			return SignInAgain
 		}
 		// The password may have been set on another device or in a previous process.
