@@ -28,6 +28,17 @@ func storeFailure(phase, err error) error {
 	return fmt.Errorf("%w: %w", phase, err)
 }
 
+// Atomic writes can fail on a short-lived staging file. Keep the account
+// destination for repair guidance and the original OS error for inspection.
+type accountWriteError struct {
+	target string
+	cause  error
+}
+
+func (err *accountWriteError) Error() string        { return errSaveState.Error() }
+func (err *accountWriteError) Unwrap() error        { return err.cause }
+func (err *accountWriteError) Is(target error) bool { return target == errSaveState }
+
 type StorageKind string
 
 const (
@@ -59,7 +70,9 @@ func describeStorageFailure(err error) StorageFailure {
 		return StorageFailure{}
 	}
 	failure := StorageFailure{Kind: storageKind(err)}
-	if path, ok := errors.AsType[*fs.PathError](err); ok {
+	if write, ok := errors.AsType[*accountWriteError](err); ok {
+		failure.Path = write.target
+	} else if path, ok := errors.AsType[*fs.PathError](err); ok {
 		failure.Path = path.Path
 	} else if link, ok := errors.AsType[*os.LinkError](err); ok {
 		failure.Path = link.New

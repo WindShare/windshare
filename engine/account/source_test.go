@@ -109,7 +109,7 @@ func TestShareWaitsForConfirmedSelectionAfterLocalReadFailure(t *testing.T) {
 	service := testService(t, config)
 	service.nodes.put("primary", &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now().Add(time.Hour)})
 
-	failure := errors.New("could not open shared account state")
+	failure := &os.PathError{Op: "open", Path: "private.account.json", Err: errors.New("temporary read failure")}
 	store.err = failure
 	share := service.NewShareAuthorization(t.Context())
 	defer share.Close()
@@ -117,6 +117,13 @@ func TestShareWaitsForConfirmedSelectionAfterLocalReadFailure(t *testing.T) {
 	waiting := source.ReserveRegistrationAuthorization()
 	if waiting.State != serviceauthority.AdmissionTemporaryFailure || waiting.Bearer != "" || !errors.Is(waiting.Cause, failure) {
 		t.Fatalf("share did not wait for a confirmed identity: %+v", waiting)
+	}
+	if pathErr, ok := errors.AsType[*os.PathError](waiting.Cause); !ok || pathErr != failure {
+		t.Fatalf("lost original read error: %v", waiting.Cause)
+	}
+	wantStorage := StorageFailure{Kind: StorageReadFailed, Path: failure.Path}
+	if got := DescribeFailure(waiting.Cause); waiting.Cause.Error() != string(FailureStorage) || got.Storage != wantStorage {
+		t.Fatalf("unexpected selection failure: %v (%+v)", waiting.Cause, got)
 	}
 
 	store.err = nil

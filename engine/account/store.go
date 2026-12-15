@@ -79,7 +79,10 @@ func (store FileStore) Update(ctx context.Context, apply func(Record) (Record, e
 		if err != nil {
 			return err
 		}
-		return statefile.Write(ctx, store.Path, data)
+		if err := statefile.Write(ctx, store.Path, data); err != nil {
+			return &accountWriteError{target: store.Path, cause: err}
+		}
+		return nil
 	})
 	if !entered && errors.Is(err, context.DeadlineExceeded) {
 		return result, fmt.Errorf("%w: %w", errLockTimeout, err)

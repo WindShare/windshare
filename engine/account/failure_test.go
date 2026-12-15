@@ -84,6 +84,28 @@ func TestStorageFailurePreservesSourceAndRecovery(t *testing.T) {
 	}
 }
 
+func TestAccountWriteFailureKeepsTargetAndCause(t *testing.T) {
+	const target = "private.account.json"
+	for _, test := range []struct {
+		cause error
+		want  StorageKind
+	}{
+		{fs.ErrPermission, StorageWriteDenied},
+		{syscall.ENOSPC, StorageFull},
+		{errors.New("sync failed"), StorageWriteFailed},
+	} {
+		staging := &fs.PathError{Op: "write", Path: ".state-random", Err: test.cause}
+		err := &accountWriteError{target: target, cause: staging}
+		got := DescribeFailure(err)
+		if got.Code != FailureStorage || got.Storage != (StorageFailure{Kind: test.want, Path: target}) {
+			t.Errorf("write failure = %+v, want %s at %s", got, test.want, target)
+		}
+		if original, ok := errors.AsType[*fs.PathError](err); !ok || original != staging || !errors.Is(err, test.cause) {
+			t.Errorf("lost staging error: %v", err)
+		}
+	}
+}
+
 func TestSetupRejectsUnverifiedStoredCertificatesBeforeUpdating(t *testing.T) {
 	config, issued := accountFixture(t)
 	certificate, err := base64.RawURLEncoding.DecodeString(issued.Certificate)

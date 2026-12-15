@@ -3,7 +3,6 @@ package account
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -46,7 +45,7 @@ type ShareAuthorization struct {
 	credential        *credentialSession
 	nodes             map[string]struct{}
 	anonymousRejected map[string]struct{}
-	selectionErr      error
+	selectionErr      *admissionFailure
 	loading           chan struct{}
 }
 
@@ -110,7 +109,7 @@ func (share *ShareAuthorization) loadSelection(ctx context.Context) {
 	if share.attribution == attributionClosed {
 		return
 	}
-	share.selectionErr = fmt.Errorf("read selected account: %w", err)
+	share.selectionErr = &admissionFailure{Failure: DescribeFailure(err), cause: err}
 	if service.unconfirmedShares == nil {
 		service.unconfirmedShares = make(map[*ShareAuthorization]struct{})
 	}
@@ -368,7 +367,7 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 	if record.Denial != "" {
 		return serviceauthority.RegistrationAuthorization{
 			State: serviceauthority.AdmissionDenied,
-			Cause: admissionFailure{issue: denialFailure(record.Denial)},
+			Cause: &admissionFailure{Failure: denialFailure(record.Denial)},
 		}
 	}
 	identity := share.attribution
@@ -397,9 +396,9 @@ func (source *Source) selectAuthorizationLocked(node Node) serviceauthority.Regi
 		}
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == StorageError:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, admissionFailure{issue: service.issue}
+		authorization.State, authorization.Cause = serviceauthority.AdmissionUserActionRequired, &admissionFailure{Failure: service.issue}
 	case service.state == Unavailable:
-		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, admissionFailure{issue: service.issue}
+		authorization.State, authorization.Cause = serviceauthority.AdmissionTemporaryFailure, &admissionFailure{Failure: service.issue}
 	case record.Credential != nil:
 		authorization.State = serviceauthority.AdmissionExpired
 	case service.state == RegistrationRequired || service.state == EmailRequired:

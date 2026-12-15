@@ -119,9 +119,13 @@ type requestDetail struct {
 
 // The relay admission port carries errors. Keep the classification available
 // to consumers while its text remains safe for transport diagnostics.
-type admissionFailure struct{ issue Failure }
+type admissionFailure struct {
+	Failure
+	cause error
+}
 
-func (err admissionFailure) Error() string { return string(err.issue.Code) }
+func (err *admissionFailure) Error() string { return string(err.Code) }
+func (err *admissionFailure) Unwrap() error { return err.cause }
 
 func denialFailure(reason string) Failure {
 	return Failure{Code: denialCode(reason)}
@@ -131,8 +135,8 @@ func DescribeFailure(err error) Failure {
 	if err == nil {
 		return Failure{}
 	}
-	if admission, ok := errors.AsType[admissionFailure](err); ok {
-		return admission.issue
+	if admission, ok := errors.AsType[*admissionFailure](err); ok {
+		return admission.Failure
 	}
 	// A refusal and the attempt to persist it are independent. Collect local
 	// effects once, even if the primary cause won precedence earlier in the chain.
