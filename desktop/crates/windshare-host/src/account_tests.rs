@@ -24,6 +24,50 @@ fn account_storage_error_deserializes_and_disables_profile_edits() {
 }
 
 #[test]
+fn only_a_retired_login_past_its_deadline_reports_expiry() {
+    use std::time::{Duration, SystemTime};
+
+    let original: crate::AccountView = serde_json::from_value(serde_json::json!({
+        "status": {
+            "active": true, "state": "ready", "allowance": "available",
+            "account": "account-a", "credential": "device-a",
+            "remaining_bytes": 42, "remaining_priority_seconds": 1,
+            "pending_login": {
+                "id": "device-b", "username": "alice",
+                "context": "share_ready", "expires_at": 100
+            }
+        }
+    }))
+    .unwrap();
+    let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let mut current = original.clone();
+    assert!(current.expired_login_since(&original, deadline).is_none());
+    let retired = current.status.pending_login.take().unwrap();
+    assert_eq!(retired.context, crate::LoginContext::ShareReady);
+    assert!(
+        current
+            .expired_login_since(&original, deadline - Duration::from_secs(1))
+            .is_none()
+    );
+    assert_eq!(
+        current.expired_login_since(&original, deadline),
+        Some(&retired)
+    );
+
+    current.status.credential = "another-device".into();
+    assert!(current.expired_login_since(&original, deadline).is_none());
+    current
+        .status
+        .credential
+        .clone_from(&original.status.credential);
+    current.operation = Some(super::AccountOperation {
+        id: "cancel".into(),
+        outcome: crate::AccountOutcome::Succeeded,
+    });
+    assert!(current.expired_login_since(&original, deadline).is_none());
+}
+
+#[test]
 fn allowance_reset_local_requires_ready_non_stale_allowance() {
     let cases = [
         (

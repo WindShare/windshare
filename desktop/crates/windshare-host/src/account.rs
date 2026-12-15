@@ -18,6 +18,27 @@ pub struct AccountView {
 }
 
 impl AccountView {
+    // Only the engine can retire a pending login. Its deadline distinguishes
+    // passive expiry from an earlier dismissal without a second UI timer.
+    pub fn expired_login_since<'a>(
+        &self,
+        previous: &'a Self,
+        now: SystemTime,
+    ) -> Option<&'a PendingLogin> {
+        let pending = previous.status.pending_login.as_ref()?;
+        if self.status.pending_login.is_some()
+            || self.status.account != previous.status.account
+            || self.status.credential != previous.status.credential
+            || self.busy()
+            || self.operation != previous.operation
+        {
+            return None;
+        }
+        let deadline =
+            SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(pending.expires_at))?;
+        (now >= deadline).then_some(pending)
+    }
+
     pub fn nickname_deadline(&self) -> Option<SystemTime> {
         let nickname = self.status.profile.nickname.as_ref()?;
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(nickname.next_change_at))
@@ -73,10 +94,22 @@ pub enum AccountOutcome {
     Failed { error: AccountFailure },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginContext {
+    SelectionUnknown,
+    SignedOut,
+    SameAccount,
+    SelectedOnly,
+    ShareReady,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct PendingLogin {
     pub id: String,
     pub username: String,
+    pub context: LoginContext,
+    pub expires_at: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

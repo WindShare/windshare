@@ -246,7 +246,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		}
 	}
 	if pending := service.pendingLoginLocked(); pending != nil {
-		value.PendingLogin = pending.target
+		value.PendingLogin = pending.snapshot(value)
 	}
 	value.Recovery = value.recovery(service.workflow.issuance)
 	return value, service.changed

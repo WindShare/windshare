@@ -1,3 +1,5 @@
+mod login;
+
 use super::{
     AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep, RegistrationIntent,
     can_register_account, review::ProfileReview,
@@ -372,14 +374,6 @@ impl AccountDialog {
         cx.notify();
     }
 
-    pub(super) fn resolve_login(&mut self, command: AccountCommand, cx: &mut Context<Self>) {
-        if !self.busy(cx) && self.page() == AccountPage::PendingLogin {
-            self.feedback = None;
-            self.dispatch_command(command, cx);
-            cx.notify();
-        }
-    }
-
     fn dispatch_command(&mut self, command: AccountCommand, cx: &mut Context<Self>) {
         let AccountSource::Native(host) = &self.source else {
             return;
@@ -603,7 +597,7 @@ impl AccountDialog {
         // The account snapshot can arrive before its command receipt. Keep the
         // submitting page until we know which action actually completed.
         if self.in_flight_id.is_none() {
-            self.reconcile_page(view, cx);
+            self.reconcile_page(previous_model.account.as_ref(), view, cx);
         }
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
@@ -635,15 +629,19 @@ impl AccountDialog {
         (self.page() != previous_page).then_some(AccountDialogEvent::PageChanged)
     }
 
-    fn reconcile_page(&mut self, view: &AccountView, cx: &mut Context<Self>) {
+    fn reconcile_page(
+        &mut self,
+        previous: Option<&AccountView>,
+        view: &AccountView,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(&self.feedback, Some(Err(error)) if !error.applies_to(view)) {
             self.feedback = None;
         }
         let checking_registration = RegistrationIntent::for_view(view).is_lookup();
         match &mut self.page {
             AccountScreen::PendingLogin if view.status.pending_login.is_none() => {
-                self.page = AccountScreen::entry(view).0;
-                self.clear_secrets(cx);
+                self.reconcile_login(previous, view, cx);
             }
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
                 if !view.status.account.is_empty() =>

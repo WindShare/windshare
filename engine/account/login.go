@@ -11,17 +11,53 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
-// LoginSwitch names an available local commit. Its ID binds stale UI events
-// to the exact issued device, never to a subsequent login for the same user.
+// LoginContext describes what can be said about the saved sign-in while
+// another one awaits storage. A selected account need not have usable quota.
+type LoginContext string
+
+const (
+	LoginSelectionUnknown LoginContext = "selection_unknown"
+	LoginSignedOut        LoginContext = "signed_out"
+	LoginSameAccount      LoginContext = "same_account"
+	LoginSelectedOnly     LoginContext = "selected_only"
+	LoginShareReady       LoginContext = "share_ready"
+)
+
+// ID binds stale UI events to this issuance, even on a repeat sign-in.
 type LoginSwitch struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
+	ID        string       `json:"id"`
+	Username  string       `json:"username"`
+	Context   LoginContext `json:"context"`
+	ExpiresAt uint64       `json:"expires_at"`
 }
 
 type pendingLogin struct {
-	target LoginSwitch
-	issued session
-	expiry *time.Timer
+	id       string
+	username string
+	issued   session
+	expiry   *time.Timer
+}
+
+func (pending *pendingLogin) snapshot(current Snapshot) LoginSwitch {
+	return LoginSwitch{
+		ID: pending.id, Username: pending.username, ExpiresAt: pending.issued.ExpiresAt,
+		Context: current.loginContext(pending.issued.Account),
+	}
+}
+
+func (s Snapshot) loginContext(target [16]byte) LoginContext {
+	switch {
+	case s.State == StorageError:
+		return LoginSelectionUnknown
+	case s.Account == "":
+		return LoginSignedOut
+	case s.Account == base64.RawURLEncoding.EncodeToString(target[:]):
+		return LoginSameAccount
+	case s.State == Ready && (s.Allowance == serviceauthority.AllowanceAvailable || s.Allowance == serviceauthority.AllowancePrioritySpent):
+		return LoginShareReady
+	default:
+		return LoginSelectedOnly
+	}
 }
 
 func (service *Service) Login(ctx context.Context, username, password string) (err error) {
@@ -81,22 +117,19 @@ func (service *Service) commitLogin(ctx context.Context, previous Record, userna
 	if remoteOutcome(err) != Confirmed || describeStorageFailure(err).Kind == "" {
 		return err
 	}
-	target := LoginSwitch{ID: base64.RawURLEncoding.EncodeToString(issued.Credential[:]), Username: username}
-	service.retainLogin(previous, target, issued)
-	return &loginCommitFailure{id: target.ID, cause: err}
+	id := service.retainLogin(previous, username, issued)
+	return &loginCommitFailure{id: id, cause: err}
 }
 
-func (service *Service) retainLogin(previous Record, target LoginSwitch, issued session) {
+func (service *Service) retainLogin(previous Record, username string, issued session) string {
+	id := base64.RawURLEncoding.EncodeToString(issued.Credential[:])
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	lifetime := time.Unix(int64(issued.ExpiresAt), 0).Sub(service.config.Now())
-	if service.ctx.Err() != nil || !sameIdentity(previous, service.record) || lifetime <= 0 {
-		return
+	if service.ctx.Err() != nil || !sameIdentity(previous, service.record) || lifetime <= 0 || service.workflow.login != nil {
+		return id
 	}
-	if service.workflow.login != nil {
-		return
-	}
-	pending := &pendingLogin{target: target, issued: issued}
+	pending := &pendingLogin{id: id, username: username, issued: issued}
 	service.workflow.login = pending
 	// No idle polling. The timer only exists after a verified login failed to commit.
 	pending.expiry = time.AfterFunc(lifetime, func() {
@@ -108,6 +141,7 @@ func (service *Service) retainLogin(previous Record, target LoginSwitch, issued 
 	})
 	service.emitLoginSwitchLocked("pending_save")
 	service.notifyLocked()
+	return id
 }
 
 func (service *Service) emitLoginSwitchLocked(reason string) {
@@ -144,7 +178,7 @@ func (service *Service) CancelLogin(ctx context.Context, id string) error {
 	defer func() { <-service.operation }()
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	if pending := service.pendingLoginLocked(); pending == nil || pending.target.ID != id {
+	if pending := service.pendingLoginLocked(); pending == nil || pending.id != id {
 		return CommandCancelLogin.bindFailure(service.record, ErrSuperseded)
 	}
 	service.discardLoginLocked("cancelled")
@@ -162,12 +196,12 @@ func (service *Service) CompleteLogin(ctx context.Context, id string) (err error
 	previous = service.record
 	pending := service.pendingLoginLocked()
 	service.mu.Unlock()
-	if pending == nil || pending.target.ID != id {
+	if pending == nil || pending.id != id {
 		return ErrSuperseded
 	}
 	// install re-verifies the ticket and compares the selection inside the
 	// store transaction. No second login request or read/write race.
-	err = service.commitLogin(ctx, previous, pending.target.Username, pending.issued)
+	err = service.commitLogin(ctx, previous, pending.username, pending.issued)
 	if err == nil || describeStorageFailure(err).Kind == "" {
 		service.mu.Lock()
 		if service.workflow.login == pending {

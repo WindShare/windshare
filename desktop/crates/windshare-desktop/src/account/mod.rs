@@ -187,6 +187,7 @@ impl AccountPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AccountFormError {
     AccountChanged,
+    LoginExpired,
     Submission {
         action: AccountAction,
         error: AccountSubmissionError,

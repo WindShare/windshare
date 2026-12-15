@@ -86,11 +86,7 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	receipt := account.ResolveCommandFailure(err, snapshot)
 	message := describeFailure(receipt.Failure)
 	if receipt.Recovery == account.FinishLogin {
-		if snapshot.Account == "" {
-			message += " This device is still signed out."
-		} else {
-			message += fmt.Sprintf(" The switch did not finish. New shares still use account %s.", snapshot.Account)
-		}
+		message += " " + pendingLoginMessage(snapshot)
 	}
 	if change := outcomeMessage(receipt.Attempt); change != "" {
 		message = change + " " + message
@@ -102,6 +98,22 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 		return message + " Try again in " + formatDuration(receipt.RetryAfterSeconds) + "."
 	}
 	return withRecovery(message, receipt.Recovery, snapshot.RetryAt)
+}
+
+func pendingLoginMessage(snapshot account.Snapshot) string {
+	const unsaved = "Sign-in did not finish. "
+	switch snapshot.PendingLogin.Context {
+	case account.LoginSignedOut:
+		return unsaved + "This device is still signed out."
+	case account.LoginSameAccount:
+		return unsaved + fmt.Sprintf("Account %s still has its previous device credential.", snapshot.Account)
+	case account.LoginShareReady:
+		return unsaved + fmt.Sprintf("New shares on official relays still use account %s.", snapshot.Account)
+	case account.LoginSelectedOnly:
+		return unsaved + fmt.Sprintf("Account %s is still selected.", snapshot.Account)
+	default:
+		return unsaved + "The current account could not be confirmed."
+	}
 }
 
 var recoveryMessages = map[account.RecoveryAction]string{

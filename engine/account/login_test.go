@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/windshare/windshare/core/serviceauthority"
 )
 
 func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
@@ -29,6 +31,9 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	loginErr := s.Login(ctx, "alice", "fixture-password")
 	now, _ := s.Snapshot()
 	pending := now.PendingLogin
+	if pending.Context != LoginShareReady || pending.ExpiresAt != second.ExpiresAt {
+		t.Fatalf("unexpected recovery context: %+v", pending)
+	}
 	receipt := ResolveCommandFailure(loginErr, now)
 	if pending.ID == "" || pending.Username != "alice" || now.Account != before.Account || receipt.Recovery != FinishLogin || receipt.Effect != AwaitingSave || receipt.Storage.Kind != StorageFull {
 		t.Fatalf("selection changed or missing recovery: %+v", receipt)
@@ -64,6 +69,67 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	requireBearer(t, &Source{share: next, address: "primary"}, second.Ticket)
 }
 
+func TestPendingLoginContextUsesCurrentSelectionAndAllowance(t *testing.T) {
+	cfg, first := accountFixture(t)
+	second := otherAccount(t, cfg, first)
+	cfg.Store = &MemoryStore{record: cachedRecord(first)}
+	s := testService(t, cfg)
+	current, _ := s.Snapshot()
+	current.Username = "alice"
+	// The username can change while an issued credential waits to be saved.
+	// Only the account ID distinguishes a new device from a different account.
+	if current.loginContext(first.Account) != LoginSameAccount {
+		t.Fatal("a different device for the same account was treated as a switch")
+	}
+	for _, tc := range []struct {
+		state     State
+		allowance serviceauthority.Allowance
+		want      LoginContext
+	}{
+		{Ready, serviceauthority.AllowanceAvailable, LoginShareReady},
+		{Ready, serviceauthority.AllowancePrioritySpent, LoginShareReady},
+		{Ready, serviceauthority.AllowanceSpent, LoginSelectedOnly},
+		{Ready, serviceauthority.AllowanceStale, LoginSelectedOnly},
+		{RefreshRequired, serviceauthority.AllowanceAvailable, LoginSelectedOnly},
+		{Unavailable, serviceauthority.AllowanceAvailable, LoginSelectedOnly},
+		{Denied, serviceauthority.AllowanceAvailable, LoginSelectedOnly},
+		{StorageError, serviceauthority.AllowanceAvailable, LoginSelectionUnknown},
+	} {
+		current.State, current.Allowance = tc.state, tc.allowance
+		if got := current.loginContext(second.Account); got != tc.want {
+			t.Errorf("state=%s allowance=%s: got %s, want %s", tc.state, tc.allowance, got, tc.want)
+		}
+	}
+	if (Snapshot{State: Pending}).loginContext(second.Account) != LoginSignedOut {
+		t.Fatal("first sign-in reported an existing account")
+	}
+}
+
+func TestPendingLoginDoesNotPromiseSharingAfterCommitReadFailure(t *testing.T) {
+	cfg, first := accountFixture(t)
+	second := otherAccount(t, cfg, first)
+	store := &interruptedSelectionStore{}
+	store.record = cachedRecord(first)
+	cfg.Store = store
+	s := testService(t, cfg)
+	ctx := t.Context()
+	before, _ := s.Snapshot()
+	store.setError(ErrUnreadableState)
+	err := s.commitLogin(ctx, cachedRecord(first), "alice", second)
+	failed, _ := s.Snapshot()
+	if !errors.Is(err, ErrUnreadableState) || failed.PendingLogin.Context != LoginSelectionUnknown || failed.State != StorageError {
+		t.Fatalf("could not confirm selection: state=%s pending=%+v err=%v", failed.State, failed.PendingLogin, err)
+	}
+	store.setError(nil)
+	if err := s.ReloadSelection(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, _ := s.Snapshot()
+	if reloaded.Account != before.Account || reloaded.PendingLogin.ID != failed.PendingLogin.ID || reloaded.PendingLogin.Context != LoginShareReady {
+		t.Fatalf("selection did not recover with the original login: %+v", reloaded.PendingLogin)
+	}
+}
+
 func TestPendingLoginEndsWithItsSelectionOrLifetime(t *testing.T) {
 	for _, reason := range []string{"cancel", "exit", "expiry", "external switch", "device changed", "replaced"} {
 		t.Run(reason, func(t *testing.T) {
@@ -79,7 +145,7 @@ func TestPendingLoginEndsWithItsSelectionOrLifetime(t *testing.T) {
 			cfg.Store = store
 			s := testService(t, cfg)
 			ctx := t.Context()
-			s.retainLogin(start, LoginSwitch{ID: "second", Username: "alice"}, second)
+			s.retainLogin(start, "alice", second)
 			snap, _ := s.Snapshot()
 			id := snap.PendingLogin.ID
 			if id == "" || (start.Credential == nil && snap.Account != "") {
@@ -110,7 +176,7 @@ func TestPendingLoginEndsWithItsSelectionOrLifetime(t *testing.T) {
 				s.mu.Lock()
 				s.discardLoginLocked("replaced")
 				s.mu.Unlock()
-				s.retainLogin(start, LoginSwitch{ID: "first", Username: "bob"}, first)
+				s.retainLogin(start, "bob", first)
 			}
 			if err := s.CompleteLogin(ctx, id); !errors.Is(err, ErrSuperseded) {
 				t.Fatalf("obsolete commit: %v", err)

@@ -295,6 +295,14 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		return Unconfirmed.failure(generationErr)
 	}
 	if err != nil {
+		// The store reads the selection again under its write lock. If that
+		// read failed, the pre-login account may already have been replaced.
+		// A failed write alone leaves the confirmed selection usable.
+		if login && (errors.Is(err, ErrUnreadableState) || errors.Is(err, ErrInvalidState) || errors.Is(err, errReadState)) {
+			service.mu.Lock()
+			service.recordStorageErrorLocked(err)
+			service.mu.Unlock()
+		}
 		// Concurrent registration with the same setup secret can return
 		// the very credential already committed by another process.
 		if errors.Is(err, ErrSuperseded) && purpose == sessionRegistration &&
