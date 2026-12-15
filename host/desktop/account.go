@@ -297,7 +297,7 @@ func (a *Application) accountCommand(request Request) error {
 		a.syncAccountLocked()
 		result := &AccountOperation{ID: request.OperationID, State: "succeeded"}
 		if err != nil {
-			issue := account.DescribeCommandFailure(err)
+			issue := account.ResolveCommandFailure(err, a.accountView.Account)
 			result.State = "failed"
 			result.Error = &AccountFailure{CommandFailure: issue, ConfigFailure: configFailure(string(issue.Code), err)}
 		}

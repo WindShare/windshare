@@ -250,7 +250,8 @@ func TestAccountRefreshUsesAttemptResult(t *testing.T) {
 		{name: "selection changed", err: account.ErrSuperseded, code: command.ExitFailure, hint: "wind account status"},
 		{name: "timed out", err: context.DeadlineExceeded, code: command.ExitFailure},
 		{name: "register", outcome: account.RefreshNeedsRegistration, code: command.ExitFailure, hint: "wind account register"},
-		{name: "verify email", outcome: account.RefreshNeedsEmail, code: command.ExitFailure, hint: "wind account verify"},
+		{name: "request code", outcome: account.RefreshNeedsEmail, code: command.ExitFailure, hint: "wind account email"},
+		{name: "verify email", outcome: account.RefreshNeedsEmailCode, code: command.ExitFailure, hint: "wind account verify"},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			service := &commandService{

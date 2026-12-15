@@ -2,8 +2,8 @@ use super::{AccountPage, EmailPurpose};
 use crate::localization::{Language, Text};
 use windshare_host::{
     AccountChange, AccountConnectionIssue as Connection, AccountFailure,
-    AccountFailureCode as Code, AccountIssue, AccountResponseIssue as Response,
-    AccountStorageFailure as Storage, AccountView,
+    AccountFailureCode as Code, AccountIssue, AccountRecovery as Recovery,
+    AccountResponseIssue as Response, AccountStorageFailure as Storage,
 };
 
 const fn storage_text(storage: Option<Storage>) -> Text {
@@ -21,17 +21,11 @@ const fn storage_text(storage: Option<Storage>) -> Text {
     }
 }
 
-const fn primary_text(failure: AccountIssue, page: AccountPage, view: &AccountView) -> Text {
+const fn primary_text(failure: AccountIssue, page: AccountPage) -> Text {
     match failure.code {
         Code::AccountBlocked => Text::AccountBlocked,
-        Code::InvalidDeviceCredential if view.status.username.is_empty() => {
-            Text::AccountCredentialInvalid
-        }
-        Code::InvalidDeviceCredential => Text::AccountCredentialInvalidLogin,
-        Code::CredentialRevoked if view.status.username.is_empty() => {
-            Text::AccountCredentialRevoked
-        }
-        Code::CredentialRevoked => Text::AccountCredentialRevokedLogin,
+        Code::InvalidDeviceCredential => Text::AccountCredentialInvalid,
+        Code::CredentialRevoked => Text::AccountCredentialRevoked,
         Code::UnknownAccount => Text::AccountUnknown,
         Code::CredentialOwner => Text::AccountCredentialOwner,
         Code::InvalidLoginCredentials => Text::InvalidCredentials,
@@ -86,10 +80,10 @@ const fn primary_text(failure: AccountIssue, page: AccountPage, view: &AccountVi
 pub(super) fn issue_message(
     issue: AccountIssue,
     page: AccountPage,
-    view: &AccountView,
+    recovery: Option<Recovery>,
     locale: Language,
 ) -> String {
-    let mut message = locale.text(primary_text(issue, page, view)).to_owned();
+    let mut message = locale.text(primary_text(issue, page)).to_owned();
     if let Code::AccountServiceResponse {
         http_status: Some(status),
         ..
@@ -104,33 +98,43 @@ pub(super) fn issue_message(
         message.push(' ');
         message.push_str(locale.text(storage_text(Some(storage))));
     }
-    if issue.selection_changed && issue.code != Code::AccountChanged {
+    if issue.selection_changed {
+        if issue.code != Code::AccountChanged {
+            message.push(' ');
+            message.push_str(locale.text(Text::AccountChanged));
+        }
+    } else if let Some(action) = recovery {
         message.push(' ');
-        message.push_str(locale.text(Text::AccountChanged));
+        message.push_str(locale.text(recovery_text(action)));
     }
     message
+}
+
+const fn recovery_text(action: Recovery) -> Text {
+    match action {
+        Recovery::SignInAgain => Text::AccountSignInAgain,
+        Recovery::UseNewPassword => Text::AccountUseNewPassword,
+        Recovery::SwitchAccountOrRelay => Text::AccountOtherAccess,
+        Recovery::CheckAccount => Text::AccountCheckSelection,
+        Recovery::CheckChange => Text::AccountCheckChange,
+        Recovery::EnterEmailCode => Text::AccountCheckInbox,
+        Recovery::RequestEmailCode => Text::AccountRequestAnother,
+        Recovery::RestartRegistration => Text::AccountRestartRegistration,
+        Recovery::RetryLater => Text::AccountRetryLater,
+        Recovery::WaitForRetry => Text::AccountRetryScheduled,
+    }
 }
 
 pub(super) fn failure_message(
     receipt: &AccountFailure,
     page: AccountPage,
-    view: &AccountView,
     locale: Language,
 ) -> String {
     let problem = receipt.config_failure.as_deref().map_or_else(
-        || issue_message(receipt.issue, page, view, locale),
+        || issue_message(receipt.issue, page, receipt.recovery, locale),
         |config| locale.config_failure_error(config),
     );
     let Some(change) = receipt.change else {
-        if receipt.config_failure.is_none()
-            && !receipt.issue.selection_changed
-            && matches!(
-                receipt.issue.code,
-                Code::RateLimited | Code::AccountTimeout | Code::Other
-            )
-        {
-            return format!("{problem} {}", locale.text(Text::AccountRetryLater));
-        }
         return problem;
     };
     let outcome = match change {

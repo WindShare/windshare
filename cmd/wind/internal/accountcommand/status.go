@@ -22,7 +22,7 @@ func Describe(value account.Snapshot) string {
 	case account.RegistrationRequired:
 		return "Create your official relay account in desktop Settings or run wind account register."
 	case account.EmailRequired:
-		return "Email verification required: wind account email <address>, then wind account verify <code>"
+		return withRecovery("Email verification required.", value.Recovery)
 	case account.Pending:
 		if !value.Active {
 			return "To create an official relay account, run wind account register."
@@ -33,11 +33,7 @@ func Describe(value account.Snapshot) string {
 	case account.Refreshing:
 		return "Refreshing account access…"
 	case account.Unavailable, account.StorageError, account.Denied:
-		message := describeFailure(value.Failure)
-		if value.State == account.Unavailable && value.Active && !value.RetryAt.IsZero() {
-			return message + " WindShare will retry automatically."
-		}
-		return withRecovery(message, value.Failure, value)
+		return withRecovery(describeFailure(value.Failure), value.Recovery)
 	case account.Ready:
 		return describeAllowance(value)
 	default:

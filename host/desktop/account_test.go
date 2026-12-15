@@ -350,7 +350,8 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 	}
 	var receipt AccountOperation
 	if err := json.Unmarshal(data, &receipt); err != nil || receipt.Error == nil || receipt.Error.Code != account.FailureCredentialRevoked ||
-		receipt.Error.Storage.Kind != account.StorageWriteDenied || strings.Contains(string(data), "private.account.json") {
+		receipt.Error.Storage.Kind != account.StorageWriteDenied || receipt.Error.Recovery != account.SwitchAccountOrRelay ||
+		view.Account.Recovery != account.SwitchAccountOrRelay || strings.Contains(string(data), "private.account.json") {
 		t.Fatalf("unexpected receipt: %s (%v)", data, err)
 	}
 }

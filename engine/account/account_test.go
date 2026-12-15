@@ -318,6 +318,7 @@ func TestSnapshotEqualCoversAllSerializedFields(t *testing.T) {
 		"TicketExpires":            func(s *Snapshot) { s.TicketExpires = s.TicketExpires.Add(time.Second) },
 		"RetryAt":                  func(s *Snapshot) { s.RetryAt = s.RetryAt.Add(time.Second) },
 		"RegistrationPermille":     func(s *Snapshot) { s.RegistrationPermille++ },
+		"Recovery":                 func(s *Snapshot) { s.Recovery = SignInAgain },
 		"Failure":                  func(s *Snapshot) { s.Failure = Failure{Code: FailureStorage} },
 	}
 	for field := range snapshotType.Fields() {

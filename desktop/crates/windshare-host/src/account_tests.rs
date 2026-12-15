@@ -84,7 +84,7 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
 fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     use super::{
         AccountChange as Change, AccountConnectionIssue as Connection, AccountFailure,
-        AccountFailureCode as Code, AccountResponseIssue as Response,
+        AccountFailureCode as Code, AccountRecovery as Recovery, AccountResponseIssue as Response,
         AccountStorageFailure as Storage,
     };
     let receipts: std::collections::HashMap<String, AccountFailure> = serde_json::from_str(
@@ -105,6 +105,22 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         assert_eq!(receipt.issue.storage, Some(Storage::DiskFull));
         assert_eq!(receipt.issue.code, Code::AccountStorageError);
     }
+    for (name, action) in [
+        ("password_revoked", Recovery::UseNewPassword),
+        ("password", Recovery::UseNewPassword),
+        ("clock", Recovery::UseNewPassword),
+        ("email_delivery", Recovery::RequestEmailCode),
+        ("refusal", Recovery::SignInAgain),
+        ("switched", Recovery::CheckAccount),
+        ("http", Recovery::RetryLater),
+        ("reply_lost", Recovery::CheckChange),
+    ] {
+        assert_eq!(receipts[name].recovery, Some(action));
+    }
+    assert!(receipts["password_revoked"].offers_login());
+    assert!(receipts["password_revoked"].ends_edit());
+    assert!(receipts["password"].offers_login());
+    assert!(!receipts["switched"].offers_login());
     let refused = &receipts["refusal"];
     assert_eq!(refused.change, None);
     assert_eq!(refused.issue.code, Code::CredentialRevoked);

@@ -74,14 +74,12 @@ pub fn account_status_summary(view: &AccountView, locale: Language) -> String {
         AccountState::Denied | AccountState::StorageError | AccountState::TemporarilyUnavailable
     ) && let Some(failure) = value.failure
     {
-        let message = super::failure::issue_message(failure, AccountPage::Overview, view, locale);
-        if value.state == AccountState::TemporarilyUnavailable
-            && value.active
-            && value.retry_at.is_some()
-        {
-            return format!("{message} {}", locale.text(Text::AccountRetryScheduled));
-        }
-        return message;
+        return super::failure::issue_message(
+            failure,
+            AccountPage::Overview,
+            value.recovery,
+            locale,
+        );
     }
     let text = match value.state {
         AccountState::PendingSetup | AccountState::RegistrationRequired => Text::AccountDormant,

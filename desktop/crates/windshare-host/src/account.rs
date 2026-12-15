@@ -77,8 +77,7 @@ pub struct AccountStatus {
     pub active: bool,
     #[serde(flatten)]
     pub state: AccountState,
-    #[serde(default)]
-    pub email_code_pending: bool,
+    pub recovery: Option<AccountRecovery>,
     #[serde(default)]
     pub account: String,
     #[serde(default)]
@@ -95,8 +94,6 @@ pub struct AccountStatus {
     pub reset_at: String,
     #[serde(default)]
     pub failure: Option<AccountIssue>,
-    #[serde(default)]
-    pub retry_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -180,11 +177,27 @@ impl AccountAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountRecovery {
+    SignInAgain,
+    UseNewPassword,
+    SwitchAccountOrRelay,
+    CheckAccount,
+    CheckChange,
+    EnterEmailCode,
+    RequestEmailCode,
+    RestartRegistration,
+    RetryLater,
+    WaitForRetry,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountFailure {
     #[serde(flatten)]
     pub issue: AccountIssue,
     pub change: Option<AccountChange>,
+    pub recovery: Option<AccountRecovery>,
     pub config_failure: Option<Box<ConfigFailure>>,
 }
 
@@ -197,14 +210,24 @@ impl AccountFailure {
                 selection_changed: false,
             },
             change: None,
+            recovery: None,
             config_failure: None,
         }
+    }
+
+    pub const fn offers_login(&self) -> bool {
+        !self.issue.selection_changed
+            && matches!(
+                self.recovery,
+                Some(AccountRecovery::SignInAgain | AccountRecovery::UseNewPassword)
+            )
     }
 
     // A concurrent switch invalidates the editor even when a refusal also
     // arrived. Confirmed edits must not be resubmitted from the stale form.
     pub const fn ends_edit(&self) -> bool {
         self.issue.selection_changed
+            || self.offers_login()
             || matches!(self.issue.code, AccountFailureCode::AccountChanged)
             || matches!(
                 self.change,

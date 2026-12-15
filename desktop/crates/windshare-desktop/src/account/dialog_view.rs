@@ -9,7 +9,6 @@ use windshare_ui::{Button, ButtonStyle, Icon, Input, Theme, Tone, column, row};
 pub(super) fn account_feedback_banner(
     feedback: Option<&Result<Text, AccountFormError>>,
     page: AccountPage,
-    view: &windshare_host::AccountView,
     theme: Theme,
     cx: &App,
 ) -> Option<gpui::Stateful<Div>> {
@@ -21,7 +20,7 @@ pub(super) fn account_feedback_banner(
             (locale.text(Text::AccountChanged).to_owned(), Tone::Rose)
         }
         Err(AccountFormError::Command(error)) => (
-            super::failure::failure_message(error, page, view, locale),
+            super::failure::failure_message(error, page, locale),
             Tone::Rose,
         ),
     };
@@ -47,11 +46,25 @@ impl Render for AccountDialog {
             AccountPage::Overview => self.overview_body(theme, cx),
             _ => self.editor_body(theme, cx),
         };
-        if let Some(view) = self.view(cx)
-            && let Some(banner) =
-                account_feedback_banner(self.feedback.as_ref(), self.page(), view, theme, cx)
+        if let Some(banner) =
+            account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
         {
             panel = panel.child(banner);
+            if matches!(&self.feedback, Some(Err(AccountFormError::Command(error))) if error.offers_login())
+            {
+                panel = panel.child(
+                    Button::new(
+                        "account-recovery-login",
+                        language(cx).text(Text::AccountLogin),
+                    )
+                    .icon(Icon::Lock)
+                    .style(ButtonStyle::Primary)
+                    .disabled(self.busy(cx))
+                    .on_press(
+                        cx.listener(|this, (), _, cx| this.open_page(AccountPage::Login, cx)),
+                    ),
+                );
+            }
         }
         panel
     }
@@ -96,7 +109,7 @@ impl AccountDialog {
         .icon(Icon::Pencil)
         .style(ButtonStyle::Secondary)
         .compact()
-        .disabled(self.busy(cx) || locked)
+        .disabled(self.busy(cx) || locked || !view.can_edit_profile())
         .on_press(cx.listener(|this, (), _, cx| {
             this.open_page(AccountPage::Nickname(()), cx);
         }));

@@ -251,21 +251,45 @@ func TestConfirmedRevocationDoesNotRecommendRevokingAgain(t *testing.T) {
 	}
 }
 
-func TestStatusOnlyAnnouncesScheduledRetries(t *testing.T) {
+func TestStatusRendersScheduledRetry(t *testing.T) {
 	status := account.Snapshot{
-		State: account.Unavailable, Active: true, RetryAt: time.Unix(100, 0),
+		State: account.Unavailable, Recovery: account.WaitForRetry,
 		Failure: account.Failure{Code: account.FailureServiceResponse, HTTPStatus: http.StatusServiceUnavailable},
 	}
 	if got := Describe(status); !strings.Contains(got, "503") || !strings.Contains(got, "automatically") || strings.Contains(got, "Try again") {
 		t.Fatalf("conflicting recovery instructions: %s", got)
 	}
-	for _, idle := range []account.Snapshot{
-		{State: status.State, Active: true, Failure: status.Failure},
-		{State: status.State, RetryAt: status.RetryAt, Failure: status.Failure},
-	} {
-		if got := Describe(idle); strings.Contains(got, "automatically") {
-			t.Fatalf("announced an unscheduled retry: %s", got)
+}
+
+func TestDeliveredEmailPointsStraightToVerification(t *testing.T) {
+	now := time.Unix(100, 0)
+	calls := 0
+	client := accountClient(func(request *http.Request) (*http.Response, error) {
+		calls++
+		if request.URL.Path != "/v1/accounts/email" {
+			t.Fatalf("unexpected request to %s", request.URL.Path)
 		}
+		return reply(http.StatusOK, `{"mode":"email","id":"sent","expires_at":160}`)(request)
+	})
+	service, err := account.New(account.Config{URL: "https://account.invalid", Root: [32]byte{1}, Store: &account.MemoryStore{}, Client: client, Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	out := &lines{}
+	runner := Runner{Service: service, Output: out}
+	for _, args := range [][]string{{"email", "alice@example.test"}, {"status"}, {"refresh"}} {
+		out.Reset()
+		runner.Run(t.Context(), args)
+		if calls != 1 || !strings.Contains(out.String(), "wind account verify") || strings.Contains(out.String(), "wind account email") {
+			t.Fatalf("%v: requests=%d, feedback=%s", args, calls, out)
+		}
+	}
+	now = now.Add(time.Minute)
+	out.Reset()
+	runner.Run(t.Context(), []string{"status"})
+	if calls != 1 || !strings.Contains(out.String(), "wind account email") || strings.Contains(out.String(), "wind account verify") {
+		t.Fatalf("expired code: requests=%d, feedback=%s", calls, out)
 	}
 }
 

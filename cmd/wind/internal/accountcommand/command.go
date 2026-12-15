@@ -377,7 +377,9 @@ func (runner Runner) refresh(ctx context.Context) error {
 	case account.RefreshNeedsRegistration:
 		return localMessage(Describe(account.Snapshot{State: account.RegistrationRequired}))
 	case account.RefreshNeedsEmail:
-		return localMessage(Describe(account.Snapshot{State: account.EmailRequired}))
+		return localMessage(recoveryMessages[account.RequestEmailCode])
+	case account.RefreshNeedsEmailCode:
+		return localMessage(recoveryMessages[account.EnterEmailCode])
 	default:
 		return localMessage("account refresh did not complete")
 	}

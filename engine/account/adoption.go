@@ -105,6 +105,9 @@ func (service *Service) adoptLocked(record Record) {
 	}
 	record = service.withDenialLocked(record)
 	selectionChanged := !sameIdentity(service.record, record)
+	if selectionChanged || record.Credential != nil && record.Credential.Username != "" {
+		service.unsavedLoginAccount = ""
+	}
 	service.record = record
 	if selectionChanged || service.state == "" || recoveredStorage {
 		// Progress and retry deadlines belong to the previous selection or local store failure.

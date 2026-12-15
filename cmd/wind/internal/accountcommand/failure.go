@@ -35,21 +35,22 @@ var failureMessages = map[account.FailureCode]string{
 	account.FailureInvalidEmail:              "Enter a valid email address.",
 	account.FailureUnsupportedEmail:          "This email domain is unsupported. Try another provider.",
 	account.FailureEmailDeliveryUnavailable:  "The verification email could not be sent. Try again later.",
-	account.FailureEmailCodeIncorrect:        "The code is incorrect. Check it and try again.",
-	account.FailureEmailCodeRejected:         "The code is invalid or has expired. " + requestCode,
-	account.FailureEmailRequired:             requestCode,
-	account.FailureAlreadyRegistered:         "This account is already registered. " + checkAccount,
-	account.FailureSetupChanged:              "Account setup changed. Run " + command.Name + " account register again.",
-	account.FailureSetupExpired:              "Account setup expired. Run " + command.Name + " account register again.",
+	account.FailureEmailCodeIncorrect:        "The code is incorrect.",
+	account.FailureEmailCodeRejected:         "The code is invalid or has expired.",
+	account.FailureEmailRequired:             "Email verification required.",
+	account.FailureAlreadyRegistered:         "This account is already registered.",
+	account.FailureSetupChanged:              "Account setup changed.",
+	account.FailureSetupExpired:              "Account setup expired.",
 	account.FailureRateLimited:               "Too many attempts.",
 	account.FailureInvalidInput:              "Check the details you entered and try again.",
 	account.FailureDenied:                    "The account service denied this request.",
-	account.FailureAccountChanged:            "The active account changed. " + checkAccount,
+	account.FailureAccountChanged:            "The active account changed.",
 	account.FailureTimeout:                   "The account operation timed out.",
 	account.FailureOperation:                 "The account operation failed.",
 }
 
-var confirmedChanges = map[account.ChangeOutcome]string{
+var changeMessages = map[account.ChangeOutcome]string{
+	account.ChangeUnconfirmed: "Could not confirm whether the change took effect.",
 	account.PasswordChanged:   "The service updated your username and password.",
 	account.CredentialRevoked: "The service revoked the credential.",
 	account.NicknameChanged:   "The service updated your nickname.",
@@ -63,39 +64,33 @@ func failureMessage(err error, snapshot account.Snapshot) string {
 	if message, ok := errors.AsType[localMessage](err); ok {
 		return message.Error()
 	}
-	receipt := account.DescribeCommandFailure(err)
+	receipt := account.ResolveCommandFailure(err, snapshot)
 	message := describeFailure(receipt.Failure)
-	if receipt.Change == account.ChangeUnconfirmed {
-		return "Could not confirm whether the change took effect. Check the account before trying again. " + message
-	}
-	if change := confirmedChanges[receipt.Change]; change != "" {
+	if change := changeMessages[receipt.Change]; change != "" {
 		message = change + " " + message
 	}
-	if receipt.SelectionChanged {
-		if receipt.Code != account.FailureAccountChanged {
-			message += " " + failureMessages[account.FailureAccountChanged]
-		}
-		return message
+	if receipt.SelectionChanged && receipt.Code != account.FailureAccountChanged {
+		message += " " + failureMessages[account.FailureAccountChanged]
 	}
-	if receipt.Code == account.FailureCredentialOwner {
-		return message + " " + checkAccount
-	}
-	return withRecovery(message, receipt.Failure, snapshot)
+	return withRecovery(message, receipt.Recovery)
 }
 
-func withRecovery(message string, failure account.Failure, snapshot account.Snapshot) string {
-	switch failure.Code {
-	case account.FailureTimeout, account.FailureOperation, account.FailureRateLimited:
-		return message + " Try again later."
-	case account.FailureServiceResponse:
-		if failure.ResponseIssue != account.ResponseExpired {
-			return message + " Try again later."
-		}
-	case account.FailureUnknownAccount, account.FailureInvalidDeviceCredential, account.FailureCredentialRevoked:
-		if snapshot.Username == "" {
-			return message + " To share without this account, " + humanoutput.ConfigureRelaysGuidance + "."
-		}
-		return message + " Sign in again with " + loginCommand + "."
+var recoveryMessages = map[account.RecoveryAction]string{
+	account.SignInAgain:          "Sign in again with " + loginCommand + ".",
+	account.UseNewPassword:       "Try signing in with your new username and password using " + loginCommand + ".",
+	account.SwitchAccountOrRelay: "Switch accounts or, to share without this account, " + humanoutput.ConfigureRelaysGuidance + ".",
+	account.CheckAccount:         checkAccount,
+	account.CheckChange:          "Check the account before trying again.",
+	account.EnterEmailCode:       "Enter the code with " + command.Name + " account verify <code>.",
+	account.RequestEmailCode:     requestCode,
+	account.RestartRegistration:  "Run " + command.Name + " account register again.",
+	account.RetryLater:           "Try again later.",
+	account.WaitForRetry:         "WindShare will retry automatically.",
+}
+
+func withRecovery(message string, action account.RecoveryAction) string {
+	if next := recoveryMessages[action]; next != "" {
+		return message + " " + next
 	}
 	return message
 }

@@ -13,7 +13,8 @@ pub use notice::account_status_summary;
 
 use crate::localization::Text;
 use windshare_host::{
-    AccountAction, AccountFailure, AccountRequest, AccountState, AccountView, Model,
+    AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState, AccountView,
+    Model,
 };
 
 #[cfg(test)]
@@ -75,7 +76,9 @@ pub enum EmailStep {
 impl<Target> EmailPurpose<Target> {
     pub(crate) const fn has_code(&self, view: &AccountView) -> bool {
         match self {
-            Self::Registration => view.status.email_code_pending,
+            Self::Registration => {
+                matches!(view.status.recovery, Some(AccountRecovery::EnterEmailCode))
+            }
             Self::Profile(_) => view.status.pending_email.is_some(),
         }
     }

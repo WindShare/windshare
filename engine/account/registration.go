@@ -59,7 +59,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			return nil
 		}
 		if record.Denial != "" {
-			return &fault{Kind: "denied", Reason: record.Denial}
+			return commandRegister.bindFailure(record, &fault{Kind: "denied", Reason: record.Denial})
 		}
 		return errAlreadyRegistered
 	}
@@ -179,7 +179,7 @@ func (service *Service) emitRegistrationFailed(challengeID string, err error) {
 		return
 	}
 	fields := diagnostics.Fields{}
-	DescribeCommandFailure(err).AddDiagnosticFields(fields)
+	describeCommandFailure(err).AddDiagnosticFields(fields)
 	if challengeID != "" {
 		fields["challenge_id"] = diagnostics.Text(challengeID)
 	}

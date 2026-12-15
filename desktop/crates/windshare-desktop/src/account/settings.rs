@@ -9,7 +9,7 @@ use crate::{
     network::setting_row,
 };
 use gpui::{App, Context, Div, FontWeight, prelude::*, px};
-use windshare_host::{AccountState, AccountView, Allowance, ConfigFailureKind};
+use windshare_host::{AccountRecovery, AccountState, AccountView, Allowance, ConfigFailureKind};
 use windshare_ui::{Button, ButtonStyle, FONT, Icon, Theme, Tone, column, row};
 
 const AVATAR_SIZE: f32 = 46.;
@@ -202,7 +202,7 @@ impl Desktop {
             .child(self.account_allowance_card(theme, view, cx))
             .child(self.account_security_card(theme, view, cx))
             .when_some(
-                account_feedback_banner(feedback.as_ref(), AccountPage::Overview, view, theme, cx),
+                account_feedback_banner(feedback.as_ref(), AccountPage::Overview, theme, cx),
                 gpui::ParentElement::child,
             )
     }
@@ -249,7 +249,7 @@ impl Desktop {
             Some(Err(AccountFormError::Command(receipt)))
                 if receipt.change.is_some() && view.status.failure == Some(receipt.issue) =>
             {
-                super::failure::failure_message(&receipt, AccountPage::Overview, view, locale)
+                super::failure::failure_message(&receipt, AccountPage::Overview, locale)
             }
             _ => account_status_summary(view, locale),
         };
@@ -369,7 +369,6 @@ impl Desktop {
                     account_feedback_banner(
                         feedback.as_ref(),
                         AccountPage::Registration,
-                        view,
                         theme,
                         cx,
                     ),
@@ -534,16 +533,28 @@ impl Desktop {
                             .caption(account_status_summary(view, locale))
                             .text_color(text_tone),
                     )
-                    .child(
-                        Button::new("retry-account", locale.text(Text::RetryConnection))
-                            .icon(Icon::Refresh)
-                            .style(ButtonStyle::Secondary)
-                            .compact()
-                            .disabled(busy)
-                            .on_press(cx.listener(|this, (), _, cx| this.refresh_account(cx))),
-                    )
+                    .child(Self::account_recovery_button(view, busy, cx))
             }
         }
+    }
+
+    fn account_recovery_button(view: &AccountView, busy: bool, cx: &Context<Self>) -> Button {
+        let button = if view.status.recovery == Some(AccountRecovery::SignInAgain) {
+            Self::account_modal_button(
+                "account-login",
+                Text::AccountLogin,
+                Icon::Lock,
+                ButtonStyle::Primary,
+                AccountPage::Login,
+                cx,
+            )
+        } else {
+            Button::new("retry-account", language(cx).text(Text::RetryConnection))
+                .icon(Icon::Refresh)
+                .style(ButtonStyle::Secondary)
+                .on_press(cx.listener(|this, (), _, cx| this.refresh_account(cx)))
+        };
+        button.compact().disabled(busy)
     }
 
     fn account_security_card(&self, theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {

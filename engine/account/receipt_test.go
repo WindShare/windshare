@@ -52,56 +52,58 @@ func TestAccountFailureReceipts(t *testing.T) {
 	before, _ := service.Snapshot()
 	ctx := t.Context()
 	got := make(map[string]CommandFailure)
-	check := func(name string, err error) {
+	check := func(name string, source *Service, err error) {
 		t.Helper()
 		if err == nil {
 			t.Fatalf("%s unexpectedly succeeded", name)
 		}
-		got[name] = DescribeCommandFailure(err)
+		current, _ := source.Snapshot()
+		got[name] = ResolveCommandFailure(err, current)
 	}
 
 	issued.Username = "alice"
 	response = accountReply(t, http.StatusOK, issued)
-	check("password", service.SetPassword(ctx, before.Account, "alice", "test-password"))
+	check("password", service, service.SetPassword(ctx, before.Account, "alice", "test-password"))
 	response = accountReply(t, http.StatusOK, issued)
-	check("login", service.Login(ctx, "alice", "test-password"))
+	check("login", service, service.Login(ctx, "alice", "test-password"))
 	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}})
-	check("nickname", service.SetNickname(ctx, before.Account, "Alice"))
+	check("nickname", service, service.SetNickname(ctx, before.Account, "Alice"))
 	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Email: record.PendingEmail.Address})
-	check("profile_email", service.ConfirmProfileEmail(ctx, before.Account, "delivered", "code"))
+	check("profile_email", service, service.ConfirmProfileEmail(ctx, before.Account, "delivered", "code"))
 	if status, _ := service.Snapshot(); status.Username != before.Username || status.Profile != before.Profile || status.Failure.Code != "" {
 		t.Fatal("an unsaved command replaced persistent account status")
 	}
 
 	response = accountReply(t, http.StatusServiceUnavailable, struct{}{})
 	_, err = service.RefreshOnce(ctx)
-	check("http", err)
+	check("http", service, err)
 	response = nil
 	requestErr = &net.DNSError{Name: "private.invalid"}
-	check("dns", service.RevokeCredential(ctx, before.Account, issued.Credential))
+	check("dns", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	requestErr = context.DeadlineExceeded
-	check("reply_lost", service.RevokeCredential(ctx, before.Account, issued.Credential))
+	check("reply_lost", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	requestErr = nil
 	response = accountReply(t, http.StatusOK, struct{}{})
-	check("revoke", service.RevokeCredential(ctx, before.Account, issued.Credential))
+	check("revoke", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	if status, _ := service.Snapshot(); status.Failure.Code != FailureCredentialRevoked {
 		t.Fatal("failed persistence undid the confirmed revocation")
 	}
 	response = accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked})
 	_, err = service.RefreshOnce(ctx)
-	check("refusal", err)
+	check("refusal", service, err)
 	skewed := config
 	skewed.Now = func() time.Time { return time.Unix(int64(issued.ExpiresAt)+1, 0) }
 	response = accountReply(t, http.StatusOK, issued)
-	check("clock", testService(t, skewed).SetPassword(ctx, before.Account, "alice", "test-password"))
+	skewedService := testService(t, skewed)
+	check("clock", skewedService, skewedService.SetPassword(ctx, before.Account, "alice", "test-password"))
 
 	setup := Record{Issuer: service.issuer(), SetupSecret: issued.Secret}
 	config.Store = fullAccountStore{&MemoryStore{record: setup}}
 	fresh := testService(t, config)
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
-	check("email_delivery", fresh.RequestEmail(ctx, "new@example.test"))
+	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
 	response = accountReply(t, http.StatusOK, issued)
-	check("registration", fresh.Register(ctx))
+	check("registration", fresh, fresh.Register(ctx))
 
 	config.Store = store
 	replacement := cachedRecord(otherAccount(t, config, issued))
@@ -114,8 +116,9 @@ func TestAccountFailureReceipts(t *testing.T) {
 	if !errors.Is(err, ErrSuperseded) {
 		t.Fatalf("switch lost: %v", err)
 	}
-	check("switched", err)
+	check("switched", editor, err)
 
+	got["password_revoked"] = passwordRevokedReceipt(t)
 	wire, err := json.Marshal(got)
 	if err != nil {
 		t.Fatal(err)
@@ -129,7 +132,8 @@ func TestAccountFailureReceipts(t *testing.T) {
 	}
 }
 
-func TestVerifiedPasswordChangeSurvivesConcurrentRevocation(t *testing.T) {
+func passwordRevokedReceipt(t *testing.T) CommandFailure {
+	t.Helper()
 	config, issued := accountFixture(t)
 	store := &MemoryStore{record: cachedRecord(issued)}
 	config.Store = store
@@ -144,11 +148,15 @@ func TestVerifiedPasswordChangeSurvivesConcurrentRevocation(t *testing.T) {
 	service := testService(t, config)
 	before, _ := service.Snapshot()
 	err := service.SetPassword(t.Context(), before.Account, "alice", "test-password")
-	got := DescribeCommandFailure(err)
 	after, _ := service.Snapshot()
+	got := ResolveCommandFailure(err, after)
+	if got.Recovery != UseNewPassword || after.Recovery != SignInAgain {
+		t.Fatalf("lost the new sign-in method: receipt=%s state=%s", got.Recovery, after.Recovery)
+	}
 	if got.Change != PasswordChanged || got.Code != FailureCredentialRevoked || after.State != Denied {
 		t.Fatalf("lost the password change or replaced a newer denial: %+v, state %s", got, after.State)
 	}
+	return got
 }
 
 func TestAdmissionRetainsFailureClassification(t *testing.T) {

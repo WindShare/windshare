@@ -291,7 +291,7 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 		defer func() {
 			fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
 			credentialFields(fields, record.Credential)
-			DescribeCommandFailure(err).AddDiagnosticFields(fields)
+			describeCommandFailure(err).AddDiagnosticFields(fields)
 			service.emitDiagnostic("account_refresh_attempt_completed", fields)
 		}()
 	}
@@ -303,7 +303,8 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 	if err != nil {
 		return "", err
 	}
-	return service.refreshRecord(ctx, record)
+	outcome, err = service.refreshRecord(ctx, record)
+	return outcome, commandRefresh.bindFailure(record, err)
 }
 
 func (service *Service) syncRecord(ctx context.Context) (Record, error) {
@@ -339,6 +340,9 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 		return "", &fault{Kind: "denied", Reason: record.Denial}
 	}
 	if state == EmailRequired {
+		if proof.Challenge.hasEmailCode(service.config.Now()) {
+			return RefreshNeedsEmailCode, nil
+		}
 		return RefreshNeedsEmail, nil
 	}
 	return RefreshNeedsRegistration, nil

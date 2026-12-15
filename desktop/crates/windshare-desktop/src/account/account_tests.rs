@@ -10,7 +10,7 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
         status: AccountStatus {
             active: true,
             state,
-            email_code_pending: false,
+            recovery: None,
             account: account.into(),
             credential: String::new(),
             username: String::new(),
@@ -21,7 +21,6 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
             remaining_priority_seconds: 0,
             reset_at: String::new(),
             failure: None,
-            retry_at: None,
         },
         storage_path: String::new(),
         reset_local: String::new(),

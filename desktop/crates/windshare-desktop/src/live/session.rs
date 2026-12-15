@@ -136,7 +136,7 @@ impl Runtime {
                 status: AccountStatus {
                     active: true,
                     state: AccountState::Ready,
-                    email_code_pending: false,
+                    recovery: None,
                     account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
                     credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
                     username: "alex_dev".into(),
@@ -153,7 +153,6 @@ impl Runtime {
                     remaining_priority_seconds: PREVIEW_REMAINING_PRIORITY_SECONDS,
                     reset_at: String::new(),
                     failure: None,
-                    retry_at: None,
                 },
                 storage_path: String::new(),
                 reset_local: "2026-11-21 08:00 CST".into(),

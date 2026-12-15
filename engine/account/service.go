@@ -43,6 +43,9 @@ type Service struct {
 	workers              sync.WaitGroup
 	nodes                *nodePolicyCache
 	verifiedCertificate  string
+
+	// A verified password change can outlive the local write that would record the username.
+	unsavedLoginAccount string
 }
 
 func New(config Config) (*Service, error) {
@@ -222,6 +225,8 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 			value.State = RefreshRequired
 		}
 	}
+	hasLogin := value.Username != "" || value.Account != "" && value.Account == service.unsavedLoginAccount
+	value.Recovery = value.recovery(hasLogin)
 	return value, service.changed
 }
 

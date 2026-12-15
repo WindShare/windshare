@@ -2,9 +2,9 @@ mod abi;
 mod account;
 pub use account::{
     AccountAction, AccountChange, AccountCommand, AccountConnectionIssue, AccountFailure,
-    AccountFailureCode, AccountIssue, AccountOutcome, AccountProfile, AccountRequest,
-    AccountResponseIssue, AccountState, AccountStatus, AccountStorageFailure, AccountView,
-    Allowance, Nickname,
+    AccountFailureCode, AccountIssue, AccountOutcome, AccountProfile, AccountRecovery,
+    AccountRequest, AccountResponseIssue, AccountState, AccountStatus, AccountStorageFailure,
+    AccountView, Allowance, Nickname,
 };
 mod admission;
 pub use admission::{AdmissionError, RepeatError, SelectionError};

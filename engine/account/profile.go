@@ -52,7 +52,7 @@ func (service *Service) validEmailChallenge(challenge Challenge) bool {
 }
 
 func (service *Service) SetNickname(ctx context.Context, accountID, nickname string) error {
-	return service.editAccount(ctx, accountID, func(record Record) error {
+	return service.editAccount(ctx, accountID, commandNickname, func(record Record) error {
 		return service.submitProfile(ctx, record, NicknameChanged, "/v1/accounts/profile/nickname", struct {
 			Nickname string `json:"nickname"`
 		}{nickname})
@@ -60,7 +60,7 @@ func (service *Service) SetNickname(ctx context.Context, accountID, nickname str
 }
 
 func (service *Service) RequestProfileEmail(ctx context.Context, accountID, address string) error {
-	return service.editAccount(ctx, accountID, func(record Record) error {
+	return service.editAccount(ctx, accountID, commandRequestProfileEmail, func(record Record) error {
 		var pending PendingEmail
 		err := service.callWithTimeout(ctx, "/v1/accounts/profile/email", record.Credential.Secret, struct {
 			Email string `json:"email"`
@@ -78,7 +78,7 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 }
 
 func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, challengeID, code string) error {
-	return service.editAccount(ctx, accountID, func(record Record) error {
+	return service.editAccount(ctx, accountID, commandConfirmProfileEmail, func(record Record) error {
 		pending := record.PendingEmail
 		if challengeID == "" || challengeID != pending.Challenge.ID {
 			return errEmailCodeRejected

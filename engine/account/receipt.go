@@ -24,7 +24,8 @@ const (
 
 type CommandFailure struct {
 	Failure
-	Change ChangeOutcome `json:"change,omitempty"`
+	Change   ChangeOutcome  `json:"change,omitempty"`
+	Recovery RecoveryAction `json:"recovery,omitempty"`
 }
 
 type changeError struct {
@@ -62,7 +63,7 @@ func mutationFailure(err error) error {
 	return &changeError{outcome: ChangeUnconfirmed, cause: err}
 }
 
-func DescribeCommandFailure(err error) CommandFailure {
+func describeCommandFailure(err error) CommandFailure {
 	result := CommandFailure{Failure: DescribeFailure(err)}
 	if change, ok := errors.AsType[*changeError](err); ok {
 		result.Change = change.outcome
@@ -72,6 +73,9 @@ func DescribeCommandFailure(err error) CommandFailure {
 
 func (failure CommandFailure) AddDiagnosticFields(fields diagnostics.Fields) {
 	failure.Failure.AddDiagnosticFields(fields)
+	if failure.Recovery != "" {
+		fields["recovery"] = diagnostics.Text(string(failure.Recovery))
+	}
 	if failure.Change != "" {
 		fields["change"] = diagnostics.Text(string(failure.Change))
 	}

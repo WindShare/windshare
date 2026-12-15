@@ -56,7 +56,7 @@ func (service *Service) Login(ctx context.Context, username, password string) er
 
 // Resolve the credential from the shared store because another process may have
 // switched accounts while the caller was preparing the edit.
-func (service *Service) editAccount(ctx context.Context, accountID string, submit func(Record) error) error {
+func (service *Service) editAccount(ctx context.Context, accountID string, operation commandKind, submit func(Record) error) error {
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -71,11 +71,11 @@ func (service *Service) editAccount(ctx context.Context, accountID string, submi
 	if record.Credential == nil || base64.RawURLEncoding.EncodeToString(record.Credential.Account[:]) != accountID {
 		return ErrSuperseded
 	}
-	return submit(record)
+	return operation.bindFailure(record, submit(record))
 }
 
 func (service *Service) SetPassword(ctx context.Context, accountID, username, password string) error {
-	return service.editAccount(ctx, accountID, func(record Record) error {
+	return service.editAccount(ctx, accountID, commandPassword, func(record Record) error {
 		canonical, err := serviceauthority.NormalizeUsername(username)
 		if err != nil || !serviceauthority.ValidNewPassword(password) {
 			return &fault{Kind: "invalid"}
@@ -91,7 +91,16 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 		}{canonical, verifier}, &result); err != nil {
 			return mutationFailure(err)
 		}
-		return service.install(ctx, record, result, sessionPassword)
+		err = service.install(ctx, record, result, sessionPassword)
+		if change, ok := errors.AsType[*changeError](err); ok && change.outcome == PasswordChanged {
+			service.mu.Lock()
+			if sameIdentity(service.record, record) {
+				service.unsavedLoginAccount = accountID
+				service.notifyLocked()
+			}
+			service.mu.Unlock()
+		}
+		return err
 	})
 }
 
@@ -178,7 +187,7 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) error {
 }
 
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {
-	return service.editAccount(ctx, accountID, func(previous Record) error {
+	return service.editAccount(ctx, accountID, commandRevoke, func(previous Record) error {
 		var result struct{}
 		if err := service.call(ctx, "/v1/accounts/credentials/revoke", previous.Credential.Secret,
 			struct {

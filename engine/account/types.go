@@ -50,6 +50,7 @@ const (
 	RefreshSucceeded         RefreshOutcome = "refreshed"
 	RefreshNeedsRegistration RefreshOutcome = "registration_required"
 	RefreshNeedsEmail        RefreshOutcome = "email_required"
+	RefreshNeedsEmailCode    RefreshOutcome = "email_code_required"
 )
 
 type State string
@@ -94,6 +95,7 @@ type Snapshot struct {
 	TicketExpires            time.Time                  `json:"ticket_expires,omitzero"`
 	RetryAt                  time.Time                  `json:"retry_at,omitzero"`
 	RegistrationPermille     uint16                     `json:"registration_permille,omitempty"`
+	Recovery                 RecoveryAction             `json:"recovery,omitempty"`
 	Failure                  Failure                    `json:"failure,omitzero"`
 	// An operator's custom policy label is only for the escaped local share renderer.
 	PolicyReason string `json:"-"`
@@ -120,7 +122,7 @@ func (s Snapshot) Equal(other Snapshot) bool {
 		s.TicketExpires.Equal(other.TicketExpires) &&
 		s.RetryAt.Equal(other.RetryAt) &&
 		s.RegistrationPermille == other.RegistrationPermille &&
-		s.Failure == other.Failure
+		s.Recovery == other.Recovery && s.Failure == other.Failure
 }
 
 type Credential struct {
