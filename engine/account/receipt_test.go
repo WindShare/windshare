@@ -75,6 +75,13 @@ func TestAccountFailureReceipts(t *testing.T) {
 
 	response = accountReply(t, http.StatusOK, issued)
 	check("login", service, service.Login(ctx, "alice", "test-password"))
+	awaiting, _ := service.Snapshot()
+	check("complete_login", service, service.CompleteLogin(ctx, awaiting.PendingLogin.ID))
+	check("stale_cancel", service, service.CancelLogin(ctx, "previous-switch"))
+	check("stale_profile", service, service.RefreshProfile(ctx, before.Account, "previous-device"))
+	if requests != 2 {
+		t.Fatalf("recovery or obsolete actions contacted the authority: requests=%d", requests)
+	}
 	response = accountReply(t, http.StatusOK, Profile{Revision: 1, Nickname: Nickname{Value: "Alice"}})
 	check("nickname", service, service.SetNickname(ctx, before.Account, "Alice"))
 	confirmed := Profile{Revision: 2, Nickname: Nickname{Value: "Alice"}, Email: record.PendingEmail.Address}
@@ -269,7 +276,7 @@ func TestAdmissionRetainsFailureClassification(t *testing.T) {
 	config, _ := accountFixture(t)
 	service := testService(t, config)
 	issue := Failure{Code: FailureStorage, Storage: StorageFailure{Kind: StorageWriteFailed, Path: "private.account.json"}}
-	service.transition(Record{}, StorageError, issue, config.Now())
+	service.transition(t.Context(), Record{}, StorageError, issue, config.Now())
 	source := &Source{share: &ShareAuthorization{service: service}, address: "primary"}
 	got := source.ReserveRegistrationAuthorization()
 	if got.Cause == nil || got.Cause.Error() != string(FailureStorage) || DescribeFailure(got.Cause) != issue {

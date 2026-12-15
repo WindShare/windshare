@@ -26,9 +26,9 @@ func requiredState(challenge Challenge) State {
 
 // A saved prompt becomes the expected challenge for this transition. A
 // newer delivery observed between the commit and notification takes priority.
-func (service *Service) transitionPrompt(record Record, challenge Challenge) {
+func (service *Service) transitionPrompt(ctx context.Context, record Record, challenge Challenge) {
 	record.Proof = &Proof{Challenge: challenge}
-	service.transition(record, requiredState(challenge), Failure{}, time.Time{})
+	service.transition(ctx, record, requiredState(challenge), Failure{}, time.Time{})
 }
 
 // Automatic admission can issue a credential immediately. Once the authority asks
@@ -70,12 +70,12 @@ func (service *Service) resolveRegistration(ctx context.Context, previous Record
 			err = service.installRegistration(ctx, previous, reply)
 		}
 		confirmed := err == nil || remoteOutcome(err) == Confirmed
-		service.emitOutcomeCheck("account_registration_check_completed", previous, confirmed, err)
+		service.emitOutcomeCheck(ctx, "account_registration_check_completed", original, confirmed, err)
 		if confirmed {
 			return err
 		}
 	}
-	service.setIssuance(previous, issuanceUnknown)
+	service.setIssuance(ctx, previous, issuanceUnknown)
 	return original
 }
 
@@ -83,7 +83,8 @@ func (service *Service) resolveRegistration(ctx context.Context, previous Record
 // The operation lock also keeps a refresh or a double submission from starting a second solve.
 func (service *Service) Register(ctx context.Context) (err error) {
 	var record Record
-	defer func() { err = CommandRegister.bindFailure(record, err) }()
+	ctx = service.commandContext(ctx, CommandRegister)
+	defer func() { err = service.finishCommand(ctx, CommandRegister, record, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -100,7 +101,7 @@ func (service *Service) Register(ctx context.Context) (err error) {
 			service.mu.Lock()
 			monitor := service.accountViews != 0
 			service.mu.Unlock()
-			service.transition(record, Ready, Failure{}, service.ticketRefreshAt(record, service.config.Now(), monitor))
+			service.transition(ctx, record, Ready, Failure{}, service.ticketRefreshAt(record, service.config.Now(), monitor))
 			return nil
 		}
 		if record.Denial != "" {
@@ -108,21 +109,16 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		}
 		return errAlreadyRegistered
 	}
-	service.transition(record, Registering, Failure{}, time.Time{})
+	service.transition(ctx, record, Registering, Failure{}, time.Time{})
 	defer func() {
 		if err != nil {
-			var challengeID string
-			if record.Proof != nil {
-				challengeID = record.Proof.Challenge.ID
-			}
-			service.emitRegistrationFailed(challengeID, CommandRegister.bindFailure(record, err))
 			if isLocalStoreError(err) && remoteOutcome(err) != Confirmed {
 				service.mu.Lock()
 				service.recordStorageErrorLocked(err)
 				service.mu.Unlock()
 				return
 			}
-			service.transition(record, RegistrationRequired, Failure{}, time.Time{})
+			service.transition(ctx, record, RegistrationRequired, Failure{}, time.Time{})
 		}
 	}()
 	pending, err := service.pendingRegistration(ctx, record)
@@ -132,14 +128,14 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	record.Proof = pending
 	proof := *pending
 	if proof.Challenge.Mode == emailChallenge {
-		service.transitionPrompt(record, proof.Challenge)
+		service.transitionPrompt(ctx, record, proof.Challenge)
 		return nil
 	}
 	if !proof.Challenge.ValidWork() {
 		return errInvalidRegistrationChallenge
 	}
 	if proof.Solution == "" {
-		service.emitRegistrationVerifying(proof.Challenge)
+		service.emitRegistrationVerifying(ctx, proof.Challenge)
 		service.setRegistrationProgress(registrationWorkStart)
 		proof.Solution, err = service.solve(ctx, proof.Challenge)
 		if err != nil {
@@ -151,13 +147,13 @@ func (service *Service) Register(ctx context.Context) (err error) {
 		record.Proof = &proof
 	}
 	service.setRegistrationProgress(registrationSubmitting)
-	service.emitRegistrationSubmitting(proof.Challenge.ID)
+	service.emitRegistrationSubmitting(ctx, proof.Challenge)
 	challenge, err := service.submitRegistration(ctx, record, &proof)
 	if err != nil || challenge == nil {
 		return service.resolveRegistration(ctx, record, err)
 	}
 	if challenge.Mode == emailChallenge {
-		service.transitionPrompt(record, *challenge)
+		service.transitionPrompt(ctx, record, *challenge)
 		return nil
 	}
 	// A changed policy or source can invalidate completed work. Let the user retry
@@ -173,12 +169,8 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if service == nil {
 		return CommandResume.bindFailure(record, ErrNotConfigured)
 	}
-	defer func() {
-		err = CommandResume.bindFailure(record, err)
-		if err != nil {
-			service.emitRegistrationFailed("", err)
-		}
-	}()
+	ctx = service.commandContext(ctx, CommandResume)
+	defer func() { err = service.finishCommand(ctx, CommandResume, record, err) }()
 	if err := service.lockOperation(ctx); err != nil {
 		return err
 	}
@@ -205,7 +197,7 @@ func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	if errors.Is(err, errSetupChanged) {
 		// The authority did not issue a credential. A still-live code can
 		// now be offered again, even if a prior verification timed out.
-		service.setIssuance(record, issuanceNone)
+		service.setIssuance(ctx, record, issuanceNone)
 	}
 	return err
 }
@@ -239,13 +231,13 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 	}
 	if service.config.Diagnostics.Enabled() {
 		fields := diagnostics.Fields{
-			"challenge_id": diagnostics.Text(challenge.ID),
-			"mode":         diagnostics.Text(challenge.Mode),
+			"delivery_revision": diagnostics.Uint(challenge.DeliveryRevision),
+			"mode":              diagnostics.Text(challenge.Mode),
 		}
 		if challenge.ExpiresAt > 0 {
 			timestampField(fields, "expires_at", time.Unix(int64(challenge.ExpiresAt), 0))
 		}
-		service.emitDiagnostic("account_registration_challenge_received", fields)
+		service.emitCommandEvent(ctx, "account_registration_challenge_received", fields)
 	}
 	return &challenge, nil
 }
@@ -253,12 +245,12 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {
 	err := service.install(ctx, record, result, sessionRegistration)
 	if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" {
-		service.setIssuance(record, issuanceAwaitingSave)
+		service.setIssuance(ctx, record, issuanceAwaitingSave)
 	}
 	return err
 }
 
-func (service *Service) setIssuance(previous Record, next issuanceState) {
+func (service *Service) setIssuance(ctx context.Context, previous Record, next issuanceState) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if !sameIdentity(previous, service.record) || previous.registrationChallenge() != service.record.registrationChallenge() {
@@ -267,7 +259,7 @@ func (service *Service) setIssuance(previous Record, next issuanceState) {
 	// A confirmed issuance consumes the proof. Retire it and publish the
 	// lookup together so observers never offer a second verification.
 	if next == issuanceAwaitingSave && previous.Proof != nil {
-		service.retainVerificationLocked(previous, retireVerification(previous))
+		service.retainVerificationLocked(ctx, previous, retireVerification(previous))
 	}
 	if service.workflow.issuance != next {
 		service.workflow.issuance = next
@@ -291,33 +283,20 @@ func (service *Service) acceptsChallengeExpiry(expiresAt uint64) bool {
 	return expiresAt > now && expiresAt <= now+uint64(authorityChallengeLifetime/time.Second)+serviceauthority.ClockSkew
 }
 
-func (service *Service) emitRegistrationFailed(challengeID string, err error) {
+func (service *Service) emitRegistrationVerifying(ctx context.Context, challenge Challenge) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{}
-	describeCommandFailure(err).AddDiagnosticFields(fields)
-	if challengeID != "" {
-		fields["challenge_id"] = diagnostics.Text(challengeID)
-	}
-	service.emitDiagnostic("account_registration_failed", fields)
-}
-
-func (service *Service) emitRegistrationVerifying(challenge Challenge) {
-	if !service.config.Diagnostics.Enabled() {
-		return
-	}
-	service.emitDiagnostic("account_registration_verifying", diagnostics.Fields{
-		"challenge_id": diagnostics.Text(challenge.ID),
-		"bits":         diagnostics.Uint(uint64(challenge.Bits)),
+	service.emitCommandEvent(ctx, "account_registration_verifying", diagnostics.Fields{
+		"bits": diagnostics.Uint(uint64(challenge.Bits)),
 	})
 }
 
-func (service *Service) emitRegistrationSubmitting(challengeID string) {
+func (service *Service) emitRegistrationSubmitting(ctx context.Context, challenge Challenge) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	service.emitDiagnostic("account_registration_submitting", diagnostics.Fields{
-		"challenge_id": diagnostics.Text(challengeID),
+	service.emitCommandEvent(ctx, "account_registration_submitting", diagnostics.Fields{
+		"mode": diagnostics.Text(challenge.Mode),
 	})
 }

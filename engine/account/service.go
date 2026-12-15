@@ -183,6 +183,7 @@ func (service *Service) Close() {
 		service.deliveryExpiry.Stop()
 		service.deliveryExpiry = nil
 	}
+	service.releaseVerificationLocked("closed")
 	service.mu.Unlock()
 	service.workers.Wait()
 }
@@ -196,6 +197,33 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	now := service.config.Now()
+	var expires time.Time
+	ticket, err := service.verifyTicket(service.record, now)
+	if err == nil {
+		expires = time.Unix(int64(ticket.ExpiresAt), 0).UTC()
+	}
+	// Cached authorization can age without a worker transition.
+	state := service.state
+	switch state {
+	case Pending, Ready, RefreshRequired:
+		switch {
+		case service.record.Credential == nil:
+			state = Pending
+		case service.record.ownsTicket(ticket) && expires.After(now.Add(TicketMargin)):
+			state = Ready
+		default:
+			state = RefreshRequired
+		}
+	}
+	service.pendingLoginLocked()
+	value := service.selectionSnapshotLocked(state, now)
+	value.TicketExpires = expires
+	return value, service.changed
+}
+
+// Recovery advice needs the current selection and live options. Observing a
+// failure must never expire a login, wake a subscriber or reverify a ticket.
+func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snapshot {
 	var validUntil time.Time
 	if service.record.Entitlement.Version > 0 && service.record.Entitlement.ValidUntil > 0 {
 		validUntil = time.Unix(int64(service.record.Entitlement.ValidUntil), 0).UTC()
@@ -209,7 +237,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 		remainingPrioritySeconds = service.record.Entitlement.RemainingPrioritySeconds
 		resetAt = service.record.Entitlement.ResetAt()
 	}
-	value := Snapshot{Active: service.refreshDemandLocked().active(), State: service.state, Allowance: allowance,
+	value := Snapshot{Active: service.refreshDemandLocked().active(), State: state, Allowance: allowance,
 		RemainingBytes: remainingBytes, RemainingPrioritySeconds: remainingPrioritySeconds, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
 		RegistrationPermille: service.registrationPermille, Failure: service.issue, StorageErr: service.storageErr}
@@ -238,40 +266,34 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 			value.PendingEmail = pending
 		}
 	}
-	ticket, err := service.verifyTicket(service.record, now)
-	if err == nil {
-		value.TicketExpires = time.Unix(int64(ticket.ExpiresAt), 0).UTC()
-	}
-	// Cached authorization can age without a worker transition.
-	switch value.State {
-	case Pending, Ready, RefreshRequired:
-		switch {
-		case credential == nil:
-			value.State = Pending
-		case service.record.ownsTicket(ticket) && value.TicketExpires.After(now.Add(TicketMargin)):
-			value.State = Ready
-		default:
-			value.State = RefreshRequired
-		}
-	}
-	if pending := service.pendingLoginLocked(); pending != nil {
+	if pending := service.workflow.login; pending != nil && now.Unix() < int64(pending.issued.ExpiresAt) {
 		value.PendingLogin = pending.snapshot(value)
 	}
 	value.Recovery = value.recovery(service.workflow.issuance)
-	return value, service.changed
+	return value
 }
 
-func (service *Service) transition(record Record, state State, issue Failure, retry time.Time) {
+func (service *Service) transition(ctx context.Context, record Record, state State, issue Failure, retry time.Time) {
 	service.mu.Lock()
 	// A local read can replace the selection or the prompt while a request is
 	// in flight. A late result belongs to the command, not the new prompt.
 	stalePrompt := record.Credential == nil && service.state != Registering &&
 		service.record.registrationChallenge() != record.registrationChallenge()
-	if !sameIdentity(service.record, record) || stalePrompt || service.state == StorageError {
+	var superseded string
+	switch {
+	case !sameIdentity(service.record, record):
+		superseded = "selection_changed"
+	case stalePrompt:
+		superseded = "prompt_changed"
+	case service.state == StorageError:
+		superseded = "storage_error"
+	}
+	if superseded != "" {
 		service.mu.Unlock()
 		if service.config.Diagnostics.Enabled() {
-			service.emitDiagnostic("account_state_transition_superseded", diagnostics.Fields{
-				"state": diagnostics.Text(string(state)),
+			service.emitCommandEvent(ctx, "account_state_transition_superseded", diagnostics.Fields{
+				"state":  diagnostics.Text(string(state)),
+				"reason": diagnostics.Text(superseded),
 			})
 		}
 		return
@@ -295,7 +317,7 @@ func (service *Service) transition(record Record, state State, issue Failure, re
 	service.notifyLocked()
 	service.mu.Unlock()
 	if previous != state {
-		service.emitStateChanged(previous, state, issue, retry, record.Credential)
+		service.emitStateChanged(ctx, previous, state, issue, retry, record.Credential)
 	}
 }
 
@@ -303,7 +325,7 @@ func (service *Service) emitDiagnostic(name string, fields diagnostics.Fields) {
 	service.config.Diagnostics.Emit(diagnostics.New(name, fields).At(service.config.Now()))
 }
 
-func (service *Service) emitStateChanged(from, to State, issue Failure, retry time.Time, credential *Credential) {
+func (service *Service) emitStateChanged(ctx context.Context, from, to State, issue Failure, retry time.Time, credential *Credential) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
@@ -314,10 +336,10 @@ func (service *Service) emitStateChanged(from, to State, issue Failure, retry ti
 	issue.AddDiagnosticFields(fields)
 	timestampField(fields, "retry_at", retry)
 	credentialFields(fields, credential)
-	service.emitDiagnostic("account_state_changed", fields)
+	service.emitCommandEvent(ctx, "account_state_changed", fields)
 }
 
-func (service *Service) emitTicketIssued(record Record, expiresAt uint64, login bool) {
+func (service *Service) emitTicketIssued(ctx context.Context, record Record, expiresAt uint64, login bool) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
@@ -335,7 +357,8 @@ func (service *Service) emitTicketIssued(record Record, expiresAt uint64, login 
 	if record.Entitlement.ValidUntil > 0 {
 		timestampField(fields, "valid_until", time.Unix(int64(record.Entitlement.ValidUntil), 0))
 	}
-	service.emitDiagnostic("account_ticket_issued", fields)
+	fields["remote_outcome"] = diagnostics.Text(string(Confirmed))
+	service.emitCommandEvent(ctx, "account_ticket_issued", fields)
 }
 
 func timestampField(fields diagnostics.Fields, key string, at time.Time) {

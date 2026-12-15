@@ -150,6 +150,13 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		}
 		return ""
 	}
+	return current.recoveryForFailure(receipt)
+}
+
+// When the outcome alone gives no guidance, the latest delivery or scheduled
+// retry can change which recovery action is still available.
+func (current Snapshot) recoveryForFailure(receipt CommandFailure) RecoveryAction {
+	op := receipt.Attempt.Operation
 	if receipt.Code == FailureEmailCodeIncorrect {
 		if op == CommandVerify && !current.EmailCodePending || op == CommandConfirmProfileEmail && current.PendingEmail.Challenge.ID == "" {
 			return RequestEmailCode

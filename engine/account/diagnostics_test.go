@@ -2,12 +2,14 @@ package account
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -31,6 +33,21 @@ func drainDiagnostics(stream *diagnostics.Stream) []diagnostics.Record {
 		records = append(records, record)
 	}
 	return records
+}
+
+// Text returns only scalar strings. Inspect the serialized object so a leak
+// in a nested field fails the test too.
+func requirePrivateDiagnostics(t *testing.T, record diagnostics.Record, forbidden ...string) {
+	t.Helper()
+	encoded, err := json.Marshal([]diagnostics.Value{record.Payload(), record.Correlation()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range forbidden {
+		if input == "" || bytes.Contains(encoded, []byte(input)) {
+			t.Fatalf("private input in %s", record.Name())
+		}
+	}
 }
 
 func TestAccountDiagnosticsCaptureLifecycleAndRenewalWithoutSlog(t *testing.T) {
@@ -77,9 +94,7 @@ func TestAccountDiagnosticsCaptureLifecycleAndRenewalWithoutSlog(t *testing.T) {
 	wantCredential := base64.RawURLEncoding.EncodeToString(issued.Credential[:])
 	var stateChanges, ticketIssues, attempts int
 	for _, record := range records {
-		if strings.Contains(record.Payload().Text(), secret) {
-			t.Fatal("diagnostic payload leaked setup/credential secret")
-		}
+		requirePrivateDiagnostics(t, record, secret)
 		switch record.Name() {
 		case "account_state_changed":
 			if record.Payload().Get("from").Text() == string(Pending) &&
@@ -169,10 +184,11 @@ func TestAccountDiagnosticsCaptureRegistrationFallbackAndStorageErrorWithoutSlog
 
 	seen := map[string]bool{}
 	for _, record := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, record, "private-host.invalid", challenge.ID)
 		seen[record.Name()] = true
 		if record.Name() == "account_registration_failed" {
 			payload := record.Payload()
-			if payload.Get("error_code").Text() != string(FailureUnreachable) || payload.Get("connection_issue").Text() != string(ConnectionDNS) || strings.Contains(payload.Text(), "private-host.invalid") {
+			if payload.Get("error_code").Text() != string(FailureUnreachable) || payload.Get("connection_issue").Text() != string(ConnectionDNS) {
 				t.Fatalf("registration failure diagnostic = %s", payload.Text())
 			}
 		}
@@ -231,5 +247,107 @@ func TestRefreshDiagnosticsDistinguishAuthorityValidationFailures(t *testing.T) 
 			}
 			t.Fatal("missing refresh diagnostic")
 		})
+	}
+}
+func TestRetainedDeliveryDiagnosticsFollowOriginalCommand(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Diagnostics = stream.Sink()
+	disk := &MemoryStore{record: cachedRecord(issued)}
+	cfg.Store = fullAccountStore{disk}
+	const address, challengeID, code = "private@example.test", "private-delivery", "private-verification-code"
+	delivered := PendingEmail{Address: address, Challenge: Challenge{
+		ID: challengeID, Mode: emailChallenge, DeliveryRevision: 7, ExpiresAt: uint64(cfg.Now().Unix()) + 60,
+	}}
+	calls := 0
+	cfg.Client = clientFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return accountReply(t, http.StatusOK, delivered), nil
+		}
+		return accountReply(t, http.StatusBadRequest, fault{Kind: "email_code_incorrect"}), nil
+	})
+	s := testService(t, cfg)
+	before, _ := s.Snapshot()
+	ctx := WithOperationID(t.Context(), "delivery-1")
+	if err := s.RequestProfileEmail(ctx, before.Account, address); DescribeFailure(err).Storage.Kind != StorageFull {
+		t.Fatalf("expected a failed save, got %v", err)
+	}
+	if _, err := disk.Update(ctx, func(r Record) (Record, error) {
+		r.PendingEmail = delivered
+		return r, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReloadSelection(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ConfirmProfileEmail(t.Context(), before.Account, challengeID, code); DescribeFailure(err).Code != FailureEmailCodeIncorrect || calls != 2 {
+		t.Fatalf("unexpected verification result: %v, calls=%d", err, calls)
+	}
+	s.Close()
+	var phases []string
+	for _, event := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, event, address, challengeID, code, issued.Secret, issued.Ticket, "private.account.json")
+		p := event.Payload()
+		if p.Get("operation_id").Text() != "delivery-1" {
+			continue
+		}
+		switch event.Name() {
+		case "account_local_commit":
+			phases = append(phases, p.Get("local_commit").Text())
+		case "account_verification_retention_changed":
+			phases = append(phases, p.Get("reason").Text())
+		case "account_command_completed":
+			if p.Get("operation").Text() != string(CommandRequestProfileEmail) || p.Get("remote_outcome").Text() != string(Confirmed) ||
+				p.Get("storage_kind").Text() != string(StorageFull) {
+				t.Fatal("lost the confirmed delivery or storage failure")
+			}
+			phases = append(phases, p.Get("recovery").Text())
+		}
+	}
+	if !slices.Equal(phases, []string{"failed", "retained", string(UseSessionCode), "saved"}) {
+		t.Fatalf("delivery lifecycle: %v", phases)
+	}
+}
+
+func TestProfileCheckDiagnosticsSeparateTriggerFromResult(t *testing.T) {
+	cfg, issued := accountFixture(t)
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Diagnostics = stream.Sink()
+	cfg.Store = &MemoryStore{record: cachedRecord(issued)}
+	cfg.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == ticketPath {
+			return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked}), nil
+		}
+		return nil, context.DeadlineExceeded
+	})
+	s := testService(t, cfg)
+	before, _ := s.Snapshot()
+	if err := s.SetNickname(t.Context(), before.Account, "private-nickname"); remoteOutcome(err) != Unconfirmed {
+		t.Fatal("authorization lookup must not settle the edit")
+	}
+	s.Close()
+	var check, result diagnostics.Value
+	for _, event := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, event, "private-nickname", issued.Secret, issued.Ticket)
+		switch event.Name() {
+		case "account_profile_check_completed":
+			check = event.Payload()
+		case "account_command_completed":
+			result = event.Payload()
+		}
+	}
+	if id := check.Get("operation_id").Text(); id == "" || result.Get("operation_id").Text() != id ||
+		check.Get("action").Text() != string(CommandNickname) || check.Get("trigger_connection_issue").Text() != string(ConnectionTimeout) ||
+		check.Get("error_code").Text() != string(FailureCredentialRevoked) || check.Get("confirmed").Bool() ||
+		result.Get("remote_outcome").Text() != string(Unconfirmed) || result.Get("recovery").Text() == "" {
+		t.Fatal("unconfirmed edit, lookup failure and recovery must share an operation ID")
 	}
 }

@@ -18,9 +18,10 @@ var (
 
 // Resolve the credential from the shared store because another process may have
 // switched accounts while the caller was preparing the edit.
-func (service *Service) editAccount(ctx context.Context, accountID string, operation Operation, submit func(Record) error) (err error) {
+func (service *Service) editAccount(ctx context.Context, accountID string, operation Operation, submit func(context.Context, Record) error) (err error) {
 	var record Record
-	defer func() { err = operation.bindFailure(record, err) }()
+	ctx = service.commandContext(ctx, operation)
+	defer func() { err = service.finishCommand(ctx, operation, record, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -35,7 +36,7 @@ func (service *Service) editAccount(ctx context.Context, accountID string, opera
 	if record.Credential == nil || base64.RawURLEncoding.EncodeToString(record.Credential.Account[:]) != accountID {
 		return ErrSuperseded
 	}
-	return submit(record)
+	return submit(ctx, record)
 }
 
 // Only a refusal of the calling identity affects future shares. An edit can
@@ -52,7 +53,7 @@ func (service *Service) submitDeviceChange(ctx context.Context, record Record, r
 }
 
 func (service *Service) SetPassword(ctx context.Context, accountID, username, password string) error {
-	return service.editAccount(ctx, accountID, CommandPassword, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandPassword, func(ctx context.Context, record Record) error {
 		canonical, err := serviceauthority.NormalizeUsername(username)
 		if err != nil || !serviceauthority.ValidNewPassword(password) {
 			return &fault{Kind: "invalid"}
@@ -83,7 +84,8 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 
 func (service *Service) RequestEmail(ctx context.Context, email string) (err error) {
 	var previous Record
-	defer func() { err = CommandEmail.bindFailure(previous, err) }()
+	ctx = service.commandContext(ctx, CommandEmail)
+	defer func() { err = service.finishCommand(ctx, CommandEmail, previous, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -110,14 +112,15 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (err err
 	if err := service.saveDelivery(ctx, previous, next); err != nil {
 		return err
 	}
-	service.transitionPrompt(previous, challenge)
+	service.transitionPrompt(ctx, previous, challenge)
 	return nil
 }
 
 // VerifyEmail completes registration with the authority before reporting success.
 func (service *Service) VerifyEmail(ctx context.Context, code string) (err error) {
 	var previous Record
-	defer func() { err = CommandVerify.bindFailure(previous, err) }()
+	ctx = service.commandContext(ctx, CommandVerify)
+	defer func() { err = service.finishCommand(ctx, CommandVerify, previous, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -155,18 +158,18 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 		return err
 	}
 	if *challenge != proof.Challenge && service.config.Diagnostics.Enabled() {
-		service.emitDiagnostic("account_email_verification_challenge_replaced", diagnostics.Fields{
-			"challenge_id": diagnostics.Text(proof.Challenge.ID),
-			"next_mode":    diagnostics.Text(challenge.Mode),
+		service.emitCommandEvent(ctx, "account_email_verification_challenge_replaced", diagnostics.Fields{
+			"delivery_revision": diagnostics.Uint(proof.Challenge.DeliveryRevision),
+			"next_mode":         diagnostics.Text(challenge.Mode),
 		})
 	}
-	service.setIssuance(previous, issuanceNone)
-	service.transitionPrompt(previous, *challenge)
+	service.setIssuance(ctx, previous, issuanceNone)
+	service.transitionPrompt(ctx, previous, *challenge)
 	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
 }
 
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {
-	return service.editAccount(ctx, accountID, CommandRevoke, func(previous Record) (err error) {
+	return service.editAccount(ctx, accountID, CommandRevoke, func(ctx context.Context, previous Record) (err error) {
 		self := credential == previous.Credential.ID
 		if self {
 			defer func() { err = CommandRevokeCurrent.bindFailure(previous, err) }()
@@ -176,7 +179,7 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 			struct {
 				Credential [16]byte `json:"credential"`
 			}{credential}, &result, RequestTimeout); err != nil {
-			if !self || !canCheckOutcome(ctx, err) || !service.checkRevocation(ctx, previous) {
+			if !self || !canCheckOutcome(ctx, err) || !service.checkRevocation(ctx, previous, err) {
 				return err
 			}
 		}
@@ -193,7 +196,7 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 
 // The caller's ticket cannot speak for a sibling. Even for this device
 // a live ticket may precede the revocation, and an account block is distinct.
-func (service *Service) checkRevocation(ctx context.Context, previous Record) bool {
+func (service *Service) checkRevocation(ctx context.Context, previous Record, original error) bool {
 	_, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
 	refusal := authorityDenial(err)
 	revoked := refusal != nil && refusal.code() == FailureCredentialRevoked
@@ -202,6 +205,6 @@ func (service *Service) checkRevocation(ctx context.Context, previous Record) bo
 	if refusal != nil && !revoked {
 		err = service.applyDenial(ctx, previous, refusal)
 	}
-	service.emitOutcomeCheck("account_revocation_check_completed", previous, revoked, err)
+	service.emitOutcomeCheck(ctx, "account_revocation_check_completed", original, revoked, err)
 	return revoked
 }

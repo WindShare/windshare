@@ -97,11 +97,11 @@ func TestAnonymousAdmissionDuringSetupRequiresFreshSignedNodePolicy(t *testing.T
 	if source.ReserveRegistrationAuthorization().State != serviceauthority.AdmissionPendingSetup {
 		t.Fatal("unknown anonymous policy was assumed")
 	}
-	service.transition(Record{}, RegistrationRequired, Failure{}, time.Time{})
+	service.transition(t.Context(), Record{}, RegistrationRequired, Failure{}, time.Time{})
 	if got := source.ReserveRegistrationAuthorization().State; got != serviceauthority.AdmissionUserActionRequired {
 		t.Fatalf("manual registration authorization = %v", got)
 	}
-	service.transition(Record{}, Pending, Failure{}, time.Time{})
+	service.transition(t.Context(), Record{}, Pending, Failure{}, time.Time{})
 	service.nodes.put(source.address, &nodeState{key: [32]byte{1}, publicRelay: serviceauthority.RelayAnonymous, available: true, expires: config.Now()})
 	if source.ReserveRegistrationAuthorization().State != serviceauthority.AdmissionPendingSetup {
 		t.Fatal("expired policy permitted anonymous admission")

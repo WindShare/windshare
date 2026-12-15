@@ -2,6 +2,7 @@ package account
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 
@@ -130,17 +131,110 @@ func canCheckOutcome(ctx context.Context, err error) bool {
 	return remoteOutcome(err) == Unconfirmed && ctx.Err() == nil
 }
 
-func (service *Service) emitOutcomeCheck(event string, record Record, confirmed bool, err error) {
+// A command can share its lookup with a later renewal. Carry only the
+// correlation fields across that handoff, never a caller's request or context.
+type commandTrace struct {
+	id     string
+	action Operation
+}
+type commandTraceKey struct{}
+
+// WithOperationID associates an opaque host operation ID with engine diagnostics.
+// Callers must not derive the ID from command arguments or credentials.
+func WithOperationID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, commandTraceKey{}, commandTrace{id: id})
+}
+
+func traceOf(ctx context.Context) commandTrace {
+	trace, _ := ctx.Value(commandTraceKey{}).(commandTrace)
+	return trace
+}
+
+func (service *Service) commandContext(ctx context.Context, action Operation) context.Context {
+	if service == nil || !service.config.Diagnostics.Enabled() {
+		return ctx
+	}
+	trace := traceOf(ctx)
+	if trace.id == "" {
+		trace.id = rand.Text()
+	}
+	trace.action = action
+	return context.WithValue(ctx, commandTraceKey{}, trace)
+}
+
+func (trace commandTrace) addTo(fields diagnostics.Fields) {
+	if trace.id != "" {
+		fields["operation_id"] = diagnostics.Text(trace.id)
+	}
+	if trace.action != "" {
+		fields["action"] = diagnostics.Text(string(trace.action))
+	}
+}
+
+func (service *Service) emitCommandEvent(ctx context.Context, event string, fields diagnostics.Fields) {
+	traceOf(ctx).addTo(fields)
+	service.emitDiagnostic(event, fields)
+}
+
+func (service *Service) finishCommand(ctx context.Context, op Operation, record Record, err error) error {
+	err = op.bindFailure(record, err)
+	if service == nil || !service.config.Diagnostics.Enabled() {
+		return err
+	}
+	event := "account_command_completed"
+	if err != nil && (op == CommandRegister || op == CommandResume) {
+		event = "account_registration_failed"
+	}
+	service.emitCommandResult(ctx, event, op, err, diagnostics.Fields{})
+	return err
+}
+
+func (service *Service) emitCommandResult(ctx context.Context, event string, op Operation, err error, fields diagnostics.Fields) {
+	if err != nil {
+		fields["state"] = diagnostics.Text("failed")
+		service.mu.Lock()
+		current := service.selectionSnapshotLocked(service.state, service.config.Now())
+		service.mu.Unlock()
+		ResolveCommandFailure(err, current).AddDiagnosticFields(fields)
+	} else {
+		fields["state"] = diagnostics.Text("succeeded")
+		op.AddSuccessDiagnosticFields(fields)
+	}
+	service.emitCommandEvent(ctx, event, fields)
+}
+
+// Registration and refresh can succeed on a cached prompt. Cancelling a
+// pending switch is entirely local. Neither implies an authority confirmation.
+func (op Operation) AddSuccessDiagnosticFields(fields diagnostics.Fields) {
+	fields["operation"] = diagnostics.Text(string(op))
+	switch op {
+	case CommandLogin, CommandCompleteLogin, CommandResume, CommandPassword,
+		CommandNickname, CommandRequestProfileEmail, CommandConfirmProfileEmail,
+		CommandEmail, CommandVerify, CommandRevoke, CommandRefreshProfile:
+		fields["remote_outcome"] = diagnostics.Text(string(Confirmed))
+	}
+}
+
+func (service *Service) emitOutcomeCheck(ctx context.Context, event string, original error, confirmed bool, err error) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
-	fields := diagnostics.Fields{"confirmed": diagnostics.Bool(confirmed)}
-	credentialFields(fields, record.Credential)
-	if record.Proof != nil {
-		fields["challenge_id"] = diagnostics.Text(record.Proof.Challenge.ID)
+	trigger := DescribeFailure(original)
+	fields := diagnostics.Fields{
+		"trigger_code": diagnostics.Text(string(trigger.Code)),
+		"confirmed":    diagnostics.Bool(confirmed),
+	}
+	if trigger.ConnectionIssue != "" {
+		fields["trigger_connection_issue"] = diagnostics.Text(string(trigger.ConnectionIssue))
+	}
+	if trigger.ResponseIssue != "" {
+		fields["trigger_response_issue"] = diagnostics.Text(string(trigger.ResponseIssue))
+	}
+	if trigger.HTTPStatus != 0 {
+		fields["trigger_http_status"] = diagnostics.Uint(uint64(trigger.HTTPStatus))
 	}
 	DescribeFailure(err).AddDiagnosticFields(fields)
-	service.emitDiagnostic(event, fields)
+	service.emitCommandEvent(ctx, event, fields)
 }
 
 func describeCommandFailure(err error) CommandFailure {
@@ -154,6 +248,9 @@ func describeCommandFailure(err error) CommandFailure {
 
 func (failure CommandFailure) AddDiagnosticFields(fields diagnostics.Fields) {
 	failure.Failure.AddDiagnosticFields(fields)
+	if failure.Attempt.Outcome == Confirmed && failure.Storage.Kind != "" {
+		fields["local_commit"] = diagnostics.Text("failed")
+	}
 	if failure.Effect != "" {
 		fields["effect"] = diagnostics.Text(string(failure.Effect))
 	}

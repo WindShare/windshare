@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -15,6 +16,11 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	cfg, first := accountFixture(t)
 	second := otherAccount(t, cfg, first)
 	second.Username = "alice"
+	stream, err := diagnostics.NewStream(64, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Diagnostics = stream.Sink()
 	store := &toggleWriteStore{Store: &MemoryStore{record: cachedRecord(first)}, full: true}
 	cfg.Store = store
 	calls := 0
@@ -28,7 +34,7 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	s := testService(t, cfg)
 	ctx := t.Context()
 	before, _ := s.Snapshot()
-	loginErr := s.Login(ctx, "alice", "fixture-password")
+	loginErr := s.Login(WithOperationID(ctx, "login-1"), "alice", "fixture-password")
 	now, _ := s.Snapshot()
 	pending := now.PendingLogin
 	if pending.Context != LoginShareReady || pending.ExpiresAt != second.ExpiresAt {
@@ -67,6 +73,19 @@ func TestLoginSwitchCommitsLocallyWithoutReassigningShares(t *testing.T) {
 	next := s.NewShareAuthorization(ctx)
 	defer next.Close()
 	requireBearer(t, &Source{share: next, address: "primary"}, second.Ticket)
+	var reasons []string
+	for _, event := range drainDiagnostics(stream) {
+		requirePrivateDiagnostics(t, event, "fixture-password", second.Secret, second.Ticket, first.Secret)
+		if event.Name() == "account_login_switch_changed" {
+			if event.Payload().Get("operation_id").Text() != "login-1" {
+				t.Fatal("lost the originating login during local recovery")
+			}
+			reasons = append(reasons, event.Payload().Get("reason").Text())
+		}
+	}
+	if len(reasons) != 2 || reasons[0] != "pending_save" || reasons[1] != "completed" {
+		t.Fatalf("login lifecycle: %v", reasons)
+	}
 }
 
 func TestPendingLoginContextUsesCurrentSelectionAndAllowance(t *testing.T) {
@@ -145,7 +164,7 @@ func TestPendingLoginEndsWithItsSelectionOrLifetime(t *testing.T) {
 			cfg.Store = store
 			s := testService(t, cfg)
 			ctx := t.Context()
-			s.retainLogin(start, "alice", second)
+			s.retainLogin(t.Context(), start, "alice", second)
 			snap, _ := s.Snapshot()
 			id := snap.PendingLogin.ID
 			if id == "" || (start.Credential == nil && snap.Account != "") {
@@ -176,7 +195,7 @@ func TestPendingLoginEndsWithItsSelectionOrLifetime(t *testing.T) {
 				s.mu.Lock()
 				s.discardLoginLocked("replaced")
 				s.mu.Unlock()
-				s.retainLogin(start, "bob", first)
+				s.retainLogin(t.Context(), start, "bob", first)
 			}
 			if err := s.CompleteLogin(ctx, id); !errors.Is(err, ErrSuperseded) {
 				t.Fatalf("obsolete commit: %v", err)

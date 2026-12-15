@@ -175,6 +175,7 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("profile_email", Action::ConfirmProfileEmail),
         ("email_delivery", Action::Email),
         ("login", Action::Login),
+        ("complete_login", Action::CompleteLogin),
         ("registration", Action::Register),
     ] {
         let receipt = &receipts[key];
@@ -190,6 +191,7 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("email_delivery", Recovery::UseSessionCode),
         ("registration", Recovery::ResumeRegistration),
         ("login", Recovery::FinishLogin),
+        ("complete_login", Recovery::FinishLogin),
         ("refusal", Recovery::SignInAgain),
         ("switched", Recovery::CheckAccount),
         ("http", Recovery::RetryLater),
@@ -198,10 +200,6 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     }
     assert!(receipts["password_revoked"].offers_login());
     assert!(receipts["password_revoked"].ends_edit());
-    assert_eq!(
-        receipts["login"].effect,
-        Some(super::AccountEffect::AwaitingSave)
-    );
     assert_eq!(
         receipts["nickname"].effect,
         Some(super::AccountEffect::Applied)
@@ -219,6 +217,32 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     assert!(receipts["switched"].ends_edit());
     assert!(!AccountFailure::new(Code::NicknameCooldown).ends_edit());
     assert!(receipts["password"].ends_edit());
+}
+
+#[test]
+fn pending_and_superseded_actions_preserve_their_recovery_scope() {
+    use super::{
+        AccountAction as Action, AccountAttempt as Attempt, AccountFailureCode as Code,
+        AccountRecovery as Recovery,
+    };
+    let receipts = engine_receipts();
+    for name in ["login", "complete_login"] {
+        assert_eq!(
+            receipts[name].effect,
+            Some(super::AccountEffect::AwaitingSave)
+        );
+    }
+    for (name, action) in [
+        ("stale_cancel", Action::CancelLogin),
+        ("stale_profile", Action::RefreshProfile),
+    ] {
+        let receipt = &receipts[name];
+        assert_eq!(receipt.attempt, Some(Attempt::NotSubmitted(action)));
+        assert_eq!(receipt.issue.code, Code::AccountChanged);
+        assert!(receipt.issue.selection_changed);
+        assert_eq!(receipt.recovery, Some(Recovery::CheckAccount));
+        assert_eq!(receipt.effect, None);
+    }
 }
 
 #[test]

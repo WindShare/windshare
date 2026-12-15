@@ -123,7 +123,7 @@ func (service *Service) applyCredentialRefreshLocked(current *credentialSession,
 	}
 	if err == nil {
 		if reason := service.memoryDenialLocked(previous, record); supersededByDenial(previous.Denial, reason) {
-			service.emitIssuanceSupersededByDenial(record, reason)
+			service.emitIssuanceSupersededByDenial(service.ctx, record, reason)
 			err = &fault{Kind: "denied", Reason: reason}
 		}
 	}
@@ -230,7 +230,7 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 	var supersededReason string
 	// Every live publication shares the issuer's rollback barrier, while the
 	// selected login remains independent from credentials retained by old shares.
-	_, err := service.updateRecord(ctx, func(selected Record) (Record, error) {
+	_, err := service.updateRecord(ctx, sessionChange, func(selected Record) (Record, error) {
 		if err := service.checkGeneration(selected.Certificate, generation); err != nil {
 			return Record{}, err
 		}
@@ -257,7 +257,7 @@ func (service *Service) persistRetained(ctx context.Context, previous, record Re
 		return selected, nil
 	})
 	if supersededReason != "" {
-		service.emitIssuanceSupersededByDenial(record, supersededReason)
+		service.emitIssuanceSupersededByDenial(service.ctx, record, supersededReason)
 	}
 	return record, err
 }

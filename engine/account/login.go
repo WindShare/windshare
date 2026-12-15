@@ -32,6 +32,7 @@ type LoginSwitch struct {
 }
 
 type pendingLogin struct {
+	origin   commandTrace
 	id       string
 	username string
 	issued   session
@@ -62,7 +63,8 @@ func (s Snapshot) loginContext(target [16]byte) LoginContext {
 
 func (service *Service) Login(ctx context.Context, username, password string) (err error) {
 	var previous Record
-	defer func() { err = CommandLogin.bindFailure(previous, err) }()
+	ctx = service.commandContext(ctx, CommandLogin)
+	defer func() { err = service.finishCommand(ctx, CommandLogin, previous, err) }()
 	if service == nil {
 		return ErrNotConfigured
 	}
@@ -117,11 +119,11 @@ func (service *Service) commitLogin(ctx context.Context, previous Record, userna
 	if remoteOutcome(err) != Confirmed || describeStorageFailure(err).Kind == "" {
 		return err
 	}
-	id := service.retainLogin(previous, username, issued)
+	id := service.retainLogin(ctx, previous, username, issued)
 	return &loginCommitFailure{id: id, cause: err}
 }
 
-func (service *Service) retainLogin(previous Record, username string, issued session) string {
+func (service *Service) retainLogin(ctx context.Context, previous Record, username string, issued session) string {
 	id := base64.RawURLEncoding.EncodeToString(issued.Credential[:])
 	service.mu.Lock()
 	defer service.mu.Unlock()
@@ -129,7 +131,7 @@ func (service *Service) retainLogin(previous Record, username string, issued ses
 	if service.ctx.Err() != nil || !sameIdentity(previous, service.record) || lifetime <= 0 || service.workflow.login != nil {
 		return id
 	}
-	pending := &pendingLogin{id: id, username: username, issued: issued}
+	pending := &pendingLogin{origin: traceOf(ctx), id: id, username: username, issued: issued}
 	service.workflow.login = pending
 	// No idle polling. The timer only exists after a verified login failed to commit.
 	pending.expiry = time.AfterFunc(lifetime, func() {
@@ -149,9 +151,7 @@ func (service *Service) emitLoginSwitchLocked(reason string) {
 		return
 	}
 	fields := diagnostics.Fields{"reason": diagnostics.Text(reason)}
-	credentialFields(fields, service.record.Credential)
-	id := service.workflow.login.issued.Credential
-	fields["target_credential"] = diagnostics.Identity(id[:])
+	service.workflow.login.origin.addTo(fields)
 	service.emitDiagnostic("account_login_switch_changed", fields)
 }
 
@@ -171,15 +171,19 @@ func (service *Service) pendingLoginLocked() *pendingLogin {
 	return service.workflow.login
 }
 
-func (service *Service) CancelLogin(ctx context.Context, id string) error {
+func (service *Service) CancelLogin(ctx context.Context, id string) (err error) {
+	ctx = service.commandContext(ctx, CommandCancelLogin)
+	var previous Record
+	defer func() { err = service.finishCommand(ctx, CommandCancelLogin, previous, err) }()
 	if err := service.lockOperation(ctx); err != nil {
-		return CommandCancelLogin.bindFailure(Record{}, err)
+		return err
 	}
 	defer func() { <-service.operation }()
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	previous = service.record
 	if pending := service.pendingLoginLocked(); pending == nil || pending.id != id {
-		return CommandCancelLogin.bindFailure(service.record, ErrSuperseded)
+		return ErrSuperseded
 	}
 	service.discardLoginLocked("cancelled")
 	return nil
@@ -187,7 +191,8 @@ func (service *Service) CancelLogin(ctx context.Context, id string) error {
 
 func (service *Service) CompleteLogin(ctx context.Context, id string) (err error) {
 	var previous Record
-	defer func() { err = CommandCompleteLogin.bindFailure(previous, err) }()
+	ctx = service.commandContext(ctx, CommandCompleteLogin)
+	defer func() { err = service.finishCommand(ctx, CommandCompleteLogin, previous, err) }()
 	if err := service.lockOperation(ctx); err != nil {
 		return err
 	}

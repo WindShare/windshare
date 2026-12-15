@@ -98,7 +98,7 @@ func (record *Record) retireConfirmedEmail() {
 // RefreshProfile is a read for one unresolved edit. A general RefreshOnce can
 // start setup when another process has removed the selection in the meantime.
 func (service *Service) RefreshProfile(ctx context.Context, accountID, credentialID string) error {
-	return service.editAccount(ctx, accountID, CommandRefreshProfile, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandRefreshProfile, func(ctx context.Context, record Record) error {
 		if base64.RawURLEncoding.EncodeToString(record.Credential.ID[:]) != credentialID {
 			return ErrSuperseded
 		}
@@ -108,20 +108,20 @@ func (service *Service) RefreshProfile(ctx context.Context, accountID, credentia
 		service.mu.Lock()
 		defer service.mu.Unlock()
 		if sameIdentity(record, service.record) && service.workflow.profile.review != (ProfileReview{}) {
-			service.setProfileReviewLocked(ProfileReview{})
+			service.setProfileReviewLocked(ctx, ProfileReview{})
 		}
 		return nil
 	})
 }
 
 func (service *Service) SetNickname(ctx context.Context, accountID, nickname string) error {
-	return service.editAccount(ctx, accountID, CommandNickname, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandNickname, func(ctx context.Context, record Record) error {
 		return service.submitProfile(ctx, record, "/v1/accounts/profile/nickname", nicknameEdit{nickname})
 	})
 }
 
 func (service *Service) RequestProfileEmail(ctx context.Context, accountID, address string) error {
-	return service.editAccount(ctx, accountID, CommandRequestProfileEmail, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandRequestProfileEmail, func(ctx context.Context, record Record) error {
 		var pending PendingEmail
 		err := service.submitDeviceChange(ctx, record, "/v1/accounts/profile/email", struct {
 			Email string `json:"email"`
@@ -137,7 +137,7 @@ func (service *Service) RequestProfileEmail(ctx context.Context, accountID, addr
 }
 
 func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, challengeID, code string) error {
-	return service.editAccount(ctx, accountID, CommandConfirmProfileEmail, func(record Record) error {
+	return service.editAccount(ctx, accountID, CommandConfirmProfileEmail, func(ctx context.Context, record Record) error {
 		pending := record.PendingEmail
 		if !pending.Challenge.IsDelivery() || challengeID != pending.Challenge.ID {
 			return errEmailCodeRejected
@@ -148,7 +148,7 @@ func (service *Service) ConfirmProfileEmail(ctx context.Context, accountID, chal
 		err := service.submitProfile(ctx, record, "/v1/accounts/profile/email/verify", emailEdit{pending.Address, challengeID, code})
 		if remoteOutcome(err) == Confirmed {
 			// The mailbox changed remotely even if its new profile could not be saved.
-			service.retainVerification(record, retireVerification(record))
+			service.retainVerification(ctx, record, retireVerification(record))
 			return err
 		}
 		remote, ok := errors.AsType[*fault](err)
@@ -193,19 +193,20 @@ type profileEdit interface {
 	matches(Profile) bool
 }
 
-func (service *Service) setProfileReviewLocked(review ProfileReview) {
+func (service *Service) setProfileReviewLocked(ctx context.Context, review ProfileReview) {
 	service.workflow.profile.review = review
 	if service.config.Diagnostics.Enabled() {
 		fields := diagnostics.Fields{"nickname": diagnostics.Bool(review.Nickname), "email": diagnostics.Bool(review.Email)}
 		credentialFields(fields, service.record.Credential)
-		service.emitDiagnostic("account_profile_review_changed", fields)
+		service.emitCommandEvent(ctx, "account_profile_review_changed", fields)
 	}
 	service.notifyLocked()
 }
 
-func (service *Service) rememberProfileResult(record Record, input profileEdit, profile Profile, err error) {
+func (service *Service) rememberProfileResult(ctx context.Context, record Record, input profileEdit, profile Profile, err error) {
 	outcome := remoteOutcome(err)
-	if outcome != Unconfirmed && !(outcome == Confirmed && DescribeFailure(err).Code == FailureStorage) {
+	unsaved := outcome == Confirmed && DescribeFailure(err).Code == FailureStorage
+	if outcome != Unconfirmed && !unsaved {
 		return
 	}
 	service.mu.Lock()
@@ -214,7 +215,7 @@ func (service *Service) rememberProfileResult(record Record, input profileEdit, 
 		return
 	}
 	p := &service.workflow.profile
-	if outcome == Confirmed && profile.Revision > p.visible(service.record.Profile).Revision {
+	if unsaved && profile.Revision > p.visible(service.record.Profile).Revision {
 		p.confirmed = profile
 	}
 	review := p.review
@@ -227,8 +228,8 @@ func (service *Service) rememberProfileResult(record Record, input profileEdit, 
 		}
 	}
 	if review != p.review {
-		service.setProfileReviewLocked(review)
-	} else if outcome == Confirmed {
+		service.setProfileReviewLocked(ctx, review)
+	} else if unsaved {
 		service.notifyLocked()
 	}
 }
@@ -237,7 +238,7 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 	var profile Profile
 	defer func() {
 		if result != nil {
-			service.rememberProfileResult(record, input, profile, result)
+			service.rememberProfileResult(ctx, record, input, profile, result)
 		}
 	}()
 	err := service.submitDeviceChange(ctx, record, path, input, &profile, RequestTimeout)
@@ -288,7 +289,7 @@ func (service *Service) checkProfile(ctx context.Context, previous Record, edit 
 		err = service.finishIssuance(ctx, previous, reply, err)
 	}
 	confirmed := matches && (err == nil || remoteOutcome(err) == Confirmed)
-	service.emitOutcomeCheck("account_profile_check_completed", previous, confirmed, err)
+	service.emitOutcomeCheck(ctx, "account_profile_check_completed", original, confirmed, err)
 	if !confirmed {
 		return Profile{}, original
 	}
@@ -300,7 +301,7 @@ func (service *Service) saveProfileEdit(ctx context.Context, previous Record, ap
 		return err
 	}
 	defer func() { <-service.local }()
-	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
+	record, err := service.updateRecord(ctx, profileChange, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}

@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 	"github.com/windshare/windshare/engine/account"
 )
@@ -185,9 +186,15 @@ func TestAccountViewRenewalFollowsItsControlSubscription(t *testing.T) {
 
 // The desktop may only observe the final snapshot, including when two submissions have the same outcome.
 func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
+	var request requestResultLog
 	app := newApplication("test", dependencies{
 		accounts: failingAccount{&controlledAccount{changed: make(chan struct{})}, context.DeadlineExceeded},
-		log:      func(string, any) {}, close: func(context.Context) error { return nil },
+		log: func(event string, data any) {
+			if event == "host.request_result" {
+				request = data.(requestResultLog)
+			}
+		},
+		close: func(context.Context) error { return nil },
 	})
 	t.Cleanup(func() { _ = app.close() })
 	for _, test := range []struct{ id, action, state string }{
@@ -211,6 +218,9 @@ func TestAccountCompletionIdentifiesItsSubmission(t *testing.T) {
 			t.Fatal(result.Error)
 		}
 		app.work.Wait()
+		if request.Action != test.action || request.OperationID != test.id || !request.Accepted {
+			t.Fatalf("request diagnostics lost action or operation: %+v", request)
+		}
 		view := app.snapshot().Account
 		if view.ResetLocal != "" {
 			t.Fatalf("zero reset time formatted as %q", view.ResetLocal)
@@ -244,6 +254,8 @@ func TestAccountRequestRejectionsDoNotCreateReceipts(t *testing.T) {
 		{"missing", nil, "invalid_account_request", ""},
 		{"", &AccountInput{Action: "register"}, "invalid_account_request", "register"},
 		{"unknown", &AccountInput{Action: private}, "invalid_account_request", ""},
+		{"receipt-only", &AccountInput{Action: "revoke_current"}, invalidAccountRequest, ""},
+		{"", &AccountInput{Action: "refresh_profile"}, invalidAccountRequest, "refresh_profile"},
 		{"revoke", &AccountInput{Action: "revoke", Credential: private}, "invalid_account_request", "revoke"},
 		{"oversize", &AccountInput{Action: "login", Password: private + strings.Repeat("x", maximumAccountCommandBytes)}, "request_too_large", "login"},
 	} {
@@ -444,8 +456,13 @@ func (revokedAccountClient) Do(*http.Request) (*http.Response, error) {
 }
 
 func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
+	stream, err := diagnostics.NewStream(32, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	service, err := account.New(account.Config{
-		URL: "https://account.invalid", Root: [32]byte{1}, Store: readOnlyAccount{}, Client: revokedAccountClient{},
+		Diagnostics: stream.Sink(),
+		URL:         "https://account.invalid", Root: [32]byte{1}, Store: readOnlyAccount{}, Client: revokedAccountClient{},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -455,7 +472,7 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 		accounts: service, log: func(string, any) {}, close: func(context.Context) error { return nil },
 	})
 	defer func() { _ = app.close() }()
-	req := Request{ID: "transport", OperationID: "refresh", Command: "account", Account: &AccountInput{Action: "refresh"}}
+	req := Request{ID: "transport", OperationID: "refresh-1", Command: "account", Account: &AccountInput{Action: "refresh"}}
 	if result := app.execute(req); result.Error != nil {
 		t.Fatal(result.Error)
 	}
@@ -473,6 +490,22 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 		receipt.Error.Storage.Kind != account.StorageWriteDenied || receipt.Error.Recovery != account.SignInIfConfigured ||
 		view.Account.Recovery != account.SignInIfConfigured || strings.Contains(string(data), "private.account.json") {
 		t.Fatalf("unexpected receipt: %s (%v)", data, err)
+	}
+	stream.Close()
+	var received bool
+	for event := range stream.Records() {
+		data, err := json.Marshal(event.Payload())
+		if err != nil || strings.Contains(string(data), "private.account.json") {
+			t.Fatalf("unsafe account event %s", event.Name())
+		}
+		if event.Name() == "account_refresh_attempt_completed" {
+			p := event.Payload()
+			received = p.Get("operation_id").Text() == req.OperationID && p.Get("action").Text() == req.Account.Action &&
+				p.Get("recovery").Text() == string(receipt.Error.Recovery)
+		}
+	}
+	if !received {
+		t.Fatal("host receipt and engine trace must identify the same request and recovery")
 	}
 }
 

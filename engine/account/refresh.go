@@ -141,7 +141,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	if !demand.setup && record.Credential == nil {
 		if !schedule.next.IsZero() {
 			state, issue := service.cachedState(record)
-			service.transition(record, state, issue, time.Time{})
+			service.transition(ctx, record, state, issue, time.Time{})
 		}
 		*schedule = refreshSchedule{retry: MinimumRetry}
 		return
@@ -159,7 +159,7 @@ func (service *Service) pollLocked(ctx context.Context, schedule *refreshSchedul
 	}
 	needsTicket := service.needsTicket(record)
 	if needsTicket {
-		service.transition(record, Refreshing, Failure{}, time.Time{})
+		service.transition(ctx, record, Refreshing, Failure{}, time.Time{})
 	}
 	if needsTicket && renewal.appliesTo(record) {
 		err = service.renewFromLookup(ctx, record, renewal)
@@ -194,7 +194,7 @@ func (service *Service) scheduleNextRefresh(schedule *refreshSchedule, record Re
 		issue := DescribeFailure(err)
 		if issue.Code == FailureCredentialRevoked {
 			*schedule = refreshSchedule{retry: MinimumRetry}
-			service.transition(record, Denied, issue, time.Time{})
+			service.transition(service.ctx, record, Denied, issue, time.Time{})
 			return
 		}
 		state, delay := Unavailable, rateLimitDelay(schedule.retry, err)
@@ -204,7 +204,7 @@ func (service *Service) scheduleNextRefresh(schedule *refreshSchedule, record Re
 		schedule.retry = min(schedule.retry*2, MaximumRetry)
 		schedule.backoffUntil = now.Add(delay)
 		schedule.next = schedule.backoffUntil
-		service.transition(record, state, issue, schedule.next)
+		service.transition(service.ctx, record, state, issue, schedule.next)
 		return
 	}
 	schedule.retry = MinimumRetry
@@ -260,7 +260,7 @@ func (service *Service) observeRefresh(schedule *refreshSchedule, record Record,
 	if recordChanged {
 		if next.After(now) {
 			schedule.next, schedule.backoffUntil, schedule.retry = next, time.Time{}, MinimumRetry
-			service.transition(record, Ready, Failure{}, next)
+			service.transition(service.ctx, record, Ready, Failure{}, next)
 			if service.config.Diagnostics.Enabled() {
 				fields := diagnostics.Fields{}
 				credentialFields(fields, record.Credential)
@@ -318,25 +318,24 @@ func (service *Service) RefreshOnce(ctx context.Context) (outcome RefreshOutcome
 		return "", ErrNotConfigured
 	}
 	// Bound the wait for the operation and the store as well as the request.
+	ctx = service.commandContext(ctx, CommandRefresh)
 	ctx, cancel := context.WithTimeout(ctx, RequestTimeout)
 	defer cancel()
 	var record Record
-	if service.config.Diagnostics.Enabled() {
-		// Waiting for another command or opening the store can exhaust the
-		// same deadline as the request. Account for every explicit attempt.
-		defer func() {
-			fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
-			credentialFields(fields, record.Credential)
-			describeCommandFailure(err).AddDiagnosticFields(fields)
-			service.emitDiagnostic("account_refresh_attempt_completed", fields)
-		}()
-	}
 	defer func() {
 		op := CommandRefresh
 		if record.Credential == nil && record.SetupSecret != "" && remoteOutcome(err) != NotSubmitted {
 			op = CommandRegister
 		}
 		err = op.bindFailure(record, err)
+		if service.config.Diagnostics.Enabled() {
+			fields := diagnostics.Fields{"outcome": diagnostics.Text(string(outcome))}
+			credentialFields(fields, record.Credential)
+			if outcome == RefreshSucceeded {
+				fields["remote_outcome"] = diagnostics.Text(string(Confirmed))
+			}
+			service.emitCommandResult(ctx, "account_refresh_attempt_completed", op, err, fields)
+		}
 	}()
 	if err := service.lockOperation(ctx); err != nil {
 		return "", err
@@ -376,7 +375,7 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 	if proof == nil {
 		return RefreshSucceeded, nil
 	}
-	service.transitionPrompt(record, proof.Challenge)
+	service.transitionPrompt(ctx, record, proof.Challenge)
 	if record.Denial != "" {
 		return "", &fault{Kind: "denied", Reason: record.Denial}
 	}
@@ -392,6 +391,7 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 // A profile check has a short wait budget. When the current credential needs
 // renewal, the same authority read can outlive that wait for a concurrent share.
 type ticketLookup struct {
+	origin commandTrace
 	record Record
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -427,7 +427,7 @@ func (service *Service) lookupForRenewal(ctx context.Context, record Record) (se
 		return session{}, service.ctx.Err()
 	}
 	request, cancel := context.WithCancel(service.ctx)
-	lookup := &ticketLookup{record: record, cancel: cancel, done: make(chan struct{})}
+	lookup := &ticketLookup{origin: traceOf(ctx), record: record, cancel: cancel, done: make(chan struct{})}
 	service.workers.Go(func() {
 		defer cancel()
 		defer close(lookup.done)
@@ -460,6 +460,8 @@ func (service *Service) renewFromLookup(ctx context.Context, record Record, look
 		fields := diagnostics.Fields{}
 		credentialFields(fields, record.Credential)
 		DescribeFailure(err).AddDiagnosticFields(fields)
+		lookup.origin.addTo(fields)
+		fields["reused"] = diagnostics.Bool(true)
 		service.emitDiagnostic("account_refresh_reused_profile_lookup", fields)
 	}
 	return err

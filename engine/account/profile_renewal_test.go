@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -23,6 +24,11 @@ func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			config, issued := accountFixture(t)
 			synctest.Test(t, func(t *testing.T) {
+				stream, streamErr := diagnostics.NewStream(64, nil)
+				if streamErr != nil {
+					t.Fatal(streamErr)
+				}
+				config.Diagnostics = stream.Sink()
 				issued.Profile = Profile{Revision: 1, Nickname: Nickname{Value: "Original"}}
 				record := cachedRecord(issued)
 				record.Ticket, record.Profile = "", issued.Profile
@@ -49,7 +55,8 @@ func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
 				before, _ := s.Snapshot()
 				start := time.Now()
 				done := make(chan error, 1)
-				go func() { done <- s.SetNickname(t.Context(), before.Account, "New") }()
+				ctx := WithOperationID(t.Context(), "edit-1")
+				go func() { done <- s.SetNickname(ctx, before.Account, "New") }()
 				synctest.Wait()
 				// The share can arrive after the outcome check has already started.
 				if requests.Load() != 1 {
@@ -74,6 +81,16 @@ func TestShareRenewsFromUncertainProfileEdit(t *testing.T) {
 				after, _ := s.Snapshot()
 				if after.State != Ready || after.Profile != before.Profile || ResolveCommandFailure(err, after).Recovery != CheckChange {
 					t.Fatalf("renewal changed the unresolved edit: state=%s profile=%v", after.State, after.Profile)
+				}
+				var reused bool
+				for _, event := range drainDiagnostics(stream) {
+					if event.Name() == "account_refresh_reused_profile_lookup" {
+						p := event.Payload()
+						reused = p.Get("reused").Bool() && p.Get("operation_id").Text() == "edit-1"
+					}
+				}
+				if reused != (tc.delay > outcomeCheckTimeout) {
+					t.Fatalf("unexpected renewal handoff: reused=%v", reused)
 				}
 			})
 		})

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -322,7 +323,7 @@ func (a *Application) accountCommand(request Request) error {
 		}
 		return nil
 	}
-	run := a.prepareAccountCommand(*request.Account)
+	run := prepareAccountCommand(*request.Account)
 	if run == nil {
 		return requestError{code: invalidAccountRequest, err: errors.New("invalid account command")}
 	}
@@ -336,15 +337,16 @@ func (a *Application) accountCommand(request Request) error {
 	view := *a.accountView
 	view.Operation = &AccountOperation{ID: request.OperationID, State: "running"}
 	a.accountView = &view
-	action := request.Account.Action
+	action, operationID := request.Account.Action, request.OperationID
 	a.work.Go(func() {
-		err := run()
+		ctx := account.WithOperationID(a.lifetime, operationID)
+		err := run(ctx, a.deps.accounts)
 		completed := time.Now()
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		// Publish the identity and its command receipt together even if the observer coalesces updates.
 		a.syncAccountLocked()
-		result := &AccountOperation{ID: request.OperationID, State: "succeeded"}
+		result := &AccountOperation{ID: operationID, State: "succeeded"}
 		if err != nil {
 			issue := account.ResolveCommandFailure(err, a.accountView.Account)
 			result.State = "failed"
@@ -356,12 +358,14 @@ func (a *Application) accountCommand(request Request) error {
 		}
 		a.accountView.Operation = result
 		fields := diagnostics.Fields{
-			"operation_id": diagnostics.Text(request.OperationID),
+			"operation_id": diagnostics.Text(operationID),
 			"action":       diagnostics.Text(action),
 			"state":        diagnostics.Text(result.State),
 		}
 		if result.Error != nil {
 			result.Error.AddDiagnosticFields(fields)
+		} else {
+			account.Operation(action).AddSuccessDiagnosticFields(fields)
 		}
 		a.deps.log("host.account_completed", fields)
 		a.resumeOfficialAuthorizationLocked(err == nil && refreshesOfficialAuthorization(action))
@@ -370,53 +374,71 @@ func (a *Application) accountCommand(request Request) error {
 	return nil
 }
 
+type accountCall struct {
+	AccountInput
+	revokeID [16]byte
+}
+
+// Dispatch is also the allowlist for request diagnostics. Rejected requests
+// can contain arbitrary text in the action field, even before validation.
+var accountHandlers = map[account.Operation]func(context.Context, accountService, accountCall) error{
+	account.CommandRegister: func(ctx context.Context, s accountService, _ accountCall) error { return s.Register(ctx) },
+	account.CommandResume:   func(ctx context.Context, s accountService, _ accountCall) error { return s.ResumeRegistration(ctx) },
+	account.CommandRefresh: func(ctx context.Context, s accountService, _ accountCall) error {
+		_, err := s.RefreshOnce(ctx)
+		return err
+	},
+	account.CommandRefreshProfile: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.RefreshProfile(ctx, c.AccountID, c.Credential)
+	},
+	account.CommandCompleteLogin: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.CompleteLogin(ctx, c.SwitchID)
+	},
+	account.CommandCancelLogin: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.CancelLogin(ctx, c.SwitchID)
+	},
+	account.CommandLogin: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.Login(ctx, c.Username, c.Password)
+	},
+	account.CommandPassword: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.SetPassword(ctx, c.AccountID, c.Username, c.Password)
+	},
+	account.CommandNickname: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.SetNickname(ctx, c.AccountID, c.Nickname)
+	},
+	account.CommandRequestProfileEmail: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.RequestProfileEmail(ctx, c.AccountID, c.Email)
+	},
+	account.CommandConfirmProfileEmail: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.ConfirmProfileEmail(ctx, c.AccountID, c.Challenge, c.Code)
+	},
+	account.CommandEmail:  func(ctx context.Context, s accountService, c accountCall) error { return s.RequestEmail(ctx, c.Email) },
+	account.CommandVerify: func(ctx context.Context, s accountService, c accountCall) error { return s.VerifyEmail(ctx, c.Code) },
+	account.CommandRevoke: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.RevokeCredential(ctx, c.AccountID, c.revokeID)
+	},
+}
+
 // Validate the control envelope before reserving an operation ID. Field-level
 // decisions such as password or email validity belong to the account service.
-func (a *Application) prepareAccountCommand(input AccountInput) func() error {
-	service, ctx := a.deps.accounts, a.lifetime
-	switch account.Operation(input.Action) {
-	case account.CommandRegister:
-		return func() error { return service.Register(ctx) }
-	case account.CommandResume:
-		return func() error { return service.ResumeRegistration(ctx) }
-	case account.CommandRefresh:
-		return func() error {
-			_, err := service.RefreshOnce(ctx)
-			return err
-		}
-	case account.CommandRefreshProfile:
-		return func() error { return service.RefreshProfile(ctx, input.AccountID, input.Credential) }
-	case account.CommandCompleteLogin:
-		if input.SwitchID == "" {
-			return nil
-		}
-		return func() error { return service.CompleteLogin(ctx, input.SwitchID) }
-	case account.CommandCancelLogin:
-		if input.SwitchID == "" {
-			return nil
-		}
-		return func() error { return service.CancelLogin(ctx, input.SwitchID) }
-	case account.CommandLogin:
-		return func() error { return service.Login(ctx, input.Username, input.Password) }
-	case account.CommandPassword:
-		return func() error { return service.SetPassword(ctx, input.AccountID, input.Username, input.Password) }
-	case account.CommandNickname:
-		return func() error { return service.SetNickname(ctx, input.AccountID, input.Nickname) }
-	case account.CommandRequestProfileEmail:
-		return func() error { return service.RequestProfileEmail(ctx, input.AccountID, input.Email) }
-	case account.CommandConfirmProfileEmail:
-		return func() error { return service.ConfirmProfileEmail(ctx, input.AccountID, input.Challenge, input.Code) }
-	case account.CommandEmail:
-		return func() error { return service.RequestEmail(ctx, input.Email) }
-	case account.CommandVerify:
-		return func() error { return service.VerifyEmail(ctx, input.Code) }
-	case account.CommandRevoke:
-		raw, err := base64.RawURLEncoding.Strict().DecodeString(input.Credential)
-		if err != nil || len(raw) != 16 {
-			return nil
-		}
-		return func() error { return service.RevokeCredential(ctx, input.AccountID, [16]byte(raw)) }
-	default:
+func prepareAccountCommand(input AccountInput) func(context.Context, accountService) error {
+	action := account.Operation(input.Action)
+	handle := accountHandlers[action]
+	if handle == nil {
 		return nil
 	}
+	call := accountCall{AccountInput: input}
+	switch action {
+	case account.CommandCompleteLogin, account.CommandCancelLogin:
+		if input.SwitchID == "" {
+			return nil
+		}
+	case account.CommandRevoke:
+		raw, err := base64.RawURLEncoding.Strict().DecodeString(input.Credential)
+		if err != nil || len(raw) != len(call.revokeID) {
+			return nil
+		}
+		call.revokeID = [16]byte(raw)
+	}
+	return func(ctx context.Context, s accountService) error { return handle(ctx, s, call) }
 }

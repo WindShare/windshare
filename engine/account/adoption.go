@@ -105,7 +105,7 @@ type accountWorkflow struct {
 	issuance issuanceState
 	// The current record carries unsaved verification changes. Keep the
 	// durable base only while it can still be reconciled with the shared store.
-	verificationBase  *verification
+	verification      *retainedVerification
 	passwordConfirmed bool
 }
 
@@ -117,6 +117,7 @@ func (service *Service) reconcileWorkflowLocked(record Record, changed bool) Rec
 		} else {
 			service.discardLoginLocked("selection_changed")
 		}
+		service.releaseVerificationLocked("selection_changed")
 		*workflow = accountWorkflow{}
 		return record
 	}
@@ -125,8 +126,8 @@ func (service *Service) reconcileWorkflowLocked(record Record, changed bool) Rec
 	}
 	var retained bool
 	record, retained = service.withVerificationLocked(record)
-	if !retained {
-		workflow.verificationBase = nil
+	if !retained && workflow.verification != nil {
+		service.resolveVerificationLocked(record)
 	}
 	if record.registrationChallenge() != service.record.registrationChallenge() {
 		workflow.issuance = issuanceNone
@@ -171,7 +172,7 @@ func (service *Service) adoptLocked(record Record) {
 		service.registrationPermille, service.retryAt = 0, time.Time{}
 	}
 	if previousState != "" && previousState != service.state {
-		service.emitStateChanged(previousState, service.state, service.issue, time.Time{}, record.Credential)
+		service.emitStateChanged(service.ctx, previousState, service.state, service.issue, time.Time{}, record.Credential)
 	}
 	if selectionChanged || recoveredStorage {
 		if service.config.Diagnostics.Enabled() {

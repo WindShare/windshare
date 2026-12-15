@@ -94,7 +94,7 @@ func (service *Service) publishSelection(record Record, waiting map[*ShareAuthor
 	changed := service.state == StorageError || !reflect.DeepEqual(service.record, effective)
 	// A matching durable write can settle an in-memory delivery without
 	// changing any visible fields.
-	if changed || service.workflow.verificationBase != nil && !retained {
+	if changed || service.workflow.verification != nil && !retained {
 		service.adoptLocked(record)
 	}
 	for share := range waiting {
@@ -113,12 +113,25 @@ func (service *Service) publishSelection(record Record, waiting map[*ShareAuthor
 	return service.record
 }
 
+type recordChange string
+
+const (
+	setupIdentity      recordChange = "setup_identity"
+	sessionChange      recordChange = "session"
+	verificationChange recordChange = "verification"
+	profileChange      recordChange = "profile"
+	denialChange       recordChange = "denial"
+)
+
 // A rejected edit (for example a concurrent account switch) is not a failed
 // write. Preserve the callback's error identity even with an injected Store.
-func (service *Service) updateRecord(ctx context.Context, apply func(Record) (Record, error)) (Record, error) {
+func (service *Service) updateRecord(ctx context.Context, change recordChange, apply func(Record) (Record, error)) (record Record, err error) {
 	var rejected error
 	var observed Record
-	record, err := service.config.Store.Update(ctx, func(current Record) (Record, error) {
+	if service.config.Diagnostics.Enabled() {
+		defer func() { service.emitCommit(ctx, change, rejected, err) }()
+	}
+	record, err = service.config.Store.Update(ctx, func(current Record) (Record, error) {
 		if rejected = service.validateStoredRecord(current); rejected != nil {
 			return Record{}, rejected
 		}
@@ -139,8 +152,32 @@ func (service *Service) updateRecord(ctx context.Context, apply func(Record) (Re
 	return record, err
 }
 
+// A command may make several independent commits (e.g. setup, proof and
+// issuance). Report each transaction at its boundary instead of inferring a
+// write from the final error, which can also represent a failed initial read.
+func (service *Service) emitCommit(ctx context.Context, change recordChange, rejected, err error) {
+	if err == nil && traceOf(ctx).id == "" {
+		return
+	}
+	result := "committed"
+	switch {
+	case errors.Is(rejected, ErrSuperseded), errors.Is(rejected, errSetupChanged):
+		result = "superseded"
+	case rejected != nil:
+		result = "rejected"
+	case err != nil:
+		result = "failed"
+	}
+	fields := diagnostics.Fields{
+		"change":       diagnostics.Text(string(change)),
+		"local_commit": diagnostics.Text(result),
+	}
+	DescribeFailure(err).AddDiagnosticFields(fields)
+	service.emitCommandEvent(ctx, "account_local_commit", fields)
+}
+
 func (service *Service) initialize(ctx context.Context) (Record, error) {
-	return service.updateRecord(ctx, func(record Record) (Record, error) {
+	return service.updateRecord(ctx, setupIdentity, func(record Record) (Record, error) {
 		record.Issuer = service.issuer()
 		if record.Credential == nil && record.SetupSecret == "" {
 			var secret [32]byte
@@ -273,7 +310,7 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	}
 	var denied Record
 	var generationErr error
-	record, err := service.updateRecord(ctx, func(current Record) (Record, error) {
+	record, err := service.updateRecord(ctx, sessionChange, func(current Record) (Record, error) {
 		if !sameIdentity(current, previous) {
 			return Record{}, ErrSuperseded
 		}
@@ -313,8 +350,8 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 			service.mu.Lock()
 			service.adoptLocked(denied)
 			service.mu.Unlock()
-			service.transition(denied, Denied, denialFailure(denied.Denial), time.Time{})
-			service.emitIssuanceSupersededByDenial(denied, denied.Denial)
+			service.transition(ctx, denied, Denied, denialFailure(denied.Denial), time.Time{})
+			service.emitIssuanceSupersededByDenial(ctx, denied, denied.Denial)
 		}
 		return Confirmed.failure(err)
 	}
@@ -326,26 +363,26 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 	if !login {
 		if reason := service.memoryDenialLocked(previous, record); supersededByDenial(previous.Denial, reason) {
 			service.mu.Unlock()
-			service.transition(record, Denied, denialFailure(reason), time.Time{})
-			service.emitIssuanceSupersededByDenial(record, reason)
+			service.transition(ctx, record, Denied, denialFailure(reason), time.Time{})
+			service.emitIssuanceSupersededByDenial(ctx, record, reason)
 			return Confirmed.failure(&fault{Kind: "denied", Reason: reason})
 		}
 	}
 	service.issuedLocked(record)
 	next := service.ticketRefreshAt(record, service.config.Now(), service.accountViews != 0)
 	service.mu.Unlock()
-	service.transition(record, Ready, Failure{}, next)
-	service.emitTicketIssued(record, response.ExpiresAt, login)
+	service.transition(ctx, record, Ready, Failure{}, next)
+	service.emitTicketIssued(ctx, record, response.ExpiresAt, login)
 	return nil
 }
 
-func (service *Service) emitIssuanceSupersededByDenial(record Record, reason string) {
+func (service *Service) emitIssuanceSupersededByDenial(ctx context.Context, record Record, reason string) {
 	if !service.config.Diagnostics.Enabled() {
 		return
 	}
 	fields := diagnostics.Fields{"reason": diagnostics.Text(string(denialCode(reason)))}
 	credentialFields(fields, record.Credential)
-	service.emitDiagnostic("account_issuance_superseded_by_denial", fields)
+	service.emitCommandEvent(ctx, "account_issuance_superseded_by_denial", fields)
 }
 
 func (service *Service) applyDenial(ctx context.Context, record Record, refusal *fault) error {
@@ -366,14 +403,14 @@ func (service *Service) applyDenial(ctx context.Context, record Record, refusal 
 		fields := diagnostics.Fields{"persisted": diagnostics.Bool(storeErr == nil)}
 		credentialFields(fields, record.Credential)
 		issue.AddDiagnosticFields(fields)
-		service.emitDiagnostic("account_authority_denied", fields)
+		service.emitCommandEvent(ctx, "account_authority_denied", fields)
 	}
 	if record.Credential != nil && !issue.SelectionChanged {
 		var retry time.Time
 		if reason != denialCredentialRevoked {
 			retry = service.config.Now().Add(MaximumRetry)
 		}
-		service.transition(record, Denied, issue, retry)
+		service.transition(ctx, record, Denied, issue, retry)
 	}
 	return result
 }
@@ -392,7 +429,7 @@ func (service *Service) recordDenial(ctx context.Context, record Record, reason 
 	service.mu.Lock()
 	service.rememberDenialLocked(record, reason)
 	service.mu.Unlock()
-	current, err := service.updateRecord(ctx, update)
+	current, err := service.updateRecord(ctx, denialChange, update)
 	if err == nil {
 		service.publishSelection(current, nil, nil)
 	}
