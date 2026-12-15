@@ -25,16 +25,17 @@ const (
 )
 
 type AccountInput struct {
-	Action     string `json:"action"`
-	SwitchID   string `json:"switch_id,omitempty"`
-	AccountID  string `json:"account_id,omitempty"`
-	Nickname   string `json:"nickname,omitempty"`
-	Challenge  string `json:"challenge,omitempty"`
-	Username   string `json:"username,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Email      string `json:"email,omitempty"`
-	Code       string `json:"code,omitempty"`
-	Credential string `json:"credential,omitempty"`
+	Action           string `json:"action"`
+	SwitchID         string `json:"switch_id,omitempty"`
+	AccountID        string `json:"account_id,omitempty"`
+	Nickname         string `json:"nickname,omitempty"`
+	Challenge        string `json:"challenge,omitempty"`
+	Username         string `json:"username,omitempty"`
+	Password         string `json:"password,omitempty"`
+	Email            string `json:"email,omitempty"`
+	Code             string `json:"code,omitempty"`
+	DeliveryRevision uint64 `json:"delivery_revision,omitempty"`
+	Credential       string `json:"credential,omitempty"`
 }
 type AccountView struct {
 	ResetLocal          string            `json:"reset_local,omitempty"`
@@ -195,12 +196,12 @@ func commandRetryLocal(issue account.CommandFailure, scheduled string, completed
 
 // Published snapshots can still be in use by a subscriber. Only replace the
 // operation when the advice actually changes, leaving those snapshots intact.
-func (op *AccountOperation) followUp(previous, current account.Snapshot, scheduled string) *AccountOperation {
+func (op *AccountOperation) followUp(current account.Snapshot, scheduled string) *AccountOperation {
 	if op == nil || op.Error == nil {
 		return op
 	}
 	next := *op.Error
-	next.CommandFailure = next.FollowUp(previous, current)
+	next.CommandFailure = next.FollowUp(current)
 	if next.Recovery == account.WaitForRetry {
 		next.RetryLocal = scheduled
 	} else if next.Recovery != account.RetryLater {
@@ -240,11 +241,13 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 			view.StoragePath = status.Failure.Storage.Path
 		}
 	}
-	if updated := view.Operation.followUp(a.accountView.Account, status, view.RetryLocal); updated != view.Operation {
+	if updated := view.Operation.followUp(status, view.RetryLocal); updated != view.Operation {
 		fields := diagnostics.Fields{
 			"operation_id":      diagnostics.Text(updated.ID),
 			"previous_recovery": diagnostics.Text(string(view.Operation.Error.Recovery)),
 			"account_state":     diagnostics.Text(string(status.State)),
+			"selection":         diagnostics.Text(string(status.Selection)),
+			"previous_storage":  diagnostics.Text(string(view.Operation.Error.Storage.Kind)),
 		}
 		updated.Error.AddDiagnosticFields(fields)
 		a.deps.log("host.account_feedback_changed", fields)
@@ -464,7 +467,9 @@ var directAccountHandlers = map[account.Operation]func(context.Context, accountS
 	account.CommandConfirmProfileEmail: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.ConfirmProfileEmail(ctx, c.AccountID, c.Challenge, c.Code)
 	},
-	account.CommandVerify: func(ctx context.Context, s accountService, c accountCall) error { return s.VerifyEmail(ctx, c.Code) },
+	account.CommandVerify: func(ctx context.Context, s accountService, c accountCall) error {
+		return s.VerifyDelivery(ctx, c.DeliveryRevision, c.Code)
+	},
 	account.CommandRevoke: func(ctx context.Context, s accountService, c accountCall) error {
 		return s.RevokeCredential(ctx, c.AccountID, c.revokeID)
 	},
@@ -480,6 +485,10 @@ func prepareAccountCommand(input AccountInput) func(context.Context, accountServ
 	}
 	call := accountCall{AccountInput: input}
 	switch action {
+	case account.CommandVerify:
+		if input.DeliveryRevision == 0 {
+			return nil
+		}
 	case account.CommandCompleteLogin, account.CommandCancelLogin:
 		if input.SwitchID == "" {
 			return nil

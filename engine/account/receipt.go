@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 
@@ -81,6 +82,10 @@ type CommandFailure struct {
 	Failure
 	Attempt  Attempt        `json:"attempt,omitzero"`
 	Recovery RecoveryAction `json:"recovery,omitempty"`
+
+	// Never export the identities used for reconciliation to clients or logs.
+	owner    commandOwner
+	proposed selectionKey
 }
 
 // Bind only non-secret identity keys. The operation may outlive the selection,
@@ -99,10 +104,59 @@ func (record Record) selectionKey() selectionKey {
 	return selectionKey{}
 }
 
+type registrationKey [sha256.Size]byte
+
+func (record Record) registrationKey() registrationKey {
+	if record.SetupSecret == "" {
+		return registrationKey{}
+	}
+	// Recognition must not extend the lifetime of a usable setup secret.
+	return sha256.Sum256([]byte(record.SetupSecret))
+}
+
+type ownership uint8
+
+const (
+	unbound ownership = iota
+	signedOutOwner
+	registrationOwner
+	accountOwner
+	deviceOwner
+)
+
+// A new device can still use a profile email delivered to the same account.
+// Other device actions, including access failures, cannot follow that login.
+type commandOwner struct {
+	scope      ownership
+	device     selectionKey
+	setup      registrationKey
+	loginID    string
+	deliveryID string
+}
+
+func (owner commandOwner) matches(s Snapshot) bool {
+	switch owner.scope {
+	case signedOutOwner:
+		return s.Selection == SignedOut
+	case registrationOwner:
+		return s.Selection == SignedOut && s.setup == owner.setup
+	case accountOwner:
+		return s.Selection == Selected && s.Account == owner.device.account
+	case deviceOwner:
+		return s.Selection == Selected && s.selectionKey() == owner.device
+	default:
+		return true
+	}
+}
+
+func (s Snapshot) selectionKey() selectionKey {
+	return selectionKey{account: s.Account, credential: s.Credential}
+}
+
 type commandError struct {
 	operation Operation
 	cause     error
-	selectionKey
+	owner     commandOwner
 }
 
 func (e *commandError) Error() string { return e.cause.Error() }
@@ -115,13 +169,24 @@ func (operation Operation) bindFailure(record Record, err error) error {
 	if _, ok := errors.AsType[*commandError](err); ok {
 		return err
 	}
-	target := record.selectionKey()
-	// A published login changes its own selection. Compare future snapshots
-	// against the installed credential, not the one used to start the command.
-	if write, ok := errors.AsType[*accountWriteError](err); ok && write.applied() {
-		target = write.selected
+	owner := commandOwner{device: record.selectionKey()}
+	switch {
+	case record.Credential != nil:
+		owner.scope = deviceOwner
+	case operation == CommandLogin || operation == CommandCompleteLogin:
+		if remoteOutcome(err) != NotSubmitted {
+			owner.scope = signedOutOwner
+		}
+	case record.SetupSecret != "":
+		owner.scope, owner.setup = registrationOwner, record.registrationKey()
 	}
-	return &commandError{operation: operation, cause: err, selectionKey: target}
+	if delivery, ok := errors.AsType[*deliveryFailure](err); ok {
+		owner.deliveryID = delivery.id
+		if operation == CommandRequestProfileEmail {
+			owner.scope = accountOwner
+		}
+	}
+	return &commandError{operation: operation, cause: err, owner: owner}
 }
 
 // Only the request boundary knows whether an error came from the authority.
@@ -279,8 +344,20 @@ func (service *Service) emitOutcomeCheck(ctx context.Context, event string, orig
 func describeCommandFailure(err error) CommandFailure {
 	result := CommandFailure{Failure: DescribeFailure(err)}
 	if command, ok := errors.AsType[*commandError](err); ok {
+		result.owner = command.owner
 		result.Attempt = Attempt{Operation: command.operation, Outcome: remoteOutcome(err)}
+		if write, ok := errors.AsType[*accountWriteError](err); ok && write.proposed.account != "" && command.owner.scope != accountOwner && write.proposed != command.owner.device {
+			switch {
+			case write.applied():
+				result.owner = commandOwner{scope: deviceOwner, device: write.proposed}
+			case result.Storage.Kind == StorageCommitUnknown:
+				result.proposed = write.proposed
+			}
+		}
 		result.Effect = result.Attempt.effect(result.Failure)
+	}
+	if login, ok := errors.AsType[*loginCommitFailure](err); ok {
+		result.owner.loginID = login.id
 	}
 	return result
 }

@@ -183,6 +183,7 @@ messages! {
     AccountOperationFailed => ("The account operation failed.", "账号操作失败。"),
     AccountRetryLater => ("Try again later.", "请稍后重试。"),
     AccountAlreadyRegistered => ("This account is already registered.", "该账号已注册。"),
+    AccountDeliveryChanged => ("A newer code was sent. Enter the code from the latest email.", "验证码已更新，请输入最新邮件中的验证码。"),
     AccountSetupChanged => ("Account setup changed or expired.", "账号注册要求已变更或验证已过期。"),
     AccountRestartRegistration => ("Try registering again.", "请重新注册。"),
     AccountResumeRegistration => ("Fix the local storage issue, then finish setup.", "请先解决本地存储问题，再完成注册。"),

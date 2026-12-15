@@ -1,28 +1,70 @@
 use super::{
-    AccountDialog, AccountFormError, AccountPage, AccountScreen, EmailPurpose, ProfileReview,
+    AccountDialog, AccountFormError, AccountScreen, EmailPurpose, EmailStep, ProfileReview,
     RegistrationIntent,
 };
 use gpui::Context;
-use windshare_host::{AccountRecovery, AccountView, Model};
+use std::num::NonZeroU64;
+use windshare_host::{AccountCommand, AccountRecovery, AccountView, Model};
 
-impl AccountPage {
-    fn changed_delivery(self, previous: &AccountView, view: &AccountView) -> Option<EmailPurpose> {
-        let Self::Email(purpose, _) = self else {
-            return None;
-        };
-        let old = &previous.status;
-        let current = &view.status;
-        let changed = match purpose {
-            EmailPurpose::Registration => {
-                old.registration_code_revision != current.registration_code_revision
+#[derive(PartialEq, Eq)]
+pub(super) enum CodeDelivery {
+    Registration(NonZeroU64),
+    Profile {
+        account_id: String,
+        challenge: String,
+    },
+}
+
+impl CodeDelivery {
+    pub(super) fn for_editor(page: &AccountScreen<String>, view: &AccountView) -> Option<Self> {
+        match page {
+            AccountScreen::Email(EmailPurpose::Registration, EmailStep::Code) => {
+                NonZeroU64::new(view.status.registration_code_revision).map(Self::Registration)
             }
-            EmailPurpose::Profile(()) => old.pending_email != current.pending_email,
-        };
-        changed.then_some(purpose)
+            AccountScreen::Email(EmailPurpose::Profile(account_id), EmailStep::Code) => {
+                let pending = view.status.pending_email.as_ref()?;
+                Some(Self::Profile {
+                    account_id: account_id.clone(),
+                    challenge: pending.challenge.id.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn command(&self, code: String) -> AccountCommand {
+        match self {
+            Self::Registration(delivery_revision) => AccountCommand::Verify {
+                delivery_revision: *delivery_revision,
+                code,
+            },
+            Self::Profile {
+                account_id,
+                challenge,
+            } => AccountCommand::ConfirmProfileEmail {
+                account_id: account_id.clone(),
+                challenge: challenge.clone(),
+                code,
+            },
+        }
     }
 }
 
 impl AccountDialog {
+    // The code belongs to the delivery displayed when editing began. A newer
+    // host snapshot may arrive before its notification reaches this dialog.
+    pub(super) fn reconcile_delivery(&mut self, view: &AccountView, cx: &mut Context<Self>) {
+        let current = CodeDelivery::for_editor(&self.page, view);
+        if self.delivery == current {
+            return;
+        }
+        if self.delivery.is_some() && current.is_some() && self.in_flight_id.is_none() {
+            self.review = ProfileReview::Idle;
+        }
+        self.delivery = current;
+        self.code.update(cx, |input, cx| input.set_value("", cx));
+    }
+
     pub(super) fn reconcile_feedback(
         &mut self,
         previous: &AccountView,
@@ -30,23 +72,20 @@ impl AccountDialog {
         view: &AccountView,
         cx: &mut Context<Self>,
     ) {
-        // One snapshot can replace both the device and the delivery. The draft
-        // follows the delivery even while the original command is in flight.
-        let changed_delivery = self.page().changed_delivery(previous, view);
-        if changed_delivery.is_some() {
-            self.code.update(cx, |input, cx| input.set_value("", cx));
-        }
         if self.in_flight_id.is_some() {
             return;
-        }
-
-        if changed_delivery.is_some_and(|purpose| purpose.has_code(view)) {
-            self.review = ProfileReview::Idle;
         }
         if previous.operation != view.operation
             && let Some(Err(AccountFormError::Command { id, .. })) = &self.feedback
         {
             self.feedback = AccountFormError::for_request(model, id).map(Err);
+            if let Some(Err(AccountFormError::Command { receipt, .. })) = &self.feedback
+                && receipt.recovery == Some(AccountRecovery::FinishLogin)
+                && view.status.pending_login.is_some()
+            {
+                self.page = AccountScreen::PendingLogin;
+                self.clear_secrets(cx);
+            }
         }
     }
 
@@ -58,18 +97,17 @@ impl AccountDialog {
         switched: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(AccountFormError::Command { id, mut receipt }) =
+        let Some(AccountFormError::Command { id, receipt }) =
             AccountFormError::for_request(model, id)
         else {
             return;
         };
-        receipt.issue.selection_changed |=
-            switched || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
-        if receipt.ends_edit() {
+        // A page can close before its command completes. Navigation must not
+        // rewrite the operation's identity or the engine's recovery decision.
+        if switched || receipt.ends_edit() {
             self.leave_editor(cx);
         }
-        if !receipt.issue.selection_changed
-            && receipt.recovery == Some(AccountRecovery::FinishLogin)
+        if receipt.recovery == Some(AccountRecovery::FinishLogin)
             && view.status.pending_login.is_some()
         {
             self.page = AccountScreen::PendingLogin;
@@ -85,7 +123,6 @@ impl AccountDialog {
             // A durability warning still leaves a usable delivery. Keep the
             // warning visible without making another send the default action.
             *step = purpose.step(view);
-            self.code.update(cx, |input, cx| input.set_value("", cx));
         }
         self.feedback = Some(Err(AccountFormError::Command { id, receipt }));
     }

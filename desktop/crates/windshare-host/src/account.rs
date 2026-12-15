@@ -27,8 +27,8 @@ impl AccountView {
     ) -> Option<&'a PendingLogin> {
         let pending = previous.status.pending_login.as_ref()?;
         if self.status.pending_login.is_some()
-            || self.status.account != previous.status.account
-            || self.status.credential != previous.status.credential
+            || self.status.selection != previous.status.selection
+            || self.status.unknown()
             || self.busy()
             || self.operation.as_ref().map(|op| &op.id)
                 != previous.operation.as_ref().map(|op| &op.id)
@@ -63,7 +63,7 @@ impl AccountView {
     }
 
     pub const fn can_edit_profile(&self) -> bool {
-        !self.status.account.is_empty()
+        self.status.selected().is_some()
             && !matches!(
                 self.status.state,
                 AccountState::Denied | AccountState::StorageError
@@ -142,16 +142,45 @@ pub struct PendingLogin {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "selection", rename_all = "snake_case")]
+pub enum AccountSelection {
+    Unknown,
+    SignedOut,
+    Selected(SelectedDevice),
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct SelectedDevice {
+    pub account: String,
+    pub credential: String,
+}
+
+impl AccountStatus {
+    pub const fn selected(&self) -> Option<&SelectedDevice> {
+        match &self.selection {
+            AccountSelection::Selected(device) => Some(device),
+            AccountSelection::SignedOut | AccountSelection::Unknown => None,
+        }
+    }
+
+    pub const fn signed_out(&self) -> bool {
+        matches!(self.selection, AccountSelection::SignedOut)
+    }
+
+    pub const fn unknown(&self) -> bool {
+        matches!(self.selection, AccountSelection::Unknown)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct AccountStatus {
     pub pending_login: Option<PendingLogin>,
     pub active: bool,
     #[serde(flatten)]
     pub state: AccountState,
     pub recovery: Option<AccountRecovery>,
-    #[serde(default)]
-    pub account: String,
-    #[serde(default)]
-    pub credential: String,
+    #[serde(flatten)]
+    pub selection: AccountSelection,
     #[serde(default)]
     pub username: String,
     #[serde(default)]
@@ -331,7 +360,7 @@ impl AccountFailure {
         if self.issue.selection_changed {
             return false;
         }
-        if !status.account.is_empty() {
+        if status.selected().is_some() {
             return matches!(self.effect, Some(AccountEffect::Applied))
                 && matches!(
                     self.attempt,
@@ -645,6 +674,7 @@ pub enum AccountCommand {
         email: String,
     },
     Verify {
+        delivery_revision: std::num::NonZeroU64,
         code: String,
     },
     Revoke {

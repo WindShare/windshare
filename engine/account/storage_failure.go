@@ -44,7 +44,7 @@ type accountWriteError struct {
 	cause       error
 	publication statefile.Publication
 	check       replacementCheck
-	selected    selectionKey
+	proposed    selectionKey
 }
 
 func (err *accountWriteError) applied() bool {

@@ -51,6 +51,7 @@ pub struct AccountDialog {
     pub(super) password: Entity<Input>,
     pub(super) email: Entity<Input>,
     pub(super) code: Entity<Input>,
+    delivery: Option<feedback::CodeDelivery>,
     pub(super) page: AccountScreen<String>,
     pub(super) origin: AccountOrigin,
     source: AccountSource,
@@ -125,6 +126,7 @@ impl AccountDialog {
             password,
             email,
             code,
+            delivery: None,
             page: AccountScreen::Overview,
             origin,
             source,
@@ -208,10 +210,13 @@ impl AccountDialog {
 
     fn target_changed(&self, view: &AccountView) -> bool {
         self.review.stale(view)
-            || self
-                .page
-                .target()
-                .is_some_and(|target| target != &view.status.account)
+            || self.page.target().is_some_and(|target| {
+                view.status.signed_out()
+                    || view
+                        .status
+                        .selected()
+                        .is_some_and(|device| target != &device.account)
+            })
     }
 
     fn field_focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -239,7 +244,7 @@ impl AccountDialog {
         let Some(view) = self.view(cx) else {
             return false;
         };
-        if self.busy(cx) || self.target_changed(view) {
+        if self.busy(cx) || view.status.unknown() || self.target_changed(view) {
             return false;
         }
         if self.review.required() {
@@ -284,7 +289,9 @@ impl AccountDialog {
         }
         match step {
             EmailStep::Code => {
-                purpose.has_code(view) && !self.code.read(cx).value().trim().is_empty()
+                purpose.has_code(view)
+                    && self.delivery.is_some()
+                    && !self.code.read(cx).value().trim().is_empty()
             }
             EmailStep::Address => {
                 let address = self.email.read(cx).value().trim();
@@ -308,7 +315,8 @@ impl AccountDialog {
         let Some(view) = self.view(cx).cloned() else {
             return false;
         };
-        if page.target().is_some() && (view.status.account.is_empty() || self.target_changed(&view))
+        if page.target().is_some()
+            && (view.status.selected().is_none() || self.target_changed(&view))
         {
             return false;
         }
@@ -342,7 +350,13 @@ impl AccountDialog {
             _ => None,
         };
         self.review = ProfileReview::for_page(page, &view);
-        self.page = page.map_target(|()| view.status.account.clone());
+        self.page = page.map_target(|()| {
+            view.status
+                .selected()
+                .expect("account page requires a selected device")
+                .account
+                .clone()
+        });
         if page == AccountPage::Nickname(()) {
             self.nickname
                 .update(cx, |input, cx| input.set_value(nickname, cx));
@@ -353,6 +367,7 @@ impl AccountDialog {
         }
         self.feedback = None;
         self.clear_secrets(cx);
+        self.delivery = feedback::CodeDelivery::for_editor(&self.page, &view);
         self.username
             .update(cx, |input, cx| input.set_value(username, cx));
         true
@@ -416,11 +431,11 @@ impl AccountDialog {
                 account_id: account_id.clone(),
                 nickname: self.nickname.read(cx).value().trim().into(),
             }),
-            AccountScreen::Email(EmailPurpose::Registration, EmailStep::Code) => {
-                Some(AccountCommand::Verify {
-                    code: self.code.read(cx).value().trim().into(),
-                })
-            }
+            AccountScreen::Email(_, EmailStep::Code) => Some(
+                self.delivery
+                    .as_ref()?
+                    .command(self.code.read(cx).value().trim().into()),
+            ),
             AccountScreen::Email(EmailPurpose::Registration, EmailStep::Address) => {
                 Some(AccountCommand::Email {
                     email: self.email.read(cx).value().trim().into(),
@@ -430,14 +445,6 @@ impl AccountDialog {
                 Some(AccountCommand::RequestProfileEmail {
                     account_id: account_id.clone(),
                     email: self.email.read(cx).value().trim().into(),
-                })
-            }
-            AccountScreen::Email(EmailPurpose::Profile(account_id), EmailStep::Code) => {
-                let pending = self.view(cx)?.status.pending_email.as_ref()?;
-                Some(AccountCommand::ConfirmProfileEmail {
-                    account_id: account_id.clone(),
-                    challenge: pending.challenge.id.clone(),
-                    code: self.code.read(cx).value().trim().into(),
                 })
             }
         }
@@ -467,8 +474,8 @@ impl AccountDialog {
     pub(super) fn copy_uid(&mut self, cx: &mut Context<Self>) {
         let Some(uid) = self
             .view(cx)
-            .map(|view| view.status.account.clone())
-            .filter(|uid| !uid.is_empty())
+            .and_then(|view| view.status.selected())
+            .map(|device| device.account.clone())
         else {
             return;
         };
@@ -559,9 +566,16 @@ impl AccountDialog {
         }
         // The account snapshot can arrive before its command receipt. Keep the
         // submitting page until we know which action actually completed.
-        if self.in_flight_id.is_none() {
+        if self.in_flight_id.is_none()
+            && (!view.status.unknown() || self.page() == AccountPage::PendingLogin)
+        {
             self.reconcile_page(previous_model.account.as_ref(), view, cx);
-            self.review.reconcile(self.page(), view);
+        }
+        if !view.status.unknown() {
+            self.reconcile_delivery(view, cx);
+            if self.in_flight_id.is_none() {
+                self.review.reconcile(self.page(), view);
+            }
         }
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
@@ -587,8 +601,8 @@ impl AccountDialog {
             let had_no_account = previous_model
                 .account
                 .as_ref()
-                .is_some_and(|prev| prev.status.account.is_empty());
-            if self.feedback.is_none() && had_no_account && !view.status.account.is_empty() {
+                .is_some_and(|prev| prev.status.signed_out());
+            if self.feedback.is_none() && had_no_account && view.status.selected().is_some() {
                 return Some(AccountDialogEvent::Completed(None));
             }
         }
@@ -607,10 +621,10 @@ impl AccountDialog {
                 self.reconcile_login(previous, view, cx);
             }
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
-                if !view.status.account.is_empty() =>
+                if view.status.selected().is_some() =>
             {
                 self.page = AccountScreen::Overview;
-                if !matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt, .. })) if receipt.issue.selection_changed)
+                if !matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt, .. })) if receipt.issue.selection_changed || receipt.belongs_to_registration(&view.status))
                 {
                     self.feedback = None;
                 }
@@ -639,7 +653,6 @@ impl AccountDialog {
             }
             AccountScreen::Email(purpose, step @ EmailStep::Code) if !purpose.has_code(view) => {
                 *step = EmailStep::Address;
-                self.code.update(cx, |input, cx| input.set_value("", cx));
             }
             _ => {}
         }
@@ -679,7 +692,6 @@ impl AccountDialog {
             AccountScreen::Nickname(_) => Text::NicknameSaved,
             AccountScreen::Email(purpose, step @ EmailStep::Address) => {
                 *step = purpose.step(view);
-                self.code.update(cx, |input, cx| input.set_value("", cx));
                 return None;
             }
             AccountScreen::Email(EmailPurpose::Registration, EmailStep::Code) => {

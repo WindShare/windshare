@@ -91,7 +91,9 @@ func (store FileStore) update(ctx context.Context, apply func(Record) (Record, e
 		if err == nil {
 			return nil
 		}
-		failure := &accountWriteError{target: store.Path, cause: err, publication: publication}
+		// The failed readback below may erase result. Keep only the intended
+		// identity so a later trusted read can resolve this specific write.
+		failure := &accountWriteError{target: store.Path, cause: err, publication: publication, proposed: result.selectionKey()}
 		switch publication {
 		case statefile.ReplacementUnknown:
 			// Keep the writer lock through the check. Another CLI can legitimately
@@ -104,9 +106,6 @@ func (store FileStore) update(ctx context.Context, apply func(Record) (Record, e
 			result = current
 		case statefile.NotReplaced:
 			result = previous
-		}
-		if failure.applied() {
-			failure.selected = result.selectionKey()
 		}
 		return failure
 	})

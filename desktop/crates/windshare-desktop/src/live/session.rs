@@ -140,8 +140,12 @@ impl Runtime {
                     active: true,
                     state: AccountState::Ready,
                     recovery: None,
-                    account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
-                    credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
+                    selection: windshare_host::AccountSelection::Selected(
+                        windshare_host::SelectedDevice {
+                            account: "k9M4pQ2xL7vN8rT3wY6zBa".into(),
+                            credential: "dR5tY8uI2oP4aS7fG9hJkL".into(),
+                        },
+                    ),
                     username: "alex_dev".into(),
                     profile: AccountProfile {
                         nickname: Some(Nickname {

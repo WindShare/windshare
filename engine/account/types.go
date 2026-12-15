@@ -56,6 +56,16 @@ const (
 	RefreshNeedsEmailCode    RefreshOutcome = "email_code_required"
 )
 
+// SelectionState describes local identity only. An installed device can be
+// blocked, out of quota or waiting for a new ticket without being signed out.
+type SelectionState string
+
+const (
+	SelectionUnknown SelectionState = "unknown"
+	SignedOut        SelectionState = "signed_out"
+	Selected         SelectionState = "selected"
+)
+
 type State string
 
 const (
@@ -77,6 +87,7 @@ type Proof struct {
 	Solution  string    `json:"solution"`
 }
 type Snapshot struct {
+	Selection                SelectionState             `json:"selection"`
 	PendingLogin             LoginSwitch                `json:"pending_login,omitzero"`
 	Active                   bool                       `json:"active"`
 	State                    State                      `json:"state"`
@@ -104,15 +115,18 @@ type Snapshot struct {
 	// A confirmed password can enable login before the username reaches disk.
 	// This evidence belongs to the selected credential and stays in this process.
 	unsavedPasswordChange bool `json:"-"`
-	// A receipt may offer an in-process code only for this exact delivery.
-	registrationCodeID string `json:"-"`
+	// A visible delivery can be retained only in memory. A delayed read
+	// must identify the exact delivery before reporting that it was saved.
+	setup              registrationKey `json:"-"`
+	registrationCodeID string          `json:"-"`
+	storedDeliveryID   string          `json:"-"`
 }
 
 // Equal reports whether two snapshots carry identical wire-visible state,
 // excluding paths, operator-defined policy labels and underlying errors.
 func (s Snapshot) Equal(other Snapshot) bool {
 	s.Failure.Storage.Path, other.Failure.Storage.Path = "", ""
-	return s.Active == other.Active &&
+	return s.Selection == other.Selection && s.Active == other.Active &&
 		s.State == other.State &&
 		s.EmailCodePending == other.EmailCodePending &&
 		s.RegistrationCodeRevision == other.RegistrationCodeRevision &&

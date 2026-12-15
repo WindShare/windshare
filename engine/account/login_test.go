@@ -225,11 +225,14 @@ func TestPendingLoginContextUsesCurrentSelectionAndAllowance(t *testing.T) {
 		{StorageError, serviceauthority.AllowanceAvailable, LoginSelectionUnknown},
 	} {
 		current.State, current.Allowance = tc.state, tc.allowance
+		if tc.state == StorageError {
+			current.Selection = SelectionUnknown
+		}
 		if got := current.loginContext(second.Account); got != tc.want {
 			t.Errorf("state=%s allowance=%s: got %s, want %s", tc.state, tc.allowance, got, tc.want)
 		}
 	}
-	if (Snapshot{State: Pending}).loginContext(second.Account) != LoginSignedOut {
+	if (Snapshot{State: Pending, Selection: SignedOut}).loginContext(second.Account) != LoginSignedOut {
 		t.Fatal("first sign-in reported an existing account")
 	}
 }

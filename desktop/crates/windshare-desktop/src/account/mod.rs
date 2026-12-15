@@ -17,7 +17,7 @@ use registration::RegistrationIntent;
 use review::ProfileField;
 use windshare_host::{
     AccountAction, AccountFailure, AccountRecovery, AccountRequest, AccountState,
-    AccountSubmissionError, AccountView, LoginContext, Model,
+    AccountSubmissionError, AccountView, LoginContext, Model, SelectedDevice,
 };
 
 #[cfg(test)]
@@ -130,7 +130,7 @@ impl<Target> AccountScreen<Target> {
             AccountState::PendingSetup
             | AccountState::RegistrationRequired
             | AccountState::TemporarilyUnavailable
-                if view.status.account.is_empty() =>
+                if view.status.signed_out() =>
             {
                 (Self::Registration, Text::SetUpAccount)
             }
@@ -252,7 +252,7 @@ const fn rate_limit_retry_scheduled(view: &AccountView) -> bool {
 
 pub const fn can_register_account(view: &AccountView, busy: bool) -> bool {
     !busy
-        && view.status.account.is_empty()
+        && view.status.signed_out()
         && !rate_limit_retry_scheduled(view)
         && match view.status.state {
             AccountState::Registering { .. } | AccountState::StorageError => false,
@@ -280,11 +280,7 @@ pub enum AccountSettingsState {
     /// surfaces once upon returning to check progress.
     BackgroundRegistration(String),
     /// Tracks an inline refresh started from the active account settings page.
-    Refresh {
-        id: String,
-        account: String,
-        credential: String,
-    },
+    Refresh { id: String, device: SelectedDevice },
 }
 
 impl AccountSettingsState {
@@ -296,17 +292,8 @@ impl AccountSettingsState {
         *self = request_id.map_or(Self::Idle, Self::Registration);
     }
 
-    pub fn track_refresh(
-        &mut self,
-        request_id: Option<String>,
-        account: String,
-        credential: String,
-    ) {
-        *self = request_id.map_or(Self::Idle, |id| Self::Refresh {
-            id,
-            account,
-            credential,
-        });
+    pub fn track_refresh(&mut self, request_id: Option<String>, device: SelectedDevice) {
+        *self = request_id.map_or(Self::Idle, |id| Self::Refresh { id, device });
     }
 
     pub const fn tracked_id(&self) -> Option<&str> {
@@ -325,7 +312,7 @@ impl AccountSettingsState {
             AccountFormError::Command { receipt, .. } => {
                 receipt.belongs_to_registration(&view.status)
             }
-            _ => view.status.account.is_empty(),
+            _ => view.status.signed_out(),
         };
         visible.then_some(error)
     }
@@ -423,20 +410,9 @@ impl AccountSettingsState {
 
     pub fn inline_feedback(&self, model: &Model) -> Option<Result<Text, AccountFormError>> {
         let view = model.account.as_ref()?;
-        let tracked = match (self, view.status.account.is_empty()) {
-            (Self::Registration(id), _) => return Self::registration_feedback(id, model).map(Err),
-            // A refresh can finish while another process replaces this login.
-            // Its receipt remains valid only on the original account card.
-            (
-                Self::Refresh {
-                    id,
-                    account,
-                    credential,
-                },
-                false,
-            ) if account == &view.status.account && credential == &view.status.credential => {
-                id.as_str()
-            }
+        let tracked = match self {
+            Self::Registration(id) => return Self::registration_feedback(id, model).map(Err),
+            Self::Refresh { id, device } if view.status.selected() == Some(device) => id.as_str(),
             _ => return None,
         };
         AccountFormError::for_request(model, tracked).map(Err)

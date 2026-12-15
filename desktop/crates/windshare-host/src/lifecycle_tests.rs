@@ -263,7 +263,7 @@ fn unfinished_work_classifies_shares_receives_setup_and_account_independently() 
     let account_view: AccountView = serde_json::from_value(serde_json::json!({
         "status": {
             "active": true,
-            "state": "ready",
+            "selection": "selected", "account":"a", "credential":"b", "state": "ready",
             "allowance": "available",
             "remaining_bytes": 1024,
             "remaining_priority_seconds": 60

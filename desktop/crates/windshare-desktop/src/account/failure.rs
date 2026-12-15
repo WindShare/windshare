@@ -170,6 +170,12 @@ pub(super) fn failure_message(
     page: AccountPage,
     locale: Language,
 ) -> String {
+    if matches!(receipt.issue.code, Code::AccountSetupChanged)
+        && receipt.recovery == Some(Recovery::EnterEmailCode)
+        && matches!(page, AccountPage::Email(_, super::EmailStep::Code))
+    {
+        return locale.text(Text::AccountDeliveryChanged).to_owned();
+    }
     let problem = receipt.config_failure.as_deref().map_or_else(
         || {
             issue_message(

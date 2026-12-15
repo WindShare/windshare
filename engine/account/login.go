@@ -71,9 +71,9 @@ func (pending *pendingLogin) snapshot(current Snapshot) LoginSwitch {
 
 func (s Snapshot) loginContext(target [16]byte) LoginContext {
 	switch {
-	case s.State == StorageError:
+	case s.Selection == SelectionUnknown:
 		return LoginSelectionUnknown
-	case s.Account == "":
+	case s.Selection == SignedOut:
 		return LoginSignedOut
 	case s.Account == base64.RawURLEncoding.EncodeToString(target[:]):
 		return LoginSameAccount
@@ -102,9 +102,6 @@ func (service *Service) Login(ctx context.Context, username, password string) (e
 		return err
 	}
 	defer func() { <-service.operation }()
-	service.mu.Lock()
-	service.discardLoginLocked("replaced")
-	service.mu.Unlock()
 	previous, err = service.syncSelection(ctx, service.load, nil)
 	if err != nil {
 		return err
@@ -151,8 +148,16 @@ func (service *Service) retainLogin(ctx context.Context, previous Record, userna
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	lifetime := time.Unix(int64(issued.ExpiresAt), 0).Sub(service.config.Now())
-	if service.ctx.Err() != nil || !previous.sameLoginSelection(service.record) || lifetime <= 0 || service.workflow.login != nil {
+	if service.ctx.Err() != nil || !previous.sameLoginSelection(service.record) || lifetime <= 0 {
 		return id
+	}
+	// A failed request or an unverifiable reply never reaches this point.
+	// Retrying the same issuance keeps its original trace and expiration.
+	if pending := service.workflow.login; pending != nil {
+		if pending.id == id {
+			return id
+		}
+		service.discardLoginLocked("replaced")
 	}
 	pending := &pendingLogin{origin: traceOf(ctx), id: id, username: username, issued: issued}
 	service.workflow.login = pending
@@ -191,7 +196,7 @@ func (service *Service) pendingLoginLocked() *pendingLogin {
 	if pending := service.workflow.login; pending != nil && service.config.Now().Unix() >= int64(pending.issued.ExpiresAt) {
 		service.discardLoginLocked("expired")
 	}
-	if service.selectionUnconfirmedLocked() {
+	if service.commitUnresolvedLocked() {
 		return nil
 	}
 	return service.workflow.login

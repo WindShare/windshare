@@ -1,7 +1,5 @@
 package account
 
-import "errors"
-
 // RecoveryAction is advice for one receipt or one current state. It never
 // authorizes a retry, a change of account, or a different share attribution.
 type RecoveryAction string
@@ -46,7 +44,7 @@ func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction
 	// issued device from a mailbox that needs fresh verification.
 	if s.State == Denied && s.Failure.Code == FailureAccountBlocked {
 		switch {
-		case s.Account != "":
+		case s.Selection == Selected:
 			return CheckDevice
 		case lookup != "":
 			return lookup
@@ -58,7 +56,7 @@ func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction
 	}
 	// While setup is unresolved, the same stored proof would otherwise
 	// offer a second verification.
-	if lookup != "" && s.Account == "" {
+	if lookup != "" && s.Selection == SignedOut {
 		switch s.State {
 		case EmailRequired, RegistrationRequired, Pending:
 			return lookup
@@ -82,17 +80,25 @@ func (s Snapshot) recovery(issuance issuanceState, denial string) RecoveryAction
 	return s.failureRecovery(s.Failure)
 }
 
-// ResolveCommandFailure freezes advice at completion. A later snapshot
-// has its own recovery and cannot supply a different account's capabilities.
+// ResolveCommandFailure binds the receipt once. Both the initial projection and
+// subsequent observations use the original owner, even if notifications coalesce.
 func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 	receipt := describeCommandFailure(err)
-	if receipt.Storage.Kind == StorageCommitUnknown {
+	return receipt.resolve(current)
+}
+
+func (receipt CommandFailure) resolve(current Snapshot) CommandFailure {
+	if receipt.Storage.Kind == StorageCommitUnknown && current.Selection == SelectionUnknown {
 		receipt.Recovery = CheckAccount
 		return receipt
 	}
-	if target, ok := errors.AsType[*commandError](err); ok && (target.account != "" || receipt.Attempt.Outcome != NotSubmitted) &&
-		(target.account != current.Account || target.credential != current.Credential) {
-		receipt.SelectionChanged = true
+	if receipt.proposed.account != "" && current.selectionKey() == receipt.proposed {
+		receipt.owner = commandOwner{scope: deviceOwner, device: receipt.proposed}
+	} else if current.Selection != SelectionUnknown && !receipt.owner.matches(current) {
+		return receipt.retire(current)
+	}
+	if receipt.Storage.Kind == StorageCommitUnknown {
+		receipt = receipt.settleWrite(current)
 	}
 	// A check can establish an access problem without resolving the change.
 	// Report the obstacle to checking it while keeping the original attempt.
@@ -112,37 +118,79 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 			}
 		}
 	}
-	if login, ok := errors.AsType[*loginCommitFailure](err); ok && !receipt.SelectionChanged {
+	switch {
+	case receipt.SelectionChanged:
+		receipt.Recovery = CheckAccount
+	case receipt.owner.loginID != "":
 		switch current.PendingLogin.ID {
 		case "":
 			receipt.Recovery = SignInAgain
-		case login.id:
+		case receipt.owner.loginID:
 			receipt.Recovery = FinishLogin
 		default:
 			receipt.Recovery = CheckAccount
 		}
-	} else if delivery, ok := errors.AsType[*deliveryFailure](err); ok && !receipt.SelectionChanged {
+	case receipt.owner.deliveryID != "":
 		active := current.deliveryID(receipt.Attempt.Operation)
 		switch {
 		case active == "":
 			receipt.Recovery = RequestEmailCode
-		case active != delivery.id:
+		case active != receipt.owner.deliveryID:
 			receipt.Recovery = CheckAccount
-		case receipt.Storage.Kind == StorageDurabilityUncertain:
+		case current.storedDeliveryID == active:
 			receipt.Recovery = EnterEmailCode
 		default:
 			receipt.Recovery = UseSessionCode
 		}
-	} else {
+	default:
 		receipt.Recovery = commandRecovery(receipt, current)
+		switch receipt.Recovery {
+		case EnterEmailCode, RequestEmailCode, CheckDelivery:
+			receipt.owner.deliveryID = current.deliveryID(receipt.Attempt.Operation)
+		}
+	}
+	return receipt
+}
+
+// A delayed read establishes what is visible, never that the directory sync
+// succeeded. The device or delivery must match the proposed write exactly.
+func (receipt CommandFailure) settleWrite(current Snapshot) CommandFailure {
+	switch {
+	case receipt.proposed.account != "" && current.selectionKey() == receipt.proposed,
+		receipt.owner.deliveryID != "" && receipt.owner.deliveryID == current.storedDeliveryID:
+		receipt.Storage.Kind = StorageDurabilityUncertain
+	default:
+		// An edit to the same device cannot be proved by its identity alone.
+		receipt.Storage.Kind = StorageWriteFailed
+	}
+	receipt.proposed = selectionKey{}
+	receipt.Effect = receipt.Attempt.effect(receipt.Failure)
+	return receipt
+}
+
+// A different setup can retire an operation without anyone signing in.
+// Never present its code or account lookup as a way to finish the old setup.
+func (receipt CommandFailure) retire(current Snapshot) CommandFailure {
+	changedSetup := receipt.owner.scope == registrationOwner && current.Selection == SignedOut
+	if receipt.Storage.Kind == StorageCommitUnknown {
+		receipt.Storage = StorageFailure{}
+		receipt.proposed = selectionKey{}
+		if receipt.Code == FailureStorage {
+			receipt.Code = FailureAccountChanged
+		}
+	}
+	receipt.SelectionChanged = !changedSetup
+	receipt.Recovery = CheckAccount
+	if changedSetup {
+		if receipt.Code == FailureAccountChanged {
+			receipt.Code = FailureSetupChanged
+		}
+		receipt.Recovery = ""
 	}
 	return receipt
 }
 
 func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
-	if receipt.SelectionChanged {
-		return CheckAccount
-	}
 	op := receipt.Attempt.Operation
 	switch receipt.Attempt.Outcome {
 	case Unconfirmed:
@@ -267,26 +315,29 @@ func (s Snapshot) deliveryID(op Operation) string {
 	}
 }
 
-// FollowUp projects a completed command onto a later snapshot. Apply it to
-// successive views so replacing a target and then switching back cannot revive
-// earlier advice. The attempt and its effect are facts about the original command.
-func (receipt CommandFailure) FollowUp(previous, current Snapshot) CommandFailure {
+// A replaced workflow is terminal. Returning to a previously selected account
+// must not resurrect buttons for an operation that has already been retired.
+func (receipt CommandFailure) FollowUp(current Snapshot) CommandFailure {
 	if receipt.SelectionChanged {
 		return receipt
 	}
-	if previous.Account != current.Account || previous.Credential != current.Credential {
-		receipt.SelectionChanged = true
-		receipt.Recovery = CheckAccount
+	if receipt.Storage.Kind == StorageCommitUnknown {
+		return receipt.resolve(current)
+	}
+	if current.Selection == SelectionUnknown {
 		return receipt
+	}
+	if !receipt.owner.matches(current) {
+		return receipt.retire(current)
 	}
 	op := receipt.Attempt.Operation
 	switch receipt.Recovery {
 	case FinishLogin:
-		if current.PendingLogin.ID == "" || previous.PendingLogin.ID != current.PendingLogin.ID {
+		if current.PendingLogin.ID == "" || receipt.owner.loginID != current.PendingLogin.ID {
 			receipt.Recovery = ""
 		}
 	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery:
-		receipt.Recovery = receipt.deliveryFollowUp(previous, current)
+		receipt.Recovery = receipt.deliveryFollowUp(current)
 	case CheckChange:
 		if !current.reviewPending(op) {
 			receipt.Recovery = ""
@@ -311,7 +362,7 @@ func (receipt CommandFailure) FollowUp(previous, current Snapshot) CommandFailur
 	return receipt
 }
 
-func (receipt CommandFailure) deliveryFollowUp(previous, current Snapshot) RecoveryAction {
+func (receipt CommandFailure) deliveryFollowUp(current Snapshot) RecoveryAction {
 	op := receipt.Attempt.Operation
 	if op == CommandRequestProfileEmail || op == CommandConfirmProfileEmail {
 		if current.State == Denied || current.State == StorageError {
@@ -321,13 +372,16 @@ func (receipt CommandFailure) deliveryFollowUp(previous, current Snapshot) Recov
 		return ""
 	}
 	active := current.deliveryID(op)
-	if active != previous.deliveryID(op) {
+	if active != receipt.owner.deliveryID {
 		// Only expiration of our own confirmed delivery calls for another
 		// email. A replacement belongs to the new workflow.
 		if active == "" && receipt.Attempt.Outcome == Confirmed {
 			return RequestEmailCode
 		}
 		return ""
+	}
+	if receipt.Recovery == UseSessionCode && active != "" && current.storedDeliveryID == active {
+		return EnterEmailCode
 	}
 	return receipt.Recovery
 }

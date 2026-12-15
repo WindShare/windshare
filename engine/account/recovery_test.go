@@ -45,8 +45,8 @@ func TestCommandAdviceBelongsToTheOriginalCredential(t *testing.T) {
 		t.Fatal("lost the underlying refusal")
 	}
 	for _, replacement := range []Snapshot{
-		{Account: "another", Credential: "other", Username: "alice"},
-		{Account: current.Account, Credential: "replacement"},
+		{Selection: Selected, Account: "another", Credential: "other", Username: "alice"},
+		{Selection: Selected, Account: current.Account, Credential: "replacement"},
 	} {
 		receipt := ResolveCommandFailure(err, replacement)
 		if receipt.Attempt != (Attempt{Operation: CommandPassword, Outcome: Confirmed}) || receipt.Code != FailureCredentialRevoked || !receipt.SelectionChanged || receipt.Recovery != CheckAccount {
@@ -111,15 +111,15 @@ func TestFeedbackFollowsOnlyTheOriginalDelivery(t *testing.T) {
 				replacement.PendingEmail.Challenge.ID = "second"
 			}
 			for _, action := range []RecoveryAction{EnterEmailCode, UseSessionCode} {
-				sent := CommandFailure{Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
-				if got := sent.FollowUp(active, active); got != sent {
+				sent := CommandFailure{owner: commandOwner{deliveryID: "first"}, Attempt: Attempt{Operation: op, Outcome: Confirmed}, Recovery: action}
+				if got := sent.FollowUp(active); got != sent {
 					t.Fatalf("live delivery changed: %+v", got)
 				}
-				if got := sent.FollowUp(active, expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
+				if got := sent.FollowUp(expired); got.Recovery != RequestEmailCode || got.Attempt != sent.Attempt {
 					t.Fatalf("expired: %+v", got)
 				}
-				retired := sent.FollowUp(active, replacement)
-				if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(replacement, active) != retired {
+				retired := sent.FollowUp(replacement)
+				if retired.Recovery != "" || retired.Attempt != sent.Attempt || retired.FollowUp(active) != retired {
 					t.Fatalf("another delivery inherited the original suggestion: %+v", retired)
 				}
 			}
@@ -133,20 +133,20 @@ func TestFeedbackRetiresOnlyUnavailableActions(t *testing.T) {
 	current.ProfileReview.Nickname = true
 	next := current
 	next.PendingLogin.ID = "other"
-	login := CommandFailure{Attempt: Attempt{Operation: CommandLogin, Outcome: Confirmed}, Effect: AwaitingSave, Recovery: FinishLogin}
-	if got := login.FollowUp(current, next); got.Recovery != "" || got.Effect != AwaitingSave || got.Attempt != login.Attempt {
+	login := CommandFailure{owner: commandOwner{loginID: current.PendingLogin.ID}, Attempt: Attempt{Operation: CommandLogin, Outcome: Confirmed}, Effect: AwaitingSave, Recovery: FinishLogin}
+	if got := login.FollowUp(next); got.Recovery != "" || got.Effect != AwaitingSave || got.Attempt != login.Attempt {
 		t.Fatalf("inherited another sign-in: %+v", got)
 	}
 	edit := CommandFailure{Attempt: Attempt{Operation: CommandNickname, Outcome: Unconfirmed}, Recovery: CheckChange}
-	if got := edit.FollowUp(current, next); got != edit {
+	if got := edit.FollowUp(next); got != edit {
 		t.Fatal("an unrelated login retired the profile review")
 	}
 	next.ProfileReview = ProfileReview{Email: true}
-	if got := edit.FollowUp(current, next); got.Recovery != "" || got.Attempt != edit.Attempt {
+	if got := edit.FollowUp(next); got.Recovery != "" || got.Attempt != edit.Attempt {
 		t.Fatalf("another field kept nickname review active: %+v", got)
 	}
 	next.State, next.Failure.Code, next.Recovery = Denied, FailureCredentialRevoked, SignInAgain
-	if got := edit.FollowUp(current, next); got.Code != FailureCredentialRevoked || got.Recovery != SignInAgain || got.Attempt != edit.Attempt {
+	if got := edit.FollowUp(next); got.Code != FailureCredentialRevoked || got.Recovery != SignInAgain || got.Attempt != edit.Attempt {
 		t.Fatalf("lost original edit after refusal: %+v", got)
 	}
 }

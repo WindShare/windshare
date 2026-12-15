@@ -552,7 +552,7 @@ fn structured_share_failure_and_omissions_wire_contract_deserializes() {
     let account_view: crate::AccountView = serde_json::from_value(serde_json::json!({
         "status": {
             "active": true,
-            "state": "storage_error",
+            "selection": "unknown", "state": "storage_error",
             "allowance": "stale",
             "remaining_bytes": 0,
             "remaining_priority_seconds": 0,
@@ -617,6 +617,7 @@ fn registration_email_can_complete_as_a_resume() {
     recovered.account = Some(
         serde_json::from_value(serde_json::json!({
             "status": {
+                "selection": "selected", "credential":"original-device",
                 "active": true, "state": "ready", "account": "original",
                 "allowance": "available", "remaining_bytes": 100, "remaining_priority_seconds": 10
             },
@@ -667,7 +668,7 @@ fn in_flight_registration_id_tracks_only_pending_registration_commands() {
         serde_json::from_value(serde_json::json!({
             "status": {
                 "active": true,
-                "state": "registration_required",
+                "selection": "signed_out", "state": "registration_required",
                 "allowance": "stale",
                 "remaining_bytes": 0,
                 "remaining_priority_seconds": 0
@@ -1080,7 +1081,7 @@ fn account_refresh_keeps_independent_recovery_steps() {
     failed.account = Some(
         serde_json::from_value(serde_json::json!({
             "status": {
-                "active": true, "state": "denied", "allowance": "stale",
+                "selection": "selected", "account":"a", "credential":"b", "active": true, "state": "denied", "allowance": "stale",
                 "remaining_bytes": 0, "remaining_priority_seconds": 0,
                 "failure": {"code": "credential_revoked"}
             },

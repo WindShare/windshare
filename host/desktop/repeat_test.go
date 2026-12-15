@@ -212,7 +212,7 @@ func (*stubOfficialAccount) ConfirmProfileEmail(context.Context, string, string,
 func (*stubOfficialAccount) RequestEmail(context.Context, string) (account.Operation, error) {
 	return account.CommandEmail, nil
 }
-func (*stubOfficialAccount) VerifyEmail(context.Context, string) error                { return nil }
+func (*stubOfficialAccount) VerifyDelivery(context.Context, uint64, string) error     { return nil }
 func (*stubOfficialAccount) RevokeCredential(context.Context, string, [16]byte) error { return nil }
 
 func officialAccountFixture(t *testing.T, accounts *stubOfficialAccount) (*Application, *fakeShare, *fakeShare, *atomic.Int32) {

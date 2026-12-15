@@ -91,7 +91,7 @@ func (service *Service) publishSelection(ctx context.Context, record Record, wai
 	defer service.mu.Unlock()
 	record = service.withDenialLocked(record)
 	effective, retained := service.withVerificationLocked(record)
-	changed := service.state == StorageError || !reflect.DeepEqual(service.record, effective)
+	changed := service.selection == SelectionUnknown || !reflect.DeepEqual(service.record, effective)
 	if service.config.Diagnostics.Enabled() {
 		service.emitVerificationMergeLocked(ctx, record, effective, retained)
 	}
@@ -447,6 +447,10 @@ func (service *Service) install(ctx context.Context, previous Record, response s
 		}
 	}
 	service.issuedLocked(record)
+	// A successful re-login can publish the very same device selection.
+	if login {
+		service.discardLoginLocked("replaced")
+	}
 	next := service.ticketRefreshAt(record, service.config.Now(), service.accountViews != 0)
 	service.mu.Unlock()
 	service.transition(ctx, record, Ready, Failure{}, next)

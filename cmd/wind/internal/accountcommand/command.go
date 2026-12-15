@@ -313,10 +313,10 @@ func (runner Runner) register(ctx context.Context) error {
 }
 
 func requireAccount(snapshot account.Snapshot) error {
-	if snapshot.State == account.StorageError {
+	if snapshot.Selection == account.SelectionUnknown {
 		return localMessage(Describe(snapshot))
 	}
-	if snapshot.Account == "" {
+	if snapshot.Selection != account.Selected {
 		return localMessage("account setup is still pending")
 	}
 	return nil

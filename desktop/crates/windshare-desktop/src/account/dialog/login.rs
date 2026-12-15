@@ -50,7 +50,9 @@ impl AccountDialog {
             LoginContext::ShareReady => Text::PendingLoginActive,
         };
         let current_name = if view.status.username.is_empty() {
-            &view.status.account
+            view.status
+                .selected()
+                .map_or("", |device| device.account.as_str())
         } else {
             &view.status.username
         };

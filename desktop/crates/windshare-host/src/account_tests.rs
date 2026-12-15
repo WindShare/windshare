@@ -4,7 +4,7 @@ fn account_storage_error_deserializes_and_disables_profile_edits() {
         "status": {
             "active": true,
             "state": "storage_error",
-            "account": "acct-1",
+            "selection": "unknown",
             "allowance": "stale",
             "remaining_bytes": 0,
             "remaining_priority_seconds": 0,
@@ -30,7 +30,7 @@ fn only_a_retired_login_past_its_deadline_reports_expiry() {
     let mut original: crate::AccountView = serde_json::from_value(serde_json::json!({
         "status": {
             "active": true, "state": "ready", "allowance": "available",
-            "account": "account-a", "credential": "device-a",
+            "selection": "selected", "account": "account-a", "credential": "device-a",
             "remaining_bytes": 42, "remaining_priority_seconds": 1,
             "pending_login": {
                 "id": "device-b", "username": "alice",
@@ -72,12 +72,15 @@ fn only_a_retired_login_past_its_deadline_reports_expiry() {
         Some(&retired)
     );
 
-    current.status.credential = "another-device".into();
+    let super::AccountSelection::Selected(device) = &mut current.status.selection else {
+        panic!("missing selected device")
+    };
+    device.credential = "another-device".into();
     assert!(current.expired_login_since(&original, deadline).is_none());
     current
         .status
-        .credential
-        .clone_from(&original.status.credential);
+        .selection
+        .clone_from(&original.status.selection);
     current.operation = Some(super::AccountOperation {
         id: "cancel".into(),
         outcome: crate::AccountOutcome::Succeeded {
@@ -128,7 +131,7 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
             "status": {
                 "active": true,
                 "state": state,
-                "account": "acct-1",
+                "selection": "selected", "account": "acct-1", "credential":"device",
                 "allowance": allowance,
                 "remaining_bytes": 0,
                 "remaining_priority_seconds": 0
@@ -484,7 +487,7 @@ fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
     }
     assert!(!receipts["mistyped_code"].delivered_code());
     let mut active: super::AccountStatus = serde_json::from_value(serde_json::json!({
-        "state": "ready", "account": "alice", "credential": "device",
+        "selection": "selected", "state": "ready", "account": "alice", "credential": "device",
         "active": true, "allowance": "available", "remaining_bytes": 42, "remaining_priority_seconds": 1
     })).unwrap();
     assert!(!receipts["registration"].belongs_to_registration(&active));
@@ -497,7 +500,7 @@ fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
     }
     applied.issue.selection_changed = true;
     assert!(!applied.belongs_to_registration(&active));
-    active.account.clear();
+    active.selection = super::AccountSelection::SignedOut;
     assert!(!applied.belongs_to_registration(&active));
 }
 
@@ -509,7 +512,7 @@ fn live_feedback_is_scoped_to_the_completed_request() {
     expired.recovery = Some(super::AccountRecovery::RequestEmailCode);
     let mut view: super::AccountView = serde_json::from_value(serde_json::json!({
         "status": {
-            "state": "email_required", "active": false, "allowance": "stale",
+            "selection": "signed_out", "state": "email_required", "active": false, "allowance": "stale",
             "remaining_bytes": 0, "remaining_priority_seconds": 0
         }
     }))

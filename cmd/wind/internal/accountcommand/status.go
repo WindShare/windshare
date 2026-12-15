@@ -94,7 +94,7 @@ func formatDuration(totalSeconds uint64) string {
 }
 
 func IdentityLines(value account.Snapshot) []string {
-	if value.Account == "" {
+	if value.Selection != account.Selected {
 		return nil
 	}
 	lines := make([]string, 0, 6)

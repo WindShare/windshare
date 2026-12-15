@@ -114,12 +114,14 @@ pub(super) fn account_identity_view(
                     header.child(nickname_button)
                 }),
         )
-        .child(account_uid_strip(
-            theme,
-            &view.status.account,
-            copy_uid_button,
-            cx,
-        ))
+        .when_some(view.status.selected(), |body, device| {
+            body.child(account_uid_strip(
+                theme,
+                &device.account,
+                copy_uid_button,
+                cx,
+            ))
+        })
 }
 
 fn account_uid_strip(theme: Theme, account_id: &str, copy_button: Button, cx: &App) -> Div {
@@ -212,10 +214,10 @@ impl Desktop {
     }
 
     fn account_settings_body(&self, theme: Theme, view: &AccountView, cx: &Context<Self>) -> Div {
-        if view.status.state == AccountState::StorageError {
+        if view.status.unknown() || view.status.state == AccountState::StorageError {
             return self.account_storage_error_page(theme, view, cx);
         }
-        if view.status.account.is_empty() {
+        if view.status.signed_out() {
             return self.account_onboarding_page(theme, view, cx);
         }
         // The allowance card already describes a persistent refusal. A receipt

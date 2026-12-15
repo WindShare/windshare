@@ -190,13 +190,13 @@ impl Desktop {
             && let Runtime::Native(session) = &self.runtime
         {
             let host = session.host.clone();
-            let account = view.status.account.clone();
-            let credential = view.status.credential.clone();
+            let Some(device) = view.status.selected().cloned() else {
+                return;
+            };
             let request_id = host.update(cx, |host, cx| {
                 host.submit_account(AccountCommand::Refresh, cx)
             });
-            self.account_ui
-                .track_refresh(request_id, account, credential);
+            self.account_ui.track_refresh(request_id, device);
             cx.notify();
         }
     }
@@ -284,8 +284,8 @@ impl Desktop {
     pub(crate) fn copy_account_uid(&mut self, cx: &Context<Self>) {
         let Some(uid) = self
             .account_view(cx)
-            .map(|view| view.status.account.clone())
-            .filter(|uid| !uid.is_empty())
+            .and_then(|view| view.status.selected())
+            .map(|device| device.account.clone())
         else {
             return;
         };
@@ -319,7 +319,7 @@ impl Desktop {
                     && (viewing_page || viewing_overlay)
                     && self
                         .account_view(cx)
-                        .is_some_and(|view| !view.status.account.is_empty()),
+                        .is_some_and(|view| view.status.selected().is_some()),
             );
         }
     }

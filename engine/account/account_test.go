@@ -302,6 +302,7 @@ func TestSnapshotEqualCoversAllSerializedFields(t *testing.T) {
 	// struct additions cannot silently drift from equality comparison.
 	snapshotType := reflect.TypeFor[Snapshot]()
 	mutations := map[string]func(*Snapshot){
+		"Selection":                func(s *Snapshot) { s.Selection = SelectionUnknown },
 		"PendingLogin":             func(s *Snapshot) { s.PendingLogin = LoginSwitch{ID: "device", Username: "alice"} },
 		"Active":                   func(s *Snapshot) { s.Active = !s.Active },
 		"State":                    func(s *Snapshot) { s.State = Denied },

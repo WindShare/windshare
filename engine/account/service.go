@@ -27,6 +27,7 @@ type Service struct {
 	operation            chan struct{}
 	local                chan struct{}
 	record               Record
+	selection            SelectionState
 	officialShares       map[*ShareAuthorization]struct{}
 	accountViews         int
 	unconfirmedShares    map[*ShareAuthorization]struct{}
@@ -70,6 +71,7 @@ func New(config Config) (*Service, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	service := &Service{
+		selection: SelectionUnknown,
 		operation: make(chan struct{}, 1),
 		local:     make(chan struct{}, 1),
 		config:    config,
@@ -198,7 +200,7 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	defer service.mu.Unlock()
 	now := service.config.Now()
 	service.pendingLoginLocked()
-	if service.selectionUnconfirmedLocked() {
+	if service.selection == SelectionUnknown {
 		return service.selectionSnapshotLocked(service.state, now), service.changed
 	}
 	var expires time.Time
@@ -224,20 +226,26 @@ func (service *Service) Snapshot() (Snapshot, <-chan struct{}) {
 	return value, service.changed
 }
 
-func (service *Service) selectionUnconfirmedLocked() bool {
+func (service *Service) commitUnresolvedLocked() bool {
 	return service.state == StorageError && service.issue.Storage.Kind == StorageCommitUnknown
 }
 
 // Recovery advice needs the current selection and live options. Observing a
 // failure must never expire a login, wake a subscriber or reverify a ticket.
 func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snapshot {
-	// A retained login may already be on disk. Do not advertise either
-	// identity or a cancel/finish action until a read settles the selection.
-	if service.selectionUnconfirmedLocked() {
-		return Snapshot{
-			State: StorageError, Allowance: serviceauthority.AllowanceStale, Active: service.refreshDemandLocked().active(),
+	// A lost commit acknowledgement can mean the retained login is already
+	// installed. A failed read alone still permits retrying a known failed save.
+	if service.selection == SelectionUnknown {
+		value := Snapshot{
+			Selection: SelectionUnknown, State: state, Allowance: serviceauthority.AllowanceStale,
+			Active: service.refreshDemandLocked().active(), RetryAt: service.retryAt,
 			Failure: service.issue, StorageErr: service.storageErr,
 		}
+		if pending := service.workflow.login; pending != nil && !service.commitUnresolvedLocked() && now.Unix() < int64(pending.issued.ExpiresAt) {
+			value.PendingLogin = pending.snapshot(value)
+		}
+		value.Recovery = value.recovery(issuanceUnchecked, "")
+		return value
 	}
 	var validUntil time.Time
 	if service.record.Entitlement.Version > 0 && service.record.Entitlement.ValidUntil > 0 {
@@ -252,12 +260,17 @@ func (service *Service) selectionSnapshotLocked(state State, now time.Time) Snap
 		remainingPrioritySeconds = service.record.Entitlement.RemainingPrioritySeconds
 		resetAt = service.record.Entitlement.ResetAt()
 	}
-	value := Snapshot{Active: service.refreshDemandLocked().active(), State: state, Allowance: allowance,
+	value := Snapshot{Selection: service.selection, setup: service.record.registrationKey(), Active: service.refreshDemandLocked().active(), State: state, Allowance: allowance,
 		RemainingBytes: remainingBytes, RemainingPrioritySeconds: remainingPrioritySeconds, ResetAt: resetAt,
 		ValidUntil: validUntil, RetryAt: service.retryAt,
 		RegistrationPermille: service.registrationPermille, Failure: service.issue, StorageErr: service.storageErr}
 	if value.State == Denied && value.Failure.Code == FailureDenied {
 		value.PolicyReason = service.record.Denial
+	}
+	if service.workflow.verification == nil {
+		if delivery := verificationOf(service.record).challenge(); delivery.IsDelivery() {
+			value.storedDeliveryID = delivery.ID
+		}
 	}
 	// Email admission first returns an empty challenge. Only a delivered code has an ID.
 	if proof := service.record.Proof; proof != nil && service.record.allowsRegistrationEmail() {

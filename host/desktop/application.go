@@ -47,7 +47,7 @@ type accountService interface {
 	RequestProfileEmail(context.Context, string, string) error
 	ConfirmProfileEmail(context.Context, string, string, string) error
 	RequestEmail(context.Context, string) (account.Operation, error)
-	VerifyEmail(context.Context, string) error
+	VerifyDelivery(context.Context, uint64, string) error
 	RevokeCredential(context.Context, string, [16]byte) error
 }
 

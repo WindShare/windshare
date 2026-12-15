@@ -94,7 +94,7 @@ func TestAccountCommandsDispatchSecretsWithoutEcho(t *testing.T) {
 		{[]string{"revoke", base64.RawURLEncoding.EncodeToString(id[:])}, "revoke", "", ""},
 	} {
 		t.Run(scenario.action, func(t *testing.T) {
-			service := &commandService{value: account.Snapshot{State: account.Ready, Account: activeAccount}}
+			service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: activeAccount}}
 			output := &lines{}
 			runner := Runner{Service: service, Input: strings.NewReader("a local password\r\n"), Output: output}
 			if code := runner.Run(context.Background(), scenario.args); code != command.ExitOK {
@@ -140,7 +140,7 @@ func TestCanceledPasswordReadSkipsDiagnostics(t *testing.T) {
 
 func TestPasswordStdinAcceptsFinalLineWithoutEnter(t *testing.T) {
 	const password = "a local password"
-	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
+	service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "active-account"}}
 	runner := Runner{Service: service, Input: strings.NewReader(password)}
 	code := runner.Run(t.Context(), []string{"password", "alice", "--password-stdin"})
 	if code != command.ExitOK || service.action != "password" || service.secret != password {
@@ -160,7 +160,7 @@ func TestAccountCommandsRejectInvalidInputBeforeMutation(t *testing.T) {
 			t.Fatalf("invalid command returned %d or mutated account: %v %s", code, args, service.action)
 		}
 	}
-	service := &commandService{value: account.Snapshot{State: account.Pending}}
+	service := &commandService{value: account.Snapshot{Selection: account.SignedOut, State: account.Pending}}
 	output := &lines{}
 	id := [16]byte{19}
 	if code := (Runner{Service: service, Output: output}).Run(context.Background(), []string{"revoke", base64.RawURLEncoding.EncodeToString(id[:])}); code != command.ExitFailure || service.action != "" || !strings.Contains(output.String(), "account setup is still pending") {
@@ -206,7 +206,7 @@ func TestAccountRevokeAcceptsLeadingDashCredentialIDs(t *testing.T) {
 			{"revoke", encoded, "--"},
 		} {
 			t.Run(tc.name+"/"+strings.Join(args[1:], "_"), func(t *testing.T) {
-				service := &commandService{value: account.Snapshot{State: account.Ready, Account: activeAccount}}
+				service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: activeAccount}}
 				output := &lines{}
 				if code := (Runner{Service: service, Output: output}).Run(context.Background(), args); code != command.ExitOK {
 					t.Fatalf("args=%v returned %d output=%q", args, code, output.String())
@@ -234,7 +234,7 @@ func TestAccountRevokeAcceptsLeadingDashCredentialIDs(t *testing.T) {
 		{name: "extra flag before id", args: []string{"revoke", "--json", singleDash}, want: "Usage:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service := &commandService{value: account.Snapshot{State: account.Ready, Account: activeAccount}}
+			service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: activeAccount}}
 			output := &lines{}
 			if code := (Runner{Service: service, Output: output}).Run(context.Background(), tc.args); code != command.ExitUsage || service.action != "" || !strings.Contains(output.String(), tc.want) {
 				t.Fatalf("args=%v code=%d action=%q output=%q want=%q", tc.args, code, service.action, output.String(), tc.want)
@@ -319,6 +319,7 @@ func TestAccountStatusAndErrors(t *testing.T) {
 	}
 	service := &commandService{value: account.Snapshot{
 		State:        account.RefreshRequired,
+		Selection:    account.Selected,
 		Account:      "account",
 		Credential:   "credential",
 		Username:     "alice",
@@ -357,7 +358,7 @@ func TestAccountStatusAndErrors(t *testing.T) {
 	}
 	output.Reset()
 	storageService := &commandService{
-		value:   account.Snapshot{State: account.StorageError, Failure: account.DescribeFailure(account.ErrInvalidState)},
+		value:   account.Snapshot{Selection: account.SelectionUnknown, State: account.StorageError, Failure: account.DescribeFailure(account.ErrInvalidState)},
 		failure: account.ErrInvalidState,
 	}
 	storageRunner := Runner{Service: storageService, Output: output}
@@ -388,7 +389,7 @@ func (shortJSONWriter) Write(p []byte) (int, error) {
 }
 
 func TestAccountStatusJSONFailsClosedOnUnavailableOrFailingOutput(t *testing.T) {
-	service := &commandService{value: account.Snapshot{State: account.Ready, Account: "account"}}
+	service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "account"}}
 
 	t.Run("nil JSONOutput fails cleanly with diagnostic", func(t *testing.T) {
 		output := &lines{}
@@ -464,7 +465,7 @@ func TestAccountCommandsTolerateNilOutputAndUnavailableStdin(t *testing.T) {
 			{"login", "alice", "--password-stdin"},
 			{"password", "alice", "--password-stdin"},
 		} {
-			service := &commandService{value: account.Snapshot{State: account.Ready, Account: "active-account"}}
+			service := &commandService{value: account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "active-account"}}
 			output := &lines{}
 			if code := (Runner{Service: service, Output: output}).Run(t.Context(), args); code != command.ExitFailure || service.action != "" {
 				t.Fatalf("%v with nil Input returned %d action=%q output=%q", args, code, service.action, output.String())

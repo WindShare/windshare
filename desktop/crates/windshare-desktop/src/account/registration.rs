@@ -28,7 +28,7 @@ impl RegistrationIntent {
 
     // A fresh verification can be required while relay access remains blocked.
     pub(super) const fn needs_email(view: &AccountView) -> bool {
-        view.status.account.is_empty()
+        view.status.signed_out()
             && matches!(
                 view.status.recovery,
                 Some(AccountRecovery::RequestEmailCode | AccountRecovery::EnterEmailCode)
@@ -76,7 +76,7 @@ pub(super) fn registration_panel_view(
     let locale = language(cx);
     let intent = RegistrationIntent::for_view(view);
     let progress = match view.status.state {
-        AccountState::Ready if !view.status.account.is_empty() => Some(1000),
+        AccountState::Ready if view.status.selected().is_some() => Some(1000),
         AccountState::Registering {
             registration_permille,
         } => Some(registration_permille),

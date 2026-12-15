@@ -44,12 +44,14 @@ impl ProfileReview {
     // A receipt is transient. A pending read belongs to the selected device
     // even when the editor was dismissed before its request finished.
     pub(super) fn for_page(page: AccountPage, view: &AccountView) -> Self {
-        let Some(field) = ProfileField::pending(page, view) else {
+        let (Some(field), Some(device)) =
+            (ProfileField::pending(page, view), view.status.selected())
+        else {
             return Self::Idle;
         };
         Self::Required {
             field,
-            credential: view.status.credential.clone(),
+            credential: device.credential.clone(),
         }
     }
 
@@ -64,7 +66,7 @@ impl ProfileReview {
     }
 
     pub(super) fn stale(&self, view: &AccountView) -> bool {
-        matches!(self, Self::Required { credential, .. } if credential != &view.status.credential)
+        matches!(self, Self::Required { credential, .. } if view.status.selected().is_some_and(|device| credential != &device.credential))
     }
 
     pub(super) fn command(&self, account: &str) -> Option<AccountCommand> {

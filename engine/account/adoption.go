@@ -162,7 +162,11 @@ func (service *Service) adoptLocked(record Record) {
 	}
 	record.advanceAccountState(service.record)
 	previousState := service.state
-	recoveredStorage := service.state == StorageError
+	recoveredStorage := service.selection == SelectionUnknown && previousState != ""
+	service.selection = SignedOut
+	if record.Credential != nil {
+		service.selection = Selected
+	}
 	if record.Denial != "" {
 		service.rememberDenialLocked(record, record.Denial)
 	}
@@ -191,6 +195,7 @@ func (service *Service) adoptLocked(record Record) {
 		if service.config.Diagnostics.Enabled() {
 			fields := diagnostics.Fields{
 				"state":          diagnostics.Text(string(service.state)),
+				"selection":      diagnostics.Text(string(service.selection)),
 				"has_credential": diagnostics.Bool(record.Credential != nil),
 			}
 			credentialFields(fields, record.Credential)
@@ -207,7 +212,7 @@ func (service *Service) adoptLocked(record Record) {
 
 func (service *Service) recordStorageErrorLocked(err error) {
 	// Another failed read cannot settle a lost replacement acknowledgement.
-	if service.selectionUnconfirmedLocked() {
+	if service.commitUnresolvedLocked() {
 		return
 	}
 	issue := DescribeFailure(err)
@@ -216,6 +221,7 @@ func (service *Service) recordStorageErrorLocked(err error) {
 		return
 	}
 	previous := service.state
+	service.selection = SelectionUnknown
 	service.state, service.issue, service.storageErr = StorageError, issue, err
 	service.registrationPermille, service.retryAt = 0, time.Time{}
 	service.notifyLocked()

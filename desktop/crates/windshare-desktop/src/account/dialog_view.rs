@@ -71,6 +71,18 @@ impl Render for AccountDialog {
             account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
         {
             panel = panel.child(banner);
+            // Keep the rejected attempt editable while naming the different
+            // sign-in that is still available in account settings.
+            if self.page() == AccountPage::Login
+                && let Some(pending) = self
+                    .view(cx)
+                    .and_then(|view| view.status.pending_login.as_ref())
+            {
+                let label = language(cx)
+                    .text(Text::PendingLogin)
+                    .replace("{username}", &pending.username);
+                panel = panel.child(theme.caption(label));
+            }
             if matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt: error, .. })) if error.offers_login())
             {
                 panel = panel.child(
@@ -318,7 +330,7 @@ impl AccountDialog {
             | AccountPage::Credentials(())
             | AccountPage::Nickname(())
             | AccountPage::Email(EmailPurpose::Profile(()), _)
-                if !view.status.account.is_empty() =>
+                if view.status.selected().is_some() =>
             {
                 (
                     Text::BackToAccount,
@@ -331,7 +343,7 @@ impl AccountDialog {
                 Alternative::Open(AccountPage::Login),
                 Icon::Arrow,
             ),
-            AccountPage::Login if view.status.account.is_empty() => (
+            AccountPage::Login if view.status.signed_out() => (
                 Text::SetUpAccount,
                 Alternative::Open(AccountPage::entry(view).0),
                 Icon::User,

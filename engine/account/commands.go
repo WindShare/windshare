@@ -125,8 +125,17 @@ func (service *Service) RequestEmail(ctx context.Context, email string) (op Oper
 	return CommandEmail, nil
 }
 
-// VerifyEmail completes registration with the authority before reporting success.
-func (service *Service) VerifyEmail(ctx context.Context, code string) (err error) {
+// VerifyEmail uses the latest local delivery for a one-shot CLI invocation.
+func (service *Service) VerifyEmail(ctx context.Context, code string) error {
+	return service.verifyEmail(ctx, nil, code)
+}
+
+// VerifyDelivery binds a long-lived editor's input to the mail it displayed.
+func (service *Service) VerifyDelivery(ctx context.Context, revision uint64, code string) error {
+	return service.verifyEmail(ctx, &revision, code)
+}
+
+func (service *Service) verifyEmail(ctx context.Context, revision *uint64, code string) (err error) {
 	var previous Record
 	ctx = service.commandContext(ctx, CommandVerify)
 	defer func() { err = service.finishCommand(ctx, CommandVerify, previous, err) }()
@@ -153,6 +162,17 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	}
 	if !prompt.IsDelivery() {
 		return errEmailRequired
+	}
+	// Reuse the command's existing read. Applying an old answer to the new
+	// challenge would consume one of the new delivery's limited attempts.
+	if revision != nil && *revision != prompt.DeliveryRevision {
+		if service.config.Diagnostics.Enabled() {
+			service.emitCommandEvent(ctx, "account_verification_superseded", diagnostics.Fields{
+				"expected_revision": diagnostics.Uint(*revision),
+				"current_revision":  diagnostics.Uint(prompt.DeliveryRevision),
+			})
+		}
+		return errSetupChanged
 	}
 	if len(code) == 0 || len(code) > 128 {
 		return errInvalidCode

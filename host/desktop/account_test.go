@@ -64,8 +64,36 @@ func (*controlledAccount) ConfirmProfileEmail(context.Context, string, string, s
 func (*controlledAccount) RequestEmail(context.Context, string) (account.Operation, error) {
 	return account.CommandEmail, nil
 }
-func (*controlledAccount) VerifyEmail(context.Context, string) error                { return nil }
+func (*controlledAccount) VerifyDelivery(context.Context, uint64, string) error     { return nil }
 func (*controlledAccount) RevokeCredential(context.Context, string, [16]byte) error { return nil }
+
+type verificationCapture struct {
+	*controlledAccount
+	revision uint64
+	code     string
+}
+
+func (capture *verificationCapture) VerifyDelivery(_ context.Context, revision uint64, code string) error {
+	capture.revision, capture.code = revision, code
+	return nil
+}
+
+func TestVerificationRequiresTheDisplayedDelivery(t *testing.T) {
+	input := AccountInput{Action: "verify", Code: "typed"}
+	if prepareAccountCommand(input) != nil {
+		t.Fatal("desktop accepted a code with no delivery")
+	}
+	input.DeliveryRevision = 17
+	run := prepareAccountCommand(input)
+	if run == nil {
+		t.Fatal("rejected a bound verification")
+	}
+	capture := &verificationCapture{}
+	operation, err := run(t.Context(), capture)
+	if err != nil || operation != account.CommandVerify || capture.revision != input.DeliveryRevision || capture.code != input.Code {
+		t.Fatal("lost the editor's delivery or code")
+	}
+}
 
 type recoveringRegistration struct{ *controlledAccount }
 
@@ -537,15 +565,14 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 func (*controlledAccount) CompleteLogin(context.Context, string) error { return nil }
 func (*controlledAccount) CancelLogin(context.Context, string) error   { return nil }
 
-func TestRegistrationWarningBelongsToTheInstalledDevice(t *testing.T) {
-	selected := account.Snapshot{State: account.Ready, Account: "alice", Credential: "first"}
+func TestHostPublishesFeedbackChangesWithoutMutatingSnapshots(t *testing.T) {
+	selected := account.Snapshot{Selection: account.Selected, State: account.Ready, Account: "alice", Credential: "first"}
 	receipt := account.CommandFailure{
-		Attempt: account.Attempt{Operation: account.CommandVerify, Outcome: account.Confirmed},
-		Effect:  account.ChangeApplied,
-		Code:    account.FailureStorage,
-		Storage: account.StorageFailure{Kind: account.StorageDurabilityUncertain},
+		Attempt: account.Attempt{Operation: account.CommandNickname, Outcome: account.Unconfirmed},
+		Code:    account.FailureTimeout, Recovery: account.CheckChange,
 	}
-	op := &AccountOperation{ID: "verify", State: "failed", Error: &AccountFailure{CommandFailure: receipt}}
+	selected.ProfileReview.Nickname = true
+	op := &AccountOperation{ID: "nickname", State: "failed", Error: &AccountFailure{CommandFailure: receipt}}
 	service := &controlledAccount{status: selected}
 	var updates int
 	app := &Application{deps: dependencies{accounts: service, log: func(event string, data any) {
@@ -555,13 +582,13 @@ func TestRegistrationWarningBelongsToTheInstalledDevice(t *testing.T) {
 	}}, accountView: &AccountView{Account: selected, Operation: op}}
 	app.syncAccountLocked()
 	if app.accountView.Operation != op {
-		t.Fatal("unchanged selection replaced the registration warning")
+		t.Fatal("unchanged review replaced the receipt")
 	}
-	service.status.Credential = "second"
+	service.status.ProfileReview.Nickname = false
 	app.syncAccountLocked()
 	changed := app.accountView.Operation
-	if changed.ID != op.ID || !changed.Error.SelectionChanged || changed.Error.Attempt != receipt.Attempt || changed.Error.Effect != account.ChangeApplied {
-		t.Fatalf("registration attached to a replacement: %+v", changed.Error)
+	if changed.ID != op.ID || changed.Error.Recovery != "" || changed.Error.Attempt != receipt.Attempt {
+		t.Fatalf("retired review remained actionable: %+v", changed.Error)
 	}
 	service.status = selected
 	app.syncAccountLocked()

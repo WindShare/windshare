@@ -18,8 +18,14 @@ fn account_view(account: &str, state: AccountState) -> AccountView {
             active: true,
             state,
             recovery: None,
-            account: account.into(),
-            credential: String::new(),
+            selection: if account.is_empty() {
+                windshare_host::AccountSelection::SignedOut
+            } else {
+                windshare_host::AccountSelection::Selected(SelectedDevice {
+                    account: account.into(),
+                    credential: String::new(),
+                })
+            },
             username: String::new(),
             profile: AccountProfile::default(),
             pending_email: None,
@@ -202,11 +208,7 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
         },
     );
     let status = &failed_refresh.account.as_ref().unwrap().status;
-    state.track_refresh(
-        Some("account:5".into()),
-        status.account.clone(),
-        status.credential.clone(),
-    );
+    state.track_refresh(Some("account:5".into()), status.selected().unwrap().clone());
     assert_eq!(state.observe_overlay_dismissed(&failed_refresh, true), None);
     assert!(matches!(
         state.inline_feedback(&failed_refresh),
@@ -250,8 +252,10 @@ fn feedback_respects_onboarding_versus_active_account_scope() {
     );
     let refresh = AccountSettingsState::Refresh {
         id: "account:7".into(),
-        account: "acct-1".into(),
-        credential: String::new(),
+        device: SelectedDevice {
+            account: "acct-1".into(),
+            credential: String::new(),
+        },
     };
     assert!(refresh.inline_feedback(&refresh_without_account).is_none());
 }
@@ -432,8 +436,10 @@ fn non_registration_modals_preserve_unseen_background_failure_and_clear_viewed_i
     );
     let mut viewed_refresh = AccountSettingsState::Refresh {
         id: "account:14".into(),
-        account: "acct-1".into(),
-        credential: String::new(),
+        device: SelectedDevice {
+            account: "acct-1".into(),
+            credential: String::new(),
+        },
     };
     assert_eq!(
         viewed_refresh.prepare_modal(AccountPage::Nickname(()), &failed_refresh),
@@ -521,7 +527,10 @@ fn unresolved_profile_edits_retry_the_read_without_replaying_the_write() {
         AccountPage::Email(EmailPurpose::Profile(()), EmailStep::Address),
     ] {
         let mut view = account_view("original", AccountState::Ready);
-        view.status.credential = "device".into();
+        view.status.selection = windshare_host::AccountSelection::Selected(SelectedDevice {
+            account: "original".into(),
+            credential: "device".into(),
+        });
         view.status.profile_review.nickname = matches!(page, AccountPage::Nickname(()));
         view.status.profile_review.email = matches!(page, AccountPage::Email(..));
         if matches!(page, AccountPage::Email(_, EmailStep::Code)) {
@@ -532,15 +541,18 @@ fn unresolved_profile_edits_retry_the_read_without_replaying_the_write() {
         }
         let mut review = review::ProfileReview::for_page(page, &view);
         review.reconcile(page, &view);
-        assert!(matches!(review.command(&view.status.account),
+        assert!(matches!(review.command("original"),
             Some(AccountCommand::RefreshProfile { account_id, credential })
             if account_id == "original" && credential == "device"));
         let mut replacement = view.clone();
-        replacement.status.credential = "new".into();
+        replacement.status.selection = windshare_host::AccountSelection::Selected(SelectedDevice {
+            account: "original".into(),
+            credential: "new".into(),
+        });
         assert!(review.stale(&replacement));
         assert!(review.checked());
         assert!(!review.required());
-        assert!(review.command(&view.status.account).is_none());
+        assert!(review.command("original").is_none());
         view.status.profile_review = windshare_host::PendingProfileReview::default();
         review.reconcile(page, &view);
         assert!(!review.required());
