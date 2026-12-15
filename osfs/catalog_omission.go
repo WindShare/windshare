@@ -21,145 +21,54 @@ type sampledOmission struct {
 
 type catalogOmissions struct {
 	count   uint64
-	samples []catalog.SourceOmission
-	audits  []sourceEntryAudit
-	// keys[i] is catalog.SiblingNameKey(samples[i].Name), cached so ordering a
-	// new omission against the retained samples never folds a retained name again.
-	keys []string
+	reasons catalog.SourceOmissionCounts
+	samples []sampledOmission
 }
 
-// retainSample keeps the MaxSourceOmissionSamples omitted children whose names
-// sort first, so the listed examples and which items they show follow the names
-// rather than the order the filesystem happens to return directory entries in.
-// Entries are compared by the portable sibling key (case- and form-insensitive,
-// the same key that decides name collisions), then by raw name and reason, so
-// colliding siblings stay next to each other and equal names (possible only for
-// repeated directory records) still order deterministically.
-//
-// Computing the sibling key folds and normalizes the name, which allocates for
-// names with uppercase or non-ASCII characters. Once the list is full, most new
-// omissions sort after the last retained sample and are dropped, so that case is
-// decided first, without folding whenever a cheaper comparison is conclusive.
+func (result *catalogOmissions) countReason(reason catalog.SourceOmissionReason, count uint64) {
+	if result.reasons == nil {
+		result.reasons = make(catalog.SourceOmissionCounts)
+	}
+	result.reasons[reason] += count
+}
+
+func containsReason(samples []sampledOmission, reason catalog.SourceOmissionReason) bool {
+	return slices.ContainsFunc(samples, func(sample sampledOmission) bool {
+		return sample.omission.Reason == reason
+	})
+}
+
+func compareSampledOmissions(left, right sampledOmission) int {
+	return cmp.Or(
+		cmp.Compare(left.key, right.key),
+		cmp.Compare(left.omission.Name, right.omission.Name),
+		cmp.Compare(left.omission.Reason, right.omission.Reason),
+	)
+}
+
+// The first item of each reason is protected. Evicting the last repeat
+// preserves both the smallest representative and the earliest remaining
+// names regardless of when a new reason appears.
 func (result *catalogOmissions) retainSample(omission catalog.SourceOmission, audit sourceEntryAudit) {
-	if len(result.samples) == catalog.MaxSourceOmissionSamples {
-		last := catalog.MaxSourceOmissionSamples - 1
-		if order, decided := compareSourceOmissionToKey(omission, result.samples[last], result.keys[last]); decided {
-			if order >= 0 {
-				return
-			}
-			result.insertSample(omission, audit, catalog.SiblingNameKey(omission.Name))
-			return
-		}
-		key := catalog.SiblingNameKey(omission.Name)
-		if compareSourceOmissionsWithKeys(omission, key, result.samples[last], result.keys[last]) >= 0 {
-			return
-		}
-		result.insertSample(omission, audit, key)
+	item := sampledOmission{omission: omission, audit: audit, key: omission.NameKey()}
+	samples := result.samples
+	if len(samples) == catalog.MaxSourceOmissionSamples &&
+		compareSampledOmissions(item, samples[len(samples)-1]) >= 0 && containsReason(samples, omission.Reason) {
 		return
 	}
-	result.insertSample(omission, audit, catalog.SiblingNameKey(omission.Name))
-}
 
-// insertSample places an omission at its sorted position and drops the last
-// retained sample when the list exceeds its bound. The caller has already
-// established that the omission belongs among the retained samples.
-func (result *catalogOmissions) insertSample(omission catalog.SourceOmission, audit sourceEntryAudit, key string) {
-	index, _ := slices.BinarySearchFunc(result.keys, key, cmp.Compare)
-	// Entries sharing the new key are contiguous, and the search may land on any
-	// of them; find the exact position among them.
-	for index > 0 && result.keys[index-1] == key {
-		index--
-	}
-	for index < len(result.samples) && result.keys[index] == key &&
-		compareSourceOmissionsWithKeys(result.samples[index], result.keys[index], omission, key) < 0 {
-		index++
-	}
-	if index >= catalog.MaxSourceOmissionSamples {
-		return
-	}
-	if len(result.samples) < catalog.MaxSourceOmissionSamples {
-		result.samples = append(result.samples, catalog.SourceOmission{})
-		result.audits = append(result.audits, sourceEntryAudit{})
-		result.keys = append(result.keys, "")
-	}
-	copy(result.samples[index+1:], result.samples[index:len(result.samples)-1])
-	copy(result.audits[index+1:], result.audits[index:len(result.audits)-1])
-	copy(result.keys[index+1:], result.keys[index:len(result.keys)-1])
-	result.samples[index] = omission
-	result.audits[index] = audit
-	result.keys[index] = key
-}
-
-// compareSourceOmissionToKey orders omission against a retained sample whose
-// sibling key is known, without computing the omission's own sibling key when
-// the result is already determined. decided is false when the omission's key is
-// needed.
-func compareSourceOmissionToKey(omission catalog.SourceOmission, sample catalog.SourceOmission, sampleKey string) (int, bool) {
-	if omission.Name == sample.Name {
-		// Equal names share a sibling key.
-		return cmp.Compare(omission.Reason, sample.Reason), true
-	}
-	if isASCIIName(omission.Name) && isASCIIName(sample.Name) {
-		// ASCII sibling keys are the ASCII-lowercased names, so comparing
-		// byte by byte without regard to ASCII case compares the keys.
-		limit := min(len(omission.Name), len(sample.Name))
-		for index := range limit {
-			if order := cmp.Compare(asciiLower(omission.Name[index]), asciiLower(sample.Name[index])); order != 0 {
-				return order, true
+	index, _ := slices.BinarySearchFunc(samples, item, compareSampledOmissions)
+	samples = slices.Insert(samples, index, item)
+	if len(samples) > catalog.MaxSourceOmissionSamples {
+		// There are fewer valid reasons than slots, so a repeat always exists.
+		for i := len(samples) - 1; i > 0; i-- {
+			if containsReason(samples[:i], samples[i].omission.Reason) {
+				samples = slices.Delete(samples, i, i+1)
+				break
 			}
 		}
-		if order := cmp.Compare(len(omission.Name), len(sample.Name)); order != 0 {
-			return order, true
-		}
-		if order := cmp.Compare(omission.Name, sample.Name); order != 0 {
-			return order, true
-		}
-		return cmp.Compare(omission.Reason, sample.Reason), true
 	}
-	if isASCIIName(omission.Name) && isLowerASCIIName(omission.Name) {
-		// The omission's sibling key is the name itself.
-		return compareSourceOmissionsWithKeys(omission, omission.Name, sample, sampleKey), true
-	}
-	return 0, false
-}
-
-func isASCIIName(name string) bool {
-	for index := 0; index < len(name); index++ {
-		if name[index] >= 0x80 {
-			return false
-		}
-	}
-	return true
-}
-
-func isLowerASCIIName(name string) bool {
-	for index := 0; index < len(name); index++ {
-		if name[index] >= 'A' && name[index] <= 'Z' {
-			return false
-		}
-	}
-	return true
-}
-
-func asciiLower(octet byte) byte {
-	if octet >= 'A' && octet <= 'Z' {
-		return octet + ('a' - 'A')
-	}
-	return octet
-}
-
-func compareSourceOmissionsWithKeys(left catalog.SourceOmission, leftKey string, right catalog.SourceOmission, rightKey string) int {
-	if order := cmp.Compare(leftKey, rightKey); order != 0 {
-		return order
-	}
-	if order := cmp.Compare(left.Name, right.Name); order != 0 {
-		return order
-	}
-	return cmp.Compare(left.Reason, right.Reason)
-}
-
-func compareSourceOmissions(left, right catalog.SourceOmission) int {
-	return compareSourceOmissionsWithKeys(left, catalog.SiblingNameKey(left.Name), right, catalog.SiblingNameKey(right.Name))
+	result.samples = samples
 }
 
 // A denied child must not hide readable siblings. Permission fixes take effect
@@ -181,58 +90,44 @@ func (source *SelectedCatalogSource) newScanOmissionReporter(
 		return nil
 	}
 	var once sync.Once
-	return catalog.ScanOmissionReporterFunc(func(additionalCount uint64, additionalSamples []catalog.SourceOmission) {
+	return catalog.ScanOmissionReporterFunc(func(collisionCount uint64, collisions []catalog.SourceOmission) {
 		once.Do(func() {
-			totalCount := initial.count + additionalCount
-			if totalCount == 0 {
+			initial.count += collisionCount
+			if initial.count == 0 {
 				return
 			}
-			merged := make([]sampledOmission, 0, len(initial.samples)+len(additionalSamples))
-			for index, sample := range initial.samples {
-				var audit sourceEntryAudit
-				if index < len(initial.audits) {
-					audit = initial.audits[index]
+			if collisionCount > 0 {
+				// Admission bounds its examples independently of the collision count.
+				initial.countReason(catalog.SourceOmissionNameCollision, collisionCount)
+				for _, collision := range collisions {
+					initial.retainSample(collision, sourceEntryAudit{})
 				}
-				merged = append(merged, sampledOmission{omission: sample, audit: audit})
 			}
-			for _, sample := range additionalSamples {
-				merged = append(merged, sampledOmission{omission: sample})
-			}
-			// Both inputs are bounded and ordered by name, but they come from different
-			// stages (enumeration and sibling admission), so merge them into one name
-			// order before keeping the first MaxSourceOmissionSamples.
-			for index := range merged {
-				merged[index].key = catalog.SiblingNameKey(merged[index].omission.Name)
-			}
-			slices.SortStableFunc(merged, func(left, right sampledOmission) int {
-				return compareSourceOmissionsWithKeys(left.omission, left.key, right.omission, right.key)
-			})
-			merged = merged[:min(len(merged), catalog.MaxSourceOmissionSamples)]
-			samples := make([]catalog.SourceOmission, 0, len(merged))
-			for _, item := range merged {
-				samples = append(samples, item.omission)
-			}
-			for index, item := range merged {
-				sample, audit := item.omission, item.audit
-				source.traceCatalogOmission(request, parent, sample, audit, uint64(index+1))
-			}
-			source.traceCatalogOmissionSummary(request, totalCount)
-			source.observeCatalogOmissions(request, directoryPath, catalogOmissions{
-				count:   totalCount,
-				samples: samples,
-			})
+			source.publishCatalogOmissions(request, parent, directoryPath, initial)
 		})
 	})
 }
 
-func (source *SelectedCatalogSource) observeCatalogOmissions(request catalog.ScanRequest, path string, result catalogOmissions) {
-	if source.omissions == nil || result.count == 0 {
+func (source *SelectedCatalogSource) publishCatalogOmissions(
+	request catalog.ScanRequest, parent sourceLocation, path string, result catalogOmissions,
+) {
+	if source.diagnostics.Enabled() {
+		for _, sample := range result.samples {
+			source.traceCatalogOmission(request, parent, sample.omission, sample.audit)
+		}
+		source.traceCatalogOmissionSummary(request, result)
+	}
+	if source.omissions == nil {
 		return
+	}
+	samples := make([]catalog.SourceOmission, len(result.samples))
+	for i, sample := range result.samples {
+		samples[i] = sample.omission
 	}
 	directory, _ := request.Directory.DirectoryID()
 	source.omissions.ObserveSourceOmissions(catalog.SourceOmissions{
 		Directory: directory, Generation: request.Generation, Attempt: request.AttemptID,
-		DirectoryPath: path, Count: result.count, Samples: result.samples,
+		DirectoryPath: path, Count: result.count, ReasonCounts: result.reasons, Samples: samples,
 	})
 }
 
@@ -246,11 +141,8 @@ func catalogScanCorrelation(request catalog.ScanRequest) diag.Fields {
 }
 
 func (source *SelectedCatalogSource) traceCatalogOmission(
-	request catalog.ScanRequest, parent sourceLocation, omission catalog.SourceOmission, audit sourceEntryAudit, count uint64,
+	request catalog.ScanRequest, parent sourceLocation, omission catalog.SourceOmission, audit sourceEntryAudit,
 ) {
-	if !source.diagnostics.Enabled() || count > catalog.MaxSourceOmissionSamples {
-		return
-	}
 	fields := diag.Fields{
 		"root_slot":     diag.Uint(uint64(parent.RootSlot())),
 		"relative_path": diag.Text(filepath.ToSlash(filepath.Join(parent.RelativePath(), omission.Name))),
@@ -362,13 +254,11 @@ func diagnosticErrorCause(err error) string {
 	return err.Error()
 }
 
-func (source *SelectedCatalogSource) traceCatalogOmissionSummary(request catalog.ScanRequest, count uint64) {
-	if count == 0 || !source.diagnostics.Enabled() {
-		return
-	}
-	samples := min(count, catalog.MaxSourceOmissionSamples)
+func (source *SelectedCatalogSource) traceCatalogOmissionSummary(request catalog.ScanRequest, result catalogOmissions) {
+	sampled := uint64(len(result.samples))
 	source.diagnostics.Emit(diag.New("catalog_source_omission_summary", diag.Fields{
-		"omitted_entries": diag.Uint(count), "sampled_entries": diag.Uint(samples),
-		"unsampled_entries": diag.Uint(count - samples),
+		"omitted_entries": diag.Uint(result.count), "sampled_entries": diag.Uint(sampled),
+		"unsampled_entries": diag.Uint(result.count - sampled),
+		"reason_counts":     result.reasons.DiagnosticValue(),
 	}).Correlate(catalogScanCorrelation(request)))
 }

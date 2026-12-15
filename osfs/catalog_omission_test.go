@@ -65,7 +65,10 @@ func TestCatalogOmissionsRetainBoundedPathsAndScanCorrelation(t *testing.T) {
 			}
 		case "catalog_source_omission_summary":
 			summaries++
-			if payload.Get("omitted_entries").Uint() != omitted || payload.Get("unsampled_entries").Uint() != 2 {
+			counts := payload.Get("reason_counts").Elements()
+			if payload.Get("omitted_entries").Uint() != omitted || payload.Get("unsampled_entries").Uint() != 2 ||
+				len(counts) != 1 || counts[0].Get("reason").Text() != string(catalog.SourceOmissionSymbolicLink) ||
+				counts[0].Get("count").Uint() != omitted {
 				t.Fatalf("unaccounted omission samples: %+v", payload)
 			}
 		default:

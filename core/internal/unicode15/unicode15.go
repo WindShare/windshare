@@ -6,7 +6,8 @@
 package unicode15
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -134,8 +135,11 @@ func compositionKey(starter, next rune) uint64 {
 	return uint64(starter)*uint64(scalarLimit) + uint64(next)
 }
 
-func combiningClass(scalar rune) uint8 {
-	return normalization().combiningClass[scalar]
+func (tables *normalizationTables) class(scalar rune) uint8 {
+	if scalar < asciiLimit {
+		return 0
+	}
+	return tables.combiningClass[scalar]
 }
 
 func decomposeHangul(scalar rune) ([3]rune, int) {
@@ -152,11 +156,14 @@ func decomposeHangul(scalar rune) ([3]rune, int) {
 	return [3]rune{leading, vowel, hangulTrailingBase + rune(trailing)}, 3
 }
 
-func compose(starter, next rune) (rune, bool) {
+func (tables *normalizationTables) compose(starter, next rune) (rune, bool) {
+	if starter < asciiLimit && next < asciiLimit {
+		return 0, false
+	}
 	if composite, ok := composeHangul(starter, next); ok {
 		return composite, true
 	}
-	composite, ok := normalization().compositions[compositionKey(starter, next)]
+	composite, ok := tables.compositions[compositionKey(starter, next)]
 	return composite, ok
 }
 
@@ -176,21 +183,23 @@ func composeHangul(starter, next rune) (rune, bool) {
 	return 0, false
 }
 
-func composeSegment(segment []rune) []rune {
+func (tables *normalizationTables) composeSegment(segment []rune) []rune {
 	if len(segment) <= 1 {
 		return segment
 	}
-	sort.SliceStable(segment, func(left, right int) bool {
-		return combiningClass(segment[left]) < combiningClass(segment[right])
+	slices.SortStableFunc(segment, func(left, right rune) int {
+		return cmp.Compare(tables.class(left), tables.class(right))
 	})
-	result := make([]rune, 0, len(segment))
+	// Composition can only shrink a segment, so writes never overtake the
+	// current scalar and the caller can reuse the same scratch space.
+	result := segment[:0]
 	starterPosition := -1
 	var starter rune
 	var lastClass uint8
 	for _, scalar := range segment {
-		scalarClass := combiningClass(scalar)
+		scalarClass := tables.class(scalar)
 		if starterPosition >= 0 && (lastClass < scalarClass || lastClass == 0) {
-			if composite, composed := compose(starter, scalar); composed {
+			if composite, composed := tables.compose(starter, scalar); composed {
 				result[starterPosition] = composite
 				starter = composite
 				continue
@@ -223,36 +232,28 @@ func NormalizeNFC(value string) string {
 		output = append(output, scalars...)
 	}
 	accept := func(scalar rune) {
-		scalarClass := tables.combiningClass[scalar]
+		scalarClass := tables.class(scalar)
 		if scalarClass != 0 {
 			segment = append(segment, scalar)
 			return
 		}
-		if len(segment) == 0 {
-			segment = append(segment, scalar)
-			return
-		}
-		if len(segment) == 1 && tables.combiningClass[segment[0]] == 0 {
-			if composite, ok := compose(segment[0], scalar); ok {
+		// A fully composed segment can still join the next starter (Hangul).
+		segment = tables.composeSegment(segment)
+		if len(segment) == 1 && tables.class(segment[0]) == 0 {
+			if composite, ok := tables.compose(segment[0], scalar); ok {
 				segment[0] = composite
-			} else {
-				emit(segment)
-				segment[0] = scalar
-			}
-			return
-		}
-		normalized := composeSegment(segment)
-		if len(normalized) == 1 && tables.combiningClass[normalized[0]] == 0 {
-			if composite, ok := compose(normalized[0], scalar); ok {
-				segment = append(segment[:0], composite)
 				return
 			}
 		}
-		emit(normalized)
+		emit(segment)
 		segment = append(segment[:0], scalar)
 	}
 
 	for _, scalar := range value {
+		if scalar < asciiLimit {
+			accept(scalar)
+			continue
+		}
 		if hangul, length := decomposeHangul(scalar); length > 0 {
 			for index := range length {
 				accept(hangul[index])
@@ -267,7 +268,7 @@ func NormalizeNFC(value string) string {
 		}
 		accept(scalar)
 	}
-	emit(composeSegment(segment))
+	emit(tables.composeSegment(segment))
 	return string(output)
 }
 

@@ -68,10 +68,33 @@ func (c *Controller) RecordSourceOmissions(summary catalog.SourceOmissions) bool
 	} else {
 		c.omittedCount += summary.Count
 	}
-	if remaining := catalog.MaxSourceOmissionSamples - len(c.omittedSamples); remaining > 0 && len(summary.Samples) > 0 {
-		c.omittedSamples = append(c.omittedSamples, summary.Samples[:min(len(summary.Samples), remaining)]...)
-	}
+	c.addOmissionExamples(summary.Samples)
 	return true
+}
+
+// Short previews read only the beginning of this slice. Keep the first example
+// of each cause ahead of repeats, including causes found in later directories.
+func (c *Controller) addOmissionExamples(samples []catalog.SourceOmission) {
+	seen := make(map[catalog.SourceOmissionReason]bool)
+	for _, sample := range c.omittedSamples {
+		seen[sample.Reason] = true
+	}
+	for _, sample := range samples {
+		if seen[sample.Reason] {
+			if len(c.omittedSamples) < catalog.MaxSourceOmissionSamples {
+				c.omittedSamples = append(c.omittedSamples, sample)
+			}
+			continue
+		}
+		if len(seen) == catalog.MaxSourceOmissionSamples {
+			break
+		}
+		if len(c.omittedSamples) == catalog.MaxSourceOmissionSamples {
+			c.omittedSamples = c.omittedSamples[:catalog.MaxSourceOmissionSamples-1]
+		}
+		c.omittedSamples = slices.Insert(c.omittedSamples, len(seen), sample)
+		seen[sample.Reason] = true
+	}
 }
 
 // SourceOmissions returns the authoritative omission summary when any item has

@@ -258,3 +258,20 @@ func TestDirectorySorterInPlaceAdmissionReleasesRawNamesAndAllCollidingBatches(t
 		}
 	})
 }
+
+func TestOmissionNameKeyMatchesCanonicalSiblingIdentity(t *testing.T) {
+	// The ypogegrammeni moves after the acute accent during canonicalization,
+	// but folds to a starter that cannot move if folding happens first.
+	for _, raw := range []string{"a\u0345\u0301", "á\u0345", "Straße", "e\u0301", "Ω", "File10"} {
+		canonical, err := CanonicalName(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := (SourceOmission{Name: raw}).NameKey(), SiblingNameKey(canonical); got != want {
+			t.Fatalf("key for %+q=%+q, want %+q", raw, got, want)
+		}
+	}
+	if got := (SourceOmission{Name: "bad\xff"}).NameKey(); got != "bad\xff" {
+		t.Fatalf("invalid bytes lost: %+q", got)
+	}
+}

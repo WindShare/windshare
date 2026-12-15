@@ -2,9 +2,12 @@ package catalog
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/internal/unicode15"
 )
 
@@ -48,6 +51,16 @@ type SourceOmission struct {
 	Reason SourceOmissionReason
 	// Detail explains the rejected spelling or colliding partner, including code points when visually identical.
 	Detail string
+}
+
+// NameKey follows the same canonicalization order as catalog admission, even
+// when diagnostics preserve a pre-NFC spelling. Invalid native byte sequences
+// have no Unicode identity and sort by their original bytes.
+func (o SourceOmission) NameKey() string {
+	if !utf8.ValidString(o.Name) {
+		return o.Name
+	}
+	return siblingCollisionKey(unicode15.NormalizeNFC(o.Name))
 }
 
 func NewSiblingCollisionOmission(name, other string) SourceOmission {
@@ -102,18 +115,18 @@ func formatScalarSpan(scalars []rune) string {
 }
 
 // ScanOmissionReporter publishes the complete omission summary for one
-// directory scan once catalog-level admission and commit succeed. Keeping
-// publication on the source preserves native paths and diagnostic correlation
-// without exposing host filesystem layout to catalog storage.
+// directory scan once admission and commit succeed. Admission contributes
+// the full count of colliding siblings and only a bounded set of examples.
+// Native paths and diagnostic correlation stay with the source.
 type ScanOmissionReporter interface {
-	ReportScanOmissions(additionalCount uint64, additionalSamples []SourceOmission)
+	ReportScanOmissions(collisionCount uint64, collisionSamples []SourceOmission)
 }
 
-type ScanOmissionReporterFunc func(additionalCount uint64, additionalSamples []SourceOmission)
+type ScanOmissionReporterFunc func(collisionCount uint64, collisionSamples []SourceOmission)
 
-func (report ScanOmissionReporterFunc) ReportScanOmissions(additionalCount uint64, additionalSamples []SourceOmission) {
+func (report ScanOmissionReporterFunc) ReportScanOmissions(collisionCount uint64, collisionSamples []SourceOmission) {
 	if report != nil {
-		report(additionalCount, additionalSamples)
+		report(collisionCount, collisionSamples)
 	}
 }
 
@@ -127,7 +140,24 @@ type SourceOmissions struct {
 	Attempt       ScanAttemptID
 	DirectoryPath string
 	Count         uint64
-	Samples       []SourceOmission
+	ReasonCounts  SourceOmissionCounts
+	// Samples cover each reason before filling the remaining slots by name.
+	// Display order within a directory is independent of enumeration order.
+	Samples []SourceOmission
+}
+
+// SourceOmissionCounts covers every skipped child, including unsampled ones.
+type SourceOmissionCounts map[SourceOmissionReason]uint64
+
+func (counts SourceOmissionCounts) DiagnosticValue() diagnostics.Value {
+	values := make([]diagnostics.Value, 0, len(counts))
+	for _, reason := range slices.Sorted(maps.Keys(counts)) {
+		values = append(values, diagnostics.Object(diagnostics.Fields{
+			"reason": diagnostics.Text(string(reason)),
+			"count":  diagnostics.Uint(counts[reason]),
+		}))
+	}
+	return diagnostics.Array(values...)
 }
 
 // Observers must return promptly; presentation must not backpressure discovery.

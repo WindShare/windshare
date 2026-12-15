@@ -149,3 +149,33 @@ func TestControllerFinishReleasesOmittedDirIndexAndFreezesSummary(t *testing.T) 
 		t.Fatalf("terminal omission summary mutated: %+v (ok=%v)", summary, ok)
 	}
 }
+
+func TestOmissionPreviewPrioritizesDistinctReasonsAcrossDirectories(t *testing.T) {
+	collision := catalog.NewSiblingCollisionOmission("A", "a")
+	partner := catalog.NewSiblingCollisionOmission("a", "A")
+	denied := catalog.SourceOmission{Name: "z-important", Reason: catalog.SourceOmissionAccessDenied}
+	for _, later := range []bool{false, true} {
+		controller := NewController()
+		samples := []catalog.SourceOmission{collision, partner}
+		if later {
+			for len(samples) < catalog.MaxSourceOmissionSamples {
+				samples = append(samples, collision)
+			}
+		} else {
+			samples = append(samples, denied)
+		}
+		controller.RecordSourceOmissions(catalog.SourceOmissions{
+			Directory: catalog.DirectoryID{1}, Count: uint64(len(samples)), Samples: samples,
+		})
+		if later {
+			controller.RecordSourceOmissions(catalog.SourceOmissions{
+				Directory: catalog.DirectoryID{2}, Count: 1, Samples: []catalog.SourceOmission{denied},
+			})
+		}
+		preview, ok := controller.SourceOmissions()
+		if !ok || len(preview.Samples) != len(samples) || preview.Samples[0] != collision ||
+			preview.Samples[1] != denied || preview.Samples[2] != partner || samples[1] != partner {
+			t.Fatalf("later=%v preview=%+v source=%+v", later, preview, samples)
+		}
+	}
+}
