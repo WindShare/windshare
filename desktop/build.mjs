@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 const MAX_CARGO_OUTPUT_BYTES = 64 * 1024 * 1024;
 const WINDOWS_BOOTSTRAP = 'windshare-bootstrap';
 const WINDOWS_PROBE = 'windshare-probe';
+const PACKAGE_ASSETS = 'package_assets';
 const HOST_LIBRARY = {
   win32: 'windshare_host.dll', darwin: 'libwindshare_host.dylib', linux: 'libwindshare_host.so',
 };
@@ -13,10 +14,10 @@ const HOST_LIBRARY = {
 function nativeArtifacts(messages) {
   const artifacts = messages.filter(message =>
     message.reason === 'compiler-artifact' && !message.profile.test);
-  function binary(name) {
+  function executableFor(kind, name) {
     const path = artifacts.find(message =>
-      message.target.name === name && message.target.kind.includes('bin'))?.executable;
-    if (!path) throw new Error(`Cargo did not report the ${name} binary`);
+      message.target.name === name && message.target.kind.includes(kind))?.executable;
+    if (!path) throw new Error(`Cargo did not report the ${name} binary (target kind ${kind})`);
     return path;
   }
   const host = artifacts.find(message =>
@@ -27,19 +28,21 @@ function nativeArtifacts(messages) {
   const shell = artifacts.find(message => message.target.name === 'windshare_shell' &&
     message.target.kind.includes('cdylib'))?.filenames?.find(path =>
     path.endsWith('.dll') || path.endsWith('.so'));
-  return { binary, hostDirectory: output, ...(shell ? { shell } : {}) };
+  return { executableFor, hostDirectory: output, ...(shell ? { shell } : {}) };
 }
 
 export function desktopArtifacts(messages) {
-  const { binary, ...artifacts } = nativeArtifacts(messages);
-  return { executable: binary('windshare'), ...artifacts };
+  const { executableFor, ...artifacts } = nativeArtifacts(messages);
+  return { executable: executableFor('bin', 'windshare'), ...artifacts };
 }
 
 export function windowsInstallerArtifacts(messages) {
-  const { binary, hostDirectory, shell } = nativeArtifacts(messages);
+  const { executableFor, hostDirectory, shell } = nativeArtifacts(messages);
   // Read the installer's Go host directly so packaging never replaces the developer's DLL.
   return {
-    executable: binary(WINDOWS_BOOTSTRAP), probe: binary(WINDOWS_PROBE),
+    executable: executableFor('bin', WINDOWS_BOOTSTRAP),
+    probe: executableFor('bin', WINDOWS_PROBE),
+    assetRenderer: executableFor('example', PACKAGE_ASSETS),
     library: join(hostDirectory, HOST_LIBRARY.win32), shell,
   };
 }
@@ -66,7 +69,8 @@ export function buildWindowsPayload(cargo, options, env) {
   // installer's taskbar identity whenever both builds use the same profile.
   const artifacts = windowsInstallerArtifacts(cargoMessages([
     ...cargo, 'build', '-p', 'windshare-desktop', '-p', 'windshare-shell',
-    '--lib', '--bin', WINDOWS_BOOTSTRAP, '--bin', WINDOWS_PROBE, ...args,
+    // A separate cargo run would rebuild shared dependencies with different features.
+    '--lib', '--bin', WINDOWS_BOOTSTRAP, '--bin', WINDOWS_PROBE, '--example', PACKAGE_ASSETS, ...args,
   ], env));
   const runtime = cargoMessages([
     ...cargo, 'rustc', '-p', 'windshare-desktop', '--lib', '--crate-type', 'cdylib', ...args,

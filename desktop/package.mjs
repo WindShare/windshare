@@ -321,15 +321,13 @@ async function packageDesktop(plan) {
       const identityDirectory = join(staging, 'identity');
       await writeWindowsManifests(identityDirectory, windowsTarget.config);
       const isSparseMsix = windows.plan.payloadKind !== 'classic';
-      const assetArgs = [
-        ...cargo.slice(1), 'run', '--manifest-path', join(desktop, 'Cargo.toml'),
-        '--locked', '-p', 'windshare-shell', '--example', 'package_assets', '--',
-        ...(isSparseMsix
-          ? ['--windows-sparse', staging, join(staging, 'Assets')]
-          : ['--windows-classic', staging]),
-      ];
-      const assets = spawnSync(cargo[0], assetArgs, { stdio: 'inherit' });
-      if (assets.error || assets.status !== 0) throw assets.error ?? new Error('Icon rendering failed');
+      const assetArgs = isSparseMsix
+        ? ['--windows-sparse', staging, join(staging, 'Assets')]
+        : ['--windows-classic', staging];
+      const assets = spawnSync(artifacts.assetRenderer, assetArgs, { stdio: 'inherit' });
+      if (assets.error || assets.status !== 0) {
+        throw assets.error ?? new Error(`Windows icon rendering failed (exit ${assets.status ?? assets.signal})`);
+      }
       if (isSparseMsix) {
         await copyFile(
           join(desktop, 'install', 'windows', 'register-identity.ps1'),
