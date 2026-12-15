@@ -1,5 +1,6 @@
 use crate::ConfigFailure;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 #[path = "share_tests.rs"]
@@ -243,25 +244,46 @@ pub struct SourceOmission {
     pub cause: SourceOmissionCause,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+// Counts use the same tags as examples, without the per-collision evidence.
+// Keep known variants in wire-name order for deterministic ties in the desktop summary.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, strum::EnumDiscriminants)]
 #[serde(tag = "reason", rename_all = "snake_case")]
+#[strum_discriminants(name(SourceOmissionReason), derive(Deserialize, PartialOrd, Ord))]
+#[strum_discriminants(serde(rename_all = "snake_case"))]
+#[cfg_attr(test, strum_discriminants(derive(strum::VariantArray)))]
 pub enum SourceOmissionCause {
     AccessDenied,
+    CloudPlaceholder,
     NameCollision {
         conflict_kind: SiblingConflictKind,
         #[serde(flatten)]
         members: CollisionMembers,
     },
+    NativePathTooLong,
     PathTooDeep,
     PathTooLong,
-    NativePathTooLong,
-    UnrepresentableName,
-    CloudPlaceholder,
-    SymbolicLink,
     ReparsePoint,
     SpecialFile,
+    SymbolicLink,
+    UnrepresentableName,
     #[serde(other)]
+    #[strum_discriminants(serde(other))]
     Unknown,
+}
+
+impl SourceOmissionCause {
+    pub fn reason(&self) -> SourceOmissionReason {
+        self.into()
+    }
+}
+
+impl SourceOmissionReason {
+    pub const fn is_path_limit(self) -> bool {
+        matches!(
+            self,
+            Self::PathTooDeep | Self::PathTooLong | Self::NativePathTooLong
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -312,7 +334,8 @@ impl TryFrom<CollisionPreview> for CollisionMembers {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SourceOmissions {
     pub count: u64,
-    pub reason_counts: std::collections::BTreeMap<String, u64>,
+    #[serde(deserialize_with = "deserialize_reason_counts")]
+    pub reason_counts: BTreeMap<SourceOmissionReason, u64>,
     pub remaining_count: u64,
     #[serde(default)]
     pub preview: Vec<SourceOmission>,
@@ -322,10 +345,40 @@ impl SourceOmissions {
     /// The preview can be full of access failures while a shorter path would
     /// still recover other entries in the share.
     pub fn has_path_limit(&self) -> bool {
-        ["path_too_deep", "path_too_long", "native_path_too_long"]
+        self.reason_counts
             .iter()
-            .any(|key| self.reason_counts.get(*key).is_some_and(|&count| count > 0))
+            .any(|(reason, &count)| count > 0 && reason.is_path_limit())
     }
+}
+
+fn deserialize_reason_counts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<SourceOmissionReason, u64>, D::Error> {
+    struct Counts;
+
+    impl<'de> serde::de::Visitor<'de> for Counts {
+        type Value = BTreeMap<SourceOmissionReason, u64>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("skipped item counts by reason")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            // Several distinct wire keys may decode to Unknown. A normal map
+            // insert would silently replace all but the last count.
+            let mut counts = Self::Value::new();
+            while let Some((reason, count)) = map.next_entry()? {
+                let total = counts.entry(reason).or_default();
+                *total = total.saturating_add(count);
+            }
+            Ok(counts)
+        }
+    }
+
+    deserializer.deserialize_map(Counts)
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

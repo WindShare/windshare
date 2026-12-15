@@ -5,7 +5,7 @@ use super::{
 use std::{borrow::Cow, fmt::Write as _};
 use windshare_host::{
     CollisionMembers, SiblingConflictKind, SourceOmission, SourceOmissionCause as Cause,
-    SourceOmissions,
+    SourceOmissionReason as Reason, SourceOmissions,
 };
 
 pub struct OmissionSummary {
@@ -20,22 +20,6 @@ fn preview_groups(omissions: &SourceOmissions) -> impl Iterator<Item = &[SourceO
     omissions
         .preview
         .chunk_by(|a, b| !matches!(a.cause, Cause::NameCollision { .. }) && a.cause == b.cause)
-}
-
-const fn reason_key(cause: &Cause) -> &'static str {
-    match cause {
-        Cause::NameCollision { .. } => "name_collision",
-        Cause::AccessDenied => "access_denied",
-        Cause::CloudPlaceholder => "cloud_placeholder",
-        Cause::SymbolicLink => "symbolic_link",
-        Cause::ReparsePoint => "reparse_point",
-        Cause::SpecialFile => "special_file",
-        Cause::UnrepresentableName => "unrepresentable_name",
-        Cause::PathTooDeep => "path_too_deep",
-        Cause::PathTooLong => "path_too_long",
-        Cause::NativePathTooLong => "native_path_too_long",
-        Cause::Unknown => "unknown",
-    }
 }
 
 fn display_name(example: &SourceOmission) -> Cow<'_, str> {
@@ -79,10 +63,10 @@ impl Language {
         }
     }
 
-    fn reason_count(self, key: &str, count: u64) -> String {
-        let label = self.omission_reason_label(key);
+    fn reason_count(self, reason: Reason, count: u64) -> String {
+        let label = self.omission_reason_label(reason);
         match self {
-            Self::English if key == "name_collision" => format!("{label} ({count} items)"),
+            Self::English if reason == Reason::NameCollision => format!("{label} ({count} items)"),
             Self::English => format!("{label} ({count})"),
             Self::SimplifiedChinese => format!("{label} {count} 项"),
         }
@@ -92,18 +76,18 @@ impl Language {
         let mut heading = self.omission_total(omissions.count);
         // A large category can be absent from both repair slots. Give it
         // space without replacing either name or re-ranking the examples.
-        if let Some((key, &count)) = omissions
+        if let Some((&reason, &count)) = omissions
             .reason_counts
             .iter()
-            .filter(|(key, _)| {
+            .filter(|(reason, _)| {
                 omissions
                     .preview
                     .iter()
-                    .all(|item| reason_key(&item.cause) != *key)
+                    .all(|item| item.cause.reason() != **reason)
             })
             .max_by_key(|(_, count)| *count)
         {
-            let _ = write!(heading, " · {}", self.reason_count(key, count));
+            let _ = write!(heading, " · {}", self.reason_count(reason, count));
         }
         let examples = preview_groups(omissions)
             .map(|items| self.preview_label(items, omissions))
@@ -137,19 +121,19 @@ impl Language {
                 },
             };
         }
-        let key = reason_key(&first.cause);
+        let reason = first.cause.reason();
         let names = items
             .iter()
             .map(display_name)
             .collect::<Vec<_>>()
             .join(self.omission_separator());
         let label = if omissions.reason_counts.len() > 1
-            && let Some(&count) = omissions.reason_counts.get(key)
+            && let Some(&count) = omissions.reason_counts.get(&reason)
             && count > items.len() as u64
         {
-            Cow::Owned(self.reason_count(key, count))
+            Cow::Owned(self.reason_count(reason, count))
         } else {
-            Cow::Borrowed(self.omission_reason_label(key))
+            Cow::Borrowed(self.omission_reason_label(reason))
         };
         format!("{label} · {names}")
     }
@@ -159,7 +143,7 @@ impl Language {
         let mut counts: Vec<_> = omissions.reason_counts.iter().collect();
         counts.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
         let mut prefix = " · ";
-        for (reason, &count) in counts {
+        for (&reason, &count) in counts {
             let _ = write!(text, "{prefix}{}", self.reason_count(reason, count));
             prefix = self.omission_separator();
         }
@@ -177,7 +161,7 @@ impl Language {
                 cause => write!(
                     text,
                     "\n{} · {name}",
-                    self.omission_reason_label(reason_key(cause))
+                    self.omission_reason_label(cause.reason())
                 ),
             };
         }
@@ -241,19 +225,19 @@ impl Language {
         }
     }
 
-    pub(super) fn omission_reason_label(self, reason: &str) -> &'static str {
+    pub(super) const fn omission_reason_label(self, reason: Reason) -> &'static str {
         let (en, zh) = match reason {
-            "access_denied" => ("access denied", "无访问权限"),
-            "cloud_placeholder" => ("cloud-only", "仅存云端"),
-            "symbolic_link" => ("symbolic link", "符号链接"),
-            "reparse_point" => ("reparse point", "重解析点"),
-            "special_file" => ("special file", "特殊文件"),
-            "unrepresentable_name" => ("unsupported name", "名称不受支持"),
-            "name_collision" => ("name conflict", "名称冲突"),
-            "path_too_deep" => ("nested too deep", "目录层级过深"),
-            "path_too_long" => ("path too long", "路径过长"),
-            "native_path_too_long" => ("local path too long", "本地路径过长"),
-            _ => ("unavailable", "暂不可用"),
+            Reason::AccessDenied => ("access denied", "无访问权限"),
+            Reason::CloudPlaceholder => ("cloud-only", "仅存云端"),
+            Reason::SymbolicLink => ("symbolic link", "符号链接"),
+            Reason::ReparsePoint => ("reparse point", "重解析点"),
+            Reason::SpecialFile => ("special file", "特殊文件"),
+            Reason::UnrepresentableName => ("unsupported name", "名称不受支持"),
+            Reason::NameCollision => ("name conflict", "名称冲突"),
+            Reason::PathTooDeep => ("nested too deep", "目录层级过深"),
+            Reason::PathTooLong => ("path too long", "路径过长"),
+            Reason::NativePathTooLong => ("local path too long", "本地路径过长"),
+            Reason::Unknown => ("unavailable", "暂不可用"),
         };
         match self {
             Self::English => en,

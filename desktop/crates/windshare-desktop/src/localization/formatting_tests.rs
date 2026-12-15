@@ -1,7 +1,7 @@
 use super::*;
 use windshare_host::{
     ConfigAccessOp, ConfigFailure, ConfigFailureKind, ConfigFailureReason, ConfigPathOrigin,
-    Failure, SelectionCollision, SourceInvalidName,
+    Failure, SelectionCollision, SourceInvalidName, SourceOmissionReason as Reason,
 };
 
 #[test]
@@ -860,11 +860,7 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
     let omissions = windshare_host::SourceOmissions {
         count: 2,
         remaining_count: 0,
-        reason_counts: [
-            ("unrepresentable_name".into(), 1),
-            ("symbolic_link".into(), 1),
-        ]
-        .into(),
+        reason_counts: [(Reason::UnrepresentableName, 1), (Reason::SymbolicLink, 1)].into(),
         preview: vec![
             windshare_host::SourceOmission {
                 parent_hint: String::new(),
@@ -894,10 +890,10 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 #[test]
 fn path_omission_reasons_are_distinct_in_each_language() {
     for locale in [Language::English, Language::SimplifiedChinese] {
-        let fallback = locale.omission_reason_label("unknown");
-        let depth = locale.omission_reason_label("path_too_deep");
-        let length = locale.omission_reason_label("path_too_long");
-        let native = locale.omission_reason_label("native_path_too_long");
+        let fallback = locale.omission_reason_label(Reason::Unknown);
+        let depth = locale.omission_reason_label(Reason::PathTooDeep);
+        let length = locale.omission_reason_label(Reason::PathTooLong);
+        let native = locale.omission_reason_label(Reason::NativePathTooLong);
         assert_ne!(native, length);
         assert_ne!(native, fallback);
         assert_ne!(depth, fallback);

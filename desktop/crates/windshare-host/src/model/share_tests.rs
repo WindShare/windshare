@@ -1,4 +1,7 @@
-use super::{CollisionMembers, Share, SiblingConflictKind, SourceOmission, SourceOmissionCause};
+use super::{
+    CollisionMembers, Share, SiblingConflictKind, SourceOmission, SourceOmissionCause,
+    SourceOmissionReason as Reason, SourceOmissions,
+};
 
 #[test]
 fn omission_counts_include_unlisted_entries_and_both_collision_members() {
@@ -20,7 +23,7 @@ fn omission_counts_include_unlisted_entries_and_both_collision_members() {
     .unwrap();
     let omissions = sharing_with_omissions.omissions.unwrap();
     assert_eq!(omissions.count, 5);
-    assert_eq!(omissions.reason_counts["cloud_placeholder"], 3);
+    assert_eq!(omissions.reason_counts[&Reason::CloudPlaceholder], 3);
     assert_eq!(omissions.preview.len(), 2);
     assert_eq!(
         omissions.preview[0].cause,
@@ -35,7 +38,7 @@ fn omission_counts_include_unlisted_entries_and_both_collision_members() {
 
 #[test]
 fn share_preview_preserves_path_context_and_unicode_conflict_kind() {
-    let omissions: super::SourceOmissions = serde_json::from_value(serde_json::json!({
+    let omissions: SourceOmissions = serde_json::from_value(serde_json::json!({
         "count": 3, "remaining_count": 0,
         "reason_counts": {"name_collision": 2, "path_too_deep": 1},
         "preview": [
@@ -84,10 +87,14 @@ fn collision_preview_requires_the_partner_spelling() {
 
 #[test]
 fn path_recovery_survives_a_full_access_denied_preview() {
-    for reason in ["path_too_deep", "path_too_long", "native_path_too_long"] {
-        let mut omissions: super::SourceOmissions = serde_json::from_value(serde_json::json!({
+    for (tag, reason) in [
+        ("path_too_deep", Reason::PathTooDeep),
+        ("path_too_long", Reason::PathTooLong),
+        ("native_path_too_long", Reason::NativePathTooLong),
+    ] {
+        let mut omissions: SourceOmissions = serde_json::from_value(serde_json::json!({
             "count": 3, "remaining_count": 1,
-            "reason_counts": { "access_denied": 2, (reason): 1 },
+            "reason_counts": { "access_denied": 2, (tag): 1 },
             "preview": [
                 { "name": "contracts", "reason": "access_denied" },
                 { "name": "finance", "reason": "access_denied" }
@@ -95,7 +102,58 @@ fn path_recovery_survives_a_full_access_denied_preview() {
         }))
         .unwrap();
         assert!(omissions.has_path_limit());
-        omissions.reason_counts.remove(reason);
+        omissions.reason_counts.remove(&reason);
         assert!(!omissions.has_path_limit());
     }
+}
+
+#[test]
+fn unknown_reasons_share_a_fallback_without_losing_items_or_the_share() {
+    let share: Share = serde_json::from_str(
+        r#"{
+        "operation_id": "mixed-op", "state": "sharing",
+        "task_id": "engine:1", "url": "https://ws.example/id#key",
+        "omissions": {
+            "count": 9, "remaining_count": 7,
+            "reason_counts": {"future_a": 3, "access_denied": 2, "future_b": 4},
+            "preview": [
+                {"name": "private", "reason": "access_denied"},
+                {"name": "item", "reason": "future_b"}
+            ]
+        }
+    }"#,
+    )
+    .unwrap();
+    let omissions = share.omissions.unwrap();
+    assert_eq!(omissions.preview[1].cause.reason(), Reason::Unknown);
+    assert_eq!(omissions.reason_counts[&Reason::Unknown], 7);
+    assert_eq!(omissions.reason_counts[&Reason::AccessDenied], 2);
+    assert_eq!(
+        omissions.reason_counts.values().sum::<u64>(),
+        omissions.count
+    );
+    assert!(!omissions.has_path_limit());
+}
+
+#[test]
+fn go_reason_counts_match_preview_tags_in_wire_name_order() {
+    let snapshots: Vec<SourceOmissions> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../host/desktop/internal/omissions/testdata/reasons.json"
+    )))
+    .unwrap();
+    let mut reasons = Vec::new();
+    for snapshot in snapshots {
+        let reason = snapshot.preview[0].cause.reason();
+        assert_ne!(reason, Reason::Unknown);
+        assert_eq!(snapshot.reason_counts[&reason], snapshot.count);
+        reasons.push(reason);
+    }
+    // The summary and details both use map order to break equal-count ties.
+    let known: Vec<_> = <Reason as strum::VariantArray>::VARIANTS
+        .iter()
+        .copied()
+        .filter(|reason| *reason != Reason::Unknown)
+        .collect();
+    assert_eq!(reasons, known);
 }
