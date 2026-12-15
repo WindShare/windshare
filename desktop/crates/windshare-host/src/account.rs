@@ -30,7 +30,9 @@ impl AccountView {
             || self.status.account != previous.status.account
             || self.status.credential != previous.status.credential
             || self.busy()
-            || self.operation != previous.operation
+            || self.operation.as_ref().map(|op| &op.id)
+                != previous.operation.as_ref().map(|op| &op.id)
+            || previous.busy()
         {
             return None;
         }
@@ -66,6 +68,33 @@ impl AccountView {
                 self.status.state,
                 AccountState::Denied | AccountState::StorageError
             )
+    }
+
+    // The request records completion once. Later snapshots can withdraw advice
+    // while the same dialog is open, even if intermediate updates were coalesced.
+    pub fn command_feedback<'a>(
+        &'a self,
+        id: &str,
+        receipt: &'a AccountFailure,
+    ) -> Option<&'a AccountFailure> {
+        let current = match &self.operation {
+            Some(AccountOperation {
+                id: owner,
+                outcome: AccountOutcome::Failed { error },
+            }) if owner == id => error,
+            Some(_) => return None,
+            None => receipt,
+        };
+        // A withdrawn suggestion can retire a transient error. A confirmed
+        // effect or a new obstacle to checking it still needs to be shown.
+        if receipt.recovery.is_some()
+            && current.recovery.is_none()
+            && current.issue.same_cause(receipt.issue)
+            && !matches!(receipt.attempt, Some(AccountAttempt::Confirmed(_)))
+        {
+            return None;
+        }
+        Some(current)
     }
 
     pub const fn busy(&self) -> bool {
@@ -294,6 +323,44 @@ impl AccountFailure {
             recovery: None,
             config_failure: None,
         }
+    }
+
+    // A published registration ends onboarding before the local durability
+    // warning is displayed. Only that operation may follow the new selection.
+    pub const fn belongs_to_registration(&self, status: &AccountStatus) -> bool {
+        if self.issue.selection_changed {
+            return false;
+        }
+        if !status.account.is_empty() {
+            return matches!(self.effect, Some(AccountEffect::Applied))
+                && matches!(
+                    self.attempt,
+                    Some(AccountAttempt::Confirmed(
+                        AccountAction::Register | AccountAction::Verify | AccountAction::Resume
+                    ))
+                );
+        }
+        !matches!(self.effect, Some(AccountEffect::Applied))
+            && (!self.offers_registration_lookup()
+                || matches!(status.state, AccountState::StorageError)
+                || matches!(
+                    status.recovery,
+                    Some(AccountRecovery::CheckRegistration | AccountRecovery::ResumeRegistration)
+                ))
+    }
+
+    pub const fn delivered_code(&self) -> bool {
+        !self.issue.selection_changed
+            && matches!(
+                self.attempt,
+                Some(AccountAttempt::Confirmed(
+                    AccountAction::Email | AccountAction::RequestProfileEmail
+                ))
+            )
+            && matches!(
+                self.recovery,
+                Some(AccountRecovery::EnterEmailCode | AccountRecovery::UseSessionCode)
+            )
     }
 
     pub const fn offers_login(&self) -> bool {

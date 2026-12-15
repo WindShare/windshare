@@ -511,3 +511,35 @@ func TestRefreshReceiptPreservesRefusalAndFailedPersistence(t *testing.T) {
 
 func (*controlledAccount) CompleteLogin(context.Context, string) error { return nil }
 func (*controlledAccount) CancelLogin(context.Context, string) error   { return nil }
+
+func TestRegistrationWarningBelongsToTheInstalledDevice(t *testing.T) {
+	selected := account.Snapshot{State: account.Ready, Account: "alice", Credential: "first"}
+	receipt := account.CommandFailure{
+		Attempt: account.Attempt{Operation: account.CommandVerify, Outcome: account.Confirmed},
+		Effect:  account.ChangeApplied,
+		Failure: account.Failure{Code: account.FailureStorage, Storage: account.StorageFailure{Kind: account.StorageDurabilityUncertain}},
+	}
+	op := &AccountOperation{ID: "verify", State: "failed", Error: &AccountFailure{CommandFailure: receipt}}
+	service := &controlledAccount{status: selected}
+	var updates int
+	app := &Application{deps: dependencies{accounts: service, log: func(event string, data any) {
+		if event == "host.account_feedback_changed" && data.(diagnostics.Fields)["operation_id"].Text() == op.ID {
+			updates++
+		}
+	}}, accountView: &AccountView{Account: selected, Operation: op}}
+	app.syncAccountLocked()
+	if app.accountView.Operation != op {
+		t.Fatal("unchanged selection replaced the registration warning")
+	}
+	service.status.Credential = "second"
+	app.syncAccountLocked()
+	changed := app.accountView.Operation
+	if changed.ID != op.ID || !changed.Error.SelectionChanged || changed.Error.Attempt != receipt.Attempt || changed.Error.Effect != account.ChangeApplied {
+		t.Fatalf("registration attached to a replacement: %+v", changed.Error)
+	}
+	service.status = selected
+	app.syncAccountLocked()
+	if app.accountView.Operation != changed || op.Error.CommandFailure != receipt || updates != 1 {
+		t.Fatal("an earlier snapshot changed or its feedback was revived")
+	}
+}

@@ -90,7 +90,7 @@ fn dismissed_registration_surfaces_failure_once_on_account_settings() {
     assert_eq!(state.enter_settings(&failed), Some("account:1"));
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == UNREACHABLE
+        Some(Err(AccountFormError::Command { receipt: ref err, .. })) if err.issue.code == UNREACHABLE
     ));
 
     // Leaving after viewing clears the settled error so it does not resurface.
@@ -137,7 +137,7 @@ fn inline_registration_survives_navigation_round_trip_while_running() {
     assert!(state.inline_feedback(&pending).is_none());
     assert!(matches!(
         state.inline_feedback(&failed),
-        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == RATE_LIMITED
+        Some(Err(AccountFormError::Command { receipt: ref err, .. })) if err.issue.code == RATE_LIMITED
     ));
 }
 
@@ -210,7 +210,7 @@ fn settled_dialog_failure_does_not_resurface_and_preserves_other_overlays() {
     assert_eq!(state.observe_overlay_dismissed(&failed_refresh, true), None);
     assert!(matches!(
         state.inline_feedback(&failed_refresh),
-        Some(Err(AccountFormError::Command(ref err))) if err.issue.code == UNREACHABLE
+        Some(Err(AccountFormError::Command { receipt: ref err, .. })) if err.issue.code == UNREACHABLE
     ));
 }
 
@@ -320,7 +320,10 @@ fn reopening_registration_modal_consumes_unseen_background_failure_once() {
         handoff,
         Some(RegistrationFailureHandoff {
             request_id: "account:10".into(),
-            error: AccountFormError::Command(AccountFailure::new(UNREACHABLE)),
+            error: AccountFormError::Command {
+                id: "account:10".into(),
+                receipt: AccountFailure::new(UNREACHABLE)
+            },
         })
     );
     assert_eq!(state, AccountSettingsState::Idle);

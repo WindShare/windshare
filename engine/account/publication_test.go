@@ -279,6 +279,14 @@ func loginPublicationReceipt(t *testing.T, unreadable bool) CommandFailure {
 }
 
 func TestPublishedVerificationAndRegistrationDoNotRequireAnotherSave(t *testing.T) {
+	delivery, issued := publishedRegistrationReceipts(t)
+	if delivery.Recovery != EnterEmailCode || issued.Effect != ChangeApplied || issued.Recovery != "" || issued.SelectionChanged {
+		t.Fatalf("published verification offered another submission: %+v / %+v", delivery, issued)
+	}
+}
+
+func publishedRegistrationReceipts(t *testing.T) (CommandFailure, CommandFailure) {
+	t.Helper()
 	cfg, issued := accountFixture(t)
 	initial := Record{Issuer: base64.RawURLEncoding.EncodeToString(cfg.Root[:]), SetupSecret: issued.Secret}
 	store := publicationFixture(t, initial)
@@ -297,15 +305,17 @@ func TestPublishedVerificationAndRegistrationDoNotRequireAnotherSave(t *testing.
 	ctx := t.Context()
 	err := s.RequestEmail(ctx, "new@example.test")
 	pending, _ := s.Snapshot()
-	if receipt := ResolveCommandFailure(err, pending); receipt.Recovery != EnterEmailCode || !pending.EmailCodePending {
-		t.Fatalf("delivery not recognized on disk: %+v", receipt)
+	delivery := ResolveCommandFailure(err, pending)
+	if !pending.EmailCodePending {
+		t.Fatalf("delivery not recognized on disk: %+v", delivery)
 	}
 	err = s.VerifyEmail(ctx, "code")
 	active, _ := s.Snapshot()
 	receipt := ResolveCommandFailure(err, active)
-	if receipt.Effect != ChangeApplied || receipt.Recovery != "" || receipt.SelectionChanged || active.State != Ready || active.Recovery != "" || calls != 2 {
+	if active.State != Ready || active.Recovery != "" || calls != 2 {
 		t.Fatalf("published issuance offered another registration: %+v", receipt)
 	}
+	return delivery, receipt
 }
 
 func TestSetupDiscoveryDuringReadbackKeepsFirstLogin(t *testing.T) {

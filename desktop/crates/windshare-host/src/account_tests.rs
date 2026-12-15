@@ -27,7 +27,7 @@ fn account_storage_error_deserializes_and_disables_profile_edits() {
 fn only_a_retired_login_past_its_deadline_reports_expiry() {
     use std::time::{Duration, SystemTime};
 
-    let original: crate::AccountView = serde_json::from_value(serde_json::json!({
+    let mut original: crate::AccountView = serde_json::from_value(serde_json::json!({
         "status": {
             "active": true, "state": "ready", "allowance": "available",
             "account": "account-a", "credential": "device-a",
@@ -49,6 +49,24 @@ fn only_a_retired_login_past_its_deadline_reports_expiry() {
             .expired_login_since(&original, deadline - Duration::from_secs(1))
             .is_none()
     );
+    assert_eq!(
+        current.expired_login_since(&original, deadline),
+        Some(&retired)
+    );
+
+    // The engine withdraws the finish action in the same update as expiry.
+    let mut login = engine_receipts().remove("login").unwrap();
+    original.operation = Some(super::AccountOperation {
+        id: "login".into(),
+        outcome: crate::AccountOutcome::Failed {
+            error: login.clone(),
+        },
+    });
+    login.recovery = None;
+    current.operation = Some(super::AccountOperation {
+        id: "login".into(),
+        outcome: crate::AccountOutcome::Failed { error: login },
+    });
     assert_eq!(
         current.expired_login_since(&original, deadline),
         Some(&retired)
@@ -446,4 +464,69 @@ fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target
             response_issue: Some(Response::Expired)
         }
     );
+}
+
+#[test]
+fn published_deliveries_and_registrations_keep_their_confirmed_effects() {
+    use super::{AccountAction, AccountAttempt, AccountRecovery};
+    let receipts = engine_receipts();
+    for name in ["email_delivery", "email_published"] {
+        let mut sent = receipts[name].clone();
+        assert!(sent.delivered_code());
+        sent.attempt = Some(AccountAttempt::Confirmed(
+            AccountAction::RequestProfileEmail,
+        ));
+        assert!(sent.delivered_code());
+        sent.recovery = Some(AccountRecovery::RequestEmailCode);
+        assert!(!sent.delivered_code());
+    }
+    assert!(!receipts["mistyped_code"].delivered_code());
+    let mut active: super::AccountStatus = serde_json::from_value(serde_json::json!({
+        "state": "ready", "account": "alice", "credential": "device",
+        "active": true, "allowance": "available", "remaining_bytes": 42, "remaining_priority_seconds": 1
+    })).unwrap();
+    assert!(!receipts["registration"].belongs_to_registration(&active));
+    assert!(!receipts["login_published"].belongs_to_registration(&active));
+    let mut applied = receipts["registration_published"].clone();
+    assert!(applied.belongs_to_registration(&active));
+    for action in [AccountAction::Register, AccountAction::Resume] {
+        applied.attempt = Some(AccountAttempt::Confirmed(action));
+        assert!(applied.belongs_to_registration(&active));
+    }
+    applied.issue.selection_changed = true;
+    assert!(!applied.belongs_to_registration(&active));
+    active.account.clear();
+    assert!(!applied.belongs_to_registration(&active));
+}
+
+#[test]
+fn live_feedback_is_scoped_to_the_completed_request() {
+    let receipts = engine_receipts();
+    let delivered = &receipts["email_published"];
+    let mut expired = delivered.clone();
+    expired.recovery = Some(super::AccountRecovery::RequestEmailCode);
+    let mut view: super::AccountView = serde_json::from_value(serde_json::json!({
+        "status": {
+            "state": "email_required", "active": false, "allowance": "stale",
+            "remaining_bytes": 0, "remaining_priority_seconds": 0
+        }
+    }))
+    .unwrap();
+    view.operation = Some(super::AccountOperation {
+        id: "delivery".into(),
+        outcome: crate::AccountOutcome::Failed {
+            error: expired.clone(),
+        },
+    });
+    assert_eq!(view.command_feedback("delivery", delivered), Some(&expired));
+    assert!(view.command_feedback("other", delivered).is_none());
+    assert!(delivered.delivered_code());
+    let incorrect = &receipts["mistyped_code"];
+    let mut retired = incorrect.clone();
+    retired.recovery = None;
+    view.operation = Some(super::AccountOperation {
+        id: "verify".into(),
+        outcome: crate::AccountOutcome::Failed { error: retired },
+    });
+    assert!(view.command_feedback("verify", incorrect).is_none());
 }

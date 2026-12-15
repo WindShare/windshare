@@ -122,10 +122,7 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 			receipt.Recovery = CheckAccount
 		}
 	} else if delivery, ok := errors.AsType[*deliveryFailure](err); ok && !receipt.SelectionChanged {
-		active := current.registrationCodeID
-		if receipt.Attempt.Operation == CommandRequestProfileEmail {
-			active = current.PendingEmail.Challenge.ID
-		}
+		active := current.deliveryID(receipt.Attempt.Operation)
 		switch {
 		case active == "":
 			receipt.Recovery = RequestEmailCode
@@ -159,8 +156,7 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		case CommandRevoke:
 			return RetryRevocation
 		case CommandNickname, CommandConfirmProfileEmail:
-			if op == CommandNickname && current.ProfileReview.Nickname ||
-				op == CommandConfirmProfileEmail && current.ProfileReview.Email {
+			if current.reviewPending(op) {
 				return CheckChange
 			}
 			// The delivery may have been replaced during the outcome check.
@@ -255,4 +251,83 @@ func (s Snapshot) failureRecovery(issue Failure) RecoveryAction {
 		}
 	}
 	return ""
+}
+
+func (s Snapshot) reviewPending(op Operation) bool {
+	return op == CommandNickname && s.ProfileReview.Nickname ||
+		op == CommandConfirmProfileEmail && s.ProfileReview.Email
+}
+
+func (s Snapshot) deliveryID(op Operation) string {
+	switch op {
+	case CommandRequestProfileEmail, CommandConfirmProfileEmail:
+		return s.PendingEmail.Challenge.ID
+	default:
+		return s.registrationCodeID
+	}
+}
+
+// FollowUp projects a completed command onto a later snapshot. Apply it to
+// successive views so replacing a target and then switching back cannot revive
+// earlier advice. The attempt and its effect are facts about the original command.
+func (receipt CommandFailure) FollowUp(previous, current Snapshot) CommandFailure {
+	if receipt.SelectionChanged {
+		return receipt
+	}
+	if previous.Account != current.Account || previous.Credential != current.Credential {
+		receipt.SelectionChanged = true
+		receipt.Recovery = CheckAccount
+		return receipt
+	}
+	op := receipt.Attempt.Operation
+	switch receipt.Recovery {
+	case FinishLogin:
+		if current.PendingLogin.ID == "" || previous.PendingLogin.ID != current.PendingLogin.ID {
+			receipt.Recovery = ""
+		}
+	case EnterEmailCode, UseSessionCode, RequestEmailCode, CheckDelivery:
+		receipt.Recovery = receipt.deliveryFollowUp(previous, current)
+	case CheckChange:
+		if !current.reviewPending(op) {
+			receipt.Recovery = ""
+			if current.State == Denied || current.State == StorageError {
+				// A shared renewal can finish after the original outcome check.
+				// Explain why the unresolved edit can no longer be checked.
+				receipt.Failure = current.Failure
+				receipt.Recovery = current.Recovery
+			}
+		}
+	case CheckRegistration, ResumeRegistration:
+		if current.Recovery != CheckRegistration && current.Recovery != ResumeRegistration {
+			receipt.Recovery = ""
+		} else {
+			receipt.Recovery = current.Recovery
+		}
+	case WaitForRetry:
+		if current.Recovery != WaitForRetry || !current.Failure.sameCause(receipt.Failure) {
+			receipt.Recovery = ""
+		}
+	}
+	return receipt
+}
+
+func (receipt CommandFailure) deliveryFollowUp(previous, current Snapshot) RecoveryAction {
+	op := receipt.Attempt.Operation
+	if op == CommandRequestProfileEmail || op == CommandConfirmProfileEmail {
+		if current.State == Denied || current.State == StorageError {
+			return ""
+		}
+	} else if current.Recovery != EnterEmailCode && current.Recovery != RequestEmailCode {
+		return ""
+	}
+	active := current.deliveryID(op)
+	if active != previous.deliveryID(op) {
+		// Only expiration of our own confirmed delivery calls for another
+		// email. A replacement belongs to the new workflow.
+		if active == "" && receipt.Attempt.Outcome == Confirmed {
+			return RequestEmailCode
+		}
+		return ""
+	}
+	return receipt.Recovery
 }

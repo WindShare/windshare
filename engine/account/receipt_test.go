@@ -207,6 +207,7 @@ func TestAccountFailureReceipts(t *testing.T) {
 	got["password_revoked"] = passwordRevokedReceipt(t)
 	got["login_published"] = loginPublicationReceipt(t, false)
 	got["login_unconfirmed"] = loginPublicationReceipt(t, true)
+	got["email_published"], got["registration_published"] = publishedRegistrationReceipts(t)
 	wire, err := json.Marshal(got)
 	if err != nil {
 		t.Fatal(err)

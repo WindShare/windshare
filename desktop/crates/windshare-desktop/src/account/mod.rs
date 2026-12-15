@@ -211,12 +211,16 @@ pub enum AccountFormError {
         action: AccountAction,
         error: AccountSubmissionError,
     },
-    Command(AccountFailure),
+    Command {
+        id: String,
+        receipt: AccountFailure,
+    },
 }
 
 impl AccountFormError {
     fn for_request(model: &Model, tracked: &str) -> Option<Self> {
-        let error = match &model.account_request {
+        let view = model.account.as_ref()?;
+        match &model.account_request {
             AccountRequest::Rejected { id, action, error } if id == tracked => {
                 Some(Self::Submission {
                     action: *action,
@@ -224,30 +228,13 @@ impl AccountFormError {
                 })
             }
             AccountRequest::Failed { id, error } if id == tracked => {
-                Some(Self::Command(error.clone()))
+                let receipt = view.command_feedback(id, error)?;
+                Some(Self::Command {
+                    id: id.clone(),
+                    receipt: receipt.clone(),
+                })
             }
             _ => None,
-        }?;
-        error.applies_to(model.account.as_ref()?).then_some(error)
-    }
-
-    // A newer delivery may supersede a previously suggested lookup before
-    // a background result is displayed, or while its dialog is still open.
-    fn applies_to(&self, view: &AccountView) -> bool {
-        match self {
-            Self::Command(receipt) if receipt.issue.selection_changed => true,
-            Self::Command(receipt) if receipt.recovery == Some(AccountRecovery::FinishLogin) => {
-                view.status.pending_login.is_some()
-            }
-            Self::Command(receipt) if receipt.recovery == Some(AccountRecovery::EnterEmailCode) => {
-                view.status.pending_email.is_some()
-                    || EmailPurpose::<()>::Registration.has_code(view)
-            }
-            Self::Command(receipt) if receipt.offers_registration_lookup() => {
-                RegistrationIntent::for_view(view).is_lookup()
-                    || view.status.state == AccountState::StorageError
-            }
-            _ => true,
         }
     }
 }
@@ -331,15 +318,16 @@ impl AccountSettingsState {
         }
     }
 
-    fn unseen_registration_failure(id: &str, model: &Model) -> Option<AccountFormError> {
-        let onboarding = model
-            .account
-            .as_ref()
-            .is_some_and(|view| view.status.account.is_empty());
-        if !onboarding {
-            return None;
-        }
-        AccountFormError::for_request(model, id)
+    fn registration_feedback(id: &str, model: &Model) -> Option<AccountFormError> {
+        let view = model.account.as_ref()?;
+        let error = AccountFormError::for_request(model, id)?;
+        let visible = match &error {
+            AccountFormError::Command { receipt, .. } => {
+                receipt.belongs_to_registration(&view.status)
+            }
+            _ => view.status.account.is_empty(),
+        };
+        visible.then_some(error)
     }
 
     /// Reconciles settings/background state before opening an account modal.
@@ -358,7 +346,7 @@ impl AccountSettingsState {
         ) {
             return match std::mem::take(self) {
                 Self::BackgroundRegistration(request_id) => {
-                    Self::unseen_registration_failure(&request_id, model)
+                    Self::registration_feedback(&request_id, model)
                         .map(|error| RegistrationFailureHandoff { request_id, error })
                 }
                 _ => None,
@@ -368,7 +356,7 @@ impl AccountSettingsState {
             self,
             Self::BackgroundRegistration(id)
                 if model.in_flight_registration_id() == Some(id.as_str())
-                    || Self::unseen_registration_failure(id, model).is_some()
+                    || Self::registration_feedback(id, model).is_some()
         );
         if !retain {
             *self = Self::Idle;
@@ -409,7 +397,7 @@ impl AccountSettingsState {
             return None;
         }
         if let Self::BackgroundRegistration(id) = std::mem::take(self)
-            && Self::unseen_registration_failure(&id, model).is_some()
+            && Self::registration_feedback(&id, model).is_some()
         {
             *self = Self::Registration(id);
             return self.tracked_id();
@@ -436,7 +424,7 @@ impl AccountSettingsState {
     pub fn inline_feedback(&self, model: &Model) -> Option<Result<Text, AccountFormError>> {
         let view = model.account.as_ref()?;
         let tracked = match (self, view.status.account.is_empty()) {
-            (Self::Registration(id), true) => id.as_str(),
+            (Self::Registration(id), _) => return Self::registration_feedback(id, model).map(Err),
             // A refresh can finish while another process replaces this login.
             // Its receipt remains valid only on the original account card.
             (

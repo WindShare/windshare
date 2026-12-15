@@ -191,6 +191,27 @@ func commandRetryLocal(issue account.CommandFailure, scheduled string, completed
 	return ""
 }
 
+// Published snapshots can still be in use by a subscriber. Only replace the
+// operation when the advice actually changes, leaving those snapshots intact.
+func (op *AccountOperation) followUp(previous, current account.Snapshot, scheduled string) *AccountOperation {
+	if op == nil || op.Error == nil {
+		return op
+	}
+	next := *op.Error
+	next.CommandFailure = next.FollowUp(previous, current)
+	if next.Recovery == account.WaitForRetry {
+		next.RetryLocal = scheduled
+	} else if next.Recovery != account.RetryLater {
+		next.RetryLocal = ""
+	}
+	if next == *op.Error {
+		return op
+	}
+	updated := *op
+	updated.Error = &next
+	return &updated
+}
+
 func (a *Application) syncAccountLocked() <-chan struct{} {
 	status, changed := a.deps.accounts.Snapshot()
 	view := *a.accountView
@@ -216,6 +237,16 @@ func (a *Application) syncAccountLocked() <-chan struct{} {
 		if view.ConfigFailure == nil {
 			view.StoragePath = status.Failure.Storage.Path
 		}
+	}
+	if updated := view.Operation.followUp(a.accountView.Account, status, view.RetryLocal); updated != view.Operation {
+		fields := diagnostics.Fields{
+			"operation_id":      diagnostics.Text(updated.ID),
+			"previous_recovery": diagnostics.Text(string(view.Operation.Error.Recovery)),
+			"account_state":     diagnostics.Text(string(status.State)),
+		}
+		updated.Error.AddDiagnosticFields(fields)
+		a.deps.log("host.account_feedback_changed", fields)
+		view.Operation = updated
 	}
 	view.Account.StorageErr = nil
 	a.accountView = &view

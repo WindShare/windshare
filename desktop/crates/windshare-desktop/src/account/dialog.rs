@@ -15,7 +15,7 @@ use gpui::{
     Subscription, Window,
 };
 use std::time::Duration;
-use windshare_host::{AccountCommand, AccountRecovery, AccountRequest, AccountView};
+use windshare_host::{AccountCommand, AccountRequest, AccountView};
 use windshare_ui::{Input, InputEvent};
 
 #[derive(Clone)]
@@ -513,36 +513,13 @@ impl AccountDialog {
         let mut completed_toast = None;
         let switched = self.target_changed(view);
         if let Some(previous) = &previous_model.account {
-            self.reconcile_feedback(previous, view, cx);
+            self.reconcile_feedback(previous, model, view, cx);
         }
         let tracked = self.in_flight_id.as_deref();
         match &model.account_request {
-            AccountRequest::Failed { id, error } if tracked == Some(id.as_str()) => {
+            AccountRequest::Failed { id, .. } if tracked == Some(id.as_str()) => {
                 self.in_flight_id = None;
-                let mut receipt = error.clone();
-                receipt.issue.selection_changed |= switched
-                    || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
-                if receipt.ends_edit() {
-                    self.leave_editor(cx);
-                }
-                if !receipt.issue.selection_changed
-                    && receipt.recovery == Some(AccountRecovery::FinishLogin)
-                    && view.status.pending_login.is_some()
-                {
-                    self.page = AccountScreen::PendingLogin;
-                    self.clear_secrets(cx);
-                } else if receipt.offers_registration_lookup()
-                    && RegistrationIntent::for_view(view).is_lookup()
-                {
-                    self.page = AccountScreen::Registration;
-                    self.clear_secrets(cx);
-                } else if receipt.recovery == Some(AccountRecovery::UseSessionCode)
-                    && let AccountScreen::Email(purpose, step) = &mut self.page
-                {
-                    *step = purpose.step(view);
-                    self.code.update(cx, |input, cx| input.set_value("", cx));
-                }
-                self.feedback = Some(Err(AccountFormError::Command(receipt)));
+                self.show_failure(model, id, view, switched, cx);
             }
             _ if switched => {
                 // The new selection may arrive before the old command finishes.
@@ -552,7 +529,7 @@ impl AccountDialog {
                     self.in_flight_id = None;
                 }
                 self.leave_editor(cx);
-                if !matches!(self.feedback, Some(Err(AccountFormError::Command(_)))) {
+                if !matches!(self.feedback, Some(Err(AccountFormError::Command { .. }))) {
                     self.feedback = Some(Err(AccountFormError::AccountChanged));
                 }
             }
@@ -585,12 +562,6 @@ impl AccountDialog {
         if self.in_flight_id.is_none() {
             self.reconcile_page(previous_model.account.as_ref(), view, cx);
             self.review.reconcile(self.page(), view);
-            if !self.review.required()
-                && let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback
-                && receipt.recovery == Some(AccountRecovery::CheckChange)
-            {
-                receipt.recovery = None;
-            }
         }
         if let Some(event) =
             self.host_update_event(previous_page, previous_model, view, completed_toast)
@@ -630,9 +601,6 @@ impl AccountDialog {
         view: &AccountView,
         cx: &mut Context<Self>,
     ) {
-        if matches!(&self.feedback, Some(Err(error)) if !error.applies_to(view)) {
-            self.feedback = None;
-        }
         let checking_registration = RegistrationIntent::for_view(view).is_lookup();
         match &mut self.page {
             AccountScreen::PendingLogin if view.status.pending_login.is_none() => {
@@ -642,7 +610,7 @@ impl AccountDialog {
                 if !view.status.account.is_empty() =>
             {
                 self.page = AccountScreen::Overview;
-                if !matches!(&self.feedback, Some(Err(AccountFormError::Command(receipt))) if receipt.issue.selection_changed)
+                if !matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt, .. })) if receipt.issue.selection_changed)
                 {
                     self.feedback = None;
                 }
@@ -664,16 +632,6 @@ impl AccountDialog {
             AccountScreen::Nickname(_) | AccountScreen::Email(EmailPurpose::Profile(_), _)
                 if !view.can_edit_profile() =>
             {
-                // A shared renewal can finish after the edit's short check.
-                // Keep the unresolved attempt, but retire its unavailable action.
-                if let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback
-                    && receipt.recovery == Some(AccountRecovery::CheckChange)
-                    && !receipt.issue.selection_changed
-                    && let Some(issue) = view.status.failure
-                {
-                    receipt.issue = issue;
-                    receipt.recovery = view.status.recovery;
-                }
                 self.leave_editor(cx);
             }
             AccountScreen::Nickname(_) if view.nickname_locked_until().is_some() => {

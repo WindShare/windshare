@@ -221,7 +221,7 @@ impl Desktop {
         // The allowance card already describes a persistent refusal. A receipt
         // with additional context (such as a failed save) still needs an alert.
         let feedback = self.account_inline_feedback(cx).filter(|result| {
-            !matches!(result, Err(AccountFormError::Command(receipt))
+            !matches!(result, Err(AccountFormError::Command { receipt, .. })
                 if super::failure::outcome_text(receipt).is_none() && receipt.config_failure.is_none()
                     && (receipt.recovery == Some(AccountRecovery::WaitForRetry)
                         || matches!(view.status.state, AccountState::Denied | AccountState::TemporarilyUnavailable)
@@ -277,7 +277,7 @@ impl Desktop {
         // A registration receipt can confirm issuance even when the new
         // credential could not be saved. Show the shared storage cause once.
         let message = match self.account_inline_feedback(cx) {
-            Some(Err(AccountFormError::Command(receipt)))
+            Some(Err(AccountFormError::Command { receipt, .. }))
                 if super::failure::outcome_text(&receipt).is_some()
                     && view
                         .status
@@ -373,9 +373,10 @@ impl Desktop {
                 && self.overlays.is_empty();
             let create = Button::new(
                 "create-account",
-                locale.text(
-                    intent.label(matches!(feedback, Some(Err(AccountFormError::Command(_))))),
-                ),
+                locale.text(intent.label(matches!(
+                    feedback,
+                    Some(Err(AccountFormError::Command { .. }))
+                ))),
             )
             .icon(Icon::Arrow)
             .style(ButtonStyle::Primary)

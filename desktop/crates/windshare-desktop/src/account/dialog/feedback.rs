@@ -1,6 +1,9 @@
-use super::{AccountDialog, AccountFormError, AccountPage, EmailPurpose, ProfileReview};
+use super::{
+    AccountDialog, AccountFormError, AccountPage, AccountScreen, EmailPurpose, ProfileReview,
+    RegistrationIntent,
+};
 use gpui::Context;
-use windshare_host::{AccountRecovery, AccountView};
+use windshare_host::{AccountRecovery, AccountView, Model};
 
 impl AccountPage {
     fn changed_delivery(self, previous: &AccountView, view: &AccountView) -> Option<EmailPurpose> {
@@ -23,6 +26,7 @@ impl AccountDialog {
     pub(super) fn reconcile_feedback(
         &mut self,
         previous: &AccountView,
+        model: &Model,
         view: &AccountView,
         cx: &mut Context<Self>,
     ) {
@@ -36,29 +40,53 @@ impl AccountDialog {
             return;
         }
 
-        // The model keeps the original receipt. Its advice is device-specific.
-        if previous.status.account != view.status.account
-            || previous.status.credential != view.status.credential
-        {
-            if let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback {
-                receipt.issue.selection_changed = true;
-            }
-            return;
+        if changed_delivery.is_some_and(|purpose| purpose.has_code(view)) {
+            self.review = ProfileReview::Idle;
         }
-        let Some(purpose) = changed_delivery else {
+        if previous.operation != view.operation
+            && let Some(Err(AccountFormError::Command { id, .. })) = &self.feedback
+        {
+            self.feedback = AccountFormError::for_request(model, id).map(Err);
+        }
+    }
+
+    pub(super) fn show_failure(
+        &mut self,
+        model: &Model,
+        id: &str,
+        view: &AccountView,
+        switched: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(AccountFormError::Command { id, mut receipt }) =
+            AccountFormError::for_request(model, id)
+        else {
             return;
         };
-        if purpose.has_code(view) {
-            self.review = ProfileReview::Idle;
-            self.feedback = None;
-        } else if let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback {
-            match receipt.recovery {
-                Some(AccountRecovery::UseSessionCode) => {
-                    receipt.recovery = Some(AccountRecovery::RequestEmailCode);
-                }
-                Some(AccountRecovery::EnterEmailCode) => self.feedback = None,
-                _ => {}
-            }
+        receipt.issue.selection_changed |=
+            switched || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
+        if receipt.ends_edit() {
+            self.leave_editor(cx);
         }
+        if !receipt.issue.selection_changed
+            && receipt.recovery == Some(AccountRecovery::FinishLogin)
+            && view.status.pending_login.is_some()
+        {
+            self.page = AccountScreen::PendingLogin;
+            self.clear_secrets(cx);
+        } else if receipt.offers_registration_lookup()
+            && RegistrationIntent::for_view(view).is_lookup()
+        {
+            self.page = AccountScreen::Registration;
+            self.clear_secrets(cx);
+        } else if receipt.delivered_code()
+            && let AccountScreen::Email(purpose, step) = &mut self.page
+        {
+            // A durability warning still leaves a usable delivery. Keep the
+            // warning visible without making another send the default action.
+            *step = purpose.step(view);
+            self.code.update(cx, |input, cx| input.set_value("", cx));
+        }
+        self.feedback = Some(Err(AccountFormError::Command { id, receipt }));
     }
 }

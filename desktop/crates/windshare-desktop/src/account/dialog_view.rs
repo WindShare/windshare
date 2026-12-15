@@ -28,7 +28,7 @@ pub(super) fn account_feedback_banner(
             super::failure::submission_message(error, locale),
             Tone::Rose,
         ),
-        Err(AccountFormError::Command(error)) => (
+        Err(AccountFormError::Command { receipt: error, .. }) => (
             super::failure::failure_message(error, page, locale),
             Tone::Rose,
         ),
@@ -71,7 +71,7 @@ impl Render for AccountDialog {
             account_feedback_banner(self.feedback.as_ref(), self.page(), theme, cx)
         {
             panel = panel.child(banner);
-            if matches!(&self.feedback, Some(Err(AccountFormError::Command(error))) if error.offers_login())
+            if matches!(&self.feedback, Some(Err(AccountFormError::Command { receipt: error, .. })) if error.offers_login())
             {
                 panel = panel.child(
                     Button::new(
@@ -104,7 +104,7 @@ impl AccountDialog {
             } else {
                 RegistrationIntent::for_view(view).label(matches!(
                     self.feedback,
-                    Some(Err(AccountFormError::Command(_)))
+                    Some(Err(AccountFormError::Command { .. }))
                 ))
             }),
         )
