@@ -1,12 +1,25 @@
 package humanoutput
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/windshare/windshare/cmd/wind/internal/terminalcanvas"
 	"github.com/windshare/windshare/core/catalog"
 )
+
+func TestSourcePathOmissionsReportApplicableLimit(t *testing.T) {
+	for reason, limit := range map[catalog.SourceOmissionReason]int{
+		catalog.SourceOmissionPathTooDeep: catalog.MaxPathDepth,
+		catalog.SourceOmissionPathTooLong: catalog.MaxPathBytes,
+	} {
+		got := sourceOmissionReason(catalog.SourceOmission{Reason: reason})
+		if !strings.Contains(got, strconv.Itoa(limit)) {
+			t.Errorf("%s should report limit %d, got %q", reason, limit, got)
+		}
+	}
+}
 
 func TestSourceOmissionsCountNounsAgreeWithCounts(t *testing.T) {
 	symlink := catalog.SourceOmission{Name: "link", Reason: catalog.SourceOmissionSymbolicLink}
@@ -32,14 +45,6 @@ func TestSourceOmissionsCountNounsAgreeWithCounts(t *testing.T) {
 			name:    "several unsampled items",
 			summary: catalog.SourceOmissions{DirectoryPath: "/src", Count: 1001, Samples: []catalog.SourceOmission{symlink}},
 			want:    []string{"Sharing skipped 1,001 source items in /src", "  1,000 more skipped items; examples above are limited."},
-		},
-		{
-			name: "too deep item names the limit",
-			summary: catalog.SourceOmissions{DirectoryPath: "/src", Count: 1, Samples: []catalog.SourceOmission{
-				{Name: "deep", Reason: catalog.SourceOmissionPathTooDeep},
-			}},
-			want:   []string{"  deep: nested more than 256 levels deep, counting the shared folder; move it closer to the shared folder"},
-			reject: []string{"source item not included"},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

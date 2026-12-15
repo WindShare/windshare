@@ -18,8 +18,9 @@ const sourceReferenceVersion = 1
 const maxNativeSourcePathBytes = catalog.MaxSourceReferenceBytes - sourceReferenceHeaderBytes
 
 type sourceLocation struct {
-	slot RootSlot
-	path string
+	slot  RootSlot
+	path  string
+	depth int
 }
 
 func (location sourceLocation) RootSlot() RootSlot   { return location.slot }
@@ -31,7 +32,7 @@ func NewSourceReference(slot RootSlot, relativePath string) (catalog.SourceRefer
 	if uint64(slot) >= catalog.MaxSelectedRoots {
 		return catalog.SourceReference{}, errors.New("osfs: source root slot exceeds selected-root limit")
 	}
-	if err := validateSourcePath(relativePath); err != nil {
+	if _, err := validateSourcePath(relativePath); err != nil {
 		return catalog.SourceReference{}, err
 	}
 	return encodeSourceReference(slot, relativePath)
@@ -43,11 +44,11 @@ func newChildSourceReference(parent sourceLocation, name string) (catalog.Source
 	if err := validateNativeSourceName(name); err != nil {
 		return catalog.SourceReference{}, err
 	}
-	relative, depth := name, 1
+	relative := name
 	if parent.path != "" {
-		relative, depth = parent.path+"/"+name, strings.Count(parent.path, "/")+2
+		relative = parent.path + "/" + name
 	}
-	if err := validateSourcePathBounds(relative, depth); err != nil {
+	if err := validateSourcePathBounds(relative, parent.depth+1); err != nil {
 		return catalog.SourceReference{}, err
 	}
 	return encodeSourceReference(parent.slot, relative)
@@ -71,42 +72,27 @@ func parseSourceReference(reference catalog.SourceReference) (sourceLocation, er
 	if uint64(slot) >= catalog.MaxSelectedRoots {
 		return sourceLocation{}, errors.New("osfs: source root slot exceeds selected-root limit")
 	}
-	if err := validateSourcePath(path); err != nil {
+	depth, err := validateSourcePath(path)
+	if err != nil {
 		return sourceLocation{}, err
 	}
-	return sourceLocation{slot: slot, path: path}, nil
+	return sourceLocation{slot: slot, path: path, depth: depth}, nil
 }
 
-func validateSourcePath(path string) error {
+func validateSourcePath(path string) (int, error) {
 	if path == "" {
-		return nil
+		return 0, nil
 	}
 	components := strings.Split(path, "/")
 	if err := validateSourcePathBounds(path, len(components)); err != nil {
-		return err
+		return 0, err
 	}
 	for index, component := range components {
 		if err := validateNativeSourceName(component); err != nil {
-			return fmt.Errorf("component %d: %w", index, err)
+			return 0, fmt.Errorf("component %d: %w", index, err)
 		}
 	}
-	return nil
-}
-
-// childCatalogDepth is the component count of a child's public catalog path.
-// Native locators are relative to the selected root, but receivers see the
-// root's own name as the first component, so the public path is one deeper than
-// the locator the native bounds check measures. It mirrors the receiver's
-// catalog.CanonicalPath, which rejects paths with more than catalog.MaxPathDepth
-// components. The root name is always exactly one component: selected roots are
-// named by filepath.Base and checked by catalog.CanonicalName (no separators),
-// and filesystem roots such as C:\ or a UNC share root are refused outright.
-func childCatalogDepth(parent sourceLocation) int {
-	depth := 2
-	if parent.path != "" {
-		depth += strings.Count(parent.path, "/") + 1
-	}
-	return depth
+	return len(components), nil
 }
 
 func validateSourcePathBounds(path string, depth int) error {

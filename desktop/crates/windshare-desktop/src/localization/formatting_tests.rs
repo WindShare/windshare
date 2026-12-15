@@ -822,25 +822,15 @@ fn share_error_invalid_name_and_filesystem_root_map_structured_causes() {
 }
 
 #[test]
-fn path_too_deep_omission_has_specific_labels_in_both_languages() {
-    let omissions = windshare_host::SourceOmissions {
-        count: 1,
-        samples: vec![windshare_host::SourceOmission {
-            name: "deep".into(),
-            reason: "path_too_deep".into(),
-            detail: String::new(),
-        }],
-    };
-    let en = Language::English.source_omissions_notice(&omissions);
-    let zh = Language::SimplifiedChinese.source_omissions_notice(&omissions);
-    assert!(
-        en.contains("deep (nested too deep)") && !en.contains("unavailable"),
-        "EN omissions notice = {en:?}"
-    );
-    assert!(
-        zh.contains("deep（目录层级过深）") && !zh.contains("暂不可用"),
-        "ZH omissions notice = {zh:?}"
-    );
+fn path_omission_reasons_are_distinct_in_each_language() {
+    for locale in [Language::English, Language::SimplifiedChinese] {
+        let fallback = locale.omission_reason_label("unknown");
+        let depth = locale.omission_reason_label("path_too_deep");
+        let length = locale.omission_reason_label("path_too_long");
+        assert_ne!(depth, fallback);
+        assert_ne!(length, fallback);
+        assert_ne!(depth, length);
+    }
 }
 
 #[test]

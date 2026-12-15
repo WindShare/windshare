@@ -5,6 +5,7 @@ import (
 
 	"github.com/windshare/windshare/core/catalog"
 	"github.com/windshare/windshare/core/transfer/fault"
+	"github.com/windshare/windshare/core/transfer/receivecontract"
 )
 
 // DirectoryAdmission is an immutable receipt identifying one directory admitted
@@ -26,7 +27,7 @@ func NewDirectoryAdmission(directory MaterializationDirectory) (DirectoryAdmissi
 		return DirectoryAdmission{}, ErrInvalidDirectoryAdmission
 	}
 	path := directory.Path().String()
-	canonical, err := catalog.CanonicalPath(path)
+	canonical, err := receivecontract.CanonicalResultPath(path)
 	if path == "" || err != nil || canonical != path {
 		return DirectoryAdmission{}, ErrInvalidDirectoryAdmission
 	}

@@ -217,6 +217,28 @@ func resultNamePrefix(value string, maximumBytes int) string {
 	return value[:end]
 }
 
+// CanonicalResultPath validates the reserved entry separately from its descendants.
+// A synthetic result root can wrap a full catalog path, and a selection suffix
+// can lengthen a real root. Neither consumes the sender's path budget.
+func CanonicalResultPath(value string) (string, error) {
+	root, relative, nested := strings.Cut(value, "/")
+	name, err := catalog.CanonicalName(root)
+	if err != nil {
+		return "", err
+	}
+	if !nested {
+		return name, nil
+	}
+	suffix, err := catalog.CanonicalPath(relative)
+	if err != nil {
+		return "", err
+	}
+	if name == root && suffix == relative {
+		return value, nil
+	}
+	return name + "/" + suffix, nil
+}
+
 func canonicalSourcePath(value string) (string, string, error) {
 	canonical, err := catalog.CanonicalPath(value)
 	if err != nil || canonical != value {

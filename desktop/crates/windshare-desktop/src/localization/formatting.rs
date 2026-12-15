@@ -324,6 +324,18 @@ impl Language {
                 Self::SimplifiedChinese => notice.push('等'),
             }
         }
+        if omissions
+            .samples
+            .iter()
+            .any(|sample| matches!(sample.reason.as_str(), "path_too_deep" | "path_too_long"))
+        {
+            notice.push_str(match self {
+                Self::English => ". For long or deep paths, share the item or its parent directly.",
+                Self::SimplifiedChinese => {
+                    "。路径过长或层级过深时，可单独分享该项目或其上级文件夹。"
+                }
+            });
+        }
         notice
     }
 
@@ -343,6 +355,8 @@ impl Language {
             (Self::SimplifiedChinese, "name_collision") => "名称冲突",
             (Self::English, "path_too_deep") => "nested too deep",
             (Self::SimplifiedChinese, "path_too_deep") => "目录层级过深",
+            (Self::English, "path_too_long") => "path too long",
+            (Self::SimplifiedChinese, "path_too_long") => "路径过长",
             (Self::English, "access_denied") => "access denied",
             (Self::SimplifiedChinese, "access_denied") => "无访问权限",
             (Self::English, _) => "unavailable",
