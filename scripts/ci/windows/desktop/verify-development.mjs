@@ -1,23 +1,37 @@
 import '../../../../desktop/node-runtime.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { unlink } from 'node:fs/promises';
+import { readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { verifyArtifactChecksum, writeArtifactChecksums } from '../../../../desktop/install/checksums.mjs';
+import { verifySingleArtifactManifest, writeArtifactChecksums } from '../../../../desktop/install/checksums.mjs';
 
 const manifest = 'SHA256SUMS-desktop-windows-amd64';
 const sparseManifest = manifest + '-sparse-msix';
-const classic = 'windshare-desktop-windows-amd64-debug.exe';
-const sparse = 'windshare-desktop-windows-amd64-debug-sparse-msix.exe';
+const installers = [
+  { filename: 'windshare-desktop-windows-amd64-debug.exe', checksum: manifest },
+  { filename: 'windshare-desktop-windows-amd64-debug-sparse-msix.exe', checksum: sparseManifest },
+];
 const pwsh = ['pwsh', '-NoProfile', '-NonInteractive', '-File'];
 
 async function runProcess(operation, [command, ...args], env) {
   console.log(JSON.stringify({ event: 'windows_check_started', operation }));
-  const child = spawn(command, args, {
-    env: { ...process.env, ...env }, stdio: 'inherit', windowsHide: true,
-  });
-  const [code, signal] = await once(child, 'close');
-  console.log(JSON.stringify({ event: 'windows_check_finished', operation, code, signal }));
+  const started = performance.now();
+  function finish(outcome) {
+    console.log(JSON.stringify({
+      event: 'windows_check_finished', operation, duration_ms: Math.round(performance.now() - started), ...outcome,
+    }));
+  }
+  let code, signal;
+  try {
+    const child = spawn(command, args, {
+      env: { ...process.env, ...env }, stdio: 'inherit', windowsHide: true,
+    });
+    [code, signal] = await once(child, 'close');
+  } catch (error) {
+    finish({ error: error.message });
+    throw error;
+  }
+  finish({ code, signal });
   if (code !== 0) throw new Error(`${operation} failed (${signal ?? code})`);
 }
 
@@ -43,12 +57,18 @@ export async function verifyDevelopmentInstallers(directory, run = runProcess) {
   const errors = checks.filter(check => check.status === 'rejected').map(check => check.reason);
   if (errors.length) throw new AggregateError(errors, 'Windows installer checks failed');
 
-  // The smoke test reads the original Classic manifest. Replace it only after
-  // both builds have been checked against their own recorded hashes.
-  const entries = await Promise.all([
-    verifyArtifactChecksum(join(directory, classic), manifest),
-    verifyArtifactChecksum(join(directory, sparse), sparseManifest),
-  ]);
+  // An explicit upload list hides stray executables, even if no manifest mentions them.
+  const files = (await readdir(directory, { withFileTypes: true }))
+    .filter(file => file.isFile() && /\.exe$/iu.test(file.name))
+    .map(file => file.name);
+  if (files.length !== installers.length || installers.some(({ filename }) => !files.includes(filename))) {
+    throw new Error(`Unexpected Windows installers in ${directory}: ${files.join(', ') || '(none)'}`);
+  }
+
+  // Classic reads its original manifest until uninstall. Verify both independent
+  // builds before replacing that manifest with the published pair.
+  const entries = await Promise.all(installers.map(({ filename, checksum }) =>
+    verifySingleArtifactManifest(join(directory, filename), checksum)));
   await writeArtifactChecksums(directory, manifest, entries);
   await unlink(join(directory, sparseManifest));
 }

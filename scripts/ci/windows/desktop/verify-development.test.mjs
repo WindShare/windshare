@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -67,6 +67,27 @@ for (const failure of ['package_sparse', 'verify_signing']) {
       assert.deepEqual(error.errors.map(cause => cause.message), ['smoke_classic', failure]);
       return true;
     });
+  });
+}
+
+for (const [unexpected, pattern] of [
+  ['extra.EXE', /Unexpected Windows installers/u],
+  [manifest, /Expected only .*debug\.exe in/u],
+  [manifest + '-sparse-msix', /Expected only .*debug-sparse-msix\.exe in/u],
+]) {
+  test(`unexpected output in ${unexpected} keeps both original manifests`, async t => {
+    const { directory, build } = await fixture(t);
+    const sparseManifest = manifest + '-sparse-msix';
+    await build(sparse, sparseManifest);
+    if (unexpected.endsWith('.EXE')) {
+      await writeFile(join(directory, unexpected), 'unrecorded');
+    } else {
+      await appendFile(join(directory, unexpected), '0'.repeat(64) + '  extra.exe\n');
+    }
+    const snapshots = () => Promise.all([manifest, sparseManifest].map(name => readFile(join(directory, name), 'utf8')));
+    const original = await snapshots();
+    await assert.rejects(verifyDevelopmentInstallers(directory, async () => {}), pattern);
+    assert.deepEqual(await snapshots(), original);
   });
 }
 
