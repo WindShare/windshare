@@ -145,6 +145,15 @@ func TestLostRevocationChecksOnlyTheOriginalDevice(t *testing.T) {
 					receipt.Recovery != "" || after.State != Denied {
 					t.Fatalf("lost in-memory revocation: %+v", receipt)
 				}
+			case "blocked", "unknown":
+				reason, recovery := denialAccountBlocked, RecoveryAction("")
+				if name == "unknown" {
+					reason, recovery = denialCredentials, SignInIfConfigured
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || receipt.Attempt != (Attempt{CommandRevokeCurrent, Unconfirmed}) ||
+					receipt.Recovery != recovery || after.State != Denied || saved.Denial != reason || receipt.Code != denialCode(reason) {
+					t.Fatalf("access refusal settled or displaced the lost revocation: %+v", receipt)
+				}
 			default:
 				want := CheckDevice
 				if name == "other_device" {

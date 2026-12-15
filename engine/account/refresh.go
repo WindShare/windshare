@@ -240,6 +240,16 @@ func (service *Service) observeRefresh(schedule *refreshSchedule, record Record,
 		}
 		return
 	}
+	// A command can resolve a refusal while this worker waits for the
+	// operation lock. Reuse its deadline even if the old ticket was long-lived.
+	if record.Denial != "" {
+		service.mu.Lock()
+		if sameIdentity(record, service.record) {
+			schedule.next, schedule.backoffUntil = service.retryAt, service.retryAt
+		}
+		service.mu.Unlock()
+		return
+	}
 	recordChanged := newIdentity || newGeneration || previous.Ticket != record.Ticket || previous.Denial != record.Denial
 	monitorChanged := previousMonitor != monitor
 	// Profile edits are independent of ticket freshness and retry backoff.
@@ -430,9 +440,7 @@ func (service *Service) lookupForRenewal(ctx context.Context, record Record) (se
 		// Explicit denials are applied immediately by checkProfile. Only
 		// outstanding reads and transient failures need a scheduler handoff.
 		service.mu.Lock()
-		refusal, known := errors.AsType[*fault](err)
-		denied := known && refusal.Kind == "denied"
-		if !denied && ctx.Err() == nil && lookup.appliesTo(service.record) && service.refreshDemandLocked().active() {
+		if authorityDenial(err) == nil && ctx.Err() == nil && lookup.appliesTo(service.record) && service.refreshDemandLocked().active() {
 			service.renewal = lookup
 			service.wakeRefreshLocked()
 		} else {
@@ -488,18 +496,10 @@ func (service *Service) finishIssuance(ctx context.Context, record Record, resul
 		}
 		return service.installRegistration(ctx, record, result)
 	}
-	failure, ok := errors.AsType[*fault](err)
-	if !ok || failure.Kind != "denied" {
-		return err
+	if refusal := authorityDenial(err); refusal != nil {
+		return service.applyDenial(ctx, record, refusal)
 	}
-	storeErr := service.recordDenial(ctx, record, failure.Reason, func(current Record) (Record, error) {
-		if !sameIdentity(current, record) {
-			return Record{}, ErrSuperseded
-		}
-		current.Denial = failure.Reason
-		return current, nil
-	})
-	return errors.Join(err, storeErr)
+	return err
 }
 
 func rateLimitDelay(delay time.Duration, err error) time.Duration {

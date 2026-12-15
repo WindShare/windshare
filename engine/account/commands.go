@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"time"
 
 	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
@@ -37,6 +38,19 @@ func (service *Service) editAccount(ctx context.Context, accountID string, opera
 	return submit(record)
 }
 
+// Only a refusal of the calling identity affects future shares. An edit can
+// also be denied because a mailbox is taken or a target belongs to someone else.
+func (service *Service) submitDeviceChange(ctx context.Context, record Record, route string, input, output any, timeout time.Duration) error {
+	err := service.callWithTimeout(ctx, route, record.Credential.Secret, input, output, timeout)
+	if refusal := authorityDenial(err); refusal != nil {
+		switch refusal.code() {
+		case FailureCredentialRevoked, FailureAccountBlocked, FailureInvalidDeviceCredential, FailureUnknownAccount:
+			return service.applyDenial(ctx, record, refusal)
+		}
+	}
+	return err
+}
+
 func (service *Service) SetPassword(ctx context.Context, accountID, username, password string) error {
 	return service.editAccount(ctx, accountID, CommandPassword, func(record Record) error {
 		canonical, err := serviceauthority.NormalizeUsername(username)
@@ -48,10 +62,10 @@ func (service *Service) SetPassword(ctx context.Context, accountID, username, pa
 			return &fault{Kind: "invalid"}
 		}
 		var result session
-		if err := service.call(ctx, "/v1/accounts/password", record.Credential.Secret, struct {
+		if err := service.submitDeviceChange(ctx, record, "/v1/accounts/password", struct {
 			Username         string `json:"username"`
 			PasswordVerifier string `json:"password_verifier"`
-		}{canonical, verifier}, &result); err != nil {
+		}{canonical, verifier}, &result, RequestTimeout); err != nil {
 			return err
 		}
 		err = service.install(ctx, record, result, sessionPassword)
@@ -158,10 +172,10 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 			defer func() { err = CommandRevokeCurrent.bindFailure(previous, err) }()
 		}
 		var result struct{}
-		if err := service.call(ctx, "/v1/accounts/credentials/revoke", previous.Credential.Secret,
+		if err := service.submitDeviceChange(ctx, previous, "/v1/accounts/credentials/revoke",
 			struct {
 				Credential [16]byte `json:"credential"`
-			}{credential}, &result); err != nil {
+			}{credential}, &result, RequestTimeout); err != nil {
 			if !self || !canCheckOutcome(ctx, err) || !service.checkRevocation(ctx, previous) {
 				return err
 			}
@@ -181,8 +195,13 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 // a live ticket may precede the revocation, and an account block is distinct.
 func (service *Service) checkRevocation(ctx context.Context, previous Record) bool {
 	_, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
-	refusal, ok := errors.AsType[*fault](err)
-	revoked := ok && remoteOutcome(err) == Rejected && refusal.code() == FailureCredentialRevoked
+	refusal := authorityDenial(err)
+	revoked := refusal != nil && refusal.code() == FailureCredentialRevoked
+	// Only a confirmed self-revocation is committed by the caller. Other
+	// access refusals still apply, but cannot settle the submitted change.
+	if refusal != nil && !revoked {
+		err = service.applyDenial(ctx, previous, refusal)
+	}
 	service.emitOutcomeCheck("account_revocation_check_completed", previous, revoked, err)
 	return revoked
 }

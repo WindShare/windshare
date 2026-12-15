@@ -71,6 +71,17 @@ func ResolveCommandFailure(err error, current Snapshot) CommandFailure {
 		(target.account != current.Account || target.credential != current.Credential) {
 		receipt.SelectionChanged = true
 	}
+	// A check can establish an access problem without resolving the change.
+	// Report the obstacle to checking it while keeping the original attempt.
+	if !receipt.SelectionChanged && receipt.Attempt.Outcome == Unconfirmed &&
+		(current.State == Denied || current.State == StorageError) {
+		switch receipt.Attempt.Operation {
+		case CommandNickname, CommandConfirmProfileEmail, CommandRevokeCurrent:
+			receipt.Failure = current.Failure
+			receipt.Recovery = current.failureRecovery(current.Failure)
+			return receipt
+		}
+	}
 	if login, ok := errors.AsType[*loginCommitFailure](err); ok && !receipt.SelectionChanged {
 		switch current.PendingLogin.ID {
 		case "":

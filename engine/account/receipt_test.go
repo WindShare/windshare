@@ -72,15 +72,6 @@ func TestAccountFailureReceipts(t *testing.T) {
 	if after, _ := service.Snapshot(); requests != 1 || !before.Equal(after) {
 		t.Fatalf("a failed save changed the selected device or repeated the request: state=%s requests=%d", after.State, requests)
 	}
-	// A refused edit can precede the first refresh that observes revocation.
-	// Only the process that saw the confirmation knows a password was set.
-	refusedEdit := func(name string, source *Service) {
-		t.Helper()
-		response = accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked})
-		check(name, source, source.SetNickname(ctx, before.Account, "Alice"))
-	}
-	refusedEdit("revoked_edit", service)
-	refusedEdit("revoked_after_restart", testService(t, config))
 
 	response = accountReply(t, http.StatusOK, issued)
 	check("login", service, service.Login(ctx, "alice", "test-password"))
@@ -110,6 +101,19 @@ func TestAccountFailureReceipts(t *testing.T) {
 	sibling[0] ^= 1
 	check("sibling_reply_lost", service, service.RevokeCredential(ctx, before.Account, sibling))
 	requestErr = nil
+
+	// The process remembers both the password change and the later
+	// revocation even though neither could be saved.
+	refusedEdit := func(name string, source *Service) {
+		t.Helper()
+		response = accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked})
+		check(name, source, source.SetNickname(ctx, before.Account, "Alice"))
+	}
+	refusedEdit("revoked_edit", service)
+	refusedEdit("revoked_after_restart", testService(t, config))
+	if status, _ := service.Snapshot(); status.State != Denied || status.Failure.Code != FailureCredentialRevoked {
+		t.Fatal("a refused edit must invalidate cached authorization")
+	}
 	response = accountReply(t, http.StatusOK, struct{}{})
 	check("revoke", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	if status, _ := service.Snapshot(); status.Failure.Code != FailureCredentialRevoked {
@@ -176,6 +180,19 @@ func TestAccountFailureReceipts(t *testing.T) {
 	}
 	check("switched", editor, err)
 
+	lookup, live := accountFixture(t)
+	active := cachedRecord(live)
+	active.Credential.Username = "alice"
+	lookup.Store = &MemoryStore{record: active}
+	lookup.Client = clientFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == ticketPath {
+			return accountReply(t, http.StatusForbidden, fault{Kind: "denied", Reason: denialCredentialRevoked}), nil
+		}
+		return nil, context.DeadlineExceeded
+	})
+	unresolved := testService(t, lookup)
+	selected, _ := unresolved.Snapshot()
+	check("profile_check_revoked", unresolved, unresolved.SetNickname(ctx, selected.Account, "Alice"))
 	got["password_revoked"] = passwordRevokedReceipt(t)
 	wire, err := json.Marshal(got)
 	if err != nil {

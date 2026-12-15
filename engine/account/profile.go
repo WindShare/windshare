@@ -76,7 +76,7 @@ func (service *Service) SetNickname(ctx context.Context, accountID, nickname str
 func (service *Service) RequestProfileEmail(ctx context.Context, accountID, address string) error {
 	return service.editAccount(ctx, accountID, CommandRequestProfileEmail, func(record Record) error {
 		var pending PendingEmail
-		err := service.callWithTimeout(ctx, "/v1/accounts/profile/email", record.Credential.Secret, struct {
+		err := service.submitDeviceChange(ctx, record, "/v1/accounts/profile/email", struct {
 			Email string `json:"email"`
 		}{address}, &pending, EmailRequestTimeout)
 		if err != nil {
@@ -148,7 +148,7 @@ type profileEdit interface {
 
 func (service *Service) submitProfile(ctx context.Context, record Record, path string, input profileEdit) error {
 	var profile Profile
-	err := service.call(ctx, path, record.Credential.Secret, input, &profile)
+	err := service.submitDeviceChange(ctx, record, path, input, &profile, RequestTimeout)
 	if err == nil && (profile.Revision == 0 || !input.matches(profile)) {
 		err = Unconfirmed.failure(serviceauthority.ErrFormat)
 	}
@@ -181,19 +181,17 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 // Only an authenticated reply for the original credential can settle a lost
 // response. A different value may just mean the first request is still pending.
 func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) error {
-	renew := service.needsTicket(previous)
 	var reply session
 	var err error
-	if renew {
+	if service.needsTicket(previous) {
 		reply, err = service.lookupForRenewal(ctx, previous)
 	} else {
 		reply, err = service.lookupTicket(ctx, previous, outcomeCheckTimeout)
 	}
 	matches := err == nil && reply.Profile.Revision > 0 && reply.Profile.Revision >= previous.Profile.Revision && edit.matches(reply.Profile)
-	// A verified ticket can satisfy a share even when the profile is still old.
-	if err != nil || matches || renew {
-		// An explicit denial applies to the credential even if an unrelated
-		// profile edit is still unresolved and its cached ticket has time left.
+	// A signed ticket may restore a blocked account even if the edit is still
+	// pending. Keep a usable cache intact on an inconclusive profile read.
+	if err != nil || matches || !service.validTicket(previous) {
 		err = service.finishIssuance(ctx, previous, reply, err)
 	}
 	confirmed := matches && (err == nil || remoteOutcome(err) == Confirmed)

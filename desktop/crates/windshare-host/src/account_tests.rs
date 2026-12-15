@@ -178,6 +178,32 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
 }
 
 #[test]
+fn profile_refusal_preserves_the_original_edit_outcome() {
+    use super::{
+        AccountAction as Action, AccountAttempt as Attempt, AccountFailureCode as Code,
+        AccountStorageFailure as Storage,
+    };
+    let receipts = engine_receipts();
+    let unresolved = &receipts["profile_check_revoked"];
+    assert_eq!(
+        unresolved.attempt,
+        Some(Attempt::Unconfirmed(Action::Nickname))
+    );
+    assert_eq!(unresolved.issue.code, Code::CredentialRevoked);
+    assert_eq!(unresolved.effect, None);
+    assert!(unresolved.offers_login());
+    assert!(unresolved.ends_edit());
+    assert_eq!(
+        receipts["revoked_edit"].issue.storage,
+        Some(Storage::DiskFull)
+    );
+    assert_eq!(
+        receipts["revoked_edit"].attempt,
+        Some(Attempt::Rejected(Action::Nickname))
+    );
+}
+
+#[test]
 fn only_a_still_valid_code_can_be_entered_again() {
     use super::{
         AccountAction, AccountAttempt, AccountFailureCode as Code, AccountRecovery as Recovery,

@@ -274,6 +274,9 @@ func (service *Service) transition(record Record, state State, issue Failure, re
 		if state != Denied || issue.Code != denialCode(reason) {
 			issue = denialFailure(reason)
 		}
+		if reason == denialCredentialRevoked {
+			retry = time.Time{}
+		}
 		state = Denied
 	}
 	service.state, service.issue, service.retryAt = state, issue, retry

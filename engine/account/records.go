@@ -340,6 +340,36 @@ func (service *Service) emitIssuanceSupersededByDenial(record Record, reason str
 	service.emitDiagnostic("account_issuance_superseded_by_denial", fields)
 }
 
+func (service *Service) applyDenial(ctx context.Context, record Record, refusal *fault) error {
+	reason := refusal.Reason
+	storeErr := service.recordDenial(ctx, record, reason, func(current Record) (Record, error) {
+		if !sameIdentity(current, record) {
+			return Record{}, ErrSuperseded
+		}
+		// An older response cannot downgrade another process's permanent refusal.
+		if current.Denial != denialCredentialRevoked {
+			current.Denial = reason
+		}
+		return current, nil
+	})
+	result := errors.Join(Rejected.failure(refusal), storeErr)
+	issue := DescribeFailure(result)
+	if service.config.Diagnostics.Enabled() {
+		fields := diagnostics.Fields{"persisted": diagnostics.Bool(storeErr == nil)}
+		credentialFields(fields, record.Credential)
+		issue.AddDiagnosticFields(fields)
+		service.emitDiagnostic("account_authority_denied", fields)
+	}
+	if record.Credential != nil && !issue.SelectionChanged {
+		var retry time.Time
+		if reason != denialCredentialRevoked {
+			retry = service.config.Now().Add(MaximumRetry)
+		}
+		service.transition(record, Denied, issue, retry)
+	}
+	return result
+}
+
 // recordDenial serializes denial persistence with local store projections while
 // guaranteeing that an explicit refusal is remembered in memory even if the
 // context expires before acquiring the local gate or writing to the store.

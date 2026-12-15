@@ -670,6 +670,16 @@ impl AccountDialog {
             AccountScreen::Nickname(_) | AccountScreen::Email(EmailPurpose::Profile(_), _)
                 if !view.can_edit_profile() =>
             {
+                // A shared renewal can finish after the edit's short check.
+                // Keep the unresolved attempt, but retire its unavailable action.
+                if let Some(Err(AccountFormError::Command(receipt))) = &mut self.feedback
+                    && receipt.recovery == Some(AccountRecovery::CheckChange)
+                    && !receipt.issue.selection_changed
+                    && let Some(issue) = view.status.failure
+                {
+                    receipt.issue = issue;
+                    receipt.recovery = view.status.recovery;
+                }
                 self.leave_editor(cx);
             }
             AccountScreen::Nickname(_) if view.nickname_locked_until().is_some() => {

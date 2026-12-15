@@ -46,14 +46,17 @@ func (service *Service) rememberDenialLocked(record Record, reason string) {
 	}
 	if reason == denialAccountBlocked {
 		service.accountDenials[record.Credential.Account] = reason
-	} else {
+	} else if service.credentialDenials[record.Credential.ID] != denialCredentialRevoked {
 		service.credentialDenials[record.Credential.ID] = reason
 	}
 	for _, retained := range service.credentials {
 		retained.record = service.withDenialLocked(retained.record)
 	}
+	// An old share can report a denial while the selected account is already
+	// in backoff. Only a change to that account may reset its retry deadline.
+	previous := service.record.Denial
 	service.record = service.withDenialLocked(service.record)
-	if service.record.Denial != "" {
+	if service.record.Denial != "" && (previous != service.record.Denial || service.state != Denied) {
 		service.state, service.issue, service.retryAt = Denied, denialFailure(service.record.Denial), time.Time{}
 	}
 	service.notifyLocked()
@@ -78,15 +81,11 @@ func (service *Service) memoryDenialLocked(previous, issued Record) string {
 }
 
 func (service *Service) withDenialLocked(record Record) Record {
-	if credential := record.Credential; credential != nil {
-		if reason := service.credentialDenials[credential.ID]; reason != "" {
-			record.Denial = reason
-		}
-		if reason := service.accountDenials[credential.Account]; reason != "" {
-			record.Denial = reason
-		}
-	} else if record.SetupSecret != "" && record.Denial == "" && sameIdentity(service.record, record) {
-		record.Denial = service.record.Denial
+	if record.Denial == denialCredentialRevoked || record.Credential == nil && record.Denial != "" {
+		return record
+	}
+	if reason := service.memoryDenialLocked(record, record); reason != "" {
+		record.Denial = reason
 	}
 	return record
 }

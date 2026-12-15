@@ -19,6 +19,18 @@ import (
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
+// Only a decoded authority refusal is evidence about access. A cached fault
+// or an error from the transport cannot establish a new denial.
+func authorityDenial(err error) *fault {
+	if remoteOutcome(err) != Rejected {
+		return nil
+	}
+	if refusal, ok := errors.AsType[*fault](err); ok && refusal.Kind == "denied" && refusal.Reason != "" {
+		return refusal
+	}
+	return nil
+}
+
 // The HTTP status is part of the wire contract. Only recognized pairs can
 // trigger recovery actions or change the local account state.
 var authorityFaults = map[string]struct {
