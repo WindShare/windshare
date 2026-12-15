@@ -118,7 +118,8 @@ const fn recovery_text(action: Recovery) -> Text {
         Recovery::CheckAccount => Text::AccountCheckSelection,
         Recovery::CheckChange => Text::AccountCheckChange,
         Recovery::CheckDevice => Text::AccountCheckDevice,
-        Recovery::CheckRevocation => Text::AccountCheckRevocation,
+        Recovery::RetryRevocation => Text::AccountRetryRevocation,
+        Recovery::CheckRegistration => Text::AccountCheckRegistration,
         Recovery::CheckDelivery => Text::AccountCheckDelivery,
         Recovery::UseSessionCode => Text::AccountSessionCode,
         Recovery::EnterEmailCode => Text::AccountCheckInbox,
@@ -147,7 +148,7 @@ pub(super) fn failure_message(
 
 pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
     Some(match receipt.attempt {
-        Some(Attempt::Unconfirmed(Action::Refresh)) => return None,
+        Some(Attempt::Unconfirmed(Action::Refresh | Action::Resume)) => return None,
         Some(Attempt::Unconfirmed(_)) => Text::AccountChangeUnconfirmed,
         Some(Attempt::Confirmed(operation)) => match operation {
             Action::Password => Text::AccountPasswordChanged,
@@ -155,7 +156,7 @@ pub(super) const fn outcome_text(receipt: &AccountFailure) -> Option<Text> {
             Action::Nickname => Text::AccountNicknameChanged,
             Action::ConfirmProfileEmail => Text::AccountEmailChanged,
             Action::Email | Action::RequestProfileEmail => Text::AccountEmailDispatched,
-            Action::Register | Action::Verify => Text::AccountCredentialIssued,
+            Action::Register | Action::Verify | Action::Resume => Text::AccountCredentialIssued,
             Action::Login => Text::AccountLoginAuthorized,
             Action::Refresh => return None,
         },

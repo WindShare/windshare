@@ -80,17 +80,20 @@ fn allowance_reset_local_requires_ready_non_stale_allowance() {
     }
 }
 
+fn engine_receipts() -> std::collections::HashMap<String, super::AccountFailure> {
+    serde_json::from_str(include_str!(
+        "../../../../testdata/network/account-failures.json"
+    ))
+    .unwrap()
+}
+
 #[test]
 fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     use super::{
-        AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
-        AccountFailure, AccountFailureCode as Code, AccountRecovery as Recovery,
-        AccountResponseIssue as Response, AccountStorageFailure as Storage,
+        AccountAction as Action, AccountAttempt as Attempt, AccountFailure,
+        AccountFailureCode as Code, AccountRecovery as Recovery, AccountStorageFailure as Storage,
     };
-    let receipts: std::collections::HashMap<String, AccountFailure> = serde_json::from_str(
-        include_str!("../../../../testdata/network/account-failures.json"),
-    )
-    .unwrap();
+    let receipts = engine_receipts();
     for (key, operation) in [
         ("password", Action::Password),
         ("revoke", Action::RevokeCurrent),
@@ -115,7 +118,6 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
         ("refusal", Recovery::SignInAgain),
         ("switched", Recovery::CheckAccount),
         ("http", Recovery::RetryLater),
-        ("reply_lost", Recovery::CheckDevice),
     ] {
         assert_eq!(receipts[name].recovery, Some(action));
     }
@@ -134,10 +136,44 @@ fn engine_receipts_preserve_the_outcome_and_recovery_context() {
     assert!(receipts["switched"].ends_edit());
     assert!(!AccountFailure::new(Code::NicknameCooldown).ends_edit());
     assert!(receipts["password"].ends_edit());
-    assert_eq!(
-        receipts["reply_lost"].attempt,
-        Some(Attempt::Unconfirmed(Action::RevokeCurrent))
-    );
+}
+
+#[test]
+fn lost_replies_preserve_the_original_operation_and_limit_recovery_to_its_target() {
+    use super::{
+        AccountAction as Action, AccountAttempt as Attempt, AccountConnectionIssue as Connection,
+        AccountFailureCode as Code, AccountRecovery as Recovery, AccountResponseIssue as Response,
+    };
+    let receipts = engine_receipts();
+    for (name, operation, next) in [
+        ("reply_lost", Action::RevokeCurrent, Recovery::CheckDevice),
+        (
+            "sibling_reply_lost",
+            Action::Revoke,
+            Recovery::RetryRevocation,
+        ),
+        (
+            "verify_reply_lost",
+            Action::Verify,
+            Recovery::CheckRegistration,
+        ),
+        (
+            "resume_reply_lost",
+            Action::Resume,
+            Recovery::CheckRegistration,
+        ),
+    ] {
+        let receipt = &receipts[name];
+        assert_eq!(receipt.attempt, Some(Attempt::Unconfirmed(operation)));
+        assert_eq!(receipt.recovery, Some(next));
+        assert_eq!(
+            receipt.offers_registration_lookup(),
+            next == Recovery::CheckRegistration
+        );
+    }
+    let mut stale = receipts["verify_reply_lost"].clone();
+    stale.issue.selection_changed = true;
+    assert!(!stale.offers_registration_lookup());
     assert_eq!(
         receipts["reply_lost"].issue.code,
         Code::AccountServiceUnreachable {

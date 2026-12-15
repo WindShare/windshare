@@ -76,7 +76,10 @@ func TestCommandRecoveryPriority(t *testing.T) {
 		{FailureSetupExpired, CommandRegister, NotSubmitted, RestartRegistration},
 		{FailureUnreachable, CommandPassword, Unconfirmed, UseNewPassword},
 		{FailureUnreachable, CommandRevokeCurrent, Unconfirmed, CheckDevice},
-		{FailureUnreachable, CommandRevoke, Unconfirmed, CheckRevocation},
+		{FailureUnreachable, CommandRevoke, Unconfirmed, RetryRevocation},
+		{FailureUnreachable, CommandVerify, Unconfirmed, CheckRegistration},
+		{FailureUnreachable, CommandResume, Unconfirmed, CheckRegistration},
+		{FailureUnreachable, CommandResume, NotSubmitted, CheckRegistration},
 		{FailureUnreachable, CommandEmail, Unconfirmed, CheckDelivery},
 		{FailureUnreachable, CommandRegister, Unconfirmed, RestartRegistration},
 	} {

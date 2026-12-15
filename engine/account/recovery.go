@@ -13,11 +13,12 @@ const (
 	CheckAccount        RecoveryAction = "check_account"
 	CheckChange         RecoveryAction = "check_change"
 	CheckDevice         RecoveryAction = "check_device"
-	CheckRevocation     RecoveryAction = "check_revocation"
+	RetryRevocation     RecoveryAction = "retry_revocation"
 	CheckDelivery       RecoveryAction = "check_delivery"
 	EnterEmailCode      RecoveryAction = "enter_email_code"
 	UseSessionCode      RecoveryAction = "use_session_code"
 	RequestEmailCode    RecoveryAction = "request_email_code"
+	CheckRegistration   RecoveryAction = "check_registration"
 	RestartRegistration RecoveryAction = "restart_registration"
 	ResumeRegistration  RecoveryAction = "resume_registration"
 	RetryLater          RecoveryAction = "retry_later"
@@ -79,12 +80,14 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		switch op {
 		case CommandPassword:
 			return UseNewPassword
-		case CommandRegister, CommandVerify:
+		case CommandVerify, CommandResume:
+			return CheckRegistration
+		case CommandRegister:
 			return RestartRegistration
 		case CommandRevokeCurrent:
 			return CheckDevice
 		case CommandRevoke:
-			return CheckRevocation
+			return RetryRevocation
 		case CommandNickname, CommandConfirmProfileEmail:
 			return CheckChange
 		case CommandRequestProfileEmail, CommandEmail:
@@ -103,8 +106,15 @@ func commandRecovery(receipt CommandFailure, current Snapshot) RecoveryAction {
 		}
 		return ""
 	}
-	if receipt.Code == FailureSetupChanged && op == CommandResume && current.State == EmailRequired {
-		return current.Recovery
+	if op == CommandResume {
+		switch receipt.Code {
+		case FailureSetupChanged:
+			if current.State == EmailRequired {
+				return current.Recovery
+			}
+		case FailureUnreachable, FailureTimeout:
+			return CheckRegistration
+		}
 	}
 	if op == CommandConfirmProfileEmail && (receipt.Code == FailureSetupChanged ||
 		receipt.Code == FailureEmailCodeRejected && current.PendingEmail.Challenge.ID != "") {

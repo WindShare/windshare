@@ -141,6 +141,10 @@ impl AccountPage {
         matches!(
             (self, action),
             (Self::Registration, AccountAction::Register)
+                | (
+                    Self::Registration | Self::Email(EmailPurpose::Registration, _),
+                    AccountAction::Resume
+                )
                 | (Self::Login, AccountAction::Login)
                 | (Self::Credentials(()), AccountAction::Password)
                 | (Self::Nickname(()), AccountAction::Nickname)

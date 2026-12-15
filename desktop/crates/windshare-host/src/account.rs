@@ -150,6 +150,7 @@ pub enum Allowance {
 #[serde(rename_all = "snake_case")]
 pub enum AccountAction {
     Register,
+    Resume,
     Refresh,
     Login,
     Password,
@@ -166,6 +167,7 @@ impl AccountAction {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Register => "register",
+            Self::Resume => "resume",
             Self::Refresh => "refresh",
             Self::Login => "login",
             Self::Password => "password",
@@ -189,7 +191,8 @@ pub enum AccountRecovery {
     CheckAccount,
     CheckChange,
     CheckDevice,
-    CheckRevocation,
+    RetryRevocation,
+    CheckRegistration,
     CheckDelivery,
     UseSessionCode,
     EnterEmailCode,
@@ -231,6 +234,14 @@ impl AccountFailure {
             )
     }
 
+    pub const fn offers_registration_lookup(&self) -> bool {
+        !self.issue.selection_changed
+            && matches!(
+                self.recovery,
+                Some(AccountRecovery::CheckRegistration | AccountRecovery::ResumeRegistration)
+            )
+    }
+
     // A concurrent switch invalidates the editor even when a refusal also
     // arrived. Confirmed edits must not be resubmitted from the stale form.
     pub const fn ends_edit(&self) -> bool {
@@ -245,6 +256,7 @@ impl AccountFailure {
                         | AccountAction::ConfirmProfileEmail
                         | AccountAction::Login
                         | AccountAction::Register
+                        | AccountAction::Resume
                         | AccountAction::Verify
                 ))
             )
@@ -400,6 +412,7 @@ impl AccountRequest {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum AccountCommand {
     Register,
+    Resume,
     Refresh,
     Login {
         username: String,
@@ -439,6 +452,7 @@ impl AccountCommand {
     pub const fn kind(&self) -> AccountAction {
         match self {
             Self::Register => AccountAction::Register,
+            Self::Resume => AccountAction::Resume,
             Self::Refresh => AccountAction::Refresh,
             Self::Login { .. } => AccountAction::Login,
             Self::Password { .. } => AccountAction::Password,

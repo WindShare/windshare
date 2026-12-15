@@ -178,6 +178,9 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	proof := *previous.Proof
 	proof.Solution = code
 	challenge, err := service.submitRegistration(ctx, previous, &proof)
+	if canCheckOutcome(ctx, err) {
+		return service.checkVerification(ctx, previous, err)
+	}
 	if err != nil || challenge == nil {
 		return err
 	}
@@ -191,9 +194,26 @@ func (service *Service) VerifyEmail(ctx context.Context, code string) (err error
 	return Rejected.failure(service.verificationResult(proof.Challenge, *challenge))
 }
 
+// The authority promotes the setup secret to the credential on issuance.
+// A missing ticket can race that commit. Keep the original uncertainty and
+// challenge until a verified session or an explicit user action resolves it.
+func (service *Service) checkVerification(ctx context.Context, previous Record, original error) error {
+	reply, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
+	if err == nil {
+		err = service.installRegistration(ctx, previous, reply)
+	}
+	confirmed := err == nil || remoteOutcome(err) == Confirmed
+	service.emitOutcomeCheck("account_registration_check_completed", previous, confirmed, err)
+	if !confirmed {
+		return original
+	}
+	return err
+}
+
 func (service *Service) RevokeCredential(ctx context.Context, accountID string, credential [16]byte) error {
 	return service.editAccount(ctx, accountID, CommandRevoke, func(previous Record) (err error) {
-		if credential == previous.Credential.ID {
+		self := credential == previous.Credential.ID
+		if self {
 			defer func() { err = CommandRevokeCurrent.bindFailure(previous, err) }()
 		}
 		var result struct{}
@@ -201,7 +221,9 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 			struct {
 				Credential [16]byte `json:"credential"`
 			}{credential}, &result); err != nil {
-			return err
+			if !self || !canCheckOutcome(ctx, err) || !service.checkRevocation(ctx, previous) {
+				return err
+			}
 		}
 		target := Record{Credential: &Credential{ID: credential, Account: previous.Credential.Account}}
 		err = service.recordDenial(ctx, target, denialCredentialRevoked, func(current Record) (Record, error) {
@@ -212,4 +234,14 @@ func (service *Service) RevokeCredential(ctx context.Context, accountID string, 
 		})
 		return Confirmed.failure(err)
 	})
+}
+
+// The caller's ticket cannot speak for a sibling. Even for this device
+// a live ticket may precede the revocation, and an account block is distinct.
+func (service *Service) checkRevocation(ctx context.Context, previous Record) bool {
+	_, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
+	refusal, ok := errors.AsType[*fault](err)
+	revoked := ok && remoteOutcome(err) == Rejected && refusal.code() == FailureCredentialRevoked
+	service.emitOutcomeCheck("account_revocation_check_completed", previous, revoked, err)
+	return revoked
 }

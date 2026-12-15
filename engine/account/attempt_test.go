@@ -47,5 +47,5 @@ func TestCommandAttemptDistinguishesSubmissionFromRefusal(t *testing.T) {
 	check(s.RevokeCredential(t.Context(), status.Account, issued.Credential), CommandRevokeCurrent, NotSubmitted, FailureUnreachable, 2)
 	check(s.SetPassword(t.Context(), status.Account, "alice", "test-password"), CommandPassword, Unconfirmed, FailureUnreachable, 3)
 	check(s.RevokeCredential(t.Context(), status.Account, [16]byte{23}), CommandRevoke, Unconfirmed, FailureUnreachable, 4)
-	check(s.RevokeCredential(t.Context(), status.Account, issued.Credential), CommandRevokeCurrent, Unconfirmed, FailureUnreachable, 5)
+	check(s.RevokeCredential(t.Context(), status.Account, issued.Credential), CommandRevokeCurrent, Unconfirmed, FailureUnreachable, 6)
 }

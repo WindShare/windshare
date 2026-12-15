@@ -78,7 +78,11 @@ impl AccountDialog {
         let locale = language(cx);
         let create = Button::new(
             "create-account",
-            locale.text(if matches!(self.feedback, Some(Err(_))) {
+            locale.text(if self.busy(cx) {
+                Text::AccountWorking
+            } else if self.resumes_registration() {
+                Text::CheckRegistration
+            } else if matches!(self.feedback, Some(Err(_))) {
                 Text::RetryConnection
             } else {
                 Text::CreateAccount
@@ -87,7 +91,7 @@ impl AccountDialog {
         .icon(Icon::Arrow)
         .style(ButtonStyle::Primary)
         .disabled(!self.can_register(cx))
-        .on_press(cx.listener(|this, (), _, cx| this.register(cx)));
+        .on_press(cx.listener(|this, (), _, cx| this.submit(cx)));
         let login = Button::new("registration-login", locale.text(Text::LoginExisting))
             .icon(Icon::Lock)
             .style(ButtonStyle::Quiet)

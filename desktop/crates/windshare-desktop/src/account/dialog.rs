@@ -196,6 +196,11 @@ impl AccountDialog {
             .is_some_and(|view| can_register_account(view, self.busy(cx)))
     }
 
+    pub(super) const fn resumes_registration(&self) -> bool {
+        matches!(&self.feedback, Some(Err(AccountFormError::Command(error)))
+            if error.offers_registration_lookup())
+    }
+
     fn target_changed(&self, view: &AccountView) -> bool {
         self.page
             .target()
@@ -337,18 +342,6 @@ impl AccountDialog {
         true
     }
 
-    pub(super) fn register(&mut self, cx: &mut Context<Self>) {
-        if !self.can_register(cx) {
-            return;
-        }
-        self.page = AccountScreen::Registration;
-        self.feedback = None;
-        self.dispatch_command(AccountCommand::Register, cx);
-        // The primary button leaves the tree while the account is being created.
-        cx.emit(AccountDialogEvent::FocusChanged);
-        cx.notify();
-    }
-
     pub(super) fn submit(&mut self, cx: &mut Context<Self>) {
         if !self.can_submit(cx) {
             return;
@@ -361,7 +354,9 @@ impl AccountDialog {
             return;
         };
         let registering = self.page() == AccountPage::Registration;
-        self.feedback = None;
+        if !matches!(command, AccountCommand::Resume) {
+            self.feedback = None;
+        }
         self.dispatch_command(command, cx);
         // The primary button leaves the tree while the account is being created.
         if registering {
@@ -381,6 +376,9 @@ impl AccountDialog {
     fn build_command(&self, cx: &Context<Self>) -> Option<AccountCommand> {
         match &self.page {
             AccountScreen::Overview => None,
+            AccountScreen::Registration if self.resumes_registration() => {
+                Some(AccountCommand::Resume)
+            }
             AccountScreen::Registration => Some(AccountCommand::Register),
             AccountScreen::Login | AccountScreen::Credentials(_) => {
                 let username = self.username.read(cx).value().trim().to_owned();
@@ -514,12 +512,9 @@ impl AccountDialog {
                     || matches!(self.feedback, Some(Err(AccountFormError::AccountChanged)));
                 if receipt.ends_edit() {
                     self.leave_editor(cx);
-                    if !receipt.issue.selection_changed
-                        && receipt.recovery == Some(AccountRecovery::ResumeRegistration)
-                        && can_register_account(view, false)
-                    {
-                        self.page = AccountScreen::Registration;
-                    }
+                }
+                if receipt.offers_registration_lookup() && can_register_account(view, false) {
+                    self.page = AccountScreen::Registration;
                 } else if receipt.recovery == Some(AccountRecovery::UseSessionCode)
                     && let AccountScreen::Email(purpose, step) = &mut self.page
                 {
@@ -576,6 +571,7 @@ impl AccountDialog {
     }
 
     fn reconcile_page(&mut self, view: &AccountView, cx: &mut Context<Self>) {
+        let checking_registration = self.resumes_registration();
         match &mut self.page {
             AccountScreen::Registration | AccountScreen::Email(EmailPurpose::Registration, _)
                 if !view.status.account.is_empty() =>
@@ -584,9 +580,12 @@ impl AccountDialog {
                 self.feedback = None;
                 self.clear_secrets(cx);
             }
-            AccountScreen::Registration if view.status.state == AccountState::EmailRequired => {
+            // An unconfirmed issuance and an unused code look identical on disk.
+            // Keep the lookup action until the authority answers it.
+            AccountScreen::Registration
+                if view.status.state == AccountState::EmailRequired && !checking_registration =>
+            {
                 self.page = EmailPurpose::Registration.entry(view);
-                self.feedback = None;
             }
             AccountScreen::Email(EmailPurpose::Registration, _)
                 if view.status.state != AccountState::EmailRequired =>

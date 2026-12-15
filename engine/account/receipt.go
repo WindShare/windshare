@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"encoding/base64"
 	"errors"
 
@@ -94,6 +95,23 @@ func remoteOutcome(err error) RemoteOutcome {
 		return reported.outcome
 	}
 	return NotSubmitted
+}
+
+func canCheckOutcome(ctx context.Context, err error) bool {
+	return remoteOutcome(err) == Unconfirmed && ctx.Err() == nil
+}
+
+func (service *Service) emitOutcomeCheck(event string, record Record, confirmed bool, err error) {
+	if !service.config.Diagnostics.Enabled() {
+		return
+	}
+	fields := diagnostics.Fields{"confirmed": diagnostics.Bool(confirmed)}
+	credentialFields(fields, record.Credential)
+	if record.Proof != nil {
+		fields["challenge_id"] = diagnostics.Text(record.Proof.Challenge.ID)
+	}
+	DescribeFailure(err).AddDiagnosticFields(fields)
+	service.emitDiagnostic(event, fields)
 }
 
 func describeCommandFailure(err error) CommandFailure {

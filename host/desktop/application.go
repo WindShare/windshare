@@ -37,6 +37,7 @@ type accountService interface {
 	ObserveAccount() func()
 	RefreshOnce(context.Context) (account.RefreshOutcome, error)
 	Register(context.Context) error
+	ResumeRegistration(context.Context) error
 	Login(context.Context, string, string) error
 	SetPassword(context.Context, string, string, string) error
 	SetNickname(context.Context, string, string) error

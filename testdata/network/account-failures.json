@@ -14,5 +14,8 @@
   "dns": {"code":"account_service_unreachable","connection_issue":"dns","attempt":{"operation":"revoke_current","outcome":"not_submitted"}},
   "http": {"code":"account_service_response","http_status":503,"recovery":"retry_later","attempt":{"operation":"refresh","outcome":"unconfirmed"}},
   "clock": {"code":"account_service_response","response_issue":"expired","recovery":"use_new_password","attempt":{"operation":"password","outcome":"unconfirmed"}},
+  "verify_reply_lost": {"code":"account_service_unreachable","connection_issue":"timeout","recovery":"check_registration","attempt":{"operation":"verify","outcome":"unconfirmed"}},
+  "resume_reply_lost": {"code":"account_service_unreachable","connection_issue":"timeout","recovery":"check_registration","attempt":{"operation":"resume","outcome":"unconfirmed"}},
+  "sibling_reply_lost": {"code":"account_service_unreachable","connection_issue":"timeout","recovery":"retry_revocation","attempt":{"operation":"revoke","outcome":"unconfirmed"}},
   "reply_lost": {"code":"account_service_unreachable","connection_issue":"timeout","recovery":"check_device","attempt":{"operation":"revoke_current","outcome":"unconfirmed"}}
 }

@@ -50,7 +50,7 @@ var failureMessages = map[account.FailureCode]string{
 }
 
 func outcomeMessage(attempt account.Attempt) string {
-	if attempt.Operation == account.CommandRefresh || attempt.Operation == account.CommandResume {
+	if attempt.Operation == account.CommandRefresh || (attempt.Operation == account.CommandResume && attempt.Outcome == account.Unconfirmed) {
 		return ""
 	}
 	if attempt.Outcome == account.Unconfirmed {
@@ -70,7 +70,7 @@ func outcomeMessage(attempt account.Attempt) string {
 		return "The service updated your email address."
 	case account.CommandEmail, account.CommandRequestProfileEmail:
 		return "The service sent the verification email."
-	case account.CommandRegister, account.CommandVerify:
+	case account.CommandRegister, account.CommandVerify, account.CommandResume:
 		return "The service issued an account credential."
 	case account.CommandLogin:
 		return "The service accepted your sign-in."
@@ -98,14 +98,15 @@ var recoveryMessages = map[account.RecoveryAction]string{
 	account.UseNewPassword:     "Try signing in with your new username and password using " + loginCommand + ".",
 	account.SignInIfConfigured: "If you set a password, sign in with " + loginCommand + ". You can also switch accounts. To use another relay, " + humanoutput.ConfigureRelaysGuidance + ".",
 	account.CheckAccount:       checkAccount,
-	account.CheckChange:        "Check the account before trying again.",
+	account.CheckChange:        "Refresh the account and check the updated profile before trying again.",
 	account.CheckDevice:        "Run " + command.Name + " account refresh to check this device's access.",
-	account.CheckRevocation:    "Check access on the other device before revoking it again.",
+	account.RetryRevocation:    "Run " + command.Name + " account revoke <credential> again with the same credential ID. You do not need access to the other device.",
 	account.CheckDelivery:      "If you cannot use the code, request another with " + command.Name + " account email <address>.",
 	// This invocation ends before another CLI command can use an in-memory code.
 	account.UseSessionCode:      "After fixing storage, request a new code with " + command.Name + " account email <address>.",
 	account.EnterEmailCode:      "Enter the code with " + command.Name + " account verify <code>.",
 	account.RequestEmailCode:    requestCode,
+	account.CheckRegistration:   "Run " + command.Name + " account resume to check whether setup finished. No code is needed for this check.",
 	account.RestartRegistration: "Run " + command.Name + " account register again.",
 	account.ResumeRegistration:  "After fixing storage, run " + command.Name + " account resume to finish setup without another code.",
 	account.RetryLater:          "Try again later.",

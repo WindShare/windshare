@@ -13,6 +13,8 @@ import (
 const (
 	CacheLoadTimeout = 100 * time.Millisecond
 	RequestTimeout   = 8 * time.Second
+	// A lost reply should not hold the account operation lock for another full request.
+	outcomeCheckTimeout = 2 * time.Second
 	// The authority waits up to 15 seconds for the mail provider to accept delivery.
 	EmailRequestTimeout = 20 * time.Second
 	RefreshInterval     = time.Minute

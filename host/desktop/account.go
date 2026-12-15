@@ -110,7 +110,7 @@ func (a *Application) officialFailureGrantLocked(op *operation) officialAuthoriz
 
 func refreshesOfficialAuthorization(action string) bool {
 	switch action {
-	case "login", "register", "verify", "refresh":
+	case "login", "register", "resume", "verify", "refresh":
 		return true
 	default:
 		return false
@@ -326,6 +326,8 @@ func (a *Application) runAccountCommand(input AccountInput) error {
 	switch input.Action {
 	case "register":
 		return service.Register(ctx)
+	case "resume":
+		return service.ResumeRegistration(ctx)
 	case "refresh":
 		_, err := service.RefreshOnce(ctx)
 		return err

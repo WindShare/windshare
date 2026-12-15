@@ -121,9 +121,9 @@ func (service *Service) Register(ctx context.Context) (err error) {
 	return Rejected.failure(errSetupChanged)
 }
 
-// ResumeRegistration recovers an issued account after a failed local commit.
-// A new CLI process cannot distinguish a consumed proof from a live one on
-// disk. Only an explicit recovery may look up the existing issuance.
+// ResumeRegistration looks up an issuance after an inconclusive verification
+// or a failed local commit. The saved proof alone cannot tell a new process
+// whether the authority already consumed it.
 func (service *Service) ResumeRegistration(ctx context.Context) (err error) {
 	var record Record
 	if service == nil {
@@ -198,6 +198,16 @@ func (service *Service) submitRegistration(ctx context.Context, record Record, p
 		service.emitDiagnostic("account_registration_challenge_received", fields)
 	}
 	return &challenge, nil
+}
+
+func (service *Service) installRegistration(ctx context.Context, record Record, result session) error {
+	err := service.install(ctx, record, result, sessionRegistration)
+	if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" && record.Proof != nil {
+		// The authority consumed the proof. Retain the setup identity
+		// but never offer the redeemed code for submission again.
+		service.retainVerification(record, verification{})
+	}
+	return err
 }
 
 func (service *Service) acceptsRegistrationPrompt(challenge Challenge, submitted *Proof) bool {

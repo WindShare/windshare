@@ -356,13 +356,20 @@ func (service *Service) refreshRecord(ctx context.Context, record Record) (Refre
 	return RefreshNeedsRegistration, nil
 }
 
-func (service *Service) requestTicket(ctx context.Context, record Record) error {
+// A read after an uncertain change must use the original identity. Callers
+// decide which replies are evidence before publishing a new session or denial.
+func (service *Service) lookupTicket(ctx context.Context, record Record, timeout time.Duration) (session, error) {
 	secret := record.SetupSecret
 	if record.Credential != nil {
 		secret = record.Credential.Secret
 	}
 	var result session
-	err := service.call(ctx, ticketPath, secret, struct{}{}, &result)
+	err := service.callWithTimeout(ctx, ticketPath, secret, struct{}{}, &result, timeout)
+	return result, err
+}
+
+func (service *Service) requestTicket(ctx context.Context, record Record) error {
+	result, err := service.lookupTicket(ctx, record, RequestTimeout)
 	if record.Credential == nil {
 		// A recovery lookup before issuance must leave the live verification
 		// intact. There is no device credential to mark as denied yet.
@@ -378,13 +385,7 @@ func (service *Service) finishIssuance(ctx context.Context, record Record, resul
 		if record.Credential != nil {
 			return service.install(ctx, record, result, sessionRefresh)
 		}
-		err = service.install(ctx, record, result, sessionRegistration)
-		if remoteOutcome(err) == Confirmed && describeStorageFailure(err).Kind != "" && record.Proof != nil {
-			// The authority consumed the proof. Retain the setup identity
-			// but never offer the redeemed code for submission again.
-			service.retainVerification(record, verification{})
-		}
-		return err
+		return service.installRegistration(ctx, record, result)
 	}
 	failure, ok := errors.AsType[*fault](err)
 	if !ok || failure.Kind != "denied" {

@@ -99,6 +99,9 @@ func TestAccountFailureReceipts(t *testing.T) {
 	check("dns", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
 	requestErr = context.DeadlineExceeded
 	check("reply_lost", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
+	sibling := issued.Credential
+	sibling[0] ^= 1
+	check("sibling_reply_lost", service, service.RevokeCredential(ctx, before.Account, sibling))
 	requestErr = nil
 	response = accountReply(t, http.StatusOK, struct{}{})
 	check("revoke", service, service.RevokeCredential(ctx, before.Account, issued.Credential))
@@ -119,6 +122,15 @@ func TestAccountFailureReceipts(t *testing.T) {
 	fresh := testService(t, config)
 	response = accountReply(t, http.StatusOK, Challenge{ID: "delivery", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60})
 	check("email_delivery", fresh, fresh.RequestEmail(ctx, "new@example.test"))
+	pending := setup
+	pending.Proof = &Proof{Challenge: Challenge{ID: "delivered", Mode: emailChallenge, ExpiresAt: uint64(config.Now().Unix()) + 60}}
+	verifying := config
+	verifying.Store = &MemoryStore{record: pending}
+	waiting := testService(t, verifying)
+	response, requestErr = nil, context.DeadlineExceeded
+	check("verify_reply_lost", waiting, waiting.VerifyEmail(ctx, "code"))
+	check("resume_reply_lost", waiting, waiting.ResumeRegistration(ctx))
+	requestErr = nil
 	response = accountReply(t, http.StatusOK, issued)
 	// A second process cannot reuse a delivery that was only saved in memory.
 	reopened := testService(t, config)

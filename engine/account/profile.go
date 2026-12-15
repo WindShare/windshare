@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/windshare/windshare/core/diagnostics"
 	"github.com/windshare/windshare/core/serviceauthority"
 )
 
@@ -139,7 +138,7 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 		err = Unconfirmed.failure(serviceauthority.ErrFormat)
 	}
 	if err != nil {
-		if remoteOutcome(err) == Unconfirmed && ctx.Err() == nil {
+		if canCheckOutcome(ctx, err) {
 			return service.checkProfile(ctx, record, input, err)
 		}
 		remote, ok := errors.AsType[*fault](err)
@@ -168,22 +167,15 @@ func (service *Service) submitProfile(ctx context.Context, record Record, path s
 // The ticket endpoint reads the signed-in account without replaying the edit.
 // Only an authenticated reply for the original credential can settle a lost
 // response. A different value may just mean the first request is still pending.
-func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) (result error) {
-	var reply session
-	err := service.call(ctx, ticketPath, previous.Credential.Secret, struct{}{}, &reply)
-	if service.config.Diagnostics.Enabled() {
-		defer func() {
-			fields := diagnostics.Fields{"confirmed": diagnostics.Bool(result == nil || remoteOutcome(result) == Confirmed)}
-			credentialFields(fields, previous.Credential)
-			DescribeFailure(err).AddDiagnosticFields(fields)
-			service.emitDiagnostic("account_profile_check_completed", fields)
-		}()
+func (service *Service) checkProfile(ctx context.Context, previous Record, edit profileEdit, original error) error {
+	reply, err := service.lookupTicket(ctx, previous, outcomeCheckTimeout)
+	matches := err == nil && reply.Profile.Revision > 0 && reply.Profile.Revision >= previous.Profile.Revision && edit.matches(reply.Profile)
+	if matches {
+		err = service.install(ctx, previous, reply, sessionRefresh)
 	}
-	if err != nil || reply.Profile.Revision == 0 || reply.Profile.Revision < previous.Profile.Revision || !edit.matches(reply.Profile) {
-		return original
-	}
-	err = service.install(ctx, previous, reply, sessionRefresh)
-	if err != nil && remoteOutcome(err) != Confirmed {
+	confirmed := matches && (err == nil || remoteOutcome(err) == Confirmed)
+	service.emitOutcomeCheck("account_profile_check_completed", previous, confirmed, err)
+	if !confirmed {
 		return original
 	}
 	return err
