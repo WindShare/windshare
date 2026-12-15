@@ -1,6 +1,6 @@
 use super::{
-    AccountDialog, AccountDialogEvent, AccountFormError, AccountOrigin, AccountPage, EmailPurpose,
-    EmailStep, RegistrationIntent, registration::registration_panel_view,
+    AccountDialog, AccountDialogEvent, AccountEntry, AccountFormError, AccountOrigin, AccountPage,
+    EmailPurpose, EmailStep, RegistrationIntent, registration::registration_panel_view,
     settings::account_identity_view,
 };
 use crate::localization::{Text, language};
@@ -343,11 +343,14 @@ impl AccountDialog {
                 Alternative::Open(AccountPage::Login),
                 Icon::Arrow,
             ),
-            AccountPage::Login if view.status.signed_out() => (
-                Text::SetUpAccount,
-                Alternative::Open(AccountPage::entry(view).0),
-                Icon::User,
-            ),
+            AccountPage::Login if view.status.signed_out() => {
+                let entry = AccountEntry::for_selection(view);
+                (
+                    entry.label(view),
+                    Alternative::Open(entry.page()),
+                    Icon::User,
+                )
+            }
             _ => return None,
         };
         let button = Button::new("account-alternative", language(cx).text(label))

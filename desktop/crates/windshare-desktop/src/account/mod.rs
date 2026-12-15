@@ -1,5 +1,6 @@
 mod dialog;
 mod dialog_view;
+mod entry;
 mod failure;
 mod host;
 mod notice;
@@ -10,6 +11,7 @@ mod settings;
 pub use dialog::{
     AccountDialog, AccountDialogEvent, AccountOrigin, AccountSource, PreviewAccountEdit,
 };
+pub use entry::{AccountEntry, ShareAccountEntries};
 pub use notice::account_status_summary;
 
 use crate::localization::Text;
@@ -107,34 +109,6 @@ const fn login_completion_label(context: LoginContext) -> Text {
         LoginContext::SelectedOnly | LoginContext::ShareReady => Text::FinishSwitch,
         LoginContext::SignedOut | LoginContext::SameAccount | LoginContext::SelectionUnknown => {
             Text::FinishLogin
-        }
-    }
-}
-
-impl<Target> AccountScreen<Target> {
-    pub(crate) const fn entry(view: &AccountView) -> (Self, Text) {
-        if let Some(pending) = &view.status.pending_login {
-            return (Self::PendingLogin, login_completion_label(pending.context));
-        }
-        let intent = RegistrationIntent::for_view(view);
-        if intent.is_lookup() {
-            return (Self::Registration, intent.label(false));
-        }
-        if RegistrationIntent::needs_email(view) {
-            return (EmailPurpose::Registration.entry(view), Text::AccountEmail);
-        }
-        match view.status.state {
-            AccountState::Registering { .. } => {
-                (Self::Registration, Text::ViewRegistrationProgress)
-            }
-            AccountState::PendingSetup
-            | AccountState::RegistrationRequired
-            | AccountState::TemporarilyUnavailable
-                if view.status.signed_out() =>
-            {
-                (Self::Registration, Text::SetUpAccount)
-            }
-            _ => (Self::Overview, Text::ViewAccount),
         }
     }
 }

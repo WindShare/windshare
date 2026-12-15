@@ -467,6 +467,61 @@ fn reopening_registration_modal_drops_background_failure_after_external_login() 
 }
 
 #[test]
+fn share_authorization_preserves_both_offers_and_prioritizes_started_registration() {
+    use AccountEntry::{Email, PendingLogin, Registration};
+    use AccountRecovery::{
+        CheckRegistration, EnterEmailCode, RequestEmailCode, ResumeRegistration,
+    };
+
+    let mut view = account_view("", AccountState::EmailRequired);
+    view.status.pending_login = Some(windshare_host::PendingLogin {
+        id: "login-b".into(),
+        username: "ben".into(),
+        context: LoginContext::SignedOut,
+        expires_at: u64::MAX,
+    });
+    for (recovery, primary, alternative) in [
+        (RequestEmailCode, PendingLogin, Email(EmailStep::Address)),
+        (EnterEmailCode, Email(EmailStep::Code), PendingLogin),
+        (
+            CheckRegistration,
+            Registration(RegistrationIntent::Check),
+            PendingLogin,
+        ),
+        (
+            ResumeRegistration,
+            Registration(RegistrationIntent::Finish),
+            PendingLogin,
+        ),
+    ] {
+        view.status.recovery = Some(recovery);
+        let entries = ShareAccountEntries::for_view(&view);
+        assert_eq!(entries.primary, primary);
+        assert_eq!(entries.alternative, Some(alternative));
+        assert!(primary.available(&view) && alternative.available(&view));
+        assert_eq!(AccountEntry::for_account(&view), PendingLogin);
+    }
+    assert!(!Email(EmailStep::Code).available(&view));
+
+    view.status.state = AccountState::RegistrationRequired;
+    view.status.recovery = None;
+    let entries = ShareAccountEntries::for_view(&view);
+    assert_eq!(entries.primary, PendingLogin);
+    assert_eq!(
+        entries.alternative,
+        Some(Registration(RegistrationIntent::Create))
+    );
+
+    view.status.pending_login = None;
+    assert!(!PendingLogin.available(&view));
+    assert_eq!(
+        ShareAccountEntries::for_view(&view).primary,
+        Registration(RegistrationIntent::Create)
+    );
+    assert_eq!(ShareAccountEntries::for_view(&view).alternative, None);
+}
+
+#[test]
 fn registration_lookup_outlives_feedback_but_not_a_new_delivery() {
     use windshare_host::AccountCommand;
     for action in [AccountAction::Verify, AccountAction::Resume] {
@@ -500,7 +555,10 @@ fn registration_lookup_outlives_feedback_but_not_a_new_delivery() {
             AccountRecovery::ResumeRegistration,
         ] {
             view.status.recovery = Some(recovery);
-            assert_eq!(AccountPage::entry(view).0, AccountPage::Registration);
+            assert_eq!(
+                AccountEntry::for_selection(view).page::<()>(),
+                AccountPage::Registration
+            );
             assert!(can_register_account(view, false));
             assert!(matches!(
                 RegistrationIntent::for_view(view).command(),
@@ -510,7 +568,7 @@ fn registration_lookup_outlives_feedback_but_not_a_new_delivery() {
         view.status.recovery = Some(AccountRecovery::EnterEmailCode);
         assert!(!can_register_account(view, false));
         assert_eq!(
-            AccountPage::entry(view).0,
+            AccountEntry::for_selection(view).page::<()>(),
             AccountPage::Email(EmailPurpose::Registration, EmailStep::Code)
         );
         state.track_registration(Some("delivery".into()));

@@ -1,4 +1,4 @@
-use super::{AccountPage, RegistrationIntent};
+use super::{AccountEntry, AccountPage, RegistrationIntent};
 use crate::{
     desktop::Desktop,
     flow_state::ShareFlow,
@@ -198,11 +198,8 @@ impl Desktop {
 
     pub fn account_notice(&self, theme: Theme, cx: &Context<Self>) -> Option<Div> {
         let view = self.account_view(cx)?;
-        if !should_show_account_notice(
-            &view.status,
-            self.account_notice_surface(),
-            self.active_share_demand(),
-        ) {
+        let demand = self.active_share_demand();
+        if !should_show_account_notice(&view.status, self.account_notice_surface(), demand) {
             return None;
         }
         let locale = language(cx);
@@ -210,6 +207,13 @@ impl Desktop {
             .config_failure
             .as_deref()
             .is_some_and(|failure| failure.kind == ConfigFailureKind::EmptyEnvPath);
+        // A notice describing a registration step must open that step even
+        // when a separate sign-in could also unblock the share.
+        let entry = if demand.is_some_and(|demand| demand.official_auth_wait) {
+            AccountEntry::for_selection(view)
+        } else {
+            AccountEntry::for_account(view)
+        };
         let banner = row()
             .gap(px(12.))
             .justify_between()
@@ -220,10 +224,10 @@ impl Desktop {
             banner.child(
                 Self::button(
                     "account-attention",
-                    locale.text(AccountPage::entry(view).1),
+                    locale.text(entry.label(view)),
                     Icon::User,
                     ButtonStyle::Quiet,
-                    Action::OpenAccount,
+                    Action::OpenAccount(entry),
                     cx,
                 )
                 .compact(),

@@ -10,8 +10,8 @@ use windshare_ui::{Button, Icon, Theme, Tone, column, row};
 
 // The active setup owns the next action. Dismissing an alert must not
 // turn a read of an existing issuance into a new registration.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RegistrationIntent {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationIntent {
     Create,
     Check,
     Finish,

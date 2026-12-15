@@ -2,8 +2,8 @@ mod feedback;
 mod login;
 
 use super::{
-    AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep, RegistrationIntent,
-    can_register_account, review::ProfileReview,
+    AccountEntry, AccountFormError, AccountPage, AccountScreen, EmailPurpose, EmailStep,
+    RegistrationIntent, can_register_account, review::ProfileReview,
 };
 use crate::{
     flow_state::COPY_FEEDBACK_MS,
@@ -642,7 +642,7 @@ impl AccountDialog {
             AccountScreen::Email(EmailPurpose::Registration, _)
                 if !RegistrationIntent::needs_email(view) =>
             {
-                self.page = AccountScreen::entry(view).0;
+                self.page = AccountEntry::for_selection(view).page();
                 self.clear_secrets(cx);
             }
             AccountScreen::Nickname(_) | AccountScreen::Email(EmailPurpose::Profile(_), _)

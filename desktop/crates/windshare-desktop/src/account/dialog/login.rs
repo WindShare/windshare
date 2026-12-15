@@ -1,4 +1,4 @@
-use super::{AccountDialog, AccountFormError, AccountPage, AccountScreen};
+use super::{AccountDialog, AccountEntry, AccountFormError, AccountPage, AccountScreen};
 use crate::localization::{Text, language};
 use gpui::{Context, Div, prelude::*, px};
 use std::time::SystemTime;
@@ -22,7 +22,7 @@ impl AccountDialog {
             });
             self.feedback = Some(Err(AccountFormError::LoginExpired));
         } else {
-            self.page = AccountScreen::entry(view).0;
+            self.page = AccountEntry::for_selection(view).page();
         }
     }
 

@@ -1,6 +1,6 @@
 use super::{
-    AccountDialog, AccountDialogEvent, AccountFormError, AccountOrigin, AccountPage, AccountSource,
-    PreviewAccountEdit, RegistrationIntent, can_register_account,
+    AccountDialog, AccountDialogEvent, AccountEntry, AccountFormError, AccountOrigin, AccountPage,
+    AccountSource, PreviewAccountEdit, RegistrationIntent, can_register_account,
 };
 use crate::{
     desktop::Desktop,
@@ -44,18 +44,33 @@ impl Desktop {
         self.account_ui.inline_feedback(session.model(cx))
     }
 
-    pub fn open_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Runtime::Native(session) = &self.runtime {
-            session.controller(cx).reload_account_selection();
-        }
-        let Some(page) = self.account_view(cx).map(|view| AccountPage::entry(view).0) else {
+    pub(crate) fn open_account(
+        &mut self,
+        entry: AccountEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.account_view(cx) else {
             return;
         };
-        if page == AccountPage::Overview {
+        // A host update can replace an offer between render and click. Never
+        // reinterpret a click as whichever action became primary in the meantime.
+        if !entry.available(view) {
+            tracing::debug!(
+                event = "desktop.account_entry_superseded",
+                session = std::process::id(),
+                ?entry,
+                state = ?view.status.state,
+                recovery = ?view.status.recovery,
+            );
+            cx.notify();
+            return;
+        }
+        if entry == AccountEntry::Overview {
             self.select_settings_section(SettingsSection::Account, window, cx);
             return;
         }
-        self.open_account_modal(page, window, cx);
+        self.open_account_modal(entry.page(), window, cx);
     }
 
     pub fn open_account_modal(
