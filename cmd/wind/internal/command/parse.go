@@ -216,7 +216,7 @@ func formatOptionValueError(option, value string, err error) error {
 	return fmt.Errorf("invalid value %q for %s: %w", RedactToken(value), option, err)
 }
 
-// WriteFlagHelp renders only registration-time metadata. PrintDefaults uses
+// WriteFlagHelp renders only registration-time metadata. FlagDefaults uses
 // DefValue rather than the parsed Value, so help after a positional capability
 // cannot reflect that capability back to the terminal.
 func WriteFlagHelp(output LineOutput, fs *flag.FlagSet, synopsis string) {
@@ -227,43 +227,6 @@ func WriteFlagHelp(output LineOutput, fs *flag.FlagSet, synopsis string) {
 		help.WriteString(defaults)
 	}
 	WriteLines(output, help.String())
-}
-
-// FlagDefaults renders PrintDefaults for TerminalCanvas. The flag package
-// aligns usage text with tabs, which the canvas would show as literal `\t`
-// escapes, so layout tabs become the spaces a terminal would have displayed.
-func FlagDefaults(fs *flag.FlagSet) string {
-	if fs == nil {
-		return ""
-	}
-	output := fs.Output()
-	var defaults strings.Builder
-	fs.SetOutput(&defaults)
-	fs.PrintDefaults()
-	fs.SetOutput(output)
-	return expandTabStops(defaults.String())
-}
-
-func expandTabStops(text string) string {
-	const tabWidth = 8
-	var expanded strings.Builder
-	expanded.Grow(len(text))
-	column := 0
-	for _, character := range text {
-		switch character {
-		case '\t':
-			padding := tabWidth - column%tabWidth
-			expanded.WriteString(strings.Repeat(" ", padding))
-			column += padding
-		case '\n':
-			expanded.WriteRune(character)
-			column = 0
-		default:
-			expanded.WriteRune(character)
-			column++
-		}
-	}
-	return expanded.String()
 }
 
 // RepeatedFlag collects repeatable string flags (for example, --only a --only b).

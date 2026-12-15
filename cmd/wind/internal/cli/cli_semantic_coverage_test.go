@@ -153,18 +153,18 @@ func TestTopLevelHelpStaysAlignedWithSubcommandSynopsesAndFlags(t *testing.T) {
 		}
 		flagCount := 0
 		for line := range strings.SplitSeq(optionsSection, "\n") {
-			rest, isFlagLine := strings.CutPrefix(line, "  -")
+			entry, isFlagLine := strings.CutPrefix(line, "  -")
 			if !isFlagLine {
 				continue
 			}
-			flagCount++
-			name, _, _ := strings.Cut(rest, " ")
-			spelling := "-" + name
-			if len(name) > 1 {
-				spelling = "--" + name
-			}
-			if !strings.Contains(topLevel, spelling) {
-				t.Fatalf("top-level help is missing flag %q registered by %v", spelling, args)
+			// Entries list every spelling of one option, then its placeholder:
+			// "-v, --verbose" or "--only <path>".
+			spellings, _, _ := strings.Cut("-"+entry, " <")
+			for spelling := range strings.SplitSeq(spellings, ", ") {
+				flagCount++
+				if !strings.Contains(topLevel, spelling) {
+					t.Fatalf("top-level help is missing flag %q registered by %v", spelling, args)
+				}
 			}
 		}
 		if flagCount == 0 {

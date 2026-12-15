@@ -128,11 +128,11 @@ func newRelaySetupFlagSet(operation string) (*flag.FlagSet, *relaySetupCommand) 
 	flags := command.NewFlagSet("relay " + operation)
 	if operation == "add" {
 		flags.BoolVar(&cmd.request.Anonymous, "anonymous", false, "use public guest access without pairing")
-		flags.StringVar(&cmd.request.AccessKey, "access-key", "", "save this relay access key")
+		flags.StringVar(&cmd.request.AccessKey, "access-key", "", "save this relay access `key`")
 	}
 	hostname, _ := os.Hostname()
 	flags.BoolVar(&cmd.noBrowser, "no-browser", false, "display the approval URL without opening a browser")
-	flags.StringVar(&cmd.request.DeviceName, "name", relaysetup.DefaultDeviceName(hostname), "device name displayed for browser approval")
+	flags.StringVar(&cmd.request.DeviceName, "name", relaysetup.DefaultDeviceName(hostname), "`device` name displayed for browser approval")
 	return flags, cmd
 }
 
